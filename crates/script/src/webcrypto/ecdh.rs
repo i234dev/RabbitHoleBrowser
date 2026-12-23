@@ -1,5 +1,6 @@
 //! Reusable NIST curve agreement keys. Private scalars stay in the native
 //! key handle unless the importer or generator granted extractability.
+use super::keys::{material, permitted, Binding};
 use crate::fetch::{buffer_source_bytes, make_array_buffer};
 use crate::host::{arg, arg_str};
 use crate::misc::dom_exception;
@@ -11,6 +12,30 @@ struct Key {
     private: PrivateKey,
     extractable: bool,
     signing: bool,
+    binding: Option<Binding>,
+}
+
+/// Fixes the extractability of an ECDH or ECDSA private key.
+pub(super) fn seal(realm: &mut Realm, id: ObjectId, extractable: bool, binding: Binding) {
+    if let Some(key) = realm.host_data_mut::<Key>(id) {
+        key.extractable &= extractable;
+        key.binding.get_or_insert(binding);
+    }
+}
+
+/// Refuses a use that the key, once part of a CryptoKey, does not allow.
+fn check(realm: &mut Realm, id: ObjectId, algorithm: &str, usages: &[&str]) -> JsResult<()> {
+    let bound = realm.host_data::<Key>(id).and_then(|k| k.binding.as_ref()).map(|b| (b.algorithm.clone(), b.usages.clone()));
+    match bound {
+        Some((name, granted)) => permitted(realm, algorithm, usages, &name, &granted),
+        None => Ok(()),
+    }
+}
+
+/// The PKCS #8 bytes of a private key, for the message encoder only.
+pub(super) fn pkcs8(realm: &Realm, id: ObjectId) -> Option<Vec<u8>> {
+    let der: Pkcs8V1Der<'_> = realm.host_data::<Key>(id)?.private.as_der().ok()?;
+    Some(der.as_ref().to_vec())
 }
 
 fn curve(realm: &mut Realm, args: &[Value]) -> JsResult<&'static Algorithm> {
@@ -29,7 +54,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         PrivateKey::generate(algorithm)
             .map_err(|_| dom_exception(realm, "OperationError", "ECDH key generation failed"))?
     } else {
-        let bytes = buffer_source_bytes(realm, &arg(args, 2), "ECDH private key")?;
+        let bytes = material(realm, &arg(args, 2))?;
         match format.as_str() {
             "pkcs8" => PrivateKey::from_private_key_der(algorithm, &bytes),
             "scalar" => PrivateKey::from_private_key(algorithm, &bytes),
@@ -39,7 +64,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let extractable = realm.to_boolean(&arg(args, 3));
     let signing = realm.to_boolean(&arg(args, 4));
     let id = realm.new_object();
-    realm.set_host_data(id, Box::new(Key { private, extractable, signing }));
+    realm.set_host_data(id, Box::new(Key { private, extractable, signing, binding: None }));
     Ok(Value::Object(id))
 }
 
@@ -106,18 +131,20 @@ fn validate(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 fn derive(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let bytes = buffer_source_bytes(realm, &arg(args, 1), "ECDH public key")?;
     let id = handle(realm, args)?;
+    check(realm, id, "ECDH", &["deriveBits", "deriveKey"])?;
     let key = realm.host_data::<Key>(id).unwrap();
     if key.signing { return Err(dom_exception(realm, "InvalidAccessError", "Expected an agreement key")); }
     let private = &key.private;
     let peer = UnparsedPublicKey::new(private.algorithm(), bytes);
     let result = agreement::agree(private, peer, (), |secret| Ok(secret.to_vec()))
         .map_err(|_| dom_exception(realm, "OperationError", "ECDH agreement failed"))?;
-    Ok(make_array_buffer(realm, result))
+    Ok(super::keys::handle(realm, result))
 }
 
 fn sign(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let digest = buffer_source_bytes(realm, &arg(args, 1), "ECDSA digest")?;
     let id = handle(realm, args)?;
+    check(realm, id, "ECDSA", &["sign"])?;
     let key = realm.host_data::<Key>(id).unwrap();
     if !key.signing { return Err(dom_exception(realm, "InvalidAccessError", "Expected a signing key")); }
     let result = key.private.as_der().ok().and_then(|der: Pkcs8V1Der<'_>| super::ecdsa::sign(der.as_ref(), &digest))

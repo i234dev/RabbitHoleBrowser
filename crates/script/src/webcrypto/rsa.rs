@@ -1,5 +1,6 @@
 //! RSA key material belongs to AWS-LC. WebCrypto supplies the digest,
 //! padding scheme, PSS salt length and OAEP label for each operation.
+use super::keys::{material, permitted, Binding};
 use super::owned::Owned;
 use crate::fetch::{buffer_source_bytes, make_array_buffer};
 use crate::host::{arg, arg_str};
@@ -12,6 +13,24 @@ struct Key {
     rsa: Owned<lc::RSA>,
     private: bool,
     extractable: bool,
+    binding: Option<Binding>,
+}
+
+/// Fixes the extractability of a private key: it can only be withdrawn.
+pub(super) fn seal(realm: &mut Realm, id: ObjectId, extractable: bool, binding: Binding) {
+    if let Some(key) = realm.host_data_mut::<Key>(id) {
+        key.extractable &= extractable;
+        key.binding.get_or_insert(binding);
+    }
+}
+
+/// The PKCS #1 bytes of a key, for the message encoder only.
+pub(super) fn der(realm: &Realm, id: ObjectId, private: bool) -> Option<Vec<u8>> {
+    let key = realm.host_data::<Key>(id)?;
+    if private && !key.private {
+        return None;
+    }
+    encode(&key.rsa, private)
 }
 
 fn key_id(realm: &mut Realm, args: &[Value]) -> JsResult<ObjectId> {
@@ -22,7 +41,7 @@ fn key_id(realm: &mut Realm, args: &[Value]) -> JsResult<ObjectId> {
 }
 
 fn import(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let der = buffer_source_bytes(realm, &arg(args, 0), "RSA key")?;
+    let der = material(realm, &arg(args, 0))?;
     let private = realm.to_boolean(&arg(args, 1));
     let extractable = realm.to_boolean(&arg(args, 2));
     // The PKCS #1 decoder consumes the whole input and owns its result.
@@ -43,6 +62,7 @@ fn import(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             rsa: key,
             private,
             extractable,
+            binding: None,
         }),
     );
     Ok(Value::Object(id))
@@ -226,6 +246,22 @@ fn operate(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         }
         Some(n as i32)
     };
+    let wrapping = realm.to_boolean(&arg(args, 6));
+    let bound = realm.host_data::<Key>(id).and_then(|k| k.binding.as_ref()).map(|b| (b.algorithm.clone(), b.usages.clone()));
+    if let Some((name, granted)) = bound {
+        let algorithm = match op {
+            Operation::Encrypt | Operation::Decrypt => "RSA-OAEP",
+            _ if salt.is_some() => "RSA-PSS",
+            _ => "RSASSA-PKCS1-v1_5",
+        };
+        let usage = match op {
+            Operation::Sign => "sign",
+            Operation::Verify => "verify",
+            Operation::Encrypt => super::keys::usage(false, wrapping),
+            Operation::Decrypt => super::keys::usage(true, wrapping),
+        };
+        permitted(realm, algorithm, &[usage], &name, &granted)?;
+    }
     let input = buffer_source_bytes(realm, &arg(args, 4), "RSA input")?;
     let extra = buffer_source_bytes(realm, &arg(args, 5), "RSA label or signature")?;
     match apply(
@@ -237,7 +273,7 @@ fn operate(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         &extra,
     ) {
         Some(Output::Verified(ok)) => Ok(Value::Bool(ok)),
-        Some(Output::Bytes(bytes)) => Ok(make_array_buffer(realm, bytes)),
+        Some(Output::Bytes(bytes)) => Ok(super::keys::output(realm, bytes, op == Operation::Decrypt && wrapping)),
         None => Err(dom_exception(
             realm,
             "OperationError",
@@ -388,6 +424,7 @@ fn generated(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             rsa,
             private: true,
             extractable,
+            binding: None,
         }),
     );
     Ok(Value::Object(id))

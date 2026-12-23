@@ -750,6 +750,11 @@ impl ScriptHost {
                 _ => None,
             };
             if let Some(next) = next {
+                // The request's mode is same-origin.
+                if next.origin() != start.url.origin() {
+                    self.finish_worker(env, start, Err("Cross-origin worker script redirect".into()));
+                    continue;
+                }
                 let destination = if start.shared.is_some() { Destination::SharedWorker } else { Destination::Worker };
                 let request = Request::get(next.clone())
                     .with_dest(destination)
@@ -780,7 +785,10 @@ impl ScriptHost {
             // and data: URLs are exempt).
             Ok(response)
                 if response.status < 400
-                    && (!response.url.is_http() || response.content_type.is_empty() || crate::node::is_js_mime(&response.content_type)) =>
+                    && (!response.url.is_http() || response.content_type.is_empty() || crate::node::is_js_mime(&response.content_type))
+                    // The worker takes its origin from this URL: it must be
+                    // the one that was asked for (blob: and data: URLs aside).
+                    && (!response.url.is_http() || response.url.origin() == url.origin()) =>
             {
                 response
             }

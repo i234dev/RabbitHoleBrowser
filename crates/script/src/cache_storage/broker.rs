@@ -110,6 +110,21 @@ const MAX_METADATA: usize = 1024 * 1024;
 type Headers = Vec<(String, String)>;
 
 // Keep this schema and field order in sync with cacheEncode in js/platform.js.
+/// `meta` (the Cache API's description of a pair) with its response record
+/// written by the engine, in the one encoding the broker accepts.
+pub(crate) fn encode_meta(meta: &str, record: &crate::fetch::ResponseRecord) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Described { request: Request }
+    let described: Described = serde_json::from_str(meta).ok()?;
+    serde_json::to_string(&Metadata {
+        request: described.request,
+        response: Response {
+            status: record.status, status_text: record.status_text.clone(), headers: record.headers.clone(),
+            url: record.url.clone(), kind: record.ty.clone(), redirected: record.redirected,
+        },
+    }).ok()
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {

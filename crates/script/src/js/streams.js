@@ -2292,6 +2292,13 @@
     if (isRSLocked(ts.readable) || isWSLocked(ts.writable)) throw dataCloneError('A TransformStream whose sides are locked cannot be transferred');
     return stash({ k: 'TS', readable: takeTransferable(ts.readable), writable: takeTransferable(ts.writable) });
   }
+  // The stream can still be transferred (nothing is moved by asking).
+  function checkTransferable(item) {
+    if (rsOf(item)) { if (isRSLocked(item)) throw dataCloneError('A ReadableStream that is locked cannot be transferred'); return; }
+    if (wsOf(item)) { if (isWSLocked(item)) throw dataCloneError('A WritableStream that is locked cannot be transferred'); return; }
+    const ts = item[S];
+    if (isRSLocked(ts.readable) || isWSLocked(ts.writable)) throw dataCloneError('A TransformStream whose sides are locked cannot be transferred');
+  }
   function receiveTransferable(id) {
     const entry = transferTable.get(id);
     if (!entry) return undefined;
@@ -2331,7 +2338,7 @@
     // Registers the stream transfer steps with the structured clone codec.
     installTransfer: (codec) => {
       if (!codec.transferables) return;
-      codec.transferables.push({ is: isTransferableStream, take: takeTransferable });
+      codec.transferables.push({ is: isTransferableStream, check: checkTransferable, take: takeTransferable });
       codec.platform.push({ kind: 'xfer', encode: () => null, decode: receiveTransferable });
     },
   });

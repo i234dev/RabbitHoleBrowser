@@ -6,6 +6,8 @@ mod ecdh;
 mod ecdsa;
 mod gcm;
 mod keccak;
+mod keys;
+mod parse;
 mod ocb;
 mod owned;
 mod pq;
@@ -68,7 +70,8 @@ fn hash(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 
 fn mac(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let (_, algorithm) = algorithms(realm, args)?;
-    let key = hmac::Key::new(algorithm, &buffer_source_bytes(realm, &arg(args, 1), "HMAC")?);
+    let usages: &[&str] = if args.len() > 3 { &["verify"] } else { &["sign"] };
+    let key = hmac::Key::new(algorithm, &keys::secret(realm, &arg(args, 1), "HMAC", usages)?);
     let data = buffer_source_bytes(realm, &arg(args, 2), "HMAC")?;
     if args.len() > 3 {
         let sig = buffer_source_bytes(realm, &arg(args, 3), "HMAC")?;
@@ -122,7 +125,7 @@ impl Pbkdf2 {
 
 fn pbkdf_start(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let (_, algorithm) = algorithms(realm, args)?;
-    let key = hmac::Key::new(algorithm, &buffer_source_bytes(realm, &arg(args, 1), "PBKDF2")?);
+    let key = hmac::Key::new(algorithm, &keys::secret(realm, &arg(args, 1), "PBKDF2", &["deriveBits", "deriveKey"])?);
     let salt = buffer_source_bytes(realm, &arg(args, 2), "PBKDF2")?;
     let iterations = realm.to_number(arg(args, 3))? as u32;
     let length = realm.to_number(arg(args, 4))? as usize;
@@ -138,7 +141,7 @@ fn pbkdf_step(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(op) = realm.host_data_mut::<Pbkdf2>(id) else { return Err(realm.throw_type_error("Invalid PBKDF2 operation")); };
     if !op.step() { return Ok(Value::Null); }
     let output = std::mem::take(&mut op.output);
-    Ok(make_array_buffer(realm, output))
+    Ok(keys::handle(realm, output))
 }
 
 struct EdSigningKey {
@@ -151,7 +154,7 @@ fn ed_key(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     if arg(args, 0).is_nullish() {
         SystemRandom::new().fill(&mut seed).map_err(|_| crate::misc::dom_exception(realm, "OperationError", "Secure random generation failed"))?;
     } else {
-        seed = buffer_source_bytes(realm, &arg(args, 0), "Ed25519 seed")?.try_into()
+        seed = keys::secret(realm, &arg(args, 0), "Ed25519", &["sign"])?.try_into()
             .map_err(|_| crate::misc::dom_exception(realm, "DataError", "Wrong Ed25519 seed length"))?;
     }
     let pair = if arg(args, 1).is_nullish() {
@@ -199,24 +202,26 @@ fn ed_verify(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 fn aes_gcm(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let key = buffer_source_bytes(realm, &arg(args, 0), "AES-GCM key")?;
+    let decrypt = realm.to_boolean(&arg(args, 5));
+    let wrapping = realm.to_boolean(&arg(args, 6));
+    let key = keys::secret(realm, &arg(args, 0), "AES-GCM", &[keys::usage(decrypt, wrapping)])?;
     let iv = buffer_source_bytes(realm, &arg(args, 1), "AES-GCM IV")?;
     let data = buffer_source_bytes(realm, &arg(args, 2), "AES-GCM data")?;
     let aad = buffer_source_bytes(realm, &arg(args, 3), "AES-GCM additional data")?;
     let tag_len = realm.to_number(arg(args, 4))? as usize;
-    let decrypt = realm.to_boolean(&arg(args, 5));
     let out = gcm::crypt(&key, &iv, &aad, data, tag_len, decrypt)
         .ok_or_else(|| crate::misc::dom_exception(realm, "OperationError", "AES-GCM operation failed"))?;
-    Ok(make_array_buffer(realm, out))
+    Ok(keys::output(realm, out, decrypt && wrapping))
 }
 
 fn chacha20_poly1305(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
-    let key = buffer_source_bytes(realm, &arg(args, 0), "ChaCha20-Poly1305 key")?;
+    let decrypt = realm.to_boolean(&arg(args, 4));
+    let wrapping = realm.to_boolean(&arg(args, 5));
+    let key = keys::secret(realm, &arg(args, 0), "ChaCha20-Poly1305", &[keys::usage(decrypt, wrapping)])?;
     let iv = buffer_source_bytes(realm, &arg(args, 1), "ChaCha20-Poly1305 IV")?;
     let mut data = buffer_source_bytes(realm, &arg(args, 2), "ChaCha20-Poly1305 data")?;
     let aad = buffer_source_bytes(realm, &arg(args, 3), "ChaCha20-Poly1305 additional data")?;
-    let decrypt = realm.to_boolean(&arg(args, 4));
     let cipher = UnboundKey::new(&CHACHA20_POLY1305, &key).map(LessSafeKey::new)
         .map_err(|_| crate::misc::dom_exception(realm,"OperationError","Invalid ChaCha20-Poly1305 key"))?;
     let nonce = Nonce::try_assume_unique_for_key(&iv)
@@ -228,7 +233,7 @@ fn chacha20_poly1305(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Va
     };
     let length = result.map_err(|_| crate::misc::dom_exception(realm,"OperationError","ChaCha20-Poly1305 operation failed"))?;
     data.truncate(length);
-    Ok(make_array_buffer(realm,data))
+    Ok(keys::output(realm, data, decrypt && wrapping))
 }
 
 
@@ -272,46 +277,60 @@ fn keccak_digest(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value>
     Ok(make_array_buffer(realm, out))
 }
 
-/// cryptoKmac(level, key, data, outputBytes, customization)
+/// cryptoKmac(level, key, data, outputBytes, customization): the MAC. With a
+/// signature as a sixth argument, whether it is that MAC.
 fn kmac(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let level = realm.to_number(arg(args, 0))? as u32;
-    let key = bytes_at(realm, args, 1)?;
+    let name = if level == 128 { "KMAC128" } else { "KMAC256" };
+    let usage = if args.len() > 5 { "verify" } else { "sign" };
+    let key = keys::secret(realm, &arg(args, 1), name, &[usage])?;
     let data = bytes_at(realm, args, 2)?;
     let len = length_at(realm, args, 3)?;
     let custom = bytes_at(realm, args, 4)?;
-    Ok(make_array_buffer(realm, keccak::kmac(level, &key, &data, len, &custom)))
+    let mac = keccak::kmac(level, &key, &data, len, &custom);
+    if args.len() > 5 {
+        let signature = bytes_at(realm, args, 5)?;
+        let difference = mac.iter().zip(&signature).fold(0, |all, (a, b)| all | (a ^ b));
+        return Ok(Value::Bool(signature.len() == mac.len() && difference == 0));
+    }
+    Ok(make_array_buffer(realm, mac))
 }
 
 fn aes_ocb(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let key = bytes_at(realm, args, 0)?;
+    let decrypt = realm.to_boolean(&arg(args, 5));
+    let wrapping = realm.to_boolean(&arg(args, 6));
+    let key = keys::secret(realm, &arg(args, 0), "AES-OCB", &[keys::usage(decrypt, wrapping)])?;
     let iv = bytes_at(realm, args, 1)?;
     let data = bytes_at(realm, args, 2)?;
     let aad = bytes_at(realm, args, 3)?;
     let tag_len = realm.to_number(arg(args, 4))? as usize;
-    let decrypt = realm.to_boolean(&arg(args, 5));
     let out = ocb::crypt(&key, &iv, &aad, &data, tag_len, decrypt)
         .ok_or_else(|| crate::misc::dom_exception(realm, "OperationError", "AES-OCB operation failed"))?;
-    Ok(make_array_buffer(realm, out))
+    Ok(keys::output(realm, out, decrypt && wrapping))
 }
 
 /// x448(scalar, u): the X448 function; u defaults to the base point.
 fn x448(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let scalar = bytes_at(realm, args, 0)?;
-    let out = if arg(args, 1).is_nullish() { curve448::x448_public(&scalar) } else {
+    let derive = !arg(args, 1).is_nullish();
+    let scalar = if derive { keys::secret(realm, &arg(args, 0), "X448", &["deriveBits", "deriveKey"])? } else { keys::material(realm, &arg(args, 0))? };
+    let out = if derive {
         let u = bytes_at(realm, args, 1)?;
         curve448::x448(&scalar, &u)
+    } else {
+        curve448::x448_public(&scalar)
     }.ok_or_else(|| crate::misc::dom_exception(realm, "DataError", "Invalid X448 key"))?;
-    Ok(make_array_buffer(realm, out.to_vec()))
+    // A shared secret is key material; a public key is not.
+    Ok(keys::output(realm, out.to_vec(), derive))
 }
 
 fn ed448_public(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let secret = bytes_at(realm, args, 0)?;
+    let secret = keys::material(realm, &arg(args, 0))?;
     let out = curve448::ed448_public(&secret).ok_or_else(|| crate::misc::dom_exception(realm, "DataError", "Invalid Ed448 key"))?;
     Ok(make_array_buffer(realm, out.to_vec()))
 }
 
 fn ed448_sign(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let (secret, msg, ctx) = (bytes_at(realm, args, 0)?, bytes_at(realm, args, 1)?, bytes_at(realm, args, 2)?);
+    let (secret, msg, ctx) = (keys::secret(realm, &arg(args, 0), "Ed448", &["sign"])?, bytes_at(realm, args, 1)?, bytes_at(realm, args, 2)?);
     let out = curve448::ed448_sign(&secret, &msg, &ctx).ok_or_else(|| crate::misc::dom_exception(realm, "OperationError", "Ed448 signing failed"))?;
     Ok(make_array_buffer(realm, out))
 }
@@ -324,14 +343,16 @@ fn ed448_verify(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> 
 /// argon2(type, password, nonce, secret, associatedData, parallelism, memory, passes, tagBytes)
 fn argon2(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let kind = realm.to_number(arg(args, 0))? as u32;
-    let (password, salt, secret, data) = (bytes_at(realm, args, 1)?, bytes_at(realm, args, 2)?, bytes_at(realm, args, 3)?, bytes_at(realm, args, 4)?);
+    let name = match kind { 0 => "Argon2d", 1 => "Argon2i", _ => "Argon2id" };
+    let password = keys::secret(realm, &arg(args, 1), name, &["deriveBits", "deriveKey"])?;
+    let (salt, secret, data) = ( bytes_at(realm, args, 2)?, bytes_at(realm, args, 3)?, bytes_at(realm, args, 4)?);
     let lanes = realm.to_number(arg(args, 5))? as u32;
     let memory = realm.to_number(arg(args, 6))? as u32;
     let passes = realm.to_number(arg(args, 7))? as u32;
     let tag_len = length_at(realm, args, 8)?;
     let params = argon2::Params { password: &password, salt: &salt, secret: &secret, data: &data, lanes, memory, passes, kind, tag_len };
     let out = argon2::argon2(&params).ok_or_else(|| crate::misc::dom_exception(realm, "OperationError", "Argon2 derivation failed"))?;
-    Ok(make_array_buffer(realm, out))
+    Ok(keys::handle(realm, out))
 }
 
 /// cryptoImpl(): the lazily compiled WebCrypto implementation (a factory
@@ -341,21 +362,22 @@ fn implementation(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
 }
 
 pub(crate) fn install(realm: &mut Realm, internals: ObjectId) {
+    keys::install(realm, internals);
     ecdh::install(realm, internals);
     rsa::install(realm, internals);
     x25519::install(realm, internals);
     pq::install(realm, internals);
     realm.define_method(internals, "cryptoImpl", 0, implementation);
     realm.define_method(internals, "cryptoKeccak", 5, keccak_digest);
-    realm.define_method(internals, "cryptoKmac", 5, kmac);
-    realm.define_method(internals, "aesOcb", 6, aes_ocb);
+    realm.define_method(internals, "cryptoKmac", 6, kmac);
+    realm.define_method(internals, "aesOcb", 7, aes_ocb);
     realm.define_method(internals, "x448", 2, x448);
     realm.define_method(internals, "ed448Public", 1, ed448_public);
     realm.define_method(internals, "ed448Sign", 3, ed448_sign);
     realm.define_method(internals, "ed448Verify", 4, ed448_verify);
     realm.define_method(internals, "argon2", 9, argon2);
-    realm.define_method(internals, "chachaPoly1305", 5, chacha20_poly1305);
-    realm.define_method(internals, "aesGcm", 6, aes_gcm);
+    realm.define_method(internals, "chachaPoly1305", 6, chacha20_poly1305);
+    realm.define_method(internals, "aesGcm", 7, aes_gcm);
     realm.define_method(internals, "ed25519Key", 3, ed_key);
     realm.define_method(internals, "ed25519KeyBytes", 2, ed_key_bytes);
     realm.define_method(internals, "ed25519Sign", 2, ed_sign);

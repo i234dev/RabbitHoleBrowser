@@ -477,6 +477,17 @@ fn remote_frames_reject_untrusted_clone_handles_and_wrong_parent_origin() {
     ] {
         child.deliver_remote_message(&mut page, message(packet), OWNER.into());
     }
+    // A view over anything but a buffer would be read as a length.
+    check(&child, &mut page, "var errors=0;addEventListener('messageerror',()=>errors++);true");
+    for packet in [
+        r#"{"t":"msg","d":"{\"t\":\"ta\",\"k\":\"Uint8Array\",\"id\":0,\"b\":1000000000,\"o\":0}","ports":[]}"#,
+        r#"{"t":"msg","d":"{\"t\":\"ta\",\"k\":\"Uint8Array\",\"id\":0,\"b\":{\"t\":\"a\",\"id\":1,\"v\":[],\"l\":0},\"o\":0}","ports":[]}"#,
+        r#"{"t":"msg","d":"{\"t\":\"ta\",\"k\":\"constructor\",\"id\":0,\"v\":[]}","ports":[]}"#,
+        r#"{"t":"msg","d":"{\"t\":\"ck\",\"id\":0,\"v\":{}}","ports":[]}"#,
+    ] {
+        child.deliver_remote_message(&mut page, message(packet), OWNER.into());
+    }
+    check(&child, &mut page, "count===0 && errors===4");
     let valid = message(r#"{"t":"msg","d":"42","ports":[]}"#);
     child.deliver_remote_message(&mut page, valid.clone(), "https://other.test".into());
     check(&child, &mut page, "count===0");

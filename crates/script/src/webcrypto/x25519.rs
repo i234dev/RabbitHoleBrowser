@@ -1,5 +1,5 @@
 //! Reusable WebCrypto X25519 private keys and contribution-checked agreement.
-use crate::fetch::{buffer_source_bytes, make_array_buffer};
+use crate::fetch::make_array_buffer;
 use crate::host::arg;
 use crate::misc::dom_exception;
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
@@ -13,7 +13,7 @@ struct Key {
 }
 
 fn bytes32(realm: &mut Realm, value: &Value) -> JsResult<[u8; 32]> {
-    buffer_source_bytes(realm, value, "X25519 key")?.try_into()
+    super::keys::material(realm, value)?.try_into()
         .map_err(|_| dom_exception(realm, "DataError", "X25519 keys must contain 32 bytes"))
 }
 
@@ -25,7 +25,8 @@ fn key(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             .map_err(|_| dom_exception(realm, "OperationError", "Secure key generation failed"))?;
         bytes
     } else {
-        bytes32(realm, &input)?
+        super::keys::secret(realm, &input, "X25519", &["deriveBits", "deriveKey"])?.try_into()
+            .map_err(|_| dom_exception(realm, "DataError", "X25519 keys must contain 32 bytes"))?
     };
     let secret = StaticSecret::from(seed);
     let public = PublicKey::from(&secret);
@@ -64,7 +65,8 @@ fn derive(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     if !shared.was_contributory() {
         return Err(dom_exception(realm, "OperationError", "The peer contributed no key material"));
     }
-    Ok(make_array_buffer(realm, shared.as_bytes().to_vec()))
+    let shared = shared.as_bytes().to_vec();
+    Ok(super::keys::handle(realm, shared))
 }
 
 pub(super) fn install(realm: &mut Realm, internals: ObjectId) {
