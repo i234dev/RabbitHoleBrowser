@@ -1530,8 +1530,21 @@ impl<'a> Layouter<'a> {
         self.grid_layouts += 1;
         if self.grid_publication.enabled() { b.used_grid_tracks = [None, None]; }
         b.subgrid_baselines = None;
+        // Size containment (CSS Contain 2 §3.1): the automatic height is that
+        // of the same grid without items.
+        let empty_height = (cb.height.is_none()
+            && (b.style.contain_size || b.style.container_size)
+            && b.style.contain_intrinsic_height.is_none()
+            && !b.children.is_empty())
+        .then(|| {
+            let children = std::mem::take(&mut b.children);
+            let height = self.layout_grid(b, cb);
+            b.children = children;
+            height
+        });
         if b.style.grid_lanes || subgrid::inherits_stacking(b) {
-            return self.layout_grid_lanes(b, cb);
+            let height = self.layout_grid_lanes(b, cb);
+            return empty_height.unwrap_or(height);
         }
         let style = b.style.clone();
         let cbw = cb.width;
@@ -1878,7 +1891,7 @@ impl<'a> Layouter<'a> {
             b.used_grid_tracks[0] = resolved::capture(b, false, &cols, GridSpace::Definite(cbw), &mut self.grid_work);
             b.used_grid_tracks[1] = resolved::capture(b, true, &rows, subgrid::standalone_space(b, true, cb.height), &mut self.grid_work);
         }
-        rows_extent.max(0.0)
+        empty_height.unwrap_or(rows_extent).max(0.0)
     }
 
     /// Build tracks, resolve placements (§8) and collapse auto-fit tracks.

@@ -1567,7 +1567,11 @@ impl<'a> Layouter<'a> {
             Some(e) if matches!(b.formatting, Formatting::Table) || b.kind == BoxKind::TableCell => e.max(content_h),
             Some(e) => e,
             // Size containment: laid out as if empty.
-            None if (style.contain_size || style.container_size) && b.kind != BoxKind::Inline && crate::intrinsic::size_containment_applies(&style) => self.contain_intrinsic(b, &style, false).unwrap_or(0.0),
+            None if (style.contain_size || style.container_size) && b.kind != BoxKind::Inline && crate::intrinsic::size_containment_applies(&style) => {
+                // (An empty grid still has its explicit tracks: `layout_grid`
+                // already returned their height.)
+                self.contain_intrinsic(b, &style, false).unwrap_or(if b.formatting == Formatting::Grid { content_h } else { 0.0 })
+            }
             None => content_h,
         };
         // The ratio-dependent automatic block size still has a content
@@ -2805,7 +2809,9 @@ impl<'a> Layouter<'a> {
         // Size containment (CSS Sizing 4 §6): the natural size of the
         // contained axes is `contain-intrinsic-size` (0 for `none`), with
         // no natural aspect ratio.
-        let contained = (style.contain_size || style.container_size || style.contain_inline_size || style.container_inline) && crate::intrinsic::size_containment_applies(style);
+        // (A replaced element is atomic even when `display: inline`.)
+        let contained = (style.contain_size || style.container_size || style.contain_inline_size || style.container_inline)
+            && (crate::intrinsic::size_containment_applies(style) || style.display == rabbithole_style::Display::Inline && b.kind == BoxKind::Image);
         if contained {
             let both = style.contain_size || style.container_size;
             if both || !style.writing_mode.is_vertical() {

@@ -221,7 +221,7 @@ impl<'a> Layouter<'a> {
             } else {
                 (w, w)
             }
-        } else if (style.contain_size || style.container_size || ((style.contain_inline_size || style.container_inline) && (!style.writing_mode.is_vertical() || style.layout_transposed)))
+        } else if (style.contain_size || style.container_size || ((style.contain_inline_size || style.container_inline) && style.writing_mode.is_vertical() == style.layout_transposed))
             && size_containment_applies(&style)
             && b.kind != BoxKind::Image
         {
@@ -230,6 +230,12 @@ impl<'a> Layouter<'a> {
             if style.multicol && cis_w.is_none() {
                 // Columns of nothing: their widths and gaps still count.
                 crate::multicol::intrinsic(&style, (0.0, 0.0))
+            } else if b.formatting == Formatting::Grid && cis_w.is_none() {
+                // The explicit tracks of an empty grid still have a size.
+                let children = std::mem::take(&mut b.children);
+                let empty = self.intrinsic_contents(b, outer_h);
+                b.children = children;
+                empty
             } else {
                 (w, w)
             }

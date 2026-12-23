@@ -3117,6 +3117,9 @@ pub struct ComputedStyle {
     /// `content-visibility: hidden` turned on, which a later winning value
     /// turns off again.
     pub cv_contain: u8,
+    /// A replaced box of a vertical writing mode, laid out as horizontal:
+    /// its `contain: inline-size` contains the physical height.
+    pub inline_size_is_height: bool,
     /// `overflow-anchor: none`: the box and its contents are never chosen
     /// as a scroll anchor.
     pub overflow_anchor_none: bool,
@@ -3541,6 +3544,7 @@ impl ComputedStyle {
             content_visibility_hidden: false,
             content_visibility_auto: false,
             cv_contain: 0,
+            inline_size_is_height: false,
             overflow_anchor_none: false,
             overscroll_x: Overscroll::Auto,
             overscroll_y: Overscroll::Auto,
