@@ -922,6 +922,63 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert_eq!(s.stats.crashes, 0);
     }
 
+    /// `about:` with no path loads as a blank document. A web page that
+    /// opens one and fills it from outside is still the one asking.
+    #[test]
+    fn a_blank_about_document_a_web_page_fills_is_not_the_users() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut conn) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 4096];
+                    let n = conn.read(&mut head).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let cookie = head.contains("cookie: s=1");
+                    let site = head.lines().find_map(|l| l.strip_prefix("sec-fetch-site: ")).unwrap_or("-").trim().to_string();
+                    log.lock().unwrap().push(format!("{path} cookie={cookie} site={site}"));
+                    let body = match path.as_str() {
+                        "/set" => String::new(),
+                        "/opener" => format!(
+                            "<title>O</title><body><iframe id=f src='about:'></iframe><script>
+                            window.report = [];
+                            var t = 'http://localhost:{port}/';
+                            var w = window.open('about:');
+                            function fill(win, tag) {{
+                              try {{
+                                var d = win.document;
+                                d.body.innerHTML = '<img src=\"' + t + tag + '-image\"><form action=\"' + t + tag + '-form\"><input name=a></form>';
+                                setTimeout(function() {{ try {{ d.forms[0].submit(); }} catch (e) {{ report.push(tag + ' submit ' + e.name); }} }}, 300);
+                                report.push(tag + ' filled ' + win.location.href);
+                              }} catch (e) {{ report.push(tag + ' ' + e.name); }}
+                            }}
+                            setTimeout(function() {{ fill(w, 'popup'); fill(document.getElementById('f').contentWindow, 'frame'); }}, 1500);
+                            </script>"
+                        ),
+                        _ => String::new(),
+                    };
+                    let extra = if path == "/set" { "Set-Cookie: s=1; SameSite=Strict; Path=/\r\n" } else { "" };
+                    let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/set\nwait-load 20\nopen http://127.0.0.1:{port}/opener\nwait-load 20\nwait 5")), 0);
+        s.app.activate_tab(0);
+        let report = s.run_script("eval report.join(';')\nexpect-eval report.length>0 true");
+        let seen = seen.lock().unwrap().clone();
+        eprintln!("report status {report}; tabs {}; seen {seen:?}", s.app.tabs.len());
+        for line in seen.iter().filter(|line| line.contains("-image") || line.contains("-form")) {
+            assert!(line.contains("cookie=false") && !line.ends_with("site=none"), "{seen:?}");
+        }
+        s.finish();
+    }
+
     /// The real `App` with renderer processes (sandboxed unless the
     /// environment says otherwise) driven through navigation, swaps, a form
     /// redirect and popups.

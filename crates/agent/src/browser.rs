@@ -443,7 +443,7 @@ impl Agent {
             // Script and meta-refresh redirects are checked before loading too.
             self.check_navigation(&req.url, from.as_ref()).map_err(|e| format!("Navigation blocked: {e}"))?;
             let loaded = match req.url.scheme.as_str() {
-                "about" if req.url.path == "blank" => Ok(Loaded::Page(self.engine.loader.load_html("", req.url.clone(), vp))),
+                "about" if req.url.is_blank_document() => Ok(Loaded::Page(self.engine.loader.load_html("", req.url.clone(), vp))),
                 _ => self.engine.loader.load_request(&req, vp),
             };
             let loaded = match loaded {

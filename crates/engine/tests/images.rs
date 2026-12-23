@@ -459,7 +459,7 @@ mod image_preload {
         assert_eq!(engine.eval_in_page(&mut page, "loaded"), "19");
         let records = broker.requests.lock().unwrap();
         assert_eq!(records.len(), 18);
-        assert!(records.iter().all(|(_, _, from)| from.as_ref() == Some(&owner)));
+        assert!(records.iter().all(|(_, _, from, client)| from.as_ref() == Some(&owner) && client.origin() == Some(owner.origin())));
     }
 
     #[test]
@@ -505,7 +505,7 @@ mod image_preload {
         "#);
         settle(&engine, &mut page);
         assert_eq!(engine.eval_in_page(&mut page, "events.join(',')"), "'img,other,warm,late'");
-        assert_eq!(*broker.requests.lock().unwrap(), [("https://images.test/hold.png".to_string(), Destination::Image, Some(owner))]);
+        assert_eq!(*broker.requests.lock().unwrap(), [("https://images.test/hold.png".to_string(), Destination::Image, Some(owner.clone()), rabbithole_engine::net::Initiator::of(&owner))]);
     }
 
     // Let the worker publish the decode, but don't let the page consume

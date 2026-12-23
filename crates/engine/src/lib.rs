@@ -693,7 +693,7 @@ pub(crate) fn page_csp_ordered(page: &Page) -> (Vec<rabbithole_net::csp::Policy>
     use rabbithole_net::csp::parse_header;
     // An about:srcdoc document's 'self' is its creator's URL.
     // About:blank documents in frames get theirs too (their base URL).
-    let blank_base = (page.url.scheme == "about" && page.url.path == "blank" && page.base_url.is_http()).then_some(&page.base_url);
+    let blank_base = (page.url.is_blank_document() && page.base_url.is_http()).then_some(&page.base_url);
     let self_url = page.srcdoc.as_ref().map_or(blank_base.unwrap_or(&page.url), |s| &s.fallback_base);
     let mut out: Vec<rabbithole_net::csp::Policy> = page.csp_headers.iter().flat_map(|(value, report_only)| parse_header(value, self_url, *report_only)).collect();
     let header_len = out.len();
@@ -1119,7 +1119,7 @@ impl Loader {
         let css_font_faces = css_font_faces(&styles.font_faces, &fonts, &HashSet::new());
         drop(styles);
         let mut doc = doc;
-        if let Some(inherited) = fallback_base.filter(|_| url.scheme == "about" && matches!(url.path.as_str(), "blank" | "srcdoc")) {
+        if let Some(inherited) = fallback_base.filter(|_| url.is_inherited_document()) {
             doc.fallback_base = Some(inherited.to_string());
         }
         doc.css_font_faces = css_font_faces;
@@ -2922,7 +2922,7 @@ impl Engine {
         let inherited_policy = frame.as_mut().and_then(|f| f.inherited_policy.take());
         // Documents with a local scheme inherit their creator's policies,
         // ahead of any of their own.
-        let local_scheme = loaded.url.scheme == "blob" || loaded.url.scheme == "data" || (loaded.url.scheme == "about" && matches!(loaded.url.path.as_str(), "blank" | "srcdoc"));
+        let local_scheme = loaded.url.scheme == "blob" || loaded.url.scheme == "data" || loaded.url.is_inherited_document();
         if local_scheme {
             if let Some(f) = frame.as_mut() {
                 let mut headers = std::mem::take(&mut f.inherited_csp);
@@ -3026,7 +3026,7 @@ impl Engine {
         }
         if page.frame_depth == 0 {
             if let Some(context) = &self.window_context {
-                if page.url.scheme == "about" && page.url.path == "blank" {
+                if page.url.is_blank_document() {
                     if let Some(info) = context.host.info(context.id) {
                         // A popup inherits from the document that opened it.
                         page.local_files &= info.opener.is_none() && info.origin == "null";

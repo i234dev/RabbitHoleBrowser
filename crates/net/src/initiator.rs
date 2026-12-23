@@ -44,7 +44,7 @@ impl Initiator {
     pub fn is_browser_page(url: &Url) -> bool {
         url.scheme == "rabbithole"
             || (url.scheme == "about"
-                && matches!(url.path.as_str(), "" | "home" | "newtab" | "about" | "version" | "history" | "bookmarks" | "downloads" | "settings" | "preferences" | "autocookies" | "crashes" | "media" | "text"))
+                && matches!(url.path.as_str(), "home" | "newtab" | "about" | "version" | "history" | "bookmarks" | "downloads" | "settings" | "preferences" | "autocookies" | "crashes" | "media" | "text"))
     }
 
     /// A document whose serialized origin is `origin` (`null`: opaque).

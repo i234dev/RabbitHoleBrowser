@@ -1486,7 +1486,7 @@ impl HostEnv for EngineEnv<'_> {
         });
     }
     fn reload_document(&mut self, url: Url) {
-        if url.scheme == "about" && url.path == "blank" && crate::frames::initial_lazy_navigation_pending(self.page.frame_id) {
+        if url.is_blank_document() && crate::frames::initial_lazy_navigation_pending(self.page.frame_id) {
             return;
         }
         self.navigate(url, true);
@@ -3583,7 +3583,7 @@ impl Page {
     /// from, for mixed content and the tracker blocker: never an origin.
     fn opaque_client(&self) -> Initiator {
         let source = self.navigation_source_url();
-        let inherited = || (self.url.scheme == "about" && self.url.path == "blank").then(|| self.doc.fallback_base.as_deref().and_then(Url::parse_absolute)).flatten();
+        let inherited = || self.url.is_blank_document().then(|| self.doc.fallback_base.as_deref().and_then(Url::parse_absolute)).flatten();
         let creator = if source.is_http() { Some(source) } else { inherited() };
         Initiator::Opaque(creator.filter(Url::is_http))
     }

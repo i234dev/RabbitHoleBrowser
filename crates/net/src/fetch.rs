@@ -1665,7 +1665,7 @@ impl Fetcher {
             }
             "data" => fetch_data(url),
             "about" => {
-                if url.path == "blank" || url.path.is_empty() {
+                if url.is_blank_document() {
                     Ok(Response {
                         url: url.clone(),
                         status: 200,

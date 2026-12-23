@@ -311,3 +311,39 @@ fn data_workers_and_sandboxed_frames_send_a_null_origin_and_no_strict_cookie() {
         }
     }
 }
+
+#[test]
+fn an_empty_about_path_is_a_blank_document_like_about_blank() {
+    let engine_client = |url: &str| {
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.load_html("<p>x</p>", Url::parse(url).unwrap(), VIEW).client()
+    };
+    assert_eq!(engine_client("about:"), Initiator::default());
+    // Filled from outside, it still has its creator's policy and base.
+    fn pages(path: &str, _: u16) -> String {
+        let filled = |src: &str| {
+            format!(
+                "<meta http-equiv=Content-Security-Policy content=\"img-src 'none'\"><iframe src='{src}'></iframe>\
+                 <script>onload = function() {{ var d = frames[0].document; d.body.innerHTML = '<img src=\"/image\">'; fetch('/done'); }}</script>"
+            )
+        };
+        match path {
+            "/blank" => filled("about:blank"),
+            "/empty" => filled("about:"),
+            _ => String::new(),
+        }
+    }
+    for path in ["/blank", "/empty"] {
+        let server = Server::start(pages);
+        let mut engine = server.engine();
+        let mut page = engine.load(&server.url(path), VIEW).unwrap();
+        server.wait(&mut engine, &mut page, "/done");
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let seen = server.seen.lock().unwrap().clone();
+        assert!(seen.iter().all(|s| s.path != "/image"), "{path}: {seen:?}");
+    }
+}
