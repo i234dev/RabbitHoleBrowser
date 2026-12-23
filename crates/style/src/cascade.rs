@@ -772,7 +772,9 @@ impl ScopeIndex {
         let scopes = || std::iter::once(&self.doc).chain(self.by_root.values().map(|&i| &self.shadow[i]));
         self.has_style_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.as_ref().is_some_and(|q| q.iter().any(|q| q.uses_style()))));
         self.has_container_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.is_some()));
-        self.has_carousel = scopes().any(|index| index.rules.iter().any(|r| matches!(r.selector.pseudo_element, Some(PseudoElement::Carousel(_)))));
+        self.has_carousel = scopes().any(|index| index.rules.iter().any(|r| {
+            matches!(r.selector.pseudo_element, Some(PseudoElement::Carousel(_))) || r.decls.iter().any(|d| d.name == "scroll-target-group")
+        }));
         self.has_functions = scopes().any(|index| !index.functions.is_empty());
         self.has_size_query_functions = self.has_functions && scopes().any(|index| {
             index.functions.values().any(|(_, rule)| custom_functions::body_queries_size(&rule.body))

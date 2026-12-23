@@ -174,6 +174,8 @@ struct InvalidationMap {
     active: StateDeps,
     focus: StateDeps,
     target: u8,
+    /// `:target-current`, `:target-before` and `:target-after` on links.
+    scroll_marker: u8,
     /// `:first-child` / `:only-child`: an insertion flips the next
     /// element sibling at most.
     first: u8,
@@ -496,6 +498,7 @@ impl InvalidationMap {
                 Pseudo::Active => self.active.add(c, rel, self.subject.as_ref()),
                 Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin => self.focus.add(c, rel, self.subject.as_ref()),
                 Pseudo::Target => self.target |= rel,
+                Pseudo::ScrollMarker(_) => self.scroll_marker |= rel,
                 Pseudo::FirstChild => self.first |= rel,
                 Pseudo::LastChild => self.last |= rel,
                 Pseudo::OnlyChild => {
@@ -1476,7 +1479,7 @@ impl StyleEngine {
 
     /// Does any rule use `:hover`/`:focus`/`:active`/`:target`?
     pub fn has_dynamic_rules(&self) -> bool {
-        !self.inval.hover.is_empty() || !self.inval.focus.is_empty() || !self.inval.active.is_empty() || self.inval.target != 0
+        !self.inval.hover.is_empty() || !self.inval.focus.is_empty() || !self.inval.active.is_empty() || self.inval.target != 0 || self.inval.scroll_marker != 0
     }
 
     /// Style the whole document from scratch.
@@ -2037,6 +2040,14 @@ impl StyleEngine {
             for &n in new.keys() {
                 if !old.contains_key(&n) && n < doc.nodes.len() && doc.is_connected(n) {
                     m.mark(n, N_SUBTREE);
+                }
+            }
+        }
+        if old_state.scroll_markers != new_state.scroll_markers && inval.scroll_marker != 0 {
+            let (old, new) = (&old_state.scroll_markers, &new_state.scroll_markers);
+            for &e in old.keys().chain(new.keys()) {
+                if old.get(&e) != new.get(&e) && e < doc.nodes.len() && doc.is_connected(e) {
+                    m.apply(e, inval.scroll_marker);
                 }
             }
         }
@@ -2829,6 +2840,7 @@ impl StyleEngine {
                 (matches!(s.content, Content::Items(_)) && !s.display.is_none()).then(|| Rc::new(s))
             };
             let mut found = CarouselStyles::default();
+            found.target_group = crate::props::keyword_props::declared(style, "scroll-target-group") == Some("auto");
             if crate::props::keyword_props::declared(style, "scroll-marker-group").is_some() {
                 let s = carousel::pseudo_style(&origin, &cx, CarouselPart::Group, states_of(CarouselPart::Group));
                 found.group = (!s.display.is_none()).then(|| Rc::new(s));

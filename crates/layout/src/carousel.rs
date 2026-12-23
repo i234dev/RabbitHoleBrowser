@@ -36,7 +36,10 @@ impl Builder<'_> {
     }
 
     /// Put the group and the buttons of `node` around its boxes, which start
-    /// at `at` in `out`.
+    /// at `at` in `out`: a group "before", the element, the buttons, a group
+    /// "after". (CSS Overflow 5 §3.2 says the buttons precede the element;
+    /// the engine that ships them, and the web-platform-tests, have them
+    /// follow it.)
     pub(crate) fn add_carousel_boxes(&self, node: NodeId, out: &mut Vec<LayoutBox>, at: usize) {
         let Some(styles) = self.ctx.styles.carousel.get(&node) else { return };
         let Some(own) = self.ctx.styles.get(node) else { return };
@@ -46,24 +49,30 @@ impl Builder<'_> {
         // Only a scroll container has a marker group (§3.2).
         let scrolls = self.ctx.doc.html_element() == Some(node) || crate::flex::is_scroll_container(own);
         let mut before = Vec::new();
-        let mut after = None;
+        let mut group_after = None;
         if let (Some(group), Some(first), true) = (&styles.group, marker_group_position(own), scrolls) {
             let mut markers = Vec::new();
-            self.own_column_markers(node, &mut markers);
-            let (absolute, fixed) = contains_positioned(own);
-            self.collect_markers(node, absolute, fixed, &mut markers);
+            // (Skipped contents have no boxes, so no markers either.)
+            if !own.content_visibility_hidden {
+                // (The markers of a flex or grid group are its items, so
+                // blockified.)
+                let items = matches!(group.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
+                self.own_column_markers(node, items, &mut markers);
+                let (absolute, fixed) = contains_positioned(own);
+                self.collect_markers(node, absolute, fixed, items, &mut markers);
+            }
             let built = self.build_generated(node, pseudo(CarouselPart::Group), group.clone(), &[], markers);
             if first {
                 before.extend(built);
             } else {
-                after = built;
+                group_after = built;
             }
         }
         for (direction, style) in &styles.buttons {
-            before.extend(self.build_carousel_box(node, pseudo(CarouselPart::Button(*direction)), style));
+            out.extend(self.build_carousel_box(node, pseudo(CarouselPart::Button(*direction)), style));
         }
         out.splice(at..at, before);
-        out.extend(after);
+        out.extend(group_after);
     }
 
     fn build_carousel_box(&self, node: NodeId, which: PseudoElement, style: &Rc<ComputedStyle>) -> Option<LayoutBox> {
@@ -71,21 +80,34 @@ impl Builder<'_> {
         self.build_generated(node, which, style.clone(), items, Vec::new())
     }
 
+    fn build_marker(&self, node: NodeId, part: CarouselPart, style: &Rc<ComputedStyle>, item: bool) -> Option<LayoutBox> {
+        let blockified = match style.display {
+            Display::Inline | Display::InlineBlock if item => Display::Block,
+            Display::InlineFlex if item => Display::Flex,
+            Display::InlineGrid if item => Display::Grid,
+            Display::InlineTable if item => Display::Table,
+            _ => return self.build_carousel_box(node, pseudo(part), style),
+        };
+        let mut style = (**style).clone();
+        style.display = blockified;
+        self.build_carousel_box(node, pseudo(part), &Rc::new(style))
+    }
+
     /// The `::column::scroll-marker`s of `node`, one for each column the
     /// last layout gave it.
-    fn own_column_markers(&self, node: NodeId, out: &mut Vec<LayoutBox>) {
+    fn own_column_markers(&self, node: NodeId, item: bool, out: &mut Vec<LayoutBox>) {
         let Some((normal, current)) = self.ctx.styles.carousel.get(&node).and_then(|c| c.column_marker.as_ref()) else { return };
         let Some(&(count, active)) = self.ctx.styles.carousel_columns.get(&node) else { return };
         for i in 0..count {
             let style = if i == active { current } else { normal };
-            out.extend(self.build_carousel_box(node, pseudo(CarouselPart::ColumnMarker), style));
+            out.extend(self.build_marker(node, CarouselPart::ColumnMarker, style, item));
         }
     }
 
     /// The `::scroll-marker`s of the descendants of `parent`, in tree order.
     /// A scroller with a group of its own keeps its descendants' markers; a
     /// positioned box laid out outside the scroller is no part of it.
-    fn collect_markers(&self, parent: NodeId, absolute: bool, fixed: bool, out: &mut Vec<LayoutBox>) {
+    fn collect_markers(&self, parent: NodeId, absolute: bool, fixed: bool, item: bool, out: &mut Vec<LayoutBox>) {
         let doc = self.ctx.doc;
         for child in doc.flat_children(parent) {
             if !matches!(doc.node(child).data, NodeData::Element(_)) {
@@ -102,16 +124,16 @@ impl Builder<'_> {
             };
             let carousel = self.ctx.styles.carousel.get(&child);
             if contained {
-                self.own_column_markers(child, out);
+                self.own_column_markers(child, item, out);
                 if let Some(marker) = carousel.and_then(|c| c.marker.as_ref()) {
-                    out.extend(self.build_carousel_box(child, pseudo(CarouselPart::Marker), marker));
+                    out.extend(self.build_marker(child, CarouselPart::Marker, marker, item));
                 }
             }
-            if carousel.is_some_and(|c| c.group.is_some()) && crate::flex::is_scroll_container(style) {
+            if style.content_visibility_hidden || carousel.is_some_and(|c| c.group.is_some()) && crate::flex::is_scroll_container(style) {
                 continue;
             }
             let (a, f) = contains_positioned(style);
-            self.collect_markers(child, absolute || a, fixed || f, out);
+            self.collect_markers(child, absolute || a, fixed || f, item, out);
         }
     }
 }

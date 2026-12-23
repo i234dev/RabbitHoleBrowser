@@ -1797,6 +1797,9 @@ impl HostEnv for EngineEnv<'_> {
     fn scroll_outcome(&self, serial: u64) -> Option<bool> {
         self.page.scroll_outcome(serial)
     }
+    fn scrolled_into_view(&mut self, node: NodeId) {
+        self.engine.target_scroll_markers(self.page, node);
+    }
     fn set_scroll_behavior(&mut self, b: rabbithole_script::ScrollBehavior) {
         self.page.script_scroll_behavior = b;
     }
@@ -2697,7 +2700,7 @@ impl HostEnv for EngineEnv<'_> {
         rabbithole_css::MatchState {
             content_relevant: state.content_relevant.clone(),
             focused, focus_visible: state.focus_visible && state.focused == focused, active: state.active,
-            hovered: state.hovered, target_id: state.target_id.clone(), ..Default::default()
+            hovered: state.hovered, target_id: state.target_id.clone(), scroll_markers: state.scroll_markers.clone(), ..Default::default()
         }
     }
 
@@ -3816,6 +3819,9 @@ impl Engine {
         self.sync_frames(page);
         if let Some(y) = self.fragment_scroll(page, url.fragment.as_deref().unwrap_or("")) {
             self.set_instant_page_scroll(page, 0.0, y);
+        }
+        if let Some(target) = url.fragment.as_deref().and_then(|f| page.anchor_node(&rabbithole_net::percent_decode(f))) {
+            self.target_scroll_markers(page, target);
         }
         Some(ScriptOutcome::default())
     }

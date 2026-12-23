@@ -119,6 +119,10 @@ pub enum Pseudo {
     /// `:fullscreen`, `:autofill`, ... states
     /// we are never in, but which are valid selectors.
     NeverState,
+    /// `:target-current`, `:target-before` or `:target-after` (a
+    /// `carousel_state` bit): the states of a scroll marker (CSS Overflow 5
+    /// §3.4), matched against `MatchState::scroll_markers`.
+    ScrollMarker(u16),
     /// `:scope` outside scoped contexts is `:root`.
     Scope,
     /// Dynamic states; matched against `MatchState` (never when unset).
@@ -948,12 +952,7 @@ impl<'a> SelectorParser<'a> {
                                 Pseudo::FocusWithin => s::FOCUS_WITHIN,
                                 Pseudo::Disabled => s::DISABLED,
                                 Pseudo::Enabled => s::ENABLED,
-                                Pseudo::NeverState => match self.toks.get(self.pos.wrapping_sub(1)) {
-                                    Some(Token::Ident(n)) if n.eq_ignore_ascii_case("target-current") => s::TARGET_CURRENT,
-                                    Some(Token::Ident(n)) if n.eq_ignore_ascii_case("target-before") => s::TARGET_BEFORE,
-                                    Some(Token::Ident(n)) if n.eq_ignore_ascii_case("target-after") => s::TARGET_AFTER,
-                                    _ => return None,
-                                },
+                                Pseudo::ScrollMarker(state) => state,
                                 _ => return None,
                             };
                             if x.part == CarouselPart::Column {
@@ -1194,7 +1193,7 @@ impl<'a> SelectorParser<'a> {
                     "picture-in-picture" | "autofill" | "-webkit-autofill"
                     | "-moz-ui-invalid" | "-moz-ui-valid" | "blank" | "closed" | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted"
                     | "volume-locked" | "target-within" | "local-link" | "current" | "past" | "future" | "-moz-focusring" | "has-slotted"
-                    | "target-current" | "target-before" | "target-after" | "filtered" | "interest-source" | "interest-target" | "xr-overlay" => Pseudo::NeverState,
+                    | "filtered" | "interest-source" | "interest-target" | "xr-overlay" => Pseudo::NeverState,
                     "-webkit-any-link" | "-moz-any-link" => Pseudo::AnyLink,
                     "hover" => Pseudo::Hover,
                     "active" => Pseudo::Active,
@@ -1203,6 +1202,9 @@ impl<'a> SelectorParser<'a> {
                     "focus-within" => Pseudo::FocusWithin,
                     "visited" => Pseudo::Visited,
                     "target" => Pseudo::Target,
+                    "target-current" => Pseudo::ScrollMarker(carousel_state::TARGET_CURRENT),
+                    "target-before" => Pseudo::ScrollMarker(carousel_state::TARGET_BEFORE),
+                    "target-after" => Pseudo::ScrollMarker(carousel_state::TARGET_AFTER),
                     "host" => Pseudo::Host(Vec::new()),
                     "defined" => Pseudo::Defined,
                     "heading" => Pseudo::Heading(Vec::new()),
@@ -2134,6 +2136,9 @@ pub struct MatchState {
     pub active: Option<NodeId>,
     /// The id named by the URL fragment, for `:target`.
     pub target_id: Option<String>,
+    /// The links of `scroll-target-group` containers that are current,
+    /// before or after the current one (`carousel_state` bits).
+    pub scroll_markers: std::sync::Arc<std::collections::HashMap<NodeId, u16>>,
     /// Links (`<a>` / `<area>` with `href`) whose destination was visited:
     /// they match `:visited` instead of `:link`.
     pub visited: std::sync::Arc<std::collections::HashSet<NodeId>>,
@@ -2865,6 +2870,7 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::PopoverOpen => doc.popover_open(node),
             Pseudo::Fullscreen => doc.is_fullscreen(node),
             Pseudo::NeverState => false,
+            Pseudo::ScrollMarker(bit) => state.scroll_markers.get(&node).is_some_and(|s| s & bit != 0),
             Pseudo::ActiveViewTransition => doc.view_transition_types().is_some() && doc.html_element() == Some(node),
             Pseudo::ActiveViewTransitionType(types) => {
                 doc.html_element() == Some(node)

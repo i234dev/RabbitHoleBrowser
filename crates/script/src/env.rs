@@ -319,6 +319,9 @@ pub trait HostEnv {
     fn scroll_preview(&mut self, _on: bool) {}
     /// Rendered text is about to be read: decide what is skipped first.
     fn settle_content_relevancy(&mut self) {}
+    /// `scrollIntoView()` has brought `node` into view (the scroll
+    /// positions are the eventual ones).
+    fn scrolled_into_view(&mut self, _node: NodeId) {}
     /// Synchronous resource fetch (same cookie jar / caches as the page).
     fn fetch(&mut self, req: Request) -> Result<Response, String>;
     /// [`Self::fetch`] as the environment that made this one: HTML has the

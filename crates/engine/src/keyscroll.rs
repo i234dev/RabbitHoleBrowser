@@ -109,6 +109,11 @@ pub(crate) struct ScrollAnimation {
 }
 
 impl Page {
+    /// Where a running smooth scroll of the viewport ends.
+    pub(crate) fn viewport_destination(&self) -> Option<(f32, f32)> {
+        self.scroll_animations.iter().chain(self.scroll_in_flight.iter()).find(|a| a.target.node().is_none()).map(|a| a.to)
+    }
+
     /// Where a running smooth scroll of an element ends.
     pub(crate) fn scroll_destination(&self, node: NodeId) -> Option<(f32, f32)> {
         self.scroll_animations.iter().chain(self.scroll_in_flight.iter()).find(|a| a.target.node() == Some(node)).map(|a| a.to)

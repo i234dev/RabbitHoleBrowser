@@ -1929,6 +1929,9 @@ fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     with_scroll_behavior(behavior, || {
         with_env(|env| env.scroll_preview(true));
         scroll_into_view(n, &block, &inline, ancestors);
+        if n.doc == 0 {
+            with_env(|env| env.scrolled_into_view(n.node));
+        }
         with_env(|env| env.scroll_preview(false));
     });
     Ok(Value::Undefined)

@@ -1,7 +1,7 @@
 //! CSS carousels (CSS Overflow 5 §3) and line clamping longhands.
 
 use rabbithole_engine::net::Url;
-use rabbithole_engine::{Engine, Page, Viewport};
+use rabbithole_engine::{Engine, Modifiers, Page, Viewport};
 
 fn load(html: &str) -> (Engine, Page) {
     let mut e = Engine::new_bundled_fonts_only();
@@ -46,12 +46,95 @@ fn scroll_markers_and_buttons_generate_boxes_with_states() {
          #s > div::scroll-marker:target-current { background: green } \
          #s::scroll-button(down) { content: 'd' }</style><div id=s><div></div><div></div></div>",
     );
-    // The button, then the scroller, then the group of two markers.
+    // The scroller, then the button, then the group of two markers.
     let js = "const s = document.getElementById('s'); const c = (x, y) => document.elementFromPoint(x, y)?.id || '-'; \
         const b = getComputedStyle(s, '::scroll-button(down)'), m = i => getComputedStyle(s.children[i], '::scroll-marker').backgroundColor; \
-        const out = [s.getBoundingClientRect().top > 0, b.color, m(0), m(1)]; s.scrollTop = 100; out.push(m(0), m(1), getComputedStyle(s, '::scroll-button(down)').color); out.join('|')";
+        const out = [s.getBoundingClientRect().top === 0, b.color, m(0), m(1)]; s.scrollTop = 100; out.push(m(0), m(1), getComputedStyle(s, '::scroll-button(down)').color); out.join('|')";
     assert_eq!(
         eval(&e, &mut page, js),
         "true|rgb(0, 0, 0)|rgb(0, 128, 0)|rgb(255, 0, 0)|rgb(255, 0, 0)|rgb(0, 128, 0)|rgba(16, 16, 16, 0.3)"
     );
+}
+
+fn click(e: &Engine, page: &mut Page, x: f32, y: f32) {
+    e.pointer_down(page, x, y, 0, Modifiers::default());
+    e.pointer_up(page, x, y, 0, Modifiers::default());
+}
+
+fn tab(e: &Engine, page: &mut Page) -> String {
+    e.key_input(page, "Tab", "Tab", true, Modifiers::default());
+    e.key_input(page, "Tab", "Tab", false, Modifiers::default());
+    eval(e, page, "document.activeElement.id")
+}
+
+#[test]
+fn activating_a_column_marker_moves_the_sequential_focus_start_to_the_column() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0 } #c { scroll-marker-group: before; overflow: hidden; columns: 3; column-fill: auto; height: 100px; line-height: 20px } \
+         #c::scroll-marker-group { display: flex; height: 20px } \
+         #c::column::scroll-marker { content: ''; width: 20px; height: 20px; margin-right: 5px; background: blue }</style>\
+         <div id=c>\n <!-- 0 --><div tabindex=0 id=a style='height:100px'></div>\n <!-- 1 --><div tabindex=0 id=b style='height:100px'></div>\n <!-- 2 --><div tabindex=0 id=d>d</div></div>",
+    );
+    click(&e, &mut page, 55.0, 5.0);
+    assert_eq!(tab(&e, &mut page), "d");
+    click(&e, &mut page, 30.0, 5.0);
+    assert_eq!(tab(&e, &mut page), "b");
+}
+
+#[test]
+fn a_scrolled_into_view_target_keeps_its_column_marker_current() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0 } #c { width: 400px; height: 100px; columns: 2; column-gap: 0; overflow-x: auto; scroll-marker-group: after } \
+         #c::scroll-marker-group { display: flex; height: 20px } \
+         #c::column::scroll-marker { content: ''; width: 20px; height: 20px; background: rgb(255, 0, 0) } \
+         #c::column::scroll-marker:target-current { background: rgb(0, 128, 0) }</style>\
+         <div id=c><div style='height:100px'></div><div id=t style='height:100px; scroll-snap-align: center'></div><div style='height:100px'></div><div style='height:100px'></div></div>",
+    );
+    // The second column is within the scrollport already: scrolling to its
+    // content moves nothing, yet makes its marker the current one.
+    eval(&e, &mut page, "document.getElementById('t').scrollIntoView(); ''");
+    let mut canvas = rabbithole_engine::gfx::Canvas::new(800, 600);
+    e.render(&mut page, &mut canvas, 0.0, 0.0);
+    let at = |x: usize| canvas.data[110 * 800 + x] & 0xffffff;
+    assert_eq!((at(10), at(30)), (0xff0000, 0x008000));
+}
+
+#[test]
+fn scroll_markers_follow_the_eventual_position_of_a_smooth_scroll() {
+    let (e, mut page) = load(
+        "<!doctype html><style>#s { height: 100px; width: 100px; overflow: auto; scroll-marker-group: before; scroll-behavior: smooth } \
+         #s::scroll-marker-group { display: flex; height: 20px } #s > div { height: 100px } \
+         #s > div::scroll-marker { content: ''; width: 10px; height: 10px; background: rgb(255, 0, 0) } \
+         #s > div::scroll-marker:target-current { background: rgb(0, 128, 0) }</style><div id=s><div></div><div></div><div></div><div></div><div></div></div>",
+    );
+    // Nothing has moved yet: the markers already show where the scroll ends.
+    let js = "const s = document.getElementById('s'); s.scrollTo({ top: 400 }); \
+        [0, 3, 4].map(i => getComputedStyle(s.children[i], '::scroll-marker').backgroundColor).join('|')";
+    assert_eq!(eval(&e, &mut page, js), "rgb(255, 0, 0)|rgb(255, 0, 0)|rgb(0, 128, 0)");
+}
+
+#[test]
+fn skipped_contents_have_no_scroll_markers() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0 } #s { height: 100px; width: 100px; overflow: auto; scroll-marker-group: after } \
+         #s::scroll-marker-group { display: flex; height: 20px } .i::scroll-marker { content: ''; width: 20px; height: 20px; background: blue }</style>\
+         <div id=s><div style='content-visibility: hidden'><div class=i></div></div><div class=i></div></div>",
+    );
+    let mut canvas = rabbithole_engine::gfx::Canvas::new(800, 600);
+    e.render(&mut page, &mut canvas, 0.0, 0.0);
+    assert_eq!(canvas.data.iter().filter(|p| **p & 0xffffff == 0x0000ff).count(), 400);
+}
+
+#[test]
+fn the_links_of_a_scroll_target_group_follow_the_scroll_position() {
+    let (e, mut page) = load(
+        "<!doctype html><style>nav { scroll-target-group: auto } a { color: rgb(255, 0, 0) } a:target-current { color: rgb(0, 128, 0) } \
+         #s { height: 100px; overflow: auto } #s > div { height: 100px }</style>\
+         <nav><a href=#x>x</a><a href=#y>y</a><a href=#z>z</a></nav><div id=s><div id=x></div><div id=y></div><div id=z></div></div>",
+    );
+    let js = "const s = document.getElementById('s'), l = [...document.querySelectorAll('a')]; \
+        const v = () => (document.body.offsetHeight, l.map(a => getComputedStyle(a).color === 'rgb(0, 128, 0)' ? 'c' : a.matches(':target-before') ? 'b' : a.matches(':target-after') ? 'a' : '-').join('')); \
+        const out = [v()]; s.scrollTop = 100; out.push(v()); \
+        document.getElementById('z').scrollIntoView(); out.push(v()); l[0].href = '#z'; l[2].href = '#x'; out.push(v()); out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "caa|bca|bbc|caa");
 }

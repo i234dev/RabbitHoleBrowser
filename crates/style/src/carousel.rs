@@ -29,6 +29,8 @@ pub struct CarouselStyles {
     pub buttons: Vec<(ButtonDirection, Rc<ComputedStyle>)>,
     /// `::column::scroll-marker`: as it is and as the current marker.
     pub column_marker: Option<(Rc<ComputedStyle>, Rc<ComputedStyle>)>,
+    /// `scroll-target-group: auto`: the element's links are scroll markers.
+    pub target_group: bool,
 }
 
 /// The physical directions of block-start, inline-start, inline-end and

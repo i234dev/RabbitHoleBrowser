@@ -3788,6 +3788,12 @@ impl Engine {
             // Only sticky boxes move: patch their translations in place.
             page.display_list.update_page_scroll((x, y), (page.viewport.width, page.viewport.height));
         }
+        // The viewport's scroll markers (the root's, and the links of scroll
+        // target groups) follow its position.
+        let root = page.doc.html_element();
+        if page.styles.carousel.iter().any(|(&n, c)| c.target_group || Some(n) == root) {
+            self.flush_display_list(page);
+        }
         self.sync_lazy_images(page);
         self.resume_visible_lazy_frames(page);
         // A picture that was left out of the animation clock because it was
@@ -3916,6 +3922,10 @@ impl Engine {
         // `scroll-state()` queries look at the scroll position.
         if page.incr.has_containers && page.state.containers.get(&node).is_some_and(|c| c.scroll_state.is_some()) {
             self.flush_layout_after_scroll(page, delta.map(|d| (node, d)));
+        }
+        // Scroll markers and buttons follow the scroll position.
+        if !page.styles.carousel.is_empty() {
+            self.flush_display_list(page);
         }
         self.resume_visible_lazy_frames(page);
     }
@@ -4891,7 +4901,7 @@ fn sheet_has_dynamic_rules(sheet: &Stylesheet) -> bool {
     use rabbithole_css::selector::{Compound, Pseudo};
     fn compound_dynamic(c: &Compound) -> bool {
         c.pseudos.iter().any(|p| match p {
-            Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin | Pseudo::Target => true,
+            Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin | Pseudo::Target | Pseudo::ScrollMarker(_) => true,
             Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::NthChildOf(_, _, l) | Pseudo::NthLastChildOf(_, _, l) => l.iter().any(|s| s.compounds.iter().any(compound_dynamic)),
             Pseudo::Nesting(l) => l.iter().any(|s| s.compounds.iter().any(compound_dynamic)),
             Pseudo::Has(l) => l.iter().any(|(_, s)| s.compounds.iter().any(compound_dynamic)),
