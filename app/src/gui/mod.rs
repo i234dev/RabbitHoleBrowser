@@ -2294,7 +2294,7 @@ impl App {
     fn accepts_page_link(&self, idx: usize, url: &Url, new_tab: bool) -> bool {
         if !sites::active() {
             let source = self.tabs.get(idx).and_then(|tab| tab.current_url.as_ref());
-            let own = source.is_some_and(|s| s.scheme == "rabbithole" || s.scheme == "about" && !s.is_inherited_document());
+            let own = source.is_some_and(Initiator::is_browser_page);
             return match url.scheme.as_str() {
                 // Only local documents and the browser's own pages link to files.
                 "file" => own || source.is_some_and(|s| s.scheme == "file"),

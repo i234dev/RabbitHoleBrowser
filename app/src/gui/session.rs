@@ -1256,6 +1256,17 @@ mod initiator_tests {
     }
 
     #[test]
+    fn the_reader_view_is_not_a_browser_page_for_its_links() {
+        if crate::gui::ipc::sites::active() { return; }
+        let mut s = Session::new(None, false).unwrap();
+        s.app.new_tab(None, false);
+        let idx = s.app.active;
+        s.app.tabs[idx].current_url = Url::parse_absolute("about:reader?url=https://a.test/");
+        let file = Url::parse_absolute("file:///etc/hosts").unwrap();
+        assert!(!s.app.accepts_page_link(idx, &file, true));
+    }
+
+    #[test]
     fn the_page_shown_after_a_crash_keeps_who_asked_for_the_address() {
         use crate::profile::EntrySource;
         let mut s = Session::new(None, false).unwrap();
