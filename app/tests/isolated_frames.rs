@@ -730,6 +730,12 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         "/consent-owner" => CONSENT_OWNER.into(),
         "/consent-ui" => CONSENT_UI.into(),
         "/channel-owner" => CHANNEL_OWNER.into(),
+        "/types-owner" => TYPES_OWNER.into(),
+        "/types-child" => TYPES_CHILD.into(),
+        "/clone-types.js" => {
+            content_type = "Content-Type: text/javascript\r\n";
+            CLONE_TYPES.into()
+        }
         "/tamper-owner" => TAMPER_OWNER.into(),
         "/tamper-child" => TAMPER_CHILD.into(),
         "/realm-tamper.js" => {
@@ -1295,6 +1301,63 @@ fn desktop_tampered_realms_exchange_messages_without_seeing_records() {
             cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
         }, |_| {}));
     }
+}
+
+// Data-only values sent between documents of different sites, in both
+// directions, directly and over a transferred port.
+const CLONE_TYPES: &str = r#"
+const sample = () => {
+  const buffer = new Uint8Array([1, 2, 3, 4]).buffer;
+  const data = { buffer, view: new Uint8Array(buffer, 1, 2), floats: new Float64Array([1.5]), data: new DataView(buffer, 3, 1),
+    error: new RangeError('range', { cause: 'why' }), dom: new DOMException('dom', 'AbortError'), date: new Date(5), pattern: /a+/gi,
+    map: new Map([[1n, new Set([2])]]), wrapped: [new Number(7), new String('s'), new Boolean(false)], holes: [1, , -0] };
+  data.self = data;
+  return data;
+};
+const told = (x) => [new Uint8Array(x.buffer).join('.'), x.view.constructor.name, x.view.join('.'), x.view.buffer === x.buffer,
+  x.floats[0], x.data.getUint8(0), x.error.name, x.error.message, x.error.cause, x.dom.name, x.date.getTime(), String(x.pattern),
+  x.map.get(1n).has(2), x.wrapped.map((w) => typeof w + w).join('.'), 1 in x.holes, 1 / x.holes[2], x.self === x].join();
+"#;
+const TYPES_OWNER: &str = r#"<!doctype html><script src="/clone-types.js"></script><script>
+  const channel = new MessageChannel(), got = {};
+  const note = (name, value) => {
+    got[name] = value;
+    const names = ['sent', 'received', 'port', 'unreadable', 'unreadablePort'];
+    if (names.every((n) => n in got)) window.got = names.map((n) => got[n]).join(';');
+  };
+  addEventListener('messageerror', () => note('unreadable', 'messageerror'));
+  addEventListener('message', (e) => {
+    if (e.data === 'ready') {
+      const frame = document.querySelector('iframe').contentWindow;
+      channel.port1.onmessage = (m) => note('port', told(m.data));
+      channel.port1.onmessageerror = () => note('unreadablePort', 'messageerror');
+      frame.postMessage(sample(), '*', [channel.port2]);
+    } else if (e.data.told) note('sent', e.data.told);
+    else note('received', told(e.data));
+  });
+</script><iframe src="$B/types-child"></iframe>"#;
+const TYPES_CHILD: &str = r#"<!doctype html><script src="/clone-types.js"></script><script>
+  addEventListener('message', (e) => {
+    const port = e.ports[0];
+    e.source.postMessage({ told: told(e.data) }, '*');
+    e.source.postMessage(sample(), '*');
+    port.postMessage(sample());
+    // A platform object the other site may not receive.
+    e.source.postMessage(new Blob(['x']), '*');
+    port.postMessage(new Blob(['x']));
+  });
+  parent.postMessage('ready', '*');
+</script>"#;
+
+#[test]
+fn desktop_cross_site_messages_carry_data_types_and_report_the_rest() {
+    const TOLD: &str = "1.2.3.4,Uint8Array,2.3,true,1.5,4,RangeError,range,why,AbortError,5,/a+/gi,true,object7.objects.objectfalse,false,-Infinity,true";
+    loopback(|port| inspect_browser_with("1", 12, |cmd, dir| {
+        let script = dir.join("script");
+        let steps = format!("open $A/types-owner\nwait-load 20\nexpect-frames 1 20\nwait-eval window.got {TOLD};{TOLD};{TOLD};messageerror;messageerror\n");
+        fs::write(&script, sites(&steps, port)).unwrap();
+        cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+    }, |_| {}));
 }
 
 #[test]

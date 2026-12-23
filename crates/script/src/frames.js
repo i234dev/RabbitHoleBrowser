@@ -16,6 +16,7 @@
   const ObjectC = Object, ArrayC = Array, MapC = Map, SetC = Set, DateC = Date, RegExpC = RegExp, NumberC = Number, StringC = String;
   const BigIntC = BigInt, TypeErrorC = TypeError, WeakSetC = WeakSet, SymbolIterator = Symbol.iterator;
   const isArray = Array.isArray, arrayFrom = Array.from, isInteger = Number.isInteger, isFiniteNumber = Number.isFinite, sameValue = Object.is;
+  const isLength = (n) => isInteger(n) && n >= 0;
   const keysOf = Object.keys, ownDescriptor = Object.getOwnPropertyDescriptor, apply = Reflect.apply;
   const hasOwn = uncurry(Object.prototype.hasOwnProperty), inherits = uncurry(Object.prototype.isPrototypeOf);
   const objectToString = uncurry(Object.prototype.toString);
@@ -278,7 +279,7 @@
         // A renderer can forge the clone wire format. Accept data records
         // and indices into the independently delivered port list. No
         // platform factories, other transfer handles, constructors
-        // selected by name or array sizes independent of the wire payload.
+        // outside the fixed tables or sizes independent of the wire payload.
         switch (x.t) {
           case 'a':
             if (!isArray(x.v) || x.l !== x.v.length) throw cloneError('Array');
@@ -291,6 +292,16 @@
             break;
           case 'port':
             if (!ports || !isInteger(x.i) || x.i < 0 || x.i >= ports.length) throw cloneError('MessagePort');
+            break;
+          case 'ta':
+            // (A view's buffer is checked once decoded, below.)
+            if (!VIEWS[x.k] || (x.b === undefined ? !isArray(x.v) : !isLength(x.o) || (x.l !== undefined && !isLength(x.l)))) throw cloneError('ArrayBufferView');
+            break;
+          case 'e':
+            if (typeof x.n !== 'string' || (x.m !== undefined && typeof x.m !== 'string')) throw cloneError('Error');
+            break;
+          case 'r':
+            if (typeof x.s !== 'string' || typeof x.f !== 'string') throw cloneError('RegExp');
             break;
           case 'u': case 'n': case 'b': case 'ref': case 'd': case 'w': break;
           default: throw cloneError('Unsupported cross-process value');
@@ -354,7 +365,10 @@
             const buffer = decodeByteList(x.v);
             out = new C(buffer);
           } else {
-            out = new C(dec(x.b), x.o, x.l);
+            const buffer = dec(x.b);
+            // Anything else here would be read as a length.
+            if (remote && brandOf(buffer) !== 'ArrayBuffer') throw cloneError('ArrayBufferView');
+            out = new C(buffer, x.o, x.l);
           }
           break;
         }
@@ -873,6 +887,10 @@
     dispatch(g, new MessageEventC('message', { __proto__: null, data, origin, source: windowFor(source), ports }));
   }
 
+  function dispatchMessageError(origin, source) {
+    dispatch(g, new MessageEventC('messageerror', { __proto__: null, data: null, origin, source: windowFor(source), ports: [] }));
+  }
+
   const REMOTE_KEY = /^r[1-9][0-9]{0,19}$/, LOCAL_KEY = /^l[1-9][0-9]{0,19}:[0-9]{1,20}$/;
   function receivePacket(text, origin, source, remote) {
     if (!startsWith(text, remote ? '@d' : '@s')) return;
@@ -905,7 +923,7 @@
       append(pairs, codec.newChannel());
       append(ports, pairs[i].port1);
     }
-    let value, data = d;
+    let value, data = d, unreadable = false;
     try {
       if (!bridge || remote) value = deserialize(d, ports, remote);
       // A packet may subsequently cross a local frame or worker bridge.
@@ -916,7 +934,14 @@
         for (let i = 0; i < ports.length; i++) mapSet(index, ports[i], i);
         data = serialize(value, index);
       }
-    } catch (e) { return; }
+    } catch (e) { unreadable = true; }
+    if (unreadable) {
+      // The receiver is told, and takes no ports. (A port's receiving end
+      // fails to read the empty record and fires messageerror itself.)
+      if (bridge) codec.enqueuePeer(bridge.port, { __proto__: null, d: '', ports: [] });
+      else dispatchMessageError(origin, source);
+      return;
+    }
     for (let i = 0; i < keys.length; ++i) attach(pairs[i].port2, keys[i], source);
     if (bridge) codec.enqueuePeer(bridge.port, { __proto__: null, d: data, ports });
     else dispatchMessage(value, origin, source, ports);
@@ -929,7 +954,7 @@
     if (!env || env.t !== 'msg' || typeof env.d !== 'string' ||
         !isArray(env.ports) || env.ports.length !== 0) return;
     let value;
-    try { value = deserialize(env.d, [], remote); } catch (e) { if (remote) return; value = null; }
+    try { value = deserialize(env.d, [], remote); } catch (e) { dispatchMessageError(origin, source); return; }
     dispatchMessage(value, origin, source, []);
   }
 
