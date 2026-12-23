@@ -2453,12 +2453,11 @@ impl App {
         if self.tabs[idx].content.as_ref().map(|c| c.epoch) != Some(epoch) {
             return; // from a replaced content thread
         }
+        if let FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } = &msg {
+            if !sites::same_document_url(self.tabs[idx].current_url.as_ref(), url) { return; }
+        }
         if sites::active() {
-            let tab = &self.tabs[idx];
             match &msg {
-                FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } => {
-                    if !sites::same_document_url(tab.current_url.as_ref(), url) { return; }
-                }
                 FromContent::Navigate { request, .. } if !self.accepts_page_link(idx, &request.url, false) => return,
                 FromContent::OpenTab(url) if !self.accepts_page_link(idx, url, true) => return,
                 _ => {}

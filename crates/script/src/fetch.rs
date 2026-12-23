@@ -3115,9 +3115,9 @@ fn url_create_object_url(realm: &mut Realm, _this: Value, args: &[Value]) -> JsR
         _ => return Err(realm.throw_type_error("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.")),
     };
     let uuid = crate::webcrypto::random_uuid(realm)?;
-    let origin = with_env(|env| env.document_url()).origin();
+    let (origin, identity) = with_env(|env| (env.security_origin(), env.origin_identity()));
     let url = format!("blob:{origin}/{uuid}");
-    state().borrow_mut().blob_urls.insert(url.clone(), (bytes, ty));
+    state().borrow_mut().blob_urls.insert(url.clone(), (bytes, ty, identity));
     Ok(Value::str(&url))
 }
 
@@ -3127,10 +3127,17 @@ fn url_revoke_object_url(realm: &mut Realm, _this: Value, args: &[Value]) -> JsR
     Ok(Value::Undefined)
 }
 
-/// The response for a `blob:` URL from the object URL store.
+/// The response for a `blob:` URL from the object URL store, for a
+/// requester of the creator's origin.
 pub(crate) fn blob_url_response(url: &str) -> Option<rabbithole_net::Response> {
+    let requester = with_env(|env| env.origin_identity());
+    blob_entry(url, &requester)
+}
+
+/// [`blob_url_response`] for a requester of origin `requester`.
+pub(crate) fn blob_entry(url: &str, requester: &str) -> Option<rabbithole_net::Response> {
     let key = url.split('#').next().unwrap_or(url);
-    let (bytes, ty) = state().borrow().blob_urls.get(key).cloned()?;
+    let (bytes, ty) = state().borrow().blob_urls.get(key).filter(|entry| entry.2 == requester).map(|entry| (entry.0.clone(), entry.1.clone()))?;
     let ty = rabbithole_net::mime::from_content_type_headers(std::iter::once(ty.as_str()));
     let u = Url::parse_absolute(url).or_else(|| Url::parse_absolute("about:blank"))?;
     let (content_type, charset) = rabbithole_net::parse_content_type(&ty);

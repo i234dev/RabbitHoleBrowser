@@ -321,7 +321,7 @@ fn webcrypto_random_failure_leaves_typed_arrays_and_blob_store_unchanged() {
         "blob:https://example.test/0b30557a-9fc4-490e-b358-7da2c7ec1136",
     ]);
     let urls_before_failure = host.state.borrow().blob_urls.clone();
-    assert_eq!(urls_before_failure[&out[1]], (b"kept".to_vec(), "text/plain".to_string()));
+    assert_eq!(urls_before_failure[&out[1]], (b"kept".to_vec(), "text/plain".to_string(), "https://example.test".to_string()));
 
     env.random_failure = true;
     let out = run(&mut env, &mut host, r#"

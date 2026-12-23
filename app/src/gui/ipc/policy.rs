@@ -458,6 +458,9 @@ mod tests {
 
     #[test]
     fn storage_needs_a_site_of_the_process() {
+        // `file:` documents share one named area, for processes serving files.
+        assert!(allow_storage_origin("file://", &scope(&["file://"])));
+        assert!(!allow_storage_origin("file://", &scope(&["https://a.test"])));
         let s = scope(&["https://a.test", "https://c.test"]);
         assert!(allow_storage_origin("https://a.test", &s));
         assert!(allow_storage_origin("https://www.a.test:8443", &s));

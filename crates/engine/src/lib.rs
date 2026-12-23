@@ -2500,6 +2500,8 @@ pub struct Page {
     pub(crate) frame_forms_disabled: bool,
     /// The hosting sandbox prevents sharing the creator's origin.
     pub(crate) frame_origin_sandboxed: bool,
+    /// This document is a `file:` document or inherits the origin of one.
+    pub(crate) file_origin: bool,
     /// `rabbithole_script::SANDBOX_*` bits of the hosting sandbox.
     pub(crate) frame_sandbox_flags: u32,
     /// Origins of this frame's ancestors, nearest first (`"null"` when
@@ -2953,6 +2955,7 @@ impl Engine {
         }
         let referrer_policy = document_referrer_policy(&loaded.doc).or(loaded.referrer_policy).unwrap_or_default();
         let style_refusals = std::mem::take(&mut loaded.style_refusals);
+        let file_origin = loaded.url.scheme == "file" || frame.as_ref().is_some_and(|f| f.file_origin);
         let mut page = Page {
             live: LivePage::new(),
             local_files: loaded.local_files && !frame.as_ref().is_some_and(|f| f.origin_sandboxed),
@@ -3013,6 +3016,7 @@ impl Engine {
             frame_scripts_disabled: frame.as_ref().is_some_and(|f| f.scripts_disabled),
             frame_forms_disabled: frame.as_ref().is_some_and(|f| f.forms_disabled),
             frame_origin_sandboxed: frame.as_ref().is_some_and(|f| f.origin_sandboxed),
+            file_origin,
             frame_sandbox_flags: frame.as_ref().map_or(0, |f| f.sandbox_flags),
             frame_ancestor_origins: frame.as_ref().map(|f| f.ancestor_origins.clone()).unwrap_or_default(),
             frame_hidden: frame.as_ref().is_some_and(|f| f.hidden),

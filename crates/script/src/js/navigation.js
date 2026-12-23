@@ -73,9 +73,10 @@
       const from = entries[index];
       const oldURL = location.href;
       saveScroll(from);
-      index = target;
-      const to = entries[index];
+      const to = entries[target];
+      // Throws, with the entries unchanged, for a URL this document may not take.
       N.historyTraverse(target - entries.indexOf(from), to[S].histState, to.url);
+      index = target;
       if (to[S].scroll && hist.scrollRestoration !== 'manual') g.scrollTo(to[S].scroll[0], to[S].scroll[1]);
       fireCurrentChange(from, 'traverse');
       g.dispatchEvent(new g.PopStateEvent('popstate', { state: to[S].histState }));
@@ -226,13 +227,20 @@
     return { committed, finished: committed.then((e) => { navigation.dispatchEvent(new Event('navigatesuccess')); return e; }) };
     void target; void info;
   }
+  // HTML "can have its URL rewritten" (the natives enforce it).
+  function canRewrite(url) {
+    const a = new URL(location.href), b = new URL(url);
+    if (a.protocol !== b.protocol || a.username !== b.username || a.password !== b.password || a.host !== b.host) return false;
+    if (a.protocol === 'http:' || a.protocol === 'https:') return true;
+    return a.pathname === b.pathname && (a.protocol === 'file:' || a.search === b.search);
+  }
   // Dispatch `navigate`; run intercept handlers (same-document) or perform
   // the default (cross-document) navigation.
   function runNavigate(url, type, state, info, commitSameDoc) {
     const controller = new AbortController();
     const same = sameDoc(url, location.href);
     const dest = make(NavigationDestination, { url, entry: null, sameDocument: same, state });
-    const ev = new NavigateEvent('navigate', { cancelable: true, navigationType: type, destination: dest, canIntercept: new URL(url).origin === location.origin, hashChange: same && url.includes('#') && url.split('#')[0] === location.href.split('#')[0] && url !== location.href, signal: controller.signal, info });
+    const ev = new NavigateEvent('navigate', { cancelable: true, navigationType: type, destination: dest, canIntercept: canRewrite(url), hashChange: same && url.includes('#') && url.split('#')[0] === location.href.split('#')[0] && url !== location.href, signal: controller.signal, info });
     let resolveCommit, rejectCommit, resolveFinish, rejectFinish;
     const committed = new Promise((a, b) => { resolveCommit = a; rejectCommit = b; });
     const finished = new Promise((a, b) => { resolveFinish = a; rejectFinish = b; });

@@ -912,7 +912,7 @@ fn storage_persisted(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value
 
 fn storage_estimate(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
     let url = with_env(|env| env.document_url());
-    if !trustworthy(&url) { return Err(realm.throw_type_error("Storage is unavailable for this origin")); }
+    if !trustworthy(&url) || with_env(|env| env.opaque_origin()) { return Err(realm.throw_type_error("Storage is unavailable for this origin")); }
     let origin = url.origin();
     let (local_usage, local_quota, indexed_db, workers) = with_env(|env| {
         let (usage, quota) = env.local_storage_estimate(&origin);
