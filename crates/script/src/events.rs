@@ -2576,6 +2576,10 @@ fn follow_hyperlink(realm: &mut Realm, url: rabbithole_net::Url, target: Option<
             return;
         }
     }
+    // A sandbox without allow-popups opens no new browsing context.
+    if with_env(|env| env.sandbox_flags()) & crate::env::SANDBOX_NO_POPUPS != 0 {
+        return;
+    }
     let request = crate::env::AuxWindowOpen { url: Some(url.clone()), name: name.clone(), noopener, noreferrer, geometry: Default::default() };
     if with_env(|env| env.open_aux_window(request)).is_some() {
         return;
