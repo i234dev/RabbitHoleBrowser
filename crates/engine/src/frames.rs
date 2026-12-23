@@ -1697,6 +1697,7 @@ impl Engine {
                 c.requested_policy = policy;
                 let local = match &c.source { FrameSource::Url(url) if url.scheme == "file" => Some(url.clone()), _ => None };
                 let allowed = allowed && !local.is_some_and(|url| page.refuses_local(&url));
+                let loading = loading_sandbox(page, node, page.frames.children[i].popup);
                 let c = &mut page.frames.children[i];
                 if !allowed {
                     c.block_navigation(self);
@@ -1708,7 +1709,7 @@ impl Engine {
                 if frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node) {
                     loader.load_scripts = false;
                 }
-                loader.opaque_document = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
+                loader.sandbox = loading;
                 let dest = frame_destination(&page.doc, node, self.frame_isolation.is_some());
                 let worker_allowed = frame_service_worker_allowed(page.frame_origin_sandboxed, &page.doc, node)
                     && (self.frame_isolation.is_none() || loader.load_scripts);
@@ -1942,14 +1943,16 @@ impl Engine {
         let vp = Viewport { width: size.0.max(1.0), height: size.1.max(1.0) };
         let fallback_base = frame_document_base(page);
         let blank = Url::parse("about:blank").expect("about:blank");
-        let loaded = self.loader.for_files_of(page).load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
+        let mut loader = self.loader.for_files_of(page);
+        loader.sandbox = loading_sandbox(page, node, popup);
+        let loaded = loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let escapes = popup_escapes_sandbox(page, popup);
-        let origin_sandboxed = !escapes && (page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin"));
+        let origin_sandboxed = !escapes && DocumentSandbox::for_frame(page, node).opaque_origin;
         let hidden = !popup && (page.frame_hidden || rect.is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { frame_sandbox_flags(page, node) }, hidden, ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -2503,10 +2506,10 @@ impl Engine {
         let name = if popup { self.frames.borrow().name(id) } else { page.doc.attr(node, "name").map(|s| s.to_string()) };
         let scripts_disabled = sandbox.scripts_disabled || frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let escapes = popup_escapes_sandbox(page, popup);
-        let origin_sandboxed = !escapes && (sandbox.opaque || page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin"));
+        let origin_sandboxed = !escapes && (sandbox.opaque || DocumentSandbox::for_frame(page, node).opaque_origin);
         let hidden = !popup && (page.frame_hidden || page.frame_content_rect(node).is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, inherit_origin, origin_sandboxed), scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { frame_sandbox_flags(page, node) }, hidden, ancestor_origins, inherited_policy: if inherit_origin || loaded.url.scheme == "blob" { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, inherit_origin, origin_sandboxed), scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, ancestor_origins, inherited_policy: if inherit_origin || loaded.url.scheme == "blob" { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
@@ -2634,6 +2637,7 @@ impl Engine {
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let sandbox = self.frame_sandbox(page, node);
         let mut loader = self.loader.for_files_of(page);
+        loader.sandbox = loading_sandbox(page, node, false);
         let Some(frame) = page.frame_mut(node) else { return };
         let Some(srcdoc) = frame.page.as_ref().and_then(|child| child.srcdoc.clone()) else { return };
         frame.sandbox = sandbox;
@@ -2939,6 +2943,7 @@ impl Engine {
             return;
         }
         let mut loader = self.loader.for_files_of(page);
+        loader.sandbox = loading_sandbox(page, node, popup);
         let Some(frame) = page.frame_mut(node) else { return };
         if !allowed || sandbox.forms_disabled && req.method != "GET"
             || self.requires_remote_frame(&req.url) && !remote::allowed_remote_payload(&req) {
@@ -3250,19 +3255,62 @@ fn frame_forms_disabled(page: &Page, node: NodeId) -> bool {
     page.frame_forms_disabled || lacks_frame_sandbox_permission(&page.doc, node, "allow-forms")
 }
 
-/// The restrictions the iframe's `sandbox` attribute adds to those of the
-/// document that hosts it.
-fn frame_sandbox_flags(page: &Page, node: NodeId) -> u32 {
+/// What sandboxing takes from a document. `Default` takes nothing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DocumentSandbox {
+    pub opaque_origin: bool,
+    pub scripts_disabled: bool,
+    pub forms_disabled: bool,
+    /// `rabbithole_script::SANDBOX_*` bits.
+    pub flags: u32,
+}
+
+/// The restrictions of a sandboxed document given the `allow-*` `tokens`
+/// (of an iframe's `sandbox` attribute or a CSP `sandbox` directive).
+pub(crate) fn parse_sandbox(tokens: &str) -> DocumentSandbox {
     use rabbithole_script::{SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION};
-    let mut flags = page.frame_sandbox_flags;
-    if lacks_frame_sandbox_permission(&page.doc, node, "allow-popups-to-escape-sandbox") { flags |= SANDBOX_KEEP_IN_POPUPS; }
-    if lacks_frame_sandbox_permission(&page.doc, node, "allow-popups") { flags |= SANDBOX_NO_POPUPS; }
-    if lacks_frame_sandbox_permission(&page.doc, node, "allow-modals") { flags |= SANDBOX_NO_MODALS; }
-    if lacks_frame_sandbox_permission(&page.doc, node, "allow-downloads") { flags |= SANDBOX_NO_DOWNLOADS; }
+    let lacks = |permission: &str| !tokens.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(permission));
+    let mut flags = 0;
+    if lacks("allow-popups-to-escape-sandbox") { flags |= SANDBOX_KEEP_IN_POPUPS; }
+    if lacks("allow-popups") { flags |= SANDBOX_NO_POPUPS; }
+    if lacks("allow-modals") { flags |= SANDBOX_NO_MODALS; }
+    if lacks("allow-downloads") { flags |= SANDBOX_NO_DOWNLOADS; }
     // The by-user-activation variant is accepted as allowing navigation.
-    if lacks_frame_sandbox_permission(&page.doc, node, "allow-top-navigation")
-        && lacks_frame_sandbox_permission(&page.doc, node, "allow-top-navigation-by-user-activation") { flags |= SANDBOX_NO_TOP_NAVIGATION; }
-    flags
+    if lacks("allow-top-navigation") && lacks("allow-top-navigation-by-user-activation") { flags |= SANDBOX_NO_TOP_NAVIGATION; }
+    DocumentSandbox { opaque_origin: lacks("allow-same-origin"), scripts_disabled: lacks("allow-scripts"), forms_disabled: lacks("allow-forms"), flags }
+}
+
+impl DocumentSandbox {
+    /// The restrictions of a document in the container `node` of `page`:
+    /// those of the page and those of an iframe's `sandbox` attribute.
+    pub(crate) fn for_frame(page: &Page, node: NodeId) -> DocumentSandbox {
+        let own = DocumentSandbox {
+            opaque_origin: page.frame_origin_sandboxed,
+            scripts_disabled: page.frame_scripts_disabled,
+            forms_disabled: page.frame_forms_disabled,
+            flags: page.frame_sandbox_flags,
+        };
+        match page.doc.attr(node, "sandbox").filter(|_| page.doc.is_element(node, "iframe")) {
+            Some(tokens) => own.restrict(parse_sandbox(tokens)),
+            None => own,
+        }
+    }
+
+    /// Both sets of restrictions.
+    pub(crate) fn restrict(self, other: DocumentSandbox) -> DocumentSandbox {
+        DocumentSandbox {
+            opaque_origin: self.opaque_origin || other.opaque_origin,
+            scripts_disabled: self.scripts_disabled || other.scripts_disabled,
+            forms_disabled: self.forms_disabled || other.forms_disabled,
+            flags: self.flags | other.flags,
+        }
+    }
+}
+
+/// The restrictions a document about to be loaded in the context `node` of
+/// `page` starts with, for its loader.
+fn loading_sandbox(page: &Page, node: NodeId, popup: bool) -> DocumentSandbox {
+    if popup_escapes_sandbox(page, popup) { DocumentSandbox::default() } else { DocumentSandbox::for_frame(page, node) }
 }
 
 /// A popup opened from a sandboxed document escapes the sandbox only when
