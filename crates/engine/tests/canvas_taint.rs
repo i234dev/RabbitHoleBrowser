@@ -739,3 +739,51 @@ fn a_transfer_from_a_webgl_canvas_leaves_it_blank() {
         }"#,
         "blank:255,255,0,0,0,0 resized:8,6,8,6,8,8");
 }
+
+/// Texture uploads of every kind of source, whole (WebGL 1 and 2) and cropped
+/// (only WebGL 2 has the parameters), by the pixels that arrive: each channel
+/// of the pixel read as 1 (bright) or 0. The pictures are red, green / blue,
+/// white; the video is red.
+#[test]
+fn texture_uploads_of_every_source_arrive_whole_and_cropped() {
+    expect(r#"
+        uploads: async () => {
+          const picture = canvas(); picture.width = 2; picture.height = 2;
+          const x = picture.getContext('2d');
+          ['#f00', '#0f0', '#00f', '#fff'].forEach((color, i) => { x.fillStyle = color; x.fillRect(i % 2, i >> 1, 1, 1); });
+          const off = new OffscreenCanvas(2, 2); off.getContext('2d').drawImage(picture, 0, 0);
+          const sources = {
+            canvas: picture, offscreen: off, bitmap: await createImageBitmap(picture),
+            img: await image(picture.toDataURL()), data: x.getImageData(0, 0, 2, 2), video: await video('/own.webm'),
+          };
+          const read = (gl, texture, px, py) => {
+            const frame = gl.createFramebuffer(), p = new Uint8Array(4);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+            gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+            return Array.from(p.subarray(0, 3), c => c > 128 ? 1 : 0).join('');
+          };
+          const upload = (version, fill) => {
+            const gl = canvas().getContext(version), texture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            const at = fill(gl) || [0, 0];
+            const error = gl.getError();
+            return error ? 'error' + error : read(gl, texture, ...at);
+          };
+          return Object.entries(sources).map(([name, s]) => {
+            const answers = [];
+            for (const version of ['webgl', 'webgl2']) {
+              answers.push(upload(version, gl => { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, s); return name === 'video' ? [0, 0] : [1, 1]; }));
+              answers.push(upload(version, gl => { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, s); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, s); return name === 'video' ? [0, 0] : [0, 1]; }));
+            }
+            // Cropped: the right or the lower part of the source.
+            const skip = (gl, px, py) => { gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, px); gl.pixelStorei(gl.UNPACK_SKIP_ROWS, py); };
+            const one = (gl, px, py) => { skip(gl, px, py); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, s); };
+            // (An ImageBitmap ignores the unpack flags only for flip and alpha.)
+            answers.push(upload('webgl2', gl => one(gl, 1, 0)), upload('webgl2', gl => one(gl, 0, 1)), upload('webgl2', gl => one(gl, 1, 1)));
+            answers.push(upload('webgl2', gl => { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); skip(gl, 1, 1); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, s); }));
+            return name + '=' + answers.join('.');
+          }).join(',');
+        }"#,
+        "uploads:canvas=111.001.111.001.010.001.111.111,offscreen=111.001.111.001.010.001.111.111,bitmap=111.001.111.001.010.001.111.111,img=111.001.111.001.010.001.111.111,data=111.001.111.001.010.001.111.111,video=100.100.100.100.100.100.100.100");
+}
