@@ -5173,6 +5173,7 @@ impl Engine {
             }
             t.clock = clock;
             t.finished = false;
+            t.held = false;
             node = Some(t.node);
         } else if let Some(a) = page.anim.animations.iter_mut().find(|a| a.id == id) {
             if clock.idle() && !matches!(a.phase, Phase::Idle | Phase::After) {
@@ -5183,6 +5184,7 @@ impl Engine {
             a.clock = clock;
             // Any change of its playback runs the phase check again.
             a.finished = false;
+            a.held = false;
             node = Some(a.node);
         }
         let Some(node) = node else { return false };

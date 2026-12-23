@@ -325,8 +325,21 @@ fn frames(e: &Engine, page: &mut Page) {
 
 const ANIMATED: &str = "<!doctype html><style>@keyframes a { from { opacity: 0 } to { opacity: 1 } } #t { height: 100px; animation: a 10s linear 2 } .auto { content-visibility: auto }</style><div id=s></div><div id=c><div id=t></div></div><script>window.log = []; for (const n of ['iteration', 'end']) t.addEventListener('animation' + n, () => log.push(n));</script>";
 
+/// Run frames until the page asks for no more; false when it keeps asking.
+fn goes_idle(e: &Engine, page: &mut Page) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(10) {
+        if page.next_script_due().is_none() {
+            return true;
+        }
+        frames(e, page);
+    }
+    eprintln!("still due at {:?}", page.next_script_due());
+    false
+}
+
 /// `hide` puts the animation in skipped contents and `show` brings it back.
-fn held_while_skipped(setup: &str, hide: &str, show: &str) {
+fn held_while_skipped(setup: &str, hide: &str, show: impl FnOnce(&Engine, &mut Page)) {
     let (e, mut page) = load(ANIMATED);
     eval(&e, &mut page, setup);
     frames(&e, &mut page);
@@ -340,8 +353,8 @@ fn held_while_skipped(setup: &str, hide: &str, show: &str) {
     frames(&e, &mut page);
     assert_eq!(eval(&e, &mut page, "log.join()"), "");
     // Past its end and held: nothing left to wake up for.
-    assert!(page.next_script_due().is_none());
-    eval(&e, &mut page, show);
+    assert!(goes_idle(&e, &mut page));
+    show(&e, &mut page);
     frames(&e, &mut page);
     frames(&e, &mut page);
     assert_eq!(eval(&e, &mut page, "log.slice().sort().join()"), "end,finished");
@@ -349,10 +362,62 @@ fn held_while_skipped(setup: &str, hide: &str, show: &str) {
 
 #[test]
 fn animations_in_hidden_contents_report_nothing_until_shown() {
-    held_while_skipped("''", "c.style.contentVisibility = 'hidden'; ''", "c.style.contentVisibility = ''; ''");
+    held_while_skipped("''", "c.style.contentVisibility = 'hidden'; ''", |e, page| {
+        eval(e, page, "c.style.contentVisibility = ''; ''");
+    });
 }
 
 #[test]
 fn animations_in_offscreen_auto_contents_report_nothing_until_shown() {
-    held_while_skipped("c.className = 'auto'; ''", "s.style.height = '5000px'; ''", "s.style.height = '0'; ''");
+    held_while_skipped("c.className = 'auto'; ''", "s.style.height = '5000px'; ''", |e, page| {
+        eval(e, page, "s.style.height = '0'; ''");
+    });
+}
+
+#[test]
+fn scrolling_offscreen_auto_contents_into_view_delivers_held_events() {
+    // No style changes after the animation is held: scrolling alone shows it.
+    held_while_skipped("c.className = 'auto'; ''", "s.style.height = '5000px'; ''", |e, page| {
+        e.set_page_scroll(page, 0.0, 4500.0);
+    });
+}
+
+#[test]
+fn a_held_animation_that_a_script_changes_runs_and_is_held_again() {
+    let (e, mut page) = load(ANIMATED);
+    frames(&e, &mut page);
+    eval(&e, &mut page, "window.an = t.getAnimations()[0]; c.style.contentVisibility = 'hidden'; an.currentTime = 19999; ''");
+    assert!(goes_idle(&e, &mut page));
+    eval(&e, &mut page, "an.finished.then(() => log.push('finished')); ''");
+    for change in ["an.currentTime = 5000", "an.currentTime = 19999; an.reverse()", "an.currentTime = 1; an.playbackRate = 1", "an.effect.updateTiming({ iterations: 3 })"] {
+        eval(&e, &mut page, &format!("{change}; ''"));
+        assert!(page.next_script_due().is_some(), "{change}: running again");
+        // (`reverse()` is pending until a frame.)
+        frames(&e, &mut page);
+        eval(&e, &mut page, "an.currentTime = an.playbackRate < 0 ? 1 : an.effect.getComputedTiming().endTime - 1; ''");
+        frames(&e, &mut page);
+        assert!(goes_idle(&e, &mut page), "{change}: held again");
+        assert_eq!(eval(&e, &mut page, "log.join()"), "", "{change}");
+    }
+    eval(&e, &mut page, "c.style.contentVisibility = ''; ''");
+    frames(&e, &mut page);
+    frames(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "log.slice().sort().join()"), "end,finished");
+}
+
+#[test]
+fn a_held_animation_that_is_seeked_back_keeps_being_sampled() {
+    let (e, mut page) = load(ANIMATED);
+    frames(&e, &mut page);
+    eval(&e, &mut page, "window.an = t.getAnimations()[0]; c.style.contentVisibility = 'hidden'; an.currentTime = 19999; ''");
+    frames(&e, &mut page);
+    assert!(goes_idle(&e, &mut page));
+    eval(&e, &mut page, "an.currentTime = 1000; ''");
+    let opacity = "getComputedStyle(t).opacity";
+    let before: f32 = eval(&e, &mut page, opacity).parse().unwrap();
+    for _ in 0..5 {
+        frames(&e, &mut page);
+    }
+    let after: f32 = eval(&e, &mut page, opacity).parse().unwrap();
+    assert!(after > before, "{before} then {after}");
 }
