@@ -1485,7 +1485,7 @@ mod frame_link_tests {
                         "/nested-escape" => (frame("sandbox='allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'", &format!("http://localhost:{port}/mid")), ""),
                         "/mid" => (frame("", &format!("http://127.0.0.1:{port}/child")), ""),
                         "/listens" => (frame("", &format!("http://localhost:{port}/listener")), ""),
-                        "/listener" => (listener(port), ""),
+                        "/listener" => (listening(port), ""),
                         "/twice" => (frame("", &format!("http://localhost:{port}/two")), ""),
                         "/two" => (two(port), ""),
                         "/child" => (child(port), ""),
@@ -1505,7 +1505,7 @@ mod frame_link_tests {
     }
 
     /// Asks for a window from every touch event, and has a link below.
-    fn listener(port: u16) -> String {
+    fn listening(port: u16) -> String {
         format!("<body style='margin:0'><a target=_blank href='http://127.0.0.1:{port}/tapped' style='display:block;height:30px'>x</a><script>for (const type of ['touchstart','touchmove','touchend']) addEventListener(type, () => {{ fetch('/saw-' + type); window.open('http://127.0.0.1:{port}/from-' + type, '_blank'); }});</script>")
     }
 
