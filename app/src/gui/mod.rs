@@ -728,9 +728,9 @@ impl App {
     }
 
     /// Share of the viewport's area the last frame does not paint (scroll stats).
-    fn missing_page_share(&self) -> f32 {
-        let Some(tab) = self.tabs.get(self.active) else { return 0.0 };
-        let Some(frame) = tab.frame.as_ref() else { return 0.0 };
+    fn missing_page_share(&self) -> (f32, f32) {
+        let Some(tab) = self.tabs.get(self.active) else { return (0.0, 0.0) };
+        let Some(frame) = tab.frame.as_ref() else { return (0.0, 0.0) };
         frame.missing_share(self.css_viewport().height, tab.scroll.1, self.page_scale())
     }
 
