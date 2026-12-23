@@ -18,7 +18,7 @@ use rabbithole_gfx::path::{flatten, Polylines};
 use rabbithole_gfx::raster::{box_blur, rasterize, Mask};
 use rabbithole_gfx::{FillRule, FontContext, GlyphBitmap, LineCap, LineJoin, PathSeg, Point, StrokeStyle};
 use rabbithole_js::{JsResult, Realm, Value, V};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -30,6 +30,8 @@ pub struct Surface {
     /// script set. `width` and `height` are those of the pixel buffer, which
     /// is empty when that size cannot be allocated.
     pub(crate) attr: (u32, u32),
+    /// The realm (serial) whose memory budget the pixels count against.
+    owner: u64,
     /// HTML "origin-clean" is false. Only ever set; [`Surface::reset`],
     /// which drops every pixel, is what clears it.
     tainted: bool,
@@ -54,6 +56,23 @@ pub struct Surface {
 const MAX_SIDE: u32 = 65_535;
 const MAX_AREA: u64 = 1 << 28;
 
+/// The most memory the pixels of one realm's canvases, bitmaps and patterns
+/// take together: that of one bitmap of the largest area (1 GiB).
+const MAX_REALM_BYTES: u64 = MAX_AREA * 4;
+
+/// The bytes a `width` × `height` bitmap takes.
+fn byte_len(width: u32, height: u32) -> u64 {
+    (width as u64 * height as u64).saturating_mul(4)
+}
+
+/// A copy of `pixels`, or None when the memory is not to be had.
+pub(crate) fn copied(pixels: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(pixels.len()).ok()?;
+    out.extend_from_slice(pixels);
+    Some(out)
+}
+
 /// The transparent pixels of a `width` × `height` bitmap, or None when that
 /// is over the limits or the memory is not to be had.
 fn zeroed(width: u32, height: u32) -> Option<Vec<u8>> {
@@ -62,27 +81,38 @@ fn zeroed(width: u32, height: u32) -> Option<Vec<u8>> {
         return None;
     }
     let len = if area == 0 { 0 } else { area as usize * 4 };
-    Vec::<u8>::new().try_reserve_exact(len).ok()?;
-    Some(vec![0; len])
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).ok()?;
+    out.resize(len, 0);
+    Some(out)
 }
 
 /// Most memory recorded drawing holds before it is done anyway.
 const MAX_QUEUED_BYTES: usize = 32 << 20;
 
 impl Surface {
+    /// The canvas bitmap of realm `owner`, which may take `room` bytes: empty
+    /// when it takes more, like one over the size limits.
+    fn within(owner: u64, width: u32, height: u32, room: u64) -> Surface {
+        let fits = byte_len(width, height) <= room;
+        let made = if fits { Surface::new(width, height) } else { Surface::new(0, 0) };
+        Surface { owner, attr: (width, height), ..made }
+    }
+
     fn new(width: u32, height: u32) -> Surface {
         let attr = (width, height);
         let (width, height, rgba) = match zeroed(width, height) {
             Some(rgba) => (width, height, rgba),
             None => (0, 0, Vec::new()),
         };
-        Surface { attr, tainted: false, space: Default::default(), generation: 0, width, height, rgba, clips: HashMap::new(), next_clip: 0, queue: Vec::new(), queued_bytes: 0, full_clear: None }
+        Surface { owner: 0, attr, tainted: false, space: Default::default(), generation: 0, width, height, rgba, clips: HashMap::new(), next_clip: 0, queue: Vec::new(), queued_bytes: 0, full_clear: None }
     }
 
     /// A new, transparent, origin-clean bitmap; recorded drawing is gone.
     fn reset(&mut self, width: u32, height: u32) {
         let (next_clip, space, generation) = (self.next_clip, self.space, self.generation.wrapping_add(1));
-        *self = Surface { next_clip, space, generation, ..Surface::new(width, height) };
+        let owner = self.owner;
+        *self = Surface { owner, next_clip, space, generation, ..Surface::new(width, height) };
     }
 
     fn record(&mut self, op: Op) {
@@ -197,6 +227,59 @@ pub struct CanvasStore {
     pub(crate) surfaces: HashMap<u32, Surface>,
     pub(crate) webgl: crate::webgl::WebGlStore,
     next: u32,
+    /// The pixel bytes each realm holds in bitmaps and patterns.
+    held: HashMap<u64, Rc<Cell<u64>>>,
+}
+
+/// Bytes counted against a realm's budget for as long as this lives.
+pub(crate) struct Charge {
+    bytes: u64,
+    total: Rc<Cell<u64>>,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.total.set(self.total.get().saturating_sub(self.bytes));
+    }
+}
+
+impl CanvasStore {
+    /// The bytes realm `owner` may still take, not counting surface `except`
+    /// (the one about to be replaced).
+    pub(crate) fn room(&self, owner: u64, except: Option<u32>) -> u64 {
+        let surfaces: u64 = self.surfaces.iter().filter(|(&id, s)| s.owner == owner && Some(id) != except).map(|(_, s)| s.rgba.len() as u64).sum();
+        let held = self.held.get(&owner).map_or(0, |t| t.get());
+        MAX_REALM_BYTES.saturating_sub(surfaces + held)
+    }
+
+    /// Count `bytes` of a bitmap or pattern, if realm `owner` has the room.
+    fn charge(&mut self, owner: u64, bytes: u64) -> Option<Charge> {
+        if bytes > self.room(owner, None) {
+            return None;
+        }
+        let total = self.held.entry(owner).or_default().clone();
+        total.set(total.get() + bytes);
+        Some(Charge { bytes, total })
+    }
+
+    /// Give surface `id` a new, clean bitmap of this size.
+    fn reset_surface(&mut self, id: u32, width: u32, height: u32) {
+        let Some(owner) = self.surfaces.get(&id).map(|s| s.owner) else { return };
+        let fits = byte_len(width, height) <= self.room(owner, Some(id));
+        if let Some(s) = self.surfaces.get_mut(&id) {
+            if fits {
+                s.reset(width, height);
+            } else {
+                s.reset(0, 0);
+                s.attr = (width, height);
+            }
+        }
+    }
+
+    /// Whether surface `id` may be given a buffer of this size.
+    pub(crate) fn has_room(&self, id: u32, width: u32, height: u32) -> bool {
+        self.surfaces.get(&id).is_some_and(|s| byte_len(width, height) <= self.room(s.owner, Some(id)))
+    }
 }
 
 rabbithole_tls::thread_local! {
@@ -1232,7 +1315,7 @@ pub(crate) fn surface_pixels(id: u32) -> Option<(u32, u32, Vec<u8>)> {
     store(|st| {
         let s = st.surfaces.get_mut(&id)?;
         s.flush();
-        (s.width > 0 && s.height > 0).then(|| (s.width, s.height, s.rgba.clone()))
+        (s.width > 0 && s.height > 0).then(|| copied(&s.rgba)).flatten().map(|rgba| (s.width, s.height, rgba))
     })
 }
 
@@ -1242,7 +1325,7 @@ fn decode_image(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     match rabbithole_gfx::Image::decode(&data) {
         Some(img) => {
             let (w, h) = (img.width, img.height);
-            let px = img.pixels().to_vec();
+            let Some(px) = copied(img.pixels()) else { return Ok(Value::Null) };
             let ab = crate::fetch::make_array_buffer(realm, px);
             Ok(object_from(realm, vec![("width", Value::Number(w as f64)), ("height", Value::Number(h as f64)), ("data", ab)]))
         }

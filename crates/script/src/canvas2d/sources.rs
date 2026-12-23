@@ -9,7 +9,7 @@
 //! conversion of its arguments, so no page code runs in between. Pixels
 //! that are not origin-clean never become script values.
 
-use super::{arg_str, bytes, dict_value, floats, num, read_matrix, read_params, store, with_surface, Op, Surface};
+use super::{arg_str, bytes, copied, dict_value, floats, num, read_matrix, read_params, store, with_surface, Charge, Op, Surface};
 use crate::env::with_env;
 use crate::host::*;
 use rabbithole_dom::{Namespace, NodeId};
@@ -26,6 +26,8 @@ enum Held {
 
 struct Bitmap {
     pixels: Pixels,
+    /// The pixels' share of the realm's budget, given back on close.
+    charge: Option<Charge>,
     closed: bool,
     /// `premultiplyAlpha: 'premultiply'`, which texture uploads honor.
     premultiply: bool,
@@ -34,6 +36,7 @@ struct Bitmap {
 
 struct Pattern {
     pixels: Pixels,
+    _charge: Charge,
 }
 
 /// Straight RGBA with its provenance.
@@ -164,13 +167,15 @@ fn attribute_size(n: NodeRef) -> (u32, u32) {
 }
 
 fn new_canvas(realm: &mut Realm, obj: ObjectId, w: u32, h: u32) -> u32 {
-    let surface = Surface::new(w, h);
-    realm.note_external_bytes(surface.rgba.len() as isize);
-    let id = store(|st| {
+    let owner = serial();
+    let (id, len) = store(|st| {
+        let surface = Surface::within(owner, w, h, st.room(owner, None));
+        let len = surface.rgba.len();
         st.next += 1;
         st.surfaces.insert(st.next, surface);
-        st.next
+        (st.next, len)
     });
+    realm.note_external_bytes(len as isize);
     realm.set_slot(obj, Box::new(Held::Canvas { id, realm: serial() }));
     id
 }
@@ -188,7 +193,7 @@ fn canvas_of(realm: &mut Realm, v: &Value) -> Option<u32> {
     // (A WebGL drawing buffer is resized by its context.)
     let stale = store(|st| !st.webgl.contexts.contains_key(&id) && st.surfaces.get(&id).is_some_and(|s| s.attr != (w, h)));
     if stale {
-        store(|st| st.surfaces.get_mut(&id).map(|s| s.reset(w, h)));
+        store(|st| st.reset_surface(id, w, h));
     }
     Some(id)
 }
@@ -213,7 +218,8 @@ fn surface_snapshot(id: u32, pixels: bool) -> Option<Pixels> {
         if pixels {
             s.flush();
         }
-        Some(Pixels { width: s.width, height: s.height, rgba: if pixels { Rc::new(s.rgba.clone()) } else { Rc::default() }, space: s.space, tainted: s.tainted, page: false })
+        let rgba = if pixels { Rc::new(copied(&s.rgba)?) } else { Rc::default() };
+        Some(Pixels { width: s.width, height: s.height, rgba, space: s.space, tainted: s.tainted, page: false })
     })
 }
 
@@ -292,7 +298,9 @@ fn element_pixels(n: NodeRef, img: bool, drawing: bool, pixels: bool) -> Source 
         return Source::Unavailable;
     }
     let natural = Natural { width: image.natural_width, height: image.natural_height, vector: image.vector.is_some() };
-    let pixels = Pixels { width: image.width, height: image.height, rgba: if pixels { Rc::new(image.pixels().to_vec()) } else { Rc::default() }, space: Space::default(), tainted: !readable, page: false };
+    let rgba = if pixels { copied(image.pixels()) } else { Some(Vec::new()) };
+    let Some(rgba) = rgba.map(Rc::new) else { return Source::Unavailable };
+    let pixels = Pixels { width: image.width, height: image.height, rgba, space: Space::default(), tainted: !readable, page: false };
     Source::Pixels(pixels, Some(natural))
 }
 
@@ -328,12 +336,16 @@ fn resampled(p: Pixels, natural: Option<&Natural>) -> Pixels {
     Pixels { width: w, height: h, rgba: Rc::new(out), ..p }
 }
 
-fn converted(mut p: Pixels, to: Space) -> Pixels {
+/// `p` in the color space `to`; None when the memory for that is not to be had.
+fn converted(mut p: Pixels, to: Space) -> Option<Pixels> {
     if p.space != to {
-        convert(Rc::<Vec<u8>>::make_mut(&mut p.rgba).as_mut_slice(), p.space, to);
+        if Rc::get_mut(&mut p.rgba).is_none() {
+            p.rgba = Rc::new(copied(&p.rgba)?);
+        }
+        convert(Rc::get_mut(&mut p.rgba)?.as_mut_slice(), p.space, to);
         p.space = to;
     }
-    p
+    Some(p)
 }
 
 /// The answer for a source with no pixels to use: `false` when it is not an
@@ -395,7 +407,7 @@ fn resize(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         store(|st| st.surfaces.get_mut(&id).map(|s| s.attr = (w, h)));
         return Ok(Value::Undefined);
     }
-    store(|st| st.surfaces.get_mut(&id).map(|s| s.reset(w, h)));
+    store(|st| st.reset_surface(id, w, h));
     Ok(Value::Undefined)
 }
 
@@ -500,7 +512,8 @@ fn source_read(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         Source::Pixels(p, _) if p.page => Value::Bool(true),
         Source::Pixels(p, natural) => {
             let p = resampled(p, natural.as_ref());
-            let data = crate::fetch::make_array_buffer(realm, p.rgba.to_vec());
+            let Some(bytes) = copied(&p.rgba) else { return Ok(Value::Null) };
+            let data = crate::fetch::make_array_buffer(realm, bytes);
             object_from(realm, vec![("width", Value::Number(p.width as f64)), ("height", Value::Number(p.height as f64)), ("data", data), ("bitmap", Value::Bool(bitmap.is_some())), ("premultiply", Value::Bool(bitmap == Some(true)))])
         }
         other => refused(&other),
@@ -523,7 +536,7 @@ fn draw_image(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     store(|st| {
         let Some(s) = st.surfaces.get_mut(&id) else { return };
         s.tainted |= source.tainted;
-        let source = converted(source, s.space);
+        let Some(source) = converted(source, s.space) else { return };
         let (iw, ih) = (source.width as i64, source.height as i64);
         // (The source may have changed since its size was asked for.)
         let (sx, sy) = (sr[0].clamp(0.0, (iw - 1).max(0) as f64), sr[1].clamp(0.0, (ih - 1).max(0) as f64));
@@ -547,11 +560,13 @@ fn pattern_new(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         other => return Ok(refused(&other)),
     };
     let space = store(|st| st.surfaces.get(&id).map(|s| s.space)).unwrap_or_default();
-    let pixels = converted(pixels, space);
+    let Some(pixels) = converted(pixels, space) else { return Ok(Value::Null) };
     let size = size_object(realm, &pixels, natural.as_ref());
     if let Some(obj) = object(realm, &arg(args, 0)).filter(|o| realm.slot(*o).is_none()) {
+        let owner = serial();
+        let Some(charge) = store(|st| st.charge(owner, pixels.rgba.len() as u64)) else { return Ok(Value::Null) };
         realm.note_external_bytes(pixels.rgba.len() as isize);
-        realm.set_slot(obj, Box::new(Held::Pattern(Pattern { pixels })));
+        realm.set_slot(obj, Box::new(Held::Pattern(Pattern { pixels, _charge: charge })));
     }
     Ok(size)
 }
@@ -566,10 +581,15 @@ pub(crate) fn pattern_pixels(realm: &Realm, v: &Value) -> Option<(u32, u32, Rc<V
 
 // ---------------------------------------------------------------- bitmaps
 
-fn hold_bitmap(realm: &mut Realm, target: &Value, pixels: Pixels, premultiply: bool) {
-    let Some(obj) = object(realm, target).filter(|o| realm.slot(*o).is_none()) else { return };
+/// Make `target` the ImageBitmap of `pixels`; false when the realm has no
+/// room for them.
+fn hold_bitmap(realm: &mut Realm, target: &Value, pixels: Pixels, premultiply: bool) -> bool {
+    let Some(obj) = object(realm, target).filter(|o| realm.slot(*o).is_none()) else { return true };
+    let owner = serial();
+    let Some(charge) = store(|st| st.charge(owner, pixels.rgba.len() as u64)) else { return false };
     realm.note_external_bytes(pixels.rgba.len() as isize);
-    realm.set_slot(obj, Box::new(Held::Bitmap(Bitmap { pixels, closed: false, premultiply, realm: serial() })));
+    realm.set_slot(obj, Box::new(Held::Bitmap(Bitmap { pixels, charge: Some(charge), closed: false, premultiply, realm: owner })));
+    true
 }
 
 /// `canvasBitmapNew(bitmap, source, crop | null, resizeWidth, resizeHeight,
@@ -643,11 +663,14 @@ fn bitmap_new(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
                 p: super::Params::plain(),
             });
             surface.flush();
+            if surface.rgba.len() != out.len() {
+                return Ok(Value::str("allocation"));
+            }
             out = surface.rgba;
         }
     }
-    hold_bitmap(realm, &arg(args, 0), Pixels { width: ow as u32, height: oh as u32, rgba: Rc::new(out), space: source.space, tainted: source.tainted, page: false }, premultiply);
-    Ok(Value::Bool(true))
+    let pixels = Pixels { width: ow as u32, height: oh as u32, rgba: Rc::new(out), space: source.space, tainted: source.tainted, page: false };
+    Ok(if hold_bitmap(realm, &arg(args, 0), pixels, premultiply) { Value::Bool(true) } else { Value::str("allocation") })
 }
 
 /// `canvasBitmapSize(bitmap)` → [width, height, closed], or `null` for what
@@ -664,6 +687,7 @@ fn bitmap_close(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> 
     let Some(Held::Bitmap(b)) = held_mut(realm, &arg(args, 0)) else { return Ok(Value::Bool(false)) };
     b.closed = true;
     b.pixels.rgba = Rc::default();
+    b.charge = None;
     Ok(Value::Bool(true))
 }
 
@@ -671,9 +695,14 @@ fn bitmap_close(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> 
 /// canvas's pixels and their origin move to the bitmap.
 fn bitmap_from(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = surface_id(realm, &arg(args, 1))?;
-    let Some(pixels) = surface_snapshot(id, true) else { return Ok(Value::Undefined) };
+    let Some(pixels) = surface_snapshot(id, true) else { return Ok(Value::Bool(false)) };
     // A canvas over the size limits has no bitmap to hand over.
     if store(|st| st.surfaces.get(&id).is_some_and(|s| s.width == 0 && s.attr.0 > 0 && s.attr.1 > 0)) {
+        return Ok(Value::Bool(false));
+    }
+    // (Nor has one for which the realm has no room left.)
+    let owner = serial();
+    if store(|st| pixels.rgba.len() as u64 > st.room(owner, None)) {
         return Ok(Value::Bool(false));
     }
     // What is left behind is blank, the drawing buffer of a WebGL canvas too.
@@ -681,9 +710,8 @@ fn bitmap_from(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         if st.webgl.contexts.contains_key(&id) {
             return st.surfaces.get(&id).map(|s| s.attr);
         }
-        if let Some(s) = st.surfaces.get_mut(&id) {
-            let (w, h) = s.attr;
-            s.reset(w, h);
+        if let Some((w, h)) = st.surfaces.get(&id).map(|s| s.attr) {
+            st.reset_surface(id, w, h);
         }
         None
     });
@@ -703,9 +731,8 @@ fn bitmap_transfer(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Valu
     let attributes = canvas_element(realm, &arg(args, 0)).map(attribute_size);
     if arg(args, 1).is_nullish() {
         store(|st| {
-            if let Some(s) = st.surfaces.get_mut(&id) {
-                let (w, h) = attributes.unwrap_or(s.attr);
-                s.reset(w, h);
+            if let Some((w, h)) = attributes.or_else(|| st.surfaces.get(&id).map(|s| s.attr)) {
+                st.reset_surface(id, w, h);
             }
         });
         return Ok(Value::Bool(true));
@@ -716,18 +743,26 @@ fn bitmap_transfer(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Valu
             b.closed = true;
             let pixels = b.pixels.clone();
             b.pixels.rgba = Rc::default();
+            b.charge = None;
             pixels
         }
         _ => return Ok(Value::Bool(false)),
     };
+    let (width, height, tainted) = (pixels.width, pixels.height, pixels.tainted);
+    let (fits, space) = store(|st| (st.has_room(id, width, height), st.surfaces.get(&id).map(|s| s.space).unwrap_or_default()));
+    // (Without room, or memory, the canvas is left without a bitmap.)
+    let rgba = fits.then(|| converted(pixels, space)).flatten().and_then(|p| match Rc::try_unwrap(p.rgba) {
+        Ok(rgba) => Some(rgba),
+        Err(shared) => copied(&shared),
+    });
     store(|st| {
         if let Some(s) = st.surfaces.get_mut(&id) {
             s.reset(0, 0);
-            s.attr = attributes.unwrap_or((pixels.width, pixels.height));
-            s.width = pixels.width;
-            s.height = pixels.height;
-            s.tainted = pixels.tainted;
-            s.rgba = Rc::unwrap_or_clone(converted(pixels, s.space).rgba);
+            s.attr = attributes.unwrap_or((width, height));
+            s.tainted = tainted;
+            if let Some(rgba) = rgba {
+                (s.width, s.height, s.rgba) = (width, height, rgba);
+            }
         }
     });
     Ok(Value::Bool(true))
@@ -742,7 +777,8 @@ fn bitmap_clone(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> 
         Some(Held::Bitmap(b)) => b.pixels.clone(),
         _ => return Ok(Value::Null),
     };
-    let data = crate::fetch::make_array_buffer(realm, pixels.rgba.to_vec());
+    let Some(bytes) = copied(&pixels.rgba) else { return Err(realm.throw_range_error("The ImageBitmap could not be allocated.")) };
+    let data = crate::fetch::make_array_buffer(realm, bytes);
     Ok(object_from(realm, vec![("width", Value::Number(pixels.width as f64)), ("height", Value::Number(pixels.height as f64)), ("data", data), ("colorSpace", Value::str(pixels.space.name()))]))
 }
 
@@ -766,8 +802,7 @@ fn present(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             return Ok(Value::Undefined);
         }
         s.flush();
-        let rgba = (w > 0 && h > 0).then(|| {
-            let mut px = s.rgba.clone();
+        let rgba = (w > 0 && h > 0).then(|| copied(&s.rgba)).flatten().map(|mut px| {
             convert(&mut px, s.space, Space::default());
             px
         });

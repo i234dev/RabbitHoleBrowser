@@ -11,6 +11,7 @@ use rabbithole_webgl::Context;
 use std::collections::HashMap;
 
 const INVALID_OPERATION: u32 = 0x0502;
+const OUT_OF_MEMORY: u32 = 0x0505;
 // Limit a single upload before copying JS-owned bytes. The backend also
 // enforces its own aggregate resource budget across all buffer objects.
 const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
@@ -32,7 +33,12 @@ impl DrawingContext {
         surface.width = w;
         surface.height = h;
         surface.rgba.clear();
-        surface.rgba.extend_from_slice(self.ctx.framebuffer_rgba());
+        let pixels = self.ctx.framebuffer_rgba();
+        if surface.rgba.try_reserve_exact(pixels.len()).is_err() {
+            (surface.width, surface.height) = (0, 0);
+            return;
+        }
+        surface.rgba.extend_from_slice(pixels);
         for pixel in surface.rgba.chunks_exact_mut(4) {
             if !self.alpha {
                 pixel[3] = 255;
@@ -177,6 +183,9 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             if !store.surfaces.contains_key(&id) || store.webgl.contexts.contains_key(&id) {
                 return Err(INVALID_OPERATION);
             }
+            if !store.has_room(id, w, h) {
+                return Err(OUT_OF_MEMORY);
+            }
             let context = DrawingContext {
                 ctx,
                 alpha,
@@ -192,6 +201,9 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 
 pub(crate) fn resize_surface(id: u32, w: u32, h: u32) -> Result<(), u32> {
     canvas2d::store(|store| {
+        if !store.has_room(id, w.max(1), h.max(1)) {
+            return Err(OUT_OF_MEMORY);
+        }
         let record = store.webgl.contexts.get_mut(&id).ok_or(INVALID_OPERATION)?;
         record
             .ctx

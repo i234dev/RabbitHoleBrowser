@@ -49,12 +49,12 @@ async function main() {
 main();
 </script>"#;
 
-#[test]
-fn sizes_that_cannot_be_allocated_are_refused() {
+/// Runs `page` until it sets `done`, and returns its `out`.
+fn run(source: &str) -> Vec<String> {
     let mut engine = Engine::new_bundled_fonts_only();
     engine.scripting = true;
     let base = rabbithole_net::Url::parse("https://canvas.test/").unwrap();
-    let mut page = engine.load_html(PAGE, base, Viewport { width: 640.0, height: 480.0 });
+    let mut page = engine.load_html(source, base, Viewport { width: 640.0, height: 480.0 });
     let end = Instant::now() + Duration::from_secs(60);
     while engine.eval_in_page(&mut page, "done") != "true" {
         for line in page.take_console() {
@@ -65,10 +65,46 @@ fn sizes_that_cannot_be_allocated_are_refused() {
         std::thread::sleep(Duration::from_millis(2));
     }
     let got = engine.eval_in_page(&mut page, "out.join(' ')");
+    got.trim_matches('\'').split(' ').map(str::to_string).collect()
+}
+
+#[test]
+fn sizes_that_cannot_be_allocated_are_refused() {
     let want = "url:data:, blob:null drawnInto:0 drawnFrom:0 pattern:null resized:255 shown:true wide:data:, captured:null \
         getImageData:RangeError getImageDataExtreme:RangeError createImageData:RangeError imageData:RangeError \
         bitmapOfCanvas:InvalidStateError bitmapOfCanvasCropped:InvalidStateError bitmapCrop:InvalidStateError bitmapResized:InvalidStateError \
         offscreen:0 offscreenBlob:IndexSizeError offscreenBitmap:InvalidStateError offscreenTransfer:InvalidStateError offscreenResized:100000000 \
         webgl:bounded webglSource:true usual:255";
-    assert_eq!(got.trim_matches('\'').split(' ').collect::<Vec<_>>(), want.split_whitespace().collect::<Vec<_>>());
+    assert_eq!(run(PAGE), want.split_whitespace().collect::<Vec<_>>());
+}
+
+/// A page whose `cases` run in order; `out` is `name:answer`.
+fn page(cases: &str) -> String {
+    let (start, rest) = PAGE.split_once("  const cases = {").unwrap();
+    let (_, end) = rest.split_once("  };\n").unwrap();
+    format!("{start}  const cases = {{{cases}  }};\n{end}")
+}
+
+const BUDGET: &str = r#"
+    held: () => { window.held = [0, 1, 2, 3].map(() => { const c = canvas(8192, 8192); c.getContext('2d').fillRect(0, 0, 1, 1); return c; }); return held.map(c => c.getContext('2d').getImageData(0, 0, 1, 1).data[3]).join('/'); },
+    canvas: () => { window.more = canvas(10, 10); const x = more.getContext('2d'); x.fillRect(0, 0, 10, 10); return x.getImageData(1, 1, 1, 1).data[3]; },
+    bitmap: () => createImageBitmap(new ImageData(10, 10)),
+    pattern: () => held[0].getContext('2d').createPattern(new ImageData(10, 10), 'repeat'),
+    webgl: () => canvas(10, 10).getContext('webgl') ? 'context' : 'none',
+    released: () => { held[3].width = 0; held[3].getContext('2d').fillRect(0, 0, 1, 1); const x = canvas(10, 10).getContext('2d'); x.fillRect(0, 0, 10, 10); return x.getImageData(1, 1, 1, 1).data[3]; },
+    large: async () => { window.big = await createImageBitmap(new ImageData(1, 1), { resizeWidth: 8000, resizeHeight: 8000 }); return big.width; },
+    second: () => createImageBitmap(new ImageData(1, 1), { resizeWidth: 8000, resizeHeight: 8000 }),
+    closed: async () => { big.close(); return (await createImageBitmap(new ImageData(1, 1), { resizeWidth: 8000, resizeHeight: 8000 })).width; },
+"#;
+
+#[test]
+fn a_realm_holds_only_so_many_pixels() {
+    let want = "held:255/255/255/255 canvas:0 bitmap:InvalidStateError pattern:null webgl:none released:255 large:8000 second:InvalidStateError closed:8000";
+    assert_eq!(run(&page(BUDGET)), want.split(' ').collect::<Vec<_>>());
+}
+
+#[test]
+fn the_largest_canvas_still_works() {
+    let cases = "    largest: () => { const x = canvas(16384, 16384).getContext('2d'); x.fillRect(16000, 16000, 10, 10); return x.getImageData(16001, 16001, 1, 1).data[3]; },\n";
+    assert_eq!(run(&page(cases)), ["largest:255"]);
 }
