@@ -3,6 +3,7 @@
 //! the closest snap position of the scroll container. User scrolling
 //! (wheel, touch, keys) keeps its own paths.
 
+use std::collections::HashMap;
 use crate::{scrolling_area, Page};
 use rabbithole_dom::NodeId;
 use rabbithole_layout::tree::clamp_scroll;
@@ -689,6 +690,42 @@ fn snap_area(page: &Page, html: NodeId, port: Option<NodeId>, d: NodeId, style: 
     if transformed { crate::geometry::transformed_snap_area(page, d, port, r) } else { Some(r) }
 }
 
+/// What `scroll-state()` queries see of a container that its own box does
+/// not say, as of the last rendering update.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct ScrollSnapshot {
+    /// Physical sides a sticky container is stuck to.
+    pub(crate) stuck: [bool; 4],
+    /// Selected as the horizontal / vertical snap target.
+    pub(crate) snapped: [bool; 2],
+    /// The viewport's scrollable sides, for the root element.
+    pub(crate) root_scrollable: Option<[bool; 4]>,
+}
+
+fn scroll_snapshots(page: &Page) -> HashMap<NodeId, ScrollSnapshot> {
+    let html = page.doc.html_element();
+    let targets: Vec<(Option<NodeId>, Option<NodeId>)> = page.snap_sigs.iter()
+        .map(|s| (selected_target(page, &s.aligned[0], &s.aligned[1]), selected_target(page, &s.aligned[1], &s.aligned[0])))
+        .collect();
+    let mut out = HashMap::new();
+    for (&n, _) in page.state.containers.iter().filter(|(_, c)| c.scroll_state.is_some()) {
+        let mut s = ScrollSnapshot::default();
+        if page.styles.get(n).is_some_and(|st| st.position == Position::Sticky) {
+            let (dx, dy) = page.layout.sticky_offset_in_document(&page.doc, n, page.page_scroll);
+            s.stuck = [dy > 0.01, dx < -0.01, dy < -0.01, dx > 0.01];
+        }
+        s.snapped = [targets.iter().any(|t| t.0 == Some(n)), targets.iter().any(|t| t.1 == Some(n))];
+        if Some(n) == html {
+            let vp = page.viewport;
+            let max = ((page.content_width() - vp.width).max(0.0), (page.content_height() - vp.height).max(0.0));
+            let (x, y) = page.page_scroll;
+            s.root_scrollable = Some([y > 0.5, x < max.0 - 0.5, y < max.1 - 0.5, x > 0.5]);
+        }
+        out.insert(n, s);
+    }
+    out
+}
+
 /// What `scroll-initial-target` keeps: the containers something else has
 /// scrolled, which it leaves alone from then on (`None`: the viewport).
 #[derive(Default)]
@@ -741,6 +778,25 @@ fn initial_position(page: &Page, html: NodeId, node: Option<NodeId>, d: NodeId, 
 }
 
 impl crate::Engine {
+    /// CSS Conditional 5: the scroll state queried is a snapshot taken as
+    /// the rendering updates; one that changed restyles its container.
+    pub(crate) fn update_scroll_states(&self, page: &mut Page) {
+        if !page.incr.has_containers {
+            return;
+        }
+        self.flush_layout(page);
+        if !page.state.containers.values().any(|c| c.scroll_state.is_some()) {
+            return;
+        }
+        self.resnap_after_layout(page);
+        let found = scroll_snapshots(page);
+        if found != page.scroll_snapshots {
+            page.scroll_snapshots = found;
+            page.incr.invalidate_layout();
+            self.flush_layout(page);
+        }
+    }
+
     /// CSS Scroll Snap 2 §scroll-initial-target: until something else
     /// scrolls a container, it shows the first of its targets in tree order.
     pub(crate) fn scroll_to_initial_targets(&self, page: &mut Page) {

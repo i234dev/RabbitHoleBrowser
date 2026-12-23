@@ -3199,6 +3199,7 @@ impl Engine {
             self.rebuild_display_list(page);
         }
         out.merge(self.fire_content_visibility_events(page));
+        self.update_scroll_states(page);
         out.merge(self.fire_snap_events(page));
         let Some(mut host) = page.script.host.take() else {
             return out;

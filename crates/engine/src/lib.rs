@@ -2844,6 +2844,7 @@ pub struct Page {
     /// Layout count and snap signatures at the last re-snap check.
     pub(crate) snap_layouts: u64,
     pub(crate) initial_scroll: snap::InitialScroll,
+    pub(crate) scroll_snapshots: std::collections::HashMap<NodeId, snap::ScrollSnapshot>,
     /// A re-snap is running (its own scrolls lay out again).
     pub(crate) snapping: bool,
     /// A `scrollBy` is in progress (snapping keeps its direction).
@@ -3401,6 +3402,7 @@ impl Engine {
             scroll_anchored: false,
             snap_layouts: 0,
             initial_scroll: Default::default(),
+            scroll_snapshots: Default::default(),
             snapping: false,
             scroll_by: false,
             scroll_in_flight: Vec::new(),

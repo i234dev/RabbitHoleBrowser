@@ -1100,7 +1100,7 @@ impl Engine {
             let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
             let html = page.doc.html_element();
             let root_style = html.and_then(|h| page.styles.get(h).cloned());
-            let found = collect_containers(&page.layout.root, html, root_style.as_deref(), &page.state.containers, motion, &page.layout.applied_fallbacks);
+            let found = collect_containers(&page.layout.root, html, root_style.as_deref(), &page.state.containers, motion, &page.layout.applied_fallbacks, &page.scroll_snapshots);
             if *page.state.containers == found {
                 break;
             }
@@ -1416,6 +1416,7 @@ impl Engine {
         self.scroll_anchoring(page);
         self.scroll_to_initial_targets(page);
         self.resnap_after_layout(page);
+        self.update_scroll_states(page);
         if page.incr.dl_dirty {
             self.rebuild_display_list(page);
         }
@@ -1688,6 +1689,7 @@ fn collect_containers(
     previous: &HashMap<NodeId, rabbithole_css::container::ContainerInfo>,
     motion: Option<(NodeId, (f32, f32))>,
     applied_fallbacks: &HashMap<rabbithole_layout::AnchorKey, String>,
+    snapshots: &HashMap<NodeId, crate::snap::ScrollSnapshot>,
 ) -> HashMap<NodeId, rabbithole_css::container::ContainerInfo> {
     use rabbithole_css::container::{AnchoredInfo, ContainerInfo, ScrollInfo};
     let mut out = HashMap::new();
@@ -1769,6 +1771,13 @@ fn collect_containers(
                                 info.scrolled[0] = dy < 0.0;
                                 info.scrolled[2] = dy > 0.0;
                             }
+                        }
+                    }
+                    if let Some(s) = snapshots.get(&n) {
+                        info.stuck = s.stuck;
+                        info.snapped = s.snapped;
+                        if let Some(sides) = s.root_scrollable {
+                            info.scrollable = sides;
                         }
                     }
                     info
