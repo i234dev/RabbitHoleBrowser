@@ -252,7 +252,7 @@ fn parse_list(comps: &[&[Token]], alt: bool, current: rabbithole_gfx::Color, ctx
                         let style = counter_style_arg(args.get(2))?;
                         items.push(ContentItem::Counters(n, sep, style));
                     }
-                    _ if !alt => match super::background::parse_image(c, current, ctx)? {
+                    _ if !alt => match super::background::parse_image(c, current, ctx)?.into_used() {
                         BackgroundImage::Url(u) => items.push(ContentItem::Url(u)),
                         BackgroundImage::ScaledUrl(u, r) => items.push(ContentItem::ScaledUrl(u, r)),
                         BackgroundImage::None => return None,

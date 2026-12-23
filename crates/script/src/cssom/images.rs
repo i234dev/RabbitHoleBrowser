@@ -20,6 +20,13 @@ pub(super) fn image(image: &BackgroundImage) -> String {
     let mut prelude = Vec::new();
     let (kind, stops, repeating, interp) = match image {
         BackgroundImage::None => return "none".into(),
+        BackgroundImage::Set(set) => {
+            let options: Vec<String> = set.options.iter().map(|o| {
+                let mime = o.mime.as_ref().map_or_else(String::new, |m| format!(" type({})", tokens_to_css(&[Token::String(m.clone())])));
+                format!("{} {}dppx{mime}", super::images::image(&o.image), number(o.resolution))
+            }).collect();
+            return format!("image-set({})", options.join(", "));
+        }
         BackgroundImage::Url(url) => return format!("url({})", tokens_to_css(&[Token::String(url.clone())])),
         BackgroundImage::ScaledUrl(url, res) => return format!("image-set(url({}) {}dppx)", tokens_to_css(&[Token::String(url.clone())]), number(*res)),
         BackgroundImage::Fallback(list) => return format!("image({})", list.iter().map(|i| super::images::image(i)).collect::<Vec<_>>().join(", ")),
@@ -320,14 +327,14 @@ fn specified_image_set(c: &[Token]) -> Option<String> {
                 [Token::String(u)] | [Token::Url(u)] if image.is_none() => image = Some(format!("url({})", tokens_to_css(&[Token::String(u.clone())]))),
                 [Token::Function(f), ..] if image.is_none() && f.eq_ignore_ascii_case("url") => image = Some(tokens_to_css(p)),
                 [Token::Function(f), ..] if image.is_none() && f.to_ascii_lowercase().ends_with("gradient") => image = Some(specified_gradient(p)?),
-                [Token::Function(f), ..] if ty.is_none() && f.eq_ignore_ascii_case("type") => {
+                [Token::Function(f), ..] if image.is_some() && ty.is_none() && f.eq_ignore_ascii_case("type") => {
                     let [Token::Function(_), Token::String(t), Token::CloseParen] = p else { return None };
                     ty = Some(format!("type({})", tokens_to_css(&[Token::String(t.clone())])));
                 }
-                [Token::Dimension(v, u)] if res.is_none() && *v >= 0.0 && matches!(u.to_ascii_lowercase().as_str(), "x" | "dppx" | "dpi" | "dpcm") => res = Some(tokens_to_css(p)),
+                [Token::Dimension(v, u)] if image.is_some() && res.is_none() && *v >= 0.0 && matches!(u.to_ascii_lowercase().as_str(), "x" | "dppx" | "dpi" | "dpcm") => res = Some(tokens_to_css(p)),
                 // (A math function of resolution type, as already
                 // simplified: `calc(<n>dppx)`.)
-                [Token::Function(f), ..] if res.is_none() && f.eq_ignore_ascii_case("calc") => {
+                [Token::Function(f), ..] if image.is_some() && res.is_none() && f.eq_ignore_ascii_case("calc") => {
                     let ok = p.iter().any(|t| matches!(t, Token::Dimension(_, u) if matches!(u.to_ascii_lowercase().as_str(), "x" | "dppx" | "dpi" | "dpcm")));
                     if !ok {
                         return None;

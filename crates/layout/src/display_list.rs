@@ -2002,7 +2002,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// A mask layer `url(#id)` naming an SVG `<mask>` of the document:
     /// its content rendered for the box's border box.
     fn svg_mask_image(&self, b: &LayoutBox, layer: &rabbithole_style::BackgroundLayer) -> Option<Arc<rabbithole_gfx::Image>> {
-        let rabbithole_style::BackgroundImage::Url(url) = &layer.image else { return None };
+        let rabbithole_style::BackgroundImage::Url(url) = layer.image.used() else { return None };
         let (_, id) = url.rsplit_once('#')?;
         let doc = self.ctx.doc;
         let node = doc.element_by_id(id)?;

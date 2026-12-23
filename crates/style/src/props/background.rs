@@ -489,7 +489,7 @@ fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Back
                     } else if image.is_none() {
                         image = Some(match color(t, current) {
                             Some(col) => BackgroundImage::Solid(col, crate::ComputedColor::parse(t)),
-                            None => parse_image_value(t, current, ctx).filter(|i| *i != BackgroundImage::None)?,
+                            None => parse_image_value(t, current, ctx).filter(|i| *i.used() != BackgroundImage::None)?,
                         });
                     } else {
                         return None;
@@ -566,9 +566,11 @@ pub fn valid_image_set_image(c: &[Token]) -> bool {
 /// [`ImageSetPicker`]).
 fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<BackgroundImage> {
     let mut picker = ImageSetPicker::new();
+    let mut options = Vec::new();
     for arg in super::fn_args(c) {
         let mut image = None;
         let mut res = None;
+        let mut mime = None;
         let mut supported = true;
         for t in arg {
             if image.is_none() {
@@ -576,6 +578,8 @@ fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<
                 if image.is_some() {
                     continue;
                 }
+                // (The image comes first.)
+                return None;
             }
             let resolution = |tok: &Token| match tok {
                 Token::Dimension(v, unit) => match unit.to_ascii_lowercase().as_str() {
@@ -603,7 +607,10 @@ fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<
                 res = Some(r);
             } else if super::fn_name(t).as_deref() == Some("type") {
                 match t.get(1) {
-                    Some(Token::String(m)) => supported = rabbithole_gfx::image::supports_mime(m),
+                    Some(Token::String(m)) => {
+                        supported = rabbithole_gfx::image::supports_mime(m);
+                        mime = Some(m.clone());
+                    }
                     _ => return None,
                 }
             } else {
@@ -611,16 +618,18 @@ fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<
             }
         }
         let image = image?;
-        if !supported {
-            continue;
+        let resolution = res.unwrap_or(1.0);
+        options.push(crate::ImageSetOption { image: image.clone(), resolution, mime });
+        if supported {
+            picker.add(resolution, image);
         }
-        picker.add(res.unwrap_or(1.0), image);
     }
-    Some(match picker.choose() {
+    let used = match picker.choose() {
         Some((r, BackgroundImage::Url(u))) if (r - 1.0).abs() > 1e-6 => BackgroundImage::ScaledUrl(u, r),
         Some((_, i)) => i,
         None => BackgroundImage::None,
-    })
+    };
+    Some(BackgroundImage::Set(Box::new(crate::ImageSet { used, options })))
 }
 
 /// `image-set()`: drop candidates whose `type()` we cannot decode, then
@@ -868,7 +877,7 @@ fn parse_layer<'a>(layer: &[&'a [Token]], current: Color, ctx: &ApplyCtx) -> Opt
 }
 
 fn sync_compat(style: &mut ComputedStyle) {
-    style.background_image = style.background_layers.iter().find_map(|l| match &l.image {
+    style.background_image = style.background_layers.iter().find_map(|l| match l.image.used() {
         BackgroundImage::Url(u) | BackgroundImage::ScaledUrl(u, _) => Some(u.clone()),
         _ => None,
     });

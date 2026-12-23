@@ -3834,3 +3834,12 @@ fn shapes_whose_commands_differ_as_written_animate_discretely() {
     let js = format!("{at} at('path(\"M 5 5 q 0 80 10 10\")', 'shape(from 10% 10px, curve by 10% 10px with 10% 60px)', 0).includes('with 0% 80px')");
     assert_eq!(eval(&e, &mut page, &js), "true");
 }
+
+#[test]
+fn the_computed_image_set_keeps_every_candidate() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); t.style.backgroundImage = \"image-set(url(http://a.test/1.png) 96dpi, linear-gradient(black, white) 2x type('image/x-none'))\"; getComputedStyle(t).backgroundImage";
+    assert_eq!(eval(&e, &mut page, js), "image-set(url(\"http://a.test/1.png\") 1dppx, linear-gradient(rgb(0, 0, 0), rgb(255, 255, 255)) 2dppx type(\"image/x-none\"))");
+    let js = "const u = document.getElementById('t'); u.style.backgroundImage = ''; u.style.backgroundImage = \"image-set(type('image/png') url(a.png) 1x)\"; u.style.cursor = 'image-set(linear-gradient(black, white) 1x)'; u.style.backgroundImage + u.style.cursor";
+    assert_eq!(eval(&e, &mut page, js), "");
+}

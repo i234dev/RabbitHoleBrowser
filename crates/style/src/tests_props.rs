@@ -679,9 +679,9 @@ fn wikipedia_grid_template_shorthand_and_areas() {
 #[test]
 fn image_set_picks_supported_1x() {
     let s = one("background-image: image-set(url(a.jxl) type('image/jxl') 1x, url(b.avif) type('image/avif') 1x, url(c.png) 2x)");
-    assert_eq!(s.background_layers[0].image, BackgroundImage::Url("b.avif".into()));
+    assert_eq!(*s.background_layers[0].image.used(), BackgroundImage::Url("b.avif".into()));
     let s = one("background-image: -webkit-image-set(url(hi.png) 2x, url(lo.png) 1x)");
-    assert_eq!(s.background_layers[0].image, BackgroundImage::Url("lo.png".into()));
+    assert_eq!(*s.background_layers[0].image.used(), BackgroundImage::Url("lo.png".into()));
 }
 
 struct DprRestore(f32);
@@ -697,7 +697,7 @@ fn image_set_follows_the_device_pixel_ratio() {
     let set = "background-image: image-set(url(a.png) 1x, url(b.png) 2x, url(c.png) 3x)";
     let chosen = |dpr: f32, decls: &str| {
         rabbithole_css::media::set_device_pixel_ratio(dpr);
-        one(decls).background_layers[0].image.clone()
+        one(decls).background_layers[0].image.used().clone()
     };
     assert_eq!(chosen(1.0, set), BackgroundImage::Url("a.png".into()));
     assert_eq!(chosen(2.0, set), BackgroundImage::ScaledUrl("b.png".into(), 2.0));
@@ -1793,12 +1793,12 @@ fn image_set_accepts_composed_images_but_not_nested_image_sets() {
     let url = |name: &str| BackgroundImage::Url(name.into());
     for weight in ["25%", "0.25"] {
         let s = one(&format!("color-scheme: dark; background-image: image-set(-webkit-cross-fade({a}, {b}, {weight}) 1x)"));
-        assert_eq!(s.background_layers[0].image, BackgroundImage::CrossFade(vec![
+        assert_eq!(*s.background_layers[0].image.used(), BackgroundImage::CrossFade(vec![
             (url("dark-a.png"), Some(75.0)), (url("dark-b.png"), Some(25.0)),
         ]));
     }
     let s = one(&format!("color-scheme: light; background-image: image-set({a} 2x)"));
-    assert_eq!(s.background_layers[0].image, BackgroundImage::ScaledUrl("light-a.png".into(), 2.0));
+    assert_eq!(*s.background_layers[0].image.used(), BackgroundImage::ScaledUrl("light-a.png".into(), 2.0));
     for option in [
         "image-set(url(a.png) 1x)",
         "unknown-image-set(url(a.png) 1x)",
@@ -1841,9 +1841,9 @@ fn nested_images_have_a_depth_limit() {
 #[test]
 fn image_values_keep_resolution_fallbacks_and_cross_fades() {
     let s = one("background-image: image-set(url(a.png) 0.5x)");
-    assert_eq!(s.background_layers[0].image, BackgroundImage::ScaledUrl("a.png".into(), 0.5));
+    assert_eq!(*s.background_layers[0].image.used(), BackgroundImage::ScaledUrl("a.png".into(), 0.5));
     let s = one("background-image: image-set(url(a.png) 0x)");
-    assert_eq!(s.background_layers[0].image, BackgroundImage::ScaledUrl("a.png".into(), 0.0));
+    assert_eq!(*s.background_layers[0].image.used(), BackgroundImage::ScaledUrl("a.png".into(), 0.0));
     let s = one("background-image: image(\"a.png\", \"b.png\")");
     assert!(matches!(&s.background_layers[0].image, BackgroundImage::Fallback(l) if l.len() == 2));
     let s = one("background-image: cross-fade(50% red, url(b.png))");

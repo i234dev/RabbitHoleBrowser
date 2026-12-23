@@ -452,6 +452,7 @@ enum LayerImage<'a> {
 fn layer_image<'a>(image: &'a BackgroundImage, images: &HashMap<String, Arc<Image>>, style: &ComputedStyle) -> Option<LayerImage<'a>> {
     match image {
         BackgroundImage::None => None,
+        BackgroundImage::Set(set) => layer_image(&set.used, images, style),
         BackgroundImage::Url(url) => images.get(url).filter(|i| !i.broken).map(|i| LayerImage::Raster(oriented(i, style), 1.0)),
         BackgroundImage::ScaledUrl(url, res) => images.get(url).filter(|i| !i.broken && *res > 0.0).map(|i| LayerImage::Raster(oriented(i, style), *res)),
         BackgroundImage::Fallback(list) => list.iter().find_map(|i| layer_image(i, images, style)),

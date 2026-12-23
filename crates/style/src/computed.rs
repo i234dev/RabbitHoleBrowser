@@ -1237,9 +1237,27 @@ pub enum RadialSize {
     Explicit(Length, Length),
 }
 
+/// An `image-set()`: the candidate for this display, and every option (the
+/// computed value keeps them all, CSS Images 4 §2.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageSet {
+    pub used: BackgroundImage,
+    pub options: Vec<ImageSetOption>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageSetOption {
+    pub image: BackgroundImage,
+    /// In dppx.
+    pub resolution: f32,
+    /// The argument of `type()`.
+    pub mime: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BackgroundImage {
     None,
+    Set(Box<ImageSet>),
     /// Resolved-as-written URL string (the engine resolves it against the
     /// stylesheet / document base).
     Url(String),
@@ -1284,10 +1302,26 @@ pub enum BackgroundImage {
 }
 
 impl BackgroundImage {
+    /// The image to show: an `image-set()`'s chosen candidate.
+    pub fn used(&self) -> &BackgroundImage {
+        match self {
+            BackgroundImage::Set(set) => set.used.used(),
+            other => other,
+        }
+    }
+
+    pub fn into_used(self) -> BackgroundImage {
+        match self {
+            BackgroundImage::Set(set) => set.used.into_used(),
+            other => other,
+        }
+    }
+
     /// Calls `f` with every URL the image may show.
     pub fn for_each_url(&self, f: &mut dyn FnMut(&String)) {
         match self {
             BackgroundImage::Url(u) | BackgroundImage::ScaledUrl(u, _) => f(u),
+            BackgroundImage::Set(set) => set.used.for_each_url(f),
             BackgroundImage::Fallback(list) => list.iter().for_each(|i| i.for_each_url(f)),
             BackgroundImage::CrossFade(list) => list.iter().for_each(|(i, _)| i.for_each_url(f)),
             _ => {}
@@ -4340,6 +4374,10 @@ fn zoom_image(image: &mut BackgroundImage, ratio: f32) {
         Fallback(list) => list.iter_mut().for_each(|img| zoom_image(img, ratio)),
         CrossFade(list) => list.iter_mut().for_each(|(img, _)| zoom_image(img, ratio)),
         None | Url(_) | ScaledUrl(..) | Solid(..) => {}
+        Set(set) => {
+            zoom_image(&mut set.used, ratio);
+            set.options.iter_mut().for_each(|o| zoom_image(&mut o.image, ratio));
+        }
     }
 }
 
