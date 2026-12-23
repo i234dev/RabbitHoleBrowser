@@ -185,6 +185,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "text-emphasis-position" if s.text_emphasis_auto => "auto".into(),
         "text-emphasis-position" => format!("{}{}", if s.text_emphasis_over { "over" } else { "under" }, if s.text_emphasis_right { "" } else { " left" }),
         "text-emphasis-style" => emphasis_style(s),
+        "text-emphasis-color" => color_css(s.text_emphasis_color.unwrap_or(s.color)),
         "text-emphasis" => format!("{} {}", emphasis_style(s), color_css(s.text_emphasis_color.unwrap_or(s.color))),
         "text-decoration-line" => decoration_lines(s),
         "text-decoration" => {
