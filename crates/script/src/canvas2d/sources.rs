@@ -233,10 +233,8 @@ pub(crate) fn charged() -> u64 {
 /// freed by collecting.
 pub(crate) fn account(realm: &mut Realm, before: u64) {
     let now = charged();
-    store(|st| {
-        st.set_lenient(false);
-        st.grew(before, now);
-    });
+    let owner = serial();
+    store(|st| st.grew(owner, before, now));
     if now > before {
         realm.note_external_bytes((now - before) as isize);
     } else {
