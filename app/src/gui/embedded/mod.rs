@@ -531,6 +531,7 @@ impl Tree {
             ancestors: spec.ancestors.clone(),
             scripts_disabled: spec.scripts_disabled,
             forms_disabled: spec.forms_disabled,
+            popups_disabled: spec.popups_disabled,
             frame_policy: spec.frame_policy.clone(),
             delegation: self.nodes[pos].delegation.clone(),
         };

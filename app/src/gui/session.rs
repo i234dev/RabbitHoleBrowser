@@ -1604,7 +1604,7 @@ mod frame_link_tests {
             // and has an opener); a frame has none, so only the load counts.
             let same = |line: &str| if case == "window-open" { line.split(" new=").next().unwrap_or_default().replace("active=1", "active=0") } else { line.to_string() };
             if same(&top) != same(&framed) && case != "enter" { differ.push(format!("top {top}\nframe {framed}")); }
-            let opens = !matches!(case, "about-history" | "javascript" | "file" | "enter");
+            let opens = !matches!(case, "javascript" | "file" | "enter");
             assert_eq!(framed.contains("tabs=2"), opens, "{framed}");
         }
         assert!(differ.is_empty(), "{}", differ.join("\n"));
@@ -1651,7 +1651,7 @@ mod frame_link_tests {
         let mut s = Session::new(None, false).unwrap();
         let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
         assert_eq!(s.run_script(&format!("open {file}\nwait-load 20\nwait 2")), 0);
-        for (row, mods) in [(0, Modifiers::default()), (1, ctrl), (2, Modifiers::default()), (3, Modifiers::default())] {
+        for (row, mods) in [(0, Modifiers::default()), (1, ctrl), (2, Modifiers::default())] {
             click(&mut s, row, 0, mods);
             assert_eq!(s.app.tabs.len(), 1, "row {row}: {:?}", s.app.tabs.last().and_then(|t| t.current_url.as_ref()));
         }
@@ -1661,20 +1661,40 @@ mod frame_link_tests {
         s.finish();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
 
-    /// What `window.open` does with no gesture today (top page and frame).
-    #[test]
-    fn report_window_open_without_a_gesture() {
-        let (port, _seen) = serve();
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod internal_page_link_tests {
+    use super::Session;
+    use crate::gui::ipc::host::{tests::TestHost, ProcessModel};
+
+    /// The links between the browser's pages, and those of an error page at a
+    /// web address.
+    fn links() {
         let mut s = Session::new(None, false).unwrap();
-        for page in [format!("localhost:{port}/opens"), format!("127.0.0.1:{port}/onload")] {
-            assert_eq!(s.run_script(&format!("open http://{page}\nwait-load 20\nwait 3")), 0);
-            eprintln!("NOGESTURE {page} tabs={}", s.app.tabs.len());
-            while s.app.tabs.len() > 1 {
-                s.app.activate_tab(s.app.tabs.len() - 1);
-                s.run_script("close-tab");
-            }
+        let mut broken = Vec::new();
+        let mut follow = |from: &str, text: &str, to: &str| {
+            let script = format!("open {from}\nwait-load 20\nwait 1\nclick-text {text}\nwait 1.5\nexpect-url {to}");
+            if s.run_script(&script) != 0 { broken.push(format!("{from} -> {to}")); }
+        };
+        for page in ["settings", "history", "bookmarks", "downloads", "crashes", "media", "home"] {
+            follow("about:version", &format!("about:{page}"), &format!("about:{page}"));
         }
+        follow("about:settings", "per-site rules", "about:autocookies");
+        // Nothing listens on port 1.
+        follow("http://127.0.0.1:1/", "Home", "about:home");
+        assert!(broken.is_empty(), "{broken:?}");
         s.finish();
+    }
+
+    #[test]
+    fn the_browsers_pages_link_to_each_other() {
+        links();
+    }
+
+    #[test]
+    fn the_browsers_pages_link_to_each_other_with_renderer_processes() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        links();
     }
 }

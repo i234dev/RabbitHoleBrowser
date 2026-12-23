@@ -379,6 +379,8 @@ struct RemoteParent {
     ancestors: Vec<String>,
     scripts_disabled: bool,
     forms_disabled: bool,
+    /// Refused until the embedder says the iframe's sandbox allows them.
+    popups_allowed: bool,
     origin_sandboxed: bool,
     /// The policy features the browser gave this renderer's root.
     granted: Cell<FeatureSet>,
@@ -496,7 +498,7 @@ impl Engine {
         isolation.parent = Some(RemoteParent {
             siblings: RefCell::default(),
             name: String::new(),
-            ancestors, scripts_disabled, forms_disabled: false, origin_sandboxed,
+            ancestors, scripts_disabled, forms_disabled: false, popups_allowed: false, origin_sandboxed,
             granted: Cell::new(0), root: Cell::new(0), proxies: RefCell::default(),
         });
         if scripts_disabled {
@@ -578,6 +580,20 @@ impl Engine {
         if let Some(parent) = self.frame_isolation.as_mut().and_then(|state| state.parent.as_mut()) {
             parent.forms_disabled = true;
         }
+    }
+
+    /// The iframe that embeds this renderer's root does not sandbox popups
+    /// away. Apply like `disable_remote_forms`, before building a document.
+    pub fn allow_remote_popups(&mut self) {
+        if let Some(parent) = self.frame_isolation.as_mut().and_then(|state| state.parent.as_mut()) {
+            parent.popups_allowed = true;
+        }
+    }
+
+    /// The sandbox flags of a root document that has no local parent.
+    pub(crate) fn remote_sandbox_flags(&self) -> u32 {
+        let parent = self.frame_isolation.as_ref().and_then(|state| state.parent.as_ref());
+        if parent.is_some_and(|p| !p.popups_allowed) { rabbithole_script::SANDBOX_NO_POPUPS } else { 0 }
     }
 
     pub(super) fn frame_sandbox(&self, page: &Page, node: NodeId) -> Sandbox {

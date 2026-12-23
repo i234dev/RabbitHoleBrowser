@@ -463,7 +463,6 @@ pub(crate) fn client_may_open(client: &Initiator, url: &Url) -> bool {
         || client.creator().is_some_and(|from| from.scheme == "file" || Initiator::is_browser_page(from));
     local || match url.scheme.as_str() {
         "file" | "rabbithole" => false,
-        "about" => url.is_blank_document() || url.path == "reader",
         _ => true,
     }
 }

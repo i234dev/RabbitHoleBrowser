@@ -25,6 +25,8 @@ pub struct Embedding {
     pub ancestors: Vec<String>,
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
+    /// The child must know, so that its `window.open` answers null.
+    pub popups_disabled: bool,
     /// Parent policy stays in the browser, never in the child StartTab.
     pub frame_policy: Vec<String>,
     /// Inputs of the permissions policy. Browser only, like `frame_policy`.
@@ -92,6 +94,7 @@ impl Encode for Embedding {
         self.name.encode(w);
         self.scripts_disabled.encode(w);
         self.forms_disabled.encode(w);
+        self.popups_disabled.encode(w);
     }
 }
 
@@ -102,7 +105,7 @@ impl Decode for Embedding {
         Ok(Self {
             partition, ancestors: read_ancestors(r)?, name: read_text(r, MAX_NAME)?,
             scripts_disabled: bool::decode(r)?, forms_disabled: bool::decode(r)?,
-            frame_policy: Vec::new(), delegation: Delegation::default(),
+            popups_disabled: bool::decode(r)?, frame_policy: Vec::new(), delegation: Delegation::default(),
         })
     }
 }

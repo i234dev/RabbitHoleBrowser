@@ -327,7 +327,7 @@ fn ancestry_keeps_the_browser_known_suffix_and_the_owner() {
         partition: 9,
         ancestors: chain,
         scripts_disabled: false,
-        forms_disabled: true,
+        forms_disabled: true, popups_disabled: false,
         frame_policy: Vec::new(),
         delegation: Default::default(),
     };

@@ -20,7 +20,7 @@ fn tab() -> EmbeddedTab {
         partition: 13,
         ancestors: vec![SITE.into(), OUTER.into()],
         scripts_disabled: false,
-        forms_disabled: false,
+        forms_disabled: false, popups_disabled: false,
         frame_policy: Vec::new(),
         delegation: Default::default(),
     })

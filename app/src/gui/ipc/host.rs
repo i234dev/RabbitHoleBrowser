@@ -6082,7 +6082,7 @@ pub(crate) mod tests {
         let (sink, rx) = sink();
         let params = crate::gui::ipc::embedding::Embedding {
             name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
-            scripts_disabled: false, forms_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+            scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
         };
         let entry = add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
         let raw = Raw::new(end);
@@ -6112,7 +6112,7 @@ pub(crate) mod tests {
         assert_eq!(*request.client(), Initiator::of(&u("http://127.0.0.1:1/")));
         assert_eq!(request.referer, Some(u("http://127.0.0.1:1/frame")));
         // So the browser refuses these whatever the frame says of itself.
-        for url in ["file:///etc/passwd", "rabbithole://settings", "about:history"] {
+        for url in ["file:///etc/passwd", "rabbithole://settings"] {
             assert!(!crate::gui::client_may_open(request.client(), &u(url)), "{url}");
         }
     }
@@ -6290,7 +6290,7 @@ pub(crate) mod tests {
         let (sink, states) = sink();
         let params = crate::gui::ipc::embedding::Embedding {
             name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
-            scripts_disabled: false, forms_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+            scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
         };
         add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
         let raw = Raw::new(end);
