@@ -990,6 +990,9 @@ struct Marks {
     clipped: Vec<bool>,
     /// Empty when nothing in the flow clones its decorations.
     insets: Vec<Inset>,
+    /// (top, bottom) of the positioned boxes whose containing block is
+    /// inside the flow: balanced columns are tall enough for them.
+    positioned: Vec<(f32, f32)>,
 }
 
 /// Sum the decorations of the cloning boxes (start event, top, bottom)
@@ -1930,7 +1933,7 @@ impl Mover<'_> {
             // rules as the content of the columns.
             let mut collector = Collector { evs: Vec::new(), clipped: Vec::new(), clip_depth: u32::from(c.overflow_clip_axes().1), deltas: Default::default(), nested: 1, clones: Vec::new() };
             collector.contents(c);
-            let marks = Marks { insets: clone_insets(&collector.evs, &collector.clones), clipped: std::mem::take(&mut collector.clipped) };
+            let marks = Marks { insets: clone_insets(&collector.evs, &collector.clones), clipped: std::mem::take(&mut collector.clipped), positioned: Vec::new() };
             let plan = paginate(&collector.evs, &marks, 0, collector.evs.len(), &self.g, off);
             let sets = [Set { first: 0, end: collector.evs.len(), g: self.g, flow_end: f32::INFINITY }];
             let mut sub = Mover { evs: &collector.evs, insets: &marks.insets, minimum, struts: &plan.struts, sets: &sets, spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None, minimum)), fixed_owner: if c.style.establishes_fixed_containing_block() { Some(Positioned::new(c, off, None, minimum)) } else { self.fixed_owner }, first: None, locked: &plan.locked, lock: None, nested: 1, changed: false, misplaced: Vec::new() };
@@ -2113,6 +2116,11 @@ impl Mover<'_> {
                     self.next();
                     if let Some(&(_, dy)) = self.spans.iter().find(|s| s.0 == at) {
                         c.translate(0.0, dy);
+                    }
+                    // What is positioned after the spanner is in the
+                    // columns after it, content or not.
+                    if let Some(set) = self.sets.iter().find(|s| s.first == self.i) {
+                        self.g = set.g;
                     }
                 }
                 Flow::InFlow if fragmentable(c) => self.container(c, fixed_flex_box(b.formatting, b.style.flex_direction, c)),
@@ -2460,32 +2468,63 @@ fn move_rows(b: &mut LayoutBox, shift_at: &dyn Fn(f32) -> (f32, f32)) {
         }
     }
     for (i, c) in b.children.iter_mut().enumerate() {
-        if moved[i] {
-            continue;
+        if !moved[i] {
+            move_row_box(c, shift_at);
         }
-        match c.col_pieces.as_deref_mut() {
-            Some(p) => {
-                // Broken across the inner columns: each fragment moves
-                // with its row, then what lies inside.
-                let mut union: Option<Rect> = None;
-                for piece in &mut p.pieces {
-                    let (dx, dy) = shift_at(piece.rect.y);
-                    piece.rect = piece.rect.translate(dx, dy);
-                    piece.dx += dx;
-                    piece.dy += dy;
-                    union = Some(union.map_or(piece.rect, |u| u.union(&piece.rect)));
-                }
-                if let Some(u) = union {
-                    let (dx, dy) = (u.x - c.rect.x, u.y - c.rect.y);
-                    c.content_rect = c.content_rect.translate(dx, dy);
-                    c.rect = u;
-                }
-                move_rows(c, shift_at);
+    }
+}
+
+fn move_row_box(c: &mut LayoutBox, shift_at: &dyn Fn(f32) -> (f32, f32)) {
+    match c.col_pieces.as_deref_mut() {
+        Some(p) => {
+            // Broken across the inner columns: each fragment moves
+            // with its row, then what lies inside.
+            let mut union: Option<Rect> = None;
+            for piece in &mut p.pieces {
+                let (dx, dy) = shift_at(piece.rect.y);
+                piece.rect = piece.rect.translate(dx, dy);
+                piece.dx += dx;
+                piece.dy += dy;
+                union = Some(union.map_or(piece.rect, |u| u.union(&piece.rect)));
             }
-            None => {
-                let (dx, dy) = shift_at(c.rect.y);
-                c.translate(dx, dy);
+            if let Some(u) = union {
+                let (dx, dy) = (u.x - c.rect.x, u.y - c.rect.y);
+                c.content_rect = c.content_rect.translate(dx, dy);
+                c.rect = u;
             }
+            move_rows(c, shift_at);
+        }
+        None => {
+            let by = shift_at(c.rect.y);
+            c.translate(by.0, by.1);
+            if has_positioned_fragments(c, false) {
+                move_positioned(c, by, shift_at);
+            }
+        }
+    }
+}
+
+/// The positioned boxes in a box that moved with one row can lie in
+/// other rows: move each by the row it is in.
+fn move_positioned(b: &mut LayoutBox, by: (f32, f32), shift_at: &dyn Fn(f32) -> (f32, f32)) {
+    for c in &mut b.children {
+        if c.flow != Flow::Absolute {
+            move_positioned(c, by, shift_at);
+        } else if !c.fixed && c.style.position != rabbithole_style::Position::Fixed {
+            c.translate(-by.0, -by.1);
+            move_row_box(c, shift_at);
+        }
+    }
+}
+
+/// The block-axis extents of the positioned boxes of the flow under `b`
+/// whose containing block is inside the flow (`inside`: one is around `b`).
+fn positioned_extents(b: &LayoutBox, inside: bool, out: &mut Vec<(f32, f32)>) {
+    for c in b.children.iter().filter(|c| !c.clamped) {
+        if c.flow != Flow::Absolute {
+            positioned_extents(c, inside || crate::block::contains_positioned(&c.style), out);
+        } else if inside && !c.fixed && c.style.position != rabbithole_style::Position::Fixed {
+            out.push(flow_extent(c));
         }
     }
 }
@@ -2496,7 +2535,7 @@ fn has_positioned_fragments(b: &LayoutBox, positioned: bool) -> bool {
     let positioned = positioned || crate::block::contains_positioned(&b.style);
     b.children.iter().any(|c| {
         (positioned && c.flow == Flow::Absolute && !c.fixed && c.style.position != rabbithole_style::Position::Fixed)
-            || (c.col_pieces.is_some() && has_positioned_fragments(c, positioned))
+            || (c.flow != Flow::Absolute && has_positioned_fragments(c, positioned))
     })
 }
 
@@ -2830,7 +2869,9 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
     let mut collector = Collector { evs: Vec::new(), clipped: Vec::new(), clip_depth: 0, deltas, nested: 0, clones: Vec::new() };
     collector.contents(root);
     let evs = collector.evs;
-    let marks = Marks { insets: clone_insets(&evs, &collector.clones), clipped: collector.clipped };
+    let mut positioned = Vec::new();
+    positioned_extents(root, false, &mut positioned);
+    let marks = Marks { insets: clone_insets(&evs, &collector.clones), clipped: collector.clipped, positioned };
     let n = p.n.max(1) as usize;
     let floor = |h: f32| h.max(1.0);
     let mut struts = vec![0.0f32; evs.len()];
@@ -2864,7 +2905,9 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
         };
         let y0 = strip_start + off;
         let total = (strip_end - strip_start).max(0.0);
-        let has_content = evs[a..b].iter().any(|e| !matches!(e, Ev::End { .. }));
+        // (After a spanner, positioned boxes alone need columns too.)
+        let has_content = evs[a..b].iter().any(|e| !matches!(e, Ev::End { .. }))
+            || a > 0 && marks.positioned.iter().any(|p| p.0 >= strip_start - EPS && p.0 <= strip_end + EPS);
         let rows_before = rows.len();
         if has_content {
             phys += std::mem::take(&mut pending_mb);
@@ -3071,8 +3114,14 @@ fn choose_height(evs: &[Ev], marks: &Marks, a: usize, b: usize, y0: f32, phys: f
         Ev::Leaf { bottom, .. } | Ev::End { bottom, .. } => m.max(bottom),
         _ => m,
     });
+    let total_before_overflow = total;
     let total = total.max(bottom + off - y0);
-    let mut h = (total / n as f32).max(tallest).max(0.0).min(cap);
+    // Positioned boxes are fragmented with the columns and take part in
+    // balancing them.
+    let lo = y0 - off;
+    let extent = total_before_overflow;
+    let reach = marks.positioned.iter().filter(|p| p.0 >= lo - EPS && p.0 <= lo + extent + EPS).fold(0.0f32, |m, p| m.max(p.1 - lo));
+    let mut h = (total / n as f32).max(reach / n as f32).max(tallest).max(0.0).min(cap);
     let mut plan = paginate(evs, marks, a, b, &geom(h), off);
     let mut rounds = 0;
     // (A break against `break-*: avoid`, `orphans` or `widows` is also
@@ -3166,7 +3215,7 @@ mod tests {
     }
 
     fn plain() -> Marks {
-        Marks { clipped: Vec::new(), insets: Vec::new() }
+        Marks { clipped: Vec::new(), insets: Vec::new(), positioned: Vec::new() }
     }
 
     fn leaf(top: f32, bottom: f32) -> Ev {

@@ -1562,3 +1562,40 @@ fn gap_rules_of_many_tracks_are_painted_in_linear_time() {
     let limit = std::time::Duration::from_millis(500);
     assert!(multicol < limit && grid_time < limit, "{multicol:?} {grid_time:?}");
 }
+
+#[test]
+fn positioned_boxes_take_part_in_balancing_columns() {
+    // Nothing but a 400px positioned box: four columns of 100px.
+    let fx = Fx::new(r#"<div id=mc style="columns:4; column-gap:0; width:100px">
+        <div style="position:relative"><div id=a style="position:absolute; width:25px; height:400px"></div></div></div>"#);
+    let tree = fx.layout();
+    assert!(close(fx.rect(&tree, "mc").h, 100.0), "{:?}", fx.rect(&tree, "mc"));
+    let a = fx.find(&tree, "a").col_pieces.as_deref().expect("broken");
+    assert_eq!(a.pieces.len(), 4);
+    assert!(close(a.pieces[3].rect.x - a.pieces[0].rect.x, 75.0));
+}
+
+#[test]
+fn positioned_boxes_after_a_spanner_break_in_the_columns_after_it() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:100px; height:105px; column-fill:auto">
+        <div style="position:relative"><div style="column-span:all; height:5px"></div>
+        <div id=a style="position:absolute; width:50px; height:200px"></div></div></div>"#);
+    let tree = fx.layout();
+    let mc = fx.rect(&tree, "mc");
+    let a = fx.find(&tree, "a").col_pieces.as_deref().expect("broken");
+    assert_eq!(a.pieces.len(), 2, "{:?}", a.pieces);
+    assert!(close(a.pieces[0].rect.y, mc.y + 5.0) && close(a.pieces[1].rect.y, mc.y + 5.0), "{:?}", a.pieces);
+    assert!(close(a.pieces[1].rect.x, mc.x + 50.0));
+}
+
+#[test]
+fn positioned_boxes_of_nested_columns_follow_the_outer_columns() {
+    let fx = Fx::new(r#"<div id=o style="columns:2; column-gap:0; width:100px; height:100px; column-fill:auto">
+        <div style="columns:2; column-gap:0; column-fill:auto"><div style="position:relative">
+        <div id=a style="position:absolute; width:25px; height:400px"></div></div></div></div>"#);
+    let tree = fx.layout();
+    let o = fx.rect(&tree, "o");
+    let a = fx.find(&tree, "a").col_pieces.as_deref().expect("broken");
+    let union = a.pieces.iter().fold(a.pieces[0].rect, |u, p| u.union(&p.rect));
+    assert!(close(union.x, o.x) && close(union.w, 100.0) && close(union.h, 100.0), "{:?}", a.pieces);
+}
