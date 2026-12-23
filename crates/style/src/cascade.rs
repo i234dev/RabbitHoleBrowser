@@ -6999,6 +6999,21 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if let Some(valid) = integer_validator(name) {
         return Some(crate::specified_math::pending_substitution(value) || valid(&values::components(value)));
     }
+    if matches!(name, "columns" | "-webkit-columns") {
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        let length = |c: &[Token]| {
+            if values::is_ident(c, "auto") {
+                return Some(None);
+            }
+            // (No percentages, and no unitless lengths but zero.)
+            if matches!(c, [Token::Percentage(_)]) || matches!(c, [Token::Number(n, _)] if *n != 0.0) {
+                return None;
+            }
+            props::px(c, &ctx).filter(|v| *v >= 0.0 || matches!(c.first(), Some(Token::Function(_)))).map(Some)
+        };
+        return Some(crate::specified_math::pending_substitution(value)
+            || props::multicol::parse_columns(&values::components(value), &length).is_some());
+    }
     if name == "object-position" {
         return Some(crate::specified_math::pending_substitution(value) ||
             props::clip_path::object_position(&values::components(value), &values::calc_context(), WritingMode::HorizontalTb, Direction::Ltr).is_some());

@@ -835,6 +835,17 @@ impl DeclList {
     }
 
     fn push_property(&mut self, name: String, value: String, important: bool) {
+        // (Kept under its own name only while it waits for substitution.)
+        if let Some(longhand) = page_break_longhand(&name) {
+            let tokens = rabbithole_css::Tokenizer::tokenize(&value);
+            if !rabbithole_style::specified_math::pending_substitution(&tokens) {
+                if let Some(value) = page_break_value(&name, &value) {
+                    self.items.retain(|(n, _, _)| n != &name);
+                    self.push_property(longhand.into(), value, important);
+                }
+                return;
+            }
+        }
         if name == "marker" {
             for longhand in rabbithole_style::cascade::MARKER_LONGHANDS {
                 self.items.push((longhand.into(), value.clone(), important));
@@ -1157,6 +1168,13 @@ impl DeclList {
     }
 
     fn value(&self, prop: &str) -> (String,bool) {
+        if let Some(longhand) = page_break_longhand(prop) {
+            return match (self.direct(prop), self.direct(longhand)) {
+                (Some((v, imp)), _) => (v.to_string(), imp),
+                (None, Some((v, imp))) => (page_break_reading(prop, v), imp),
+                (None, None) => (String::new(), false),
+            };
+        }
         // A longhand declared after `font` that the shorthand cannot
         // express (or a CSS-wide keyword) leaves no `font` serialization.
         if prop == "font" {
@@ -1431,6 +1449,10 @@ impl DeclList {
             self.items.retain(|(k, _, _)| !covered_by_all(k));
             return;
         }
+        if let Some(longhand) = page_break_longhand(prop) {
+            self.items.retain(|(k, _, _)| k != prop && k != longhand);
+            return;
+        }
         if let Some(group) = corner_groups::shorthand(prop) {
             self.items.retain(|(k, _, _)| k != prop && !group.longhands().any(|name| name == k));
             return;
@@ -1457,6 +1479,39 @@ impl DeclList {
             && !grid.is_some_and(|l| l.contains(&k.as_str())) && !sides.is_some_and(|l| l.contains(&k.as_str()))
             && !simple.is_some_and(|l| l.iter().any(|(n,_)| *n == k.as_str()))
             && !border.as_ref().is_some_and(|b| b.iter().any(|s| s.contains(&k.as_str()))));
+    }
+}
+
+/// The longhand a legacy `page-break-*` shorthand sets (CSS
+/// Fragmentation 3 §3.4).
+fn page_break_longhand(name: &str) -> Option<&'static str> {
+    match name {
+        "page-break-before" => Some("break-before"),
+        "page-break-after" => Some("break-after"),
+        "page-break-inside" => Some("break-inside"),
+        _ => None,
+    }
+}
+
+/// The longhand value of a `page-break-*` value; `None` when invalid.
+fn page_break_value(name: &str, value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    let inside = name == "page-break-inside";
+    match value.as_str() {
+        "auto" | "avoid" => Some(value),
+        "left" | "right" if !inside => Some(value),
+        "always" if !inside => Some("page".into()),
+        _ => css_wide(&value).then_some(value),
+    }
+}
+
+/// How a `break-*` value reads through its `page-break-*` shorthand:
+/// empty when the shorthand cannot express it.
+fn page_break_reading(name: &str, value: &str) -> String {
+    match value {
+        "page" if name != "page-break-inside" => "always".into(),
+        "always" => String::new(),
+        _ => page_break_value(name, value).unwrap_or_default(),
     }
 }
 
@@ -3978,6 +4033,9 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
     if let Some(sides) = border_sides(prop) {
         let parts: Vec<Vec<String>> = sides.iter().map(|side| side.iter().map(|l| computed_from_style(s, l, r, cb)).collect()).collect();
         return if parts.windows(2).all(|w| w[0] == w[1]) && parts[0].iter().all(|v| !v.is_empty()) { parts[0].join(" ") } else { String::new() };
+    }
+    if let Some(longhand) = page_break_longhand(prop) {
+        return page_break_reading(prop, &computed_from_style(s, longhand, r, cb));
     }
     if let Some(value) = background::computed(s, prop) { return value; }
     if let Some(value) = gaps::computed(s, prop) { return value; }

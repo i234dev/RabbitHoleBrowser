@@ -119,6 +119,40 @@ fn column_width(c: &[Token], ctx: &ApplyCtx) -> Option<Option<f32>> {
     (v >= 0.0).then_some(Some(v))
 }
 
+/// (width, count, height) of the `columns` shorthand:
+/// `[<'column-width'> || <'column-count'>] [ / <'column-height'>]?`, where
+/// `auto` leaves the other one to the other keyword. `length` reads a
+/// `column-width` or `column-height`.
+type Columns = (Option<f32>, Option<u32>, Option<f32>);
+
+pub(crate) fn parse_columns(comps: &[&[Token]], length: &dyn Fn(&[Token]) -> Option<Option<f32>>) -> Option<Columns> {
+    let slash = comps.iter().position(|c| matches!(c, [Token::Delim('/')]));
+    let (comps, height) = match slash {
+        Some(i) => {
+            let [h] = &comps[i + 1..] else { return None };
+            (&comps[..i], length(h)?)
+        }
+        None => (comps, None),
+    };
+    if comps.is_empty() || comps.len() > 2 {
+        return None;
+    }
+    let (mut width, mut count): (Option<Option<f32>>, Option<Option<u32>>) = (None, None);
+    for c in comps {
+        if values::is_ident(c, "auto") {
+            continue;
+        }
+        if let Some(n) = column_count(c).filter(|_| count.is_none()) {
+            count = Some(n);
+        } else if let Some(w) = length(c).filter(|_| width.is_none()) {
+            width = Some(w);
+        } else {
+            return None;
+        }
+    }
+    Some((width.flatten(), count.flatten(), height))
+}
+
 /// `column-count` (`auto` = `None`); a positive integer.
 pub fn column_count(c: &[Token]) -> Option<Option<u32>> {
     if values::is_ident(c, "auto") {
@@ -169,41 +203,10 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             return super::gaps::apply(name, comps, style, ctx);
         }
         "columns" => {
-            // `[<'column-width'> || <'column-count'>] [ / <'column-height'>]?`,
-            // each at most once; `auto` leaves the other one to the other
-            // keyword. It resets `column-wrap`.
-            let slash = comps.iter().position(|c| matches!(c, [Token::Delim('/')]));
-            let (comps, height) = match slash {
-                Some(i) => {
-                    let [h] = &comps[i + 1..] else { return true };
-                    let Some(h) = column_width(h, ctx) else { return true };
-                    (&comps[..i], h)
-                }
-                None => (comps, None),
-            };
-            if comps.is_empty() || comps.len() > 2 {
-                return true;
-            }
-            let (mut width, mut count): (Option<Option<f32>>, Option<Option<u32>>) = (None, None);
-            let mut autos = 0;
-            for c in comps {
-                if values::is_ident(c, "auto") {
-                    autos += 1;
-                    continue;
-                }
-                if let Some(n) = column_count(c).filter(|_| count.is_none()) {
-                    count = Some(n);
-                } else if let Some(w) = column_width(c, ctx).filter(|_| width.is_none()) {
-                    width = Some(w);
-                } else {
-                    return true;
-                }
-            }
-            if autos > 0 && autos + width.is_some() as usize + count.is_some() as usize > 2 {
-                return true;
-            }
-            style.column_width = width.flatten();
-            style.column_count = count.flatten();
+            // (It resets `column-wrap`.)
+            let Some((width, count, height)) = parse_columns(comps, &|c| column_width(c, ctx)) else { return true };
+            style.column_width = width;
+            style.column_count = count;
             style.column_height = height;
             style.column_wrap = 0;
             set_multicol(style);

@@ -3573,3 +3573,22 @@ fn offset_rotate_keeps_the_precision_of_its_angle() {
         [Math.abs(radians - 3.14 * 180 / Math.PI) < 1e-4, read('auto 5turn'), read('calc(90deg - 0.5turn - 300grad)'), read('100grad')].join('|')";
     assert_eq!(eval(&e, &mut page, js), "true|auto 1800deg|-360deg|90deg");
 }
+
+#[test]
+fn page_break_properties_are_legacy_shorthands_of_break_properties() {
+    let (e, mut page) = load("<div id=d></div>");
+    let got = eval(&e, &mut page, "const s = d.style; s.pageBreakBefore = 'always'; s.setProperty('page-break-inside', 'avoid');
+        const a = [s.cssText, s.pageBreakBefore, getComputedStyle(d).pageBreakBefore];
+        s.pageBreakBefore = 'column'; a.push(s.breakBefore); s.breakBefore = 'column'; a.push(s.pageBreakBefore, getComputedStyle(d).pageBreakBefore);
+        a.join('|')");
+    assert_eq!(got, "break-before: page; break-inside: avoid;|always|always|page||");
+}
+
+#[test]
+fn columns_shorthand_rejects_values_outside_its_grammar() {
+    let (e, mut page) = load("<div id=d></div>");
+    let got = eval(&e, &mut page, "const bad = ['none', '10px 20px', '0 0', 'auto auto auto', '/ 100px', 'auto /', 'inherit inherit'];
+        const kept = bad.filter(v => { d.style.columns = ''; d.style.columns = v; return d.style.columns !== ''; });
+        d.style.columns = '10em 2 / 50px'; kept.join(',') + '|' + d.style.columns + '|' + CSS.supports('columns', 'none')");
+    assert_eq!(got, "|10em 2 / 50px|false");
+}
