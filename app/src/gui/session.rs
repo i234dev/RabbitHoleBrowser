@@ -1710,3 +1710,41 @@ mod frame_link_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod reader_original_tests {
+    use super::*;
+
+    /// The reader view of a file the user opened links back to that file.
+    fn check() {
+        let dir = std::env::temp_dir().join(format!("rh-orig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "FILEWORDS of a local article, with commas, and enough words to be one. ".repeat(8);
+        std::fs::write(dir.join("a.html"), format!("<title>Local</title><article><h1>Local</h1><p>{text}</p><p>{text}</p></article>")).unwrap();
+        let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+        let reader = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&file).unwrap());
+        let mut s = Session::new(None, false).unwrap();
+        let click = "expect-url about:reader\nclick-text View original\nwait 3\nexpect-url a.html";
+        let shows_file = |s: &Session| s.app.tabs[s.app.active].current_url.as_ref().is_some_and(|u| u.scheme == "file");
+        // The reader button on the open file.
+        assert_eq!(s.run_script(&format!("open {file}\nwait-load 20\nwait 1")), 0);
+        let idx = s.app.active;
+        s.app.open_reader(idx);
+        assert_eq!(s.run_script(&format!("wait 2\n{click}")), 0);
+        assert!(shows_file(&s));
+        // The same view by its typed address.
+        assert_eq!(s.run_script(&format!("open {reader}\nwait-load 20\nwait 2\n{click}")), 0);
+        assert!(shows_file(&s));
+        let other = rabbithole_engine::net::Url::parse(&format!("{}b.html", file.trim_end_matches("a.html"))).unwrap();
+        let idx = s.app.active;
+        s.app.tabs[idx].current_url = rabbithole_engine::net::Url::parse(&reader);
+        assert!(!s.app.accepts_page_link(idx, &other, false), "another file");
+        s.finish();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn view_original_of_a_local_file() {
+        check();
+    }
+}
