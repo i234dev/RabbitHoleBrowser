@@ -241,7 +241,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Build the `::before` / `::after` box of `node`, if it generates one.
-    fn build_pseudo(&self, node: NodeId, which: PseudoElement, in_table_row: bool) -> Option<LayoutBox> {
+    fn build_pseudo(&self, node: NodeId, which: PseudoElement, _in_table_row: bool) -> Option<LayoutBox> {
         let style = pseudo_style(self.ctx.styles, node, which)?;
         if style.display == Display::None {
             return None;

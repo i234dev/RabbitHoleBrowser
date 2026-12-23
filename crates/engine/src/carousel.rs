@@ -84,13 +84,14 @@ fn target_group_links(page: &Page, group: NodeId) -> Vec<(NodeId, NodeId)> {
 fn viewport_scroller(page: &Page) -> Scroller {
     let now = page.page_scroll;
     let offset = page.viewport_destination().unwrap_or(now);
-    let end = |size: f32, client: f32| (0.0, (size - client).max(0.0));
+    // (The horizontal end is negative when the page extends to the left.)
+    let end = page.viewport_scroll_end();
     Scroller {
         port: rabbithole_gfx::Rect::new(now.0, now.1, page.viewport.width, page.viewport.height),
         offset,
         shown: now,
-        x: end(page.content_width(), page.viewport.width),
-        y: end(page.content_height(), page.viewport.height),
+        x: (end.0.min(0.0), end.0.max(0.0)),
+        y: (0.0, end.1),
     }
 }
 

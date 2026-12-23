@@ -138,3 +138,16 @@ fn the_links_of_a_scroll_target_group_follow_the_scroll_position() {
         document.getElementById('z').scrollIntoView(); out.push(v()); l[0].href = '#z'; l[2].href = '#x'; out.push(v()); out.join('|')";
     assert_eq!(eval(&e, &mut page, js), "caa|bca|bbc|caa");
 }
+
+#[test]
+fn the_links_of_a_scroll_target_group_follow_a_page_that_scrolls_leftwards() {
+    let (e, mut page) = load(
+        "<!doctype html><style>html { writing-mode: vertical-rl } body { margin: 0 } nav { position: fixed; scroll-target-group: auto } a { color: rgb(255, 0, 0) } a:target-current { color: rgb(0, 128, 0) } \
+         section { width: 800px; height: 100px }</style>\
+         <nav><a href=#x>x</a><a href=#y>y</a><a href=#z>z</a></nav><section id=x></section><section id=y></section><section id=z></section>",
+    );
+    let js = "const l = [...document.querySelectorAll('a')]; \
+        const v = () => (document.body.offsetHeight, l.map(a => getComputedStyle(a).color === 'rgb(0, 128, 0)' ? 'c' : a.matches(':target-before') ? 'b' : a.matches(':target-after') ? 'a' : '-').join('')); \
+        const out = [v()]; scrollTo(-800, 0); out.push(v()); scrollTo(-1600, 0); out.push(v()); out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "caa|bca|bbc");
+}
