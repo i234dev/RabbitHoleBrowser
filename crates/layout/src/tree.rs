@@ -898,7 +898,7 @@ impl LayoutBox {
         (if right { -x } else { x }, if bottom { -y } else { y })
     }
 
-    pub(crate) fn clamp_scroll_offset(&self, offset: (f32, f32)) -> (f32, f32) {
+    pub fn clamp_scroll_offset(&self, offset: (f32, f32)) -> (f32, f32) {
         let end = self.scroll_end((self.scroll_width, self.scroll_height));
         (clamp_scroll(offset.0, end.0), clamp_scroll(offset.1, end.1))
     }

@@ -1245,22 +1245,68 @@ impl Engine {
     /// trigger applied, then select the anchor again when the layout
     /// changed or it was invalidated. Nothing to do at the top of the page.
     pub(crate) fn settle_scroll_anchoring(&self, page: &mut Page) {
-        if page.incr.layout_current() {
+        if (page.page_scroll != (0.0, 0.0) || !page.scroll_offsets.is_empty()) && page.incr.layout_current() {
             self.scroll_anchoring(page);
         }
     }
 
     fn scroll_anchoring(&self, page: &mut Page) {
         let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
-        let toggled = std::mem::take(&mut page.incr.abspos_toggled);
-        if page.page_scroll.1 <= 0.0 {
+        if page.page_scroll.1 <= 0.0 && page.scroll_offsets.is_empty() {
+            page.incr.abspos_toggled = false;
             page.scroll_anchor = None;
+            page.element_anchors.clear();
             return;
         }
         if page.incr.anchor_fresh && page.incr.anchor_layouts == layouts {
             return;
         }
-        if let Some(anchor) = page.scroll_anchor.take() {
+        let toggled = std::mem::take(&mut page.incr.abspos_toggled);
+        // Element scrollers first: their offsets do not move the page's
+        // anchor, which lies outside their contents.
+        let mut adjusted = Vec::new();
+        for (node, anchor) in std::mem::take(&mut page.element_anchors) {
+            if toggled {
+                continue;
+            }
+            let Some(dy) = page.layout.scroll_anchor_shift(&page.doc, &page.styles, &anchor) else { continue };
+            adjusted.push((node, anchor.offset.1, dy));
+        }
+        for (node, was, dy) in adjusted {
+            let Some(b) = page.layout.box_of(&page.doc, node) else { continue };
+            let area = crate::scrolling_area(b);
+            let end = b.scroll_end((b.scroll_width.max(area.0), b.scroll_height.max(area.1))).1.max(0.0);
+            // (An offset that something else moved since the selection, other
+            // than a clamp to a smaller scrolling area, is left alone.)
+            if b.scroll_offset.1 != was && b.scroll_offset.1 != b.clamp_scroll_offset((b.scroll_offset.0, was)).1 {
+                continue;
+            }
+            let y = (was + dy).clamp(0.0, end);
+            let offset = (b.scroll_offset.0, y);
+            if offset == b.scroll_offset && page.scroll_offsets.get(&node) == Some(&offset) {
+                continue;
+            }
+            if debug_enabled() {
+                eprintln!("[incr] scroll anchoring of {node:?}: {:.0} -> {y:.0}", b.scroll_offset.1);
+            }
+            page.scroll_offsets.insert(node, offset);
+            page.pointer.scroll_gen = page.pointer.scroll_gen.wrapping_add(1);
+            page.anim.tl_pending |= page.anim.has_timelines();
+            if page.layout.set_scroll_offset(&page.doc, node, offset) {
+                page.incr.scrolled(node, offset);
+                page.incr.dl_dirty = true;
+            } else {
+                page.incr.layout_dirty = true;
+                page.incr.box_dirty.insert(node);
+            }
+            page.scroll_anchored = true;
+            if self.scripting {
+                page.script.queue_element_scroll(&page.doc, node);
+            }
+        }
+        if page.page_scroll.1 <= 0.0 {
+            page.scroll_anchor = None;
+        } else if let Some(anchor) = page.scroll_anchor.take() {
             let shift = if toggled { None } else { page.layout.scroll_anchor_shift(&page.doc, &page.styles, &anchor) };
             if let Some(dy) = shift {
                 let max_y = (page.layout.height - page.viewport.height).max(0.0);
@@ -1279,12 +1325,10 @@ impl Engine {
         self.select_scroll_anchor(page);
     }
 
-    /// Select the scroll anchor in the current (clean) layout.
-    pub(crate) fn select_scroll_anchor(&self, page: &mut Page) {
-        page.incr.anchor_layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
-        page.incr.anchor_fresh = true;
-        // Priority candidate: the focused element when text-editable.
-        let focused = page.state.focused.filter(|&n| {
+    /// The priority candidate of anchor selection: the focused element
+    /// when it is text-editable.
+    fn anchor_priority(page: &Page) -> Option<NodeId> {
+        page.state.focused.filter(|&n| {
             let Some(el) = page.doc.element(n) else { return false };
             let mutable = el.attr("disabled").is_none() && el.attr("readonly").is_none();
             match el.tag.as_str() {
@@ -1292,8 +1336,38 @@ impl Engine {
                 "input" => mutable && matches!(el.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(), "text" | "search" | "url" | "tel" | "email" | "password" | "number" | ""),
                 _ => page.doc.editing_host(n).is_some(),
             }
-        });
+        })
+    }
+
+    /// Select the scroll anchors in the current (clean) layout.
+    pub(crate) fn select_scroll_anchor(&self, page: &mut Page) {
+        page.incr.anchor_layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+        page.incr.anchor_fresh = true;
+        let focused = Self::anchor_priority(page);
         page.scroll_anchor = page.layout.scroll_anchor(page.page_scroll, &page.doc, &page.styles, focused);
+        page.element_anchors.clear();
+        for (&node, offset) in &page.scroll_offsets {
+            if offset.1 <= 0.0 {
+                continue;
+            }
+            if let Some(anchor) = page.layout.element_scroll_anchor(node, &page.doc, &page.styles, focused) {
+                page.element_anchors.push((node, anchor));
+            }
+        }
+    }
+
+    /// Select the anchor of `node` again after it was scrolled (the next
+    /// layout selects it otherwise, without an adjustment).
+    pub(crate) fn reselect_element_anchor(&self, page: &mut Page, node: NodeId) {
+        page.element_anchors.retain(|(n, _)| *n != node);
+        if page.incr.layout_current() && !page.doc.has_mutations() {
+            let focused = Self::anchor_priority(page);
+            if let Some(anchor) = page.layout.element_scroll_anchor(node, &page.doc, &page.styles, focused) {
+                page.element_anchors.push((node, anchor));
+            }
+        } else {
+            page.incr.anchor_fresh = false;
+        }
     }
 
     /// A compositor shows promotable animated elements as layers (see

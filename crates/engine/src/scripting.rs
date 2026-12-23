@@ -1706,6 +1706,13 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn element_scroll_offset(&mut self, node: NodeId) -> Option<(f32, f32)> {
         self.ensure_layout();
+        // Reading an offset applies a pending anchoring adjustment (CSS
+        // Scroll Anchoring 1 §2.2); other forced layouts leave it for the
+        // next rendering update, so that changes undone in the same task
+        // move nothing.
+        if !self.page.element_anchors.is_empty() {
+            self.engine.settle_scroll_anchoring(self.page);
+        }
         self.engine.read_element_offset(self.page, node)
     }
     fn set_element_scroll(&mut self, node: NodeId, x: f32, y: f32) -> bool {

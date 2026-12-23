@@ -2862,6 +2862,8 @@ pub struct Page {
     /// The scroll anchor selected in the last clean layout (CSS Scroll
     /// Anchoring), invalidated when the page scrolls.
     pub(crate) scroll_anchor: Option<rabbithole_layout::ScrollAnchor>,
+    /// The scroll anchors of scrolled element scroll containers.
+    pub(crate) element_anchors: Vec<(NodeId, rabbithole_layout::ScrollAnchor)>,
     /// Image loading after the first layout (lazy, srcset, scripts).
     pub image_state: images::ImageState,
     /// Stylesheets and web fonts loading in the background.
@@ -3399,6 +3401,7 @@ impl Engine {
             scroll_animations: Vec::new(),
             scroll_animation_due: 0.0,
             scroll_anchor: None,
+            element_anchors: Vec::new(),
             pointer: pointer::PointerState::default(),
             sheet_signature: 0,
             cosmetic_rescan: false,
@@ -3877,6 +3880,7 @@ impl Engine {
         } else {
             self.relayout_only(page);
         }
+        self.reselect_element_anchor(page, node);
         // `scroll-state()` queries look at the scroll position.
         if page.incr.has_containers && page.state.containers.get(&node).is_some_and(|c| c.scroll_state.is_some()) {
             self.flush_layout_after_scroll(page, delta.map(|d| (node, d)));
@@ -3971,6 +3975,14 @@ impl Engine {
         page.pointer.sequential_focus_start = None;
         page.state.focused = node;
         page.state.focus_visible = node.map(|n| page.focus_should_be_visible(n)).unwrap_or(false);
+        // The focused editable is the anchor's priority candidate.
+        if page.page_scroll.1 > 0.0 || !page.element_anchors.is_empty() {
+            if page.incr.layout_current() && !page.doc.has_mutations() {
+                self.select_scroll_anchor(page);
+            } else {
+                page.incr.anchor_fresh = false;
+            }
+        }
         true
     }
 
