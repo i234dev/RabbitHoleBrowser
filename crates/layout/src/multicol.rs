@@ -2478,7 +2478,7 @@ impl Layouter<'_> {
         // The enclosing columns left from where this one starts.
         let columns_left = nested_frame.map_or(usize::MAX, |(y, h, count)| (count as usize).saturating_sub(((content_y - y) / h.max(1.0) + 1e-4).floor().max(0.0) as usize));
         let row_gap = if first_row.is_some() || style.row_gap_normal { 0.0 } else { style.row_gap.resolve_or_zero(cb.height.unwrap_or(0.0)).max(0.0) };
-        let params = FlowParams { y0: content_y, total, n, fill_auto: style.column_fill_auto, avail: avail_h, step, trim: style.margin_trim, column_height, wrap, row_gap, first_row };
+        let params = FlowParams { y0: content_y, total, n, fill_auto: style.column_fill_auto, avail: avail_h, step, trim: style.margin_trim, column_height, wrap, row_gap, first_row, definite: cb.height.is_some() };
         let (rows, end, misplaced, violated_first) = fragment_flow(b, deltas, params);
         let mut rules = Vec::new();
         for r in &rows {
@@ -2571,6 +2571,8 @@ struct FlowParams {
     /// The height of the first row's columns, when shorter (see
     /// [`Geometry::first`]).
     first_row: Option<f32>,
+    /// The container has a definite height.
+    definite: bool,
 }
 
 /// Choose the column heights of a laid out flow (the contents of `root`)
@@ -2721,9 +2723,11 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
                     let g2 = Geometry { first: None, y0: f, colh: floor(h2), lift: f - phys, step: p.step, per_row, row_gap: p.row_gap };
                     off = plan2.off;
                     sets.push(Set { first: j, end: b, g: g2, flow_end: if last { f32::INFINITY } else { strip_end + off } });
-                    // (A row of `column-height` columns keeps that height
-                    // unless a spanner cuts it short.)
-                    let height = row_height.filter(|_| !before_spanner).unwrap_or(h2);
+                    // (A row of `column-height` columns, or of a broken box
+                    // of definite height, keeps the full height unless a
+                    // spanner cuts it short.)
+                    let full = row_height.or(p.column_height.filter(|_| p.definite));
+                    let height = full.filter(|_| !before_spanner).unwrap_or(h2);
                     rows.push(RowOut { top: phys, height, used: plan2.used.clamp(1, n) });
                     phys += height;
                 }
