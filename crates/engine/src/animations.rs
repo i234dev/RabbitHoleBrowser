@@ -1032,7 +1032,9 @@ enum Val {
     /// `line-height`: `normal` (None), a length (px) or a number (the
     /// multiplier); lengths and numbers do not interpolate together.
     LineHeight(Option<f32>, Option<f32>),
-    VerticalAlign(rabbithole_style::VerticalAlign),
+    /// `vertical-align`: the value, whose length is the pixel part of the
+    /// shift, and the percentage of the line height added to it.
+    VerticalAlign(rabbithole_style::VerticalAlign, f32),
     BaselineShift(rabbithole_style::props::keyword_props::BaselineShift),
     Corner(rabbithole_style::CornerShape),
     /// A corner radius (horizontal, vertical).
@@ -1400,7 +1402,10 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         ZIndex => Val::Int(s.z_index),
         Order => Val::Int(Some(s.order)),
         LineHeight => Val::LineHeight(s.line_height, s.line_height_number),
-        VerticalAlign => Val::VerticalAlign(s.vertical_align),
+        VerticalAlign => match rabbithole_style::props::keyword_props::relative_shift(s) {
+            Some((px, percent)) if matches!(s.vertical_align, rabbithole_style::VerticalAlign::Length(_)) => Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(px), percent),
+            _ => Val::VerticalAlign(s.vertical_align, 0.0),
+        },
         BaselineShift => Val::BaselineShift(rabbithole_style::props::keyword_props::baseline_shift(s).unwrap_or(rabbithole_style::props::keyword_props::BaselineShift::Length(0.0))),
         Perspective => Val::OptPx(s.perspective()),
         BorderTopWidth => Val::F(s.border_width.top),
@@ -1767,7 +1772,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
                 None => px.map(|v| v.max(0.0)),
             };
         }
-        (VerticalAlign, Val::VerticalAlign(v)) => s.vertical_align = *v,
+        (VerticalAlign, Val::VerticalAlign(v, percent)) => rabbithole_style::props::keyword_props::set_animated_vertical_align(s, *v, *percent),
         (BaselineShift, Val::BaselineShift(v)) => rabbithole_style::props::keyword_props::set_baseline_shift(s, *v),
         (Perspective, Val::OptPx(d)) => {
             let d = d.map(|d| d.max(0.0));
@@ -3092,8 +3097,8 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Int(Some(x)), Val::Int(Some(y))) => Val::Int(Some(lerp_integer(*x, *y, t))),
         (Val::LineHeight(Some(x), None), Val::LineHeight(Some(y), None)) => Val::LineHeight(Some(lerp(*x, *y, t).max(0.0)), None),
         (Val::LineHeight(_, Some(x)), Val::LineHeight(_, Some(y))) => Val::LineHeight(None, Some(lerp(*x, *y, t).max(0.0))),
-        (Val::VerticalAlign(x), Val::VerticalAlign(y)) if vertical_align_px(x).is_some() && vertical_align_px(y).is_some() => {
-            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(vertical_align_px(x).unwrap_or(0.0), vertical_align_px(y).unwrap_or(0.0), t)))
+        (Val::VerticalAlign(x, p), Val::VerticalAlign(y, q)) if vertical_align_px(x).is_some() && vertical_align_px(y).is_some() => {
+            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(vertical_align_px(x).unwrap_or(0.0), vertical_align_px(y).unwrap_or(0.0), t)), lerp(*p, *q, t))
         }
         (Val::BaselineShift(x), Val::BaselineShift(y)) => match baseline_shift_lerp(*x, *y, t) {
             Some(v) => Val::BaselineShift(v),
@@ -5746,8 +5751,8 @@ fn add_values(under: &Val, v: &Val) -> Val {
         (Val::Int(Some(a)), Val::Int(Some(b))) => Val::Int(Some(a.saturating_add(*b))),
         (Val::LineHeight(Some(a), None), Val::LineHeight(Some(b), None)) => Val::LineHeight(Some(a + b), None),
         (Val::LineHeight(_, Some(a)), Val::LineHeight(_, Some(b))) => Val::LineHeight(None, Some(a + b)),
-        (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(a)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(b))) => {
-            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(a + b))
+        (Val::VerticalAlign(a, p), Val::VerticalAlign(b, q)) if vertical_align_px(a).is_some() && vertical_align_px(b).is_some() => {
+            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(vertical_align_px(a).unwrap_or(0.0) + vertical_align_px(b).unwrap_or(0.0)), p + q)
         }
         (Val::BaselineShift(a), Val::BaselineShift(b)) => match baseline_shift_lerp(*a, *b, f32::NAN) {
             Some(r) => Val::BaselineShift(r),
@@ -6058,7 +6063,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Ray(x, bx), Val::Ray(y, by)) => bx == by && combine_ray(x, y, Some(0.5)).is_some(),
         (Val::Count(Some(_)), Val::Count(Some(_))) | (Val::OptPx(Some(_)), Val::OptPx(Some(_))) | (Val::Int(Some(_)), Val::Int(Some(_))) => true,
         (Val::LineHeight(Some(_), None), Val::LineHeight(Some(_), None)) | (Val::LineHeight(_, Some(_)), Val::LineHeight(_, Some(_))) => true,
-        (Val::VerticalAlign(x), Val::VerticalAlign(y)) => vertical_align_px(x).is_some() && vertical_align_px(y).is_some(),
+        (Val::VerticalAlign(x, _), Val::VerticalAlign(y, _)) => vertical_align_px(x).is_some() && vertical_align_px(y).is_some(),
         (Val::BaselineShift(x), Val::BaselineShift(y)) => baseline_shift_lerp(*x, *y, 0.5).is_some(),
         (Val::Corner(_), Val::Corner(_)) => true,
         (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),

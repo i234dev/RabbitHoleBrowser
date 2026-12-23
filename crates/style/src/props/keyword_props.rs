@@ -4,7 +4,7 @@
 //! in the rare style group, only for elements that declare them, so that
 //! getComputedStyle and animations see them.
 
-use super::super::computed::ComputedStyle;
+use super::super::computed::{ComputedStyle, VerticalAlign};
 use super::super::values;
 use rabbithole_css::Token;
 use std::rc::Rc;
@@ -300,6 +300,51 @@ pub fn set_vertical_align_longhands(style: &mut ComputedStyle, source: Option<&s
     store(style, 0, alignment.map(Rc::from));
     store(style, 40, shift.map(Rc::from));
     store(style, 41, relative.map(Rc::from));
+}
+
+/// The text of a `vertical-align` shift relative to the line height (the
+/// computed value keeps the percentage), `None` when there is no percentage.
+pub fn relative_shift_text(px: f32, percent: f32) -> Option<String> {
+    let (p, v) = (num_css(percent), num_css(px.abs()));
+    (p != "0").then(|| match v.as_str() {
+        "0" => format!("{p}%"),
+        _ if px < 0.0 => format!("calc({p}% - {v}px)"),
+        _ => format!("calc({p}% + {v}px)"),
+    })
+}
+
+/// The `(px, percent)` of a `vertical-align` shift that has a percentage.
+pub fn relative_shift(style: &ComputedStyle) -> Option<(f32, f32)> {
+    style.rare.as_ref()?;
+    let text = declared(style, "-rh-vertical-align-shift")?;
+    let Some(sum) = text.strip_prefix("calc(").and_then(|t| t.strip_suffix("px)")) else {
+        return Some((0.0, text.strip_suffix('%')?.parse().ok()?));
+    };
+    let (percent, rest) = sum.split_once("% ")?;
+    let (sign, px) = rest.split_once(' ')?;
+    let px: f32 = px.parse().ok()?;
+    Some((if sign == "-" { -px } else { px }, percent.parse().ok()?))
+}
+
+/// Set an animated `vertical-align`: `value` (whose length is the pixel part
+/// of the shift) plus `percent` of the line height. The shorthand sets the
+/// shift, so an earlier `baseline-shift` goes with a length.
+pub fn set_animated_vertical_align(style: &mut ComputedStyle, value: VerticalAlign, percent: f32) {
+    let px = match value {
+        VerticalAlign::Length(v) => v,
+        _ => 0.0,
+    };
+    style.vertical_align = match value {
+        VerticalAlign::Length(_) if percent != 0.0 => VerticalAlign::Length(px + style.line_height_px() * percent / 100.0),
+        other => other,
+    };
+    if style.rare.is_none() && percent == 0.0 {
+        return;
+    }
+    if matches!(value, VerticalAlign::Length(_) | VerticalAlign::Baseline) {
+        store(style, 40, None);
+    }
+    store(style, 41, relative_shift_text(px, percent).map(Rc::from));
 }
 
 /// `inherit` and `initial` of `vertical-align`.

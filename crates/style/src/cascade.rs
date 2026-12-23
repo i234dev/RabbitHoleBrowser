@@ -4978,13 +4978,7 @@ fn apply_vertical_align(comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Len
                 _ => return,
             };
             align = VerticalAlign::Length(px + style.line_height_px() * percent / 100.0);
-            if percent != 0.0 {
-                relative = Some(match l {
-                    Length::Percent(p) => format!("{p}%"),
-                    _ if px < 0.0 => format!("calc({percent}% - {}px)", -px),
-                    _ => format!("calc({percent}% + {px}px)"),
-                });
-            }
+            relative = props::keyword_props::relative_shift_text(px, percent);
             if parts.alignment.is_some() {
                 stored = Some(if percent != 0.0 { format!("{percent}%") } else { format!("{px}px") });
             }

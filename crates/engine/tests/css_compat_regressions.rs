@@ -3441,3 +3441,36 @@ fn offset_sizes_of_a_fragmented_box_span_its_fragments() {
     let js = "const t = document.getElementById('t'); [t.offsetLeft, t.offsetTop, t.offsetWidth, t.offsetHeight].join(' ')";
     assert_eq!(eval(&e, &mut page, js), "0 0 150 70");
 }
+
+#[test]
+fn vertical_align_animations_keep_the_percentage_of_the_line_height() {
+    let (e, mut page) = load(
+        "<!doctype html><style>div { line-height: 20px } #t { vertical-align: 10px }</style><div><span id=t>a</span><span id=u>b</span></div>",
+    );
+    let js = "const t = document.getElementById('t'), out = []; \
+        const run = (frames, options, times) => { const a = t.animate(frames, Object.assign({duration: 1000, fill: 'both'}, options)); a.pause(); \
+            for (const time of times) { a.currentTime = time; out.push(getComputedStyle(t).verticalAlign); } a.cancel(); }; \
+        run({verticalAlign: ['40px', '40%']}, {}, [0, 300, 1000]); \
+        run({verticalAlign: ['10%', '20%']}, {composite: 'add'}, [0, 1000]); \
+        out.push(getComputedStyle(t).verticalAlign); \
+        t.style.verticalAlign = '10%'; \
+        run({verticalAlign: ['100px', '20%']}, {composite: 'add'}, [0, 500, 1000]); \
+        run({verticalAlign: ['super', '40%']}, {}, [0, 1000]); \
+        out.join('|')";
+    assert_eq!(
+        eval(&e, &mut page, js),
+        "40px|calc(12% + 28px)|40%|calc(10% + 10px)|calc(20% + 10px)|10px|calc(10% + 100px)|calc(20% + 50px)|30%|super|40%"
+    );
+}
+
+#[test]
+fn a_vertical_align_transition_moves_the_box_by_the_percentage() {
+    let (e, mut page) = load(
+        "<!doctype html><style>body { margin: 0; line-height: 50px } span { display: inline-block; width: 10px; height: 10px }</style><div><span id=r></span><span id=t></span></div>",
+    );
+    let js = "const t = document.getElementById('t'), r = document.getElementById('r'); \
+        const lift = () => Math.round(r.getBoundingClientRect().top - t.getBoundingClientRect().top); \
+        const a = t.animate({verticalAlign: ['0px', '40%']}, {duration: 1000, fill: 'both'}); a.pause(); \
+        const out = []; for (const time of [500, 1000]) { a.currentTime = time; out.push(lift()); } out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "10|20");
+}
