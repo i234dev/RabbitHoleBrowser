@@ -3601,3 +3601,17 @@ fn mixed_and_relative_gap_rule_colors_keep_their_color_space() {
         d.style.columnRuleColor = 'red'; a.push(c.columnRuleColor); a.join('|')");
     assert_eq!(got, "color(srgb 0.5 0 0.5)|repeat(auto, color(srgb 0 1 0))|rgb(255, 0, 0)");
 }
+
+#[test]
+fn anchor_center_sizes_an_orthogonal_box_between_its_insets_and_drops_auto_margins() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      .c { position: relative; width: 100px; height: 100px }
+      #a { position: absolute; anchor-name: --a; left: 40px; top: 40px; width: 50px; height: 50px }
+      #t { position: absolute; position-anchor: --a; writing-mode: vertical-rl; align-self: anchor-center;
+           right: anchor(left); top: 20px; width: 20px }
+      #t::after { content: 'a a a a a a a a a a a a a a a a a a' }
+      #m { position: absolute; position-anchor: --a; justify-self: anchor-center; top: anchor(bottom);
+           width: 24px; height: 24px; margin-inline: auto }
+    </style><div class=c><div id=a></div><div id=t></div><div id=m></div></div>"#);
+    assert_eq!(eval(&e, &mut page, "[t.offsetTop, t.offsetHeight, m.offsetLeft].join()"), "20,80,53");
+}

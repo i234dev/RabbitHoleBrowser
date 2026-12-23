@@ -3357,7 +3357,7 @@ impl<'a> Layouter<'a> {
         } else {
             cb
         };
-        let style = c.style.clone();
+        let mut style = c.style.clone();
         let anchored = if self.anchor_areas.is_empty() { None } else {
             c.anchor_key().and_then(|n| self.anchor_areas.areas.get(&n)).copied()
         };
@@ -3389,6 +3389,18 @@ impl<'a> Layouter<'a> {
                 k
             })
         };
+        // In an `anchor-center` axis auto margins are zero too (CSS Anchor
+        // Positioning 1, "anchor-center").
+        if let Some(k) = centered {
+            let x = k.x.is_some() && (style.margin.left.is_auto() || style.margin.right.is_auto());
+            let y = k.y.is_some() && (style.margin.top.is_auto() || style.margin.bottom.is_auto());
+            if x || y {
+                let margin = &mut std::rc::Rc::make_mut(&mut style).margin;
+                let zero = |m: &mut Length| if m.is_auto() { *m = Length::Px(0.0) };
+                if x { zero(&mut margin.left); zero(&mut margin.right); }
+                if y { zero(&mut margin.top); zero(&mut margin.bottom); }
+            }
+        }
         let auto = anchored.map(|_| 0.0);
         let auto_x = auto.or(centered.and_then(|k| k.x).map(|_| 0.0));
         let auto_y = auto.or(centered.and_then(|k| k.y).map(|_| 0.0));
@@ -3509,6 +3521,10 @@ impl<'a> Layouter<'a> {
         let inner_h = if anchored.is_none() && (limit_stretch_h || c.kind == BoxKind::Image && rabbithole_style::is_stretch(style.height)) {
             let start = t.unwrap_or(if btm.is_none() { (c.static_pos.1 - cb.y).max(0.0) } else { 0.0 });
             cb.h - start - btm.unwrap_or(0.0)
+        } else if c.wm_wrapper && anchored.is_none() && style.height.is_auto() && (t.is_some() || btm.is_some()) {
+            // The inline size of an orthogonal box fits the space between
+            // its insets (CSS Position 3, inset-modified containing block).
+            (cb.h - t.unwrap_or(0.0) - btm.unwrap_or(0.0)).max(0.0)
         } else {
             cb.h
         };
