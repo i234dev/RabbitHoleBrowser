@@ -134,7 +134,7 @@ pub fn click_request(engine: &Engine, page: &mut Page, action: ClickAction, navi
         return Some(nav.request);
     }
     match action {
-        ClickAction::Navigate { url, .. } => Some(Request::get(url).with_referer(page.url.clone())),
+        ClickAction::Navigate { url, .. } => Some(Request::get(url).with_referer(page.url.clone()).from_client(page.client())),
         ClickAction::Submit { form, submitter } => {
             let out = engine.dispatch_event(page, form, "submit", plain_init(true));
             if out.default_prevented {

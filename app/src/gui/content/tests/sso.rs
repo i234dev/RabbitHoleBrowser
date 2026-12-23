@@ -156,7 +156,7 @@ fn gui_sso_cross_site_form_post_callback_keeps_session_cookie() {
     let h = ContentHandle::spawn(91, 1, settings, sink);
     h.send(ToContent::SetActive(true));
     // Typed URL: no referrer, no initiator.
-    h.send(ToContent::Navigate { request: Request::get(url(&format!("http://app.localhost:{}/", s.port))), push_history: true });
+    h.send(ToContent::Navigate { request: Request::get(url(&format!("http://app.localhost:{}/", s.port))).from_client(rabbithole_engine::net::Initiator::Browser), push_history: true });
     drive_until(&h, &rx, 91, "Sign in");
     assert!(jar.lock().unwrap().cookies().iter().any(|c| c.name == "CF_Session" && c.value == "\"csrf|1234\""), "Set-Cookie of a 302 is stored before following it");
     // HttpOnly cookies are invisible to (and cannot be clobbered by) scripts.

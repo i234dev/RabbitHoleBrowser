@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use rabbithole_engine::dom::{ControlDirection, ControlSelection, Document, NodeId};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, LayoutBox};
+use rabbithole_engine::net::Initiator;
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::script::EventInit;
 use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypress, key_init, plain_init};
@@ -474,6 +475,8 @@ struct Worker {
     pending: Option<(Url, bool)>,
     /// Local realm operation; it is never sent to a loader/network thread.
     service_worker_navigation: Option<rabbithole_engine::PendingServiceWorkerNavigation>,
+    /// Who started the navigation a service worker is answering.
+    navigation_initiator: Initiator,
     navigation_client: Option<(u64, rabbithole_engine::script::ServiceWorkerClient)>,
     /// The committed page waits for its script sources.
     awaiting_scripts: bool,
@@ -648,6 +651,7 @@ impl Worker {
             generation: 0,
             pending: None,
             service_worker_navigation: None,
+            navigation_initiator: Initiator::default(),
             navigation_client: None,
             #[cfg(test)]
             idle_waiters: Vec::new(),
@@ -1556,8 +1560,8 @@ impl Worker {
             ToContent::SaveUrl(url) => {
                 let referer = self.page.as_ref().map(|p| p.url.clone());
                 let mut req = Request::get(url);
-                if let Some(r) = referer {
-                    req = req.with_referer(r);
+                if let (Some(r), Some(page)) = (referer, self.page.as_ref()) {
+                    req = req.with_referer(r).from_client(page.client());
                 }
                 self.download(req);
             }
@@ -1770,7 +1774,11 @@ impl Worker {
             return;
         }
         match self.engine.begin_service_worker_navigation(request.clone(), self.view.viewport) {
-            Ok(Some(navigation)) => { self.service_worker_navigation = Some(navigation); return; }
+            Ok(Some(navigation)) => {
+                self.navigation_initiator = request.client().clone();
+                self.service_worker_navigation = Some(navigation);
+                return;
+            }
             Ok(None) => {},
             Err(error) => { self.on_load(self.generation, LoadResult::Loaded(Err(error.to_string()))); return; }
         }
@@ -1784,7 +1792,7 @@ impl Worker {
             std::task::Poll::Ready(Ok(result)) => {
                 let console = navigation.take_console();
                 if !console.is_empty() { self.send(FromContent::Console(console)); }
-                let request = Request::get(result.response.url.clone());
+                let request = Request::get(result.response.url.clone()).from_client(self.navigation_initiator.clone());
                 self.navigation_client = Some((self.generation, result.client));
                 self.spawn_navigation_loader(request, Some(result.response));
             }
@@ -2183,7 +2191,7 @@ impl Worker {
         let html = match rp::resolve(self.page.as_ref(), &source) {
             rp::Reader::Article(a) => rp::article_html(&a, &source),
             rp::Reader::Unavailable => rp::unavailable_html(&source),
-            rp::Reader::Missing => return self.navigate(Request::get(source), push_history),
+            rp::Reader::Missing => return self.navigate(Request::get(source).from_client(Initiator::Browser), push_history),
         };
         let Some(address) = Url::parse(&rp::address(&source)) else { return };
         self.generation += 1;
@@ -4011,7 +4019,7 @@ impl Worker {
             return;
         }
         let Some(page) = self.page.as_ref() else { return };
-        let request = Request::get(link).with_referer(page.url.clone()).with_referrer_policy(page.referrer_policy);
+        let request = Request::get(link).with_referer(page.url.clone()).from_client(page.client()).with_referrer_policy(page.referrer_policy);
         if self.navigate_to_fragment(&request, true, true) {
             return;
         }
@@ -4054,7 +4062,7 @@ impl Worker {
                 self.apply_outcome(out);
             }
             // Not this document after all: load the entry.
-            None => self.send(FromContent::Navigate { request: Request::get(url), push_history: false }),
+            None => self.send(FromContent::Navigate { request: Request::get(url).from_client(Initiator::Browser), push_history: false }),
         }
     }
 

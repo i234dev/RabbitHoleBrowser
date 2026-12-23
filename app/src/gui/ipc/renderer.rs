@@ -743,14 +743,14 @@ impl NetworkBroker for RemoteNetworkBroker {
         }
     }
 
-    fn websocket_connect(&self, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<BrokeredSocket, String> {
+    fn websocket_connect(&self, url: &Url, protocols: &[String], client: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
         let id = self.net.next_id();
         let socket = Arc::new(Socket { state: Mutex::new(SocketState::default()), cv: Condvar::new() });
         lock(&self.net.sockets).insert(id, socket.clone());
         if let Some((tab, epoch)) = self.tab {
             self.net.out.send(&ToBrowser::NetTab { id, tab, epoch });
         }
-        self.net.out.send(&ToBrowser::WsConnect { id, url: url.clone(), protocols: protocols.to_vec(), initiator: initiator.cloned() });
+        self.net.out.send(&ToBrowser::WsConnect { id, url: url.clone(), protocols: protocols.to_vec(), initiator: client.clone() });
         let opened = {
             let deadline = std::time::Instant::now() + WS_OPEN_TIMEOUT;
             let mut state = lock(&socket.state);

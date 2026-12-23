@@ -255,7 +255,7 @@ fn remote_frame_placement_precedes_each_matching_raster() {
         fn read_file(&self, _: &Url) -> Result<Response, FetchError> {
             Err(FetchError::Other("unexpected file request".into()))
         }
-        fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> {
+        fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
             Err("unexpected WebSocket request".into())
         }
     }

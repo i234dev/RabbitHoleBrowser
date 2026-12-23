@@ -210,7 +210,7 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
     };
     let mut page = BenchPage::new(config, sink)?;
     let start = Instant::now();
-    let mut nav_sent = page.navigate(Request::get(url.clone()))?;
+    let mut nav_sent = page.navigate(Request::get(url.clone()).from_client(rabbithole_engine::net::Initiator::Browser))?;
     let mut first_frame_from_nav = None;
     // Scroll positions sent and when, to time the frame painted for each.
     let mut scrolls_sent: std::collections::VecDeque<(f32, Instant)> = Default::default();
@@ -468,7 +468,7 @@ fn legacy_run(url: Url, duration: Duration) -> Result<(), String> {
     let loader = engine.loader.clone();
     let start = Instant::now();
     // Fetching ran on a worker thread in the old design too.
-    let req = Request::get(url.clone());
+    let req = Request::get(url.clone()).from_client(rabbithole_engine::net::Initiator::Browser);
     let loaded = std::thread::spawn(move || loader.load_request(&req, vp)).join().map_err(|_| "loader panicked")?.map_err(|e| e.to_string())?;
     let Loaded::Page(loaded) = loaded else { return Err("not a page".into()) };
     let fetched = start.elapsed();

@@ -2,6 +2,7 @@
 //! is one-use and carries no authority to open a tab or start a download.
 //! Local frame redirects stop before the first foreign hop.
 
+use rabbithole_engine::net::Initiator;
 use super::{lock, policy::{NetPlan, Scope}, FetchError, Request, ToContent, Url};
 use crate::gui::ipc::embedding::{self, Embedding, Sender};
 use rabbithole_engine::{FeatureSet, ALL_FEATURES};
@@ -205,10 +206,10 @@ pub(super) fn clean_transport(plan: &mut NetPlan) -> Result<(), FetchError> {
 
 /// A WebSocket handshake has no CORS response check. Do not send an
 /// unrelated site's Origin, even on a connection without credentials.
-pub(super) fn socket_allowed(scope: &Scope, url: &Url, protocols: &[String], initiator: Option<&Url>) -> bool {
+pub(super) fn socket_allowed(scope: &Scope, url: &Url, protocols: &[String], client: &Initiator) -> bool {
     url.username.is_empty() && url.password.is_empty() && url.fragment.is_none() && !url.opaque_path
         && protocols.iter().all(|protocol| is_http_token(protocol))
-        && initiator.is_some_and(|origin| embedding::clean_url(origin) && scope.hosts(origin))
+        && client.creator().is_some_and(|origin| embedding::clean_url(origin) && scope.hosts(origin))
 }
 
 pub(super) struct Boundary {
@@ -253,8 +254,13 @@ impl Boundary {
             // A foreign, forged initiator must not turn a cross-site response
             // into a same-origin one for either CORS or ORB.
             let valid = |url: &Url| embedding::clean_url(url) && scope.hosts(url);
-            if !req.initiator.as_ref().or(req.referer.as_ref()).is_some_and(valid) {
-                req.initiator = scope.primary_url().or_else(|| Url::parse_absolute("about:blank"));
+            // An opaque client stays opaque; only its attribution changes.
+            if !req.client().creator().is_some_and(valid) {
+                let client = match (req.client(), scope.primary_url()) {
+                    (Initiator::Page(_), Some(primary)) => Initiator::of(&primary),
+                    (_, primary) => Initiator::Opaque(primary),
+                };
+                req.set_client(client);
             }
             if req.referer.as_ref().is_some_and(|url| !valid(url)) { req.referer = None; }
         }

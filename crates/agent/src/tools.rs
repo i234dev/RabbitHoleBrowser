@@ -592,7 +592,7 @@ fn open(agent: &mut Agent, a: &Value) -> Result<Out, String> {
             if let Some(p) = dialog_policy(a) {
                 agent.tabs[ti].dialog_policy = p;
             }
-            agent.navigate(ti, Request::get(parsed), true)?
+            agent.navigate(ti, Request::get(parsed).from_client(rabbithole_engine::net::Initiator::Browser), true)?
         }
     };
     let ti = agent.tab_index()?;
@@ -1775,7 +1775,7 @@ fn tabs(agent: &mut Agent, a: &Value) -> Result<Out, String> {
             match s(a, "url") {
                 Some(u) => {
                     let url = Url::parse(u).ok_or_else(|| format!("invalid URL: {u}"))?;
-                    let report = agent.navigate(ti, Request::get(url), true)?;
+                    let report = agent.navigate(ti, Request::get(url).from_client(rabbithole_engine::net::Initiator::Browser), true)?;
                     let id = agent.tabs[ti].id;
                     Ok(Out::text(format!("New tab t{id}\n{}{}", report, agent.snapshot_text(ti, SNAPSHOT_TOKENS, None, false, false)?)))
                 }
