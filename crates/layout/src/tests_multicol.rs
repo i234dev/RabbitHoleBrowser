@@ -1416,3 +1416,14 @@ fn the_cells_of_a_table_row_break_as_parallel_flows() {
         assert_eq!((pieces[0].y, pieces[0].h, pieces[1].y, pieces[1].h), (0.0, 70.0, 0.0, 30.0), "{id}");
     }
 }
+
+#[test]
+fn what_overflows_a_definite_height_does_not_move_what_follows() {
+    // The overflow is a parallel flow (CSS Fragmentation 3 §4): the next
+    // box starts where the short one ends, not after the pushed content.
+    let fx = Fx::new(r#"<div style="columns:2; width:100px; height:100px; column-gap:0; column-fill:auto">
+        <div style="height:70px"><div style="height:50px"></div><div style="height:80px; overflow:hidden"></div></div>
+        <div id=n style="height:20px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "n"), Rect::new(0.0, 70.0, 50.0, 20.0));
+}

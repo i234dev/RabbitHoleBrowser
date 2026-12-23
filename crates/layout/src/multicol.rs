@@ -364,6 +364,12 @@ fn children_within(c: &LayoutBox) -> bool {
     c.flex_order().is_none() && c.children.iter().all(|i| i.flow != Flow::InFlow || i.clamped || i.rect.bottom() <= c.rect.bottom() + EPS)
 }
 
+/// What overflows a block of definite height is a parallel flow: its
+/// breaks do not move what follows the box (CSS Fragmentation 3 §4).
+fn overflows_height(c: &LayoutBox) -> bool {
+    c.formatting == Formatting::Block && !c.style.height.is_auto() && !c.clips && !children_within(c)
+}
+
 /// A definite flex block size is not enlarged by interior breaks.
 /// Content that moves beyond it overflows independently.
 fn fixed_flex_box(parent: Formatting, direction: FlexDirection, child: &LayoutBox) -> bool {
@@ -865,7 +871,8 @@ impl Collector {
                     let avoid_before = before == BreakBetween::Avoid;
                     let here = self.evs.len() as u32;
                     if fragmentable(c) {
-                        self.container(c, forced, avoid_before, prev, fixed_flex_box(b.formatting, b.style.flex_direction, c));
+                        let fixed = fixed_flex_box(b.formatting, b.style.flex_direction, c) || overflows_height(c);
+                        self.container(c, forced, avoid_before, prev, fixed);
                     } else if let Some(rows) = c.column_rows() {
                         self.rows(c, &rows.rows, forced || rows.break_before, avoid_before, prev);
                     } else {
