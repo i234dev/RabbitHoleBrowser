@@ -279,6 +279,8 @@ pub struct RemoteFrame {
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
     pub origin_sandboxed: bool,
+    /// Sandboxed without `allow-popups`: the frame opens no tabs.
+    pub popups_disabled: bool,
     /// The frame elements from this one up to the owner's root, nearest
     /// first: the browser decides the permissions policy from them.
     pub containers: Vec<FrameContainer>,
@@ -953,6 +955,7 @@ impl Page {
                     frame_policy: remote.frame_policy.clone(),
                     rect, clip, anchor, interactive, warped, ancestors: ancestor_origins_of(self),
                     scripts_disabled: remote.scripts_disabled, forms_disabled: remote.forms_disabled, origin_sandboxed: remote.origin_sandboxed,
+                    popups_disabled: crate::frames::popups_sandboxed(self, frame.node),
                     containers: self.frame_containers(frame.node, outer),
                     fullscreen: self.doc.is_fullscreen(frame.node),
                 });

@@ -455,6 +455,19 @@ pub struct App {
     pub(crate) evict_on_full: bool,
 }
 
+/// May a document whose requests are `client`'s send the browser to `url`?
+/// The tab it is in does not count: a web frame of a local file or of one of
+/// the browser's pages is still the web.
+pub(crate) fn client_may_open(client: &Initiator, url: &Url) -> bool {
+    let local = *client == Initiator::Browser
+        || client.creator().is_some_and(|from| from.scheme == "file" || Initiator::is_browser_page(from));
+    local || match url.scheme.as_str() {
+        "file" | "rabbithole" => false,
+        "about" => url.is_blank_document() || url.path == "reader",
+        _ => true,
+    }
+}
+
 impl App {
     fn new(start_urls: Vec<String>, options: GuiOptions, profile: Profile, sink: Sink) -> App {
         let cookies = if options.private { Arc::new(Mutex::new(CookieJar::default())) } else { profile.load_cookies() };
@@ -2590,12 +2603,12 @@ impl App {
             }
         }
         let link = match &msg {
-            FromContent::Navigate { request, .. } => Some((&request.url, false)),
-            FromContent::OpenTab(request) => Some((&request.url, true)),
+            FromContent::Navigate { request, .. } => Some((&request.url, request.client(), false)),
+            FromContent::OpenTab(request) => Some((&request.url, request.client(), true)),
             _ => None,
         };
-        if let Some((url, new_tab)) = link {
-            if !self.accepts_page_link(idx, url, new_tab) {
+        if let Some((url, client, new_tab)) = link {
+            if !client_may_open(client, url) || !self.accepts_page_link(idx, url, new_tab) {
                 if url.scheme == "rabbithole" {
                     self.set_status(BLOCKED_ACTION);
                 }

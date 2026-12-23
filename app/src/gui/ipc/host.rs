@@ -1456,7 +1456,10 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             let scope = process.scope();
             match &mut msg {
                 FromContent::Navigate { request, .. } | FromContent::OpenTab(request) => {
-                    let mut rebuilt = lock(&entry.document).rebuild(request, &scope);
+                    let mut rebuilt = match &entry.embedded {
+                        Some(_) => lock(&entry.document).rebuild_frame(request, &scope),
+                        None => lock(&entry.document).rebuild(request, &scope),
+                    };
                     rebuilt.dest = rabbithole_engine::net::Destination::Document;
                     *request = rebuilt;
                 }
@@ -1484,6 +1487,10 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                     process.refuse("embedded navigation", "unapproved commit");
                     return false;
                 }
+            }
+            // A frame opens a tab only for input it was just sent, one each.
+            if entry.embedded.is_some() && matches!(msg, FromContent::OpenTab(_)) && !lock(&entry.document).take_tab_input() {
+                return true;
             }
             if let (None, FromContent::Committed { url, .. }) = (&entry.embedded, &msg) {
                 lock(&entry.policy).commit(url);
@@ -6064,6 +6071,50 @@ pub(crate) mod tests {
         let FromContent::OpenTab(request) = next() else { panic!("not a tab") };
         assert_eq!((request.method.as_str(), request.body.is_none()), ("GET", true));
         assert_eq!(*request.client(), Initiator::of(&u("http://127.0.0.1:1/")));
+    }
+
+    /// A frame's process opens a tab only for input just sent to it, one
+    /// each, as the frame's own document.
+    #[test]
+    fn what_a_frames_process_claims_of_a_new_tab_is_not_taken() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (sink, rx) = sink();
+        let params = crate::gui::ipc::embedding::Embedding {
+            name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
+            scripts_disabled: false, forms_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+        };
+        let entry = add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
+        let raw = Raw::new(end);
+        lock(&entry.document).committed_embedded(&u("http://127.0.0.1:1/frame"));
+        let forged = || {
+            let mut request = Request::get(u("http://127.0.0.1:1/next"));
+            request.set_client(Initiator::Browser);
+            request.referer = Some(u("https://parent.test/private"));
+            request.user_activation = true;
+            FromContent::OpenTab(request)
+        };
+        let press = || lock(&entry.document).sent(&ToContent::PointerDown { x: 1.0, y: 1.0, button: 0, mods: Default::default(), click_count: 1 });
+        let marker = || from_tab(&raw, FromContent::Dialog("seen".into()));
+        let tabs = || std::iter::from_fn(|| until(&rx, 10, |m| matches!(m, FromContent::OpenTab(_) | FromContent::Dialog(_))))
+            .take_while(|m| !matches!(m, FromContent::Dialog(_))).collect::<Vec<_>>();
+        // Without input, nothing.
+        from_tab(&raw, forged());
+        marker();
+        assert_eq!(tabs().len(), 0);
+        press();
+        from_tab(&raw, forged());
+        from_tab(&raw, forged());
+        marker();
+        let got = tabs();
+        assert_eq!(got.len(), 1);
+        let FromContent::OpenTab(request) = &got[0] else { panic!("not a tab") };
+        assert_eq!(*request.client(), Initiator::of(&u("http://127.0.0.1:1/")));
+        assert_eq!(request.referer, Some(u("http://127.0.0.1:1/frame")));
+        // So the browser refuses these whatever the frame says of itself.
+        for url in ["file:///etc/passwd", "rabbithole://settings", "about:history"] {
+            assert!(!crate::gui::client_may_open(request.client(), &u(url)), "{url}");
+        }
     }
 
     #[test]

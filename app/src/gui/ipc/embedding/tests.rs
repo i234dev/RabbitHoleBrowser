@@ -21,7 +21,7 @@ fn frame(id: u64) -> RemoteFrame {
         ancestors: vec![PARENT.into(), TOP.into()],
         scripts_disabled: true,
         forms_disabled: false,
-        origin_sandboxed: false,
+        origin_sandboxed: false, popups_disabled: false,
         frame_policy: Vec::new(),
         containers: Vec::new(),
         fullscreen: false,

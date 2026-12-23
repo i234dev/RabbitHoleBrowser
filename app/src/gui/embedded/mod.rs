@@ -617,14 +617,14 @@ impl Tree {
     /// Accept changes only from a live, committed owner. The inherited
     /// suffix of the ancestor chain is the browser's own record.
     fn snapshot(&mut self, app: &mut App, idx: usize, owner: Route, snapshot: Snapshot) {
-        let (url, inherited, scripts_disabled, forms_disabled) = if owner.tab & CHILD != 0 {
+        let (url, inherited, scripts_disabled, forms_disabled, popups_disabled) = if owner.tab & CHILD != 0 {
             let Some(pos) = self.position(owner) else { return };
             let node = &mut self.nodes[pos];
             let Some(document) = &mut node.document else { return };
             let Some(url) = &document.url else { return };
             if snapshot.revision <= document.revision { return; }
             document.revision = snapshot.revision;
-            (url.clone(), node.spec.ancestors.clone(), node.spec.scripts_disabled, node.spec.forms_disabled)
+            (url.clone(), node.spec.ancestors.clone(), node.spec.scripts_disabled, node.spec.forms_disabled, node.spec.popups_disabled)
         } else {
             let Some(url) = app.tabs[idx].current_url.clone() else { return };
             if !embedding::clean_url(&url) || snapshot.revision <= self.root_revision
@@ -633,7 +633,7 @@ impl Tree {
             }
             self.root_revision = snapshot.revision;
             if self.partition == 0 { self.partition = next_epoch(app); }
-            (url, Vec::new(), false, false)
+            (url, Vec::new(), false, false, false)
         };
         self.display.invalidate();
         for pos in 0..self.nodes.len() {
@@ -665,6 +665,7 @@ impl Tree {
             };
             frame.scripts_disabled |= scripts_disabled;
             frame.forms_disabled |= forms_disabled;
+            frame.popups_disabled |= popups_disabled;
             // A warped frame's clip is the bounding box of its transformed box: it is
             // bounded by the owner's area when composing, and pixels still need the marker.
             if !frame.warped { frame.clip = frame.clip.intersect(&frame.rect); }
@@ -673,7 +674,7 @@ impl Tree {
                 let spec = &mut self.nodes[pos].spec;
                 // A request, policy or owner change needs a fresh navigation.
                 if !frame.placement_only || spec.name != frame.name || spec.ancestors != frame.ancestors || spec.scripts_disabled != frame.scripts_disabled
-                    || spec.forms_disabled != frame.forms_disabled || spec.request.url != frame.request.url
+                    || spec.forms_disabled != frame.forms_disabled || spec.popups_disabled != frame.popups_disabled || spec.request.url != frame.request.url
                     || spec.request.method != frame.request.method || spec.frame_policy != frame.frame_policy {
                     self.stop(app, idx, pos);
                     continue;
@@ -1057,6 +1058,15 @@ impl Tree {
             FromContent::ScrollTo { x, y } => { doc.scroll_to(x, y); }
             FromContent::ScrollBy { dx, dy, .. } if active => self.scroll_by(app, pos, dx, dy),
             FromContent::Navigate { request, .. } => self.navigate(app, idx, pos, request),
+            // The host has rebuilt it from this frame's document and matched
+            // it with the user's input.
+            FromContent::OpenTab(request) => {
+                if self.nodes[pos].spec.popups_disabled || !crate::gui::client_may_open(request.client(), &request.url) {
+                    return;
+                }
+                app.open_link_tab(request);
+                app.toast_new_tab();
+            }
             FromContent::Crashed(_) => {
                 #[cfg(target_os = "android")]
                 log::info!("isolation embedded stopped tab={} epoch={}", sender.tab, sender.epoch);
@@ -1221,7 +1231,7 @@ impl Tree {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: false, anchor: RemoteAnchor::Document,
             rect, clip: rect, interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false, containers: Vec::new(), fullscreen: false,
+            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false,
         };
         let document = Document {
             handle, url: Some(url.clone()), view: ViewSize::new(300, 200, 1.0), scroll: (0.0, 0.0), frame: None,
@@ -1476,7 +1486,7 @@ mod tests {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url)), placement_only: true, anchor, rect, clip: rect,
             interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false, containers: Vec::new(), fullscreen: false,
+            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false,
         };
         Node { owner, spec, delegation: Default::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
     }

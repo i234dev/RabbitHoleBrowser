@@ -1278,7 +1278,7 @@ mod tests {
             ancestors: vec!["https://parent.test:8443".into()],
             scripts_disabled: false,
             forms_disabled: false,
-            origin_sandboxed: false,
+            origin_sandboxed: false, popups_disabled: false,
             frame_policy: Vec::new(),
             containers: Vec::new(),
             fullscreen: false,

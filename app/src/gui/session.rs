@@ -1426,6 +1426,8 @@ mod initiator_tests {
 mod frame_link_tests {
     use super::*;
     use crate::gui::content::KeyInput;
+    use crate::gui::ipc::host::tests::TestHost;
+    use crate::gui::ipc::host::ProcessModel;
     use std::io::{Read, Write};
 
     type Seen = Arc<Mutex<Vec<String>>>;
@@ -1455,6 +1457,7 @@ mod frame_link_tests {
                         "/set" => (String::new(), "Set-Cookie: s=1; SameSite=Strict; Path=/\r\nSet-Cookie: l=1; SameSite=Lax; Path=/\r\n"),
                         "/top" => (frame("", &format!("http://localhost:{port}/child")), ""),
                         "/sandboxed" => (frame("sandbox='allow-scripts allow-same-origin'", &format!("http://localhost:{port}/child")), ""),
+                        "/popups" => (frame("sandbox='allow-scripts allow-same-origin allow-popups'", &format!("http://localhost:{port}/child")), ""),
                         "/child" => (child(port), ""),
                         "/onload" => (frame("", &format!("http://localhost:{port}/opens")), ""),
                         "/opens" => (format!("<script>setTimeout(function(){{window.open('http://127.0.0.1:{port}/timer','_blank')}},100)</script>"), ""),
@@ -1563,23 +1566,23 @@ mod frame_link_tests {
         got
     }
 
-    fn compare() {
+    fn compare(processes: bool) {
         let (port, seen) = serve();
         let mut s = Session::new(None, false).unwrap();
         assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/set\nwait-load 20")), 0);
         let mut differ = Vec::new();
         for &case in CASES {
             // Enter does not follow a link in a same-process frame yet.
-            if case.ends_with("enter") { continue; }
+            if !processes && case.ends_with("enter") { continue; }
             let top = outcome(&mut s, &seen, port, &format!("localhost:{port}/child"), case);
             let framed = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/top"), case);
-            eprintln!("LINK top    {top}\nLINK framed {framed}");
+            eprintln!("LINK processes={processes} top    {top}\nLINK processes={processes} framed {framed}");
             // A frame's own navigation is not a top-level one. `window.open` in
             // the top page goes through the window host (the new tab is shown
             // and has an opener); a frame has none, so only the load counts.
             let same = |line: &str| if case == "window-open" { line.split(" new=").next().unwrap_or_default().replace("active=1", "active=0") } else { line.to_string() };
             if same(&top) != same(&framed) && case != "enter" { differ.push(format!("top {top}\nframe {framed}")); }
-            let opens = !matches!(case, "javascript" | "file" | "enter");
+            let opens = !matches!(case, "about-history" | "javascript" | "file" | "enter");
             assert_eq!(framed.contains("tabs=2"), opens, "{framed}");
         }
         assert!(differ.is_empty(), "{}", differ.join("\n"));
@@ -1588,10 +1591,34 @@ mod frame_link_tests {
 
     #[test]
     fn a_frames_link_opens_what_the_same_link_opens_in_the_page() {
-        compare();
+        compare(false);
     }
 
-    /// A web frame of a local file is still the web.
+    #[test]
+    fn a_link_in_another_processs_frame_opens_what_the_same_link_opens_in_the_page() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        compare(true);
+    }
+
+    /// A tab needs input to the frame, and a sandbox without `allow-popups`
+    /// keeps it shut.
+    #[test]
+    fn a_frame_in_another_process_opens_no_tab_by_itself_or_against_its_sandbox() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/onload\nwait-load 20\nwait 3\nexpect-tabs 1")), 0);
+        for case in ["blank", "ctrl", "window-open"] {
+            let got = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/sandboxed"), case);
+            assert!(got.contains("tabs=1"), "{got}");
+            let got = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/popups"), case);
+            assert!(got.contains("tabs=2"), "{got}");
+        }
+        s.finish();
+    }
+
+    /// In thread mode: with renderer processes a local file does not load a
+    /// web frame.
     #[test]
     fn a_web_frame_of_a_local_file_opens_no_local_file() {
         let (port, seen) = serve();
@@ -1602,7 +1629,7 @@ mod frame_link_tests {
         let mut s = Session::new(None, false).unwrap();
         let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
         assert_eq!(s.run_script(&format!("open {file}\nwait-load 20\nwait 2")), 0);
-        for (row, mods) in [(0, Modifiers::default()), (1, ctrl), (2, Modifiers::default())] {
+        for (row, mods) in [(0, Modifiers::default()), (1, ctrl), (2, Modifiers::default()), (3, Modifiers::default())] {
             click(&mut s, row, 0, mods);
             assert_eq!(s.app.tabs.len(), 1, "row {row}: {:?}", s.app.tabs.last().and_then(|t| t.current_url.as_ref()));
         }
@@ -1611,5 +1638,21 @@ mod frame_link_tests {
         assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
         s.finish();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What `window.open` does with no gesture today (top page and frame).
+    #[test]
+    fn report_window_open_without_a_gesture() {
+        let (port, _seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        for page in [format!("localhost:{port}/opens"), format!("127.0.0.1:{port}/onload")] {
+            assert_eq!(s.run_script(&format!("open http://{page}\nwait-load 20\nwait 3")), 0);
+            eprintln!("NOGESTURE {page} tabs={}", s.app.tabs.len());
+            while s.app.tabs.len() > 1 {
+                s.app.activate_tab(s.app.tabs.len() - 1);
+                s.run_script("close-tab");
+            }
+        }
+        s.finish();
     }
 }
