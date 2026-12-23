@@ -2814,10 +2814,12 @@ impl<'a> Layouter<'a> {
             && (crate::intrinsic::size_containment_applies(style) || style.display == rabbithole_style::Display::Inline && b.kind == BoxKind::Image);
         if contained {
             let both = style.contain_size || style.container_size;
-            if both || !style.writing_mode.is_vertical() {
+            // The box's inline axis is this layout space's x axis.
+            let inline_x = style.writing_mode.is_vertical() == style.layout_transposed && !style.inline_size_is_height;
+            if both || inline_x {
                 iw = self.contain_intrinsic(b, style, true).unwrap_or(0.0);
             }
-            if both || style.writing_mode.is_vertical() {
+            if both || !inline_x {
                 ih = self.contain_intrinsic(b, style, false).unwrap_or(0.0);
             }
         }
@@ -4480,8 +4482,12 @@ fn bounds(b: &LayoutBox) -> (f32, f32) {
     let mut r = b.rect.right();
     let mut btm = b.rect.bottom();
     let (clip_x, clip_y) = b.overflow_clip_axes();
-    if (clip_x && clip_y) || b.wm_transform.is_some() {
+    if b.wm_transform.is_some() || clip_x && clip_y && (b.no_abs_below || b.style.establishes_abs_containing_block()) {
         return (r, btm);
+    }
+    if clip_x && clip_y {
+        let (er, eb) = escaping_bounds(b);
+        return (r.max(er), btm.max(eb));
     }
     for line in &b.lines {
         for f in &line.fragments {
@@ -4493,6 +4499,13 @@ fn bounds(b: &LayoutBox) -> (f32, f32) {
         let (cr, cb) = bounds(c);
         if !clip_x { r = r.max(cr); }
         if !clip_y { btm = btm.max(cb); }
+    }
+    // Absolutely positioned descendants whose containing block is above a
+    // clipping box are neither clipped nor scrolled by it.
+    if (clip_x || clip_y) && !b.no_abs_below && !b.style.establishes_abs_containing_block() {
+        let (er, eb) = escaping_bounds(b);
+        r = r.max(er);
+        btm = btm.max(eb);
     }
     (r, btm)
 }
@@ -4531,6 +4544,24 @@ fn document_extent(b: &LayoutBox) -> Option<[f32; 4]> {
         if clip_x { (e[0], e[2]) = (e[0].max(b.rect.x), e[2].min(b.rect.right())); }
         if clip_y { (e[1], e[3]) = (e[1].max(b.rect.y), e[3].min(b.rect.bottom())); }
         add(&mut out, e);
+    }
+    out
+}
+
+/// The [`bounds`] of the absolutely positioned boxes under `b` that its
+/// boxes do not contain.
+fn escaping_bounds(b: &LayoutBox) -> (f32, f32) {
+    let mut out = (0.0f32, 0.0f32);
+    for c in &b.children {
+        let (r, btm) = if c.flow == Flow::Absolute {
+            if c.style.position == Position::Fixed { continue; }
+            bounds(c)
+        } else if c.no_abs_below || c.style.establishes_abs_containing_block() {
+            continue;
+        } else {
+            escaping_bounds(c)
+        };
+        out = (out.0.max(r), out.1.max(btm));
     }
     out
 }
