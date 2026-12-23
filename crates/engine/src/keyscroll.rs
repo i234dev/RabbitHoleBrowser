@@ -198,7 +198,7 @@ impl Engine {
         // The viewport.
         let vp = page.viewport;
         let offset = page.scroll_animations.iter().find(|a| a.target.node().is_none()).map_or(page.page_scroll, |a| a.to);
-        let (max_x, max_y) = ((page.content_width() - vp.width).max(0.0), (page.content_height() - vp.height).max(0.0));
+        let (max_x, max_y) = page.viewport_scroll_end();
         let to = if vertical { (offset.0, step.target(offset.1, max_y, vp.height)) } else { (step.target(offset.0, max_x, vp.width), offset.1) };
         if (to.0 - offset.0).abs() < 0.5 && (to.1 - offset.1).abs() < 0.5 {
             return (false, ScriptOutcome::default());

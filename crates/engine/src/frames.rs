@@ -3124,10 +3124,9 @@ impl Engine {
         let scrolled = if self.scroll_at(child, cx + sx, cy + sy, dx, dy) {
             true
         } else {
-            let max_x = (child.content_width() - child.viewport.width).max(0.0);
-            let max_y = (child.content_height() - child.viewport.height).max(0.0);
-            let nx = (sx + dx).clamp(0.0, max_x);
-            let ny = (sy + dy).clamp(0.0, max_y);
+            let (end_x, end_y) = child.viewport_scroll_end();
+            let nx = rabbithole_layout::tree::clamp_scroll(sx + dx, end_x);
+            let ny = rabbithole_layout::tree::clamp_scroll(sy + dy, end_y);
             if (nx, ny) != (sx, sy) {
                 self.set_page_scroll(child, nx, ny);
                 true

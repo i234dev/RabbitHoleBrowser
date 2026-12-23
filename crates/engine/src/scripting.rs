@@ -5,6 +5,7 @@ use crate::frames::FrameNavigation;
 use crate::{Engine, Loader, Page, ScriptSource, Viewport};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::Rect;
+use rabbithole_layout::tree::clamp_scroll;
 use rabbithole_net::{Initiator, FetchError, ReferrerPolicy, Request, Response, Url};
 use rabbithole_script::{DispatchResult, EventDetail, EventInit, HostEnv, ScriptHost};
 use rabbithole_style::ComputedStyle;
@@ -1723,7 +1724,8 @@ impl HostEnv for EngineEnv<'_> {
     fn document_scroll_size(&mut self) -> Option<(f32, f32)> {
         self.ensure_layout();
         let vp = self.page.viewport;
-        Some((self.page.content_width().max(vp.width), self.page.content_height().max(vp.height)))
+        let width = self.page.content_width().max(vp.width) + self.page.layout.scroll_left;
+        Some((width, self.page.content_height().max(vp.height)))
     }
     fn viewport(&self) -> (f32, f32) {
         (self.page.viewport.width, self.page.viewport.height)
@@ -1772,11 +1774,9 @@ impl HostEnv for EngineEnv<'_> {
         // Instant: scripts see the new position right away (clamped to the
         // scrollable area); the embedder follows `scroll_to`.
         self.ensure_layout();
-        let vp = self.page.viewport;
-        let max_x = (self.page.content_width() - vp.width).max(0.0);
-        let max_y = (self.page.content_height() - vp.height).max(0.0);
+        let (end_x, end_y) = self.page.viewport_scroll_end();
         let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
-        let (x, y) = (finite(x).clamp(0.0, max_x), finite(y).clamp(0.0, max_y));
+        let (x, y) = (clamp_scroll(finite(x), end_x), clamp_scroll(finite(y), end_y));
         let from = self.page.scroll_by.then_some(self.page.page_scroll);
         let (x, y) = self.engine.snap_position(self.page, None, (x, y), from);
         if self.engine.script_viewport_scroll(self.page, (x, y), from.is_some()) {

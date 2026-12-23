@@ -342,7 +342,7 @@ impl crate::Engine {
         let (port, origin, offset, max, axes, scan_root) = match node {
             None => {
                 let vp = page.viewport;
-                let max = ((page.content_width() - vp.width).max(0.0), (page.content_height() - vp.height).max(0.0));
+                let max = page.viewport_scroll_end();
                 ((vp.width, vp.height), (0.0, 0.0), (0.0, 0.0), max, Default::default(), rabbithole_dom::Document::ROOT)
             }
             Some(n) => {

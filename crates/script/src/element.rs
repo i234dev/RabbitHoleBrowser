@@ -1848,7 +1848,7 @@ fn e_scroll_top_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
         if is_document_scroller(n) {
             with_env(|env| {
                 let (x, _) = env.scroll();
-                env.set_scroll(x, v.max(0.0) as f32);
+                env.set_scroll(x, v as f32);
             });
         } else {
             set_element_scroll(realm, &this, n, None, Some(v * f64::from(element_zoom(n))));
@@ -1877,7 +1877,7 @@ fn e_scroll_left_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
         if is_document_scroller(n) {
             with_env(|env| {
                 let (_, y) = env.scroll();
-                env.set_scroll(v.max(0.0) as f32, y);
+                env.set_scroll(v as f32, y);
             });
         } else {
             set_element_scroll(realm, &this, n, Some(v * f64::from(element_zoom(n))), None);
@@ -2047,8 +2047,13 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
         let (sx, sy) = env.scroll();
         let style = root.and_then(|id| env.computed_style(id));
         let (lo_x, lo_y, hi_x, hi_y) = viewing_region(style.as_deref(), sx, sy, vw, vh);
-        let nx = aligned(sx, lo_x, hi_x, t.x - ml, t.x + t.w + mr, inline, false).max(0.0);
-        let ny = aligned(sy, lo_y, hi_y, t.y - mt, t.y + t.h + mb, block, false).max(0.0);
+        // A vertical root's block axis is x (mirrored in `vertical-rl`).
+        let mode = style.as_deref().map(|s| s.writing_mode).filter(|m| m.is_vertical());
+        let (bx, by) = if mode.is_some() { (block, inline) } else { (inline, block) };
+        let flip_x = mode == Some(rabbithole_style::WritingMode::VerticalRl);
+        // (The embedder clamps to the scroll range.)
+        let nx = aligned(sx, lo_x, hi_x, t.x - ml, t.x + t.w + mr, bx, flip_x);
+        let ny = aligned(sy, lo_y, hi_y, t.y - mt, t.y + t.h + mb, by, false);
         if !only_if_needed || (nx, ny) != (sx, sy) {
             env.set_scroll(nx, ny);
         }

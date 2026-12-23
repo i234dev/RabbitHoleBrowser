@@ -988,7 +988,7 @@ fn win_scroll_to(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
             let (cx, cy) = env.scroll();
             let nx = x.map(|v| v as f32).unwrap_or(cx);
             let ny = y.map(|v| v as f32).unwrap_or(cy);
-            env.set_scroll(nx.max(0.0), ny.max(0.0));
+            env.set_scroll(nx, ny);
         })
     });
     Ok(Value::Undefined)
@@ -1000,7 +1000,7 @@ fn win_scroll_by(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
         with_env(|env| {
             let (cx, cy) = env.scroll();
             env.set_scroll_relative(true);
-            env.set_scroll((cx + x.unwrap_or(0.0) as f32).max(0.0), (cy + y.unwrap_or(0.0) as f32).max(0.0));
+            env.set_scroll(cx + x.unwrap_or(0.0) as f32, cy + y.unwrap_or(0.0) as f32);
             env.set_scroll_relative(false);
         })
     });

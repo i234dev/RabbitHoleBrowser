@@ -4975,6 +4975,14 @@ impl Page {
         self.layout.width
     }
 
+    /// The far end of the viewport's scroll range on each axis; the origin
+    /// is 0. Negative on x when the document overflows to the left
+    /// (`vertical-rl` roots). Clamp with `clamp_scroll`.
+    pub fn viewport_scroll_end(&self) -> (f32, f32) {
+        let x = if self.layout.scroll_left > 0.0 { -self.layout.scroll_left } else { (self.content_width() - self.viewport.width).max(0.0) };
+        (x, (self.content_height() - self.viewport.height).max(0.0))
+    }
+
     /// Element at document coordinates (with the current page scroll, so
     /// fixed boxes are found where they are painted).
     pub fn node_at(&self, x: f32, y: f32) -> Option<NodeId> {

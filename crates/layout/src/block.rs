@@ -888,15 +888,31 @@ impl<'a> Layouter<'a> {
         if self.ctx.styles.any_motion_path { crate::motion::apply(&root, Rect::new(0.0, 0.0, vp_w, vp_h)); }
         let (max_r, max_b) = bounds(&root);
         doc_h = doc_h.max(max_b);
+        let (mut doc_w, mut scroll_left) = (vp_w.max(max_r.min(100_000.0)), 0.0);
+        // A vertical root is one transposed box to `bounds`: measure its
+        // contents (CSS Overflow 3 §2: the viewport scrolls the root's
+        // overflow, from the origin its writing mode sets).
+        if let Some([left, _, right, bottom]) = root.wm_transform.and_then(|_| document_extent(&root)) {
+            // (A clockwise turn: `vertical-rl` and `sideways-rl`.)
+            if root.wm_kind == crate::tree::WmKind::Cw {
+                // Overflow past the right edge is before the origin.
+                scroll_left = (-left).clamp(0.0, 100_000.0);
+                doc_w = vp_w;
+            } else {
+                doc_w = vp_w.max(right.min(100_000.0));
+            }
+            doc_h = doc_h.max(bottom.min(100_000.0));
+        }
         if debug {
             let fresh = crate::incremental::BUILD_STATS.with(|c| c.replace(0));
             eprintln!("[layout] build {:?} ({fresh} fresh elements), block layout {:?}, abs+relative+bounds {:?}", t_build, t_layout - t_build, t0.elapsed() - t_layout);
         }
         LayoutTree {
             root,
-            width: vp_w.max(max_r.min(100_000.0)),
+            width: doc_w,
             height: doc_h,
             viewport: (vp_w, vp_h),
+            scroll_left,
             uses_counters,
             resolved_anchor_styles: Default::default(),
             applied_fallbacks: Default::default(),
@@ -4457,6 +4473,44 @@ fn bounds(b: &LayoutBox) -> (f32, f32) {
         if !clip_y { btm = btm.max(cb); }
     }
     (r, btm)
+}
+
+/// The `[left, top, right, bottom]` of everything in `b` that the document
+/// can scroll to, in the coordinates `b` lives in: unlike [`bounds`], on all
+/// four sides and through vertical writing mode wrappers.
+fn document_extent(b: &LayoutBox) -> Option<[f32; 4]> {
+    fn add(to: &mut Option<[f32; 4]>, e: [f32; 4]) {
+        *to = Some(to.map_or(e, |t| [t[0].min(e[0]), t[1].min(e[1]), t[2].max(e[2]), t[3].max(e[3])]));
+    }
+    fn of_rect(r: Rect) -> Option<[f32; 4]> {
+        (r.w > 0.0 || r.h > 0.0).then(|| [r.x, r.y, r.right(), r.bottom()])
+    }
+    if b.is_top_layer_root() || b.fixed && b.flow == Flow::Absolute {
+        return None;
+    }
+    let mut out = of_rect(b.rect);
+    let (clip_x, clip_y) = b.overflow_clip_axes();
+    if clip_x && clip_y {
+        return out;
+    }
+    let mut inner = None;
+    for r in b.lines.iter().flat_map(|l| &l.fragments).filter_map(|f| of_rect(f.rect)) {
+        add(&mut inner, r);
+    }
+    for e in b.children.iter().filter_map(document_extent) {
+        add(&mut inner, e);
+    }
+    if let Some(mut e) = inner {
+        // (A wrapper's children are in its transposed space.)
+        if let Some(m) = b.wm_transform {
+            let r = rabbithole_gfx::path::transform_rect_bounds(&m, Rect::new(e[0], e[1], e[2] - e[0], e[3] - e[1]));
+            e = [r.x, r.y, r.right(), r.bottom()];
+        }
+        if clip_x { (e[0], e[2]) = (e[0].max(b.rect.x), e[2].min(b.rect.right())); }
+        if clip_y { (e[1], e[3]) = (e[1].max(b.rect.y), e[3].min(b.rect.bottom())); }
+        add(&mut out, e);
+    }
+    out
 }
 
 /// The sizing keyword at the root of a `calc-size()` basis (through

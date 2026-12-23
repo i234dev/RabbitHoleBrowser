@@ -1546,6 +1546,10 @@ pub struct LayoutTree {
     pub height: f32,
     /// Viewport size used for layout (for fixed boxes and sticky).
     pub viewport: (f32, f32),
+    /// How far the document's scrollable overflow reaches left of the
+    /// initial containing block: the page scrolls to negative offsets when
+    /// the root's block axis runs right to left (`vertical-rl`).
+    pub scroll_left: f32,
     /// Box construction used CSS counters or quotes (document-order
     /// state), so boxes cannot be rebuilt piecemeal.
     pub(crate) uses_counters: bool,
@@ -1567,6 +1571,7 @@ impl LayoutTree {
             width: 0.0,
             height: 0.0,
             viewport: (0.0, 0.0),
+            scroll_left: 0.0,
             uses_counters: true,
             resolved_anchor_styles: Default::default(),
             applied_fallbacks: Default::default(),
