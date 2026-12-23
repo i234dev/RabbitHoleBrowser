@@ -40,6 +40,16 @@ fn inline_size_containment_applies_to_replaced_elements_in_every_writing_mode() 
 }
 
 #[test]
+fn content_visibility_animates_as_visible_next_to_hidden() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t');\
+        const at = (from, to, ms) => { const a = t.animate({contentVisibility: [from, to]}, {duration: 100, fill: 'both'}); a.pause(); a.currentTime = ms;\
+          const v = getComputedStyle(t).contentVisibility; a.cancel(); return v; };\
+        [at('visible', 'hidden', 90), at('visible', 'hidden', 100), at('hidden', 'visible', 10), at('hidden', 'hidden', 50), at('auto', 'visible', 30), at('auto', 'hidden', 90)].join()";
+    assert_eq!(eval(&e, &mut page, js), "visible,hidden,visible,hidden,auto,auto");
+}
+
+#[test]
 fn style_containment_scopes_the_quote_depth() {
     let (e, mut page) = load(
         "<!doctype html><style>div { quotes: 'A' 'Z' '1' '9'; font: 20px/1 monospace; width: max-content } div::before, span::before { content: open-quote } div::after { content: close-quote } span { contain: style }</style>\

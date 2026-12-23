@@ -468,7 +468,7 @@ discrete_props![
     "initial-letter", "math-shift", "math-style", "mask-type", "print-color-adjust", "ruby-align", "scroll-snap-align",
     "scroll-snap-stop", "scroll-snap-type", "scrollbar-gutter", "scrollbar-width", "shape-rendering", "text-box-edge",
     "text-box-trim", "text-decoration-skip", "text-group-align", "text-rendering", "text-spacing-trim", "touch-action",
-    "view-transition-class", "view-transition-name", "view-transition-group",
+    "view-transition-class", "view-transition-name", "view-transition-group", "content-visibility",
 ];
 
 const FONT_DISCRETE: &[&str] = &["font-family", "font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-language-override"];
@@ -526,9 +526,10 @@ struct DiscreteValue {
     name: &'static str,
     css: String,
     style: Rc<ComputedStyle>,
-    /// `display`: `none` against another value flips at any progress
-    /// strictly between 0 and 1 (CSS Display 3 animation type).
-    display: bool,
+    /// The value that hides the element (`display: none`,
+    /// `content-visibility: hidden`): against another value it flips at any
+    /// progress strictly between 0 and 1 (CSS Display 4, CSS Contain 2).
+    hiding: Option<&'static str>,
 }
 
 impl PartialEq for DiscreteValue {
@@ -1488,7 +1489,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
             }
             None => vec![s.background_layers.first().map_or((Length::Percent(0.0), Length::Percent(0.0)), |l| l.position)],
         }),
-        Discrete(name) => Val::Discrete(DiscreteValue { name, css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()), display: name == "display" }),
+        Discrete(name) => Val::Discrete(DiscreteValue { name, css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()), hiding: match name { "display" => Some("none"), "content-visibility" => Some("hidden"), _ => None } }),
     }
 }
 
@@ -3226,7 +3227,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
                 Some(css) => {
                     let mut style = (*x.style).clone();
                     style.rare_mut().set_more(|m| m.font_palette = Some(Rc::from(css.as_str())));
-                    Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style), display: false })
+                    Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style), hiding: None })
                 }
                 None => discrete(),
             }
@@ -3271,13 +3272,13 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
                 Val::V(*y, *yc)
             }
         }
-        (Val::Discrete(x), Val::Discrete(y)) if x.display && y.display && (x.css == "none") != (y.css == "none") => {
-            // The value other than `none` shows for 0 < t < 1.
+        (Val::Discrete(x), Val::Discrete(y)) if x.hiding.is_some() && x.hiding == y.hiding && (Some(x.css.as_str()) == x.hiding) != (Some(y.css.as_str()) == y.hiding) => {
+            // The value other than the hiding one shows for 0 < t < 1.
             if t <= 0.0 {
                 a.clone()
             } else if t >= 1.0 {
                 b.clone()
-            } else if x.css == "none" {
+            } else if Some(x.css.as_str()) == x.hiding {
                 b.clone()
             } else {
                 a.clone()
