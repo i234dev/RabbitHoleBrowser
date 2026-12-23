@@ -133,6 +133,26 @@ fn a_control_with_a_percentage_size_is_compressible_as_a_flex_item() {
 }
 
 #[test]
+fn an_inline_svg_has_the_natural_size_of_its_attributes_not_of_its_raster() {
+    let html = "<!doctype html><style>body { margin: 0 } div { width: max-content } svg { display: block; height: auto }</style>\
+        <div><svg width=40 viewBox='0 0 4 1'></svg></div><div><svg height=100 viewBox='0 0 100 100'></svg></div>\
+        <div><svg viewBox='0 0 4 1'></svg></div>";
+    assert_eq!(offsets(html, "div", "Width"), "40 100 0");
+    assert_eq!(offsets(html, "div", "Height"), "10 100 0");
+}
+
+#[test]
+fn a_zero_width_or_height_is_a_natural_dimension_of_an_svg_image() {
+    let svg = |attrs: &str| format!("data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 {attrs}></svg>");
+    let html = format!(
+        "<!doctype html><style>body {{ margin: 0 }} img {{ display: block }}</style><img src='{}'><img src='{}'><img src='{}'>",
+        svg("width=%22100%22 height=%220%22"), svg("width=%22100%22 height=%220%22 viewBox=%220 0 1 1%22"), svg("width=%220%22 height=%22100%22"),
+    );
+    assert_eq!(offsets(&html, "img", "Width"), "100 100 0");
+    assert_eq!(offsets(&html, "img", "Height"), "0 100 100");
+}
+
+#[test]
 fn an_orthogonal_control_with_a_percentage_height_is_compressible() {
     let html = "<!doctype html><div style='display: flex; flex-direction: column; height: 300px; width: 40px'>\
         <div style='flex: 0 0 200px'></div>\

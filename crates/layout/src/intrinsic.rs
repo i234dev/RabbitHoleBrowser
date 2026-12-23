@@ -236,12 +236,17 @@ impl<'a> Layouter<'a> {
         } else if b.kind == BoxKind::Image {
             let pct = style.height.has_percent() || style.max_height.has_percent() || style.min_height.has_percent();
             reads_outer |= pct;
+            // A ratio without any natural or specified size contributes
+            // nothing (CSS Sizing 3 §5.2.1).
+            let sizeless = b.ratio_only && style.width.is_auto() && style.height.is_auto() && forced_h.is_none()
+                && !(style.contain_size || style.container_size || style.contain_inline_size || style.container_inline);
             let (w, _) = match forced_h {
                 // A stretched image's width follows its ratio.
                 Some(h) if style.width.is_auto() => match crate::flex::item_ratio(b) {
                     Some(r) => (h * r, h),
                     None => self.replaced_size(b, None, None, pb),
                 },
+                _ if sizeless => (0.0, 0.0),
                 _ => self.replaced_size(b, None, if pct { outer_h } else { None }, pb),
             };
             // A percentage width makes a replaced element compressible: no

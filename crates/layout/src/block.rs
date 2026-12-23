@@ -2748,7 +2748,20 @@ impl<'a> Layouter<'a> {
         // (`zoom` scales the natural size, and the size attributes.)
         let zoom = style.effective_zoom;
         let attr_size = (b.attr_size.0.map(|v| v * zoom), b.attr_size.1.map(|v| v * zoom));
-        let natural = b.image.as_ref().filter(|i| !i.broken).map(|img| {
+        // An inline `<svg>` has the natural dimensions of its attributes and
+        // `viewBox`: the pixel size of its raster says nothing about them.
+        let inline_svg = b.node.filter(|_| b.image.is_some()).filter(|&n| self.ctx.doc.tag(n) == Some("svg") && self.ctx.doc.svg_root() != Some(n));
+        // (The ratio of both attributes, else the `viewBox` one.)
+        let svg_ratio = inline_svg.and_then(|n| {
+            if let Some((w, h)) = attr_size.0.zip(attr_size.1) {
+                return (w > 0.0 && h > 0.0).then(|| w / h);
+            }
+            let view = self.ctx.doc.attr(n, "viewBox").or_else(|| self.ctx.doc.attr(n, "viewbox"))?;
+            let mut it = view.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|p| !p.is_empty()).skip(2).map(|p| p.parse::<f32>().ok());
+            let (w, h) = (it.next()??, it.next()??);
+            (w > 0.0 && h > 0.0).then(|| w / h)
+        });
+        let natural = b.image.as_ref().filter(|i| !i.broken && inline_svg.is_none()).map(|img| {
             let n = img.natural_size();
             let (w, h) = crate::background::object_view_box(style, n).map_or(n, |v| (v.w, v.h));
             (w * zoom, h * zoom)
@@ -2762,6 +2775,14 @@ impl<'a> Layouter<'a> {
             (0.0, 0.0)
         };
         let (mut iw, mut ih) = natural.unwrap_or((attr_size.0.unwrap_or(fallback.0), attr_size.1.unwrap_or(fallback.1)));
+        if inline_svg.is_some() {
+            (iw, ih) = match (attr_size.0, attr_size.1, svg_ratio) {
+                (Some(w), Some(h), _) => (w, h),
+                (Some(w), None, r) => (w, r.map_or(150.0 * zoom, |r| w / r)),
+                (None, Some(h), r) => (r.map_or(300.0 * zoom, |r| h * r), h),
+                (None, None, r) => (300.0 * zoom, r.map_or(150.0 * zoom, |r| 300.0 * zoom / r)),
+            };
+        }
         // Size containment (CSS Sizing 4 §6): the natural size of the
         // contained axes is `contain-intrinsic-size` (0 for `none`), with
         // no natural aspect ratio.
@@ -2783,7 +2804,7 @@ impl<'a> Layouter<'a> {
         // (A `<video>` without media has the same 300x150 fallback size.)
         let frame = contained || b.node.is_some_and(|n| matches!(self.ctx.doc.tag(n), Some("iframe" | "frame")) || (b.image.is_none() && self.ctx.doc.tag(n) == Some("video")));
         let ratio_size = if frame || b.image.as_ref().is_some_and(|i| i.no_ratio) { (0.0, 0.0) } else { natural.unwrap_or((attr_size.0.unwrap_or(0.0), attr_size.1.unwrap_or(0.0))) };
-        let natural_ratio = if ratio_size.0 > 0.0 && ratio_size.1 > 0.0 { Some(ratio_size.0 / ratio_size.1) } else { None };
+        let natural_ratio = if inline_svg.is_some() && !frame { svg_ratio } else if ratio_size.0 > 0.0 && ratio_size.1 > 0.0 { Some(ratio_size.0 / ratio_size.1) } else { None };
         let css_ratio = style.aspect_ratio();
         // `auto <ratio>` prefers the natural ratio.
         let ratio = if style.aspect_ratio_auto { natural_ratio.or(css_ratio) } else { css_ratio.or(natural_ratio) };

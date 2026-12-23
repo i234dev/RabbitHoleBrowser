@@ -4045,6 +4045,18 @@ fn decode_image(bytes: &[u8], content_type: &str, path: &str, fragment: Option<&
         }
         let mut img = SVG_FONTS.with(|fonts| tree.rasterize(fonts, pw, ph)).with_natural_size(w.round().max(1.0) as u32, h.round().max(1.0) as u32);
         let (iw, ih, viewbox) = tree.intrinsic_size();
+        // A zero `width` or `height` is a natural dimension of zero; a
+        // zero height follows the width through the `viewBox` ratio.
+        let zero = tree.zero_size();
+        if zero.0 || zero.1 {
+            let nw = if zero.0 { 0.0 } else { img.natural_width as f32 };
+            let nh = match viewbox.filter(|v| v.w > 0.0 && v.h > 0.0) {
+                _ if !zero.1 => img.natural_height as f32,
+                Some(v) if !zero.0 => nw * v.h / v.w,
+                _ => 0.0,
+            };
+            (img.natural_width, img.natural_height) = (nw.round() as u32, nh.round() as u32);
+        }
         img.no_ratio = viewbox.is_none() && !(iw.is_some() && ih.is_some());
         // Natural dimensions (CSS Images 3 §4.1 / SVG 2 §8.2): each of
         // width and height when given in absolute units; the ratio from
