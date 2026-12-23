@@ -113,7 +113,7 @@
     if (!controller) return;
     let reason = new DOMException('Fetch aborted', 'AbortError');
     try {
-      const record = JSON.parse(encoded);
+      const record = cloneCodec.decodeRecord(encoded);
       const decoded = record.kind === 'exception' ? new DOMException(record.message, record.name) : cloneCodec.deserialize(record.value);
       if (decoded !== undefined) reason = decoded;
     } catch (_) {}
@@ -236,7 +236,7 @@
   // A message from a client (source kind 'client') or another service worker.
   N.registerProto('__sw_message', function (text, kind, id) {
     let m;
-    try { m = JSON.parse(text); } catch (_) { return; }
+    try { m = cloneCodec.decodeRecord(text); } catch (_) { return; }
     if (m.t === 'port') { api.portMessage(m, kind, id); return; }
     const source = kind === 'client' ? (clientById(id) || null) : api.worker(id);
     let data, type = 'message', ports = [];

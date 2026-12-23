@@ -730,6 +730,7 @@ impl NetworkBroker for RemoteNetworkBroker {
             content_length: head.content_length,
             kind: head.kind,
             url_list: head.url_list,
+            opaque: head.opaque,
             raw_head: None,
             body: Box::new(RemoteBody { net: self.net.clone(), id, stream, current: Vec::new(), pos: 0, unacked: 0 }),
             abort,

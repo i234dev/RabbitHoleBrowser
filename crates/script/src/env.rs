@@ -305,6 +305,16 @@ pub trait HostEnv {
     fn scroll_preview(&mut self, _on: bool) {}
     /// Synchronous resource fetch (same cookie jar / caches as the page).
     fn fetch(&mut self, req: Request) -> Result<Response, String>;
+    /// [`Self::fetch`] as the environment that made this one: HTML has the
+    /// static imports of a worker's own module script fetched for the
+    /// document or worker creating it, whatever the worker's origin.
+    fn fetch_as_creator(&mut self, req: Request) -> Result<Response, String> {
+        self.fetch(req)
+    }
+    /// [`Self::fetch_background`], as [`Self::fetch_as_creator`].
+    fn fetch_background_as_creator(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
+        self.fetch_background(req)
+    }
     /// Start a fetch on a background thread; the result arrives on the
     /// returned channel. `None` (the default) means "not supported": the
     /// caller falls back to the synchronous `fetch`.

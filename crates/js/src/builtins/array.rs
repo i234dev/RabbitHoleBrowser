@@ -355,6 +355,23 @@ fn simple_dense(realm: &Realm, id: ObjectId) -> bool {
     }
 }
 
+/// For hosts: replaces `delete_count` elements at `start` of a plain dense
+/// array with `items`. Nothing of the array or its prototype is looked up
+/// (there is no ArraySpeciesCreate). False, with nothing changed, for any
+/// other object or range.
+pub fn splice_dense(realm: &mut Realm, id: ObjectId, start: usize, delete_count: usize, items: &[Value]) -> bool {
+    if !simple_dense(realm, id) {
+        return false;
+    }
+    let ObjectKind::Array { elements, length } = &mut realm.obj_mut(id).kind else { return false };
+    if start > elements.len() || delete_count > elements.len() - start {
+        return false;
+    }
+    elements.splice(start..start + delete_count, items.iter().cloned());
+    *length = elements.len() as u32;
+    true
+}
+
 /// A present dense element of an array (no key string needed).
 #[inline]
 fn dense_get(realm: &Realm, id: ObjectId, i: usize) -> Option<Value> {
