@@ -1016,11 +1016,14 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
     // Post-connection steps in tree order: scripts run and frames are set
     // up one after the other, so a script sees the frames inserted before
     // it (not those after it) with a content window.
-    enum Step { Script(NodeId), Frame(NodeId) }
+    enum Step { Script(NodeId), Frame(NodeId), Canvas(NodeId) }
     let mut steps = Vec::new();
+    let canvas_inserted;
     {
         let st = state();
         let st = st.borrow();
+        // (Registered by canvas.js: without it no canvas was drawn.)
+        canvas_inserted = st.protos.get("__canvas_inserted").copied();
         with_env(|env| {
             let doc = env.doc();
             for n in inserted {
@@ -1029,6 +1032,8 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
                         steps.push(Step::Script(d));
                     } else if matches!(doc.tag(d), Some("iframe" | "frame")) {
                         steps.push(Step::Frame(d));
+                    } else if canvas_inserted.is_some() && doc.tag(d) == Some("canvas") {
+                        steps.push(Step::Canvas(d));
                     }
                 }
             }
@@ -1056,6 +1061,13 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
                 connect_initial_blank_frame(realm, f);
             }
             Step::Script(sc) => run_script_element(realm, NodeRef::main(sc)),
+            // What was drawn while it was detached is shown from now on.
+            Step::Canvas(c) => {
+                if let Some(f) = canvas_inserted {
+                    let canvas = wrap(realm, NodeRef::main(c));
+                    realm.call(Value::Object(f), Value::Undefined, &[canvas])?;
+                }
+            }
         }
     }
     Ok(())
