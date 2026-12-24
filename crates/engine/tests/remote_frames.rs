@@ -2089,7 +2089,7 @@ fn assert_placed(page: &mut Page, forward: Map, dpr: f32, what: &str) {
             let (x, y) = (ox + m.offset.0 + i, oy + m.offset.1 + j);
             let d = cv.data[y as usize * w as usize + x as usize];
             let (k, t) = matte_at(m, x - ox, y - oy);
-            let partial = t[0] > 0 && !(k == [0; 3] && t[0] >= 250) && { 
+            let partial = t[0] > 0 && !(k == [0; 3] && t[0] >= 250) && {
                 // Within a pixel of the frame's box edge.
                 let p = at(a, (x - ox) as f32 + 0.5, (y - oy) as f32 + 0.5);
                 p.0 < 2.0 * dpr || p.1 < 2.0 * dpr || p.0 > 198.0 * dpr || p.1 > 98.0 * dpr
