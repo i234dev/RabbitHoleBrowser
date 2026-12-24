@@ -1229,6 +1229,11 @@ pub(crate) fn take_body_for_reply(realm: &mut Realm, this: &Value, keep_body: bo
     Ok((b.bytes.clone(), FetchReplyBody::Buffered))
 }
 
+/// Whether the body of `response` is in the native object.
+pub(crate) fn has_native_body(realm: &Realm, response: ObjectId) -> bool {
+    realm.host_data::<BodyData>(response).is_some_and(|body| body.present)
+}
+
 pub(crate) fn has_fetch_body(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     fetch_body_flag(realm, args, |body| body.present)
 }

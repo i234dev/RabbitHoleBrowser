@@ -446,7 +446,7 @@ fn take_events(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
 }
 pub(crate) fn install_natives(realm: &mut Realm, n: rabbithole_js::ObjectId) {
     realm.define_method(n, "cancelFetch", 2, crate::fetch::cancel_fetch);
-    realm.define_method(n, "swFetchResponse", 2, fetch_response);
+    realm.define_method(n, "swFetchResponse", 3, fetch_response);
     realm.define_method(n, "swFetchFailed", 1, fetch_failed);
     realm.define_method(n, "swRequestSignal", 2, request_signal);
     realm.define_method(n, "swFetchFallback", 1, fetch_fallback);
@@ -675,6 +675,7 @@ fn fetch_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
     if redirected && request.redirect != rabbithole_net::RedirectMode::Follow {
         return Err(realm.throw_type_error("A redirected response cannot answer a request whose redirect mode is not follow"));
     }
+    let made_here = url.is_empty();
     // A response the worker made itself has no URL: the request's is used.
     let url = if url.is_empty() { request.url.clone() } else { Url::parse_absolute(&url).ok_or_else(|| realm.throw_type_error("Invalid response URL"))? };
     headers.retain(|(name, _)| !matches!(name.to_ascii_lowercase().as_str(), "set-cookie" | "set-cookie2"));
@@ -687,7 +688,13 @@ fn fetch_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
             rabbithole_net::RedirectMode::Follow => {}
         }
     }
-    let (body, reply_body) = crate::fetch::take_body_for_reply(realm, &Value::Object(o), !matches!(ty.as_str(), "opaque" | "opaqueredirect"))?;
+    let keep_body = !matches!(ty.as_str(), "opaque" | "opaqueredirect");
+    let (mut body, reply_body) = crate::fetch::take_body_for_reply(realm, &Value::Object(o), keep_body)?;
+    // The bytes of a body over the worker's own stream.
+    let own = arg(args, 2);
+    if keep_body && made_here && !own.is_undefined() && !crate::fetch::has_native_body(realm, o) {
+        body = crate::fetch::buffer_source_bytes(realm, &own, "Failed to read the response body")?;
+    }
     let content_type = headers.iter().find(|(k, _)| k == "content-type").map(|(_,v)| v.clone()).unwrap_or_default();
     let (content_type, charset) = rabbithole_net::parse_content_type(&content_type);
     let opaque_url = crate::fetch::opaque_response_url(realm, o);
