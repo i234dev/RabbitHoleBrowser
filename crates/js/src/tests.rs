@@ -1654,6 +1654,38 @@ fn memory_limit_termination_is_not_counted_as_watchdog_abort() {
     assert_eq!(realm.watchdog_abort_count(), 0);
 }
 
+/// Another thread ends a script that never ends by itself, whatever it
+/// catches; the next one runs once the request is withdrawn, and other
+/// threads are not concerned.
+#[test]
+fn a_stop_from_another_thread_ends_endless_scripts() {
+    use std::time::{Duration, Instant};
+    let stop = crate::StopSignal::default();
+    let (ready, is_ready) = std::sync::mpsc::channel();
+    let signal = stop.clone();
+    let scripts = std::thread::spawn(move || {
+        signal.install();
+        let mut realm = crate::Realm::new();
+        for endless in ["for (;;) {}", "for (;;) { try { for (;;) {} } catch (e) {} }", "/(a+)+$/.test('a'.repeat(60) + 'b')"] {
+            ready.send(()).unwrap();
+            let start = Instant::now();
+            assert!(realm.eval(endless, "t.js").is_err() || endless.starts_with('/'), "{endless}");
+            assert!(start.elapsed() >= Duration::from_millis(150), "the grace is kept: {endless}");
+            assert!(realm.eval("for (let i = 0; i < 1000000; i++) {}", "t.js").is_err(), "a later script is stopped too");
+            crate::StopSignal::clear_here();
+            realm.set_deadline(None);
+            assert!(realm.eval("{ let n = 0; for (let i = 0; i < 1000000; i++) n++; n }", "t.js").is_ok(), "{endless}");
+        }
+    });
+    let mut other = crate::Realm::new();
+    for _ in 0..3 {
+        is_ready.recv_timeout(Duration::from_secs(20)).expect("the script before was not stopped");
+        stop.stop_after(Duration::from_millis(200));
+        assert!(other.eval("for (let i = 0; i < 1000000; i++) {}", "t.js").is_ok());
+    }
+    scripts.join().unwrap();
+}
+
 fn host_work(_realm: &mut crate::Realm, _this: crate::Value, args: &[crate::Value]) -> crate::JsResult<crate::Value> {
     // Host work done for a script (like a forced layout): excluded.
     let ms = args.first().and_then(|v| v.as_number()).unwrap_or(0.0);

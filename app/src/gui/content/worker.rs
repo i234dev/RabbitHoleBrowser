@@ -1579,7 +1579,10 @@ impl Worker {
             }
             ToContent::Shutdown => {
                 // Closing the tab unloads its document: pagehide/unload
-                // handlers and fetchLater() requests get their turn.
+                // handlers and fetchLater() requests get their turn. The
+                // script that was running may have been stopped for it.
+                rabbithole_js::StopSignal::clear_here();
+                let _cap = rabbithole_js::realm::WallDeadlineGuard::new(Instant::now() + super::CLOSE_GRACE);
                 if let Some(page) = self.page.as_mut().filter(|page| page.has_scripts()) {
                     self.engine.unload_page(page);
                 }
