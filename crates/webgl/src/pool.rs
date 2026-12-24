@@ -4,8 +4,10 @@
 //! created and destroyed dozens of threads per second on a page that draws
 //! every animation frame. The pool creates its workers once, on first use,
 //! and keeps them parked between draws.
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// One call of `run_parallel`: the closure every participant runs.
 struct Scope {
@@ -43,6 +45,15 @@ struct Queue {
 /// are busy, so that draws of several contexts (tabs, web workers) do not wait
 /// for each other.
 const MAX_WORKERS: usize = 32;
+
+rabbithole_tls::thread_local! {
+    static WAITED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// How long the calling thread has slept so far while workers did its draws.
+pub fn waited() -> Duration {
+    WAITED.with(Cell::get)
+}
 
 static POOL: OnceLock<Pool> = OnceLock::new();
 
@@ -105,6 +116,7 @@ fn participate(pool: &Pool, scope: &Scope) {
 ///
 /// The caller does not help: it is a tab's thread, whose CPU time is what limits a
 /// script, and a thread that never sleeps is not moved to a faster core on phones.
+/// Its sleep is on record in [`waited`].
 pub(crate) fn run_parallel(threads: usize, f: &(dyn Fn() + Sync)) {
     if threads <= 1 {
         f();
@@ -137,6 +149,7 @@ pub(crate) fn run_parallel(threads: usize, f: &(dyn Fn() + Sync)) {
         }
     }
     pool.wake.notify_all();
+    let asleep = Instant::now();
     // A participant returns when the work is all taken: later ones find the scope
     // closed and do nothing.
     let mut st = scope.state.lock().unwrap();
@@ -153,6 +166,7 @@ pub(crate) fn run_parallel(threads: usize, f: &(dyn Fn() + Sync)) {
     }
     let panic = st.panic.take();
     drop(st);
+    WAITED.with(|w| w.set(w.get() + asleep.elapsed()));
     if let Some(p) = panic {
         std::panic::resume_unwind(p);
     }
@@ -163,7 +177,6 @@ mod shared_pool_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     /// Draws of other contexts hold every worker they asked for: a new draw
     /// still gets its own, and past the cap its caller does the work.

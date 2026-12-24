@@ -1,6 +1,7 @@
 //! The task watchdog counts the CPU time of the tab thread. That thread
 //! sleeps while the raster workers shade a parallel draw, so drawing costs a
-//! script almost nothing; a script that never ends is still stopped.
+//! script almost nothing (a small share of the wait); a script that never ends
+//! is still stopped.
 //!
 //! The budgets are a fraction of the time the same draws take on the machine
 //! running the test.
@@ -116,6 +117,29 @@ fn parallel_draws_do_not_use_up_the_task_budget() {
     assert!(!page.timed_out(), "{:?}", page.env.errors());
     page.host.realm().set_task_budget(Some(Duration::from_secs(30)));
     assert_eq!(page.eval("log.join() + ' ' + pixel()"), "done 200");
+}
+
+/// The other way round: a task whose own work is next to nothing is stopped
+/// once it has waited for the workers as long as a task may.
+#[test]
+fn a_task_that_only_waits_for_the_workers_is_stopped_at_the_limit() {
+    if !measurable() {
+        return;
+    }
+    let mut page = Page::new("");
+    let (draws, _) = page.draws_lasting(Duration::from_millis(800));
+    let before = rabbithole_webgl::waited();
+    let all = format!("for (let i = 0; i < {draws}; i++) paint(10); log.push('done');");
+    page.task(&all);
+    let waited = rabbithole_webgl::waited() - before;
+    assert!(waited > Duration::from_millis(100), "the draws were not parallel: {waited:?}");
+    page.host.realm().set_wait_limit(waited / 3);
+    page.task(&all);
+    assert!(page.timed_out(), "{draws} draws, waited {waited:?}");
+    page.env.logs.clear();
+    page.host.realm().set_wait_limit(waited * 20);
+    page.task(&all);
+    assert!(!page.timed_out(), "{:?}", page.env.errors());
 }
 
 #[test]
