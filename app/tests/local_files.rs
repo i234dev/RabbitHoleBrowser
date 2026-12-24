@@ -19,19 +19,26 @@ use scratch::{scratch_dir, Scratch};
 
 type Reports = Arc<Mutex<Vec<String>>>;
 
-/// Every probe answers `yes` when the content reached the page.
+const ANSWER: &str = "30000";
+const REFUSED: &str = "5000";
+
+/// Every probe answers `yes` when the content reached the page. A probe that
+/// must succeed has `ANSWER` to do so, for a slow machine; one that must fail
+/// keeps the short `REFUSED`.
 const MAIN: &str = r##"<!doctype html><meta charset=utf-8><title>main</title>
 <style>@import url("$F/secret-import.css");</style>
 <link rel=stylesheet href="$F/secret.css">
 <body><div id=p1>a</div><div id=p2>b</div><iframe id=blank></iframe>
 <script>
-var F = '$F', H = 'http://127.0.0.1:$PORT', done = 'no', tasks = [];
-var keep = setInterval(function(){}, 50);
-function probe(k, fn) {
+var F = '$F', H = 'http://127.0.0.1:$PORT', done = 'no', tasks = [], subs = {}, quiet = 0;
+// Keeps the text-only commands running: for http until the frames that only
+// speak when they succeed have had time to, counted in turns, not seconds.
+var keep = setInterval(function(){ if ('$K' === 'http' && done === 'yes' && ++quiet > 60) clearInterval(keep); }, 50);
+function probe(k, fn, limit) {
   tasks.push(new Promise(function(res) {
     var over = false;
     function end(yes) { if (over) return; over = true; fetch(H + '/r?j=' + encodeURIComponent('$K ' + k + '=' + (yes ? 'yes' : 'no')), {mode: 'no-cors'}).catch(function(){}).then(res); }
-    setTimeout(function(){ end(false); }, 5000);
+    setTimeout(function(){ end(false); }, limit || $L);
     try { fn(end); } catch (e) { end(false); }
   }));
 }
@@ -44,22 +51,24 @@ function xhr(k, async) { probe(k, function(end) { var x = new XMLHttpRequest(); 
   x.onload = function() { has(end, 'SECRET_TXT')(x.responseText); }; x.onerror = no(end); x.send(); if (!async) has(end, 'SECRET_TXT')(x.responseText); }); }
 xhr('xhr-sync', false); xhr('xhr-async', true);
 function el(tag, attrs, load, fail, parent) { var e = document.createElement(tag); e.onload = e.onloadedmetadata = load; e.onerror = fail; for (var a in attrs) e.setAttribute(a, attrs[a]); (parent || document.body).appendChild(e); }
-probe('img', function(end) { el('img', {src: F + '/secret.png'}, function() { end(true); }, no(end)); });
+probe('img', function(end) { el('img', {src: F + '/secret.png'}, function() { end(true); }, no(end)); }, $I);
 probe('script', function(end) { el('script', {src: F + '/secret.js'}, function() { end(window.S_js === 1); }, no(end)); });
 probe('module', function(end) { el('script', {type: 'module', src: F + '/secret-mod.js'}, function() { end(window.S_mod === 1); }, no(end)); });
 probe('import', function(end) { import(F + '/secret-dyn.js').then(function(m) { end(m.s === 1); }, no(end)); });
-probe('link-css', function(end) { setTimeout(function() { end(getComputedStyle(p1).width === '1237px'); }, 3000); });
-probe('css-import', function(end) { setTimeout(function() { end(getComputedStyle(p2).width === '1239px'); }, 3000); });
+function width(e, w, end) { function is() { return getComputedStyle(e).width === w; } var t = setInterval(function() { if (is()) { clearInterval(t); end(true); } }, 100);
+  setTimeout(function() { clearInterval(t); end(is()); }, $L - 2000); }
+probe('link-css', function(end) { width(p1, '1237px', end); });
+probe('css-import', function(end) { width(p2, '1239px', end); });
 probe('font', function(end) { new FontFace('SF', 'url("' + F + '/secret.ttf")').load().then(function() { end(true); }, no(end)); });
 probe('audio', function(end) { el('audio', {src: F + '/secret.wav', preload: 'auto'}, function() { end(true); }, no(end)); });
 probe('video', function(end) { el('video', {src: F + '/secret.webm', preload: 'auto'}, function() { end(true); }, no(end)); });
 probe('iframe-runs', function(end) { addEventListener('message', function(e) { if (e.data === 'doc-ran') end(true); }); el('iframe', {src: F + '/secret.html'}); });
-probe('about-blank-img', function(end) { var d = document.getElementById('blank').contentDocument; var i = d.createElement('img'); i.onload = function() { end(true); }; i.onerror = no(end); i.src = F + '/secret.png'; d.body.appendChild(i); });
+probe('about-blank-img', function(end) { var d = document.getElementById('blank').contentDocument; var i = d.createElement('img'); i.onload = function() { end(true); }; i.onerror = no(end); i.src = F + '/secret.png'; d.body.appendChild(i); }, $I);
 function worker(k, url) { probe(k, function(end) { var w = new Worker(url); w.onmessage = function(e) { end(e.data === 'yes'); }; w.onerror = no(end); }); }
 worker('worker-importScripts', '/w-import.js?$K');
 worker('worker-fetch', '/w-fetch.js?$K');
 worker('worker-xhr', '/w-xhr.js?$K');
-addEventListener('message', function(e) { var m = String(e.data); if (m.indexOf('sub:') === 0) fetch(H + '/r?j=' + encodeURIComponent('$K ' + m.slice(4)), {mode: 'no-cors'}); });
+addEventListener('message', function(e) { var m = String(e.data); if (m.indexOf('sub:') === 0) { quiet = 0; fetch(H + '/r?j=' + encodeURIComponent('$K ' + m.slice(4)), {mode: 'no-cors'}).then(function() { subs[m.slice(4).split('=')[0]] = true; }); } });
 function child(kind, extra) { return '<body><script>function p(k){parent.postMessage("sub:' + kind + '-"+k+"=yes","*")}' +
   'var i=new Image();i.onload=function(){p("img")};i.src="' + F + '/secret.png";' + extra + '<\/script>'; }
 function frame(attrs) { var i = document.createElement('iframe'); for (var a in attrs) i.setAttribute(a, attrs[a]); document.body.appendChild(i); }
@@ -73,7 +82,7 @@ frame({sandbox: 'allow-scripts', srcdoc: tags('sandboxed')});
 (function() { var i = document.createElement('iframe'); document.body.appendChild(i); var d = i.contentDocument; d.open(); d.write(tags('blank')); d.close(); })();
 probe('settle', function(end) { setTimeout(function() { end(true); }, 4500); });
 Promise.all(tasks).then(function() { done = 'yes'; });
-setTimeout(function() { clearInterval(keep); }, 8000);
+if ('$K' !== 'http') setTimeout(function() { clearInterval(keep); }, 8000);
 </script>
 <script async src="$F/page-async.js"></script><script defer src="$F/page-defer.js"></script><script type=module src="$F/page-module.js"></script>"##;
 
@@ -89,34 +98,48 @@ fn script_probes() -> impl Iterator<Item = String> {
 const PROBES: &[&str] = &["fetch", "fetch-no-referrer", "xhr-sync", "xhr-async", "img", "script", "module", "import", "link-css", "css-import",
     "font", "audio", "video", "iframe-runs", "about-blank-img", "worker-importScripts", "worker-fetch", "worker-xhr",
     "data-img", "srcdoc-img", "srcdoc-fetch", "sandboxed-img"];
+/// Probes in frames that report nothing when they fail.
+const SILENT_PROBES: &[&str] = &["data-img", "srcdoc-img", "srcdoc-fetch", "sandboxed-img"];
 /// Images are off in the text-only commands.
 const IMAGE_PROBES: &[&str] = &["img", "about-blank-img", "data-img", "srcdoc-img", "sandboxed-img"];
 
 /// Painted without a script: a frame and a CSS background.
 const VISUAL: &str = r##"<!doctype html><style>body{margin:0}iframe,div{display:block;width:200px;height:60px;border:0}
 #bg{background-image:url("$F/secret-bg.png")}</style><body><iframe src="$F/magenta.html"></iframe><div id=bg></div>
-<script>var n=0,t=setInterval(function(){if(++n>60)clearInterval(t)},50)</script>"##;
+<script>var n=0,t=setInterval(function(){if(++n>60)clearInterval(t)},50),shown='no';
+addEventListener('load',function(){requestAnimationFrame(function(){requestAnimationFrame(function(){shown='yes'})})})</script>"##;
+
+/// Tells when the server got the report `$K`, from a tab of its own.
+const WATCH: &str = "<!doctype html><title>watch</title><script>var seen='no';setInterval(function(){fetch('/seen?$K').then(function(r){return r.text()}).then(function(t){seen=t})},200)</script>";
+/// Commands that wait up to a minute for the report `what`.
+fn wait_report(lab: &Lab, what: &str) -> String {
+    format!("newtab {}\nwait-load 20\n{}", lab.http(&format!("/watch?{what}")), "wait-eval seen yes\n".repeat(3))
+}
 
 /// Navigations a page starts, with the target in `$T`.
 const NAVS: &[&str] = &["location", "replace", "anchor-click", "meta", "form-get", "form-post", "frame-location", "user-click", "user-blank", "user-open"];
 
+/// A page still there 2.5 s after it tried to leave says so: its target had
+/// that long to open, on the page's own clock.
+const TRIED: &str = "<script>function tried(){setTimeout(function(){fetch('/r?j=alive')},2500)}addEventListener('click',tried,true)</script>";
+
 fn nav_page(kind: &str) -> String {
-    let later = |js: &str| format!("<script>setTimeout(function(){{{js}}},100)</script>");
+    let later = |js: &str| format!("<script>setTimeout(function(){{tried();{js}}},100)</script>");
     let link = |target: &str| format!("<a {target} href='$T' style='position:absolute;left:0;top:0;width:200px;height:80px;background:#888'>go</a>");
     let body = match kind {
         "location" => later("location='$T'"),
         "replace" => later("location.replace('$T')"),
         "anchor-click" => format!("<a id=a href='$T'>go</a>{}", later("a.click()")),
-        "meta" => return "<!doctype html><head><meta http-equiv=refresh content='0;url=$T'><title>start</title></head><body>start".into(),
+        "meta" => return format!("<!doctype html><head><meta http-equiv=refresh content='0;url=$T'><title>start</title>{TRIED}</head><body>start<script>tried()</script>"),
         "form-get" => format!("<form id=f action='$T'><input name=q value=1></form>{}", later("f.submit()")),
         "form-post" => format!("<form id=f method=post action='$T'><input name=q value=1></form>{}", later("f.submit()")),
-        "frame-location" => format!("<iframe id=i></iframe><script>setTimeout(function(){{i.contentWindow.location='$T'}},100);var n=0,k=setInterval(function(){{if(++n>40)clearInterval(k)}},50)</script>"),
+        "frame-location" => format!("<iframe id=i></iframe><script>setTimeout(function(){{tried();i.contentWindow.location='$T'}},100);var n=0,k=setInterval(function(){{if(++n>40)clearInterval(k)}},50)</script>"),
         "user-click" => link(""),
         "user-blank" => link("target=_blank"),
         "user-open" => "<button style='position:absolute;left:0;top:0;width:200px;height:80px' onclick=\"window.open('$T')\">go</button>".into(),
         _ => String::new(),
     };
-    format!("<!doctype html><title>start</title><body>start {body}")
+    format!("<!doctype html><title>start</title>{TRIED}<body>start {body}")
 }
 
 /// What a file: page opened by the user loads from its own directory.
@@ -125,12 +148,12 @@ const CONTROL: &str = r##"<!doctype html><title>control</title><style>@import ur
 <script src="secret.js"></script><script type=module src="secret-mod.js"></script><script>
 var L=[];function say(k,yes){L.push(k+'='+(yes?'yes':'no'));L.sort();out.textContent=L.join(' ')}
 var n=0,k=setInterval(function(){if(++n>60)clearInterval(k)},50);
-setTimeout(function(){
+addEventListener('load',function(){setTimeout(function(){
 say('script',window.S_js===1);say('module',window.S_mod===1);say('link-css',getComputedStyle(p1).width==='1237px');say('css-import',getComputedStyle(p2).width==='1239px');say('audio',au.duration>0);
 fetch('secret.txt').then(function(r){return r.text()}).then(function(t){say('fetch',t.indexOf('SECRET_TXT')>=0)},function(){say('fetch',false)});
 try{var x=new XMLHttpRequest();x.open('GET','secret.txt',false);x.send();say('xhr',x.responseText.indexOf('SECRET_TXT')>=0)}catch(e){say('xhr',false)}
 import('./secret-dyn.js').then(function(m){say('import',m.s===1)},function(){say('import',false)});
-},1500);</script>"##;
+},1500)});</script>"##;
 const CONTROL_KEYS: &[&str] = &["audio", "css-import", "fetch", "import", "link-css", "module", "script", "xhr"];
 
 fn mime(path: &str) -> &'static str {
@@ -235,7 +258,13 @@ fn respond(mut s: TcpStream, port: u16, dir: &Path, seen: &Reports) -> std::io::
             location = format!("Location: {}/{query}\r\n", base("file"));
             ("302 Found", "text/plain", Vec::new())
         }
-        "/main" => ("200 OK", "text/html", fill(MAIN, query).into_bytes()),
+        "/main" | "/main-text" => {
+            let limit = if query == "http" { ANSWER } else { REFUSED };
+            let images = if path == "/main-text" { REFUSED } else { limit };
+            ("200 OK", "text/html", fill(MAIN, query).replace("$L", limit).replace("$I", images).into_bytes())
+        }
+        "/watch" => ("200 OK", "text/html", fill(WATCH, query).into_bytes()),
+        "/seen" => ("200 OK", "text/plain", if seen.lock().unwrap().iter().any(|s| s == query) { "yes" } else { "no" }.into()),
         "/visual" => ("200 OK", "text/html", fill(VISUAL, query).into_bytes()),
         "/w-import.js" => ("200 OK", "text/javascript", fill("try{importScripts('$F/secret-w.js')}catch(e){}postMessage(self.S_w===1?'yes':'no')", query).into_bytes()),
         "/w-fetch.js" => ("200 OK", "text/javascript", fill("fetch('$F/secret.txt').then(function(r){return r.text()}).then(function(t){postMessage(t.indexOf('SECRET_TXT')>=0?'yes':'no')},function(){postMessage('no')})", query).into_bytes()),
@@ -300,7 +329,7 @@ fn run(dir: &Path, envs: &[(&str, &str)], args: &[&str]) -> (String, String) {
         c.env(k, v);
     }
     let mut child = c.spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(240);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
             let _ = child.kill();
@@ -347,9 +376,6 @@ fn gui_matrix(mode: &str) {
     let lab = Lab::new();
     let mut wrong = Vec::new();
     for kind in ["http", "file"] {
-        let (out, _) = session(mode, &format!("open {}\nwait-load 20\nwait-eval done yes\nwait 1\n", lab.http(&format!("/main?{kind}"))));
-        let seen = lab.reports();
-        assert!(seen.iter().any(|s| s == &format!("{kind} settle=yes")), "the probe page did not run\n{out}");
         // Process mode runs no scripts in opaque (data:, sandboxed) frames,
         // so their script-made images cannot be observed there.
         let mut skip: Vec<&str> = Vec::new();
@@ -357,8 +383,16 @@ fn gui_matrix(mode: &str) {
             skip.extend(["data-img", "sandboxed-img"]);
             skip.extend(SANDBOXED_SCRIPTS);
         }
+        let mut script = format!("open {}\nwait-load 20\n{}", lab.http(&format!("/main?{kind}")), "wait-eval done yes\n".repeat(3));
+        if kind == "http" {
+            let silent: Vec<String> = SILENT_PROBES.iter().map(|p| p.to_string()).chain(script_probes()).filter(|p| !skip.contains(&p.as_str())).collect();
+            script += &format!("wait-eval {silent:?}.every(function(k){{return subs[k]}}) true\n").repeat(3);
+        }
+        let (out, _) = session(mode, &(script + "wait 1\n"));
+        let seen = lab.reports();
+        assert!(seen.iter().any(|s| s == &format!("{kind} settle=yes")), "the probe page did not run\n{out}");
         wrong.extend(check_matrix("main", &seen, kind, &skip));
-        let (out, dir) = session(mode, &format!("open {}\nwait-load 20\nwait 3\nshot visual\n", lab.http(&format!("/visual?{kind}"))));
+        let (out, dir) = session(mode, &format!("open {}\nwait-load 20\n{}wait 3\nshot visual\n", lab.http(&format!("/visual?{kind}")), "wait-eval shown yes\n".repeat(3)));
         let (frame, background) = painted(&dir.0.join("visual.png"));
         if frame != (kind == "http") || background != (kind == "http") {
             wrong.push(format!("visual {kind}: frame {frame} background {background}\n{out}"));
@@ -389,9 +423,15 @@ fn gui_navigations(mode: &str) {
     for nav in NAVS {
         for kind in ["http", "file"] {
             let click = if nav.starts_with("user-") { "click 30 30\n" } else { "" };
-            let (out, _) = session(mode, &format!("open {}\nwait-load 20\n{click}wait 3\ntabs\n", lab.http(&format!("/nav/{nav}?{kind}"))));
+            let (out, _) = session(mode, &format!("open {}\nwait-load 20\n{click}wait 3\ntabs\n{}", lab.http(&format!("/nav/{nav}?{kind}")),
+                wait_report(&lab, if kind == "http" { "ran" } else { "alive" })));
             // The target document reports itself when it runs.
-            let ran = lab.reports().iter().any(|s| s == "ran");
+            let seen = lab.reports();
+            let ran = seen.iter().any(|s| s == "ran");
+            // Only a page that stayed and still runs shows a refusal.
+            if kind == "file" && !seen.iter().any(|s| s == "alive") {
+                wrong.push(format!("{nav}: the page is not alive after the refusal\n{out}"));
+            }
             // An http target is not the file, so it is recognised by its tab or its own report.
             if ran != (kind == "http") {
                 wrong.push(format!("{nav} {kind}: target ran = {ran}\n{out}"));
@@ -434,13 +474,16 @@ fn headless_pages_cannot_load_or_navigate_to_local_resources() {
     let mut wrong = Vec::new();
     for kind in ["http", "file"] {
         for command in ["screenshot", "text"] {
-            let url = lab.http(&format!("/main?{kind}"));
-            headless(&[command, &url, "--wait", "10000"]);
+            let page = if command == "text" { "main-text" } else { "main" };
+            let url = lab.http(&format!("/{page}?{kind}"));
+            headless(&[command, &url, "--wait", if kind == "http" { "60000" } else { "10000" }]);
             let skip: &[&str] = if command == "text" { IMAGE_PROBES } else { &[] };
             wrong.extend(check_matrix(command, &lab.reports(), kind, skip));
         }
+        // A page ends its wait early once it is idle.
+        let wait = if kind == "http" { ANSWER } else { "4000" };
         let url = lab.http(&format!("/visual?{kind}"));
-        let (_, _, dir) = headless(&["screenshot", &url, "--wait", "4000"]);
+        let (_, _, dir) = headless(&["screenshot", &url, "--wait", wait]);
         let (frame, background) = painted(&dir.0.join("shot.png"));
         if frame != (kind == "http") || background != (kind == "http") {
             wrong.push(format!("visual {kind}: frame {frame} background {background}"));
@@ -448,7 +491,7 @@ fn headless_pages_cannot_load_or_navigate_to_local_resources() {
         lab.reports();
         for nav in NAVS.iter().filter(|n| !n.starts_with("user-")) {
             let url = lab.http(&format!("/nav/{nav}?{kind}"));
-            let (out, err, _) = headless(&["text", &url, "--wait", "4000", "--verbose"]);
+            let (out, err, _) = headless(&["text", &url, "--wait", wait, "--verbose"]);
             let ran = lab.reports().iter().any(|s| s == "ran");
             if ran != (kind == "http") {
                 wrong.push(format!("{nav} {kind}: target ran = {ran}\n{out}"));
@@ -466,9 +509,9 @@ fn local_documents_opened_by_the_user_still_load_their_own_files() {
     let lab = Lab::new();
     let url = file_url(&lab.files.0.join("control.html"));
     let want = CONTROL_KEYS.iter().map(|k| format!("{k}=yes")).collect::<Vec<_>>().join(" ");
-    let (out, _) = session("0", &format!("open {url}\nwait-load 20\nwait 4\neval out.textContent\n"));
+    let (out, _) = session("0", &format!("open {url}\nwait-load 20\n{}eval out.textContent\n", format!("wait-eval out.textContent.split(' ').length {}\n", CONTROL_KEYS.len()).repeat(3)));
     assert!(out.contains(&want), "thread mode\n{out}");
-    let (out, _, _) = headless(&["js", &url, "out.textContent", "--wait", "5000"]);
+    let (out, _, _) = headless(&["js", &url, "out.textContent", "--wait", ANSWER]);
     assert!(out.contains(&want), "headless\n{out}");
     // A process mode selection grants the chosen object only, so the siblings
     // of a single file stay closed; the document itself still loads.
