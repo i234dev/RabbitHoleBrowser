@@ -2687,9 +2687,58 @@ pub(crate) fn resolve_keyframe_functions(
     }).collect()
 }
 
+/// Does a value have a `var()` or an `env()`?
+pub(crate) fn uses_var(value: &[Token]) -> bool {
+    value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env")))
+}
+
+/// The declarations of a keyframe with the custom properties of its element
+/// (`vars`) and of the keyframe itself put in for `var()`, and `env()`
+/// resolved. What cannot be resolved, or is not valid for the property then,
+/// computes as `unset`, as in the cascade (CSS Variables 1 §3.1). `custom`:
+/// also in the values of custom properties; those stay as written if invalid.
+pub(crate) fn resolve_keyframe_vars(doc: &Document, node: NodeId, declarations: &[Declaration], vars: &Rc<Vars>, custom: bool) -> Vec<Declaration> {
+    // (Registered ones animate: their current value is in `vars` already.)
+    let own: Vec<&Declaration> = declarations.iter()
+        .filter(|d| d.name.starts_with("--") && !d.important && crate::registered::lookup(&d.name).is_none() && wide_keyword(rabbithole_css::function::trim(&d.value)).is_none())
+        .collect();
+    let layered;
+    let vars = if own.is_empty() {
+        &**vars
+    } else {
+        let mut layer = Vars::child_of(vars);
+        for d in own {
+            layer.insert(&d.name, Rc::from(d.value.as_slice()));
+        }
+        layered = layer;
+        &layered
+    };
+    let _attrs = AttrScope::enter(doc.element(node).map(|el| el.attrs.clone()).unwrap_or_default(), tree_position(doc, node));
+    declarations.iter().map(|d| {
+        let mut d = d.clone();
+        let is_custom = d.name.starts_with("--");
+        // (No browser takes one in a keyframe's timing function: it falls back
+        // to the animation's own.)
+        if !uses_var(&d.value) || is_custom && !custom || d.name.starts_with("animation-") {
+            return d;
+        }
+        let value = substitute_property(&d.value, vars, None).filter(|v| {
+            let v = rabbithole_css::function::trim(v);
+            is_custom || wide_keyword(v).is_some() || supports_declaration(&d.name, v) != Some(false)
+        });
+        match value {
+            Some(v) => d.value = v,
+            None if is_custom => {}
+            None => d.value = vec![Token::Ident("unset".into())],
+        }
+        d
+    }).collect()
+}
+
 /// The style `base` with `decls` (e.g. one `@keyframes` frame) applied
 /// on top, as the cascade would apply them after the element's own
-/// declarations. `var()` references are left unresolved (dropped).
+/// declarations. Declarations with a `var()` are dropped: see
+/// [`crate::restyle::StyleEngine::resolve_keyframe_vars`].
 pub fn apply_over(base: &ComputedStyle, parent: &ComputedStyle, decls: &[Declaration], root_font_size: f32, viewport: (f32, f32)) -> ComputedStyle {
     apply_over_resolving(base, parent, decls, root_font_size, viewport, &|raw| Some(raw.to_string()))
 }
