@@ -121,3 +121,17 @@ fn a_smooth_script_scroll_glides_to_its_snap_position() {
     assert_eq!(eval(&e, &mut page, "port.scrollLeft"), "300");
     assert_eq!(eval(&e, &mut page, "String(seen.some(x => x > 0 && x < 300))"), "true", "{}", eval(&e, &mut page, "seen.join()"));
 }
+
+#[test]
+fn a_layout_change_does_not_pull_a_scroll_from_under_the_finger() {
+    let (e, mut page) = load(SLIDES);
+    e.hold_user_scroll(&mut page, true);
+    assert!(e.scroll_at(&mut page, 20., 20., 200., 0.));
+    run(&e, &mut page, 50);
+    eval(&e, &mut page, "document.querySelectorAll('#port > div').forEach(d => d.style.width = '290px'); 0");
+    run(&e, &mut page, 200);
+    assert_eq!(eval(&e, &mut page, "String(port.scrollLeft)"), "200");
+    e.hold_user_scroll(&mut page, false);
+    assert_eq!(settle(&e, &mut page), "port:scrollsnapchange,port:scrollend");
+    assert_eq!(eval(&e, &mut page, "String(port.scrollLeft)"), "290");
+}

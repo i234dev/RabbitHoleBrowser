@@ -40,6 +40,11 @@ impl UserScrolls {
         self.list.iter().map(|s| s.at + QUIET_MS).min_by(f64::total_cmp)
     }
 
+    /// Whether the user's scroll of this scroller has not settled yet.
+    pub(crate) fn moves(&self, node: Option<NodeId>) -> bool {
+        self.list.iter().any(|s| s.node == node)
+    }
+
     /// Another scroll of this scroller, with an end of its own, replaces
     /// the user's.
     pub(crate) fn replaced(&mut self, node: Option<NodeId>) {
@@ -90,6 +95,7 @@ impl Engine {
         let mut out = ScriptOutcome::default();
         let now = self.start.elapsed().as_secs_f64() * 1000.0;
         if page.user_scrolls.due().is_none_or(|due| due > now) {
+            self.release_snap(page);
             return out;
         }
         self.flush_display_list(page);
@@ -111,6 +117,7 @@ impl Engine {
                 out.merge(self.end_scroll(page, s.node));
             }
         }
+        self.release_snap(page);
         out
     }
 

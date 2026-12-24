@@ -509,23 +509,33 @@ impl Engine {
         keep.append(&mut page.scroll_animations);
         page.scroll_animations = keep;
         page.scroll_animation_due = now + 16.0;
-        // A scroll that ended early leaves the snapping it held back.
-        let running = |p: &Page, node| p.scroll_animations.iter().any(|a| a.target.node() == node);
-        if page.snap_held.iter().any(|&n| !running(page, n)) {
+        self.release_snap(page);
+        out
+    }
+
+    /// A scroll that ended early, or without a snap position to go to,
+    /// leaves the snapping it held back.
+    pub(crate) fn release_snap(&self, page: &mut Page) {
+        if page.snap_held.iter().any(|&n| !page.scrolling(n)) {
             let held = std::mem::take(&mut page.snap_held);
-            page.snap_held = held.into_iter().filter(|&n| running(page, n)).collect();
+            page.snap_held = held.into_iter().filter(|&n| page.scrolling(n)).collect();
             page.snap_layouts = !0;
             self.resnap_after_layout(page);
         }
-        out
     }
 }
 
 impl Page {
-    /// Whether a smooth scroll of `node` (`None` = the viewport) is running.
-    /// If so, snapping it after a layout change waits until that ends.
+    /// Whether a smooth scroll or a scroll by the user of `node` (`None` =
+    /// the viewport) goes on.
+    fn scrolling(&self, node: Option<NodeId>) -> bool {
+        self.user_scrolls.moves(node) || self.scroll_animations.iter().chain(&self.scroll_in_flight).any(|a| a.target.node() == node)
+    }
+
+    /// Whether `node` is scrolling. If so, snapping it after a layout change
+    /// waits until that ends.
     pub(crate) fn hold_snap(&mut self, node: Option<NodeId>) -> bool {
-        let running = self.scroll_animations.iter().chain(&self.scroll_in_flight).any(|a| a.target.node() == node);
+        let running = self.scrolling(node);
         if running && !self.snap_held.contains(&node) {
             self.snap_held.push(node);
         }

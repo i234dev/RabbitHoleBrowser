@@ -2711,7 +2711,6 @@ impl App {
         self.scroll_by_smooth(x.clamp(min_x, max.0) - cx, y.clamp(0.0, max.1) - cy);
     }
 
-    /// Advance the scroll animation.
     /// Tell the page when a scroll of the user starts and when it is over:
     /// one message each, none for the steps between.
     pub(crate) fn sync_scroll_held(&mut self) {
@@ -2730,6 +2729,7 @@ impl App {
         self.scroll_held = now;
     }
 
+    /// Advance the scroll animation.
     pub(crate) fn tick_scroll(&mut self) {
         let Some(a) = self.scroll_anim else { return };
         let now = Instant::now();
