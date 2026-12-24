@@ -612,6 +612,17 @@ rabbithole_tls::thread_local! {
 pub fn exclude_from_watchdog(spent: std::time::Duration) {
     WATCHDOG_CREDIT.with(|c| c.set(c.get() + spent));
     crate::regex::shift_deadline(spent);
+    obey_stop_soon();
+}
+
+/// For natives that can take long (a synchronous request, a large draw), when
+/// they are done: if the thread's scripts were asked to stop meanwhile (see
+/// [`StopSignal`]), the running one stops at its next step. It would only look
+/// after hundreds of them, each with such a call in it.
+pub fn obey_stop_soon() {
+    if StopSignal::due_here() {
+        request_post_native();
+    }
 }
 
 rabbithole_tls::thread_local! {
@@ -689,6 +700,11 @@ impl StopSignal {
     fn deadline(&self) -> Option<std::time::Instant> {
         let at = self.0.load(std::sync::atomic::Ordering::Relaxed);
         (at != 0).then(|| Self::clock() + std::time::Duration::from_millis(at - 1))
+    }
+
+    /// Whether the calling thread's scripts are to stop now.
+    pub(crate) fn due_here() -> bool {
+        STOP.with(|stop| stop.borrow().as_ref().and_then(StopSignal::deadline)).is_some_and(|at| std::time::Instant::now() >= at)
     }
 
     /// Withdraw a request made to the calling thread: what it runs from here on

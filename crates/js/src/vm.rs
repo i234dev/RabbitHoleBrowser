@@ -275,6 +275,10 @@ impl Realm {
             if let Some(h) = self.post_native {
                 h(self);
             }
+            if crate::StopSignal::due_here() {
+                self.tick = 1;
+                self.entry_ticks = 1;
+            }
         }
         if !construct {
             self.new_target_stack.pop();

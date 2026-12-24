@@ -1695,6 +1695,28 @@ fn host_work(_realm: &mut crate::Realm, _this: crate::Value, args: &[crate::Valu
     Ok(crate::Value::Undefined)
 }
 
+/// A loop whose every step waits long for the host (a synchronous request)
+/// ends with the wait in which the stop came, not hundreds of waits later.
+#[test]
+fn a_stop_ends_a_loop_of_long_host_calls_after_the_current_one() {
+    use std::time::{Duration, Instant};
+    for endless in ["for (;;) hostWork(100)", "for (;;) { try { hostWork(100); } catch (e) {} }", "const f = () => { hostWork(100); f(); }; f()"] {
+        let stop = crate::StopSignal::default();
+        stop.install();
+        let mut realm = crate::Realm::new();
+        let g = realm.global();
+        realm.define_method(g, "hostWork", 1, host_work);
+        assert!(realm.eval("for (let i = 0; i < 3; i++) hostWork(1)", "t.js").is_ok());
+        let start = Instant::now();
+        stop.stop_after(Duration::from_millis(300));
+        assert!(realm.eval(endless, "t.js").is_err(), "{endless}");
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(5), "{endless}: {took:?}");
+        assert!(realm.timed_out());
+        crate::StopSignal::clear_here();
+    }
+}
+
 #[test]
 fn watchdog_does_not_count_excluded_host_time() {
     let mut realm = crate::Realm::new();
