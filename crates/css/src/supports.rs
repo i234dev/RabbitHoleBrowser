@@ -238,7 +238,7 @@ pub fn evaluate_property(name: &str, value: &[Token]) -> bool {
         return false;
     }
     // Value functions we do not implement anywhere.
-    if values.iter().any(|v| matches!(v.as_str(), "if(" | "progress(") || (v == "random(" && VALIDATOR.get().is_none())) {
+    if values.iter().any(|v| v == "if(" || (v == "random(" && VALIDATOR.get().is_none())) {
         return false;
     }
     // Vendor-prefixed properties of other engines.
@@ -328,6 +328,8 @@ mod tests {
 
     #[test]
     fn conditions() {
+        // progress() is a math function (CSS Values 5 §progress()).
+        assert!(evaluate_property("rotate", &crate::Tokenizer::tokenize("calc(progress(10rem, 20px, 100px) * 180deg)")));
         assert!(evaluate_property("transform", &crate::Tokenizer::tokenize("translateX(40px")));
         assert!(!evaluate_property("transform", &crate::Tokenizer::tokenize("translateX(40px]")));
         assert!(ok("(display: grid)"));

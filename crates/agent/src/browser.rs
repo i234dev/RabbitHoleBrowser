@@ -277,6 +277,8 @@ impl Agent {
     pub fn new(cfg: Config) -> Agent {
         let mut engine = if cfg.system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
         engine.scripting = cfg.javascript;
+        // An agent reads the whole page.
+        engine.render_skipped_contents = true;
         engine.loader.load_scripts = cfg.javascript;
         engine.loader.load_images = cfg.images;
         // Like the GUI: images load after the first layout, by position.

@@ -4,11 +4,9 @@
 
 use super::*;
 use crate::gui::content::KeyInput;
+use crate::gui::tab::{is_passive_key, ACTIVATION};
 use crate::profile::EntrySource;
-use rabbithole_engine::net::{CacheMode, Destination, Initiator};
-
-/// How long input counts as a user activation.
-const ACTIVATION: Duration = Duration::from_secs(5);
+use rabbithole_engine::net::{CacheMode, Destination, Initiator, ReferrerPolicy};
 
 #[derive(Default)]
 pub(super) struct DocumentState {
@@ -28,13 +26,8 @@ pub(super) struct DocumentState {
     input: Option<Instant>,
     /// A press or a key that has not opened a tab yet.
     tab_input: Option<Instant>,
-}
-
-/// Keys that are no user activation: Escape and the bare modifier and lock
-/// keys, by the names the window system's keys are given.
-fn is_passive_key(key: &str) -> bool {
-    matches!(key, "Escape" | "Control" | "Shift" | "Alt" | "AltGraph" | "Meta" | "Super" | "Hyper"
-        | "CapsLock" | "NumLock" | "ScrollLock" | "Fn" | "FnLock" | "Symbol" | "SymbolLock")
+    /// When the browser was last told of a tab a frame may not open.
+    blocked: Option<Instant>,
 }
 
 fn same_target(a: &Url, b: &Url) -> bool {
@@ -73,6 +66,12 @@ impl DocumentState {
                 self.tab_input = self.input;
                 return;
             }
+            // The click comes with the release, however long the button was held.
+            ToContent::PointerUp { .. } if self.tab_input.is_some() => {
+                self.input = Some(Instant::now());
+                self.tab_input = self.input;
+                return;
+            }
             ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::Touch { .. } | ToContent::SelectOption { .. } => {
                 self.input = Some(Instant::now());
                 return;
@@ -87,6 +86,13 @@ impl DocumentState {
     /// Spend the input a new tab needs.
     pub(super) fn take_tab_input(&mut self) -> bool {
         self.tab_input.take().is_some_and(|at| at.elapsed() < ACTIVATION)
+    }
+
+    /// A frame that asks again and again is reported a few times a second.
+    pub(super) fn may_note_blocked(&mut self) -> bool {
+        let due = self.blocked.is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(250));
+        if due { self.blocked = Some(Instant::now()); }
+        due
     }
 
     /// `rebuild` for a frame in this process: the client and referrer are its
@@ -183,6 +189,26 @@ impl DocumentState {
         request.dest = Destination::Document;
         self.loading = None;
         request
+    }
+
+    /// The load the browser sent the tab, and the request for `next`, which a
+    /// service worker redirects it to. The worker's site is one hop of the
+    /// chain, as if its server had answered.
+    pub(super) fn redirected(&self, next: &Url, policy: ReferrerPolicy, scope: &Scope) -> Option<(Url, Request)> {
+        // (No other request reaches a service worker.)
+        let issued = self.issued.as_ref().filter(|r| r.method == "GET" && r.body.is_none() && r.url.is_http() && scope.hosts(&r.url))?;
+        if !crate::gui::ipc::embedding::clean_url(next) || scope.hosts(next) {
+            return None;
+        }
+        let mut request = issued.clone();
+        request.referer = request.referer.as_ref()
+            .and_then(|url| rabbithole_engine::net::cors::referrer_for(url, &issued.url, issued.referrer_policy))
+            .and_then(|url| Url::parse_absolute(&url));
+        request.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+        request.follow_navigation_redirect(next);
+        request.referrer_policy = policy;
+        request.dest = Destination::Document;
+        Some((issued.url.clone(), request))
     }
 
     /// A reader address the browser sent also asks, once, for its article: the
@@ -299,6 +325,36 @@ mod tests {
             state.sent(&ToContent::LoadHtml { url: url(page), html: String::new(), push_history: true });
             assert!(state.commit(&url(page), false, &scope).is_some(), "{page}");
             assert_eq!(*state.rebuild(&target, &scope).client() == Initiator::Browser, browser, "{page}");
+        }
+    }
+
+    /// A service worker names the next address and no more: who asked, and
+    /// how, is what the browser sent, with the worker's site as a hop.
+    #[test]
+    fn a_service_workers_redirect_is_one_hop_of_the_browsers_own_load() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let scope = Scope::new(vec!["https://login.test".into()], true);
+        let (here, next) = (url("https://login.test/auth?x"), url("https://app.test/back"));
+        let sent = |request: Request| {
+            let mut state = DocumentState::default();
+            state.sent(&ToContent::Navigate { request, push_history: true });
+            state
+        };
+        let app = url("https://app.test/page?secret");
+        let state = sent(Request::get(here.clone()).with_referer(app.clone()).from_client(Initiator::of(&app)));
+        let (_, request) = state.redirected(&next, ReferrerPolicy::UnsafeUrl, &scope).unwrap();
+        assert_eq!((&request.url, request.method.as_str(), request.dest), (&next, "GET", Destination::Document));
+        assert_eq!(request.client().origin().as_deref(), Some("https://app.test"));
+        assert_eq!(request.referer.map(|r| r.to_string()).as_deref(), Some("https://app.test/"), "cut for the hop before");
+        let context = request.navigation_redirect.unwrap();
+        assert_eq!((context.site(), context.same_site_chain()), ("cross-site", false), "back to its own site by way of another");
+        // Not to the worker's own site, a local address, or for another load.
+        for address in ["https://www.login.test/", "file:///etc/hosts", "about:blank", "https://user@app.test/"] {
+            assert!(state.redirected(&url(address), ReferrerPolicy::Origin, &scope).is_none(), "{address}");
+        }
+        let form = Request::post(here.clone(), rabbithole_engine::net::Body { content_type: "text/plain".into(), data: Vec::new() });
+        for state in [DocumentState::default(), sent(form), sent(Request::get(app))] {
+            assert!(state.redirected(&next, ReferrerPolicy::Origin, &scope).is_none());
         }
     }
 

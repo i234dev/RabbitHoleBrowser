@@ -2,6 +2,7 @@
 //! CSSOM validates itself, in their canonical serialization.
 use super::tokens_to_css;
 use rabbithole_css::Token;
+use rabbithole_style::props::text;
 use rabbithole_style::values;
 
 /// Properties handled here.
@@ -13,11 +14,52 @@ pub(super) fn handles(name: &str) -> bool {
             | "text-autospace" | "text-spacing-trim" | "hanging-punctuation" | "text-group-align" | "interpolate-size"
             | "text-box" | "text-box-edge" | "text-box-trim" | "baseline-source" | "initial-letter" | "baseline-shift" | "alignment-baseline" | "dominant-baseline"
             | "vertical-align" | "ruby-align" | "ruby-merge" | "ruby-overhang" | "ruby-position"
+            | "text-overflow" | "line-clamp" | "max-lines" | "continue" | "block-ellipsis"
     )
 }
 
 fn substituted(tokens: &[Token]) -> bool {
     tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
+}
+
+/// The canonical text of `max-lines`.
+pub(super) fn max_lines_text(count: Option<u32>, auto: bool) -> String {
+    match count {
+        Some(n) if auto => format!("{n} auto"),
+        Some(n) => n.to_string(),
+        None if auto => "auto".into(),
+        None => "none".into(),
+    }
+}
+
+/// The canonical text of a specified `line-clamp`: the line count, then the
+/// block ellipsis when it is not the default (kept between a count and
+/// `auto`), then `auto`; without a count `auto` comes first.
+fn line_clamp(parts: &[&[Token]]) -> Option<String> {
+    let v = text::line_clamp_value(parts)?;
+    if v.none {
+        return Some("none".into());
+    }
+    let written = parts.iter().find(|c| !(values::integer_at_least(c, 1.0).is_some() || values::is_ident(c, "auto") || values::is_ident(c, "-webkit-legacy")));
+    let ellipsis = written.map(|c| tokens_to_css(c)).filter(|t| !(t.eq_ignore_ascii_case("ellipsis") && !(v.count.is_some() && v.auto)));
+    let mut out = Vec::new();
+    match v.count {
+        Some(n) => {
+            out.push(n.to_string());
+            out.extend(ellipsis);
+            if v.auto {
+                out.push("auto".into());
+            }
+        }
+        None => {
+            out.push("auto".into());
+            out.extend(ellipsis);
+        }
+    }
+    if v.legacy {
+        out.push("-webkit-legacy".into());
+    }
+    Some(out.join(" "))
 }
 
 fn css_wide(k: &str) -> bool {
@@ -71,6 +113,15 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
     }
     let has_function = tokens.iter().any(|t| matches!(t, Token::Function(_)));
     Some(match name {
+        "text-overflow" => (parts.len() <= 2 && parts.iter().all(|c| matches!(c, [Token::String(_)]) || values::ident(c).is_some_and(|k| k == "clip" || k == "ellipsis")))
+            .then(|| tokens_to_css(tokens)),
+        "line-clamp" => line_clamp(&parts),
+        "max-lines" => text::max_lines_value(&parts).map(|(n, auto)| max_lines_text(n, auto)),
+        "continue" => keyword(&parts, &["normal", "discard", "collapse", "-webkit-legacy"]),
+        "block-ellipsis" => match parts.as_slice() {
+            [c] => text::block_ellipsis_value(c).map(|_| tokens_to_css(tokens)),
+            _ => None,
+        },
         "text-transform" => text_transform(&parts),
         "word-break" => keyword(&parts, &["normal", "break-all", "keep-all", "break-word", "manual", "auto-phrase"]),
         "overflow-wrap" | "word-wrap" => overflow_wrap(&parts),

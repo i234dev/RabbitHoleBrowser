@@ -94,6 +94,8 @@ impl Session {
         let cookies = profile.load_cookies();
         let mut engine = if system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
         engine.loader.fetcher.cookies = Some(cookies.clone());
+        // Text and capture commands read the whole page.
+        engine.render_skipped_contents = true;
         let block_trackers = Settings::load(&profile.settings_path()).block_trackers;
         let adblock_sites = AdblockSites::load(&profile.adblock_sites_path());
         engine.loader.fetcher.block_trackers = block_trackers;

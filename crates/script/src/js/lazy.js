@@ -78,17 +78,26 @@
   // factories are installed now and load the module when used.
   const typedom = register('typedom', 'CSSStyleValue CSSNumericValue CSSUnitValue CSSMathValue CSSMathSum CSSMathProduct CSSMathNegate CSSMathInvert CSSMathMin CSSMathMax CSSMathClamp CSSNumericArray CSSKeywordValue CSSColorValue CSSRGB CSSHSL CSSHWB CSSLab CSSLCH CSSOKLab CSSOKLCH CSSColor CSSUnparsedValue CSSVariableReferenceValue CSSImageValue CSSTransformValue CSSTransformComponent CSSTranslate CSSRotate CSSScale CSSSkew CSSSkewX CSSSkewY CSSPerspective CSSMatrixComponent StylePropertyMapReadOnly StylePropertyMap');
   const typedomHooks = () => typedom().__hooks;
+  // (An interface prototype object is not an instance of its interface.)
+  const element = (o) => {
+    if (o?.nodeType !== 1) throw new TypeError('Illegal invocation');
+    return o;
+  };
+  const styleRule = (o) => {
+    if (!(o instanceof g.CSSStyleRule) || o === g.CSSStyleRule.prototype) throw new TypeError('Illegal invocation');
+    return o;
+  };
   if (g.Element) {
     defineProperty(g.Element.prototype, 'attributeStyleMap', {
-      __proto__: null, get: getOwnPropertyDescriptor({ get attributeStyleMap() { return typedomHooks().styleMap(this); } }, 'attributeStyleMap').get, configurable: true, enumerable: true,
+      __proto__: null, get: getOwnPropertyDescriptor({ get attributeStyleMap() { return typedomHooks().styleMap(element(this)); } }, 'attributeStyleMap').get, configurable: true, enumerable: true,
     });
     defineProperty(g.Element.prototype, 'computedStyleMap', {
-      __proto__: null, value: function computedStyleMap() { return typedomHooks().computedStyleMap(this); }, writable: true, configurable: true,
+      __proto__: null, value: function computedStyleMap() { return typedomHooks().computedStyleMap(element(this)); }, writable: true, configurable: true,
     });
   }
   if (g.CSSStyleRule) {
     defineProperty(g.CSSStyleRule.prototype, 'styleMap', {
-      __proto__: null, get: getOwnPropertyDescriptor({ get styleMap() { return typedomHooks().styleMap(this); } }, 'styleMap').get, configurable: true, enumerable: true,
+      __proto__: null, get: getOwnPropertyDescriptor({ get styleMap() { return typedomHooks().styleMap(styleRule(this)); } }, 'styleMap').get, configurable: true, enumerable: true,
     });
   }
   if (g.CSS) {

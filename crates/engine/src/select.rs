@@ -52,6 +52,19 @@ fn collect_runs(b: &LayoutBox, out: &mut Vec<TextRun>) {
     }
 }
 
+/// The lowercase text runs of this box itself (not of its children), one
+/// to a line: [`Page::find_text`] matches within a run.
+pub(crate) fn box_text(b: &LayoutBox) -> String {
+    let mut out = String::new();
+    for f in b.lines.iter().flat_map(|l| &l.fragments) {
+        if let FragmentKind::Text { text, hidden: false, .. } = &f.kind {
+            out += &text.to_lowercase();
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// X offset (from the run's left edge) of the character boundary at
 /// byte index `idx`.
 fn x_at(fonts: &FontContext, run: &TextRun, idx: usize) -> f32 {

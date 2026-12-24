@@ -249,6 +249,12 @@ pub(crate) fn vertical_extras(style: &ComputedStyle) -> f32 {
     p.top + p.bottom + style.border_width.top + style.border_width.bottom
 }
 
+/// Whether a min/max size is one of the intrinsic keywords.
+#[inline]
+fn keyword_limit(l: Length) -> bool {
+    matches!(l, Length::MinContent | Length::MaxContent | Length::FitContent)
+}
+
 /// Whether a min/max size is an intrinsic keyword, `fit-content()` or
 /// `stretch` (sizes that need more than a percentage base).
 #[inline]
@@ -882,15 +888,31 @@ impl<'a> Layouter<'a> {
         if self.ctx.styles.any_motion_path { crate::motion::apply(&root, Rect::new(0.0, 0.0, vp_w, vp_h)); }
         let (max_r, max_b) = bounds(&root);
         doc_h = doc_h.max(max_b);
+        let (mut doc_w, mut scroll_left) = (vp_w.max(max_r.min(100_000.0)), 0.0);
+        // A vertical root is one transposed box to `bounds`: measure its
+        // contents (CSS Overflow 3 §2: the viewport scrolls the root's
+        // overflow, from the origin its writing mode sets).
+        if let Some([left, _, right, bottom]) = root.wm_transform.and_then(|_| document_extent(&root)) {
+            // (A clockwise turn: `vertical-rl` and `sideways-rl`.)
+            if root.wm_kind == crate::tree::WmKind::Cw {
+                // Overflow past the right edge is before the origin.
+                scroll_left = (-left).clamp(0.0, 100_000.0);
+                doc_w = vp_w;
+            } else {
+                doc_w = vp_w.max(right.min(100_000.0));
+            }
+            doc_h = doc_h.max(bottom.min(100_000.0));
+        }
         if debug {
             let fresh = crate::incremental::BUILD_STATS.with(|c| c.replace(0));
             eprintln!("[layout] build {:?} ({fresh} fresh elements), block layout {:?}, abs+relative+bounds {:?}", t_build, t_layout - t_build, t0.elapsed() - t_layout);
         }
         LayoutTree {
             root,
-            width: vp_w.max(max_r.min(100_000.0)),
+            width: doc_w,
             height: doc_h,
             viewport: (vp_w, vp_h),
+            scroll_left,
             uses_counters,
             resolved_anchor_styles: Default::default(),
             applied_fallbacks: Default::default(),
@@ -1152,7 +1174,7 @@ impl<'a> Layouter<'a> {
         !b.bfc_root
             // A line-clamp container contains the margins of its contents
             // (CSS Overflow 4 §4.4).
-            && (b.style.line_clamp.is_none() || b.style.line_clamp_prefixed)
+            && (b.style.line_clamp.is_none() || b.style.continuation == rabbithole_style::Continuation::Legacy)
             && b.formatting == Formatting::Block
             && b.style.padding.top.resolve_or_zero(cbw) == 0.0
             && b.style.border_width.top == 0.0
@@ -1308,6 +1330,13 @@ impl<'a> Layouter<'a> {
         // A definite `height` is clamped by `min-height`/`max-height` before
         // the contents resolve percentages against it.
         let mut explicit_h = forced_h.or(replaced_h).or_else(|| self.resolve_height(&hstyle, cb.height, pb_v).map(|h| self.clamp_height(&hstyle, h, cb.height, pb_v))); // grid/flex hook
+        // A flex or grid container's contents lay out in the height a
+        // keyword `min-height`/`max-height` leaves (CSS Sizing 3 §5.1).
+        if forced_h.is_none() && matches!(b.formatting, Formatting::Flex | Formatting::Grid) && (keyword_limit(style.min_height) || keyword_limit(style.max_height)) {
+            if let Some(h) = explicit_h {
+                explicit_h = Some(self.clamp_to_content_height(b, cb, content_w, h));
+            }
+        }
         // A `<textarea>` with an auto height is `rows` lines tall (2 by
         // default), whatever its value.
         if explicit_h.is_none() && b.pseudo.is_none() && self.control_kind(b) == CONTROL_TEXTAREA && !style.field_sizing_content() {
@@ -1538,7 +1567,11 @@ impl<'a> Layouter<'a> {
             Some(e) if matches!(b.formatting, Formatting::Table) || b.kind == BoxKind::TableCell => e.max(content_h),
             Some(e) => e,
             // Size containment: laid out as if empty.
-            None if (style.contain_size || style.container_size) && b.kind != BoxKind::Inline && crate::intrinsic::size_containment_applies(&style) => self.contain_intrinsic(b, &style, false).unwrap_or(0.0),
+            None if (style.contain_size || style.container_size) && b.kind != BoxKind::Inline && crate::intrinsic::size_containment_applies(&style) => {
+                // (An empty grid still has its explicit tracks: `layout_grid`
+                // already returned their height.)
+                self.contain_intrinsic(b, &style, false).unwrap_or(if b.formatting == Formatting::Grid { content_h } else { 0.0 })
+            }
             None => content_h,
         };
         // The ratio-dependent automatic block size still has a content
@@ -1595,14 +1628,16 @@ impl<'a> Layouter<'a> {
             }
         }
         // Intrinsic keywords of min/max-height are the automatic height
-        // (CSS Sizing 3 §5.1).
-        let kw = |l: Length| matches!(l, Length::MinContent | Length::MaxContent | Length::FitContent);
-        if forced_h.is_none() && b.kind != BoxKind::Image && (kw(style.min_height) || kw(style.max_height)) {
+        // (CSS Sizing 3 §5.1). (A flex or grid container with a definite
+        // height took them before laying out.)
+        if forced_h.is_none() && b.kind != BoxKind::Image && (keyword_limit(style.min_height) || keyword_limit(style.max_height))
+            && !(explicit_h.is_some() && matches!(b.formatting, Formatting::Flex | Formatting::Grid))
+        {
             let auto = float_extent.map_or(content_h, |fe| content_h.max(fe));
-            if kw(style.max_height) {
+            if keyword_limit(style.max_height) {
                 h = h.min(auto);
             }
-            if kw(style.min_height) {
+            if keyword_limit(style.min_height) {
                 h = h.max(auto);
             }
         }
@@ -1631,7 +1666,10 @@ impl<'a> Layouter<'a> {
         if let Some(fill) = quirk_fill {
             h = h.max(fill);
         }
-        h = self.clamp_height(&hstyle, h, cb.height, pb_v);
+        // (`min-height` and `max-height` do not apply to table cells.)
+        if b.kind != BoxKind::TableCell {
+            h = self.clamp_height(&hstyle, h, cb.height, pb_v);
+        }
         if b.formatting == Formatting::Table && !b.table_tracks_collapsed {
             // `max-height` cannot shrink a table under its contents
             // (CSS Tables 3 §3.9.2).
@@ -1786,8 +1824,7 @@ impl<'a> Layouter<'a> {
         }
         let source = if b.style.rare.is_some() && !textarea { rabbithole_style::props::keyword_props::declared(style, "baseline-source") } else { None };
         b.baseline = if let Some(first) = source.map(|s| s == "first").filter(|_| matches!(source, Some("first" | "last"))) {
-            let fieldset = first && b.node.is_some_and(|n| self.ctx.doc.tag(n) == Some("fieldset"));
-            if fieldset { self.fieldset_first_baseline(b) } else if first { b.first_baseline() } else { b.last_baseline() }.map(|bl| bl - b.rect.y)
+            if first { b.first_baseline() } else { b.last_baseline() }.map(|bl| bl - b.rect.y)
         } else if b.clips && !control_baseline && !content_baseline {
             None
         } else if b.ruby == 1 {
@@ -1822,16 +1859,6 @@ impl<'a> Layouter<'a> {
         let font = self.font_for(style);
         let m = self.ctx.fonts.line_metrics(font, style.font_size);
         crate::inline::line_extents(m, style.line_height, style.central_baseline()).0
-    }
-
-    /// A fieldset's rendered legend sits on its border: the baseline is its
-    /// content's.
-    fn fieldset_first_baseline(&self, b: &LayoutBox) -> Option<f32> {
-        let legend = b.children.iter().position(|c| c.is_in_flow() && c.node.is_some_and(|n| self.ctx.doc.tag(n) == Some("legend")));
-        match legend {
-            Some(at) => b.children.iter().enumerate().filter(|(i, c)| *i != at && c.is_in_flow()).find_map(|(_, c)| c.first_baseline()),
-            None => b.first_baseline(),
-        }
     }
 
     /// The content height of a `<textarea>` with an auto height: `rows`
@@ -2202,6 +2229,29 @@ impl<'a> Layouter<'a> {
             b.bottom_margins = Margins::of(mb).pair();
             (cursor + pending.resolve() - content_y).max(0.0)
         }
+    }
+
+    /// `height` clamped by the keyword limits of a flex or grid container,
+    /// whose contents are measured in an automatic height for that.
+    #[cold]
+    #[inline(never)]
+    fn clamp_to_content_height(&mut self, b: &mut LayoutBox, cb: &Cb, content_w: f32, height: f32) -> f32 {
+        let original = b.style.clone();
+        let mut style = (*original).clone();
+        (style.height, style.min_height, style.max_height) = (Length::Auto, Length::Auto, Length::Auto);
+        b.style = std::rc::Rc::new(style);
+        let rects = (b.rect, b.content_rect);
+        let auto = self.layout_block_measuring_content(b, cb, 0.0, &mut Bfc::new(), WidthMode::Fixed(content_w));
+        (b.rect, b.content_rect) = rects;
+        let mut h = height;
+        if keyword_limit(original.max_height) {
+            h = h.min(auto);
+        }
+        if keyword_limit(original.min_height) {
+            h = h.max(auto);
+        }
+        b.style = original;
+        h
     }
 
     /// CSS 2.1 §10.3 width resolution for non-replaced boxes. Returns
@@ -2721,7 +2771,20 @@ impl<'a> Layouter<'a> {
         // (`zoom` scales the natural size, and the size attributes.)
         let zoom = style.effective_zoom;
         let attr_size = (b.attr_size.0.map(|v| v * zoom), b.attr_size.1.map(|v| v * zoom));
-        let natural = b.image.as_ref().filter(|i| !i.broken).map(|img| {
+        // An inline `<svg>` has the natural dimensions of its attributes and
+        // `viewBox`: the pixel size of its raster says nothing about them.
+        let inline_svg = b.node.filter(|_| b.image.is_some()).filter(|&n| self.ctx.doc.tag(n) == Some("svg") && self.ctx.doc.svg_root() != Some(n));
+        // (The ratio of both attributes, else the `viewBox` one.)
+        let svg_ratio = inline_svg.and_then(|n| {
+            if let Some((w, h)) = attr_size.0.zip(attr_size.1) {
+                return (w > 0.0 && h > 0.0).then(|| w / h);
+            }
+            let view = self.ctx.doc.attr(n, "viewBox").or_else(|| self.ctx.doc.attr(n, "viewbox"))?;
+            let mut it = view.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|p| !p.is_empty()).skip(2).map(|p| p.parse::<f32>().ok());
+            let (w, h) = (it.next()??, it.next()??);
+            (w > 0.0 && h > 0.0).then(|| w / h)
+        });
+        let natural = b.image.as_ref().filter(|i| !i.broken && inline_svg.is_none()).map(|img| {
             let n = img.natural_size();
             let (w, h) = crate::background::object_view_box(style, n).map_or(n, |v| (v.w, v.h));
             (w * zoom, h * zoom)
@@ -2735,16 +2798,28 @@ impl<'a> Layouter<'a> {
             (0.0, 0.0)
         };
         let (mut iw, mut ih) = natural.unwrap_or((attr_size.0.unwrap_or(fallback.0), attr_size.1.unwrap_or(fallback.1)));
+        if inline_svg.is_some() {
+            (iw, ih) = match (attr_size.0, attr_size.1, svg_ratio) {
+                (Some(w), Some(h), _) => (w, h),
+                (Some(w), None, r) => (w, r.map_or(150.0 * zoom, |r| w / r)),
+                (None, Some(h), r) => (r.map_or(300.0 * zoom, |r| h * r), h),
+                (None, None, r) => (300.0 * zoom, r.map_or(150.0 * zoom, |r| 300.0 * zoom / r)),
+            };
+        }
         // Size containment (CSS Sizing 4 §6): the natural size of the
         // contained axes is `contain-intrinsic-size` (0 for `none`), with
         // no natural aspect ratio.
-        let contained = (style.contain_size || style.container_size || style.contain_inline_size || style.container_inline) && crate::intrinsic::size_containment_applies(style);
+        // (A replaced element is atomic even when `display: inline`.)
+        let contained = (style.contain_size || style.container_size || style.contain_inline_size || style.container_inline)
+            && (crate::intrinsic::size_containment_applies(style) || style.display == rabbithole_style::Display::Inline && b.kind == BoxKind::Image);
         if contained {
             let both = style.contain_size || style.container_size;
-            if both || !style.writing_mode.is_vertical() {
+            // The box's inline axis is this layout space's x axis.
+            let inline_x = style.writing_mode.is_vertical() == style.layout_transposed && !style.inline_size_is_height;
+            if both || inline_x {
                 iw = self.contain_intrinsic(b, style, true).unwrap_or(0.0);
             }
-            if both || style.writing_mode.is_vertical() {
+            if both || !inline_x {
                 ih = self.contain_intrinsic(b, style, false).unwrap_or(0.0);
             }
         }
@@ -2756,7 +2831,7 @@ impl<'a> Layouter<'a> {
         // (A `<video>` without media has the same 300x150 fallback size.)
         let frame = contained || b.node.is_some_and(|n| matches!(self.ctx.doc.tag(n), Some("iframe" | "frame")) || (b.image.is_none() && self.ctx.doc.tag(n) == Some("video")));
         let ratio_size = if frame || b.image.as_ref().is_some_and(|i| i.no_ratio) { (0.0, 0.0) } else { natural.unwrap_or((attr_size.0.unwrap_or(0.0), attr_size.1.unwrap_or(0.0))) };
-        let natural_ratio = if ratio_size.0 > 0.0 && ratio_size.1 > 0.0 { Some(ratio_size.0 / ratio_size.1) } else { None };
+        let natural_ratio = if inline_svg.is_some() && !frame { svg_ratio } else if ratio_size.0 > 0.0 && ratio_size.1 > 0.0 { Some(ratio_size.0 / ratio_size.1) } else { None };
         let css_ratio = style.aspect_ratio();
         // `auto <ratio>` prefers the natural ratio.
         let ratio = if style.aspect_ratio_auto { natural_ratio.or(css_ratio) } else { css_ratio.or(natural_ratio) };
@@ -3290,7 +3365,7 @@ impl<'a> Layouter<'a> {
         } else {
             cb
         };
-        let style = c.style.clone();
+        let mut style = c.style.clone();
         let anchored = if self.anchor_areas.is_empty() { None } else {
             c.anchor_key().and_then(|n| self.anchor_areas.areas.get(&n)).copied()
         };
@@ -3322,6 +3397,18 @@ impl<'a> Layouter<'a> {
                 k
             })
         };
+        // In an `anchor-center` axis auto margins are zero too (CSS Anchor
+        // Positioning 1, "anchor-center").
+        if let Some(k) = centered {
+            let x = k.x.is_some() && (style.margin.left.is_auto() || style.margin.right.is_auto());
+            let y = k.y.is_some() && (style.margin.top.is_auto() || style.margin.bottom.is_auto());
+            if x || y {
+                let margin = &mut std::rc::Rc::make_mut(&mut style).margin;
+                let zero = |m: &mut Length| if m.is_auto() { *m = Length::Px(0.0) };
+                if x { zero(&mut margin.left); zero(&mut margin.right); }
+                if y { zero(&mut margin.top); zero(&mut margin.bottom); }
+            }
+        }
         let auto = anchored.map(|_| 0.0);
         let auto_x = auto.or(centered.and_then(|k| k.x).map(|_| 0.0));
         let auto_y = auto.or(centered.and_then(|k| k.y).map(|_| 0.0));
@@ -3442,6 +3529,10 @@ impl<'a> Layouter<'a> {
         let inner_h = if anchored.is_none() && (limit_stretch_h || c.kind == BoxKind::Image && rabbithole_style::is_stretch(style.height)) {
             let start = t.unwrap_or(if btm.is_none() { (c.static_pos.1 - cb.y).max(0.0) } else { 0.0 });
             cb.h - start - btm.unwrap_or(0.0)
+        } else if c.wm_wrapper && anchored.is_none() && style.height.is_auto() && (t.is_some() || btm.is_some()) {
+            // The inline size of an orthogonal box fits the space between
+            // its insets (CSS Position 3, inset-modified containing block).
+            (cb.h - t.unwrap_or(0.0) - btm.unwrap_or(0.0)).max(0.0)
         } else {
             cb.h
         };
@@ -4391,8 +4482,12 @@ fn bounds(b: &LayoutBox) -> (f32, f32) {
     let mut r = b.rect.right();
     let mut btm = b.rect.bottom();
     let (clip_x, clip_y) = b.overflow_clip_axes();
-    if (clip_x && clip_y) || b.wm_transform.is_some() {
+    if b.wm_transform.is_some() || clip_x && clip_y && (b.no_abs_below || b.style.establishes_abs_containing_block()) {
         return (r, btm);
+    }
+    if clip_x && clip_y {
+        let (er, eb) = escaping_bounds(b);
+        return (r.max(er), btm.max(eb));
     }
     for line in &b.lines {
         for f in &line.fragments {
@@ -4405,7 +4500,99 @@ fn bounds(b: &LayoutBox) -> (f32, f32) {
         if !clip_x { r = r.max(cr); }
         if !clip_y { btm = btm.max(cb); }
     }
+    // Absolutely positioned descendants whose containing block is above a
+    // clipping box are neither clipped nor scrolled by it.
+    if (clip_x || clip_y) && !b.no_abs_below && !b.style.establishes_abs_containing_block() {
+        let (er, eb) = escaping_bounds(b);
+        r = r.max(er);
+        btm = btm.max(eb);
+    }
     (r, btm)
+}
+
+/// The `[left, top, right, bottom]` of everything in `b` that the document
+/// can scroll to, in the coordinates `b` lives in: unlike [`bounds`], on all
+/// four sides and through vertical writing mode wrappers.
+fn document_extent(b: &LayoutBox) -> Option<[f32; 4]> {
+    fn add(to: &mut Option<[f32; 4]>, e: [f32; 4]) {
+        *to = Some(to.map_or(e, |t| [t[0].min(e[0]), t[1].min(e[1]), t[2].max(e[2]), t[3].max(e[3])]));
+    }
+    fn of_rect(r: Rect) -> Option<[f32; 4]> {
+        (r.w > 0.0 || r.h > 0.0).then(|| [r.x, r.y, r.right(), r.bottom()])
+    }
+    if b.is_top_layer_root() || b.fixed && b.flow == Flow::Absolute {
+        return None;
+    }
+    let mut out = of_rect(b.rect);
+    let (clip_x, clip_y) = b.overflow_clip_axes();
+    // Absolutely positioned descendants whose containing block is above a
+    // clipping box are neither clipped nor scrolled by it.
+    if (clip_x || clip_y) && !b.no_abs_below && !b.style.establishes_abs_containing_block() {
+        if let Some(e) = escaping_extent(b) {
+            add(&mut out, e);
+        }
+    }
+    if clip_x && clip_y {
+        return out;
+    }
+    let mut inner = None;
+    for r in b.lines.iter().flat_map(|l| &l.fragments).filter_map(|f| of_rect(f.rect)) {
+        add(&mut inner, r);
+    }
+    for e in b.children.iter().filter_map(document_extent) {
+        add(&mut inner, e);
+    }
+    if let Some(e) = inner {
+        let mut e = out_of_wrapper(b, e);
+        if clip_x { (e[0], e[2]) = (e[0].max(b.rect.x), e[2].min(b.rect.right())); }
+        if clip_y { (e[1], e[3]) = (e[1].max(b.rect.y), e[3].min(b.rect.bottom())); }
+        add(&mut out, e);
+    }
+    out
+}
+
+/// Extent `e` of the contents of `b` in the coordinates `b` lives in (a
+/// writing mode wrapper's children are in its transposed space).
+fn out_of_wrapper(b: &LayoutBox, e: [f32; 4]) -> [f32; 4] {
+    let Some(m) = b.wm_transform else { return e };
+    let r = rabbithole_gfx::path::transform_rect_bounds(&m, Rect::new(e[0], e[1], e[2] - e[0], e[3] - e[1]));
+    [r.x, r.y, r.right(), r.bottom()]
+}
+
+/// The [`document_extent`] of the absolutely positioned boxes under `b` that
+/// its boxes do not contain, in the coordinates `b` lives in.
+fn escaping_extent(b: &LayoutBox) -> Option<[f32; 4]> {
+    b.children
+        .iter()
+        .filter_map(|c| {
+            if c.flow == Flow::Absolute {
+                (c.style.position != Position::Fixed).then(|| document_extent(c)).flatten()
+            } else if c.no_abs_below || c.style.establishes_abs_containing_block() {
+                None
+            } else {
+                escaping_extent(c)
+            }
+        })
+        .reduce(|a, e| [a[0].min(e[0]), a[1].min(e[1]), a[2].max(e[2]), a[3].max(e[3])])
+        .map(|e| out_of_wrapper(b, e))
+}
+
+/// The [`bounds`] of the absolutely positioned boxes under `b` that its
+/// boxes do not contain.
+fn escaping_bounds(b: &LayoutBox) -> (f32, f32) {
+    let mut out = (0.0f32, 0.0f32);
+    for c in &b.children {
+        let (r, btm) = if c.flow == Flow::Absolute {
+            if c.style.position == Position::Fixed { continue; }
+            bounds(c)
+        } else if c.no_abs_below || c.style.establishes_abs_containing_block() {
+            continue;
+        } else {
+            escaping_bounds(c)
+        };
+        out = (out.0.max(r), out.1.max(btm));
+    }
+    out
 }
 
 /// The sizing keyword at the root of a `calc-size()` basis (through

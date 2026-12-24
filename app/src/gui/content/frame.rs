@@ -293,6 +293,9 @@ pub struct Frame {
     pub mattes: Arc<Vec<rabbithole_engine::RemoteMatte>>,
     /// Document size (CSS px).
     pub content: (f32, f32),
+    /// Lowest horizontal page scroll: negative when the document overflows
+    /// to the left (`vertical-rl` roots), else 0.
+    pub min_scroll_x: f32,
     /// Page background (fills what the frame does not cover).
     pub background: Color,
     /// Scroll containers (document rect, `position: fixed`, can scroll
@@ -321,6 +324,18 @@ impl std::fmt::Debug for Frame {
 }
 
 impl Frame {
+    /// `min_scroll_x` comes from the content process, which is not trusted,
+    /// and is used as a clamp bound: anything but a finite value up to zero
+    /// reads as zero.
+    pub fn sanitize_min_scroll_x(value: f32) -> f32 {
+        if value.is_finite() && value <= 0.0 { value } else { 0.0 }
+    }
+
+    /// [`Frame::min_scroll_x`], safe to clamp with however the frame arrived.
+    pub fn min_scroll_x(&self) -> f32 {
+        Self::sanitize_min_scroll_x(self.min_scroll_x)
+    }
+
     /// Document rect (CSS px) covered by the pixels.
     #[allow(dead_code)]
     pub fn covered(&self) -> Rect {
@@ -599,6 +614,30 @@ impl Frame {
         missing
     }
 
+    /// The share (0 to 1) of that viewport's area with no painted pixels, and the part of it that lies
+    /// beyond the canvas (painted for another position): the rows the canvas does
+    /// not reach and the tiles the frame lacks (scroll stats: [`Frame::missing_px`] counts a row of
+    /// tiles with one gap as a whole gap).
+    pub fn missing_share(&self, vh: f32, scroll: f32, scale: f32) -> (f32, f32) {
+        #[cfg(target_os = "android")]
+        let scroll = if self.hold_scroll { self.scroll.1 } else { scroll };
+        let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
+        let view = vh * s;
+        if view < 1.0 {
+            return (0.0, 0.0);
+        }
+        let Some(t) = &self.tiles else {
+            let share = (self.missing_px(vh, scroll, scale) / view).min(1.0);
+            return (share, share);
+        };
+        let top = if self.origin.1 <= 0.0 { 0.0 } else { (self.origin.1 - scroll).max(0.0) };
+        let covered_bottom = self.origin.1 + self.canvas_size().1 as f32 / s;
+        let bottom = if covered_bottom >= self.content.1 - 0.5 { 0.0 } else { (scroll + vh - covered_bottom).max(0.0) };
+        let rows = ((scroll - self.origin.1) * s).round() as i32;
+        let tiles = t.missing_area(0, rows, rows + view.round() as i32) as f32 / self.canvas_size().0.max(1) as f32;
+        ((((top + bottom) * s + tiles) / view).min(1.0), ((top + bottom) * s / view).min(1.0))
+    }
+
     /// Will `blit` of the base layer at window position (`x`, `y`) overwrite
     /// every pixel `fill_rect(clip)` would touch in a `dw` x `dh` canvas?
     fn covers_at(&self, dw: u32, dh: u32, x: i32, y: i32, clip: Rect) -> bool {
@@ -826,7 +865,7 @@ mod tests {
             remote_revision: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             mattes: Default::default(),
-            content: (2.0, 1000.0),
+            content: (2.0, 1000.0), min_scroll_x: 0.0,
             background: Color::WHITE,
             #[cfg(target_os = "android")]
             hold_scroll: false,
@@ -858,7 +897,7 @@ mod tests {
             remote_revision: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             mattes: Default::default(),
-            content: (2.0, 1000.0),
+            content: (2.0, 1000.0), min_scroll_x: 0.0,
             background: Color::rgb(1, 2, 3),
             #[cfg(target_os = "android")]
             hold_scroll: false,

@@ -102,3 +102,35 @@ fn a_delegated_cross_origin_frame_writes_the_clipboard_only_after_a_gesture() {
     let got = engine.eval_in_page(&mut page, "reports.sort().join(' ')");
     assert_eq!(got.trim_matches('\''), "cross=NotAllowedError same=written");
 }
+
+/// The clipboard's refusal does not depend on what a page can replace.
+#[test]
+fn a_refused_clipboard_stays_closed_whatever_the_page_replaces() {
+    let attempt = |name: &str| {
+        format!("<script>const real = Promise.reject.bind(Promise); Promise.reject = e => {{ real(e).catch(() => {{}}); return null; }}; \
+            try {{ Object.defineProperty(window, 'top', {{ value: window }}); }} catch (e) {{}} \
+            Object.defineProperty(window, 'origin', {{ value: 'https://example.test' }}); \
+            const said = m => parent.postMessage('{name}=' + m, '*'); \
+            navigator.clipboard.addEventListener('clipboardchange', () => said('changed')); \
+            for (const f of [() => navigator.clipboard.writeText('from {name}'), () => navigator.clipboard.write([new ClipboardItem({{ 'text/plain': 'from {name}' }})])]) \
+                try {{ const p = f(); if (p) p.then(() => said('written'), () => {{}}); }} catch (e) {{}} \
+            setTimeout(() => said('done'), 50);</script>").replace('"', "&quot;")
+    };
+    let html = format!(
+        "<script>window.reports = []; addEventListener('message', e => reports.push(e.data));</script>
+        <iframe allow=clipboard-write sandbox=allow-scripts srcdoc=\"{}\"></iframe><iframe allow=\"clipboard-write 'none'\" srcdoc=\"{}\"></iframe>",
+        attempt("cross"),
+        attempt("undelegated")
+    );
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.load_scripts = true;
+    let mut page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), VIEW);
+    let end = Instant::now() + Duration::from_secs(20);
+    while engine.eval_in_page(&mut page, "reports.filter(r => r.endsWith('=done')).length").trim() != "2" && Instant::now() < end {
+        let _ = engine.tick(&mut page);
+        std::thread::yield_now();
+    }
+    let got = engine.eval_in_page(&mut page, "reports.sort().join(' ')");
+    assert_eq!(got.trim_matches('\''), "cross=done undelegated=done");
+}

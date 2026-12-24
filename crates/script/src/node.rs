@@ -1394,7 +1394,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     let r = if is_module {
         crate::modules::evaluate_entry(realm, &source, &url, external)
     } else {
-        realm.eval(&source, &url)
+        realm.run_loaded_script(&source, &url, true, muted).map_err(|(_, e)| e)
     };
     state().borrow_mut().current_script = prev;
     let event = script_outcome(realm, r, is_module, &url, muted);
@@ -1580,16 +1580,16 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                 // A task of its own; large bundles get time to compile.
                 realm.begin_task_with(crate::script_budget(source.len()));
                 state().borrow_mut().modules.fetch_failed = false;
+                let muted = !is_module && resp.opaque;
                 let r = if is_module {
                     crate::modules::evaluate_entry(realm, &source, &url, true)
                 } else {
-                    realm.eval(&source, &url)
+                    realm.run_loaded_script(&source, &url, true, muted).map_err(|(_, e)| e)
                 };
                 if dbg {
                     eprintln!("[script] async done  {url} in {:?}", t.elapsed());
                 }
                 state().borrow_mut().current_script = prev;
-                let muted = !is_module && resp.opaque;
                 let event = script_outcome(realm, r, is_module, &url, muted);
                 state().borrow_mut().pending_script_events.push((n, event));
             }

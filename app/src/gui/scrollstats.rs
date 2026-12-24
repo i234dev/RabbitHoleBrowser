@@ -308,6 +308,13 @@ pub struct ScrollStats {
     frames: Vec<f32>,
     cb_frames: u32,
     cb_max_px: f32,
+    /// Sum over the redraws of the share of the view without pixels, and the redraws with more
+    /// than a quarter and more than half of it missing.
+    blank_sum: f32,
+    blank_quarter: u32,
+    blank_half: u32,
+    /// The part of `blank_sum` beyond the painted canvas.
+    blank_edge: f32,
     lat: Vec<f32>,
     unanswered: u32,
     pending: VecDeque<(Instant, f32, bool)>,
@@ -323,6 +330,10 @@ impl ScrollStats {
             frames: Vec::new(),
             cb_frames: 0,
             cb_max_px: 0.0,
+            blank_sum: 0.0,
+            blank_quarter: 0,
+            blank_half: 0,
+            blank_edge: 0.0,
             lat: Vec::new(),
             unanswered: 0,
             pending: VecDeque::new(),
@@ -365,8 +376,8 @@ impl ScrollStats {
     }
 
     /// A window redraw took `ms`; the viewport lacked `missing_px` device px
-    /// of painted canvas.
-    pub fn redraw(&mut self, ms: f32, missing_px: f32) {
+    /// of painted canvas and `share` (0 to 1) of its area, `edge` of it beyond the canvas.
+    pub fn redraw(&mut self, ms: f32, missing_px: f32, (share, edge): (f32, f32)) {
         if !on() {
             return;
         }
@@ -377,6 +388,10 @@ impl ScrollStats {
             self.cb_frames += 1;
             self.cb_max_px = self.cb_max_px.max(missing_px);
         }
+        self.blank_sum += share;
+        self.blank_edge += edge;
+        self.blank_quarter += u32::from(share > 0.25);
+        self.blank_half += u32::from(share > 0.5);
     }
 
     /// A UI event handler ran for `ms`.
@@ -408,11 +423,15 @@ impl ScrollStats {
         self.pending.retain(|&(t, _, _)| now.duration_since(t) < Duration::from_millis(1500));
         self.unanswered += (before - self.pending.len()) as u32;
         let line = format!(
-            "dt={dt:.1}s sends={} frames={} ui_ms={fm:.1}/{fp:.1}/{fx:.1} cb={}/{:.0}px lat_ms={lm:.1}/{lp:.1}({}) unans={} stall={:.1}({}) | full={full} part={part} paint={:.1}/{:.1} layout={:.1} base={:.1} layers={:.1} copy={:.1} scrollev={}/{:.1} tick={}/{:.1} render={:.1} img={}/{:.1} present={:.1} plan={:.1} tail={:.1} cbytes={} tiles={}/{} tile_ms={:.1} index_ms={:.2} ahead={}/{}/{}/{} aheadvh={} vel={}",
+            "dt={dt:.1}s sends={} frames={} ui_ms={fm:.1}/{fp:.1}/{fx:.1} cb={}/{:.0}px blank={:.1}/{}/{}/{:.1} lat_ms={lm:.1}/{lp:.1}({}) unans={} stall={:.1}({}) | full={full} part={part} paint={:.1}/{:.1} layout={:.1} base={:.1} layers={:.1} copy={:.1} scrollev={}/{:.1} tick={}/{:.1} render={:.1} img={}/{:.1} present={:.1} plan={:.1} tail={:.1} cbytes={} tiles={}/{} tile_ms={:.1} index_ms={:.2} ahead={}/{}/{}/{} aheadvh={} vel={}",
             self.sends,
             self.frames.len(),
             self.cb_frames,
             self.cb_max_px,
+            100.0 * self.blank_sum / self.frames.len().max(1) as f32,
+            self.blank_quarter,
+            self.blank_half,
+            100.0 * self.blank_edge / self.frames.len().max(1) as f32,
             self.lat.len(),
             self.unanswered,
             self.stall.0,
@@ -461,6 +480,10 @@ impl ScrollStats {
         self.frames.clear();
         self.cb_frames = 0;
         self.cb_max_px = 0.0;
+        self.blank_sum = 0.0;
+        self.blank_quarter = 0;
+        self.blank_half = 0;
+        self.blank_edge = 0.0;
         self.lat.clear();
         self.unanswered = 0;
         self.stall = (0.0, "");

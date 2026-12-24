@@ -67,7 +67,7 @@ fn known(table: &'static [&'static str], s: &str) -> &'static str {
 /// Does this message cross a process boundary? Downloads, context handoffs
 /// and reports of a hanging tab are sent directly to the UI by the browser.
 pub fn crosses_process(msg: &FromContent) -> bool {
-    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. } | FromContent::Hanging)
+    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. } | FromContent::Hanging | FromContent::PopupBlocked(_))
 }
 
 /// Enum with explicit tags: the encoder match is exhaustive.
@@ -587,6 +587,7 @@ impl Encode for PageState {
         self.fullscreen.encode(w);
         self.media.encode(w);
         self.orientation.code().encode(w);
+        self.keyboard_lock.encode(w);
     }
 }
 impl Decode for PageState {
@@ -609,6 +610,7 @@ impl Decode for PageState {
             fullscreen: bool::decode(r)?,
             media: bool::decode(r)?,
             orientation: crate::gui::content::OrientationLock::from_code(u8::decode(r)?),
+            keyboard_lock: bool::decode(r)?,
         })
     }
 }
@@ -948,6 +950,7 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
         encode_mattes(&frame.mattes, w);
     }
     frame.content.encode(w);
+    frame.min_scroll_x.encode(w);
     frame.background.encode(w);
     frame.scroll_containers.as_slice().encode(w);
     frame.blocked_buttons.as_slice().encode(w);
@@ -993,6 +996,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     let (remote_revision, mattes) = (u64::decode(r)?, decode_mattes(r)?);
     let content = <(f32, f32)>::decode(r)?;
+    let min_scroll_x = Frame::sanitize_min_scroll_x(f32::decode(r)?);
     let background = Color::decode(r)?;
     let scroll_containers = Vec::<(Rect, bool, bool, bool)>::decode(r)?;
     let blocked_buttons = Vec::<(Rect, bool)>::decode(r)?;
@@ -1027,7 +1031,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         remote_revision,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         mattes: Arc::new(mattes),
-        seq, video: Vec::new(), layers, raster_timing: None, canvas, tiles: None, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers), blocked_buttons: Arc::new(blocked_buttons),
+        seq, video: Vec::new(), layers, raster_timing: None, canvas, tiles: None, origin, scale, scroll, content, min_scroll_x, background, scroll_containers: Arc::new(scroll_containers), blocked_buttons: Arc::new(blocked_buttons),
     })
 }
 
@@ -1660,7 +1664,9 @@ impl Encode for FromContent {
             FromContent::Navigate { request, push_history } => { w.tag(13); request.encode(w); push_history.encode(w); }
             FromContent::ContextHandoff { .. } => unreachable!("browser-only context handoff"),
             FromContent::Hanging => unreachable!("the browser says this itself"),
+            FromContent::PopupBlocked(_) => unreachable!("browser-only notice"),
             FromContent::OpenTab(request) => { w.tag(14); request.encode(w); }
+            FromContent::Redirected { url, referrer_policy } => { w.tag(41); url.encode(w); referrer_policy.encode(w); }
             FromContent::OpenContext(id) => { w.tag(15); id.encode(w); }
             FromContent::FocusContext(id) => { w.tag(16); id.encode(w); }
             FromContent::CloseContext(id) => { w.tag(17); id.encode(w); }
@@ -1766,6 +1772,7 @@ impl FromContent {
             }
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
             40 => FromContent::ReloadEntry(Url::decode(r)?),
+            41 => FromContent::Redirected { url: Url::decode(r)?, referrer_policy: ReferrerPolicy::decode(r)? },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1854,15 +1861,15 @@ mod tests {
             F::ContextMenu { .. } => 22, F::SelectDropdown { .. } => 23, F::Clipboard(_) => 24, F::Status(_) => 25,
             F::FindResult { .. } => 26, F::Download(_) => 27, F::Network(_) => 28, F::DomTree(_) => 29,
             F::ElementsHtml(_) => 30, F::NodeDetails(_) => 31, F::Consent(_) => 32, F::Crashed(_) => 33,
-            F::ShortcutLinks(_) => 34, F::ReloadEntry(_) => 40,
+            F::ShortcutLinks(_) => 34, F::ReloadEntry(_) => 40, F::Redirected { .. } => 41,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
             F::LayerProps { .. } => 39,
-            F::ContextHandoff { .. } | F::Hanging => unreachable!("not a protocol variant"),
+            F::ContextHandoff { .. } | F::Hanging | F::PopupBlocked(_) => unreachable!("not a protocol variant"),
         }
     }
-    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 41 } else { 39 };
+    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 42 } else { 40 };
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message() -> rabbithole_engine::RemoteMessage {
@@ -1981,7 +1988,7 @@ mod tests {
             raster_timing: None,
             canvas: Arc::new(Pixels { width: 3, height: 2, data: vec![1, 2, 3, 0xffffff, 5, 0x123456].into() }),
             tiles: None,
-            origin: (0.0, -100.5), scale: 2.0, scroll: (1.0, 2.0), content: (800.0, 5000.0),
+            origin: (0.0, -100.5), scale: 2.0, scroll: (1.0, 2.0), content: (800.0, 5000.0), min_scroll_x: -640.0,
             background: Color::rgba(1, 2, 3, 4),
             #[cfg(target_os = "android")]
             hold_scroll: false,
@@ -2012,6 +2019,7 @@ mod tests {
                 wheel_listeners: true, wheel_blocking: false, touch_blocking: true, touch_listeners: true, scroll_lock_x: true, scroll_lock_y: false,
                 has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true, media: true,
                 orientation: crate::gui::content::OrientationLock::Landscape,
+                keyboard_lock: true,
             }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
             F::EvalResult("42".into()),
@@ -2052,6 +2060,7 @@ mod tests {
             F::TouchAck { seq: 7, prevented: true, touch_action: 5 },
             F::LayerProps { seq: 9, props: vec![(1, LayerProps { transform: [1.0, 0.5, -0.5, 1.0, 3.0, 4.0], opacity: 0.25 }), (3, LayerProps::IDENTITY)] },
             F::ReloadEntry(url("https://a.test/entry")),
+            F::Redirected { url: url("https://other.test/back?code=1#top"), referrer_policy: ReferrerPolicy::Origin },
         ]
     }
 
@@ -2063,7 +2072,7 @@ mod tests {
         assert_eq!(a.remote_revision, b.remote_revision);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         assert_eq!(*a.mattes, *b.mattes);
-        assert_eq!((a.origin, a.scale, a.scroll, a.content, a.background), (b.origin, b.scale, b.scroll, b.content, b.background));
+        assert_eq!((a.origin, a.scale, a.scroll, a.content, a.min_scroll_x, a.background), (b.origin, b.scale, b.scroll, b.content, b.min_scroll_x, b.background));
         assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data[..]), (b.canvas.width, b.canvas.height, &b.canvas.data[..]));
         assert_eq!(*a.scroll_containers, *b.scroll_containers);
         assert_eq!(*a.blocked_buttons, *b.blocked_buttons);
@@ -2084,6 +2093,16 @@ mod tests {
         match (a, b) {
             (FromContent::Frame(x), FromContent::Frame(y)) => frames_equal(x, y),
             _ => assert_eq!(format!("{a:?}"), format!("{b:?}")),
+        }
+    }
+
+    #[test]
+    fn frame_min_scroll_x_from_content_is_a_safe_clamp_bound() {
+        for (sent, read) in [(f32::NAN, 0.0), (500.0, 0.0), (f32::NEG_INFINITY, 0.0), (f32::INFINITY, 0.0), (-640.0, -640.0)] {
+            let mut f = frame();
+            f.min_scroll_x = sent;
+            let FromContent::Frame(back) = from_bytes(&to_bytes(&FromContent::Frame(f))).unwrap() else { panic!("not a frame") };
+            assert_eq!(back.min_scroll_x, read, "{sent}");
         }
     }
 

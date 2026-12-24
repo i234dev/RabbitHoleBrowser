@@ -22,7 +22,11 @@ use crate::host::*;
 /// An animation target that is a pseudo-element is keyed by its originating
 /// element and the pseudo-element in the top bits of one `NodeId`; an
 /// element keeps its plain id.
-const PSEUDO_SHIFT: u32 = usize::BITS - 3;
+// (The codes above the CSS2 pseudo-elements name view transition parts by
+// their interned atom; see `rabbithole_css::selector::vt_atom`.)
+const PSEUDO_SHIFT: u32 = usize::BITS - if usize::BITS >= 64 { 17 } else { 11 };
+/// The first code of a view transition pseudo-element.
+const VT_CODE: usize = 8;
 
 fn pseudo_code(pseudo: rabbithole_css::PseudoElement) -> Option<usize> {
     use rabbithole_css::PseudoElement::*;
@@ -33,6 +37,7 @@ fn pseudo_code(pseudo: rabbithole_css::PseudoElement) -> Option<usize> {
         FirstLetter => 4,
         FirstLine => 5,
         Backdrop => 6,
+        ViewTransition(atom) => Some(VT_CODE + atom as usize).filter(|c| *c >> (usize::BITS - PSEUDO_SHIFT) == 0)?,
         _ => return None,
     })
 }
@@ -61,6 +66,7 @@ pub fn key_pseudo(key: NodeId) -> Option<rabbithole_css::PseudoElement> {
         4 => Some(FirstLetter),
         5 => Some(FirstLine),
         6 => Some(Backdrop),
+        c if c >= VT_CODE => Some(ViewTransition((c - VT_CODE) as u16)),
         _ => None,
     }
 }
@@ -76,6 +82,7 @@ pub fn pseudo_name(pseudo: rabbithole_css::PseudoElement) -> &'static str {
         FirstLetter => "::first-letter",
         FirstLine => "::first-line",
         Backdrop => "::backdrop",
+        ViewTransition(atom) => rabbithole_css::selector::vt_pseudo_text(atom),
         _ => "",
     }
 }
@@ -338,6 +345,8 @@ fn anim_frames(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
         "::first-letter" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::FirstLetter))),
         "::first-line" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::FirstLine))),
         "::backdrop" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::Backdrop))),
+        // (Only the document element originates view transition parts here.)
+        text if text.starts_with("::view-transition") => node.and_then(|n| pseudo_key(n, rabbithole_css::selector::parse_view_transition_pseudo(text))),
         _ => None,
     };
     let mut frames = Vec::new();

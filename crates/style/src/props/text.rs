@@ -14,6 +14,142 @@ pub fn monospace_only(comps: &[&[Token]]) -> bool {
     fams.len() == 1 && matches!(fams[0].as_slice(), [[Token::Ident(s)]] if s.eq_ignore_ascii_case("monospace"))
 }
 
+/// A parsed `line-clamp` value (CSS Overflow 4 §4.1): `none | [ <integer
+/// [1,∞]> || auto || <'block-ellipsis'> ] -webkit-legacy?`.
+#[derive(Default)]
+pub struct LineClamp {
+    pub none: bool,
+    pub count: Option<u32>,
+    pub auto: bool,
+    /// The written block ellipsis: `Some(None)` is `no-ellipsis`.
+    pub ellipsis: Option<Option<Rc<str>>>,
+    pub legacy: bool,
+}
+
+/// `no-ellipsis | ellipsis | <string>`. The empty string is `no-ellipsis`.
+pub fn block_ellipsis_value(c: &[Token]) -> Option<Option<Rc<str>>> {
+    if let [Token::String(s)] = c {
+        return Some(if s.is_empty() { None } else { Some(Rc::from(s.as_str())) });
+    }
+    match values::ident(c)?.as_str() {
+        "no-ellipsis" => Some(None),
+        "ellipsis" => Some(Some(default_block_ellipsis())),
+        _ => None,
+    }
+}
+
+pub fn line_clamp_value(comps: &[&[Token]]) -> Option<LineClamp> {
+    let mut v = LineClamp::default();
+    if let [c] = comps {
+        if values::is_ident(c, "none") {
+            v.none = true;
+            return Some(v);
+        }
+    }
+    let mut rest = comps;
+    if let [head @ .., last] = comps {
+        if values::is_ident(last, "-webkit-legacy") {
+            v.legacy = true;
+            rest = head;
+        }
+    }
+    for c in rest {
+        if let Some(n) = values::integer_at_least(c, 1.0) {
+            if v.count.replace(n as u32).is_some() {
+                return None;
+            }
+        } else if values::is_ident(c, "auto") {
+            if std::mem::replace(&mut v.auto, true) {
+                return None;
+            }
+        } else if v.ellipsis.replace(block_ellipsis_value(c)?).is_some() {
+            return None;
+        }
+    }
+    // (A block ellipsis alone clamps by height, like `auto`.)
+    (v.count.is_some() || v.auto || v.ellipsis.is_some()).then_some(v)
+}
+
+/// `max-lines: auto | <integer [1,∞]> && auto?`, as (count, auto).
+pub fn max_lines_value(comps: &[&[Token]]) -> Option<(Option<u32>, bool)> {
+    let auto = |c: &[Token]| values::is_ident(c, "auto");
+    let count = |c: &[Token]| values::integer_at_least(c, 1.0).map(|n| n as u32);
+    match comps {
+        [a] if auto(a) => Some((None, true)),
+        [a] => Some((Some(count(a)?), false)),
+        [a, b] if auto(b) => Some((Some(count(a)?), true)),
+        [a, b] if auto(a) => Some((Some(count(b)?), true)),
+        _ => None,
+    }
+}
+
+/// `continue: normal | discard | collapse | -webkit-legacy`.
+pub fn continue_value(comps: &[&[Token]]) -> Option<Continuation> {
+    let [c] = comps else { return None };
+    Some(match values::ident(c)?.as_str() {
+        "normal" => Continuation::Normal,
+        "discard" => Continuation::Discard,
+        "collapse" => Continuation::Collapse,
+        "-webkit-legacy" => Continuation::Legacy,
+        _ => return None,
+    })
+}
+
+/// Whether the value parses, for the line clamping longhands.
+pub fn clamp_valid(name: &str, value: &[Token]) -> Option<bool> {
+    let comps = || values::components(value);
+    Some(match name {
+        "line-clamp" => line_clamp_value(&comps()).is_some(),
+        "max-lines" => max_lines_value(&comps()).is_some(),
+        "continue" => continue_value(&comps()).is_some(),
+        "block-ellipsis" => matches!(comps().as_slice(), [c] if block_ellipsis_value(c).is_some()),
+        _ => return None,
+    })
+}
+
+fn apply_clamp(name: &str, comps: &[&[Token]], style: &mut ComputedStyle) {
+    match name {
+        "-webkit-line-clamp" => {
+            if matches!(comps, [c] if values::is_ident(c, "none")) {
+                (style.max_lines, style.max_lines_auto, style.continuation) = (None, false, Continuation::Normal);
+            } else if let Some(n) = comps.first().and_then(|c| values::integer_at_least(c, 1.0)).filter(|_| comps.len() == 1) {
+                (style.max_lines, style.max_lines_auto, style.continuation) = (Some(n as u32), false, Continuation::Legacy);
+                style.block_ellipsis = Some(default_block_ellipsis());
+            }
+        }
+        "line-clamp" => {
+            let Some(v) = line_clamp_value(comps) else { return };
+            style.max_lines = v.count;
+            // (`<integer> auto` counts lines: `auto` names the ellipsis.)
+            style.max_lines_auto = v.count.is_none() && v.auto;
+            style.continuation = if v.none {
+                Continuation::Normal
+            } else if v.legacy {
+                Continuation::Legacy
+            } else {
+                Continuation::Collapse
+            };
+            // (A block ellipsis alone has no clamp.)
+            style.block_ellipsis = v.ellipsis.unwrap_or_else(|| Some(default_block_ellipsis()));
+        }
+        "max-lines" => {
+            if let Some((count, auto)) = max_lines_value(comps) {
+                (style.max_lines, style.max_lines_auto) = (count, auto);
+            }
+        }
+        "continue" => {
+            if let Some(v) = continue_value(comps) {
+                style.continuation = v;
+            }
+        }
+        _ => {
+            if let Some(v) = matches!(comps, [_]).then(|| block_ellipsis_value(comps[0])).flatten() {
+                style.block_ellipsis = v;
+            }
+        }
+    }
+}
+
 /// Does the comma-separated list match `<family-name>#`? Each entry is a
 /// single string or a sequence of identifiers; anything else (functions,
 /// blocks, numbers, delimiters, empty entries) invalidates the declaration.
@@ -447,75 +583,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                 }
             }
         }
-        "-webkit-line-clamp" => {
-            if values::is_ident(c0, "none") {
-                style.line_clamp = None;
-                style.line_clamp_auto = false;
-            } else if let Some(n) = values::integer_at_least(c0, 1.0).filter(|_| comps.len() == 1) {
-                style.line_clamp = Some(n as u32);
-                style.line_clamp_prefixed = true;
-                style.line_clamp_auto = false;
-                style.block_ellipsis = Some(default_block_ellipsis());
-            }
-        }
-        // `line-clamp: none | auto | [<integer [1,∞]> || <'block-ellipsis'>]`
-        // (CSS Overflow 4 §4.1; `auto` clamps by height).
-        "line-clamp" => {
-            if comps.len() == 1 && values::is_ident(c0, "none") {
-                style.line_clamp = None;
-                style.line_clamp_auto = false;
-                style.block_ellipsis = Some(default_block_ellipsis());
-                return true;
-            }
-            let mut count: Option<u32> = None;
-            let mut auto = false;
-            let mut ellipsis: Option<Option<Rc<str>>> = None;
-            for c in comps {
-                if let Some(n) = values::integer_at_least(c, 1.0) {
-                    if count.is_some() {
-                        return true;
-                    }
-                    count = Some(n as u32);
-                } else if let [Token::String(s)] = c {
-                    if ellipsis.is_some() {
-                        return true;
-                    }
-                    // The empty string is the same as `no-ellipsis`.
-                    ellipsis = Some(if s.is_empty() { None } else { Some(Rc::from(s.as_str())) });
-                } else if values::is_ident(c, "no-ellipsis") {
-                    if ellipsis.is_some() {
-                        return true;
-                    }
-                    ellipsis = Some(None);
-                } else if values::is_ident(c, "auto") {
-                    if !auto && count.is_none() && ellipsis.is_none() {
-                        auto = true;
-                    } else if ellipsis.is_none() {
-                        ellipsis = Some(Some(default_block_ellipsis()));
-                    } else {
-                        return true;
-                    }
-                } else {
-                    return true;
-                }
-            }
-            // `<integer> auto`: the `auto` read first was the ellipsis.
-            if auto && count.is_some() {
-                if ellipsis.is_some() {
-                    return true;
-                }
-                auto = false;
-                ellipsis = Some(Some(default_block_ellipsis()));
-            }
-            if count.is_none() && !auto {
-                // A block ellipsis alone: `line-clamp: "…"` has no clamp.
-                return true;
-            }
-            style.line_clamp = Some(count.unwrap_or(u32::MAX));
-            style.line_clamp_auto = auto;
-            style.line_clamp_prefixed = false;
-            style.block_ellipsis = ellipsis.unwrap_or_else(|| Some(default_block_ellipsis()));
-        }
+        "-webkit-line-clamp" | "line-clamp" | "max-lines" | "continue" | "block-ellipsis" => apply_clamp(name, comps, style),
         "font-family" => {
             if !valid_family_list(comps) {
                 return true;

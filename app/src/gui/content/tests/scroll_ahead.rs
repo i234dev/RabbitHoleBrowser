@@ -55,6 +55,12 @@ fn the_cap_follows_the_memory_of_the_device() {
 /// Scroll a tall page `fast` or slowly (messages 8 ms apart, `step` px each) and return
 /// (largest painted margin ahead of any frame, margin behind the viewport in the last frame painted, once the scroll has ended and settled).
 fn run(tab: u64, no_ahead: bool, step: f32, n: usize) -> (f32, f32) {
+    let (margins, behind) = run_page(tab, no_ahead, step, n, "");
+    (margins.into_iter().fold(0.0, f32::max), behind)
+}
+
+/// [`run`] on a page with `extra` markup, with the margin ahead of every frame of the scroll.
+fn run_page(tab: u64, no_ahead: bool, step: f32, n: usize, extra: &str) -> (Vec<f32>, f32) {
     let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     rabbithole_engine::tiles::set_test_override(Some(true));
     if no_ahead {
@@ -62,16 +68,16 @@ fn run(tab: u64, no_ahead: bool, step: f32, n: usize) -> (f32, f32) {
     }
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);
-    let html = format!("<html><body style='margin:0'><div style='height:30000px;background:repeating-linear-gradient(#eef,#eef 40px,#fed 40px,#fed 80px)'>tall</div></body></html>");
+    let html = format!("<html><body style='margin:0'><div style='height:30000px;background:repeating-linear-gradient(#eef,#eef 40px,#fed 40px,#fed 80px)'>tall</div>{extra}</body></html>");
     load(&h, &html);
     wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
-    settle(&h, &rx, tab);
+    // (A page with `extra` animates for ever.)
+    frames_until(&h, &rx, tab, extra.is_empty());
     let vh = 600.0;
     let mut y = 2000.0;
     h.send(ToContent::Scroll { x: 0.0, y });
     std::thread::sleep(Duration::from_millis(40));
-    let mut best = 0.0f32;
-    let mut frames = 0;
+    let mut margins = Vec::new();
     let mut last_y = f32::NAN;
     let before = stats(tab);
     for _ in 0..n {
@@ -79,19 +85,19 @@ fn run(tab: u64, no_ahead: bool, step: f32, n: usize) -> (f32, f32) {
         h.send(ToContent::Scroll { x: 0.0, y });
         std::thread::sleep(Duration::from_millis(8));
         while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, Duration::from_millis(1), is_frame) {
-            best = best.max(f.covered().bottom() - (f.scroll.1 + vh));
-            frames += 1;
+            margins.push(f.covered().bottom() - (f.scroll.1 + vh));
             last_y = f.covered().y;
         }
     }
     let after = stats(tab);
+    let (frames, best) = (margins.len(), margins.iter().copied().fold(0.0f32, f32::max));
     eprintln!("scroll_ahead tab {tab} no_ahead={no_ahead} step={step}: frames {frames}, paints full {} part {}, tiles arrived {} sync {}, best margin ahead {best}", after.full - before.full, after.partial - before.partial, after.tiles_arrived - before.tiles_arrived, after.tiles_sync - before.tiles_sync);
     // The scroll has ended: after a pause the margins of a page at rest are painted.
     // (A page whose painted margin is enough paints nothing more: the last frame stays.)
-    if let Some(f) = settle(&h, &rx, tab) {
+    if let Some(f) = frames_until(&h, &rx, tab, extra.is_empty()).pop() {
         last_y = f.covered().y;
     }
-    (best, y - last_y)
+    (margins, y - last_y)
 }
 
 #[test]
@@ -113,4 +119,52 @@ fn the_kill_switch_restores_the_fixed_margins() {
     let (ahead, _) = run(31_003, true, 48.0, 40);
     // 0.75 viewports ahead of the scroll (and a tile of alignment), as before.
     assert!(ahead <= 600.0 * 0.75 + 260.0, "{ahead}");
+}
+
+#[test]
+fn a_fling_past_an_animation_has_its_margin_rastered_on_the_way() {
+    if !rabbithole_engine::tiles::feature("AHEAD") || rabbithole_engine::layout::paint::pool::RasterPool::global().threads() == 0 || !rabbithole_engine::tiles::feature("PREPAINT") || !rabbithole_engine::tiles::feature("POOL") {
+        return;
+    }
+    let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    rabbithole_engine::tiles::set_test_override(Some(true));
+    let tab = 31_004;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    // A canvas that draws at every frame, at the top of a tall page: once scrolled past, its
+    // changes lie outside the painted window and must not count against the margin.
+    let html = "<html><body style='margin:0'><canvas id=c width=800 height=500></canvas>
+<div style='height:30000px;background:repeating-linear-gradient(#eef,#eef 40px,#fed 40px,#fed 80px)'>tall</div>
+<script>const c=document.getElementById('c').getContext('2d');let t=0;(function f(){t++;c.fillStyle='hsl('+t%360+',80%,50%)';c.fillRect(0,0,800,500);requestAnimationFrame(f)})();</script></body></html>";
+    load(&h, html);
+    wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+    std::thread::sleep(Duration::from_millis(600));
+    let mut y = 4000.0;
+    h.send(ToContent::Scroll { x: 0.0, y });
+    std::thread::sleep(Duration::from_millis(400));
+    while rx.try_recv().is_ok() {}
+    let before = stats(tab);
+    for _ in 0..60 {
+        y += 16.0;
+        h.send(ToContent::Scroll { x: 0.0, y });
+        std::thread::sleep(Duration::from_millis(16));
+        while rx.try_recv().is_ok() {}
+    }
+    let after = stats(tab);
+    let (arrived, paints) = (after.tiles_arrived - before.tiles_arrived, after.tiled_paints - before.tiled_paints);
+    assert!(paints > 0 && arrived > 0, "{arrived} margin tiles came from the background in {paints} paints");
+}
+
+#[test]
+fn a_fast_scroll_is_known_as_fast_while_each_turn_of_the_page_is_long() {
+    if !rabbithole_engine::tiles::feature("AHEAD") {
+        return;
+    }
+    // Every frame of the page takes 200 ms of script, so the scroll messages of a fling (8 ms apart)
+    // are read in bursts. The margin ahead must still follow the speed.
+    let busy = "<script>(function f(){const t=performance.now();while(performance.now()-t<200);requestAnimationFrame(f)})();</script>";
+    let (margins, _) = run_page(31_005, false, 16.0, 150, busy);
+    // (The first frames come before there is a speed to go by.)
+    let wide = margins.iter().skip(2).filter(|&&m| m >= 600.0 * 1.25).count();
+    assert!(margins.len() > 3 && 2 * wide > margins.len() - 2, "2000 px/s: {wide} frames with a wide margin ahead of {margins:?}");
 }

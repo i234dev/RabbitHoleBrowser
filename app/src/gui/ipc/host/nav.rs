@@ -14,6 +14,10 @@
 //!   manager with the stream already open (one request, no body reaches the
 //!   renderer) and the renderer's fetch ends with `loader::DOWNLOAD_TAKEN_MARKER`.
 //!
+//! - **Service workers.** A renderer follows the redirects of a navigation its
+//!   service worker answers itself. It reports the first one that leaves its
+//!   site ([`redirected`]); who asked, and how, comes from the browser's record.
+//!
 //! The UI is the only authority for what a tab navigates to: a redirect is
 //! only handed over when the request matches the navigation the browser itself
 //! last sent to that tab (`ToContent::Navigate`/`ContextNavigate`), and not
@@ -21,7 +25,7 @@
 
 use super::*;
 
-use rabbithole_engine::net::{BrokeredResponse, RedirectHandoff};
+use rabbithole_engine::net::{BrokeredResponse, RedirectHandoff, ReferrerPolicy};
 
 /// What the browser last asked a tab to load.
 #[derive(Default)]
@@ -43,6 +47,18 @@ pub(super) fn note_sent(entry: &TabEntry, msg: &ToContent) {
     let mut state = lock(&entry.nav);
     state.seq += 1;
     state.pending = url.map(|url| (url, push_history));
+}
+
+/// A service worker of the renderer's site answered the navigation in flight
+/// with a redirect to `url`: the navigation of the tab that a redirect the
+/// broker saw itself would give, once.
+pub(super) fn redirected(entry: &TabEntry, url: &Url, policy: ReferrerPolicy, scope: &Scope) -> Option<FromContent> {
+    if entry.embedded.is_some() {
+        return None;
+    }
+    let (issued, request) = lock(&entry.document).redirected(url, policy, scope)?;
+    let (_, push_history) = lock(&entry.nav).pending.take_if(|(pending, _)| same_target(pending, &issued))?;
+    Some(FromContent::Navigate { request, push_history })
 }
 
 /// The same navigation target, fragments aside.

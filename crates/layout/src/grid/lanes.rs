@@ -178,6 +178,27 @@ fn stacking_limits(items: &[LaneItem], pl: &Placement, gap: f32, end: f32) -> Ve
         .collect()
 }
 
+/// Its last baseline is the lowest of any item placed last in its track.
+fn column_lanes_last_baseline(b: &LayoutBox, items: &[LaneItem], placement: &Placement, tracks: usize) -> u32 {
+    let mut last_in_track = vec![None; tracks];
+    for (index, item) in items.iter().enumerate() {
+        let start = placement.start[index];
+        let end = (start + item.span).min(tracks);
+        for last in &mut last_in_track[start..end] {
+            if last.is_none_or(|other: usize| placement.pos[index] >= placement.pos[other]) {
+                *last = Some(index);
+            }
+        }
+    }
+    // Items with a baseline of their own come before synthesized ones.
+    last_in_track.into_iter().flatten().map(|index| {
+        let index = items[index].idx;
+        let child = &b.children[index];
+        let own = child.last_baseline();
+        (index as u32, own.is_some(), own.unwrap_or_else(|| b.synthesized_baseline_of(child)))
+    }).max_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2))).map_or(crate::tree::FLEX_BASELINE_NONE, |(index, ..)| index)
+}
+
 /// A column-lanes container takes its first stacking-axis baseline from
 /// the highest baseline of any item placed first in its track (Grid3 §6.5).
 fn column_lanes_first_baseline(b: &LayoutBox, items: &[LaneItem], placement: &Placement, tracks: usize) -> u32 {
@@ -756,7 +777,22 @@ impl<'a> Layouter<'a> {
             if !mirror && !dir.fill_reverse && !dir.track_reverse && items.iter().any(|it| it.justify == ItemAlign::Baseline) {
                 let lane_items: Vec<GridItem> = items.iter().enumerate().map(|(i, it)| { let mut gi = Self::lane_grid_item(it, pl.start[i], false); subgrid::item_edges(b, &mut gi, col_gap, row_gap); gi }).collect();
                 self.align_item_baselines(b, &lane_items, (&tl.tracks, &col_pos), (&[], &[]), (cx, cy), false, &[false]);
+            } else if !mirror && (dir.fill_reverse || dir.track_reverse) {
+                // Without baseline alignment an item falls back to its own
+                // start (end for `last baseline`, CSS Align 3 §9.3): a
+                // `vertical-rl` item starts on the right.
+                for (i, it) in items.iter().enumerate() {
+                    let child = &mut b.children[it.idx];
+                    if it.justify != ItemAlign::Baseline || !child.wm_wrapper || child.wm_transform.is_none_or(|m| m[2] > 0.0) {
+                        continue;
+                    }
+                    let gi = Self::lane_grid_item(it, pl.start[i], false);
+                    let (a, size) = span_size(&tl.tracks, &col_pos, gi.area.col.0.max(0) as usize, gi.area.col.1.max(0) as usize);
+                    let x = if baseline::last_preference(&style, &child.style, false) { cx + a + child.margin.left } else { cx + a + size - child.margin.right - child.rect.w };
+                    child.translate(x - child.rect.x, 0.0);
+                }
             }
+            b.flex_baselines[1] = column_lanes_last_baseline(b, &items, &pl, tl.tracks.len());
             if b.kind == BoxKind::InlineBlock {
                 b.flex_baselines[0] = column_lanes_first_baseline(b, &items, &pl, tl.tracks.len());
             }

@@ -10,6 +10,9 @@ use super::omnibox::{security_of, Security, SuggestionKind};
 use super::scrollstats::{self, C as Stat};
 use super::{App, UiFocus};
 
+/// What the "not responding" bar says where there is no room for more.
+pub(super) const HANG_SHORT: &str = "Not responding";
+
 impl App {
     /// Paint everything and present the frame. The page is the last frame
     /// from the tab's content thread, shifted to the current scroll.
@@ -126,6 +129,7 @@ impl App {
                 let posted = super::android_present::present(&window, &self.canvas.data, w as usize, h as usize, (full.width as usize, full.height as usize), origin, bg);
                 drop(t);
                 if posted {
+                    self.presenter.posted_by_ui();
                     if let Some((timing, path)) = picture { timing.composited(path); }
                     self.log_video_summary();
                     return;
@@ -199,6 +203,8 @@ impl App {
                 self.present_damage.reset();
             }
             if presented {
+                #[cfg(target_os = "android")]
+                self.presenter.posted_by_ui();
                 if let Some((timing, path)) = picture { timing.composited(path); }
             }
         }
@@ -325,6 +331,8 @@ impl App {
             let title = Rect::new(area.x, top, area.w, line);
             let hint = Rect::new(area.x, top + line, area.w, line);
             self.canvas.push_clip(area);
+            // (Not the color a page waits in, which on Android is always dark.)
+            self.canvas.fill_rect(area, pal().chrome_bg);
             draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 17.0 * s, message.title(), title, pal().text);
             draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font, 14.0 * s, message.hint(), hint, pal().text_muted);
             #[cfg(target_os = "android")]
@@ -349,6 +357,7 @@ impl App {
         self.draw_find_bar();
         self.draw_prompt_bar();
         self.draw_devtools();
+        self.draw_popup_bar(area);
         self.draw_toasts(area);
         self.draw_status_bar();
         self.draw_stats(area);
@@ -366,7 +375,9 @@ impl App {
         let p = pal();
         let secs = self.tab().and_then(|t| t.content.as_ref()).and_then(|c| c.busy_for()).map(|d| d.as_secs()).unwrap_or(0);
         let text = format!("This page is not responding ({secs} s). You can wait for it or stop it.");
-        self.draw_notice_bar(bar, &[&text], [(wait, "Wait", p.text), (stop, "Stop", p.accent)]);
+        // Shorter texts on narrow (phone) bars.
+        let short = format!("Page not responding ({secs} s)");
+        self.draw_notice_bar(bar, &[&text, &short, "Page not responding", HANG_SHORT], [(wait, "Wait", p.text), (stop, "Stop", p.accent)]);
     }
 
     /// The report's wording with Copy report / Dismiss buttons.
@@ -943,7 +954,24 @@ impl App {
         let s = self.chrome().s;
         let h = chrome::TOAST_H * s;
         let w = (area.w - 32.0 * s).min(640.0 * s);
-        (0..self.toasts.len()).map(|i| Rect::new(area.x + (area.w - w) / 2.0, area.y + 8.0 * s + i as f32 * (h + 6.0 * s), w, h)).collect()
+        let top = self.popup_bar(area).map_or(area.y + 8.0 * s, |(bar, _)| bar.bottom() + 6.0 * s);
+        (0..self.toasts.len()).map(|i| Rect::new(area.x + (area.w - w) / 2.0, top + i as f32 * (h + 6.0 * s), w, h)).collect()
+    }
+
+    fn draw_popup_bar(&mut self, area: Rect) {
+        self.popup_notice_painted();
+        let Some(((bar, open), text)) = self.popup_bar(area).zip(self.popup_notice().map(|n| n.text())) else { return };
+        let (s, p, size) = (self.chrome().s, *pal(), 13.0 * self.chrome().s);
+        let fonts = self.engine.fonts.clone();
+        self.canvas.fill_rounded_rect(Rect::new(bar.x + 1.0 * s, bar.y + 2.0 * s, bar.w, bar.h), 6.0 * s, p.shadow);
+        self.canvas.fill_rounded_rect(bar, 6.0 * s, p.toast_bg);
+        let room = open.map_or(bar.right(), |r| r.x) - bar.x - 20.0 * s;
+        let label = ellipsize(&fonts, self.ui_font, size, &text, room);
+        self.canvas.draw_text(&fonts, self.ui_font, size, &label, bar.x + 12.0 * s, baseline_in(&fonts, self.ui_font, size, bar), p.toast_fg);
+        if let Some(r) = open {
+            self.canvas.fill_rect(Rect::new(r.x, r.y + 7.0 * s, 1.0 * s, r.h - 14.0 * s), p.text_muted);
+            draw_centered(&mut self.canvas, &fonts, self.ui_font_bold, size, "Open", r, p.toast_fg);
+        }
     }
 
     fn draw_toasts(&mut self, area: Rect) {

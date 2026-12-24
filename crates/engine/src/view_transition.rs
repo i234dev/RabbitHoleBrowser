@@ -8,11 +8,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Instant;
 
+use rabbithole_css::selector::{vt_atom, vt_pseudo, VtKind, VtPseudo};
+use rabbithole_css::Declaration;
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_layout::view_transition::{VtGroupPaint, VtPaint, VtSnapshot};
-use rabbithole_style::{Animation, VtGroupSpec, VtStyles};
+use rabbithole_style::{VtGroupSpec, VtStyles};
 
 use crate::{Engine, Page};
 
@@ -28,6 +29,7 @@ struct Named {
     parent: Option<String>,
     /// The element's `border-width`s and used `border-radius`es.
     frame: Frame,
+    copied: Vec<(&'static str, &'static str)>,
 }
 
 /// What the box holding nested groups takes of their element.
@@ -45,6 +47,7 @@ pub(crate) struct VtOld {
     snapshot: Rc<VtSnapshot>,
     parent: Option<String>,
     frame: Frame,
+    copied: Vec<(&'static str, &'static str)>,
     matrix: [f32; 6],
     size: (f32, f32),
 }
@@ -68,13 +71,42 @@ struct Group {
 /// The transition after the new state was captured: it animates.
 #[derive(Debug)]
 struct Running {
-    start: Instant,
     groups: Vec<Group>,
-    styles: VtStyles,
     specs: Vec<VtGroupSpec>,
+    /// The user-agent keyframes of the transition.
+    keyframes: Vec<(String, Frames)>,
     hidden: HashSet<NodeId>,
     hidden_backdrops: HashSet<NodeId>,
     root: NodeId,
+}
+
+type Frames = Rc<[(Vec<f32>, Vec<Declaration>)]>;
+
+/// The canonical selector atom of one part of the tree.
+fn atom(kind: VtKind, name: Option<&str>) -> u16 {
+    vt_atom(VtPseudo { kind, name: name.map(str::to_string), classes: Vec::new(), only_child: false })
+}
+
+fn declarations(list: &[(&str, String)]) -> Vec<Declaration> {
+    list.iter().map(|(name, css)| Declaration { name: (*name).into(), value: rabbithole_css::Tokenizer::tokenize(css), important: false }).collect()
+}
+
+/// The user-agent keyframes (CSS View Transitions 1 §default UA style sheet,
+/// and the dynamic ones of each group).
+fn ua_keyframes(groups: &[Group]) -> Vec<(String, Frames)> {
+    let frame = |at: &[f32], list: &[(&str, String)]| (at.to_vec(), declarations(list));
+    let mut out: Vec<(String, Frames)> = vec![
+        ("-ua-view-transition-fade-out".into(), vec![frame(&[1.0], &[("opacity", "0".into())])].into()),
+        ("-ua-view-transition-fade-in".into(), vec![frame(&[0.0], &[("opacity", "0".into())])].into()),
+        ("-ua-mix-blend-mode-plus-lighter".into(), vec![frame(&[0.0, 1.0], &[("mix-blend-mode", "plus-lighter".into())])].into()),
+    ];
+    for g in groups {
+        let (Some(((w, h), m)), true) = (g.old_local, g.new.is_some()) else { continue };
+        let t = rabbithole_style::vt_group_transform(w, h, m);
+        let list = [("width", format!("{w}px")), ("height", format!("{h}px")), ("transform", format!("matrix({}, {}, {}, {}, {}, {})", t[0], t[1], t[2], t[3], t[4], t[5]))];
+        out.push((format!("-ua-view-transition-group-anim-{}", g.name), vec![frame(&[0.0], &list)].into()));
+    }
+    out
 }
 
 /// The view transition of a page.
@@ -82,6 +114,16 @@ struct Running {
 pub(crate) struct VtState {
     old: Vec<VtOld>,
     running: Option<Running>,
+}
+
+impl Page {
+    /// Rendering is suppressed: a transition captured the old state and
+    /// waits for its update callback (CSS View Transitions 1 §setup view
+    /// transition). The document keeps showing its last frame and input
+    /// hits its root element. Per document: other frames keep rendering.
+    pub(crate) fn vt_suppressed(&self) -> bool {
+        self.anim.vt.as_ref().is_some_and(|s| s.running.is_none())
+    }
 }
 
 /// Why element `node` cannot be captured: not rendered, or its box
@@ -138,9 +180,14 @@ fn collect_names(page: &Page) -> Result<Vec<Named>, String> {
             continue;
         }
         let Some(style) = page.styles.get(node) else { continue };
-        let Some((name, classes)) = names_of(&page.doc, style, node, false) else { continue };
-        if !engine.is_none_or(|e| e.document_view_transition_name(&page.doc, &page.state, node)) {
+        let Some((name, mut classes)) = names_of(&page.doc, style, node, false) else { continue };
+        let in_document = |property| engine.is_none_or(|e| e.document_view_transition_declares(&page.doc, &page.state, node, property));
+        if !in_document("view-transition-name") {
             continue;
+        }
+        // (Classes are tree-scoped like the name they go with.)
+        if !in_document("view-transition-class") {
+            classes.clear();
         }
         if not_captured(page, node).is_some() {
             continue;
@@ -181,8 +228,31 @@ impl Named {
             let v: Vec<String> = r.iter().map(|c| format!("{}px", c.1.resolve_or_zero(rect.h))).collect();
             frame.radius = format!("{} / {}", h.join(" "), v.join(" "));
         }
-        Named { node, backdrop, name, classes, parent: None, frame }
+        let copied = page.styles.get(node).filter(|_| !backdrop).map(|s| copied_properties(s)).unwrap_or_default();
+        Named { node, backdrop, name, classes, parent: None, frame, copied }
     }
+}
+
+/// The inherited text flow properties of `s` that differ from the initial
+/// ones: its group takes them.
+fn copied_properties(s: &rabbithole_style::ComputedStyle) -> Vec<(&'static str, &'static str)> {
+    use rabbithole_style::{Direction, TextOrientation, WritingMode};
+    let mut out = Vec::new();
+    match s.writing_mode {
+        WritingMode::HorizontalTb => {}
+        WritingMode::VerticalRl => out.push(("writing-mode", if s.writing_sideways { "sideways-rl" } else { "vertical-rl" })),
+        WritingMode::VerticalLr => out.push(("writing-mode", "vertical-lr")),
+        WritingMode::SidewaysLr => out.push(("writing-mode", "sideways-lr")),
+    }
+    if s.direction == Direction::Rtl {
+        out.push(("direction", "rtl"));
+    }
+    match s.text_orientation {
+        TextOrientation::Mixed => {}
+        TextOrientation::Upright => out.push(("text-orientation", "upright")),
+        TextOrientation::Sideways => out.push(("text-orientation", "sideways")),
+    }
+    out
 }
 
 /// The group each element of `names` nests in, per its `view-transition-group`
@@ -285,7 +355,7 @@ fn geometry(page: &Page, named: &Named) -> Option<((f32, f32), [f32; 6])> {
     if named.backdrop {
         let style = page.styles.pseudo(node, rabbithole_css::PseudoElement::Marker)?;
         let viewport = rabbithole_gfx::Rect::new(0.0, 0.0, page.viewport.width, page.viewport.height);
-        let rect = rabbithole_layout::view_transition::abs_box(style, viewport, None, None).border;
+        let rect = rabbithole_layout::view_transition::abs_box(style, viewport, None).border;
         return Some(((rect.w, rect.h), [1.0, 0.0, 0.0, 1.0, rect.x, rect.y]));
     }
     if Some(node) == page.doc.html_element() {
@@ -295,164 +365,97 @@ fn geometry(page: &Page, named: &Named) -> Option<((f32, f32), [f32; 6])> {
     Some(((rect.w, rect.h), crate::geometry::border_box_to_viewport(page, node, rect)))
 }
 
-/// A matrix between `a` and `b` (CSS Transforms 1 §decomposing a 2D matrix).
-fn lerp_matrix(a: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
-    struct D { tx: f32, ty: f32, angle: f32, sx: f32, sy: f32, skew: f32 }
-    fn decompose([mut a, mut b, mut c, mut d, e, f]: [f32; 6]) -> Option<D> {
-        if a * d - b * c == 0.0 {
-            return None;
-        }
-        let mut sx = (a * a + b * b).sqrt();
-        a /= sx;
-        b /= sx;
-        let mut skew = a * c + b * d;
-        c -= a * skew;
-        d -= b * skew;
-        let sy = (c * c + d * d).sqrt();
-        c /= sy;
-        d /= sy;
-        skew /= sy;
-        if a * d < b * c {
-            a = -a;
-            b = -b;
-            skew = -skew;
-            sx = -sx;
-        }
-        Some(D { tx: e, ty: f, angle: b.atan2(a), sx, sy, skew })
-    }
-    let (Some(x), Some(y)) = (decompose(a), decompose(b)) else { return if t < 0.5 { a } else { b } };
-    let mut ya = y.angle;
-    if (ya - x.angle).abs() > std::f32::consts::PI {
-        if ya > x.angle { ya -= 2.0 * std::f32::consts::PI } else { ya += 2.0 * std::f32::consts::PI }
-    }
-    let mix = |p: f32, q: f32| p + (q - p) * t;
-    let (angle, sx, sy, skew) = (mix(x.angle, ya), mix(x.sx, y.sx), mix(x.sy, y.sy), mix(x.skew, y.skew));
-    let (cos, sin) = (angle.cos(), angle.sin());
-    [sx * cos, sx * sin, sy * (skew * cos - sin), sy * (skew * sin + cos), mix(x.tx, y.tx), mix(x.ty, y.ty)]
-}
-
-/// The output progress of the first animation of a pseudo-element at
-/// `elapsed` seconds (`None`: it has no effect at that time), and whether
-/// it is still running.
-fn animation_at(animation: Option<&Animation>, elapsed: f32) -> (Option<f32>, bool) {
-    let Some(a) = animation.filter(|a| a.name != "none") else { return (None, false) };
-    let fills_before = matches!(a.fill_mode.as_str(), "backwards" | "both");
-    let fills_after = matches!(a.fill_mode.as_str(), "forwards" | "both");
-    // (A paused animation stays at its start.)
-    let time = if a.paused { 0.0 } else { elapsed } - a.delay;
-    let iterations = a.iterations.unwrap_or(f32::INFINITY);
-    let duration = a.duration.max(0.0);
-    let end = duration * iterations;
-    let directed = |iteration: f32, fraction: f32| {
-        let reverse = match a.direction.as_str() {
-            "reverse" => true,
-            "alternate" => iteration % 2.0 == 1.0,
-            "alternate-reverse" => iteration % 2.0 == 0.0,
-            _ => false,
-        };
-        crate::animations::timing_progress(&a.timing, if reverse { 1.0 - fraction } else { fraction })
-    };
-    if time < 0.0 {
-        return (fills_before.then(|| directed(0.0, 0.0)), true);
-    }
-    if duration > 0.0 && time < end {
-        let total = time / duration;
-        return (Some(directed(total.floor(), total.fract())), true);
-    }
-    // After the active interval (a paused animation never gets here).
-    let last = if duration > 0.0 { (iterations - 1.0).max(0.0).floor() } else { 0.0 };
-    let fraction = if iterations.fract() == 0.0 { 1.0 } else { iterations.fract() };
-    (fills_after.then(|| directed(last, fraction)), false)
-}
-
 impl Running {
-    fn paint(&self, page: &Page) -> VtPaint {
-        let elapsed = self.start.elapsed().as_secs_f32();
+    fn paint(&self, page: &Page) -> Option<VtPaint> {
+        let style = |kind, name: Option<&str>| page.styles.vt.get(&atom(kind, name)).cloned().flatten();
         let mut groups = Vec::with_capacity(self.groups.len());
-        for (g, s) in self.groups.iter().zip(&self.styles.groups) {
-            let new_geometry = g.new.as_ref().and_then(|n| geometry(page, n)).map(|own| local_of(g.parent.and_then(|p| frame_of(page, &self.groups, p, false)), own));
-            let old_geometry = g.old_local;
-            let (progress, _) = animation_at(s.group.animations.first().filter(|a| a.name.starts_with("-ua-view-transition-group-anim-")), elapsed);
-            let (size, matrix) = match (old_geometry, new_geometry, progress) {
-                (Some((os, om)), Some((ns, nm)), Some(p)) => ((os.0 + (ns.0 - os.0) * p, os.1 + (ns.1 - os.1) * p), lerp_matrix(om, nm, p)),
-                (_, Some(n), _) => n,
-                (Some(o), None, _) => o,
-                (None, None, _) => ((0.0, 0.0), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
-            };
-            // Author rules for the group's box, placement or transform win
-            // over the user-agent ones, unless the animation controls them.
-            let overridden = progress.is_none() && s.group.vt_author_box;
-            let fade = |style: &Option<Rc<rabbithole_style::ComputedStyle>>, name: &str, rising: bool| {
-                let a = style.as_ref().and_then(|st| st.animations.first()).filter(|a| a.name == name);
-                // The UA keyframes give only one end (`from` 0 / `to` 0): the
-                // other is the underlying `opacity` the author may have set
-                // (CSS View Transitions 1 §3.2 default UA style sheet).
-                let base = style.as_ref().map_or(1.0, |st| st.opacity);
-                animation_at(a, elapsed).0.map(|p| if rising { base * p } else { base * (1.0 - p) })
-            };
+        for g in &self.groups {
+            let name = Some(g.name.as_str());
             groups.push(VtGroupPaint {
                 parent: g.parent,
-                children: s.children.clone(),
-                group: s.group.clone(),
-                pair: s.pair.clone(),
-                old: s.old.clone(),
-                new: s.new.clone(),
-                size: (!overridden).then_some(size),
-                matrix: (!overridden).then_some(matrix),
+                children: style(VtKind::Children, name),
+                group: style(VtKind::Group, name)?,
+                pair: style(VtKind::ImagePair, name)?,
+                old: style(VtKind::Old, name),
+                new: style(VtKind::New, name),
                 old_snapshot: g.old.as_ref().map(|o| o.snapshot.clone()),
                 new_node: g.new.as_ref().map(|n| n.node),
                 new_backdrop: g.new.as_ref().is_some_and(|n| n.backdrop),
-                old_opacity: fade(&s.old, "-ua-view-transition-fade-out", false),
-                new_opacity: fade(&s.new, "-ua-view-transition-fade-in", true),
             });
         }
-        VtPaint { root_style: self.styles.root.clone(), root_node: self.root, groups, hidden: self.hidden.clone(), hidden_backdrops: self.hidden_backdrops.clone(), opaque_canvas: page.frame_depth == 0 }
-    }
-
-    /// Whether any animation of the pseudo-element tree is still running.
-    fn running(&self) -> bool {
-        let elapsed = self.start.elapsed().as_secs_f32();
-        let live = |a: Option<&Animation>| animation_at(a, elapsed).1;
-        self.styles.groups.iter().any(|s| {
-            live(s.group.animations.first())
-                || live(s.pair.animations.first())
-                || s.old.as_ref().is_some_and(|o| live(o.animations.first()))
-                || s.new.as_ref().is_some_and(|n| live(n.animations.first()))
-        }) || live(self.styles.root.animations.first())
+        Some(VtPaint { root_style: style(VtKind::Root, None)?, root_node: self.root, groups, hidden: self.hidden.clone(), hidden_backdrops: self.hidden_backdrops.clone(), opaque_canvas: page.frame_depth == 0 })
     }
 }
 
 impl Engine {
     /// The pseudo-element tree to paint at this frame, while a transition animates.
     pub(crate) fn vt_paint(&self, page: &Page) -> Option<VtPaint> {
-        page.anim.vt.as_ref()?.running.as_ref().map(|r| r.paint(page))
+        page.anim.vt.as_ref()?.running.as_ref()?.paint(page)
     }
 
     /// The style of a pseudo-element of the active transition (see
     /// `rabbithole_css::selector::vt_pseudo`): the group of the name it
     /// selects (the first one for `*`), `None` when no transition runs or
-    /// has no such part.
-    pub(crate) fn vt_pseudo_style(&self, page: &Page, atom: u16) -> Option<Rc<rabbithole_style::ComputedStyle>> {
-        use rabbithole_css::selector::{vt_pseudo, VtKind};
+    /// has the part (the rules alone style it then).
+    pub(crate) fn vt_pseudo_style(&self, page: &Page, selector: u16) -> Option<Rc<rabbithole_style::ComputedStyle>> {
         let r = page.anim.vt.as_ref()?.running.as_ref()?;
-        let d = vt_pseudo(atom);
-        if d.kind == VtKind::Root {
-            return Some(r.styles.root.clone());
+        let d = vt_pseudo(selector);
+        let name = match d.kind {
+            VtKind::Root => None,
+            _ => r.groups.iter().find(|g| d.name.as_deref().map_or(true, |n| n == g.name)).map(|g| g.name.as_str()),
+        };
+        if d.kind != VtKind::Root && name.is_none() {
+            return None;
         }
-        let i = r.groups.iter().position(|g| d.name.as_deref().map_or(true, |n| n == g.name))?;
-        let s = &r.styles.groups[i];
-        match d.kind {
-            VtKind::Group => Some(s.group.clone()),
-            VtKind::Children => s.children.clone(),
-            VtKind::ImagePair => Some(s.pair.clone()),
-            VtKind::Old => s.old.clone(),
-            _ => s.new.clone(),
+        page.styles.vt.get(&atom(d.kind, name)).cloned().flatten()
+    }
+
+    /// Give the parts of the tree their current styles: the rules, the
+    /// elements' live geometry and then the animations over them.
+    pub(crate) fn vt_update_styles(&self, page: &mut Page) {
+        let Some(mut r) = page.anim.vt.as_mut().and_then(|s| s.running.take()) else { return };
+        for i in 0..r.groups.len() {
+            let parent = r.groups[i].parent;
+            let Some(n) = r.groups[i].new.as_ref() else { continue };
+            if let Some(own) = geometry(page, n) {
+                r.specs[i].geometry = Some(local_of(parent.and_then(|p| frame_of(page, &r.groups, p, false)), own));
+            }
         }
+        if let (Some(styles), Some(html)) = (vt_styles(page, r.root, &r.specs), page.doc.html_element()) {
+            page.styles.vt_keyframes = r.keyframes.iter().cloned().collect();
+            let mut parts = vec![(atom(VtKind::Root, None), styles.root)];
+            for (g, s) in r.groups.iter().zip(styles.groups) {
+                let name = Some(g.name.as_str());
+                parts.push((atom(VtKind::Group, name), s.group));
+                parts.extend(s.children.map(|c| (atom(VtKind::Children, name), c)));
+                parts.push((atom(VtKind::ImagePair, name), s.pair));
+                parts.extend(s.old.map(|o| (atom(VtKind::Old, name), o)));
+                parts.extend(s.new.map(|n| (atom(VtKind::New, name), n)));
+            }
+            let changes = parts
+                .into_iter()
+                .filter_map(|(a, style)| {
+                    let key = rabbithole_script::pseudo_key(html, Some(rabbithole_css::PseudoElement::ViewTransition(a)))?;
+                    let old = page.styles.vt.insert(a, Some(style.clone())).flatten();
+                    Some((key, old, Some(style)))
+                })
+                .collect();
+            if let Some(s) = page.anim.vt.as_mut() {
+                s.running = Some(r);
+            }
+            self.animations_after_style(page, changes, false);
+        } else if let Some(s) = page.anim.vt.as_mut() {
+            s.running = Some(r);
+        }
+        page.incr.dl_dirty = true;
     }
 
     /// Capture the old state: flush style and layout, collect the named elements.
     pub(crate) fn vt_capture_old(&self, page: &mut Page) -> Result<(), String> {
-        self.flush_layout(page);
+        // The snapshots and the frame held on screen show the child frames
+        // as they are now, and this document's current rendering.
+        self.vt_sync_frames(page);
+        self.flush_display_list(page);
         let names = collect_names(page)?;
         let Some(root) = page.doc.html_element() else { return Ok(()) };
         let (hidden, hidden_backdrops) = hidden_sets(&names);
@@ -461,7 +464,7 @@ impl Engine {
         let mut old = Vec::new();
         for (n, snap) in names.iter().zip(snaps) {
             let (Some(snapshot), Some((size, matrix))) = (snap, geometry(page, n)) else { continue };
-            old.push(VtOld { name: n.name.clone(), classes: n.classes.clone(), snapshot: Rc::new(snapshot), parent: n.parent.clone(), frame: n.frame.clone(), matrix, size });
+            old.push(VtOld { name: n.name.clone(), classes: n.classes.clone(), snapshot: Rc::new(snapshot), parent: n.parent.clone(), frame: n.frame.clone(), copied: n.copied.clone(), matrix, size });
         }
         page.anim.vt = Some(Box::new(VtState { old, running: None }));
         Ok(())
@@ -469,6 +472,7 @@ impl Engine {
 
     /// Capture the new state and start the pseudo-element animations.
     pub(crate) fn vt_capture_new(&self, page: &mut Page) -> Result<(), String> {
+        self.vt_sync_frames(page);
         self.flush_layout(page);
         let names = collect_names(page)?;
         let Some(root) = page.doc.html_element() else { return Ok(()) };
@@ -504,11 +508,15 @@ impl Engine {
                 old: g.old.as_ref().map(|o| o.classes.clone()),
                 new: g.new.as_ref().map(|n| n.classes.clone()),
                 geometry: g.geometry,
+                copied: g.new.as_ref().map(|n| n.copied.clone()).or_else(|| g.old.as_ref().map(|o| o.copied.clone())).unwrap_or_default(),
             })
             .collect();
-        let styles = vt_styles(page, root, &specs).ok_or("InvalidStateError: no root element style")?;
-        page.anim.vt = Some(Box::new(VtState { old: Vec::new(), running: Some(Running { start: Instant::now(), groups, styles, specs, hidden, hidden_backdrops, root }) }));
-        page.incr.dl_dirty = true;
+        if vt_styles(page, root, &specs).is_none() {
+            return Err("InvalidStateError: no root element style".into());
+        }
+        let keyframes = ua_keyframes(&groups);
+        page.anim.vt = Some(Box::new(VtState { old: Vec::new(), running: Some(Running { groups, specs, keyframes, hidden, hidden_backdrops, root }) }));
+        self.vt_update_styles(page);
         Ok(())
     }
 
@@ -530,24 +538,16 @@ impl Engine {
         if let Some(Some(why)) = lost {
             return Err(format!("InvalidStateError: Skipped view transition because {why}"));
         }
-        // Rules and classes may have changed since the last frame.
-        if let Some((root, specs)) = page.anim.vt.as_ref().and_then(|s| s.running.as_ref()).map(|r| (r.root, r.specs.clone())) {
-            self.flush_layout(page);
-            if let Some(styles) = vt_styles(page, root, &specs) {
-                if let Some(r) = page.anim.vt.as_mut().and_then(|s| s.running.as_mut()) {
-                    r.styles = styles;
-                }
-            }
-        }
-        let running = page.anim.vt.as_ref().and_then(|s| s.running.as_ref()).is_some_and(Running::running);
-        // The tree repaints at each frame.
-        page.incr.dl_dirty = true;
-        Ok(running)
+        // The elements may have moved since the last frame.
+        self.flush_layout(page);
+        self.vt_update_styles(page);
+        Ok(self.view_transition_animating(page))
     }
 
     /// Tear down: drop the pseudo-element tree and stop render suppression.
     pub(crate) fn vt_end(&self, page: &mut Page) {
         if page.anim.vt.take().is_some() {
+            self.drop_view_transition_styles(page);
             page.incr.dl_dirty = true;
         }
     }

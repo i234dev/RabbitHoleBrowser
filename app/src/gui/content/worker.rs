@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use rabbithole_engine::dom::{ControlDirection, ControlSelection, Document, NodeId};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
+use rabbithole_engine::layout::tree::clamp_scroll;
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, LayoutBox};
 use rabbithole_engine::net::Initiator;
 use rabbithole_engine::net::{Request, Url};
@@ -60,9 +61,11 @@ const AHEAD_STEP: f32 = 0.25;
 const AHEAD_KEEP: f32 = 0.75;
 /// When a scroll has ended, top the margins up to the rest margin unless this fraction of it is painted both ways.
 const REST_KEEP: f32 = 0.9;
-/// Speeds are estimated from scroll messages at least this far apart; a longer gap restarts the estimate.
+/// Speeds are estimated from scroll messages at least this far apart; a gap as long as the one that
+/// ends a scroll restarts the estimate. (Shorter gaps are the tab's own turns: the messages of a
+/// long one are read in one burst after it, and the next burst's first message measures them.)
 const VEL_MIN_DT: Duration = Duration::from_millis(4);
-const VEL_MAX_DT: Duration = Duration::from_millis(150);
+const VEL_MAX_DT: Duration = SCROLL_DIR_TTL;
 const VEL_ALPHA: f32 = 0.4;
 
 /// Largest margin ahead, in viewport heights. A tile row of the A50 (1080 px
@@ -865,8 +868,13 @@ impl Worker {
             // turn, before the messages that arrived meanwhile.
             if t0.elapsed() >= SCRIPT_SLICE {
                 self.tick_deferred = true;
-            } else if !scrolls_delivered || self.animation_frames() == frames {
-                self.tick_if_due(timed_out);
+            } else {
+                if !scrolls_delivered || self.animation_frames() == frames {
+                    self.tick_if_due(timed_out);
+                }
+                if timed_out && !self.find.query.is_empty() && self.page.as_ref().and_then(|p| p.find_retry_in()).is_some_and(|d| d.is_zero()) {
+                    self.refresh_find(false);
+                }
             }
             self.consent_tick();
             self.send_session_changes();
@@ -1168,6 +1176,11 @@ impl Worker {
             let ms = SCROLL_DIR_TTL.saturating_sub(self.scroll_dir_at.elapsed()).as_secs_f64() * 1000.0 + 1.0;
             wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
         }
+        // A search has a change in skipped contents to read later.
+        if let Some(d) = self.page.as_ref().filter(|_| !self.find.query.is_empty()).and_then(|p| p.find_retry_in()) {
+            let ms = d.as_secs_f64() * 1000.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
         if self.scroll_event_pending {
             let left = SCROLL_EVENT_INTERVAL.saturating_sub(self.last_scroll_dispatch.elapsed()).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
@@ -1280,6 +1293,7 @@ impl Worker {
         let media = page.media_active();
         if !fullscreen {
             rabbithole_engine::script::clear_orientation_lock();
+            rabbithole_engine::script::clear_keyboard_lock();
         }
         let orientation = if fullscreen { OrientationLock::parse(rabbithole_engine::script::orientation_lock().as_deref()) } else { OrientationLock::None };
         let console_lines = lines;
@@ -1289,6 +1303,7 @@ impl Worker {
             focus_control: self.embedded_control(),
             has_selection: self.has_selection(), wheel_listeners, wheel_blocking, touch_blocking, touch_listeners, scroll_lock_x, scroll_lock_y,
             inner_scroll_target, blocked: self.blocked_here(), fullscreen, media, orientation,
+            keyboard_lock: fullscreen && rabbithole_engine::script::keyboard_lock(),
         };
         if !console_lines.is_empty() {
             self.send(FromContent::Console(console_lines));
@@ -1763,13 +1778,16 @@ impl Worker {
     /// "Print": rasterize the page into A4 pages and write a PDF.
     fn print_pdf(&mut self, path: std::path::PathBuf) {
         let Some(page) = self.page.as_mut() else { return };
-        // Everything is printed: no painted-area shortcut.
+        // Everything is printed: no painted-area shortcut, and nothing
+        // left out for being far from view.
+        self.engine.render_whole_page(page, true);
         page.incr.present_area = None;
         self.engine.present_everything(page);
         let t = Instant::now();
         let pages = crate::gui::pdf::paginate(&page.display_list, &page.fonts, page.viewport.width, page.content_height(), page.background, 2.0);
         let title = if page.title.trim().is_empty() { page.url.to_string() } else { page.title.trim().to_string() };
         let pdf = crate::gui::pdf::write_pdf(&pages, crate::gui::pdf::A4, &title);
+        self.engine.render_whole_page(page, false);
         debug_time("print to PDF", t);
         let msg = match std::fs::write(&path, pdf) {
             Ok(()) => format!("Saved PDF ({} page{}): {}", pages.len(), if pages.len() == 1 { "" } else { "s" }, path.display()),
@@ -1848,7 +1866,19 @@ impl Worker {
     fn poll_service_worker_navigation(&mut self) {
         let Some(mut navigation) = self.service_worker_navigation.take() else { return };
         match self.engine.poll_service_worker_navigation(&mut navigation) {
-            std::task::Poll::Pending => self.service_worker_navigation = Some(navigation),
+            std::task::Poll::Pending => {
+                let site = self.config.site.as_deref();
+                let away = navigation.redirected().filter(|(url, _)| site.is_some_and(|site| crate::gui::ipc::sites::key_for_url(url) != site));
+                let Some((url, referrer_policy)) = away.map(|(url, policy)| (url.clone(), policy)) else {
+                    self.service_worker_navigation = Some(navigation);
+                    return;
+                };
+                // The browser goes on with it, in a process for that site.
+                let console = navigation.take_console();
+                if !console.is_empty() { self.send(FromContent::Console(console)); }
+                self.pending = None;
+                self.send(FromContent::Redirected { url, referrer_policy });
+            }
             std::task::Poll::Ready(Ok(result)) => {
                 let console = navigation.take_console();
                 if !console.is_empty() { self.send(FromContent::Console(console)); }
@@ -2344,18 +2374,16 @@ impl Worker {
         self.set_scroll(x, target);
     }
 
-    fn max_scroll(&self) -> (f32, f32) {
-        let vp = self.view.viewport;
-        match self.page.as_ref() {
-            Some(p) => ((p.content_width() - vp.width).max(0.0), (p.content_height() - vp.height).max(0.0)),
-            None => (0.0, 0.0),
-        }
+    /// The far end of the page's scroll range on each axis; the origin is 0.
+    /// Negative on x for `vertical-rl` documents: clamp with `clamp_scroll`.
+    fn scroll_end(&self) -> (f32, f32) {
+        self.page.as_ref().map_or((0.0, 0.0), |p| p.viewport_scroll_end())
     }
 
     /// The UI scrolled the page.
     fn on_ui_scroll(&mut self, x: f32, y: f32) {
-        let (mx, my) = self.max_scroll();
-        let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        let (end_x, end_y) = self.scroll_end();
+        let (x, y) = (clamp_scroll(x, end_x), clamp_scroll(y, end_y));
         if (x, y) == self.scroll {
             return;
         }
@@ -2385,8 +2413,8 @@ impl Worker {
     /// Scroll requested by the page itself (keys, find, focus, scripts):
     /// apply it and tell the UI.
     fn set_scroll(&mut self, x: f32, y: f32) {
-        let (mx, my) = self.max_scroll();
-        let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        let (end_x, end_y) = self.scroll_end();
+        let (x, y) = (clamp_scroll(x, end_x), clamp_scroll(y, end_y));
         if (x, y) == self.scroll {
             return;
         }
@@ -2560,7 +2588,8 @@ impl Worker {
 
     fn scroll_to_fragment(&mut self, fragment: &str) {
         // An element named by the fragment wins over the special `top`.
-        if let Some(y) = self.page.as_ref().and_then(|p| p.fragment_scroll(fragment)) {
+        let engine = &self.engine;
+        if let Some(y) = self.page.as_mut().and_then(|p| engine.fragment_scroll(p, fragment)) {
             self.set_scroll(0.0, y);
         }
     }
@@ -3580,6 +3609,7 @@ impl Worker {
             scale: s,
             scroll: (sx, sy),
             content: (page.content_width(), page.content_height()),
+            min_scroll_x: page.viewport_scroll_end().0.min(0.0),
             background: if page.background.a > 0 { page.background } else { Color::WHITE },
             scroll_containers: Arc::new(containers),
             blocked_buttons: Arc::new(blocked_buttons),
@@ -3815,9 +3845,10 @@ impl Worker {
                 self.engine.set_page_scroll(page, x, y);
             }
             let (x, y) = self.scroll;
-            let (mx, my) = self.max_scroll();
-            if x > mx || y > my {
-                self.set_scroll(x.min(mx), y.min(my));
+            let (end_x, end_y) = self.scroll_end();
+            let (nx, ny) = (clamp_scroll(x, end_x), y.min(end_y));
+            if (nx, ny) != (x, y) {
+                self.set_scroll(nx, ny);
             }
             if !self.find.query.is_empty() {
                 self.refresh_find(false);
@@ -4646,9 +4677,10 @@ impl Worker {
     // ---------------------------------------------------------------- find
 
     fn refresh_find(&mut self, scroll: bool) {
-        let matches = match self.page.as_ref() {
-            Some(p) if !self.find.query.is_empty() => p.find_text(&p.fonts, &self.find.query),
-            _ => Vec::new(),
+        // (An empty query ends the search of skipped contents.)
+        let matches = match self.page.as_mut() {
+            Some(p) => self.engine.find_in_page(p, &self.find.query),
+            None => Vec::new(),
         };
         self.find.current = self.find.current.min(matches.len().saturating_sub(1));
         self.find.matches = matches;
@@ -4719,6 +4751,7 @@ fn tiled_layer_input<'a>(page: &'a Page, runs: &'a [(LayerKind, std::ops::Range<
         scrollers: &page.display_list.scrollers,
         animated,
         content: (page.content_width(), page.content_height()),
+        min_scroll_x: page.viewport_scroll_end().0.min(0.0),
         page_scroll: page.page_scroll,
         viewport_css: (page.viewport.width, page.viewport.height),
     }
@@ -5831,7 +5864,12 @@ mod settle_tests {
 /// 0 off, 1 phase timings, 2 also per-item-kind costs of the base raster (adds overhead).
 fn paint_prof_level() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RH_PAINT_PROF").ok().map_or(0, |v| v.parse().unwrap_or(1)))
+    *ON.get_or_init(|| {
+        let v = std::env::var("RH_PAINT_PROF").ok();
+        #[cfg(target_os = "android")]
+        let v = v.or_else(|| Some(crate::gui::memlog::system_property("debug.rabbithole.paintprof")).filter(|p| !p.is_empty()));
+        v.map_or(0, |v| v.parse().unwrap_or(1))
+    })
 }
 
 /// One paint's cost split (diagnostics, `RH_PAINT_PROF`): numbers and kinds only.
@@ -5857,6 +5895,9 @@ impl PaintProf {
                 line += &format!(" | {name} n={n} ms={:.2}", *us as f64 / 1e3);
             }
         }
+        #[cfg(target_os = "android")]
+        log::info!("{line}");
+        #[cfg(not(target_os = "android"))]
         eprintln!("{line}");
     }
 }

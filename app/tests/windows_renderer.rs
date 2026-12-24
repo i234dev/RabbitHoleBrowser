@@ -563,6 +563,7 @@ wait-load 20
 expect-eval document.title start
 expect-process-key http://127.0.0.1
 eval window.got='';window.addEventListener('message',function(e){{window.got=e.origin+'|'+e.data}})
+press
 eval window.popup=window.open('http://localhost:{port}/popup','auth')
 wait-load 20
 expect-tabs 2
@@ -592,6 +593,7 @@ expect-process-key http://localhost
 expect-tabs 2
 close-tab
 expect-tabs 1
+press
 eval typeof window.open('about:blank')
 wait-load 20
 expect-tabs 2

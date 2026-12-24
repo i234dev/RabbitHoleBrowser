@@ -44,6 +44,7 @@ pub mod interop;
 pub mod jit;
 pub mod lexer;
 pub mod modules;
+mod muted;
 pub mod panics;
 pub mod parser;
 pub mod validate;

@@ -11,12 +11,8 @@
   if (typeof g.Observable === 'function') return;
   const fullyActive = g.__rhNative.fullyActive;
   const S = Symbol('rhObservable');
-  const reportException = (e) => {
-    try {
-      if (typeof g.reportError === 'function') g.reportError(e);
-      else setTimeout(() => { throw e; }, 0);
-    } catch (_) { /* reported */ }
-  };
+  const report = g.__rhNative.reportCallbackError;
+  const reportException = (e) => report(e);
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true, enumerable: false });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
 

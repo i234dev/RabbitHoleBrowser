@@ -276,49 +276,58 @@ pub fn same_shape<T, U>(a: &[GapEntry<T>], b: &[GapEntry<U>]) -> bool {
 /// The value used for gap `i` (0-based) of `count` gaps, expanding
 /// repeats (CSS Gaps 1 §4.2). `None` for an empty list.
 pub fn value_for_gap<T: Clone>(list: &[GapEntry<T>], i: usize, count: usize) -> Option<T> {
+    // (The list is indexed as expanded, without expanding it: this runs
+    // once per gap, and a repeat can be as long as there are gaps.)
     let auto = list.iter().position(|e| matches!(e, GapEntry::Repeat(None, _)));
-    let expand = |entries: &[GapEntry<T>]| -> Vec<T> {
-        let mut v = Vec::new();
+    let times = |n: u32| (n as usize).min(count.max(1));
+    let len = |entries: &[GapEntry<T>]| -> usize {
+        entries.iter().map(|e| match e {
+            GapEntry::One(_) => 1,
+            GapEntry::Repeat(Some(n), xs) => times(*n) * xs.len(),
+            GapEntry::Repeat(None, _) => 0,
+        }).sum()
+    };
+    let nth = |entries: &[GapEntry<T>], mut k: usize| -> Option<T> {
         for e in entries {
             match e {
-                GapEntry::One(x) => v.push(x.clone()),
+                GapEntry::One(x) if k == 0 => return Some(x.clone()),
+                GapEntry::One(_) => k -= 1,
                 GapEntry::Repeat(Some(n), xs) => {
-                    for _ in 0..(*n as usize).min(count.max(1)) {
-                        v.extend(xs.iter().cloned());
+                    let l = times(*n) * xs.len();
+                    if k < l {
+                        return Some(xs[k % xs.len()].clone());
                     }
+                    k -= l;
                 }
                 GapEntry::Repeat(None, _) => {}
             }
         }
-        v
+        None
     };
     match auto {
-        None => {
-            let v = expand(list);
-            if v.is_empty() {
-                return None;
-            }
-            // (Without an auto repeat, the list cycles.)
-            Some(v[i % v.len()].clone())
-        }
+        // (Without an auto repeat, the list cycles.)
+        None => match len(list) {
+            0 => None,
+            n => nth(list, i % n),
+        },
         Some(a) => {
-            let leading = expand(&list[..a]);
-            let trailing = expand(&list[a + 1..]);
+            let (before, after) = (&list[..a], &list[a + 1..]);
+            let (leading, trailing) = (len(before), len(after));
             let GapEntry::Repeat(None, auto_items) = &list[a] else { return None };
-            if i < leading.len() {
-                return Some(leading[i].clone());
+            if i < leading {
+                return nth(before, i);
             }
             let from_end = count.saturating_sub(1).saturating_sub(i);
-            if from_end < trailing.len() && count >= leading.len() + trailing.len() {
-                return Some(trailing[trailing.len() - 1 - from_end].clone());
+            if from_end < trailing && count >= leading + trailing {
+                return nth(after, trailing - 1 - from_end);
             }
             if auto_items.is_empty() {
                 return None;
             }
-            let k = i - leading.len();
-            if count < leading.len() + trailing.len() {
+            let k = i - leading;
+            if count < leading + trailing {
                 // (Not enough gaps: leading then trailing values.)
-                return trailing.get(k).cloned().or_else(|| Some(auto_items[k % auto_items.len()].clone()));
+                return nth(after, k).or_else(|| Some(auto_items[k % auto_items.len()].clone()));
             }
             Some(auto_items[k % auto_items.len()].clone())
         }
@@ -455,6 +464,27 @@ fn set_column_color(style: &mut ComputedStyle, list: Vec<GapEntry<Option<Color>>
     }
 }
 
+/// Keep what a `*-rule-color` value says beyond its sRGB bytes (relative
+/// colors and mixes serialize as `color()`, CSS Color 4 §15).
+pub(crate) fn set_modern_colors(style: &mut ComputedStyle, comps: &[&[Token]], cols: bool, rows: bool) {
+    let modern = parse_list(comps, &|c: &[&[Token]]| match c { [c] => Some(crate::ComputedColor::parse(c)), _ => None })
+        .filter(|list| list.iter().any(|e| match e {
+            GapEntry::One(c) => c.is_some(),
+            GapEntry::Repeat(_, v) => v.iter().any(Option::is_some),
+        }));
+    if modern.is_none() && style.rare.as_ref().is_none_or(|r| r.gaps().is_none()) {
+        return;
+    }
+    let column = column_lists(style).2;
+    let gaps = gaps_mut(style);
+    for (axis, list, set) in [(&mut gaps.column, column, cols), (&mut gaps.row, Vec::new(), rows)] {
+        if set {
+            let list = if list.is_empty() { axis.color.clone() } else { list };
+            axis.modern = modern.clone().map(|m| std::rc::Rc::new((list, m)));
+        }
+    }
+}
+
 fn first<T: Clone>(list: &[GapEntry<T>]) -> Option<T> {
     match list.first()? {
         GapEntry::One(v) => Some(v.clone()),
@@ -559,6 +589,7 @@ fn set(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx
             if rows {
                 gaps_mut(style).row.color = list;
             }
+            set_modern_colors(style, comps, cols, rows);
         }
         Part::Break | Part::Visibility | Part::Overlap => {
             if !single(comps.len()) {
@@ -654,10 +685,10 @@ pub fn copy(name: &str, from: &ComputedStyle, to: &mut ComputedStyle) -> bool {
         if axis != Axis::Column { f(&mut g.row, &src.row); }
     };
     match part {
-        Part::Rule => both(g, &|t, s| { t.width = s.width.clone(); t.style = s.style.clone(); t.color = s.color.clone(); }),
+        Part::Rule => both(g, &|t, s| { t.width = s.width.clone(); t.style = s.style.clone(); t.color = s.color.clone(); t.modern = s.modern.clone(); }),
         Part::Width => both(g, &|t, s| t.width = s.width.clone()),
         Part::Style => both(g, &|t, s| t.style = s.style.clone()),
-        Part::Color => both(g, &|t, s| t.color = s.color.clone()),
+        Part::Color => both(g, &|t, s| { t.color = s.color.clone(); t.modern = s.modern.clone(); }),
         Part::Break => both(g, &|t, s| t.brk = s.brk),
         Part::Visibility => both(g, &|t, s| t.visibility = s.visibility),
         Part::Overlap => g.column_over_row = src.column_over_row,

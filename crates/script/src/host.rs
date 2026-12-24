@@ -1778,6 +1778,9 @@ pub(crate) fn log_network_failure(what: &str, detail: &str) {
 
 /// Report an uncaught exception.
 pub(crate) fn report_error(realm: &mut Realm, e: &Value, context: &str) {
+    if realm.is_muted_error(e) {
+        return report_muted_error(realm, e);
+    }
     // "Report the exception": an ErrorEvent at the global (which logs it
     // unless canceled). Exceptions while reporting are only logged.
     rabbithole_tls::thread_local! {
@@ -1810,14 +1813,25 @@ pub(crate) fn report_muted_error(realm: &mut Realm, e: &Value) {
     });
     if unhandled {
         let text = quiet_error_text(realm, e);
-        log("error", &format!("Uncaught {text}"));
+        with_env(|env| env.log_muted_error(&format!("Uncaught {text}")));
     }
+}
+
+/// `N.reportMuted(e)`: whether `e` comes from a muted script; if so it has
+/// been reported as such.
+pub(crate) fn report_if_muted(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let e = args.first().cloned().unwrap_or(Value::Undefined);
+    let muted = realm.is_muted_error(&e);
+    if muted {
+        report_muted_error(realm, &e);
+    }
+    Ok(Value::Bool(muted))
 }
 
 /// An exception as text, running none of the page's code (which must not get
 /// to see the object): its own string `stack` or `message`, or the value
 /// itself when it is a primitive.
-fn quiet_error_text(realm: &mut Realm, e: &Value) -> String {
+pub(crate) fn quiet_error_text(realm: &mut Realm, e: &Value) -> String {
     let Some(object) = e.as_object() else {
         return realm.to_rust_string(e.clone()).unwrap_or_else(|_| "exception".into());
     };
@@ -1842,6 +1856,17 @@ pub(crate) fn report_callback_exception(realm: &mut Realm, function: ObjectId, e
         }
     }
     report_error(realm, &error, context);
+}
+
+/// `N.reportCallbackError(e, callback)`: for the built-in scripts that call
+/// the page's functions themselves.
+pub(crate) fn report_callback_error(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let e = args.first().cloned().unwrap_or(Value::Undefined);
+    match args.get(1).and_then(Value::as_object) {
+        Some(callback) => report_callback_exception(realm, callback, e, "callback"),
+        None => report_error(realm, &e, "callback"),
+    }
+    Ok(Value::Undefined)
 }
 
 /// Element tag of a node (lower-case) or None for non-elements.

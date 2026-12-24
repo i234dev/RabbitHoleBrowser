@@ -1456,8 +1456,12 @@ fn resize_rows_to_limits(tracks: &mut [Track], contribs: &[Contribution], style:
         size_tracks_with_space(tracks, contribs, GridSpace::Definite(min), gap, stretch);
         return Some(min);
     }
-    if let Some(max) = definite_height_limit_in(style, cbw, cb_h, true).filter(|&max| used > max + 0.01 && tracks.iter().any(|t| t.is_flex())) {
-        size_tracks_with_space(tracks, contribs, GridSpace::Definite(max), gap, stretch);
+    if let Some(max) = definite_height_limit_in(style, cbw, cb_h, true).filter(|&max| used > max + 0.01) {
+        // (Only flexible rows are sized again: the others keep their sizes
+        // and are aligned in the clamped height.)
+        if tracks.iter().any(|t| t.is_flex()) {
+            size_tracks_with_space(tracks, contribs, GridSpace::Definite(max), gap, stretch);
+        }
         return Some(max);
     }
     None
@@ -1526,8 +1530,21 @@ impl<'a> Layouter<'a> {
         self.grid_layouts += 1;
         if self.grid_publication.enabled() { b.used_grid_tracks = [None, None]; }
         b.subgrid_baselines = None;
+        // Size containment (CSS Contain 2 §3.1): the automatic height is that
+        // of the same grid without items.
+        let empty_height = (cb.height.is_none()
+            && (b.style.contain_size || b.style.container_size)
+            && b.style.contain_intrinsic_height.is_none()
+            && !b.children.is_empty())
+        .then(|| {
+            let children = std::mem::take(&mut b.children);
+            let height = self.layout_grid(b, cb);
+            b.children = children;
+            height
+        });
         if b.style.grid_lanes || subgrid::inherits_stacking(b) {
-            return self.layout_grid_lanes(b, cb);
+            let height = self.layout_grid_lanes(b, cb);
+            return empty_height.unwrap_or(height);
         }
         let style = b.style.clone();
         let cbw = cb.width;
@@ -1705,6 +1722,16 @@ impl<'a> Layouter<'a> {
                 child.translate(2.0 * content_x + cbw - 2.0 * x - w - m.right + m.left, 0.0);
             }
         }
+        if matches!(b.column_groups.as_deref(), Some(crate::multicol::ColumnGroups::Flex(_))) {
+            b.column_groups = None;
+        }
+        if self.in_column_flow && b.flow == Flow::InFlow
+            && items.iter().all(|it| it.area.row.1 == it.area.row.0 + 1 && !rows.tracks.get(it.area.row.0 as usize).is_some_and(|t| t.collapsed))
+        {
+            let tracks: Vec<(f32, f32)> = rows.tracks.iter().zip(&row_pos).map(|(t, &y)| (y, t.base)).collect();
+            let placed = items.iter().filter(|it| b.children[it.idx].flow != Flow::Absolute).map(|it| (it.idx, it.area.row.0 as usize)).collect();
+            crate::multicol::record_grid_rows(b, &tracks, placed, row_gap);
+        }
         // Gap decorations (CSS Gaps 1), only for containers with rules.
         if crate::gap_rules::has_rules(&style) {
             // (Collapsed tracks and their gaps are left out; item lines
@@ -1864,7 +1891,7 @@ impl<'a> Layouter<'a> {
             b.used_grid_tracks[0] = resolved::capture(b, false, &cols, GridSpace::Definite(cbw), &mut self.grid_work);
             b.used_grid_tracks[1] = resolved::capture(b, true, &rows, subgrid::standalone_space(b, true, cb.height), &mut self.grid_work);
         }
-        rows_extent.max(0.0)
+        empty_height.unwrap_or(rows_extent).max(0.0)
     }
 
     /// Build tracks, resolve placements (§8) and collapse auto-fit tracks.
@@ -2541,6 +2568,11 @@ impl<'a> Layouter<'a> {
         if child.style.ua_default_size & 1 != 0 && matches!(it.justify, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto) && !it.edges.auto.left && !it.edges.auto.right {
             return self.clamp_width(&child.style.clone(), avail_inner, aw, it.edges.pb_h);
         }
+        // `stretch` fills the area whatever the item's alignment (CSS
+        // Sizing 4 §6).
+        if rabbithole_style::is_stretch(child.style.width) && !child.wm_wrapper {
+            return self.clamp_width(&child.style.clone(), avail_inner, aw, it.edges.pb_h);
+        }
         match resolve_size(child.style.width, Some(aw), bb, it.edges.pb_h) {
             // An orthogonal item's wrapper carries no padding or border of
             // its own: a content-box width adds the item's (Grid2 §6.6).
@@ -2622,7 +2654,8 @@ impl<'a> Layouter<'a> {
             && !it.edges.auto.bottom
             && (child.style.height.is_auto() || child.style.ua_default_size & 2 != 0)
             && child.kind != BoxKind::Image
-            && !ratio_sized;
+            && !ratio_sized
+            || rabbithole_style::is_stretch(child.style.height) && !child.wm_wrapper && child.kind != BoxKind::Image;
         let forced = if stretch_h { Some((ah - it.edges.pb_v - it.edges.margin_sum(Axis::Column)).max(0.0)) } else { None };
         let cb = Cb {
             x: 0.0,

@@ -136,6 +136,11 @@ fn eval_size_calc(c: &crate::color_calc::Calc, base: f32, size: f32) -> f32 {
 /// depends on an unknown intrinsic size.
 pub fn calc_size_value(node: &(CalcSizeBasis, crate::color_calc::Calc), base: Option<f32>, intrinsic: Option<f32>) -> Option<f32> {
     let (basis, expr) = node;
+    // (With an indefinite base, a percentage basis makes the whole value
+    // behave as `auto`: CSS Values 5 §calc-size().)
+    if base.is_none() && matches!(basis, CalcSizeBasis::Length(c) if c.has_percentage() || matches!(c, crate::color_calc::Calc::Key(k) if k == "%")) {
+        return intrinsic;
+    }
     let size = match basis {
         CalcSizeBasis::Any => 0.0,
         CalcSizeBasis::Keyword("stretch") => base.or(intrinsic)?,
@@ -586,6 +591,12 @@ pub enum WhiteSpace {
 }
 
 impl ComputedStyle {
+    /// Are the contents skipped (CSS Contain 2 §4): hidden, or `auto` and
+    /// not relevant now? It does not apply to boxless and inline boxes.
+    pub fn skips_contents(&self) -> bool {
+        self.content_visibility_hidden && !matches!(self.display, Display::Inline | Display::Contents)
+    }
+
     /// Set `white-space-collapse` and/or `text-wrap-mode` (the other keeps its
     /// value) and derive the layout keyword.
     pub fn set_white_space_parts(&mut self, collapse: Option<u8>, nowrap: Option<bool>) {
@@ -1337,6 +1348,17 @@ pub fn default_block_ellipsis() -> std::rc::Rc<str> {
     DEFAULT_BLOCK_ELLIPSIS.with(|e| e.clone())
 }
 
+/// The `continue` property. `-webkit-legacy` clamps only a vertical
+/// `display: -webkit-box`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Continuation {
+    #[default]
+    Normal,
+    Discard,
+    Collapse,
+    Legacy,
+}
+
 /// The font metric `font-size-adjust` keeps constant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FontSizeAdjust {
@@ -1742,6 +1764,9 @@ pub struct GapAxis {
     pub style: Vec<GapEntry<u8>>,
     /// `*-rule-color` (`None` = currentcolor).
     pub color: Vec<GapEntry<Option<Color>>>,
+    /// The colors the list was given in other spaces than sRGB bytes, for
+    /// serialization, with the `color` list they were made from.
+    pub modern: Option<std::rc::Rc<ModernGapColors>>,
     /// `*-rule-break`: 0 `none`, 1 `normal`, 2 `intersection`.
     pub brk: u8,
     /// `*-rule-visibility-items`: 0 `all`, 1 `around`, 2 `between`, 3 `normal`.
@@ -1756,12 +1781,16 @@ impl Default for GapAxis {
             width: vec![GapEntry::One(3.0)],
             style: vec![GapEntry::One(0)],
             color: vec![GapEntry::One(None)],
+            modern: None,
             brk: 1,
             visibility: 3,
             inset: [GapInset::Len(Length::Px(0.0)); 4],
         }
     }
 }
+
+/// See [`GapAxis::modern`].
+pub type ModernGapColors = (Vec<GapEntry<Option<Color>>>, Vec<GapEntry<Option<std::rc::Rc<crate::ComputedColor>>>>);
 
 /// The CSS Gaps 1 properties of a container.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -3105,6 +3134,9 @@ pub struct ComputedStyle {
     /// `content-visibility: hidden` turned on, which a later winning value
     /// turns off again.
     pub cv_contain: u8,
+    /// A replaced box of a vertical writing mode, laid out as horizontal:
+    /// its `contain: inline-size` contains the physical height.
+    pub inline_size_is_height: bool,
     /// `overflow-anchor: none`: the box and its contents are never chosen
     /// as a scroll anchor.
     pub overflow_anchor_none: bool,
@@ -3155,9 +3187,13 @@ pub struct ComputedStyle {
     /// The `auto` keyword of `contain-intrinsic-width` / `-height`.
     pub contain_intrinsic_width_auto: bool,
     pub contain_intrinsic_height_auto: bool,
-    /// `line_clamp` came from `-webkit-line-clamp` (applies only to
-    /// `display: -webkit-box` with `-webkit-box-orient: vertical`).
-    pub line_clamp_prefixed: bool,
+    /// `max-lines` as declared (CSS Overflow 4 §4.2): the line count and
+    /// the `auto` keyword. `line_clamp` and `line_clamp_auto` are what is
+    /// used, which also depends on `continue`.
+    pub max_lines: Option<u32>,
+    pub max_lines_auto: bool,
+    /// The `continue` property (CSS Overflow 4 §4.4).
+    pub continuation: Continuation,
     /// `line-clamp: auto`: clamp after the last line that fits in the
     /// box's (max-)height (`line_clamp` is then `Some(u32::MAX)`).
     pub line_clamp_auto: bool,
@@ -3207,9 +3243,6 @@ pub struct ComputedStyle {
     /// `object-view-box` (CSS Images 5): the part of the image shown, as
     /// insets (top, right, bottom, left) from its natural edges.
     pub object_view_box: Option<[Length; 4]>,
-    /// A view transition group whose box or placement an author rule sets
-    /// (not only the user-agent ones).
-    pub vt_author_box: bool,
     /// Specified ratio terms, including zero, retained for computed style.
     pub aspect_ratio_terms: Option<(f32, f32)>,
     /// `aspect-ratio: auto <ratio>`: a replaced element's natural ratio
@@ -3255,6 +3288,9 @@ pub struct ComputedStyle {
     pub interpolate_size_keywords: bool,
     pub transitions: Vec<Transition>,
     pub animations: Vec<Animation>,
+    /// One value of each timing longhand serves all of `animations` (a view
+    /// transition image and its blend animation).
+    pub animation_timing_shared: bool,
     pub animation_composition: Option<std::rc::Rc<[AnimationComposition]>>,
     /// Scroll-driven animation properties (`None` = all initial); see
     /// `props::timeline`.
@@ -3529,6 +3565,7 @@ impl ComputedStyle {
             content_visibility_hidden: false,
             content_visibility_auto: false,
             cv_contain: 0,
+            inline_size_is_height: false,
             overflow_anchor_none: false,
             overscroll_x: Overscroll::Auto,
             overscroll_y: Overscroll::Auto,
@@ -3552,7 +3589,9 @@ impl ComputedStyle {
             contain_intrinsic_height: None,
             contain_intrinsic_width_auto: false,
             contain_intrinsic_height_auto: false,
-            line_clamp_prefixed: false,
+            max_lines: None,
+            max_lines_auto: false,
+            continuation: Continuation::Normal,
             line_clamp_auto: false,
             block_ellipsis: Some(default_block_ellipsis()),
             webkit_box: false,
@@ -3570,7 +3609,6 @@ impl ComputedStyle {
             font_features: None,
             font_variation_settings: Vec::new(),
             object_view_box: None,
-            vt_author_box: false,
             object_fit: ObjectFit::Fill,
             object_position: (Length::Percent(50.0), Length::Percent(50.0)),
             aspect_ratio_terms: None,
@@ -3594,6 +3632,7 @@ impl ComputedStyle {
             interpolate_size_keywords: false,
             transitions: Vec::new(),
             animations: Vec::new(),
+            animation_timing_shared: false,
             animation_composition: None,
             timelines: None,
             scroll_margin_top: 0.0,

@@ -87,6 +87,10 @@ pub trait HostEnv {
     /// The sheet of the stylesheet `<link>` element `node`, of this document
     /// or of the scriptable frame `frame`, as script may see it.
     fn linked_sheet(&mut self, _frame: Option<u64>, _node: NodeId) -> LinkedSheet { LinkedSheet::NotLoaded }
+    /// The sheet at `url` that the sheet of element `node` imports. Asked on
+    /// every access: rules read before stay closed once the sheet was fetched
+    /// again and a redirect took it to another origin.
+    fn imported_sheet(&mut self, _frame: Option<u64>, _node: NodeId, _url: &str) -> LinkedSheet { LinkedSheet::NotLoaded }
     /// The document has an opaque origin because a sandbox without
     /// `allow-same-origin` applies: no storage, cookies or `document.domain`.
     fn opaque_origin(&self) -> bool { false }
@@ -108,6 +112,9 @@ pub trait HostEnv {
     fn request_fetcher(&mut self, _req: &mut Request) -> Option<rabbithole_net::Fetcher> { None }
     /// Frame `id` exists with a document this realm may not access.
     fn frame_cross_origin(&mut self, _id: u64) -> bool { false }
+    /// Is this the document of a frame whose top-level document, in whatever
+    /// process, is of another origin?
+    fn cross_origin_to_top(&self) -> bool { false }
     /// Restrictions of the embedding `sandbox` attribute (`SANDBOX_*` bits).
     fn sandbox_flags(&self) -> u32 { 0 }
     /// Top-level context owned by the embedder; absent in workers/headless hosts.
@@ -297,6 +304,18 @@ pub trait HostEnv {
         self.scroll()
     }
     fn set_scroll(&mut self, x: f32, y: f32);
+    /// Smooth scrolls, for the promises of the scroll methods: a mark before
+    /// a call, the scrolls it started, and whether one ended interrupted
+    /// (`None` while it runs).
+    fn scroll_mark(&mut self) -> u64 {
+        0
+    }
+    fn scrolls_since(&self, _mark: u64) -> Vec<u64> {
+        Vec::new()
+    }
+    fn scroll_outcome(&self, _serial: u64) -> Option<bool> {
+        Some(false)
+    }
     /// The behavior of the scrolls the script makes next (`set_scroll`,
     /// `set_element_scroll`) until it is set back to `Instant`.
     fn set_scroll_behavior(&mut self, _b: ScrollBehavior) {}
@@ -305,6 +324,11 @@ pub trait HostEnv {
     /// destination meanwhile, so the later boxes are scrolled by where the
     /// earlier ones end up, and they start moving at the end.
     fn scroll_preview(&mut self, _on: bool) {}
+    /// Rendered text is about to be read: decide what is skipped first.
+    fn settle_content_relevancy(&mut self) {}
+    /// `scrollIntoView()` has brought `node` into view (the scroll
+    /// positions are the eventual ones).
+    fn scrolled_into_view(&mut self, _node: NodeId) {}
     /// Synchronous resource fetch (same cookie jar / caches as the page).
     fn fetch(&mut self, req: Request) -> Result<Response, String>;
     /// [`Self::fetch`] as the environment that made this one: HTML has the
@@ -489,6 +513,9 @@ pub trait HostEnv {
         }
     }
     fn log(&mut self, level: &str, msg: &str);
+    /// Log an uncaught exception of a muted script: only the console gets
+    /// its text, not whoever this environment tells about errors.
+    fn log_muted_error(&mut self, msg: &str) { self.log("error", msg); }
     fn alert(&mut self, msg: &str);
     fn confirm(&mut self, msg: &str) -> bool;
     fn prompt(&mut self, msg: &str, default: &str) -> Option<String>;
@@ -672,6 +699,9 @@ pub trait HostEnv {
     /// this document. None: not set (or unsupported).
     fn computed_custom_property(&mut self, _node: NodeId, _pseudo: Option<rabbithole_css::PseudoElement>, _name: &str) -> Option<Vec<rabbithole_css::Token>> {
         None
+    }
+    fn computed_custom_property_names(&mut self, _node: NodeId, _pseudo: Option<rabbithole_css::PseudoElement>) -> Vec<Rc<str>> {
+        Vec::new()
     }
     fn computed_pseudo_style(&mut self, _node: NodeId, _pseudo: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
         None

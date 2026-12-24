@@ -118,6 +118,18 @@ pub fn angle(c: &[Token]) -> Option<f32> {
     angle_unit(c.first()?, None).filter(|_| c.len() == 1)
 }
 
+/// An `<angle>` in degrees, without a round trip through radians.
+pub fn angle_degrees(c: &[Token]) -> Option<f32> {
+    match c {
+        [Token::Dimension(v, unit)] => crate::color_calc::angle_deg(f64::from(*v), &unit.to_ascii_lowercase()).map(|d| d as f32),
+        [Token::Function(_), ..] => match values::math(c, crate::color_calc::Ty::ANGLE) {
+            Some(deg) => Some(if deg.is_finite() { deg as f32 } else { 0.0 }),
+            None => angle(c).map(f32::to_degrees),
+        },
+        _ => angle(c).map(f32::to_degrees),
+    }
+}
+
 /// An `<angle-percentage>` (conic gradient stops): percentages are
 /// fractions of a full turn. Returns radians.
 pub fn angle_percentage(c: &[Token]) -> Option<f32> {

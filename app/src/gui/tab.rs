@@ -2,14 +2,42 @@
 //! content thread; the UI keeps what it needs to draw and route input.
 
 use crate::profile::EntrySource;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::gui::content::{ContentHandle, DomRow, Frame, NodeDetails, PageState, ToContent, ViewSize};
 use crate::gui::input::TextBuffer;
+use crate::gui::popup::Presses;
 use crate::scripting::ConsoleLog;
 use rabbithole_engine::gfx::Image;
 use rabbithole_engine::net::Url;
+
+/// How long input counts as a user activation.
+pub(super) const ACTIVATION: Duration = Duration::from_secs(5);
+
+/// How long after a press a page may cover the window. The renderer holds the
+/// page to `ACTIVATION`; its word of it may take longer on a busy page.
+const COVER_ACTIVATION: Duration = Duration::from_secs(10);
+
+/// A page that has a fullscreen element, as the browser sees it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Cover {
+    #[default]
+    None,
+    Granted,
+    /// Without a press, or the user left: until the page has no fullscreen
+    /// element any more.
+    Refused,
+}
+
+/// Keys that are no user activation: Escape and the bare modifier and lock
+/// keys, by the names the window system's keys are given.
+pub(super) fn is_passive_key(key: &str) -> bool {
+    matches!(key, "Escape" | "Control" | "Shift" | "Alt" | "AltGraph" | "Meta" | "Super" | "Hyper"
+        | "CapsLock" | "NumLock" | "ScrollLock" | "Fn" | "FnLock" | "Symbol" | "SymbolLock")
+}
 
 /// Requests kept per tab for the devtools Network view.
 pub const MAX_NETWORK: usize = 1000;
@@ -50,6 +78,20 @@ pub struct Tab {
     /// Pinned tabs sit first in the strip, icon-only, and survive "close
     /// other tabs".
     pub pinned: bool,
+    /// The last press that has not opened a tab yet.
+    pub presses: Arc<Presses>,
+    /// Windows of the document that were blocked.
+    pub popup_notice: Option<super::popup::Notice>,
+    /// When the last press was that has not let the page cover the window.
+    pressed: Cell<Option<Instant>>,
+    /// What the browser makes of the page's wish to cover the window.
+    cover: Cover,
+    /// The tab whose page opened this one in front of it: shown again when
+    /// this one is closed.
+    pub return_to: Option<u64>,
+    /// The only history entry is the empty document a window opened by a
+    /// script starts with: the first page takes its place.
+    pub initial_blank: bool,
     /// The tab's content thread (None only in unit tests).
     pub content: Option<ContentHandle>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -149,6 +191,12 @@ impl Tab {
         Tab {
             id,
             pinned: false,
+            presses: super::popup::own(),
+            popup_notice: None,
+            pressed: Cell::new(None),
+            cover: Cover::default(),
+            return_to: None,
+            initial_blank: false,
             content: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             embeds: Default::default(),
@@ -200,11 +248,51 @@ impl Tab {
 
     /// Send a message to the content thread.
     pub fn send(&self, msg: ToContent) {
+        if let Some(press) = self.presses.note(&msg) {
+            self.pressed.set(Some(press.at));
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.embeds.route(&msg, self.scroll, self.content.as_ref()) { return; }
         if let Some(c) = &self.content {
             c.send(msg);
         }
+    }
+
+    /// Another document is shown: the press was not for it.
+    pub fn forget_press(&self) {
+        self.presses.forget();
+        self.pressed.set(None);
+    }
+
+    /// Does the page cover the window? The renderer says whether it has a
+    /// fullscreen element; to cover the window with it takes a press the
+    /// browser saw, and the user takes that back at any time (`uncover`).
+    pub fn covers_window(&mut self) -> bool {
+        if !self.state.fullscreen {
+            self.cover = Cover::None;
+        } else if self.cover == Cover::None {
+            let pressed = self.pressed.take().is_some_and(|at| at.elapsed() < COVER_ACTIVATION);
+            self.cover = if pressed { Cover::Granted } else { Cover::Refused };
+            if !pressed {
+                self.send(ToContent::ExitFullscreen);
+            }
+        }
+        self.cover == Cover::Granted
+    }
+
+    /// Did the page that covers the window ask for the keyboard?
+    pub fn keyboard_locked(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.embeds.fullscreen_keyboard_lock() { return true; }
+        self.state.keyboard_lock
+    }
+
+    /// Give the window back now, whether or not the page follows: its
+    /// element leaves fullscreen when the renderer gets to it.
+    pub fn uncover(&mut self) {
+        self.cover = Cover::Refused;
+        self.pressed.set(None);
+        self.send(ToContent::ExitFullscreen);
     }
 
     pub fn display_url(&self) -> String {
@@ -243,6 +331,11 @@ impl Tab {
     /// Maximum vertical scroll for a CSS viewport height.
     pub fn max_scroll(&self, viewport_h: f32) -> f32 {
         (self.content_size().1 - viewport_h).max(0.0)
+    }
+
+    /// Lowest horizontal scroll: negative for `vertical-rl` documents.
+    pub fn min_scroll_x(&self) -> f32 {
+        self.frame.as_ref().map_or(0.0, |f| f.min_scroll_x())
     }
 
     pub fn max_scroll_x(&self, viewport_w: f32) -> f32 {
@@ -315,6 +408,7 @@ impl Tab {
     /// A new document was committed.
     pub fn new_document(&mut self) {
         self.document += 1;
+        self.popup_notice = None;
     }
 
     /// Whether history entry `target` belongs to the document shown, so

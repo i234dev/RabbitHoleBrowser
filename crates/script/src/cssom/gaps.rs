@@ -329,7 +329,18 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
             }
             Part::Width => g::list_css(&w, |v| px(*v)),
             Part::Style => g::list_css(&st, |v| style_css(*v).to_string()),
-            Part::Color => g::list_css(&c, color),
+            Part::Color => match a.modern.as_deref().filter(|m| m.0 == c) {
+                Some((_, modern)) => {
+                    let pairs: Vec<_> = c.iter().zip(modern).map(|(c, m)| match (c, m) {
+                        (GapEntry::One(c), GapEntry::One(m)) => GapEntry::One((*c, m.clone())),
+                        (GapEntry::Repeat(n, c), GapEntry::Repeat(_, m)) => GapEntry::Repeat(*n, c.iter().copied().zip(m.iter().cloned()).collect()),
+                        (GapEntry::One(c), _) => GapEntry::One((*c, None)),
+                        (GapEntry::Repeat(n, c), _) => GapEntry::Repeat(*n, c.iter().map(|c| (*c, None)).collect()),
+                    }).collect();
+                    g::list_css(&pairs, |(c, m)| m.as_ref().map_or_else(|| color(c), |m| m.to_css()))
+                }
+                None => g::list_css(&c, color),
+            },
             Part::Break => g::BREAK_CSS[a.brk as usize % 3].into(),
             Part::Visibility => g::VISIBILITY_CSS[a.visibility as usize % 4].into(),
             Part::InsetOne(i) => inset_css(&a.inset[i as usize]),

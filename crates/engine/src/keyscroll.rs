@@ -48,7 +48,9 @@ impl Step {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ScrollTarget {
     Viewport { relative: bool },
-    Element { node: NodeId, relative: bool },
+    /// `placed`: the end is a snap position already, and the steps on the way
+    /// to it do not snap.
+    Element { node: NodeId, relative: bool, placed: bool },
 }
 
 impl ScrollTarget {
@@ -79,15 +81,20 @@ impl Ease {
     }
 }
 
-/// Duration of a smooth script scroll over `distance` CSS px: it grows with
-/// the square root of the distance, between 120 and 300 ms.
 /// The position a script scroll aims at: an offset a hair away from a whole
 /// pixel (layout float noise) is that pixel, so it is reached exactly.
-fn snap_to_layout_units(p: (f32, f32)) -> (f32, f32) {
+pub(crate) fn snap_to_layout_units(p: (f32, f32)) -> (f32, f32) {
     let q = |v: f32| if (v - v.round()).abs() < 0.001 { v.round() } else { v };
     (q(p.0), q(p.1))
 }
 
+/// The closest 64th of a pixel.
+fn to_layout_unit(v: f32) -> f32 {
+    (v * 64.0).round() / 64.0
+}
+
+/// Duration of a smooth script scroll over `distance` CSS px: it grows with
+/// the square root of the distance, between 120 and 300 ms.
 fn script_scroll_ms(distance: f32) -> f64 {
     (f64::from(distance).sqrt() * 8.0).clamp(120.0, 300.0)
 }
@@ -104,6 +111,20 @@ pub(crate) struct ScrollAnimation {
     /// something else (the user, the embedder) moved the scroller, which
     /// ends the animation.
     last: Option<(f32, f32)>,
+    /// Identifies this scroll to the promise a script holds for it.
+    serial: u64,
+}
+
+impl Page {
+    /// Where a running smooth scroll of the viewport ends.
+    pub(crate) fn viewport_destination(&self) -> Option<(f32, f32)> {
+        self.scroll_animations.iter().chain(self.scroll_in_flight.iter()).find(|a| a.target.node().is_none()).map(|a| a.to)
+    }
+
+    /// Where a running smooth scroll of an element ends.
+    pub(crate) fn scroll_destination(&self, node: NodeId) -> Option<(f32, f32)> {
+        self.scroll_animations.iter().chain(self.scroll_in_flight.iter()).find(|a| a.target.node() == Some(node)).map(|a| a.to)
+    }
 }
 
 fn step_for(key: &str, m: Modifiers) -> Option<Step> {
@@ -184,7 +205,7 @@ impl Engine {
             let (max_x, max_y) = axes.to_physical(b.scroll_end(axes.pair(size)));
             let to = if vertical { (offset.0, step.target(offset.1, max_y, client.h)) } else { (step.target(offset.0, max_x, client.w), offset.1) };
             if (to.0 - offset.0).abs() >= 0.5 || (to.1 - offset.1).abs() >= 0.5 {
-                let target = ScrollTarget::Element { node: n, relative: !matches!(step, Step::Edge { .. }) };
+                let target = ScrollTarget::Element { node: n, relative: !matches!(step, Step::Edge { .. }), placed: false };
                 let out = self.scroll_to_by_key(page, target, to, smooth);
                 return (true, out);
             }
@@ -196,7 +217,7 @@ impl Engine {
         // The viewport.
         let vp = page.viewport;
         let offset = page.scroll_animations.iter().find(|a| a.target.node().is_none()).map_or(page.page_scroll, |a| a.to);
-        let (max_x, max_y) = ((page.content_width() - vp.width).max(0.0), (page.content_height() - vp.height).max(0.0));
+        let (max_x, max_y) = page.viewport_scroll_end();
         let to = if vertical { (offset.0, step.target(offset.1, max_y, vp.height)) } else { (step.target(offset.0, max_x, vp.width), offset.1) };
         if (to.0 - offset.0).abs() < 0.5 && (to.1 - offset.1).abs() < 0.5 {
             return (false, ScriptOutcome::default());
@@ -216,11 +237,12 @@ impl Engine {
                 Some(n) => self.element_scroll(page, n).map_or((0.0, 0.0), |s| s.0),
                 None => page.page_scroll,
             };
-            page.scroll_animations.push(ScrollAnimation { target, from, to, start: now, duration: SMOOTH_MS, ease: Ease::OutCubic, last: None });
+            let serial = page.next_scroll_serial();
+            page.scroll_animations.push(ScrollAnimation { target, from, to, start: now, duration: SMOOTH_MS, ease: Ease::OutCubic, last: None, serial });
             return self.advance_scroll_animations(page);
         }
         let mut out = self.set_scroll_position(page, target, to);
-        out.merge(self.fire_scrollend(page, node));
+        out.merge(self.end_scroll(page, node));
         out
     }
 
@@ -229,8 +251,8 @@ impl Engine {
     /// embedder's `scroll_to` for the viewport.
     fn set_scroll_position(&self, page: &mut Page, target: ScrollTarget, to: (f32, f32)) -> ScriptOutcome {
         match target {
-            ScrollTarget::Element { node: n, relative } => {
-                if !self.set_element_scroll_with_intent(page, n, to.0, to.1, relative) {
+            ScrollTarget::Element { node: n, relative, placed } => {
+                if !self.set_element_scroll_with_intent(page, n, to.0, to.1, relative, !placed) {
                     return ScriptOutcome::default();
                 }
                 let mut out = self.dispatch_event(page, n, "scroll", rabbithole_script::EventInit::simple(false, false));
@@ -250,6 +272,16 @@ impl Engine {
                 ScriptOutcome { scroll_to: Some(to), relayout: true, ..Default::default() }
             }
         }
+    }
+
+    /// A scroll of `node` (`None` = the viewport) is over: the snap events it
+    /// queued come before its `scrollend`.
+    fn end_scroll(&self, page: &mut Page, node: Option<NodeId>) -> ScriptOutcome {
+        let mut out = if page.snap_changes.is_empty() { ScriptOutcome::default() } else { self.fire_snap_events(page) };
+        if node.is_none_or(|n| page.doc.is_connected(n)) {
+            out.merge(self.fire_scrollend(page, node));
+        }
+        out
     }
 
     fn fire_scrollend(&self, page: &mut Page, node: Option<NodeId>) -> ScriptOutcome {
@@ -290,8 +322,11 @@ impl Engine {
         let smooth = self.script_scroll_is_smooth(page, None);
         let to = if smooth { snap_to_layout_units(to) } else { to };
         // A smooth scroll to where the running one is heading goes on.
-        if smooth && page.scroll_animations.iter().chain(page.scroll_in_flight.iter()).any(|a| a.target.node().is_none() && a.to == to) {
-            return true;
+        if smooth {
+            if let Some(a) = page.scroll_animations.iter().chain(page.scroll_in_flight.iter()).find(|a| a.target.node().is_none() && a.to == to) {
+                page.scroll_joined.push(a.serial);
+                return true;
+            }
         }
         self.cancel_scroll_animation(page, None);
         if !smooth {
@@ -330,7 +365,8 @@ impl Engine {
             axes.to_physical(to)
         };
         // A smooth scroll to where the running one is heading goes on.
-        if page.scroll_animations.iter().chain(page.scroll_in_flight.iter()).any(|a| a.target.node() == Some(node) && a.to == physical_to) {
+        if let Some(a) = page.scroll_animations.iter().chain(page.scroll_in_flight.iter()).find(|a| a.target.node() == Some(node) && a.to == physical_to) {
+            page.scroll_joined.push(a.serial);
             return true;
         }
         self.cancel_scroll_animation(page, Some(node));
@@ -338,7 +374,7 @@ impl Engine {
             let relative = page.scroll_by;
             let Some((b, _, axes)) = page.layout.scrollport(&page.doc, node) else { return false };
             let (from, to) = (axes.to_physical(b.scroll_offset), axes.to_physical(to));
-            self.start_script_animation(page, ScrollTarget::Element { node, relative }, from, to);
+            self.start_script_animation(page, ScrollTarget::Element { node, relative, placed: true }, from, to);
         }
         true
     }
@@ -354,6 +390,7 @@ impl Engine {
             duration: script_scroll_ms(distance),
             ease: Ease::InOutCubic,
             last: Some(from),
+            serial: page.next_scroll_serial(),
         };
         if page.scroll_preview.is_some() {
             self.place_scroll(page, target, to);
@@ -369,8 +406,8 @@ impl Engine {
     /// Move a scroller without events (the layout follows).
     fn place_scroll(&self, page: &mut Page, target: ScrollTarget, to: (f32, f32)) {
         match target {
-            ScrollTarget::Element { node, relative } => {
-                self.set_element_scroll_with_intent(page, node, to.0, to.1, relative);
+            ScrollTarget::Element { node, relative, placed } => {
+                self.set_element_scroll_with_intent(page, node, to.0, to.1, relative, !placed);
             }
             ScrollTarget::Viewport { .. } => self.set_page_scroll(page, to.0, to.1),
         }
@@ -416,9 +453,26 @@ impl Engine {
             let t = ((now - a.start) / a.duration).clamp(0.0, 1.0) as f32;
             let e = a.ease.at(t);
             let pos = (a.from.0 + (a.to.0 - a.from.0) * e, a.from.1 + (a.to.1 - a.from.1) * e);
-            let pos = if t >= 1.0 { a.to } else { pos };
+            // (Whole layout units: moving the contents step by step must not
+            // pile up rounding errors.)
+            let mut pos = if t >= 1.0 { a.to } else { (to_layout_unit(pos.0), to_layout_unit(pos.1)) };
+            if t >= 1.0 {
+                if let Some(i) = page.snap_held.iter().position(|n| *n == a.target.node()) {
+                    page.snap_held.swap_remove(i);
+                    match &mut a.target {
+                        ScrollTarget::Element { placed, .. } => *placed = false,
+                        ScrollTarget::Viewport { .. } => pos = self.snap_position(page, None, pos, None),
+                    }
+                }
+            }
             page.scroll_cancelled.clear();
             out.merge(self.set_scroll_position(page, a.target, pos));
+            if t >= 1.0 {
+                if page.scroll_done.len() > 64 {
+                    page.scroll_done.remove(0);
+                }
+                page.scroll_done.push(a.serial);
+            }
             // A listener started another scroll of this box meanwhile: it
             // replaces this one.
             if page.scroll_cancelled.contains(&a.target.node()) || page.scroll_animations.iter().any(|n| n.target.node() == a.target.node()) {
@@ -429,7 +483,7 @@ impl Engine {
                 None => Some(page.page_scroll),
             };
             if t >= 1.0 {
-                out.merge(self.fire_scrollend(page, a.target.node()));
+                out.merge(self.end_scroll(page, a.target.node()));
             } else {
                 keep.push(a);
             }
@@ -439,11 +493,54 @@ impl Engine {
         keep.append(&mut page.scroll_animations);
         page.scroll_animations = keep;
         page.scroll_animation_due = now + 16.0;
+        // A scroll that ended early leaves the snapping it held back.
+        let running = |p: &Page, node| p.scroll_animations.iter().any(|a| a.target.node() == node);
+        if page.snap_held.iter().any(|&n| !running(page, n)) {
+            let held = std::mem::take(&mut page.snap_held);
+            page.snap_held = held.into_iter().filter(|&n| running(page, n)).collect();
+            page.snap_layouts = !0;
+            self.resnap_after_layout(page);
+        }
         out
     }
 }
 
 impl Page {
+    /// Whether a smooth scroll of `node` (`None` = the viewport) is running.
+    /// If so, snapping it after a layout change waits until that ends.
+    pub(crate) fn hold_snap(&mut self, node: Option<NodeId>) -> bool {
+        let running = self.scroll_animations.iter().chain(&self.scroll_in_flight).any(|a| a.target.node() == node);
+        if running && !self.snap_held.contains(&node) {
+            self.snap_held.push(node);
+        }
+        running
+    }
+
+    fn next_scroll_serial(&mut self) -> u64 {
+        self.scroll_serial += 1;
+        self.scroll_serial
+    }
+
+    /// Start collecting the smooth scrolls of one scroll method call.
+    pub(crate) fn mark_scrolls(&mut self) -> u64 {
+        self.scroll_joined.clear();
+        self.scroll_serial
+    }
+
+    /// The smooth scrolls started (or joined) since [`Page::mark_scrolls`].
+    pub(crate) fn scrolls_since(&self, mark: u64) -> Vec<u64> {
+        let started = self.scroll_animations.iter().filter(|a| a.serial > mark).map(|a| a.serial);
+        started.chain(self.scroll_joined.iter().copied()).collect()
+    }
+
+    /// `None` while the smooth scroll `serial` runs; then whether another
+    /// scroll interrupted it (CSSOM View "perform a scroll").
+    pub(crate) fn scroll_outcome(&self, serial: u64) -> Option<bool> {
+        let running = self.scroll_animations.iter().chain(self.scroll_in_flight.iter()).chain(self.scroll_preview.iter().flatten()).any(|a| a.serial == serial);
+        let done = self.scroll_done.contains(&serial);
+        (done || !running).then_some(!done)
+    }
+
     /// Would keyboard scrolling start in an inner scroll container (the
     /// last pressed element is inside one)? Embedders that scroll the
     /// viewport themselves for speed must then let the page handle keys.

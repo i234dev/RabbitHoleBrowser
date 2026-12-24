@@ -140,6 +140,7 @@
   const append = (a, value) => defineSlot(a, a.length, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
   const mapGet = uncurry(Map.prototype.get), mapSet = uncurry(Map.prototype.set);
   const dispatchEvent = uncurry(g.EventTarget.prototype.dispatchEvent);
+  const apply = Reflect.apply, URLC = g.URL, urlHref = uncurry(Object.getOwnPropertyDescriptor(URLC.prototype, 'href').get);
   const MessageEventC = g.MessageEvent, MessageChannelC = g.MessageChannel;
   const port1 = uncurry(Object.getOwnPropertyDescriptor(MessageChannelC.prototype, 'port1').get);
   const port2 = uncurry(Object.getOwnPropertyDescriptor(MessageChannelC.prototype, 'port2').get);
@@ -179,30 +180,15 @@
     importScripts(...urls) {
       if (N.workerInfo().module) throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().");
       // Every URL is parsed before any script is fetched or run.
-      const hrefs = urls.map((u) => {
-        try { return new URL(String(u), g.location.href).href; }
-        catch (e) { throw domError(`Failed to execute 'importScripts' on 'WorkerGlobalScope': The URL '${u}' is invalid.`, 'SyntaxError'); }
-      });
-      // Every script is fetched before the first one runs.
-      const failed = (href) => domError(`Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '${href}' failed to load.`, 'NetworkError');
-      const fetched = hrefs.map((href) => {
-        const loaded = N.loadScriptSync(href);
-        if (loaded === null) throw failed(href);
-        return loaded;
-      });
-      for (let i = 0; i < hrefs.length; i++) {
-        const href = hrefs[i];
-        const [src, finalUrl] = fetched[i];
-        try {
-          N.workerEvalScript(src, href);
-        } catch (e) {
-          // Errors of a script from another origin are muted.
-          let cross = false;
-          try { const f = new URL(finalUrl); cross = (f.protocol === 'http:' || f.protocol === 'https:') && f.origin !== g.location.origin; } catch (_) {}
-          if (cross) throw failed(href);
-          throw e;
-        }
+      const hrefs = [];
+      for (let i = 0; i < urls.length; i++) {
+        const url = String(urls[i]);
+        try { append(hrefs, urlHref(new URLC(url, g.location.href))); }
+        catch (e) { throw domError(`Failed to execute 'importScripts' on 'WorkerGlobalScope': The URL '${url}' is invalid.`, 'SyntaxError'); }
       }
+      // The scripts stay in native code, which fetches and runs them.
+      const failed = apply(N.importScripts, N, hrefs);
+      if (failed !== undefined) throw domError(`Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '${hrefs[failed]}' failed to load.`, 'NetworkError');
     },
   };
   // The global's own operations reject foreign receivers (null and

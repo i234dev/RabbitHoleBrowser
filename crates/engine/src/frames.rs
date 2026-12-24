@@ -2147,6 +2147,23 @@ impl Engine {
         any
     }
 
+    /// Bring the rasters of the child frames up to date, for a view
+    /// transition capture: they are otherwise repainted only when presented.
+    pub(crate) fn vt_sync_frames(&self, page: &mut Page) {
+        if page.frames.children.is_empty() {
+            return;
+        }
+        self.flush_layout(page);
+        for c in page.frames.children.iter_mut() {
+            let Some(child) = c.page.as_mut().filter(|_| !c.script_only && !c.popup) else { continue };
+            self.vt_sync_frames(child);
+            self.flush_display_list(child);
+            c.dirty = false;
+            c.unpainted = true;
+        }
+        self.raster_frames(page, false);
+    }
+
     /// Repaint the unpainted child frames (only those without a raster
     /// yet when `only_new`) into their images and install them in the
     /// parent's layout and display list (no relayout needed: the raster's
@@ -2429,7 +2446,15 @@ impl Engine {
                 if let FrameFetch::ServiceWorker { navigation, loader, viewport } = response {
                     let result = match self.poll_service_worker_navigation(navigation) {
                         std::task::Poll::Ready(result) => result,
-                        std::task::Poll::Pending => return false,
+                        std::task::Poll::Pending => {
+                            let remote = navigation.redirected().map(|(url, _)| url.clone()).filter(|url| self.requires_remote_frame(url));
+                            if let Some(url) = remote {
+                                page.script.console.extend(navigation.take_console());
+                                // As when the browser stops at the redirect.
+                                *response = FrameFetch::document(loaded_frame_document(Err(format!("{REMOTE_FRAME_REDIRECT}{url}"))));
+                            }
+                            return false;
+                        }
                     };
                     page.script.console.extend(navigation.take_console());
                     *response = match result {
@@ -3107,10 +3132,9 @@ impl Engine {
         let scrolled = if self.scroll_at(child, cx + sx, cy + sy, dx, dy) {
             true
         } else {
-            let max_x = (child.content_width() - child.viewport.width).max(0.0);
-            let max_y = (child.content_height() - child.viewport.height).max(0.0);
-            let nx = (sx + dx).clamp(0.0, max_x);
-            let ny = (sy + dy).clamp(0.0, max_y);
+            let (end_x, end_y) = child.viewport_scroll_end();
+            let nx = rabbithole_layout::tree::clamp_scroll(sx + dx, end_x);
+            let ny = rabbithole_layout::tree::clamp_scroll(sy + dy, end_y);
             if (nx, ny) != (sx, sy) {
                 self.set_page_scroll(child, nx, ny);
                 true

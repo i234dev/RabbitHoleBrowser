@@ -680,6 +680,9 @@
   }
   props(R('SVGAElement'), [['href', href], ['target', string('target')], ['referrerPolicy', ...referrerPolicy]]);
   props(R('SVGScriptElement'), [['href', href], ['crossOrigin', ...crossOrigin], ['referrerPolicy', ...referrerPolicy]]);
+  // SVGStyleElement includes LinkStyle: `sheet` is its own attribute.
+  const linkStyle = g.SVGElement && Object.getOwnPropertyDescriptor(g.SVGElement.prototype, 'sheet');
+  if (linkStyle && g.SVGStyleElement) Object.defineProperty(g.SVGStyleElement.prototype, 'sheet', linkStyle);
   props(R('SVGStyleElement'), [['disabled', function () { return this.sheet ? this.sheet.disabled : false; }, function (v) { if (this.sheet) this.sheet.disabled = !!v; }]]);
   props(R('SVGTextContentElement'), [['textLength', length('textLength', 'x')], ['lengthAdjust', enumeration('lengthAdjust', ['', 'spacing', 'spacingAndGlyphs'], 1)]]);
   consts(R('SVGTextContentElement'), { LENGTHADJUST_UNKNOWN: 0, LENGTHADJUST_SPACING: 1, LENGTHADJUST_SPACINGANDGLYPHS: 2 });

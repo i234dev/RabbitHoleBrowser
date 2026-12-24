@@ -490,13 +490,12 @@ impl Request {
     }
     /// Continue a manually followed GET navigation with the same privacy,
     /// Fetch Metadata and SameSite state as a normal network redirect chain.
-    pub fn follow_navigation_redirect(&mut self, target: &Url, response: &Response) {
+    pub fn follow_navigation_redirect(&mut self, target: &Url) {
         let client = self.client();
         let site = self.navigation_redirect.as_ref().map(|c| c.site).unwrap_or_else(|| fetch_site(client, &self.url));
         let context = CookieContext::new(client, &self.url, true, "GET");
         let same_site_chain = self.navigation_redirect.as_ref().is_none_or(|c| c.same_site_chain) && context.same_site_chain && context.is_same_site(target);
         self.navigation_redirect = Some(NavigationRedirectContext { site: worse_site(site, fetch_site(client, target)), same_site_chain });
-        if let Some(policy) = ReferrerPolicy::from_headers(&response.headers) { self.referrer_policy = policy; }
         self.url = target.clone();
     }
 
@@ -2431,6 +2430,9 @@ impl Fetcher {
                     }
                 }
             }
+            if !resource_policy_allows(req, &hop.headers, &url) {
+                return Err(FetchError::Other(format!("{url} blocked by its Cross-Origin-Resource-Policy")));
+            }
             if tainting == ResponseType::Cors {
                 cors::cors_check(&hop.headers, &origin_value, req.credentials == CredentialsMode::Include).map_err(FetchError::Cors)?;
             }
@@ -2772,6 +2774,19 @@ impl Fetcher {
             .map(|r| r.unwrap_or_else(|| Err(FetchError::Other("not fetched".into()))))
             .collect()
     }
+}
+
+/// Does the server let the page of `req` load this response, a redirect
+/// included? Only loads without CORS ask. Whoever sent the request may say that
+/// it checks CORS itself (a font, `metadata_mode`): that holds only for a
+/// response that passes that check.
+fn resource_policy_allows(req: &Request, headers: &[(String, String)], url: &Url) -> bool {
+    if req.dest.is_navigation() || req.mode.is_some_and(|mode| mode != RequestMode::NoCors) || cors_disabled() {
+        return true;
+    }
+    cors::resource_policy_allows(headers, req.client(), url)
+        || req.mode.is_none() && (req.dest == Destination::Font || req.metadata_mode == Some("cors"))
+            && cors::cors_check(headers, req.client().origin().as_deref().unwrap_or("null"), false).is_ok()
 }
 
 /// Opaque Response Blocking for cross-origin no-cors images: MIME types

@@ -1469,6 +1469,14 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             // The browser's record, not the renderer's word, says who asks for
             // a load and where the document is.
             let scope = process.scope();
+            if let FromContent::Redirected { url, referrer_policy } = &msg {
+                let Some(request) = nav::redirected(&entry, url, *referrer_policy, &scope) else {
+                    process.refuse("redirect", "not of the navigation in flight");
+                    return true;
+                };
+                (entry.sink)(tab, epoch, request);
+                return true;
+            }
             match &mut msg {
                 FromContent::Navigate { request, .. } | FromContent::OpenTab(request) => {
                     let mut rebuilt = match &entry.embedded {
@@ -1507,6 +1515,9 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             }
             // A frame opens a tab only for input it was just sent, one each.
             if entry.embedded.is_some() && matches!(msg, FromContent::OpenTab(_)) && !lock(&entry.document).take_tab_input() {
+                if let FromContent::OpenTab(request) = msg {
+                    if lock(&entry.document).may_note_blocked() { (entry.sink)(tab, epoch, FromContent::PopupBlocked(Some(request))); }
+                }
                 return true;
             }
             if let (None, FromContent::Committed { url, .. }) = (&entry.embedded, &msg) {
@@ -1538,6 +1549,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                     if entry.embedded.as_ref().is_some_and(|embedded| !embedded.may_fullscreen()) {
                         state.fullscreen = false;
                         state.orientation = Default::default();
+                        state.keyboard_lock = false;
                     }
                     *lock(&entry.last_state) = state;
                     (entry.sink)(tab, epoch, FromContent::State(state));
@@ -3236,6 +3248,42 @@ pub(crate) mod tests {
         assert!(matches!(next, Some(FromContent::EvalResult(_))), "reported twice");
     }
 
+    /// The thread that watches for tasks that hang sleeps while there is no
+    /// task, and wakes for the next one.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_idle_renderer_does_not_wake_its_watcher_and_a_late_task_still_hangs() {
+        // How often the watcher has gone to sleep.
+        fn sleeps(pid: u32) -> u64 {
+            let task = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().map(|t| t.unwrap().path())
+                .find(|t| std::fs::read_to_string(t.join("comm")).is_ok_and(|name| name.trim_end() == "rabbithole-busy")).expect("the watcher");
+            let status = std::fs::read_to_string(task.join("status")).unwrap();
+            status.lines().find_map(|l| l.strip_prefix("voluntary_ctxt_switches:")).unwrap().trim().parse().unwrap()
+        }
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h, rx) = t.spawn(1, 1, Some(A));
+        load(&h, "<!doctype html><title>t</title>");
+        assert!(until(&rx, 30, |m| matches!(m, FromContent::Committed { .. })).is_some());
+        let pid = pid_of(&h);
+        for _ in 0..2 {
+            // (A page has some work left after its load.)
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let before = sleeps(pid);
+                std::thread::sleep(Duration::from_secs(4));
+                if sleeps(pid) == before { break; }
+                assert!(Instant::now() < deadline, "the watcher of an idle page goes on waking");
+            }
+            assert!(h.busy_since().is_none(), "the end of the last task was reported");
+            let start = Instant::now();
+            h.send(ToContent::Eval("{ const t = Date.now(); while (Date.now() - t < 6000); }".into()));
+            let next = until(&rx, 30, |m| matches!(m, FromContent::Hanging | FromContent::EvalResult(_)));
+            assert!(matches!(next, Some(FromContent::Hanging)), "not reported");
+            assert!(start.elapsed() >= crate::gui::HANG_AFTER - Duration::from_millis(5), "too early: {:?}", start.elapsed());
+            assert!(until(&rx, 30, |m| matches!(m, FromContent::EvalResult(_))).is_some());
+        }
+    }
+
     /// The page threads of a renderer (their names are cut to 15 bytes).
     #[cfg(target_os = "linux")]
     fn page_threads(pid: u32) -> usize {
@@ -3627,7 +3675,7 @@ pub(crate) mod tests {
             origin: (0.0, 0.0),
             scale: 1.0,
             scroll: (0.0, 0.0),
-            content: (1.0, 1.0),
+            content: (1.0, 1.0), min_scroll_x: 0.0,
             background: Color::WHITE,
             #[cfg(target_os = "android")]
             hold_scroll: false,
@@ -4868,7 +4916,7 @@ pub(crate) mod tests {
             origin: (0.0, 0.0),
             scale: 1.0,
             scroll: (0.0, 0.0),
-            content: (512.0, 256.0),
+            content: (512.0, 256.0), min_scroll_x: 0.0,
             background: Color::WHITE,
             scroll_containers: Arc::new(Vec::new()),
             blocked_buttons: Arc::new(Vec::new()),
@@ -5925,6 +5973,12 @@ pub(crate) mod tests {
             }
             "/nosniff" => respond(&mut stream, "text/plain", "X-Content-Type-Options: nosniff\r\n", b"window.__plain = 1;"),
             "/js" => respond(&mut stream, "text/javascript", "", b"window.__ok = 1;"),
+            "/own-js" => respond(&mut stream, "text/javascript", "Cross-Origin-Resource-Policy: same-origin\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: max-age=600\r\n", b"window.__ok = 1;"),
+            "/site-js" => respond(&mut stream, "text/javascript", "Cross-Origin-Resource-Policy: same-site\r\n", b"window.__ok = 1;"),
+            "/any-js" => respond(&mut stream, "text/javascript", "Cross-Origin-Resource-Policy: cross-origin\r\n", b"window.__ok = 1;"),
+            "/own-hop" => respond_with(&mut stream, "302 Found", "Location: /js\r\nCross-Origin-Resource-Policy: same-origin\r\n", b""),
+            "/to-own" => respond_with(&mut stream, "302 Found", "Location: /own-js\r\n", b""),
+            "/own-font" => respond(&mut stream, "font/woff2", "Cross-Origin-Resource-Policy: same-origin\r\nAccess-Control-Allow-Origin: *\r\n", b"wOF2"),
             "/css" => respond(&mut stream, "text/css", "", b"body{background:#0000ff}"),
             "/png" => respond(&mut stream, "image/png", "", &png),
             "/404" => respond_with(&mut stream, "404 Not Found", "Content-Type: text/html\r\n", b"<html>gone"),
@@ -6017,6 +6071,46 @@ pub(crate) mod tests {
         assert!(body.starts_with(b"<!doctype html>"));
         // The first block of the process was logged once.
         assert!(lock(&process.refused).contains("opaque response"));
+    }
+
+    #[test]
+    fn a_resource_policy_is_checked_before_anything_reaches_the_renderer() {
+        let (pa, pb) = (orb_server(), orb_server());
+        let (a, b, elsewhere) = (format!("http://127.0.0.1:{pa}/"), format!("http://127.0.0.1:{pb}"), format!("http://localhost:{pb}"));
+        let (cfg, _jar) = cfg_with_jar();
+        let (_process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        let (script, no_cors) = (Destination::Script, Some(RequestMode::NoCors));
+        let table: Vec<(String, Destination, Option<RequestMode>, bool)> = vec![
+            (format!("{a}own-js"), script, None, false),
+            (format!("{b}/own-js"), script, None, true),
+            // (The answer to a CORS request may lie in the cache.)
+            (format!("{b}/own-js"), Destination::Empty, Some(RequestMode::Cors), false),
+            (format!("{b}/own-js"), script, None, true),
+            (format!("{b}/own-js"), Destination::Empty, no_cors, true),
+            // A request may not talk its way out of the check.
+            (format!("{b}/own-js"), Destination::Empty, None, true),
+            (format!("{b}/own-js"), Destination::Style, None, true),
+            (format!("{b}/own-hop"), script, None, true),
+            (format!("{b}/to-own"), script, None, true),
+            (format!("{b}/to-own"), Destination::Empty, no_cors, true),
+            (format!("{b}/site-js"), script, None, false),
+            (format!("{elsewhere}/site-js"), script, None, true),
+            (format!("{elsewhere}/any-js"), script, None, false),
+            (format!("{b}/own-font"), Destination::Font, None, false),
+        ];
+        for (id, (url, dest, mode, blocked)) in table.into_iter().enumerate() {
+            let id = id as u64 + 1;
+            raw.send(&ToBrowser::NetTab { id, tab: 1, epoch: 1 });
+            let result = raw.fetch(id, element_request(&url, dest, &a, mode));
+            assert_eq!(result.is_err(), blocked, "{url} for {dest:?} {mode:?}: {:?}", result.as_ref().map(|r| r.0.status));
+            if let Err(e) = result {
+                assert!(e.to_string().contains("Cross-Origin-Resource-Policy"), "{url}: {e}");
+            }
+        }
+        let mut nav = element_request(&format!("{b}/own-js"), Destination::Document, &a, None);
+        nav.mode = Some(RequestMode::Navigate);
+        assert!(raw.fetch(99, nav).is_ok(), "a page may be visited");
     }
 
     #[test]
@@ -6248,6 +6342,45 @@ pub(crate) mod tests {
         let FromContent::OpenTab(request) = next() else { panic!("not a tab") };
         assert_eq!((request.method.as_str(), request.body.is_none()), ("GET", true));
         assert_eq!(*request.client(), Initiator::of(&u("http://127.0.0.1:1/")));
+    }
+
+    /// What a service worker's redirect becomes, once for each load the
+    /// browser sent; a second report, or one after Stop, is nothing.
+    #[test]
+    fn a_renderer_reports_one_redirect_of_the_load_it_was_sent() {
+        use rabbithole_engine::net::ReferrerPolicy;
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (entry, rx) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
+        let raw = Raw::new(end);
+        let send = |msg: ToContent| {
+            lock(&entry.document).sent(&msg);
+            nav::note_sent(&entry, &msg);
+        };
+        let load = |push_history| ToContent::Navigate { request: Request::get(u("http://127.0.0.1:1/auth")).from_client(Initiator::Browser), push_history };
+        // The addresses `times` reports open.
+        let reports = |to: &str, times: usize| {
+            for _ in 0..times {
+                from_tab(&raw, FromContent::Redirected { url: u(to), referrer_policy: ReferrerPolicy::default() });
+            }
+            from_tab(&raw, FromContent::Dialog("still there".into()));
+            std::iter::from_fn(|| until(&rx, 10, |m| matches!(m, FromContent::Navigate { .. } | FromContent::Dialog(_))))
+                .take_while(|m| !matches!(m, FromContent::Dialog(_)))
+                .map(|m| match m {
+                    FromContent::Navigate { request, push_history } => (request.url.to_string(), push_history, request.navigation_redirect.is_some()),
+                    _ => unreachable!(),
+                }).collect::<Vec<_>>()
+        };
+        let there = "http://localhost:1/back";
+        assert!(reports(there, 1).is_empty(), "nothing was sent");
+        for push in [true, false] {
+            send(load(push));
+            assert_eq!(reports(there, 3), [(there.to_string(), push, true)]);
+        }
+        send(load(true));
+        assert!(reports("http://127.0.0.1:1/other", 1).is_empty(), "its own site");
+        send(ToContent::Stop);
+        assert!(reports(there, 1).is_empty(), "stopped");
     }
 
     #[test]

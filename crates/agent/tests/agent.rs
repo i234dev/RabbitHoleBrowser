@@ -1203,3 +1203,15 @@ fn type_without_selector_reaches_focused_iframe_document() {
     let v = ok(&mut a, "debug", json!({ "eval": "document.getElementById('plain').value" }));
     assert!(v.contains("xy"), "{v}");
 }
+
+#[test]
+fn snapshot_reads_skipped_contents_far_down_the_page() {
+    let srv = serve(Box::new(|p| match p {
+        "/" => html("<html><body><div style='height:5000px'></div><div style='content-visibility:auto'><p>far needle paragraph</p></div></body></html>"),
+        _ => None,
+    }));
+    let mut a = agent();
+    ok(&mut a, "open", json!({ "url": srv.url("/") }));
+    let text = ok(&mut a, "snapshot", json!({ "full": true }));
+    assert!(text.contains("far needle paragraph"), "{text}");
+}

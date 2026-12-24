@@ -30,7 +30,7 @@ pub fn tokens_text(tokens: &[rabbithole_css::Token]) -> String {
 mod docparser;
 mod document;
 mod element;
-pub use element::{clear_orientation_lock, orientation_lock, set_orientation_supported};
+pub use element::{clear_keyboard_lock, clear_orientation_lock, keyboard_lock, orientation_lock, set_orientation_supported};
 mod env;
 mod events;
 pub mod focus;
@@ -329,6 +329,10 @@ pub enum EventDetail {
     Key { key: String, code: String, ctrl: bool, shift: bool, alt: bool, meta: bool, repeat: bool },
     Input { data: Option<String>, input_type: String, is_composing: bool, target_range: Option<(rabbithole_dom::BoundaryPoint, rabbithole_dom::BoundaryPoint)> },
     Focus { related: Option<NodeId> },
+    /// `scrollsnapchange` / `scrollsnapchanging` (SnapEvent).
+    Snap { block: Option<NodeId>, inline: Option<NodeId> },
+    /// `contentvisibilityautostatechange`.
+    ContentVisibility { skipped: bool },
     /// `transition*` (TransitionEvent: `name` = propertyName) or
     /// `animation*` (AnimationEvent: `name` = animationName) events.
     Animation { name: String, elapsed: f32, pseudo: String, transition: bool },
@@ -986,7 +990,7 @@ impl ScriptHost {
     fn run_classic_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, muted: bool) -> Result<(), String> {
         self.own_realm().begin_task_with(script_budget(source.len()));
         self.enter(env, |realm| {
-            let r = realm.exec(source, url);
+            let r = realm.run_loaded_script(source, url, false, muted).map_err(|(_, e)| e);
             shadow::flush(realm);
             match r {
                 Ok(_) => Ok(()),

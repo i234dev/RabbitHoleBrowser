@@ -420,6 +420,9 @@ pub struct PromiseData {
     /// Already announced to the host as an unhandled rejection (so a later
     /// handler must be announced as `rejectionhandled`).
     pub reported: bool,
+    /// Once rejected: the reason is a muted script's (see [`crate::muted`]).
+    /// Until then: a muted script made the promise.
+    pub muted: bool,
     /// Identity of the realm that registered an unhandled rejection.
     /// The host checkpoint may run later with a different document active.
     pub rejection_realm: u32,

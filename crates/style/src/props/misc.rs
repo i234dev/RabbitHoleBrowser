@@ -292,8 +292,15 @@ fn each_transition<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn
     if vals.is_empty() {
         return;
     }
-    if style.transitions.len() < vals.len() {
-        style.transitions.resize(vals.len(), Transition { allow_discrete: false, property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into() });
+    // A new entry repeats the lists already applied (CSS Transitions §2).
+    let old = style.transitions.len();
+    for i in old..vals.len() {
+        let mut entry = match old {
+            0 => Transition { allow_discrete: false, property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into() },
+            _ => style.transitions[i % old].clone(),
+        };
+        entry.property = "all".into();
+        style.transitions.push(entry);
     }
     let n = style.transitions.len();
     for i in 0..n {
@@ -305,11 +312,17 @@ fn each_animation<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn(
     if vals.is_empty() {
         return;
     }
-    if style.animations.len() < vals.len() {
-        style.animations.resize(
-            vals.len(),
-            Animation { name: String::new(), name_scope: None, duration: 0.0, delay: 0.0, timing: "ease".into(), iterations: Some(1.0), direction: "normal".into(), fill_mode: "none".into(), paused: false, timeline: Default::default(), range_start: Default::default(), range_end: Default::default() },
-        );
+    // A new entry repeats the lists already applied, whichever longhand
+    // was declared first (CSS Animations §4.2); it has no name yet.
+    let old = style.animations.len();
+    for i in old..vals.len() {
+        let mut entry = match old {
+            0 => Animation { name: String::new(), name_scope: None, duration: 0.0, delay: 0.0, timing: "ease".into(), iterations: Some(1.0), direction: "normal".into(), fill_mode: "none".into(), paused: false, timeline: Default::default(), range_start: Default::default(), range_end: Default::default() },
+            _ => style.animations[i % old].clone(),
+        };
+        entry.name.clear();
+        entry.name_scope = None;
+        style.animations.push(entry);
     }
     let n = style.animations.len();
     for i in 0..n {
@@ -350,6 +363,37 @@ pub(crate) fn apply_animation_names(name: &str, comps: &[&[Token]], style: &mut 
             });
         }
     }
+}
+
+rabbithole_tls::thread_local! {
+    static CONTENT_AUTO_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether some element was styled `content-visibility: auto` since the
+/// last call (the engine then tracks relevancy after layout).
+pub fn take_content_auto_seen() -> bool {
+    CONTENT_AUTO_SEEN.with(|c| c.replace(false))
+}
+
+/// The containment of a `content-visibility: auto` element (CSS Contain 2
+/// §4): layout, style and paint, plus size while it skips its contents.
+/// `cv_contain` records the bits `contain` itself does not have.
+pub(crate) fn apply_content_auto(style: &mut ComputedStyle, skipped: bool) {
+    let mut add = 0u8;
+    for (bit, flag) in [(1, &mut style.contain_paint), (2, &mut style.contain_layout), (8, &mut style.contain_style)] {
+        if !*flag {
+            *flag = true;
+            add |= bit;
+        }
+    }
+    if skipped {
+        style.content_visibility_hidden = true;
+        if !style.contain_size {
+            style.contain_size = true;
+            add |= 4;
+        }
+    }
+    style.cv_contain |= add;
 }
 
 rabbithole_tls::thread_local! {
@@ -622,6 +666,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             if let Some(kw) = values::ident(c0).filter(|k| comps.len() == 1 && matches!(k.as_str(), "visible" | "auto" | "hidden")) {
                 style.content_visibility_hidden = kw == "hidden";
                 style.content_visibility_auto = kw == "auto";
+                if kw == "auto" {
+                    CONTENT_AUTO_SEEN.with(|c| c.set(true));
+                }
                 if kw == "hidden" {
                     style.cv_contain |= (!style.contain_paint as u8) | ((!style.contain_layout as u8) << 1) | ((!style.contain_size as u8) << 2);
                     style.contain_paint = true;

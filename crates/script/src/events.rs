@@ -206,6 +206,16 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
             let related = wrap_opt(realm, 0, *related);
             realm.define_property(id, "relatedTarget", related, ACC);
         }
+        Some(EventDetail::Snap { block, inline }) => {
+            let _event_root = realm.root_object(id);
+            let block = wrap_opt(realm, 0, *block);
+            realm.define_property(id, "snapTargetBlock", block, ACC);
+            let inline = wrap_opt(realm, 0, *inline);
+            realm.define_property(id, "snapTargetInline", inline, ACC);
+        }
+        Some(EventDetail::ContentVisibility { skipped }) => {
+            realm.define_property(id, "skipped", Value::Bool(*skipped), ACC);
+        }
         Some(EventDetail::Animation { name, elapsed, pseudo, transition }) => {
             // (Read by the prototype getters of AnimationEvent / TransitionEvent.)
             realm.define_property(id, if *transition { "__propertyName" } else { "__animationName" }, Value::str(name), HIDDEN);
@@ -432,10 +442,6 @@ fn mouse_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
             ("clientY", zero.clone()),
             ("screenX", zero.clone()),
             ("screenY", zero.clone()),
-            ("pageX", zero.clone()),
-            ("pageY", zero.clone()),
-            ("offsetX", zero.clone()),
-            ("offsetY", zero.clone()),
             ("movementX", zero.clone()),
             ("movementY", zero.clone()),
             ("button", zero.clone()),
@@ -456,19 +462,6 @@ fn mouse_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
             ("deltaMode", zero),
         ],
     )?;
-    // x/y aliases
-    let cx = realm.get_str(Value::Object(id), "clientX")?;
-    let cy = realm.get_str(Value::Object(id), "clientY")?;
-    // An untrusted event has no scroll offset or target box of its own:
-    // pageX/offsetX follow clientX (doubles for every mouse event).
-    for name in ["pageX", "offsetX"] {
-        realm.define_property(id, name, cx.clone(), ACC);
-    }
-    for name in ["pageY", "offsetY"] {
-        realm.define_property(id, name, cy.clone(), ACC);
-    }
-    realm.define_property(id, "x", cx, ACC);
-    realm.define_property(id, "y", cy, ACC);
     define_extra_modifiers(realm, id, &dict)?;
     Ok(Value::Object(id))
 }
@@ -1526,6 +1519,8 @@ fn event_class_for(ty: &str, init: &EventInit) -> &'static str {
             }
         }
         Some(EventDetail::Pointer(_)) => "PointerEvent",
+        Some(EventDetail::ContentVisibility { .. }) => "ContentVisibilityAutoStateChangeEvent",
+        Some(EventDetail::Snap { .. }) => "SnapEvent",
         Some(EventDetail::Touch(_)) => "TouchEvent",
         Some(EventDetail::Wheel { .. }) => "WheelEvent",
         Some(EventDetail::Key { .. }) => "KeyboardEvent",

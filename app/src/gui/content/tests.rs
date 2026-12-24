@@ -15,6 +15,7 @@ use rabbithole_engine::net::{Request, Url};
 mod animated_idle;
 mod backdrop_scroll;
 mod consent;
+mod vertical_scroll;
 mod editing;
 mod feeds;
 mod fixed_reuse;
@@ -44,6 +45,7 @@ mod gpu_anim;
 mod scroller_tiles;
 mod video_press;
 mod video_ring;
+mod overlay_bench;
 
 /// Messages received by the fake UI: (when, tab id, message).
 type Received = Receiver<(Instant, u64, FromContent)>;
@@ -975,6 +977,17 @@ fn print_to_pdf_writes_pages() {
     // 5000 px tall at 800 px wide → 5 A4 pages (800 × 1131).
     assert!(String::from_utf8_lossy(&data).contains("/Count 5"));
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn find_reaches_text_skipped_far_from_the_viewport() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<html><body><div style='height:5000px'></div><div style='content-visibility:auto'>needle</div></body></html>");
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+    h.send(ToContent::Find("needle".into()));
+    let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::FindResult { .. })).expect("find result");
+    assert!(matches!(m, FromContent::FindResult { count: 1, current: 0 }), "{m:?}");
 }
 
 #[test]

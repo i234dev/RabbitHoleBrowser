@@ -224,6 +224,7 @@ fn file_popup(multiprocess: &str) {
     session_in(&dir.0, multiprocess, &format!("open {a}\n\
 wait-load 20\n\
 expect-eval (localStorage.setItem('k', 'kept'), localStorage.getItem('k')) kept\n\
+press\n\
 eval void window.open()\n\
 expect-eval 1 1\n\
 expect-tabs 2\n\
@@ -231,6 +232,7 @@ tab 1\n\
 wait-load 20\n\
 wait-eval {read} kept\n\
 tab 0\n\
+press\n\
 eval void window.open('about:blank')\n\
 expect-eval 1 1\n\
 expect-tabs 3\n\
@@ -240,6 +242,7 @@ wait-eval {read} kept\n\
 open http://127.0.0.1:{port}/app\n\
 wait-load 20\n\
 wait-eval {read} null\n\
+press\n\
 eval void window.open()\n\
 expect-eval 1 1\n\
 tab 3\n\

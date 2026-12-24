@@ -61,7 +61,7 @@
     hidden(l, S, list);
     const opts = {};
     if (o[S].dropped !== null) { opts.droppedEntriesCount = o[S].dropped; o[S].dropped = null; }
-    try { o[S].callback.call(o, l, o, opts); } catch (e) { console.error('Uncaught ' + (e && e.stack || e)); }
+    try { o[S].callback.call(o, l, o, opts); } catch (e) { N.reportCallbackError(e, o[S].callback); }
   }
 
   class PerformanceMark extends PerformanceEntry {

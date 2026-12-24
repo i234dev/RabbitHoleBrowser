@@ -364,6 +364,9 @@ pub struct PageState {
     pub media: bool,
     /// The screen orientation the fullscreen page locked.
     pub orientation: OrientationLock,
+    /// The fullscreen page asked for the keyboard (`keyboardLock`): Escape
+    /// goes to it, holding it leaves fullscreen.
+    pub keyboard_lock: bool,
 }
 
 /// `screen.orientation.lock()` keywords.
@@ -456,6 +459,13 @@ pub enum FromContent {
     /// task: the UI may be asleep and has a bar to draw. Browser only.
     Hanging,
     OpenTab(Request),
+    /// A service worker answered the navigation the browser sent with a
+    /// redirect to `url`, a site this process is not for. The browser makes
+    /// the request for it (a renderer sends this, and the UI never sees it).
+    Redirected { url: Url, referrer_policy: rabbithole_engine::net::ReferrerPolicy },
+    /// The browser blocked a window (never sent by a renderer): the request of
+    /// a frame, or none when the context registry has the details.
+    PopupBlocked(Option<Request>),
     OpenContext(u64),
     FocusContext(u64),
     CloseContext(u64),

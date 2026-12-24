@@ -99,6 +99,39 @@ fn inset_px(v: GapInset, crossing: Option<(f32, f32)>) -> f32 {
     }
 }
 
+/// One bit per (main track, cross track) cell, so that asking about a cell
+/// does not scan the items: decorations stay linear in the number of cells.
+struct Cells {
+    bits: Vec<u64>,
+    row: usize,
+}
+
+impl Cells {
+    fn new(main: usize, cross: usize) -> Cells {
+        let row = cross.div_ceil(64);
+        Cells { bits: vec![0; main * row], row }
+    }
+
+    /// Set the cells of the main tracks `m` in the cross tracks `c`.
+    fn fill(&mut self, m: std::ops::Range<usize>, c: std::ops::Range<usize>) {
+        let c = c.start..c.end.min(self.row * 64);
+        if c.is_empty() {
+            return;
+        }
+        let (first, last) = (c.start / 64, (c.end - 1) / 64);
+        let (head, tail) = (u64::MAX << (c.start % 64), u64::MAX >> (63 - (c.end - 1) % 64));
+        for row in self.bits.chunks_exact_mut(self.row).take(m.end).skip(m.start) {
+            for (w, bits) in row.iter_mut().enumerate().take(last + 1).skip(first) {
+                *bits |= if w == first { head } else { u64::MAX } & if w == last { tail } else { u64::MAX };
+            }
+        }
+    }
+
+    fn get(&self, m: usize, c: usize) -> bool {
+        self.bits[m * self.row + c / 64] & (1 << (c % 64)) != 0
+    }
+}
+
 /// The segments of the decorations of the gaps between `main` tracks
 /// (CSS Gaps 1 §3.2–3.4), in logical coordinates: (main center, cross
 /// start, cross end, rule).
@@ -109,13 +142,20 @@ fn segments(t: &Tracks, areas: &[Area], lists: &Lists, axis: &GapAxis, cross_lis
         return out;
     }
     let gaps_n = nm - 1;
-    let covers = |a: &Area, m: usize, c: usize| a.0 <= m && m < a.1 && a.2 <= c && c < a.3;
+    // The cells items occupy, those an item covers together with the next
+    // main track, and those it covers together with the next cross track.
+    let (mut taken, mut spanned, mut crossed) = (Cells::new(nm, nc), Cells::new(nm, nc), Cells::new(nm, nc));
+    for &(m0, m1, c0, c1) in areas {
+        taken.fill(m0..m1, c0..c1);
+        spanned.fill(m0..m1.saturating_sub(1), c0..c1);
+        crossed.fill(m0..m1, c0..c1.saturating_sub(1));
+    }
     // An item spans across main gap `i` in cross track `c`.
-    let blocked = |i: usize, c: usize| areas.iter().any(|a| a.0 <= i && a.1 > i + 1 && a.2 <= c && c < a.3);
+    let blocked = |i: usize, c: usize| spanned.get(i, c);
     // The cross gap between cross tracks `j` and `j + 1` exists along
     // main track `m` (no item spans it there).
-    let cross_gap = |m: usize, j: usize| !areas.iter().any(|a| a.0 <= m && m < a.1 && a.2 <= j && a.3 > j + 1);
-    let occupied = |m: usize, c: usize| areas.iter().any(|a| covers(a, m, c));
+    let cross_gap = |m: usize, j: usize| !crossed.get(m, j);
+    let occupied = |m: usize, c: usize| taken.get(m, c);
     let cross_rules_visible = (0..nc.saturating_sub(1)).any(|j| cross_lists.rule(j, nc - 1).visible());
     let visibility = match axis.visibility {
         3 if multicol => 2,
@@ -202,12 +242,30 @@ fn segments(t: &Tracks, areas: &[Area], lists: &Lists, axis: &GapAxis, cross_lis
 /// item areas as (column start, column end, row start, row end).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn grid(style: &ComputedStyle, cols: &[(f32, f32)], rows: &[(f32, f32)], areas: &[(usize, usize, usize, usize)], origin: (f32, f32), width: f32, mirror: bool) -> Vec<RulePaint> {
+    tracks(style, cols, rows, areas, origin, width, mirror, false)
+}
+
+/// The column and row rules of the rows of columns of a multi-column
+/// container that lie together (no spanner between them): a grid whose
+/// cells are the columns, `used[r]` of them filled in row `r`
+/// (CSS Gaps 1 §3).
+pub(crate) fn multicol(style: &ComputedStyle, cols: &[(f32, f32)], rows: &[(f32, f32)], used: &[usize], origin: (f32, f32), width: f32, mirror: bool) -> Vec<RulePaint> {
+    let areas: Vec<Area> = used.iter().enumerate().flat_map(|(r, &n)| (0..n).map(move |k| (k, k + 1, r, r + 1))).collect();
+    let mut rules = tracks(style, cols, rows, &areas, origin, width, mirror, true);
+    // (Column rules keep the side they have always been drawn on, which
+    // dashed and grooved styles show.)
+    rules.iter_mut().filter(|r| r.edge == 1).for_each(|r| r.edge = 3);
+    rules
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tracks(style: &ComputedStyle, cols: &[(f32, f32)], rows: &[(f32, f32)], areas: &[Area], origin: (f32, f32), width: f32, mirror: bool, multicol: bool) -> Vec<RulePaint> {
     let rules = gaps::rules(style);
     let col_lists = Lists::of(style, true);
     let row_lists = Lists::of(style, false);
     let x = |l: f32| if mirror { origin.0 + width - l } else { origin.0 + l };
     let mut columns = Vec::new();
-    for (m, s, e, r) in segments(&Tracks { main: cols, cross: rows }, areas, &col_lists, &rules.column, &row_lists, &rules.row, false) {
+    for (m, s, e, r) in segments(&Tracks { main: cols, cross: rows }, areas, &col_lists, &rules.column, &row_lists, &rules.row, multicol) {
         let xm = x(m);
         columns.push(RulePaint { rect: Rect::new(xm - r.width / 2.0, origin.1 + s, r.width, e - s), color: r.color, style: r.style, edge: 1 });
     }
@@ -226,12 +284,9 @@ pub(crate) fn grid(style: &ComputedStyle, cols: &[(f32, f32)], rows: &[(f32, f32
     }
 }
 
-/// The rule of column gap `k` of `count` in a multi-column container.
-pub(crate) fn multicol_rule(style: &ComputedStyle, k: usize, count: usize) -> Rule {
-    if style.column_rule_list == 0 {
-        return Rule { width: style.column_rule_width, style: style.column_rule_style, color: style.column_rule_color.unwrap_or(style.color) };
-    }
-    Lists::of(style, true).rule(k, count)
+/// Whether column rules are unbroken (`column-rule-break: none`).
+pub(crate) fn breaks_nowhere(style: &ComputedStyle) -> bool {
+    gaps::rules(style).column.brk == 0
 }
 
 /// One flex line for gap decorations: its cross offset and size, and the

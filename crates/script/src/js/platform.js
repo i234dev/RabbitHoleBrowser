@@ -13,8 +13,13 @@
   const N = g.__rhNative;
   const defineWindowProperty = Object.defineProperty;
   // Window [Replaceable] setters create an own data property (Web IDL).
+  // (`this` of a window member: another frame's window counts.)
+  const isWindow = (o) => o === null || o === undefined || o === g || o.window === o;
   const replaceableWindowValue = (name, value) => defineWindowProperty(g, name, {
-    get() { return value; },
+    get: Object.defineProperty(function () {
+      if (!isWindow(this)) throw new TypeError('Illegal invocation');
+      return value;
+    }, 'name', { value: 'get ' + name, configurable: true }),
     set(value) {
       const receiver = this === null || this === undefined ? g : this;
       if (receiver !== g) throw new TypeError('Illegal invocation');
@@ -476,6 +481,7 @@
           fsKnown.set(d, fsList(d));
         }
         fsLock = lock;
+        N.keyboardLock(lock === 'browser' || lock === 'system');
         fsSchedule();
         resolve(undefined);
       });
@@ -575,8 +581,10 @@
   replaceableWindowValue('visualViewport', vv);
   g.addEventListener('resize', () => vv.dispatchEvent(new Event('resize')));
   g.addEventListener('scroll', () => vv.dispatchEvent(new Event('scroll')));
-  hidden(g, 'moveBy', function moveBy() {});
-  hidden(g, 'resizeBy', function resizeBy() {});
+  // Scripts cannot move or resize the window; the receiver is still checked.
+  for (const name of ['moveTo', 'moveBy', 'resizeTo', 'resizeBy']) {
+    hidden(g, name, { [name](x, y) { if (!isWindow(this)) throw new TypeError('Illegal invocation'); } }[name]);
+  }
 
   // --------------------------------------------------- MediaQueryList events
   const MQL = g.MediaQueryList;
@@ -599,6 +607,7 @@
     method(MQL, 'addListener', function addListener(f) { brand(this); if (f !== null && f !== undefined) this.addEventListener('change', f); }, true);
     method(MQL, 'removeListener', function removeListener(f) { brand(this); if (f !== null && f !== undefined) this.removeEventListener('change', f); }, true);
     hidden(g, 'matchMedia', function matchMedia(q) {
+      if (!isWindow(this)) throw new TypeError('Illegal invocation');
       if (arguments.length < 1) throw new TypeError("Failed to execute 'matchMedia' on 'Window': 1 argument required, but only 0 present.");
       const m = nativeMatchMedia.call(g, q);
       const media = m.media;
@@ -647,6 +656,7 @@
     return { filename: g.location ? g.location.href : '', lineno: 0, colno: 0 };
   }
   function reportError(e) {
+    if (N.reportMuted(e)) return;
     const where = errorLocation(e);
     const ev = new RuntimeErrorEvent('error', { message: e && e.message ? String(e.message) : String(e), error: e, cancelable: true, filename: where.filename, lineno: where.lineno, colno: where.colno });
     if (dispatchRuntimeError(ev)) console.error('Uncaught ' + (e && e.stack ? e.stack : e));
@@ -1333,13 +1343,29 @@
   Object.defineProperty(g, 'caches', { get: Object.getOwnPropertyDescriptor({ get caches() { if (this !== g && this !== undefined && this !== null) throw new TypeError('Illegal invocation'); return caches; } }, 'caches').get, configurable: true, enumerable: true });
 
   // Scroll methods return a promise settled when the scroll completes
-  // (CSSOM View): scrolling here is instant, so it is already settled.
+  // (CSSOM View): at once for an instant scroll, else when the smooth
+  // scrolls of the call end; `interrupted` if another scroll cut one short.
+  // (A bad argument still throws from the call itself.)
+  const scrollPromise = N.scrollPromise;
   const promiseScroll = (o, name) => {
     const d = o && Object.getOwnPropertyDescriptor(o, name);
     if (!d || typeof d.value !== 'function') return;
     const f = d.value;
-    const w = { [name](...args) { f.apply(this, args); return Promise.resolve(); } }[name];
-    Object.defineProperty(w, 'length', { value: f.length, configurable: true });
+    const w = { [name](...args) {
+      const mark = scrollPromise();
+      f.apply(this, args);
+      const ids = scrollPromise(mark);
+      if (ids === null) return Promise.resolve({ interrupted: false });
+      return new Promise((resolve) => {
+        const poll = () => {
+          const interrupted = scrollPromise(undefined, ids);
+          if (interrupted === null) setTimeout(poll, 16);
+          else resolve({ interrupted });
+        };
+        setTimeout(poll, 0);
+      });
+    } }[name];
+    Object.defineProperty(w, 'length', { value: 0, configurable: true });
     Object.defineProperty(o, name, Object.assign({}, d, { value: w }));
   };
   if (g.Element) for (const n of ['scroll', 'scrollTo', 'scrollBy', 'scrollIntoView']) promiseScroll(g.Element.prototype, n);
@@ -1389,7 +1415,8 @@
       configurable: true, enumerable: true,
     });
     Object.defineProperty(g.Element.prototype, 'checkVisibility', {
-      value: function checkVisibility(options) {
+      value: function checkVisibility(options = undefined) {
+        if (!(this instanceof g.Element)) throw new TypeError('Illegal invocation');
         const o = options || {};
         if (!this.isConnected) return false;
         const checkOpacity = !!(o.checkOpacity || o.opacityProperty);

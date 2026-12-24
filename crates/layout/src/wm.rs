@@ -295,6 +295,7 @@ fn transpose_subtree(b: &mut LayoutBox, cache: &mut Cache, mode: WritingMode) {
             let mut c = std::mem::replace(&mut b.children[i], LayoutBox::new(BoxKind::Block, None, b.style.clone()));
             if image {
                 let mut st = (*c.style).clone();
+                st.inline_size_is_height = st.writing_mode.is_vertical();
                 st.writing_mode = WritingMode::HorizontalTb;
                 c.style = Rc::new(st);
             }

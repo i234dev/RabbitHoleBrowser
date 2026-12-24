@@ -238,7 +238,7 @@ impl App {
                 self.touch.samples.clear();
                 self.scroll_anim = None;
                 let popup = self.popup_open();
-                let on_page = !popup && self.to_css(pos).is_some();
+                let on_page = !popup && self.to_css(pos).is_some() && !self.over_page_bar(pos.x as f32, pos.y as f32);
                 self.touch.press_target = self.press_target(pos);
                 self.touch.stale_press = on_page && (self.pending_scroll_paint() || self.touch.press_target.is_none());
                 crash::event(format_args!("touch down {:.0},{:.0} on_page={on_page}", pos.x, pos.y));
@@ -530,7 +530,7 @@ impl App {
         let (mx, my) = (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height));
         // A viewport locked with `overflow: hidden` does not follow the finger.
         let (lx, ly) = (tab.state.scroll_lock_x, tab.state.scroll_lock_y);
-        let next = (if lx { x } else { (x - dx / s).clamp(0.0, mx.max(0.0)) }, if ly { y } else { (y - dy / s).clamp(0.0, my.max(0.0)) });
+        let next = (if lx { x } else { (x - dx / s).clamp(tab.min_scroll_x(), mx.max(0.0)) }, if ly { y } else { (y - dy / s).clamp(0.0, my.max(0.0)) });
         self.touch.page_pos = Some(next);
         self.set_scroll(next.0, next.1);
     }
@@ -564,7 +564,7 @@ impl App {
         let (x, y) = (scroll.0 + dx, scroll.1 + dy);
         let vp = self.css_viewport();
         let Some(tab) = self.tab() else { return false };
-        let next = (x.clamp(0.0, tab.max_scroll_x(vp.width).max(0.0)), y.clamp(0.0, tab.max_scroll(vp.height).max(0.0)));
+        let next = (x.clamp(tab.min_scroll_x(), tab.max_scroll_x(vp.width).max(0.0)), y.clamp(0.0, tab.max_scroll(vp.height).max(0.0)));
         self.touch.page_pos = Some(next);
         self.set_scroll(next.0, next.1);
         crash::event(format_args!("touch chained to page"));
@@ -979,6 +979,12 @@ pub(super) fn save_isolation_change() -> bool {
     with_activity(|env, a| {
         env.call_method(a, jni_str!("saveRendererMode"), jni_sig!("(Z)Z"), &[JValue::Bool(next)])?.z()
     }).unwrap_or(false)
+}
+
+/// A frame is in the window: let it draw (`MainActivity` keeps
+/// the launch screen until then).
+pub fn reveal_content() {
+    with_activity(|env, a| env.call_method(a, jni_str!("revealContent"), jni_sig!("()V"), &[]).map(|_| ()));
 }
 
 /// Hide (or show again) the system bars: a fullscreen page uses the

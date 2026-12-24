@@ -186,6 +186,78 @@ impl LayoutBox {
     }
 }
 
+/// The cells of a table row in a column flow are parallel flows, like
+/// the items of a flex line (CSS Fragmentation 3 §4). A row holding part
+/// of a cell that spans rows stays whole.
+pub(crate) fn record_cell_flows(row: &mut LayoutBox, in_columns: bool) {
+    row.column_groups = None;
+    let cells = |c: &&LayoutBox| c.flow == Flow::InFlow && c.kind == BoxKind::TableCell;
+    if !in_columns || row.children.iter().filter(cells).nth(1).is_none()
+        || !row.children.iter().all(|c| c.flow == Flow::Absolute || (cells(&c) && !c.clamped && c.rect.bottom() <= row.rect.bottom() + EPS))
+    {
+        return;
+    }
+    let mut order: Vec<FlexMember> = Vec::with_capacity(row.children.len());
+    order.extend(row.children.iter().enumerate().filter(|(_, c)| c.flow == Flow::Absolute).map(|(i, _)| FlexMember::new(i, false, None)));
+    let start = order.len();
+    for (i, cell) in row.children.iter().enumerate().filter(|(_, c)| cells(c)) {
+        // The room a cell has beyond its content: a break inside it can
+        // use that before the row grows.
+        let used = cell.lines.iter().map(|l| l.rect.bottom())
+            .chain(cell.children.iter().filter(|c| c.flow == Flow::InFlow).map(|c| c.margin_rect().bottom()))
+            .fold(cell.content_rect.y, f32::max);
+        order.push(FlexMember::new(i, order.len() == start, Some((cell.content_rect.bottom() - used).max(0.0))));
+    }
+    let lines = FlexRow::new((0.0, row.rect.h), row, &order[start..]);
+    FlexBreaks::default().store(row, Vec::new(), order, vec![lines]);
+}
+
+/// The items sharing a grid row are parallel flows too, and a row gap is
+/// truncated at a break (CSS Grid 2 §12). `rows` are the tracks as
+/// (offset in the content box, size), `items` (child, row). Only grids
+/// whose items stay within one row each are broken this way; others are
+/// left to break as stacked boxes, if they are stacked.
+pub(crate) fn record_grid_rows(grid: &mut LayoutBox, rows: &[(f32, f32)], mut items: Vec<(usize, usize)>, row_gap: f32) {
+    items.sort_unstable_by_key(|&(i, r)| (r, i));
+    // (A decorated grid records its rows even with one item each: its
+    // rules follow them.)
+    if !(items.windows(2).any(|p| p[0].1 == p[1].1) || crate::gap_rules::has_rules(&grid.style))
+        || items.len() != grid.children.iter().filter(|c| c.flow != Flow::Absolute).count()
+        || !items.iter().all(|&(i, r)| {
+            let (item, origin) = (&grid.children[i], grid.content_rect.y);
+            item.flow == Flow::InFlow && !item.clamped && !item.style.multicol && rows.get(r).is_some_and(|&(top, h)| {
+                item.rect.y >= origin + top - EPS && item.rect.bottom() <= origin + top + h + EPS
+            })
+        })
+    {
+        return;
+    }
+    let mut order: Vec<FlexMember> = Vec::with_capacity(grid.children.len());
+    order.extend(grid.children.iter().enumerate().filter(|(_, c)| c.flow == Flow::Absolute).map(|(i, _)| FlexMember::new(i, false, None)));
+    let (mut lines, mut gaps) = (Vec::new(), Vec::new());
+    for line in items.chunk_by(|a, b| a.1 == b.1) {
+        let (top, height) = rows[line[0].1];
+        let start = order.len();
+        for (n, &(i, _)) in line.iter().enumerate() {
+            let item = &grid.children[i];
+            let used = item.lines.iter().map(|l| l.rect.bottom())
+                .chain(item.children.iter().filter(|c| c.flow == Flow::InFlow).map(|c| c.margin_rect().bottom()))
+                .fold(item.content_rect.y, f32::max);
+            let reserve = (item.style.height.is_auto()).then(|| (item.content_rect.bottom() - used).max(0.0));
+            order.push(FlexMember::new(i, n == 0, reserve));
+        }
+        if !lines.is_empty() && row_gap > 0.0 {
+            gaps.push(FlexGap { item: line[0].0, end: top, size: row_gap });
+        }
+        lines.push(FlexRow::new((top, height), grid, &order[start..]));
+    }
+    let mut edges = FlexBreaks::default();
+    if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
+        edges = FlexBreaks { before: first.edges.before, after: last.edges.after };
+    }
+    edges.store(grid, gaps, order, lines);
+}
+
 /// Rows of a nested multi-column container or horizontal grid lanes.
 /// Each has (top, height) in the enclosing flow. The container either
 /// fits at the current position or starts at the next fragmentainer.
@@ -338,6 +410,12 @@ fn children_within(c: &LayoutBox) -> bool {
     c.flex_order().is_none() && c.children.iter().all(|i| i.flow != Flow::InFlow || i.clamped || i.rect.bottom() <= c.rect.bottom() + EPS)
 }
 
+/// What overflows a block of definite or clamped height is a parallel flow: its
+/// breaks do not move what follows the box (CSS Fragmentation 3 §4).
+fn overflows_height(c: &LayoutBox) -> bool {
+    c.formatting == Formatting::Block && (!c.style.height.is_auto() || !c.style.max_height.is_auto()) && !c.clips && !children_within(c)
+}
+
 /// A definite flex block size is not enlarged by interior breaks.
 /// Content that moves beyond it overflows independently.
 fn fixed_flex_box(parent: Formatting, direction: FlexDirection, child: &LayoutBox) -> bool {
@@ -477,6 +555,7 @@ fn table_part(c: &LayoutBox) -> bool {
     match c.kind {
         BoxKind::Block if c.formatting == Formatting::TableWrapper || is_row_group(c) => stacked_children(c),
         BoxKind::Table => c.table_paint.is_none() && stacked_children(c),
+        BoxKind::TableRow if c.flex_order().is_some() => true,
         BoxKind::TableRow => {
             let mut cells = c.children.iter().filter(|i| i.flow == Flow::InFlow && i.kind == BoxKind::TableCell);
             match (cells.next(), cells.next()) {
@@ -562,6 +641,14 @@ struct LineInfo {
     widows: u16,
 }
 
+impl LineInfo {
+    /// Would a break before this line leave fewer lines than `orphans`
+    /// before it or `widows` after it (CSS Fragmentation 3 §3.3)?
+    fn breaks_the_block_badly(self) -> bool {
+        self.idx > 0 && (self.idx < u32::from(self.orphans) || self.count - self.idx < u32::from(self.widows))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Ev {
     /// A fragmentable block container begins (its border edge).
@@ -629,6 +716,11 @@ struct Collector {
     nested: u32,
     /// Height changes of the spanners, in tree order.
     deltas: std::collections::VecDeque<f32>,
+    /// Boxes with cloned decorations, in tree order.
+    clones: Vec<Cloned>,
+    /// The events of the blocks only margins separate from their
+    /// previous sibling, in order.
+    margins: Vec<usize>,
 }
 
 impl Collector {
@@ -673,16 +765,29 @@ impl Collector {
             forced,
             avoid_before,
             avoid_inside: mc::avoids_column_break(s.break_inside),
-            keep: 0.0,
+            // (There is no breakpoint inside the start border; there is
+            // inside the padding, as in browsers.)
+            keep: s.border_width.top,
             prev,
             mt: c.margin.top,
             solid: false,
         });
+        // (A definite border-box height includes the repeated
+        // decorations, so nothing grows.)
+        if s.box_decoration_clone && (s.height.is_auto() || s.box_sizing != rabbithole_style::BoxSizing::BorderBox) {
+            let (top, bottom) = (c.content_rect.y - c.rect.y, c.rect.bottom() - c.content_rect.bottom());
+            if top > EPS || bottom > EPS {
+                let end = if s.height.is_auto() { f32::INFINITY } else { c.content_rect.bottom() };
+                self.clones.push(Cloned { at, top: top.max(0.0), bottom: bottom.max(0.0), end });
+            }
+        }
         let barrier = spanner_barrier(c) as u32;
         self.nested += barrier;
-        self.clip_depth += c.clips as u32;
+        // (Only what clips in the block axis hides what overflows there.)
+        let clips = u32::from(c.overflow_clip_axes().1);
+        self.clip_depth += clips;
         self.contents(c);
-        self.clip_depth -= c.clips as u32;
+        self.clip_depth -= clips;
         self.nested -= barrier;
         let empty = self.evs.len() == at + 1;
         if empty && c.content_rect.h <= 0.01 {
@@ -756,6 +861,8 @@ impl Collector {
         let mut rows = b.flex_rows().iter();
         let mut current = None;
         let mut started = false;
+        // The border box end and bottom margin of the previous block.
+        let mut above: Option<(f32, f32)> = None;
         for FlexMember { item: i, first: new_line, reserve, stretch } in b.break_order() {
             let later_column = new_line && b.flex_rows().is_empty() && started;
             if new_line {
@@ -835,8 +942,16 @@ impl Collector {
                     let forced = before == BreakBetween::Force;
                     let avoid_before = before == BreakBetween::Avoid;
                     let here = self.evs.len() as u32;
+                    if b.formatting == Formatting::Block {
+                        let gap = above.map_or(0.0, |(bottom, _)| c.rect.y - bottom);
+                        if gap > EPS && above.is_some_and(|(_, margin)| gap <= margin.max(c.margin.top) + EPS) {
+                            self.margins.push(here as usize);
+                        }
+                        above = Some((c.rect.bottom(), c.margin.bottom));
+                    }
                     if fragmentable(c) {
-                        self.container(c, forced, avoid_before, prev, fixed_flex_box(b.formatting, b.style.flex_direction, c));
+                        let fixed = fixed_flex_box(b.formatting, b.style.flex_direction, c) || overflows_height(c);
+                        self.container(c, forced, avoid_before, prev, fixed);
                     } else if let Some(rows) = c.column_rows() {
                         self.rows(c, &rows.rows, forced || rows.break_before, avoid_before, prev);
                     } else {
@@ -860,6 +975,77 @@ impl Collector {
     }
 }
 
+/// What an event's `box-decoration-break: clone` ancestors repeat at
+/// the two ends of every column (CSS Fragmentation 3 §5.4), and what the
+/// box starting or ending at the event repeats itself.
+#[derive(Debug, Clone, Copy, Default)]
+struct Inset {
+    top: f32,
+    bottom: f32,
+    own_top: f32,
+    own_bottom: f32,
+    /// Where the content of a cloning box of definite height ends: no
+    /// decorations repeat for what overflows past it.
+    end: f32,
+}
+
+/// A box with cloned decorations, by its start event.
+#[derive(Debug, Clone, Copy)]
+struct Cloned {
+    at: usize,
+    top: f32,
+    bottom: f32,
+    end: f32,
+}
+
+/// Per-event facts about the flow besides the events themselves.
+struct Marks {
+    /// Whether each event is inside a box that clips its overflow.
+    clipped: Vec<bool>,
+    /// Empty when nothing in the flow clones its decorations.
+    insets: Vec<Inset>,
+    /// See [`Collector::margins`].
+    margins: Vec<usize>,
+    /// (top, bottom) of the positioned boxes whose containing block is
+    /// inside the flow: balanced columns are tall enough for them.
+    positioned: Vec<(f32, f32)>,
+}
+
+/// Sum the decorations of the cloning boxes (start event, top, bottom)
+/// around each event.
+fn clone_insets(evs: &[Ev], clones: &[Cloned]) -> Vec<Inset> {
+    if clones.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(evs.len());
+    let (mut top, mut bottom) = (0.0f32, 0.0f32);
+    // (Own top and bottom, and the content end around.)
+    let mut open: Vec<(f32, f32, f32)> = Vec::new();
+    let mut next = clones.iter().peekable();
+    for (j, e) in evs.iter().enumerate() {
+        let end = open.last().map_or(f32::INFINITY, |o| o.2);
+        let mut inset = Inset { top, bottom, own_top: 0.0, own_bottom: 0.0, end };
+        match e {
+            Ev::Start { .. } => {
+                let own = next.next_if(|c| c.at == j).map_or((0.0, 0.0, f32::INFINITY), |c| (c.top, c.bottom, c.end));
+                (inset.own_top, inset.own_bottom) = (own.0, own.1);
+                open.push((own.0, own.1, end.min(own.2)));
+                top += own.0;
+                bottom += own.1;
+            }
+            Ev::End { .. } => {
+                let own = open.pop().unwrap_or_default();
+                top -= own.0;
+                bottom -= own.1;
+                inset = Inset { top, bottom, own_top: own.0, own_bottom: own.1, end };
+            }
+            _ => {}
+        }
+        out.push(inset);
+    }
+    out
+}
+
 /// Where the pieces of a column set go for one column height.
 struct Plan {
     /// Strut before each event (moves it and what follows down the flow).
@@ -875,6 +1061,8 @@ struct Plan {
     violated: bool,
     /// A break left fewer lines than `orphans` / `widows` asked for.
     orphaned: bool,
+    /// A column ends between two such lines: taller ones avoid it.
+    stretch: bool,
     /// Containers kept whole in their column (`break-inside: avoid` that
     /// fits), by event index.
     locked: Vec<bool>,
@@ -978,7 +1166,7 @@ impl Geometry {
 const EPS: f32 = 0.01;
 
 /// Paginate events `a..b` (one column set) starting at flow offset `off0`.
-fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0: f32) -> Plan {
+fn paginate(evs: &[Ev], marks: &Marks, a: usize, b: usize, g: &Geometry, off0: f32) -> Plan {
     let n = evs.len();
     let mut struts = vec![0.0f32; n + 1];
     // (origin event, strut index, amount)
@@ -997,6 +1185,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
     let mut used = 0usize;
     let mut violated = false;
     let mut orphaned = false;
+    let mut stretch = false;
     let mut locked = vec![false; n];
     // Matching container boundary, or the parent of a leaf.
     let mut ends = vec![usize::MAX; n];
@@ -1016,6 +1205,20 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
             }
         }
     }
+    // Cloned decorations take room at both ends of every column (unless
+    // they would leave none for content).
+    let reserve = |j: usize, own: bool| {
+        let r = marks.insets.get(j).copied().unwrap_or_default();
+        let (top, bottom) = if own { (r.top + r.own_top, r.bottom + r.own_bottom) } else { (r.top, r.bottom) };
+        if top + bottom + 1.0 < g.colh { (top, bottom) } else { (0.0, 0.0) }
+    };
+    // The furthest flow position that content has reached.
+    let mut filled = f32::MIN;
+    // How much repeating cloned decorations has added so far, and before
+    // each box started. A box of fixed size grows by that too.
+    let mut repeated = 0.0f32;
+    let mut repeated_at = if marks.insets.is_empty() { Vec::new() } else { vec![0.0f32; n] };
+    let grown = |at: usize, repeated: f32, before: &[f32]| before.get(at).map_or(0.0, |b| repeated - b);
     let mut i = a;
     // Push event `i` (at flow position `t`) so that it starts at `target`;
     // the strut goes before the outermost container starting right there
@@ -1032,7 +1235,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
             }
         }
         let start = evs[at].top().map_or(t, |st| st + (t - top));
-        let amount = target - start;
+        let amount = target + reserve(at, false).0 - start;
         if amount <= 0.0 {
             return false;
         }
@@ -1056,6 +1259,29 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         };
         (off - space).max(pos[at])
     };
+    // The margin between a box and its previous sibling that a column
+    // ends in is truncated (CSS Fragmentation 3 §5.2): how far the box
+    // at flow position `t` moves back to the start of the next column.
+    let truncated = |i: usize, prev: u32, t: f32, off: f32| -> Option<f32> {
+        if prev == NONE || !marks.insets.is_empty() || marks.margins.binary_search(&i).is_err() {
+            return None;
+        }
+        let prev = prev as usize;
+        let bottom = match evs[prev] {
+            Ev::Leaf { bottom, .. } => bottom,
+            Ev::Start { .. } => match evs.get(ends[prev]) {
+                Some(&Ev::End { bottom, .. }) => bottom,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let bottom = bottom + off;
+        if bottom <= g.y0 + EPS {
+            return None;
+        }
+        let edge = g.end(g.end_column(bottom));
+        (bottom <= edge + EPS && t > edge + EPS).then_some(edge - t)
+    };
     while i < b {
         if budget == 0 {
             break;
@@ -1064,6 +1290,29 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         offsets[i] = off;
         placed_at[i] = placed;
         let floor = minimum.get(i).copied().unwrap_or(0);
+        let (rt, rb) = reserve(i, false);
+        // Room runs out inside a box with cloned decorations, between
+        // or after its content: repeat them across the column end.
+        if let Ev::End { bottom, .. } = evs[i] {
+            let own = marks.insets.get(i).map_or(0.0, |r| r.own_bottom);
+            let (top, low) = reserve(i, true);
+            let start = ends[i];
+            if top + low > 0.0 && start < i && !locked[start] && pos[start].is_finite() {
+                let mut k = g.col(pos[start]).max(g.end_column(filled)).max(floor);
+                let content = (bottom - own).min(marks.insets.get(i).map_or(f32::INFINITY, |r| r.end));
+                let mut rounds = 0;
+                while content + off > g.end(k) - low + EPS && rounds < 512 {
+                    shortfall = shortfall.min(content + off - (g.end(k) - low));
+                    struts[i] += top + low;
+                    pushes.push((i, i, top + low));
+                    off += top + low;
+                    repeated += top + low;
+                    k += 1;
+                    rounds += 1;
+                }
+                offsets[i] = off;
+            }
+        }
         // A natural boundary, without any overflow, can also separate
         // siblings that requested to stay together. If moving the
         // predecessor costs an extra column, balancing can instead
@@ -1082,6 +1331,9 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     continue;
                 }
             }
+        }
+        if let (Some(before), Ev::Start { .. }) = (repeated_at.get_mut(i), evs[i]) {
+            *before = repeated;
         }
         match evs[i] {
             Ev::Span { .. } => {}
@@ -1147,7 +1399,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
             Ev::End { fixed, compact, .. } if fixed != NONE => {
                 let j = fixed as usize;
                 if let Ev::Start { top, .. } = evs[j] {
-                    let mut base = pos[j] - top;
+                    let mut base = pos[j] - top + grown(j, repeated, &repeated_at);
                     if compact {
                         for &(origin, _, amount) in pushes.iter().rev().take_while(|p| p.0 > j) {
                             if amount < 0.0 && ends[origin] == j && matches!(evs[origin], Ev::Leaf { .. }) {
@@ -1163,9 +1415,12 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     }
                 }
             }
-            Ev::End { bottom, edge: true, last, .. } if last != NONE && force_at == usize::MAX => {
+            // (A cloned block-end border is repeated, not carried along
+            // with the last child.)
+            Ev::End { bottom, edge: true, last, .. } if last != NONE && force_at == usize::MAX
+                && marks.insets.get(i).is_none_or(|r| r.own_bottom <= 0.0) => {
                 // The block-end border and padding go with the last child.
-                let bt = bottom + off;
+                let bt = bottom + off + rb;
                 let j = last as usize;
                 let tj = pos[j];
                 if tj.is_finite() {
@@ -1183,25 +1438,35 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
             }
             Ev::End { .. } => {}
             Ev::Start { top, h, edge, forced, avoid_before, avoid_inside, keep, prev, mt, solid } => {
+                if let Some(back) = truncated(i, prev, top + off, off).filter(|_| !forced && force_at != i) {
+                    struts[i] += back;
+                    pushes.push((i, i, back));
+                    off += back;
+                }
                 let t = top + off;
                 let k = g.col(t).max(floor);
                 let avoid_inside = avoid_inside || solid;
-                let need = if avoid_inside { h } else { keep };
+                let own = marks.insets.get(i).map_or(0.0, |r| r.own_top + r.own_bottom);
+                let need = if avoid_inside { h } else { keep.max(own) };
+                // (No room is left between the cloned decorations.)
+                let no_room = rt + rb > 0.0 && t > g.end(k) - rb - EPS && t > g.start(k) + rt + EPS;
                 if force_at == i || (forced && placed) {
                     if t > g.y0 + EPS || (forced && mt < 0.0 && t - mt >= g.y0 - EPS) {
                         let target = forced_target(g, t, mt, force_at == i, prev, evs, &pos);
                         let glue = push(i, t, target, &mut off, &mut struts, &mut pushes, &mut pos);
                         violated |= glue && force_at == i;
                     }
+                } else if no_room {
+                    let _ = push(i, t, g.end(k), &mut off, &mut struts, &mut pushes, &mut pos);
                 } else if need > EPS && skip_short_row(g, t, need) {
                     let _ = push(i, t, g.start(g.per_row), &mut off, &mut struts, &mut pushes, &mut pos);
-                } else if need > EPS && t + need > g.end(k) + EPS && t > g.start(k) + EPS
+                } else if need > EPS && t + need > g.end(k) - rb + EPS && t > g.start(k) + rt + EPS
                     // Prefer a break between siblings to splitting an
                     // oversized box marked avoid. A float or an initial
                     // box has no preceding sibling breakpoint here.
                     && (need <= g.height(k) + EPS || (avoid_inside && prev != NONE))
                 {
-                    shortfall = shortfall.min(t + need - g.end(k));
+                    shortfall = shortfall.min(t + need - (g.end(k) - rb));
                     if let Some(j) = earlier_break(evs, &pos, g, avoid_before, prev) {
                         backtrack(j, &mut i, &mut off, &offsets, &mut placed, &placed_at, &mut struts, &mut pushes, &mut force_at, &mut pos);
                         continue;
@@ -1244,6 +1509,11 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                 }
             }
             Ev::Leaf { top, bottom, forced, avoid_before, prev, mt, line } => {
+                if let Some(back) = truncated(i, prev, top + off, off).filter(|_| !forced && force_at != i) {
+                    struts[i] += back;
+                    pushes.push((i, i, back));
+                    off += back;
+                }
                 let t = top + off;
                 let bt = bottom + off;
                 let k = g.col(t).max(floor);
@@ -1253,8 +1523,8 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                         let glue = push(i, t, target, &mut off, &mut struts, &mut pushes, &mut pos);
                         violated |= glue && force_at == i;
                     }
-                } else if bt > g.end(k) + EPS && t > g.start(k) + EPS {
-                    shortfall = shortfall.min(bt - g.end(k));
+                } else if bt > g.end(k) - rb + EPS && t > g.start(k) + rt + EPS {
+                    shortfall = shortfall.min(bt - (g.end(k) - rb));
                     let earlier = earlier_break(evs, &pos, g, avoid_before, prev).or_else(|| line.and_then(|l| line_break(evs, &pos, g, a, i, k, l)));
                     if let Some(j) = earlier.filter(|&j| j >= a) {
                         backtrack(j, &mut i, &mut off, &offsets, &mut placed, &placed_at, &mut struts, &mut pushes, &mut force_at, &mut pos);
@@ -1264,11 +1534,24 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     // along breaks inside the container's padding.)
                     let glue = i > a && matches!(evs[i - 1], Ev::Start { edge: true, .. }) && at_column_top(g, pos[i - 1]);
                     violated |= avoid_before || glue || inside_avoid(evs, a, i);
-                    orphaned |= line.is_some_and(|l| l.idx > 0 && (l.idx < u32::from(l.orphans) || l.count - l.idx < u32::from(l.widows)));
+                    orphaned |= line.is_some_and(LineInfo::breaks_the_block_badly);
                     let target = if skip_short_row(g, t, bt - t) { g.start(g.per_row) } else { g.end(k) };
                     let _ = push(i, t, target, &mut off, &mut struts, &mut pushes, &mut pos);
                 } else if skip_short_row(g, t, bt - t) {
                     let _ = push(i, t, g.start(g.per_row), &mut off, &mut struts, &mut pushes, &mut pos);
+                } else if let Some(l) = line.filter(|l| force_at != i && l.breaks_the_block_badly() && at_column_start(g, t)) {
+                    // The column before ends exactly between two lines
+                    // that `orphans` or `widows` keep together. (Moving
+                    // the whole block is not worth breaking against an
+                    // `avoid`, CSS Fragmentation 3 §4.4.)
+                    let movable = |j: &usize| *j >= a && !evs[a..*j].iter().rev().take_while(|e| matches!(e, Ev::Start { .. })).any(|e| matches!(e, Ev::Start { avoid_before: true, .. }));
+                    if let Some(j) = line_break(evs, &pos, g, a, i, g.col(t) - 1, l).filter(movable) {
+                        shortfall = shortfall.min(bt - t);
+                        backtrack(j, &mut i, &mut off, &offsets, &mut placed, &placed_at, &mut struts, &mut pushes, &mut force_at, &mut pos);
+                        continue;
+                    }
+                    shortfall = shortfall.min((bt - t).max(EPS));
+                    stretch = true;
                 }
                 if force_at == i {
                     force_at = usize::MAX;
@@ -1284,10 +1567,11 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     placed = true;
                     used = used.max(k + 1);
                 }
-                if bt - t > g.height(k) + EPS {
+                let room = g.height(k) - rt - rb;
+                if bt - t > room + EPS {
                     // Taller than a column: it overflows its column, and
                     // what follows starts in the next one.
-                    shortfall = shortfall.min(bt - t - g.height(k));
+                    shortfall = shortfall.min(bt - t - room);
                     let next = g.end(k);
                     if bt > next && i + 1 < b {
                         let amount = next - bt;
@@ -1316,7 +1600,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
             // occupied by the container and the following flow is capped.
             if max_growth.is_finite() && start < i {
                 if let Ev::Start { top, .. } = evs[start] {
-                    let excess = off - (pos[start] - top) - max_growth;
+                    let excess = off - (pos[start] - top) - max_growth - grown(start, repeated, &repeated_at);
                     if excess > EPS {
                         struts[i] -= excess;
                         pushes.push((i, i, -excess));
@@ -1325,7 +1609,12 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                 }
             }
         }
-        if let (Ev::End { bottom, .. }, false) = (evs[i], clipped.get(i).copied().unwrap_or(false)) {
+        if !marks.insets.is_empty() {
+            if let Ev::Leaf { bottom, .. } | Ev::End { bottom, .. } = evs[i] {
+                filled = filled.max(bottom + off);
+            }
+        }
+        if let (Ev::End { bottom, .. }, false) = (evs[i], marks.clipped.get(i).copied().unwrap_or(false)) {
             // (A container's own extent uses columns too.)
             let bt = bottom + off;
             let above = match evs.get(ends[i]) {
@@ -1344,7 +1633,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         i += 1;
     }
     struts.truncate(n);
-    Plan { struts, used, shortfall, off, violated, orphaned, locked }
+    Plan { struts, used, shortfall, off, violated, orphaned, stretch, locked }
 }
 
 /// Does flow position `t` start a column (or the set)?
@@ -1558,9 +1847,30 @@ impl Positioned {
     }
 }
 
+/// The block-axis extent of a positioned box's subtree in the flow:
+/// its border box, what overflows it, and the boxes positioned in it.
+fn flow_extent(b: &LayoutBox) -> (f32, f32) {
+    let mut extent = (b.rect.y, b.rect.bottom());
+    if !b.overflow_clip_axes().1 && !b.wm_wrapper {
+        for l in &b.lines {
+            extent = (extent.0.min(l.rect.y), extent.1.max(l.rect.bottom()));
+        }
+        for c in b.children.iter().filter(|c| !c.clamped && !c.fixed) {
+            let (top, bottom) = flow_extent(c);
+            // (A box without a size of its own, such as a table column,
+            // extends nothing.)
+            if bottom > top {
+                extent = (extent.0.min(top), extent.1.max(bottom));
+            }
+        }
+    }
+    extent
+}
+
 /// Moves the flow's pieces into their columns.
 struct Mover<'p> {
     evs: &'p [Ev],
+    insets: &'p [Inset],
     // A negative margin after a forced break can paint above the
     // new column. It cannot send a box back to an earlier column.
     minimum: Option<(f32, usize)>,
@@ -1573,6 +1883,9 @@ struct Mover<'p> {
     g: Geometry,
     /// Nearest positioned containing block inside this flow.
     positioned: Option<Positioned>,
+    /// Nearest containing block of fixed boxes inside this flow (a
+    /// transformed box, or one with layout or paint containment).
+    fixed_owner: Option<Positioned>,
     /// The translation of the first piece placed in the current container
     /// (for its list marker).
     first: Option<(f32, f32)>,
@@ -1633,10 +1946,11 @@ impl Mover<'_> {
     }
 
     fn move_abs_at(&mut self, c: &mut LayoutBox, overflow: Option<usize>, off: f32) {
-        if c.fixed || c.style.position == rabbithole_style::Position::Fixed {
+        if c.fixed {
             return;
         }
-        let Some(owner) = self.positioned else {
+        let fixed = c.style.position == rabbithole_style::Position::Fixed;
+        let Some(owner) = (if fixed { self.fixed_owner } else { self.positioned }) else {
             // The outside containing block lays out its descendants
             // later. Move just the static position of the placeholder.
             let k = self.lock.or(overflow).unwrap_or_else(|| self.column(c.static_pos.1 + off));
@@ -1657,20 +1971,25 @@ impl Mover<'_> {
         let start = c.rect.y + off;
         // A relayout can turn a fragmented positioned box into a single
         // piece. Rebuild its geometry to clear the old fragments too.
-        if owner.lock.is_none() && fragmentable_box(c)
-            && (c.col_pieces.is_some() || self.g.column_at(start, minimum) < self.g.end_column(c.rect.bottom() + off))
-        {
+        // What overflows the box breaks too, and so do the positioned
+        // boxes it contains.
+        let parallel = owner.lock.is_none() && fragmentable_box(c) && (c.col_pieces.is_some() || {
+            let (top, bottom) = flow_extent(c);
+            self.g.column_at(top + off, minimum) < self.g.end_column(bottom + off)
+        });
+        if parallel {
             // Its contents are a parallel flow: they break by the same
             // rules as the content of the columns.
-            let mut collector = Collector { evs: Vec::new(), clipped: Vec::new(), clip_depth: c.clips as u32, deltas: Default::default(), nested: 1 };
+            let mut collector = Collector { evs: Vec::new(), clipped: Vec::new(), clip_depth: u32::from(c.overflow_clip_axes().1), deltas: Default::default(), nested: 1, clones: Vec::new(), margins: Vec::new() };
             collector.contents(c);
-            let plan = paginate(&collector.evs, &collector.clipped, 0, collector.evs.len(), &self.g, off);
+            let marks = Marks { insets: clone_insets(&collector.evs, &collector.clones), clipped: std::mem::take(&mut collector.clipped), positioned: Vec::new(), margins: std::mem::take(&mut collector.margins) };
+            let plan = paginate(&collector.evs, &marks, 0, collector.evs.len(), &self.g, off);
             let sets = [Set { first: 0, end: collector.evs.len(), g: self.g, flow_end: f32::INFINITY }];
-            let mut sub = Mover { evs: &collector.evs, minimum, struts: &plan.struts, sets: &sets, spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None, minimum)), first: None, locked: &plan.locked, lock: None, nested: 1, changed: false, misplaced: Vec::new() };
+            let mut sub = Mover { evs: &collector.evs, insets: &marks.insets, minimum, struts: &plan.struts, sets: &sets, spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None, minimum)), fixed_owner: if c.style.establishes_fixed_containing_block() { Some(Positioned::new(c, off, None, minimum)) } else { self.fixed_owner }, first: None, locked: &plan.locked, lock: None, nested: 1, changed: false, misplaced: Vec::new() };
             let _ = sub.contents(c);
             let grown = if c.style.height.is_auto() { sub.off } else { off };
             let end = (c.rect.bottom() + grown).max(start);
-            sub.fragment(c, start, end, false, &[]);
+            sub.fragment(c, start, end, false, &[], (0.0, 0.0, 0.0));
             self.changed |= sub.changed;
         } else {
             let k = owner.lock.unwrap_or_else(|| self.g.column_at(start, minimum));
@@ -1773,6 +2092,13 @@ impl Mover<'_> {
         let flex = b.formatting == Formatting::Flex && !b.clips && b.flex_order().is_none();
         let start = self.off;
         let mut gutters = Vec::new();
+        // Where the rows of a decorated flex or grid box moved to, for
+        // its rules: (start in the unfragmented box, offset).
+        let decorated = b.col_rules.is_some() && !b.style.multicol && matches!(b.formatting, Formatting::Flex | Formatting::Grid);
+        let mut moved: Vec<(f32, f32)> = Vec::new();
+        // (And where each row ended.)
+        let mut ended: Vec<(f32, f32)> = Vec::new();
+        let mut row_bottom = f32::MIN;
         let anchor = self.positioned.is_some() && b.formatting != Formatting::Grid && crate::block::contains_positioned(&b.style);
         let mut aligned = Vec::new();
         let rows = !b.flex_rows().is_empty();
@@ -1781,6 +2107,9 @@ impl Mover<'_> {
             if new_line {
                 if in_row {
                     self.end_row();
+                    if decorated {
+                        ended.push((std::mem::replace(&mut row_bottom, f32::MIN), self.off));
+                    }
                 } else if !rows {
                     self.next(); // Resume the flex column.
                 }
@@ -1798,11 +2127,17 @@ impl Mover<'_> {
             if new_line && rows {
                 self.next(); // Row start.
                 in_row = true;
+                if decorated {
+                    moved.push((b.children[i].rect.y, self.off));
+                }
             }
             if in_row {
                 self.next(); // Resume the item at the row's origin.
             }
             let c = &mut b.children[i];
+            if in_row && decorated && c.flow == Flow::InFlow {
+                row_bottom = row_bottom.max(c.margin_rect().bottom());
+            }
             if c.clamped || crate::table::is_column(c) {
                 continue;
             }
@@ -1831,6 +2166,11 @@ impl Mover<'_> {
                     if let Some(&(_, dy)) = self.spans.iter().find(|s| s.0 == at) {
                         c.translate(0.0, dy);
                     }
+                    // What is positioned after the spanner is in the
+                    // columns after it, content or not.
+                    if let Some(set) = self.sets.iter().find(|s| s.first == self.i) {
+                        self.g = set.g;
+                    }
                 }
                 Flow::InFlow if fragmentable(c) => self.container(c, fixed_flex_box(b.formatting, b.style.flex_direction, c)),
                 Flow::InFlow if c.column_rows().is_some() => self.rows(c),
@@ -1856,6 +2196,9 @@ impl Mover<'_> {
         }
         if in_row {
             self.end_row();
+            if decorated {
+                ended.push((row_bottom, self.off));
+            }
         } else if b.flex_order().is_some() {
             self.next();
         }
@@ -1887,19 +2230,31 @@ impl Mover<'_> {
         // Rules are painted in the unfragmented box, then clipped to
         // each piece. Move them by the intervening struts, suppressing
         // row rules between items in different columns.
-        if let Some(rules) = b.col_rules.as_mut().filter(|_| b.formatting == Formatting::Flex) {
+        if let Some(rules) = b.col_rules.as_mut().filter(|_| decorated) {
             gutters.sort_by(|a, b| a.0.total_cmp(&b.0));
+            moved.extend(gutters.iter().map(|g| (g.1, g.2)));
+            moved.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let offset = |y: f32| moved[..moved.partition_point(|m| m.0 <= y + EPS)].last().map_or(start, |m| m.1);
+            // The end of a rule moves with the row it ends in.
+            let end_offset = |y: f32| ended.iter().find(|r| r.0 >= y - 0.5).map_or_else(|| offset(y - 2.0 * EPS), |r| r.1);
             rules.retain_mut(|rule| {
+                // A rule along the block axis stretches with what it
+                // runs past.
+                if rule.edge != 2 {
+                    let (top, bottom) = (rule.rect.y, rule.rect.bottom());
+                    let (from, to) = (offset(top), end_offset(bottom));
+                    rule.rect.y = top + from;
+                    rule.rect.h = (bottom + to - rule.rect.y).max(0.0);
+                    return true;
+                }
                 let y = rule.rect.y + 0.5 * rule.rect.h;
                 let count = gutters.partition_point(|g| g.0 <= y + EPS);
-                let mut off = start;
-                if let Some(&(_, end, after, split)) = gutters[..count].last() {
-                    if rule.edge == 2 && y <= end + EPS && split {
+                if let Some(&(_, end, _, split)) = gutters[..count].last() {
+                    if y <= end + EPS && split {
                         return false;
                     }
-                    off = after;
                 }
-                rule.rect.y += off;
+                rule.rect.y += offset(y);
                 true
             });
         }
@@ -1922,17 +2277,23 @@ impl Mover<'_> {
         }
         let outer_first = self.first.take();
         let outer_positioned = self.positioned;
+        let outer_fixed = self.fixed_owner;
         if crate::block::contains_positioned(&c.style) {
             self.positioned = Some(Positioned::new(c, self.off, self.lock, self.minimum));
+            if c.style.establishes_fixed_containing_block() {
+                self.fixed_owner = self.positioned;
+            }
         }
         let barrier = spanner_barrier(c) as u32;
         self.nested += barrier;
         let overflows = self.contents(c);
         self.nested -= barrier;
         self.positioned = outer_positioned;
+        self.fixed_owner = outer_fixed;
         self.next();
         let end = (c.rect.bottom() + self.off).max(start);
-        self.fragment(c, start, end, contained && !fixed, if contained { &overflows } else { &[] });
+        let around = self.insets.get(at).map_or((0.0, 0.0, 0.0), |r| (r.top, r.bottom, r.end + self.off));
+        self.fragment(c, start, end, contained && !fixed, if contained { &overflows } else { &[] }, around);
         self.lock = outer_lock;
         self.minimum = outer_minimum;
         self.first = outer_first.or(self.first);
@@ -1991,7 +2352,7 @@ impl Mover<'_> {
                 *r = r.translate(dx, dy);
             }
         }
-        self.fragment(c, start, end, false, &[]);
+        self.fragment(c, start, end, false, &[], (0.0, 0.0, 0.0));
         self.minimum = outer_minimum;
     }
 
@@ -2010,7 +2371,7 @@ impl Mover<'_> {
 
     /// Place a fragmentable container spanning `[start, end)` of the
     /// flow (strut-adjusted strip coordinates); its contents were moved.
-    fn fragment(&mut self, c: &mut LayoutBox, start: f32, end: f32, contained: bool, overflows: &[(f32, f32)]) {
+    fn fragment(&mut self, c: &mut LayoutBox, start: f32, end: f32, contained: bool, overflows: &[(f32, f32)], around: (f32, f32, f32)) {
         let growth = (end - start) - c.rect.h;
         let content = Rect::new(c.content_rect.x, c.content_rect.y + (start - c.rect.y), c.content_rect.w, (c.content_rect.h + growth).max(0.0));
         let border = Rect::new(c.rect.x, start, c.rect.w, end - start);
@@ -2029,8 +2390,16 @@ impl Mover<'_> {
             let k0 = s.g.col(lo).max(floor.map_or(0, |m| m.1));
             let k1 = s.g.end_column(hi).max(k0);
             for k in k0..=k1 {
-                let plo = if k == k0 { lo } else { s.g.start(k) };
-                let phi = if k == k1 { hi } else { s.g.end(k) };
+                // (Cloned decorations of the boxes around take the two
+                // ends of the column.)
+                let plo = if k == k0 {
+                    lo
+                } else if around.2 <= s.g.start(k) {
+                    s.g.start(k)
+                } else {
+                    s.g.start(k) + around.0
+                };
+                let phi = if k == k1 { hi } else if around.2 <= s.g.end(k) - around.1 { s.g.end(k) } else { s.g.end(k) - around.1 };
                 parts.push((s.g, k, plo, phi));
             }
         }
@@ -2086,7 +2455,7 @@ impl Mover<'_> {
             let (dx, dy) = (g.dx(k), g.dy(k));
             c.rect = border.translate(dx, dy);
             c.content_rect = content.translate(dx, dy);
-            if let Some(rules) = c.col_rules.as_mut().filter(|_| c.formatting == Formatting::Flex) {
+            if let Some(rules) = c.col_rules.as_mut().filter(|_| !c.style.multicol && matches!(c.formatting, Formatting::Flex | Formatting::Grid)) {
                 for rule in rules.iter_mut() {
                     *rule = rule.translate(dx, dy);
                 }
@@ -2148,32 +2517,63 @@ fn move_rows(b: &mut LayoutBox, shift_at: &dyn Fn(f32) -> (f32, f32)) {
         }
     }
     for (i, c) in b.children.iter_mut().enumerate() {
-        if moved[i] {
-            continue;
+        if !moved[i] {
+            move_row_box(c, shift_at);
         }
-        match c.col_pieces.as_deref_mut() {
-            Some(p) => {
-                // Broken across the inner columns: each fragment moves
-                // with its row, then what lies inside.
-                let mut union: Option<Rect> = None;
-                for piece in &mut p.pieces {
-                    let (dx, dy) = shift_at(piece.rect.y);
-                    piece.rect = piece.rect.translate(dx, dy);
-                    piece.dx += dx;
-                    piece.dy += dy;
-                    union = Some(union.map_or(piece.rect, |u| u.union(&piece.rect)));
-                }
-                if let Some(u) = union {
-                    let (dx, dy) = (u.x - c.rect.x, u.y - c.rect.y);
-                    c.content_rect = c.content_rect.translate(dx, dy);
-                    c.rect = u;
-                }
-                move_rows(c, shift_at);
+    }
+}
+
+fn move_row_box(c: &mut LayoutBox, shift_at: &dyn Fn(f32) -> (f32, f32)) {
+    match c.col_pieces.as_deref_mut() {
+        Some(p) => {
+            // Broken across the inner columns: each fragment moves
+            // with its row, then what lies inside.
+            let mut union: Option<Rect> = None;
+            for piece in &mut p.pieces {
+                let (dx, dy) = shift_at(piece.rect.y);
+                piece.rect = piece.rect.translate(dx, dy);
+                piece.dx += dx;
+                piece.dy += dy;
+                union = Some(union.map_or(piece.rect, |u| u.union(&piece.rect)));
             }
-            None => {
-                let (dx, dy) = shift_at(c.rect.y);
-                c.translate(dx, dy);
+            if let Some(u) = union {
+                let (dx, dy) = (u.x - c.rect.x, u.y - c.rect.y);
+                c.content_rect = c.content_rect.translate(dx, dy);
+                c.rect = u;
             }
+            move_rows(c, shift_at);
+        }
+        None => {
+            let by = shift_at(c.rect.y);
+            c.translate(by.0, by.1);
+            if has_positioned_fragments(c, false) {
+                move_positioned(c, by, shift_at);
+            }
+        }
+    }
+}
+
+/// The positioned boxes in a box that moved with one row can lie in
+/// other rows: move each by the row it is in.
+fn move_positioned(b: &mut LayoutBox, by: (f32, f32), shift_at: &dyn Fn(f32) -> (f32, f32)) {
+    for c in &mut b.children {
+        if c.flow != Flow::Absolute {
+            move_positioned(c, by, shift_at);
+        } else if !c.fixed && c.style.position != rabbithole_style::Position::Fixed {
+            c.translate(-by.0, -by.1);
+            move_row_box(c, shift_at);
+        }
+    }
+}
+
+/// The block-axis extents of the positioned boxes of the flow under `b`
+/// whose containing block is inside the flow (`inside`: one is around `b`).
+fn positioned_extents(b: &LayoutBox, inside: bool, out: &mut Vec<(f32, f32)>) {
+    for c in b.children.iter().filter(|c| !c.clamped) {
+        if c.flow != Flow::Absolute {
+            positioned_extents(c, inside || crate::block::contains_positioned(&c.style), out);
+        } else if inside && !c.fixed && c.style.position != rabbithole_style::Position::Fixed {
+            out.push(flow_extent(c));
         }
     }
 }
@@ -2184,7 +2584,7 @@ fn has_positioned_fragments(b: &LayoutBox, positioned: bool) -> bool {
     let positioned = positioned || crate::block::contains_positioned(&b.style);
     b.children.iter().any(|c| {
         (positioned && c.flow == Flow::Absolute && !c.fixed && c.style.position != rabbithole_style::Position::Fixed)
-            || (c.col_pieces.is_some() && has_positioned_fragments(c, positioned))
+            || (c.flow != Flow::Absolute && has_positioned_fragments(c, positioned))
     })
 }
 
@@ -2385,31 +2785,42 @@ impl Layouter<'_> {
         // The enclosing columns left from where this one starts.
         let columns_left = nested_frame.map_or(usize::MAX, |(y, h, count)| (count as usize).saturating_sub(((content_y - y) / h.max(1.0) + 1e-4).floor().max(0.0) as usize));
         let row_gap = if first_row.is_some() || style.row_gap_normal { 0.0 } else { style.row_gap.resolve_or_zero(cb.height.unwrap_or(0.0)).max(0.0) };
-        let params = FlowParams { y0: content_y, total, n, fill_auto: style.column_fill_auto, avail: avail_h, step, trim: style.margin_trim, column_height, wrap, row_gap, first_row };
+        let params = FlowParams { y0: content_y, total, n, fill_auto: style.column_fill_auto, avail: avail_h, step, trim: style.margin_trim, column_height, wrap, row_gap, first_row, definite: cb.height.is_some() };
         let (rows, end, misplaced, violated_first) = fragment_flow(b, deltas, params);
+        b.columns = crate::tree::ColumnRows { step: step as f32, rows: rows.iter().map(|r| (r.top, r.used as u32)).collect() };
         let mut rules = Vec::new();
-        for r in &rows {
-            // The rules of a last row (after the last spanner) reach the
-            // container's content end (CSSWG issue 2309).
-            let h = match cb.height {
-                Some(ch) if first_row.is_none() && (r.top + r.height - end).abs() < EPS => r.height.max(content_y + ch - r.top),
-                _ => r.height,
-            };
-            push_rules(&mut rules, &style, x0, w, gap, step, r.top, h, r.used);
-        }
-        // Row rules between rows of columns (CSS Gaps 1 §3.3.3).
-        if row_gap > 0.0 && rows.len() > 1 && style.rare.is_some() && crate::gap_rules::has_rules(&style) {
-            let wraps: Vec<f32> = rows.windows(2).filter_map(|p| {
-                let end = p[0].top + p[0].height;
-                ((p[1].top - end - row_gap).abs() < 0.5).then_some(end + row_gap / 2.0)
-            }).collect();
-            let lists = crate::gap_rules::Lists::of(&style, false);
-            for (i, &y) in wraps.iter().enumerate() {
-                let rule = lists.rule(i, wraps.len());
-                if rule.style.is_visible() && rule.width > 0.0 {
-                    let rect = Rect::new(b.content_rect.x, y - rule.width / 2.0, b.content_rect.w, rule.width);
-                    rules.push(crate::gap_rules::RulePaint { rect, color: rule.color, style: rule.style, edge: 2 });
-                }
+        if crate::gap_rules::has_rules(&style) && !rows.is_empty() {
+            // Rows that wrapped one into the next form a grid of columns;
+            // spanners (and the enclosing columns of a broken box) part
+            // them.
+            // With `column-rule-break: none` the column rules run behind
+            // the spanners too.
+            let through = !wrap && first_row.is_none() && crate::gap_rules::breaks_nowhere(&style);
+            let together = |p: &RowOut, q: &RowOut| through || wrap && first_row.is_none() && (q.top - p.top - p.height - row_gap).abs() < 0.5;
+            for group in rows.chunk_by(together) {
+                let mut above = None;
+                let count = group.iter().map(|r| if wrap { r.used.min(n as usize) } else { r.used }).max().unwrap_or(0).max(n as usize);
+                let cols: Vec<(f32, f32)> = (0..count).map(|k| ((k as f64 * step.abs()) as f32, w)).collect();
+                let tracks: Vec<(f32, f32)> = group
+                    .iter()
+                    .map(|r| {
+                        // The rules of a last row (after the last spanner)
+                        // reach the container's content end (CSSWG issue
+                        // 2309).
+                        let h = match cb.height {
+                            Some(ch) if first_row.is_none() && (r.top + r.height - end).abs() < EPS => r.height.max(content_y + ch - r.top),
+                            _ => r.height,
+                        };
+                        let bottom = r.top + h.max(0.0);
+                        let top = above.filter(|_| through).unwrap_or(r.top);
+                        above = Some(bottom);
+                        (top - content_y, bottom - top)
+                    })
+                    .collect();
+                let used: Vec<usize> = group.iter().map(|r| r.used).collect();
+                let painted = crate::gap_rules::multicol(&style, &cols, &tracks, &used, (x0, content_y), w, step < 0.0);
+                // (No row rules where only a spanner parts the rows.)
+                rules.extend(painted.into_iter().filter(|r| !through || r.edge == 3));
             }
         }
         b.col_rules = (!rules.is_empty()).then(|| Box::new(rules));
@@ -2478,6 +2889,8 @@ struct FlowParams {
     /// The height of the first row's columns, when shorter (see
     /// [`Geometry::first`]).
     first_row: Option<f32>,
+    /// The container has a definite height.
+    definite: bool,
 }
 
 /// Choose the column heights of a laid out flow (the contents of `root`)
@@ -2503,10 +2916,12 @@ fn overflows(b: &LayoutBox, end: f32) -> bool {
 }
 
 fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, p: FlowParams) -> (Vec<RowOut>, f32, Vec<(rabbithole_dom::NodeId, f32)>, bool) {
-    let mut collector = Collector { evs: Vec::new(), clipped: Vec::new(), clip_depth: 0, deltas, nested: 0 };
+    let mut collector = Collector { evs: Vec::new(), clipped: Vec::new(), clip_depth: 0, deltas, nested: 0, clones: Vec::new(), margins: Vec::new() };
     collector.contents(root);
     let evs = collector.evs;
-    let clipped = collector.clipped;
+    let mut positioned = Vec::new();
+    positioned_extents(root, false, &mut positioned);
+    let marks = Marks { insets: clone_insets(&evs, &collector.clones), clipped: collector.clipped, margins: collector.margins, positioned };
     let n = p.n.max(1) as usize;
     let floor = |h: f32| h.max(1.0);
     let mut struts = vec![0.0f32; evs.len()];
@@ -2523,6 +2938,12 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
     let mut pending_mb = 0.0f32;
     let mut strip_start = p.y0;
     let mut violated_first = false;
+    // Rows of `column-height` columns are shared with the spanners: how
+    // much of the current row is used, and where that was last measured
+    // (CSS Multicol 2 §7).
+    let row_height = p.column_height.filter(|h| p.wrap && p.first_row.is_none() && *h > 0.0);
+    let mut row_used = 0.0f32;
+    let mut measured = p.y0;
     let mut a = 0;
     loop {
         let b = (a..evs.len()).find(|&i| matches!(evs[i], Ev::Span { .. })).unwrap_or(evs.len());
@@ -2534,9 +2955,20 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
         };
         let y0 = strip_start + off;
         let total = (strip_end - strip_start).max(0.0);
-        let has_content = evs[a..b].iter().any(|e| !matches!(e, Ev::End { .. }));
+        // (After a spanner, positioned boxes alone need columns too.)
+        let has_content = evs[a..b].iter().any(|e| !matches!(e, Ev::End { .. }))
+            || a > 0 && marks.positioned.iter().any(|p| p.0 >= strip_start - EPS && p.0 <= strip_end + EPS);
+        let rows_before = rows.len();
         if has_content {
             phys += std::mem::take(&mut pending_mb);
+            // A spanner that used up the row ends it.
+            let rest = row_height.and_then(|h| {
+                row_used += phys - measured;
+                if row_used >= h - EPS {
+                    row_used = 0.0;
+                }
+                (row_used > EPS).then(|| h - row_used)
+            });
             // The height left for the last row of a container with a
             // height limit.
             let room = p.avail.map(|h| (p.y0 + h - phys).max(0.0));
@@ -2546,33 +2978,42 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
             let cap = if last { room } else { None };
             // (Only the first set of a broken multicol starts in the space
             // left in the enclosing fragmentainer.)
-            let first = p.first_row.filter(|_| a == 0 && p.wrap);
-            let (colh, plan) = match first {
+            let first = p.first_row.filter(|_| a == 0 && p.wrap).or(rest);
+            // Columns before a spanner are balanced, in what is left of
+            // the row when they fit.
+            let balanced = row_height.filter(|_| !last).and_then(|h| {
+                let (h, plan) = choose_height(&evs, &marks, a, b, y0, phys, total, n, None, Some(rest.unwrap_or(h)), off, None);
+                (plan.used <= n && !plan.violated).then_some((h, plan))
+            });
+            let before_spanner = row_height.is_some() && !last;
+            let fits_row = balanced.is_some();
+            let first = first.filter(|_| !fits_row);
+            let (colh, plan) = balanced.unwrap_or_else(|| match first {
                 // Balanced, and all in the first row: balance in it.
                 Some(h0) if !p.fill_auto => {
-                    let (h, plan) = choose_height(&evs, &clipped, a, b, y0, phys, total, n, None, Some(h0), off, None);
+                    let (h, plan) = choose_height(&evs, &marks, a, b, y0, phys, total, n, None, Some(h0), off, None);
                     // (Nothing unbreakable may overflow the first row.)
                     let tallest = evs[a..b].iter().fold(0.0f32, |m, e| match *e {
                         Ev::Leaf { top, bottom, .. } => m.max(bottom - top),
                         Ev::Start { h, avoid_inside: true, .. } | Ev::Start { h, solid: true, .. } => m.max(h),
                         _ => m,
                     });
-                    if plan.used <= n && tallest <= h0 + EPS { (h, plan) } else { choose_height(&evs, &clipped, a, b, y0, phys, total, n, fixed, cap, off, first) }
+                    if plan.used <= n && tallest <= h0 + EPS { (h, plan) } else { choose_height(&evs, &marks, a, b, y0, phys, total, n, fixed, cap, off, first) }
                 }
-                _ => choose_height(&evs, &clipped, a, b, y0, phys, total, n, fixed, cap, off, first),
-            };
-            let first = first.filter(|_| p.fill_auto || plan.used > n);
+                _ => choose_height(&evs, &marks, a, b, y0, phys, total, n, fixed, cap, off, first),
+            });
+            let first = first.filter(|_| p.fill_auto || before_spanner || plan.used > n);
             // (Breaking against `avoid`, orphans or widows in a shorter first
             // row: better start at the next enclosing fragmentainer.)
             violated_first |= first.is_some() && (plan.violated || plan.orphaned);
-            let colh = if fixed.is_some() { floor(colh) } else { colh };
+            let colh = if fixed.is_some() && !fits_row { floor(colh) } else { colh };
             let per_row = if p.wrap { n } else { usize::MAX };
             let g = Geometry { first, y0, colh: floor(colh), lift: y0 - phys, step: p.step, per_row, row_gap: p.row_gap };
             let used = plan.used.max(1);
             let count = if p.wrap { used.div_ceil(n) } else { 1 };
             // With wrapping rows and `column-fill: balance`, the last row
             // is balanced (Multicol 2 §7).
-            let split = (count > 1 && !p.fill_auto).then(|| {
+            let split = (count > 1 && (!p.fill_auto || before_spanner)).then(|| {
                 let k = (count - 1) * n;
                 let mut o = off;
                 let j = (a..b).find(|&i| {
@@ -2596,7 +3037,7 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
                     }
                     let off_j = off + plan.struts[a..j].iter().sum::<f32>();
                     let rest = (strip_end + plan.off - f).max(0.0);
-                    let (h2, plan2) = choose_height(&evs, &clipped, j, b, f, phys, rest, n, None, Some(colh), off_j, None);
+                    let (h2, plan2) = choose_height(&evs, &marks, j, b, f, phys, rest, n, None, Some(colh), off_j, None);
                     for i in j..b {
                         struts[i] += plan2.struts[i];
                         locked[i] |= plan2.locked[i];
@@ -2604,7 +3045,33 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
                     let g2 = Geometry { first: None, y0: f, colh: floor(h2), lift: f - phys, step: p.step, per_row, row_gap: p.row_gap };
                     off = plan2.off;
                     sets.push(Set { first: j, end: b, g: g2, flow_end: if last { f32::INFINITY } else { strip_end + off } });
-                    rows.push(RowOut { top: phys, height: h2, used: plan2.used.clamp(1, n) });
+                    // (A row of `column-height` columns, or of a broken box
+                    // of definite height, keeps the full height unless a
+                    // spanner cuts it short.)
+                    let full = row_height.or(p.column_height.filter(|_| p.definite));
+                    let height = full.filter(|_| !before_spanner).unwrap_or(h2);
+                    rows.push(RowOut { top: phys, height, used: plan2.used.clamp(1, n) });
+                    phys += height;
+                }
+                // The last row holds only what is left of boxes that
+                // started before it: balance that.
+                Some((None, k)) if p.column_height.is_none() && strip_end + plan.off > g.start(k) + EPS => {
+                    for i in a..b {
+                        struts[i] += plan.struts[i];
+                        locked[i] |= plan.locked[i];
+                    }
+                    off = plan.off;
+                    let (f, end) = (g.start(k), strip_end + off);
+                    sets.push(Set { first: a, end: b, g, flow_end: f });
+                    for r in 0..count - 1 {
+                        let h = g.height(r * n);
+                        rows.push(RowOut { top: phys, height: h, used: n });
+                        phys += h + p.row_gap;
+                    }
+                    let h2 = floor(((end - f) / n as f32).min(colh));
+                    let g2 = Geometry { first: None, y0: f, colh: h2, lift: f - phys, step: p.step, per_row, row_gap: p.row_gap };
+                    sets.push(Set { first: b, end: b, g: g2, flow_end: if last { f32::INFINITY } else { end } });
+                    rows.push(RowOut { top: phys, height: h2, used: (((end - f) / h2 - 1e-4).ceil() as usize).clamp(1, n) });
                     phys += h2;
                 }
                 _ => {
@@ -2627,6 +3094,13 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
                     }
                 }
             }
+        }
+        if let Some(row) = rows.last().filter(|_| row_height.is_some() && rows.len() > rows_before) {
+            if rows.len() - rows_before > 1 {
+                row_used = 0.0;
+            }
+            row_used += row.height;
+            measured = phys;
         }
         let Some(Ev::Span { top, h, mut mt, mut mb, delta }) = evs.get(b).copied() else { break };
         // `margin-trim` on the container trims a spanner's margins at its
@@ -2655,12 +3129,12 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
     if sets.is_empty() {
         // (Spanners only.)
         let g = Geometry { first: None, y0: p.y0, colh: 1.0, lift: 0.0, step: p.step, per_row: usize::MAX, row_gap: 0.0 };
-        let mut mover = Mover { evs: &evs, minimum: None, struts: &struts, sets: &[], spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, misplaced: Vec::new() };
+        let mut mover = Mover { evs: &evs, insets: &marks.insets, minimum: None, struts: &struts, sets: &[], spans: &spans, i: 0, off: 0.0, g, positioned: None, fixed_owner: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, misplaced: Vec::new() };
         let _ = mover.contents(root);
         return (rows, phys, mover.misplaced, violated_first);
     }
     let g = sets[0].g;
-    let mut mover = Mover { evs: &evs, minimum: None, struts: &struts, sets: &sets, spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, misplaced: Vec::new() };
+    let mut mover = Mover { evs: &evs, insets: &marks.insets, minimum: None, struts: &struts, sets: &sets, spans: &spans, i: 0, off: 0.0, g, positioned: None, fixed_owner: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, misplaced: Vec::new() };
     let _ = mover.contents(root);
     (rows, phys, mover.misplaced, violated_first)
 }
@@ -2668,12 +3142,12 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
 /// The column height of one column set (events `a..b`, flow from `y0`,
 /// `total` tall, the row at document position `phys`), with its plan.
 #[allow(clippy::too_many_arguments)]
-fn choose_height(evs: &[Ev], clipped: &[bool], a: usize, b: usize, y0: f32, phys: f32, total: f32, n: usize, fixed: Option<f32>, cap: Option<f32>, off: f32, first: Option<f32>) -> (f32, Plan) {
+fn choose_height(evs: &[Ev], marks: &Marks, a: usize, b: usize, y0: f32, phys: f32, total: f32, n: usize, fixed: Option<f32>, cap: Option<f32>, off: f32, first: Option<f32>) -> (f32, Plan) {
     // (A shorter first row: rows of `n` columns.)
     let per_row = if first.is_some() { n } else { usize::MAX };
     let geom = |h: f32| Geometry { first: first.map(|f| f.max(1.0)), y0, colh: h.max(1.0), lift: y0 - phys, step: 0.0, per_row, row_gap: 0.0 };
     if let Some(h) = fixed {
-        return (h.max(0.0), paginate(evs, clipped, a, b, &geom(h), off));
+        return (h.max(0.0), paginate(evs, marks, a, b, &geom(h), off));
     }
     // Balance: the smallest height that fits the set in `n` columns,
     // starting from the average (never shorter than an unbreakable piece)
@@ -2686,24 +3160,30 @@ fn choose_height(evs: &[Ev], clipped: &[bool], a: usize, b: usize, y0: f32, phys
     let cap = cap.unwrap_or(f32::INFINITY);
     // (Content overflowing its boxes counts in the flow's extent.)
     // (Not what a clipping box hides.)
-    let bottom = (a..b).filter(|&i| !clipped.get(i).copied().unwrap_or(false)).fold(f32::MIN, |m, i| match evs[i] {
+    let bottom = (a..b).filter(|&i| !marks.clipped.get(i).copied().unwrap_or(false)).fold(f32::MIN, |m, i| match evs[i] {
         Ev::Leaf { bottom, .. } | Ev::End { bottom, .. } => m.max(bottom),
         _ => m,
     });
+    let total_before_overflow = total;
     let total = total.max(bottom + off - y0);
-    let mut h = (total / n as f32).max(tallest).max(0.0).min(cap);
-    let mut plan = paginate(evs, clipped, a, b, &geom(h), off);
+    // Positioned boxes are fragmented with the columns and take part in
+    // balancing them.
+    let lo = y0 - off;
+    let extent = total_before_overflow;
+    let reach = marks.positioned.iter().filter(|p| p.0 >= lo - EPS && p.0 <= lo + extent + EPS).fold(0.0f32, |m, p| m.max(p.1 - lo));
+    let mut h = (total / n as f32).max(reach / n as f32).max(tallest).max(0.0).min(cap);
+    let mut plan = paginate(evs, marks, a, b, &geom(h), off);
     let mut rounds = 0;
-    // (A break against `break-*: avoid` is also avoided when a taller
-    // column can.)
-    while (plan.used > n || (plan.violated && h < total)) && plan.shortfall.is_finite() && h < cap && rounds < 64 {
+    // (A break against `break-*: avoid`, `orphans` or `widows` is also
+    // avoided when a taller column can.)
+    while (plan.used > n || ((plan.violated || plan.orphaned || plan.stretch) && h < total)) && plan.shortfall.is_finite() && h < cap && rounds < 64 {
         rounds += 1;
         h = (h + plan.shortfall.max(0.05)).min(cap);
-        plan = paginate(evs, clipped, a, b, &geom(h), off);
+        plan = paginate(evs, marks, a, b, &geom(h), off);
     }
     if plan.used > n && h < total && h < cap && rounds >= 64 {
         h = total.min(cap);
-        plan = paginate(evs, clipped, a, b, &geom(h), off);
+        plan = paginate(evs, marks, a, b, &geom(h), off);
     }
     // A forced break can leave unused space before a stretch of
     // freely fragmentable content. There is then no soft breakpoint
@@ -2714,7 +3194,7 @@ fn choose_height(evs: &[Ev], clipped: &[bool], a: usize, b: usize, y0: f32, phys
     if plan.used > n && !plan.shortfall.is_finite() && first.is_none() && upper.is_finite() && upper > h + EPS
         && evs[a..b].iter().any(|e| matches!(e, Ev::Start { forced: true, .. } | Ev::Leaf { forced: true, .. }))
     {
-        let fit = paginate(evs, clipped, a, b, &geom(upper), off);
+        let fit = paginate(evs, marks, a, b, &geom(upper), off);
         if fit.used > n && upper < total {
             // A constrained set can overflow into additional columns.
             return (upper, fit);
@@ -2729,7 +3209,7 @@ fn choose_height(evs: &[Ev], clipped: &[bool], a: usize, b: usize, y0: f32, phys
                 let mut end = 0.0f32;
                 for i in a..b {
                     shift += plan.struts[i];
-                    if !clipped.get(i).copied().unwrap_or(false) {
+                    if !marks.clipped.get(i).copied().unwrap_or(false) {
                         if let Ev::Leaf { bottom, .. } | Ev::End { bottom, .. } = evs[i] {
                             end = end.max(bottom + shift);
                         }
@@ -2755,7 +3235,7 @@ fn choose_height(evs: &[Ev], clipped: &[bool], a: usize, b: usize, y0: f32, phys
                 if mid <= low || mid >= h {
                     break;
                 }
-                let trial = paginate(evs, clipped, a, b, &geom(mid), off);
+                let trial = paginate(evs, marks, a, b, &geom(mid), off);
                 if trial.used <= n {
                     spare = -overflow(&trial, mid);
                     h = mid;
@@ -2768,41 +3248,6 @@ fn choose_height(evs: &[Ev], clipped: &[bool], a: usize, b: usize, y0: f32, phys
         }
     }
     (h, plan)
-}
-
-/// Column rules between adjacent used columns of a row (Multicol 1 §4):
-/// centred in the gaps, as tall as the columns.
-#[allow(clippy::too_many_arguments)]
-fn push_rules(rules: &mut Vec<crate::gap_rules::RulePaint>, style: &ComputedStyle, x0: f32, w: f32, gap: f32, step: f64, y: f32, h: f32, used: usize) {
-    if h <= 0.0 || (style.column_rule_list == 0 && (!style.column_rule_style.is_visible() || style.column_rule_width <= 0.0)) {
-        return;
-    }
-    let count = used.saturating_sub(1);
-    // Cap insets (CSS Gaps 1 §3.4): percentages resolve to zero at caps.
-    let (y, h) = match style.rare.as_ref().and_then(|r| r.gaps()) {
-        Some(g) => {
-            let px = |v: rabbithole_style::GapInset| match v {
-                rabbithole_style::GapInset::Len(l) => l.resolve_or_zero(0.0),
-                rabbithole_style::GapInset::OverlapJoin => 0.0,
-            };
-            let (s, e) = (px(g.column.inset[0]), px(g.column.inset[1]));
-            (y + s, h - s - e)
-        }
-        None => (y, h),
-    };
-    if h <= 0.0 {
-        return;
-    }
-    for k in 0..count {
-        let rule = crate::gap_rules::multicol_rule(style, k, count);
-        if !rule.style.is_visible() || rule.width <= 0.0 {
-            continue;
-        }
-        let rw = rule.width;
-        let col_x = x0 + (k as f64 * step) as f32;
-        let mid = if step >= 0.0 { col_x + w + gap / 2.0 } else { col_x - gap / 2.0 };
-        rules.push(crate::gap_rules::RulePaint { rect: Rect::new(mid - rw / 2.0, y, rw, h), color: rule.color, style: rule.style, edge: 3 });
-    }
 }
 
 #[cfg(test)]
@@ -2819,6 +3264,10 @@ mod tests {
         assert_eq!(used_columns(None, Some(500.0), 320.0, 10.0), (1, 320.0));
     }
 
+    fn plain() -> Marks {
+        Marks { clipped: Vec::new(), insets: Vec::new(), margins: Vec::new(), positioned: Vec::new() }
+    }
+
     fn leaf(top: f32, bottom: f32) -> Ev {
         Ev::Leaf { top, bottom, forced: false, avoid_before: false, prev: NONE, mt: 0.0, line: None }
     }
@@ -2826,7 +3275,7 @@ mod tests {
     #[test]
     fn pieces_crossing_a_column_end_move_to_the_next_column() {
         let evs = [leaf(0.0, 40.0), leaf(40.0, 80.0), leaf(80.0, 120.0)];
-        let plan = paginate(&evs, &[], 0, evs.len(), &Geometry { first: None, y0: 0.0, colh: 100.0, lift: 0.0, step: 0.0, per_row: usize::MAX, row_gap: 0.0 }, 0.0);
+        let plan = paginate(&evs, &plain(), 0, evs.len(), &Geometry { first: None, y0: 0.0, colh: 100.0, lift: 0.0, step: 0.0, per_row: usize::MAX, row_gap: 0.0 }, 0.0);
         assert_eq!(plan.struts, vec![0.0, 0.0, 20.0]);
         assert_eq!(plan.used, 2);
         assert_eq!(plan.shortfall, 20.0);
@@ -2846,7 +3295,7 @@ mod tests {
         let evs: Vec<Ev> = (0..5).map(|i| line(i, i as f32 * 20.0)).collect();
         // Four lines fit in a 90px column; the last one alone would be a
         // widow: the fourth line moves on too.
-        let plan = paginate(&evs, &[], 0, evs.len(), &Geometry { first: None, y0: 0.0, colh: 90.0, lift: 0.0, step: 0.0, per_row: usize::MAX, row_gap: 0.0 }, 0.0);
+        let plan = paginate(&evs, &plain(), 0, evs.len(), &Geometry { first: None, y0: 0.0, colh: 90.0, lift: 0.0, step: 0.0, per_row: usize::MAX, row_gap: 0.0 }, 0.0);
         assert_eq!(plan.struts[3], 30.0);
         assert_eq!(plan.used, 2);
     }
@@ -2857,7 +3306,7 @@ mod tests {
         if let Ev::Leaf { forced, .. } = &mut evs[1] {
             *forced = true;
         }
-        let plan = paginate(&evs, &[], 0, evs.len(), &Geometry { first: None, y0: 0.0, colh: 100.0, lift: 0.0, step: 0.0, per_row: usize::MAX, row_gap: 0.0 }, 0.0);
+        let plan = paginate(&evs, &plain(), 0, evs.len(), &Geometry { first: None, y0: 0.0, colh: 100.0, lift: 0.0, step: 0.0, per_row: usize::MAX, row_gap: 0.0 }, 0.0);
         assert_eq!(plan.struts[1], 90.0);
         assert_eq!(plan.used, 2);
     }

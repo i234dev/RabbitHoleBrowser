@@ -164,7 +164,7 @@ fn frame(tiles: Option<TiledFrame>, layers: Vec<Arc<PageLayer>>, origin: (f32, f
         remote_revision: 0,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         mattes: Default::default(),
-        content: (700.0, 5000.0),
+        content: (700.0, 5000.0), min_scroll_x: 0.0,
         background: Color::rgb(0xf4, 0xe9, 0xd8),
         scroll_containers: Arc::new(Vec::new()),
         blocked_buttons: Arc::new(Vec::new()),
@@ -1184,6 +1184,12 @@ mod overlays {
         assert_eq!(same_as_cpu(&mut app, "two toasts").len(), 1);
         app.toasts.clear();
         assert!(same_as_cpu(&mut app, "toasts gone").is_empty());
+        let mut blocked = crate::gui::popup::Blocked::default();
+        blocked.add(3, None);
+        app.popup_blocked(app.active, blocked);
+        assert_eq!(same_as_cpu(&mut app, "blocked windows").len(), 1);
+        app.age_popup_notice(crate::gui::popup::NOTICE_LIFE);
+        assert!(same_as_cpu(&mut app, "their notice gone").is_empty());
     }
 
     #[test]
