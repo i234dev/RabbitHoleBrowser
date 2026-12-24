@@ -3548,7 +3548,7 @@ impl Engine {
         // yet. Keep the events queued until they have, or a loader waiting
         // for stylesheet load events (a capture listener on the document,
         // or listeners added by a deferred script) never starts.
-        if self.scripting && !page.scripts.is_empty() && !page.script.scripts_ran {
+        if self.scripting && page.holds_link_events() {
             return ScriptOutcome::default();
         }
         // Content Security Policy violations of styles first: the report
@@ -3978,6 +3978,9 @@ impl Engine {
     }
 }
 
+/// How often (ms) a page whose link events wait for its scripts is ticked.
+const HELD_LINK_EVENTS_POLL_MS: f64 = 10.0;
+
 impl Page {
     fn has_load_delaying_resource(&self) -> bool {
         self.script.async_scripts.is_some() || self.has_load_delaying_frame() || self.has_load_delaying_image()
@@ -4136,6 +4139,13 @@ impl Page {
         }
     }
 
+    /// Whether queued `<link>` `load` / `error` events (and the reports of
+    /// refused styles before them) wait for the load-time scripts to start
+    /// (see `Engine::fire_link_events`).
+    fn holds_link_events(&self) -> bool {
+        !self.scripts.is_empty() && !self.script.scripts_ran
+    }
+
     pub fn next_script_due(&self) -> Option<f64> {
         self.push_geometry_stamp();
         let scripts = self.script.host.as_ref().and_then(|h| h.next_due()).map(|due| {
@@ -4154,7 +4164,17 @@ impl Page {
         if !self.scroll_animations.is_empty() {
             due = Some(due.map_or(self.scroll_animation_due, |d| d.min(self.scroll_animation_due)));
         }
-        if !self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some()) || self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
+        if !self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some()) {
+            // While they are held there is nothing to do for them until the
+            // scripts start, which wakes the page: it looks now and then
+            // instead of at once, again and again.
+            let at = match self.image_state.clock.filter(|_| self.holds_link_events()) {
+                Some(origin) => origin.elapsed().as_secs_f64() * 1000.0 + HELD_LINK_EVENTS_POLL_MS,
+                None => 0.0,
+            };
+            due = Some(due.map_or(at, |d| d.min(at)));
+        }
+        if self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
             || self.script.focus_fixup_pending.is_some() || self.autofocus_due() {
             due = Some(0.0);
         }
