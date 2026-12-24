@@ -564,6 +564,17 @@ impl Image {
         }
     }
 
+    /// Whether [`Image::update_animation`] still has a frame to show after
+    /// `now`: not for a still, nor for an animation that played to its end.
+    pub fn animation_running(&self, now: Instant) -> bool {
+        let Some(a) = self.anim.as_ref().filter(|a| a.frames.len() > 1) else { return false };
+        if a.loop_count == 0 || a.current.load(Ordering::Relaxed) + 1 != a.frames.len() {
+            return true;
+        }
+        let total: u64 = a.frames.iter().map(|f| f.delay_ms as u64).sum::<u64>().max(1);
+        a.started.lock().unwrap().is_none_or(|s| (now.saturating_duration_since(s).as_millis() as u64) < total * a.loop_count as u64)
+    }
+
     /// Advance an animation to the frame due at `now` (the clock starts the
     /// first time this is called). Returns (frame changed, time until the
     /// next frame change; None when the animation finished or is still).
