@@ -1236,10 +1236,10 @@
       response: { headers: Array.from(response.headers.entries()) },
     };
     // Only a body over the script's own stream has to be read here.
-    const own = N.hasFetchBody(response) ? undefined : response.arrayBuffer();
+    const own = N.handOverFetchBody(response, N.bodyLimit('cache'), () => domError('Cache entry exceeds the storage quota', 'QuotaExceededError'));
     // An abort ends the read; it is reported with the signal's reason.
     const aborted = () => { const state = N.fetchBodyAbort(response); if (state) throw state.reason; };
-    return Promise.resolve(own).then(fallback => N.cacheCapture(response, fallback))
+    return Promise.resolve(own).then(fallback => N.cacheCapture(response, fallback?.bytes))
       .then(capture => { aborted(); return { request, record, capture }; }, error => { aborted(); throw error; });
   };
   const cacheStoreBatch = (id, entries) => {

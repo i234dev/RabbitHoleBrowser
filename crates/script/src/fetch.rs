@@ -1074,6 +1074,14 @@ pub(crate) fn response_record(realm: &mut Realm, value: &Value) -> Option<Respon
     Some(ResponseRecord { url, status, status_text, ty, redirected, headers })
 }
 
+/// `bodyLimit(kind)`: the most bytes read from a script's own stream for a
+/// `"cache"` entry or a `"response"`, whose limit is the network's.
+pub(crate) fn body_limit(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let limit = if arg_str(realm, args, 0)? == "cache" { crate::CacheStorageLimits::default().max_origin_bytes } else { MAX_STREAM_REPLY };
+    Ok(Value::Number(limit as f64))
+}
+
+const MAX_STREAM_REPLY: usize = 32 * 1024 * 1024;
 const CACHE_QUOTA: &str = "Cache entry exceeds the storage quota";
 
 /// What Cache.put stores for one Response, read from the object's slots. A
@@ -1400,6 +1408,13 @@ fn run_fetch_read_jobs_once(realm: &mut Realm, mut patience: std::time::Duration
             realm.run_jobs();
             continue;
         }
+        // Another side of a clone may still hold these bytes. The collector
+        // does not see them, but collecting that side releases them.
+        let split = realm.host_data::<BodyData>(pending.owner).and_then(|body| body.network.as_ref())
+            .and_then(|network| network.reader.as_ref()).is_some_and(|reader| reader.is_split());
+        if let (true, Ok(bytes)) = (split, &outcome) {
+            realm.note_external_bytes(bytes.len() as isize);
+        }
         match outcome {
             Ok(bytes) => {
                 let chunk = if bytes.is_empty() {
@@ -1658,7 +1673,7 @@ fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     }
     let bytes = body.present.then(|| body.bytes.clone());
     let opaque_url = body.opaque_url.clone();
-    let split = body.present && body.network.is_some() && crate::service_worker::is_worker(&state().borrow().service_worker);
+    let split = body.present && body.network.is_some();
     let source = this.as_object().unwrap();
     let Some(ResponseRecord { url, status, status_text, ty, redirected, headers }) = response_record(realm, &this) else {
         return realm.type_error("Illegal invocation");
@@ -1671,8 +1686,9 @@ fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     set_slot(realm, id, "redirected", Value::Bool(redirected));
     set_owner_header_guard(realm, &clone, guard)?;
     if split {
-        // respondWith can transfer either side to a different realm.
-        // Cloning only the empty buffered payload would lose the body.
+        // respondWith can transfer either side to a different realm, and
+        // Cache.put reads the native body of either side. Cloning only the
+        // empty buffered payload would lose the body.
         let network = realm.host_data_mut::<BodyData>(source).unwrap().network.as_mut().unwrap();
         if let Some(reader) = network.reader.take() {
             let (original, branch) = reader.tee();

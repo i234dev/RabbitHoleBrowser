@@ -210,6 +210,26 @@
     const state = liveBodies.get(value);
     return state && state.aborted ? state : null;
   });
+  // Hand a response's body to native code (Cache.put, respondWith):
+  // undefined when it is in the native object, else a promise of { bytes }
+  // read from the script's own stream. A stream split off a response that
+  // still claims a native body holds bytes the native object lacks: refuse
+  // it, so that an empty body is never taken for the real one. The read of a
+  // stream ends with `signal`, or with `tooLarge()` past `limit` bytes.
+  hidden(N, 'handOverFetchBody', (value, limit, tooLarge, signal) => {
+    const own = streamBodies.get(value);
+    if (N.hasFetchBody(value)) {
+      if (own) throw new TypeError('The response body is no longer available');
+      // The native read must not share its chunks with an exposed stream.
+      const exposed = bodies.get(value);
+      if (exposed) acquireBodyReader(exposed);
+      return undefined;
+    }
+    if (own) return drain(own, signal, limit, tooLarge);
+    if (value instanceof InstalledResponse) return undefined;
+    // Another realm's response: its stream is known only there.
+    return value.arrayBuffer().then(bytes => ({ __proto__: null, bytes }));
+  });
   function liveBodyState(response) {
     let state = liveBodies.get(response);
     if (!state) {
@@ -276,7 +296,7 @@
     });
   }
   const typedArrayName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
-  async function drain(stream, signal) {
+  async function drain(stream, signal, limit = Infinity, tooLarge = undefined) {
     const reader = acquireBodyReader(stream);
     const abort = () => reader.cancel(signal.reason).catch(() => {});
     if (signal) {
@@ -296,6 +316,11 @@
         const bytes = new Uint8Array(value);
         parts.push(bytes);
         n += bytes.length;
+        if (n > limit) {
+          const error = tooLarge();
+          reader.cancel(error).catch(() => {});
+          throw error;
+        }
       }
     } finally {
       if (signal) signal.removeEventListener('abort', abort);
@@ -390,8 +415,9 @@
         if (bodyUnusable(this)) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used or locked");
         const c = origClone.call(this);
         if (N.hasNetworkFetchBody(c)) {
-          // A service worker's network branches stay native so either can
-          // be passed to respondWith. Lock any previously exposed stream.
+          // Network branches stay native so either can be passed to
+          // respondWith or stored by Cache.put. Lock any previously
+          // exposed stream.
           const previous = bodies.get(this);
           if (previous) {
             acquireBodyReader(previous);

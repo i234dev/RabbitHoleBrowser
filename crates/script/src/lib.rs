@@ -131,6 +131,8 @@ mod tests_service_worker;
 #[cfg(test)]
 mod tests_webgl;
 #[cfg(test)]
+mod tests_cached_bodies;
+#[cfg(test)]
 mod tests_realm_guard;
 #[cfg(test)]
 mod tests_webgl_uniform_validation;

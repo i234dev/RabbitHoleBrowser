@@ -456,6 +456,7 @@ pub(crate) fn install_natives(realm: &mut Realm, n: rabbithole_js::ObjectId) {
     realm.define_method(n, "storageEstimate", 0, storage_estimate);
     realm.define_method(n, "cacheBatchOperation", 7, cache_batch_operation);
     realm.define_method(n, "cacheCapture", 2, crate::fetch::cache_capture);
+    realm.define_method(n, "bodyLimit", 1, crate::fetch::body_limit);
     realm.define_method(n, "cacheQuery", 4, cache_query);
     realm.define_method(n, "swRegister", 5, register);
     realm.define_method(n, "swUnregister", 1, unregister);

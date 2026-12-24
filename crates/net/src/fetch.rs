@@ -967,6 +967,11 @@ impl ApiBodyStream {
         (Self { source: ApiBodySource::Tee(first) }, Self { source: ApiBodySource::Tee(second) })
     }
 
+    /// Whether another branch may hold bytes this one has already read.
+    pub fn is_split(&self) -> bool {
+        matches!(self.source, ApiBodySource::Tee(_))
+    }
+
     pub fn cancel(self) {
         match self.source {
             ApiBodySource::Demand { commands, abort } => {
@@ -3287,6 +3292,37 @@ mod tests {
         assert_eq!(live.recv_timeout(bound).unwrap().unwrap(), b"alive");
         worker.cancel();
         aborted.recv_timeout(bound).unwrap();
+    }
+
+    #[test]
+    fn response_tee_shares_queued_bytes_and_drops_them_with_the_branches() {
+        let (commands, reads) = mpsc::channel();
+        let (page, idle) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None } }.tee();
+        let mut clones = Vec::new();
+        let mut page = page;
+        for _ in 0..50 {
+            let (rest, clone) = page.tee();
+            page = rest;
+            clones.push(clone);
+        }
+        let bound = Duration::from_secs(2);
+        for _ in 0..8 {
+            let read = page.read();
+            reads.recv_timeout(bound).unwrap().send(Ok(vec![7; 1 << 20])).unwrap();
+            assert_eq!(read.recv_timeout(bound).unwrap().unwrap().len(), 1 << 20);
+        }
+        let ApiBodySource::Tee(reader) = &idle.source else { panic!() };
+        let queued: Vec<_> = reader.state.lock().unwrap().branches[reader.slot].as_ref().unwrap().available.iter().map(Arc::downgrade).collect();
+        assert_eq!(queued.len(), 8);
+        // One copy of each chunk, whatever the number of clones.
+        assert!(queued.iter().all(|chunk| chunk.strong_count() == 51));
+        drop(clones);
+        assert!(queued.iter().all(|chunk| chunk.strong_count() == 1), "only the unread branch holds them");
+        drop(idle);
+        assert!(queued.iter().all(|chunk| chunk.strong_count() == 0), "released though the page still reads");
+        let read = page.read();
+        reads.recv_timeout(bound).unwrap().send(Ok(b"on".to_vec())).unwrap();
+        assert_eq!(read.recv_timeout(bound).unwrap().unwrap(), b"on");
     }
 
     #[test]
