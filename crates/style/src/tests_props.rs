@@ -563,6 +563,17 @@ fn transitions_animations_misc() {
     assert_eq!(s.transitions.len(), 2);
     assert_eq!(s.transitions[1].property, "background-color");
     assert_eq!(s.transitions[1].duration, 1.0);
+    // The properties (names) set how many transitions (animations) there
+    // are, whatever the order; what other lists have beyond them is not one.
+    let properties = |css: &str| one(css).transitions.iter().map(|t| (t.property.clone(), t.duration)).collect::<Vec<_>>();
+    let t = |p: &str, d: f32| (p.to_string(), d);
+    assert_eq!(properties("transition: opacity 2s; transition-delay: 0s, 0s"), [t("opacity", 2.0), t("", 2.0)]);
+    assert_eq!(properties("transition-duration: 1s, 2s; transition-property: opacity"), [t("opacity", 1.0), t("", 2.0)]);
+    assert_eq!(properties("transition-duration: 1s, 2s"), [t("all", 1.0), t("", 2.0)]);
+    assert_eq!(properties("transition-duration: 1s, 2s; transition-property: opacity; transition-property: color, width, left"), [t("color", 1.0), t("width", 2.0), t("left", 1.0)]);
+    let names = |css: &str| one(css).animations.iter().map(|a| (a.name.clone(), a.duration)).collect::<Vec<_>>();
+    assert_eq!(names("animation: a 1s; animation-delay: 0s, 0s"), [t("a", 1.0), t("", 1.0)]);
+    assert_eq!(names("animation-duration: 1s, 2s; animation-name: a"), [t("a", 1.0), t("", 2.0)]);
 }
 
 #[test]

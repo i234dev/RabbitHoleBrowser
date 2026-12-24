@@ -471,3 +471,21 @@ fn first_letter_animates_only_the_properties_that_apply_to_it() {
     );
     assert_eq!(logs(&mut p), vec!["rgb(100, 50, 150)|none"]);
 }
+
+#[test]
+fn lists_longer_than_the_properties_or_names_start_nothing() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>@keyframes k { to { left: 9px } }
+        #t { opacity: 1; width: 10px; transition: opacity 60s; transition-delay: 0s, 0s; animation-duration: 40s, 50s; animation-name: k }</style><div id=t></div><script>
+        const t = document.getElementById('t'), s = getComputedStyle(t);
+        s.opacity;
+        t.style.opacity = 0;
+        t.style.width = '20px';
+        console.log(t.getAnimations().map((a) => (a.transitionProperty || a.animationName) + ' ' + a.effect.getTiming().duration).sort().join());
+        console.log([s.width, s.transitionProperty, s.transitionDelay, s.animationName, s.animationDuration].join('|'));
+        </script>",
+    );
+    assert_eq!(logs(&mut p), vec!["k 40000,opacity 60000", "20px|opacity|0s, 0s|k|40s, 50s"]);
+}

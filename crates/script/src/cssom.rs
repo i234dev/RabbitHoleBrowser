@@ -4786,18 +4786,20 @@ fn animation_name_css(name: &str) -> String {
 
 /// Computed `transition-*` / `animation-*` longhands for `getComputedStyle`.
 fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
+    // (Entries without a property or name are what longer lists of the other
+    // longhands have beyond the transitions or animations there are.)
     // (Microseconds: `-3.14ms` is `-0.00314s`.)
     let secs = |v: f32| format!("{}s", (f64::from(v) * 1e6).round() / 1e6);
     let list = |items: Vec<String>, empty: &str| if items.is_empty() { empty.to_string() } else { items.join(", ") };
     let timed = &s.animations[..if s.animation_timing_shared { s.animations.len().min(1) } else { s.animations.len() }];
     Some(match prop {
-        "transition-property" => list(s.transitions.iter().map(|t| t.property.clone()).collect(), "all"),
+        "transition-property" => list(s.transitions.iter().filter(|t| !t.property.is_empty()).map(|t| t.property.clone()).collect(), "all"),
         "transition-behavior" => list(s.transitions.iter().map(|t| if t.allow_discrete { "allow-discrete".into() } else { "normal".into() }).collect(), "normal"),
         "transition-duration" => list(s.transitions.iter().map(|t| secs(t.duration)).collect(), "0s"),
         "transition-delay" => list(s.transitions.iter().map(|t| secs(t.delay)).collect(), "0s"),
         "transition-timing-function" => list(s.transitions.iter().map(|t| t.timing.clone()).collect(), "ease"),
         "animation-composition" => list(s.animation_composition.as_deref().unwrap_or_default().iter().map(|op| op.css().to_string()).collect(), "replace"),
-        "animation-name" => list(s.animations.iter().map(|a| if a.name.is_empty() { "none".to_string() } else { animation_name_css(&a.name) }).collect(), "none"),
+        "animation-name" => list(s.animations.iter().filter(|a| !a.name.is_empty()).map(|a| animation_name_css(&a.name)).collect(), "none"),
         "animation-duration" => list(timed.iter().map(|a| secs(a.duration)).collect(), "0s"),
         "animation-delay" => list(timed.iter().map(|a| secs(a.delay)).collect(), "0s"),
         "animation-timing-function" => list(timed.iter().map(|a| a.timing.clone()).collect(), "ease"),
@@ -4806,7 +4808,7 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
         "animation-fill-mode" => list(timed.iter().map(|a| a.fill_mode.clone()).collect(), "none"),
         "animation-play-state" => list(timed.iter().map(|a| if a.paused { "paused" } else { "running" }.to_string()).collect(), "running"),
         // Shorthands: the values that differ from the initial ones.
-        "transition" => list(s.transitions.iter().map(|t| {
+        "transition" => list(s.transitions.iter().filter(|t| !t.property.is_empty()).map(|t| {
             let mut parts: Vec<String> = Vec::new();
             if t.property != "all" { parts.push(t.property.clone()); }
             if t.duration != 0.0 || t.delay != 0.0 { parts.push(secs(t.duration)); }
@@ -4815,7 +4817,7 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
             if t.allow_discrete { parts.push("allow-discrete".into()); }
             if parts.is_empty() { "all".into() } else { parts.join(" ") }
         }).collect(), "all"),
-        "animation" => if !rabbithole_style::props::timeline::animation_reset_initial(s) { String::new() } else { list(s.animations.iter().map(|a| {
+        "animation" => if !rabbithole_style::props::timeline::animation_reset_initial(s) { String::new() } else { list(s.animations.iter().enumerate().filter(|(i, a)| *i == 0 || !a.name.is_empty()).map(|(_, a)| {
             let mut parts: Vec<String> = Vec::new();
             if a.duration != 0.0 || a.delay != 0.0 { parts.push(secs(a.duration)); }
             if a.timing != "ease" { parts.push(a.timing.clone()); }
