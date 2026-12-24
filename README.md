@@ -151,17 +151,18 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.80)
+## Status (v0.2.81)
 
-This release adds the view transition pseudo-element tree and its painting,
-`baseline-shift`, `initial-letter`, `text-box-trim`, `baseline-source`,
-`calc-size()` in intrinsic sizing, anchor positioning refinements and more
-precise grid track sizing. On Android the allocator purge works on Android 9
-and runs when a tab is hidden, the URL bar pastes from the system clipboard
-and a toast appears when a link opens in a new tab. On the official CSS
-tests the named assertions passing rose from 94.83 % to 95.56 % against the
-0.2.79 code on the same machine (see the table below). See the
-[release notes](CHANGELOG.md#0280) for the full list and known limits.
+This is mainly a security release; updating is recommended. The browser
+process keeps its own record of the document in each tab and frame, and
+decides from it which client, cookies and referrer a request carries. Pixels,
+style rules, script errors and timings of other origins stay unreadable
+unless their server allows it, and the MCP server and agent mode refuse
+private addresses and local files by default. `sessionStorage` lasts for the
+life of its tab, WebAssembly modules can be posted to workers, and small pages
+load faster. On the official CSS tests the named assertions passing rose from
+95.56 % to 95.85 % against 0.2.80 on the same machine (see the table below).
+See the [release notes](CHANGELOG.md#0281) for the full list and known limits.
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
@@ -188,6 +189,8 @@ See [the roadmap](docs/ROADMAP.md) for each phase in detail and
 | CSS visual reftests, 0.2.79 | 82.35 % (21,482 / 26,087); all visual reftests 23,063 / 29,390. 0.2.78 code on the same laptop: 82.20 % (21,443); 23,024 | 2026-12-21, `d43b6c1b` vs `eb845574` | Same corpus, machine and conditions as the row above; +39 passes, no losses. [Record](docs/benchmarks/wpt-css-2026-12-21-v0.2.79.md) |
 | Official CSS testharness, 0.2.80 | 95.56 % of named assertions (187,292 / 195,986; 8,211 pages); 5,926 pages with every assertion passing. 0.2.79 code on the same machine: 94.83 % (185,669 / 195,795); 5,587 pages | 2026-12-22, `9587cff4` vs 0.2.80 candidate `a28416bb` | WPT `831baf28`, Mac M3 Pro, JIT on. A different machine from the 0.2.79 rows above. [Record](docs/benchmarks/wpt-css-2026-12-22-v0.2.80.md) |
 | CSS visual reftests, 0.2.80 | 83.44 % (21,766 / 26,087); all visual reftests 23,348 / 29,390. 0.2.79 code on the same machine: 82.27 % (21,462); 23,043 | 2026-12-22, `9587cff4` vs `a28416bb` | Same corpus, machine and conditions as the row above; +306 passes, one loss. [Record](docs/benchmarks/wpt-css-2026-12-22-v0.2.80.md) |
+| Official CSS testharness, 0.2.81 | 95.85 % of named assertions (187,571 / 195,691; 8,211 pages); 5,991 pages with every assertion passing. Published 0.2.80 on the same machine: 95.56 % (186,996 / 195,690); 5,902 pages | 2026-12-24, `b4cada13` vs 0.2.81 candidate `c2bff453` | WPT `831baf28`, Mac M5, JIT on, runner's own server. A different machine from the 0.2.80 rows above. [Record](docs/benchmarks/wpt-css-2026-12-24-v0.2.81.md) |
+| CSS visual reftests, 0.2.81 | 84.06 % (21,929 / 26,087); all visual reftests 23,518 / 29,390. Published 0.2.80 on the same machine: 83.44 % (21,767); 23,349 | 2026-12-24, `b4cada13` vs `c2bff453` | Same corpus, machine and conditions as the row above; +169 passes, no losses. [Record](docs/benchmarks/wpt-css-2026-12-24-v0.2.81.md) |
 | WebAssembly spec testsuite | 100 % (66,757 / 66,757) | 2026-11-30, `5ab2d9b4` | Corpus `92a3d806`, spec_full. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | WebGL Khronos conformance | `conformance` 80,708 / 80,881 subtests; `conformance2` 256,925 / 257,004; 1,696 of 1,891 pages without failures, 97 pages not finishing in 30 s | 2026-12-03, 0.2.61 `83d3dfa1` | KhronosGroup/WebGL `39443210`, deqp excluded, MacBook Air M5. Subtest counts are not conformance; Three.js compatibility is not established. [Record](docs/webgl.md#conformance-record) |
 | Speedometer 3.1 | 0.2.78 against 0.2.77, median paired score ratio: macOS 0.979 (2.1 % slower), Linux 1.013 (1.3 % faster), Windows 1.000 | 2026-12-20/21, CI build of `123783b42` (0.2.78 engine code) vs the 0.2.77 release | Corpus `1386415be8fe`, `ui-bench` 1280 × 900, 3 iterations, 20 alternating pairs per platform; MacBook Air M5 (macOS 27.2.1), i7-12700H under WSL2 and Windows 11. Ratios are not comparable between platforms. [Record](docs/benchmarks/speedometer-2026-12-21-v0.2.78.md) |

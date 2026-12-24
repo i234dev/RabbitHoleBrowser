@@ -638,6 +638,7 @@ impl Worker {
         engine.loader.defer_scripts = true;
         engine.console_to_stderr = config.console_to_stderr;
         engine.share_local_storage(config.local_storage.clone());
+        engine.share_session_storage(config.session_storage.clone());
         engine.indexed_db = config.indexed_db.clone();
         if let Err(error) = engine.service_workers.configure_cache_storage(config.cache_storage.clone()) {
             eprintln!("RabbitHole tab Cache Storage: {error}");
@@ -1452,6 +1453,11 @@ impl Worker {
                 self.settle_pending = Some(SettlePending { since: t, request: t.elapsed() });
             }
             ToContent::MemReport(label) => self.mem_report(label),
+            ToContent::ForgetStorage => {
+                for store in [&self.engine.local_storage, &self.engine.session_storage] {
+                    if let Ok(mut store) = store.lock() { store.forget(); }
+                }
+            }
             ToContent::Resize(view) => self.resize(view),
             ToContent::SetActive(active) => {
                 self.active = active;
@@ -1608,10 +1614,9 @@ impl Worker {
                 self.inspect_node(node);
             }
             ToContent::SaveUrl(url) => {
-                let referer = self.page.as_ref().map(|p| p.url.clone());
                 let mut req = Request::get(url);
-                if let (Some(r), Some(page)) = (referer, self.page.as_ref()) {
-                    req = req.with_referer(r).from_client(page.client());
+                if let Some(page) = self.page.as_ref() {
+                    req = req.with_referer(page.navigation_source_url()).from_client(page.client()).with_referrer_policy(page.referrer_policy);
                 }
                 self.download(req);
             }
@@ -3266,12 +3271,18 @@ impl Worker {
                     .map(|c| c.layer.clone()));
                 // The display list changed but no pixel did (the damage of this
                 // paint is empty, and the cached layers are the previous paint's,
-                // one for one): the same raster still shows the layer.
+                // one for one): the same raster still shows the layer. That damage is
+                // what the page's canvas shows of it: a fixed run lies on the viewport,
+                // outside the canvas once the page has scrolled, so what its own items
+                // changed there is looked at too.
                 let no_damage_reuse = |reuse: Option<Arc<PageLayer>>| -> Option<Arc<PageLayer>> {
                     if reuse.is_some() || !no_pixel_damage || kind != LayerKind::Fixed { return reuse; }
                     let old = self.layer_cache.get(cache.len())?;
                     let animated = items.iter().any(|i| matches!(i, DisplayItem::Image { image, .. } | DisplayItem::ImageTiled { image, .. } if image.is_animated()));
-                    (old.kind == kind && old.motion == motion && old.key == key && !animated).then(|| old.layer.clone())
+                    if old.kind != kind || old.motion != motion || old.key != key || animated { return None; }
+                    let seen = Rect::new(-2.0 / s, -2.0 / s, (w as f32 + 4.0) / s, (self.view.height as f32 + 4.0) / s);
+                    let unseen = |r: &Rect| r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() && r.intersect(&seen).is_empty();
+                    rabbithole_engine::layout::items_damage(&old.items, items, (0.0, 0.0))?.iter().all(unseen).then(|| old.layer.clone())
                 };
                 let reuse = no_damage_reuse(reuse);
                 let moved = || -> Option<Arc<PageLayer>> {
@@ -4088,7 +4099,7 @@ impl Worker {
     fn follow_link(&mut self, link: Url, new_tab: bool, referrer_policy: Option<ReferrerPolicy>) {
         let Some(page) = self.page.as_ref() else { return };
         // The link's `rel=noreferrer` or `referrerpolicy` over the document's.
-        let request = Request::get(link).with_referer(page.url.clone()).from_client(page.client()).with_referrer_policy(referrer_policy.unwrap_or(page.referrer_policy));
+        let request = Request::get(link).with_referer(page.navigation_source_url()).from_client(page.client()).with_referrer_policy(referrer_policy.unwrap_or(page.referrer_policy));
         if new_tab {
             self.send(FromContent::OpenTab(request));
             return;

@@ -248,14 +248,41 @@ thread_local! {
 /// teardown threads, IO threads) raises the first thread's counter forever
 /// and lowers the second's. Each thread batches its changes (see
 /// [`LIVE_FLUSH`]), so the total is exact to within that per running thread.
-static LIVE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+///
+/// The threads that cannot batch count every allocation: the total is the
+/// sum of several counters, each on cache lines of its own and picked by
+/// thread, so that such threads running side by side (one per frame and
+/// style sheet being loaded) do not wait for each other at one address.
+static LIVE: [LiveShard; LIVE_SHARDS] = [const { LiveShard(std::sync::atomic::AtomicIsize::new(0)) }; LIVE_SHARDS];
+const LIVE_SHARDS: usize = 32;
+
+/// (128 bytes: the cache line of Apple's processors, and the pair that x86
+/// processors fetch together.)
+#[repr(align(128))]
+struct LiveShard(std::sync::atomic::AtomicIsize);
+
+/// Add to the live total of the process through the counter of the thread
+/// whose cache is at `cache`.
+#[inline]
+fn live_total_add(cache: usize, delta: isize) {
+    // Thread-local blocks lie at least some hundred bytes apart, often a
+    // power of two: mix the address and take high bits.
+    let shard = (cache >> 4).wrapping_mul(0x9E37_79B9) >> 16 & (LIVE_SHARDS - 1);
+    LIVE[shard].0.fetch_add(delta, Ordering::Relaxed);
+}
+
+/// The sum of the counters. A counter alone may be negative (a block freed
+/// by another thread than the one that allocated it).
+fn live_total() -> isize {
+    LIVE.iter().map(|shard| shard.0.load(Ordering::Relaxed)).sum()
+}
 const LIVE_FLUSH: isize = 256 * 1024;
 
 /// Live bytes in the process (see [`LIVE`]); 0 when `RhAlloc` is not the
 /// global allocator. Includes the calling thread's own pending change.
 pub fn process_bytes_in_use() -> isize {
     let own = CACHE.try_with(|c| unsafe { (*c.get()).live }).unwrap_or(0);
-    LIVE.load(Ordering::Relaxed) + own
+    live_total() + own
 }
 
 #[inline]
@@ -263,12 +290,12 @@ fn live_add(c: &mut Cache, delta: isize) {
     if !c.enabled {
         // A thread that never enables the size classes has no exit hook to
         // flush a pending change, and allocates little: add it directly.
-        LIVE.fetch_add(delta, Ordering::Relaxed);
+        live_total_add(c as *const Cache as usize, delta);
         return;
     }
     c.live += delta;
     if c.live.abs() >= LIVE_FLUSH {
-        LIVE.fetch_add(c.live, Ordering::Relaxed);
+        live_total_add(c as *const Cache as usize, c.live);
         c.live = 0;
     }
 }
@@ -308,7 +335,7 @@ fn account(delta: isize) {
     });
     if r.is_err() {
         // Thread-local storage is gone (thread exit): count it directly.
-        LIVE.fetch_add(delta, Ordering::Relaxed);
+        live_total_add(0, delta);
     }
 }
 
@@ -450,7 +477,7 @@ impl Drop for ExitGuard {
             // SAFETY: the cache is only touched by its own thread.
             let c = &mut *c.get();
             c.enabled = false;
-            LIVE.fetch_add(c.live, Ordering::Relaxed);
+            live_total_add(c as *const Cache as usize, c.live);
             c.live = 0;
             flush_cache(c);
         });

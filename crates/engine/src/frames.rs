@@ -574,6 +574,8 @@ pub struct FrameRegistry {
     pub(crate) outbox: Vec<FrameMessage>,
     pub(crate) navigations: Vec<(u64, FrameNavigation)>,
     pub(crate) storage: Vec<StorageNotice>,
+    /// `sessionStorage` of each auxiliary context, a session of its own.
+    aux_sessions: HashMap<u64, std::sync::Arc<std::sync::Mutex<crate::LocalStorage>>>,
     /// Auxiliary contexts whose script called `window.close()`.
     pub(crate) closing: Vec<u64>,
 }
@@ -739,6 +741,18 @@ impl FrameRegistry {
         entry.closed = true;
         self.closing.push(id);
         true
+    }
+    /// The auxiliary context `id` is in, itself included; none: the engine's
+    /// own top-level context.
+    fn aux_top(&self, mut id: u64) -> Option<u64> {
+        for _ in 0..64 {
+            let entry = self.entries.get(&id)?;
+            if entry.aux {
+                return Some(id);
+            }
+            id = entry.parent?;
+        }
+        None
     }
     pub(crate) fn window_bars_visible(&self, id: u64) -> bool {
         !self.entries.get(&id).is_some_and(|e| e.aux && e.popup_window)
@@ -1975,13 +1989,26 @@ impl Engine {
         let node = page.doc.create_element("iframe", vec![("name".to_string(), name.to_string())]);
         let size = (geometry.width.map_or(page.viewport.width, |w| w as f32), geometry.height.map_or(page.viewport.height, |h| h as f32));
         let id = self.create_blank_frame_as(page, node, Some(size))?;
+        // A window with an opener starts with a copy of the opener's area for
+        // its origin; one without starts empty.
+        let copy = match (opener, storage_origin(page)) {
+            (Some(_), Some(origin)) => self.session_storage_of(page.frame_id).lock().unwrap().copy_origin(&origin),
+            _ => self.session_storage.lock().unwrap().empty_session(),
+        };
         let mut reg = self.frames.borrow_mut();
+        reg.aux_sessions.insert(id, std::sync::Arc::new(std::sync::Mutex::new(copy)));
         let entry = reg.entries.entry(id).or_default();
         entry.aux = true;
         entry.opener = opener;
         entry.popup_window = geometry.popup;
         entry.screen = (geometry.left.unwrap_or(0), geometry.top.unwrap_or(0));
         Some(id)
+    }
+
+    /// The `sessionStorage` of the top-level context that frame `id` is in.
+    pub(crate) fn session_storage_of(&self, id: u64) -> std::sync::Arc<std::sync::Mutex<crate::LocalStorage>> {
+        let frames = self.frames.borrow();
+        frames.aux_top(id).and_then(|aux| frames.aux_sessions.get(&aux)).unwrap_or(&self.session_storage).clone()
     }
 
     fn create_blank_frame_as(&self, page: &mut Page, node: NodeId, popup_size: Option<(f32, f32)>) -> Option<u64> {
@@ -2783,7 +2810,7 @@ impl Engine {
     pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url, policy: Option<rabbithole_net::ReferrerPolicy>) {
         let mut request = Request::get(url).with_user_activation(false);
         if let Some(child) = page.frames.get(node).and_then(|frame| frame.page.as_ref()) {
-            request = request.with_referer(child.url.clone()).from_client(child.client()).with_referrer_policy(policy.unwrap_or(child.referrer_policy));
+            request = request.with_referer(child.navigation_source_url()).from_client(child.client()).with_referrer_policy(policy.unwrap_or(child.referrer_policy));
         }
         self.navigate_frame_request(page, node, request);
     }
@@ -3515,7 +3542,9 @@ fn target_origin_ok(target: &Page, m: &FrameMessage) -> bool {
 /// the changed area: same origin, not the one that changed it.
 fn storage_in_tree(engine: &Engine, page: &mut Page, n: &StorageNotice) -> ScriptOutcome {
     let mut out = ScriptOutcome::default();
-    if page.frame_id != n.from && storage_origin(page).as_ref() == Some(&n.origin) {
+    // `sessionStorage` events stay within the changing document's tab.
+    let same_session = n.local || std::sync::Arc::ptr_eq(&engine.session_storage_of(page.frame_id), &engine.session_storage_of(n.from));
+    if page.frame_id != n.from && same_session && storage_origin(page).as_ref() == Some(&n.origin) {
         if let Some(mut host) = page.script.host.take() {
             {
                 let mut env = EngineEnv { engine, page };

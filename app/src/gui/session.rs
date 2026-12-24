@@ -19,6 +19,7 @@
 //! type TEXT | key NAME (Enter, Tab, Escape, ArrowDown, ...)
 //! eval JS | expect-eval JS EXPECTED | expect-url SUBSTRING | expect-tabs N
 //! wait-eval JS EXPECTED    (poll a read-only expression for up to 20 seconds)
+//! wait-tabs N              (wait up to 20 seconds for N open tabs)
 //! expect-frames N [SECONDS] (N live, committed, painted frames in separate processes)
 //! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
 //! shot NAME | tabs
@@ -46,6 +47,8 @@ use crate::profile::PrivateProfile;
 const FRAME: Duration = Duration::from_millis(16);
 /// Time a click, key or navigation gets to start a load before `wait-load`.
 const SETTLE: Duration = Duration::from_millis(600);
+/// The longest wait for the start page.
+const START_PAGE: Duration = Duration::from_secs(20);
 
 type Msg = (u64, u64, FromContent);
 
@@ -162,8 +165,15 @@ impl Session {
         app.lists_dir = dir;
         app.new_tab(None, false);
         let mut s = Session { app, rx, shots, owner, last_paint: Instant::now(), pending_eval: None, eval_result: None, seen: HashMap::new(), crashed: BTreeSet::new(), stats: Stats::default() };
-        s.pump(Duration::from_millis(500));
+        s.settle_start_page();
         Ok(s)
+    }
+
+    /// Let the start page finish. Without that, on a slow machine, its end
+    /// would be taken for the end of the first page a command opens.
+    fn settle_start_page(&mut self) {
+        self.pump(Duration::from_millis(500));
+        self.pump_until(START_PAGE, |s| !s.app.tab().is_some_and(|t| t.is_loading()));
     }
 
     /// Stop every tab (its renderer) and delete the profile.
@@ -324,6 +334,16 @@ impl Session {
                 self.pump(Duration::from_millis(300));
                 Ok(String::new())
             }
+            "duplicate-tab" => {
+                self.app.duplicate_tab(self.app.active);
+                self.pump(SETTLE);
+                Ok(String::new())
+            }
+            "reopen-tab" => {
+                self.app.reopen_closed_tab();
+                self.pump(SETTLE);
+                Ok(String::new())
+            }
             "tab" => {
                 let n: usize = arg.parse().map_err(|_| "tab needs an index".to_string())?;
                 if n >= self.app.tabs.len() {
@@ -468,8 +488,11 @@ impl Session {
                     Err(format!("url is {url}"))
                 }
             }
-            "expect-tabs" => {
-                let n: usize = arg.parse().map_err(|_| "expect-tabs needs a number".to_string())?;
+            "expect-tabs" | "wait-tabs" => {
+                let n: usize = arg.parse().map_err(|_| format!("{cmd} needs a number"))?;
+                if cmd == "wait-tabs" {
+                    self.pump_until(Duration::from_secs(20), |s| s.app.tabs.len() == n);
+                }
                 if self.app.tabs.len() == n {
                     Ok(String::new())
                 } else {
@@ -729,6 +752,26 @@ fn tee_stderr() {
 #[cfg(test)]
 mod tests {
     use super::{frame_expectation, js_string, wheel_input};
+
+    #[test]
+    fn a_session_waits_for_a_slow_start_page() {
+        use crate::gui::content::FromContent;
+        let mut s = super::Session::new(None, false).unwrap();
+        let sink = s.app.sink.clone();
+        let tab = s.app.tab_mut().unwrap();
+        // As if the page's thread had not come to it yet.
+        tab.loading = tab.current_url.clone();
+        assert!(tab.is_loading());
+        let (id, epoch) = (tab.id, tab.content.as_ref().unwrap().epoch);
+        let page = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            sink(id, epoch, FromContent::Loading(None));
+        });
+        s.settle_start_page();
+        assert!(!s.app.tab().unwrap().is_loading());
+        page.join().unwrap();
+        s.finish();
+    }
 
     #[test]
     fn frame_expectations_require_a_count_and_a_bounded_timeout() {
@@ -1310,6 +1353,67 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert_eq!(s.stats.crashes, 0);
         s.finish();
     }
+
+    /// `sessionStorage` is only ever in memory: a window that saves its
+    /// session, or a private one, writes none of it under the profile, and
+    /// drops it when its last tab closes.
+    #[test]
+    fn session_storage_stays_in_memory_and_ends_with_the_last_tab() {
+        const SECRET: &str = "only-in-memory-7f3a";
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let server = Server::start();
+        let p = server.port;
+        for private in [false, true] {
+            let mut s = Session::new(None, false).unwrap();
+            // The window that restores at the next start, or a private one.
+            s.app.options = GuiOptions { private, new_window: private, from_page: None };
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\n\
+expect-eval (sessionStorage.setItem('k','{SECRET}'),sessionStorage.getItem('k')) {SECRET}\n\
+open http://127.0.0.1:{p}/b\nwait-load 20\nexpect-eval sessionStorage.getItem('k') {SECRET}")), 0);
+            s.app.save_session();
+            let profile = s.app.profile.dir.clone();
+            assert_eq!(s.app.profile.session_path().exists(), !private, "private={private}");
+            let mut left = vec![profile];
+            while let Some(path) = left.pop() {
+                if path.is_dir() {
+                    left.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()), "private={private}: {} holds it", path.display());
+                }
+            }
+            let area = s.app.browsing_contexts.session(s.app.tabs[s.app.active].id);
+            assert_eq!(s.run_script("close-tab"), 0);
+            assert!(!s.app.browsing_contexts.sessions().iter().any(|kept| Arc::ptr_eq(kept, &area)), "private={private}");
+            s.finish();
+        }
+    }
+
+    /// The area is the tab's: a discarded tab, a crashed document and a new
+    /// renderer find it, and clearing browsing data takes it from the
+    /// document on screen too.
+    #[test]
+    fn session_storage_outlives_discard_and_crash_and_is_cleared_with_site_data() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\n\
+expect-eval (sessionStorage.setItem('k','v'),localStorage.setItem('k','l'),sessionStorage.getItem('k')) v")), 0);
+        let idx = s.app.active;
+        s.app.discard_tab(idx);
+        assert!(s.app.tabs[idx].content.is_none());
+        s.app.wake_tab(idx, true);
+        assert_eq!(s.run_script("wait-load 20\nexpect-eval sessionStorage.getItem('k') v"), 0);
+        s.app.send_active(ToContent::Crash);
+        let id = s.app.tabs[idx].id;
+        assert!(s.pump_until(Duration::from_secs(20), |s| s.crashed.contains(&id)), "no crash report");
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/b\nwait-load 20\nexpect-eval sessionStorage.getItem('k') v")), 0);
+        // Both areas were read above, so the renderer holds copies of them.
+        assert_eq!(s.run_script("expect-eval localStorage.getItem('k') l"), 0);
+        s.app.clear_profile_storage(None).unwrap();
+        assert_eq!(s.run_script("wait-eval String(sessionStorage.getItem('k')) null\nwait-eval String(localStorage.getItem('k')) null"), 0);
+        s.finish();
+    }
 }
 
 #[cfg(test)]
@@ -1510,9 +1614,12 @@ mod initiator_tests {
 #[cfg(test)]
 mod frame_link_tests {
     use super::*;
-    use crate::gui::content::{KeyInput, TouchPhase};
-    use crate::gui::ipc::host::tests::TestHost;
-    use crate::gui::ipc::host::ProcessModel;
+    use crate::gui::content::KeyInput;
+    // The tests with renderer processes need the harness of `host::tests`.
+    #[cfg(all(unix, not(target_os = "android")))]
+    use crate::gui::content::TouchPhase;
+    #[cfg(all(unix, not(target_os = "android")))]
+    use crate::gui::ipc::host::{tests::TestHost, ProcessModel};
     use std::io::{Read, Write};
 
     type Seen = Arc<Mutex<Vec<String>>>;
@@ -1704,6 +1811,7 @@ mod frame_link_tests {
     }
 
     #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
     fn a_link_in_another_processs_frame_opens_what_the_same_link_opens_in_the_page() {
         let _host = TestHost::new(ProcessModel::Site, 12);
         compare(true);
@@ -1712,6 +1820,7 @@ mod frame_link_tests {
     /// A tab needs input to the frame, and a sandbox that forbids popups or
     /// would have to pass to the tab keeps it shut, also for a frame inside.
     #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
     fn a_frame_in_another_process_opens_no_tab_by_itself_or_against_its_sandbox() {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
@@ -1727,6 +1836,7 @@ mod frame_link_tests {
     }
 
     #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
     fn a_scroll_over_a_frame_in_another_process_opens_no_tab() {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
@@ -1752,6 +1862,7 @@ mod frame_link_tests {
     }
 
     /// A tap as Android sends it, on the first row.
+    #[cfg(all(unix, not(target_os = "android")))]
     fn tap(s: &mut Session) {
         for (seq, phase) in [(6, TouchPhase::Start), (7, TouchPhase::End)] {
             s.app.send_active(ToContent::Touch { seq, phase, id: 1, x: 20.0, y: 12.0, mods: Modifiers::default(), cancelable: true });
@@ -1761,6 +1872,7 @@ mod frame_link_tests {
     }
 
     #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
     fn a_tap_on_a_link_in_a_frame_in_another_process_opens_it() {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
@@ -1773,6 +1885,7 @@ mod frame_link_tests {
     }
 
     #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
     fn one_click_in_a_frame_in_another_process_opens_one_tab() {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
@@ -1812,6 +1925,7 @@ mod frame_link_tests {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod internal_page_link_tests {
     use super::Session;
+    #[cfg(all(unix, not(target_os = "android")))]
     use crate::gui::ipc::host::{tests::TestHost, ProcessModel};
 
     /// The links between the browser's pages, and those of an error page at a
@@ -1839,6 +1953,7 @@ mod internal_page_link_tests {
     }
 
     #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
     fn the_browsers_pages_link_to_each_other_with_renderer_processes() {
         let _host = TestHost::new(ProcessModel::Site, 12);
         links();

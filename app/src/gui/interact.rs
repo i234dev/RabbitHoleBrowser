@@ -819,6 +819,8 @@ impl App {
                 items.insert(7, MenuItem::new("Open with…", Action::OpenWith));
                 items.insert(8, MenuItem::new("Open in default browser", Action::OpenInDefaultBrowser).disabled(!page_external));
                 items.insert(9, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
+                // A private window is a second process, which Android has not.
+                items.retain(|i| i.action != Action::NewPrivateWindow);
             }
         }
         let m = if chrome.mobile {
@@ -1992,6 +1994,8 @@ pub(crate) fn link_menu_items(l: &Url, android: bool) -> Vec<MenuItem> {
         MenuItem::new("Copy link address", Action::CopyLink(l.clone())),
     ];
     if android {
+        // A private window is a second process, which Android has not.
+        items.retain(|i| !matches!(i.action, Action::OpenLinkInWindow(_, true)));
         items.push(MenuItem::new("Share link…", Action::ShareLink(l.clone())));
     }
     items
@@ -2012,6 +2016,7 @@ mod link_menu_tests {
             assert_eq!(items[1].label, "Open link in new tab");
             assert!(items[1].separator_before && !items[1].prominent);
             assert_eq!(items.iter().any(|i| i.label == "Share link…"), android);
+            assert_eq!(items.iter().any(|i| i.label == "Open link in private window"), !android);
             assert_eq!(items.iter().filter(|i| i.prominent).count(), 1);
         }
     }

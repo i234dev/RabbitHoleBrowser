@@ -62,6 +62,9 @@ pub struct ScriptState {
     /// `host`'s realm serial (see `ScriptHost::realm_serial`), also while
     /// it runs.
     pub(crate) realm_serial: Option<u64>,
+    /// The address `history` last gave this document, also while the host
+    /// runs.
+    pub(crate) history_url: Option<String>,
     console_busy: bool,
     /// DOM changed by scripts since the last style/layout.
     pub dom_dirty: bool,
@@ -81,9 +84,6 @@ pub struct ScriptState {
     /// [`Engine::run_page_scripts_for`]).
     pub(crate) pending_scripts: Option<std::collections::VecDeque<crate::ScriptSource>>,
     async_scripts: Option<Box<AsyncScriptLoads>>,
-    /// Session storage of this top-level page's browsing context, per
-    /// origin (shared with its same-origin frames).
-    pub session_storage: HashMap<String, HashMap<String, String>>,
     /// Answers given to `confirm()` / `prompt()`.
     pub dialog_policy: DialogPolicy,
     /// `<link>` elements whose `load`/`error` event was queued, with the
@@ -309,8 +309,9 @@ impl AsyncScriptLoads {
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => Err(FetchError::Other("async script download interrupted".to_owned())),
             };
+            let origin = self.loader.document_origin(&self.initiator);
             for mut script in fetch.scripts.drain(..) {
-                script.finish_fetch(&result);
+                script.finish_fetch(&result, &origin);
                 ready.push_back(script);
             }
             false
@@ -336,23 +337,71 @@ fn storage_units(s: &str) -> usize {
     if s.is_ascii() { s.len() } else { s.encode_utf16().count() }
 }
 
-/// Whether `area` with `key` set to `value` is larger than the quota.
-fn storage_exceeds(area: Option<&HashMap<String, String>>, key: &str, value: &str) -> bool {
-    let added = storage_units(key) + storage_units(value);
-    if added > STORAGE_QUOTA {
-        return true;
+/// What one tab's `sessionStorage` may hold over all origins, and all tabs
+/// together, in UTF-16 units; each entry also counts [`SESSION_ENTRY_COST`].
+pub const SESSION_TAB_QUOTA: usize = 25 * 1024 * 1024;
+const SESSION_TOTAL_QUOTA: usize = 100 * 1024 * 1024;
+const SESSION_ENTRY_COST: usize = 32;
+/// The most a renderer may add on one answer, unless one entry needs more.
+const SESSION_ROOM: usize = 1024 * 1024;
+/// How long room given to a renderer is kept from the others. The renderer
+/// stops using it much sooner.
+const SESSION_ROOM_KEPT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What one entry counts against the session limits.
+fn session_cost(key: &str, value: &str) -> usize {
+    storage_units(key) + storage_units(value) + SESSION_ENTRY_COST
+}
+
+/// Who room was given to: a renderer process, and the tab and epoch it asked for.
+pub type SessionWriter = (u32, u64, u64);
+
+struct SessionGrant {
+    writer: SessionWriter,
+    store: u64,
+    origin: String,
+    units: usize,
+    at: std::time::Instant,
+}
+
+/// What all session stores that count together hold, and the room renderers
+/// were given and have not used yet.
+#[derive(Default)]
+pub struct SessionTotal {
+    used: std::sync::atomic::AtomicUsize,
+    stores: std::sync::atomic::AtomicU64,
+    grants: std::sync::Mutex<Vec<SessionGrant>>,
+}
+
+/// The share of a tab's session store in the limits over all origins. The
+/// overall limit is shared by all tabs, private ones included.
+#[derive(Default)]
+struct SessionBudget {
+    used: usize,
+    /// This store among those of `total`.
+    store: u64,
+    /// Shared by every session store that counts towards the same total.
+    total: std::sync::Arc<SessionTotal>,
+}
+
+impl SessionBudget {
+    fn change(&mut self, from: usize, to: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.used = self.used + to - from;
+        self.total.used.fetch_add(to, Relaxed);
+        self.total.used.fetch_sub(from, Relaxed);
     }
-    let Some(area) = area else { return false };
-    let mut used = 0usize;
-    for (k, v) in area {
-        if k != key {
-            used += storage_units(k) + storage_units(v);
-            if used + added > STORAGE_QUOTA {
-                return true;
-            }
-        }
+
+    fn over(&self, from: usize, to: usize) -> bool {
+        let total = self.total.used.load(std::sync::atomic::Ordering::Relaxed);
+        to > from && (self.used + to - from > SESSION_TAB_QUOTA || total + to - from > SESSION_TOTAL_QUOTA)
     }
-    false
+}
+
+impl Drop for SessionBudget {
+    fn drop(&mut self) {
+        self.change(self.used, 0);
+    }
 }
 
 /// Origin-scoped `localStorage`, shared by all pages of an engine and
@@ -366,9 +415,83 @@ pub struct LocalStorage {
     /// on first access and every change is written through.
     broker: Option<std::sync::Arc<dyn rabbithole_script::StorageBroker>>,
     loaded: std::collections::HashSet<String>,
+    /// Set for a `sessionStorage` store: the limits over all its origins.
+    budget: Option<SessionBudget>,
+    /// The units in the area of the origin written last, so that writes in a
+    /// loop do not count it each time. None after any change but `set`.
+    measured: Option<(String, usize)>,
 }
 
 impl LocalStorage {
+    /// An empty `sessionStorage` store. Stores given the same `total` share
+    /// the limit over all of them.
+    pub fn session(total: std::sync::Arc<SessionTotal>) -> LocalStorage {
+        let store = total.stores.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LocalStorage { budget: Some(SessionBudget { used: 0, store, total }), ..Default::default() }
+    }
+
+    /// Another, empty session store under the same total limit.
+    pub fn empty_session(&self) -> LocalStorage {
+        LocalStorage::session(self.budget.as_ref().map(|budget| budget.total.clone()).unwrap_or_default())
+    }
+
+    /// An unshared session store holding what `origin`'s area holds now: what a
+    /// window opened with an opener starts with.
+    pub fn copy_origin(&mut self, origin: &str) -> LocalStorage {
+        self.ensure(origin);
+        let mut copy = self.empty_session();
+        copy.take_copy(origin, self.data.get(origin));
+        copy
+    }
+
+    /// Copy `area` into this session store as `origin`'s, unless all session
+    /// stores together have no room for the whole of it: it stays empty then.
+    fn take_copy(&mut self, origin: &str, area: Option<&HashMap<String, String>>) {
+        let (Some(area), Some(budget)) = (area, &self.budget) else { return };
+        let cost: usize = area.iter().map(|(key, value)| session_cost(key, value)).sum();
+        let given: usize = {
+            let mut grants = budget.total.grants.lock().unwrap_or_else(|e| e.into_inner());
+            grants.retain(|grant| grant.at.elapsed() < SESSION_ROOM_KEPT);
+            grants.iter().map(|grant| grant.units).sum()
+        };
+        if budget.over(0, cost + given) {
+            return;
+        }
+        for (key, value) in area {
+            self.set(origin, key, Some(value));
+        }
+    }
+
+    /// An unshared copy of every area of this session store (a duplicated tab).
+    pub fn copy_all(&self) -> LocalStorage {
+        let mut copy = self.empty_session();
+        for (origin, area) in &self.data {
+            copy.take_copy(origin, Some(area));
+        }
+        copy
+    }
+
+    /// Drop what a brokered store has cached, so that it asks the browser
+    /// again (browsing data was cleared there). Other stores keep their data.
+    pub fn forget(&mut self) {
+        if self.broker.is_some() {
+            self.data.clear();
+            self.loaded.clear();
+            self.measured = None;
+        }
+    }
+
+    /// Whether an entry counting `cost` under `key` would take this store, or
+    /// all session stores together, past their limit.
+    pub fn over_session_limit(&mut self, origin: &str, key: &str, cost: usize) -> bool {
+        self.ensure(origin);
+        let old = self.data.get(origin).and_then(|area| area.get(key)).map_or(0, |value| session_cost(key, value));
+        if let Some(broker) = &self.broker {
+            return cost > old && broker.local_over_limit(origin, cost - old);
+        }
+        self.budget.as_ref().is_some_and(|budget| budget.over(old, cost))
+    }
+
     /// Storage with no file access: data comes from and goes to `broker`,
     /// per origin. [`LocalStorage::save`] does nothing in this mode.
     pub fn with_broker(broker: std::sync::Arc<dyn rabbithole_script::StorageBroker>) -> LocalStorage {
@@ -383,6 +506,7 @@ impl LocalStorage {
         }
         let area: HashMap<String, String> = broker.local_load(origin).into_iter().collect();
         self.loaded.insert(origin.to_string());
+        self.measured = None;
         if !area.is_empty() {
             self.data.insert(origin.to_string(), area);
         }
@@ -467,6 +591,44 @@ impl LocalStorage {
         Ok(())
     }
 
+    /// How much `writer`, which needs `growth` units now, may add to `origin`'s
+    /// area in this session store before it asks again; none when they do not
+    /// fit. The answer replaces the writer's last one. What it gives is not
+    /// given to others, so a write within it is not refused when it arrives.
+    pub fn session_room(&mut self, writer: SessionWriter, origin: &str, growth: usize) -> Option<usize> {
+        // (An entry's own cost is no part of the area's quota.)
+        let area = STORAGE_QUOTA.saturating_sub(self.units(origin)) + SESSION_ENTRY_COST;
+        let budget = self.budget.as_ref()?;
+        let total = budget.total.used.load(std::sync::atomic::Ordering::Relaxed);
+        let mut grants = budget.total.grants.lock().unwrap_or_else(|e| e.into_inner());
+        grants.retain(|grant| grant.writer != writer && grant.at.elapsed() < SESSION_ROOM_KEPT);
+        let given = |of: &dyn Fn(&SessionGrant) -> bool| grants.iter().filter(|grant| of(grant)).map(|grant| grant.units).sum::<usize>();
+        let free = area.saturating_sub(given(&|grant| grant.store == budget.store && grant.origin == origin))
+            .min(SESSION_TAB_QUOTA.saturating_sub(budget.used + given(&|grant| grant.store == budget.store)))
+            .min(SESSION_TOTAL_QUOTA.saturating_sub(total + given(&|_| true)));
+        let units = (growth <= free).then(|| growth.max((free / 8).min(SESSION_ROOM)))?;
+        grants.push(SessionGrant { writer, store: budget.store, origin: origin.to_string(), units, at: std::time::Instant::now() });
+        Some(units)
+    }
+
+    /// Set `key` for `writer`, unless that passes a limit. What it adds comes
+    /// out of the room the writer was given.
+    pub fn session_set(&mut self, writer: SessionWriter, origin: &str, key: &str, value: &str) -> bool {
+        if self.exceeds_quota(origin, key, value) {
+            return false;
+        }
+        let old = self.data.get(origin).and_then(|area| area.get(key)).map_or(0, |old| session_cost(key, old));
+        let growth = session_cost(key, value).saturating_sub(old);
+        self.set(origin, key, Some(value));
+        if let Some(budget) = &self.budget {
+            let mut grants = budget.total.grants.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(grant) = grants.iter_mut().find(|grant| grant.writer == writer && grant.origin == origin) {
+                grant.units = grant.units.saturating_sub(growth);
+            }
+        }
+        true
+    }
+
     pub fn get(&mut self, origin: &str, key: &str) -> Option<String> {
         self.ensure(origin);
         self.data.get(origin)?.get(key).cloned()
@@ -477,14 +639,23 @@ impl LocalStorage {
         if let Some(broker) = &self.broker {
             broker.local_set(origin, key, value);
         }
-        let m = self.data.entry(origin.to_string()).or_default();
-        match value {
-            Some(v) => {
-                m.insert(key.to_string(), v.to_string());
-            }
+        let old = match value {
+            Some(v) => self.data.entry(origin.to_string()).or_default().insert(key.to_string(), v.to_string()),
             None => {
-                m.remove(key);
+                let old = self.data.get_mut(origin).and_then(|area| area.remove(key));
+                // No empty areas stay behind.
+                if self.data.get(origin).is_some_and(HashMap::is_empty) {
+                    self.data.remove(origin);
+                }
+                old
             }
+        };
+        if let Some((_, units)) = self.measured.as_mut().filter(|(of, _)| of == origin) {
+            let count = |v: &str| storage_units(key) + storage_units(v);
+            *units = *units + value.map_or(0, count) - old.as_deref().map_or(0, count);
+        }
+        if let Some(budget) = &mut self.budget {
+            budget.change(old.map_or(0, |old| session_cost(key, &old)), value.map_or(0, |v| session_cost(key, v)));
         }
         self.dirty = true;
     }
@@ -501,11 +672,24 @@ impl LocalStorage {
         })
     }
 
+    /// The units in `origin`'s area as it is here.
+    fn units(&mut self, origin: &str) -> usize {
+        if let Some((_, units)) = self.measured.as_ref().filter(|(of, _)| of == origin) {
+            return *units;
+        }
+        let units = self.data.get(origin).map_or(0, |area| area.iter().map(|(key, value)| storage_units(key) + storage_units(value)).sum());
+        self.measured = Some((origin.to_string(), units));
+        units
+    }
+
     /// Whether setting `key` to `value` would take the origin's area past
     /// [`STORAGE_QUOTA`].
     pub fn exceeds_quota(&mut self, origin: &str, key: &str, value: &str) -> bool {
         self.ensure(origin);
-        storage_exceeds(self.data.get(origin), key, value)
+        let added = storage_units(key) + storage_units(value);
+        let old = self.data.get(origin).and_then(|area| area.get(key)).map_or(0, |old| storage_units(key) + storage_units(old));
+        self.units(origin) - old + added > STORAGE_QUOTA
+            || (self.budget.is_some() || self.broker.is_some()) && self.over_session_limit(origin, key, session_cost(key, value))
     }
 
     pub fn clear_origin(&mut self, origin: &str) {
@@ -513,7 +697,11 @@ impl LocalStorage {
             broker.local_clear(origin);
             self.loaded.insert(origin.to_string());
         }
-        self.data.remove(origin);
+        let removed = self.data.remove(origin);
+        self.measured = None;
+        if let (Some(budget), Some(area)) = (&mut self.budget, removed) {
+            budget.change(area.iter().map(|(key, value)| session_cost(key, value)).sum(), 0);
+        }
         self.dirty = true;
     }
 
@@ -532,7 +720,162 @@ impl LocalStorage {
             }
         }
         self.data.clear();
+        self.measured = None;
+        if let Some(budget) = &mut self.budget {
+            budget.change(budget.used, 0);
+        }
         self.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod session_store_tests {
+    use super::*;
+
+    #[test]
+    fn all_session_stores_together_have_a_limit() {
+        let total = std::sync::Arc::new(SessionTotal::default());
+        let mut one = LocalStorage::session(total.clone());
+        let mut two = LocalStorage::session(total.clone());
+        // As if other tabs held all but 100 units.
+        total.used.store(SESSION_TOTAL_QUOTA - 100, std::sync::atomic::Ordering::Relaxed);
+        assert!(!one.exceeds_quota("o", "k", "v"));
+        one.set("o", "k", Some(&"v".repeat(60)));
+        assert!(two.exceeds_quota("o", "k", "v"), "the other store sees what the first took");
+        assert!(!one.exceeds_quota("o", "k", "shorter"), "replacing with less always fits");
+        drop(one);
+        assert!(!two.exceeds_quota("o", "k", "v"), "a closed tab gives its share back");
+    }
+
+    /// Writers that use all the room they are given, in turn and to the last
+    /// unit, are never refused, and none gets past a limit.
+    #[test]
+    fn room_given_to_one_writer_is_not_given_to_another() {
+        let total = std::sync::Arc::new(SessionTotal::default());
+        for free in [100, 5000, 3 * SESSION_ROOM] {
+            let mut stores: Vec<_> = (0..20).map(|_| LocalStorage::session(total.clone())).collect();
+            // As if other tabs held the rest; these 20 want far more than is left.
+            total.used.store(SESSION_TOTAL_QUOTA - free, std::sync::atomic::Ordering::Relaxed);
+            let mut wrote = 0;
+            for round in 0..60 {
+                // Two writers in each store; all ask before anyone writes.
+                let rooms: Vec<_> = (0..40).map(|i| stores[i / 2].session_room((1, i as u64, 1), "o", 40)).collect();
+                for (i, room) in rooms.into_iter().enumerate() {
+                    let Some(room) = room else { continue };
+                    let key = format!("{round:02}{i:02}");
+                    let value = "v".repeat(room - SESSION_ENTRY_COST - key.len());
+                    assert!(stores[i / 2].session_set((1, i as u64, 1), "o", &key, &value), "{free}: {round} {i} {room}");
+                    wrote += room;
+                }
+            }
+            assert!(wrote <= free && wrote + 40 > free, "{wrote} of {free}");
+            drop(stores);
+            total.grants.lock().unwrap().clear();
+            total.used.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Neither windows opened with an opener nor duplicated tabs take what is
+    /// left past the limit, nor the room a writer was given.
+    #[test]
+    fn a_copy_that_does_not_fit_stays_empty() {
+        let total = std::sync::Arc::new(SessionTotal::default());
+        let used = || total.used.load(std::sync::atomic::Ordering::Relaxed);
+        let mut tab = LocalStorage::session(total.clone());
+        tab.set("a", "1", Some("v"));
+        tab.set("a", "2", Some("v"));
+        tab.set("b", "k", Some("v"));
+        let (area, all) = (2 * session_cost("k", "v"), 3 * session_cost("k", "v"));
+        let left = |free: usize| total.used.store(SESSION_TOTAL_QUOTA - free, std::sync::atomic::Ordering::Relaxed);
+        left(area);
+        let mut opened = tab.copy_origin("a");
+        assert_eq!((opened.keys("a").len(), used()), (2, SESSION_TOTAL_QUOTA));
+        assert!(tab.copy_origin("a").data.is_empty() && tab.copy_all().data.is_empty(), "full");
+        drop(opened);
+        left(area - 1);
+        assert!(tab.copy_origin("a").data.is_empty(), "all of an area or nothing");
+        left(all - 1);
+        let copy = tab.copy_all();
+        assert!(copy.data.values().map(HashMap::len).sum::<usize>() < 3 && used() <= SESSION_TOTAL_QUOTA);
+        drop(copy);
+        left(all);
+        assert_eq!(tab.copy_all().data.len(), 2);
+        tab.session_room((1, 1, 1), "a", all - area + 1).unwrap();
+        assert!(tab.copy_origin("a").data.is_empty(), "the rest is given away");
+        left(all);
+    }
+
+    #[test]
+    fn room_ends_at_each_limit_and_after_its_time() {
+        let total = std::sync::Arc::new(SessionTotal::default());
+        let mut store = LocalStorage::session(total.clone());
+        let (one, two) = ((1, 1, 1), (2, 1, 1));
+        assert_eq!(store.session_room(one, "o", 1), Some(5 * SESSION_ROOM / 8 + 4), "an eighth of the area");
+        let whole = STORAGE_QUOTA + SESSION_ENTRY_COST;
+        assert_eq!(store.session_room(one, "o", whole), Some(whole), "its own room is not in the way");
+        assert_eq!(store.session_room(one, "o", whole + 1), None);
+        assert_eq!(store.session_room(one, "o", whole), Some(whole));
+        assert_eq!(store.session_room(two, "o", 33), None, "the area is given away");
+        assert!(store.session_room(two, "p", 33).is_some());
+        assert!(!store.session_set(two, "o", "k", &"v".repeat(STORAGE_QUOTA)), "the area's own limit");
+        assert!(store.session_set(two, "o", "k", "v"));
+        assert_eq!(total.grants.lock().unwrap().iter().find(|grant| grant.writer == one).unwrap().units, whole);
+        for grant in total.grants.lock().unwrap().iter_mut() {
+            grant.at = std::time::Instant::now().checked_sub(SESSION_ROOM_KEPT).unwrap();
+        }
+        assert!(store.session_room(two, "o", 33).is_some(), "too old to count");
+        total.used.store(SESSION_TOTAL_QUOTA, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(store.session_room(two, "o", 1), None);
+        total.used.store(0, std::sync::atomic::Ordering::Relaxed);
+        store.budget.as_mut().unwrap().used = SESSION_TAB_QUOTA;
+        assert_eq!(store.session_room(two, "o", 1), None);
+        store.budget.as_mut().unwrap().used = 0;
+    }
+
+    #[test]
+    fn the_area_quota_follows_every_change() {
+        let mut store = LocalStorage::default();
+        let half = "h".repeat(STORAGE_QUOTA / 2 - 1);
+        assert!(!store.exceeds_quota("a", "1", &half));
+        store.set("a", "1", Some(&half));
+        assert!(!store.exceeds_quota("a", "2", &half), "exactly full");
+        store.set("a", "2", Some(&half));
+        assert!(store.exceeds_quota("a", "3", ""), "one unit more");
+        assert!(!store.exceeds_quota("b", "3", &half), "another area");
+        assert!(store.exceeds_quota("a", "3", ""));
+        assert!(!store.exceeds_quota("a", "1", &half), "the same size again");
+        assert!(store.exceeds_quota("a", "1", &format!("{half}h")));
+        store.set("a", "1", Some("\u{20ac}"));
+        assert!(!store.exceeds_quota("a", "3", &half[2..]), "units, not bytes");
+        assert!(store.exceeds_quota("a", "3", &half[1..]));
+        store.set("a", "2", None);
+        store.set("a", "2", None);
+        assert!(!store.exceeds_quota("a", "3", &format!("{half}{}", &half[..half.len() - 1])));
+        assert!(store.exceeds_quota("a", "3", &format!("{half}{half}")));
+        store.clear_origin("a");
+        assert!(!store.exceeds_quota("a", "3", &format!("{half}{half}h")));
+        store.set("a", "3", Some(&half));
+        store.clear_all();
+        assert!(!store.exceeds_quota("a", "3", &format!("{half}{half}h")));
+        assert!(store.exceeds_quota("a", "3", &format!("{half}{half}hh")));
+    }
+
+    #[test]
+    fn emptied_and_copied_areas_keep_the_count() {
+        let total = std::sync::Arc::new(SessionTotal::default());
+        let used = || total.used.load(std::sync::atomic::Ordering::Relaxed);
+        let mut store = LocalStorage::session(total.clone());
+        store.set("a", "k", Some("vv"));
+        store.set("b", "k", Some("v"));
+        store.set("c", "gone", None);
+        let both = used();
+        let copy = store.copy_all();
+        assert_eq!(used(), 2 * both);
+        drop(copy);
+        store.set("a", "k", None);
+        store.clear_origin("b");
+        assert_eq!(used(), 0);
+        assert!(store.data.is_empty(), "no empty maps stay");
     }
 }
 
@@ -1590,11 +1933,15 @@ impl HostEnv for EngineEnv<'_> {
         }
     }
     fn navigate(&mut self, url: Url, replace: bool) {
+        self.navigate_link(url, replace, None);
+    }
+    fn navigate_link(&mut self, url: Url, replace: bool, policy: Option<ReferrerPolicy>) {
         if self.page.refuses_local(&url) {
             return;
         }
+        let policy = policy.unwrap_or(self.page.referrer_policy);
         self.page.script.pending_navigation = Some(PendingNavigation {
-            request: Request::get(url).with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(self.page.referrer_policy).with_user_activation(self.page.user_activation_active()),
+            request: Request::get(url).with_referer(self.page.navigation_source_url()).from_client(self.page.client()).with_referrer_policy(policy).with_user_activation(self.page.user_activation_active()),
             replace,
             reload_srcdoc: false,
         });
@@ -1613,6 +1960,7 @@ impl HostEnv for EngineEnv<'_> {
             return;
         }
         self.engine.frames.borrow_mut().history_url_changed(self.page.frame_id, url);
+        self.page.script.history_url = Some(url.to_string());
         let current = &self.page.url;
         if current.is_http() {
             if let Some(base) = Url::parse(url).filter(|base| {
@@ -1642,6 +1990,7 @@ impl HostEnv for EngineEnv<'_> {
             page.base_url = url.clone();
         }
         page.doc.url = Some(href.clone());
+        page.script.history_url = Some(href.clone());
         if url.is_http() {
             page.frames.set_lazy_history_base(url.clone());
         }
@@ -1666,11 +2015,7 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
         let origin = crate::frames::storage_origin(self.page)?;
-        if local {
-            self.engine.local_storage.lock().unwrap().get(&origin, key)
-        } else {
-            self.session_area(origin).get(key).cloned()
-        }
+        self.storage_area(local).lock().unwrap().get(&origin, key)
     }
 
     fn local_storage_estimate(&mut self, origin: &str) -> (usize, usize) {
@@ -1683,28 +2028,12 @@ impl HostEnv for EngineEnv<'_> {
         if old.as_deref() == value {
             return;
         }
-        if local {
-            self.engine.local_storage.lock().unwrap().set(&origin, key, value);
-        } else {
-            let area = self.session_area(origin);
-            match value {
-                Some(v) => {
-                    area.insert(key.to_string(), v.to_string());
-                }
-                None => {
-                    area.remove(key);
-                }
-            }
-        }
+        self.storage_area(local).lock().unwrap().set(&origin, key, value);
         self.notify_storage(local, Some(key.to_string()), old, value.map(str::to_string));
     }
     fn storage_exceeds_quota(&mut self, local: bool, key: &str, value: &str) -> bool {
         let Some(origin) = crate::frames::storage_origin(self.page) else { return false };
-        if local {
-            self.engine.local_storage.lock().unwrap().exceeds_quota(&origin, key, value)
-        } else {
-            storage_exceeds(Some(self.session_area(origin)), key, value)
-        }
+        self.storage_area(local).lock().unwrap().exceeds_quota(&origin, key, value)
     }
     fn storage_clear(&mut self, local: bool) {
         let keys = self.storage_keys(local);
@@ -1712,23 +2041,21 @@ impl HostEnv for EngineEnv<'_> {
             return;
         }
         let Some(origin) = crate::frames::storage_origin(self.page) else { return };
+        let area = self.storage_area(local);
+        let mut store = area.lock().unwrap();
         if local {
-            let mut store = self.engine.local_storage.lock().unwrap();
             for k in &keys {
                 store.set(&origin, k, None);
             }
         } else {
-            self.session_area(origin).clear();
+            store.clear_origin(&origin);
         }
+        drop(store);
         self.notify_storage(local, None, None, None);
     }
     fn storage_keys(&mut self, local: bool) -> Vec<String> {
         let Some(origin) = crate::frames::storage_origin(self.page) else { return Vec::new() };
-        if local {
-            self.engine.local_storage.lock().unwrap().keys(&origin)
-        } else {
-            self.session_area(origin).keys().cloned().collect()
-        }
+        self.storage_area(local).lock().unwrap().keys(&origin)
     }
     fn log(&mut self, level: &str, msg: &str) {
         if self.engine.console_to_stderr {
@@ -1880,7 +2207,7 @@ impl HostEnv for EngineEnv<'_> {
         }
         self.engine.frames.borrow().url(id)
     }
-    fn navigate_frame(&mut self, id: u64, url: &str) {
+    fn navigate_frame(&mut self, id: u64, url: &str, link_policy: Option<ReferrerPolicy>) {
         if self.engine.is_remote_ancestor(id) { return; }
         // A sandbox without allow-top-navigation cannot navigate the top-level page.
         if self.page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_TOP_NAVIGATION != 0
@@ -1890,17 +2217,17 @@ impl HostEnv for EngineEnv<'_> {
                 return;
             }
             if id == self.page.frame_id {
-                self.navigate(u, false);
+                self.navigate_link(u, false, link_policy);
             } else if self.engine.frames.borrow().is_aux(id) {
-                let policy = self.page.referrer_policy;
-                let referrer = Some(self.page.location_url());
+                let policy = link_policy.unwrap_or(self.page.referrer_policy);
+                let referrer = Some(self.page.navigation_source_url());
                 self.navigate_aux(id, u, referrer, policy);
             } else {
                 let navigation = if u.scheme == "javascript" {
                     FrameNavigation::Navigate(u)
                 } else {
                     let request = Request::get(u).with_referer(self.page.navigation_source_url()).from_client(self.page.client())
-                        .with_referrer_policy(self.page.referrer_policy).with_user_activation(self.page.user_activation_active());
+                        .with_referrer_policy(link_policy.unwrap_or(self.page.referrer_policy)).with_user_activation(self.page.user_activation_active());
                     FrameNavigation::Load(Box::new(request))
                 };
                 self.queue_frame_navigation(id, navigation);
@@ -2056,7 +2383,7 @@ impl HostEnv for EngineEnv<'_> {
         let opener = (!request.noopener).then_some(self.page.frame_id);
         let id = self.engine.create_aux_frame(self.page, &name, opener, &request.geometry)?;
         if let Some(url) = request.url {
-            let (referrer, policy) = if request.noreferrer { (None, ReferrerPolicy::NoReferrer) } else { (Some(self.page.location_url()), self.page.referrer_policy) };
+            let (referrer, policy) = if request.noreferrer { (None, ReferrerPolicy::NoReferrer) } else { (Some(self.page.navigation_source_url()), request.referrer_policy.unwrap_or(self.page.referrer_policy)) };
             self.navigate_aux(id, url, referrer, policy);
         }
         Some(id)
@@ -2395,17 +2722,9 @@ impl HostEnv for EngineEnv<'_> {
 }
 
 impl EngineEnv<'_> {
-    /// This document's session storage area: its top-level browsing
-    /// context's, for its origin.
-    fn session_area(&mut self, origin: String) -> &mut HashMap<String, String> {
-        let top: &mut Page = match crate::frames::ancestors().last() {
-            // SAFETY: ancestor pages stay live while their child's script
-            // runs (see `frames::ancestor_page`); the borrow ends with this
-            // host call.
-            Some(&p) => unsafe { &mut *p },
-            None => &mut *self.page,
-        };
-        top.script.session_storage.entry(origin).or_default()
+    /// The `localStorage` or `sessionStorage` areas, per origin.
+    fn storage_area(&self, local: bool) -> std::sync::Arc<std::sync::Mutex<LocalStorage>> {
+        if local { self.engine.local_storage.clone() } else { self.engine.session_storage_of(self.page.frame_id) }
     }
 
     /// Queue `storage` events for the other same-origin documents of this
@@ -3232,7 +3551,7 @@ impl Engine {
         // yet. Keep the events queued until they have, or a loader waiting
         // for stylesheet load events (a capture listener on the document,
         // or listeners added by a deferred script) never starts.
-        if self.scripting && !page.scripts.is_empty() && !page.script.scripts_ran {
+        if self.scripting && page.holds_link_events() {
             return ScriptOutcome::default();
         }
         // Content Security Policy violations of styles first: the report
@@ -3663,6 +3982,9 @@ impl Engine {
     }
 }
 
+/// How often (ms) a page whose link events wait for its scripts is ticked.
+const HELD_LINK_EVENTS_POLL_MS: f64 = 10.0;
+
 impl Page {
     fn has_load_delaying_resource(&self) -> bool {
         self.script.async_scripts.is_some() || self.has_load_delaying_frame() || self.has_load_delaying_image()
@@ -3711,7 +4033,21 @@ impl Page {
         Initiator::Opaque(creator.filter(Url::is_http))
     }
 
-    pub(crate) fn navigation_source_url(&self) -> Url {
+    /// The address a request of this document gives as its referrer. A web
+    /// document's is its current one, so what `history` took out of the
+    /// address is not sent.
+    pub fn navigation_source_url(&self) -> Url {
+        if self.url.is_http() {
+            // The host cannot be asked while the document's scripts run.
+            let current = self.script.host.as_ref().and_then(|h| h.location_override())
+                .or_else(|| self.script.history_url.clone())
+                .and_then(|u| Url::parse(&u))
+                .filter(|u| rabbithole_script::can_rewrite_url(&self.url, u))
+                .unwrap_or_else(|| self.url.clone());
+            // `client()` takes the origin from this address.
+            debug_assert_eq!(current.origin(), self.url.origin(), "history cannot change the origin");
+            return current;
+        }
         match &self.srcdoc {
             Some(srcdoc) if !self.url.is_http() && srcdoc.fallback_base.is_http() => srcdoc.fallback_base.clone(),
             _ => self.url.clone(),
@@ -3807,6 +4143,13 @@ impl Page {
         }
     }
 
+    /// Whether queued `<link>` `load` / `error` events (and the reports of
+    /// refused styles before them) wait for the load-time scripts to start
+    /// (see `Engine::fire_link_events`).
+    fn holds_link_events(&self) -> bool {
+        !self.scripts.is_empty() && !self.script.scripts_ran
+    }
+
     pub fn next_script_due(&self) -> Option<f64> {
         self.push_geometry_stamp();
         let scripts = self.script.host.as_ref().and_then(|h| h.next_due()).map(|due| {
@@ -3825,7 +4168,17 @@ impl Page {
         if !self.scroll_animations.is_empty() {
             due = Some(due.map_or(self.scroll_animation_due, |d| d.min(self.scroll_animation_due)));
         }
-        if !self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some()) || self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
+        if !self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some()) {
+            // While they are held there is nothing to do for them until the
+            // scripts start, which wakes the page: it looks now and then
+            // instead of at once, again and again.
+            let at = match self.image_state.clock.filter(|_| self.holds_link_events()) {
+                Some(origin) => origin.elapsed().as_secs_f64() * 1000.0 + HELD_LINK_EVENTS_POLL_MS,
+                None => 0.0,
+            };
+            due = Some(due.map_or(at, |d| d.min(at)));
+        }
+        if self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
             || self.script.focus_fixup_pending.is_some() || self.autofocus_due() {
             due = Some(0.0);
         }

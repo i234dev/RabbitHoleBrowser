@@ -591,6 +591,7 @@ struct Request {
     host: String,
     cookies: Vec<String>,
     range: Option<String>,
+    referer: Option<String>,
 }
 
 // A synthetic response gate. Waiting for the actual request avoids using
@@ -615,7 +616,7 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     let Some(start) = lines.next().transpose()? else { return Ok(()) };
     let path = start.split_whitespace().nth(1).unwrap_or("");
     let method = start.split_whitespace().next().unwrap_or("").into();
-    let mut record = Request { method, path: path.into(), host: String::new(), cookies: Vec::new(), range: None };
+    let mut record = Request { method, path: path.into(), host: String::new(), cookies: Vec::new(), range: None, referer: None };
     let mut length: u64 = 0;
     for line in lines {
         let line = line?;
@@ -627,6 +628,8 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             length = value.trim().parse().unwrap_or(0);
         } else if name.eq_ignore_ascii_case("cookie") {
             record.cookies.extend(value.split(';').map(|s| s.trim().to_owned()));
+        } else if name.eq_ignore_ascii_case("referer") {
+            record.referer = Some(value.trim().to_owned());
         } else if name.eq_ignore_ascii_case("range") {
             record.range = Some(value.trim().to_owned());
         }
@@ -653,6 +656,26 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     let mut headers = "";
     let mut content_type = "Content-Type: text/html\r\n";
     let body = match path {
+        "/ref-owner" => REFERRER_OWNER.replace("$B", &format!("http://localhost:{port}")),
+        "/ref-tab-owner" => format!(r#"<!doctype html><body style="margin:0">
+            <iframe src="http://localhost:{port}/ref-tabframe" style="position:absolute;left:0;top:0;width:400px;height:300px;border:0"></iframe>"#),
+        "/ref-tabframe" => format!(r#"<!doctype html><body style="margin:0">
+            <a target=_blank href="http://localhost:{port}/ref-tab-1" style="display:block;height:30px">no policy</a>
+            <a target=_blank href="http://localhost:{port}/ref-tab-2" rel=noreferrer style="display:block;height:30px">noreferrer</a>
+            <script>history.pushState(null, '', '/ref-tabframe-pushed')</script>"#),
+        p if p.starts_with("/ref-top?") => {
+            let kind = &p[9..];
+            let rel = if kind.ends_with("noref") { "rel=noreferrer" } else { "" };
+            format!(r#"<!doctype html><body style="margin:0"><a href="/ref-top-hit-{kind}" {rel} style="display:block;height:30px">go</a>
+                <form action="/ref-top-hit-{kind}" method=post {rel} style="margin:0"><button style="display:block;height:30px;width:200px">send</button></form>
+                <script>history.pushState(null, '', '/ref-top-pushed?{kind}')</script>"#)
+        }
+        p if p.starts_with("/ref-top-hit-") => "<!doctype html><p>hit".into(),
+        "/ref-blank" => "<!doctype html><p>blank".into(),
+        p if p.starts_with("/ref-self?") => format!(r#"<!doctype html><a id=a href="http://127.0.0.1:{port}/ref-hit-{n}" {attr}>x</a>
+            <script>history.pushState(null, '', '/ref-self-pushed?{n}'); a.click()</script>"#,
+            n = &p[10..], attr = if p.ends_with('7') { "referrerpolicy=unsafe-url" } else { "rel=noreferrer" }),
+        p if p.starts_with("/ref-hit-") => "<!doctype html><script>top.postMessage(location.pathname, '*')</script>".into(),
         "/random-owner" => format!("{RANDOM_PROBE}{RANDOM_OWNER}"),
         "/timing-owner" => format!(r#"<!doctype html>{TIMING_REPORT}<script>
             addEventListener('message', e => {{ window.child = e.data; }});
@@ -983,6 +1006,20 @@ fn policy_route(path: &str) -> Option<(&'static str, String)> {
     }
 }
 
+/// Tells the server when this page stood still for nearly as long as a
+/// click's activation or the browser's wait for an owner lasts (both 5 s).
+const STALL_PROBE: &str = r#"<script>
+var beat = performance.now();
+setInterval(() => {
+    var now = performance.now();
+    if (now - beat > 4000) fetch('/fs-stalled-' + Math.round(now - beat)).catch(() => {});
+    beat = now;
+}, 100);
+</script>"#;
+
+/// The pauses the pages of the fullscreen test reported, in milliseconds.
+static STALLS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
 /// A framed player: a click asks for fullscreen. Tells the top whether it is
 /// fullscreen, how wide it is, and when it is refused.
 const PLAYER: &str = r#"<!doctype html><body style="margin:0"><button style="display:block;width:300px;height:150px">play</button><script>
@@ -1004,12 +1041,17 @@ window.full = () => document.fullscreenElement ? document.fullscreenElement.id :
 </script><body>"#;
 
 fn fullscreen_route(path: &str) -> Option<String> {
-    Some(match path.strip_prefix("/fs-")? {
+    let page = path.strip_prefix("/fs-")?;
+    if let Some(pause) = page.strip_prefix("stalled-") {
+        STALLS.lock().unwrap().push(pause.parse().ok()?);
+        return Some(String::new());
+    }
+    Some(match page {
         "owner" => format!(r#"{PLAYER_OWNER}<iframe id="granted" allow="autoplay; fullscreen" allowfullscreen src="$B/fs-granted"></iframe>
-            <iframe id="denied" src="$B/fs-denied"></iframe>"#),
-        "nested" => format!(r#"{PLAYER_OWNER}<iframe id="mid" allowfullscreen src="$B/fs-mid"></iframe>"#),
+            <iframe id="denied" src="$B/fs-denied"></iframe>{STALL_PROBE}"#),
+        "nested" => format!(r#"{PLAYER_OWNER}<iframe id="mid" allowfullscreen src="$B/fs-mid"></iframe>{STALL_PROBE}"#),
         "mid" => r#"<!doctype html><body style="margin:0"><iframe allowfullscreen style="border:0;width:300px;height:150px" src="$C/fs-leaf"></iframe>"#.into(),
-        _ => PLAYER.into(),
+        _ => format!("{PLAYER}{STALL_PROBE}"),
     })
 }
 
@@ -1794,6 +1836,127 @@ fn desktop_local_named_frame_peers_exchange_messages_and_a_port() {
     check_named_frame_peers("0");
 }
 
+// Links with their own referrer policy, and `location`, navigating frames
+// of another site after `pushState`; the last two frames follow a link of
+// their own.
+const REFERRER_OWNER: &str = r#"<!doctype html>
+<iframe name=f1 src="$B/ref-blank"></iframe><iframe name=f2 src="$B/ref-blank"></iframe>
+<iframe name=f3 src="$B/ref-blank"></iframe><iframe name=f4 src="$B/ref-blank"></iframe>
+<iframe name=f5 src="$B/ref-blank"></iframe><iframe name=f6 src="$B/ref-blank"></iframe>
+<iframe id=s7></iframe><iframe id=s8></iframe>
+<iframe name=f9 src="$B/ref-blank"></iframe><iframe name=f10 src="$B/ref-blank"></iframe>
+<a id=a9 target=f9 href="$B/ref-hit-9" referrerpolicy=same-origin>9</a>
+<a id=a10 target=f10 href="$B/ref-hit-10" referrerpolicy=strict-origin-when-cross-origin>10</a>
+<a id=a1 target=f1 href="$B/ref-hit-1">1</a>
+<a id=a2 target=f2 href="$B/ref-hit-2" referrerpolicy=unsafe-url>2</a>
+<a id=a3 target=f3 href="$B/ref-hit-3" referrerpolicy=no-referrer>3</a>
+<a id=a4 target=f4 href="/ref-hit-4" referrerpolicy=origin>4</a>
+<a id=a5 target=f5 href="/ref-hit-5">5</a>
+<script>
+const hits = new Set();
+addEventListener('message', e => { hits.add(e.data); window.hits = hits.size; });
+onload = () => {
+    history.pushState(null, '', '/ref-pushed?t=1');
+    for (const a of [a1, a2, a3, a4, a5, a9, a10]) a.click();
+    frames['f6'].location = location.origin + '/ref-hit-6';
+    s7.src = '$B/ref-self?7';
+    s8.src = '$B/ref-self?8';
+};
+</script>"#;
+
+fn check_frame_referrers(multiprocess: &str) {
+    let (report, port, requests) = loopback(|port| inspect_browser_with(multiprocess, 12, |cmd, dir| {
+        let script = dir.join("script");
+        fs::write(&script, sites("open $A/ref-owner\nwait-load 20\nwait-eval window.hits===10 true\n", port)).unwrap();
+        cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+    }, |_| {}));
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    let (a, b) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
+    let current = format!("{a}/ref-pushed?t=1");
+    // For a frame of another process the browser fills in the origin only:
+    // less than `unsafe-url` allows.
+    let isolated = multiprocess == "1";
+    let unsafe_url = |full: String, origin: &str| if isolated { format!("{origin}/") } else { full };
+    let expected = [
+        Some(format!("{a}/")), Some(unsafe_url(current.clone(), &a)), None, Some(format!("{a}/")), Some(current.clone()), Some(current.clone()),
+        Some(unsafe_url(format!("{b}/ref-self-pushed?7"), &b)), None,
+        // To another site: nothing for `same-origin`, the origin for the
+        // default policy written out.
+        None, Some(format!("{a}/")),
+    ];
+    let sent: Vec<_> = (1..=10).map(|n| {
+        let path = format!("/ref-hit-{n}");
+        requests.iter().find(|r| r.path == path).and_then(|r| r.referer.clone())
+    }).collect();
+    assert_eq!(sent, expected, "{report}");
+}
+
+// The top page's own link, `location` and form after `pushState`.
+fn check_top_page_referrers(multiprocess: &str) {
+    const KINDS: [(&str, &str); 5] = [
+        ("link", "click 20 15"),
+        ("link-noref", "click 20 15"),
+        ("location", "eval location = '/ref-top-hit-location'; true"),
+        ("form", "click 20 45"),
+        ("form-noref", "click 20 45"),
+    ];
+    let (report, port, requests) = loopback(|port| inspect_browser_with(multiprocess, 12, |cmd, dir| {
+        let script = dir.join("script");
+        let steps: String = KINDS.iter().map(|(kind, act)| format!("open $A/ref-top?{kind}\nwait-load 20\nwait 1\n{act}\nwait 2\nexpect-url /ref-top-hit-{kind}\n")).collect();
+        fs::write(&script, sites(&steps, port)).unwrap();
+        cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+    }, |_| {}));
+    for (kind, _) in KINDS {
+        let sent = requests.iter().find(|r| r.path == format!("/ref-top-hit-{kind}")).map(|r| r.referer.clone());
+        let expected = (!kind.ends_with("noref")).then(|| format!("http://127.0.0.1:{port}/ref-top-pushed?{kind}"));
+        assert_eq!(sent, Some(expected), "{kind}\n{report}");
+    }
+}
+
+#[test]
+fn desktop_isolated_page_navigations_keep_the_referrer_of_the_pushed_address() {
+    check_top_page_referrers("1");
+}
+
+#[test]
+fn desktop_local_page_navigations_keep_the_referrer_of_the_pushed_address() {
+    check_top_page_referrers("0");
+}
+
+// A tab a frame's link opens after the frame's `pushState`, with and without
+// `rel=noreferrer`.
+fn check_frame_tab_referrers(multiprocess: &str) {
+    let (report, port, requests) = loopback(|port| inspect_browser_with(multiprocess, 12, |cmd, dir| {
+        let script = dir.join("script");
+        let steps = "open $A/ref-tab-owner\nwait-load 20\nwait 2\nclick 20 15\nwait 2\nexpect-tabs 2\ntab 0\nwait 1\nclick 20 45\nwait 2\nexpect-tabs 3\n";
+        fs::write(&script, sites(steps, port)).unwrap();
+        cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+    }, |_| {}));
+    let sent: Vec<_> = ["/ref-tab-1", "/ref-tab-2"].iter()
+        .map(|path| requests.iter().find(|r| r.path == *path).map(|r| r.referer.clone())).collect();
+    assert_eq!(sent, [Some(Some(format!("http://localhost:{port}/ref-tabframe-pushed"))), Some(None)], "{report}");
+}
+
+#[test]
+fn desktop_remote_frame_tab_keeps_the_referrer_of_the_pushed_address() {
+    check_frame_tab_referrers("1");
+}
+
+#[test]
+fn desktop_local_frame_tab_keeps_the_referrer_of_the_pushed_address() {
+    check_frame_tab_referrers("0");
+}
+
+#[test]
+fn desktop_remote_frame_navigations_keep_the_referrer_policy() {
+    check_frame_referrers("1");
+}
+
+#[test]
+fn desktop_local_frame_navigations_keep_the_referrer_policy() {
+    check_frame_referrers("0");
+}
+
 fn check_ancestor_messages(multiprocess: &str) {
     let isolated = multiprocess == "1";
     loopback(|port| {
@@ -2484,5 +2647,16 @@ wait-eval window.seen['leaf.full'] true
 wait-eval Number(window.seen['leaf.width'])===innerWidth true
 eval document.exitFullscreen();true
 wait-eval window.seen['leaf.full'] false"#;
-    loopback_session(script, 12, |_| {});
+    // On a starved machine a renderer can stand still past those limits, and
+    // the request is then rightly refused or taken back. Only a session in
+    // which that happened is repeated, twice at most; any other failure counts.
+    for repeats_left in (0..3).rev() {
+        STALLS.lock().unwrap().clear();
+        let run = std::panic::catch_unwind(|| { loopback_session(script, 12, |_| {}); });
+        let Err(failure) = run else { return };
+        let stalls = STALLS.lock().unwrap().clone();
+        if repeats_left == 0 || stalls.is_empty() { std::panic::resume_unwind(failure); }
+        // Not eprintln!: the harness hides that when the test passes.
+        writeln!(std::io::stderr(), "fullscreen test: a page stood still for {stalls:?} ms, repeating the session").unwrap();
+    }
 }

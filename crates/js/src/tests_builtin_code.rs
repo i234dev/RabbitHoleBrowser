@@ -69,3 +69,16 @@ fn builtin_script_functions_print_as_native_code() {
     assert_eq!(run(&mut r, "String(new lib.Point(1, 2).norm)"), "function norm() { [native code] }");
     assert_eq!(run(&mut r, "function page(a) { return a; } String(page)"), "function page(a) { return a; }");
 }
+
+/// The function around a built-in file is compiled with the file; what it
+/// defines still compiles on its first call, and a page's script defers
+/// both.
+#[test]
+fn the_function_around_a_builtin_file_is_compiled_with_it() {
+    let program = crate::parser::parse_program(builtin(), false).unwrap();
+    let code = crate::compiler::compile_builtin_program(&program, "rabbithole:test-builtin.js", builtin()).unwrap();
+    assert!(code.functions[0].lazy.is_none());
+    assert!(!code.functions[0].functions.is_empty() && code.functions[0].functions.iter().any(|f| f.lazy.is_some()));
+    let code = crate::compiler::compile_program(&program, "page.js", builtin()).unwrap();
+    assert!(code.functions[0].lazy.is_some());
+}

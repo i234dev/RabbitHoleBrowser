@@ -381,6 +381,64 @@ fn srcdoc_and_sandboxed_documents_ask_with_their_own_origin() {
     }
 }
 
+/// Every way a document with an opaque origin loads a module: it runs when the
+/// response allows any origin or "null", and not without permission.
+#[test]
+fn opaque_documents_run_the_modules_they_may_read() {
+    let far = serve(|path, head| {
+        let name = path.split_once('?').map_or("", |(_, q)| q);
+        ("text/javascript", allow(path, head), format!("parent.postMessage('{name}', '*'); export const v = 1;"))
+    });
+    let base = far.origin.clone();
+    // The markup never says which permission it hopes for.
+    let modules = move |frame: &str| {
+        let mut out = String::new();
+        for allowed in ["star", "exact", "none"] {
+            let at = |kind: &str| format!("{base}/{kind}.js?{allowed}&{kind}&{frame}");
+            out.push_str(&format!("<script type=module src='{}'></script>", at("parsed")));
+            out.push_str(&format!("<script type=module crossorigin src='{}'></script>", at("anonymous")));
+            out.push_str(&format!("<script type=module crossorigin=use-credentials src='{}'></script>", at("credentials")));
+            out.push_str(&format!("<script type=module>import '{}';</script>", at("static")));
+            out.push_str(&format!("<script>import('{}').catch(() => 0);</script>", at("dynamic")));
+            out.push_str(&format!("<link rel=modulepreload href='{0}'><script type=module src='{0}'></script>", at("preloaded")));
+        }
+        out
+    };
+    let page_server = serve(move |path, _| match path {
+        "/header" => ("text/html", "Content-Security-Policy: sandbox allow-scripts\r\n".into(), format!("<!doctype html><body>{}", modules("header"))),
+        _ => ("text/html", String::new(), format!("<!doctype html><body><script>window.got = []; onmessage = e => got.push(e.data);</script>\
+            <iframe sandbox='allow-scripts' srcdoc=\"{}\"></iframe><iframe src='/header'></iframe>", modules("srcdoc"))),
+    });
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    let mut expected = Vec::new();
+    for frame in ["srcdoc", "header"] {
+        for kind in ["anonymous", "credentials", "dynamic", "parsed", "preloaded", "static"] {
+            expected.push(format!("exact&{kind}&{frame}"));
+            // "*" is no permission for a request with credentials.
+            if kind != "credentials" { expected.push(format!("star&{kind}&{frame}")); }
+        }
+    }
+    expected.sort();
+    wait(&engine, &mut page, &format!("got.length >= {}", expected.len()));
+    let end = Instant::now() + Duration::from_secs(20);
+    while far.seen.lock().unwrap().iter().map(|(path, _)| path).collect::<std::collections::HashSet<_>>().len() < 36 && Instant::now() < end {
+        engine.tick(&mut page);
+    }
+    // Time for anything that should not run to do so.
+    let end = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < end {
+        engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(eval(&engine, &mut page, "got.sort().join()"), expected.join(","));
+    let seen = far.seen.lock().unwrap();
+    assert_eq!(seen.iter().map(|(path, _)| path).collect::<std::collections::HashSet<_>>().len(), 36);
+    for (path, head) in seen.iter() {
+        assert!(head.contains("origin: null\r\n") && !head.contains("cookie:"), "{path}: {head}");
+    }
+}
+
 /// A classic script of another origin loaded without CORS tells the page only
 /// that it failed, whatever the page has put in the way.
 #[test]

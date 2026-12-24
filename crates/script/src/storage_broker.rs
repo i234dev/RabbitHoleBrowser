@@ -53,6 +53,12 @@ pub trait StorageBroker: Send + Sync {
     fn local_set(&self, origin: &str, key: &str, value: Option<&str>);
     /// Remove every entry of `origin`.
     fn local_clear(&self, origin: &str);
+    /// For a broker of `sessionStorage`: whether a write that adds `growth`
+    /// units would pass the browser's limits over all origins and tabs. The
+    /// caller goes on to write if not.
+    fn local_over_limit(&self, _origin: &str, _growth: usize) -> bool {
+        false
+    }
 
     /// Committed IndexedDB databases of `origin` as `(database name, snapshot
     /// bytes)` in the on-disk `.idb` format.

@@ -8,6 +8,34 @@ use rabbithole_style::ComputedStyle;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// A test's turn at the permission decisions, which the whole process shares:
+/// every test that makes a decision, or reads one that another test makes,
+/// holds it. Dropping it takes its decisions back, also when the test fails.
+pub(crate) struct PermissionTurn {
+    decided: Vec<&'static str>,
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+pub(crate) fn permission_turn() -> PermissionTurn {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    PermissionTurn { decided: Vec::new(), _turn: TURN.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+
+impl PermissionTurn {
+    pub(crate) fn decide(&mut self, name: &'static str, state: &str) {
+        crate::set_permission_override(name, state);
+        self.decided.push(name);
+    }
+}
+
+impl Drop for PermissionTurn {
+    fn drop(&mut self) {
+        for name in &self.decided {
+            crate::set_permission_override(name, "");
+        }
+    }
+}
+
 pub(crate) struct MockEnv {
     pub(crate) doc: Document,
     pub(crate) url: Url,

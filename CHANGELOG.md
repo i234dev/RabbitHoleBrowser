@@ -6,6 +6,99 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.81
+
+This is mainly a security release; updating is recommended.
+
+Origins: the browser process keeps its own record of the document in each
+tab and frame, and requests take their client, cookies, `Origin`, `Referer`
+and `Sec-Fetch-Site` from it instead of from what a page or its renderer
+reports. The pixels of images and videos of another origin stay unreadable
+in 2D canvas, WebGL and `ImageBitmap` unless their server allows it, and so
+do the rules of style sheets and the timing details of resources. Opaque and
+`file:` documents share no storage. Messages between documents, stored
+responses and `CryptoKey` objects use native records. Module scripts are
+fetched with CORS, errors of scripts of another origin are muted, and
+`integrity` is checked for scripts in markup too. The `sandbox` directive of
+a `Content-Security-Policy` response header applies to its document. A
+navigation follows the referrer policy of the link that started it and sends
+the current address of the document.
+
+Agents: the MCP server and the agent mode refuse loopback and private
+addresses and local files unless `--allow-local` or `--allow-file` is given.
+
+Web platform: `WebAssembly.Module` objects can be posted between documents
+and workers of one agent cluster. Links and `window.open()` in a frame of
+another site open a tab for a press on the frame. `sessionStorage` lasts for
+the life of its tab, across navigations and process changes, with limits per
+tab and overall; filling a storage area no longer takes quadratic time.
+A scroll that `overscroll-behavior` contains no longer moves the page, and an
+iframe loads again when its `src` is set to the same address.
+
+CSS: multi-column fragmentation, vertical writing modes, `initial-letter`
+beside floats, anchor positioning with pseudo-elements, nested view
+transition groups, and `getAnimations()` with pseudo-elements.
+On the official CSS tests, measured against the published 0.2.80 on the same
+machine, the named assertions passing rose from 95.56 % to 95.85 % and the
+CSS visual reftests from 83.44 % to 84.06 %
+([record](docs/benchmarks/wpt-css-2026-12-24-v0.2.81.md)).
+
+Performance: the built-in scripts of a page are compiled from their first
+parse, style sheets without imports are read once, and threads that load side
+by side no longer wait for one memory counter. On an Apple M5 the median time
+to the load event fell on all four local test pages against 0.2.80, for
+example from 54.9 to 45.0 ms for a nearly empty page, from 63.2 to 54.3 ms
+with 150 subresources and from 146.3 to 139.7 ms with 20 frames
+([record](docs/benchmarks/page-load-2026-12-24-v0.2.81.md)). Canvas memory has
+a budget, and `createImageBitmap()` of a large source is much faster.
+
+Fixes: pages that lost all their scripts, pages left blank while a style
+sheet loaded, half-pixel differences in repainted tiles, the alternative text
+of image buttons, and the wording of the bar after an unexpected exit. On pages
+with many layers, a fixed bar that changes while the page is scrolled is shown
+with its new content.
+Android no longer lists private windows, which it cannot open.
+
+### Changes to be aware of
+
+- Images, video posters, masks and scripts requested with CORS and refused by
+  their server are not shown or run. Two `Access-Control-Allow-Origin`
+  headers count as a refusal.
+- With site isolation, a frame whose response sandboxes it into an opaque
+  origin shows "Opaque frame blocked".
+- `localStorage` of `file:` pages starts empty, and such pages cannot read
+  back the pixels of local images.
+- Errors of scripts of another origin read "Script error.", and detailed
+  Resource Timing values need a valid `Timing-Allow-Origin`. `link.sheet` is
+  null until the sheet has loaded.
+- `pushState()` to an address the document may not take, and storage in opaque
+  documents, throw `SecurityError`.
+- `sessionStorage` belongs to one tab; new and restored tabs start empty.
+- A worker script may not redirect to another origin.
+- `structuredClone()` and `postMessage()` throw `DataCloneError` for promises,
+  weak maps, host objects and `SharedArrayBuffer`. `Cache.put()` rejects
+  bodies over 16 MiB.
+
+### Known limits
+
+- On a Galaxy S8 a nearly empty page uses 2.6 MB more memory than in 0.2.80
+  (200.8 MB against 198.1 MB for all processes, mean of five runs).
+- With site isolation, a frame of another site that is larger than the window
+  and covers more than 3 million device pixels stays empty.
+- `BroadcastChannel` does not reach other documents.
+- A click on a link whose target names a frame navigates the whole page.
+- A frame whose sandbox would have to pass to a new tab opens none when it is
+  in another process.
+- The `load` or `error` event of an image can be delivered before an
+  earlier external script has run, so a handler set there misses it.
+- `importScripts()` in a worker loads a script of another origin only when its
+  server allows it with CORS. For a `data:` worker every server is another
+  origin, now also in headless and agent mode.
+- A canvas drawn outside the document and inserted in a later task stays
+  blank until it is drawn again.
+- The limits listed for 0.2.80 that concern service workers, CSS 2 counters
+  and the Galaxy S8 repaint still apply.
+
 ## 0.2.80
 
 CSS: view transitions now build and paint their pseudo-element tree

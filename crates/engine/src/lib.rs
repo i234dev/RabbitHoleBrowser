@@ -79,7 +79,7 @@ pub use rabbithole_script::js::heap::{defer_teardown, take_teardown_stats, teard
 pub use images::{choose_candidate, eval_sizes, media_matches, parse_srcset, select_image, ImageChoice, ImageInfo, SrcCandidate};
 pub use rabbithole_script::{IdbChange, IdbChangeReply, IdbStoreUpdate, StorageBroker};
 pub use storage_broker::FileStorageBroker;
-pub use scripting::{Dialog, DialogPolicy, LocalStorage, PendingNavigation, ScriptOutcome, ScriptState};
+pub use scripting::{Dialog, DialogPolicy, LocalStorage, PendingNavigation, ScriptOutcome, ScriptState, SessionTotal, SessionWriter, SESSION_TAB_QUOTA};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -201,6 +201,13 @@ fn sheet_requests(text: &str, base: &Url) -> SheetRequests {
         }
     }
     requests
+}
+
+/// Whether `text` can hold an `@import`: an `@` followed by the first letter
+/// of the name or by an escape. Cheaper than [`sheet_requests`], and never
+/// false for a text in which that finds an import.
+fn may_import(text: &str) -> bool {
+    text.as_bytes().windows(2).any(|w| w[0] == b'@' && matches!(w[1], b'i' | b'I' | b'\\'))
 }
 
 impl CssSheet {
@@ -529,6 +536,9 @@ pub struct ScriptSource {
     /// An external script whose fetch failed (network error or HTTP
     /// error status): it does not run and gets an `error` event.
     pub failed: bool,
+    /// An external script's `integrity` attribute, as the element had it
+    /// when the script was planned.
+    pub integrity: Option<String>,
 }
 
 impl ScriptSource {
@@ -539,10 +549,19 @@ impl ScriptSource {
         }
     }
 
-    fn finish_fetch(&mut self, result: &Result<Response, FetchError>) {
+    /// Take the fetched script of a document of origin `origin`.
+    fn finish_fetch(&mut self, result: &Result<Response, FetchError>, origin: &str) {
         self.fetched = true;
+        let refused = match (&self.integrity, result) {
+            (Some(metadata), Ok(resp)) => resp.status < 400 && !rabbithole_script::script_integrity_allows(metadata, self.cors.is_some(), origin, resp),
+            _ => false,
+        };
         self.opaque = result.as_ref().is_ok_and(|resp| resp.opaque);
         match result {
+            _ if refused => {
+                self.source.clear();
+                self.failed = true;
+            }
             Ok(resp) if resp.status < 400 && !self.is_module => {
                 self.source = rabbithole_net::decode_script(&resp.body, resp.charset.as_deref(), self.script_encoding);
             }
@@ -707,6 +726,11 @@ impl Loader {
             queue.noted.insert(key.clone(), (Arc::downgrade(sheet), hidden));
             hidden
         };
+        // Of a sheet the document may read, only the imports matter: a large
+        // sheet without any is not read through a second time.
+        if !hidden && !may_import(&sheet.text) {
+            return true;
+        }
         let requests = sheet.requests.get_or_init(|| sheet_requests(&sheet.text, url));
         if hidden {
             timings.lock().unwrap().unreadable.extend(requests.named.iter().map(|u| u.without_fragment().to_string()));
@@ -735,7 +759,7 @@ impl Loader {
     /// text imports.
     fn note_inline_imports(&self, text: &str, base: &Url) {
         let Some(timings) = &self.timings else { return };
-        if !text.contains('@') {
+        if !may_import(text) {
             return;
         }
         let key = hash_of(&(text, base.to_string()));
@@ -790,11 +814,7 @@ pub(crate) fn page_files(local: bool) -> LocalFiles {
 /// with a known hash needs a response the document may read (same origin, or
 /// one that passed CORS) whose body matches.
 fn sri_allows(metadata: &str, readable: bool, body: &[u8]) -> bool {
-    let known = metadata.split_ascii_whitespace().any(|item| {
-        let alg = item.split('-').next().unwrap_or("");
-        ["sha256", "sha384", "sha512"].iter().any(|a| alg.eq_ignore_ascii_case(a))
-    });
-    !known || readable && rabbithole_script::integrity_matches(metadata, body)
+    !rabbithole_script::integrity_has_hash(metadata) || readable && rabbithole_script::integrity_matches(metadata, body)
 }
 
 #[derive(Clone)]
@@ -2527,9 +2547,18 @@ impl Loader {
         let mut fetcher = self.fetcher.clone();
         fetcher.max_body = MAX_SCRIPT_BYTES;
         let results = fetcher.request_many(&requests, 6);
+        let origin = self.document_origin(page_url);
         for (idx, index) in external {
-            scripts[idx].finish_fetch(&results[index]);
+            scripts[idx].finish_fetch(&results[index], &origin);
         }
+    }
+
+    /// The serialized origin of the document at `url` this loader loads for.
+    fn document_origin(&self, url: &Url) -> String {
+        if self.sandbox.opaque_origin {
+            return "null".into();
+        }
+        self.client.as_ref().and_then(Initiator::origin).unwrap_or_else(|| url.origin())
     }
 
     fn script_request(&self, url: Url, initiator: &Url, script: &ScriptSource) -> Request {
@@ -2590,11 +2619,13 @@ impl Loader {
                 opaque: false,
                 fetched: false,
                 failed: false,
+                integrity: None,
             });
             match rabbithole_script::script_reference(el).map(str::trim).filter(|s| !s.is_empty()) {
                 Some(src) => match document_base.as_ref().unwrap_or(fallback_base).join(src) {
                     Some(u) => {
                         out[idx].url = Some(u);
+                        out[idx].integrity = el.attr("integrity").filter(|v| !v.trim().is_empty()).map(str::to_owned);
                         if !is_module && el.ns == rabbithole_dom::Namespace::Html {
                             out[idx].script_encoding = el.attr("charset").and_then(rabbithole_net::script_encoding);
                         }
@@ -2678,6 +2709,10 @@ pub struct Engine {
     /// Origin-scoped `localStorage` shared by all pages (and by engines on
     /// other threads via [`Engine::share_local_storage`]).
     pub local_storage: Arc<Mutex<LocalStorage>>,
+    /// `sessionStorage` of the browsing context this engine shows: it outlives
+    /// every document. An embedder with tabs gives each tab its own (see
+    /// [`Engine::share_session_storage`]); nothing of it is written to disk.
+    pub session_storage: Arc<Mutex<LocalStorage>>,
     /// Monotonic clock origin for timers / `performance.now()`.
     pub start: std::time::Instant,
     /// Device pixels per CSS pixel (see [`Engine::set_device_pixel_ratio`]).
@@ -2959,6 +2994,7 @@ impl Engine {
             aux_windows: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
+            session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
@@ -2988,6 +3024,7 @@ impl Engine {
             aux_windows: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
+            session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
@@ -3034,6 +3071,12 @@ impl Engine {
     /// e.g. one per browser tab, then see the same data and file).
     pub fn share_local_storage(&mut self, storage: Arc<Mutex<LocalStorage>>) {
         self.local_storage = storage;
+    }
+
+    /// Keep `sessionStorage` in `storage`, which the embedder holds for the
+    /// tab this engine shows a document of.
+    pub fn share_session_storage(&mut self, storage: Arc<Mutex<LocalStorage>>) {
+        self.session_storage = storage;
     }
 
     /// Synchronous convenience: load + build.
@@ -4674,7 +4717,7 @@ impl Page {
         }
         Some(PendingNavigation {
             reload_srcdoc: false,
-            request: Request::get(target).with_referer(self.url.clone()).from_client(self.client()).with_referrer_policy(self.referrer_policy).with_user_activation(false),
+            request: Request::get(target).with_referer(self.navigation_source_url()).from_client(self.client()).with_referrer_policy(self.referrer_policy).with_user_activation(false),
             replace: true,
         })
     }
@@ -5470,4 +5513,25 @@ fn touches_links(doc: &Document, log: &rabbithole_dom::MutationLog, visited: &Ha
             Mutation::Text { .. } => false,
             Mutation::Node { .. } => true,
         })
+}
+
+#[cfg(test)]
+mod sheet_request_tests {
+    use super::{may_import, sheet_requests};
+
+    #[test]
+    fn a_text_with_an_import_is_never_passed_over() {
+        let base = crate::net::Url::parse_absolute("http://a.test/x.css").unwrap();
+        for text in [
+            "@import 'a.css';", "@IMPORT url(a.css);", "@Import \"a.css\";", "p{}@import url('a.css') print;", "@\\69mport 'a.css';", "@\\000049 mport 'a.css';",
+            "@i\\6dport 'a.css';", "@charset 'x';\n@import/**/'a.css';", "@layer a, b;@import 'a.css' layer(b);",
+        ] {
+            assert_eq!(sheet_requests(text, &base).imports.len(), 1, "{text}");
+            assert!(may_import(text), "{text}");
+        }
+        for text in ["", "@", "p { color: red }", "@media print { p { background: url(a.png) } }", "@font-face { src: url(a.woff) }", "a::after { content: 'x@' }"] {
+            assert!(sheet_requests(text, &base).imports.is_empty(), "{text}");
+            assert!(!may_import(text), "{text}");
+        }
+    }
 }

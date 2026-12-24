@@ -2090,7 +2090,7 @@ impl Realm {
                 code
             }
             None => {
-                let t = self.compile(source, filename, false)?;
+                let t = self.compile_builtin(source, filename)?;
                 BUILTIN_CODE.with(|c| c.borrow_mut().insert(key, t.clone()));
                 t
             }
@@ -2129,9 +2129,20 @@ impl Realm {
         self.compile_escaped(&source, filename, is_module, completion)
     }
 
+    /// [`Realm::compile`] of a script built into the program (see
+    /// [`crate::compiler::compile_builtin_program`]).
+    fn compile_builtin(&mut self, source: &str, filename: &str) -> Result<Rc<FunctionCode>, Value> {
+        let source = crate::value::escape_source(source);
+        self.compile_escaped_by(&source, filename, false, |program| crate::compiler::compile_builtin_program(program, filename, &source))
+    }
+
     /// Compile source already in source-escaped form (`eval`, `Function`:
     /// see [`crate::value::SOURCE_ESC`]).
     pub(crate) fn compile_escaped(&mut self, source: &str, filename: &str, is_module: bool, completion: bool) -> Result<Rc<FunctionCode>, Value> {
+        self.compile_escaped_by(source, filename, is_module, |program| crate::compiler::compile_program_with(program, filename, source, completion))
+    }
+
+    fn compile_escaped_by(&mut self, source: &str, filename: &str, is_module: bool, compile: impl FnOnce(&crate::ast::Program) -> Result<Rc<FunctionCode>, crate::compiler::CompileError>) -> Result<Rc<FunctionCode>, Value> {
         // Bodies the lazy parse skips are checked on other threads
         // meanwhile: their early errors reject the script.
         let validation = crate::validate::start(source);
@@ -2147,7 +2158,7 @@ impl Realm {
                 return Err(self.new_error("SyntaxError", &msg));
             }
         };
-        let r = crate::compiler::compile_program_with(&program, filename, source, completion);
+        let r = compile(&program);
         if let Some(e) = validation.and_then(|v| v.finish()) {
             let msg = format!("{} ({}:{}:{})", e.message, filename, e.line, e.column);
             return Err(self.new_error("SyntaxError", &msg));

@@ -2,7 +2,7 @@
 //! reach. No function of the page may then receive an internal record, the
 //! encoded form of a message or a key's bytes, and ordinary results must not
 //! change.
-use crate::tests::{run, setup, MockEnv};
+use crate::tests::{permission_turn, run, setup, MockEnv};
 use crate::ScriptHost;
 use std::time::{Duration, Instant};
 
@@ -243,7 +243,8 @@ fn tampered_realm_shared_worker_and_notification() {
       }};
     "#);
     env.fetches.insert("https://example.test/dir/shared.js".into(), (200, "text/javascript".into(), worker));
-    crate::set_permission_override("notifications", "granted");
+    let mut turn = permission_turn();
+    turn.decide("notifications", "granted");
     check(&mut env, &mut host, r#"
       const data = sample(), worker = new SharedWorker('shared.js');
       tamper();
@@ -252,7 +253,6 @@ fn tampered_realm_shared_worker_and_notification() {
       worker.port.postMessage(data);
       console.log('case', 'notification', describe(new Notification('title', { data }).data));
     "#, &["shared", "notification"]);
-    crate::set_permission_override("notifications", "");
 }
 
 #[test]
@@ -340,16 +340,24 @@ fn a_failed_clone_leaves_streams_unlocked() {
     let (mut env, mut host) = setup("<body></body>");
     let out = run(&mut env, &mut host, r#"
       const results = [];
-      for (let depth = 250; depth <= 64000; depth *= 2) {
+      let refused = false;
+      // A graph this deep fails in one of two places. Encoding the record runs
+      // out of native stack first, at a depth that depends on the thread's
+      // stack (4000 and 8000 on a test thread); 16000 is past the realm's
+      // fixed limit of nested calls, so it is refused whatever the stack.
+      for (const depth of [4000, 8000, 16000]) {
         let deep = [];
         for (let i = 0; i < depth; i++) deep = [deep];
         const stream = new ReadableStream();
         try { structuredClone({ deep, stream }, { transfer: [stream] }); }
-        catch (e) { if (stream.locked) results.push(depth + ' ' + e.name + ' locked'); }
+        catch (e) {
+          if (depth === 16000) refused = true;
+          if (stream.locked) results.push(depth + ' ' + e.name + ' locked');
+        }
       }
-      console.log('left locked:', results.join());
+      console.log('left locked:', results.join(), 'deepest refused:', refused);
     "#);
-    assert_eq!(out, ["left locked: "]);
+    assert_eq!(out, ["left locked:  deepest refused: true"]);
 }
 
 /// Cache.put gives up on a body as soon as it is larger than the cache budget.
