@@ -54,7 +54,9 @@ a budget, and `createImageBitmap()` of a large source is much faster.
 
 Fixes: pages that lost all their scripts, pages left blank while a style
 sheet loaded, half-pixel differences in repainted tiles, the alternative text
-of image buttons, and the wording of the bar after an unexpected exit.
+of image buttons, and the wording of the bar after an unexpected exit. On pages
+with many layers, a fixed bar that changes while the page is scrolled is shown
+with its new content.
 Android no longer lists private windows, which it cannot open.
 
 ### Changes to be aware of
