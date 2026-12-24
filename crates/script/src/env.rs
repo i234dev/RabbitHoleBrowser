@@ -108,6 +108,9 @@ pub trait HostEnv {
     fn request_fetcher(&mut self, _req: &mut Request) -> Option<rabbithole_net::Fetcher> { None }
     /// Frame `id` exists with a document this realm may not access.
     fn frame_cross_origin(&mut self, _id: u64) -> bool { false }
+    /// Is this the document of a frame whose top-level document, in whatever
+    /// process, is of another origin?
+    fn cross_origin_to_top(&self) -> bool { false }
     /// Restrictions of the embedding `sandbox` attribute (`SANDBOX_*` bits).
     fn sandbox_flags(&self) -> u32 { 0 }
     /// Top-level context owned by the embedder; absent in workers/headless hosts.
