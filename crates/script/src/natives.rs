@@ -8,13 +8,26 @@ use crate::host::*;
 use rabbithole_dom::Document;
 use rabbithole_js::{JsResult, Realm, Value};
 
+/// Why the rendering hook should run again.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RenderDirt {
+    #[default]
+    None,
+    /// Only the DOM changed: whether that moved anything is known once
+    /// layout is up to date (see `HostEnv::rendered_stamp`).
+    Mutated,
+    Invalid,
+}
+
 /// State of the "update the rendering" hook (Intersection/Resize observers).
 #[derive(Default)]
 pub struct RenderState {
     pub sheets_pending: bool,
     pub hook: Option<Value>,
     pub active: bool,
-    pub dirty: bool,
+    pub dirty: RenderDirt,
+    /// What the hook saw at its last run.
+    last_stamp: Option<u64>,
     pub last_run: f64,
     pub last_scroll: (f32, f32),
     pub last_viewport: (f32, f32),
@@ -26,6 +39,16 @@ pub struct RenderState {
 }
 
 impl RenderState {
+    /// Observers must look again.
+    pub(crate) fn invalidate(&mut self) {
+        self.dirty = RenderDirt::Invalid;
+    }
+
+    /// The DOM changed.
+    pub(crate) fn mutated(&mut self) {
+        self.dirty = self.dirty.max(RenderDirt::Mutated);
+    }
+
     /// Adoption repoints an existing wrapper to a different arena slot.
     /// Drop the old index immediately, even for an out-and-back move in
     /// the same task. Foreign targets can also become local again.
@@ -40,7 +63,7 @@ impl RenderState {
         }
         self.transform_targets = None;
         self.targets_changed = true;
-        self.dirty = true;
+        self.invalidate();
     }
 }
 
@@ -65,28 +88,62 @@ pub(crate) fn update_rendering(realm: &mut Realm, now: f64, frame: bool) -> bool
         return false;
     }
     let (scroll, viewport) = with_env(|env| (env.scroll(), env.viewport()));
+    let (dirty, moved) = {
+        let st = state();
+        let st = st.borrow();
+        let r = &st.render;
+        (r.dirty, scroll != r.last_scroll || viewport != r.last_viewport || r.targets_changed)
+    };
+    if dirty == RenderDirt::None && !moved {
+        return false;
+    }
+    // Pages keep changing what is not on the screen (links added to the
+    // head, attributes no rule reads): with the same boxes and styles as
+    // at the last run the observers would find what they found then.
+    let stamp = with_env(|env| env.rendered_stamp());
+    let unmoved;
     let targets_changed = {
         let st = state();
         let mut st = st.borrow_mut();
         let r = &mut st.render;
-        let changed = r.dirty || scroll != r.last_scroll || viewport != r.last_viewport;
-        if !changed {
+        r.dirty = RenderDirt::None;
+        unmoved = dirty == RenderDirt::Mutated && !moved && stamp.is_some() && stamp == r.last_stamp;
+        if unmoved && !verify_observers() {
             return false;
         }
-        r.dirty = false;
+        r.last_stamp = stamp;
         r.last_run = now;
         r.last_scroll = scroll;
         r.last_viewport = viewport;
         std::mem::take(&mut r.targets_changed)
     };
-    call_logged(realm, &hook, Value::Undefined, &[Value::Bool(targets_changed)], "update the rendering");
-    true
+    call_logged(realm, &hook, Value::Undefined, &[Value::Bool(targets_changed), Value::Bool(unmoved)], "update the rendering");
+    !unmoved
+}
+
+/// Debug builds, and runs with `RH_VERIFY_OBSERVERS=1`, measure also when
+/// nothing moved and stop if an observer had something to report.
+fn verify_observers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(debug_assertions) || std::env::var("RH_VERIFY_OBSERVERS").is_ok_and(|v| v == "1"))
+}
+
+/// `missedObservation(kind, target)`: see [`verify_observers`].
+fn missed_observation(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let kind = match args.first() {
+        Some(v) => realm.to_rust_string(v.clone())?,
+        None => String::new(),
+    };
+    let target = args.get(1).and_then(|v| node_of(realm, v)).map(|n| with_doc(n.doc, |d| format!("<{}> #{:?}", d.tag(n.node).unwrap_or("?"), d.attr(n.node, "id"))));
+    eprintln!("RH_VERIFY_OBSERVERS: a skipped rendering update missed a change ({kind}) of {target:?}");
+    // (A panic would be caught at the script boundary.)
+    std::process::abort()
 }
 
 /// When the rendering hook will next want to run (if pending).
 pub(crate) fn render_due(st: &HostState) -> Option<f64> {
     let r = &st.render;
-    (r.active && r.hook.is_some() && r.dirty).then(|| r.last_run + 16.0)
+    (r.active && r.hook.is_some() && r.dirty != RenderDirt::None).then(|| r.last_run + 16.0)
 }
 
 /// The DOM node a `Document` / `ShadowRoot` / element argument refers to.
@@ -367,7 +424,7 @@ fn set_render_targets(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
 
 /// `requestRenderUpdate()`: run the hook at the next rendering opportunity.
 fn request_render_update(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
-    state().borrow_mut().render.dirty = true;
+    state().borrow_mut().render.invalidate();
     Ok(Value::Undefined)
 }
 
@@ -1120,6 +1177,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "idl", 6, idl_function);
     realm.define_method(o, "scrollPromise", 2, scroll_promise_op);
     realm.define_method(o, "setRenderHook", 1, set_render_hook);
+    realm.define_method(o, "missedObservation", 2, missed_observation);
     realm.define_method(o, "setResourceTimingHook", 1, set_resource_timing_hook);
     realm.define_method(o, "setResourceTimingWanted", 1, set_resource_timing_wanted);
     realm.define_method(o, "setLongTaskHook", 1, set_long_task_hook);

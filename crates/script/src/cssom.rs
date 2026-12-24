@@ -4865,12 +4865,24 @@ pub(crate) fn resize_box_native(realm: &mut Realm, _: Value, args: &[Value]) -> 
 pub(crate) fn in_skipped_contents_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(n) = node_of(realm, &arg(args, 0)).filter(|n| n.doc == 0) else { return Ok(Value::Bool(false)) };
     Ok(Value::Bool(with_env(|env| {
+        let mut ancestors = Vec::new();
         let mut cur = env.doc().flat_parent(n.node);
         while let Some(a) = cur.filter(|&a| a != rabbithole_dom::Document::ROOT) {
-            if env.computed_style(a).is_some_and(|s| s.skips_contents()) {
+            ancestors.push(a);
+            cur = env.doc().flat_parent(a);
+        }
+        // From the root down: nothing below a `display: none` element has a
+        // box to skip the contents of, and a style there is not stored but
+        // computed along the whole chain. (Menus and dialogs hold many
+        // observed elements while they are closed.)
+        for a in ancestors.into_iter().rev() {
+            let Some(s) = env.computed_style(a) else { continue };
+            if s.display.is_none() {
+                return false;
+            }
+            if s.skips_contents() {
                 return true;
             }
-            cur = env.doc().flat_parent(a);
         }
         false
     })))

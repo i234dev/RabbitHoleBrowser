@@ -726,7 +726,7 @@ pub(crate) fn mark_dirty() {
         let st = state();
         let mut st = st.borrow_mut();
         st.dirty = true;
-        st.render.dirty = true;
+        st.render.mutated();
     }
     with_env(|env| env.mark_dom_dirty());
 }

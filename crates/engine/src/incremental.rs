@@ -137,6 +137,8 @@ pub struct IncrementalState {
     /// Styles of unrendered elements computed since the last style flush
     /// (`getComputedStyle` inside `display: none` subtrees).
     unrendered: std::cell::RefCell<HashMap<NodeId, Option<std::rc::Rc<rabbithole_style::ComputedStyle>>>>,
+    /// How many were computed over the life of the page.
+    unrendered_computed: std::cell::Cell<usize>,
     /// Mutation log entries scanned since the last style flush, whether
     /// one changed the style sheets, and the nodes they changed (see
     /// [`Engine::style_chain_without_flush`]).
@@ -398,6 +400,12 @@ impl IncrementalState {
         }
     }
 
+    /// How many styles of unrendered elements were computed so far (each
+    /// along its whole ancestor chain).
+    pub fn unrendered_styles(&self) -> usize {
+        self.unrendered_computed.get()
+    }
+
     /// A new display list replaced `old`.
     pub(crate) fn display_list_replaced(&mut self, old: rabbithole_layout::DisplayList) {
         if let CanvasSync::Current(s) = self.canvas {
@@ -565,6 +573,7 @@ impl Engine {
             return s.clone();
         }
         let s = self.unrendered_style_uncached(page, node);
+        page.incr.unrendered_computed.set(page.incr.unrendered_computed.get() + 1);
         page.incr.unrendered.borrow_mut().insert(node, s.clone());
         s
     }
@@ -1897,6 +1906,11 @@ fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &
             dirty.extend(doc.descendants(root).filter(|&d| doc.is_element(d, "slot")));
         }
     };
+    // Nothing in a `<head>` that is not displayed has a box (the links,
+    // scripts and styles pages keep adding there), or had one: a change of
+    // its display is a style change, and damages it.
+    let head = doc.head().filter(|&h| styles.styles.get(h).and_then(|s| s.as_ref()).is_some_and(|s| s.display.is_none()));
+    let unboxed = |n: NodeId| head.is_some_and(|h| n == h || doc.parent(n) == Some(h));
     let mut parents_done: HashSet<NodeId> = HashSet::new();
     // Numbered list markers count their `li` siblings: an inserted or
     // removed child renumbers the ordinal markers after it (all of them in
@@ -1911,6 +1925,9 @@ fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &
     let mut renumbered_all: HashSet<NodeId> = HashSet::new();
     for m in &log.entries {
         match m {
+            Mutation::Attr { node, .. } | Mutation::Node { node } if unboxed(*node) => {}
+            Mutation::Children { parent, .. } if unboxed(*parent) => {}
+            Mutation::Text { node } if doc.parent(*node).is_some_and(&unboxed) => {}
             Mutation::Attr { node, name, .. } => {
                 // These reach the boxes of HTML elements only through their
                 // styles: when no style changed, the boxes stay as they are.

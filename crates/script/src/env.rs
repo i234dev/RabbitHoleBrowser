@@ -126,6 +126,12 @@ pub trait HostEnv {
     fn retire_detached_frames(&mut self, _owner_frame: Option<u64>) {}
     /// Force restyle + layout now (before geometry queries).
     fn ensure_layout(&mut self);
+    /// Brings layout up to date and answers a number that changes with the
+    /// boxes and styles of this document. `None`: they changed since the
+    /// last paint, or it is not known.
+    fn rendered_stamp(&mut self) -> Option<u64> {
+        None
+    }
     /// View transition hook (see `crates/engine/src/view_transition.rs`).
     /// `op` is one of `capture-old`, `capture-new`, `running`, `end` or
     /// `skip`. `Ok(running)` answers `running` (true while the pseudo-element
