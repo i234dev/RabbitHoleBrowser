@@ -2706,7 +2706,7 @@ fn background_value_lists_keep_their_own_length_and_the_clip_of_a_color() {
 
 #[test]
 fn background_repeat_does_not_disable_the_native_appearance_of_a_widget() {
-    let (doc, t) = styled("<button>x</button>", "button { background-repeat: repeat; background-blend-mode: multiply }");
+    let (doc, t) = styled("<button>x</button>", "button { background-repeat: repeat; background-blend-mode: multiply; border-shape: none }");
     assert!(!style_of(&doc, &t, "button").author_widget_style);
     let (doc, t) = styled("<button>x</button>", "button { background-position: 1px 1px }");
     assert!(style_of(&doc, &t, "button").author_widget_style);

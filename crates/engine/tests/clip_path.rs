@@ -260,6 +260,38 @@ fn border_shape_paints_the_border_along_one_shape_or_between_two() {
 }
 
 #[test]
+fn contents_and_border_area_backgrounds_follow_the_border_of_a_border_shape() {
+    let mut e = engine(false);
+    let p = load(
+        &mut e,
+        r#"<!doctype html><style>body { margin: 0 } div { box-sizing: border-box; width: 100px; height: 100px; border: 20px solid black }
+        #a, #b { overflow: hidden } #a { border-shape: inset(10px) } #b { border-shape: polygon(90% 10%, 10% 10%, 10% 90%, 90% 90%) }
+        i { display: block; width: 200px; height: 200px; margin: -20px; background: green }
+        #c { position: absolute; left: 150px; top: 50px; border-color: transparent; background: green border-area; border-shape: inset(-20px) }
+        #d { position: absolute; left: 280px; top: 50px; border-color: transparent; background: linear-gradient(green, green) border-area; border-shape: inset(0) inset(10px) }
+        </style><div id=a><i></i></div><div id=b><i></i></div><div id=c></div><div id=d></div>"#,
+    );
+    // One shape, 20px wide, along the edge of the shape: the contents
+    // start where it ends, whatever the direction the shape is drawn in.
+    for y in [50, 150] {
+        assert_eq!(rgb(&e, &p, 13, y), BLACK, "{y}");
+        assert_eq!(rgb(&e, &p, 26, y), BLACK, "{y}");
+        assert_eq!(rgb(&e, &p, 33, y), GREEN, "{y}");
+        assert_eq!(rgb(&e, &p, 67, y), GREEN, "{y}");
+        assert_eq!(rgb(&e, &p, 74, y), BLACK, "{y}");
+    }
+    // `background-clip: border-area`: the background fills the border, also
+    // where it leaves the border box, and nothing inside it.
+    assert_eq!(rgb(&e, &p, 133, 100), GREEN);
+    assert_eq!(rgb(&e, &p, 147, 100), GREEN);
+    assert_eq!(rgb(&e, &p, 153, 100), WHITE);
+    assert_eq!(rgb(&e, &p, 200, 100), WHITE);
+    assert_eq!(rgb(&e, &p, 283, 100), GREEN);
+    assert_eq!(rgb(&e, &p, 307, 100), GREEN);
+    assert_eq!(rgb(&e, &p, 330, 100), WHITE);
+}
+
+#[test]
 fn box_shadows_of_sharp_holes_and_empty_boxes() {
     let mut e = engine(false);
     let p = load(

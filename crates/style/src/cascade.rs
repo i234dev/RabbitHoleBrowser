@@ -1327,9 +1327,9 @@ fn compute_element_shared<'a>(
 /// css-ui-4 appearance-disabling properties: author backgrounds and borders
 /// (longhands and shorthands) devolve a native widget.
 fn disables_native_appearance(name: &str) -> bool {
-    // (CSS UI 4 lists the properties that do: `background-repeat` and `background-blend-mode` are not among them.)
+    // (CSS UI 4 lists the properties that do: `background-repeat`, `background-blend-mode` and `border-shape` are not among them.)
     (name.starts_with("background") && !matches!(name, "background-blend-mode" | "background-repeat"))
-        || (name.starts_with("border") && !matches!(name, "border-collapse" | "border-spacing"))
+        || (name.starts_with("border") && !matches!(name, "border-collapse" | "border-spacing" | "border-shape"))
 }
 
 /// The layer-order key of layer `name` in the author sheet at position

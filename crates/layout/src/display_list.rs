@@ -2975,18 +2975,35 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             // or the painted border. (Mixing both kinds masks by the first.)
             let (boxed, texty, by_text) = split_masked_backgrounds(style);
             background::paint_backgrounds(self.list, &geom, &boxed, self.ctx.background_images, vp);
-            let mask = if by_text {
-                self.text_mask_items(b)
+            // The border of a `border-shape` lies around the shape that clips
+            // the other backgrounds, and may leave the border box: those
+            // layers repeat over all of it.
+            let ring = style.border_shape.as_deref().filter(|_| !by_text && shaped && !clipped_table_part).map(|s| Self::border_shape_ring(b, s));
+            if let Some(ring) = ring {
+                self.list.push(DisplayItem::PopClip);
+                if let Some((bounds, clip, _)) = ring {
+                    self.list.push(DisplayItem::PushClipPath { bounds, clip, anchor: Point::new(b.rect.x, b.rect.y) });
+                    if !texty.background_color.is_transparent() {
+                        self.list.push(DisplayItem::Rect { rect: bounds, color: texty.background_color, radius: 0.0 });
+                    }
+                    background::paint_canvas_layers(self.list, &geom, &texty, self.ctx.background_images, vp, bounds);
+                    self.list.push(DisplayItem::PopClip);
+                }
+                shaped = self.push_border_shape(b, shaped_radii, true);
             } else {
-                // The border's painted shape (styles, widths, radii), opaque.
-                let bw = style.border_width;
-                let bs = style.border_style;
-                vec![DisplayItem::Border { rect, widths: [bw.top, bw.right, bw.bottom, bw.left], colors: [Color::BLACK; 4], styles: [bs.top, bs.right, bs.bottom, bs.left], radii: geom.radii }]
-            };
-            self.list.push(DisplayItem::PushLayer(rect));
-            background::paint_backgrounds(self.list, &geom, &texty, self.ctx.background_images, vp);
-            self.list.push(DisplayItem::LayerMask(mask));
-            self.list.push(DisplayItem::PopLayer(1.0));
+                let mask = if by_text {
+                    self.text_mask_items(b)
+                } else {
+                    // The border's painted shape (styles, widths, radii), opaque.
+                    let bw = style.border_width;
+                    let bs = style.border_style;
+                    vec![DisplayItem::Border { rect, widths: [bw.top, bw.right, bw.bottom, bw.left], colors: [Color::BLACK; 4], styles: [bs.top, bs.right, bs.bottom, bs.left], radii: geom.radii }]
+                };
+                self.list.push(DisplayItem::PushLayer(rect));
+                background::paint_backgrounds(self.list, &geom, &texty, self.ctx.background_images, vp);
+                self.list.push(DisplayItem::LayerMask(mask));
+                self.list.push(DisplayItem::PopLayer(1.0));
+            }
         } else if !skip_bg && self.wm_m.is_some_and(|m| m[0] == 0.0) && style.layout_transposed && (style.background_image.is_some() || !style.background_layers.is_empty()) {
             // A box of a vertical subtree: its background images keep the
             // page's orientation (only the box turns).
@@ -3246,8 +3263,6 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             _ => return false,
         };
-        let poly = rabbithole_gfx::path::flatten(&path.0, &rabbithole_gfx::IDENTITY, 0.25);
-        let bounds = rabbithole_gfx::path::polylines_bounds(&poly).unwrap_or_default();
         let anchor = Point::new(b.rect.x, b.rect.y);
         // Circles and ellipses clip like `clip-path` ones (rounded-box
         // coverage).
@@ -3257,8 +3272,43 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             _ => None,
         };
+        // The contents stay inside the inner edge of a border stroked along
+        // a lone shape.
+        let half = style.border_shape.as_deref().filter(|s| !corners && s.inner.is_none())
+            .and_then(|_| Self::border_shape_side(b)).map_or(0.0, |(w, _)| w / 2.0);
+        // (Not as a rounded box: its pixels have to match those of the
+        // stroke, which is a path.)
+        let (path, rounded) = if half > 0.0 { (Self::inside_stroke(b, path, half), None) } else { (path, rounded) };
+        let poly = rabbithole_gfx::path::flatten(&path.0, &rabbithole_gfx::IDENTITY, 0.25);
+        let bounds = rabbithole_gfx::path::polylines_bounds(&poly).unwrap_or_default();
         self.list.push(DisplayItem::PushClipPath { bounds, clip: PaintClip::path(path.0, path.1, rounded), anchor });
         true
+    }
+
+    /// The part of a lone `border-shape` (`path`) inside a stroke that
+    /// reaches `half` into it. Shapes of several contours keep their own edge.
+    fn inside_stroke(b: &LayoutBox, path: (Vec<PathSeg>, FillRule), half: f32) -> (Vec<PathSeg>, FillRule) {
+        let shape = match b.style.border_shape.as_deref().map(|s| &s.outer) {
+            Some(rabbithole_style::ClipPath::Shape(s, which)) => rabbithole_style::shapes::basic_shape_rounded(s, crate::clip_path::reference_box(b, *which).0),
+            _ => None,
+        };
+        if let Some((r, radii)) = shape {
+            let r = Rect::new(r.x + half, r.y + half, (r.w - 2.0 * half).max(0.0), (r.h - 2.0 * half).max(0.0));
+            let radii = radii.map(|(x, y)| ((x - half).max(0.0), (y - half).max(0.0)));
+            return (rabbithole_gfx::path::rounded_rect_path(r, radii), FillRule::NonZero);
+        }
+        let flat = rabbithole_gfx::path::flatten(&path.0, &rabbithole_gfx::IDENTITY, 0.1);
+        let [contour] = &flat.contours[..] else { return path };
+        let mut points = contour.points.clone();
+        let twice_area = |p: &[Point]| (0..p.len()).map(|i| (p[i], p[(i + 1) % p.len()])).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f32>();
+        if twice_area(&points) < 0.0 {
+            points.reverse();
+        }
+        let inner = rabbithole_style::shapes::inset_contour(&points, [half; 4]);
+        if inner.len() < 3 {
+            return path;
+        }
+        (Self::polygon_path(&inner), path.1)
     }
 
     /// The boxes that stand for a `border-shape` when painting shadows: the
@@ -3313,31 +3363,33 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             .map(|(w, _, c)| (w, c))
     }
 
-    /// Paint the border of a `border-shape`: the area between two shapes
-    /// (in the top border color, whatever its style), or a stroke along one.
-    fn paint_border_shape(&mut self, b: &LayoutBox, shape: &rabbithole_style::BorderShape) {
+    /// The border of a `border-shape`, with its bounds and color: the area
+    /// between two shapes (in the top border color, whatever its style), or
+    /// a stroke along one.
+    fn border_shape_ring(b: &LayoutBox, shape: &rabbithole_style::BorderShape) -> Option<(Rect, PaintClip, Color)> {
         let path = |clip: &rabbithole_style::ClipPath| match clip {
             rabbithole_style::ClipPath::Shape(s, which) => Some(rabbithole_style::shapes::basic_shape_path(s, crate::clip_path::reference_box(b, *which).0).0),
             _ => None,
         };
-        let Some(mut outer) = path(&shape.outer) else { return };
+        let mut outer = path(&shape.outer)?;
         let (ring, rule, color) = if let Some(inner) = shape.inner.as_ref() {
-            let Some(inner) = path(inner) else { return };
-            outer.extend(inner);
+            outer.extend(path(inner)?);
             (outer, FillRule::EvenOdd, b.style.border_color.top)
         } else {
-            let Some((width, color)) = Self::border_shape_side(b) else { return };
+            let (width, color) = Self::border_shape_side(b)?;
             let flat = rabbithole_gfx::path::flatten(&outer, &rabbithole_gfx::IDENTITY, 0.1);
             let stroke = rabbithole_gfx::StrokeStyle { width, miter_limit: 1000.0, ..Default::default() };
             let outline = rabbithole_gfx::stroke::stroke_polylines(&flat, &stroke);
             (outline.contours.iter().flat_map(|c| Self::polygon_path(&c.points)).collect(), FillRule::NonZero, color)
         };
-        if color.is_transparent() {
-            return;
-        }
         let flat = rabbithole_gfx::path::flatten(&ring, &rabbithole_gfx::IDENTITY, 0.25);
-        let Some(bounds) = rabbithole_gfx::path::polylines_bounds(&flat) else { return };
-        self.list.push(DisplayItem::PushClipPath { bounds, clip: PaintClip::path(ring, rule, None), anchor: Point::new(b.rect.x, b.rect.y) });
+        Some((rabbithole_gfx::path::polylines_bounds(&flat)?, PaintClip::path(ring, rule, None), color))
+    }
+
+    /// Paint the border of a `border-shape`.
+    fn paint_border_shape(&mut self, b: &LayoutBox, shape: &rabbithole_style::BorderShape) {
+        let Some((bounds, clip, color)) = Self::border_shape_ring(b, shape).filter(|r| !r.2.is_transparent()) else { return };
+        self.list.push(DisplayItem::PushClipPath { bounds, clip, anchor: Point::new(b.rect.x, b.rect.y) });
         self.list.push(DisplayItem::Rect { rect: bounds, color, radius: 0.0 });
         self.list.push(DisplayItem::PopClip);
     }
