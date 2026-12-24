@@ -1674,7 +1674,7 @@ fn a_stop_from_another_thread_ends_endless_scripts() {
             assert!(realm.eval("for (let i = 0; i < 1000000; i++) {}", "t.js").is_err(), "a later script is stopped too");
             crate::StopSignal::clear_here();
             realm.set_deadline(None);
-            assert!(realm.eval("let n = 0; for (let i = 0; i < 1000000; i++) n++; n", "t.js").is_ok(), "{endless}");
+            assert!(realm.eval("{ let n = 0; for (let i = 0; i < 1000000; i++) n++; n }", "t.js").is_ok(), "{endless}");
         }
     });
     let mut other = crate::Realm::new();
