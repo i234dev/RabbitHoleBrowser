@@ -6,7 +6,7 @@ use super::*;
 use crate::gui::content::KeyInput;
 use crate::gui::tab::{is_passive_key, ACTIVATION};
 use crate::profile::EntrySource;
-use rabbithole_engine::net::{CacheMode, Destination, Initiator};
+use rabbithole_engine::net::{CacheMode, Destination, Initiator, ReferrerPolicy};
 
 #[derive(Default)]
 pub(super) struct DocumentState {
@@ -176,6 +176,26 @@ impl DocumentState {
         request
     }
 
+    /// The load the browser sent the tab, and the request for `next`, which a
+    /// service worker redirects it to. The worker's site is one hop of the
+    /// chain, as if its server had answered.
+    pub(super) fn redirected(&self, next: &Url, policy: ReferrerPolicy, scope: &Scope) -> Option<(Url, Request)> {
+        // (No other request reaches a service worker.)
+        let issued = self.issued.as_ref().filter(|r| r.method == "GET" && r.body.is_none() && r.url.is_http() && scope.hosts(&r.url))?;
+        if !crate::gui::ipc::embedding::clean_url(next) || scope.hosts(next) {
+            return None;
+        }
+        let mut request = issued.clone();
+        request.referer = request.referer.as_ref()
+            .and_then(|url| rabbithole_engine::net::cors::referrer_for(url, &issued.url, issued.referrer_policy))
+            .and_then(|url| Url::parse_absolute(&url));
+        request.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+        request.follow_navigation_redirect(next);
+        request.referrer_policy = policy;
+        request.dest = Destination::Document;
+        Some((issued.url.clone(), request))
+    }
+
     /// A reader address the browser sent also asks, once, for its article: the
     /// renderer loads that one itself when it does not have it.
     fn reader_article(&mut self, source: &Request) -> Option<Request> {
@@ -290,6 +310,36 @@ mod tests {
             state.sent(&ToContent::LoadHtml { url: url(page), html: String::new(), push_history: true });
             assert!(state.commit(&url(page), false, &scope).is_some(), "{page}");
             assert_eq!(*state.rebuild(&target, &scope).client() == Initiator::Browser, browser, "{page}");
+        }
+    }
+
+    /// A service worker names the next address and no more: who asked, and
+    /// how, is what the browser sent, with the worker's site as a hop.
+    #[test]
+    fn a_service_workers_redirect_is_one_hop_of_the_browsers_own_load() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let scope = Scope::new(vec!["https://login.test".into()], true);
+        let (here, next) = (url("https://login.test/auth?x"), url("https://app.test/back"));
+        let sent = |request: Request| {
+            let mut state = DocumentState::default();
+            state.sent(&ToContent::Navigate { request, push_history: true });
+            state
+        };
+        let app = url("https://app.test/page?secret");
+        let state = sent(Request::get(here.clone()).with_referer(app.clone()).from_client(Initiator::of(&app)));
+        let (_, request) = state.redirected(&next, ReferrerPolicy::UnsafeUrl, &scope).unwrap();
+        assert_eq!((&request.url, request.method.as_str(), request.dest), (&next, "GET", Destination::Document));
+        assert_eq!(request.client().origin().as_deref(), Some("https://app.test"));
+        assert_eq!(request.referer.map(|r| r.to_string()).as_deref(), Some("https://app.test/"), "cut for the hop before");
+        let context = request.navigation_redirect.unwrap();
+        assert_eq!((context.site(), context.same_site_chain()), ("cross-site", false), "back to its own site by way of another");
+        // Not to the worker's own site, a local address, or for another load.
+        for address in ["https://www.login.test/", "file:///etc/hosts", "about:blank", "https://user@app.test/"] {
+            assert!(state.redirected(&url(address), ReferrerPolicy::Origin, &scope).is_none(), "{address}");
+        }
+        let form = Request::post(here.clone(), rabbithole_engine::net::Body { content_type: "text/plain".into(), data: Vec::new() });
+        for state in [DocumentState::default(), sent(form), sent(Request::get(app))] {
+            assert!(state.redirected(&next, ReferrerPolicy::Origin, &scope).is_none());
         }
     }
 

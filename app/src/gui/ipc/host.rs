@@ -1469,6 +1469,14 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             // The browser's record, not the renderer's word, says who asks for
             // a load and where the document is.
             let scope = process.scope();
+            if let FromContent::Redirected { url, referrer_policy } = &msg {
+                let Some(request) = nav::redirected(&entry, url, *referrer_policy, &scope) else {
+                    process.refuse("redirect", "not of the navigation in flight");
+                    return true;
+                };
+                (entry.sink)(tab, epoch, request);
+                return true;
+            }
             match &mut msg {
                 FromContent::Navigate { request, .. } | FromContent::OpenTab(request) => {
                     let mut rebuilt = match &entry.embedded {

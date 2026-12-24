@@ -2953,6 +2953,8 @@ impl App {
                 self.navigate_request(idx, request, push_history);
             }
             FromContent::OpenTab(request) => self.open_page_tab(idx, request),
+            // (The browser's end of the channel makes a `Navigate` of it.)
+            FromContent::Redirected { .. } => {}
             FromContent::Dialog(note) => self.push_toast(note),
             FromContent::ScrollTo { x, y } => {
                 // Echo it so both sides agree after concurrent scrolls (a

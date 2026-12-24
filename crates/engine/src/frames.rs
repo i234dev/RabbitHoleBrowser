@@ -2446,7 +2446,14 @@ impl Engine {
                 if let FrameFetch::ServiceWorker { navigation, loader, viewport } = response {
                     let result = match self.poll_service_worker_navigation(navigation) {
                         std::task::Poll::Ready(result) => result,
-                        std::task::Poll::Pending => return false,
+                        std::task::Poll::Pending => {
+                            let remote = navigation.redirected().map(|(url, _)| url.clone()).filter(|url| self.requires_remote_frame(url));
+                            if let Some(url) = remote {
+                                page.script.console.extend(navigation.take_console());
+                                *response = FrameFetch::Remote(Box::new(Request::get(url).from_client(page_client.clone())));
+                            }
+                            return false;
+                        }
                     };
                     page.script.console.extend(navigation.take_console());
                     *response = match result {
