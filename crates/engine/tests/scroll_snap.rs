@@ -4,6 +4,9 @@ use rabbithole_engine::{Engine, Page, Viewport};
 
 fn load(body: &str) -> (Engine, Page) {
     let mut engine = Engine::new_bundled_fonts_only();
+    // (No images, nor the page's icon: while a request is under way it looks for
+    // its answer every 25 ms, and these tests count ticks.)
+    engine.loader.load_images = false;
     let page = engine.load_html(
         &format!("<!doctype html><style>html,body{{margin:0;padding:0}}</style>{body}"),
         Url::parse("https://example.test/snap").unwrap(),
