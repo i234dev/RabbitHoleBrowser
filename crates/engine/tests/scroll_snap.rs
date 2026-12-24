@@ -829,3 +829,37 @@ fn a_page_that_is_never_painted_gets_its_visibility_events_and_rests() {
     assert!(!still_wants_a_tick(&engine, &mut page, 5));
     assert!(eval(&engine, &mut page, "log.join()").ends_with("false"), "{}", eval(&engine, &mut page, "log.join()"));
 }
+
+/// Drive a hidden page as the app does for `ms`: a tick when one is due, no
+/// painting. Returns how often it was ticked.
+fn ticks_while_hidden(engine: &Engine, page: &mut Page, ms: u64) -> usize {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    let mut ticks = 0;
+    while std::time::Instant::now() < end {
+        let now = engine.start.elapsed().as_secs_f64() * 1000.0;
+        if page.next_script_due().is_some_and(|due| due <= now) {
+            engine.tick(page);
+            ticks += 1;
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    ticks
+}
+
+#[test]
+fn a_hidden_page_with_pending_snap_and_visibility_events_stops_ticking() {
+    let (engine, mut page) = load(&format!("{SLIDES}<div id=box style='height:200px;overflow:auto'><div style='height:9000px'></div><div id=a style='content-visibility:auto'>text</div></div>"));
+    eval(&engine, &mut page, "window.log = []; document.getElementById('port').addEventListener('scrollsnapchange', () => log.push('snap')); document.getElementById('a').addEventListener('contentvisibilityautostatechange', () => log.push('visibility')); 0");
+    engine.flush_display_list(&mut page);
+    engine.set_page_visibility(&mut page, true);
+    page.set_offscreen(true);
+    ticks_while_hidden(&engine, &mut page, 100);
+    eval(&engine, &mut page, "log = []; document.getElementById('port').scrollTo(280, 0); document.getElementById('box').scrollTop = 9000; 0");
+    engine.flush_display_list(&mut page);
+    // The events arrive in a few ticks, and then nothing is left to do.
+    let ticks = ticks_while_hidden(&engine, &mut page, 300);
+    assert!(ticks <= 10, "{ticks} ticks");
+    assert_eq!(ticks_while_hidden(&engine, &mut page, 300), 0);
+    assert!(eval(&engine, &mut page, "log.join()").contains("snap"), "{}", eval(&engine, &mut page, "log.join()"));
+}
