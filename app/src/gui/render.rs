@@ -10,6 +10,9 @@ use super::omnibox::{security_of, Security, SuggestionKind};
 use super::scrollstats::{self, C as Stat};
 use super::{App, UiFocus};
 
+/// What the "not responding" bar says where there is no room for more.
+pub(super) const HANG_SHORT: &str = "Not responding";
+
 impl App {
     /// Paint everything and present the frame. The page is the last frame
     /// from the tab's content thread, shifted to the current scroll.
@@ -372,7 +375,9 @@ impl App {
         let p = pal();
         let secs = self.tab().and_then(|t| t.content.as_ref()).and_then(|c| c.busy_for()).map(|d| d.as_secs()).unwrap_or(0);
         let text = format!("This page is not responding ({secs} s). You can wait for it or stop it.");
-        self.draw_notice_bar(bar, &[&text], [(wait, "Wait", p.text), (stop, "Stop", p.accent)]);
+        // Shorter texts on narrow (phone) bars.
+        let short = format!("Page not responding ({secs} s)");
+        self.draw_notice_bar(bar, &[&text, &short, "Page not responding", HANG_SHORT], [(wait, "Wait", p.text), (stop, "Stop", p.accent)]);
     }
 
     /// The report's wording with Copy report / Dismiss buttons.

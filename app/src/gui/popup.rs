@@ -170,6 +170,14 @@ impl App {
         Some((bar, open))
     }
 
+    /// Is (x, y) on a bar the browser shows over the page? The page does not
+    /// hear of a finger there.
+    #[cfg(any(test, target_os = "android"))]
+    pub(super) fn over_page_bar(&self, x: f32, y: f32) -> bool {
+        let bars = [self.hang_bar().map(|b| b.0), self.crash_bar().map(|b| b.0), self.popup_bar(self.chrome().page_area()).map(|b| b.0)];
+        bars.iter().flatten().any(|bar| bar.contains(x, y))
+    }
+
     /// A press at (x, y) of the window: true when the notice takes it.
     pub(super) fn press_popup_bar(&mut self, x: f32, y: f32, left: bool) -> bool {
         let Some((bar, open)) = self.popup_bar(self.chrome().page_area()) else { return false };

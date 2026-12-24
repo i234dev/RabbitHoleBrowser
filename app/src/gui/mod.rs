@@ -456,6 +456,8 @@ pub struct App {
     /// The last redraw showed the notice of a blocked window: when the one
     /// without it is due.
     popup_redraw: Option<Instant>,
+    /// When the redraws of `next_wakeup` are due.
+    wake_at: Option<Instant>,
     /// A full site-process pool discards the least recently used background
     /// tab instead of refusing the visible navigation (Android's fixed pool).
     pub(crate) evict_on_full: bool,
@@ -640,6 +642,7 @@ impl App {
             real_redraw: std::cell::Cell::new(false),
             hang_bar_drawn: false,
             popup_redraw: None,
+            wake_at: None,
             evict_on_full: cfg!(target_os = "android"),
         };
         app.apply_engine_settings();
@@ -3823,6 +3826,18 @@ impl App {
         self.tabs.iter().any(|t| t.is_loading()) || self.downloads.active().next().is_some()
     }
 
+    /// The time to wake up at, with `wanted` counted from now: one that is
+    /// set stays, or the events that come before it would put it off.
+    fn arm_wakeup(&mut self, wanted: Option<Instant>) -> Option<Instant> {
+        self.wake_at = wanted.map(|at| self.wake_at.map_or(at, |set| set.min(at)));
+        self.wake_at
+    }
+
+    /// Is it time? Said once.
+    fn wake_due(&mut self, now: Instant) -> bool {
+        self.wake_at.take_if(|at| *at <= now).is_some()
+    }
+
     /// Wake-up deadline for animations, banners and hang detection.
     fn next_wakeup(&self) -> Option<Instant> {
         if let Some(t) = self.suspended_at {
@@ -4042,7 +4057,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         #[cfg(not(target_os = "android"))]
         let _ = event_loop;
-        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+        if self.wake_due(Instant::now()) || matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.expire_toasts();
             self.tick_scroll();
             rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsTimer, 1);
@@ -4073,6 +4088,11 @@ impl ApplicationHandler<UserEvent> for App {
         let wakeup = self.next_wakeup().into_iter().chain(notice).min();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).min();
+        let wakeup = self.arm_wakeup(wakeup);
+        // Android waits for whole milliseconds, rounded down: a millisecond
+        // more, not to wake just before the time and wait again.
+        #[cfg(target_os = "android")]
+        let wakeup = wakeup.map(|at| at + Duration::from_millis(1));
         #[cfg(target_os = "android")]
         let wakeup = match (wakeup, self.touch_wakeup()) {
             (Some(a), Some(b)) => Some(a.min(b)),
