@@ -73,6 +73,7 @@ enum Prop {
     BackdropFilter,
     ClipPath,
     ShapeOutside,
+    BorderShape,
     OffsetDistance,
     OffsetRotate,
     OffsetPosition,
@@ -576,6 +577,7 @@ const ALL: &[Prop] = &[
     Prop::BackdropFilter,
     Prop::ClipPath,
     Prop::ShapeOutside,
+    Prop::BorderShape,
     Prop::OffsetDistance,
     Prop::OffsetRotate,
     Prop::OffsetPosition,
@@ -750,6 +752,7 @@ impl Prop {
             Prop::BackdropFilter => "backdrop-filter",
             Prop::ClipPath => "clip-path",
             Prop::ShapeOutside => "shape-outside",
+            Prop::BorderShape => "border-shape",
             Prop::OffsetDistance => "offset-distance",
             Prop::OffsetRotate => "offset-rotate",
             Prop::OffsetPosition => "offset-position",
@@ -1023,6 +1026,8 @@ enum Val {
     V(Visibility, bool),
     Fl(Vec<FilterOp>),
     Cp(Option<std::sync::Arc<ClipPath>>, bool),
+    /// `border-shape` (`None` = `none`).
+    Bsh(Option<std::sync::Arc<rabbithole_style::BorderShape>>),
     /// `column-count` (`None` = `auto`, discrete).
     Count(Option<u32>),
     /// `column-width` (`None` = `auto`, discrete).
@@ -1347,6 +1352,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         BackdropFilter => Val::Fl(s.backdrop_filters.clone()),
         ClipPath => Val::Cp(s.clip_path.clone(), false),
         ShapeOutside => Val::Cp(s.shape_outside.clone(), s.shape_outside_position_explicit),
+        BorderShape => Val::Bsh(s.border_shape.clone()),
         ShapeMargin => Val::L(s.shape_margin),
         OffsetDistance => Val::L(s.motion().distance),
         OffsetRotate => Val::MotionRotation(s.motion().rotate),
@@ -1908,6 +1914,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.shape_outside = c.clone();
             s.shape_outside_position_explicit = *explicit;
         }
+        (BorderShape, Val::Bsh(shape)) => s.border_shape = shape.clone(),
         (ShapeMargin, Val::L(l)) => s.shape_margin = match *l {
             Length::Px(px) => Length::Px(px.max(0.0)),
             Length::Percent(pct) => Length::Percent(pct.max(0.0)),
@@ -2634,6 +2641,19 @@ fn lerp_clip(a: &ClipPath, b: &ClipPath, t: f32) -> Option<ClipPath> {
     }
 }
 
+/// `border-shape` interpolates shape by shape, in the same boxes. A lone
+/// shape stands for two equal ones.
+fn lerp_border_shape(a: &rabbithole_style::BorderShape, b: &rabbithole_style::BorderShape, t: f32) -> Option<rabbithole_style::BorderShape> {
+    Some(rabbithole_style::BorderShape {
+        outer: lerp_clip(&a.outer, &b.outer, t)?,
+        inner: match (&a.inner, &b.inner) {
+            (None, None) => None,
+            (x, y) => Some(lerp_clip(x.as_ref().unwrap_or(&a.outer), y.as_ref().unwrap_or(&b.outer), t)?),
+        },
+        explicit_at: [0, 1].map(|i| a.explicit_at[i] || b.explicit_at[i]),
+    })
+}
+
 fn animation_url(page: &Page, stylesheet: Option<&str>, raw: &str) -> Option<String> {
     match stylesheet {
         Some(base) => crate::resolve_url(base, raw),
@@ -3266,6 +3286,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             Some(c) => Val::Cp(Some(std::sync::Arc::new(c)), *a_at || *b_at),
             None => discrete(),
         },
+        (Val::Bsh(Some(x)), Val::Bsh(Some(y))) => lerp_border_shape(x, y, t).map_or_else(discrete, |s| Val::Bsh(Some(std::sync::Arc::new(s)))),
         (Val::V(x, xc), Val::V(y, yc)) => {
             // Visible in between when either end is visible; `hidden` and
             // `collapse` otherwise swap discretely.
@@ -6228,6 +6249,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Indent(x, f), Val::Indent(y, g)) => f == g && lerp_lp(x, y, 0.5).is_some(),
         (Val::T(x), Val::T(y)) => lerp_transforms(x, y, 0.5).is_some(),
         (Val::Cp(Some(x), _), Val::Cp(Some(y), _)) => lerp_clip(x, y, 0.5).is_some(),
+        (Val::Bsh(Some(x)), Val::Bsh(Some(y))) => lerp_border_shape(x, y, 0.5).is_some(),
         (Val::Ratio(Some(x), f), Val::Ratio(Some(y), g)) => f == g && ratio_log(*x).is_some() && ratio_log(*y).is_some(),
         (Val::Slice(x, f), Val::Slice(y, g)) => f == g && lerp_slices(x, y, 0.5).is_some(),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, 0.5).is_some(),

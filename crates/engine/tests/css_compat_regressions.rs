@@ -3693,3 +3693,20 @@ fn border_and_outline_widths_above_one_pixel_round_down() {
     let js = "const c = getComputedStyle(d); c.borderTopWidth + ' ' + c.outlineWidth";
     assert_eq!(eval(&e, &mut page, js), "2px 2px");
 }
+
+#[test]
+fn border_shape_interpolates_each_of_its_shapes() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let at = |from: &str, to: &str| format!("(() => {{ const a = d.animate([{{ borderShape: '{from}' }}, {{ borderShape: '{to}' }}], 1000); a.pause(); a.currentTime = 500; const v = getComputedStyle(d).borderShape; a.cancel(); return v; }})()");
+    let one = "circle(10px at 10px 10px)";
+    for (from, to, half) in [
+        (one, "circle(30px at 30px 30px)", "circle(20px at 20px 20px)"),
+        ("circle(20px at 10px 20px) circle(10px at 10px 20px)", "circle(40px at 30px 40px) circle(20px at 30px 40px)", "circle(30px at 20px 30px) circle(15px at 20px 30px)"),
+        // Other shapes, or other boxes: at once, halfway.
+        (one, "inset(4px)", "inset(4px)"),
+        ("circle() border-box circle() content-box", "circle() content-box circle() border-box", "circle() content-box circle() border-box"),
+        ("none", one, one),
+    ] {
+        assert_eq!(eval(&e, &mut page, &at(from, to)), half, "{from} to {to}");
+    }
+}
