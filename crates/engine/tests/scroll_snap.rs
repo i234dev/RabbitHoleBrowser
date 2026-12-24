@@ -863,3 +863,81 @@ fn a_hidden_page_with_pending_snap_and_visibility_events_stops_ticking() {
     assert_eq!(ticks_while_hidden(&engine, &mut page, 300), 0);
     assert!(eval(&engine, &mut page, "log.join()").contains("snap"), "{}", eval(&engine, &mut page, "log.join()"));
 }
+
+/// Tick until `scrollend` was logged and the page is quiet again.
+fn finish_smooth_scroll(engine: &Engine, page: &mut Page) -> String {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < end && !eval(engine, page, "log.join()").ends_with("scrollend") {
+        ticks_while_hidden(engine, page, 20);
+    }
+    ticks_while_hidden(engine, page, 100);
+    eval(engine, page, "log.join()")
+}
+
+const SMOOTH_LOG: &str = "window.log = []; window.seen = []; window.port = document.getElementById('port'); for (const e of ['scrollsnapchange', 'scrollend']) port.addEventListener(e, () => log.push(e)); port.addEventListener('scroll', () => seen.push(port.scrollLeft)); 0";
+
+#[test]
+fn a_smooth_scroll_glides_to_its_snap_position() {
+    // (A machine that stalls for the whole scroll shows no step: once more.)
+    let mut seen = String::new();
+    for _ in 0..5 {
+        let (engine, mut page) = load(SLIDES);
+        eval(&engine, &mut page, SMOOTH_LOG);
+        eval(&engine, &mut page, "port.scrollTo({ left: 200, behavior: 'smooth' }); 0");
+        assert_eq!(finish_smooth_scroll(&engine, &mut page), "scrollsnapchange,scrollend");
+        assert_eq!(eval(&engine, &mut page, "port.scrollLeft"), "260");
+        seen = eval(&engine, &mut page, "seen.join()");
+        if eval(&engine, &mut page, "String(seen.some(x => x > 0 && x < 260))") == "true" {
+            return;
+        }
+    }
+    panic!("no step between the ends: {seen}");
+}
+
+#[test]
+fn a_smooth_scroll_turned_back_on_its_way_does_not_change_the_snap_target() {
+    for _ in 0..5 {
+        let (engine, mut page) = load(SLIDES);
+        eval(&engine, &mut page, SMOOTH_LOG);
+        eval(&engine, &mut page, "port.addEventListener('scroll', () => port.scrollTo({ left: 0, behavior: 'smooth' }), { once: true }); port.scrollTo({ left: 200, behavior: 'smooth' }); 0");
+        let log = finish_smooth_scroll(&engine, &mut page);
+        assert_eq!(eval(&engine, &mut page, "port.scrollLeft"), "0");
+        // (Turned back at the end only when the machine stalled that long.)
+        if eval(&engine, &mut page, "String(seen[0] < 260)") == "true" {
+            assert_eq!(log, "scrollend");
+            return;
+        }
+    }
+    panic!("the scroll was never seen on its way");
+}
+
+#[test]
+fn a_smooth_scroll_goes_on_when_the_snap_positions_change_on_its_way() {
+    // The third slide (behind the target), then the first one (the target moves by 40).
+    for (slide, width, end) in [(2, 320, "260"), (0, 340, "300")] {
+        for attempt in 0.. {
+            let (engine, mut page) = load(SLIDES);
+            eval(&engine, &mut page, SMOOTH_LOG);
+            eval(&engine, &mut page, &format!("port.addEventListener('scroll', () => {{ port.children[{slide}].style.width = '{width}px'; port.scrollLeft; }}, {{ once: true }}); port.scrollTo({{ left: 200, behavior: 'smooth' }}); 0"));
+            let log = finish_smooth_scroll(&engine, &mut page);
+            // (Changed at the end only when the machine stalled that long.)
+            if eval(&engine, &mut page, "String(seen[0] < 260)") == "true" {
+                assert_eq!(log, "scrollsnapchange,scrollend", "slide {slide}");
+                assert_eq!(eval(&engine, &mut page, "port.scrollLeft"), end, "slide {slide}");
+                break;
+            }
+            assert!(attempt < 5, "the scroll was never seen on its way");
+        }
+    }
+}
+
+#[test]
+fn smooth_scrolls_leave_no_rounding_error_in_positions() {
+    let (engine, mut page) = load("<div id=port style='width:200px;height:200px;overflow:auto'><div style='height:5000px'></div><div id=t style='height:100px'></div><div style='height:5000px'></div></div>");
+    eval(&engine, &mut page, SMOOTH_LOG);
+    for to in [9000, 1234, 7777] {
+        eval(&engine, &mut page, &format!("log = []; port.scrollTo({{ top: {to}, behavior: 'smooth' }}); 0"));
+        finish_smooth_scroll(&engine, &mut page);
+    }
+    assert_eq!(eval(&engine, &mut page, "document.getElementById('t').scrollIntoView(); port.scrollTop"), "5000");
+}

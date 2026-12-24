@@ -298,6 +298,9 @@ impl crate::Engine {
             return Some(offset);
         }
         let mandatory = b.scroll_container && b.style.rare.is_some() && snap_type(&b.style).is_some_and(|t| t.2);
+        if mandatory && page.hold_snap(key) {
+            return Some(offset);
+        }
         let follow = known.as_ref().map(|s| &s.aligned);
         let next = if mandatory { self.snap_compute(page, key, current, None, follow) } else { None };
         let Some(Snapped { hash, pos: to, aligned, .. }) = next else {
@@ -368,6 +371,13 @@ impl crate::Engine {
         collect_containers(&page.layout.root, &mut containers);
         let mut seen = Vec::new();
         for c in containers {
+            // (A smooth scroll goes on through layout changes.)
+            if page.hold_snap(c) {
+                if let Ok(i) = page.snap_sigs.binary_search_by_key(&c, |s| s.node) {
+                    seen.push(page.snap_sigs[i].clone());
+                }
+                continue;
+            }
             let cur = match c {
                 None => page.page_scroll,
                 Some(n) => match page.layout.box_of(&page.doc, n) {

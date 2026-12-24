@@ -3725,7 +3725,7 @@ impl Engine {
 
     /// The queued `scrollsnapchanging` and `scrollsnapchange` events. At the
     /// viewport they target the document and bubble to the window.
-    fn fire_snap_events(&self, page: &mut Page) -> ScriptOutcome {
+    pub(crate) fn fire_snap_events(&self, page: &mut Page) -> ScriptOutcome {
         let mut out = ScriptOutcome::default();
         for change in std::mem::take(&mut page.snap_changes) {
             let target = change.node.unwrap_or(Document::ROOT);

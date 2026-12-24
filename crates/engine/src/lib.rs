@@ -2873,6 +2873,9 @@ pub struct Page {
     pub(crate) scroll_anchor: Option<rabbithole_layout::ScrollAnchor>,
     /// Snap events not yet dispatched.
     pub(crate) snap_changes: Vec<snap::SnapChange>,
+    /// Scrollers whose snap positions changed during a smooth scroll: it
+    /// snaps again as it ends.
+    pub(crate) snap_held: Vec<Option<NodeId>>,
     /// `content-visibility: auto` relevancy.
     pub(crate) content: content_visibility::ContentRelevancy,
     /// The scroll anchors of scrolled element scroll containers.
@@ -3422,6 +3425,7 @@ impl Engine {
             element_anchors: Vec::new(),
             content: Default::default(),
             snap_changes: Vec::new(),
+            snap_held: Vec::new(),
             pointer: pointer::PointerState::default(),
             sheet_signature: 0,
             cosmetic_rescan: false,
@@ -3948,10 +3952,10 @@ impl Engine {
     /// `element.scrollTop = ...`). Returns whether it moved.
     pub fn set_element_scroll(&self, page: &mut Page, node: NodeId, x: f32, y: f32) -> bool {
         let relative = page.scroll_by;
-        self.set_element_scroll_with_intent(page, node, x, y, relative)
+        self.set_element_scroll_with_intent(page, node, x, y, relative, true)
     }
 
-    fn set_element_scroll_with_intent(&self, page: &mut Page, node: NodeId, x: f32, y: f32, relative: bool) -> bool {
+    fn set_element_scroll_with_intent(&self, page: &mut Page, node: NodeId, x: f32, y: f32, relative: bool, snap: bool) -> bool {
         let Some((b, _, axes)) = page.layout.scrollport(&page.doc, node) else { return false };
         if !b.scroll_container {
             return false;
@@ -3966,7 +3970,7 @@ impl Engine {
         let to = (clamp_scroll(x, end.0), clamp_scroll(y, end.1));
         let current = b.scroll_offset;
         let from = page.scroll_by.then_some(current);
-        let to = self.snap_position(page, Some(node), to, from);
+        let to = if snap { self.snap_position(page, Some(node), to, from) } else { to };
         if to == current {
             return false;
         }
