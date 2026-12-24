@@ -2,7 +2,7 @@
 use rabbithole_engine::gfx::Canvas;
 use rabbithole_engine::net::Url;
 use rabbithole_engine::{Engine, Viewport};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SPINNER: &str = "<style>@keyframes spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}\
 #s{display:inline-block;width:24px;height:24px;border:4px solid #36c;border-top-color:transparent;border-radius:50%;animation:spin 1s linear infinite}\
@@ -217,8 +217,8 @@ fn gif_uri(delay_ms: u32) -> String {
 
 /// A compositor follows a spinner with layer properties alone, as long as nothing else changed
 /// since the paint. A GIF in the page must not count as a change on every step: only a step that
-/// really shows another frame of it does. Returns, per step, (the GIF moved, the step is followable).
-fn follow_steps(delay_ms: u32, pause_ms: u64) -> Vec<(bool, bool)> {
+/// really shows another frame of it does. Steps go on, `pause_ms` apart by turns, until `done`.
+fn follow_steps(delay_ms: u32, pause_ms: &[u64], done: &dyn Fn(&[Step]) -> bool) -> Vec<Step> {
     let html = format!("<!doctype html><body style='margin:0'>{SPINNER}<header style='height:120px;padding:8px'><span id=s></span> <img src=\"{}\" width=24 height=24></header>", gif_uri(delay_ms));
     let mut engine = Engine::new_bundled_fonts_only();
     let mut page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 600.0, height: 400.0 });
@@ -231,36 +231,67 @@ fn follow_steps(delay_ms: u32, pause_ms: u64) -> Vec<(bool, bool)> {
     });
     assert!(frame(&page).is_some(), "the GIF is in the list");
     assert_eq!(page.display_list.animated.len(), 1, "the spinner is a promoted run");
-    let mut out = Vec::new();
-    for _ in 0..12 {
-        std::thread::sleep(Duration::from_millis(pause_ms));
+    let mut out: Vec<Step> = Vec::new();
+    let mut first = None;
+    while !done(&out) {
+        std::thread::sleep(Duration::from_millis(pause_ms[out.len() % pause_ms.len()]));
         let before = frame(&page);
+        let from = Instant::now();
         let _ = engine.tick(&mut page);
-        let moved = frame(&page) != before;
+        let to = Instant::now();
+        // The first tick starts the GIF's clock, at some moment within it.
+        let (start, started) = *first.get_or_insert((from, to));
+        let after = frame(&page);
+        let moved = after != before;
         let followable = engine.only_animation_changed(&mut page);
         if !followable {
             // Painted again, as the worker does.
             let _ = engine.render_damage(&mut page, &mut canvas);
         }
-        out.push((moved, followable));
+        out.push(Step {
+            at: (from.saturating_duration_since(started).as_millis() as u64, to.duration_since(start).as_millis() as u64),
+            frame: after.unwrap(),
+            moved,
+            followable,
+        });
     }
     out
+}
+
+#[derive(Debug)]
+struct Step {
+    /// The GIF's clock at this tick, in ms: between these two.
+    at: (u64, u64),
+    /// The frame shown after the tick.
+    frame: usize,
+    /// It is another one than before the tick.
+    moved: bool,
+    /// Only the animation changed since the last paint.
+    followable: bool,
 }
 
 #[test]
 fn a_gif_that_shows_the_same_frame_does_not_stop_a_spinner_from_following() {
     // Frames last ten seconds: no step shows another one.
-    let steps = follow_steps(10_000, 20);
-    assert!(steps.iter().all(|s| !s.0));
-    let followed = steps.iter().filter(|s| s.1).count();
-    assert!(followed + 1 >= steps.len(), "followed {followed} of {} steps", steps.len());
+    let steps = follow_steps(10_000, &[20], &|s| s.len() == 12);
+    assert!(steps.iter().all(|s| !s.moved), "{steps:?}");
+    let followed = steps.iter().filter(|s| s.followable).count();
+    assert!(followed + 1 >= steps.len(), "followed {followed} of {} steps: {steps:?}", steps.len());
 }
 
 #[test]
 fn a_gif_that_advances_is_painted_again() {
-    // Frames last 100 ms and steps come every 60 ms: some steps show another frame, some do not.
+    // Frames last 100 ms: some steps show another frame, some do not. A slow machine sleeps much
+    // longer than asked, and steps that happen to come 200 ms apart see the same frame every time:
+    // the pauses differ, and the steps go on until both kinds were seen.
+    let end = Instant::now() + Duration::from_secs(30);
+    let steps = follow_steps(100, &[60, 25, 95, 40], &|s| s.len() >= 12 && (s.iter().any(|s| s.moved) && s.iter().any(|s| !s.moved) || Instant::now() > end));
+    // Whatever the steps, each one shows the frame its time asks for.
+    for s in &steps {
+        let (from, to) = (s.at.0 / 100, s.at.1 / 100);
+        assert!(from != to || s.frame as u64 == from % 2, "frame {} at {:?} ms: {steps:?}", s.frame, s.at);
+    }
+    assert!(steps.iter().any(|s| s.moved) && steps.iter().any(|s| !s.moved), "{steps:?}");
     // A step is followable exactly when the GIF did not move in it.
-    let steps = follow_steps(100, 60);
-    assert!(steps.iter().any(|s| s.0) && steps.iter().any(|s| !s.0), "{steps:?}");
-    assert!(steps.iter().all(|&(moved, followable)| followable != moved), "{steps:?}");
+    assert!(steps.iter().all(|s| s.followable != s.moved), "{steps:?}");
 }

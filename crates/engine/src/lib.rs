@@ -3751,6 +3751,7 @@ impl Engine {
         let old = std::mem::replace(display_list, built);
         incr.display_list_replaced(old);
         incr.mark_display_list_clean();
+        self.wake_animated_pictures(page);
     }
 
     /// The snapshots of the view transition elements `nodes` (see
