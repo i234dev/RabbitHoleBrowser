@@ -226,6 +226,7 @@ pub(crate) const MOBILE_LAYER_BYTES: usize = 8 << 20;
 /// staging, when combining cached and new layers, and in the browser.
 #[cfg(any(test, target_os = "android"))]
 pub(crate) struct MobileLayerBudget {
+    layers: usize,
     remaining: usize,
     bands: usize,
     work: rabbithole_engine::layout::paint::SolidBudget,
@@ -233,16 +234,22 @@ pub(crate) struct MobileLayerBudget {
 
 #[cfg(any(test, target_os = "android"))]
 impl MobileLayerBudget {
+    /// Layers of one frame: those of a plan that are painted as bands, and the two
+    /// the worker adds over them. (A plan for tiled layers may hold more: declined
+    /// by the tiles, its bands are flattened.)
+    pub(crate) const MAX_LAYERS: usize = rabbithole_engine::layout::LayerPlan::MAX_LAYERS + 2;
+
     pub(crate) fn new() -> Self {
         // Even many single-pixel runs must fit an independent limit on
         // per-band allocations and dispatches across the whole frame.
-        Self { remaining: MOBILE_LAYER_BYTES, bands: 16384, work: Default::default() }
+        Self { layers: Self::MAX_LAYERS, remaining: MOBILE_LAYER_BYTES, bands: 16384, work: Default::default() }
     }
 
     pub(crate) fn remaining(&self) -> usize { self.remaining }
     pub(crate) fn remaining_bands(&self) -> usize { self.bands }
 
     pub(crate) fn charge(&mut self, layer: &PageLayer) -> Option<()> {
+        self.layers = self.layers.checked_sub(1)?;
         self.remaining = self.remaining.checked_sub(layer.approx_bytes())?;
         self.bands = self.bands.checked_sub(layer.band_list().len())?;
         for &band in layer.solid_bands() { self.work.charge(band)?; }

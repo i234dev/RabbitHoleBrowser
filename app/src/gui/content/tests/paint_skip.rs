@@ -252,12 +252,16 @@ const BARS: [(&str, &str, &str); 9] = [
 fn a_bar_that_changes_while_scrolled_is_shown_in_every_mode() {
     use super::super::{tiled, tiled_layers};
     let _turn = super::tiled_base::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
-    let set = |tiles: Option<bool>, layers: Option<bool>, wire: Option<bool>, limit: Option<usize>| {
+    fn set(tiles: Option<bool>, layers: Option<bool>, wire: Option<bool>, limit: Option<usize>) {
         rabbithole_engine::tiles::set_test_override(tiles);
         tiled_layers::set_layers_test_override(layers);
         tiled::set_transport_test_override(wire);
         tiled_layers::set_pixel_limit_test_override(limit);
-    };
+    }
+    /// Puts the switches back before the next test's turn, after a panic too.
+    struct Reset;
+    impl Drop for Reset { fn drop(&mut self) { set(None, None, None, None); } }
+    let _reset = Reset;
     let (on, off) = (Some(true), Some(false));
     // Not tiled; layers as bands, over a canvas and over tiles; layers as tiles, composed and on
     // the wire; and over the pixel budget of the layers, which falls back to bands.
@@ -293,7 +297,6 @@ fn a_bar_that_changes_while_scrolled_is_shown_in_every_mode() {
             }
         }
     }
-    set(None, None, None, None);
     assert!(bad.is_empty(), "differ from a page changed before it scrolled:\n{}", bad.join("\n"));
 }
 

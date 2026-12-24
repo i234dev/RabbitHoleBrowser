@@ -3,7 +3,7 @@
 
 use super::{Arc, Decode, Encode, PageLayer, Reader, WireError, Writer};
 use crate::gui::content::MobileLayerBudget;
-use rabbithole_engine::layout::{LayerPlan, paint::{SolidBand, SolidBudget}};
+use rabbithole_engine::layout::paint::{SolidBand, SolidBudget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -38,8 +38,7 @@ impl Mode {
 
     pub(super) fn read_layers(self, r: &mut Reader) -> Result<Vec<Arc<PageLayer>>, WireError> {
         let n = r.len(12)?;
-        // The worker can add two browser overlays after the page layers.
-        if n > LayerPlan::MAX_LAYERS + 2 || (self == Self::Held && n != 0) {
+        if n > MobileLayerBudget::MAX_LAYERS || (self == Self::Held && n != 0) {
             return Err(WireError::Invalid("mobile layer count"));
         }
         let mut budget = MobileLayerBudget::new();
@@ -123,6 +122,16 @@ mod tests {
         assert_eq!(held[0], 1);
         assert!(read(&held).unwrap().is_empty());
         for tag in 3..=255 { assert!(Mode::decode(&mut Reader::new(&[tag])).is_err()); }
+    }
+
+    #[test]
+    fn the_worker_sends_as_many_layers_as_the_browser_takes() {
+        for n in 0..=40 {
+            let layers = vec![Arc::new(layer()); n];
+            let mut budget = MobileLayerBudget::new();
+            let sent = layers.iter().all(|l| budget.charge(l).is_some());
+            assert_eq!(sent, read(&encode(false, &layers)).is_ok(), "{n} layers");
+        }
     }
 
     #[test]
