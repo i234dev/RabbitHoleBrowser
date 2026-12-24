@@ -112,3 +112,12 @@ fn a_script_scroll_replaces_the_users() {
     assert_eq!(settle(&e, &mut page), "port:scrollend");
     assert_eq!(eval(&e, &mut page, "port.scrollTop"), "500");
 }
+
+#[test]
+fn a_smooth_script_scroll_glides_to_its_snap_position() {
+    let (e, mut page) = load(SLIDES);
+    eval(&e, &mut page, "window.seen = []; port.addEventListener('scroll', () => seen.push(port.scrollLeft)); port.scrollTo({ left: 280, behavior: 'smooth' }); 0");
+    settle(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "port.scrollLeft"), "300");
+    assert_eq!(eval(&e, &mut page, "String(seen.some(x => x > 0 && x < 300))"), "true", "{}", eval(&e, &mut page, "seen.join()"));
+}
