@@ -5238,8 +5238,28 @@ rabbithole_tls::thread_local! {
     /// (`screen.orientation.lock`), as the API's keyword; read by the
     /// embedder (Android turns it into the activity's orientation).
     static ORIENTATION_LOCK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The fullscreen element was asked for with a keyboard lock.
+    static KEYBOARD_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The embedder can rotate the screen (Android).
     static ORIENTATION_SUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the fullscreen page on this thread asked for the keyboard: Escape
+/// is then its own unless it is held.
+pub fn keyboard_lock() -> bool {
+    KEYBOARD_LOCK.with(|l| l.get())
+}
+
+/// Forget the keyboard lock (fullscreen ended).
+pub fn clear_keyboard_lock() {
+    KEYBOARD_LOCK.with(|l| l.set(false));
+}
+
+/// `N.keyboardLock(on)`: what the last fullscreen request asked for.
+pub(crate) fn keyboard_lock_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let on = realm.to_boolean(&arg(args, 0));
+    KEYBOARD_LOCK.with(|l| l.set(on));
+    Ok(Value::Undefined)
 }
 
 /// The orientation a fullscreen page locked on this thread, if any.

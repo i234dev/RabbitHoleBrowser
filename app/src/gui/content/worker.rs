@@ -1246,6 +1246,7 @@ impl Worker {
         let media = page.media_active();
         if !fullscreen {
             rabbithole_engine::script::clear_orientation_lock();
+            rabbithole_engine::script::clear_keyboard_lock();
         }
         let orientation = if fullscreen { OrientationLock::parse(rabbithole_engine::script::orientation_lock().as_deref()) } else { OrientationLock::None };
         let console_lines = lines;
@@ -1255,6 +1256,7 @@ impl Worker {
             focus_control: self.embedded_control(),
             has_selection: self.has_selection(), wheel_listeners, wheel_blocking, touch_blocking, touch_listeners, scroll_lock_x, scroll_lock_y,
             inner_scroll_target, blocked: self.blocked_here(), fullscreen, media, orientation,
+            keyboard_lock: fullscreen && rabbithole_engine::script::keyboard_lock(),
         };
         if !console_lines.is_empty() {
             self.send(FromContent::Console(console_lines));

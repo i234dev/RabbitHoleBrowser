@@ -1662,6 +1662,7 @@ mod frame_link_tests {
                         "/two" => (two(port), ""),
                         "/child" => (child(port), ""),
                         "/late" => (late(port), ""),
+                        "/covers" => (covers(), ""),
                         "/onload" => (frame("", &format!("http://localhost:{port}/opens")), ""),
                         "/opens" => (format!("<script>setTimeout(function(){{window.open('http://127.0.0.1:{port}/timer','_blank')}},100)</script>"), ""),
                         "/web" => (local_links(), ""),
@@ -1697,6 +1698,18 @@ mod frame_link_tests {
         let button = |i, code: String| format!("<button {} onclick=\"{code}\">b</button>", row(i));
         let after = |code: &str| format!("setTimeout(() => {{ {code} }}, 1200)");
         format!("<body style='margin:0'>{}{}{}{}", button(0, format!("w = {one}")), button(1, after(&one)), button(2, after("w.focus()")), button(3, after("window.focus()")))
+    }
+
+    /// Buttons that cover the window: and nothing else, and then keep the
+    /// script busy for five seconds, and with a keyboard lock. The page
+    /// keeps what `requestFullscreen` gives its `Promise`, to run it again.
+    fn covers() -> String {
+        let button = |i, code: &str| format!("<button {} onclick=\"{code}\">b</button>", row(i));
+        format!("<body style='margin:0'><script>const Real = Promise; let kept, asking; const seen = [];\
+            window.Promise = class extends Real {{ constructor(f) {{ super(f); if (asking) kept = f; }} }};\
+            document.addEventListener('fullscreenchange', () => seen.push(document.fullscreenElement ? 'in' : 'out'));\
+            const busy = () => setTimeout(() => {{ const end = Date.now() + 5000; while (Date.now() < end); }}, 500);</script>{}{}{}",
+            button(0, "asking = true; document.body.requestFullscreen(); asking = false"), button(1, "document.body.requestFullscreen(); busy()"), button(2, "document.body.requestFullscreen({keyboardLock: 'browser'})"))
     }
 
     fn frame(attrs: &str, src: &str) -> String {
@@ -1905,6 +1918,63 @@ mod frame_link_tests {
     fn a_tab_of_another_process_comes_to_the_front_only_for_a_press_in_the_tab_on_screen() {
         let _host = TestHost::new(ProcessModel::Site, 12);
         front_needs_a_press_in_the_tab_on_screen();
+    }
+
+    /// Does the page cover the window, after `seconds`?
+    fn covered(s: &mut Session, seconds: f32) -> bool {
+        s.run_script(&format!("wait {seconds}"));
+        s.app.sync_page_fullscreen();
+        s.app.page_fullscreen
+    }
+
+    /// The user leaves a page's fullscreen whatever the page does, and it
+    /// takes a new press to cover the window again.
+    fn fullscreen_is_the_users() {
+        let (port, _seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        let none = Modifiers::default();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/covers\nwait-load 20")), 0);
+        assert!(!s.app.escape_leaves_fullscreen(false), "nothing to leave: the page gets the key");
+        for back in [false, true] {
+            press(&mut s, 0, 0, none);
+            assert!(covered(&mut s, 1.0), "a press");
+            if back { s.app.back_action() } else { assert!(s.app.escape_leaves_fullscreen(false)) }
+            assert!(!s.app.page_fullscreen, "at once");
+            assert!(!covered(&mut s, 1.0));
+        }
+        assert_eq!(s.eval("seen.splice(0).join()").unwrap().trim_matches('\''), "in,out,in,out");
+        // What a page kept of its request does not cover the window again.
+        assert_eq!(s.eval("typeof kept").unwrap().trim_matches('\''), "function");
+        s.run_script("eval setTimeout(() => kept(() => {}, () => {}), 0)");
+        assert!(!covered(&mut s, 1.5), "without a press");
+        assert!(!covered(&mut s, 1.0));
+        assert_eq!(s.eval("seen.splice(0).join() + (document.fullscreenElement === null)").unwrap().trim_matches('\''), "in,outtrue", "the page is told");
+        // The page's script is in a loop.
+        press(&mut s, 1, 0, none);
+        assert!(covered(&mut s, 0.4));
+        assert!(covered(&mut s, 0.8) && s.app.escape_leaves_fullscreen(false));
+        assert!(!s.app.page_fullscreen, "at once, though the page is busy");
+        assert!(!covered(&mut s, 1.0), "and it stays so");
+        assert!(!covered(&mut s, 6.0));
+        assert_eq!(s.eval("seen.splice(0).join()").unwrap().trim_matches('\''), "in,out");
+        // With a keyboard lock the page gets a tap of Escape; holding it leaves.
+        press(&mut s, 2, 0, none);
+        assert!(covered(&mut s, 1.0));
+        assert!(!s.app.escape_leaves_fullscreen(false) && s.app.page_fullscreen);
+        assert!(s.app.escape_leaves_fullscreen(true) && !s.app.page_fullscreen);
+        s.finish();
+    }
+
+    #[test]
+    fn the_user_leaves_fullscreen_whatever_the_page_does() {
+        fullscreen_is_the_users();
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn the_user_leaves_the_fullscreen_of_another_process_whatever_the_page_does() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        fullscreen_is_the_users();
     }
 
     #[test]

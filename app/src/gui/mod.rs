@@ -1444,10 +1444,7 @@ impl App {
             // `fullscreenchange`, as with `document.exitFullscreen()`); the
             // key does not reach the history.
             BackStep::ExitFullscreen => {
-                self.fullscreen_exit_sent = Some(Instant::now());
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    tab.send(ToContent::ExitFullscreen);
-                }
+                self.leave_page_fullscreen();
             }
             BackStep::ClosePopups => {
                 self.close_popups();
@@ -4166,11 +4163,12 @@ impl App {
         let active = self.active;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i != active && tab.state.fullscreen {
-                tab.send(ToContent::ExitFullscreen);
+                tab.uncover();
             }
         }
+        let covers = self.tabs.get_mut(active).is_some_and(tab::Tab::covers_window);
         let (on, orientation) = match self.tabs.get(active) {
-            Some(t) if t.state.fullscreen => {
+            Some(t) if covers => {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 let orientation = match t.state.orientation {
                     content::OrientationLock::None => t.embeds.fullscreen_orientation(),
@@ -4205,6 +4203,29 @@ impl App {
         self.ui_focus = UiFocus::Page;
         self.toolbar_cache.invalidate();
         self.request_redraw();
+    }
+
+    /// The user leaves the page's fullscreen: decided here and at once, also
+    /// when the page does not answer.
+    pub(crate) fn leave_page_fullscreen(&mut self) {
+        if let Some(tab) = self.tab_mut() {
+            tab.uncover();
+        }
+        self.fullscreen_exit_sent = Some(Instant::now());
+        self.close_popups();
+        self.sync_page_fullscreen();
+    }
+
+    /// Escape while the page covers the window leaves fullscreen before
+    /// anything else sees the key. With a keyboard lock the page gets the
+    /// key and holding it leaves.
+    pub(crate) fn escape_leaves_fullscreen(&mut self, repeat: bool) -> bool {
+        let locked = self.tab().is_some_and(|t| t.keyboard_locked());
+        if !self.page_fullscreen || (locked && !repeat) {
+            return false;
+        }
+        self.leave_page_fullscreen();
+        true
     }
 
     pub(crate) fn toggle_fullscreen(&mut self) {

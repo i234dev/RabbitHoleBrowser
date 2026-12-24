@@ -30,7 +30,7 @@ pub fn tokens_text(tokens: &[rabbithole_css::Token]) -> String {
 mod docparser;
 mod document;
 mod element;
-pub use element::{clear_orientation_lock, orientation_lock, set_orientation_supported};
+pub use element::{clear_keyboard_lock, clear_orientation_lock, keyboard_lock, orientation_lock, set_orientation_supported};
 mod env;
 mod events;
 pub mod focus;

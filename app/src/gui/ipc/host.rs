@@ -1538,6 +1538,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                     if entry.embedded.as_ref().is_some_and(|embedded| !embedded.may_fullscreen()) {
                         state.fullscreen = false;
                         state.orientation = Default::default();
+                        state.keyboard_lock = false;
                     }
                     *lock(&entry.last_state) = state;
                     (entry.sink)(tab, epoch, FromContent::State(state));
