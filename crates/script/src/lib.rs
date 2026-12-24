@@ -1269,7 +1269,7 @@ impl ScriptHost {
     pub fn invalidate_animated_box(&mut self, doc: &Document, node: NodeId, local_transform: impl FnOnce() -> bool) {
         let mut st = self.state.borrow_mut();
         let r = &mut st.render;
-        if !r.active || r.dirty {
+        if !r.active || r.dirty == natives::RenderDirt::Invalid {
             return;
         }
         let affected = |&target: &NodeId| {
@@ -1283,20 +1283,22 @@ impl ScriptHost {
             }
             false
         };
-        r.dirty = r.transform_targets.as_ref().is_none_or(|targets| !local_transform() || targets.iter().any(affected));
+        if r.transform_targets.as_ref().is_none_or(|targets| !local_transform() || targets.iter().any(affected)) {
+            r.invalidate();
+        }
     }
 
     /// Something that observers depend on changed outside of scripts
     /// (e.g. an inner scroll container scrolled): run the "update the
     /// rendering" hook (IntersectionObserver / ResizeObserver) soon.
     pub fn invalidate_rendering(&mut self) {
-        self.state.borrow_mut().render.dirty = true;
+        self.state.borrow_mut().render.invalidate();
     }
 
     /// Dispatch an event on `window` (`load`, `resize`, `scroll`, ...).
     pub fn dispatch_window_event(&mut self, env: &mut dyn HostEnv, event_type: &str) -> DispatchResult {
         if matches!(event_type, "scroll" | "resize") {
-            self.state.borrow_mut().render.dirty = true;
+            self.state.borrow_mut().render.invalidate();
         }
         if event_type == "scroll" {
             // Viewport scrolling fires `scroll` at the Document, bubbling

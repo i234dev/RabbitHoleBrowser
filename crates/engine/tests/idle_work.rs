@@ -82,3 +82,49 @@ fn observed_elements_in_a_closed_menu_cost_no_styles() {
     assert_eq!(engine.eval_in_page(&mut page, "JSON.stringify([n, log.A, log.P, log.seen])"), "'[42,false,false,true]'", "every target was reported");
     assert_eq!(page.incr.unrendered_styles(), before, "styles of unrendered elements computed");
 }
+
+/// Observers measure their targets again when boxes or styles may have
+/// changed, not after every change of the document.
+#[test]
+fn observers_do_not_measure_again_when_nothing_moved() {
+    let (engine, mut page) = load(
+        "<!doctype html><style>#box.on { width: 30px } #box { width: 50px; height: 20px } #far { margin-top: 3000px }</style>
+        <body><div id=box>b</div><p id=far>f</p></body>",
+    );
+    engine.eval_in_page(&mut page, "window.reads = 0; window.log = [];
+        const own = box.getClientRects; box.getClientRects = function () { reads++; return own.call(this) };
+        new IntersectionObserver(l => { for (const e of l) log.push('i' + e.target.id + e.isIntersecting) }).observe(box);
+        new IntersectionObserver(l => { for (const e of l) log.push('i' + e.target.id + e.isIntersecting) }).observe(far);
+        new ResizeObserver(l => { for (const e of l) log.push('r' + e.contentRect.width) }).observe(box); 1");
+    let frame = |page: &mut Page| {
+        std::thread::sleep(std::time::Duration::from_millis(18));
+        tick(&engine, page);
+        let _ = engine.update_rendering(page);
+        engine.flush_display_list(page);
+    };
+    let read = |page: &mut Page, js: &str| engine.eval_in_page(page, js);
+    for _ in 0..4 {
+        frame(&mut page);
+    }
+    let reads = read(&mut page, "String(reads)");
+    for js in ["document.head.appendChild(document.createElement('link')).rel = 'prefetch'", "box.setAttribute('data-n', Math.random())", "document.head.appendChild(document.createElement('meta'))"] {
+        read(&mut page, &format!("{js}; 1"));
+        frame(&mut page);
+        assert_eq!(read(&mut page, "String(reads)"), reads, "measured again after {js}");
+    }
+    // A style, a layout or a tree change still reaches them.
+    let expect = |page: &mut Page, js: &str, want: &str| {
+        read(page, &format!("log.length = 0; {js}; 1"));
+        for _ in 0..3 {
+            frame(page);
+        }
+        assert_eq!(engine.eval_in_page(page, "log.sort().join()"), format!("'{want}'"), "after {js}");
+    };
+    expect(&mut page, "box.className = 'on'", "r30");
+    expect(&mut page, "box.style.width = '70px'", "r70");
+    expect(&mut page, "box.style.transform = 'translateY(5000px)'", "iboxfalse");
+    expect(&mut page, "box.style.transform = ''", "iboxtrue");
+    expect(&mut page, "far.style.marginTop = '0'", "ifartrue");
+    expect(&mut page, "const s = document.createElement('style'); s.textContent = '#far { display: none }'; document.head.appendChild(s)", "ifarfalse");
+    expect(&mut page, "box.remove()", "iboxfalse,r0");
+}

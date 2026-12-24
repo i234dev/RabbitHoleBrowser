@@ -1802,7 +1802,7 @@ fn set_element_scroll(realm: &mut Realm, this: &Value, n: NodeRef, x: Option<f64
         None => false,
     };
     if moved {
-        state().borrow_mut().render.dirty = true;
+        state().borrow_mut().render.invalidate();
     } else if cur.is_none() {
         // No box (or no layout support): remember the values.
         if let V::Object(w) = this.v() {

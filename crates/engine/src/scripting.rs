@@ -1424,6 +1424,14 @@ impl HostEnv for EngineEnv<'_> {
             _ => Err(format!("TypeError: unknown view transition operation {op}")),
         }
     }
+    fn rendered_stamp(&mut self) -> Option<u64> {
+        self.ensure_layout();
+        let incr = &self.page.incr;
+        let s = &incr.stats;
+        // (Any change of a style or a box makes layout run, any other change
+        // of the painting builds the display list again.)
+        (incr.layout_current() && !incr.dl_dirty).then_some(s.layout_full + s.layout_incremental + s.display_lists)
+    }
     fn ensure_layout(&mut self) {
         if self.page.frame_depth > 0 {
             self.sync_frame_viewport();

@@ -565,6 +565,9 @@
   // Edges of the intersection that are the target's own keep their unsnapped value.
   const rawEdges = (ir, tr, raw) => ({ l: ir.l === tr.l ? raw.l : ir.l, t: ir.t === tr.t ? raw.t : ir.t, r: ir.r === tr.r ? raw.r : ir.r, b: ir.b === tr.b ? raw.b : ir.b });
 
+  // Nothing may be found now (see the rendering hook).
+  let verifying = false;
+
   function checkIntersections(time) {
     const fire = [];
     const inset = { text: null, sides: null };
@@ -605,6 +608,7 @@
         const isIntersecting = res.intersecting && index > 0;
         const visible = st.trackVisibility && isIntersecting ? visibleNow(target, ir) : false;
         if (index !== prev.index || isIntersecting !== prev.intersecting || visible !== prev.visible) {
+          if (verifying) N.missedObservation('intersection', target);
           prev.index = index;
           prev.intersecting = isIntersecting;
           prev.visible = visible;
@@ -762,6 +766,7 @@
       if (N.inSkippedContents(target)) return;
       const depth = depthOf(target);
       if (depth <= shallowest) { skipped = true; return; }
+      if (verifying) N.missedObservation('resize', target);
       rec.inline = inline;
       rec.block = block;
       if (!entries) entries = [];
@@ -806,11 +811,16 @@
   const reportError = N.reportCallbackError;
 
   // The host calls this during "update the rendering".
-  N.setRenderHook(function (targetsChanged) {
+  // `unmoved`: only in verification builds and runs, instead of leaving this
+  // step out because nothing observers can see has changed.
+  N.setRenderHook(function (targetsChanged, unmoved) {
     if (targetsChanged) recordTargets();
     const t = now();
-    if (ros.size) deliverResizes();
-    if (ios.size) checkIntersections(t);
+    verifying = unmoved === true;
+    try {
+      if (ros.size) deliverResizes();
+      if (ios.size) checkIntersections(t);
+    } finally { verifying = false; }
   });
 
   define('IntersectionObserver', IntersectionObserver);
