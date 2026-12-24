@@ -784,7 +784,8 @@ impl Worker {
                 },
                 }
             };
-            self.busy.store(now_ms(), Ordering::Relaxed);
+            self.busy.store(now_ms(), Ordering::SeqCst);
+            super::hang::task_started();
             let timed_out = first.is_none();
             let mut batch: Vec<Inbox> = first.into_iter().collect();
             while let Ok(m) = rx.try_recv() {

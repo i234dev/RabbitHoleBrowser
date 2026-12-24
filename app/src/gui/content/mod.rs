@@ -14,6 +14,7 @@
 //! content thread is busy and catch up later.
 
 mod frame;
+pub(in crate::gui) mod hang;
 mod tile_store;
 mod tiled;
 mod tiled_layers;
@@ -450,6 +451,9 @@ pub enum FromContent {
     Navigate { request: Request, push_history: bool },
     /// The browser's forwarder stopped a context navigation before IPC.
     ContextHandoff { site: String, command: ToContent },
+    /// The tab has been busy with one task for `HANG_AFTER`, said once per
+    /// task: the UI may be asleep and has a bar to draw. Browser only.
+    Hanging,
     OpenTab(Request),
     OpenContext(u64),
     FocusContext(u64),
@@ -619,6 +623,7 @@ impl ContentHandle {
         let busy = Arc::new(AtomicU64::new(0));
         let worker_tx = tx.clone();
         let worker_busy = busy.clone();
+        hang::watch(tab_id, epoch, Arc::downgrade(&busy), sink.clone());
         let spawned = spawn_worker_thread(tab_id, epoch, config, sink, rx, worker_tx, worker_busy, || {});
         if let Err(e) = spawned {
             eprintln!("rabbithole: could not spawn content thread: {e}");
@@ -760,6 +765,9 @@ impl Drop for StandInRenderers {
 
 #[cfg(test)]
 impl ContentHandle {
+    /// Busy since `since`, 0 for idle.
+    pub(in crate::gui) fn set_busy(&self, since: u64) { self.busy.store(since, Ordering::Relaxed); }
+
     /// A handle nothing serves: the test reads what was sent to it.
     pub(in crate::gui) fn detached(tab_id: u64, epoch: u64, site: Option<String>) -> (ContentHandle, impl Fn() -> Vec<ToContent>) {
         let (tx, rx) = channel();

@@ -1715,6 +1715,10 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             if let Some(entry) = process.entry(tab, epoch) {
                 let since = since_ms_ago.map_or(0, |ago| now_ms().saturating_sub(ago).max(1));
                 entry.busy.store(since, Ordering::Relaxed);
+                // (The bar is the tab's, not of a frame in it.)
+                if crate::gui::content::hang::hangs(since) && entry.embedded.is_none() {
+                    (entry.sink)(tab, epoch, FromContent::Hanging);
+                }
             }
         }
         ToBrowser::Call { id, tab, epoch, call } => {
@@ -3214,6 +3218,22 @@ pub(crate) mod tests {
         assert!(!gone(pid, 1), "the process survives the abandoned tab");
         drop(h2);
         assert!(gone(pid, 15), "the process ends with its last tab even with a hung thread in it");
+    }
+
+    /// The UI of a page nobody touches sleeps: the message is what wakes it.
+    #[test]
+    fn a_tab_that_starts_to_hang_is_reported_once_and_an_idle_one_never() {
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h, rx) = t.spawn(1, 1, Some(A));
+        load(&h, "<!doctype html><title>t</title>");
+        assert!(until(&rx, 30, |m| matches!(m, FromContent::Committed { .. })).is_some());
+        assert!(until(&rx, 4, |m| matches!(m, FromContent::Hanging)).is_none(), "an idle page");
+        h.send(ToContent::Eval("{ const t = Date.now(); while (Date.now() - t < 6000); }".into()));
+        assert!(until(&rx, 30, |m| matches!(m, FromContent::Hanging)).is_some());
+        // The bar shows by the UI's own measure too.
+        assert!(h.busy_for().is_some_and(|d| d >= crate::gui::HANG_AFTER), "{:?}", h.busy_for());
+        let next = until(&rx, 30, |m| matches!(m, FromContent::Hanging | FromContent::EvalResult(_)));
+        assert!(matches!(next, Some(FromContent::EvalResult(_))), "reported twice");
     }
 
     #[test]
