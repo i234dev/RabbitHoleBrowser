@@ -800,3 +800,32 @@ fn a_container_left_at_a_fraction_snaps_back_to_a_whole_pixel() {
         assert_eq!(at, (400 + height).to_string(), "{i}");
     }
 }
+
+/// Does the page ask to be ticked again at once after `ticks` ticks?
+fn still_wants_a_tick(engine: &Engine, page: &mut Page, ticks: usize) -> bool {
+    for _ in 0..ticks {
+        engine.tick(page);
+    }
+    let now = engine.start.elapsed().as_secs_f64() * 1000.0;
+    page.next_script_due().is_some_and(|due| due <= now)
+}
+
+#[test]
+fn a_page_that_is_never_painted_gets_its_snap_events_and_rests() {
+    let (engine, mut page) = load(SLIDES);
+    eval(&engine, &mut page, "window.log = []; for (const e of ['scroll', 'scrollsnapchange', 'scrollend']) document.getElementById('port').addEventListener(e, () => log.push(e)); 0");
+    still_wants_a_tick(&engine, &mut page, 3);
+    eval(&engine, &mut page, "log = []; document.getElementById('port').scrollTo(280, 0); 0");
+    assert!(!still_wants_a_tick(&engine, &mut page, 3));
+    assert_eq!(eval(&engine, &mut page, "log.join()"), "scroll,scrollsnapchange,scrollend");
+}
+
+#[test]
+fn a_page_that_is_never_painted_gets_its_visibility_events_and_rests() {
+    let (engine, mut page) = load("<div style='height:9000px'></div><div id=a style='content-visibility:auto'>text</div><script>window.log = []; document.getElementById('a').addEventListener('contentvisibilityautostatechange', e => log.push(e.skipped))</script>");
+    engine.flush_display_list(&mut page);
+    assert!(!still_wants_a_tick(&engine, &mut page, 5));
+    engine.set_page_scroll(&mut page, 0., 8600.);
+    assert!(!still_wants_a_tick(&engine, &mut page, 5));
+    assert!(eval(&engine, &mut page, "log.join()").ends_with("false"), "{}", eval(&engine, &mut page, "log.join()"));
+}

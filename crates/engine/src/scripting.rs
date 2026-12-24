@@ -3353,7 +3353,10 @@ impl Engine {
         let scroll_anim_out = self.advance_scroll_animations(page);
         let link_out = self.fire_link_events(page);
         let resize_out = self.fire_resize_event(page);
-        let scroll_out = self.fire_scroll_events(page);
+        let mut scroll_out = self.fire_scroll_events(page);
+        // (Also in a page that is not painted: they ask for the next tick.)
+        scroll_out.merge(self.fire_content_visibility_events(page));
+        scroll_out.merge(self.fire_snap_events(page));
         let mut out = self.flush_focus_fixup(page);
         let (result, script_out) = if let Some(deadline) = console_deadline {
             let now = self.start.elapsed().as_secs_f64() * 1000.0;
@@ -3625,6 +3628,10 @@ impl Engine {
         // Instant movements complete in this update. CSSOM View §13
         // appends their scrollend events after pending scroll events.
         for event in ["scroll", "scrollend"] {
+            if event == "scrollend" {
+                // (CSS Scroll Snap 2: the snap events come first.)
+                out.merge(self.fire_snap_events(page));
+            }
             for &target in targets {
                 if !document.is_for(&page.doc) { return out; }
                 if target == Document::ROOT {
