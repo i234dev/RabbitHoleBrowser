@@ -203,6 +203,13 @@ fn sheet_requests(text: &str, base: &Url) -> SheetRequests {
     requests
 }
 
+/// Whether `text` can hold an `@import`: an `@` followed by the first letter
+/// of the name or by an escape. Cheaper than [`sheet_requests`], and never
+/// false for a text in which that finds an import.
+fn may_import(text: &str) -> bool {
+    text.as_bytes().windows(2).any(|w| w[0] == b'@' && matches!(w[1], b'i' | b'I' | b'\\'))
+}
+
 impl CssSheet {
     /// The text a document applies. A wrong Content-Type is ignored, except
     /// in quirks mode for a CORS-same-origin response whose URL has the
@@ -719,6 +726,11 @@ impl Loader {
             queue.noted.insert(key.clone(), (Arc::downgrade(sheet), hidden));
             hidden
         };
+        // Of a sheet the document may read, only the imports matter: a large
+        // sheet without any is not read through a second time.
+        if !hidden && !may_import(&sheet.text) {
+            return true;
+        }
         let requests = sheet.requests.get_or_init(|| sheet_requests(&sheet.text, url));
         if hidden {
             timings.lock().unwrap().unreadable.extend(requests.named.iter().map(|u| u.without_fragment().to_string()));
@@ -747,7 +759,7 @@ impl Loader {
     /// text imports.
     fn note_inline_imports(&self, text: &str, base: &Url) {
         let Some(timings) = &self.timings else { return };
-        if !text.contains('@') {
+        if !may_import(text) {
             return;
         }
         let key = hash_of(&(text, base.to_string()));
@@ -5500,4 +5512,25 @@ fn touches_links(doc: &Document, log: &rabbithole_dom::MutationLog, visited: &Ha
             Mutation::Text { .. } => false,
             Mutation::Node { .. } => true,
         })
+}
+
+#[cfg(test)]
+mod sheet_request_tests {
+    use super::{may_import, sheet_requests};
+
+    #[test]
+    fn a_text_with_an_import_is_never_passed_over() {
+        let base = crate::net::Url::parse_absolute("http://a.test/x.css").unwrap();
+        for text in [
+            "@import 'a.css';", "@IMPORT url(a.css);", "@Import \"a.css\";", "p{}@import url('a.css') print;", "@\\69mport 'a.css';", "@\\000049 mport 'a.css';",
+            "@i\\6dport 'a.css';", "@charset 'x';\n@import/**/'a.css';", "@layer a, b;@import 'a.css' layer(b);",
+        ] {
+            assert_eq!(sheet_requests(text, &base).imports.len(), 1, "{text}");
+            assert!(may_import(text), "{text}");
+        }
+        for text in ["", "@", "p { color: red }", "@media print { p { background: url(a.png) } }", "@font-face { src: url(a.woff) }", "a::after { content: 'x@' }"] {
+            assert!(sheet_requests(text, &base).imports.is_empty(), "{text}");
+            assert!(!may_import(text), "{text}");
+        }
+    }
 }
