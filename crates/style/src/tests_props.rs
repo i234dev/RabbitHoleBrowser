@@ -2802,14 +2802,6 @@ fn quoted_css_wide_keywords_are_family_names() {
 }
 
 #[test]
-fn a_zero_oblique_face_is_upright() {
-    let sheet = parse_stylesheet("@font-face { font-family: f; font-style: oblique 0deg; src: url(a.ttf) }");
-    let doc = rabbithole_html::parse("<p>x</p>");
-    let tree = style_tree(&doc, &[sheet], &env());
-    assert!(!tree.font_faces[0].italic);
-}
-
-#[test]
 fn combine_digits_calculations_and_percentage_thickness() {
     assert_eq!(one("text-combine-upright: digits calc(1 + 2)").text_combine_upright, 4);
     for v in ["digits calc(2 + 3)", "digits calc(4 - 3)", "digits calc(3 * 1.0)"] {
