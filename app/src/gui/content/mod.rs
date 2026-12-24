@@ -362,6 +362,9 @@ pub struct PageState {
     pub media: bool,
     /// The screen orientation the fullscreen page locked.
     pub orientation: OrientationLock,
+    /// The fullscreen page asked for the keyboard (`keyboardLock`): Escape
+    /// goes to it, holding it leaves fullscreen.
+    pub keyboard_lock: bool,
 }
 
 /// `screen.orientation.lock()` keywords.

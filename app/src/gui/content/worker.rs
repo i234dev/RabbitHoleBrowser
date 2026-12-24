@@ -61,9 +61,11 @@ const AHEAD_STEP: f32 = 0.25;
 const AHEAD_KEEP: f32 = 0.75;
 /// When a scroll has ended, top the margins up to the rest margin unless this fraction of it is painted both ways.
 const REST_KEEP: f32 = 0.9;
-/// Speeds are estimated from scroll messages at least this far apart; a longer gap restarts the estimate.
+/// Speeds are estimated from scroll messages at least this far apart; a gap as long as the one that
+/// ends a scroll restarts the estimate. (Shorter gaps are the tab's own turns: the messages of a
+/// long one are read in one burst after it, and the next burst's first message measures them.)
 const VEL_MIN_DT: Duration = Duration::from_millis(4);
-const VEL_MAX_DT: Duration = Duration::from_millis(150);
+const VEL_MAX_DT: Duration = SCROLL_DIR_TTL;
 const VEL_ALPHA: f32 = 0.4;
 
 /// Largest margin ahead, in viewport heights. A tile row of the A50 (1080 px
@@ -1244,6 +1246,7 @@ impl Worker {
         let media = page.media_active();
         if !fullscreen {
             rabbithole_engine::script::clear_orientation_lock();
+            rabbithole_engine::script::clear_keyboard_lock();
         }
         let orientation = if fullscreen { OrientationLock::parse(rabbithole_engine::script::orientation_lock().as_deref()) } else { OrientationLock::None };
         let console_lines = lines;
@@ -1253,6 +1256,7 @@ impl Worker {
             focus_control: self.embedded_control(),
             has_selection: self.has_selection(), wheel_listeners, wheel_blocking, touch_blocking, touch_listeners, scroll_lock_x, scroll_lock_y,
             inner_scroll_target, blocked: self.blocked_here(), fullscreen, media, orientation,
+            keyboard_lock: fullscreen && rabbithole_engine::script::keyboard_lock(),
         };
         if !console_lines.is_empty() {
             self.send(FromContent::Console(console_lines));
@@ -5635,7 +5639,12 @@ mod settle_tests {
 /// 0 off, 1 phase timings, 2 also per-item-kind costs of the base raster (adds overhead).
 fn paint_prof_level() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RH_PAINT_PROF").ok().map_or(0, |v| v.parse().unwrap_or(1)))
+    *ON.get_or_init(|| {
+        let v = std::env::var("RH_PAINT_PROF").ok();
+        #[cfg(target_os = "android")]
+        let v = v.or_else(|| Some(crate::gui::memlog::system_property("debug.rabbithole.paintprof")).filter(|p| !p.is_empty()));
+        v.map_or(0, |v| v.parse().unwrap_or(1))
+    })
 }
 
 /// One paint's cost split (diagnostics, `RH_PAINT_PROF`): numbers and kinds only.
@@ -5661,6 +5670,9 @@ impl PaintProf {
                 line += &format!(" | {name} n={n} ms={:.2}", *us as f64 / 1e3);
             }
         }
+        #[cfg(target_os = "android")]
+        log::info!("{line}");
+        #[cfg(not(target_os = "android"))]
         eprintln!("{line}");
     }
 }

@@ -1224,6 +1224,9 @@ impl App {
         let shift = self.modifiers.shift_key();
         let idx = self.active;
 
+        if matches!(event.logical_key, Key::Named(NamedKey::Escape)) && self.escape_leaves_fullscreen(event.repeat) {
+            return;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.embedded_select_key(match &event.logical_key { Key::Named(key) => Some(*key), _ => None }) {
             return;

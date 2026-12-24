@@ -481,6 +481,7 @@
           fsKnown.set(d, fsList(d));
         }
         fsLock = lock;
+        N.keyboardLock(lock === 'browser' || lock === 'system');
         fsSchedule();
         resolve(undefined);
       });

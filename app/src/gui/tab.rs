@@ -2,14 +2,62 @@
 //! content thread; the UI keeps what it needs to draw and route input.
 
 use crate::profile::EntrySource;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use crate::gui::content::{ContentHandle, DomRow, Frame, NodeDetails, PageState, ToContent, ViewSize};
+use crate::gui::content::{ContentHandle, DomRow, Frame, KeyInput, NodeDetails, PageState, ToContent, ViewSize};
 use crate::gui::input::TextBuffer;
 use crate::scripting::ConsoleLog;
 use rabbithole_engine::gfx::Image;
 use rabbithole_engine::net::Url;
+
+/// How long input counts as a user activation.
+pub(super) const ACTIVATION: Duration = Duration::from_secs(5);
+
+/// How long after a press a page may cover the window. The renderer holds the
+/// page to `ACTIVATION`; its word of it may take longer on a busy page.
+const COVER_ACTIVATION: Duration = Duration::from_secs(10);
+
+/// A page that has a fullscreen element, as the browser sees it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Cover {
+    #[default]
+    None,
+    Granted,
+    /// Without a press, or the user left: until the page has no fullscreen
+    /// element any more.
+    Refused,
+}
+
+/// Keys that are no user activation: Escape and the bare modifier and lock
+/// keys, by the names the window system's keys are given.
+pub(super) fn is_passive_key(key: &str) -> bool {
+    matches!(key, "Escape" | "Control" | "Shift" | "Alt" | "AltGraph" | "Meta" | "Super" | "Hyper"
+        | "CapsLock" | "NumLock" | "ScrollLock" | "Fn" | "FnLock" | "Symbol" | "SymbolLock")
+}
+
+/// The user's last press in a tab, over its document or one of its frames.
+/// The browser's own record: no page has a say in it.
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    at: Instant,
+    /// The middle button, or Ctrl or Cmd held: a tab it opens stays in the
+    /// background, unless Shift is held too.
+    background: bool,
+}
+
+impl Press {
+    fn of(msg: &ToContent) -> Option<Press> {
+        let (mods, middle) = match msg {
+            ToContent::PointerDown { button: button @ (0 | 1), mods, .. } => (mods, *button == 1),
+            ToContent::Key(KeyInput { pressed: true, key, mods, .. }) if !is_passive_key(key) => (mods, false),
+            _ => return None,
+        };
+        Some(Press { at: Instant::now(), background: (middle || mods.ctrl || mods.meta) && !mods.shift })
+    }
+}
 
 /// Requests kept per tab for the devtools Network view.
 pub const MAX_NETWORK: usize = 1000;
@@ -50,6 +98,18 @@ pub struct Tab {
     /// Pinned tabs sit first in the strip, icon-only, and survive "close
     /// other tabs".
     pub pinned: bool,
+    /// The last press that has not brought a tab to the front yet.
+    press: Cell<Option<Press>>,
+    /// When the last press was that has not let the page cover the window.
+    pressed: Cell<Option<Instant>>,
+    /// What the browser makes of the page's wish to cover the window.
+    cover: Cover,
+    /// The tab whose page opened this one in front of it: shown again when
+    /// this one is closed.
+    pub return_to: Option<u64>,
+    /// The only history entry is the empty document a window opened by a
+    /// script starts with: the first page takes its place.
+    pub initial_blank: bool,
     /// The tab's content thread (None only in unit tests).
     pub content: Option<ContentHandle>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -149,6 +209,11 @@ impl Tab {
         Tab {
             id,
             pinned: false,
+            press: Cell::new(None),
+            pressed: Cell::new(None),
+            cover: Cover::default(),
+            return_to: None,
+            initial_blank: false,
             content: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             embeds: Default::default(),
@@ -200,11 +265,57 @@ impl Tab {
 
     /// Send a message to the content thread.
     pub fn send(&self, msg: ToContent) {
+        if let Some(press) = Press::of(&msg) {
+            self.press.set(Some(press));
+            self.pressed.set(Some(press.at));
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.embeds.route(&msg, self.scroll, self.content.as_ref()) { return; }
         if let Some(c) = &self.content {
             c.send(msg);
         }
+    }
+
+    /// Spend the last press: may a tab the page asks for come to the front?
+    pub fn take_press(&self) -> bool {
+        self.press.take().is_some_and(|press| !press.background && press.at.elapsed() < ACTIVATION)
+    }
+
+    /// Another document is shown: the press was not for it.
+    pub fn forget_press(&self) {
+        self.press.set(None);
+        self.pressed.set(None);
+    }
+
+    /// Does the page cover the window? The renderer says whether it has a
+    /// fullscreen element; to cover the window with it takes a press the
+    /// browser saw, and the user takes that back at any time (`uncover`).
+    pub fn covers_window(&mut self) -> bool {
+        if !self.state.fullscreen {
+            self.cover = Cover::None;
+        } else if self.cover == Cover::None {
+            let pressed = self.pressed.take().is_some_and(|at| at.elapsed() < COVER_ACTIVATION);
+            self.cover = if pressed { Cover::Granted } else { Cover::Refused };
+            if !pressed {
+                self.send(ToContent::ExitFullscreen);
+            }
+        }
+        self.cover == Cover::Granted
+    }
+
+    /// Did the page that covers the window ask for the keyboard?
+    pub fn keyboard_locked(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.embeds.fullscreen_keyboard_lock() { return true; }
+        self.state.keyboard_lock
+    }
+
+    /// Give the window back now, whether or not the page follows: its
+    /// element leaves fullscreen when the renderer gets to it.
+    pub fn uncover(&mut self) {
+        self.cover = Cover::Refused;
+        self.pressed.set(None);
+        self.send(ToContent::ExitFullscreen);
     }
 
     pub fn display_url(&self) -> String {

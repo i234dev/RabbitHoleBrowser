@@ -43,6 +43,7 @@ mod gpu_anim;
 mod scroller_tiles;
 mod video_press;
 mod video_ring;
+mod overlay_bench;
 
 /// Messages received by the fake UI: (when, tab id, message).
 type Received = Receiver<(Instant, u64, FromContent)>;

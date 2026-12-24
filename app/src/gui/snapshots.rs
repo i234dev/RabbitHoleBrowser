@@ -618,6 +618,21 @@ fn crash_notice_and_toolbar_are_reused_without_changing_pixels() {
 }
 
 #[test]
+fn a_page_process_notice_stands_on_the_color_its_text_is_made_for() {
+    let _guard = lock();
+    let mut app = headless_app("process-notice");
+    let idx = tab(&mut app, "Stopped", "about:blank");
+    app.active = idx;
+    app.tabs[idx].frame = None;
+    app.tabs[idx].isolation_notice = Some(crate::gui::site_navigation::Notice::Redirects);
+    app.paint(1200, 800);
+    let area = app.chrome().page_area();
+    let corner = app.canvas.data[(area.bottom() as usize - 4) * 1200 + area.x as usize + 4];
+    // On Android the area waits for a page in the launch screen's dark color.
+    assert_eq!(corner, crate::gui::chrome::pal().chrome_bg.to_u32());
+}
+
+#[test]
 fn hiding_the_app_keeps_background_tabs_and_only_pressure_discards_them() {
     let _guard = lock();
     let mut app = headless_app("trim-policy");

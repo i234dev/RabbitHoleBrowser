@@ -473,6 +473,11 @@ impl Tree {
         for handle in root.into_iter().chain(frames) { handle.send(ToContent::ExitFullscreen); }
     }
 
+    /// Whether a shown fullscreen document of another process has a keyboard lock.
+    pub(super) fn fullscreen_keyboard_lock(&self) -> bool {
+        self.nodes.iter().filter(|n| n.fullscreen == Fullscreen::Shown).filter_map(|n| n.document.as_ref()).any(|d| d.state.keyboard_lock)
+    }
+
     /// The orientation a shown fullscreen document of another process locked.
     pub(super) fn fullscreen_orientation(&self) -> OrientationLock {
         self.nodes.iter().filter(|n| n.fullscreen == Fullscreen::Shown)
@@ -1068,8 +1073,7 @@ impl Tree {
                 if self.nodes[pos].spec.popups_disabled || !crate::gui::client_may_open(request.client(), &request.url) {
                     return;
                 }
-                app.open_link_tab(request);
-                app.toast_new_tab();
+                app.open_page_tab(idx, request);
             }
             FromContent::Crashed(_) => {
                 #[cfg(target_os = "android")]

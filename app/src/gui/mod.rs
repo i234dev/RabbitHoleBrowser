@@ -727,6 +727,13 @@ impl App {
         frame.missing_px(self.css_viewport().height, tab.scroll.1, self.page_scale())
     }
 
+    /// Share of the viewport's area the last frame does not paint (scroll stats).
+    fn missing_page_share(&self) -> (f32, f32) {
+        let Some(tab) = self.tabs.get(self.active) else { return (0.0, 0.0) };
+        let Some(frame) = tab.frame.as_ref() else { return (0.0, 0.0) };
+        frame.missing_share(self.css_viewport().height, tab.scroll.1, self.page_scale())
+    }
+
     pub(crate) fn page_scale(&self) -> f32 {
         self.ui_scale() * self.tabs.get(self.active).map(|t| t.zoom).unwrap_or(1.0)
     }
@@ -1126,6 +1133,7 @@ impl App {
         let view = self.view_for(self.active.min(self.tabs.len().saturating_sub(1)));
         let site = self.site_for_new_tab(id, context, hint, true);
         tab.content = Some(self.spawn_context_content(id, view, context, site)?);
+        tab.initial_blank = context.is_some();
         tab.view = Some(view);
         self.tabs.insert(insert_at, tab);
         if insert_at <= self.active && self.tabs.len() > 1 {
@@ -1138,11 +1146,17 @@ impl App {
     fn open_context_tab(&mut self, context: u64) {
         self.browsing_contexts.creation_consumed(context);
         if self.browsing_contexts.info(context).is_none_or(|info| info.closed) { return; }
-        let at = self.browsing_contexts.creator_tab(context).and_then(|id| self.tab_index(id)).map(|index| index + 1).unwrap_or(self.active + 1).max(self.first_unpinned());
-        if let Some(index) = self.insert_context_tab(at, Some(context), None) {
-            self.activate_tab(index);
-            self.ui_focus = UiFocus::Page;
-            if let Some(window) = &self.window { window.focus_window(); }
+        let creator = self.browsing_contexts.creator_tab(context).and_then(|id| self.tab_index(id));
+        let front = creator.is_some_and(|index| self.may_take_front(index));
+        let opener = creator.map(|index| self.tabs[index].id);
+        let at = creator.unwrap_or(self.active) + 1;
+        if let Some(index) = self.insert_context_tab(at.max(self.first_unpinned()), Some(context), None) {
+            if front {
+                self.bring_to_front(index, opener);
+                if let Some(window) = &self.window { window.focus_window(); }
+            } else {
+                self.toast_new_tab();
+            }
         }
     }
 
@@ -1174,14 +1188,40 @@ impl App {
         insert_at
     }
 
-    /// Open what a page asked for in a background tab, keeping who asked.
-    fn open_link_tab(&mut self, request: Request) {
-        let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
+    /// Open what a page asked for in a tab after `from`, keeping who asked:
+    /// in the background, unless `front`.
+    fn open_link_tab(&mut self, from: usize, request: Request, front: bool) {
+        let at = if self.tabs.is_empty() { 0 } else { from + 1 };
+        let opener = self.tabs.get(from).map(|tab| tab.id);
         let insert_at = self.insert_tab_for(at.max(self.first_unpinned()), Some(&request.url));
-        if self.tabs.len() == 1 {
+        if front {
+            self.bring_to_front(insert_at, opener);
+        } else if self.tabs.len() == 1 {
             self.activate_tab(insert_at);
         }
         self.navigate_request(insert_at, request, true);
+    }
+
+    /// Open the tab the page of tab `from`, or a frame in it, asked for.
+    fn open_page_tab(&mut self, from: usize, request: Request) {
+        let front = self.may_take_front(from);
+        self.open_link_tab(from, request, front);
+        if !front {
+            self.toast_new_tab();
+        }
+    }
+
+    /// May the page of tab `from` bring another tab to the front? Only the
+    /// tab on screen may, once per press, and not when the press asked for
+    /// the background.
+    fn may_take_front(&self, from: usize) -> bool {
+        self.tabs.get(from).is_some_and(Tab::take_press) && from == self.active
+    }
+
+    /// Show tab `idx`, which the page of tab `opener` just opened.
+    fn bring_to_front(&mut self, idx: usize, opener: Option<u64>) {
+        self.tabs[idx].return_to = opener;
+        self.activate_tab(idx);
     }
 
     pub(crate) fn activate_tab(&mut self, idx: usize) {
@@ -1395,6 +1435,8 @@ impl App {
             self.save_prompt.is_some(),
             self.ui_focus,
             self.tab().is_some_and(|t| t.index > 0),
+            // On a desktop the key only goes through the history.
+            cfg!(target_os = "android") && self.opener_of(self.active).is_some(),
             self.fullscreen_exit_sent.is_some_and(|t| t.elapsed() < FULLSCREEN_BACK_GRACE),
         );
         nav_event(format_args!("back_action {step:?} index={:?} history={:?}", self.tab().map(|t| t.index), self.tab().map(|t| t.history.len())));
@@ -1403,10 +1445,7 @@ impl App {
             // `fullscreenchange`, as with `document.exitFullscreen()`); the
             // key does not reach the history.
             BackStep::ExitFullscreen => {
-                self.fullscreen_exit_sent = Some(Instant::now());
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    tab.send(ToContent::ExitFullscreen);
-                }
+                self.leave_page_fullscreen();
             }
             BackStep::ClosePopups => {
                 self.close_popups();
@@ -1422,6 +1461,7 @@ impl App {
             }
             BackStep::Ignore => {}
             BackStep::History => self.go_history(-1),
+            BackStep::CloseTab => self.close_to_opener(),
             BackStep::Background => {
                 #[cfg(target_os = "android")]
                 android::move_task_to_back();
@@ -1473,6 +1513,19 @@ impl App {
         }
     }
 
+    /// The tab whose page opened tab `idx` in front of it, while it is open.
+    fn opener_of(&self, idx: usize) -> Option<usize> {
+        self.tabs.get(idx)?.return_to.and_then(|id| self.tab_index(id))
+    }
+
+    /// Close the active tab and show the one whose page opened it.
+    pub(crate) fn close_to_opener(&mut self) {
+        // With an opener it is not the last tab.
+        if self.opener_of(self.active).is_some() {
+            self.close_tab_keep_app(self.active);
+        }
+    }
+
     /// `close_tab` without the event loop: true when the last tab was closed
     /// and the caller must shut the app down (`ui-session` has no event loop).
     pub(crate) fn close_tab_keep_app(&mut self, idx: usize) -> bool {
@@ -1480,6 +1533,7 @@ impl App {
             return false;
         }
         self.scrollbar_drag = None;
+        let opener = self.opener_of(idx).filter(|_| idx == self.active).map(|at| if at > idx { at - 1 } else { at });
         // Dropping the tab's handle shuts its content thread down.
         let tab = self.tabs.remove(idx);
         self.browsing_contexts.end_session(tab.id);
@@ -1489,7 +1543,7 @@ impl App {
             return true;
         }
         let new_active = if idx < self.active || (idx == self.active && idx >= self.tabs.len()) { self.active.saturating_sub(1) } else { self.active };
-        self.active = new_active.min(self.tabs.len() - 1);
+        self.active = opener.unwrap_or(new_active).min(self.tabs.len() - 1);
         let a = self.active;
         self.activate_tab(a);
         false
@@ -2224,7 +2278,8 @@ impl App {
             tab.current_url = Some(url.clone());
             tab.loading = None;
             tab.new_document();
-            if push_history || tab.history.is_empty() {
+            let blank = tab.initial_blank && tab.history.len() == 1;
+            if tab.history.is_empty() || push_history && !blank {
                 tab.push_history(url.clone());
             } else {
                 // Redirects: keep the final URL in the history entry.
@@ -2233,6 +2288,7 @@ impl App {
             if !std::mem::take(&mut tab.keep_source) || push_history {
                 tab.set_source(source);
             }
+            tab.initial_blank &= url_str == "about:blank";
             tab.zoom = zoom;
         }
         if idx == self.active {
@@ -2394,7 +2450,8 @@ impl App {
         self.open_window(Some(&link.to_string()), private, Some(from));
     }
 
-    /// Follow a link from the UI (context menu).
+    /// Follow a link from the UI (context menu). A new tab stays in the
+    /// background unless Shift is held.
     pub(crate) fn follow_link(&mut self, link: Url, new_tab: bool) {
         if !self.accepts_page_link(self.active, &link, new_tab) {
             self.set_status("This link requires an explicit selection.");
@@ -2414,8 +2471,11 @@ impl App {
             _ => req.set_client(Initiator::Browser),
         }
         if new_tab {
-            self.open_link_tab(req);
-            self.toast_new_tab();
+            let front = self.modifiers.shift_key();
+            self.open_link_tab(idx, req, front);
+            if !front {
+                self.toast_new_tab();
+            }
             return;
         }
         self.navigate_request(idx, req, true);
@@ -2613,8 +2673,13 @@ impl App {
         // Reserved contexts may outlive their opener or its renderer epoch.
         if let FromContent::OpenContext(id) = msg { self.open_context_tab(id); return; }
         if let FromContent::FocusContext(id) = msg {
-            self.browsing_contexts.focus_consumed(id);
-            if let Some(index) = self.context_tab(id) { self.activate_tab(index); if let Some(window) = &self.window { window.focus_window(); } }
+            // A new tab was placed when it was opened.
+            let asked_by = self.browsing_contexts.focus_consumed(id).and_then(|tab| self.tab_index(tab));
+            let (Some(asker), Some(index)) = (asked_by, self.context_tab(id)) else { return };
+            if index != self.active && self.may_take_front(asker) {
+                self.activate_tab(index);
+                if let Some(window) = &self.window { window.focus_window(); }
+            }
             return;
         }
         if let FromContent::CloseContext(id) = msg {
@@ -2748,7 +2813,10 @@ impl App {
                     return;
                 }
                 self.on_committed(idx, url, title, push_history, source);
-                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) { tab.opaque = opaque; }
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.opaque = opaque;
+                    tab.forget_press();
+                }
             }
             FromContent::Loading(phase) => {
                 let tab = &mut self.tabs[idx];
@@ -2884,10 +2952,7 @@ impl App {
                 }
                 self.navigate_request(idx, request, push_history);
             }
-            FromContent::OpenTab(request) => {
-                self.open_link_tab(request);
-                self.toast_new_tab();
-            }
+            FromContent::OpenTab(request) => self.open_page_tab(idx, request),
             FromContent::Dialog(note) => self.push_toast(note),
             FromContent::ScrollTo { x, y } => {
                 // Echo it so both sides agree after concurrent scrolls (a
@@ -3668,7 +3733,7 @@ impl App {
         if !explicit.is_empty() {
             for (i, u) in explicit.iter().enumerate() {
                 match self.options.from_page.clone().zip(Url::parse(u)) {
-                    Some((from, url)) => self.open_link_tab(Request::get(url).from_client(from)),
+                    Some((from, url)) => self.open_link_tab(self.active, Request::get(url).from_client(from), false),
                     None => { self.new_tab(Some(u), i > 0); }
                 }
             }
@@ -3827,6 +3892,8 @@ impl ApplicationHandler<UserEvent> for App {
         window.set_ime_allowed(true);
         self.os_dark = window.theme() == Some(winit::window::Theme::Dark);
         self.window = Some(window);
+        #[cfg(target_os = "android")]
+        self.presenter.cover(android::reveal_content);
         self.apply_theme();
         self.open_initial_tabs();
         #[cfg(target_os = "android")]
@@ -3845,6 +3912,7 @@ impl ApplicationHandler<UserEvent> for App {
         // thread finish a frame it may still be copying (a queued job keeps
         // its own window reference, so the wait is bounded).
         self.presenter.drain(&mut self.canvas, true, std::time::Duration::from_millis(250));
+        self.presenter.cover(android::reveal_content);
         self.surface = None;
         self.surface_geometry = None;
         self.enter_background("app suspended, surface lost");
@@ -4018,8 +4086,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.tick_scroll();
                 self.redraw();
                 if scrollstats::on() {
-                    let missing = self.missing_page_px();
-                    self.stats.scroll.redraw(t.elapsed().as_secs_f32() * 1000.0, missing);
+                    let (missing, share) = (self.missing_page_px(), self.missing_page_share());
+                    self.stats.scroll.redraw(t.elapsed().as_secs_f32() * 1000.0, missing, share);
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
@@ -4098,11 +4166,12 @@ impl App {
         let active = self.active;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i != active && tab.state.fullscreen {
-                tab.send(ToContent::ExitFullscreen);
+                tab.uncover();
             }
         }
+        let covers = self.tabs.get_mut(active).is_some_and(tab::Tab::covers_window);
         let (on, orientation) = match self.tabs.get(active) {
-            Some(t) if t.state.fullscreen => {
+            Some(t) if covers => {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 let orientation = match t.state.orientation {
                     content::OrientationLock::None => t.embeds.fullscreen_orientation(),
@@ -4137,6 +4206,29 @@ impl App {
         self.ui_focus = UiFocus::Page;
         self.toolbar_cache.invalidate();
         self.request_redraw();
+    }
+
+    /// The user leaves the page's fullscreen: decided here and at once, also
+    /// when the page does not answer.
+    pub(crate) fn leave_page_fullscreen(&mut self) {
+        if let Some(tab) = self.tab_mut() {
+            tab.uncover();
+        }
+        self.fullscreen_exit_sent = Some(Instant::now());
+        self.close_popups();
+        self.sync_page_fullscreen();
+    }
+
+    /// Escape while the page covers the window leaves fullscreen before
+    /// anything else sees the key. With a keyboard lock the page gets the
+    /// key and holding it leaves.
+    pub(crate) fn escape_leaves_fullscreen(&mut self, repeat: bool) -> bool {
+        let locked = self.tab().is_some_and(|t| t.keyboard_locked());
+        if !self.page_fullscreen || (locked && !repeat) {
+            return false;
+        }
+        self.leave_page_fullscreen();
+        true
     }
 
     pub(crate) fn toggle_fullscreen(&mut self) {
@@ -4176,10 +4268,12 @@ pub(crate) enum BackStep {
     /// The press repeats the one that just left fullscreen.
     Ignore,
     History,
+    /// Close a tab a page opened in front of its own: back to that page.
+    CloseTab,
     Background,
 }
 
-pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, focus: UiFocus, can_go_back: bool, fullscreen_just_left: bool) -> BackStep {
+pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, focus: UiFocus, can_go_back: bool, has_opener: bool, fullscreen_just_left: bool) -> BackStep {
     if page_fullscreen {
         BackStep::ExitFullscreen
     } else if popup {
@@ -4194,6 +4288,8 @@ pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, f
         BackStep::Ignore
     } else if can_go_back {
         BackStep::History
+    } else if has_opener {
+        BackStep::CloseTab
     } else {
         BackStep::Background
     }
@@ -4211,25 +4307,29 @@ mod back_step_tests {
     #[test]
     fn fullscreen_takes_the_back_press_before_anything_else() {
         // Even with history to go back to, a popup or a prompt open.
-        assert_eq!(back_step(true, true, true, UiFocus::Page, true, false), BackStep::ExitFullscreen);
-        assert_eq!(back_step(true, false, false, UiFocus::Page, true, false), BackStep::ExitFullscreen);
+        assert_eq!(back_step(true, true, true, UiFocus::Page, true, false, false), BackStep::ExitFullscreen);
+        assert_eq!(back_step(true, false, false, UiFocus::Page, true, false, false), BackStep::ExitFullscreen);
     }
 
     #[test]
     fn without_fullscreen_back_goes_through_the_layers() {
-        assert_eq!(back_step(false, true, false, UiFocus::Page, true, false), BackStep::ClosePopups);
-        assert_eq!(back_step(false, false, true, UiFocus::Page, true, false), BackStep::SavePrompt);
-        assert_eq!(back_step(false, false, false, UiFocus::Find, true, false), BackStep::CloseFind);
-        assert_eq!(back_step(false, false, false, UiFocus::Page, true, false), BackStep::History);
-        assert_eq!(back_step(false, false, false, UiFocus::Page, false, false), BackStep::Background);
+        assert_eq!(back_step(false, true, false, UiFocus::Page, true, false, false), BackStep::ClosePopups);
+        assert_eq!(back_step(false, false, true, UiFocus::Page, true, false, false), BackStep::SavePrompt);
+        assert_eq!(back_step(false, false, false, UiFocus::Find, true, false, false), BackStep::CloseFind);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, true, false, false), BackStep::History);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, false, false, false), BackStep::Background);
+        // A tab a page opened: its own history first, then the page before.
+        assert_eq!(back_step(false, false, false, UiFocus::Page, true, true, false), BackStep::History);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, false, true, false), BackStep::CloseTab);
+        assert_eq!(back_step(false, true, false, UiFocus::Page, false, true, false), BackStep::ClosePopups);
     }
 
     #[test]
     fn a_second_back_right_after_leaving_fullscreen_does_not_reach_the_history() {
-        assert_eq!(back_step(false, false, false, UiFocus::Page, true, true), BackStep::Ignore);
-        assert_eq!(back_step(false, false, false, UiFocus::Page, false, true), BackStep::Ignore);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, true, false, true), BackStep::Ignore);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, false, false, true), BackStep::Ignore);
         // Still fullscreen (the page has not answered yet): the exit is sent again.
-        assert_eq!(back_step(true, false, false, UiFocus::Page, true, true), BackStep::ExitFullscreen);
+        assert_eq!(back_step(true, false, false, UiFocus::Page, true, false, true), BackStep::ExitFullscreen);
     }
 }
 

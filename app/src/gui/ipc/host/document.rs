@@ -4,11 +4,9 @@
 
 use super::*;
 use crate::gui::content::KeyInput;
+use crate::gui::tab::{is_passive_key, ACTIVATION};
 use crate::profile::EntrySource;
 use rabbithole_engine::net::{CacheMode, Destination, Initiator};
-
-/// How long input counts as a user activation.
-const ACTIVATION: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct DocumentState {
@@ -28,13 +26,6 @@ pub(super) struct DocumentState {
     input: Option<Instant>,
     /// A press or a key that has not opened a tab yet.
     tab_input: Option<Instant>,
-}
-
-/// Keys that are no user activation: Escape and the bare modifier and lock
-/// keys, by the names the window system's keys are given.
-fn is_passive_key(key: &str) -> bool {
-    matches!(key, "Escape" | "Control" | "Shift" | "Alt" | "AltGraph" | "Meta" | "Super" | "Hyper"
-        | "CapsLock" | "NumLock" | "ScrollLock" | "Fn" | "FnLock" | "Symbol" | "SymbolLock")
 }
 
 fn same_target(a: &Url, b: &Url) -> bool {

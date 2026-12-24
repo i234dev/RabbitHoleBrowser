@@ -126,6 +126,7 @@ impl App {
                 let posted = super::android_present::present(&window, &self.canvas.data, w as usize, h as usize, (full.width as usize, full.height as usize), origin, bg);
                 drop(t);
                 if posted {
+                    self.presenter.posted_by_ui();
                     if let Some((timing, path)) = picture { timing.composited(path); }
                     self.log_video_summary();
                     return;
@@ -199,6 +200,8 @@ impl App {
                 self.present_damage.reset();
             }
             if presented {
+                #[cfg(target_os = "android")]
+                self.presenter.posted_by_ui();
                 if let Some((timing, path)) = picture { timing.composited(path); }
             }
         }
@@ -325,6 +328,8 @@ impl App {
             let title = Rect::new(area.x, top, area.w, line);
             let hint = Rect::new(area.x, top + line, area.w, line);
             self.canvas.push_clip(area);
+            // (Not the color a page waits in, which on Android is always dark.)
+            self.canvas.fill_rect(area, pal().chrome_bg);
             draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 17.0 * s, message.title(), title, pal().text);
             draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font, 14.0 * s, message.hint(), hint, pal().text_muted);
             #[cfg(target_os = "android")]

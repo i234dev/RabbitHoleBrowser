@@ -235,6 +235,8 @@ struct Job {
     dirty: Damage,
     /// The GPU presenter was wanted when the frame was queued.
     gpu: bool,
+    /// Uncovers the window once this frame is posted.
+    reveal: Option<fn()>,
     /// What the GPU draws of the page itself (the canvas holds only the chrome).
     scene: Option<super::gpu::ui::SceneJob>,
 }
@@ -293,6 +295,8 @@ struct Slots {
     /// A frame could not be posted (no surface, or another format): the UI
     /// presents the next one itself.
     failed: bool,
+    /// The reveal of a frame that could not be posted, for the next one.
+    reveal: Option<fn()>,
     /// The UI asks the present thread to give back whatever it holds of the
     /// native window (the GPU surface), before the window goes away.
     release_requested: bool,
@@ -325,6 +329,8 @@ pub struct Presenter {
     parked: bool,
     /// Compares frames when presenting with damage is on.
     tracker: DamageTracker,
+    /// The window has no posted frame: what uncovers it after the first.
+    cover: Option<fn()>,
     /// What the GPU draws of the page in the frame being painted (taken by `queue`).
     scene: Option<super::gpu::ui::SceneJob>,
     #[cfg(test)]
@@ -361,6 +367,19 @@ impl Presenter {
     /// The present thread woke the UI: redraws may be requested again.
     pub fn unpark(&mut self) {
         self.parked = false;
+    }
+
+    /// The window has no frame yet (the app started, or its surface went
+    /// away): `reveal` runs after one is posted.
+    pub fn cover(&mut self, reveal: fn()) {
+        self.cover = Some(reveal);
+    }
+
+    /// The UI thread posted a frame itself.
+    pub fn posted_by_ui(&mut self) {
+        if let Some(reveal) = self.cover.take() {
+            reveal();
+        }
     }
 
     /// False when the present thread could not be started.
@@ -436,11 +455,13 @@ impl Presenter {
         } else {
             None
         };
-        let mut job = Job { window, canvas: std::mem::take(&mut canvas.data), size, full, origin, bg, dirty, gpu, scene };
+        let reveal = self.cover.take();
+        let mut job = Job { window, canvas: std::mem::take(&mut canvas.data), size, full, origin, bg, dirty, gpu, reveal, scene };
         let mut slots = shared.slots();
         // A frame replaced before it was shown leaves its changes to this one.
         if let Some(old) = &slots.pending {
             job.dirty = if old.size == job.size { present_damage::union(job.dirty, old.dirty) } else { None };
+            job.reveal = job.reveal.or(old.reveal);
         }
         let reuse = match slots.pending.replace(job) {
             Some(old) => {
@@ -466,7 +487,11 @@ impl Presenter {
 
     /// Whether a frame failed since the last call.
     pub fn take_failed(&mut self) -> bool {
-        self.shared.as_ref().is_some_and(|s| std::mem::take(&mut s.slots().failed))
+        let Some(shared) = &self.shared else { return false };
+        let mut slots = shared.slots();
+        // A frame that was to uncover the window was not posted.
+        self.cover = self.cover.or(slots.reveal.take());
+        std::mem::take(&mut slots.failed)
     }
 
     /// Wait up to `limit` until no frame is pending or being presented,
@@ -617,13 +642,21 @@ fn run(shared: &Shared, redraw: fn(), mut sink: impl Sink) {
         }
         let posted = sink.present(&job);
         last_posted = posted;
-        let Job { window, canvas, .. } = job;
+        let Job { window, canvas, reveal, .. } = job;
         drop(window);
+        let reveal = match reveal {
+            Some(reveal) if posted => {
+                reveal();
+                None
+            }
+            reveal => reveal,
+        };
         let wake = {
             let mut slots = shared.slots();
             slots.busy = false;
             slots.spare.push(canvas);
             slots.failed |= !posted;
+            slots.reveal = slots.reveal.or(reveal);
             let wake = std::mem::take(&mut slots.waiting) || !posted;
             shared.idle.notify_all();
             wake
@@ -848,5 +881,40 @@ mod tests {
         // painted rows of each (about 3 x 29 % of one window here).
         assert!(total <= 3 * painted + 24 * 4096, "{total} bytes resident, window is {window}");
         assert!(total < window, "{total} of {window}");
+    }
+
+    #[test]
+    fn the_window_is_uncovered_only_after_a_frame_is_posted() {
+        static REVEALS: AtomicUsize = AtomicUsize::new(0);
+        fn reveal() {
+            REVEALS.fetch_add(1, SeqCst);
+        }
+        // The canvas' first pixel says whether the sink posts the frame.
+        fn sink(job: &Job) -> bool {
+            job.canvas[0] != 0
+        }
+        let mut p = Presenter { present: Some(sink), ..Default::default() };
+        let mut canvas = Canvas::new(4, 2);
+        let show = |p: &mut Presenter, canvas: &mut Canvas, posts: u32| {
+            while !p.begin(canvas, true, redraw) {
+                std::thread::yield_now();
+            }
+            paint(canvas, posts);
+            assert!(p.queue(None, canvas, (4, 2), (0, 0), 0, redraw));
+            p.drain(canvas, false, std::time::Duration::from_secs(10));
+        };
+        p.cover(reveal);
+        assert_eq!(REVEALS.load(SeqCst), 0);
+        show(&mut p, &mut canvas, 0);
+        assert_eq!(REVEALS.load(SeqCst), 0, "nothing was posted");
+        assert!(p.take_failed());
+        show(&mut p, &mut canvas, 1);
+        assert_eq!(REVEALS.load(SeqCst), 1);
+        show(&mut p, &mut canvas, 1);
+        assert_eq!(REVEALS.load(SeqCst), 1, "once per cover");
+        // The surface went away: the next one is covered again.
+        p.cover(reveal);
+        p.posted_by_ui();
+        assert_eq!(REVEALS.load(SeqCst), 2);
     }
 }

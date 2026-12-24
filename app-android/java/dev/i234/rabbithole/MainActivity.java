@@ -124,13 +124,53 @@ public class MainActivity extends RendererActivity {
         }
     }
 
+    /** Longest the window is held undrawn while no frame has been posted. */
+    private static final int HOLD_LIMIT_MS = 2000;
+
+    /**
+     * True while the window must not report itself drawn: until then the
+     * system keeps the launch screen (or what it showed before) instead of
+     * a native surface with no buffer, which shows black.
+     */
+    private volatile boolean holdFrame;
+
+    private final android.os.Handler holdTimer = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable holdLimit = () -> holdFrame = false;
+
+    /**
+     * Hold the window for at most the limit. The timer does not depend on
+     * the window: it also runs when no surface ever follows.
+     */
+    private void holdWindow() {
+        holdFrame = true;
+        holdTimer.removeCallbacks(holdLimit);
+        holdTimer.postDelayed(holdLimit, HOLD_LIMIT_MS);
+    }
+
+    /** Called by the native side, from any thread, once it posted a frame. */
+    public void revealContent() {
+        holdFrame = false;
+    }
+
+    @Override
+    public void surfaceCreated(android.view.SurfaceHolder holder) {
+        // A new surface starts empty, whatever was posted to the one before.
+        // Held before the native side hears of it, so its reveal comes after.
+        holdWindow();
+        super.surfaceCreated(holder);
+    }
+
     @Override
     protected void onCreate(Bundle state) {
         // NativeActivity needs an explicit component, but no incoming extras
         // or URI grants are needed to open an ordinary web link.
         forwardLink(getIntent());
         setIntent(new Intent(this, getClass()).setAction(Intent.ACTION_MAIN));
+        holdWindow();
         super.onCreate(state);
+        // A cancelled pre-draw is retried at the next frame, so the flag is
+        // seen without any further call.
+        getWindow().getDecorView().getViewTreeObserver().addOnPreDrawListener(() -> !holdFrame);
         // Replace the launch screen logo (the starting window background)
         // with plain Void so it never shows behind the native surface.
         getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xFF090F19));
