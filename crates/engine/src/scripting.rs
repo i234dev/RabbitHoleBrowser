@@ -1253,7 +1253,7 @@ impl HostEnv for EngineEnv<'_> {
         if !load_stylesheets {
             return LinkedSheet::Text("".into());
         }
-        let sheet = caches.lock().unwrap().css.get(&crate::css_key(&url, None, "")).cloned();
+        let sheet = caches.lock().unwrap().css.get(&crate::css_key(&url, None, &origin)).cloned();
         match sheet {
             None => LinkedSheet::NotLoaded,
             Some(sheet) if sheet.failed => LinkedSheet::Text("".into()),
