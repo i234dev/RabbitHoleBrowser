@@ -3452,6 +3452,9 @@ impl Transition {
 
 #[derive(Debug, Clone)]
 struct Keyframe {
+    /// `animation-timing-function` in the keyframe: how the properties go
+    /// from it to the next one (`None`: as the animation says).
+    easing: Option<Easing>,
     composite: Option<Composite>,
     offset: f32,
     values: Vec<(Prop, Val)>,
@@ -4431,11 +4434,14 @@ impl Engine {
                 animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
                 let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, after.interpolate_size_keywords))).collect();
                 custom::append_frames(page, &styled, &parent, &decls, root_fs, viewport, &mut values);
+                let easing = decls.iter().rev().find(|d| !d.important && matches!(d.name.as_str(), "animation-timing-function" | "-webkit-animation-timing-function"))
+                    .and_then(|d| rabbithole_style::props::misc::timing_name(rabbithole_css::function::trim(&d.value)))
+                    .map(|name| parse_easing(&name));
                 for &o in offsets {
                     let composite = decls.iter().any(|d| !d.important && d.name == "animation-composition")
                         .then(|| styled.animation_composition.as_deref().and_then(|ops| ops.first().copied()))
                         .flatten();
-                    frames.push(Keyframe { composite, offset: o.clamp(0.0, 1.0), values: values.clone() });
+                    frames.push(Keyframe { easing: easing.clone(), composite, offset: o.clamp(0.0, 1.0), values: values.clone() });
                 }
             }
             frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
@@ -6235,30 +6241,30 @@ fn animation_values(a: &Animation, base: &ComputedStyle, now: f64) -> Vec<(Prop,
         let ops = base.animation_composition.as_deref().unwrap_or_default();
         let default = if ops.is_empty() { Composite::Replace } else { ops[a.index % ops.len()] };
         let underlying = get(base, pr.clone());
-        let mut ks: Vec<(f32, Val)> = a.frames.iter().filter_map(|f| {
+        let mut ks: Vec<(f32, Val, &Easing)> = a.frames.iter().filter_map(|f| {
             let (_, value) = f.values.iter().find(|(q, _)| *q == pr)?;
             let composed = match f.composite.unwrap_or(default) {
                 Composite::Replace => value.clone(),
                 Composite::Add => compose_values(pr.clone(), &underlying, value, false),
                 Composite::Accumulate => compose_values(pr.clone(), &underlying, value, true),
             };
-            Some((f.offset, composed))
+            Some((f.offset, composed, f.easing.as_ref().unwrap_or(&a.easing)))
         }).collect();
         if ks.first().map(|k| k.0 > 0.0).unwrap_or(true) {
-            ks.insert(0, (0.0, underlying.clone()));
+            ks.insert(0, (0.0, underlying.clone(), &a.easing));
         }
         if ks.last().map(|k| k.0 < 1.0).unwrap_or(true) {
-            ks.push((1.0, underlying));
+            ks.push((1.0, underlying, &a.easing));
         }
         let mut j = 0;
         while j + 1 < ks.len() - 1 && p > ks[j + 1].0 {
             j += 1;
         }
-        let (o0, v0) = &ks[j];
-        let (o1, v1) = &ks[(j + 1).min(ks.len() - 1)];
+        let (o0, v0, easing) = &ks[j];
+        let (o1, v1, _) = &ks[(j + 1).min(ks.len() - 1)];
         let span = (o1 - o0).max(1e-6);
         let local_t = ((p - o0) / span).clamp(0.0, 1.0);
-        out.push((pr, interpolate(v0, v1, ease(&a.easing, local_t))));
+        out.push((pr, interpolate(v0, v1, ease(easing, local_t))));
     }
     out
 }

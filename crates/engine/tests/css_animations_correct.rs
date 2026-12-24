@@ -489,3 +489,41 @@ fn lists_longer_than_the_properties_or_names_start_nothing() {
     );
     assert_eq!(logs(&mut p), vec!["k 40000,opacity 60000", "20px|opacity|0s, 0s|k|40s, 50s"]);
 }
+
+/// A page with `keyframes`, elements of class `t` that hold their first
+/// keyframe, and `script`, which logs.
+fn held(css: &str, body: &str, script: &str) -> Vec<String> {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("<!doctype html><style>.t {{ width: 10px; animation-duration: 100s; animation-play-state: paused }} {css}</style>{body}<script>const $ = (i) => document.getElementById(i), cs = (i, p, q) => getComputedStyle($(i), q)[p]; {script}</script>"));
+    logs(&mut p)
+}
+
+#[test]
+fn a_keyframe_sets_the_timing_function_towards_the_next_one() {
+    let out = held(
+        "@keyframes k { 0% { left: 0px; animation-timing-function: step-end } 50% { left: 100px } 100% { left: 200px; animation-timing-function: step-end } }
+        .t { position: relative; animation-timing-function: linear } #k { animation-name: k }",
+        "<div class=t id=k></div>",
+        "const at = (i, t) => { $(i).getAnimations()[0].currentTime = t * 1000; return cs(i, 'left'); };
+        console.log([at('k', 25), at('k', 49), at('k', 75)].join());",
+    );
+    assert_eq!(out, vec!["0px,0px,150px"]);
+}
+
+#[test]
+fn timing_functions_of_keyframes_apply_per_property_and_interval() {
+    let out = held(
+        "@keyframes gap { 0% { left: 0px; top: 0px; animation-timing-function: step-end } 50% { top: 100px; animation-timing-function: linear } 100% { left: 100px; top: 200px } }
+        @keyframes implicit { 50% { left: 100px; animation-timing-function: step-end } }
+        @keyframes last { from { left: 0px } to { left: 100px; animation-timing-function: step-end } }
+        .t { position: relative; left: 0px; animation-timing-function: linear } #back { animation-direction: reverse }",
+        "<div class=t id=gap style='animation-name: gap'></div><div class=t id=imp style='animation-name: implicit'></div><div class=t id=last style='animation-name: last'></div><div class=t id=back style='animation-name: gap'></div>",
+        "const at = (i, t, p) => { $(i).getAnimations()[0].currentTime = t * 1000; return cs(i, p); };
+        // (left has one interval, from 0% to 100%; top has two.)
+        console.log([at('gap', 25, 'left'), at('gap', 75, 'left'), at('gap', 25, 'top'), at('gap', 75, 'top')].join());
+        // (Until 50% the implicit keyframe has the animation's function.)
+        console.log([at('imp', 25, 'left'), at('imp', 75, 'left'), at('last', 25, 'left')].join());
+        console.log([at('back', 75, 'top'), at('back', 25, 'top')].join());",
+    );
+    assert_eq!(out, vec!["0px,0px,0px,150px", "50px,100px,25px", "0px,150px"]);
+}
