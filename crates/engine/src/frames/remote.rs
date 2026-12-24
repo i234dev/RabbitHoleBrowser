@@ -690,6 +690,9 @@ impl Engine {
         page.frame_scripts_disabled = parent.scripts_disabled;
         page.frame_forms_disabled = parent.forms_disabled;
         page.frame_origin_sandboxed = parent.origin_sandboxed;
+        // The embedder says only what its sandbox takes away, so one that
+        // allows all of it cannot be told from no sandbox here.
+        page.frame_sandboxed = parent.scripts_disabled || parent.forms_disabled || !parent.popups_allowed || parent.origin_sandboxed;
         page.doc.stop_document_autofocus();
         let mut registry = self.frames.borrow_mut();
         let mut proxies = parent.proxies.borrow_mut();
@@ -1287,4 +1290,33 @@ fn under_3d(items: &[rabbithole_layout::DisplayItem], target: &Arc<Image>, insid
         D::Transform3d(group) => under_3d(&group.items, target, true),
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Engine, Viewport};
+
+    #[test]
+    fn a_root_sandboxed_from_another_process_is_sandboxed_with_its_frames() {
+        // (Scripts and forms disabled, popups allowed.)
+        for (scripts, forms, popups, sandboxed) in [(false, false, true, false), (true, false, true, true), (false, true, true, true), (false, false, false, true)] {
+            let mut engine = Engine::new_bundled_fonts_only();
+            engine.isolate_frames("https://child.test".into());
+            engine.set_remote_parent(vec!["https://owner.test".into()], scripts, false);
+            if forms { engine.disable_remote_forms(); }
+            if popups { engine.allow_remote_popups(); }
+            let url = rabbithole_net::Url::parse("https://child.test/").unwrap();
+            let mut page = engine.load_html("<iframe srcdoc=x></iframe>", url, Viewport { width: 300.0, height: 200.0 });
+            // (The frame loads on a later turn, on a loader thread.)
+            for _ in 0..600 {
+                engine.tick(&mut page);
+                engine.flush_display_list(&mut page);
+                if page.frames.children.first().is_some_and(|c| c.page.is_some()) { break; }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let inner = page.frames.children.first().and_then(|c| c.page.as_deref());
+            let inner = inner.unwrap_or_else(|| panic!("no srcdoc frame: {scripts} {forms} {popups}, {:?}", page.frames.children.iter().map(|c| c.id).collect::<Vec<_>>()));
+            assert_eq!((page.frame_sandboxed, inner.frame_sandboxed), (sandboxed, sandboxed), "{scripts} {forms} {popups}");
+        }
+    }
 }

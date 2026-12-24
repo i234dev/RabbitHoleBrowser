@@ -29,7 +29,10 @@ fn links(list: &[&str]) -> String {
 /// Serve `pages` (path, body) and load the first one.
 fn site(pages: Vec<(&'static str, String)>, aux: bool) -> Site {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    // The same server under another origin, for `{other}` in a page.
+    let other = format!("http://localhost:{port}");
     let first = pages[0].0;
     let seen: Seen = Default::default();
     let log = seen.clone();
@@ -41,8 +44,9 @@ fn site(pages: Vec<(&'static str, String)>, aux: bool) -> Site {
             let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
             let referer = head.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("referer")).map_or(String::new(), |(_, v)| v.trim().to_string());
             log.lock().unwrap().push((path.clone(), referer));
-            let body = pages.iter().find(|p| p.0 == path).map_or_else(|| "done".into(), |p| format!("{STYLE}{}", p.1));
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let body = pages.iter().find(|p| p.0 == path).map_or_else(|| "done".into(), |p| format!("{STYLE}{}", p.1.replace("{other}", &other)));
+            let policy = if path.ends_with("?csp") { format!("Content-Security-Policy: sandbox {ALL_TOKENS}\r\n") } else { String::new() };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{policy}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         }
     });
     let mut engine = Engine::new_bundled_fonts_only();
@@ -228,4 +232,117 @@ fn a_link_followed_with_scripting_off_reaches_the_named_frame() {
     s.row(0);
     s.assert_stayed();
     assert_eq!(s.loaded("/hit"), Some(s.url("/page")));
+}
+
+/// Every `allow-*` token: the document is sandboxed all the same.
+const ALL_TOKENS: &str = "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads allow-top-navigation";
+
+/// A frame whose rows name the frame `content`: a link for the user (row 0),
+/// one a script clicks (rows 1 and 2), `window.open` (3) and a script's form
+/// submission (4).
+fn menu() -> String {
+    let button = "style='display:block;width:100px;height:20px;padding:0;border:0'";
+    format!("{}<button {button} onclick='document.links[1].click()'>c</button><button {button} onclick=\"window.open('/open','content')\">o</button><form action=/form target=content style='margin:0'><button type=button {button} onclick='this.form.submit()'>f</button></form>",
+        links(&["href=/user target=content", "href=/script target=content"]))
+}
+
+/// The ways to ask for `content`: the row to click and the path asked for.
+const WAYS: [(u32, &str); 4] = [(0, "/user"), (2, "/script"), (3, "/open"), (4, "/form?")];
+
+fn reaches_content(pages: &[(&'static str, String)], case: &str) {
+    for (row, path) in WAYS {
+        let mut s = site(pages.to_vec(), false);
+        s.row(row);
+        s.assert_stayed();
+        let menu = s.seen.lock().unwrap().iter().find(|r| r.0.starts_with("/menu")).map(|r| r.0.clone()).unwrap();
+        assert_eq!(s.loaded(path), Some(s.url(&menu)), "{case} {path}: {:?}", s.seen.lock().unwrap());
+    }
+}
+
+#[test]
+fn a_frames_link_reaches_its_sibling_in_a_frameset() {
+    reaches_content(&[
+        ("/page", "<frameset cols='300,*'><frame name=menu src=/menu><frame name=content src=/blank></frameset>".into()),
+        ("/menu", menu()),
+    ], "frameset");
+}
+
+#[test]
+fn a_frames_link_reaches_the_iframe_beside_it() {
+    reaches_content(&[("/page", "<iframe src=/menu></iframe><iframe name=content src=/blank></iframe>".into()), ("/menu", menu())], "iframes");
+}
+
+#[test]
+fn a_frame_two_levels_down_reaches_a_frame_of_the_top() {
+    reaches_content(&[
+        ("/page", "<iframe src=/mid></iframe><iframe name=content src=/blank></iframe>".into()),
+        ("/mid", "<iframe src=/menu></iframe>".into()),
+        ("/menu", menu()),
+    ], "nested");
+}
+
+#[test]
+fn a_frame_reaches_a_target_inside_its_ancestors_subtree() {
+    reaches_content(&[
+        ("/page", "<iframe src=/menu></iframe><iframe src=/holder></iframe>".into()),
+        ("/holder", "<iframe name=content src=/blank></iframe>".into()),
+        ("/menu", menu()),
+    ], "subtree");
+}
+
+#[test]
+fn a_page_reaches_a_frame_inside_its_frame() {
+    let mut s = site(vec![
+        ("/page", format!("{}<iframe src=/holder></iframe>", links(&["href=/hit target=content"]))),
+        ("/holder", "<iframe name=content src=/blank></iframe>".into()),
+    ], false);
+    s.row(0);
+    s.assert_stayed();
+    assert_eq!(s.loaded("/hit"), Some(s.url("/page")));
+}
+
+#[test]
+fn a_frame_of_the_targets_parents_origin_reaches_it_whatever_the_target_is() {
+    reaches_content(&[("/page", "<iframe src=/menu></iframe><iframe name=content src={other}/blank></iframe>".into()), ("/menu", menu())], "cross-origin target");
+}
+
+/// Neither a click nor `window.open` nor a form gets to `content`; the user's
+/// click asks for a new tab instead.
+fn does_not_reach_content(pages: &[(&'static str, String)], case: &str) {
+    for (row, path) in WAYS {
+        let mut s = site(pages.to_vec(), false);
+        s.row(row);
+        assert!(s.top.is_empty(), "{case} {path}: {:?}", s.top);
+        if row == 0 {
+            assert!(s.tabs.len() == 1 && s.tabs[0].0.ends_with(path), "{case}: {:?}", s.tabs);
+            assert_eq!(s.loaded(path), None, "{case}");
+        }
+        let content = s.engine.eval_in_page(&mut s.page, "document.getElementsByName('content')[0].contentDocument.location.pathname");
+        assert_eq!(content, "'/blank'", "{case} {path}");
+    }
+}
+
+#[test]
+fn a_sandboxed_frame_does_not_reach_its_sibling_whatever_it_is_allowed() {
+    let sandboxed = |src: &str| format!("<iframe sandbox='{ALL_TOKENS}' src={src}></iframe><iframe name=content src=/blank></iframe>");
+    does_not_reach_content(&[("/page", sandboxed("/menu")), ("/menu", menu())], "sandbox attribute");
+    does_not_reach_content(&[("/page", sandboxed("/mid")), ("/mid", "<iframe src=/menu></iframe>".into()), ("/menu", menu())], "inherited");
+    does_not_reach_content(&[("/page", "<iframe src=/menu?csp></iframe><iframe name=content src=/blank></iframe>".into()), ("/menu?csp", menu())], "CSP");
+}
+
+#[test]
+fn a_frame_of_another_origin_does_not_reach_its_sibling() {
+    does_not_reach_content(&[("/page", "<iframe src={other}/menu></iframe><iframe name=content src=/blank></iframe>".into()), ("/menu", menu())], "cross-origin");
+}
+
+#[test]
+fn a_sandboxed_frame_still_reaches_itself_and_its_own_frames() {
+    let mut s = site(vec![
+        ("/page", format!("<iframe name=own sandbox='{ALL_TOKENS}' src=/inner></iframe>")),
+        ("/inner", format!("<div style='height:100px'>{}</div><iframe name=leaf src=/blank></iframe>", links(&["href=/to-leaf target=leaf", "href=/to-self target=own"]))),
+    ], false);
+    s.row(0);
+    s.row(1);
+    s.assert_stayed();
+    assert_eq!((s.loaded("/to-leaf"), s.loaded("/to-self")), (Some(s.url("/inner")), Some(s.url("/inner"))));
 }

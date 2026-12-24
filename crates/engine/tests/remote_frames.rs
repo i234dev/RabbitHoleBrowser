@@ -2196,3 +2196,39 @@ fn a_clicked_link_naming_a_frame_of_another_process_navigates_that_frame() {
     assert_eq!((after.id, after.request.url.to_string()), (before.id, format!("{CHILD}/next")));
     assert_eq!(after.request.referer.as_ref().map(ToString::to_string), Some(format!("{OWNER}/")));
 }
+
+#[test]
+fn a_local_frames_link_reaches_a_sibling_of_another_process() {
+    let (mut engine, _) = isolated(OWNER);
+    let mut page = engine.load_html(r#"
+        <style>*{margin:0;border:0}iframe{display:block;width:100px;height:40px}</style>
+        <iframe srcdoc='<body style="margin:0"><a href="https://child.test/next" target=f style="display:block;height:40px">x</a>'></iframe>
+        <iframe name=f src="https://child.test/first"></iframe>"#, url(OWNER), VIEW);
+    let before = first(&engine, &mut page);
+    wait(&engine, &mut page, |p| !p.frames_loading() || !p.frame_pages().is_empty());
+    for _ in 0..20 { engine.tick(&mut page); std::thread::sleep(Duration::from_millis(5)); }
+    engine.pointer_down(&mut page, 10., 10., 0, Default::default());
+    engine.pointer_up(&mut page, 10., 10., 0, Default::default());
+    wait(&engine, &mut page, |p| p.remote_frames().iter().any(|f| f.navigation != before.navigation));
+    let after = page.remote_frames().remove(0);
+    assert_eq!((after.id, after.request.url.to_string()), (before.id, format!("{CHILD}/next")));
+}
+
+/// The frames above this process's document may be sandboxed without it
+/// knowing, so nothing below it is looked up through them.
+#[test]
+fn a_frame_under_a_parent_in_another_process_does_not_reach_its_sibling() {
+    let (mut engine, broker) = isolated(CHILD);
+    engine.set_remote_parent(vec![OWNER.into()], false, false);
+    engine.allow_remote_popups();
+    let mut page = engine.load_html(r#"
+        <style>*{margin:0;border:0}iframe{display:block;width:100px;height:40px}</style>
+        <iframe srcdoc='<body style="margin:0"><a href="/next" target=f style="display:block;height:40px">x</a>'></iframe>
+        <iframe name=f srcdoc="y"></iframe>"#, url(CHILD), VIEW);
+    for _ in 0..40 { engine.tick(&mut page); engine.flush_display_list(&mut page); std::thread::sleep(Duration::from_millis(5)); }
+    engine.pointer_down(&mut page, 10., 10., 0, Default::default());
+    let up = engine.pointer_up(&mut page, 10., 10., 0, Default::default());
+    assert_eq!(up.outcome.new_windows.iter().map(|r| r.url.to_string()).collect::<Vec<_>>(), [format!("{CHILD}/next")]);
+    for _ in 0..20 { engine.tick(&mut page); std::thread::sleep(Duration::from_millis(5)); }
+    assert!(broker.requests.lock().unwrap().is_empty(), "{:?}", broker.requests.lock().unwrap());
+}

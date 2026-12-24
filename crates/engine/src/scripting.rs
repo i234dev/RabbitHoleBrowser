@@ -1006,19 +1006,33 @@ impl EngineEnv<'_> {
         let target = submitter.and_then(|node| doc.attr(node, "formtarget")).or_else(|| doc.attr(form, "target")).filter(|name| !name.is_empty()).map(str::to_owned);
         let rel = doc.attr(form, "rel").unwrap_or("").to_owned();
         if let Some(name) = target.as_deref().filter(|name| !name.starts_with('_')) {
+            // An iframe of this document first: it may have no frame yet.
             let child = doc.descendants(Document::ROOT).find(|&node| {
                 matches!(doc.tag(node), Some("iframe" | "frame")) && doc.attr(node, "name") == Some(name)
-            });
+            }).filter(|_| self.page.frame_name.as_deref() != Some(name));
             if let Some(node) = child {
                 if self.ensure_frame(node).is_some() {
                     self.engine.load_frame_request(self.page, node, request);
                 }
                 return;
             }
-            let aux = self.engine.frames.borrow().named_aux(name);
-            if let Some(id) = aux {
-                self.load_aux_request(id, request);
-                return;
+            // The lookup links and `window.open` use. A form asking for no
+            // opener still reaches a popup, but no other frame.
+            let found = if !rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("noopener") || t.eq_ignore_ascii_case("noreferrer")) {
+                self.frame_named_target(name)
+            } else {
+                self.engine.frames.borrow().named_aux(name).filter(|_| !self.page.frame_sandboxed)
+            };
+            match found {
+                Some(id) if id == self.page.frame_id => {
+                    self.page.script.pending_navigation = Some(PendingNavigation { request, replace: false, reload_srcdoc: false });
+                    return;
+                }
+                Some(id) => {
+                    self.load_aux_request(id, request);
+                    return;
+                }
+                None => {}
             }
         }
         // `_parent` and `_top`: a frame ancestor (a popup is its own top).
@@ -2476,8 +2490,7 @@ impl HostEnv for EngineEnv<'_> {
         self.engine.frames.borrow().named_child(id, name)
     }
     fn frame_named_target(&self, name: &str) -> Option<u64> {
-        let own = self.page.frame_id;
-        self.frame_named_child(own, name).or_else(|| self.engine.frames.borrow().named_aux(name))
+        crate::frames::named_target(self.engine, self.page, name)
     }
     fn open_aux_window(&mut self, request: rabbithole_script::AuxWindowOpen) -> Option<u64> {
         if !self.engine.aux_windows || self.engine.has_remote_parent() { return None; }

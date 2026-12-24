@@ -2580,6 +2580,7 @@ pub fn choose_navigable(env: &(impl crate::env::HostEnv + ?Sized), name: &str, n
     }
     // (A name starting with `_` names no frame.)
     match (!noopener && !name.starts_with('_')).then(|| env.frame_named_target(name)).flatten() {
+        Some(id) if id == env.frame_id() => Navigable::Current,
         Some(id) => Navigable::Frame(id),
         None => Navigable::New,
     }
