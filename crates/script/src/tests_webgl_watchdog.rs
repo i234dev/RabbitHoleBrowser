@@ -64,6 +64,10 @@ impl Page {
         // (Without the clock, zero: the tests that use the time skip.)
         let start = thread_cpu_time().unwrap_or_default();
         self.host.run_timers(&mut self.env, self.now);
+        // (On a busy machine a round of timers can end before the last one ran.)
+        while self.host.next_due().is_some_and(|due| due <= self.now) {
+            self.host.run_timers(&mut self.env, self.now);
+        }
         self.host.run_jobs(&mut self.env);
         thread_cpu_time().unwrap_or_default().saturating_sub(start)
     }
