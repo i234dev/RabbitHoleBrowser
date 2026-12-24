@@ -5,8 +5,8 @@
 // engine fonts), Path2D (incl. SVG path data), TextMetrics, ImageData,
 // ImageBitmap / createImageBitmap, ImageBitmapRenderingContext, toDataURL /
 // toBlob (PNG, JPEG). The bitmap of a connected <canvas> is handed to the
-// engine for painting. Experimental software WebGL1 is in webgl.js;
-// WebGL2 / WebGPU contexts remain unavailable.
+// engine for painting (a detached one when it is inserted). Experimental
+// software WebGL1 is in webgl.js; WebGL2 / WebGPU contexts remain unavailable.
 //
 // Loaded on first use (lazy.js): the interfaces become globals and the
 // __rhNative hooks are defined then; the HTMLCanvasElement members,
@@ -554,7 +554,7 @@
     let s = surfaces.get(canvas);
     const w = canvas.width >>> 0, h = canvas.height >>> 0;
     const generation = N.canvasSync(canvas);
-    if (!s) { s = { width: w, height: h, owner: canvas, el: true, ctx: null, generation }; surfaces.set(canvas, s); }
+    if (!s) { s = { width: w, height: h, owner: canvas, el: true, ctx: null, generation, unshown: false }; surfaces.set(canvas, s); }
     else if (s.width !== w || s.height !== h || s.generation !== generation) {
       // Resizing a canvas clears it and resets the context.
       s.width = w; s.height = h; s.generation = generation;
@@ -579,14 +579,18 @@
   // A canvas whose document is gone (its frame was removed or navigated
   // away) is no longer a node of any live document: it is not connected,
   // and presenting it is skipped instead of throwing from a microtask.
+  // A skipped surface is only flagged: nothing is copied for a canvas that
+  // may never be inserted, and nothing here keeps it alive.
   function ownerConnected(owner) {
     try { return owner.isConnected; } catch (e) { return false; }
   }
   function flushCanvases() {
     flushQueued = false;
-    for (const s of pendingFlush) if (ownerConnected(s.owner)) {
-      N.canvasPresent(s.owner);
-      if (s.mode === 'webgl') N.webglSurfacePresented(s);
+    for (const s of pendingFlush) {
+      // (False: connected, but to a document that is not shown.)
+      s.unshown = !ownerConnected(s.owner) || N.canvasPresent(s.owner) === false;
+      // (A buffer that was not shown is not discarded.)
+      if (!s.unshown && s.mode === 'webgl') N.webglSurfacePresented(s);
     }
     pendingFlush.clear();
   }
@@ -595,6 +599,11 @@
   // the same canvas pipeline, including drawImage and PNG/JPEG encoding.
   define('canvasMarkDirty', markDirty);
   define('canvasRefresh', (canvas) => { surfaceOf(canvas); });
+  // The DOM calls this for each <canvas> it inserts into the document.
+  N.registerProto('__canvas_inserted', function inserted(canvas) {
+    const s = surfaces.get(canvas);
+    if (s && s.unshown) markDirty(s);
+  });
 
   // ------------------------------------------------ CanvasRenderingContext2D
   const DEFAULT_STATE = () => ({ fillStyle: '#000000', fill: [0, 0, 0, 1], strokeStyle: '#000000', stroke: [0, 0, 0, 1], globalAlpha: 1, globalCompositeOperation: 'source-over', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, lineDash: [], lineDashOffset: 0, font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic', direction: 'inherit', letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadow: [0, 0, 0, 0], shadowOffsetX: 0, shadowOffsetY: 0, filter: 'none', imageSmoothingEnabled: true, imageSmoothingQuality: 'low', lang: 'inherit', m: [1, 0, 0, 1, 0, 0], clip: null });

@@ -1017,10 +1017,11 @@ fn bitmap_restore(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
 // ----------------------------------------------------------- presentation
 
 /// `canvasPresent(canvas, colorSpace)`: hand the bitmap to the engine.
+/// False: the canvas is in another document, which is not shown.
 fn present(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(n) = canvas_element(realm, &arg(args, 0)) else { return Ok(Value::Undefined) };
     if n.doc != 0 {
-        return Ok(Value::Undefined);
+        return Ok(Value::Bool(false));
     }
     let id = surface_id(realm, &arg(args, 0))?;
     let node: NodeId = n.node;
