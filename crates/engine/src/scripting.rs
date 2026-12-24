@@ -77,6 +77,12 @@ pub struct ScriptState {
     pub console: Vec<(String, String)>,
     pub dialogs: Vec<Dialog>,
     pub scripts_ran: bool,
+    /// The document's scripts (or, without any, the end of its parsing) are
+    /// still to come: see [`Page::holds_image_event`].
+    pub(crate) before_scripts: bool,
+    /// The next script to run that blocks the parser, and the number of
+    /// nodes the document had before any script ran.
+    pub(crate) parser_waits_at: Option<(NodeId, usize)>,
     /// Loading state belongs to the document, including documents without JS.
     pub(crate) load_complete: bool,
     pub(crate) waiting_for_load: bool,
@@ -2786,6 +2792,7 @@ impl Engine {
             return false;
         }
         page.script.scripts_ran = true;
+        page.script.before_scripts = false;
         page.script.load_complete = false;
         let scripts = std::mem::take(&mut page.scripts);
         // A same-origin frame, a message or a service worker client may have
@@ -2830,6 +2837,7 @@ impl Engine {
         // The scripts of a page built before they arrived are still to run.
         if page.scripts.is_empty() {
             page.script.scripts_ran = true;
+            page.script.before_scripts = false;
             page.script.load_complete = !page.script.waiting_for_load;
         }
         page.script.resize_seen = Some((page.viewport.width, page.viewport.height));
@@ -2919,6 +2927,8 @@ impl Engine {
                 Self::run_load_time_script(&mut host, &mut env, s);
                 if blocking {
                     let next = queue.front().filter(|script| script.runs_during_parse()).map(|script| script.node);
+                    let waits_at = &mut env.page.script.parser_waits_at;
+                    *waits_at = next.zip(waits_at.map(|(_, nodes)| nodes));
                     if env.page.frames.advance_parser_lazy_frames(next) {
                         // Capture each parser span after the previous
                         // script and its jobs, before the next script.
@@ -3087,6 +3097,8 @@ impl Engine {
         // The initial layout discovered parser-inserted frames. Include
         // children added or removed by scripts and DOMContentLoaded listeners.
         page.frames.advance_parser_lazy_frames(None);
+        page.script.before_scripts = false;
+        page.script.parser_waits_at = None;
         self.sync_frames(page);
         let mut out = self.flush_document_autofocus(page);
         // Prefetched images are already available, but their listeners

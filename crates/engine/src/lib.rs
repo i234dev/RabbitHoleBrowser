@@ -3474,7 +3474,9 @@ impl Engine {
         if self.scripting && !page.frame_scripts_disabled {
             if let Some(script) = page.scripts.iter().find(|script| script.runs_during_parse()) {
                 page.frames.begin_parser_lazy_frames(&page.doc, script.node);
+                page.script.parser_waits_at = Some((script.node, page.doc.node_count()));
             }
+            page.script.before_scripts = true;
         }
         // Element hiding (computed once here, once at `load`).
         let origin = page.srcdoc.as_ref().map_or_else(|| page.url.clone(), |s| s.fallback_base.clone());
