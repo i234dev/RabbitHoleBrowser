@@ -132,13 +132,23 @@ pub(crate) struct Listened {
     pub touch: (bool, bool),
 }
 
+/// Debug builds, and runs with `RH_VERIFY_LISTENERS=1`, read the listener
+/// tables also when the kept answer is given, and compare.
+fn verify_listeners() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(debug_assertions) || std::env::var("RH_VERIFY_LISTENERS").is_ok_and(|v| v == "1"))
+}
+
 impl HostState {
     /// [`Listened`] of the listeners there are now.
     pub(crate) fn listened(&self) -> Rc<Listened> {
         let at = (self.listeners.revision, self.listener_counts.revision);
         let mut kept = self.listened.borrow_mut();
         if let Some((seen, l)) = kept.as_ref() {
-            if *seen == at { return l.clone(); }
+            if *seen == at {
+                if verify_listeners() { assert_eq!(**l, self.read_listened(), "the listeners changed without a new revision"); }
+                return l.clone();
+            }
         }
         let l = Rc::new(self.read_listened());
         self.listened_reads.set(self.listened_reads.get() + 1);

@@ -5,6 +5,9 @@ use rabbithole_engine::net::Url;
 use rabbithole_engine::{Engine, Page, Viewport};
 
 fn load(html: &str) -> (Engine, Page) {
+    // Every kept answer is compared with a fresh reading.
+    static ON: std::sync::Once = std::sync::Once::new();
+    ON.call_once(|| std::env::set_var("RH_VERIFY_LISTENERS", "1"));
     let mut e = Engine::new_bundled_fonts_only();
     e.scripting = true;
     e.loader.load_scripts = true;
@@ -39,6 +42,11 @@ fn the_answers_follow_every_change_of_the_listeners() {
         ("a.removeEventListener('wheel', g)", "1 0 1 0 0"),
         ("a.removeEventListener('wheel', f)", "1 0 1 0 0"),
         ("a.addEventListener('wheel', f, {once: true})", "1 1 1 0 0"),
+        ("a.dispatchEvent(new Event('wheel'))", "1 0 1 0 0"),
+        // Removed by another listener, and by itself, while the event is dispatched.
+        ("var h = () => b.removeEventListener('wheel', f); a.addEventListener('wheel', h, P); b.addEventListener('wheel', f)", "1 1 1 0 0"),
+        ("a.dispatchEvent(new Event('wheel'))", "1 0 1 0 0"),
+        ("a.removeEventListener('wheel', h); var own = e => a.removeEventListener('wheel', own); a.addEventListener('wheel', own)", "1 1 1 0 0"),
         ("a.dispatchEvent(new Event('wheel'))", "1 0 1 0 0"),
         ("a.addEventListener('touchmove', f, {signal: ac.signal})", "1 0 1 1 0"),
         ("ac.abort()", "1 0 1 0 0"),

@@ -3244,7 +3244,9 @@ impl Worker {
                     };
                     let (how, cached) = match old {
                         Some(c) if untouched => {
-                            debug_assert!(PageLayer::fixed_backdrop_reads(items, s, &below()) == c.read, "the page changed under a backdrop layer without damage");
+                            if verify_backdrops() {
+                                assert!(PageLayer::fixed_backdrop_reads(items, s, &below()) == c.read, "the page changed under a backdrop layer without damage");
+                            }
                             ("fixed backdrop layer, untouched", c)
                         }
                         old => {
@@ -5265,6 +5267,13 @@ fn viewport_below(cv: &Canvas, background: Color, origin: (f32, f32), scroll: (f
         layer.paint(&mut below, area, layer.position(area, at, at, scroll, s));
     }
     below
+}
+
+/// Tests and debug builds, and runs with `RH_VERIFY_BACKDROPS=1`: read what is under a backdrop
+/// layer also when nothing is said to have changed there, and compare.
+fn verify_backdrops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(any(test, debug_assertions)) || std::env::var("RH_VERIFY_BACKDROPS").is_ok_and(|v| v == "1"))
 }
 
 /// Whether a plan with backdrop layers may travel as tiles (`RH_NO_BACKDROP_TILES=1`: as a canvas).
