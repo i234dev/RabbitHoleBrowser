@@ -656,6 +656,7 @@
     return { filename: g.location ? g.location.href : '', lineno: 0, colno: 0 };
   }
   function reportError(e) {
+    if (N.reportMuted(e)) return;
     const where = errorLocation(e);
     const ev = new RuntimeErrorEvent('error', { message: e && e.message ? String(e.message) : String(e), error: e, cancelable: true, filename: where.filename, lineno: where.lineno, colno: where.colno });
     if (dispatchRuntimeError(ev)) console.error('Uncaught ' + (e && e.stack ? e.stack : e));

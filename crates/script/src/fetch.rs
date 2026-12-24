@@ -853,6 +853,8 @@ pub(crate) struct BodyData {
     pub navigation: Option<Request>,
     /// The response was produced by a service worker (its redirects stay invisible to ResourceTiming).
     intercepted: bool,
+    /// Where an opaque response came from. Scripts see no URL.
+    opaque_url: Option<Url>,
 }
 
 struct NetworkBody {
@@ -1027,7 +1029,7 @@ fn response_ok(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 fn make_response(realm: &mut Realm, url: &str, status: u16, status_text: &str, mut headers: Vec<(String, String)>, body: Option<Vec<u8>>, ty: &str) -> Value {
     let p = proto("Response");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false }));
+    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false, opaque_url: None }));
     realm.set_class_name(o, "Response");
     realm.native_root(Value::Object(o));
     headers.retain(|(name, _)| !is_response_cookie(name));
@@ -1051,6 +1053,11 @@ pub(crate) struct ResponseRecord {
     pub ty: String,
     pub redirected: bool,
     pub headers: Vec<(String, String)>,
+}
+
+/// Where the opaque response `o` was loaded from (none for a stored one).
+pub(crate) fn opaque_response_url(realm: &Realm, o: ObjectId) -> Option<Url> {
+    realm.host_data::<BodyData>(o)?.opaque_url.clone()
 }
 
 /// The record of `value`, when it is a Response.
@@ -1650,6 +1657,7 @@ fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
         return realm.type_error("Response body is already used");
     }
     let bytes = body.present.then(|| body.bytes.clone());
+    let opaque_url = body.opaque_url.clone();
     let split = body.present && body.network.is_some() && crate::service_worker::is_worker(&state().borrow().service_worker);
     let source = this.as_object().unwrap();
     let Some(ResponseRecord { url, status, status_text, ty, redirected, headers }) = response_record(realm, &this) else {
@@ -1659,6 +1667,7 @@ fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
         .and_then(|h| realm.host_data::<HeadersData>(h)).map_or(HeaderGuard::Response, |d| d.guard);
     let clone = make_response(realm, &url, status, &status_text, headers, bytes, &ty);
     let id = clone.as_object().unwrap();
+    realm.host_data_mut::<BodyData>(id).unwrap().opaque_url = opaque_url;
     set_slot(realm, id, "redirected", Value::Bool(redirected));
     set_owner_header_guard(realm, &clone, guard)?;
     if split {
@@ -1770,7 +1779,7 @@ fn response_redirect(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
 pub(crate) fn make_request(realm: &mut Realm, url: &str, method: &str, headers: Vec<(String, String)>, body: Option<Vec<u8>>) -> Value {
     let p = proto("Request");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false }));
+    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false, opaque_url: None }));
     realm.set_class_name(o, "Request");
     let h = make_headers(realm, headers);
     realm.host_data_mut::<HeadersData>(h).unwrap().guard = HeaderGuard::Request;
@@ -2147,6 +2156,8 @@ pub(crate) struct FetchReply {
     pub response_type: String,
     pub redirected: bool,
     pub intercepted: bool,
+    /// A service worker's opaque answer: the URL it was loaded from, if known.
+    pub opaque_url: Option<Url>,
     pub body: FetchReplyBody,
 }
 
@@ -2159,7 +2170,7 @@ impl From<rabbithole_net::Response> for FetchReply {
     fn from(response: rabbithole_net::Response) -> Self {
         let status_text = response.status_text.clone().unwrap_or_else(|| status_text(response.status).to_string());
         let response_type = if response.status == 0 { "opaque" } else { "basic" }.into();
-        Self { response, status_text, response_type, redirected: false, intercepted: false, body: FetchReplyBody::Buffered }
+        Self { response, status_text, response_type, redirected: false, intercepted: false, opaque_url: None, body: FetchReplyBody::Buffered }
     }
 }
 
@@ -2171,6 +2182,7 @@ impl From<rabbithole_net::fetch::ApiStreamResponse> for FetchReply {
             response_type: streamed.head.kind.as_str().to_string(),
             redirected: streamed.head.redirected,
             intercepted: false,
+            opaque_url: None,
             response,
             body: match streamed.opaque_transport {
                 Some(transport) => FetchReplyBody::Opaque(transport),
@@ -2231,7 +2243,8 @@ impl Drop for AbortOnDrop {
 fn reply_object(realm: &mut Realm, reply: FetchReply, keepalive: Option<KeepaliveReservation>) -> Value {
     let r = reply.response;
     // An opaque redirect retains the URL of the redirect response.
-    let url = if reply.response_type == "opaque" { String::new() } else { r.url.to_string() };
+    let opaque_url = (reply.response_type == "opaque").then(|| r.url.clone());
+    let url = if opaque_url.is_some() { String::new() } else { r.url.to_string() };
     let (body, reader, completion) = match reply.body {
         FetchReplyBody::Buffered => (
             (r.status != 0 && !response_status_has_no_body(r.status)).then_some(r.body),
@@ -2250,6 +2263,7 @@ fn reply_object(realm: &mut Realm, reply: FetchReply, keepalive: Option<Keepaliv
         set_slot(realm, o, "redirected", Value::Bool(redirected));
         let opaque_completion = completion.map(|result| queue_fetch_read(realm, o, result));
         realm.host_data_mut::<BodyData>(o).unwrap().intercepted = reply.intercepted;
+        realm.host_data_mut::<BodyData>(o).unwrap().opaque_url = opaque_url;
         realm.host_data_mut::<BodyData>(o).unwrap().network = reader.map(|reader| NetworkBody {
             reader: Some(reader),
             keepalive: keepalive.map(std::rc::Rc::new),
@@ -2453,22 +2467,72 @@ fn check_integrity(mut reply: FetchReply, integrity: &str) -> Result<FetchReply,
 
 /// Perform a request through the environment synchronously.
 pub(crate) fn do_fetch(url: &str, method: &str, headers: &[(String, String)], body: &[u8]) -> Result<rabbithole_net::Response, String> {
-    do_fetch_cached(url, method, headers, body, None, None)
-}
-
-/// `do_fetch` with an explicit HTTP cache mode (service worker imports under `updateViaCache: 'none'`).
-pub(crate) fn do_fetch_cached(url: &str, method: &str, headers: &[(String, String)], body: &[u8], cache: Option<rabbithole_net::cache::CacheMode>, dest: Option<rabbithole_net::Destination>) -> Result<rabbithole_net::Response, String> {
     if url.starts_with("blob:") {
         return blob_url_request(url, method, headers);
     }
     // Fetch-standard semantics (CORS, credentials, opaque responses) are
     // applied by the network layer for requests with a mode.
     let headers = headers.iter().map(|(name, value)| (name.clone(), value.clone().into())).collect();
-    let mut req = build_request(url, method, headers, (!body.is_empty()).then_some(body))?;
-    if let Some(cache) = cache { req.cache = cache; }
-    if let Some(dest) = dest { req.dest = dest; }
+    let req = build_request(url, method, headers, (!body.is_empty()).then_some(body))?;
     if let Some(result) = crate::service_worker::intercept_blocking(&req) { return result.and_then(FetchReply::into_buffered); }
     with_env(|env| env.fetch(req))
+}
+
+/// HTML "fetch a classic worker-imported script" with an HTTP cache mode:
+/// like a script element without `crossorigin`, a no-CORS load that needs no
+/// permission of the other origin. The policies of the worker decide where
+/// it may load from, the network layer checks the type of the answer (Opaque
+/// Response Blocking), and [`rabbithole_net::Response::opaque`] tells the
+/// caller that the script's errors are not the page's to see.
+pub(crate) fn fetch_imported_script(realm: &mut Realm, href: &str, cache: Option<rabbithole_net::cache::CacheMode>) -> Result<rabbithole_net::Response, String> {
+    const DIRECTIVE: &str = "script-src-elem";
+    const REFUSED: &str = "refused by the Content Security Policy";
+    let mut request = build_request(href, "GET", Vec::new(), None)?.with_dest(rabbithole_net::Destination::Script);
+    let url = request.url.clone();
+    if crate::csp::blocks(realm, DIRECTIVE, &url, None, None) {
+        return Err(REFUSED.into());
+    }
+    if href.starts_with("blob:") {
+        return blob_url_request::<&[u8]>(href, "GET", &[]);
+    }
+    if let Some(cache) = cache { request.cache = cache; }
+    let mut guard = None;
+    if let Some((check, found)) = crate::csp::redirect_check(crate::csp::RedirectKind::Url(DIRECTIVE)) {
+        request.redirect_check = Some(check);
+        guard = Some(found);
+    }
+    let mut offered = request.clone();
+    offered.mode = Some(rabbithole_net::RequestMode::NoCors);
+    // An element load has no mode of its own: `request` keeps its
+    // credentials (`same-origin`).
+    request.mode = None;
+    let result = match crate::service_worker::intercept_blocking(&offered) {
+        None => with_env(|env| env.fetch(request)),
+        Some(Ok(reply)) if reply.response_type == "opaque" => {
+            // The service worker answered with a response whose bytes no
+            // script gets, so none were kept. Load that script again; its
+            // errors stay muted wherever the load ends.
+            let from = reply.opaque_url.clone().ok_or("the bytes of the service worker's answer are not available")?;
+            drop(reply);
+            if from.without_fragment() != url.without_fragment() && crate::csp::blocks(realm, DIRECTIVE, &from, Some(&url), None) {
+                return Err(REFUSED.into());
+            }
+            request.url = from;
+            with_env(|env| env.fetch(request)).map(|response| rabbithole_net::Response { opaque: true, ..response })
+        }
+        Some(reply) => reply.and_then(FetchReply::into_buffered),
+    };
+    // Redirects refused (or reported) by a policy, else the final URL.
+    let targets = guard.map(|guard| guard.take()).unwrap_or_default();
+    let mut blocked = false;
+    for target in &targets {
+        blocked |= crate::csp::blocks(realm, DIRECTIVE, target, Some(&url), None);
+    }
+    let response = result?;
+    if blocked || (targets.is_empty() && response.url.without_fragment() != url.without_fragment() && crate::csp::blocks(realm, DIRECTIVE, &response.url, Some(&url), None)) {
+        return Err(REFUSED.into());
+    }
+    Ok(response)
 }
 
 fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {

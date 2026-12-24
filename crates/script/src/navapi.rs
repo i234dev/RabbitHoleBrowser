@@ -88,3 +88,53 @@ pub(crate) fn permissions_policy_features(realm: &mut Realm, _this: Value, _args
     let names = POLICY_FEATURES.iter().map(|(n, _)| Value::str(n)).collect();
     Ok(realm.new_array_value(names))
 }
+
+/// Why the asynchronous clipboard is closed to the running document, if it
+/// is. `activation`: whether the user's activation counts too, which a
+/// cross-origin frame needs for a write its embedder delegated, unless the
+/// permission was granted.
+fn clipboard_refusal(realm: &mut Realm, write: bool, activation: bool) -> JsResult<Option<&'static str>> {
+    let index = realm.current_realm;
+    if !crate::agent::realm_fully_active(realm, index) {
+        return Ok(Some("inactive"));
+    }
+    let feature = if write { "clipboard-write" } else { "clipboard-read" };
+    let decision = store().lock().unwrap().get(feature).cloned();
+    if decision.as_deref() == Some("denied") || !crate::env::with_env(|env| env.permissions_policy_allows(feature, true)) {
+        return Ok(Some("denied"));
+    }
+    if write && activation && decision.as_deref() != Some("granted") && crate::env::with_env(|env| env.cross_origin_to_top()) {
+        let active = crate::element::has_transient_activation(realm, Value::Undefined, &[])?;
+        if !realm.to_boolean(&active) {
+            return Ok(Some("denied"));
+        }
+    }
+    Ok(None)
+}
+
+/// `N.clipboardRefusal(write)`: `'inactive'`, `'denied'` or null.
+pub(crate) fn clipboard_refusal_native(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let write = realm.to_boolean(args.first().unwrap_or(&Value::Undefined));
+    Ok(clipboard_refusal(realm, write, true)?.map_or(Value::Null, Value::str))
+}
+
+/// `N.clipboardWrite(text, html)`: whether the clipboard took them. (A write
+/// that first awaits its data was allowed when it began: the user's
+/// activation may be over by now.)
+pub(crate) fn clipboard_write(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if clipboard_refusal(realm, true, false)?.is_some() {
+        return Ok(Value::Bool(false));
+    }
+    crate::natives::editing_store_clipboard(realm, this, args)?;
+    Ok(Value::Bool(true))
+}
+
+/// `N.clipboardText()`: what the user copied anywhere in the browser. Null
+/// until the embedder has granted `clipboard-read`.
+pub(crate) fn clipboard_text(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    let granted = store().lock().unwrap().get("clipboard-read").is_some_and(|state| state == "granted");
+    if !granted || clipboard_refusal(realm, false, false)?.is_some() {
+        return Ok(Value::Null);
+    }
+    Ok(crate::env::with_env(|env| env.read_edit_clipboard()).map_or(Value::Null, |(text, _)| Value::str(&text)))
+}

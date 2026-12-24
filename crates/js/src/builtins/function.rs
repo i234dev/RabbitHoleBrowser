@@ -214,6 +214,7 @@ pub fn create_dynamic_function(realm: &mut Realm, args: &[Value], kind: &str) ->
     }
     let code = crate::compiler::compile_program_with(&program, "Function", &src, true).map_err(|e| realm.new_error("SyntaxError", &e.message))?;
     realm.adopt_code(&code);
+    realm.inherit_muting(&code);
     let nt = realm.new_target();
     let proto = if nt.is_object() {
         let fallback = match kind {

@@ -490,6 +490,103 @@ fn errors_of_a_no_cors_script_of_another_origin_are_muted() {
     assert_eq!(eval(&engine, &mut page, "taken.filter(x => String(x && x.constructor && x.constructor.name).includes('SyntaxError')).length"), "0");
 }
 
+/// Muting belongs to the script: what its functions throw later, and what
+/// code they compile throws, is muted too. An error that the page's own
+/// function throws is not, even if a muted script called it.
+#[test]
+fn a_script_stays_muted_after_it_has_run() {
+    // Each statement fails once, later or in a job.
+    let errors = [
+        "setTimeout(() => { throw new Error('private'); })",
+        "setTimeout(\"throw new Error('private')\")",
+        "setTimeout(() => { throw 'private'; })",
+        "setTimeout(() => { throw { name: 'private' }; })",
+        "setTimeout(() => { undefined.private; })",
+        "setTimeout(() => { JSON.parse('private'); })",
+        "eval(\"setTimeout(() => { throw new Error('private'); })\")",
+        "(0, eval)(\"setTimeout(() => { throw new Error('private'); })\")",
+        "setTimeout(new Function(\"throw new Error('private')\"))",
+        "setTimeout(() => { class Mine extends TypeError {} throw new Mine('private'); })",
+        "setTimeout(() => { document.querySelector('private!'); })",
+        "requestAnimationFrame(() => { throw new Error('private'); })",
+        "addEventListener('ping', () => { throw new Error('private'); })",
+        "document.body.onclick = () => { throw 'private'; }",
+        "new MutationObserver(() => { throw new Error('private'); }).observe(document.body, { attributes: true })",
+        "new ResizeObserver(() => { throw new Error('private'); }).observe(document.body)",
+        "new PerformanceObserver(() => { throw new Error('private'); }).observe({ entryTypes: ['mark'] })",
+        "realReport(new Error('private'))",
+        "Promise.resolve().then(() => { throw { name: 'private' }; }).catch(realReport)",
+    ];
+    // These reach no listener: muted rejections, and errors in a microtask,
+    // which only the console hears of.
+    let silent = [
+        "queueMicrotask(() => { throw new Error('private'); })",
+        "Promise.reject(new Error('private'))",
+        "Promise.reject('private')",
+        "Promise.reject({ name: 'private' })",
+        "(async () => { throw 'private'; })()",
+        "(async () => { await 0; throw new Error('private'); })()",
+        "Promise.resolve().then(() => { throw 'private'; }).then(() => {}).finally(() => {})",
+        "Promise.all([Promise.resolve().then(() => { throw 'private'; })])",
+        "new Promise((_, reject) => setTimeout(reject, 0, 'private'))",
+    ];
+    let expected = errors.len();
+    let far = serve(move |path, head| {
+        let body = if path.starts_with("/late.js") { errors.iter().chain(&silent).map(|s| format!("{s};\n")).collect::<String>() + "setTimeout(() => ofThePage());" } else { String::new() };
+        ("text/javascript", allow(path, head), body)
+    });
+    let page_server = own(format!("<!doctype html><body><script>window.seen = []; window.rejected = []; window.taken = []; \
+        const realReport = reportError; reportError = console.error = (...all) => taken.push(...all.map(String)); \
+        onerror = (message, file, line, column, error) => {{ seen.push([message, file, line, column, error].join('|')); }}; \
+        onunhandledrejection = e => {{ rejected.push(String(e.reason)); e.preventDefault(); }}; onrejectionhandled = e => rejected.push('handled'); \
+        function ofThePage() {{ throw new Error('mine'); }}</script>\
+        <script src='{}/late.js?none'></script>\
+        <script>document.body.id = 'changed'; performance.mark('m'); dispatchEvent(new Event('ping')); document.body.click(); \
+        setTimeout(() => {{ throw new Error('own'); }}); Promise.reject('own rejection'); </script>", far.origin));
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    let muted = "seen.filter(s => s === 'Script error.||0|0|').length";
+    let settled = format!("{muted} >= {expected} && seen.some(s => s.includes('own')) && seen.some(s => s.includes('mine'))");
+    let end = Instant::now() + Duration::from_secs(10);
+    while engine.eval_in_page(&mut page, &settled) != "true" && Instant::now() < end {
+        engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // (The console names the line of each error, for whoever reads a failure.)
+    let console = page.take_console();
+    let all = eval(&engine, &mut page, "[...seen, '--', ...rejected, '--', ...taken].join(' ; ')");
+    assert!(!all.contains("private"), "{all}");
+    assert_eq!(eval(&engine, &mut page, muted), expected.to_string(), "{all} {console:?}");
+    // The page's own errors keep their details.
+    assert_eq!(eval(&engine, &mut page, "seen.filter(s => /^(Uncaught )?(Error: )?(own|mine)\\|http.*Error: (own|mine)$/.test(s)).length"), "2", "{all}");
+    assert_eq!(eval(&engine, &mut page, "rejected.join()"), "own rejection", "{all}");
+}
+
+/// A site reads the errors of its own scripts on another origin: with
+/// `crossorigin` and CORS headers they keep every detail, whenever they come.
+#[test]
+fn a_script_allowed_by_cors_reports_late_errors_in_full() {
+    let late = "setTimeout(() => { throw new TypeError('timer'); });\n\
+        addEventListener('ping', () => { throw new Error('listener'); });\nPromise.reject(new Error('rejection'));\n\
+        (async () => { await 0; throw 'primitive'; })();\nsetTimeout(() => reportError(new Error('reported')));";
+    let far = serve(move |path, head| ("text/javascript", allow(path, head), if path.starts_with("/muted") { "setTimeout(() => { throw new Error('hidden'); });".to_string() } else { late.to_string() }));
+    let page_server = own(format!("<!doctype html><body><script>window.seen = []; window.rejected = []; \
+        onerror = (message, file, line, column, error) => {{ seen.push([message, file, line > 0, error instanceof Error].join('|')); return true; }}; \
+        onunhandledrejection = e => {{ rejected.push(String(e.reason)); e.preventDefault(); }};</script>\
+        <script src='{0}/muted.js?none'></script><script crossorigin src='{0}/late.js?star'></script><script crossorigin=use-credentials src='{0}/late.js?exact'></script>\
+        <script>dispatchEvent(new Event('ping'));</script>", far.origin));
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{}/", page_server.origin), VIEWPORT).unwrap();
+    wait(&engine, &mut page, "seen.length >= 7 && rejected.length >= 4");
+    let all = eval(&engine, &mut page, "[...seen, '--', ...rejected].join(' ; ')");
+    for message in ["timer", "listener", "reported"] {
+        let full = format!("seen.filter(s => s.split('|')[0].includes('{message}') && s.includes('/late.js?') && s.endsWith('|true|true')).length");
+        assert_eq!(eval(&engine, &mut page, &full), "2", "{message}: {all}");
+    }
+    assert_eq!(eval(&engine, &mut page, "seen.filter(s => s.startsWith('Script error.|')).length"), "1", "{all}");
+    assert_eq!(eval(&engine, &mut page, "rejected.sort().join()"), "Error: rejection,Error: rejection,primitive,primitive", "{all}");
+}
+
 /// Muted errors go by the whole redirect chain, not only by the URL the
 /// script came from in the end.
 #[test]

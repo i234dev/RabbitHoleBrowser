@@ -112,6 +112,9 @@ pub trait HostEnv {
     fn request_fetcher(&mut self, _req: &mut Request) -> Option<rabbithole_net::Fetcher> { None }
     /// Frame `id` exists with a document this realm may not access.
     fn frame_cross_origin(&mut self, _id: u64) -> bool { false }
+    /// Is this the document of a frame whose top-level document, in whatever
+    /// process, is of another origin?
+    fn cross_origin_to_top(&self) -> bool { false }
     /// Restrictions of the embedding `sandbox` attribute (`SANDBOX_*` bits).
     fn sandbox_flags(&self) -> u32 { 0 }
     /// Top-level context owned by the embedder; absent in workers/headless hosts.
@@ -502,6 +505,9 @@ pub trait HostEnv {
         }
     }
     fn log(&mut self, level: &str, msg: &str);
+    /// Log an uncaught exception of a muted script: only the console gets
+    /// its text, not whoever this environment tells about errors.
+    fn log_muted_error(&mut self, msg: &str) { self.log("error", msg); }
     fn alert(&mut self, msg: &str);
     fn confirm(&mut self, msg: &str) -> bool;
     fn prompt(&mut self, msg: &str, default: &str) -> Option<String>;

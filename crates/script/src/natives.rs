@@ -412,7 +412,7 @@ fn editing_document_identity(realm: &mut Realm, _this: Value, args: &[Value]) ->
     Ok(Value::Object(token))
 }
 
-fn editing_store_clipboard(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+pub(crate) fn editing_store_clipboard(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = arg_str(realm, args, 0)?;
     let html = match arg(args, 1).v() { V::String(s) => Some(s.to_rust_string()), _ => None };
     let stored = (Value::str(&text), html.as_deref().map_or(Value::Null, Value::str));
@@ -423,14 +423,6 @@ fn editing_store_clipboard(realm: &mut Realm, _this: Value, args: &[Value]) -> J
         let _ = realm.call(hook, Value::Undefined, &[stored.0, stored.1]);
     }
     Ok(Value::Undefined)
-}
-
-/// `N.editingReadClipboard()`: `[text, html|null]` of the editing clipboard,
-/// or null when the embedder has none.
-fn editing_read_clipboard(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
-    let Some((text, html)) = with_env(|env| env.read_edit_clipboard()) else { return Ok(Value::Null) };
-    let html = html.map_or(Value::Null, |h| Value::str(&h));
-    Ok(realm.new_array_value(vec![Value::str(&text), html]))
 }
 
 /// The private editing implementation attaches the operation's DataTransfer
@@ -1144,6 +1136,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "inSkippedContents", 1, crate::cssom::in_skipped_contents_native);
     realm.define_method(o, "frameVisibility", 0, frame_visibility);
     realm.define_method(o, "setFactory", 2, set_factory);
+    realm.define_method(o, "reportMuted", 1, crate::host::report_if_muted);
+    realm.define_method(o, "reportCallbackError", 2, crate::host::report_callback_error);
     crate::reporting::install(realm, o);
     realm.define_method(o, "setAdoptedStyles", 3, set_adopted_styles);
     realm.define_method(o, "cssomTryName", 1, crate::cssom::cssom_try_name);
@@ -1174,7 +1168,9 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "editingColor", 1, crate::cssom::editing_color);
     realm.define_method(o, "canvasColor", 1, crate::cssom::canvas_color);
     realm.define_method(o, "editingStoreClipboard", 2, editing_store_clipboard);
-    realm.define_method(o, "editingReadClipboard", 0, editing_read_clipboard);
+    realm.define_method(o, "clipboardRefusal", 1, crate::navapi::clipboard_refusal_native);
+    realm.define_method(o, "clipboardWrite", 2, crate::navapi::clipboard_write);
+    realm.define_method(o, "clipboardText", 0, crate::navapi::clipboard_text);
     realm.define_method(o, "editingClipboardEvent", 5, editing_clipboard_event);
     realm.mark_gc_safe(o, "editingClipboardEvent");
     realm.define_method(o, "editingPlaintext", 1, editing_plaintext);

@@ -803,14 +803,7 @@
 
   // Report an exception thrown by an observer callback in the global object
   // of the callback's own realm (it may come from another frame).
-  function reportError(e, callback) {
-    try {
-      const G = callback && Object.getPrototypeOf(callback).constructor('return this')();
-      if (G && typeof G.reportError === 'function') { G.reportError(e); return; }
-    } catch (_) { /* fall back to this realm */ }
-    try { if (typeof g.reportError === 'function') { g.reportError(e); return; } } catch (_) {}
-    try { console.error('Uncaught ' + (e && e.stack ? e.stack : e)); } catch (_) {}
-  }
+  const reportError = N.reportCallbackError;
 
   // The host calls this during "update the rendering".
   N.setRenderHook(function (targetsChanged) {

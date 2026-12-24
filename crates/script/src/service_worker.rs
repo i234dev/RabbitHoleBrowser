@@ -689,7 +689,8 @@ fn fetch_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
     let (body, reply_body) = crate::fetch::take_body_for_reply(realm, &Value::Object(o), !matches!(ty.as_str(), "opaque" | "opaqueredirect"))?;
     let content_type = headers.iter().find(|(k, _)| k == "content-type").map(|(_,v)| v.clone()).unwrap_or_default();
     let (content_type, charset) = rabbithole_net::parse_content_type(&content_type);
-    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, opaque: ty == "opaque", status: status as u16, content_type, charset, headers, body, status_text: None }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected, intercepted: true, body: reply_body };
+    let opaque_url = crate::fetch::opaque_response_url(realm, o);
+    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, opaque: ty == "opaque", status: status as u16, content_type, charset, headers, body, status_text: None }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected, intercepted: true, opaque_url, body: reply_body };
     if let Some(f) = store.borrow_mut().fetches.get_mut(&id) { f.result = Some(Ok(reply)); }
     Ok(Value::Undefined)
 }
@@ -815,6 +816,11 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
         }
         if task.fallback && task.result.is_none() && task.network.is_none() {
             task.fallback = false;
+            // An imported script the worker leaves alone is an element load
+            // again (see `fetch_imported_script`).
+            if task.request.dest == rabbithole_net::Destination::Script && task.request.mode == Some(rabbithole_net::RequestMode::NoCors) {
+                task.request.mode = None;
+            }
             // The request stays its document's, whichever one is running.
             let own = task.fetcher.take().or_else(|| if task.navigation { env.detached_fetcher() } else { None });
             if let Some(fetcher) = own {

@@ -1267,6 +1267,11 @@ impl HostEnv for EngineEnv<'_> {
     fn storage_denied(&self) -> bool { crate::frames::storage_origin(self.page).is_none() }
     fn origin_identity(&self) -> String { crate::frames::page_origin(self.page) }
     fn sandbox_flags(&self) -> u32 { self.page.frame_sandbox_flags }
+    fn cross_origin_to_top(&self) -> bool {
+        // (The ancestors' origins, nearest first; none for a top-level document.)
+        let own = crate::frames::page_origin(self.page);
+        self.page.frame_ancestor_origins.last().is_some_and(|top| crate::frames::is_opaque_origin(&own) || *top != own)
+    }
     fn frame_cross_origin(&mut self, id: u64) -> bool {
         id != self.page.frame_id && self.scriptable_frame_page_exists(id) && self.scriptable_frame_page(id).is_none()
     }

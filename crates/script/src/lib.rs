@@ -983,7 +983,7 @@ impl ScriptHost {
     fn run_classic_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, muted: bool) -> Result<(), String> {
         self.own_realm().begin_task_with(script_budget(source.len()));
         self.enter(env, |realm| {
-            let r = realm.exec(source, url);
+            let r = realm.run_loaded_script(source, url, false, muted).map_err(|(_, e)| e);
             shadow::flush(realm);
             match r {
                 Ok(_) => Ok(()),
