@@ -656,6 +656,17 @@ struct WatchOrigin {
 pub fn exclude_from_watchdog(spent: std::time::Duration) {
     WATCHDOG_CREDIT.with(|c| c.set(c.get() + spent));
     crate::regex::shift_deadline(spent);
+    obey_stop_soon();
+}
+
+/// For natives that can take long (a synchronous request, a large draw), when
+/// they are done: if the thread's scripts were asked to stop meanwhile (see
+/// [`StopSignal`]), the running one stops at its next step. It would only look
+/// after hundreds of them, each with such a call in it.
+pub fn obey_stop_soon() {
+    if StopSignal::due_here() {
+        request_post_native();
+    }
 }
 
 rabbithole_tls::thread_local! {

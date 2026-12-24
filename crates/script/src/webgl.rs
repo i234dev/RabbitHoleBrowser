@@ -1381,6 +1381,9 @@ fn command(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         }
         result
     });
+    if draws {
+        rabbithole_js::obey_stop_soon();
+    }
     Ok(response(realm, result))
 }
 

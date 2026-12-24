@@ -1618,6 +1618,8 @@ struct TabCtx {
     /// Stops the tab's scripts when the tab is closed.
     stop: rabbithole_js::StopSignal,
     last_busy: AtomicU64,
+    /// The last task reported again because the tab hangs in it.
+    last_hang: AtomicU64,
     video: Arc<VideoState>,
 }
 
@@ -1707,7 +1709,7 @@ impl Proc {
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
         let stop = rabbithole_js::StopSignal::default();
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::new(BUFFER_FRAME), #[cfg(target_os = "macos")] tile_credits: FrameCredits::new(super::protocol::BUFFER_TILES), busy: busy.clone(), stop: stop.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::new(BUFFER_FRAME), #[cfg(target_os = "macos")] tile_credits: FrameCredits::new(super::protocol::BUFFER_TILES), busy: busy.clone(), stop: stop.clone(), last_busy: AtomicU64::new(0), last_hang: AtomicU64::new(0), video: VideoState::new() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
@@ -1991,7 +1993,8 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Outbound>) {
     }
 }
 
-/// Reports busy transitions of every tab, sampled.
+/// Reports busy transitions of every tab, sampled, and once more a task that
+/// has gone on for `HANG_AFTER`: the browser then wakes its UI.
 fn busy_loop(proc: Arc<Proc>) {
     #[cfg(target_os = "android")]
     let mut last_trim = None;
@@ -2007,7 +2010,9 @@ fn busy_loop(proc: Arc<Proc>) {
         }
         for ((tab, epoch), ctx) in tabs {
             let now = ctx.busy.load(Ordering::Relaxed);
-            if ctx.last_busy.swap(now, Ordering::Relaxed) != now {
+            let changed = ctx.last_busy.swap(now, Ordering::Relaxed) != now;
+            let hangs = crate::gui::content::hang::hangs(now) && ctx.last_hang.swap(now, Ordering::Relaxed) != now;
+            if changed || hangs {
                 let since_ms_ago = (now != 0).then(|| now_ms().saturating_sub(now));
                 proc.out.send(&ToBrowser::Busy { tab, epoch, since_ms_ago });
             }
