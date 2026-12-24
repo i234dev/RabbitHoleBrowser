@@ -1515,6 +1515,9 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             }
             // A frame opens a tab only for input it was just sent, one each.
             if entry.embedded.is_some() && matches!(msg, FromContent::OpenTab(_)) && !lock(&entry.document).take_tab_input() {
+                if let FromContent::OpenTab(request) = msg {
+                    if lock(&entry.document).may_note_blocked() { (entry.sink)(tab, epoch, FromContent::PopupBlocked(Some(request))); }
+                }
                 return true;
             }
             if let (None, FromContent::Committed { url, .. }) = (&entry.embedded, &msg) {

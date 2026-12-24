@@ -51,7 +51,7 @@ fn respond(mut stream: std::net::TcpStream) -> std::io::Result<()> {
         // A document that opens another of its site, sandboxed by its header.
         "/opener" => (html, String::new(), "<!doctype html><script>var result = 'pending';\
 let child; onmessage = e => { let r; try { r = String(child.document.title); } catch (x) { r = x.name; } result = e.origin + '/' + e.data + '/' + r; };\
-child = window.open('/opened');</script>".to_string()),
+function start() { child = window.open('/opened'); }</script>".to_string()),
         "/opened" => (html, policy("sandbox allow-scripts"), "<!doctype html><script>\
 let r; try { r = String(opener.document.title); } catch (x) { r = x.name; } opener.postMessage(r, '*')</script>".to_string()),
         "/owner" => (html, String::new(), "<!doctype html><script>var result = 'pending'</script>\
@@ -78,9 +78,9 @@ fn check(multiprocess: &str) {
     let a = format!("http://127.0.0.1:{port}");
     fs::write(&script, format!(
         "open {a}/login\nwait-load 20\n\
-         open {a}/page\nwait-load 20\nwait-eval window.result null/SecurityError/SecurityError/null,-/null/-\n\
+         open {a}/page\nwait-load 20\nwait-eval window.result null/SecurityError/SecurityError/null,-/null/-\npress\nexpect-eval String(window.open('/other')) null\n\
          open {a}/still\nwait-load 20\ntabs\n\
-         open {a}/opener\nwait-load 20\nwait 3\ntab 0\nwait-eval window.result null/SecurityError/SecurityError\n\
+         open {a}/opener\nwait-load 20\npress\neval start()\nwait 3\ntab 0\nwait-eval window.result null/SecurityError/SecurityError\n\
          open {a}/owner\nwait-load 20\nwait-eval window.result null\ntabs\n")).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_rabbithole"))
         .arg("ui-session").arg(&script).arg("--shots").arg(&dir.0)

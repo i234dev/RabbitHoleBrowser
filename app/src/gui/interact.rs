@@ -164,7 +164,8 @@ impl App {
         let (tab_rects, plus) = chrome.tab_rects(&self.pinned_flags());
         let over_tab = tab_rects.iter().any(|r| r.contains(x, y)) || plus.contains(x, y);
         let over_hang_button = self.hang_bar().map(|(_, w, s)| w.contains(x, y) || s.contains(x, y)).unwrap_or(false)
-            || self.crash_bar().map(|(_, c, d)| c.contains(x, y) || d.contains(x, y)).unwrap_or(false);
+            || self.crash_bar().map(|(_, c, d)| c.contains(x, y) || d.contains(x, y)).unwrap_or(false)
+            || self.popup_bar(chrome.page_area()).and_then(|(_, open)| open).is_some_and(|r| r.contains(x, y));
         let over_bookmark = self.bookmark_at(x, y).is_some();
         let (pf, _, _) = chrome.prompt_controls();
         if chrome.url_text().contains(x, y) || (chrome.find_open && chrome.find_field().contains(x, y)) || (chrome.prompt_open && pf.contains(x, y)) {
@@ -234,7 +235,8 @@ impl App {
             redraw = true;
         }
         let popup_open = self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some();
-        let over_hang = self.hang_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false) || self.crash_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false);
+        let over_hang = self.hang_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false) || self.crash_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false)
+            || self.popup_bar(self.chrome().page_area()).is_some_and(|(b, _)| b.contains(x, y));
         match self.to_css(self.cursor) {
             Some(css) if !popup_open && !over_hang && self.page_hover_allowed() && self.scrollbar_drag.is_none() && !self.page_scrollbar().is_some_and(|bar| bar.track.contains(x, y)) => {
                 let mods = self.pointer_modifiers();
@@ -508,6 +510,11 @@ impl App {
             if button == MouseButton::Left {
                 self.devtools_click(x, y);
             }
+            return;
+        }
+
+        // "Pop-up blocked" and its button.
+        if self.press_popup_bar(x, y, button == MouseButton::Left) {
             return;
         }
 
@@ -2039,6 +2046,7 @@ mod link_menu_tests {
         let from = |app: &mut App, source: &str, msg: FromContent| {
             app.tabs[idx].current_url = Some(u(source));
             app.history.add("https://example.test/kept", "kept");
+            app.tabs[idx].presses.grant();
             let (id, epoch, tabs) = (app.tabs[idx].id, app.tabs[idx].content.as_ref().unwrap().epoch, app.tabs.len());
             app.on_content(None, id, epoch, msg);
             let kept = app.about_html(&u("about:history"), None).contains("https://example.test/kept");

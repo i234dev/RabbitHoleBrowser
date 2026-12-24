@@ -385,6 +385,11 @@ impl Session {
                 self.pump(SETTLE);
                 Ok(String::new())
             }
+            // The user pressed somewhere: the next script may open one tab.
+            "press" => {
+                self.app.tab().ok_or("no tab")?.presses.grant();
+                Ok(String::new())
+            }
             "wheel" => {
                 let [x, y, dx, dy] = wheel_input(arg)?;
                 let area = self.app.chrome().page_area();
@@ -412,6 +417,7 @@ impl Session {
                      if(s.indexOf(t)>=0){{e.click();return 'clicked';}}}}return 'notfound';}})({})",
                     js_string(arg)
                 );
+                if let Some(tab) = self.app.tab() { tab.presses.grant(); }
                 let r = self.eval(&js)?;
                 self.pump(SETTLE);
                 if r.contains("clicked") {
@@ -1027,7 +1033,7 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
                             "<title>O</title><body><iframe id=f src='about:'></iframe><script>
                             window.report = [];
                             var t = 'http://localhost:{port}/';
-                            var w = window.open('about:');
+                            var w;
                             function fill(win, tag) {{
                               try {{
                                 var d = win.document;
@@ -1036,7 +1042,7 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
                                 report.push(tag + ' filled ' + win.location.href);
                               }} catch (e) {{ report.push(tag + ' ' + e.name); }}
                             }}
-                            setTimeout(function() {{ fill(w, 'popup'); fill(document.getElementById('f').contentWindow, 'frame'); }}, 1500);
+                            function start() {{ w = window.open('about:'); setTimeout(function() {{ fill(w, 'popup'); fill(document.getElementById('f').contentWindow, 'frame'); }}, 1500); }}
                             </script>"
                         ),
                         _ => String::new(),
@@ -1047,7 +1053,7 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
             }
         });
         let mut s = Session::new(None, false).unwrap();
-        assert_eq!(s.run_script(&format!("open http://localhost:{port}/set\nwait-load 20\nopen http://127.0.0.1:{port}/opener\nwait-load 20\nwait 5")), 0);
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/set\nwait-load 20\nopen http://127.0.0.1:{port}/opener\nwait-load 20\npress\neval start()\nwait 5")), 0);
         s.app.activate_tab(0);
         let report = s.run_script("eval report.join(';')\nexpect-eval report.length>0 true");
         let seen = seen.lock().unwrap().clone();
@@ -1065,9 +1071,9 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         "<script>try{location.href=T}finally{DONE}</script>",
         "<script>try{location.replace(T)}finally{DONE}</script>",
         "<script>location.assign('AWAY')</script>",
-        "<script>try{window.open(T)}finally{DONE}</script>",
+        "<script>setTimeout(()=>{try{window.open(T)}finally{DONE}},400)</script>",
         "<script>try{window.open(T,'_self')}finally{DONE}</script>",
-        "<script>try{var w=window.open('about:blank');if(w)w.location=T}finally{DONE}</script>",
+        "<script>setTimeout(()=>{try{var w=window.open('about:blank');if(w)w.location=T}finally{DONE}},400)</script>",
         "<meta http-equiv=refresh content='0;url=rabbithole://history/clear'><script>onload=function(){setTimeout(function(){DONE},100)}</script>",
         "<form action='rabbithole://history/clear'><input name=a value=1></form><script>try{document.forms[0].submit()}finally{DONE}</script>",
         "<form method=post action='rabbithole://history/clear'><input name=a></form><script>try{document.forms[0].submit()}finally{DONE}</script>",
@@ -1124,6 +1130,8 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
             let end = Instant::now() + Duration::from_secs(30);
             while !asked.lock().unwrap().contains(&path) {
                 if Instant::now() > end { return false; }
+                // The user presses all the time: windows are allowed.
+                if let Some(tab) = s.app.tab() { tab.presses.grant(); }
                 s.pump(Duration::from_millis(20));
             }
             true
@@ -1332,7 +1340,7 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert_eq!(server.count("GET", "/landing"), 0);
 
         // A cross-site popup gets its own process and can message its opener.
-        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\neval typeof window.open('http://localhost:{p}/popup')\nwait 3\nexpect-tabs 2")), 0);
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\npress\neval typeof window.open('http://localhost:{p}/popup')\nwait 3\nexpect-tabs 2")), 0);
         let opener_pid = {
             s.app.activate_tab(0);
             s.active_pid().unwrap()
@@ -1345,7 +1353,7 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert_eq!(s.run_script("tab 0\nexpect-eval window.got hi"), 0);
 
         // An about:blank popup stays with its opener.
-        assert_eq!(s.run_script("eval typeof window.open('about:blank')\nwait 2\nexpect-tabs 3"), 0);
+        assert_eq!(s.run_script("press\neval typeof window.open('about:blank')\nwait 2\nexpect-tabs 3"), 0);
         let blank = s.app.tabs.iter().position(|t| t.id != s.app.tabs[0].id && t.current_url.as_ref().is_none_or(|u| u.scheme == "about")).expect("the blank popup tab");
         s.app.activate_tab(blank);
         s.pump(Duration::from_millis(300));
@@ -1857,10 +1865,9 @@ mod frame_link_tests {
         let other = |tabs| ("/other".to_string(), tabs);
         assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/late\nwait-load 20\nnewtab http://127.0.0.1:{port}/other\nwait-load 20\ntab 0")), 0);
         assert_eq!(shown(&s), late(2));
-        // Without a press the window opens behind the page, and stays there.
+        // Without a press there is no window.
         s.run_script(&format!("eval setTimeout(() => {{ window.w = window.open('http://127.0.0.1:{port}/one'); w.focus() }}, 0)\nwait 1.5"));
-        assert_eq!(shown(&s), late(3), "no press");
-        s.run_script("tab 1\nclose-tab\ntab 0");
+        assert_eq!(shown(&s), late(2), "no press");
         // Late, but for a press: in front, and closing it goes back.
         click(&mut s, 1, 0, none);
         s.run_script("wait 1");
@@ -1912,8 +1919,129 @@ mod frame_link_tests {
         // One press, two windows.
         s.run_script(&format!("open http://127.0.0.1:{port}/two\nwait-load 20"));
         click(&mut s, 0, 0, none);
-        assert_eq!(shown(&s), one(5), "two windows");
+        assert_eq!(shown(&s), one(4), "one press, one window");
+        // The notice of the other waits for its page to be on screen.
+        assert!(s.app.popup_notice().is_none());
+        s.app.close_to_opener();
+        assert_eq!(s.app.popup_notice().map(|n| n.text()).as_deref(), Some("Pop-up blocked"));
         s.finish();
+    }
+
+    /// Windows without a press: none opens, a notice says so, and the user can
+    /// open the first of them.
+    fn windows_without_a_press_are_blocked() {
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        let at = |path: &str| format!("http://127.0.0.1:{port}{path}");
+        assert_eq!(s.run_script(&format!("open {}\nwait-load 20", at("/late"))), 0);
+        let (one, other) = (at("/one"), at("/other"));
+        // Nothing to open: the notice has no button.
+        assert_eq!(s.eval("String(window.open()) + window.open('about:blank', 'new')").unwrap().trim_matches('\''), "nullnull");
+        s.run_script("wait 0.3");
+        let bar = |s: &Session| s.app.popup_bar(s.app.chrome().page_area());
+        let text = |s: &Session| s.app.popup_notice().map(|n| n.text());
+        assert_eq!(text(&s).as_deref(), Some("Pop-ups blocked (2)"));
+        assert!(bar(&s).unwrap().1.is_none(), "no address to open");
+        let tries = format!("(() => {{ const f = document.body.appendChild(document.createElement('iframe')); \
+            const got = [window.open('{one}'), window.open('{other}', '_blank', 'noopener'), window.open('{other}', 'name'), f.contentWindow.open('{other}')]; \
+            for (let i = 0; i < 300; i++) got.push(window.open('{other}')); \
+            return got.every(w => w === null); }})()");
+        assert_eq!(s.eval(&tries).unwrap(), "true");
+        s.run_script("wait 0.5");
+        assert_eq!((shown(&s), text(&s).as_deref()), (("/late".to_string(), 1), Some("Pop-ups blocked (99+)")));
+        // The button does nothing while it is new.
+        let button = bar(&s).unwrap().1.unwrap();
+        let (x, y) = (button.x + button.w / 2.0, button.y + button.h / 2.0);
+        s.app.active_notice_is_new();
+        assert!(s.app.press_popup_bar(x, y, true) && s.app.tabs.len() == 1);
+        s.app.age_popup_notice(Duration::from_secs(1));
+        assert!(!s.app.press_popup_bar(x, y + 200.0, true), "the page's");
+        assert!(s.app.press_popup_bar(x, y, true));
+        s.run_script("wait 1.5");
+        assert_eq!((shown(&s), text(&s)), (("/one".to_string(), 2), None));
+        let log = seen.lock().unwrap().join("\n");
+        assert!(log.contains(&format!("/one referer={}", at("/late"))) && log.contains("site=same-origin"), "a link of the page: {log}");
+        assert!(!log.contains("/other"), "{log}");
+        // The page goes on: nothing new to see, and it goes away by itself.
+        s.app.close_to_opener();
+        s.eval(&format!("String(window.open('{one}'))")).unwrap();
+        s.run_script("wait 0.3");
+        assert_eq!((shown(&s), text(&s)), (("/late".to_string(), 1), None));
+        s.run_script(&format!("open {}\nwait-load 20", at("/other")));
+        assert_eq!(s.eval(&format!("String(window.open('{one}'))")).unwrap().trim_matches('\''), "null");
+        s.run_script("wait 0.3");
+        assert_eq!(text(&s).as_deref(), Some("Pop-up blocked"), "another document");
+        // On the screen until it is painted without: asked for when its time
+        // is up, and again if that redraw was lost.
+        let painted = Instant::now();
+        s.app.paint(400, 600);
+        assert!(!s.app.expire_popup_notice(painted));
+        s.app.age_popup_notice(crate::gui::popup::NOTICE_LIFE);
+        assert_eq!(text(&s), None);
+        let up = painted + crate::gui::popup::NOTICE_LIFE;
+        assert!(s.app.expire_popup_notice(up) && !s.app.expire_popup_notice(up), "once at a time");
+        assert!(s.app.expire_popup_notice(up + Duration::from_secs(1)), "that redraw was lost");
+        s.app.paint(400, 600);
+        assert!(!s.app.expire_popup_notice(up + Duration::from_secs(60)), "gone");
+        // A window that is there may be sent elsewhere, but stays where it is.
+        s.run_script("press");
+        assert_eq!(s.eval(&format!("typeof (window.w = window.open('{one}', 'mine'))")).unwrap().trim_matches('\''), "object");
+        s.run_script("wait 1.5");
+        assert_eq!(shown(&s), ("/other".to_string(), 2));
+        assert_eq!(s.eval(&format!("window.open('{}', 'mine') === window.w", at("/page"))).unwrap(), "true");
+        s.run_script("wait 1.5");
+        assert_eq!(shown(&s), ("/other".to_string(), 2));
+        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/page ")));
+        // A window some time after the press, as when a login is prepared.
+        let later = |ms: u32| format!("(window.late = 'none', setTimeout(() => {{ window.late = String(window.open('{one}') !== null); }}, {ms}), 1)");
+        press(&mut s, 9, 0, Modifiers::default());
+        s.eval(&later(3000)).unwrap();
+        s.run_script("wait 5");
+        assert_eq!(shown(&s), ("/one".to_string(), 3));
+        s.app.close_to_opener();
+        assert_eq!((shown(&s), s.eval("window.late").unwrap().trim_matches('\'')), (("/other".to_string(), 2), "true"));
+        // (Long after the document's first notice.)
+        s.app.age_popup_notice(Duration::from_secs(60));
+        press(&mut s, 9, 0, Modifiers::default());
+        s.eval(&later(6500)).unwrap();
+        // A page behind shows its notice when the user comes back to it.
+        s.run_script("tab 1\nwait 8");
+        assert_eq!((s.app.tabs.len(), text(&s)), (2, None));
+        s.run_script("tab 0");
+        assert_eq!((s.eval("window.late").unwrap().trim_matches('\''), text(&s).as_deref()), ("false", Some("Pop-up blocked")));
+        s.finish();
+    }
+
+    #[test]
+    fn a_page_opens_no_window_without_a_press() {
+        windows_without_a_press_are_blocked();
+    }
+
+    /// The notice of a page that also hangs is below the bar that says so,
+    /// and both have their buttons.
+    #[test]
+    fn the_blocked_notice_leaves_room_for_the_bar_of_a_hanging_page() {
+        let (port, _seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/late\nwait-load 20")), 0);
+        s.eval(&format!("setTimeout(() => {{ window.open('http://127.0.0.1:{port}/one'); const end = Date.now() + 7000; while (Date.now() < end); }}, 100)")).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while s.app.hang_bar().is_none() {
+            assert!(Instant::now() < end, "no bar");
+            s.pump(Duration::from_millis(50));
+        }
+        let (bar, _, stop) = s.app.hang_bar().unwrap();
+        let (notice, open) = s.app.popup_bar(s.app.chrome().page_area()).expect("the notice");
+        let open = open.expect("its button");
+        assert!(notice.y >= bar.bottom() && !open.contains(stop.x + 1.0, stop.y + 1.0), "{bar:?} {notice:?}");
+        s.finish();
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn a_page_in_another_process_opens_no_window_without_a_press() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        windows_without_a_press_are_blocked();
     }
 
     #[test]
@@ -2024,6 +2152,7 @@ mod frame_link_tests {
         let (port, seen) = serve();
         let mut s = Session::new(None, false).unwrap();
         assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/onload\nwait-load 20\nwait 3\nexpect-tabs 1")), 0);
+        assert_eq!(s.app.popup_notice().map(|n| n.text()).as_deref(), Some("Pop-up blocked"));
         for case in ["blank", "ctrl", "window-open"] {
             for (page, tabs) in [("sandboxed", 1), ("popups", 1), ("nested", 1), ("escape", 2), ("nested-escape", 2)] {
                 let got = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/{page}"), case);
@@ -2053,6 +2182,7 @@ mod frame_link_tests {
             assert!(got.contains(&format!("/saw-{type_}")), "the frame did not hear {type_}: {got}");
         }
         assert_eq!(s.app.tabs.len(), 1, "a scroll: {got}");
+        assert!(s.app.popup_notice().is_some_and(|n| n.text().starts_with("Pop-up")));
         // The touch events of a tap ask too: still one tab for its press.
         tap(&mut s);
         assert_eq!(s.app.tabs.len(), 2, "a tap: {:?}", seen.lock().unwrap());
