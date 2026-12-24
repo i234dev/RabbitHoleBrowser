@@ -14,6 +14,7 @@
 //! content thread is busy and catch up later.
 
 mod frame;
+pub(in crate::gui) mod hang;
 mod tile_store;
 mod tiled;
 mod tiled_layers;
@@ -43,6 +44,7 @@ pub(super) use frame::MobileLayerBudget;
 #[cfg(test)]
 pub(crate) use frame::MOBILE_LAYER_BYTES;
 
+use rabbithole_js::StopSignal;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -453,6 +455,9 @@ pub enum FromContent {
     Navigate { request: Request, push_history: bool },
     /// The browser's forwarder stopped a context navigation before IPC.
     ContextHandoff { site: String, command: ToContent },
+    /// The tab has been busy with one task for `HANG_AFTER`, said once per
+    /// task: the UI may be asleep and has a bar to draw. Browser only.
+    Hanging,
     OpenTab(Request),
     OpenContext(u64),
     FocusContext(u64),
@@ -562,6 +567,9 @@ pub struct ContentHandle {
     tx: Sender<Inbox>,
     /// When the thread started its current task (`now_ms`), 0 when idle.
     busy: Arc<AtomicU64>,
+    /// Stops the scripts of a thread in this process (a renderer process has
+    /// its own, used when it is told to close the tab).
+    stop: StopSignal,
     window_context: Option<WindowBinding>,
     /// Host lookup key. On Android this remains a binding id for the tab's lifetime.
     renderer_pid: Option<u32>,
@@ -570,6 +578,11 @@ pub struct ContentHandle {
     /// The renderer could not start because the site process pool was full.
     admission_rejected: bool,
 }
+
+/// How long the script a tab is running goes on once the tab is closed (or its
+/// page stopped, or replaced by one of another site): as long as the browser
+/// waits for the tab to leave its process. Its handlers have as long again.
+pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
 /// Start the thread of a content worker (a tab's thread in this process, or
 /// in a renderer process).
@@ -581,6 +594,7 @@ pub(crate) fn spawn_worker_thread(
     rx: std::sync::mpsc::Receiver<Inbox>,
     tx: Sender<Inbox>,
     busy: Arc<AtomicU64>,
+    stop: StopSignal,
     on_exit: impl FnOnce() + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let _ = clock();
@@ -591,6 +605,7 @@ pub(crate) fn spawn_worker_thread(
         // reservation runs out.
         .stack_size(256 * 1024 * 1024)
         .spawn(move || {
+            stop.install();
             // Media players created here bind browser-side decoders to this tab.
             #[cfg(target_os = "android")]
             rabbithole_engine::script::android_avc::set_thread_owner(tab_id, epoch);
@@ -622,13 +637,15 @@ impl ContentHandle {
         let busy = Arc::new(AtomicU64::new(0));
         let worker_tx = tx.clone();
         let worker_busy = busy.clone();
-        let spawned = spawn_worker_thread(tab_id, epoch, config, sink, rx, worker_tx, worker_busy, || {});
+        hang::watch(tab_id, epoch, Arc::downgrade(&busy), sink.clone());
+        let stop = StopSignal::default();
+        let spawned = spawn_worker_thread(tab_id, epoch, config, sink, rx, worker_tx, worker_busy, stop.clone(), || {});
         if let Err(e) = spawned {
             eprintln!("rabbithole: could not spawn content thread: {e}");
             if let Some(binding) = &window_context { binding.renderer_gone(); }
             failed_sink(tab_id, epoch, FromContent::Crashed(format!("Could not start content thread: {e}")));
         }
-        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, window_context, renderer_pid: None, site, admission_rejected: false }
+        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, stop, window_context, renderer_pid: None, site, admission_rejected: false }
     }
 
     /// The tab's content runs in a renderer process.
@@ -665,7 +682,7 @@ impl ContentHandle {
                 None
             }
         };
-        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, window_context, renderer_pid: pid, site, admission_rejected }
+        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, stop: StopSignal::default(), window_context, renderer_pid: pid, site, admission_rejected }
     }
 
     pub fn context_id(&self) -> Option<u64> { self.window_context.as_ref().map(|binding| binding.id) }
@@ -763,10 +780,13 @@ impl Drop for StandInRenderers {
 
 #[cfg(test)]
 impl ContentHandle {
+    /// Busy since `since`, 0 for idle.
+    pub(in crate::gui) fn set_busy(&self, since: u64) { self.busy.store(since, Ordering::Relaxed); }
+
     /// A handle nothing serves: the test reads what was sent to it.
     pub(in crate::gui) fn detached(tab_id: u64, epoch: u64, site: Option<String>) -> (ContentHandle, impl Fn() -> Vec<ToContent>) {
         let (tx, rx) = channel();
-        let handle = ContentHandle { tab_id, epoch, recovery_url: None, tx, busy: Arc::default(), window_context: None, renderer_pid: None, site, admission_rejected: false };
+        let handle = ContentHandle { tab_id, epoch, recovery_url: None, tx, busy: Arc::default(), stop: StopSignal::default(), window_context: None, renderer_pid: None, site, admission_rejected: false };
         (handle, move || rx.try_iter().filter_map(|m| match m { Inbox::Ui(msg) => Some(msg), _ => None }).collect())
     }
 }
@@ -774,11 +794,13 @@ impl ContentHandle {
 impl Drop for ContentHandle {
     fn drop(&mut self) {
         // The thread exits when it next looks at its inbox (a busy one
-        // finishes its current task first; its messages are then ignored).
+        // finishes its current task first, its script stopped after
+        // `CLOSE_GRACE`; its messages are then ignored).
         // A renderer process is closed by the host (killed if it hangs).
         if let Some(binding) = &self.window_context {
             if let Some(registry) = binding.registry() { registry.detach(binding.id, self.tab_id, self.epoch); }
         }
+        self.stop.stop_after(CLOSE_GRACE);
         let _ = self.tx.send(Inbox::Ui(ToContent::Shutdown));
     }
 }

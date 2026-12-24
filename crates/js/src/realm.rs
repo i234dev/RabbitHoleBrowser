@@ -615,6 +615,17 @@ rabbithole_tls::thread_local! {
 pub fn exclude_from_watchdog(spent: std::time::Duration) {
     WATCHDOG_CREDIT.with(|c| c.set(c.get() + spent));
     crate::regex::shift_deadline(spent);
+    obey_stop_soon();
+}
+
+/// For natives that can take long (a synchronous request, a large draw), when
+/// they are done: if the thread's scripts were asked to stop meanwhile (see
+/// [`StopSignal`]), the running one stops at its next step. It would only look
+/// after hundreds of them, each with such a call in it.
+pub fn obey_stop_soon() {
+    if StopSignal::due_here() {
+        request_post_native();
+    }
 }
 
 rabbithole_tls::thread_local! {
@@ -653,7 +664,57 @@ fn remaining_cpu_allowance(deadline: std::time::Instant, now: std::time::Instant
 }
 
 pub(crate) fn wall_deadline() -> Option<std::time::Instant> {
-    WALL_DEADLINE.with(|deadline| deadline.get())
+    let cap = WALL_DEADLINE.with(|deadline| deadline.get());
+    match STOP.with(|stop| stop.borrow().as_ref().and_then(StopSignal::deadline)) {
+        Some(stop) => Some(cap.map_or(stop, |cap| cap.min(stop))),
+        None => cap,
+    }
+}
+
+rabbithole_tls::thread_local! {
+    static STOP: std::cell::RefCell<Option<StopSignal>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Lets another thread stop the scripts of the thread it is installed on, all
+/// realms included: from the asked instant on, a running script ends with an
+/// error it cannot catch, and so does each one started later, until the thread
+/// itself calls [`StopSignal::clear_here`].
+#[derive(Clone, Default)]
+pub struct StopSignal(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl StopSignal {
+    fn clock() -> std::time::Instant {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        *START.get_or_init(std::time::Instant::now)
+    }
+
+    /// Have the calling thread's scripts obey this signal.
+    pub fn install(&self) {
+        STOP.with(|stop| *stop.borrow_mut() = Some(self.clone()));
+    }
+
+    /// Stop the scripts once `grace` has passed (the first request counts).
+    pub fn stop_after(&self, grace: std::time::Duration) {
+        // (Zero stands for no request.)
+        let at = (Self::clock().elapsed() + grace).as_millis().min(u64::MAX as u128) as u64 + 1;
+        let _ = self.0.compare_exchange(0, at, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn deadline(&self) -> Option<std::time::Instant> {
+        let at = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (at != 0).then(|| Self::clock() + std::time::Duration::from_millis(at - 1))
+    }
+
+    /// Whether the calling thread's scripts are to stop now.
+    pub(crate) fn due_here() -> bool {
+        STOP.with(|stop| stop.borrow().as_ref().and_then(StopSignal::deadline)).is_some_and(|at| std::time::Instant::now() >= at)
+    }
+
+    /// Withdraw a request made to the calling thread: what it runs from here on
+    /// is not stopped by it.
+    pub fn clear_here() {
+        STOP.with(|stop| if let Some(stop) = stop.borrow().as_ref() { stop.0.store(0, std::sync::atomic::Ordering::Relaxed); });
+    }
 }
 
 rabbithole_tls::thread_local! {
@@ -1910,7 +1971,7 @@ impl Realm {
         WatchdogState { deadline: self.deadline, origin: self.watch_origin, budget: self.task_budget,
             terminating: self.terminating, grace_pending: self.grace_pending,
             expired_this_task: self.expired_this_task, credit: WATCHDOG_CREDIT.with(|c| c.get()),
-            regex: crate::regex::watchdog_state(), wall: wall_deadline() }
+            regex: crate::regex::watchdog_state(), wall: WALL_DEADLINE.with(|c| c.get()) }
     }
 
     pub fn restore_watchdog(&mut self, state: WatchdogState) {

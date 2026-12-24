@@ -6,7 +6,7 @@ use super::*;
 
 /// How long a tab that was told to shut down may take to run its handlers
 /// before its process is closed without it.
-const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
+const LEAVE_TIMEOUT: Duration = crate::gui::content::CLOSE_GRACE;
 
 #[derive(Default)]
 struct LeavingState {

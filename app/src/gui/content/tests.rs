@@ -368,6 +368,22 @@ fn frames_keep_arriving_while_a_slow_script_runs() {
     assert!(slow.busy_for().map(|d| d < Duration::from_secs(1)).unwrap_or(true));
 }
 
+/// A page that was idle and starts a long task tells the UI, which sleeps
+/// while nobody touches the screen.
+#[test]
+fn a_tab_that_starts_to_hang_is_reported_once_and_an_idle_one_never() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<html><body><p>idle</p></body></html>");
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+    assert!(wait_for(&rx, 1, Duration::from_secs(4), |m| matches!(m, FromContent::Hanging)).is_none(), "an idle page");
+    h.send(ToContent::Eval("{ const t = Date.now(); while (Date.now() - t < 6000); }".into()));
+    wait_for(&rx, 1, Duration::from_secs(30), |m| matches!(m, FromContent::Hanging)).expect("a report");
+    assert!(h.busy_for().is_some_and(|d| d >= crate::gui::HANG_AFTER), "{:?}", h.busy_for());
+    let (_, next) = wait_for(&rx, 1, Duration::from_secs(30), |m| matches!(m, FromContent::Hanging | FromContent::EvalResult(_))).expect("the task ends");
+    assert!(matches!(next, FromContent::EvalResult(_)), "reported twice");
+}
+
 #[test]
 fn pointer_leave_clears_the_hover_info() {
     let (sink, rx) = sink();

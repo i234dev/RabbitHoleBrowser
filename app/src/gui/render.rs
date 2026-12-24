@@ -365,7 +365,9 @@ impl App {
 
     /// "This page is not responding" with Wait / Stop buttons.
     fn draw_hang_bar(&mut self) {
-        let Some((bar, wait, stop)) = self.hang_bar() else { return };
+        let shown = self.hang_bar();
+        self.hang_bar_drawn = shown.is_some();
+        let Some((bar, wait, stop)) = shown else { return };
         let p = pal();
         let secs = self.tab().and_then(|t| t.content.as_ref()).and_then(|c| c.busy_for()).map(|d| d.as_secs()).unwrap_or(0);
         let text = format!("This page is not responding ({secs} s). You can wait for it or stop it.");

@@ -1615,7 +1615,11 @@ struct TabCtx {
     #[cfg(target_os = "macos")]
     tile_credits: FrameCredits,
     busy: Arc<AtomicU64>,
+    /// Stops the tab's scripts when the tab is closed.
+    stop: rabbithole_js::StopSignal,
     last_busy: AtomicU64,
+    /// The last task reported again because the tab hangs in it.
+    last_hang: AtomicU64,
     video: Arc<VideoState>,
 }
 
@@ -1704,11 +1708,12 @@ impl Proc {
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::new(BUFFER_FRAME), #[cfg(target_os = "macos")] tile_credits: FrameCredits::new(super::protocol::BUFFER_TILES), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
+        let stop = rabbithole_js::StopSignal::default();
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::new(BUFFER_FRAME), #[cfg(target_os = "macos")] tile_credits: FrameCredits::new(super::protocol::BUFFER_TILES), busy: busy.clone(), stop: stop.clone(), last_busy: AtomicU64::new(0), last_hang: AtomicU64::new(0), video: VideoState::new() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
-        let spawned = spawn_worker_thread(tab, epoch, content, sink.clone(), rx, tx, busy, move || this.tab_ended(tab, epoch));
+        let spawned = spawn_worker_thread(tab, epoch, content, sink.clone(), rx, tx, busy, stop, move || this.tab_ended(tab, epoch));
         if let Err(e) = spawned {
             lock(&self.tabs).remove(&(tab, epoch));
             sink(tab, epoch, FromContent::Crashed(format!("Could not start content thread: {e}")));
@@ -1751,6 +1756,9 @@ impl Proc {
                 for buffer in pool.trim_memory() {
                     self.out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer });
                 }
+            }
+            if matches!(msg, ToContent::Shutdown) {
+                ctx.stop.stop_after(crate::gui::content::CLOSE_GRACE);
             }
             let _ = ctx.inbox.send(Inbox::Ui(msg));
         } else if matches!(msg, ToContent::Shutdown) {
@@ -1985,7 +1993,8 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Outbound>) {
     }
 }
 
-/// Reports busy transitions of every tab, sampled.
+/// Reports busy transitions of every tab, sampled, and once more a task that
+/// has gone on for `HANG_AFTER`: the browser then wakes its UI.
 fn busy_loop(proc: Arc<Proc>) {
     #[cfg(target_os = "android")]
     let mut last_trim = None;
@@ -2001,7 +2010,9 @@ fn busy_loop(proc: Arc<Proc>) {
         }
         for ((tab, epoch), ctx) in tabs {
             let now = ctx.busy.load(Ordering::Relaxed);
-            if ctx.last_busy.swap(now, Ordering::Relaxed) != now {
+            let changed = ctx.last_busy.swap(now, Ordering::Relaxed) != now;
+            let hangs = crate::gui::content::hang::hangs(now) && ctx.last_hang.swap(now, Ordering::Relaxed) != now;
+            if changed || hangs {
                 let since_ms_ago = (now != 0).then(|| now_ms().saturating_sub(now));
                 proc.out.send(&ToBrowser::Busy { tab, epoch, since_ms_ago });
             }

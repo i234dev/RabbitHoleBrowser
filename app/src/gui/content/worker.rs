@@ -787,7 +787,8 @@ impl Worker {
                 },
                 }
             };
-            self.busy.store(now_ms(), Ordering::Relaxed);
+            self.busy.store(now_ms(), Ordering::SeqCst);
+            super::hang::task_started();
             let timed_out = first.is_none();
             let mut batch: Vec<Inbox> = first.into_iter().collect();
             while let Ok(m) = rx.try_recv() {
@@ -1591,7 +1592,10 @@ impl Worker {
             }
             ToContent::Shutdown => {
                 // Closing the tab unloads its document: pagehide/unload
-                // handlers and fetchLater() requests get their turn.
+                // handlers and fetchLater() requests get their turn. The
+                // script that was running may have been stopped for it.
+                rabbithole_js::StopSignal::clear_here();
+                let _cap = rabbithole_js::realm::WallDeadlineGuard::new(Instant::now() + super::CLOSE_GRACE);
                 if let Some(page) = self.page.as_mut().filter(|page| page.has_scripts()) {
                     self.engine.unload_page(page);
                 }

@@ -275,6 +275,10 @@ impl Realm {
             if let Some(h) = self.post_native {
                 h(self);
             }
+            if crate::StopSignal::due_here() {
+                self.tick = 1;
+                self.entry_ticks = 1;
+            }
         }
         if !construct {
             self.new_target_stack.pop();
@@ -289,6 +293,13 @@ impl Realm {
         if self.gc_external_due && self.native_depth == 0 {
             // A native dropped host memory past the budget (frames went
             // away): reach a safe point at the caller's next tick.
+            self.tick = 1;
+            self.entry_ticks = 1;
+        }
+        if self.terminating {
+            // The script is being stopped, and the native may have dropped the
+            // error (events it made, a listener): stop its caller as well,
+            // not hundreds of steps later.
             self.tick = 1;
             self.entry_ticks = 1;
         }

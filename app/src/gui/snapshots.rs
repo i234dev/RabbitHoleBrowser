@@ -660,3 +660,32 @@ fn hiding_the_app_keeps_background_tabs_and_only_pressure_discards_them() {
     app.apply_trim(80);
     assert!(app.tabs[active].discarded);
 }
+
+/// The bar goes once the page answers, also when another event comes first and
+/// ends the redraws of a busy page.
+#[test]
+fn the_not_responding_bar_is_drawn_over_once_the_page_answers() {
+    let mut app = headless_app("hang-bar");
+    let id = app.next_tab_id;
+    app.next_tab_id += 1;
+    let mut tab = Tab::new(id);
+    let (handle, _) = super::content::ContentHandle::detached(id, 1, None);
+    tab.content = Some(handle);
+    app.tabs.push(tab);
+    app.active = app.tabs.len() - 1;
+    let busy = |app: &App, since| app.tabs[app.active].content.as_ref().unwrap().set_busy(since);
+    app.paint(1200, 800);
+    assert!(!app.hang_bar_outdated(), "nothing was drawn");
+    busy(&app, super::content::now_ms());
+    std::thread::sleep(super::HANG_AFTER + std::time::Duration::from_millis(50));
+    let without = app.canvas.data.clone();
+    app.paint(1200, 800);
+    assert!(app.canvas.data != without, "the bar shows");
+    assert!(app.next_wakeup().is_some() && !app.hang_bar_outdated(), "it stays while the page is busy");
+    busy(&app, 0);
+    assert!(app.hang_bar_outdated(), "a redraw is due");
+    assert!(!app.hang_bar_outdated(), "one is enough");
+    app.paint(1200, 800);
+    assert!(app.canvas.data == without, "the bar is gone");
+    assert!(!app.hang_bar_outdated());
+}

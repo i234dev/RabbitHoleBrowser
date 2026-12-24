@@ -1654,6 +1654,38 @@ fn memory_limit_termination_is_not_counted_as_watchdog_abort() {
     assert_eq!(realm.watchdog_abort_count(), 0);
 }
 
+/// Another thread ends a script that never ends by itself, whatever it
+/// catches; the next one runs once the request is withdrawn, and other
+/// threads are not concerned.
+#[test]
+fn a_stop_from_another_thread_ends_endless_scripts() {
+    use std::time::{Duration, Instant};
+    let stop = crate::StopSignal::default();
+    let (ready, is_ready) = std::sync::mpsc::channel();
+    let signal = stop.clone();
+    let scripts = std::thread::spawn(move || {
+        signal.install();
+        let mut realm = crate::Realm::new();
+        for endless in ["for (;;) {}", "for (;;) { try { for (;;) {} } catch (e) {} }", "/(a+)+$/.test('a'.repeat(60) + 'b')"] {
+            ready.send(()).unwrap();
+            let start = Instant::now();
+            assert!(realm.eval(endless, "t.js").is_err() || endless.starts_with('/'), "{endless}");
+            assert!(start.elapsed() >= Duration::from_millis(150), "the grace is kept: {endless}");
+            assert!(realm.eval("for (let i = 0; i < 1000000; i++) {}", "t.js").is_err(), "a later script is stopped too");
+            crate::StopSignal::clear_here();
+            realm.set_deadline(None);
+            assert!(realm.eval("{ let n = 0; for (let i = 0; i < 1000000; i++) n++; n }", "t.js").is_ok(), "{endless}");
+        }
+    });
+    let mut other = crate::Realm::new();
+    for _ in 0..3 {
+        is_ready.recv_timeout(Duration::from_secs(20)).expect("the script before was not stopped");
+        stop.stop_after(Duration::from_millis(200));
+        assert!(other.eval("for (let i = 0; i < 1000000; i++) {}", "t.js").is_ok());
+    }
+    scripts.join().unwrap();
+}
+
 fn host_work(_realm: &mut crate::Realm, _this: crate::Value, args: &[crate::Value]) -> crate::JsResult<crate::Value> {
     // Host work done for a script (like a forced layout): excluded.
     let ms = args.first().and_then(|v| v.as_number()).unwrap_or(0.0);
@@ -1661,6 +1693,56 @@ fn host_work(_realm: &mut crate::Realm, _this: crate::Value, args: &[crate::Valu
     std::thread::sleep(std::time::Duration::from_millis(ms as u64));
     crate::exclude_from_watchdog(t.elapsed());
     Ok(crate::Value::Undefined)
+}
+
+/// A loop whose every step waits long for the host (a synchronous request)
+/// ends with the wait in which the stop came, not hundreds of waits later.
+#[test]
+fn a_stop_ends_a_loop_of_long_host_calls_after_the_current_one() {
+    use std::time::{Duration, Instant};
+    for endless in ["for (;;) hostWork(100)", "for (;;) { try { hostWork(100); } catch (e) {} }", "const f = () => { hostWork(100); f(); }; f()"] {
+        let stop = crate::StopSignal::default();
+        stop.install();
+        let mut realm = crate::Realm::new();
+        let g = realm.global();
+        realm.define_method(g, "hostWork", 1, host_work);
+        assert!(realm.eval("for (let i = 0; i < 3; i++) hostWork(1)", "t.js").is_ok());
+        let start = Instant::now();
+        stop.stop_after(Duration::from_millis(300));
+        assert!(realm.eval(endless, "t.js").is_err(), "{endless}");
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(5), "{endless}: {took:?}");
+        assert!(realm.timed_out());
+        crate::StopSignal::clear_here();
+    }
+}
+
+/// Host work that then runs a script of its own, whose errors it drops.
+fn host_work_and_call(realm: &mut crate::Realm, this: crate::Value, args: &[crate::Value]) -> crate::JsResult<crate::Value> {
+    host_work(realm, this, args)?;
+    let _ = realm.call(args[1].clone(), crate::Value::Undefined, &[]);
+    Ok(crate::Value::Undefined)
+}
+
+/// The stop comes up in script that a native runs, and the native drops the
+/// error: its caller is stopped all the same.
+#[test]
+fn a_stop_that_a_native_drops_still_ends_its_caller() {
+    use std::time::{Duration, Instant};
+    let stop = crate::StopSignal::default();
+    stop.install();
+    let mut realm = crate::Realm::new();
+    let g = realm.global();
+    realm.define_method(g, "hostWork", 1, host_work);
+    realm.define_method(g, "hostWorkAndCall", 2, host_work_and_call);
+    let start = Instant::now();
+    stop.stop_after(Duration::from_millis(300));
+    // (The return of the inner native is where the stop is noticed; the loop
+    // after it is where it is raised.)
+    assert!(realm.eval("for (;;) hostWorkAndCall(100, () => { hostWork(0); for (let i = 0; i < 3; i++); })", "t.js").is_err());
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(5), "{took:?}");
+    crate::StopSignal::clear_here();
 }
 
 #[test]

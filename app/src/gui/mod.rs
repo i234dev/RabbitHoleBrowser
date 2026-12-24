@@ -450,6 +450,8 @@ pub struct App {
     pub(crate) perf_frames: perfstat::FrameMeter,
     /// A redraw other than the overlay's own was asked for since the last one.
     pub(crate) real_redraw: std::cell::Cell<bool>,
+    /// The last redraw showed the "not responding" bar.
+    hang_bar_drawn: bool,
     /// A full site-process pool discards the least recently used background
     /// tab instead of refusing the visible navigation (Android's fixed pool).
     pub(crate) evict_on_full: bool,
@@ -632,6 +634,7 @@ impl App {
             overlay_layouts: Default::default(),
             perf_frames: Default::default(),
             real_redraw: std::cell::Cell::new(false),
+            hang_bar_drawn: false,
             evict_on_full: cfg!(target_os = "android"),
         };
         app.apply_engine_settings();
@@ -2728,6 +2731,10 @@ impl App {
                     self.clear_button_press();
                 }
             }
+            // (From here on the bar keeps the UI awake, see `next_wakeup`.)
+            FromContent::Hanging => {
+                if active { self.request_redraw(); }
+            }
             FromContent::VideoReady => {
                 if active {
                     rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsVideo, 1);
@@ -3340,6 +3347,13 @@ impl App {
         }
     }
 
+    /// Has the page answered since the "not responding" bar was drawn? Said
+    /// once, for the redraw without it. (The redraws of a busy page stop with
+    /// the first event after its task, which may come before the last one.)
+    fn hang_bar_outdated(&mut self) -> bool {
+        self.hang_bar_drawn && !self.active_hanging() && std::mem::take(&mut self.hang_bar_drawn)
+    }
+
     /// Geometry of the "not responding" bar: (bar, wait button, stop button).
     pub(crate) fn hang_bar(&self) -> Option<(Rect, Rect, Rect)> {
         if !self.active_hanging() {
@@ -3830,7 +3844,7 @@ fn keeps_toolbar(event: &UserEvent) -> bool {
     if matches!(msg, FromContent::RemoteFrames(_) | FromContent::RemoteMessage(_)) {
         return true;
     }
-    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
+    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hanging | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -4031,6 +4045,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
         #[cfg(target_os = "android")]
         self.tick_touch(event_loop);
+        if self.hang_bar_outdated() {
+            self.request_redraw();
+        }
         let wakeup = self.next_wakeup();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).min();
