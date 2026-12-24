@@ -28,6 +28,10 @@ fn links(list: &[&str]) -> String {
 
 /// Serve `pages` (path, body) and load the first one.
 fn site(pages: Vec<(&'static str, String)>, aux: bool) -> Site {
+    site_with(pages, aux, true)
+}
+
+fn site_with(pages: Vec<(&'static str, String)>, aux: bool, scripting: bool) -> Site {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let origin = format!("http://127.0.0.1:{port}");
@@ -51,6 +55,7 @@ fn site(pages: Vec<(&'static str, String)>, aux: bool) -> Site {
     });
     let mut engine = Engine::new_bundled_fonts_only();
     engine.aux_windows = aux;
+    engine.scripting = scripting;
     let page = engine.load(&format!("{origin}{first}"), Viewport { width: 800.0, height: 600.0 }).unwrap();
     let mut site = Site { engine, page, origin, seen, top: Vec::new(), tabs: Vec::new() };
     site.settle();
@@ -345,4 +350,111 @@ fn a_sandboxed_frame_still_reaches_itself_and_its_own_frames() {
     s.row(1);
     s.assert_stayed();
     assert_eq!((s.loaded("/to-leaf"), s.loaded("/to-self")), (Some(s.url("/inner")), Some(s.url("/inner"))));
+}
+
+/// A frame that asks to navigate `_top` or `_parent`, as the fragment says
+/// (`way:target`): at once by itself with a trailing `!`, else when its
+/// button is pressed.
+const ASKS: &str = r#"<button style="display:block;width:100px;height:20px" onclick="go()">go</button>
+<a href=/x>x</a><form action=/x></form><form action=/x target=_self><button></button></form>
+<script>
+function go() {
+    const [way, target] = location.hash.slice(1).replace('!', '').split(':');
+    const above = () => target === '_top' ? top : parent;
+    const link = document.links[0], form = document.forms[0], other = document.forms[1];
+    if (way === 'link') { link.target = target; link.click(); }
+    if (way === 'open') window.open('/x', target);
+    if (way === 'form') { form.target = target; form.submit(); }
+    if (way === 'formtarget') { const b = other.querySelector('button'); b.formTarget = target; other.requestSubmit(b); }
+    if (way === 'href') above().location.href = new URL('/x', location.href).href;
+    if (way === 'location') above().location = new URL('/x', location.href).href;
+    if (way === 'assign') above().location.assign(new URL('/x', location.href).href);
+    if (way === 'replace') above().location.replace(new URL('/x', location.href).href);
+}
+if (location.hash.endsWith('!')) setTimeout(go, 30);
+</script>"#;
+
+const SAME_ORIGIN_WAYS: [&str; 8] = ["link", "open", "form", "formtarget", "href", "location", "assign", "replace"];
+
+/// Whether `way` got to `target` from a frame with `attributes`, one level
+/// down or `nested` two, asking by itself or on the user's click.
+fn navigates(attributes: &str, src: &str, way: &str, target: &str, user: bool, nested: bool) -> bool {
+    let frame = format!("<iframe {attributes} src={src}#{way}:{target}{}></iframe>", if user { "" } else { "!" });
+    let mut s = if nested {
+        site(vec![("/page", "<iframe src=/mid></iframe>".into()), ("/mid", frame), ("/child", ASKS.into())], false)
+    } else {
+        site(vec![("/page", frame), ("/child", ASKS.into())], false)
+    };
+    if user {
+        s.click(5.0, 10.0, Modifiers::default());
+    } else {
+        std::thread::sleep(Duration::from_millis(60));
+        s.settle();
+    }
+    let asked = s.seen.lock().unwrap().iter().any(|r| r.0.starts_with("/x"));
+    !s.top.is_empty() || asked
+}
+
+#[test]
+fn a_sandboxed_frame_navigates_the_top_only_as_its_sandbox_allows() {
+    let base = "allow-scripts allow-forms allow-same-origin";
+    for (extra, unasked, clicked) in [("", false, false), ("allow-top-navigation", true, true), ("allow-top-navigation-by-user-activation", false, true)] {
+        let sandbox = format!("sandbox='{base} {extra}'");
+        for way in SAME_ORIGIN_WAYS {
+            for target in ["_top", "_parent"] {
+                assert_eq!(navigates(&sandbox, "/child", way, target, false, false), unasked, "{extra} {way} {target} by script");
+                assert_eq!(navigates(&sandbox, "/child", way, target, true, false), clicked, "{extra} {way} {target} on a click");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sandboxed_frame_does_not_navigate_a_parent_below_the_top() {
+    let sandbox = "sandbox='allow-scripts allow-forms allow-same-origin allow-top-navigation'";
+    for way in SAME_ORIGIN_WAYS {
+        assert!(!navigates(sandbox, "/child", way, "_parent", false, true), "{way}");
+        assert!(navigates(sandbox, "/child", way, "_top", false, true), "{way}");
+    }
+}
+
+#[test]
+fn a_frame_without_a_sandbox_navigates_above_itself_as_before() {
+    for way in ["link", "open", "form", "formtarget", "href", "location", "replace"] {
+        for nested in [false, true] {
+            assert!(navigates("", "{other}/child", way, "_top", false, nested), "{way} {nested}");
+            assert!(navigates("", "{other}/child", way, "_parent", false, nested), "{way} {nested}");
+        }
+    }
+}
+
+/// The user's click is a press where no script records it: in a sandbox
+/// without scripts, and with scripting off altogether.
+#[test]
+fn a_click_is_a_press_in_a_document_without_scripts() {
+    for scripting in [true, false] {
+        for row in 0..2 {
+            let mut s = site_with(vec![
+                ("/page", "<iframe sandbox='allow-forms allow-top-navigation-by-user-activation' src=/child></iframe>".into()),
+                ("/child", format!("{}<form action=/sent target=_top style='margin:0'><button style='display:block;width:100px;height:20px'>f</button></form>",
+                    links(&["href=/x target=_top"]))),
+            ], false, scripting);
+            s.row(row);
+            assert!(s.top.len() == 1, "scripting {scripting}, row {row}: {:?}", s.top);
+        }
+    }
+}
+
+/// Another document's script clicking is no press; the user's click is.
+#[test]
+fn a_click_by_a_script_is_no_press() {
+    let mut s = site(vec![
+        ("/page", "<iframe sandbox='allow-same-origin allow-top-navigation-by-user-activation' src=/child></iframe><script>var clicks = () => { const d = frames[0].document; d.links[0].click(); d.forms[0].requestSubmit() }</script>".into()),
+        ("/child", "<a href=/x target=_top>x</a><form action=/sent target=_top></form>".into()),
+    ], false);
+    s.engine.eval_in_page(&mut s.page, "clicks()");
+    s.settle();
+    assert!(s.top.is_empty(), "{:?}", s.top);
+    s.row(0);
+    assert_eq!(s.top, [s.url("/x")]);
 }

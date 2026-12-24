@@ -2232,3 +2232,39 @@ fn a_frame_under_a_parent_in_another_process_does_not_reach_its_sibling() {
     for _ in 0..20 { engine.tick(&mut page); std::thread::sleep(Duration::from_millis(5)); }
     assert!(broker.requests.lock().unwrap().is_empty(), "{:?}", broker.requests.lock().unwrap());
 }
+
+/// A frame in a process of its own has nothing there to navigate the frames
+/// above it with, however it asks.
+#[test]
+fn a_frame_under_a_parent_in_another_process_does_not_navigate_above_itself() {
+    for target in ["_top", "_parent"] {
+        let (mut engine, broker) = isolated(CHILD);
+        engine.set_remote_parent(vec![OWNER.into()], false, false);
+        engine.allow_remote_popups();
+        let html = format!(r#"<a href=/a target={target}>x</a><form action=/b target={target}></form><form action=/c><button formtarget={target}></button></form>
+            <script>setTimeout(() => {{ document.links[0].click(); window.open('/d', '{target}'); document.forms[0].submit();
+                document.forms[1].requestSubmit(document.querySelector('button')); try {{ {p}.location.href = '/e' }} catch (e) {{}} }}, 0)</script>"#,
+            p = &target[1..]);
+        let mut page = engine.load_html(&html, url(CHILD), VIEW);
+        for _ in 0..40 {
+            let out = engine.tick(&mut page);
+            assert!(out.navigation.is_none() && out.new_windows.is_empty(), "{target}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(broker.requests.lock().unwrap().is_empty(), "{target}: {:?}", broker.requests.lock().unwrap());
+    }
+}
+
+/// The sandbox on the frame's element, in the other process, also holds for
+/// the frames inside it.
+#[test]
+fn a_frame_below_a_sandboxed_root_does_not_navigate_the_root() {
+    let (mut engine, _) = isolated(CHILD);
+    engine.set_remote_parent(vec![OWNER.into()], false, false);
+    let mut page = engine.load_html(r#"<iframe srcdoc="<a href='https://child.test/next' target=_parent>x</a><script>setTimeout(() => { document.links[0].click(); parent.location.href = 'https://child.test/other' }, 0)</script>"></iframe>"#, url(CHILD), VIEW);
+    for _ in 0..40 {
+        let out = engine.tick(&mut page);
+        assert!(out.navigation.is_none(), "{:?}", out.navigation.map(|n| n.request.url.to_string()));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

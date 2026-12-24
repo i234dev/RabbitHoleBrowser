@@ -1670,8 +1670,9 @@ impl Engine {
         }
         let (target, noopener, noreferrer) = rabbithole_script::link_target(&page.doc, a);
         let name = target.unwrap_or_default();
+        let pressed = std::mem::replace(&mut page.script.user_press, true);
         let mut env = EngineEnv { engine: self, page };
-        match rabbithole_script::choose_navigable(&env, &name, noopener) {
+        let action = match rabbithole_script::choose_navigable(&env, &name, noopener) {
             Navigable::Current => ClickAction::Navigate { url, new_tab: false, referrer_policy },
             Navigable::Frame(id) => {
                 env.navigate_frame(id, &url.to_string(), referrer_policy);
@@ -1685,7 +1686,9 @@ impl Engine {
                     None => ClickAction::Navigate { url, new_tab: true, referrer_policy },
                 }
             }
-        }
+        };
+        page.script.user_press = pressed;
+        action
     }
 
     fn click_element_depth(&self, page: &mut Page, click: ClickTarget, at: Option<(f32, f32)>, m: Modifiers, depth: u32, count: u8, dispatched: &mut bool) -> (ClickAction, ScriptOutcome) {

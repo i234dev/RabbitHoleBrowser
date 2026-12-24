@@ -2586,6 +2586,29 @@ pub fn choose_navigable(env: &(impl crate::env::HostEnv + ?Sized), name: &str, n
     }
 }
 
+/// Whether the sandbox of `env`'s document lets it navigate the browsing
+/// context `target` (HTML "allowed by sandboxing to navigate"): the one check
+/// for links, `window.open`, `Location` and forms.
+pub fn allowed_by_sandboxing(env: &(impl crate::env::HostEnv + ?Sized), target: u64) -> bool {
+    let source = env.frame_id();
+    let ancestors = |from: u64| std::iter::successors(Some(from), |&id| env.frame_parent(id)).take(64);
+    // Itself, or a descendant of it.
+    if ancestors(target).any(|id| id == source) {
+        return true;
+    }
+    if env.frame_parent(target).is_none() {
+        if ancestors(source).any(|id| id == target) {
+            let denied = if env.has_transient_activation() { crate::env::SANDBOX_NO_TOP_NAVIGATION } else { crate::env::SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED };
+            return env.sandbox_flags() & denied == 0;
+        }
+        // A popup it opened (its "one permitted sandboxed navigator").
+        if env.frame_opener(target) == Some(source) {
+            return true;
+        }
+    }
+    !env.sandboxed()
+}
+
 /// Navigate the browsing context a link's `target` selects (HTML "rules for
 /// choosing a navigable"): the current one, a frame ancestor, a named frame
 /// or popup, or a new popup when the embedder keeps them.

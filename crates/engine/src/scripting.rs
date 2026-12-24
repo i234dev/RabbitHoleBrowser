@@ -72,6 +72,9 @@ pub struct ScriptState {
     pub pending_navigation: Option<PendingNavigation>,
     /// Transient user activation of this document lasts until then.
     pub(crate) user_activation_until: Option<std::time::Instant>,
+    /// A press of the user is being acted on. A document without scripts has
+    /// no record of it above.
+    pub(crate) user_press: bool,
     pub(crate) meta_refresh_dirty: bool,
     pub(crate) declarative_refresh_document: Option<rabbithole_dom::DocumentWeak>,
     pub new_windows: Vec<Request>,
@@ -1029,7 +1032,7 @@ impl EngineEnv<'_> {
                     return;
                 }
                 Some(id) => {
-                    self.load_aux_request(id, request);
+                    if rabbithole_script::allowed_by_sandboxing(self, id) { self.load_aux_request(id, request); }
                     return;
                 }
                 None => {}
@@ -1045,7 +1048,7 @@ impl EngineEnv<'_> {
                 if lower == "_parent" { break; }
             }
             if id != own {
-                self.load_aux_request(id, request);
+                if rabbithole_script::allowed_by_sandboxing(self, id) { self.load_aux_request(id, request); }
                 return;
             }
         }
@@ -1285,6 +1288,12 @@ impl HostEnv for EngineEnv<'_> {
         // (The ancestors' origins, nearest first; none for a top-level document.)
         let own = crate::frames::page_origin(self.page);
         self.page.frame_ancestor_origins.last().is_some_and(|top| crate::frames::is_opaque_origin(&own) || *top != own)
+    }
+    fn sandboxed(&self) -> bool { self.page.frame_sandboxed }
+    // (Not `Page::user_activation_active`, which answers yes without a host:
+    // the host is out of the page while its scripts run.)
+    fn has_transient_activation(&self) -> bool {
+        self.page.script.user_press || self.page.script.user_activation_until.is_some_and(|until| until > std::time::Instant::now())
     }
     fn frame_cross_origin(&mut self, id: u64) -> bool {
         id != self.page.frame_id && self.scriptable_frame_page_exists(id) && self.scriptable_frame_page(id).is_none()
@@ -2325,9 +2334,7 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn navigate_frame(&mut self, id: u64, url: &str, link_policy: Option<ReferrerPolicy>) {
         if self.engine.is_remote_ancestor(id) { return; }
-        // A sandbox without allow-top-navigation cannot navigate the top-level page.
-        if self.page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_TOP_NAVIGATION != 0
-            && id != self.page.frame_id && self.frame_parent(id).is_none() && !self.engine.frames.borrow().is_aux(id) { return; }
+        if !rabbithole_script::allowed_by_sandboxing(self, id) { return; }
         if let Some(u) = self.page.resolve(url) {
             if self.page.refuses_local(&u) {
                 return;
@@ -3809,6 +3816,7 @@ impl Engine {
 
     /// Run form validation, events and navigation for an actual user activation.
     pub fn submit_form_from_user(&self, page: &mut Page, form: NodeId, submitter: Option<NodeId>) -> ScriptOutcome {
+        let pressed = std::mem::replace(&mut page.script.user_press, true);
         let cancelled = if let Some(mut host) = page.script.host.take() {
             let cancelled = {
                 let mut env = EngineEnv { engine: self, page };
@@ -3837,6 +3845,7 @@ impl Engine {
             }
             false
         };
+        page.script.user_press = pressed;
         self.settle(page, cancelled)
     }
 

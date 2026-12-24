@@ -3483,15 +3483,19 @@ pub(crate) struct DocumentSandbox {
 /// The restrictions of a sandboxed document given the `allow-*` `tokens`
 /// (of an iframe's `sandbox` attribute or a CSP `sandbox` directive).
 pub(crate) fn parse_sandbox(tokens: &str) -> DocumentSandbox {
-    use rabbithole_script::{SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION};
+    use rabbithole_script::{SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION, SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED};
     let lacks = |permission: &str| !tokens.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(permission));
     let mut flags = 0;
     if lacks("allow-popups-to-escape-sandbox") { flags |= SANDBOX_KEEP_IN_POPUPS; }
     if lacks("allow-popups") { flags |= SANDBOX_NO_POPUPS; }
     if lacks("allow-modals") { flags |= SANDBOX_NO_MODALS; }
     if lacks("allow-downloads") { flags |= SANDBOX_NO_DOWNLOADS; }
-    // The by-user-activation variant is accepted as allowing navigation.
-    if lacks("allow-top-navigation") && lacks("allow-top-navigation-by-user-activation") { flags |= SANDBOX_NO_TOP_NAVIGATION; }
+    // `allow-top-navigation` lifts both restrictions, its by-user-activation
+    // variant only the one on an activated document.
+    if lacks("allow-top-navigation") {
+        flags |= SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED;
+        if lacks("allow-top-navigation-by-user-activation") { flags |= SANDBOX_NO_TOP_NAVIGATION; }
+    }
     DocumentSandbox { sandboxed: true, opaque_origin: lacks("allow-same-origin"), scripts_disabled: lacks("allow-scripts"), forms_disabled: lacks("allow-forms"), flags }
 }
 
