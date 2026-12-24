@@ -3276,8 +3276,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         // a lone shape.
         let half = style.border_shape.as_deref().filter(|s| !corners && s.inner.is_none())
             .and_then(|_| Self::border_shape_side(b)).map_or(0.0, |(w, _)| w / 2.0);
-        // (Not as a rounded box: its pixels have to match those of the
-        // stroke, which is a path.)
+        // (Not as a rounded box: its pixels have to match the stroke's.)
         let (path, rounded) = if half > 0.0 { (Self::inside_stroke(b, path, half), None) } else { (path, rounded) };
         let poly = rabbithole_gfx::path::flatten(&path.0, &rabbithole_gfx::IDENTITY, 0.25);
         let bounds = rabbithole_gfx::path::polylines_bounds(&poly).unwrap_or_default();
@@ -3292,12 +3291,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             Some(rabbithole_style::ClipPath::Shape(s, which)) => rabbithole_style::shapes::basic_shape_rounded(s, crate::clip_path::reference_box(b, *which).0),
             _ => None,
         };
-        if let Some((r, radii)) = shape {
+        // (Corners narrower than the stroke turn into sharp ones.)
+        if let Some((r, radii)) = shape.filter(|(_, radii)| radii.iter().any(|(x, y)| x.min(*y) < half)) {
             let r = Rect::new(r.x + half, r.y + half, (r.w - 2.0 * half).max(0.0), (r.h - 2.0 * half).max(0.0));
             let radii = radii.map(|(x, y)| ((x - half).max(0.0), (y - half).max(0.0)));
             return (rabbithole_gfx::path::rounded_rect_path(r, radii), FillRule::NonZero);
         }
-        let flat = rabbithole_gfx::path::flatten(&path.0, &rabbithole_gfx::IDENTITY, 0.1);
+        // (Flattened like the stroke, so that both edges are the same.)
+        let flat = rabbithole_gfx::path::flatten(&path.0, &rabbithole_gfx::IDENTITY, 0.02);
         let [contour] = &flat.contours[..] else { return path };
         let mut points = contour.points.clone();
         let twice_area = |p: &[Point]| (0..p.len()).map(|i| (p[i], p[(i + 1) % p.len()])).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f32>();
@@ -3377,7 +3378,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             (outer, FillRule::EvenOdd, b.style.border_color.top)
         } else {
             let (width, color) = Self::border_shape_side(b)?;
-            let flat = rabbithole_gfx::path::flatten(&outer, &rabbithole_gfx::IDENTITY, 0.1);
+            let flat = rabbithole_gfx::path::flatten(&outer, &rabbithole_gfx::IDENTITY, 0.02);
             let stroke = rabbithole_gfx::StrokeStyle { width, miter_limit: 1000.0, ..Default::default() };
             let outline = rabbithole_gfx::stroke::stroke_polylines(&flat, &stroke);
             (outline.contours.iter().flat_map(|c| Self::polygon_path(&c.points)).collect(), FillRule::NonZero, color)

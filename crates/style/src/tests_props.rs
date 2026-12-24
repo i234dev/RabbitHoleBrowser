@@ -922,9 +922,11 @@ fn clip_path_basic_shapes() {
     assert!(one("clip-path: circle(10px)").creates_stacking_context);
     assert_eq!(clip("circle()"), Some(ClipPath::Shape(BasicShape::Circle { r: ShapeRadius::ClosestSide, at: (pc(50.0), pc(50.0)) }, ShapeBox::Border)));
     assert_eq!(
-        clip("circle(farthest-side at right 10px top) padding-box"),
-        Some(ClipPath::Shape(BasicShape::Circle { r: ShapeRadius::FarthestSide, at: (Length::Calc(-10.0, 100.0), pc(0.0)) }, ShapeBox::Padding))
+        clip("circle(farthest-side at right 10px top 5px) padding-box"),
+        Some(ClipPath::Shape(BasicShape::Circle { r: ShapeRadius::FarthestSide, at: (Length::Calc(-10.0, 100.0), px(5.0)) }, ShapeBox::Padding))
     );
+    // Only `background-position` takes three values (CSS Values 4 §9).
+    assert_eq!(clip("circle(farthest-side at right 10px top) padding-box"), None);
     assert_eq!(
         clip("content-box ellipse(20px 50% at 0 0)"),
         Some(ClipPath::Shape(BasicShape::Ellipse { rx: ShapeRadius::Len(px(20.0)), ry: ShapeRadius::Len(pc(50.0)), at: (px(0.0), px(0.0)) }, ShapeBox::Content))

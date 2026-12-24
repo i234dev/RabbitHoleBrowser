@@ -3828,7 +3828,7 @@ fn lines_wrap_around_the_alpha_of_a_shape_image() {
 #[test]
 fn shapes_whose_commands_differ_as_written_animate_discretely() {
     let (e, mut page) = load("<!doctype html><div id=t></div>");
-    let at = "const at = (from, to, time) => { const a = document.getElementById('t').animate([{ shapeOutside: from }, { shapeOutside: to }], { duration: 1000, fill: 'both' }); a.pause(); a.currentTime = time; const v = getComputedStyle(document.getElementById('t')).shapeOutside; a.cancel(); return v; };";
+    let at = "var at = (from, to, time) => { const a = document.getElementById('t').animate([{ shapeOutside: from }, { shapeOutside: to }], { duration: 1000, fill: 'both' }); a.pause(); a.currentTime = time; const v = getComputedStyle(document.getElementById('t')).shapeOutside; a.cancel(); return v; };";
     let js = format!("{at} [at('shape(from 5px 5px, line to 10px 10px)', 'shape(from 5px 5px, line by 20px 20px)', 300), at('path(\"M 10 10 L 20 20\")', 'path(\"M 10 10 H 40\")', 300)].join('|')");
     assert_eq!(eval(&e, &mut page, &js), "shape(from 5px 5px, line to 10px 10px)|path(\"M 10 10 L 20 20\")");
     let js = format!("{at} at('path(\"M 5 5 q 0 80 10 10\")', 'shape(from 10% 10px, curve by 10% 10px with 10% 60px)', 0).includes('with 0% 80px')");
