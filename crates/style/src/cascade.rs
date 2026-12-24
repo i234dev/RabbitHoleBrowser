@@ -4746,9 +4746,12 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "appearance" | "-webkit-appearance" => to.appearance = from.appearance,
         "transition-behavior" => {
             let behavior = &from.transitions;
+            if to.transitions.is_empty() && !behavior.is_empty() {
+                to.transitions.push(Transition { property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into(), allow_discrete: false });
+            }
             if to.transitions.len() < behavior.len() {
                 to.transitions.resize_with(behavior.len(), || Transition {
-                    property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into(), allow_discrete: false,
+                    property: String::new(), duration: 0.0, delay: 0.0, timing: "ease".into(), allow_discrete: false,
                 });
             }
             for (i, entry) in to.transitions.iter_mut().enumerate() {
