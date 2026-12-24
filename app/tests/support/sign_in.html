@@ -1,0 +1,61 @@
+<!doctype html><meta name=viewport content="width=device-width"><title>sign-in</title>
+<style>body{margin:0;font:22px sans-serif}button{position:fixed;inset:0;width:100%;font-size:30px}</style><body><script>
+// The pages of the sign-in check (see sign_in.rs and scripts/check-sign-in.py).
+// CASE says what is tried: {n, worker, login, code, nav, open, page, next, problem}.
+const at = (host, path) => `http://${host}.localhost:${location.port}${path}`;
+const say = text => { document.title = text; document.body.append(text); };
+// This site's service worker is there, or is not, before the page goes on.
+async function worker(wanted) {
+  const found = await navigator.serviceWorker.getRegistration('/');
+  if (!wanted) { if (found) await found.unregister(); return; }
+  await navigator.serviceWorker.register('/sw.js');
+  await navigator.serviceWorker.ready;
+  if (!navigator.serviceWorker.controller) await new Promise(done => navigator.serviceWorker.oncontrollerchange = done);
+}
+// Load `url` as the case says.
+function go(url) {
+  if (CASE.nav === 'script') location.href = url;
+  else if (CASE.nav === 'link') { const a = document.createElement('a'); a.href = url; document.body.append(a); a.click(); }
+  else send('get', url);
+}
+function send(method, url, more = {}) {
+  const to = new URL(url, location.href), form = document.createElement('form');
+  form.method = method; form.action = method === 'get' ? to.origin + to.pathname : to.href;
+  for (const [name, value] of [...(method === 'get' ? to.searchParams : []), ...Object.entries(more)]) {
+    const field = document.createElement('input');
+    field.type = 'hidden'; field.name = name; field.value = value; form.append(field);
+  }
+  document.body.append(form); form.submit();
+}
+const pages = {
+  // The application, before the sign-in.
+  async start() {
+    await worker(CASE.worker === 'app' || CASE.worker === 'both');
+    const url = at('access', `/enter?c=${CASE.n}`);
+    if (CASE.open === 'same') return go(url);
+    const button = document.createElement('button');
+    button.textContent = 'Sign in'; document.body.append(button);
+    button.onclick = () => { window.open(url); document.title = `waiting-${CASE.n}`; };
+    document.title = `press-${CASE.n}`;
+    await fetch(`/press?c=${CASE.n}`);
+    // The other window signs in; this one sees it by the session cookie.
+    while ((await (await fetch(`/session-of?c=${CASE.n}`)).text()) !== 'yes') await new Promise(r => setTimeout(r, 200));
+    location.replace(CASE.next);
+  },
+  // The provider: its form, then its own long address with the verifier.
+  async login() {
+    await worker(CASE.worker === 'id' || CASE.worker === 'both');
+    send(CASE.login, `/check?c=${CASE.n}`, CASE.login === 'get' ? {} : { user: 'local' });
+  },
+  async verified() { go(`/auth?c=${CASE.n}&verifier=${'v'.repeat(8600)}`); },
+  // The application again, with its session.
+  async done() {
+    if (!document.cookie.split('; ').includes(`shown=${CASE.n}`)) return pages.problem();
+    if (CASE.open === 'popup') return window.close();
+    location.replace(CASE.next);
+  },
+  async finished() { say("all-signed-in"); },
+  async problem() { say(`failed ${CASE.n}: ${CASE.problem || 'the page has no session'}`); },
+};
+pages[CASE.page]().catch(e => { CASE.problem = String(e); pages.problem(); });
+</script>
