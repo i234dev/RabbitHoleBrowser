@@ -679,3 +679,13 @@ fn keyframes_with_custom_properties_match_a_fresh_page_after_any_change() {
         }
     }
 }
+
+#[test]
+fn an_animated_border_style_brings_its_width() {
+    let out = held(
+        "@keyframes on { from, to { border: 3px solid red } } @keyframes off { from, to { border-style: none } } #on { animation-name: on } #off { border: 4px solid; animation-name: off }",
+        "<div class=t id=on></div><div class=t id=off></div>",
+        "console.log([cs('on', 'borderTopWidth'), $('on').offsetWidth, cs('off', 'borderTopWidth'), $('off').offsetWidth].join());",
+    );
+    assert_eq!(out, vec!["3px,16,0px,10"]);
+}

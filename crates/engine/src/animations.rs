@@ -1819,7 +1819,16 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (FontStretch, Val::F(w)) => s.font_stretch = w.max(0.0),
         (FontSizeAdjust, Val::Adjust(a)) => s.font_size_adjust = a.map(|(m, v)| (m, v.map(|v| v.max(0.0)))),
         (FontVariationSettings, Val::Axes(a)) => s.font_variation_settings.clone_from(a),
-        (Discrete(name), Val::Discrete(d)) => rabbithole_style::cascade::copy_computed_property(name, &d.style, s),
+        (Discrete(name), Val::Discrete(d)) => {
+            rabbithole_style::cascade::copy_computed_property(name, &d.style, s);
+            // (A side has its computed width again once it has a style.)
+            if name.starts_with("border-") && name.ends_with("-style") {
+                let widths = s.computed_border_widths();
+                for (side, width) in [widths.top, widths.right, widths.bottom, widths.left].into_iter().enumerate() {
+                    rabbithole_style::cascade::apply_animated_border_width(s, side, width);
+                }
+            }
+        }
         (OutlineOffset, Val::F(o)) => s.outline_offset = *o,
         (WordSpacing, Val::F(w)) => s.word_spacing = *w,
         (TextIndent, Val::Indent(l, flags)) => {
