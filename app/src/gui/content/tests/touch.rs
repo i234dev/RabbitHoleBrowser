@@ -158,9 +158,15 @@ fn only_cancelable_starts_and_moves_are_answered() {
     touch(&h, 2, TouchPhase::Move, 10.0, 40.0, false);
     touch(&h, 3, TouchPhase::Move, 10.0, 50.0, true);
     touch(&h, 4, TouchPhase::End, 10.0, 50.0, false);
+    // Handled in order: its answer comes after every answer to a touch.
+    h.send(ToContent::Eval("'after'".into()));
     let mut acks = Vec::new();
-    while let Some((_, FromContent::TouchAck { seq, .. })) = wait_for(&rx, 1, Duration::from_millis(800), |m| matches!(m, FromContent::TouchAck { .. })) {
-        acks.push(seq);
+    loop {
+        match wait_for(&rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::TouchAck { .. } | FromContent::EvalResult(_))) {
+            Some((_, FromContent::TouchAck { seq, .. })) => acks.push(seq),
+            Some(_) => break,
+            None => panic!("no answer after the touches, only to {acks:?}"),
+        }
     }
     assert_eq!(acks, vec![1, 3]);
 }

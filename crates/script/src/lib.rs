@@ -132,6 +132,8 @@ mod tests_service_worker;
 #[cfg(test)]
 mod tests_webgl;
 #[cfg(test)]
+mod tests_cached_bodies;
+#[cfg(test)]
 mod tests_realm_guard;
 #[cfg(test)]
 mod tests_webgl_uniform_validation;
@@ -894,6 +896,7 @@ impl ScriptHost {
             realm.switch_realm(self.index);
         }
         let mark = realm.stack_mark();
+        let native_roots = realm.native_roots.len();
         // The outermost entry is one task for Long Tasks timing.
         let outermost = TASK_DEPTH.with(|d| { let v = d.get(); d.set(v + 1); v == 0 });
         let task_start = std::time::Instant::now();
@@ -919,6 +922,10 @@ impl ScriptHost {
             self.report_long_task(task_ms);
         }
         let realm = self.agent.realm_mut();
+        // Natives called straight from the host leave their temporary roots
+        // to their caller: they end with the entry, or whatever a turn
+        // delivers would last as long as the page.
+        realm.native_roots.truncate(native_roots);
         if realm.current_realm != outer_realm {
             realm.switch_realm(outer_realm);
         }

@@ -69,8 +69,26 @@ struct Store {
 
 struct Destination {
     path: PathBuf,
+    /// The marker to leave once a snapshot without the entries that had lost
+    /// their body is saved (see [`disk::read`]).
+    unmarked: std::cell::Cell<Option<PathBuf>>,
     // Lock a separate, stable file because commits replace the data inode.
     _lock: File,
+}
+
+impl Destination {
+    fn write(&self, data: &Data) -> io::Result<()> {
+        disk::write(&self.path, data)?;
+        self.mark();
+        Ok(())
+    }
+
+    /// Without the marker the next start only looks at the file again.
+    fn mark(&self) {
+        if let Some(marker) = self.unmarked.take() {
+            let _ = File::create(marker);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -297,7 +315,7 @@ impl Store {
         if let Some(destination) = self.destination.as_ref().filter(|_| durable) {
             let mut staged = self.data.clone();
             let result = update(&mut staged)?;
-            disk::write(&destination.path, &staged).map_err(WriteError::Storage)?;
+            destination.write(&staged).map_err(WriteError::Storage)?;
             self.data = staged;
             Ok(result)
         } else {
@@ -336,8 +354,17 @@ impl CacheStorage {
         lock_name.push(".lock");
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_file_name(lock_name))?;
         lock.try_lock().map_err(io::Error::from)?;
-        let data = disk::read(&path)?;
-        let shared = Arc::new(Mutex::new(Store { data, destination: Some(Destination { path: path.clone(), _lock: lock }) }));
+        // Once per file, entries that an earlier version saved without their
+        // body are left out. The next snapshot saves that, and only then is
+        // the file marked; with nothing to leave out it is marked now.
+        let mut marker = path.file_name().expect("canonical file path").to_os_string();
+        marker.push(".bodies-checked");
+        let marker = path.with_file_name(marker);
+        let unchecked = !marker.exists();
+        let (data, forgotten) = disk::read(&path, unchecked)?;
+        let destination = Destination { path: path.clone(), unmarked: std::cell::Cell::new(unchecked.then_some(marker)), _lock: lock };
+        if forgotten == 0 { destination.mark(); }
+        let shared = Arc::new(Mutex::new(Store { data, destination: Some(destination) }));
         open.insert(path, Arc::downgrade(&shared));
         Ok(Self(Backend::Local(shared)))
     }
@@ -359,7 +386,7 @@ impl CacheStorage {
         let mut store = self.local()?;
         let empty = Data { limits: store.data.limits, next_id: store.data.next_id, ..Data::default() };
         if let Some(destination) = &store.destination {
-            disk::write(&destination.path, &empty)?;
+            destination.write(&empty)?;
         }
         store.data = empty;
         Ok(())
