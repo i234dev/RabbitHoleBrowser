@@ -1036,13 +1036,6 @@ fn find_box_mut(b: &mut LayoutBox, node: NodeId) -> Option<&mut LayoutBox> {
     b.children.iter_mut().find_map(|c| find_box_mut(c, node))
 }
 
-fn find_box(b: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
-    if b.node == Some(node) && b.pseudo.is_none() {
-        return Some(b);
-    }
-    b.children.iter().find_map(|c| find_box(c, node))
-}
-
 impl Page {
     pub(crate) fn bridged_frame_document(&mut self) -> Option<rabbithole_script::FrameDocument> {
         if self.frame_document_handle.is_none() {
@@ -1308,7 +1301,7 @@ impl Page {
 
     /// Content box (document coordinates) of the iframe hosting `frame`.
     pub fn frame_content_rect(&self, node: NodeId) -> Option<Rect> {
-        find_box(&self.layout.root, node).map(|b| b.content_rect)
+        self.layout.box_of(&self.doc, node).map(|b| b.content_rect)
     }
 
     /// The child frame (iframe element, child page) at viewport point

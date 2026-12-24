@@ -100,6 +100,75 @@ pub struct ObserverReg {
     pub attribute_filter: Option<Vec<String>>,
 }
 
+/// A value and how many times it was open to changes: the same revision
+/// means the same value.
+#[derive(Default)]
+pub struct Revised<T> {
+    value: T,
+    revision: u64,
+}
+
+impl<T> std::ops::Deref for Revised<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.value }
+}
+
+impl<T> std::ops::DerefMut for Revised<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.revision += 1;
+        &mut self.value
+    }
+}
+
+/// The event types the page listens for anywhere. The embedder asks after
+/// every step of the page, and pages have thousands of listeners.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Listened {
+    /// Types with a listener or handler.
+    pub types: std::collections::HashSet<String>,
+    /// Types with a listener that may cancel the event (not passive).
+    pub blocking: std::collections::HashSet<String>,
+    /// See `ScriptHost::touch_listeners`.
+    pub touch: (bool, bool),
+}
+
+impl HostState {
+    /// [`Listened`] of the listeners there are now.
+    pub(crate) fn listened(&self) -> Rc<Listened> {
+        let at = (self.listeners.revision, self.listener_counts.revision);
+        let mut kept = self.listened.borrow_mut();
+        if let Some((seen, l)) = kept.as_ref() {
+            if *seen == at { return l.clone(); }
+        }
+        let l = Rc::new(self.read_listened());
+        self.listened_reads.set(self.listened_reads.get() + 1);
+        *kept = Some((at, l.clone()));
+        l
+    }
+
+    fn read_listened(&self) -> Listened {
+        let mut out = Listened::default();
+        for l in self.listeners.values().flatten() {
+            if !l.passive && !l.removed.get() && !out.blocking.contains(&l.ty) { out.blocking.insert(l.ty.clone()); }
+        }
+        let (mut blocking, mut any) = (false, false);
+        for ((key, ty), count) in self.listener_counts.iter() {
+            if *count == 0 { continue; }
+            if !out.types.contains(ty) { out.types.insert(ty.clone()); }
+            if ty.starts_with("touch") || ty.starts_with("pointer") || ty.ends_with("pointercapture") { any = true; }
+            if ty != "touchstart" && ty != "touchmove" { continue; }
+            let (mut registered, mut cancels) = (0, false);
+            for l in self.listeners.get(key).into_iter().flatten().filter(|l| l.ty == *ty && !l.removed.get()) {
+                registered += 1;
+                cancels |= !l.passive;
+            }
+            blocking |= cancels || *count > registered && !matches!(key, TargetKey::Window);
+        }
+        out.touch = (blocking, any);
+        out
+    }
+}
+
 #[allow(dead_code)]
 pub struct HostState {
     /// The document has had a user activation.
@@ -145,9 +214,13 @@ pub struct HostState {
     pub focus_event_view: rabbithole_js::SymbolId,
     /// Traced arguments exposed by ErrorEvent to global error handlers.
     pub error_event_arguments: rabbithole_js::SymbolId,
-    pub listeners: HashMap<TargetKey, Vec<Listener>>,
+    pub listeners: Revised<HashMap<TargetKey, Vec<Listener>>>,
     /// Count of listeners per (node, type) for fast existence checks.
-    pub listener_counts: HashMap<(TargetKey, String), usize>,
+    pub listener_counts: Revised<HashMap<(TargetKey, String), usize>>,
+    /// What the whole tables say, for the revisions it was read at.
+    pub(crate) listened: RefCell<Option<((u64, u64), Rc<Listened>)>>,
+    /// How often the tables were read through (tests).
+    pub(crate) listened_reads: std::cell::Cell<u64>,
     pub timers: Vec<Timer>,
     pub rafs: Vec<RafCallback>,
     pub next_timer_id: u32,

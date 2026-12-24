@@ -694,8 +694,10 @@ impl ScriptHost {
             input_event_transfer: realm.new_private_symbol(rabbithole_js::JsStr::new("InputEvent.dataTransfer")),
             focus_event_view: realm.new_private_symbol(rabbithole_js::JsStr::new("FocusEvent.view")),
             error_event_arguments: realm.new_private_symbol(rabbithole_js::JsStr::new("ErrorEvent.arguments")),
-            listeners: HashMap::default(),
-            listener_counts: HashMap::default(),
+            listeners: Default::default(),
+            listener_counts: Default::default(),
+            listened: Default::default(),
+            listened_reads: Default::default(),
             timers: Vec::new(),
             rafs: Vec::new(),
             next_timer_id: 1,
@@ -1814,15 +1816,19 @@ impl ScriptHost {
 
     /// Does any node listen for `event_type` (anywhere), or the window?
     pub fn any_listener_for(&self, event_type: &str) -> bool {
-        let st = self.state.borrow();
-        st.listener_counts.iter().any(|((_, t), c)| t == event_type && *c > 0)
+        self.state.borrow().listened().types.contains(event_type)
     }
 
     /// Does a listener that may cancel `event_type` (not passive) exist
     /// anywhere? (Wheel input must wait for those before scrolling.)
     pub fn any_blocking_listener_for(&self, event_type: &str) -> bool {
-        let st = self.state.borrow();
-        st.listeners.values().flatten().any(|l| l.ty == event_type && !l.passive && !l.removed.get())
+        self.state.borrow().listened().blocking.contains(event_type)
+    }
+
+    /// How often the listener tables were read through for the questions
+    /// about any listener of the page.
+    pub fn listener_table_reads(&self) -> u64 {
+        self.state.borrow().listened_reads.get()
     }
 
     /// `(blocking, any)` for touch input: a non-passive `touchstart` or
@@ -1830,21 +1836,7 @@ impl ScriptHost {
     /// `pointer*` listener exists. Handlers set through `on<type>`
     /// count as non-passive except on the window.
     pub fn touch_listeners(&self) -> (bool, bool) {
-        let st = self.state.borrow();
-        let mut any = false;
-        let mut blocking = false;
-        for ((key, ty), count) in &st.listener_counts {
-            if *count == 0 { continue; }
-            if ty.starts_with("touch") || ty.starts_with("pointer") || ty.ends_with("pointercapture") { any = true; }
-            if ty != "touchstart" && ty != "touchmove" { continue; }
-            let registered: Vec<_> = st.listeners.get(key).map(|l| l.iter().filter(|l| l.ty == *ty && !l.removed.get()).collect()).unwrap_or_default();
-            if registered.iter().any(|l| !l.passive) {
-                blocking = true;
-            } else if *count > registered.len() && !matches!(key, TargetKey::Window) {
-                blocking = true;
-            }
-        }
-        (blocking, any)
+        self.state.borrow().listened().touch
     }
 
     /// Does the element have a callable `on<ty>` handler property set by script?
