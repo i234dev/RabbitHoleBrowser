@@ -223,7 +223,8 @@
     'text-box text-box-edge text-box-trim text-decoration-skip text-group-align text-spacing-trim view-transition-class view-transition-name view-transition-group ' +
     'white-space-collapse position-area position-try inset-area overlay content-visibility contain-intrinsic-size contain-intrinsic-width contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-block-size scroll-timeline view-timeline timeline-scope ' +
     'fit-tolerance flow-tolerance grid-lanes grid-lanes-direction grid-lanes-pack hyphenate-character text-wrap-style ' +
-    'font-synthesis-weight font-synthesis-style font-synthesis-small-caps font-synthesis-position'
+    'font-synthesis-weight font-synthesis-style font-synthesis-small-caps font-synthesis-position ' +
+    'border-shape dynamic-range-limit interactivity print-color-adjust scroll-axis-lock scroll-marker-group scroll-target-group'
   ).split(' '));
   // IDL attribute name -> CSS property name, or null when not animatable.
   function cssName(idl) {

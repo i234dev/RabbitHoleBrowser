@@ -1,6 +1,7 @@
 //! Float bookkeeping for a block formatting context.
 
 use rabbithole_gfx::{Point, Rect};
+use std::collections::HashMap;
 use std::sync::Arc;
 use rabbithole_style::Clear;
 
@@ -183,15 +184,29 @@ impl Bfc {
         (l, r)
     }
 
-    pub fn set_shape(&mut self, b: &crate::tree::LayoutBox, containing_width: f32) {
+    pub fn set_shape(&mut self, b: &crate::tree::LayoutBox, containing_width: f32, images: &HashMap<String, Arc<rabbithole_gfx::Image>>) {
         let Some(shape) = b.style.shape_outside.as_deref() else { return };
-        let Some(geometry) = crate::clip_path::geometry(b, shape) else { return };
         let float = self.floats.last_mut().expect("just placed a float");
-        let matrix = [1.0, 0.0, 0.0, 1.0, -float.rect.x, -float.rect.y];
-        let poly = rabbithole_gfx::path::flatten(&geometry.path, &matrix, 0.1);
+        let contours = if let rabbithole_style::ClipPath::Image(image) = shape {
+            // (Vertical subtrees are laid out transposed, where the image's
+            // rows are not the float's: it keeps its box.)
+            if b.style.layout_transposed || b.style.writing_mode.is_vertical() || b.wm_wrapper {
+                return;
+            }
+            let threshold = b.style.rare.as_ref().map_or(0.0, |r| r.shape_image_threshold());
+            let content = b.content_rect;
+            let local = Rect::new(content.x - float.rect.x, content.y - float.rect.y, content.w, content.h);
+            // (No image, or one the page may not read: the margin box.)
+            let Some(contours) = crate::background::shape_image_contours(image, images, &b.style, local, threshold) else { return };
+            contours
+        } else {
+            let Some(geometry) = crate::clip_path::geometry(b, shape) else { return };
+            let matrix = [1.0, 0.0, 0.0, 1.0, -float.rect.x, -float.rect.y];
+            let poly = rabbithole_gfx::path::flatten(&geometry.path, &matrix, 0.1);
+            poly.contours.into_iter().filter(|c| c.points.len() >= 3).map(|c| c.points).collect::<Vec<_>>()
+        };
         float.box_outline = matches!(shape, rabbithole_style::ClipPath::Box(_));
-        float.outline = Some(poly.contours.into_iter().filter(|c| c.points.len() >= 3)
-            .map(|c| c.points).collect::<Vec<_>>().into());
+        float.outline = Some(contours.into());
         float.shape_margin = b.style.shape_margin.resolve_or_zero(containing_width).max(0.0);
     }
 

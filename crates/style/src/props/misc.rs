@@ -773,8 +773,11 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             let v = single_list(comps, |c| {
                 if values::is_ident(c, "infinite") {
                     Some(None)
+                } else if values::negative_literal(c) {
+                    None
                 } else {
-                    values::number(c).map(Some)
+                    // (A calculation is clamped to the range instead.)
+                    values::number(c).map(|n| Some(n.max(0.0)))
                 }
             });
             if let Some(v) = v {
@@ -839,6 +842,16 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             _ => {}
         },
         "object-fit" => {
+            if let [a, b] = comps {
+                let pair = [values::ident(a), values::ident(b)];
+                let has = |k: &str| pair.iter().any(|w| w.as_deref() == Some(k));
+                if has("scale-down") && has("contain") {
+                    style.object_fit = ObjectFit::ScaleDown;
+                } else if has("scale-down") && has("cover") {
+                    style.object_fit = ObjectFit::CoverScaleDown;
+                }
+                return true;
+            }
             if let Some(kw) = values::ident(c0) {
                 style.object_fit = match kw.as_str() {
                     "fill" => ObjectFit::Fill,
@@ -852,7 +865,17 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "image-rendering" => {
             if let Some(kw) = values::ident(c0) {
-                style.image_rendering_pixelated = matches!(kw.as_str(), "pixelated" | "crisp-edges" | "-webkit-optimize-contrast" | "optimizespeed" | "-moz-crisp-edges");
+                // (The legacy keywords compute to what they stand for.)
+                let index = match kw.as_str() {
+                    "auto" => 0,
+                    "smooth" | "optimizequality" => 1,
+                    "high-quality" => 2,
+                    "pixelated" => 3,
+                    "crisp-edges" | "-webkit-optimize-contrast" | "optimizespeed" | "-moz-crisp-edges" => 4,
+                    _ => return true,
+                };
+                style.image_rendering = index;
+                style.image_rendering_pixelated = index >= 3;
             }
         }
         "object-position" => {

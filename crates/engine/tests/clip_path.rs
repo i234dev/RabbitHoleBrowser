@@ -25,6 +25,7 @@ fn rgb(e: &Engine, page: &Page, x: u32, y: u32) -> (u8, u8, u8) {
 
 const GREEN: (u8, u8, u8) = (0, 128, 0);
 const WHITE: (u8, u8, u8) = (255, 255, 255);
+const BLACK: (u8, u8, u8) = (0, 0, 0);
 
 fn page(e: &mut Engine, clip: &str) -> Page {
     load(e, &format!("<!doctype html><style>body {{ margin: 0 }} #t {{ width: 200px; height: 100px; padding: 10px; border: 10px solid green; background: green; clip-path: {clip} }}</style><div id=t></div>"))
@@ -237,4 +238,82 @@ fn inherited_clips_and_gradient_stops_follow_the_child_zoom() {
     assert_eq!(rgb(&e, &p, 60, 50), (255, 0, 0));
     let hits = e.eval_in_page(&mut p, "[24,48,60].map(x => document.elementFromPoint(x, 50).id).join('/')");
     assert_eq!(hits.trim_matches(['"', '\'']), "outer/inner/inner");
+}
+
+#[test]
+fn border_shape_paints_the_border_along_one_shape_or_between_two() {
+    let mut e = engine(true);
+    let mut p = load(
+        &mut e,
+        r#"<!doctype html><style>body { margin: 0 } div { width: 80px; height: 80px; background: green }
+        #a { border: 20px solid black; border-shape: inset(0) }
+        #b { width: 120px; height: 120px; border-color: black; border-shape: inset(0) inset(30px) }</style><div id=a></div><div id=b></div>"#,
+    );
+    // One shape: a 20px stroke centred on the half-border box.
+    assert_eq!(rgb(&e, &p, 5, 60), BLACK);
+    assert_eq!(rgb(&e, &p, 25, 60), GREEN);
+    // Two shapes: the area between them, with the background inside the second.
+    assert_eq!(rgb(&e, &p, 15, 180), BLACK);
+    assert_eq!(rgb(&e, &p, 60, 180), GREEN);
+    let js = "const d = document.getElementById('b'); d.style.borderShape = 'circle() border-box circle() padding-box'; getComputedStyle(d).borderShape";
+    assert_eq!(e.eval_in_page(&mut p, js).trim_matches('\''), "circle() circle()");
+}
+
+#[test]
+fn contents_and_border_area_backgrounds_follow_the_border_of_a_border_shape() {
+    let mut e = engine(false);
+    let p = load(
+        &mut e,
+        r#"<!doctype html><style>body { margin: 0 } div { box-sizing: border-box; width: 100px; height: 100px; border: 20px solid black }
+        #a, #b { overflow: hidden } #a { border-shape: inset(10px) } #b { border-shape: polygon(90% 10%, 10% 10%, 10% 90%, 90% 90%) }
+        i { display: block; width: 200px; height: 200px; margin: -20px; background: green }
+        #c { position: absolute; left: 150px; top: 50px; border-color: transparent; background: green border-area; border-shape: inset(-20px) }
+        #d { position: absolute; left: 280px; top: 50px; border-color: transparent; background: linear-gradient(green, green) border-area; border-shape: inset(0) inset(10px) }
+        </style><div id=a><i></i></div><div id=b><i></i></div><div id=c></div><div id=d></div>"#,
+    );
+    // One shape, 20px wide, along the edge of the shape: the contents
+    // start where it ends, whatever the direction the shape is drawn in.
+    for y in [50, 150] {
+        assert_eq!(rgb(&e, &p, 13, y), BLACK, "{y}");
+        assert_eq!(rgb(&e, &p, 26, y), BLACK, "{y}");
+        assert_eq!(rgb(&e, &p, 33, y), GREEN, "{y}");
+        assert_eq!(rgb(&e, &p, 67, y), GREEN, "{y}");
+        assert_eq!(rgb(&e, &p, 74, y), BLACK, "{y}");
+    }
+    // `background-clip: border-area`: the background fills the border, also
+    // where it leaves the border box, and nothing inside it.
+    assert_eq!(rgb(&e, &p, 133, 100), GREEN);
+    assert_eq!(rgb(&e, &p, 147, 100), GREEN);
+    assert_eq!(rgb(&e, &p, 153, 100), WHITE);
+    assert_eq!(rgb(&e, &p, 200, 100), WHITE);
+    assert_eq!(rgb(&e, &p, 283, 100), GREEN);
+    assert_eq!(rgb(&e, &p, 307, 100), GREEN);
+    assert_eq!(rgb(&e, &p, 330, 100), WHITE);
+}
+
+#[test]
+fn box_shadows_of_sharp_holes_and_empty_boxes() {
+    let mut e = engine(false);
+    let p = load(
+        &mut e,
+        r#"<!doctype html><style>body { margin: 0 } #a { width: 100px; height: 100px; background: green; box-shadow: inset 30px 30px 0 -10px black }
+        #b { width: 0; height: 0; margin-top: 50px; box-shadow: 50px 50px 0 50px green }</style><div id=a></div><div id=b></div>"#,
+    );
+    // The hole of a negative spread keeps the box's sharp corners.
+    assert_eq!(rgb(&e, &p, 5, 50), BLACK);
+    assert_eq!(rgb(&e, &p, 21, 21), GREEN);
+    assert_eq!(rgb(&e, &p, 50, 200), GREEN);
+}
+
+#[test]
+fn sliced_box_shadow_spills_past_the_last_column_fragment() {
+    let mut e = engine(false);
+    let p = load(
+        &mut e,
+        r#"<!doctype html><style>body { margin: 0 }</style><div style="margin:50px; columns:3; column-fill:auto; gap:20px; width:340px; height:100px">
+        <div style="box-shadow:5px 5px black; height:300px"></div></div>"#,
+    );
+    assert_eq!(rgb(&e, &p, 340, 152), BLACK);
+    // The first column's bottom is a cut: no shadow below it.
+    assert_eq!(rgb(&e, &p, 100, 152), WHITE);
 }

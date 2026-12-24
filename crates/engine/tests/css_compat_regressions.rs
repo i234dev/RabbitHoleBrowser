@@ -3657,3 +3657,225 @@ fn anchored_boxes_follow_a_stuck_anchor() {
     </style><div id=s><div style="height:50px"></div><div id=h></div><div style="height:300px"></div></div><div id=u></div>"#);
     assert_eq!(eval(&e, &mut page, "s.scrollTop = 200; String(u.getBoundingClientRect().top - h.getBoundingClientRect().bottom)"), "0");
 }
+
+#[test]
+fn dynamic_range_limit_parses_computes_and_inherits() {
+    let (e, mut page) = load("<!doctype html><div id=o style='dynamic-range-limit: standard'><div id=d></div></div>");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(d).dynamicRangeLimit"), "standard");
+    let js = "d.style.dynamicRangeLimit = 'dynamic-range-limit-mix(20% dynamic-range-limit-mix(standard 10%, no-limit 30%), standard 80%)'; [d.style.dynamicRangeLimit, getComputedStyle(d).dynamicRangeLimit].join(' / ')";
+    assert_eq!(
+        eval(&e, &mut page, js),
+        "dynamic-range-limit-mix(dynamic-range-limit-mix(standard 10%, no-limit 30%) 20%, standard 80%) / dynamic-range-limit-mix(standard 85%, no-limit 15%)"
+    );
+    let js = "['hdr', 'dynamic-range-limit-mix(no-limit 1%)', 'dynamic-range-limit-mix(no-limit 0%, standard 0%)', 'dynamic-range-limit-mix(no-limit 101%, standard 1%)'].map(v => CSS.supports('dynamic-range-limit', v)).join()";
+    assert_eq!(eval(&e, &mut page, js), "false,false,false,false");
+}
+
+#[test]
+fn dynamic_range_limit_interpolates_as_a_mix() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = "const a = d.animate([{ dynamicRangeLimit: 'no-limit' }, { dynamicRangeLimit: 'standard' }], { duration: 1000, fill: 'both' }); a.pause(); a.currentTime = 250; getComputedStyle(d).dynamicRangeLimit";
+    assert_eq!(eval(&e, &mut page, js), "dynamic-range-limit-mix(standard 25%, no-limit 75%)");
+}
+
+#[test]
+fn animate_accepts_the_newer_discrete_properties() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    for (name, value) in [("interactivity", "inert"), ("printColorAdjust", "exact"), ("scrollTargetGroup", "auto")] {
+        let js = format!("(() => {{ const a = d.animate([{{ {name}: '{value}' }}, {{ {name}: '{value}' }}], 1000); a.pause(); const v = getComputedStyle(d).{name}; a.cancel(); return v; }})()");
+        assert_eq!(eval(&e, &mut page, &js), value, "{name}");
+    }
+}
+
+#[test]
+fn border_and_outline_widths_above_one_pixel_round_down() {
+    let (e, mut page) = load("<!doctype html><div id=d style='border: solid 2.999px; outline: solid 2.999px'></div>");
+    let js = "const c = getComputedStyle(d); c.borderTopWidth + ' ' + c.outlineWidth";
+    assert_eq!(eval(&e, &mut page, js), "2px 2px");
+}
+
+#[test]
+fn border_shape_interpolates_each_of_its_shapes() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let at = |from: &str, to: &str| format!("(() => {{ const a = d.animate([{{ borderShape: '{from}' }}, {{ borderShape: '{to}' }}], 1000); a.pause(); a.currentTime = 500; const v = getComputedStyle(d).borderShape; a.cancel(); return v; }})()");
+    let one = "circle(10px at 10px 10px)";
+    for (from, to, half) in [
+        (one, "circle(30px at 30px 30px)", "circle(20px at 20px 20px)"),
+        ("circle(20px at 10px 20px) circle(10px at 10px 20px)", "circle(40px at 30px 40px) circle(20px at 30px 40px)", "circle(30px at 20px 30px) circle(15px at 20px 30px)"),
+        // Other shapes, or other boxes: at once, halfway.
+        (one, "inset(4px)", "inset(4px)"),
+        ("circle() border-box circle() content-box", "circle() content-box circle() border-box", "circle() content-box circle() border-box"),
+        ("none", one, one),
+    ] {
+        assert_eq!(eval(&e, &mut page, &at(from, to)), half, "{from} to {to}");
+    }
+}
+
+#[test]
+fn text_values_compute_as_specified() {
+    let (e, mut page) = load("<!doctype html><div id=d style='letter-spacing: 110%; line-break: normal; text-emphasis-color: rgb(2, 3, 4)'>text</div>");
+    let js = "const c = getComputedStyle(d); [c.letterSpacing, c.lineBreak, c.textEmphasisColor].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "110%|normal|rgb(2, 3, 4)");
+}
+
+#[test]
+fn computed_style_map_keeps_widths_numbers_and_times() {
+    let (e, mut page) = load("<!doctype html><div id=d style='border-top-width: thick; line-height: 2; transition-delay: -3.14ms'></div>");
+    let js = "const m = d.computedStyleMap(); [m.get('border-top-width'), m.get('line-height').unit, m.get('transition-delay'), getComputedStyle(d).borderTopWidth].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "5px number -0.00314s 0px");
+}
+
+#[test]
+fn typed_om_sets_initial_and_clamped_values() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = "const m = d.attributeStyleMap, c = d.computedStyleMap(); const out = []; for (const p of ['text-indent', 'word-spacing', 'outline-offset', 'scroll-margin-block-end']) { m.set(p, CSS.px(0)); out.push(String(m.get(p))); } for (const p of ['perspective', 'shape-margin', 'outline-width']) { m.set(p, CSS.em(-3)); out.push(String(m.get(p)), String(c.get(p))); } m.set('column-gap', CSS.percent(-3)); out.push(String(c.get('column-gap'))); out.join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "0px 0px 0px 0px calc(-3em) 0px calc(-3em) 0px calc(-3em) 0px 0%");
+}
+
+#[test]
+fn typed_om_reifies_declared_and_computed_lists() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = "const m = d.attributeStyleMap, c = d.computedStyleMap(), kind = v => v.constructor.name; m.set('border-image-width', CSS.px(3)); m.set('background-size', CSS.px(4)); d.style.columnRuleStyle = 'dashed'; d.style.transitionProperty = 'width, height'; [kind(m.get('border-image-width')), kind(c.get('border-image-width')), kind(m.get('background-size')), kind(m.get('column-rule-style')), kind(c.get('column-rule-style')), m.get('transition-property')].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "CSSUnitValue|CSSStyleValue|CSSUnitValue|CSSKeywordValue|CSSStyleValue|width, height");
+}
+
+#[test]
+fn typed_om_serialization_and_transform_edges() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = "let thrown = 'no'; try { CSSStyleValue.parse('--foo', ''); } catch (x) { thrown = x.name; } const p = new CSSPerspective(CSS.px(0)); p.length = 'none'; [String(new CSSUnparsedValue(['a', 'b'])), String(new CSSMathProduct(new CSSMathInvert(CSS.number(1)), 2)), String(new CSSPerspective(CSS.px(-1))), String(p), new CSSPerspective(CSS.px(0.5)).toMatrix().m34, thrown, 'attributeStyleMap' in HTMLElement.prototype, Object.hasOwn(Element.prototype, 'attributeStyleMap')].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "a/**/b|calc((1 / 1) * 2)|perspective(calc(-1px))|perspective(none)|-1|TypeError|true|false");
+}
+
+#[test]
+fn registered_custom_properties_are_typed_only_when_computed() {
+    let (e, mut page) = load("<!doctype html><style>@property --l { syntax: 'none | <length>+'; inherits: false; initial-value: 1px 2px; } @property --u { syntax: '<url>'; inherits: false; initial-value: url(a); }</style><div id=d></div>");
+    let js = "const c = d.computedStyleMap(), kind = v => v.constructor.name; const out = [c.getAll('--l').map(String).join(), kind(c.get('--u'))]; d.style.setProperty('--l', 'none'); out.push(kind(c.get('--l')), kind(d.attributeStyleMap.get('--l'))); out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "1px,2px|CSSStyleValue|CSSKeywordValue|CSSUnparsedValue");
+}
+
+#[test]
+fn a_registered_data_type_name_takes_no_escapes() {
+    let (e, mut page) = load("<!doctype html><div></div>");
+    let js = r"let thrown = 'no'; try { CSS.registerProperty({name: '--e', syntax: '<\\6c ength>', inherits: false, initialValue: '10px'}); } catch (x) { thrown = x.name; } thrown";
+    assert_eq!(eval(&e, &mut page, js), "SyntaxError");
+}
+
+#[test]
+fn basic_shapes_serialize_canonically_as_specified() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); ['polygon(nonzero, 0px 0px, 10px 10px)', 'inset(10px round 0px)', 'path(nonzero, \"M 0 0 L 1 1\")', 'ellipse(5px)'].map(v => { t.style.clipPath = ''; t.style.clipPath = v; return t.style.clipPath; }).join('|')";
+    assert_eq!(eval(&e, &mut page, js), "polygon(0px 0px, 10px 10px)|inset(10px)|path(\"M 0 0 L 1 1\")|");
+}
+
+#[test]
+fn effect_properties_validate_and_canonicalize_what_is_specified() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); [['filter', 'grayscale(300%)'], ['filter', 'blur(0)'], ['filter', 'blur(-1px)'], ['backdrop-filter', 'drop-shadow(1px 2px red)'], ['mix-blend-mode', 'Multiply'], ['isolation', 'none'], ['object-fit', 'cover scale-down']].map(([p, v]) => { t.style[p] = ''; t.style.setProperty(p, v); return t.style.getPropertyValue(p); }).join('|')";
+    assert_eq!(eval(&e, &mut page, js), "grayscale(100%)|blur(0px)||drop-shadow(red 1px 2px)|multiply||cover scale-down");
+}
+
+#[test]
+fn the_mask_shorthand_expands_and_serializes() {
+    let (e, mut page) = load("<!doctype html><div id=t></div><div id=c style='mask: url(a.png) 1px 2px / contain no-repeat fill-box view-box luminance'></div>");
+    let js = "const t = document.getElementById('t'), s = t.style; s.mask = 'linear-gradient(red, blue) 10% no-clip'; const a = [s.mask, s.maskPosition, s.maskClip, s.maskOrigin, s.maskBorderSource].join('|'); s.mask = ''; a + '|' + s.length";
+    assert_eq!(eval(&e, &mut page, js), "linear-gradient(red, blue) 10% center no-clip|10% center|no-clip|border-box|none|0");
+    let js = "const c = getComputedStyle(document.getElementById('c')); [c.maskOrigin, c.maskClip, c.maskRepeat, c.maskMode].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "fill-box|view-box|no-repeat|luminance");
+}
+
+#[test]
+fn image_rendering_computes_to_its_keyword_and_inherits() {
+    let (e, mut page) = load("<!doctype html><div style='image-rendering: smooth'><div id=t></div></div><div id=u style='image-rendering: crisp-edges'></div>");
+    let js = "['t', 'u'].map(i => getComputedStyle(document.getElementById(i)).imageRendering).join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "smooth crisp-edges");
+}
+
+#[test]
+fn background_layers_blend_with_the_color_but_not_the_page() {
+    let (e, page) = load("<!doctype html><style>body { margin: 0; background: lime } div { position: absolute; top: 0; width: 20px; height: 20px; background-image: linear-gradient(yellow, yellow) } #a { left: 0; background-color: blue; background-blend-mode: multiply } #b { left: 40px; background-blend-mode: difference }</style><div id=a></div><div id=b></div>");
+    let mut canvas = rabbithole_gfx::Canvas::new(800, 600);
+    e.render(&page, &mut canvas, 0.0, 0.0);
+    let pixel = |x: usize| canvas.data[10 * 800 + x] & 0xffffff;
+    // yellow x blue is black; with no color below it in its own group, a
+    // blended layer is painted as is.
+    assert_eq!(pixel(10), 0x000000);
+    assert_eq!(pixel(50), 0xffff00);
+}
+
+#[test]
+fn a_mixed_currentcolor_shadow_keeps_its_mix_in_the_computed_filter() {
+    let (e, mut page) = load("<!doctype html><div style='color: red'><div id=t style='filter: drop-shadow(color-mix(in srgb, currentcolor, blue) 1px 1px)'></div></div><div style='color: red; filter: drop-shadow(1px 1px)'><div id=u style='color: lime; filter: inherit'></div></div>");
+    let js = "['t', 'u'].map(i => getComputedStyle(document.getElementById(i)).filter).join('|')";
+    let out = eval(&e, &mut page, js);
+    let (mixed, followed) = out.split_once('|').unwrap();
+    assert!(!mixed.contains("255, 0, 0"), "{mixed}");
+    assert!(followed.contains("0, 255, 0"), "{followed}");
+}
+
+#[test]
+fn lines_wrap_around_the_alpha_of_a_shape_image() {
+    let float = |style: &str| format!("<div style='height:42px;clear:both'><div style='float:left;width:40px;height:40px;{style}'></div><span>x</span></div>");
+    let half = "shape-outside:linear-gradient(to right, black 50%, transparent 50%)";
+    let steps = "shape-outside:linear-gradient(to right, black 25%, rgb(0 0 0 / 40%) 25% 50%, transparent 50%)";
+    let html = [float(half), float(steps), float(&format!("{steps};shape-image-threshold:0.5")), float(&format!("{half};shape-margin:5px")), float("shape-outside:linear-gradient(transparent, transparent)")].concat();
+    let (e, mut page) = load(&format!("<!doctype html><style>body{{margin:0}}</style>{html}"));
+    let js = "[...document.querySelectorAll('span')].map(s => Math.round(s.getBoundingClientRect().left - s.parentNode.getBoundingClientRect().left)).join()";
+    assert_eq!(eval(&e, &mut page, js), "20,20,10,25,0");
+    let js = "getComputedStyle(document.querySelector('div > div')).shapeOutside.startsWith('linear-gradient(')";
+    assert_eq!(eval(&e, &mut page, js), "true");
+}
+
+#[test]
+fn shapes_whose_commands_differ_as_written_animate_discretely() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let at = "var at = (from, to, time) => { const a = document.getElementById('t').animate([{ shapeOutside: from }, { shapeOutside: to }], { duration: 1000, fill: 'both' }); a.pause(); a.currentTime = time; const v = getComputedStyle(document.getElementById('t')).shapeOutside; a.cancel(); return v; };";
+    let js = format!("{at} [at('shape(from 5px 5px, line to 10px 10px)', 'shape(from 5px 5px, line by 20px 20px)', 300), at('path(\"M 10 10 L 20 20\")', 'path(\"M 10 10 H 40\")', 300)].join('|')");
+    assert_eq!(eval(&e, &mut page, &js), "shape(from 5px 5px, line to 10px 10px)|path(\"M 10 10 L 20 20\")");
+    let js = format!("{at} at('path(\"M 5 5 q 0 80 10 10\")', 'shape(from 10% 10px, curve by 10% 10px with 10% 60px)', 0).includes('with 0% 80px')");
+    assert_eq!(eval(&e, &mut page, &js), "true");
+}
+
+#[test]
+fn the_computed_image_set_keeps_every_candidate() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); t.style.backgroundImage = \"image-set(url(http://a.test/1.png) 96dpi, linear-gradient(black, white) 2x type('image/x-none'))\"; getComputedStyle(t).backgroundImage";
+    assert_eq!(eval(&e, &mut page, js), "image-set(url(\"http://a.test/1.png\") 1dppx, linear-gradient(rgb(0, 0, 0), rgb(255, 255, 255)) 2dppx type(\"image/x-none\"))");
+    let js = "const u = document.getElementById('t'); u.style.backgroundImage = ''; u.style.backgroundImage = \"image-set(type('image/png') url(a.png) 1x)\"; u.style.cursor = 'image-set(linear-gradient(black, white) 1x)'; u.style.backgroundImage + u.style.cursor";
+    assert_eq!(eval(&e, &mut page, js), "");
+}
+
+#[test]
+fn a_shape_image_leaves_a_float_its_box_in_a_vertical_mode() {
+    let (e, mut page) = load("<!doctype html><style>body { margin: 0 } .v { writing-mode: vertical-rl; width: 100px; height: 100px; font: 10px/10px monospace } .f { float: left; width: 40px; height: 40px }</style><div class=v><div class=f style='shape-outside: linear-gradient(transparent, transparent)'></div><span id=a>x</span></div><div class=v><div class=f></div><span id=b>x</span></div>");
+    let js = "const r = id => { const e = document.getElementById(id), q = e.getBoundingClientRect(), p = e.parentNode.getBoundingClientRect(); return [q.x - p.x, q.y - p.y].join(); }; r('a') === r('b')";
+    assert_eq!(eval(&e, &mut page, js), "true");
+}
+
+#[test]
+fn image_colors_and_image_resolution_serialize_canonically() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); [['backgroundImage', 'image(rgb(0 128 255))'], ['backgroundImage', 'linear-gradient(hsl(240 100% 50%), red)'], ['image-resolution', 'snap 7.5dpi'], ['image-resolution', '3dpi snap from-image'], ['image-resolution', 'auto']].map(([p, v]) => { t.style[p] = ''; t.style[p] = v; return t.style[p]; }).join('|')";
+    assert_eq!(eval(&e, &mut page, js), "image(rgb(0, 128, 255))|linear-gradient(rgb(0, 0, 255), red)|7.5dpi snap||");
+    let js = "const u = document.getElementById('t'); u.style.backgroundImage = 'image(red)'; getComputedStyle(u).backgroundImage";
+    assert_eq!(eval(&e, &mut page, js), "image(rgb(255, 0, 0))");
+}
+
+#[test]
+fn a_computed_shape_path_keeps_horizontal_and_vertical_lines() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); t.style.clipPath = 'path(evenodd, \"M10,10h80v80z\")'; getComputedStyle(t).clipPath";
+    assert_eq!(eval(&e, &mut page, js), "path(evenodd, \"M 10 10 H 90 V 90 Z\")");
+}
+
+#[test]
+fn background_blend_mode_and_square_insets_animate() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let at = |name: &str, from: &str, to: &str, time: u32| format!("(() => {{ const a = d.animate([{{ {name}: '{from}' }}, {{ {name}: '{to}' }}], 1000); a.pause(); a.currentTime = {time}; const v = getComputedStyle(d).{name}; a.cancel(); return v; }})()");
+    assert_eq!(eval(&e, &mut page, &at("backgroundBlendMode", "normal", "overlay", 300)), "normal");
+    assert_eq!(eval(&e, &mut page, &at("backgroundBlendMode", "normal", "overlay", 600)), "overlay");
+    assert_eq!(eval(&e, &mut page, &at("offsetPath", "inset(10px)", "inset(20px round 50%)", 0)), "inset(10px)");
+    assert_eq!(eval(&e, &mut page, &at("offsetPath", "inset(10px)", "inset(20px round 50%)", 500)), "inset(15px round 25%)");
+    let js = "['hue-rotate(calc(sign(50%) * 1deg))', 'hue-rotate(calc(2 * 45deg))'].map(v => CSS.supports('filter', v) + ':' + ((d.style.filter = '', d.style.filter = v), d.style.filter)).join('|')";
+    assert!(eval(&e, &mut page, js).ends_with("|true:hue-rotate(calc(90deg))"), "{}", eval(&e, &mut page, js));
+    assert_eq!(eval(&e, &mut page, "d.style.filter = ''; d.style.filter = 'hue-rotate(calc(sign(50%) * 1deg))'; d.style.filter"), "");
+}

@@ -61,6 +61,40 @@ pub fn parse_shape_value(comps: &[&[Token]], ctx: &LengthContext, default: Shape
     }
 }
 
+/// `none | [ <basic-shape> <geometry-box>? ]{1,2}` (`border-shape`).
+/// `Some(None)` = `none`; `None` = invalid. A lone shape is relative to the
+/// `half-border-box`; of two, the first to the `border-box` and the second
+/// to the `padding-box`.
+pub fn parse_border_shape(comps: &[&[Token]], ctx: &LengthContext) -> Option<Option<BorderShape>> {
+    if let [c] = comps {
+        if values::is_ident(c, "none") {
+            return Some(None);
+        }
+    }
+    let mut shapes = Vec::new();
+    let mut rest = comps;
+    while let [c, tail @ ..] = rest {
+        super::fn_name(c)?;
+        let shape = parse_basic_shape(c, ctx)?;
+        let explicit = inner_comps(c).iter().any(|c| values::is_ident(c, "at"));
+        let reference = tail.first().and_then(|c| values::ident(c)).and_then(|k| shape_box(&k));
+        rest = if reference.is_some() { &tail[1..] } else { tail };
+        shapes.push((shape, reference, explicit));
+    }
+    let mut shapes = shapes.into_iter();
+    let (first, second) = (shapes.next()?, shapes.next());
+    if shapes.next().is_some() {
+        return None;
+    }
+    let default = if second.is_some() { ShapeBox::Border } else { ShapeBox::HalfBorder };
+    let explicit_at = [first.2, second.as_ref().is_some_and(|s| s.2)];
+    Some(Some(BorderShape {
+        outer: ClipPath::Shape(first.0, first.1.unwrap_or(default)),
+        inner: second.map(|(s, b, _)| ClipPath::Shape(s, b.unwrap_or(ShapeBox::Padding))),
+        explicit_at,
+    }))
+}
+
 /// Legacy `clip`: `auto` (`Some(None)`) or `rect()` with comma or space
 /// separated offsets, each a length or `auto`; `None` = invalid.
 pub fn parse_clip_rect(comps: &[&[Token]], ctx: &LengthContext) -> Option<Option<[Length; 4]>> {
@@ -274,13 +308,25 @@ fn shape_radius(c: &[Token], ctx: &LengthContext) -> Option<ShapeRadius> {
             _ => return None,
         });
     }
-    Some(ShapeRadius::Len(non_negative(lp(c, ctx)?)?))
+    // A math function outside the range is clamped to it (CSS Values 4
+    // §10.9); a plain negative number is invalid.
+    let value = lp(c, ctx)?;
+    if matches!(c.first(), Some(Token::Function(_))) {
+        return Some(ShapeRadius::Len(match value {
+            Length::Px(v) if v < 0.0 => Length::Px(0.0),
+            Length::Percent(v) if v < 0.0 => Length::Percent(0.0),
+            v => v,
+        }));
+    }
+    Some(ShapeRadius::Len(non_negative(value)?))
 }
 
 /// Split `... [at <position>]`; the position defaults to the center.
 fn split_at_kw<'a>(comps: &[&'a [Token]], ctx: &LengthContext) -> Option<(Vec<&'a [Token]>, (Length, Length))> {
     match comps.iter().position(|c| values::is_ident(c, "at")) {
-        Some(i) => Some((comps[..i].to_vec(), parse_position(&comps[i + 1..], ctx)?)),
+        // (A shape's <position> has no three-value form, CSS Values 4 §9.)
+        Some(i) if comps.len() - i - 1 != 3 => Some((comps[..i].to_vec(), parse_position(&comps[i + 1..], ctx)?)),
+        Some(_) => None,
         None => Some((comps.to_vec(), (Length::Percent(50.0), Length::Percent(50.0)))),
     }
 }
@@ -550,13 +596,15 @@ fn shape_command(g: &[&[Token]], ctx: &LengthContext) -> Option<ShapeCommand> {
                 _ => return None,
             };
             let (mut cw, mut large, mut rotation) = (false, false, 0.0);
+            let (mut swept, mut sized, mut rotated) = (false, false, false);
             while j < rest.len() {
                 match values::ident(rest[j])?.as_str() {
-                    "cw" => cw = true,
-                    "ccw" => cw = false,
-                    "large" => large = true,
-                    "small" => large = false,
-                    "rotate" => {
+                    "cw" if !swept => (cw, swept) = (true, true),
+                    "ccw" if !swept => (cw, swept) = (false, true),
+                    "large" if !sized => (large, sized) = (true, true),
+                    "small" if !sized => (large, sized) = (false, true),
+                    "rotate" if !rotated => {
+                        rotated = true;
                         j += 1;
                         rotation = super::angle(rest.get(j)?)?;
                     }

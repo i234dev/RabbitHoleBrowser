@@ -73,6 +73,7 @@ enum Prop {
     BackdropFilter,
     ClipPath,
     ShapeOutside,
+    BorderShape,
     OffsetDistance,
     OffsetRotate,
     OffsetPosition,
@@ -456,9 +457,9 @@ discrete_props![
     "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
     "text-underline-position", "text-emphasis-position", "text-emphasis-style", "hyphenate-character", "text-decoration-skip-ink", "line-break",
     "text-wrap-style", "row-rule-style", "column-rule-break", "row-rule-break", "column-rule-visibility-items",
-    "row-rule-visibility-items", "rule-overlap", "font-palette",
+    "row-rule-visibility-items", "rule-overlap", "font-palette", "dynamic-range-limit",
     "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "backface-visibility",
-    "background-image", "background-clip", "background-origin", "background-attachment", "background-repeat", "cursor", "font-family", "text-decoration-line",
+    "background-image", "background-clip", "background-origin", "background-attachment", "background-repeat", "background-blend-mode", "cursor", "font-family", "text-decoration-line",
     "border-image-repeat", "mask-border-repeat", "mask-border-mode",
     "mask-composite", "mask-mode", "mask-repeat", "position-try-fallbacks", "position-try-order", "transform-box",
     "transform-style", "display", "overflow-clip-margin",
@@ -502,7 +503,7 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
         "outline" => &["outline-style"],
         "position-try" => &["position-try-order", "position-try-fallbacks"],
         "list-style" => &["list-style-type", "list-style-position", "list-style-image"],
-        "background" => &["background-image", "background-clip", "background-origin", "background-attachment", "background-repeat"],
+        "background" => &["background-image", "background-clip", "background-origin", "background-attachment", "background-repeat", "background-blend-mode"],
         "mask" => &["mask-mode", "mask-repeat", "mask-composite"],
         "color-adjust" => &["print-color-adjust"],
         _ => &[],
@@ -576,6 +577,7 @@ const ALL: &[Prop] = &[
     Prop::BackdropFilter,
     Prop::ClipPath,
     Prop::ShapeOutside,
+    Prop::BorderShape,
     Prop::OffsetDistance,
     Prop::OffsetRotate,
     Prop::OffsetPosition,
@@ -750,6 +752,7 @@ impl Prop {
             Prop::BackdropFilter => "backdrop-filter",
             Prop::ClipPath => "clip-path",
             Prop::ShapeOutside => "shape-outside",
+            Prop::BorderShape => "border-shape",
             Prop::OffsetDistance => "offset-distance",
             Prop::OffsetRotate => "offset-rotate",
             Prop::OffsetPosition => "offset-position",
@@ -1023,6 +1026,8 @@ enum Val {
     V(Visibility, bool),
     Fl(Vec<FilterOp>),
     Cp(Option<std::sync::Arc<ClipPath>>, bool),
+    /// `border-shape` (`None` = `none`).
+    Bsh(Option<std::sync::Arc<rabbithole_style::BorderShape>>),
     /// `column-count` (`None` = `auto`, discrete).
     Count(Option<u32>),
     /// `column-width` (`None` = `auto`, discrete).
@@ -1347,6 +1352,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         BackdropFilter => Val::Fl(s.backdrop_filters.clone()),
         ClipPath => Val::Cp(s.clip_path.clone(), false),
         ShapeOutside => Val::Cp(s.shape_outside.clone(), s.shape_outside_position_explicit),
+        BorderShape => Val::Bsh(s.border_shape.clone()),
         ShapeMargin => Val::L(s.shape_margin),
         OffsetDistance => Val::L(s.motion().distance),
         OffsetRotate => Val::MotionRotation(s.motion().rotate),
@@ -1696,11 +1702,11 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         }
         (Color, Val::Cw(c)) => {
             s.color = c.to_gfx();
-            s.color_components = Some(std::rc::Rc::new(rabbithole_style::ComputedColor(*c)));
+            s.color_components = Some(std::sync::Arc::new(rabbithole_style::ComputedColor(*c)));
         }
         (BackgroundColor, Val::Cw(c)) => {
             s.background_color = c.to_gfx();
-            s.background_color_components = Some(std::rc::Rc::new(rabbithole_style::ComputedColor(*c)));
+            s.background_color_components = Some(std::sync::Arc::new(rabbithole_style::ComputedColor(*c)));
         }
         (BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor, Val::Cw(c)) => {
             rabbithole_style::cascade::apply_animated_border_color(s, border_side(p), c.to_gfx());
@@ -1908,6 +1914,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.shape_outside = c.clone();
             s.shape_outside_position_explicit = *explicit;
         }
+        (BorderShape, Val::Bsh(shape)) => s.border_shape = shape.clone(),
         (ShapeMargin, Val::L(l)) => s.shape_margin = match *l {
             Length::Px(px) => Length::Px(px.max(0.0)),
             Length::Percent(pct) => Length::Percent(pct.max(0.0)),
@@ -2274,11 +2281,16 @@ fn lerp_control(a: &ControlPoint, b: &ControlPoint, t: f32) -> Option<ControlPoi
 /// [`lerp_lp`], with the ends exactly as given (`0%` stays a percentage
 /// where mixed units would make it `0px`).
 fn lerp_end(a: &Length, b: &Length, t: f32) -> Option<Length> {
+    // (Likewise a `0px` end of a percentage is `0%`.)
+    let given = |end: &Length, other: &Length| match (end, other) {
+        (Length::Px(v), Length::Percent(_)) if *v == 0.0 => Length::Percent(0.0),
+        _ => *end,
+    };
     if t == 0.0 && len_parts(b).is_some() {
-        return Some(*a);
+        return Some(given(a, b));
     }
     if t == 1.0 && len_parts(a).is_some() {
-        return Some(*b);
+        return Some(given(b, a));
     }
     lerp_lp(a, b, t)
 }
@@ -2383,19 +2395,10 @@ fn lerp_shape(a: &BasicShape, b: &BasicShape, t: f32) -> Option<BasicShape> {
             let source = asrc.as_deref().and_then(|written| path_data_with_letters(written, &path)).map(Into::into);
             Path { evenodd: *ae, path, source }
         }
+        // (Commands must agree as written: `by` against `to`, or `hline`
+        // against `line`, is discrete, as in Chrome.)
         (Shape { evenodd: ae, from: af, cmds: ac }, Shape { evenodd: be, from: bf, cmds: bc }) if ae == be && ac.len() == bc.len() => {
-            let direct: Option<Vec<ShapeCommand>> = ac.iter().zip(bc).map(|(p, q)| lerp_command(p, q, t)).collect();
-            let cmds = match direct {
-                Some(c) => c,
-                None => {
-                    // CSS Shapes 2 §4.2.1: mismatched `by` / `to` (and
-                    // `hline` / `vline` against `line`) interpolate in
-                    // absolute form.
-                    let (x, y) = (absolute_commands(*af, ac)?, absolute_commands(*bf, bc)?);
-                    let (x, y) = unify_lines(x, *af, y, *bf)?;
-                    x.iter().zip(&y).map(|(p, q)| lerp_command(p, q, t)).collect::<Option<Vec<_>>>()?
-                }
-            };
+            let cmds = ac.iter().zip(bc).map(|(p, q)| lerp_command(p, q, t)).collect::<Option<Vec<_>>>()?;
             Shape { evenodd: *ae, from: lerp_pair(af, bf, t)?, cmds }
         }
         // `path()` interpolates with `shape()` as its equivalent shape.
@@ -2420,89 +2423,6 @@ fn add_lp(a: Length, b: Length) -> Option<Length> {
 
 fn add_pair(a: &(Length, Length), b: &(Length, Length)) -> Option<(Length, Length)> {
     Some((add_lp(a.0, b.0)?, add_lp(a.1, b.1)?))
-}
-
-/// `shape()` commands with every end point made absolute (`to`).
-fn absolute_commands(from: (Length, Length), cmds: &[ShapeCommand]) -> Option<Vec<ShapeCommand>> {
-    use ShapeCommand::*;
-    let (mut cx, mut cy) = from;
-    let (mut sx, mut sy) = from;
-    let mut out = Vec::with_capacity(cmds.len());
-    for c in cmds {
-        let end = |by: bool, x: Length, y: Length| -> Option<(Length, Length)> { if by { Some((add_lp(cx, x)?, add_lp(cy, y)?)) } else { Some((x, y)) } };
-        let cmd = match c {
-            Move { by, x, y } => {
-                (cx, cy) = end(*by, *x, *y)?;
-                (sx, sy) = (cx, cy);
-                Move { by: false, x: cx, y: cy }
-            }
-            Line { by, x, y } => {
-                (cx, cy) = end(*by, *x, *y)?;
-                Line { by: false, x: cx, y: cy }
-            }
-            HLine { by, x } => {
-                cx = if *by { add_lp(cx, *x)? } else { *x };
-                HLine { by: false, x: cx }
-            }
-            VLine { by, y } => {
-                cy = if *by { add_lp(cy, *y)? } else { *y };
-                VLine { by: false, y: cy }
-            }
-            Arc { by, x, y, rx, ry, cw, large, rotation } => {
-                (cx, cy) = end(*by, *x, *y)?;
-                Arc { by: false, x: cx, y: cy, rx: *rx, ry: *ry, cw: *cw, large: *large, rotation: *rotation }
-            }
-            Close => {
-                (cx, cy) = (sx, sy);
-                Close
-            }
-            // Control points relative to the start of a `by` segment do
-            // not survive the conversion: keep curves as they are.
-            Curve { by: false, .. } | Smooth { by: false, .. } => c.clone(),
-            _ => return None,
-        };
-        out.push(cmd);
-    }
-    Some(out)
-}
-
-/// Make `hline` / `vline` paired with `line` (absolute commands) a `line`.
-fn unify_lines(mut a: Vec<ShapeCommand>, af: (Length, Length), mut b: Vec<ShapeCommand>, bf: (Length, Length)) -> Option<(Vec<ShapeCommand>, Vec<ShapeCommand>)> {
-    use ShapeCommand::*;
-    fn as_lines(cmds: &[ShapeCommand], from: (Length, Length)) -> Vec<Option<ShapeCommand>> {
-        // The current point before each command.
-        let mut cur: Option<(Length, Length)> = Some(from);
-        let mut start = cur;
-        let mut out = Vec::with_capacity(cmds.len());
-        for c in cmds {
-            let line = match (c, cur) {
-                (HLine { x, .. }, Some((_, y))) => Some(Line { by: false, x: *x, y }),
-                (VLine { y, .. }, Some((x, _))) => Some(Line { by: false, x, y: *y }),
-                (Line { .. }, _) => Some(c.clone()),
-                _ => None,
-            };
-            cur = match c {
-                Move { x, y, .. } => {
-                    start = Some((*x, *y));
-                    start
-                }
-                Line { x, y, .. } | Arc { x, y, .. } | Curve { x, y, .. } | Smooth { x, y, .. } => Some((*x, *y)),
-                HLine { x, .. } => cur.map(|(_, y)| (*x, y)),
-                VLine { y, .. } => cur.map(|(x, _)| (x, *y)),
-                Close => start,
-            };
-            out.push(line);
-        }
-        out
-    }
-    let (la, lb) = (as_lines(&a, af), as_lines(&b, bf));
-    for i in 0..a.len() {
-        if std::mem::discriminant(&a[i]) != std::mem::discriminant(&b[i]) {
-            a[i] = la[i].clone()?;
-            b[i] = lb[i].clone()?;
-        }
-    }
-    Some((a, b))
 }
 
 /// The `shape()` equivalent of a `path()` (absolute px commands).
@@ -2632,6 +2552,19 @@ fn lerp_clip(a: &ClipPath, b: &ClipPath, t: f32) -> Option<ClipPath> {
         (ClipPath::Shape(x, bx), ClipPath::Shape(y, by)) if bx == by => Some(ClipPath::Shape(lerp_shape(x, y, t)?, *bx)),
         _ => None,
     }
+}
+
+/// `border-shape` interpolates shape by shape, in the same boxes. A lone
+/// shape stands for two equal ones.
+fn lerp_border_shape(a: &rabbithole_style::BorderShape, b: &rabbithole_style::BorderShape, t: f32) -> Option<rabbithole_style::BorderShape> {
+    Some(rabbithole_style::BorderShape {
+        outer: lerp_clip(&a.outer, &b.outer, t)?,
+        inner: match (&a.inner, &b.inner) {
+            (None, None) => None,
+            (x, y) => Some(lerp_clip(x.as_ref().unwrap_or(&a.outer), y.as_ref().unwrap_or(&b.outer), t)?),
+        },
+        explicit_at: [0, 1].map(|i| a.explicit_at[i] || b.explicit_at[i]),
+    })
 }
 
 fn animation_url(page: &Page, stylesheet: Option<&str>, raw: &str) -> Option<String> {
@@ -2805,7 +2738,7 @@ fn lerp_filter(a: &FilterOp, b: &FilterOp, t: f32) -> Option<FilterOp> {
                 Val::C(c) => c,
                 _ => *bc,
             };
-            DropShadow { x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), blur: lerp(*ab, *bb, t), color, current: *cur_a || *cur_b }
+            DropShadow { x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), blur: lerp(*ab, *bb, t), color, current: *cur_a && *cur_b }
         }
         _ => return None,
     })
@@ -2844,7 +2777,7 @@ fn accumulate_filters(x: &[FilterOp], y: &[FilterOp]) -> Option<Vec<FilterOp>> {
             (HueRotate(a), HueRotate(b)) => HueRotate(a + b),
             (DropShadow { x: ax, y: ay, blur: ab, color: ac, current: ca }, DropShadow { x: bx, y: by, blur: bb, color: bc, current: cb }) => {
                 let ch = |p: u8, q: u8| (p as u16 + q as u16).min(255) as u8;
-                DropShadow { x: ax + bx, y: ay + by, blur: ab + bb, color: Color { r: ch(ac.r, bc.r), g: ch(ac.g, bc.g), b: ch(ac.b, bc.b), a: ch(ac.a, bc.a) }, current: ca || cb }
+                DropShadow { x: ax + bx, y: ay + by, blur: ab + bb, color: Color { r: ch(ac.r, bc.r), g: ch(ac.g, bc.g), b: ch(ac.b, bc.b), a: ch(ac.a, bc.a) }, current: ca && cb }
             }
             _ => return None,
         })
@@ -3233,6 +3166,14 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
                 None => discrete(),
             }
         }
+        // `dynamic-range-limit` interpolates as a mix of its endpoints.
+        (Val::Discrete(x), Val::Discrete(y)) if x.name == "dynamic-range-limit" && y.name == "dynamic-range-limit" && x.css != y.css => {
+            let Some(css) = rabbithole_style::props::dynamic_range::interpolate(&x.css, &y.css, t) else { return discrete() };
+            let mut style = (*x.style).clone();
+            let tokens = rabbithole_css::Tokenizer::tokenize(&css);
+            rabbithole_style::props::keyword_props::apply(x.name, &rabbithole_style::values::components(&tokens), &mut style, &|_| None);
+            Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style), hiding: None })
+        }
         // (Oblique angles interpolate, `normal` as 0deg; `italic` is discrete.)
         (Val::FontStyle(k, a), Val::FontStyle(l, b)) if *k != 1 && *l != 1 => {
             if t == 0.0 { a_val(a, k) } else if t == 1.0 { a_val(b, l) } else { Val::FontStyle(3, lerp(*a, *b, t).clamp(-90.0, 90.0)) }
@@ -3258,6 +3199,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             Some(c) => Val::Cp(Some(std::sync::Arc::new(c)), *a_at || *b_at),
             None => discrete(),
         },
+        (Val::Bsh(Some(x)), Val::Bsh(Some(y))) => lerp_border_shape(x, y, t).map_or_else(discrete, |s| Val::Bsh(Some(std::sync::Arc::new(s)))),
         (Val::V(x, xc), Val::V(y, yc)) => {
             // Visible in between when either end is visible; `hidden` and
             // `collapse` otherwise swap discretely.
@@ -3831,6 +3773,11 @@ impl AnimationState {
                 continue;
             }
             match value {
+                Val::Cp(Some(shape), _) => {
+                    if let ClipPath::Image(i) = &**shape {
+                        i.for_each_url(&mut |u| visit(&crate::images::mask_key(u)));
+                    }
+                }
                 Val::Img(i) => i.for_each_url(visit),
                 Val::Imgs(list) => list.iter().for_each(|i| i.for_each_url(visit)),
                 Val::Discrete(d) if d.name == "list-style-image" => {
@@ -4200,13 +4147,17 @@ impl Engine {
         }
         // Discrete properties transition only with `allow-discrete`.
         let mut discrete: Vec<Prop> = page.anim.transitions.iter().filter(|t| t.node == node && matches!(t.prop, Prop::Discrete(_) | Prop::Custom(_))).map(|t| t.prop.clone()).collect();
-        // (`font-palette` and `background-image` interpolate, the latter by
-        // switching halfway between two images, so they transition without that.)
+        // (`font-palette`, `dynamic-range-limit` and `background-image`
+        // interpolate, the last by switching halfway between two images, so
+        // they transition without that.)
         for t in after.transitions.iter().filter(|t| !t.allow_discrete) {
             let all = t.property.trim().eq_ignore_ascii_case("all");
             let names = |wanted: &[&str]| t.property.split(',').any(|n| wanted.iter().any(|w| n.trim().eq_ignore_ascii_case(w)));
             if all || names(&["font-palette"]) {
                 discrete.push(Prop::Discrete("font-palette"));
+            }
+            if all || names(&["dynamic-range-limit"]) {
+                discrete.push(Prop::Discrete("dynamic-range-limit"));
             }
             if all || names(&["background-image", "background"]) {
                 discrete.push(Prop::Discrete("background-image"));
@@ -6216,6 +6167,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Indent(x, f), Val::Indent(y, g)) => f == g && lerp_lp(x, y, 0.5).is_some(),
         (Val::T(x), Val::T(y)) => lerp_transforms(x, y, 0.5).is_some(),
         (Val::Cp(Some(x), _), Val::Cp(Some(y), _)) => lerp_clip(x, y, 0.5).is_some(),
+        (Val::Bsh(Some(x)), Val::Bsh(Some(y))) => lerp_border_shape(x, y, 0.5).is_some(),
         (Val::Ratio(Some(x), f), Val::Ratio(Some(y), g)) => f == g && ratio_log(*x).is_some() && ratio_log(*y).is_some(),
         (Val::Slice(x, f), Val::Slice(y, g)) => f == g && lerp_slices(x, y, 0.5).is_some(),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, 0.5).is_some(),
@@ -6224,7 +6176,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, 0.5).is_some(),
         (Val::Sizes(x), Val::Sizes(y)) => zip_lists(x, y, |p, q| lerp_bg_size(p, q, 0.5)).is_some(),
         (Val::FontStyle(k, _), Val::FontStyle(l, _)) => *k != 1 && *l != 1,
-        (Val::Discrete(x), Val::Discrete(y)) => matches!(x.name, "font-palette" | "background-image") && x.name == y.name,
+        (Val::Discrete(x), Val::Discrete(y)) => matches!(x.name, "font-palette" | "dynamic-range-limit" | "background-image") && x.name == y.name,
         (Val::Chars(x), Val::Chars(y)) => (0..3).all(|i| (x[i] == rabbithole_style::HYPHENATE_AUTO) == (y[i] == rabbithole_style::HYPHENATE_AUTO)),
         (Val::Fl(x), Val::Fl(y)) => lerp_filters(x, y, 0.5).is_some(),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, 0.5).is_some(),

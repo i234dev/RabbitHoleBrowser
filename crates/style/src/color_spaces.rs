@@ -382,13 +382,13 @@ impl ComputedColor {
         self.0.to_css()
     }
 
-    pub fn parse(c: &[Token]) -> Option<std::rc::Rc<Self>> {
+    pub fn parse(c: &[Token]) -> Option<std::sync::Arc<Self>> {
         let [Token::Function(_), ..] = c else { return None };
         let (spec, abs) = crate::color_model::resolve_tokens(c)?;
         if spec.is_simple_legacy() {
             return None;
         }
-        Some(std::rc::Rc::new(Self(abs)))
+        Some(std::sync::Arc::new(Self(abs)))
     }
 }
 

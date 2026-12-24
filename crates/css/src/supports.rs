@@ -15,7 +15,7 @@ const UNSUPPORTED_PROPERTIES: &[&str] = &[
     "inset-area",
     "-webkit-initial-letter", "math-depth", "math-shift",
     "hanging-punctuation", "-webkit-box-reflect",
-    "dynamic-range-limit", "container-name-x",
+    "container-name-x",
 ];
 
 /// Properties disabled in this implementation use the same feature

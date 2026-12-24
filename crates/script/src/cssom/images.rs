@@ -20,6 +20,13 @@ pub(super) fn image(image: &BackgroundImage) -> String {
     let mut prelude = Vec::new();
     let (kind, stops, repeating, interp) = match image {
         BackgroundImage::None => return "none".into(),
+        BackgroundImage::Set(set) => {
+            let options: Vec<String> = set.options.iter().map(|o| {
+                let mime = o.mime.as_ref().map_or_else(String::new, |m| format!(" type({})", tokens_to_css(&[Token::String(m.clone())])));
+                format!("{} {}dppx{mime}", super::images::image(&o.image), number(o.resolution))
+            }).collect();
+            return format!("image-set({})", options.join(", "));
+        }
         BackgroundImage::Url(url) => return format!("url({})", tokens_to_css(&[Token::String(url.clone())])),
         BackgroundImage::ScaledUrl(url, res) => return format!("image-set(url({}) {}dppx)", tokens_to_css(&[Token::String(url.clone())]), number(*res)),
         BackgroundImage::Fallback(list) => return format!("image({})", list.iter().map(|i| super::images::image(i)).collect::<Vec<_>>().join(", ")),
@@ -165,6 +172,18 @@ pub(super) fn specified_images(tokens: &[Token]) -> Option<String> {
                 }
                 out.push_str(&specified_image_set(c)?)
             }
+            // `image(<color>)`, its color in canonical form.
+            [Token::Function(f), ..] if f.eq_ignore_ascii_case("image") && matches!(c.last(), Some(Token::CloseParen)) => {
+                let args = rabbithole_style::values::components(&c[1..c.len() - 1]);
+                if let [color] = args.as_slice() {
+                    if !out.is_empty() && !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                    out.push_str(&format!("image({})", legacy_color(color)));
+                } else {
+                    out.push_str(&tokens_to_css(c));
+                }
+            }
             [Token::Function(f), ..] if f.eq_ignore_ascii_case("cross-fade") => {
                 if !out.is_empty() && !out.ends_with(' ') {
                     out.push(' ');
@@ -180,6 +199,24 @@ pub(super) fn specified_images(tokens: &[Token]) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// A color written as `#hex`, `rgb()`, `hsl()` or `hwb()` serializes as
+/// `rgb()` / `rgba()` (CSS Color 4 §15); anything else as written, as do
+/// relative colors and missing (`none`) components.
+fn legacy_color(p: &[Token]) -> String {
+    let legacy = match p.first() {
+        Some(Token::Hash(_) | Token::HashUnrestricted(_)) => p.len() == 1,
+        Some(Token::Function(f)) => ["rgb", "rgba", "hsl", "hsla", "hwb"].iter().any(|n| f.eq_ignore_ascii_case(n))
+            && !p.iter().any(|t| matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("none") || w.eq_ignore_ascii_case("from"))),
+        _ => false,
+    };
+    if legacy {
+        if let Some(rabbithole_style::values::ColorValue::Color(c)) = rabbithole_style::values::parse_color_component(p) {
+            return color_css(c);
+        }
+    }
+    tokens_to_css(p)
 }
 
 const SPACES: [&str; 15] = ["srgb", "srgb-linear", "display-p3", "a98-rgb", "prophoto-rgb", "rec2020", "lab", "oklab", "xyz", "xyz-d50", "xyz-d65", "hsl", "hwb", "lch", "oklch"];
@@ -243,6 +280,7 @@ fn specified_gradient(c: &[Token]) -> Option<String> {
     });
     let method = method.map(|m| m.join(" ")).filter(|m| m != if legacy { "srgb" } else { "oklab" });
     let mut spec_text: Vec<String> = spec.iter().map(|p| tokens_to_css(p)).collect();
+    canonical_gradient_line(&name, &mut spec_text);
     // `ellipse` is implied by two sizes.
     if name.contains("radial") && spec_text.first().is_some_and(|s| s == "ellipse") && spec.len() >= 3 && !is_ident(spec[1], "at") && !is_ident(spec[2], "at") {
         spec_text.remove(0);
@@ -255,21 +293,43 @@ fn specified_gradient(c: &[Token]) -> Option<String> {
         head.push_str("in ");
         head.push_str(&m);
     }
-    let stop_component = |p: &&[Token]| {
-        if matches!(*p, [Token::Hash(_) | Token::HashUnrestricted(_)]) {
-            if let Some(rabbithole_style::values::ColorValue::Color(c)) = rabbithole_style::values::parse_color_component(p) {
-                return color_css(c);
-            }
-        }
-        tokens_to_css(p)
-    };
-    let stops: Vec<String> = stops.iter().map(|s| s.iter().map(stop_component).collect::<Vec<_>>().join(" ")).collect();
+    let stops: Vec<String> = stops.iter().map(|s| s.iter().map(|p| legacy_color(p)).collect::<Vec<_>>().join(" ")).collect();
     let mut all = Vec::new();
     if !head.is_empty() {
         all.push(head);
     }
     all.extend(stops);
     Some(format!("{name}({})", all.join(", ")))
+}
+
+/// The direction, shape and position of a gradient as serialized: a
+/// position's keywords in their order, and the defaults left out.
+fn canonical_gradient_line(name: &str, words: &mut Vec<String>) {
+    let vertical = |w: &str| matches!(w, "top" | "bottom" | "y-start" | "y-end");
+    let horizontal = |w: &str| matches!(w, "left" | "right" | "x-start" | "x-end");
+    if let Some(at) = words.iter().position(|w| w == "at") {
+        let end = words[at + 1..].iter().position(|w| w == "from").map_or(words.len(), |i| at + 1 + i);
+        let position = &mut words[at + 1..end];
+        match position {
+            [a, b] if vertical(a) || horizontal(b) => position.swap(0, 1),
+            [a, _, _, _] if vertical(a) => position.rotate_left(2),
+            _ => {}
+        }
+        if position.iter().all(|w| w == "center") {
+            words.drain(at..end);
+        }
+    }
+    if name.contains("linear") {
+        if matches!(words.as_slice(), [to, side] if to == "to" && side == "bottom") {
+            words.clear();
+        }
+    } else if name.contains("radial") {
+        words.retain(|w| w != "farthest-corner");
+        // `ellipse` is the default shape unless one length names a circle.
+        if words.first().is_some_and(|w| w == "ellipse") && words.get(1).is_none_or(|w| w == "at" || w.ends_with("side") || w.ends_with("corner")) {
+            words.remove(0);
+        }
+    }
 }
 
 /// `image-set()` (and `-webkit-image-set()`) in canonical form: each
@@ -289,14 +349,14 @@ fn specified_image_set(c: &[Token]) -> Option<String> {
                 [Token::String(u)] | [Token::Url(u)] if image.is_none() => image = Some(format!("url({})", tokens_to_css(&[Token::String(u.clone())]))),
                 [Token::Function(f), ..] if image.is_none() && f.eq_ignore_ascii_case("url") => image = Some(tokens_to_css(p)),
                 [Token::Function(f), ..] if image.is_none() && f.to_ascii_lowercase().ends_with("gradient") => image = Some(specified_gradient(p)?),
-                [Token::Function(f), ..] if ty.is_none() && f.eq_ignore_ascii_case("type") => {
+                [Token::Function(f), ..] if image.is_some() && ty.is_none() && f.eq_ignore_ascii_case("type") => {
                     let [Token::Function(_), Token::String(t), Token::CloseParen] = p else { return None };
                     ty = Some(format!("type({})", tokens_to_css(&[Token::String(t.clone())])));
                 }
-                [Token::Dimension(v, u)] if res.is_none() && *v >= 0.0 && matches!(u.to_ascii_lowercase().as_str(), "x" | "dppx" | "dpi" | "dpcm") => res = Some(tokens_to_css(p)),
+                [Token::Dimension(v, u)] if image.is_some() && res.is_none() && *v >= 0.0 && matches!(u.to_ascii_lowercase().as_str(), "x" | "dppx" | "dpi" | "dpcm") => res = Some(tokens_to_css(p)),
                 // (A math function of resolution type, as already
                 // simplified: `calc(<n>dppx)`.)
-                [Token::Function(f), ..] if res.is_none() && f.eq_ignore_ascii_case("calc") => {
+                [Token::Function(f), ..] if image.is_some() && res.is_none() && f.eq_ignore_ascii_case("calc") => {
                     let ok = p.iter().any(|t| matches!(t, Token::Dimension(_, u) if matches!(u.to_ascii_lowercase().as_str(), "x" | "dppx" | "dpi" | "dpcm")));
                     if !ok {
                         return None;

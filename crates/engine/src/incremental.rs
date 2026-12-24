@@ -1165,8 +1165,8 @@ impl Engine {
             let mut bg_now: Vec<(String, usize)> = background_images.iter().map(|(k, v)| (k.clone(), img_ptr(v))).collect();
             bg_now.sort();
             // Background images reach layout only as generated `content:
-            // url()` images; any other use (backgrounds, border images) is
-            // painted from the display list.
+            // url()` and `shape-outside` images; any other use (backgrounds,
+            // border images) is painted from the display list.
             let changed: HashSet<&str> = bg_now
                 .iter()
                 .filter(|e| incr.bg_seen.binary_search(e).is_err())
@@ -1661,8 +1661,9 @@ impl Engine {
     }
 }
 
-/// Some content image (of `::before`, `::after`, `::marker` or an element
-/// replaced by `content: <image>`) shows one of the images `urls` names.
+/// Some image layout reads shows one of the images `urls` names: a content
+/// image (of `::before`, `::after`, `::marker` or an element replaced by
+/// `content: <image>`) or a `shape-outside` image.
 fn generated_content_uses(styles: &rabbithole_style::StyledTree, urls: &HashSet<&str>) -> bool {
     if urls.is_empty() {
         return false;
@@ -1684,6 +1685,10 @@ fn generated_content_uses(styles: &rabbithole_style::StyledTree, urls: &HashSet<
 fn style_uses_urls(s: &rabbithole_style::ComputedStyle, urls: &HashSet<&str>) -> bool {
     let mut used = false;
     s.content.for_each_url(&mut |u| used |= urls.contains(u.as_str()));
+    // (A shape image moves the lines around its float.)
+    if let Some(image) = crate::images::shape_image(s) {
+        image.for_each_url(&mut |u| used |= urls.contains(crate::images::mask_key(u).as_str()));
+    }
     if let Some(image) = s.list_style_image.as_deref() {
         image.for_each_url(&mut |u| used |= urls.contains(u.as_str()));
     }

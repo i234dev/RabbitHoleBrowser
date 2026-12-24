@@ -144,6 +144,13 @@ pub fn value_uses_custom_function(value: &[Token]) -> bool {
     if conditional { !unsafe_inputs } else { ident }
 }
 
+/// A `sibling-index()` or `sibling-count()`: there is no element to count
+/// from in an `@font-face` or `@counter-style` descriptor, which makes the
+/// descriptor invalid (CSS Values 5 §8).
+fn counts_the_tree(d: &Declaration) -> bool {
+    d.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")))
+}
+
 /// Does a declaration need `attr()` substituted at computed-value time?
 /// (`content: attr(name)` without type or fallback is left to layout.)
 pub fn declaration_uses_attr(d: &Declaration) -> bool {
@@ -937,7 +944,8 @@ impl<'a> Parser<'a> {
                                 "counter-style" if parent.is_none() => {
                                     let names: Vec<&Token> = prelude.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
                                     if let [Token::Ident(name)] = names.as_slice() {
-                                        let declarations = self.subparser(inner).parse_declarations();
+                                        let mut declarations = self.subparser(inner).parse_declarations();
+                                        declarations.retain(|d| !counts_the_tree(d));
                                         rules.push(Rule::CounterStyle { name: name.clone(), declarations });
                                     }
                                 }
@@ -966,8 +974,9 @@ impl<'a> Parser<'a> {
                                     }
                                 }
                                 "font-face" if parent.is_none() => {
-                                    let mut dp = self.subparser(inner);
-                                    rules.push(Rule::FontFace(dp.parse_declarations()));
+                                    let mut declarations = self.subparser(inner).parse_declarations();
+                                    declarations.retain(|d| !counts_the_tree(d));
+                                    rules.push(Rule::FontFace(declarations));
                                 }
                                 "font-feature-values" if parent.is_none() => {
                                     if let Some(rule) = parse_font_feature_values(&prelude[..], &inner[..]) {
@@ -1430,6 +1439,13 @@ fn parse_import(prelude: &[Token]) -> Option<Rule> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tree_counting_functions_are_invalid_in_descriptors() {
+        let sheet = super::parse_stylesheet("@font-face { font-weight: 300; font-weight: max(0 * sibling-index(), 400); }");
+        let [super::Rule::FontFace(declarations)] = sheet.rules.as_slice() else { panic!("no @font-face rule") };
+        assert_eq!(declarations.len(), 1);
+    }
+
     use super::*;
 
     fn names_and_values(src: &str) -> Vec<(String, String)> {

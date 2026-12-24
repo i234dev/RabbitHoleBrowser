@@ -241,7 +241,7 @@ pub fn parse_gradient(c: &[Token], current: Color, ctx: &LengthContext) -> Optio
                                 while j < first.len() && !values::is_ident(first[j], "in") {
                                     j += 1;
                                 }
-                                position = super::parse_position(&first[i + 1..j], ctx)?;
+                                position = gradient_position(&first[i + 1..j], ctx)?;
                                 i = j;
                                 continue;
                             }
@@ -312,7 +312,7 @@ pub fn parse_gradient(c: &[Token], current: Color, ctx: &LengthContext) -> Optio
                         while j < first.len() && !values::is_ident(first[j], "in") && !values::is_ident(first[j], "from") {
                             j += 1;
                         }
-                        position = super::parse_position(&first[i + 1..j], ctx)?;
+                        position = gradient_position(&first[i + 1..j], ctx)?;
                         i = j;
                     } else {
                         return None;
@@ -324,6 +324,15 @@ pub fn parse_gradient(c: &[Token], current: Color, ctx: &LengthContext) -> Optio
             Some(BackgroundImage::ConicGradient { angle, position, stops, repeating, interp })
         }
     }
+}
+
+/// A gradient's `<position>`: unlike a background's, it has no
+/// three-value form (CSS Images 3 §3.2.1).
+fn gradient_position(comps: &[&[Token]], ctx: &LengthContext) -> Option<(Length, Length)> {
+    if comps.len() == 3 {
+        return None;
+    }
+    super::parse_position(comps, ctx)
 }
 
 /// Bound nested functions *before* recursing, including functions that
@@ -422,13 +431,15 @@ fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Back
                 } else if let [Token::String(s)] = t {
                     list.push(BackgroundImage::Url(ctx.url(s)));
                 } else if let Some(col) = color(t, current).filter(|_| k + 1 == args.len()) {
-                    list.push(solid_image(col));
+                    list.push(BackgroundImage::Solid(col, None));
                 } else {
                     return None;
                 }
             }
             return match list.len() {
                 0 => None,
+                // (A color stays an `image()` in the computed value.)
+                1 if matches!(list[0], BackgroundImage::Solid(..)) => Some(BackgroundImage::Fallback(list)),
                 1 => list.pop(),
                 _ => Some(BackgroundImage::Fallback(list)),
             };
@@ -480,7 +491,7 @@ fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Back
                     } else if image.is_none() {
                         image = Some(match color(t, current) {
                             Some(col) => BackgroundImage::Solid(col, crate::ComputedColor::parse(t)),
-                            None => parse_image_value(t, current, ctx).filter(|i| *i != BackgroundImage::None)?,
+                            None => parse_image_value(t, current, ctx).filter(|i| *i.used() != BackgroundImage::None)?,
                         });
                     } else {
                         return None;
@@ -492,12 +503,6 @@ fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Back
         }
     }
     None
-}
-
-/// A solid color image (no natural size).
-fn solid_image(col: Color) -> BackgroundImage {
-    let stop = GradientStop { color: col, position: None, hint: false, angular: false, wide: None, components: None };
-    BackgroundImage::LinearGradient { direction: GradientDirection::Corner(0, 1), stops: vec![stop.clone(), stop], repeating: false, interp: crate::ColorInterp::default() }
 }
 
 /// Chooses among `image-set()` candidates like browsers do: the smallest
@@ -557,9 +562,11 @@ pub fn valid_image_set_image(c: &[Token]) -> bool {
 /// [`ImageSetPicker`]).
 fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<BackgroundImage> {
     let mut picker = ImageSetPicker::new();
+    let mut options = Vec::new();
     for arg in super::fn_args(c) {
         let mut image = None;
         let mut res = None;
+        let mut mime = None;
         let mut supported = true;
         for t in arg {
             if image.is_none() {
@@ -567,6 +574,8 @@ fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<
                 if image.is_some() {
                     continue;
                 }
+                // (The image comes first.)
+                return None;
             }
             let resolution = |tok: &Token| match tok {
                 Token::Dimension(v, unit) => match unit.to_ascii_lowercase().as_str() {
@@ -594,7 +603,10 @@ fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<
                 res = Some(r);
             } else if super::fn_name(t).as_deref() == Some("type") {
                 match t.get(1) {
-                    Some(Token::String(m)) => supported = rabbithole_gfx::image::supports_mime(m),
+                    Some(Token::String(m)) => {
+                        supported = rabbithole_gfx::image::supports_mime(m);
+                        mime = Some(m.clone());
+                    }
                     _ => return None,
                 }
             } else {
@@ -602,16 +614,18 @@ fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<
             }
         }
         let image = image?;
-        if !supported {
-            continue;
+        let resolution = res.unwrap_or(1.0);
+        options.push(crate::ImageSetOption { image: image.clone(), resolution, mime });
+        if supported {
+            picker.add(resolution, image);
         }
-        picker.add(res.unwrap_or(1.0), image);
     }
-    Some(match picker.choose() {
+    let used = match picker.choose() {
         Some((r, BackgroundImage::Url(u))) if (r - 1.0).abs() > 1e-6 => BackgroundImage::ScaledUrl(u, r),
         Some((_, i)) => i,
         None => BackgroundImage::None,
-    })
+    };
+    Some(BackgroundImage::Set(Box::new(crate::ImageSet { used, options })))
 }
 
 /// `image-set()`: drop candidates whose `type()` we cannot decode, then
@@ -859,7 +873,7 @@ fn parse_layer<'a>(layer: &[&'a [Token]], current: Color, ctx: &ApplyCtx) -> Opt
 }
 
 fn sync_compat(style: &mut ComputedStyle) {
-    style.background_image = style.background_layers.iter().find_map(|l| match &l.image {
+    style.background_image = style.background_layers.iter().find_map(|l| match l.image.used() {
         BackgroundImage::Url(u) | BackgroundImage::ScaledUrl(u, _) => Some(u.clone()),
         _ => None,
     });
@@ -954,6 +968,7 @@ pub(crate) fn copy_spec(to: &mut ComputedStyle, from: &ComputedStyle, prop: &str
         "background-attachment" => spec.attachment = src.attachment,
         "background-origin" => spec.origin = src.origin,
         "background-clip" => spec.clip = src.clip,
+        "background-blend-mode" => spec.blend = src.blend,
         _ => *spec = src,
     }
 }
@@ -1091,6 +1106,33 @@ fn apply_mask_border(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, 
     style.mask_border = if mb == MaskBorder::default() { None } else { Some(Box::new(mb)) };
 }
 
+/// Keep the `mask-origin` / `mask-clip` keywords of `comps` that name a box
+/// [`BoxArea`] does not (see [`BackgroundLayer::mask_clip_box`]).
+fn record_mask_boxes(bg_name: &str, comps: &[&[Token]], layers: &mut [BackgroundLayer]) {
+    let lists = values::split_commas(comps);
+    if lists.is_empty() {
+        return;
+    }
+    let code = |word: &str| crate::computed::MASK_BOXES.iter().position(|b| *b == word).map_or(0, |i| i as u8 + 1);
+    for (i, layer) in layers.iter_mut().enumerate() {
+        let words: Vec<String> = lists[i % lists.len()]
+            .iter()
+            .filter_map(|c| values::ident(c))
+            .filter(|w| parse_box(&[Token::Ident(w.clone())]).is_some() || code(w) != 0)
+            .collect();
+        match bg_name {
+            "background-origin" => layer.mask_origin_box = words.first().map_or(0, |w| code(w)),
+            "background-clip" => layer.mask_clip_box = words.first().map_or(0, |w| code(w)),
+            _ => {
+                let no_clip = words.iter().any(|w| w == "no-clip");
+                let boxes: Vec<&String> = words.iter().filter(|w| *w != "no-clip").collect();
+                layer.mask_origin_box = boxes.first().map_or(0, |w| code(w));
+                layer.mask_clip_box = if no_clip { code("no-clip") } else { boxes.get(1).or(boxes.first()).map_or(0, |w| code(w)) };
+            }
+        }
+    }
+}
+
 fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
     if name.starts_with("mask-border") {
         if matches!(name, "mask-border" | "mask-border-source" | "mask-border-slice" | "mask-border-width" | "mask-border-outset" | "mask-border-repeat" | "mask-border-mode") {
@@ -1138,6 +1180,20 @@ fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &A
     if kept.is_empty() {
         return true;
     }
+    // The boxes only masks name render as the CSS box they stand for on a
+    // CSS layout box (CSS Masking 1 §4.6); the keyword is kept beside it.
+    let border = [Token::Ident("border-box".to_string())];
+    let content = [Token::Ident("content-box".to_string())];
+    let boxed = matches!(bg_name, "background" | "background-origin" | "background-clip");
+    let kept: Vec<&[Token]> = kept
+        .into_iter()
+        .map(|c| match values::ident(c).as_deref() {
+            Some("fill-box") if boxed => &content[..],
+            Some("stroke-box" | "view-box") if boxed => &border[..],
+            Some("no-clip") if bg_name == "background-clip" => &border[..],
+            _ => c,
+        })
+        .collect();
     let had = style.mask_layers.len();
     if bg_name == "background" {
         // The mask shorthand also resets mask-border.
@@ -1186,6 +1242,9 @@ fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &A
                 l.origin = BoxArea::BorderBox;
             }
         }
+    }
+    if boxed {
+        record_mask_boxes(bg_name, comps, &mut style.mask_layers);
     }
     if style.mask_layers.iter().any(|l| !matches!(l.image, BackgroundImage::None)) {
         style.creates_stacking_context = true;
@@ -1540,6 +1599,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                     size: Some(out.iter().map(|l| l.size).collect()),
                     pos_x: Some(out.iter().map(|l| l.position.0).collect()),
                     pos_y: Some(out.iter().map(|l| l.position.1).collect()),
+                    blend: None,
                 }))
             } else if out.iter().any(|l| !matches!(l.image, BackgroundImage::None)) {
                 // (The single layer holds the values.)
@@ -1548,6 +1608,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 // A color-only background has no layer: keep what differs from the initial values.
                 let (l, d) = (&out[0], BackgroundLayer::default());
                 let spec = BackgroundSpec {
+                    blend: None,
                     attachment: ((l.fixed, l.local) != (d.fixed, d.local)).then(|| vec![(l.fixed, l.local)]),
                     clip: ((l.clip, l.clip_text, l.clip_border_area) != (d.clip, d.clip_text, d.clip_border_area))
                         .then(|| vec![(l.clip, l.clip_text, l.clip_border_area)]),
@@ -1560,8 +1621,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 (!spec.is_empty()).then(|| Box::new(spec))
             };
             // Layers without an image are not kept (but a color-only
-            // `background: red` still resets the layers).
-            out.retain(|l| !matches!(l.image, BackgroundImage::None));
+            // `background: red` still resets the layers), unless they mask
+            // the color (`background: red text`).
+            out.retain(|l| !matches!(l.image, BackgroundImage::None) || l.clip_text || l.clip_border_area);
             style.background_layers = out;
             style.background_color = final_color.map_or(Color::TRANSPARENT, |(c, _)| c);
             style.background_color_components = final_color.and_then(|(_, t)| style.resolve_color_components(t));
@@ -1688,7 +1750,26 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 });
             }
         }
-        "background-blend-mode" | "background-position-inline" | "background-position-block" => {}
+        "background-blend-mode" => {
+            let modes: Option<Vec<u8>> = values::split_commas(comps)
+                .iter()
+                .map(|l| match l.as_slice() {
+                    [c] => values::ident(c).and_then(|k| rabbithole_gfx::blend_mode_index(&k)).filter(|m| *m < 16),
+                    _ => None,
+                })
+                .collect();
+            if let Some(modes) = modes.filter(|m| !m.is_empty()) {
+                if modes.iter().any(|m| *m != 0) {
+                    spec_mut(style).blend = Some(modes);
+                } else if let Some(spec) = style.background_spec.as_mut() {
+                    spec.blend = None;
+                    if spec.is_empty() {
+                        style.background_spec = None;
+                    }
+                }
+            }
+        }
+        "background-position-inline" | "background-position-block" => {}
         _ => return false,
     }
     true

@@ -586,7 +586,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 Some("medium") => Some(3.0 * ctx.zoom),
                 Some("thick") => Some(5.0 * ctx.zoom),
                 Some(_) => None,
-                None => super::px(c0, ctx),
+                None if values::negative_literal(c0) => None,
+                // (A calculation is clamped to the range instead.)
+                None => super::px(c0, ctx).map(|w| w.max(0.0)),
             };
             if let Some(w) = w {
                 style.outline_width = snap_outline_width(w);
@@ -665,8 +667,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 [Token::Number(n, _)] if webkit => Some(*n as f32),
                 _ => None,
             }), comps.len()) {
-                if d >= 0.0 {
-                    style.transform3d_mut().perspective = Some(d);
+                // (A calculation is clamped to the range instead.)
+                if !values::negative_literal(c0) {
+                    style.transform3d_mut().perspective = Some(d.max(0.0));
                 }
             }
         }
@@ -776,11 +779,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "clip-path" | "-webkit-clip-path" => super::clip_path::apply(comps, style, ctx),
         "border-shape" => {
-            // A single shape (the two-shape form is not supported).
-            match super::clip_path::parse_shape_value(comps, ctx, ShapeBox::HalfBorder) {
-                Some(None) => style.border_shape = None,
-                Some(Some(cp @ ClipPath::Shape(..))) => style.border_shape = Some(std::sync::Arc::new(cp)),
-                _ => {}
+            if let Some(v) = super::clip_path::parse_border_shape(comps, ctx) {
+                style.border_shape = v.map(std::sync::Arc::new);
             }
         }
         "corner-shape" => {
@@ -815,12 +815,22 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "shape-outside" => {
+            // `<image>`: a url or a gradient.
+            if let [c] = comps {
+                if !values::is_ident(c, "none") {
+                    if let Some(image) = super::background::parse_image(c, style.color, ctx) {
+                        style.shape_outside_position_explicit = false;
+                        style.shape_outside = Some(std::sync::Arc::new(ClipPath::Image(image)));
+                        return true;
+                    }
+                }
+            }
             if let Some(value) = super::clip_path::parse_shape_value(comps, ctx, ShapeBox::Margin) {
                 let valid_box = |which: &ShapeBox| matches!(which, ShapeBox::Margin | ShapeBox::Border | ShapeBox::Padding | ShapeBox::Content);
                 if match &value {
                     None => true,
                     Some(ClipPath::Shape(_, which) | ClipPath::Box(which)) => valid_box(which),
-                    Some(ClipPath::Url(_)) => false,
+                    Some(ClipPath::Url(_) | ClipPath::Image(_)) => false,
                 } {
                     style.shape_outside_position_explicit = comps.iter().any(|component| component.iter().any(|t| matches!(t, Token::Ident(name) if name.eq_ignore_ascii_case("at"))));
                     style.shape_outside = value.map(std::sync::Arc::new);
@@ -830,8 +840,13 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "shape-margin" => {
             if let [value] = comps {
                 if let Some(length) = super::len_no_auto(value, ctx) {
-                    if !matches!(length, Length::Px(v) | Length::Percent(v) if v < 0.0) {
-                        style.shape_margin = length;
+                    // (A calculation is clamped to the range instead.)
+                    if !values::negative_literal(value) {
+                        style.shape_margin = match length {
+                            Length::Px(v) if v < 0.0 => Length::ZERO,
+                            Length::Percent(v) if v < 0.0 => Length::Percent(0.0),
+                            l => l,
+                        };
                     }
                 }
             }
