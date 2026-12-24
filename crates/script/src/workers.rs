@@ -388,31 +388,48 @@ fn utf8_decode(body: &[u8]) -> String {
     String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body)).into_owned()
 }
 
-/// `N.loadScriptSync(url)` -> `[source, finalUrl]` or null (importScripts).
-/// A network error, an error status and a response whose MIME type is not
-/// a JavaScript MIME type (data: and blob: URLs included) are failures.
-fn load_script_sync(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let url = arg_str(realm, args, 0)?;
-    match crate::fetch::do_fetch_cached(&url, "GET", &[], &[], crate::service_worker::import_cache_mode(), Some(Destination::Script)) {
-        // A service worker's imports must carry a JavaScript MIME type; other workers also accept none.
-        Ok(r) if r.status < 400 && (if crate::service_worker::is_worker(&state().borrow().service_worker) { crate::node::is_js_mime(&r.content_type) } else { r.content_type.is_empty() || crate::node::is_js_mime(&r.content_type) }) => {
-            let source = utf8_decode(&r.body);
-            crate::service_worker::record_import(&url, &source);
-            let final_url = Value::str(&r.url.to_string());
-            Ok(realm.new_array_value(vec![Value::str(&source), final_url]))
+/// `N.importScripts(...urls)`: fetch every script, then run them in order.
+/// Returns the index of the one that failed, or undefined; an exception of a
+/// script that is not muted is thrown on. The text of a script never becomes
+/// a value of the realm: it may be another origin's.
+fn import_scripts(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let mut scripts = Vec::with_capacity(args.len());
+    for i in 0..args.len() {
+        let url = arg_str(realm, args, i)?;
+        match load_imported_script(realm, &url) {
+            Some((source, muted)) => scripts.push((url, source, muted)),
+            None => return Ok(Value::Number(i as f64)),
         }
-        _ => Ok(Value::Null),
     }
+    // Imported classic worker scripts run as Scripts, not indirect evals:
+    // even a strict script declares its top-level bindings in the worker's
+    // global environment, shared with its other imported scripts.
+    for (i, (url, source, muted)) in scripts.into_iter().enumerate() {
+        match realm.run_loaded_script(&source, &url, false, muted) {
+            Ok(_) => {}
+            Err(_) if muted => return Ok(Value::Number(i as f64)),
+            Err((_, e)) => return Err(e),
+        }
+    }
+    Ok(Value::Undefined)
 }
 
-/// Imported classic worker scripts run as Scripts, not indirect evals:
-/// even a strict script declares its top-level bindings in the worker's
-/// global environment, shared with its other imported scripts.
-fn eval_imported_script(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let source = arg_str(realm, args, 0)?;
-    let url = arg_str(realm, args, 1)?;
-    realm.exec(&source, &url)?;
-    Ok(Value::Undefined)
+/// The text of the script at `url` and whether its errors are muted, which
+/// they are when it went through another origin. A network error, an error
+/// status and a response whose MIME type is not a JavaScript MIME type
+/// (data: and blob: URLs included) are failures.
+fn load_imported_script(realm: &mut Realm, url: &str) -> Option<(String, bool)> {
+    let service_worker = crate::service_worker::is_worker(&state().borrow().service_worker);
+    let r = crate::fetch::fetch_imported_script(realm, url, crate::service_worker::import_cache_mode()).ok()?;
+    // A service worker's imports and those of another origin must carry a
+    // JavaScript MIME type; other workers also accept none.
+    let typed = crate::node::is_js_mime(&r.content_type) || (r.content_type.is_empty() && !service_worker && !r.opaque);
+    if r.status >= 400 || !typed {
+        return None;
+    }
+    let source = utf8_decode(&r.body);
+    crate::service_worker::record_import(url, &source);
+    Some((source, r.opaque))
 }
 
 pub(crate) fn install_natives(realm: &mut Realm, n: rabbithole_js::ObjectId) {
@@ -422,8 +439,7 @@ pub(crate) fn install_natives(realm: &mut Realm, n: rabbithole_js::ObjectId) {
     realm.define_method(n, "workerTerminate", 1, worker_terminate);
     realm.define_method(n, "workerPost", 1, worker_post);
     realm.define_method(n, "workerClose", 0, worker_close);
-    realm.define_method(n, "loadScriptSync", 1, load_script_sync);
-    realm.define_method(n, "workerEvalScript", 2, eval_imported_script);
+    realm.define_method(n, "importScripts", 0, import_scripts);
     realm.define_method(n, "workerInfo", 0, worker_info);
 }
 
