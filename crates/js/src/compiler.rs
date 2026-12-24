@@ -402,6 +402,9 @@ pub struct Compiler {
     eager_root: *const Function,
     /// Defer compiling nested functions until their first call.
     lazy: bool,
+    /// Compile the functions of the script's top level that were parsed in
+    /// full right away (see [`compile_builtin_program`]).
+    eager_top: bool,
     /// (in_function, in_method, in_derived_ctor, in_field_init) of the
     /// innermost non-arrow function enclosing the code being compiled
     /// from outside it (eval code, a lazily compiled nested function).
@@ -549,6 +552,7 @@ pub fn compile_lazy(code: &FunctionCode) -> CResult<Rc<FunctionCode>> {
         outer: lz.env.clone(),
         eager_root: Rc::as_ptr(&func),
         lazy: true,
+        eager_top: false,
         outer_ctx: lz.outer_ctx,
     };
     // A transparent parent: no bindings of its own, not a scope at run
@@ -583,6 +587,18 @@ pub fn compile_program(program: &Program, filename: &str, source: &str) -> CResu
 /// Compile a script; without `completion` its completion value (the
 /// result of `eval`) is not tracked and the script evaluates to undefined.
 pub fn compile_program_with(program: &Program, filename: &str, source: &str, completion: bool) -> CResult<Rc<FunctionCode>> {
+    compile_program_as(program, filename, source, completion, false)
+}
+
+/// Compile a script built into the program. Such a script is one function
+/// around the whole file that is called once, right away: it is compiled
+/// from the tree at hand instead of being deferred, which would drop that
+/// tree and parse the file a second time.
+pub(crate) fn compile_builtin_program(program: &Program, filename: &str, source: &str) -> CResult<Rc<FunctionCode>> {
+    compile_program_as(program, filename, source, true, true)
+}
+
+fn compile_program_as(program: &Program, filename: &str, source: &str, completion: bool, eager_top: bool) -> CResult<Rc<FunctionCode>> {
     let mut c = Compiler {
         empty_tables: Default::default(),
         completion,
@@ -598,6 +614,7 @@ pub fn compile_program_with(program: &Program, filename: &str, source: &str, com
         outer: None,
         eager_root: std::ptr::null(),
         lazy: lazy_enabled(),
+        eager_top,
         outer_ctx: Default::default(),
     };
     let code = c.compile_script(program)?;
@@ -613,7 +630,7 @@ pub(crate) fn compile_console(program: &Program, source: &str, asynchronous: boo
         completion: true, fns: Vec::new(), filename: Rc::from("console"),
         source: crate::srcshare::share(source), pending_tweak: None, chain_stack: Vec::new(), loose_chain_exits: Vec::new(),
         module: None, captures: crate::captures::analyze_program(&program.body), internal_error: None,
-        outer: None, eager_root: std::ptr::null(), lazy: lazy_enabled(), outer_ctx: Default::default() };
+        outer: None, eager_root: std::ptr::null(), lazy: lazy_enabled(), eager_top: false, outer_ctx: Default::default() };
     let mut outer = FnState::new("", CodeFlags { is_script: true, ..Default::default() }, true, c.filename.clone());
     outer.scopes[0].materialized = false;
     c.fns.push(outer);
@@ -663,6 +680,7 @@ pub fn compile_eval(program: &Program, site: &EvalSite, source: &str) -> CResult
         outer: site.env.clone(),
         eager_root: std::ptr::null(),
         lazy: lazy_enabled(),
+        eager_top: false,
         outer_ctx: (site.in_function, site.in_method, site.in_derived_ctor, site.in_field_init),
     };
     // A transparent parent (no bindings, no runtime scope).
@@ -708,6 +726,7 @@ pub fn compile_module(program: &Program, filename: &str, source: &str, module_id
         outer: None,
         eager_root: std::ptr::null(),
         lazy: lazy_enabled(),
+        eager_top: false,
         outer_ctx: Default::default(),
     };
     let m = c.compile_module_program(program)?;
@@ -1006,7 +1025,8 @@ impl Compiler {
     /// Compile a function expression / declaration node, or defer it until
     /// its first call (lazy compilation).
     fn compile_function_rc(&mut self, f: &Rc<Function>, name: Option<&str>) -> CResult<u32> {
-        if !self.lazy || self.pending_tweak.is_some() || std::ptr::eq(Rc::as_ptr(f), self.eager_root) || self.in_with() {
+        let called_at_once = self.eager_top && self.fns.len() == 1 && matches!(f.body, FunctionBody::Block(_));
+        if !self.lazy || called_at_once || self.pending_tweak.is_some() || std::ptr::eq(Rc::as_ptr(f), self.eager_root) || self.in_with() {
             return self.compile_function(f, name);
         }
         let fname = f.name.as_deref().or(name).unwrap_or("").to_string();
