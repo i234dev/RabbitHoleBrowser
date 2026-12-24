@@ -1208,7 +1208,7 @@ impl HostEnv for EngineEnv<'_> {
         }
         let origin = crate::frames::serialize_origin(&crate::frames::page_origin(page));
         let cors = crate::link_cors(&url, doc.attr(node, "crossorigin"));
-        let key = crate::css_key(&url, cors, &origin);
+        let key = crate::page_css_key(page, &url, cors);
         let held = || page.script.linked_sheets.get(&node).filter(|(k, _)| *k == key).map(|(_, sheet)| sheet.clone());
         let Some(sheet) = caches.lock().unwrap().css.get(&key).cloned().or_else(held) else { return LinkedSheet::NotLoaded };
         // A failed load leaves a sheet without rules, opaque unless the link
@@ -1253,7 +1253,7 @@ impl HostEnv for EngineEnv<'_> {
         if !load_stylesheets {
             return LinkedSheet::Text("".into());
         }
-        let sheet = caches.lock().unwrap().css.get(&crate::css_key(&url, None, "")).cloned();
+        let sheet = caches.lock().unwrap().css.get(&crate::page_css_key(page, &url, None)).cloned();
         match sheet {
             None => LinkedSheet::NotLoaded,
             Some(sheet) if sheet.failed => LinkedSheet::Text("".into()),
@@ -3563,7 +3563,7 @@ impl Engine {
                 let Some(href) = el.attr("href").map(str::trim).filter(|h| !h.is_empty()) else { continue };
                 let Some(url) = page.base_url.join(href) else { continue };
                 let cors = sheet.then(|| crate::link_cors(&url, el.attr("crossorigin"))).flatten();
-                let key = crate::css_key(&url, cors, &crate::frames::serialize_origin(&crate::frames::page_origin(page)));
+                let key = crate::page_css_key(page, &url, cors);
                 if page.script.link_loads.get(&n) == Some(&key) {
                     continue;
                 }

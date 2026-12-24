@@ -275,6 +275,12 @@ pub(crate) fn css_key(url: &Url, cors: Option<bool>, origin: &str) -> String {
     }
 }
 
+/// [`css_key`] for a stylesheet request of `page`: what script and the events
+/// of a page look up has to carry the name its loader stored it under.
+pub(crate) fn page_css_key(page: &Page, url: &Url, cors: Option<bool>) -> String {
+    css_key(url, cors, &frames::serialize_origin(&frames::page_origin(page)))
+}
+
 /// Images fetched this recently are not evicted (callers are about to use them).
 const IMAGE_EVICT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
