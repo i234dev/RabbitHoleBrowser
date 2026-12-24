@@ -241,7 +241,7 @@ pub fn parse_gradient(c: &[Token], current: Color, ctx: &LengthContext) -> Optio
                                 while j < first.len() && !values::is_ident(first[j], "in") {
                                     j += 1;
                                 }
-                                position = super::parse_position(&first[i + 1..j], ctx)?;
+                                position = gradient_position(&first[i + 1..j], ctx)?;
                                 i = j;
                                 continue;
                             }
@@ -312,7 +312,7 @@ pub fn parse_gradient(c: &[Token], current: Color, ctx: &LengthContext) -> Optio
                         while j < first.len() && !values::is_ident(first[j], "in") && !values::is_ident(first[j], "from") {
                             j += 1;
                         }
-                        position = super::parse_position(&first[i + 1..j], ctx)?;
+                        position = gradient_position(&first[i + 1..j], ctx)?;
                         i = j;
                     } else {
                         return None;
@@ -324,6 +324,15 @@ pub fn parse_gradient(c: &[Token], current: Color, ctx: &LengthContext) -> Optio
             Some(BackgroundImage::ConicGradient { angle, position, stops, repeating, interp })
         }
     }
+}
+
+/// A gradient's `<position>`: unlike a background's, it has no
+/// three-value form (CSS Images 3 §3.2.1).
+fn gradient_position(comps: &[&[Token]], ctx: &LengthContext) -> Option<(Length, Length)> {
+    if comps.len() == 3 {
+        return None;
+    }
+    super::parse_position(comps, ctx)
 }
 
 /// Bound nested functions *before* recursing, including functions that
@@ -954,6 +963,7 @@ pub(crate) fn copy_spec(to: &mut ComputedStyle, from: &ComputedStyle, prop: &str
         "background-attachment" => spec.attachment = src.attachment,
         "background-origin" => spec.origin = src.origin,
         "background-clip" => spec.clip = src.clip,
+        "background-blend-mode" => spec.blend = src.blend,
         _ => *spec = src,
     }
 }
@@ -1091,6 +1101,33 @@ fn apply_mask_border(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, 
     style.mask_border = if mb == MaskBorder::default() { None } else { Some(Box::new(mb)) };
 }
 
+/// Keep the `mask-origin` / `mask-clip` keywords of `comps` that name a box
+/// [`BoxArea`] does not (see [`BackgroundLayer::mask_clip_box`]).
+fn record_mask_boxes(bg_name: &str, comps: &[&[Token]], layers: &mut [BackgroundLayer]) {
+    let lists = values::split_commas(comps);
+    if lists.is_empty() {
+        return;
+    }
+    let code = |word: &str| crate::computed::MASK_BOXES.iter().position(|b| *b == word).map_or(0, |i| i as u8 + 1);
+    for (i, layer) in layers.iter_mut().enumerate() {
+        let words: Vec<String> = lists[i % lists.len()]
+            .iter()
+            .filter_map(|c| values::ident(c))
+            .filter(|w| parse_box(&[Token::Ident(w.clone())]).is_some() || code(w) != 0)
+            .collect();
+        match bg_name {
+            "background-origin" => layer.mask_origin_box = words.first().map_or(0, |w| code(w)),
+            "background-clip" => layer.mask_clip_box = words.first().map_or(0, |w| code(w)),
+            _ => {
+                let no_clip = words.iter().any(|w| w == "no-clip");
+                let boxes: Vec<&String> = words.iter().filter(|w| *w != "no-clip").collect();
+                layer.mask_origin_box = boxes.first().map_or(0, |w| code(w));
+                layer.mask_clip_box = if no_clip { code("no-clip") } else { boxes.get(1).or(boxes.first()).map_or(0, |w| code(w)) };
+            }
+        }
+    }
+}
+
 fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
     if name.starts_with("mask-border") {
         if matches!(name, "mask-border" | "mask-border-source" | "mask-border-slice" | "mask-border-width" | "mask-border-outset" | "mask-border-repeat" | "mask-border-mode") {
@@ -1138,6 +1175,20 @@ fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &A
     if kept.is_empty() {
         return true;
     }
+    // The boxes only masks name render as the CSS box they stand for on a
+    // CSS layout box (CSS Masking 1 §4.6); the keyword is kept beside it.
+    let border = [Token::Ident("border-box".to_string())];
+    let content = [Token::Ident("content-box".to_string())];
+    let boxed = matches!(bg_name, "background" | "background-origin" | "background-clip");
+    let kept: Vec<&[Token]> = kept
+        .into_iter()
+        .map(|c| match values::ident(c).as_deref() {
+            Some("fill-box") if boxed => &content[..],
+            Some("stroke-box" | "view-box") if boxed => &border[..],
+            Some("no-clip") if bg_name == "background-clip" => &border[..],
+            _ => c,
+        })
+        .collect();
     let had = style.mask_layers.len();
     if bg_name == "background" {
         // The mask shorthand also resets mask-border.
@@ -1186,6 +1237,9 @@ fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &A
                 l.origin = BoxArea::BorderBox;
             }
         }
+    }
+    if boxed {
+        record_mask_boxes(bg_name, comps, &mut style.mask_layers);
     }
     if style.mask_layers.iter().any(|l| !matches!(l.image, BackgroundImage::None)) {
         style.creates_stacking_context = true;
@@ -1540,6 +1594,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                     size: Some(out.iter().map(|l| l.size).collect()),
                     pos_x: Some(out.iter().map(|l| l.position.0).collect()),
                     pos_y: Some(out.iter().map(|l| l.position.1).collect()),
+                    blend: None,
                 }))
             } else if out.iter().any(|l| !matches!(l.image, BackgroundImage::None)) {
                 // (The single layer holds the values.)
@@ -1548,6 +1603,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 // A color-only background has no layer: keep what differs from the initial values.
                 let (l, d) = (&out[0], BackgroundLayer::default());
                 let spec = BackgroundSpec {
+                    blend: None,
                     attachment: ((l.fixed, l.local) != (d.fixed, d.local)).then(|| vec![(l.fixed, l.local)]),
                     clip: ((l.clip, l.clip_text, l.clip_border_area) != (d.clip, d.clip_text, d.clip_border_area))
                         .then(|| vec![(l.clip, l.clip_text, l.clip_border_area)]),
@@ -1688,7 +1744,26 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 });
             }
         }
-        "background-blend-mode" | "background-position-inline" | "background-position-block" => {}
+        "background-blend-mode" => {
+            let modes: Option<Vec<u8>> = values::split_commas(comps)
+                .iter()
+                .map(|l| match l.as_slice() {
+                    [c] => values::ident(c).and_then(|k| rabbithole_gfx::blend_mode_index(&k)).filter(|m| *m < 16),
+                    _ => None,
+                })
+                .collect();
+            if let Some(modes) = modes.filter(|m| !m.is_empty()) {
+                if modes.iter().any(|m| *m != 0) {
+                    spec_mut(style).blend = Some(modes);
+                } else if let Some(spec) = style.background_spec.as_mut() {
+                    spec.blend = None;
+                    if spec.is_empty() {
+                        style.background_spec = None;
+                    }
+                }
+            }
+        }
+        "background-position-inline" | "background-position-block" => {}
         _ => return false,
     }
     true

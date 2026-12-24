@@ -243,6 +243,7 @@ fn specified_gradient(c: &[Token]) -> Option<String> {
     });
     let method = method.map(|m| m.join(" ")).filter(|m| m != if legacy { "srgb" } else { "oklab" });
     let mut spec_text: Vec<String> = spec.iter().map(|p| tokens_to_css(p)).collect();
+    canonical_gradient_line(&name, &mut spec_text);
     // `ellipse` is implied by two sizes.
     if name.contains("radial") && spec_text.first().is_some_and(|s| s == "ellipse") && spec.len() >= 3 && !is_ident(spec[1], "at") && !is_ident(spec[2], "at") {
         spec_text.remove(0);
@@ -270,6 +271,36 @@ fn specified_gradient(c: &[Token]) -> Option<String> {
     }
     all.extend(stops);
     Some(format!("{name}({})", all.join(", ")))
+}
+
+/// The direction, shape and position of a gradient as serialized: a
+/// position's keywords in their order, and the defaults left out.
+fn canonical_gradient_line(name: &str, words: &mut Vec<String>) {
+    let vertical = |w: &str| matches!(w, "top" | "bottom" | "y-start" | "y-end");
+    let horizontal = |w: &str| matches!(w, "left" | "right" | "x-start" | "x-end");
+    if let Some(at) = words.iter().position(|w| w == "at") {
+        let end = words[at + 1..].iter().position(|w| w == "from").map_or(words.len(), |i| at + 1 + i);
+        let position = &mut words[at + 1..end];
+        match position {
+            [a, b] if vertical(a) || horizontal(b) => position.swap(0, 1),
+            [a, _, _, _] if vertical(a) => position.rotate_left(2),
+            _ => {}
+        }
+        if position.iter().all(|w| w == "center") {
+            words.drain(at..end);
+        }
+    }
+    if name.contains("linear") {
+        if matches!(words.as_slice(), [to, side] if to == "to" && side == "bottom") {
+            words.clear();
+        }
+    } else if name.contains("radial") {
+        words.retain(|w| w != "farthest-corner");
+        // `ellipse` is the default shape unless one length names a circle.
+        if words.first().is_some_and(|w| w == "ellipse") && words.get(1).is_none_or(|w| w == "at" || w.ends_with("side") || w.ends_with("corner")) {
+            words.remove(0);
+        }
+    }
 }
 
 /// `image-set()` (and `-webkit-image-set()`) in canonical form: each

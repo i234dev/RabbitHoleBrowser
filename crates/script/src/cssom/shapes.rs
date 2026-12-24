@@ -9,6 +9,10 @@ use rabbithole_style::values::{components, ident};
 fn length(l: &Length) -> String {
     match l {
         Length::Px(v) => super::precise_px(*v),
+        Length::Calc(v, p) if *v != 0.0 && *p != 0.0 => {
+            let px = super::precise_px(v.abs());
+            format!("calc({p}% {} {px})", if *v < 0.0 { '-' } else { '+' })
+        }
         other => position_css(other),
     }
 }
@@ -24,6 +28,7 @@ fn corner_values(x: &[String], y: &[String]) -> String {
 fn arg(c: &[Token]) -> String {
     match c {
         [Token::Number(n, _)] if *n == 0.0 => "0px".into(),
+        [Token::Ident(word)] => word.to_ascii_lowercase(),
         [Token::Function(_), ..] => match rabbithole_style::specified_math::specified("shape-margin", c, &tokens_to_css) {
             Some(Some(v)) => v,
             _ => tokens_to_css(c),
@@ -76,7 +81,7 @@ pub(super) fn specified(tokens: &[Token], default_box: &str) -> String {
             "inset" => {
                 let round = args.iter().position(|v| ident(v).as_deref() == Some("round"));
                 let mut out = quad(&args[..round.unwrap_or(args.len())].iter().map(|v| arg(v)).collect::<Vec<_>>());
-                if let Some(i) = round {
+                if let Some(i) = round.filter(|i| !zero_radii(&args[*i + 1..])) {
                     let radii = &args[i+1..];
                     let cut = radii.iter().position(|v| matches!(*v, [Token::Delim('/')]));
                     let x: Vec<_> = radii[..cut.unwrap_or(radii.len())].iter().map(|v| arg(v)).collect();
@@ -86,13 +91,30 @@ pub(super) fn specified(tokens: &[Token], default_box: &str) -> String {
                 }
                 out
             }
-            "rect" | "xywh" => args.iter().map(|a| arg(a)).collect::<Vec<_>>().join(" "),
+            "rect" | "xywh" => {
+                // Square corners (`round 0`) are the default.
+                let round = args.iter().position(|v| ident(v).as_deref() == Some("round"));
+                let end = round.filter(|i| zero_radii(&args[*i + 1..])).unwrap_or(args.len());
+                args[..end].iter().map(|a| arg(a)).collect::<Vec<_>>().join(" ")
+            }
             "shape" => shape_arguments(&args),
             "polygon" => {
                 let mut groups = rabbithole_style::values::split_commas(&args);
-                // `nonzero` is the default fill rule.
-                if matches!(groups.first().map(Vec::as_slice), Some([r]) if ident(r).as_deref() == Some("nonzero")) {
-                    groups.remove(0);
+                // `nonzero` is the default fill rule and `round 0` the
+                // default rounding.
+                let points = |g: &[&[Token]]| g.len() == 2 && g.iter().all(|c| ident(c).is_none());
+                if let Some(first) = groups.first_mut().filter(|g| !points(g)) {
+                    if first.first().is_some_and(|c| ident(c).as_deref() == Some("nonzero")) {
+                        first.remove(0);
+                    }
+                    if let [word, radius] = first.as_slice() {
+                        if ident(word).as_deref() == Some("round") && zero_radii(&[radius]) {
+                            first.clear();
+                        }
+                    }
+                    if first.is_empty() {
+                        groups.remove(0);
+                    }
                 }
                 groups.iter().map(|g| g.iter().map(|a| arg(a)).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(", ")
             }
@@ -139,10 +161,20 @@ pub(super) fn specified(tokens: &[Token], default_box: &str) -> String {
                 out.join(" ")
             }
             "path" => {
-                // One path string: its data in the canonical form.
-                if let [[Token::String(text)]] = args.as_slice() {
+                // One path string (after an optional fill rule, `nonzero`
+                // by default): its data in the canonical form.
+                let parts = match args.as_slice() {
+                    [[Token::String(text)]] => Some(("", text)),
+                    [rule, [Token::Comma], [Token::String(text)]] => match ident(rule).as_deref() {
+                        Some("nonzero") => Some(("", text)),
+                        Some("evenodd") => Some(("evenodd, ", text)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((rule, text)) = parts {
                     if let Some(data) = normalize_path_data(text) {
-                        value = Some(format!("path(\"{data}\")"));
+                        value = Some(format!("path({rule}\"{data}\")"));
                         continue;
                     }
                 }
@@ -188,26 +220,90 @@ pub(super) fn border_computed(value: Option<&rabbithole_style::BorderShape>) -> 
     }
 }
 
-/// `shape()` arguments in canonical form: single spaces, without the
-/// defaults (`nonzero`, an arc's `ccw`, `small` and `rotate 0deg`).
+/// Whether every corner radius of a `round` argument list is zero.
+fn zero_radii(radii: &[&[Token]]) -> bool {
+    !radii.is_empty() && radii.iter().all(|r| match r {
+        [Token::Number(n, _)] => *n == 0.0,
+        [Token::Dimension(n, _)] => *n == 0.0,
+        [Token::Percentage(n)] => *n == 0.0,
+        [Token::Delim('/')] => true,
+        _ => false,
+    })
+}
+
+/// A `<position>` written with keywords takes its canonical order; other
+/// coordinate pairs keep theirs.
+fn shape_position(parts: &[&[Token]]) -> String {
+    if !parts.is_empty() && parts.iter().any(|p| ident(p).is_some()) {
+        let lower: Vec<Vec<Token>> = parts.iter().map(|p| match p {
+            [Token::Ident(word)] => vec![Token::Ident(word.to_ascii_lowercase())],
+            other => other.to_vec(),
+        }).collect();
+        specified_position(&lower.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    } else {
+        parts.iter().map(|p| arg(p)).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// A `shape()` control point: a position or an offset, then what it is
+/// relative to (left out when it is the default of the command).
+fn shape_control(parts: &[&[Token]], by: bool) -> String {
+    let at = parts.iter().position(|c| ident(c).as_deref() == Some("from"));
+    let point = &parts[..at.unwrap_or(parts.len())];
+    let mut out = if by { point.iter().map(|p| arg(p)).collect::<Vec<_>>().join(" ") } else { shape_position(point) };
+    if let Some(anchor) = at.and_then(|i| parts.get(i + 1)).and_then(|c| ident(c)) {
+        if anchor != if by { "start" } else { "origin" } {
+            out.push_str(" from ");
+            out.push_str(&anchor);
+        }
+    }
+    out
+}
+
+/// `shape()` arguments in canonical form: single spaces, positions in
+/// their canonical order, without the defaults (`nonzero`, an arc's `ccw`,
+/// `small` and `rotate 0deg`), an arc's flags in grammar order.
 fn shape_arguments(args: &[&[Token]]) -> String {
     let groups = rabbithole_style::values::split_commas(args);
     groups.iter().enumerate().map(|(n, group)| {
-        let arc = group.first().is_some_and(|c| ident(c).as_deref() == Some("arc"));
-        let mut out: Vec<String> = Vec::new();
-        let mut i = 0;
-        while i < group.len() {
-            let word = ident(group[i]);
-            if n == 0 && i == 0 && word.as_deref() == Some("nonzero") {
-            } else if arc && matches!(word.as_deref(), Some("ccw" | "small")) {
-            } else if arc && word.as_deref() == Some("rotate") && matches!(group.get(i + 1), Some([Token::Dimension(v, _)]) if *v == 0.0) {
-                i += 1;
-            } else {
-                out.push(arg(group[i]));
-            }
-            i += 1;
+        let word = |i: usize| group.get(i).and_then(|c| ident(c));
+        if n == 0 {
+            let from = group.iter().position(|c| ident(c).as_deref() == Some("from")).unwrap_or(0);
+            let rule = if word(0).as_deref() == Some("evenodd") { "evenodd " } else { "" };
+            return format!("{rule}from {}", shape_position(&group[(from + 1).min(group.len())..]));
         }
-        out.join(" ")
+        let command = word(0).unwrap_or_default();
+        let by = word(1).as_deref() == Some("by");
+        if matches!(command.as_str(), "hline" | "vline" | "close") || group.len() < 3 {
+            return group.iter().map(|c| arg(c)).collect::<Vec<_>>().join(" ");
+        }
+        let rest = &group[2..];
+        let split = rest.iter().position(|c| matches!(ident(c).as_deref(), Some("with" | "of"))).unwrap_or(rest.len());
+        let point = if by { rest[..split].iter().map(|p| arg(p)).collect::<Vec<_>>().join(" ") } else { shape_position(&rest[..split]) };
+        let mut out = format!("{command} {} {point}", if by { "by" } else { "to" });
+        if split == rest.len() {
+            return out;
+        }
+        let tail = &rest[split + 1..];
+        if command == "arc" {
+            let radii = tail.iter().take_while(|c| !matches!(ident(c).as_deref(), Some("cw" | "ccw" | "large" | "small" | "rotate"))).count();
+            out.push_str(" of ");
+            out.push_str(&tail[..radii].iter().map(|c| arg(c)).collect::<Vec<_>>().join(" "));
+            let has = |k: &str| tail.iter().any(|c| ident(c).as_deref() == Some(k));
+            if has("cw") { out.push_str(" cw"); }
+            if has("large") { out.push_str(" large"); }
+            if let Some(angle) = tail.iter().position(|c| ident(c).as_deref() == Some("rotate")).and_then(|i| tail.get(i + 1)) {
+                if !matches!(angle, [Token::Dimension(v, _)] if *v == 0.0) {
+                    out.push_str(" rotate ");
+                    out.push_str(&arg(angle));
+                }
+            }
+        } else {
+            let controls: Vec<String> = tail.split(|c| matches!(c, [Token::Delim('/')])).map(|c| shape_control(c, by)).collect();
+            out.push_str(" with ");
+            out.push_str(&controls.join(" / "));
+        }
+        out
     }).collect::<Vec<_>>().join(", ")
 }
 

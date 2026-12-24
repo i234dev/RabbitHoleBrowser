@@ -19,7 +19,7 @@ fn kebab<T: std::fmt::Debug>(v: T) -> String {
     out
 }
 
-const BLEND_MODES: [&str; 18] = [
+pub(super) const BLEND_MODES: [&str; 18] = [
     "normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light",
     "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter", "plus-darker",
 ];
@@ -84,6 +84,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
             }
         }
         "clear" => kebab(s.clear),
+        "object-fit" if s.object_fit == rabbithole_style::ObjectFit::CoverScaleDown => "cover scale-down".into(),
         "object-fit" => kebab(s.object_fit),
         "resize" => kebab(s.resize),
         "unicode-bidi" => kebab(s.unicode_bidi),
@@ -146,7 +147,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "isolation" => if s.isolate { "isolate" } else { "auto" }.into(),
         "interpolate-size" => if s.interpolate_size_keywords { "allow-keywords" } else { "numeric-only" }.into(),
         "mix-blend-mode" => BLEND_MODES.get(usize::from(s.mix_blend_mode)).copied().unwrap_or("normal").into(),
-        "image-rendering" => if s.image_rendering_pixelated { "pixelated" } else { "auto" }.into(),
+        "image-rendering" => rabbithole_style::IMAGE_RENDERING[usize::from(s.image_rendering) % 5].into(),
         "text-decoration-color" => color_css(s.text_decoration_color.unwrap_or(s.color)),
         "outline" => format!(
             "{} {} {}",

@@ -3669,9 +3669,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 None => boxed,
             },
             ObjectFit::None => crate::background::concrete_size((None, None), natural, boxed),
-            ObjectFit::ScaleDown => {
+            ObjectFit::ScaleDown | ObjectFit::CoverScaleDown => {
                 let none = crate::background::concrete_size((None, None), natural, boxed);
-                let c = contain();
+                let c = match natural.2 {
+                    Some(r) if fit == ObjectFit::CoverScaleDown => crate::background::fit_ratio(r, boxed, true),
+                    _ => contain(),
+                };
                 if none.0 * none.1 <= c.0 * c.1 { none } else { c }
             }
         };

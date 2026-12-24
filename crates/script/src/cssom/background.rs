@@ -213,7 +213,7 @@ fn clip(layer: &[&[Token]]) -> Option<String> {
 }
 
 /// One item of a layered longhand.
-fn item(name: &str, layer: &[&[Token]]) -> Option<String> {
+pub(super) fn item(name: &str, layer: &[&[Token]]) -> Option<String> {
     match name {
         "background-position" => position(layer).map(|(x, y)| format!("{x} {y}")),
         "background-position-x" | "background-position-y" => position_axis(name, layer),
@@ -335,11 +335,11 @@ struct Layers {
     color: String,
 }
 
-fn is_image(c: &[Token]) -> bool {
+pub(super) fn is_image(c: &[Token]) -> bool {
     rabbithole_style::props::background::is_image(c)
 }
 
-fn image_text(c: &[Token]) -> Option<String> {
+pub(super) fn image_text(c: &[Token]) -> Option<String> {
     if let [Token::Url(u)] = c {
         return Some(format!("url({})", tokens_to_css(&[Token::String(u.clone())])));
     }
@@ -639,6 +639,10 @@ pub(super) fn computed(s: &rabbithole_style::ComputedStyle, prop: &str) -> Optio
         }
     };
     let text: Vec<String> = match prop {
+        "background-blend-mode" => match spec.and_then(|b| b.blend.as_ref()) {
+            Some(v) => v.iter().map(|m| super::keywords::BLEND_MODES.get(usize::from(*m)).copied().unwrap_or("normal").to_string()).collect(),
+            None => vec!["normal".to_string()],
+        },
         "background-attachment" => match spec.and_then(|b| b.attachment.as_ref()) {
             Some(v) => v.iter().map(|(fixed, local)| if *local { "local" } else if *fixed { "fixed" } else { "scroll" }.to_string()).collect(),
             None => vec![(if first.local { "local" } else if first.fixed { "fixed" } else { "scroll" }).to_string()],

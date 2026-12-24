@@ -1558,12 +1558,15 @@ pub struct BackgroundSpec {
     pub size: Option<Vec<BackgroundSize>>,
     pub pos_x: Option<Vec<Length>>,
     pub pos_y: Option<Vec<Length>>,
+    /// `background-blend-mode`, as blend mode indexes; `None` when every
+    /// layer is `normal`. (Not set per layer: it survives layer changes.)
+    pub blend: Option<Vec<u8>>,
 }
 
 impl BackgroundSpec {
     pub fn is_empty(&self) -> bool {
         self.attachment.is_none() && self.clip.is_none() && self.origin.is_none() && self.repeat.is_none()
-            && self.size.is_none() && self.pos_x.is_none() && self.pos_y.is_none()
+            && self.size.is_none() && self.pos_x.is_none() && self.pos_y.is_none() && self.blend.is_none()
     }
 }
 
@@ -1604,7 +1607,14 @@ pub struct BackgroundLayer {
     pub mask_composite: u8,
     /// `mask-mode` of a mask layer: match-source, alpha, luminance.
     pub mask_mode: u8,
+    /// A `mask-origin` / `mask-clip` keyword [`BoxArea`] does not name, as
+    /// an index into [`MASK_BOXES`] plus one (0: the box of `origin` /
+    /// `clip`, which also says how a CSS box renders the keyword).
+    pub mask_origin_box: u8,
+    pub mask_clip_box: u8,
 }
+
+pub const MASK_BOXES: [&str; 4] = ["fill-box", "stroke-box", "view-box", "no-clip"];
 
 /// `mask-composite` keywords by value.
 pub const MASK_COMPOSITE: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
@@ -1626,6 +1636,8 @@ impl Default for BackgroundLayer {
             fixed: false,
             mask_composite: 0,
             mask_mode: 0,
+            mask_origin_box: 0,
+            mask_clip_box: 0,
         }
     }
 }
@@ -2245,7 +2257,12 @@ pub enum ObjectFit {
     Cover,
     None,
     ScaleDown,
+    /// `cover scale-down`: the smaller of `none` and `cover`.
+    CoverScaleDown,
 }
+
+/// `image-rendering` keywords by value.
+pub const IMAGE_RENDERING: [&str; 5] = ["auto", "smooth", "high-quality", "pixelated", "crisp-edges"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -3269,6 +3286,9 @@ pub struct ComputedStyle {
     /// `image-rendering: pixelated | crisp-edges` (nearest-neighbour
     /// scaling). Inherited.
     pub image_rendering_pixelated: bool,
+    /// The `image-rendering` keyword as computed: an index into
+    /// [`IMAGE_RENDERING`].
+    pub image_rendering: u8,
     /// `image-orientation: none`: EXIF orientation is not applied.
     pub image_orientation_none: bool,
     /// `accent-color` (`None` = auto). Inherited.
@@ -3631,6 +3651,7 @@ impl ComputedStyle {
             aspect_ratio_terms: None,
             aspect_ratio_auto: false,
             image_rendering_pixelated: false,
+            image_rendering: 0,
             image_orientation_none: false,
             accent_color: None,
             color_scheme_dark: false,
@@ -3757,6 +3778,7 @@ impl ComputedStyle {
             font_features: parent.font_features.clone(),
             font_variation_settings: parent.font_variation_settings.clone(),
             image_rendering_pixelated: parent.image_rendering_pixelated,
+            image_rendering: parent.image_rendering,
             image_orientation_none: parent.image_orientation_none,
             accent_color: parent.accent_color,
             color_scheme_dark: parent.color_scheme_dark,
@@ -3872,6 +3894,7 @@ impl ComputedStyle {
             && self.font_features == o.font_features
             && self.font_variation_settings == o.font_variation_settings
             && self.image_rendering_pixelated == o.image_rendering_pixelated
+            && self.image_rendering == o.image_rendering
             && self.image_orientation_none == o.image_orientation_none
             && self.accent_color == o.accent_color
             && self.color_scheme_dark == o.color_scheme_dark

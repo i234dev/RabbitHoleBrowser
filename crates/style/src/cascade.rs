@@ -1975,6 +1975,8 @@ fn current_color_longhand(name: &str) -> Option<&'static str> {
         "text-decoration-color" => "text-decoration-color",
         "text-shadow" => "text-shadow",
         "box-shadow" => "box-shadow",
+        "filter" | "-webkit-filter" => "filter",
+        "backdrop-filter" | "-webkit-backdrop-filter" => "backdrop-filter",
         _ => return None,
     })
 }
@@ -4044,7 +4046,7 @@ fn is_inherited(name: &str) -> bool {
             | "font-synthesis" | "font-synthesis-style" | "font-synthesis-small-caps" | "font-synthesis-weight" | "font-synthesis-position" | "caret-color" | "text-justify" | "hyphenate-character" | "text-decoration-skip-ink"
             | "font-size-adjust" | "font-variant-ligatures" | "font-variant-position" | "font-variant-numeric" | "font-variant-east-asian"
             | "font-variant-alternates" | "font-feature-settings" | "font-language-override" | "font-optical-sizing"
-            | "orphans" | "widows" | "interpolate-size" | "writing-mode" | "-webkit-writing-mode" | "text-orientation" | "-webkit-text-orientation" | "text-combine-upright" | "-webkit-text-combine"
+            | "orphans" | "widows" | "interpolate-size" | "image-rendering" | "image-orientation" | "writing-mode" | "-webkit-writing-mode" | "text-orientation" | "-webkit-text-orientation" | "text-combine-upright" | "-webkit-text-combine"
     )
 }
 
@@ -4499,6 +4501,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
                 }
             }
         }
+        "background-blend-mode" => props::background::copy_spec(to, from, prop),
         "background-position-x" | "background-position-y" => {
             props::background::copy_spec(to, from, prop);
             let x = prop.ends_with('x');
@@ -4723,7 +4726,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "object-position" => to.object_position = from.object_position,
         "object-view-box" => to.object_view_box = from.object_view_box,
         "aspect-ratio" => { to.aspect_ratio_terms = from.aspect_ratio_terms; to.aspect_ratio_auto = from.aspect_ratio_auto; }
-        "image-rendering" => to.image_rendering_pixelated = from.image_rendering_pixelated,
+        "image-rendering" => (to.image_rendering_pixelated, to.image_rendering) = (from.image_rendering_pixelated, from.image_rendering),
         "image-orientation" => to.image_orientation_none = from.image_orientation_none,
         "accent-color" => to.accent_color = from.accent_color,
         "color-scheme" => to.color_scheme_dark = from.color_scheme_dark,
@@ -6074,8 +6077,11 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         // For markers the inherited value may also be a presentation
         // attribute. Keep the keyword so the renderer and CSSOM follow
         // the actual ancestor chain, overriding the child's own attribute.
-        if (values::is_ident(value, "inherit") || values::is_ident(value, "unset"))
-            && SVG_INHERITED.contains(&name) && !svg_marker_property(name)
+        if ((values::is_ident(value, "inherit") || values::is_ident(value, "unset"))
+            && SVG_INHERITED.contains(&name) && !svg_marker_property(name))
+            // `inherit` on a property that does not inherit takes the
+            // parent's declaration too (`path-length` and `d` below).
+            || (values::is_ident(value, "inherit") && matches!(name, "flood-color" | "flood-opacity" | "lighting-color" | "stop-color" | "stop-opacity" | "vector-effect"))
         {
             match parent.svg_props.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()) {
                 Some(v) => match style.svg_props.iter_mut().find(|(n, _)| n == name) {

@@ -3759,3 +3759,45 @@ fn a_registered_data_type_name_takes_no_escapes() {
     let js = r"let thrown = 'no'; try { CSS.registerProperty({name: '--e', syntax: '<\\6c ength>', inherits: false, initialValue: '10px'}); } catch (x) { thrown = x.name; } thrown";
     assert_eq!(eval(&e, &mut page, js), "SyntaxError");
 }
+
+#[test]
+fn basic_shapes_serialize_canonically_as_specified() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); ['polygon(nonzero, 0px 0px, 10px 10px)', 'inset(10px round 0px)', 'path(nonzero, \"M 0 0 L 1 1\")', 'ellipse(5px)'].map(v => { t.style.clipPath = ''; t.style.clipPath = v; return t.style.clipPath; }).join('|')";
+    assert_eq!(eval(&e, &mut page, js), "polygon(0px 0px, 10px 10px)|inset(10px)|path(\"M 0 0 L 1 1\")|");
+}
+
+#[test]
+fn effect_properties_validate_and_canonicalize_what_is_specified() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); [['filter', 'grayscale(300%)'], ['filter', 'blur(0)'], ['filter', 'blur(-1px)'], ['backdrop-filter', 'drop-shadow(1px 2px red)'], ['mix-blend-mode', 'Multiply'], ['isolation', 'none'], ['object-fit', 'cover scale-down']].map(([p, v]) => { t.style[p] = ''; t.style.setProperty(p, v); return t.style.getPropertyValue(p); }).join('|')";
+    assert_eq!(eval(&e, &mut page, js), "grayscale(100%)|blur(0px)||drop-shadow(red 1px 2px)|multiply||cover scale-down");
+}
+
+#[test]
+fn the_mask_shorthand_expands_and_serializes() {
+    let (e, mut page) = load("<!doctype html><div id=t></div><div id=c style='mask: url(a.png) 1px 2px / contain no-repeat fill-box view-box luminance'></div>");
+    let js = "const t = document.getElementById('t'), s = t.style; s.mask = 'linear-gradient(red, blue) 10% no-clip'; const a = [s.mask, s.maskPosition, s.maskClip, s.maskOrigin, s.maskBorderSource].join('|'); s.mask = ''; a + '|' + s.length";
+    assert_eq!(eval(&e, &mut page, js), "linear-gradient(red, blue) 10% center no-clip|10% center|no-clip|border-box|none|0");
+    let js = "const c = getComputedStyle(document.getElementById('c')); [c.maskOrigin, c.maskClip, c.maskRepeat, c.maskMode].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "fill-box|view-box|no-repeat|luminance");
+}
+
+#[test]
+fn image_rendering_computes_to_its_keyword_and_inherits() {
+    let (e, mut page) = load("<!doctype html><div style='image-rendering: smooth'><div id=t></div></div><div id=u style='image-rendering: crisp-edges'></div>");
+    let js = "['t', 'u'].map(i => getComputedStyle(document.getElementById(i)).imageRendering).join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "smooth crisp-edges");
+}
+
+#[test]
+fn background_layers_blend_with_the_color_but_not_the_page() {
+    let (e, page) = load("<!doctype html><style>body { margin: 0; background: lime } div { position: absolute; top: 0; width: 20px; height: 20px; background-image: linear-gradient(yellow, yellow) } #a { left: 0; background-color: blue; background-blend-mode: multiply } #b { left: 40px; background-blend-mode: difference }</style><div id=a></div><div id=b></div>");
+    let mut canvas = rabbithole_gfx::Canvas::new(800, 600);
+    e.render(&page, &mut canvas, 0.0, 0.0);
+    let pixel = |x: usize| canvas.data[10 * 800 + x] & 0xffffff;
+    // yellow x blue is black; with no color below it in its own group, a
+    // blended layer is painted as is.
+    assert_eq!(pixel(10), 0x000000);
+    assert_eq!(pixel(50), 0xffff00);
+}

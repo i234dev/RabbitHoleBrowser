@@ -321,6 +321,10 @@ pub(crate) fn paint_backgrounds(
         .map(|(fixed, local)| local && !fixed)
         .or_else(|| layers.last().map(|l| l.local && !l.fixed))
         .unwrap_or(false);
+    // `background-blend-mode`: the layers mix with each other and the
+    // color, never with what is under the box (Compositing 1 §10.3).
+    let blend = spec.and_then(|s| s.blend.as_deref());
+    let group = list.items.len();
     if !style.background_color.is_transparent() {
         match geom.scrolled().filter(|_| color_local) {
             // `local` moves the color with the scrolled contents, seen
@@ -337,11 +341,32 @@ pub(crate) fn paint_backgrounds(
         }
     }
     // Layers: the first layer is on top, so paint from the last.
-    for layer in layers.iter().rev() {
+    for (i, layer) in layers.iter().enumerate().rev() {
         if matches!(layer.image, BackgroundImage::None) {
             continue;
         }
+        let from = list.items.len();
         paint_layer(list, geom, layer, images, viewport, style, None);
+        blend_from(list, from, blend, i, geom.border);
+    }
+    if blend.is_some() {
+        isolate_from(list, group, geom.border);
+    }
+}
+
+/// Mix the items from `from` on (layer `i`) with what is below them.
+fn blend_from(list: &mut DisplayList, from: usize, modes: Option<&[u8]>, i: usize, bounds: Rect) {
+    let Some(mode) = modes.filter(|m| !m.is_empty()).map(|m| m[i % m.len()]).filter(|m| *m != 0) else { return };
+    if from < list.items.len() {
+        let items = list.items.split_off(from);
+        list.items.push(DisplayItem::Blended { bounds, mode, opacity: 1.0, items });
+    }
+}
+
+fn isolate_from(list: &mut DisplayList, from: usize, bounds: Rect) {
+    if from < list.items.len() {
+        let items = list.items.split_off(from);
+        list.items.push(DisplayItem::Isolated { bounds, items });
     }
 }
 
@@ -361,13 +386,17 @@ pub(crate) fn paint_canvas_layers(list: &mut DisplayList, geom: &BoxGeometry, st
     } else {
         &style.background_layers
     };
-    for layer in layers.iter().rev() {
+    // (Blending layers of the canvas mix with its color, painted before.)
+    let blend = style.background_spec.as_deref().and_then(|s| s.blend.as_deref());
+    for (i, layer) in layers.iter().enumerate().rev() {
         if matches!(layer.image, BackgroundImage::None) {
             continue;
         }
         let mut layer = layer.clone();
         layer.local = false;
+        let from = list.items.len();
         paint_layer(list, geom, &layer, images, viewport, style, Some(canvas));
+        blend_from(list, from, blend, i, canvas);
     }
 }
 

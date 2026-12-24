@@ -308,13 +308,25 @@ fn shape_radius(c: &[Token], ctx: &LengthContext) -> Option<ShapeRadius> {
             _ => return None,
         });
     }
-    Some(ShapeRadius::Len(non_negative(lp(c, ctx)?)?))
+    // A math function outside the range is clamped to it (CSS Values 4
+    // §10.9); a plain negative number is invalid.
+    let value = lp(c, ctx)?;
+    if matches!(c.first(), Some(Token::Function(_))) {
+        return Some(ShapeRadius::Len(match value {
+            Length::Px(v) if v < 0.0 => Length::Px(0.0),
+            Length::Percent(v) if v < 0.0 => Length::Percent(0.0),
+            v => v,
+        }));
+    }
+    Some(ShapeRadius::Len(non_negative(value)?))
 }
 
 /// Split `... [at <position>]`; the position defaults to the center.
 fn split_at_kw<'a>(comps: &[&'a [Token]], ctx: &LengthContext) -> Option<(Vec<&'a [Token]>, (Length, Length))> {
     match comps.iter().position(|c| values::is_ident(c, "at")) {
-        Some(i) => Some((comps[..i].to_vec(), parse_position(&comps[i + 1..], ctx)?)),
+        // (A shape's <position> has no three-value form, CSS Values 4 §9.)
+        Some(i) if comps.len() - i - 1 != 3 => Some((comps[..i].to_vec(), parse_position(&comps[i + 1..], ctx)?)),
+        Some(_) => None,
         None => Some((comps.to_vec(), (Length::Percent(50.0), Length::Percent(50.0)))),
     }
 }
@@ -584,13 +596,15 @@ fn shape_command(g: &[&[Token]], ctx: &LengthContext) -> Option<ShapeCommand> {
                 _ => return None,
             };
             let (mut cw, mut large, mut rotation) = (false, false, 0.0);
+            let (mut swept, mut sized, mut rotated) = (false, false, false);
             while j < rest.len() {
                 match values::ident(rest[j])?.as_str() {
-                    "cw" => cw = true,
-                    "ccw" => cw = false,
-                    "large" => large = true,
-                    "small" => large = false,
-                    "rotate" => {
+                    "cw" if !swept => (cw, swept) = (true, true),
+                    "ccw" if !swept => (cw, swept) = (false, true),
+                    "large" if !sized => (large, sized) = (true, true),
+                    "small" if !sized => (large, sized) = (false, true),
+                    "rotate" if !rotated => {
+                        rotated = true;
                         j += 1;
                         rotation = super::angle(rest.get(j)?)?;
                     }

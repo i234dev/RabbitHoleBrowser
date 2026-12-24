@@ -17,7 +17,9 @@ pub(super) fn degrees(rad: f32) -> String {
 }
 
 /// `filter` / `backdrop-filter`: the functions in order, or `none`.
-pub(super) fn filters(list: &[FilterOp]) -> String {
+/// `current` is the element's `color`: a `drop-shadow()` without a color
+/// follows it, inherited or not.
+pub(super) fn filters(list: &[FilterOp], current: rabbithole_gfx::Color) -> String {
     if list.is_empty() {
         return "none".into();
     }
@@ -31,7 +33,7 @@ pub(super) fn filters(list: &[FilterOp]) -> String {
         FilterOp::HueRotate(v) => format!("hue-rotate({})", degrees(*v)),
         FilterOp::Invert(v) => format!("invert({})", num(*v)),
         FilterOp::Opacity(v) => format!("opacity({})", num(*v)),
-        FilterOp::DropShadow { x, y, blur, color, .. } => format!("drop-shadow({} {} {} {})", color_css(*color), px(*x), px(*y), px(*blur)),
+        FilterOp::DropShadow { x, y, blur, color, current: follows } => format!("drop-shadow({} {} {} {})", color_css(if *follows { current } else { *color }), px(*x), px(*y), px(*blur)),
         FilterOp::Url(id) if id.contains(':') => format!("url(\"{id}\")"),
         FilterOp::Url(id) => format!("url(\"#{id}\")"),
     }).collect::<Vec<_>>().join(" ")
