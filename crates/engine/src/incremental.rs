@@ -137,6 +137,8 @@ pub struct IncrementalState {
     /// Styles of unrendered elements computed since the last style flush
     /// (`getComputedStyle` inside `display: none` subtrees).
     unrendered: std::cell::RefCell<HashMap<NodeId, Option<std::rc::Rc<rabbithole_style::ComputedStyle>>>>,
+    /// How many were computed over the life of the page.
+    unrendered_computed: std::cell::Cell<usize>,
     /// Mutation log entries scanned since the last style flush, whether
     /// one changed the style sheets, and the nodes they changed (see
     /// [`Engine::style_chain_without_flush`]).
@@ -398,6 +400,12 @@ impl IncrementalState {
         }
     }
 
+    /// How many styles of unrendered elements were computed so far (each
+    /// along its whole ancestor chain).
+    pub fn unrendered_styles(&self) -> usize {
+        self.unrendered_computed.get()
+    }
+
     /// A new display list replaced `old`.
     pub(crate) fn display_list_replaced(&mut self, old: rabbithole_layout::DisplayList) {
         if let CanvasSync::Current(s) = self.canvas {
@@ -565,6 +573,7 @@ impl Engine {
             return s.clone();
         }
         let s = self.unrendered_style_uncached(page, node);
+        page.incr.unrendered_computed.set(page.incr.unrendered_computed.get() + 1);
         page.incr.unrendered.borrow_mut().insert(node, s.clone());
         s
     }

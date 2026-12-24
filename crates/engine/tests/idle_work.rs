@@ -60,3 +60,25 @@ fn a_displayed_head_is_laid_out() {
     assert_eq!(top(&engine, &mut page), "'16'");
     engine.check_incremental(&mut page).unwrap();
 }
+
+/// Lazy images and animated sections of closed menus are observed by the
+/// hundred: checking them must not compute the styles around them.
+#[test]
+fn observed_elements_in_a_closed_menu_cost_no_styles() {
+    let items: String = (0..40).map(|i| format!("<li><div><a class=t>i{i}</a></div></li>")).collect();
+    let (engine, mut page) = load(&format!(
+        "<!doctype html><style>#menu {{ display: none }} #skip {{ content-visibility: hidden }}</style>
+        <body><div id=menu><section><ul>{items}</ul></section></div><div id=skip><p class=t>s</p></div><p class=t id=seen>x</p></body>"
+    ));
+    engine.eval_in_page(&mut page, "window.log = {}; window.n = 0;
+        const io = new IntersectionObserver(l => { for (const e of l) { n++; log[e.target.id || e.target.tagName] = e.isIntersecting } });
+        for (const e of document.querySelectorAll('.t')) io.observe(e); 1");
+    let before = page.incr.unrendered_styles();
+    for _ in 0..4 {
+        tick(&engine, &mut page);
+        let _ = engine.update_rendering(&mut page);
+    }
+    let _ = engine.tick(&mut page);
+    assert_eq!(engine.eval_in_page(&mut page, "JSON.stringify([n, log.A, log.P, log.seen])"), "'[42,false,false,true]'", "every target was reported");
+    assert_eq!(page.incr.unrendered_styles(), before, "styles of unrendered elements computed");
+}
