@@ -47,6 +47,8 @@ use crate::profile::PrivateProfile;
 const FRAME: Duration = Duration::from_millis(16);
 /// Time a click, key or navigation gets to start a load before `wait-load`.
 const SETTLE: Duration = Duration::from_millis(600);
+/// The longest wait for the start page.
+const START_PAGE: Duration = Duration::from_secs(20);
 
 type Msg = (u64, u64, FromContent);
 
@@ -163,8 +165,15 @@ impl Session {
         app.lists_dir = dir;
         app.new_tab(None, false);
         let mut s = Session { app, rx, shots, owner, last_paint: Instant::now(), pending_eval: None, eval_result: None, seen: HashMap::new(), crashed: BTreeSet::new(), stats: Stats::default() };
-        s.pump(Duration::from_millis(500));
+        s.settle_start_page();
         Ok(s)
+    }
+
+    /// Let the start page finish. Without that, on a slow machine, its end
+    /// would be taken for the end of the first page a command opens.
+    fn settle_start_page(&mut self) {
+        self.pump(Duration::from_millis(500));
+        self.pump_until(START_PAGE, |s| !s.app.tab().is_some_and(|t| t.is_loading()));
     }
 
     /// Stop every tab (its renderer) and delete the profile.
@@ -743,6 +752,26 @@ fn tee_stderr() {
 #[cfg(test)]
 mod tests {
     use super::{frame_expectation, js_string, wheel_input};
+
+    #[test]
+    fn a_session_waits_for_a_slow_start_page() {
+        use crate::gui::content::FromContent;
+        let mut s = super::Session::new(None, false).unwrap();
+        let sink = s.app.sink.clone();
+        let tab = s.app.tab_mut().unwrap();
+        // As if the page's thread had not come to it yet.
+        tab.loading = tab.current_url.clone();
+        assert!(tab.is_loading());
+        let (id, epoch) = (tab.id, tab.content.as_ref().unwrap().epoch);
+        let page = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            sink(id, epoch, FromContent::Loading(None));
+        });
+        s.settle_start_page();
+        assert!(!s.app.tab().unwrap().is_loading());
+        page.join().unwrap();
+        s.finish();
+    }
 
     #[test]
     fn frame_expectations_require_a_count_and_a_bounded_timeout() {
