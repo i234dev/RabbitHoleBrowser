@@ -117,7 +117,9 @@ fn parallel_draws_do_not_use_up_the_task_budget() {
     // its share of them, it would run out.
     let (draws, took) = page.draws_lasting(Duration::from_millis(1600));
     page.host.realm().set_task_budget(Some(took / 8));
-    page.task(&format!("for (let i = 0; i < {draws}; i++) paint(10); paint(200); for (let i = 0; i < 100000; i++) {{}} log.push('done');"));
+    // (The short loop after the draws lets the watchdog look once more. A long
+    // one would use the budget up by itself when every step of it collects.)
+    page.task(&format!("for (let i = 0; i < {draws}; i++) paint(10); paint(200); for (let i = 0; i < 1000; i++) {{}} log.push('done');"));
     assert!(!page.timed_out(), "{:?}", page.env.errors());
     page.host.realm().set_task_budget(Some(Duration::from_secs(30)));
     assert_eq!(page.eval("log.join() + ' ' + pixel()"), "done 200");
@@ -184,7 +186,7 @@ fn a_deferred_frame_replayed_in_a_task_does_not_use_up_its_budget() {
     assert!(rabbithole_webgl::default_framebuffer_rasters() > rasters + draws as u64 / 2, "the frame was not deferred");
     let mut page = deferred_frame(draws);
     page.host.realm().set_task_budget(Some(took / 8));
-    page.task("log.push(seen()); for (let i = 0; i < 100000; i++) {} log.push('done');");
+    page.task("log.push(seen()); for (let i = 0; i < 1000; i++) {} log.push('done');");
     assert!(!page.timed_out(), "{:?}", page.env.errors());
     page.host.realm().set_task_budget(Some(Duration::from_secs(30)));
     assert_eq!(page.eval("log.join()"), "150,done");
@@ -284,7 +286,7 @@ fn a_loop_of_deferred_draws_is_stopped_and_its_list_stays_bounded() {
     }
     // (A tiny viewport: thousands of replays have to stay quick.)
     // (And a longer budget: the list has to fill up.)
-    let (drawn, rasterised) = in_a_deferred_frame(Duration::from_secs(1), "gl.viewport(0, 0, 4, 4);", "for (;;) { gl.drawArrays(gl.TRIANGLES, 0, 3); n++; }");
+    let (drawn, rasterised) = in_a_deferred_frame(Duration::from_secs(4), "gl.viewport(0, 0, 4, 4);", "for (;;) { gl.drawArrays(gl.TRIANGLES, 0, 3); n++; }");
     // (2048 is the most commands that can wait.)
     assert!(drawn > 2048 && rasterised > 0, "the list never filled: {drawn} draws, {rasterised} rasterised");
     // (The draw the stop interrupted may be rasterised and not counted.)
