@@ -3226,12 +3226,18 @@ impl Worker {
                     .map(|c| c.layer.clone()));
                 // The display list changed but no pixel did (the damage of this
                 // paint is empty, and the cached layers are the previous paint's,
-                // one for one): the same raster still shows the layer.
+                // one for one): the same raster still shows the layer. That damage is
+                // what the page's canvas shows of it: a fixed run lies on the viewport,
+                // outside the canvas once the page has scrolled, so what its own items
+                // changed there is looked at too.
                 let no_damage_reuse = |reuse: Option<Arc<PageLayer>>| -> Option<Arc<PageLayer>> {
                     if reuse.is_some() || !no_pixel_damage || kind != LayerKind::Fixed { return reuse; }
                     let old = self.layer_cache.get(cache.len())?;
                     let animated = items.iter().any(|i| matches!(i, DisplayItem::Image { image, .. } | DisplayItem::ImageTiled { image, .. } if image.is_animated()));
-                    (old.kind == kind && old.motion == motion && old.key == key && !animated).then(|| old.layer.clone())
+                    if old.kind != kind || old.motion != motion || old.key != key || animated { return None; }
+                    let seen = Rect::new(-2.0 / s, -2.0 / s, (w as f32 + 4.0) / s, (self.view.height as f32 + 4.0) / s);
+                    let unseen = |r: &Rect| r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() && r.intersect(&seen).is_empty();
+                    rabbithole_engine::layout::items_damage(&old.items, items, (0.0, 0.0))?.iter().all(unseen).then(|| old.layer.clone())
                 };
                 let reuse = no_damage_reuse(reuse);
                 let moved = || -> Option<Arc<PageLayer>> {

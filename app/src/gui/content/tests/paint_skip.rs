@@ -213,6 +213,90 @@ fn a_fixed_bar_that_changes_while_scrolled_is_sent() {
 }
 
 
+/// What the viewport shows of `f` once the page is scrolled to `y` (a frame reaches beyond the viewport:
+/// a short scroll needs no other).
+fn shown_scrolled(f: &Frame, y: f32) -> Vec<u32> {
+    let mut dst = Canvas::new(VIEW.0, VIEW.1);
+    f.present(&mut dst, rabbithole_engine::gfx::Rect::new(0.0, 0.0, VIEW.0 as f32, VIEW.1 as f32), (0.0, y), 1.0);
+    dst.data
+}
+
+/// Scroll `html` to 1800 (the canvas no longer reaches the rows a fixed box has in the display list), let its
+/// timer change the page, then scroll on to 1900: what is shown at both places.
+fn changed_while_scrolled(tab: u64, html: &str) -> [Vec<u32>; 2] {
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    load(&h, html);
+    let Some((_, FromContent::Frame(mut last))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
+    [1800.0, 1900.0].map(|y| {
+        h.send(ToContent::Scroll { x: 0.0, y });
+        if let Some(f) = settle(&h, &rx, tab) { last = f; }
+        shown_scrolled(&last, y)
+    })
+}
+
+/// Pages with a bar that stays while the page scrolls: name, body and what the timer changes.
+const BARS: [(&str, &str, &str); 9] = [
+    ("top bar", "<div id=bar style='position:fixed;top:0;left:0;right:0;height:40px;background:#336'>bar</div>", "bar.textContent='changed';bar.style.background='#a33'"),
+    ("bottom bar", "<div id=bar style='position:fixed;bottom:0;left:0;right:0;height:40px;background:#336'>bar</div>", "bar.textContent='changed';bar.style.background='#a33'"),
+    ("a bar removed beside another", "<div style='position:fixed;top:0;left:0;right:0;height:40px;background:#336'>stays</div><div id=bar style='position:fixed;bottom:0;left:0;width:300px;height:40px;background:#a33'>goes</div>", "bar.remove()"),
+    ("the only bar removed", "<div id=bar style='position:fixed;top:0;left:0;right:0;height:40px;background:#336'>goes</div>", "bar.remove()"),
+    ("a bar beside a blurred header", "<div style='position:fixed;top:0;left:0;right:0;height:50px;background:rgba(255,255,255,.5);backdrop-filter:blur(4px)'>header</div><div id=bar style='position:fixed;top:70px;left:0;width:300px;height:40px;background:#336'>bar</div>", "bar.textContent='changed';bar.style.background='#a33'"),
+    ("a bar beside a turned box", "<div id=bar style='position:fixed;top:0;left:0;right:0;height:40px;background:#336'>bar</div><div style='position:fixed;bottom:0;left:20px;width:200px;height:40px;background:#264;transform:perspective(400px) rotateY(20deg)'>box</div>", "bar.textContent='changed';bar.style.background='#a33'"),
+    ("a bar over many stuck boxes", "<div id=bar style='position:fixed;top:0;left:0;right:0;height:40px;background:#336'>bar</div><script>for(var i=0;i<24;i++)document.write(\"<div style='position:sticky;top:\"+(50+i*12)+\"px;height:10px;background:#264'></div><div>.</div>\")</script>", "bar.textContent='changed';bar.style.background='#a33'"),
+    ("a stuck bar", "<div id=bar style='position:sticky;top:0;height:40px;background:#336'>bar</div>", "bar.textContent='changed';bar.style.background='#a33'"),
+    ("a bar in a fixed frame", "<iframe id=f style='position:fixed;top:0;left:0;width:300px;height:60px;border:0' srcdoc=\"<body style='margin:0;background:#336'>frame\"></iframe>", "f.contentDocument.body.style.background='#a33';f.contentDocument.body.textContent='changed'"),
+];
+
+#[test]
+fn a_bar_that_changes_while_scrolled_is_shown_in_every_mode() {
+    use super::super::{tiled, tiled_layers};
+    let _turn = super::tiled_base::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let set = |tiles: Option<bool>, layers: Option<bool>, wire: Option<bool>, limit: Option<usize>| {
+        rabbithole_engine::tiles::set_test_override(tiles);
+        tiled_layers::set_layers_test_override(layers);
+        tiled::set_transport_test_override(wire);
+        tiled_layers::set_pixel_limit_test_override(limit);
+    };
+    let (on, off) = (Some(true), Some(false));
+    // Not tiled; layers as bands, over a canvas and over tiles; layers as tiles, composed and on
+    // the wire; and over the pixel budget of the layers, which falls back to bands.
+    let modes = [("no tiles", off, off, off, None), ("bands", on, off, off, None), ("bands, base on the wire", on, off, on, None),
+        ("tiles", on, on, off, None), ("tiles on the wire", on, on, on, None), ("over the budget", on, on, on, Some(1))];
+    let html = |bar: &str, script: &str| format!(
+        "<!doctype html><html><body style='margin:0;font:16px sans-serif;color:#fff'>{bar}<div style='height:3000px;background:linear-gradient(#eee,#9ad)'></div><script>{script}</script></body></html>");
+    let mut bad = Vec::new();
+    let mut tab = 830;
+    for (name, bar, change) in BARS {
+        // (A frame's document is there once the page has loaded.)
+        let at = |ms: u32| html(bar, &format!("addEventListener('load',function(){{setTimeout(function(){{{change}}},{ms})}})"));
+        for (mode, tiles, layers, wire, limit) in modes {
+            set(tiles, layers, wire, limit);
+            let got = changed_while_scrolled(tab, &at(300));
+            // The reference: the same change before the page is scrolled.
+            let want = {
+                let (sink, rx) = sink();
+                let h = spawn(tab + 1000, &sink);
+                load(&h, &at(0));
+                let Some((_, FromContent::Frame(mut last))) = wait_for(&rx, tab + 1000, Duration::from_secs(30), is_frame) else { panic!("reference frame") };
+                if let Some(f) = settle(&h, &rx, tab + 1000) { last = f; }
+                [1800.0, 1900.0].map(|y| {
+                    h.send(ToContent::Scroll { x: 0.0, y });
+                    if let Some(f) = settle(&h, &rx, tab + 1000) { last = f; }
+                    shown_scrolled(&last, y)
+                })
+            };
+            tab += 1;
+            for (step, (g, w)) in got.iter().zip(&want).enumerate() {
+                let n = mismatches(g, w);
+                if n != 0 { bad.push(format!("{name}, {mode}, step {step}: {n} pixels")); }
+            }
+        }
+    }
+    set(None, None, None, None);
+    assert!(bad.is_empty(), "differ from a page changed before it scrolled:\n{}", bad.join("\n"));
+}
+
 fn anim_page(visible: bool, script: &str) -> String {
     let vis = if visible { "" } else { "visibility:hidden;" };
     format!(
