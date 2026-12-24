@@ -1717,6 +1717,34 @@ fn a_stop_ends_a_loop_of_long_host_calls_after_the_current_one() {
     }
 }
 
+/// Host work that then runs a script of its own, whose errors it drops.
+fn host_work_and_call(realm: &mut crate::Realm, this: crate::Value, args: &[crate::Value]) -> crate::JsResult<crate::Value> {
+    host_work(realm, this, args)?;
+    let _ = realm.call(args[1].clone(), crate::Value::Undefined, &[]);
+    Ok(crate::Value::Undefined)
+}
+
+/// The stop comes up in script that a native runs, and the native drops the
+/// error: its caller is stopped all the same.
+#[test]
+fn a_stop_that_a_native_drops_still_ends_its_caller() {
+    use std::time::{Duration, Instant};
+    let stop = crate::StopSignal::default();
+    stop.install();
+    let mut realm = crate::Realm::new();
+    let g = realm.global();
+    realm.define_method(g, "hostWork", 1, host_work);
+    realm.define_method(g, "hostWorkAndCall", 2, host_work_and_call);
+    let start = Instant::now();
+    stop.stop_after(Duration::from_millis(300));
+    // (The return of the inner native is where the stop is noticed; the loop
+    // after it is where it is raised.)
+    assert!(realm.eval("for (;;) hostWorkAndCall(100, () => { hostWork(0); for (let i = 0; i < 3; i++); })", "t.js").is_err());
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(5), "{took:?}");
+    crate::StopSignal::clear_here();
+}
+
 #[test]
 fn watchdog_does_not_count_excluded_host_time() {
     let mut realm = crate::Realm::new();

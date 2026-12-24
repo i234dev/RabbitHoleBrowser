@@ -296,6 +296,13 @@ impl Realm {
             self.tick = 1;
             self.entry_ticks = 1;
         }
+        if self.terminating {
+            // The script is being stopped, and the native may have dropped the
+            // error (events it made, a listener): stop its caller as well,
+            // not hundreds of steps later.
+            self.tick = 1;
+            self.entry_ticks = 1;
+        }
         if self.current_realm != caller_realm {
             self.switch_realm(caller_realm);
         }
