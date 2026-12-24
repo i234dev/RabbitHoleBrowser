@@ -2179,3 +2179,20 @@ fn a_three_dimensional_or_flat_local_child_keeps_its_frames_hidden() {
         assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty(), "{css}");
     }
 }
+
+#[test]
+fn a_clicked_link_naming_a_frame_of_another_process_navigates_that_frame() {
+    let (mut engine, _) = isolated(OWNER);
+    let mut page = engine.load_html(r#"
+        <style>*{margin:0;border:0}a,iframe{display:block;width:100px;height:40px}</style>
+        <a href="https://child.test/next" target=f>x</a>
+        <iframe name=f src="https://child.test/first"></iframe>"#, url(OWNER), VIEW);
+    let before = first(&engine, &mut page);
+    engine.pointer_down(&mut page, 10., 10., 0, Default::default());
+    let up = engine.pointer_up(&mut page, 10., 10., 0, Default::default());
+    assert!(!matches!(up.action, rabbithole_engine::ClickAction::Navigate { .. }) && up.outcome.navigation.is_none(), "{up:?}");
+    wait(&engine, &mut page, |p| p.remote_frames().iter().any(|f| f.navigation != before.navigation));
+    let after = page.remote_frames().remove(0);
+    assert_eq!((after.id, after.request.url.to_string()), (before.id, format!("{CHILD}/next")));
+    assert_eq!(after.request.referer.as_ref().map(ToString::to_string), Some(format!("{OWNER}/")));
+}

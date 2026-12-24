@@ -33,6 +33,7 @@ mod element;
 pub use element::{clear_keyboard_lock, clear_orientation_lock, keyboard_lock, orientation_lock, set_orientation_supported};
 mod env;
 mod events;
+pub use events::{choose_navigable, link_target, Navigable};
 pub mod focus;
 mod fetch;
 mod frames;

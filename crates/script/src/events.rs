@@ -2541,6 +2541,50 @@ fn base_target(doc: &Document) -> Option<String> {
     doc.descendants(Document::ROOT).find(|&n| doc.is_element(n, "base") && doc.attr(n, "target").is_some()).and_then(|n| doc.attr(n, "target")).map(str::to_owned)
 }
 
+/// The `target` of link `n` (its own, or the `<base>` one) and whether its
+/// `rel` asks for no opener and no referrer.
+pub fn link_target(doc: &Document, n: NodeId) -> (Option<String>, bool, bool) {
+    let rel = |token: &str| doc.attr(n, "rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(token)));
+    let target = doc.attr(n, "target").map(str::to_owned).or_else(|| base_target(doc));
+    let blank = target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("_blank"));
+    // A `_blank` link opens without an opener unless `rel=opener` asks for one.
+    let noreferrer = rel("noreferrer");
+    let noopener = noreferrer || rel("noopener") || (blank && !rel("opener"));
+    (target, noopener, noreferrer)
+}
+
+/// The browsing context a link's `target` selects.
+pub enum Navigable {
+    Current,
+    Frame(u64),
+    /// A new one: `_blank`, a name nothing answers to, or no opener.
+    New,
+}
+
+/// HTML "rules for choosing a navigable" for the document `env` hosts: what a
+/// script's click and the user's both follow.
+pub fn choose_navigable(env: &(impl crate::env::HostEnv + ?Sized), name: &str, noopener: bool) -> Navigable {
+    let lower = name.to_ascii_lowercase();
+    if name.is_empty() || lower == "_self" {
+        return Navigable::Current;
+    }
+    if lower == "_parent" || lower == "_top" {
+        let own = env.frame_id();
+        let mut id = own;
+        for _ in 0..32 {
+            let Some(parent) = env.frame_parent(id) else { break };
+            id = parent;
+            if lower == "_parent" { break; }
+        }
+        return if id == own { Navigable::Current } else { Navigable::Frame(id) };
+    }
+    // (A name starting with `_` names no frame.)
+    match (!noopener && !name.starts_with('_')).then(|| env.frame_named_target(name)).flatten() {
+        Some(id) => Navigable::Frame(id),
+        None => Navigable::New,
+    }
+}
+
 /// Navigate the browsing context a link's `target` selects (HTML "rules for
 /// choosing a navigable"): the current one, a frame ancestor, a named frame
 /// or popup, or a new popup when the embedder keeps them.
@@ -2550,27 +2594,10 @@ fn follow_hyperlink(realm: &mut Realm, url: rabbithole_net::Url, target: Option<
         return;
     }
     let name = target.unwrap_or_default();
-    let lower = name.to_ascii_lowercase();
-    if name.is_empty() || lower == "_self" {
-        crate::window::navigate_link(realm, url, false, policy);
-        return;
-    }
-    if lower == "_parent" || lower == "_top" {
-        let own = with_env(|env| env.frame_id());
-        let mut id = own;
-        for _ in 0..32 {
-            let Some(parent) = with_env(|env| env.frame_parent(id)) else { break };
-            id = parent;
-            if lower == "_parent" { break; }
-        }
-        if id == own { crate::window::navigate_link(realm, url, false, policy); } else { with_env(|env| env.navigate_frame(id, &url.to_string(), policy)); }
-        return;
-    }
-    if lower != "_blank" && !noopener {
-        if let Some(id) = crate::frames::named_child_target(&name) {
-            with_env(|env| env.navigate_frame(id, &url.to_string(), policy));
-            return;
-        }
+    match with_env(|env| choose_navigable(env, &name, noopener)) {
+        Navigable::Current => return crate::window::navigate_link(realm, url, false, policy),
+        Navigable::Frame(id) => return with_env(|env| env.navigate_frame(id, &url.to_string(), policy)),
+        Navigable::New => {}
     }
     // A sandbox without allow-popups opens no new browsing context.
     if with_env(|env| env.sandbox_flags()) & crate::env::SANDBOX_NO_POPUPS != 0 {
@@ -2582,11 +2609,7 @@ fn follow_hyperlink(realm: &mut Realm, url: rabbithole_net::Url, target: Option<
     }
     // The embedder keeps no popups: stay in this context (an embedder
     // handles user clicks on `_blank` links itself).
-    if let Some(id) = (!noopener).then(|| crate::frames::named_child_target(&name)).flatten() {
-        with_env(|env| env.navigate_frame(id, &url.to_string(), policy));
-    } else {
-        crate::window::navigate_link(realm, url, false, policy);
-    }
+    crate::window::navigate_link(realm, url, false, policy);
 }
 
 /// After the dispatch: the activation behavior, or (canceled) the
@@ -2646,16 +2669,10 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
             if n.doc != 0 {
                 return;
             }
-            let (href, target, noopener, noreferrer, download) = with_doc(0, |doc| {
+            let (href, (target, noopener, noreferrer), download) = with_doc(0, |doc| {
                 let href = link_href(doc, n.node).map(str::to_owned);
-                let rel = |token: &str| doc.attr(n.node, "rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(token)));
-                let target = doc.attr(n.node, "target").map(str::to_owned).or_else(|| base_target(doc));
-                let blank = target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("_blank"));
-                // A `_blank` link opens without an opener unless `rel=opener` asks for one.
-                let noreferrer = rel("noreferrer");
-                let noopener = noreferrer || rel("noopener") || (blank && !rel("opener"));
                 let download = doc.attr(n.node, "download").is_some();
-                (href, target, noopener, noreferrer, download)
+                (href, link_target(doc, n.node), download)
             });
             if let Some(href) = href.as_deref().map(str::trim).filter(|h| h.get(..11).is_some_and(|prefix| prefix.eq_ignore_ascii_case("javascript:"))) {
                 // A javascript: URL runs in the page, unless a policy refuses it.

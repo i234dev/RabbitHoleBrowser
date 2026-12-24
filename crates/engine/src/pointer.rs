@@ -7,7 +7,7 @@
 
 use rabbithole_dom::{BoundaryPoint, Document, NodeId};
 use rabbithole_net::Url;
-use rabbithole_script::{buttons_mask, EventDetail, EventInit, HostEnv, NO_BUTTON};
+use rabbithole_script::{buttons_mask, AuxWindowOpen, EventDetail, EventInit, HostEnv, Navigable, NO_BUTTON};
 use rabbithole_style::{Display, Position, ReadingFlow, Visibility};
 
 use crate::forms::{control_kind, set_attr, ControlKind};
@@ -1658,6 +1658,36 @@ impl Engine {
         Some(self.click_element_depth(page, target, None, modifiers, 0, 0, &mut false).1)
     }
 
+    /// The user follows link `a`: its `target` selects the browsing context
+    /// as it does for a script's click. The current one and a new tab are
+    /// left to the embedder.
+    fn follow_user_link(&self, page: &mut Page, a: NodeId, url: Url, m: Modifiers) -> ClickAction {
+        let referrer_policy = link_referrer_policy(&page.doc, a);
+        // The user's own "open in a new tab" takes no notice of the target,
+        // and `allow-popups` covers only what the document asks for.
+        if m.ctrl || m.meta {
+            return ClickAction::Navigate { url, new_tab: true, referrer_policy };
+        }
+        let (target, noopener, noreferrer) = rabbithole_script::link_target(&page.doc, a);
+        let name = target.unwrap_or_default();
+        let mut env = EngineEnv { engine: self, page };
+        match rabbithole_script::choose_navigable(&env, &name, noopener) {
+            Navigable::Current => ClickAction::Navigate { url, new_tab: false, referrer_policy },
+            Navigable::Frame(id) => {
+                env.navigate_frame(id, &url.to_string(), referrer_policy);
+                ClickAction::Changed
+            }
+            Navigable::New if env.sandbox_flags() & rabbithole_script::SANDBOX_NO_POPUPS != 0 => ClickAction::None,
+            Navigable::New => {
+                let request = AuxWindowOpen { url: Some(url.clone()), name, noopener, noreferrer, referrer_policy, geometry: Default::default() };
+                match env.open_aux_window(request) {
+                    Some(_) => ClickAction::Changed,
+                    None => ClickAction::Navigate { url, new_tab: true, referrer_policy },
+                }
+            }
+        }
+    }
+
     fn click_element_depth(&self, page: &mut Page, click: ClickTarget, at: Option<(f32, f32)>, m: Modifiers, depth: u32, count: u8, dispatched: &mut bool) -> (ClickAction, ScriptOutcome) {
         let (target, default_summary) = match click {
             ClickTarget::Element(target) => (target, false),
@@ -1764,16 +1794,7 @@ impl Engine {
                 ClickAction::Changed
             }
             "a" | "area" => match page.link_of(a).filter(|url| !page.refuses_local(url)) {
-                Some(url) => {
-                    let blank = page.doc.attr(a, "target").map(|t| t.eq_ignore_ascii_case("_blank")).unwrap_or(false);
-                    // `allow-popups` covers what the document asks for, not
-                    // the user's own "open in a new tab".
-                    if blank && !(m.ctrl || m.meta) && page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_POPUPS != 0 {
-                        ClickAction::None
-                    } else {
-                        ClickAction::Navigate { url, new_tab: m.ctrl || m.meta || blank, referrer_policy: link_referrer_policy(&page.doc, a) }
-                    }
-                }
+                Some(url) => self.follow_user_link(page, a, url, m),
                 None => ClickAction::None,
             },
             "label" => {
