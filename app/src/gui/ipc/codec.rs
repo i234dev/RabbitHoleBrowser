@@ -2023,7 +2023,6 @@ mod tests {
             F::EvalResult("42".into()),
             F::Navigate { request: request(), push_history: true },
             F::OpenTab(Request::get(url("https://example.test/new")).from_client(Default::default())),
-            F::Redirected { url: url("https://other.test/back?code=1#top"), referrer_policy: ReferrerPolicy::Origin },
             F::OpenContext(4), F::FocusContext(5), F::CloseContext(6),
             F::Dialog("alert".into()),
             F::ScrollTo { x: 1.0, y: 2.0 },
@@ -2059,6 +2058,7 @@ mod tests {
             F::TouchAck { seq: 7, prevented: true, touch_action: 5 },
             F::LayerProps { seq: 9, props: vec![(1, LayerProps { transform: [1.0, 0.5, -0.5, 1.0, 3.0, 4.0], opacity: 0.25 }), (3, LayerProps::IDENTITY)] },
             F::ReloadEntry(url("https://a.test/entry")),
+            F::Redirected { url: url("https://other.test/back?code=1#top"), referrer_policy: ReferrerPolicy::Origin },
         ]
     }
 

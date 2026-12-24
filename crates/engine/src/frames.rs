@@ -2450,7 +2450,8 @@ impl Engine {
                             let remote = navigation.redirected().map(|(url, _)| url.clone()).filter(|url| self.requires_remote_frame(url));
                             if let Some(url) = remote {
                                 page.script.console.extend(navigation.take_console());
-                                *response = FrameFetch::Remote(Box::new(Request::get(url).from_client(page_client.clone())));
+                                // As when the browser stops at the redirect.
+                                *response = FrameFetch::document(loaded_frame_document(Err(format!("{REMOTE_FRAME_REDIRECT}{url}"))));
                             }
                             return false;
                         }

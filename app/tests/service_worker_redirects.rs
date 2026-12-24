@@ -85,7 +85,8 @@ fn serve() -> (u16, Seen) {
                         ("200 OK", "Set-Cookie: lax=1; SameSite=Lax\r\nSet-Cookie: strict=1; SameSite=Strict\r\n".into(), "text/html", LOGIN.replace("NAME", &format!("'{name}'")))
                     }
                     "/before" => ("200 OK", String::new(), "text/html", "<!doctype html><title>before</title>".into()),
-                    "/frame" => ("200 OK", String::new(), "text/html", "<!doctype html><title>frame</title><script>onmessage = e => { window.got = e.data; };</script><iframe src='/auth?hops=1'></iframe>".into()),
+                    // (`?own`: the page lets no other site into its frames.)
+                    "/frame" => ("200 OK", if path.ends_with("?own") { "Content-Security-Policy: frame-src 'self'\r\n".into() } else { String::new() }, "text/html", "<!doctype html><title>frame</title><script>onmessage = e => { window.got = e.data; };</script><iframe src='/auth?hops=1'></iframe>".into()),
                     _ => ("200 OK", String::new(), "text/html", "<!doctype html><title>end</title><body>end<script>if (parent !== window) parent.postMessage(location.host, '*');</script>".into()),
                 };
                 let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -209,6 +210,18 @@ fn frame(multiprocess: &str) {
     let (port, _) = serve();
     let own = format!("http://127.0.0.1:{port}");
     session(multiprocess, &format!("open {own}/login?pass\nwait-load 20\nwait-eval window.ready yes\nopen {own}/frame\nwait-load 20\nwait-eval window.got localhost:{port}\n"));
+}
+
+/// The page's policy holds for the address a worker redirects its frame to.
+#[test]
+fn a_worker_cannot_redirect_a_frame_past_the_pages_policy() {
+    for name in ["none", "pass"] {
+        let (port, seen) = serve();
+        let own = format!("http://127.0.0.1:{port}");
+        session("1", &format!("open {own}/login?{name}\nwait-load 20\nwait-eval window.ready yes\nopen {own}/frame?own\nwait-load 20\nwait 3\nexpect-eval String(window.got) undefined\n"));
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|line| line.contains("/auth?hops=1 ")) && !seen.iter().any(|line| line.contains("/end ")), "{name}: {seen:?}");
+    }
 }
 
 #[test]
