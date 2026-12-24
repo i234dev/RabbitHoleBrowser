@@ -242,13 +242,33 @@ pub(crate) fn link_cors(url: &Url, crossorigin: Option<&str>) -> Option<bool> {
     crossorigin.filter(|_| url.is_http()).map(|mode| mode.eq_ignore_ascii_case("use-credentials"))
 }
 
+/// The client origin that names an entry for `url` in the shared caches, when
+/// the client is not of the URL's own origin. Its answer is not another
+/// origin's: the server may have refused or allowed just this one
+/// (`Cross-Origin-Resource-Policy`, `Access-Control-Allow-Origin`).
+fn foreign_client<'a>(url: &str, origin: &'a str) -> Option<&'a str> {
+    if !url.starts_with("http:") && !url.starts_with("https:") {
+        return None;
+    }
+    if !origin.starts_with("http") {
+        return Some("null");
+    }
+    (!url.strip_prefix(origin).is_some_and(|rest| rest.starts_with(['/', '?', '#']))).then_some(origin)
+}
+
 /// The cache key of a linked or imported stylesheet: its URL without the
-/// fragment. A CORS request is a resource of its own for each client origin
-/// and credentials mode.
+/// fragment, and the client's origin if that is another one. A CORS request
+/// is a resource of its own for each client origin and credentials mode.
 pub(crate) fn css_key(url: &Url, cors: Option<bool>, origin: &str) -> String {
     let url = url.without_fragment();
     match cors {
-        None => url.to_string(),
+        None => {
+            let url = url.to_string();
+            match foreign_client(&url, origin) {
+                Some(origin) => format!("\u{1}{origin} - {url}"),
+                None => url,
+            }
+        }
         Some(credentials) => format!("\u{1}{origin} {} {url}", credentials as u8),
     }
 }
@@ -749,7 +769,7 @@ impl Loader {
         }
         let mut complete = true;
         for url in imports {
-            let child = self.caches.lock().unwrap().css.get(&css_key(url, None, "")).cloned();
+            let child = self.caches.lock().unwrap().css.get(&css_key(url, None, &self.css_origin())).cloned();
             complete &= child.is_some_and(|child| self.note_sheet_requests(url, None, &child, depth + 1));
         }
         complete
@@ -1816,10 +1836,11 @@ impl Loader {
             return;
         }
         let to_fetch: Vec<_> = {
+            let origin = self.css_origin();
             let caches = self.caches.lock().unwrap();
             imports
                 .iter()
-                .filter(|(_, u, _, _, supported)| *supported && !caches.css.contains_key(&u.without_fragment().to_string()))
+                .filter(|(_, u, _, _, supported)| *supported && !caches.css.contains_key(&css_key(u, None, &origin)))
                 .map(|(_, u, query, ..)| CssRequest {
                     url: u.clone(), render_blocking: blocking && query.evaluate_dpr(&env, self.device_pixel_ratio), cors: None,
                 })
@@ -1833,7 +1854,7 @@ impl Loader {
             if let Some((idx, url, query, layer, supported)) = import_iter.peek().cloned() {
                 if idx == i {
                     import_iter.next();
-                    let entry = if supported { self.caches.lock().unwrap().css.get(&css_key(&url, None, "")).cloned() } else { None };
+                    let entry = if supported { self.caches.lock().unwrap().css.get(&css_key(&url, None, &self.css_origin())).cloned() } else { None };
                     let text = entry.and_then(|sheet| sheet.applicable(quirks, &self.css_origin()));
                     if let Some(text) = text {
                         let mut imported = rabbithole_css::parse_stylesheet(&text);
@@ -1915,15 +1936,23 @@ impl Loader {
         self.cached_image(&self.image_key(url, cors))
     }
 
-    /// The name of an image request in the decoded-image cache: its URL, and
-    /// for a CORS request (`cors`: with credentials or not) also the origin
-    /// and credentials mode, so that no entry answers for another kind of
-    /// request. (What the network may reuse is the HTTP cache's business.)
+    /// The name of an image request in the decoded-image cache: its URL, the
+    /// client's origin if that is another one, and for a CORS request (`cors`:
+    /// with credentials or not) always the origin and the credentials mode, so
+    /// that no entry answers for another client or kind of request. (What the network may reuse is the HTTP cache's business.)
     pub(crate) fn image_key(&self, url: &str, cors: Option<bool>) -> String {
         match cors.zip(self.client_origin()) {
             // (A serialized HTTP URL holds no space.)
             Some((credentials, origin)) if url.starts_with("http:") || url.starts_with("https:") => format!("{url} {origin} {credentials}"),
-            _ => url.to_string(),
+            _ => self.client_key(url),
+        }
+    }
+
+    /// The name of a font, or of an image without CORS, in the shared caches.
+    fn client_key(&self, url: &str) -> String {
+        match self.client_origin().as_deref().and_then(|origin| foreign_client(url, origin)) {
+            Some(origin) => format!("{url} {origin}"),
+            None => url.to_string(),
         }
     }
 
@@ -1949,6 +1978,10 @@ impl Loader {
 
     /// The origin its CORS image requests are made for.
     fn client_origin(&self) -> Option<String> {
+        // (There is no page to ask yet: see `Loader::sandbox`.)
+        if self.sandbox.opaque_origin {
+            return Some("null".into());
+        }
         // (The same value its requests carry, whenever it is named: not the
         // URL or base URL that stands as their referrer.)
         if let Some(origin) = self.client.as_ref().and_then(Initiator::origin) {
@@ -2232,7 +2265,7 @@ impl Loader {
         let caches = self.caches.lock().unwrap();
         picked
             .into_iter()
-            .filter_map(|(face, u)| caches.fonts.get(&u.to_string()).cloned().flatten().map(|data| LoadedFont { face, data }))
+            .filter_map(|(face, u)| caches.fonts.get(&self.client_key(&u.to_string())).cloned().flatten().map(|data| LoadedFont { face, data }))
             .collect()
     }
 
@@ -2441,7 +2474,7 @@ impl Loader {
         let mut loaded = Vec::new();
         let mut fetch = FontFetch { urls: Vec::new(), faces: Vec::new(), credentialed: pick.credentialed, integrity: pick.integrity };
         for (face, u) in pick.picked {
-            match caches.fonts.get(&u.to_string()) {
+            match caches.fonts.get(&self.client_key(&u.to_string())) {
                 Some(Some(data)) => loaded.push(LoadedFont { face, data: data.clone() }),
                 Some(None) => {}
                 None => {
@@ -2496,7 +2529,7 @@ impl Loader {
                         && integrity.get(&u.to_string()).is_none_or(|meta| rabbithole_script::integrity_matches(meta, &resp.body)) => Some(Arc::new(resp.body)),
                     _ => None,
                 };
-                caches.fonts.insert(u.to_string(), data);
+                caches.fonts.insert(self.client_key(&u.to_string()), data);
             }
         }
     }

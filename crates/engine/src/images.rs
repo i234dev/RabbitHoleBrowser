@@ -1497,12 +1497,12 @@ impl Engine {
         }
         if page.image_state.favicon_url.is_none() && self.loader.load_images {
             if let Some(u) = favicon_url(&page.doc, &page.base_url, &page.url).filter(|u| may_use(u)) {
-                let key = u.to_string();
+                let key = cors_loader.image_key(&u.to_string(), None);
                 page.image_state.favicon_url = Some(key.clone());
                 match self.loader.cached_image(&key) {
                     Some(r) => page.image_state.favicon = r,
                     None => {
-                        if !page.image_state.in_flight.contains(&key) && !to_fetch.iter().any(|(x, c)| x.to_string() == key && c.is_none()) {
+                        if !page.image_state.in_flight.contains(&key) && !to_fetch.iter().any(|(x, c)| *x == u && c.is_none()) {
                             to_fetch.push((u, None));
                         }
                     }
