@@ -102,6 +102,8 @@ struct Record {
     queued: VecDeque<ToContent>,
     focus_when_attached: bool,
     focus_notified: bool,
+    /// The tab whose page asked for the focus last.
+    focus_asked_by: Option<u64>,
     creation_notified: bool,
     pending: BTreeMap<u64, Pending>,
     pending_bytes: usize,
@@ -128,7 +130,7 @@ impl BrowsingContexts {
         }
         if s.records.len()>4096{s.records.retain(|_,r|!r.info.closed||r.owner.is_some()||!r.pending.is_empty()||r.creation_notified);}
         s.next+=1;let id=s.next;let key=self.opaque(&mut s);
-        s.records.insert(id,Record { prepared:None, info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,file_origin:false,opener:None,closed:false,name:String::new() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,creation_notified:false,pending:BTreeMap::new(),pending_bytes:0 });
+        s.records.insert(id,Record { prepared:None, info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,file_origin:false,opener:None,closed:false,name:String::new() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,focus_asked_by:None,creation_notified:false,pending:BTreeMap::new(),pending_bytes:0 });
         WindowBinding { backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch }
     }
     /// UI adopts an already reserved popup, never a second context identity.
@@ -237,7 +239,8 @@ impl BrowsingContexts {
         if current{Self::clear_unsent(&mut s,id);let r=s.records.get_mut(&id).unwrap();r.info.closed=true;r.route=None;r.ready=false;r.owner=None;}
     }
     pub fn creation_consumed(&self,id:u64){let mut s=self.state.lock().unwrap();let notify=s.records.get(&id).is_some_and(|r|r.creation_notified);if notify{s.records.get_mut(&id).unwrap().creation_notified=false;s.creations-=1;}}
-    pub fn focus_consumed(&self,id:u64){if let Some(r)=self.state.lock().unwrap().records.get_mut(&id){r.focus_notified=false;}}
+    /// The tab that asked (none: the context is new).
+    pub fn focus_consumed(&self,id:u64)->Option<u64>{let mut s=self.state.lock().unwrap();let r=s.records.get_mut(&id)?;r.focus_notified=false;r.focus_asked_by.take()}
     /// Trusted UI inspection; script receives only a renderer-leased adapter.
     pub fn info(&self,id:u64)->Option<WindowInfo>{self.state.lock().unwrap().records.get(&id).map(|r|r.info.clone())}
     pub fn owner(&self,id:u64)->Option<(u64,u64)>{self.state.lock().unwrap().records.get(&id).and_then(|r|r.owner)}
@@ -342,7 +345,7 @@ impl WindowHost for RendererWindowHost {
         if s.creations>=MAX_CONTEXTS||s.records.values().filter(|r|!r.info.closed).count()>=MAX_CONTEXTS{return None;}
         s.next+=1;let id=s.next;
         let name=if special=="_blank"{String::new()}else{request.name};
-        s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,file_origin:source_info.file_origin,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,creation_notified:true,pending:BTreeMap::new(),pending_bytes:0});
+        s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,file_origin:source_info.file_origin,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,focus_asked_by:None,creation_notified:true,pending:BTreeMap::new(),pending_bytes:0});
         if let Some(url)=request.url.filter(|url|!url.is_blank_document()){
             // noopener changes familiarity only after the creation navigation.
             let old=s.records[&id].group;s.records.get_mut(&id).unwrap().group=group;
@@ -376,7 +379,7 @@ impl WindowHost for RendererWindowHost {
     }
     fn navigate(&self,source:u64,target:u64,url:Url,replace:bool)->bool{let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source){return false;}BrowsingContexts::navigate_locked(&mut s,source,target,url,replace,false,None)}
     fn focus(&self,source:u64,target:u64)->bool{
-        let owner={let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source)||!BrowsingContexts::related(&s,source,target){return false;}let r=s.records.get_mut(&target).unwrap();r.focus_when_attached=true;if r.focus_notified{return true;}let owner=r.owner.filter(|_|r.ready);r.focus_notified=owner.is_some();owner};
+        let owner={let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source)||!BrowsingContexts::related(&s,source,target){return false;}let asker=s.records.get(&source).and_then(|r|r.owner).map(|(tab,_)|tab);let r=s.records.get_mut(&target).unwrap();r.focus_when_attached=true;r.focus_asked_by=asker;if r.focus_notified{return true;}let owner=r.owner.filter(|_|r.ready);r.focus_notified=owner.is_some();owner};
         if let Some((tab,epoch))=owner{(self.registry.sink)(tab,epoch,FromContent::FocusContext(target));}true
     }
     fn close(&self,source:u64,target:u64)->bool{

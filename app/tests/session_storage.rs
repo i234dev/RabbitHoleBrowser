@@ -168,10 +168,11 @@ eval setTimeout(()=>{{window.open('/p?popup','named');sessionStorage.setItem('k'
 tab 0\nexpect-eval sessionStorage.getItem('k') after\n\
 eval setTimeout(()=>{{window.open('/p?again','named')}},0)\nwait-eval location.search ?start\ntab 1\n\
 wait-eval location.search ?again\nwait-load 20\nexpect-eval sessionStorage.getItem('k') own\n"));
-    // noopener, and a `_blank` link without rel=opener. The new tab is the one shown.
+    // noopener, and a `_blank` link without rel=opener. Without a press the
+    // new tab stays behind its opener.
     script.push_str("tab 0\neval setTimeout(()=>{window.open('/p?alone','_blank','noopener')},0)\n\
-wait-tabs 3\nwait-eval location.search ?alone\nwait-load 20\nexpect-eval String(window.atLoad) null\n");
-    // A real click: the new tab goes next to this one, behind it.
+wait-tabs 3\ntab 1\nwait-eval location.search ?alone\nwait-load 20\nexpect-eval String(window.atLoad) null\n");
+    // A real click: the new tab goes next to this one, in front.
     script.push_str("tab 0\neval document.body.insertAdjacentHTML('afterbegin','<a href=\"/p?blank\" target=_blank style=\"position:fixed;left:0;top:0;width:300px;height:200px\">b</a>')\n\
 wait-eval document.elementFromPoint(50,50).target _blank\nclick 50 50\nwait-tabs 4\ntab 1\nwait-eval location.search ?blank\nwait-load 20\nexpect-eval String(window.atLoad) null\n");
     session(multiprocess, &script);

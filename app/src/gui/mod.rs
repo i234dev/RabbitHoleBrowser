@@ -1145,11 +1145,17 @@ impl App {
     fn open_context_tab(&mut self, context: u64) {
         self.browsing_contexts.creation_consumed(context);
         if self.browsing_contexts.info(context).is_none_or(|info| info.closed) { return; }
-        let at = self.browsing_contexts.creator_tab(context).and_then(|id| self.tab_index(id)).map(|index| index + 1).unwrap_or(self.active + 1).max(self.first_unpinned());
-        if let Some(index) = self.insert_context_tab(at, Some(context), None) {
-            self.activate_tab(index);
-            self.ui_focus = UiFocus::Page;
-            if let Some(window) = &self.window { window.focus_window(); }
+        let creator = self.browsing_contexts.creator_tab(context).and_then(|id| self.tab_index(id));
+        let front = creator.is_some_and(|index| self.may_take_front(index));
+        let opener = creator.map(|index| self.tabs[index].id);
+        let at = creator.unwrap_or(self.active) + 1;
+        if let Some(index) = self.insert_context_tab(at.max(self.first_unpinned()), Some(context), None) {
+            if front {
+                self.bring_to_front(index, opener);
+                if let Some(window) = &self.window { window.focus_window(); }
+            } else {
+                self.toast_new_tab();
+            }
         }
     }
 
@@ -1181,14 +1187,40 @@ impl App {
         insert_at
     }
 
-    /// Open what a page asked for in a background tab, keeping who asked.
-    fn open_link_tab(&mut self, request: Request) {
-        let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
+    /// Open what a page asked for in a tab after `from`, keeping who asked:
+    /// in the background, unless `front`.
+    fn open_link_tab(&mut self, from: usize, request: Request, front: bool) {
+        let at = if self.tabs.is_empty() { 0 } else { from + 1 };
+        let opener = self.tabs.get(from).map(|tab| tab.id);
         let insert_at = self.insert_tab_for(at.max(self.first_unpinned()), Some(&request.url));
-        if self.tabs.len() == 1 {
+        if front {
+            self.bring_to_front(insert_at, opener);
+        } else if self.tabs.len() == 1 {
             self.activate_tab(insert_at);
         }
         self.navigate_request(insert_at, request, true);
+    }
+
+    /// Open the tab the page of tab `from`, or a frame in it, asked for.
+    fn open_page_tab(&mut self, from: usize, request: Request) {
+        let front = self.may_take_front(from);
+        self.open_link_tab(from, request, front);
+        if !front {
+            self.toast_new_tab();
+        }
+    }
+
+    /// May the page of tab `from` bring another tab to the front? Only the
+    /// tab on screen may, once per press, and not when the press asked for
+    /// the background.
+    fn may_take_front(&self, from: usize) -> bool {
+        self.tabs.get(from).is_some_and(Tab::take_press) && from == self.active
+    }
+
+    /// Show tab `idx`, which the page of tab `opener` just opened.
+    fn bring_to_front(&mut self, idx: usize, opener: Option<u64>) {
+        self.tabs[idx].return_to = opener;
+        self.activate_tab(idx);
     }
 
     pub(crate) fn activate_tab(&mut self, idx: usize) {
@@ -1489,6 +1521,7 @@ impl App {
         self.scrollbar_drag = None;
         // Dropping the tab's handle shuts its content thread down.
         let tab = self.tabs.remove(idx);
+        let opener = tab.return_to.filter(|_| idx == self.active).and_then(|id| self.tab_index(id));
         self.browsing_contexts.end_session(tab.id);
         self.closed.push(ClosedTab { history: tab.history_strings(), sources: tab.sources.clone(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
         self.session_dirty = true;
@@ -1496,7 +1529,7 @@ impl App {
             return true;
         }
         let new_active = if idx < self.active || (idx == self.active && idx >= self.tabs.len()) { self.active.saturating_sub(1) } else { self.active };
-        self.active = new_active.min(self.tabs.len() - 1);
+        self.active = opener.unwrap_or(new_active).min(self.tabs.len() - 1);
         let a = self.active;
         self.activate_tab(a);
         false
@@ -2401,7 +2434,8 @@ impl App {
         self.open_window(Some(&link.to_string()), private, Some(from));
     }
 
-    /// Follow a link from the UI (context menu).
+    /// Follow a link from the UI (context menu). A new tab stays in the
+    /// background unless Shift is held.
     pub(crate) fn follow_link(&mut self, link: Url, new_tab: bool) {
         if !self.accepts_page_link(self.active, &link, new_tab) {
             self.set_status("This link requires an explicit selection.");
@@ -2421,8 +2455,11 @@ impl App {
             _ => req.set_client(Initiator::Browser),
         }
         if new_tab {
-            self.open_link_tab(req);
-            self.toast_new_tab();
+            let front = self.modifiers.shift_key();
+            self.open_link_tab(idx, req, front);
+            if !front {
+                self.toast_new_tab();
+            }
             return;
         }
         self.navigate_request(idx, req, true);
@@ -2620,8 +2657,13 @@ impl App {
         // Reserved contexts may outlive their opener or its renderer epoch.
         if let FromContent::OpenContext(id) = msg { self.open_context_tab(id); return; }
         if let FromContent::FocusContext(id) = msg {
-            self.browsing_contexts.focus_consumed(id);
-            if let Some(index) = self.context_tab(id) { self.activate_tab(index); if let Some(window) = &self.window { window.focus_window(); } }
+            // A new tab was placed when it was opened.
+            let asked_by = self.browsing_contexts.focus_consumed(id).and_then(|tab| self.tab_index(tab));
+            let (Some(asker), Some(index)) = (asked_by, self.context_tab(id)) else { return };
+            if index != self.active && self.may_take_front(asker) {
+                self.activate_tab(index);
+                if let Some(window) = &self.window { window.focus_window(); }
+            }
             return;
         }
         if let FromContent::CloseContext(id) = msg {
@@ -2755,7 +2797,10 @@ impl App {
                     return;
                 }
                 self.on_committed(idx, url, title, push_history, source);
-                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) { tab.opaque = opaque; }
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.opaque = opaque;
+                    tab.forget_press();
+                }
             }
             FromContent::Loading(phase) => {
                 let tab = &mut self.tabs[idx];
@@ -2891,10 +2936,7 @@ impl App {
                 }
                 self.navigate_request(idx, request, push_history);
             }
-            FromContent::OpenTab(request) => {
-                self.open_link_tab(request);
-                self.toast_new_tab();
-            }
+            FromContent::OpenTab(request) => self.open_page_tab(idx, request),
             FromContent::Dialog(note) => self.push_toast(note),
             FromContent::ScrollTo { x, y } => {
                 // Echo it so both sides agree after concurrent scrolls (a
@@ -3675,7 +3717,7 @@ impl App {
         if !explicit.is_empty() {
             for (i, u) in explicit.iter().enumerate() {
                 match self.options.from_page.clone().zip(Url::parse(u)) {
-                    Some((from, url)) => self.open_link_tab(Request::get(url).from_client(from)),
+                    Some((from, url)) => self.open_link_tab(self.active, Request::get(url).from_client(from), false),
                     None => { self.new_tab(Some(u), i > 0); }
                 }
             }

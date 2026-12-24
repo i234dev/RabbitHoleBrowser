@@ -1068,8 +1068,7 @@ impl Tree {
                 if self.nodes[pos].spec.popups_disabled || !crate::gui::client_may_open(request.client(), &request.url) {
                     return;
                 }
-                app.open_link_tab(request);
-                app.toast_new_tab();
+                app.open_page_tab(idx, request);
             }
             FromContent::Crashed(_) => {
                 #[cfg(target_os = "android")]
