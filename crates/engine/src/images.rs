@@ -1167,12 +1167,22 @@ impl Page {
     /// When the image pipeline next needs a tick (engine ms).
     pub(crate) fn image_due(&self) -> Option<f64> {
         let state = &self.image_state;
-        if !state.events.is_empty() {
+        // (Held events wait for the scripts, whose progress wakes the page.)
+        if state.events.iter().any(|(node, _, _)| !self.holds_image_event(*node)) {
             return Some(0.0);
         }
         let at = state.next_poll.into_iter().chain(state.next_frame).min()?;
         let origin = state.clock?;
         Some(at.saturating_duration_since(origin).as_secs_f64() * 1000.0)
+    }
+
+    /// Whether the `load` / `error` event of `node` has to wait. Images are
+    /// requested as soon as the document's text is there, but a parser
+    /// creates an element only after the blocking scripts before it have
+    /// run: until then the page has no handler for the event, or not even
+    /// the function its `onload` attribute calls.
+    fn holds_image_event(&self, node: NodeId) -> bool {
+        self.script.before_scripts || self.script.parser_waits_at.is_some_and(|(script, nodes)| node > script && node < nodes)
     }
 
     /// The page's favicon, once loaded.
@@ -1306,6 +1316,11 @@ impl Engine {
             page.image_state.reqs.retain(|node, _| attached.contains(node) || !page.doc.is_element(*node, "link"));
         }
         let script_nodes = std::mem::take(&mut page.image_state.script_nodes);
+        // A script that sets a new source cancels the undelivered event of
+        // the previous one.
+        if !page.image_state.events.is_empty() && !script_nodes.is_empty() {
+            page.image_state.events.retain(|(node, _, url)| url.is_some() || !script_nodes.contains(node));
+        }
         for &n in &script_nodes {
             if !attached.contains(&n) && page.doc.element(n).is_some() && !page.doc.is_connected(n) {
                 nodes.push(n);
@@ -2016,7 +2031,13 @@ impl Engine {
         let (initial_loads, events) = if initial {
             (std::mem::take(&mut page.image_state.initial_loads), Vec::new())
         } else {
-            (Vec::new(), std::mem::take(&mut page.image_state.events))
+            if page.script.before_scripts {
+                return crate::ScriptOutcome::default();
+            }
+            let queued = std::mem::take(&mut page.image_state.events);
+            let (held, ready) = queued.into_iter().partition(|(node, _, _)| page.holds_image_event(*node));
+            page.image_state.events = held;
+            (Vec::new(), ready)
         };
         let mut out = crate::ScriptOutcome::default();
         if page.script.host.is_none() {
