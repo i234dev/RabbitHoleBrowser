@@ -1029,7 +1029,7 @@ mod tests {
             #[cfg(target_os = "android")]
             remote_revision: 0,
             seq: 1, canvas: Arc::new(Pixels::from_slice(1, 1, &[0])), tiles: None, origin: (0.0, 0.0), scale: 1.0,
-            scroll: (0.0, 0.0), content, background: Color::WHITE, layers: Vec::new(), video: Vec::new(),
+            scroll: (0.0, 0.0), content, min_scroll_x: 0.0, background: Color::WHITE, layers: Vec::new(), video: Vec::new(),
             raster_timing: None, scroll_containers: Arc::new(containers), blocked_buttons: Arc::default(),
         }
     }

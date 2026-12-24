@@ -625,9 +625,9 @@ fn a_page_process_notice_stands_on_the_color_its_text_is_made_for() {
     app.active = idx;
     app.tabs[idx].frame = None;
     app.tabs[idx].isolation_notice = Some(crate::gui::site_navigation::Notice::Redirects);
-    app.paint(800, 600);
+    app.paint(1200, 800);
     let area = app.chrome().page_area();
-    let corner = app.canvas.data[(area.bottom() as usize - 4) * 800 + area.x as usize + 4];
+    let corner = app.canvas.data[(area.bottom() as usize - 4) * 1200 + area.x as usize + 4];
     // On Android the area waits for a page in the launch screen's dark color.
     assert_eq!(corner, crate::gui::chrome::pal().chrome_bg.to_u32());
 }
