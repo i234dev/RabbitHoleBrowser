@@ -459,6 +459,10 @@ pub enum FromContent {
     /// task: the UI may be asleep and has a bar to draw. Browser only.
     Hanging,
     OpenTab(Request),
+    /// A service worker answered the navigation the browser sent with a
+    /// redirect to `url`, a site this process is not for. The browser makes
+    /// the request for it (a renderer sends this, and the UI never sees it).
+    Redirected { url: Url, referrer_policy: rabbithole_engine::net::ReferrerPolicy },
     OpenContext(u64),
     FocusContext(u64),
     CloseContext(u64),

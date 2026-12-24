@@ -1469,6 +1469,14 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             // The browser's record, not the renderer's word, says who asks for
             // a load and where the document is.
             let scope = process.scope();
+            if let FromContent::Redirected { url, referrer_policy } = &msg {
+                let Some(request) = nav::redirected(&entry, url, *referrer_policy, &scope) else {
+                    process.refuse("redirect", "not of the navigation in flight");
+                    return true;
+                };
+                (entry.sink)(tab, epoch, request);
+                return true;
+            }
             match &mut msg {
                 FromContent::Navigate { request, .. } | FromContent::OpenTab(request) => {
                     let mut rebuilt = match &entry.embedded {
@@ -6279,6 +6287,45 @@ pub(crate) mod tests {
         let FromContent::OpenTab(request) = next() else { panic!("not a tab") };
         assert_eq!((request.method.as_str(), request.body.is_none()), ("GET", true));
         assert_eq!(*request.client(), Initiator::of(&u("http://127.0.0.1:1/")));
+    }
+
+    /// What a service worker's redirect becomes, once for each load the
+    /// browser sent; a second report, or one after Stop, is nothing.
+    #[test]
+    fn a_renderer_reports_one_redirect_of_the_load_it_was_sent() {
+        use rabbithole_engine::net::ReferrerPolicy;
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (entry, rx) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
+        let raw = Raw::new(end);
+        let send = |msg: ToContent| {
+            lock(&entry.document).sent(&msg);
+            nav::note_sent(&entry, &msg);
+        };
+        let load = |push_history| ToContent::Navigate { request: Request::get(u("http://127.0.0.1:1/auth")).from_client(Initiator::Browser), push_history };
+        // The addresses `times` reports open.
+        let reports = |to: &str, times: usize| {
+            for _ in 0..times {
+                from_tab(&raw, FromContent::Redirected { url: u(to), referrer_policy: ReferrerPolicy::default() });
+            }
+            from_tab(&raw, FromContent::Dialog("still there".into()));
+            std::iter::from_fn(|| until(&rx, 10, |m| matches!(m, FromContent::Navigate { .. } | FromContent::Dialog(_))))
+                .take_while(|m| !matches!(m, FromContent::Dialog(_)))
+                .map(|m| match m {
+                    FromContent::Navigate { request, push_history } => (request.url.to_string(), push_history, request.navigation_redirect.is_some()),
+                    _ => unreachable!(),
+                }).collect::<Vec<_>>()
+        };
+        let there = "http://localhost:1/back";
+        assert!(reports(there, 1).is_empty(), "nothing was sent");
+        for push in [true, false] {
+            send(load(push));
+            assert_eq!(reports(there, 3), [(there.to_string(), push, true)]);
+        }
+        send(load(true));
+        assert!(reports("http://127.0.0.1:1/other", 1).is_empty(), "its own site");
+        send(ToContent::Stop);
+        assert!(reports(there, 1).is_empty(), "stopped");
     }
 
     #[test]

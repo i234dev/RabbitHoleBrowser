@@ -104,6 +104,9 @@ pub struct PendingServiceWorkerNavigation {
     started: std::time::Instant,
 }
 impl PendingServiceWorkerNavigation {
+    /// See [`rabbithole_script::ServiceWorkerNavigationHandle::redirected`].
+    pub fn redirected(&self) -> Option<(&Url, rabbithole_net::ReferrerPolicy)> { self.inner.redirected() }
+
     pub fn take_console(&mut self) -> Vec<(String,String)> { std::mem::take(&mut self.console) }
 
     /// The Resource Timing record of a frame navigation a worker answered,

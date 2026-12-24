@@ -1820,7 +1820,19 @@ impl Worker {
     fn poll_service_worker_navigation(&mut self) {
         let Some(mut navigation) = self.service_worker_navigation.take() else { return };
         match self.engine.poll_service_worker_navigation(&mut navigation) {
-            std::task::Poll::Pending => self.service_worker_navigation = Some(navigation),
+            std::task::Poll::Pending => {
+                let site = self.config.site.as_deref();
+                let away = navigation.redirected().filter(|(url, _)| site.is_some_and(|site| crate::gui::ipc::sites::key_for_url(url) != site));
+                let Some((url, referrer_policy)) = away.map(|(url, policy)| (url.clone(), policy)) else {
+                    self.service_worker_navigation = Some(navigation);
+                    return;
+                };
+                // The browser goes on with it, in a process for that site.
+                let console = navigation.take_console();
+                if !console.is_empty() { self.send(FromContent::Console(console)); }
+                self.pending = None;
+                self.send(FromContent::Redirected { url, referrer_policy });
+            }
             std::task::Poll::Ready(Ok(result)) => {
                 let console = navigation.take_console();
                 if !console.is_empty() { self.send(FromContent::Console(console)); }

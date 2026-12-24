@@ -1267,6 +1267,11 @@ impl ServiceWorkerNavigationHandle {
         }
         std::task::Poll::Ready(result.map(|response| ServiceWorkerNavigation { response, client: self.client.take().unwrap() }))
     }
+    /// Where a redirect sends the navigation, before anything is asked of it:
+    /// an embedder that keeps sites apart may take over here.
+    pub fn redirected(&self) -> Option<(&Url, rabbithole_net::ReferrerPolicy)> {
+        (self.redirects > 0 && self.pending.is_none() && !self.complete).then_some((&self.target, self.request.referrer_policy))
+    }
     /// Poll on the thread that owns the Engine and service-worker realms.
     pub fn poll(&mut self, env: &mut dyn HostEnv) -> std::task::Poll<Result<ServiceWorkerNavigation, String>> {
         if self.complete { return std::task::Poll::Ready(Err("Navigation already completed".into())); }
@@ -1343,7 +1348,8 @@ impl ServiceWorkerNavigationHandle {
                 let Some(mut next) = self.target.join(location.trim()).filter(|u| u.is_http()) else { return self.finish(Err("Invalid service worker navigation redirect".into())) };
                 if next.fragment.is_none() { next.fragment = self.target.fragment.clone(); }
                 if next.origin() != self.target.origin() { self.request.headers.retain(|(name,_)| !name.eq_ignore_ascii_case("authorization")); }
-                self.request.follow_navigation_redirect(&next, &response);
+                self.request.follow_navigation_redirect(&next);
+                if let Some(policy) = rabbithole_net::ReferrerPolicy::from_headers(&response.headers) { self.request.referrer_policy = policy; }
                 self.target = next; self.redirects += 1;
                 return std::task::Poll::Pending;
             }
