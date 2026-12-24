@@ -1994,12 +1994,17 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Outbound>) {
 }
 
 /// Reports busy transitions of every tab, sampled, and once more a task that
-/// has gone on for `HANG_AFTER`: the browser then wakes its UI.
+/// has gone on for `HANG_AFTER`: the browser then wakes its UI. While no tab
+/// runs a task the thread sleeps.
 fn busy_loop(proc: Arc<Proc>) {
+    const SAMPLE: Duration = Duration::from_millis(100);
+    let sleeper = &crate::gui::content::hang::RENDERER;
+    sleeper.register();
     #[cfg(target_os = "android")]
     let mut last_trim = None;
     loop {
-        std::thread::sleep(Duration::from_millis(100));
+        sleeper.before_look();
+        let mut running = false;
         let tabs: Vec<_> = lock(&proc.tabs).iter().map(|(k, v)| (*k, v.clone())).collect();
         #[cfg(target_os = "android")]
         if !tabs.is_empty() && pressure::take(&mut last_trim) {
@@ -2009,7 +2014,8 @@ fn busy_loop(proc: Arc<Proc>) {
             }
         }
         for ((tab, epoch), ctx) in tabs {
-            let now = ctx.busy.load(Ordering::Relaxed);
+            let now = ctx.busy.load(Ordering::SeqCst);
+            running |= now != 0;
             let changed = ctx.last_busy.swap(now, Ordering::Relaxed) != now;
             let hangs = crate::gui::content::hang::hangs(now) && ctx.last_hang.swap(now, Ordering::Relaxed) != now;
             if changed || hangs {
@@ -2017,6 +2023,16 @@ fn busy_loop(proc: Arc<Proc>) {
                 proc.out.send(&ToBrowser::Busy { tab, epoch, since_ms_ago });
             }
         }
+        if !running {
+            #[cfg(target_os = "android")]
+            let limit = pressure::due(last_trim);
+            #[cfg(not(target_os = "android"))]
+            let limit = None;
+            sleeper.sleep(limit);
+        }
+        // The task that ended the sleep has just begun, and most are over
+        // before a sample is due.
+        sleeper.pause(SAMPLE);
     }
 }
 
