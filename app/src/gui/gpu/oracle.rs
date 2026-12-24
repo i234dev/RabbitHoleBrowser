@@ -1184,6 +1184,12 @@ mod overlays {
         assert_eq!(same_as_cpu(&mut app, "two toasts").len(), 1);
         app.toasts.clear();
         assert!(same_as_cpu(&mut app, "toasts gone").is_empty());
+        let mut blocked = crate::gui::popup::Blocked::default();
+        blocked.add(3, None);
+        app.popup_blocked(app.active, blocked);
+        assert_eq!(same_as_cpu(&mut app, "blocked windows").len(), 1);
+        app.age_popup_notice(crate::gui::popup::NOTICE_LIFE);
+        assert!(same_as_cpu(&mut app, "their notice gone").is_empty());
     }
 
     #[test]

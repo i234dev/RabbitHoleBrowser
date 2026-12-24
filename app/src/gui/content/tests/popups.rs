@@ -55,7 +55,9 @@ impl Ui {
         Some((tab,event))
     }
     fn until_commit(&mut self,tab:u64,title:&str){let deadline=Instant::now()+Duration::from_secs(20);while !self.commits.iter().any(|(id,t)|*id==tab&&t==title){assert!(Instant::now()<deadline,"missing commit {tab}: {title}");self.pump(Duration::from_millis(50));}}
+    /// Run by a press of the user.
     fn eval(&mut self,tab:u64,source:&str)->String{
+        self.registry.presses(tab).grant();
         self.handles[&tab].send(ToContent::Eval(source.into()));let deadline=Instant::now()+Duration::from_secs(15);
         loop{assert!(Instant::now()<deadline,"eval timeout tab {tab}: {source}");if let Some((id,FromContent::EvalResult(value)))=self.pump(Duration::from_millis(50)){if id==tab{return value.trim().trim_matches('\'').to_owned();}}}
     }

@@ -661,6 +661,24 @@ fn hiding_the_app_keeps_background_tabs_and_only_pressure_discards_them() {
     assert!(app.tabs[active].discarded);
 }
 
+/// Events that come before the time to wake up do not put it off.
+#[test]
+fn a_time_to_wake_up_is_not_put_off_by_the_events_before_it() {
+    let mut app = headless_app("wake-up");
+    let (t, ms) = (std::time::Instant::now(), std::time::Duration::from_millis);
+    assert!(!app.wake_due(t) && app.arm_wakeup(None).is_none(), "an idle window sleeps");
+    assert_eq!(app.arm_wakeup(Some(t + ms(500))), Some(t + ms(500)));
+    // An event, or a wait that ended just too early.
+    for at in [100, 300, 499] {
+        assert!(!app.wake_due(t + ms(at)));
+        assert_eq!(app.arm_wakeup(Some(t + ms(at + 500))), Some(t + ms(500)));
+    }
+    assert!(app.wake_due(t + ms(500)) && !app.wake_due(t + ms(500)), "once");
+    assert_eq!(app.arm_wakeup(Some(t + ms(1000))), Some(t + ms(1000)), "the next one");
+    assert_eq!(app.arm_wakeup(Some(t + ms(600))), Some(t + ms(600)), "a nearer one");
+    assert!(app.arm_wakeup(None).is_none() && !app.wake_due(t + ms(5000)), "nothing to wait for any more");
+}
+
 /// The bar goes once the page answers, also when another event comes first and
 /// ends the redraws of a busy page.
 #[test]
@@ -682,6 +700,14 @@ fn the_not_responding_bar_is_drawn_over_once_the_page_answers() {
     app.paint(1200, 800);
     assert!(app.canvas.data != without, "the bar shows");
     assert!(app.next_wakeup().is_some() && !app.hang_bar_outdated(), "it stays while the page is busy");
+    let (bar, wait, stop) = app.hang_bar().unwrap();
+    // The page does not hear of a finger on it.
+    assert!(app.over_page_bar(bar.x + 5.0, bar.y + 5.0) && app.over_page_bar(wait.x + 5.0, wait.y + 5.0) && app.over_page_bar(stop.x + 5.0, stop.y + 5.0));
+    assert!(!app.over_page_bar(bar.x + 5.0, bar.bottom() + 5.0));
+    // Its shortest text is whole on a phone 320 wide.
+    let room = 320.0 - (bar.right() - wait.x) - 24.0;
+    let width = app.engine.fonts.measure(app.ui_font, super::chrome::UI_FONT, super::render::HANG_SHORT);
+    assert!(width <= room, "{width} of {room}");
     busy(&app, 0);
     assert!(app.hang_bar_outdated(), "a redraw is due");
     assert!(!app.hang_bar_outdated(), "one is enough");

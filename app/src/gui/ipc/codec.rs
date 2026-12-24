@@ -67,7 +67,7 @@ fn known(table: &'static [&'static str], s: &str) -> &'static str {
 /// Does this message cross a process boundary? Downloads, context handoffs
 /// and reports of a hanging tab are sent directly to the UI by the browser.
 pub fn crosses_process(msg: &FromContent) -> bool {
-    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. } | FromContent::Hanging)
+    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. } | FromContent::Hanging | FromContent::PopupBlocked(_))
 }
 
 /// Enum with explicit tags: the encoder match is exhaustive.
@@ -1664,6 +1664,7 @@ impl Encode for FromContent {
             FromContent::Navigate { request, push_history } => { w.tag(13); request.encode(w); push_history.encode(w); }
             FromContent::ContextHandoff { .. } => unreachable!("browser-only context handoff"),
             FromContent::Hanging => unreachable!("the browser says this itself"),
+            FromContent::PopupBlocked(_) => unreachable!("browser-only notice"),
             FromContent::OpenTab(request) => { w.tag(14); request.encode(w); }
             FromContent::Redirected { url, referrer_policy } => { w.tag(41); url.encode(w); referrer_policy.encode(w); }
             FromContent::OpenContext(id) => { w.tag(15); id.encode(w); }
@@ -1865,7 +1866,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
             F::LayerProps { .. } => 39,
-            F::ContextHandoff { .. } | F::Hanging => unreachable!("not a protocol variant"),
+            F::ContextHandoff { .. } | F::Hanging | F::PopupBlocked(_) => unreachable!("not a protocol variant"),
         }
     }
     const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 42 } else { 40 };

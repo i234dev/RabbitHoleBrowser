@@ -185,7 +185,7 @@ impl App {
             no_isolation_notice: tab.is_some_and(|t| t.isolation_notice.is_none()),
             no_button_press: overlays_patched || !press,
             no_notice_bars: overlays_patched || (self.hang_bar().is_none() && self.crash_bar().is_none()),
-            no_toasts: overlays_patched || self.toasts.is_empty(),
+            no_toasts: overlays_patched || (self.toasts.is_empty() && self.popup_notice().is_none()),
             no_popups: overlays_patched || (self.menu.is_none() && self.context_menu.is_none() && self.dropdown.is_none() && !(self.ui_focus == crate::gui::UiFocus::Url && !self.suggestions.is_empty())),
             no_debug_overlays: overlays_patched || (!self.show_stats && !self.settings.performance_overlay),
         }
@@ -208,6 +208,10 @@ impl App {
             out.push((r, "press"));
         }
         out.extend([self.hang_bar().map(|b| b.0), self.crash_bar().map(|b| b.0)].into_iter().flatten().map(|r| (r, "notice-bar")));
+        if let Some((r, _)) = self.popup_bar(area) {
+            let s = self.chrome().s;
+            out.push((Rect::new(r.x, r.y, r.w + 1.0 * s, r.h + 2.0 * s), "toast"));
+        }
         // One box for the stack: the gaps between toasts are small.
         let toasts = self.toast_rects(area);
         if let Some(first) = toasts.first() {

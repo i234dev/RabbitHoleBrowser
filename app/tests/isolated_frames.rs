@@ -1338,6 +1338,7 @@ fn local_frames_reaching_their_parent_early_leave_its_scripts_to_run() {
 
 const LATE_OPENER: &str = "open $A/late-start
 wait-load 20
+press
 eval typeof window.open('/late-popup')
 wait 2
 expect-tabs 2

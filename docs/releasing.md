@@ -56,6 +56,15 @@ python3 scripts/release-version.py check
 git diff --check
 ```
 
+Check signing in through other sites with the built browser and, for the APK,
+on a phone with USB debugging. Both run 96 sign-ins over three loopback sites,
+with and without service workers, and end with one line:
+
+```sh
+python3 scripts/check-sign-in.py --browser target/release/rabbithole
+python3 scripts/check-sign-in.py --phone SERIAL
+```
+
 Build the delivered executables from that revision. Confirm their `--version`
 and the full version on `about:home`; include the revision and checksums in the
 artifact manifest. Update measured compatibility and performance records with

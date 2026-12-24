@@ -1075,6 +1075,14 @@ impl Tree {
                 }
                 app.open_page_tab(idx, request);
             }
+            FromContent::PopupBlocked(Some(request)) => {
+                // (A sandbox that allows no popups refuses them in silence.)
+                if !self.nodes[pos].spec.popups_disabled {
+                    let mut blocked = crate::gui::popup::Blocked::default();
+                    blocked.add(1, Some(request));
+                    app.popup_blocked(idx, blocked);
+                }
+            }
             FromContent::Crashed(_) => {
                 #[cfg(target_os = "android")]
                 log::info!("isolation embedded stopped tab={} epoch={}", sender.tab, sender.epoch);

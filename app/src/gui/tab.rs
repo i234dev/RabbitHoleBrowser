@@ -7,8 +7,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::gui::content::{ContentHandle, DomRow, Frame, KeyInput, NodeDetails, PageState, ToContent, ViewSize};
+use crate::gui::content::{ContentHandle, DomRow, Frame, NodeDetails, PageState, ToContent, ViewSize};
 use crate::gui::input::TextBuffer;
+use crate::gui::popup::Presses;
 use crate::scripting::ConsoleLog;
 use rabbithole_engine::gfx::Image;
 use rabbithole_engine::net::Url;
@@ -36,27 +37,6 @@ enum Cover {
 pub(super) fn is_passive_key(key: &str) -> bool {
     matches!(key, "Escape" | "Control" | "Shift" | "Alt" | "AltGraph" | "Meta" | "Super" | "Hyper"
         | "CapsLock" | "NumLock" | "ScrollLock" | "Fn" | "FnLock" | "Symbol" | "SymbolLock")
-}
-
-/// The user's last press in a tab, over its document or one of its frames.
-/// The browser's own record: no page has a say in it.
-#[derive(Clone, Copy, Debug)]
-struct Press {
-    at: Instant,
-    /// The middle button, or Ctrl or Cmd held: a tab it opens stays in the
-    /// background, unless Shift is held too.
-    background: bool,
-}
-
-impl Press {
-    fn of(msg: &ToContent) -> Option<Press> {
-        let (mods, middle) = match msg {
-            ToContent::PointerDown { button: button @ (0 | 1), mods, .. } => (mods, *button == 1),
-            ToContent::Key(KeyInput { pressed: true, key, mods, .. }) if !is_passive_key(key) => (mods, false),
-            _ => return None,
-        };
-        Some(Press { at: Instant::now(), background: (middle || mods.ctrl || mods.meta) && !mods.shift })
-    }
 }
 
 /// Requests kept per tab for the devtools Network view.
@@ -98,8 +78,10 @@ pub struct Tab {
     /// Pinned tabs sit first in the strip, icon-only, and survive "close
     /// other tabs".
     pub pinned: bool,
-    /// The last press that has not brought a tab to the front yet.
-    press: Cell<Option<Press>>,
+    /// The last press that has not opened a tab yet.
+    pub presses: Arc<Presses>,
+    /// Windows of the document that were blocked.
+    pub popup_notice: Option<super::popup::Notice>,
     /// When the last press was that has not let the page cover the window.
     pressed: Cell<Option<Instant>>,
     /// What the browser makes of the page's wish to cover the window.
@@ -209,7 +191,8 @@ impl Tab {
         Tab {
             id,
             pinned: false,
-            press: Cell::new(None),
+            presses: super::popup::own(),
+            popup_notice: None,
             pressed: Cell::new(None),
             cover: Cover::default(),
             return_to: None,
@@ -265,8 +248,7 @@ impl Tab {
 
     /// Send a message to the content thread.
     pub fn send(&self, msg: ToContent) {
-        if let Some(press) = Press::of(&msg) {
-            self.press.set(Some(press));
+        if let Some(press) = self.presses.note(&msg) {
             self.pressed.set(Some(press.at));
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -276,14 +258,9 @@ impl Tab {
         }
     }
 
-    /// Spend the last press: may a tab the page asks for come to the front?
-    pub fn take_press(&self) -> bool {
-        self.press.take().is_some_and(|press| !press.background && press.at.elapsed() < ACTIVATION)
-    }
-
     /// Another document is shown: the press was not for it.
     pub fn forget_press(&self) {
-        self.press.set(None);
+        self.presses.forget();
         self.pressed.set(None);
     }
 
@@ -431,6 +408,7 @@ impl Tab {
     /// A new document was committed.
     pub fn new_document(&mut self) {
         self.document += 1;
+        self.popup_notice = None;
     }
 
     /// Whether history entry `target` belongs to the document shown, so

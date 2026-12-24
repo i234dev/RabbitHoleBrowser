@@ -238,7 +238,7 @@ impl App {
                 self.touch.samples.clear();
                 self.scroll_anim = None;
                 let popup = self.popup_open();
-                let on_page = !popup && self.to_css(pos).is_some();
+                let on_page = !popup && self.to_css(pos).is_some() && !self.over_page_bar(pos.x as f32, pos.y as f32);
                 self.touch.press_target = self.press_target(pos);
                 self.touch.stale_press = on_page && (self.pending_scroll_paint() || self.touch.press_target.is_none());
                 crash::event(format_args!("touch down {:.0},{:.0} on_page={on_page}", pos.x, pos.y));

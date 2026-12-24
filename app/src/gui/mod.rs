@@ -46,6 +46,7 @@ pub mod smooth;
 pub mod memlog;
 pub mod perfstat;
 mod overlay;
+mod popup;
 mod press;
 pub mod scrollstats;
 pub(crate) mod present_damage;
@@ -452,6 +453,11 @@ pub struct App {
     pub(crate) real_redraw: std::cell::Cell<bool>,
     /// The last redraw showed the "not responding" bar.
     hang_bar_drawn: bool,
+    /// The last redraw showed the notice of a blocked window: when the one
+    /// without it is due.
+    popup_redraw: Option<Instant>,
+    /// When the redraws of `next_wakeup` are due.
+    wake_at: Option<Instant>,
     /// A full site-process pool discards the least recently used background
     /// tab instead of refusing the visible navigation (Android's fixed pool).
     pub(crate) evict_on_full: bool,
@@ -635,6 +641,8 @@ impl App {
             perf_frames: Default::default(),
             real_redraw: std::cell::Cell::new(false),
             hang_bar_drawn: false,
+            popup_redraw: None,
+            wake_at: None,
             evict_on_full: cfg!(target_os = "android"),
         };
         app.apply_engine_settings();
@@ -1131,6 +1139,7 @@ impl App {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let mut tab = Tab::new(id);
+        tab.presses = self.browsing_contexts.presses(id);
         let insert_at = insert_at.min(self.tabs.len());
         // Background tabs load for the active tab's view size.
         let view = self.view_for(self.active.min(self.tabs.len().saturating_sub(1)));
@@ -1150,7 +1159,7 @@ impl App {
         self.browsing_contexts.creation_consumed(context);
         if self.browsing_contexts.info(context).is_none_or(|info| info.closed) { return; }
         let creator = self.browsing_contexts.creator_tab(context).and_then(|id| self.tab_index(id));
-        let front = creator.is_some_and(|index| self.may_take_front(index));
+        let front = creator == Some(self.active) && self.browsing_contexts.front(context);
         let opener = creator.map(|index| self.tabs[index].id);
         let at = creator.unwrap_or(self.active) + 1;
         if let Some(index) = self.insert_context_tab(at.max(self.first_unpinned()), Some(context), None) {
@@ -1207,7 +1216,12 @@ impl App {
 
     /// Open the tab the page of tab `from`, or a frame in it, asked for.
     fn open_page_tab(&mut self, from: usize, request: Request) {
-        let front = self.may_take_front(from);
+        let Some(press) = self.tabs.get(from).and_then(|tab| tab.presses.take(popup::LINK_ACTIVATION)) else {
+            let mut blocked = popup::Blocked::default();
+            blocked.add(1, Some(request));
+            return self.popup_blocked(from, blocked);
+        };
+        let front = !press.background && press.at.elapsed() < tab::ACTIVATION && from == self.active;
         self.open_link_tab(from, request, front);
         if !front {
             self.toast_new_tab();
@@ -1218,7 +1232,7 @@ impl App {
     /// tab on screen may, once per press, and not when the press asked for
     /// the background.
     fn may_take_front(&self, from: usize) -> bool {
-        self.tabs.get(from).is_some_and(Tab::take_press) && from == self.active
+        self.tabs.get(from).and_then(|tab| tab.presses.take(tab::ACTIVATION)).is_some_and(|press| !press.background) && from == self.active
     }
 
     /// Show tab `idx`, which the page of tab `opener` just opened.
@@ -1241,6 +1255,7 @@ impl App {
         }
         self.active = idx;
         self.tabs[idx].last_used = tab::next_use_stamp();
+        if let Some(notice) = &mut self.tabs[idx].popup_notice { notice.seen(); }
         crash::event(format_args!("tab switch {idx}"));
         self.wake_tab(idx, true);
         self.note_tab_urls();
@@ -1600,6 +1615,7 @@ impl App {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let mut tab = Tab::new(id);
+        tab.presses = self.browsing_contexts.presses(id);
         tab.discarded = true;
         let insert_at = insert_at.min(self.tabs.len());
         self.tabs.insert(insert_at, tab);
@@ -2962,6 +2978,10 @@ impl App {
             FromContent::OpenTab(request) => self.open_page_tab(idx, request),
             // (The browser's end of the channel makes a `Navigate` of it.)
             FromContent::Redirected { .. } => {}
+            FromContent::PopupBlocked(_) => {
+                let blocked = self.browsing_contexts.take_blocked(tab_id);
+                self.popup_blocked(idx, blocked);
+            }
             FromContent::Dialog(note) => self.push_toast(note),
             FromContent::ScrollTo { x, y } => {
                 // Echo it so both sides agree after concurrent scrolls (a
@@ -3806,6 +3826,18 @@ impl App {
         self.tabs.iter().any(|t| t.is_loading()) || self.downloads.active().next().is_some()
     }
 
+    /// The time to wake up at, with `wanted` counted from now: one that is
+    /// set stays, or the events that come before it would put it off.
+    fn arm_wakeup(&mut self, wanted: Option<Instant>) -> Option<Instant> {
+        self.wake_at = wanted.map(|at| self.wake_at.map_or(at, |set| set.min(at)));
+        self.wake_at
+    }
+
+    /// Is it time? Said once.
+    fn wake_due(&mut self, now: Instant) -> bool {
+        self.wake_at.take_if(|at| *at <= now).is_some()
+    }
+
     /// Wake-up deadline for animations, banners and hang detection.
     fn next_wakeup(&self) -> Option<Instant> {
         if let Some(t) = self.suspended_at {
@@ -4025,7 +4057,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         #[cfg(not(target_os = "android"))]
         let _ = event_loop;
-        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+        if self.wake_due(Instant::now()) || matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.expire_toasts();
             self.tick_scroll();
             rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsTimer, 1);
@@ -4050,9 +4082,17 @@ impl ApplicationHandler<UserEvent> for App {
         if self.hang_bar_outdated() {
             self.request_redraw();
         }
-        let wakeup = self.next_wakeup();
+        self.expire_popup_notice(Instant::now());
+        // (Not in the background, where nothing is painted.)
+        let notice = self.popup_redraw.filter(|_| self.suspended_at.is_none() && !self.hidden);
+        let wakeup = self.next_wakeup().into_iter().chain(notice).min();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).min();
+        let wakeup = self.arm_wakeup(wakeup);
+        // Android waits for whole milliseconds, rounded down: a millisecond
+        // more, not to wake just before the time and wait again.
+        #[cfg(target_os = "android")]
+        let wakeup = wakeup.map(|at| at + Duration::from_millis(1));
         #[cfg(target_os = "android")]
         let wakeup = match (wakeup, self.touch_wakeup()) {
             (Some(a), Some(b)) => Some(a.min(b)),

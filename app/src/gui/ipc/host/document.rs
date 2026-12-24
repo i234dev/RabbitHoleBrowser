@@ -26,6 +26,8 @@ pub(super) struct DocumentState {
     input: Option<Instant>,
     /// A press or a key that has not opened a tab yet.
     tab_input: Option<Instant>,
+    /// When the browser was last told of a tab a frame may not open.
+    blocked: Option<Instant>,
 }
 
 fn same_target(a: &Url, b: &Url) -> bool {
@@ -64,6 +66,12 @@ impl DocumentState {
                 self.tab_input = self.input;
                 return;
             }
+            // The click comes with the release, however long the button was held.
+            ToContent::PointerUp { .. } if self.tab_input.is_some() => {
+                self.input = Some(Instant::now());
+                self.tab_input = self.input;
+                return;
+            }
             ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::Touch { .. } | ToContent::SelectOption { .. } => {
                 self.input = Some(Instant::now());
                 return;
@@ -78,6 +86,13 @@ impl DocumentState {
     /// Spend the input a new tab needs.
     pub(super) fn take_tab_input(&mut self) -> bool {
         self.tab_input.take().is_some_and(|at| at.elapsed() < ACTIVATION)
+    }
+
+    /// A frame that asks again and again is reported a few times a second.
+    pub(super) fn may_note_blocked(&mut self) -> bool {
+        let due = self.blocked.is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(250));
+        if due { self.blocked = Some(Instant::now()); }
+        due
     }
 
     /// `rebuild` for a frame in this process: the client and referrer are its
