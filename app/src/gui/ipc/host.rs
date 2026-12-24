@@ -10,9 +10,9 @@
 //! Android has a fixed set of isolated services: four site processes per
 //! pool, internal pages included, and never widens a grant at capacity.
 //! A process stays while any of its tabs lives. Closing one tab of a process
-//! that hosts others only ends that tab: the renderer keeps running, and a hung
-//! tab is abandoned (its thread runs on until the process ends), like thread
-//! mode abandons a hung content thread.
+//! that hosts others only ends that tab: the renderer keeps running, and the
+//! script of a hung tab is stopped after `CLOSE_GRACE`, like in thread mode (a
+//! thread hung in anything else runs on until the process ends).
 //!
 //! Per process: a writer thread (an mpsc queue into the channel), a reader
 //! thread (decodes everything the renderer sends, which is hostile input:
@@ -1192,7 +1192,7 @@ fn context_navigation_checks_the_target_and_inherited_origin_before_ipc() {
 /// Drains the tab's inbox into the channel; on `Shutdown` (the handle was
 /// dropped) closes the tab. When it was the last tab of the process, closes
 /// the renderer, killing it if it does not exit; otherwise the process stays
-/// for the others (a hung tab is abandoned in it).
+/// for the others (which stops the scripts of a hung tab).
 fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, tab: u64, epoch: u64, rx: Receiver<Inbox>) {
     let mut shut = false;
     while let Ok(inbox) = rx.recv() {
@@ -3214,6 +3214,50 @@ pub(crate) mod tests {
         assert!(!gone(pid, 1), "the process survives the abandoned tab");
         drop(h2);
         assert!(gone(pid, 15), "the process ends with its last tab even with a hung thread in it");
+    }
+
+    /// The page threads of a renderer (their names are cut to 15 bytes).
+    #[cfg(target_os = "linux")]
+    fn page_threads(pid: u32) -> usize {
+        std::fs::read_dir(format!("/proc/{pid}/task")).unwrap()
+            .filter(|t| std::fs::read_to_string(t.as_ref().unwrap().path().join("comm")).is_ok_and(|name| name.starts_with("rabbithole-tab-")))
+            .count()
+    }
+
+    /// A closed tab whose script never ends costs its process nothing for
+    /// long, its `pagehide` handler still runs, and the other tab goes on
+    /// with a script of its own that takes longer than the closed one had.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_endless_script_of_a_closed_tab_is_stopped_in_a_shared_process() {
+        for endless in ["for (;;) {}", "for (;;) { try { for (;;) {} } catch (e) {} }", "const f = () => Promise.resolve().then(f); f()"] {
+            let t = TestHost::new(ProcessModel::Site, 12);
+            let (h1, rx1) = t.spawn(1, 1, Some(A));
+            let (h2, rx2) = t.spawn(2, 1, Some(A));
+            let pid = pid_of(&h1);
+            assert_eq!(pid, pid_of(&h2));
+            for (h, rx) in [(&h1, &rx1), (&h2, &rx2)] {
+                load(h, "<!doctype html><title>t</title>");
+                assert!(until(rx, 30, |m| matches!(m, FromContent::Committed { .. })).is_some());
+            }
+            assert!(eval(&h1, &rx1, "addEventListener('pagehide', () => localStorage.setItem('left', 'yes')); 1 + 1").contains('2'));
+            assert_eq!(page_threads(pid), 2);
+            h1.send(ToContent::Eval(endless.into()));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while h1.busy_since().is_none() {
+                assert!(Instant::now() < deadline, "the busy state reaches the browser");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let closed = Instant::now();
+            drop(h1);
+            assert!(eval(&h2, &rx2, "{ const t = Date.now(); let n = 0; while (Date.now() - t < 7000) n++; 'went on ' + (n > 0) }").contains("went on true"), "{endless}");
+            while page_threads(pid) != 1 {
+                assert!(closed.elapsed() < Duration::from_secs(20), "the thread of the closed tab goes on: {endless}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(eval(&h2, &rx2, "'left ' + localStorage.getItem('left')").contains("left yes"), "{endless}");
+            assert!(!gone(pid, 1), "the process survives");
+        }
     }
 
     #[test]
