@@ -3679,6 +3679,15 @@ fn dynamic_range_limit_interpolates_as_a_mix() {
 }
 
 #[test]
+fn animate_accepts_the_newer_discrete_properties() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    for (name, value) in [("interactivity", "inert"), ("printColorAdjust", "exact"), ("scrollTargetGroup", "auto")] {
+        let js = format!("(() => {{ const a = d.animate([{{ {name}: '{value}' }}, {{ {name}: '{value}' }}], 1000); a.pause(); const v = getComputedStyle(d).{name}; a.cancel(); return v; }})()");
+        assert_eq!(eval(&e, &mut page, &js), value, "{name}");
+    }
+}
+
+#[test]
 fn border_and_outline_widths_above_one_pixel_round_down() {
     let (e, mut page) = load("<!doctype html><div id=d style='border: solid 2.999px; outline: solid 2.999px'></div>");
     let js = "const c = getComputedStyle(d); c.borderTopWidth + ' ' + c.outlineWidth";
