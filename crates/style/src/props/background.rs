@@ -1621,8 +1621,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 (!spec.is_empty()).then(|| Box::new(spec))
             };
             // Layers without an image are not kept (but a color-only
-            // `background: red` still resets the layers).
-            out.retain(|l| !matches!(l.image, BackgroundImage::None));
+            // `background: red` still resets the layers), unless they mask
+            // the color (`background: red text`).
+            out.retain(|l| !matches!(l.image, BackgroundImage::None) || l.clip_text || l.clip_border_area);
             style.background_layers = out;
             style.background_color = final_color.map_or(Color::TRANSPARENT, |(c, _)| c);
             style.background_color_components = final_color.and_then(|(_, t)| style.resolve_color_components(t));

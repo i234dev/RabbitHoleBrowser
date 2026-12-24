@@ -1200,6 +1200,10 @@ fn object_view_box_and_background_clip_values() {
     let s = one("background: red linear-gradient(red, blue) border-area; background-attachment: local");
     let l = &s.background_layers[0];
     assert!(l.clip_border_area && !l.clip_text && l.local);
+    // Also without an image: the color shows only through the text.
+    let s = one("background: red text");
+    assert!(s.background_layers.len() == 1 && s.background_layers[0].clip_text && !s.background_color.is_transparent());
+    assert!(one("background: red").background_layers.is_empty());
     let s = one("-webkit-background-clip: text; -webkit-text-fill-color: transparent");
     assert!(s.background_layers[0].clip_text);
     assert_eq!(s.text_fill_color, Some(rabbithole_gfx::Color::TRANSPARENT));
