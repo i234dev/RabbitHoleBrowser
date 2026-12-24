@@ -1619,7 +1619,7 @@ mod shape_cache_tests {
         let image = BackgroundImage::Url("https://a.test/s.png".into());
         let key = format!("{}https://a.test/s.png", crate::MASK_IMAGE_KEY_PREFIX);
         let response = |alpha: u8| Arc::new(Image::new(2, 2, [[0, 0, 0, alpha]; 4].concat()));
-        let style = ComputedStyle::default();
+        let style = ComputedStyle::initial();
         let at = |all: &HashMap<String, Arc<Image>>, x: f32, w: f32, threshold: f32| shape_image_contours(&image, all, &style, Rect::new(x, 0.0, w, 2.0), threshold);
         let start = shape_rasters();
         let all = HashMap::from([(key.clone(), response(255))]);

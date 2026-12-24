@@ -3866,3 +3866,16 @@ fn a_computed_shape_path_keeps_horizontal_and_vertical_lines() {
     let js = "const t = document.getElementById('t'); t.style.clipPath = 'path(evenodd, \"M10,10h80v80z\")'; getComputedStyle(t).clipPath";
     assert_eq!(eval(&e, &mut page, js), "path(evenodd, \"M 10 10 H 90 V 90 Z\")");
 }
+
+#[test]
+fn background_blend_mode_and_square_insets_animate() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let at = |name: &str, from: &str, to: &str, time: u32| format!("(() => {{ const a = d.animate([{{ {name}: '{from}' }}, {{ {name}: '{to}' }}], 1000); a.pause(); a.currentTime = {time}; const v = getComputedStyle(d).{name}; a.cancel(); return v; }})()");
+    assert_eq!(eval(&e, &mut page, &at("backgroundBlendMode", "normal", "overlay", 300)), "normal");
+    assert_eq!(eval(&e, &mut page, &at("backgroundBlendMode", "normal", "overlay", 600)), "overlay");
+    assert_eq!(eval(&e, &mut page, &at("offsetPath", "inset(10px)", "inset(20px round 50%)", 0)), "inset(10px)");
+    assert_eq!(eval(&e, &mut page, &at("offsetPath", "inset(10px)", "inset(20px round 50%)", 500)), "inset(15px round 25%)");
+    let js = "['hue-rotate(calc(sign(50%) * 1deg))', 'hue-rotate(calc(2 * 45deg))'].map(v => CSS.supports('filter', v) + ':' + ((d.style.filter = '', d.style.filter = v), d.style.filter)).join('|')";
+    assert!(eval(&e, &mut page, js).ends_with("|true:hue-rotate(calc(90deg))"), "{}", eval(&e, &mut page, js));
+    assert_eq!(eval(&e, &mut page, "d.style.filter = ''; d.style.filter = 'hue-rotate(calc(sign(50%) * 1deg))'; d.style.filter"), "");
+}

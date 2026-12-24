@@ -186,7 +186,8 @@ fn filter_function(c: &[Token]) -> Option<String> {
                 "0deg".into()
             }
             [c @ [Token::Dimension(_, u)]] if ["deg", "grad", "rad", "turn"].iter().any(|k| u.eq_ignore_ascii_case(k)) => tokens_to_css(c),
-            [c] if is_math(c) => math("rotate", c),
+            // (Percentages have nothing to refer to here.)
+            [c] if is_math(c) && rabbithole_style::props::angle_degrees(c).is_some() => math("rotate", c),
             _ => return None,
         },
         "drop-shadow" => {

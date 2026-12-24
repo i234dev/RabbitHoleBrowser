@@ -396,7 +396,8 @@ fn radius(r: &ShapeRadius) -> String {
 }
 
 fn round(out: &mut String, radii: &[(Length, Length);4]) {
-    if radii.iter().all(|(x,y)| *x == Length::Px(0.0) && *y == Length::Px(0.0)) { return; }
+    let zero = |v: &Length| matches!(v, Length::Px(n) | Length::Percent(n) if *n == 0.0);
+    if radii.iter().all(|(x,y)| zero(x) && zero(y)) { return; }
     out.push_str(" round ");
     out.push_str(&corner_values(&radii.map(|(x,_)| length(&x)),&radii.map(|(_,y)| length(&y))));
 }
