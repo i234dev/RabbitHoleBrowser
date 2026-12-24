@@ -422,7 +422,8 @@ fn geometry_distinguishes_empty_boxes_absent_boxes_and_scrolled_viewports() {
 }
 
 #[test]
-fn geometry_does_not_publish_a_measurement_of_skipped_contents() {
+fn geometry_of_skipped_contents_agrees_between_rects_and_quads() {
+    // Geometry queries lay skipped contents out (CSS Contain 2 §4).
     let (engine,mut page)=load(r#"
       <div style="content-visibility:hidden;position:absolute;left:10px;top:20px">
         <div id=a style="width:60px;height:12px"></div>
@@ -440,7 +441,7 @@ fn geometry_does_not_publish_a_measurement_of_skipped_contents() {
         return [before,first.p1.x,first.p1.y,first.p3.x,first.p3.y,after,
                 second.p3.x,second.p3.y,a.getClientRects().length,b.getClientRects().length].join();
     })()"#);
-    assert_eq!(result, "0,7,11,67,23,0,37,23,0,0");
+    assert_eq!(result, "1,7,11,67,23,1,37,23,1,1");
 }
 
 #[test]

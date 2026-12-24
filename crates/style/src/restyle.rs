@@ -19,9 +19,10 @@
 //! selectors whose required ancestors cannot be present.
 
 use crate::cascade::{compute_element, DeclCache, ElementOut, IndexedRule, MatchCtx, Matched, ScopeIndex, ShareCache, Vars};
+use crate::carousel::{self, CarouselStates, CarouselStyles, Origin};
 use crate::computed::*;
 use crate::{FontFace, MediaEnv, StyleOptions, StyledTree, Stylesheet};
-use rabbithole_css::selector::{Combinator, Compound, Pseudo, Selector, SelectorMatcher};
+use rabbithole_css::selector::{carousel_state as state, CarouselPart, Combinator, Compound, Pseudo, Selector, SelectorMatcher};
 use rabbithole_css::MatchState;
 use rabbithole_dom::{Document, Mutation, MutationLog, NodeId};
 use std::collections::{HashMap, HashSet};
@@ -173,6 +174,8 @@ struct InvalidationMap {
     active: StateDeps,
     focus: StateDeps,
     target: u8,
+    /// `:target-current`, `:target-before` and `:target-after` on links.
+    scroll_marker: u8,
     /// `:first-child` / `:only-child`: an insertion flips the next
     /// element sibling at most.
     first: u8,
@@ -495,6 +498,7 @@ impl InvalidationMap {
                 Pseudo::Active => self.active.add(c, rel, self.subject.as_ref()),
                 Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin => self.focus.add(c, rel, self.subject.as_ref()),
                 Pseudo::Target => self.target |= rel,
+                Pseudo::ScrollMarker(_) => self.scroll_marker |= rel,
                 Pseudo::FirstChild => self.first |= rel,
                 Pseudo::LastChild => self.last |= rel,
                 Pseudo::OnlyChild => {
@@ -1345,6 +1349,19 @@ impl StyleEngine {
         crate::cascade::resolve_custom_property(name, vars)
     }
 
+    /// The custom properties in the computed style of an element or one of
+    /// its pseudo-elements, sorted: those declared or inherited, and the
+    /// registered ones with an initial value (CSSOM lists them all).
+    pub fn custom_property_names(&self, node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>) -> Vec<Rc<str>> {
+        let vars = pseudo.and_then(|p| self.pseudo_vars.get(&node).and_then(|values| values.iter().find(|(kind, _)| *kind == p)).map(|(_, v)| v))
+            .or_else(|| self.vars.get(node).and_then(Option::as_ref));
+        let mut names: std::collections::BTreeSet<Rc<str>> = vars.into_iter().flat_map(|vars| {
+            vars.names().into_iter().filter(|name| crate::cascade::resolve_custom_property(name, vars).is_some())
+        }).collect();
+        names.extend(crate::registered::active().iter().filter(|(_, r)| r.initial.is_some()).map(|(name, _)| Rc::from(&**name)));
+        names.into_iter().collect()
+    }
+
     /// `value` with its `var()` references substituted: names `lookup`
     /// knows take its value, the others the element's own custom properties.
     /// Keyframes of registered properties refer to values that animate.
@@ -1451,7 +1468,7 @@ impl StyleEngine {
         scope: Option<NodeId>,
         declarations: &'a [rabbithole_css::Declaration],
     ) -> std::borrow::Cow<'a, [rabbithole_css::Declaration]> {
-        if !declarations.iter().any(|decl| rabbithole_css::value_uses_custom_function(&decl.value)) {
+        if !declarations.iter().any(|decl| rabbithole_css::value_uses_custom_function(&decl.value) || crate::cascade::uses_tree_counting(&decl.value)) {
             return std::borrow::Cow::Borrowed(declarations);
         }
         let empty = Vars::empty();
@@ -1462,7 +1479,7 @@ impl StyleEngine {
 
     /// Does any rule use `:hover`/`:focus`/`:active`/`:target`?
     pub fn has_dynamic_rules(&self) -> bool {
-        !self.inval.hover.is_empty() || !self.inval.focus.is_empty() || !self.inval.active.is_empty() || self.inval.target != 0
+        !self.inval.hover.is_empty() || !self.inval.focus.is_empty() || !self.inval.active.is_empty() || self.inval.target != 0 || self.inval.scroll_marker != 0
     }
 
     /// Style the whole document from scratch.
@@ -2001,6 +2018,14 @@ impl StyleEngine {
                 }
             }
         }
+        // `content-visibility: auto` elements that start or stop skipping.
+        if old_state.content_relevant != new_state.content_relevant {
+            for &n in old_state.content_relevant.symmetric_difference(&new_state.content_relevant) {
+                if n < doc.nodes.len() && doc.is_connected(n) {
+                    m.mark(n, N_SUBTREE);
+                }
+            }
+        }
         if old_state.containers != new_state.containers {
             // Query containers were (re)measured: container queries and
             // `cq*` units resolve against ancestors, so only the subtrees of
@@ -2015,6 +2040,14 @@ impl StyleEngine {
             for &n in new.keys() {
                 if !old.contains_key(&n) && n < doc.nodes.len() && doc.is_connected(n) {
                     m.mark(n, N_SUBTREE);
+                }
+            }
+        }
+        if old_state.scroll_markers != new_state.scroll_markers && inval.scroll_marker != 0 {
+            let (old, new) = (&old_state.scroll_markers, &new_state.scroll_markers);
+            for &e in old.keys().chain(new.keys()) {
+                if old.get(&e) != new.get(&e) && e < doc.nodes.len() && doc.is_connected(e) {
+                    m.apply(e, inval.scroll_marker);
                 }
             }
         }
@@ -2659,7 +2692,7 @@ impl StyleEngine {
     /// tree-scoped (CSS View Transitions 2 §tree-scoped names). An element
     /// of a shadow tree has one only through a `::part()` rule of the
     /// document.
-    pub fn document_view_transition_name(&self, doc: &Document, state: &MatchState, node: NodeId) -> bool {
+    pub fn document_view_transition_declares(&self, doc: &Document, state: &MatchState, node: NodeId, property: &str) -> bool {
         let Some(root) = doc.containing_shadow_root(node) else { return true };
         let Some(host) = doc.shadow_host(root).filter(|&h| doc.containing_shadow_root(h).is_none()) else { return false };
         if doc.element(node).is_none_or(|e| e.attr("part").is_none()) {
@@ -2669,7 +2702,7 @@ impl StyleEngine {
         let index = self.index.for_scope(None);
         index.part.iter().any(|&i| {
             let r = &index.rules[i];
-            r.decls.iter().any(|d| d.name.eq_ignore_ascii_case("view-transition-name")) && rabbithole_css::selector::matches_part(&matcher, &r.selector, doc, node, host, false)
+            r.decls.iter().any(|d| d.name.eq_ignore_ascii_case(property)) && rabbithole_css::selector::matches_part(&matcher, &r.selector, doc, node, host, false)
         })
     }
 
@@ -2698,8 +2731,7 @@ impl StyleEngine {
                 _ => false,
             };
             match crate::cascade::pseudo_style_authored(doc, root, parent, &vars, tree.root_font_size, &cx, &accept, extra, true) {
-                Some((mut st, _, authored)) => {
-                    st.vt_author_box = authored.iter().any(|n| matches!(n.as_str(), "width" | "height" | "transform" | "translate" | "rotate" | "scale" | "transform-origin" | "top" | "left" | "right" | "bottom" | "inset" | "inset-block" | "inset-inline" | "inset-block-start" | "inset-block-end" | "inset-inline-start" | "inset-inline-end" | "position" | "margin" | "margin-top" | "margin-left" | "margin-right" | "margin-bottom" | "box-sizing" | "padding" | "border-width" | "writing-mode" | "direction"));
+                Some((mut st, _, _)) => {
                     // Font metrics and the text color follow the originating element.
                     st.font_size = origin.font_size;
                     st.line_height = origin.line_height;
@@ -2709,11 +2741,26 @@ impl StyleEngine {
                 None => Rc::new(parent.clone()),
             }
         };
-        let decl = |n: &str, v: String| rabbithole_css::Declaration { name: n.to_string(), value: vec![rabbithole_css::Token::Ident(v)], important: false };
+        let names = |list: &[&str]| {
+            let mut value = Vec::new();
+            for name in list {
+                if !value.is_empty() {
+                    value.extend([rabbithole_css::Token::Comma, rabbithole_css::Token::Whitespace]);
+                }
+                value.push(rabbithole_css::Token::Ident(name.to_string()));
+            }
+            rabbithole_css::Declaration { name: "animation-name".into(), value, important: false }
+        };
         let top = part(&origin, VtKind::Root, "", &[], false, &[]);
         let mut out: Vec<crate::VtGroupStyles> = Vec::with_capacity(groups.len());
         for g in groups {
-            let mut anim = vec![decl("animation-name", format!("-ua-view-transition-group-anim-{}", g.name))];
+            // (The group moves only between two states: CSS View Transitions 1
+            // §update pseudo-element styles.)
+            let both = g.old.is_some() && g.new.is_some();
+            let mut anim = Vec::new();
+            if both {
+                anim.push(names(&[&format!("-ua-view-transition-group-anim-{}", g.name)]));
+            }
             if let Some(((w, h), m)) = g.geometry {
                 use rabbithole_css::{Declaration, Tokenizer};
                 let tokens = |css: String| Tokenizer::tokenize(&css);
@@ -2722,6 +2769,7 @@ impl StyleEngine {
                 anim.push(Declaration { name: "height".into(), value: tokens(format!("{h}px")), important: false });
                 anim.push(Declaration { name: "transform".into(), value: tokens(format!("matrix({}, {}, {}, {}, {}, {})", about[0], about[1], about[2], about[3], about[4], about[5])), important: false });
             }
+            anim.extend(g.copied.iter().map(|&(name, value)| rabbithole_css::Declaration { name: name.into(), value: rabbithole_css::Tokenizer::tokenize(value), important: false }));
             // (A nested group inherits from the box holding it.)
             let above = g.parent.and_then(|p| out.get(p)).and_then(|p| p.children.clone()).unwrap_or_else(|| top.clone());
             let group = part(&above, VtKind::Group, &g.name, &g.group_classes, false, &anim);
@@ -2742,11 +2790,98 @@ impl StyleEngine {
                 pair = Rc::new(st);
             }
             let only = g.old.is_some() != g.new.is_some();
-            let old = g.old.as_ref().map(|c| part(&pair, VtKind::Old, &g.name, c, only, &[decl("animation-name", "-ua-view-transition-fade-out".into())]));
-            let new = g.new.as_ref().map(|c| part(&pair, VtKind::New, &g.name, c, only, &[decl("animation-name", "-ua-view-transition-fade-in".into())]));
+            let fade = |name: &str| if both { names(&[name, "-ua-mix-blend-mode-plus-lighter"]) } else { names(&[name]) };
+            // (The blend animation runs with the fade's inherited timing.)
+            let timed = |mut st: Rc<ComputedStyle>| {
+                if let [first, blend] = st.animations.as_slice() {
+                    if blend.name == "-ua-mix-blend-mode-plus-lighter" {
+                        let blend = crate::Animation { name: blend.name.clone(), ..first.clone() };
+                        let st = Rc::make_mut(&mut st);
+                        st.animations[1] = blend;
+                        st.animation_timing_shared = true;
+                    }
+                }
+                st
+            };
+            let old = g.old.as_ref().map(|_| part(&pair, VtKind::Old, &g.name, &g.group_classes, only, &[fade("-ua-view-transition-fade-out")]));
+            let new = g.new.as_ref().map(|_| part(&pair, VtKind::New, &g.name, &g.group_classes, only, &[fade("-ua-view-transition-fade-in")]));
+            let (old, new) = (old.map(timed), new.map(timed));
             out.push(crate::VtGroupStyles { group, pair, old, new, children });
         }
         Some(crate::VtStyles { root: top, groups: out })
+    }
+
+    /// Whether any rule styles a carousel pseudo-element.
+    pub fn has_carousel(&self) -> bool {
+        self.index.has_carousel
+    }
+
+    /// The styles of the carousel pseudo-elements of every rendered element
+    /// (CSS Overflow 5 §3), in the given states.
+    pub fn carousel_styles(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, states: &CarouselStates) -> HashMap<NodeId, CarouselStyles> {
+        let mut out = HashMap::new();
+        if !self.index.has_carousel {
+            return out;
+        }
+        let matcher = SelectorMatcher::new(doc, opts.state);
+        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
+        crate::registered::activate(&self.index.registrations);
+        let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        for (node, style) in tree.styles.iter().enumerate() {
+            let Some(style) = style.as_ref().filter(|s| !s.display.is_none()) else { continue };
+            if doc.element(node).is_none() || !doc.is_connected(node) {
+                continue;
+            }
+            let vars = self.vars.get(node).cloned().flatten().unwrap_or_else(Vars::empty);
+            let origin = Origin { doc, node, style, vars: &vars, root_font_size: tree.root_font_size };
+            let states_of = |part| states.get(&(node, part)).copied().unwrap_or(0);
+            let generated = |part, states| {
+                let s = carousel::pseudo_style(&origin, &cx, part, states);
+                (matches!(s.content, Content::Items(_)) && !s.display.is_none()).then(|| Rc::new(s))
+            };
+            let mut found = CarouselStyles::default();
+            found.target_group = crate::props::keyword_props::declared(style, "scroll-target-group") == Some("auto");
+            if crate::props::keyword_props::declared(style, "scroll-marker-group").is_some() {
+                let s = carousel::pseudo_style(&origin, &cx, CarouselPart::Group, states_of(CarouselPart::Group));
+                found.group = (!s.display.is_none()).then(|| Rc::new(s));
+            }
+            found.marker = generated(CarouselPart::Marker, states_of(CarouselPart::Marker));
+            for direction in carousel::button_directions(style) {
+                let part = CarouselPart::Button(direction);
+                let mut states = states_of(part);
+                if states & state::DISABLED == 0 {
+                    states |= state::ENABLED;
+                }
+                if let Some(s) = generated(part, states) {
+                    found.buttons.push((direction, s));
+                }
+            }
+            let column = states_of(CarouselPart::ColumnMarker) & !state::TARGET_CURRENT;
+            if let Some(normal) = generated(CarouselPart::ColumnMarker, column) {
+                let current = generated(CarouselPart::ColumnMarker, column | state::TARGET_CURRENT).unwrap_or_else(|| normal.clone());
+                found.column_marker = Some((normal, current));
+            }
+            if found != CarouselStyles::default() {
+                out.insert(node, found);
+            }
+        }
+        out
+    }
+
+    /// `getComputedStyle(node, "::scroll-marker")` and the like.
+    pub fn carousel_computed(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, node: NodeId, part: CarouselPart, states: &CarouselStates) -> Option<Rc<ComputedStyle>> {
+        let style = tree.get(node)?;
+        let matcher = SelectorMatcher::new(doc, opts.state);
+        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
+        crate::registered::activate(&self.index.registrations);
+        let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        let vars = self.vars.get(node).cloned().flatten().unwrap_or_else(Vars::empty);
+        let origin = Origin { doc, node, style, vars: &vars, root_font_size: tree.root_font_size };
+        let part = match part {
+            CarouselPart::Button(d) => CarouselPart::Button(carousel::physical_direction(style, d)?),
+            p => p,
+        };
+        Some(Rc::new(carousel::pseudo_style(&origin, &cx, part, states.get(&(node, part)).copied().unwrap_or(0))))
     }
 
     /// `getComputedStyle(root, "::view-transition-group(name)")` and the
@@ -2756,7 +2891,7 @@ impl StyleEngine {
     pub fn view_transition_computed(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, root: NodeId, atom: u16) -> Option<Rc<ComputedStyle>> {
         use rabbithole_css::selector::{vt_pseudo, VtKind};
         let d = vt_pseudo(atom);
-        let spec = crate::VtGroupSpec { name: d.name.clone().unwrap_or_else(|| "*".into()), group_classes: d.classes.clone(), old: Some(d.classes.clone()), new: Some(d.classes.clone()), geometry: None, parent: None, children_box: (d.kind == VtKind::Children).then(|| ([0.0; 4], String::new())) };
+        let spec = crate::VtGroupSpec { name: d.name.clone().unwrap_or_else(|| "*".into()), group_classes: d.classes.clone(), old: Some(d.classes.clone()), new: Some(d.classes.clone()), geometry: None, parent: None, children_box: (d.kind == VtKind::Children).then(|| ([0.0; 4], String::new())), copied: Vec::new() };
         let styles = self.view_transition_styles(doc, opts, tree, root, std::slice::from_ref(&spec))?;
         let g = styles.groups.into_iter().next()?;
         Some(match d.kind {

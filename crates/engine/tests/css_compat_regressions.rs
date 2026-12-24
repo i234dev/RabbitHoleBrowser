@@ -3474,3 +3474,186 @@ fn a_vertical_align_transition_moves_the_box_by_the_percentage() {
         const out = []; for (const time of [500, 1000]) { a.currentTime = time; out.push(lift()); } out.join('|')";
     assert_eq!(eval(&e, &mut page, js), "10|20");
 }
+
+#[test]
+fn a_failed_env_is_invalid_at_computed_value_time() {
+    let (e, mut page) = load(
+        "<!doctype html><style>div { background-color: rgb(0, 128, 0); } #a { background-color: env(test); } \
+         #b { background-color: ENV( --test ); } #c { background-color: env(test, 10px); } #d { background-color: env(test, blue); }</style>\
+         <div id=a></div><div id=b></div><div id=c></div><div id=d></div>",
+    );
+    let js = "['a', 'b', 'c', 'd'].map(id => getComputedStyle(document.getElementById(id)).backgroundColor).join('|')";
+    assert_eq!(eval(&e, &mut page, js), "rgba(0, 0, 0, 0)|rgba(0, 0, 0, 0)|rgba(0, 0, 0, 0)|rgb(0, 0, 255)");
+}
+
+#[test]
+fn offset_path_takes_urls_fill_rules_and_canonical_shapes() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); const out = []; \
+        for (const v of ['url(\"#p\")', 'polygon(evenodd round 1px, 1px 2px, 3px 4px)', 'shape(  nonzero from 0px   0px, line  to 10px 10px )', 'path(evenodd, \"M 0 0 H 1\")']) \
+        { t.style.offsetPath = ''; t.style.offsetPath = v; out.push(t.style.offsetPath); } \
+        t.style.offsetPath = 'path(\"M 5 6 H 7\")'; out.push(getComputedStyle(t).offsetPath); \
+        t.style.offset = 'path(\"M 0 0 H 1\") auto 0rad'; out.push(t.style.offset); out.join('|')";
+    assert_eq!(
+        eval(&e, &mut page, js),
+        "url(\"#p\")|polygon(evenodd round 1px, 1px 2px, 3px 4px)|shape(from 0px 0px, line to 10px 10px)||path(\"M 5 6 H 7\")|path(\"M 0 0 H 1\")"
+    );
+}
+
+#[test]
+fn path_commands_of_different_types_do_not_interpolate() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); \
+        const at = (from, to) => { const a = t.animate({offsetPath: [from, to]}, {duration: 100, fill: 'both'}); a.pause(); a.currentTime = 50; const v = getComputedStyle(t).offsetPath; a.cancel(); return v; }; \
+        [at('path(\"M 10 0 H 11\")', 'path(\"M 20 0 V 2\")'), at('path(\"M 0 0 H 10\")', 'path(\"M 10 0 H 20\")'), at('inset(10px)', 'inset(20px round 50%)')].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "path(\"M 20 0 V 2\")|path(\"M 5 0 H 15\")|inset(15px round 25%)");
+}
+
+#[test]
+fn if_style_queries_take_wide_keywords_and_failed_values_are_false() {
+    let (e, mut page) = load(
+        "<!doctype html><style>@property --length { syntax: '<length>'; inherits: false; initial-value: 3px; } \
+         #o { --inherited: outer; } #t { --inherited: outer; --x: initial; \
+         --a: if(style(--x: initial): yes; else: no); --b: if(style(--inherited: inherit): yes; else: no); \
+         --c: if(style(--length: initial): yes; else: no); --d: if(style(not (--x: var(--missing))): yes; else: no); \
+         --e: if(media(height <= 999999px): yes; else: no); }</style><div id=o><div id=t></div></div>",
+    );
+    let js = "const c = getComputedStyle(document.getElementById('t')); ['a', 'b', 'c', 'd', 'e'].map(n => c.getPropertyValue('--' + n).trim()).join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "yes yes yes yes yes");
+}
+
+#[test]
+fn keyframes_count_the_siblings_of_the_animated_element() {
+    let (e, mut page) = load(
+        "<!doctype html><style>@keyframes a { from { font-weight: calc(100 * sibling-index()) } to { font-weight: 600 } } \
+         #t { animation: a 1000s step-end; }</style><div><div></div><div></div><div id=t></div></div>",
+    );
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(document.getElementById('t')).fontWeight"), "300");
+}
+
+#[test]
+fn animation_longhands_declared_before_the_names_apply_to_every_name() {
+    let (e, mut page) = load(
+        "<!doctype html><style>@keyframes a { from, to { width: 40px } } @keyframes b { from, to { height: 30px } } \
+         #t { width: 10px; height: 10px; animation-duration: 100s; animation-name: a, b; }</style><div id=t></div>",
+    );
+    let js = "const c = getComputedStyle(document.getElementById('t')); c.width + ' ' + c.height";
+    assert_eq!(eval(&e, &mut page, js), "40px 30px");
+}
+
+#[test]
+fn an_interpolated_percentage_calc_size_of_an_indefinite_height_is_auto() {
+    let (e, mut page) = load("<!doctype html><style>#t::before { content: ''; display: block; height: 100px; }</style><div><div id=t></div></div>");
+    let js = "const t = document.getElementById('t'); \
+        const a = t.animate({height: ['calc-size(20%, size)', 'calc-size(60%, size)']}, {duration: 100, fill: 'both'}); a.pause(); a.currentTime = 50; getComputedStyle(t).height";
+    assert_eq!(eval(&e, &mut page, js), "100px");
+}
+
+#[test]
+fn custom_properties_are_listed_after_the_standard_ones_in_computed_style() {
+    let (e, mut page) = load("<!doctype html><style>:root{--z: 1}</style><div id=t style='--b: 1; --a: 2'></div>");
+    let js = "const t = document.getElementById('t'), s = getComputedStyle(t);
+        [s[s.length - 3], s.item(s.length - 2), s[s.length - 1], [...t.computedStyleMap().keys()].slice(-3).join(),
+         Object.keys(s).includes('--a')].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "--a|--b|--z|--a,--b,--z|false");
+}
+
+#[test]
+fn computed_calc_subtracts_a_negative_length() {
+    let (e, mut page) = load("<!doctype html><div id=t style='display:none; width: calc(100% - 16px)'></div>");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(document.getElementById('t')).width"), "calc(100% - 16px)");
+}
+
+#[test]
+fn offset_rotate_keeps_the_precision_of_its_angle() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t');
+        const read = (v) => { t.style.offsetRotate = v; return getComputedStyle(t).offsetRotate; };
+        const radians = t.computedStyleMap && (t.style.offsetRotate = '3.14rad', t.computedStyleMap().get('offset-rotate').value);
+        [Math.abs(radians - 3.14 * 180 / Math.PI) < 1e-4, read('auto 5turn'), read('calc(90deg - 0.5turn - 300grad)'), read('100grad')].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "true|auto 1800deg|-360deg|90deg");
+}
+
+#[test]
+fn page_break_properties_are_legacy_shorthands_of_break_properties() {
+    let (e, mut page) = load("<div id=d></div>");
+    let got = eval(&e, &mut page, "const s = d.style; s.pageBreakBefore = 'always'; s.setProperty('page-break-inside', 'avoid');
+        const a = [s.cssText, s.pageBreakBefore, getComputedStyle(d).pageBreakBefore];
+        s.pageBreakBefore = 'column'; a.push(s.breakBefore); s.breakBefore = 'column'; a.push(s.pageBreakBefore, getComputedStyle(d).pageBreakBefore);
+        a.join('|')");
+    assert_eq!(got, "break-before: page; break-inside: avoid;|always|always|page||");
+}
+
+#[test]
+fn columns_shorthand_rejects_values_outside_its_grammar() {
+    let (e, mut page) = load("<div id=d></div>");
+    let got = eval(&e, &mut page, "const bad = ['none', '10px 20px', '0 0', 'auto auto auto', '/ 100px', 'auto /', 'inherit inherit'];
+        const kept = bad.filter(v => { d.style.columns = ''; d.style.columns = v; return d.style.columns !== ''; });
+        d.style.columns = '10em 2 / 50px'; kept.join(',') + '|' + d.style.columns + '|' + CSS.supports('columns', 'none')");
+    assert_eq!(got, "|10em 2 / 50px|false");
+}
+
+#[test]
+fn mixed_and_relative_gap_rule_colors_keep_their_color_space() {
+    let (e, mut page) = load("<div id=d></div>");
+    let got = eval(&e, &mut page, "const c = getComputedStyle(d); d.style.columnRuleColor = 'color-mix(in srgb, red 50%, blue 50%)';
+        const a = [c.columnRuleColor]; d.style.rowRuleColor = 'repeat(auto, rgb(from lime r g b))'; a.push(c.rowRuleColor);
+        d.style.columnRuleColor = 'red'; a.push(c.columnRuleColor); a.join('|')");
+    assert_eq!(got, "color(srgb 0.5 0 0.5)|repeat(auto, color(srgb 0 1 0))|rgb(255, 0, 0)");
+}
+
+#[test]
+fn anchor_center_sizes_an_orthogonal_box_between_its_insets_and_drops_auto_margins() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      .c { position: relative; width: 100px; height: 100px }
+      #a { position: absolute; anchor-name: --a; left: 40px; top: 40px; width: 50px; height: 50px }
+      #t { position: absolute; position-anchor: --a; writing-mode: vertical-rl; align-self: anchor-center;
+           right: anchor(left); top: 20px; width: 20px }
+      #t::after { content: 'a a a a a a a a a a a a a a a a a a' }
+      #m { position: absolute; position-anchor: --a; justify-self: anchor-center; top: anchor(bottom);
+           width: 24px; height: 24px; margin-inline: auto }
+    </style><div class=c><div id=a></div><div id=t></div><div id=m></div></div>"#);
+    assert_eq!(eval(&e, &mut page, "[t.offsetTop, t.offsetHeight, m.offsetLeft].join()"), "20,80,53");
+}
+
+#[test]
+fn inline_boxes_anchor_at_their_fragments_and_inside_inline_containing_blocks() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      body { font: 10px/1 monospace; margin: 0 }
+      .rel { position: relative }
+      .t { position: absolute; width: anchor-size(--a width); height: 10px }
+      .a { anchor-name: --a }
+      #v { writing-mode: vertical-rl; width: 200px; height: 100px; position: relative; font: 20px/1 monospace }
+      #vt { position: absolute; position-anchor: --b; left: anchor(right); top: anchor(top); width: 10px; height: 10px }
+    </style>
+    <div class=rel><span class=rel><span class=rel><span id=t class=t></span><span id=a class=a>12</span></span></span></div>
+    <div id=v><div style="width:50px"></div><span id=vb style="anchor-name: --b">A</span><div id=vt></div></div>"#);
+    assert_eq!(eval(&e, &mut page, "String(t.offsetWidth > 0 && t.offsetWidth === a.offsetWidth)"), "true");
+    // The inline box is as thick as its font, not as its line: it is
+    // centred in the second line from the right (130px to 150px).
+    let js = "const b = vb.getBoundingClientRect(); [(b.left + b.right) / 2, vt.getBoundingClientRect().left - b.right].join()";
+    assert_eq!(eval(&e, &mut page, js), "140,0");
+}
+
+#[test]
+fn anchors_resolve_inside_an_inline_containing_block() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      body { font: 20px/1 monospace; margin: 0 }
+      #box { position: relative; border: 10px solid; padding: 5px }
+      #a { anchor-name: --a; display: inline-block; width: 10px; height: 10px }
+      #t { position: absolute; position-anchor: --a; left: anchor(right); top: anchor(bottom); width: 5px; height: 5px }
+    </style><div style="position:relative">XX <span id=box>XX<i id=a></i>XX<i id=t></i></span></div>"#);
+    let at = "const r = x => x.getBoundingClientRect(); [r(t).left - r(a).right, r(t).top - r(a).bottom].map(Math.round).join()";
+    assert_eq!(eval(&e, &mut page, at), "0,0");
+}
+
+#[test]
+fn anchored_boxes_follow_a_stuck_anchor() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      body { margin: 0 }
+      #s { overflow: scroll; height: 100px; width: 100px }
+      #h { anchor-name: --h; position: sticky; top: 0; height: 20px }
+      #u { position: absolute; position-anchor: --h; left: anchor(left); top: anchor(bottom); width: 10px; height: 10px }
+    </style><div id=s><div style="height:50px"></div><div id=h></div><div style="height:300px"></div></div><div id=u></div>"#);
+    assert_eq!(eval(&e, &mut page, "s.scrollTop = 200; String(u.getBoundingClientRect().top - h.getBoundingClientRect().bottom)"), "0");
+}

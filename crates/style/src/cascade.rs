@@ -518,6 +518,8 @@ pub(crate) struct ScopeIndex {
     pub(crate) has_style_queries: bool,
     /// Some rule has an `@container` query.
     pub(crate) has_container_queries: bool,
+    /// Some rule styles a carousel pseudo-element.
+    pub(crate) has_carousel: bool,
     /// Registered custom properties of the document-level `@property` rules.
     pub(crate) registrations: crate::registered::Registry,
 }
@@ -578,7 +580,7 @@ impl ScopeIndex {
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
         ua_only.add_ua_rules(&ua_rules, env);
-        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, has_container_queries: false, registrations: crate::registered::build(author, env) };
+        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, has_container_queries: false, has_carousel: false, registrations: crate::registered::build(author, env) };
         ix.rebuild_shadow(author, env);
         ix
     }
@@ -770,6 +772,9 @@ impl ScopeIndex {
         let scopes = || std::iter::once(&self.doc).chain(self.by_root.values().map(|&i| &self.shadow[i]));
         self.has_style_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.as_ref().is_some_and(|q| q.iter().any(|q| q.uses_style()))));
         self.has_container_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.is_some()));
+        self.has_carousel = scopes().any(|index| index.rules.iter().any(|r| {
+            matches!(r.selector.pseudo_element, Some(PseudoElement::Carousel(_))) || r.decls.iter().any(|d| d.name == "scroll-target-group")
+        }));
         self.has_functions = scopes().any(|index| !index.functions.is_empty());
         self.has_size_query_functions = self.has_functions && scopes().any(|index| {
             index.functions.values().any(|(_, rule)| custom_functions::body_queries_size(&rule.body))
@@ -816,7 +821,9 @@ pub fn style_tree_with(doc: &Document, author: &[Stylesheet], env: &MediaEnv, op
     let faces = collect_font_faces(author, env, opts);
     let _font_units = crate::values::scope_unit_skip(crate::values::font_unit_skip(&faces));
     let mut engine = crate::restyle::StyleEngine::new(author, env);
-    engine.full(doc, author, opts)
+    let mut tree = engine.full(doc, author, opts);
+    tree.carousel = engine.carousel_styles(doc, opts, &tree, &Default::default());
+    tree
 }
 
 /// Compute the style of a single element (and its ancestors) without
@@ -1083,6 +1090,33 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_element<'a>(
+    doc: &Document,
+    node: NodeId,
+    parent: &Rc<ComputedStyle>,
+    parent_vars: &Rc<Vars>,
+    root_font_size: f32,
+    cx: &MatchCtx<'a, '_, '_>,
+    decls: &mut DeclCache,
+    share: Option<&mut ShareCache>,
+    candidates: &mut Vec<usize>,
+    matched: &mut Vec<Matched<'a>>,
+    memo: Option<&mut Option<VarsMemo>>,
+) -> ElementOut {
+    let mut out = compute_element_shared(doc, node, parent, parent_vars, root_font_size, cx, decls, share, candidates, matched, memo);
+    // (Outside the shared cache: relevancy is per element.)
+    if out.style.content_visibility_auto {
+        use crate::computed::Display as D;
+        let boxed = !matches!(out.style.display, D::None | D::Contents | D::Inline | D::Table | D::TableRow | D::TableRowGroup | D::TableHeaderGroup | D::TableFooterGroup | D::TableColumn | D::TableColumnGroup);
+        if boxed {
+            let skipped = !cx.opts.state.content_relevant.contains(&node);
+            crate::props::misc::apply_content_auto(Rc::make_mut(&mut out.style), skipped);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_element_shared<'a>(
     doc: &Document,
     node: NodeId,
     parent: &Rc<ComputedStyle>,
@@ -2121,7 +2155,8 @@ fn apply_declarations(
             // time: it computes as `unset`, it does not fall back to an
             // earlier declaration (CSS Variables 1 §3.1).
             let unset = || vec![Token::Ident("unset".into())];
-            let uses_var = m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
+            // (`env()` fails the same way: CSS Environment Variables 1 §3.)
+            let uses_var = m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env")));
             let value = match substitute_property(&m.decl.value, vars, None) {
                 Some(v) if uses_var && wide_keyword(rabbithole_css::function::trim(&v)).is_none() && supports_declaration(&m.decl.name, rabbithole_css::function::trim(&v)) == Some(false) => unset(),
                 Some(v) => v,
@@ -2403,12 +2438,14 @@ fn apply_declarations(
     // `-webkit-line-clamp` only clamps a vertical `-webkit-box`, which is
     // then laid out as a block of lines (like Blink); the standard
     // `line-clamp` clamps any block container.
-    if style.line_clamp.is_some() {
+    if style.continuation != Continuation::Normal && (style.max_lines.is_some() || style.max_lines_auto) {
         let vertical_box = style.webkit_box && style.flex_direction == FlexDirection::Column;
         if vertical_box {
             style.display = if style.display == Display::InlineFlex { Display::InlineBlock } else { Display::FlowRoot };
-        } else if style.line_clamp_prefixed {
-            style.line_clamp = None;
+        }
+        if vertical_box || style.continuation != Continuation::Legacy {
+            style.line_clamp = Some(style.max_lines.unwrap_or(u32::MAX));
+            style.line_clamp_auto = style.max_lines_auto;
         }
     }
     // Named font-variant-alternates follow the element's font families.
@@ -2605,6 +2642,12 @@ pub fn apply_decorations(style: &mut ComputedStyle, parent: &ComputedStyle) {
     }
 }
 
+/// `sibling-index()` or `sibling-count()`, which a keyframe computes
+/// against the animated element like a custom function.
+pub(crate) fn uses_tree_counting(value: &[Token]) -> bool {
+    value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")))
+}
+
 pub(crate) fn resolve_keyframe_functions(
     doc: &Document,
     node: NodeId,
@@ -2622,7 +2665,9 @@ pub(crate) fn resolve_keyframe_functions(
     let _attrs = AttrScope::enter(doc.element(node).map(|el| el.attrs.clone()).unwrap_or_default(), tree_position(doc, node));
     declarations.iter().filter_map(|decl| {
         let mut decl = decl.clone();
-        if has_call(&decl.value) {
+        // (A custom property's count is computed with its registration,
+        // and again when the siblings change.)
+        if has_call(&decl.value) || !decl.name.starts_with("--") && uses_tree_counting(&decl.value) {
             let property = evaluation.for_property(&decl.name);
             let tokens = substitute_property(&decl.value, vars, Some(property))?;
             decl.value = if !decl.name.starts_with("--") || crate::registered::lookup(&decl.name).is_some_and(|r| !r.syntax.is_universal()) {
@@ -4000,7 +4045,7 @@ fn is_inherited(name: &str) -> bool {
 #[cold]
 #[inline(never)]
 fn is_inherited_rare(name: &str) -> bool {
-    matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines") || props::keyword_props::inherited(name)
+    matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "block-ellipsis") || props::keyword_props::inherited(name)
 }
 
 /// Copy the field(s) named by `prop` from `from` into `to`.
@@ -4622,10 +4667,15 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         "-webkit-line-clamp" | "line-clamp" => {
             to.line_clamp = from.line_clamp;
-            to.line_clamp_prefixed = from.line_clamp_prefixed;
             to.line_clamp_auto = from.line_clamp_auto;
+            to.max_lines = from.max_lines;
+            to.max_lines_auto = from.max_lines_auto;
+            to.continuation = from.continuation;
             to.block_ellipsis = from.block_ellipsis.clone();
         }
+        "max-lines" => (to.max_lines, to.max_lines_auto) = (from.max_lines, from.max_lines_auto),
+        "continue" => to.continuation = from.continuation,
+        "block-ellipsis" => to.block_ellipsis = from.block_ellipsis.clone(),
         "font-size-adjust" => to.font_size_adjust = from.font_size_adjust,
         "-webkit-text-stroke" => to.set_text_stroke(from.text_stroke()),
         "-webkit-text-stroke-width" => to.set_text_stroke(TextStroke { width: from.text_stroke().width, ..to.text_stroke() }),
@@ -6990,6 +7040,21 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if let Some(valid) = integer_validator(name) {
         return Some(crate::specified_math::pending_substitution(value) || valid(&values::components(value)));
     }
+    if matches!(name, "columns" | "-webkit-columns") {
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        let length = |c: &[Token]| {
+            if values::is_ident(c, "auto") {
+                return Some(None);
+            }
+            // (No percentages, and no unitless lengths but zero.)
+            if matches!(c, [Token::Percentage(_)]) || matches!(c, [Token::Number(n, _)] if *n != 0.0) {
+                return None;
+            }
+            props::px(c, &ctx).filter(|v| *v >= 0.0 || matches!(c.first(), Some(Token::Function(_)))).map(Some)
+        };
+        return Some(crate::specified_math::pending_substitution(value)
+            || props::multicol::parse_columns(&values::components(value), &length).is_some());
+    }
     if name == "object-position" {
         return Some(crate::specified_math::pending_substitution(value) ||
             props::clip_path::object_position(&values::components(value), &values::calc_context(), WritingMode::HorizontalTb, Direction::Ltr).is_some());
@@ -7012,6 +7077,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if name == "vertical-align" {
         return Some(props::keyword_props::vertical_align_parts(&values::components(value)).is_some());
+    }
+    if let Some(valid) = props::text::clamp_valid(name, value) {
+        return Some(valid);
     }
     if props::keyword_props::handles(name) {
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };

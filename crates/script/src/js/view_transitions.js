@@ -249,10 +249,21 @@
     queueTask(() => callUpdateCallback(st));
   }
 
+  // The script animations of the pseudo-element tree end with it.
+  const treeAnimations = (st) => {
+    if (st.phase !== 'animating' || !isDocumentRoot(st.root) || !g.document.getAnimations) return [];
+    return g.document.getAnimations().filter((a) => {
+      const p = a.effect && a.effect.pseudoElement;
+      return typeof p === 'string' && p.startsWith('::view-transition') && !(g.CSSAnimation && a instanceof g.CSSAnimation);
+    });
+  };
+  const cancelTreeAnimations = (st) => { for (const a of treeAnimations(st)) a.cancel(); };
+
   // Skip the transition with `reason` (a DOMException or the callback's error).
   function skip(st, reason) {
     if (st.phase === 'done') return;
     if (st.phase === 'pending-capture') scheduleUpdateCallback(st);
+    cancelTreeAnimations(st);
     if (st.captured) engine(st, 'skip');
     suppress(st, false);
     clearActive(st);
@@ -301,7 +312,10 @@
     }
     const running = engine(st, 'running');
     if (typeof running === 'string') { skip(st, fromEngine(running)); return; }
-    if (running === true) return;
+    // Script animations of the tree keep it alive too (CSS View Transitions
+    // 1 §handle transition frame).
+    if (running === true || treeAnimations(st).some((a) => a.playState === 'running' || a.playState === 'paused')) return;
+    cancelTreeAnimations(st);
     clearActive(st);
     st.phase = 'done';
     engine(st, 'end');

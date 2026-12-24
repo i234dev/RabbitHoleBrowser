@@ -1,0 +1,139 @@
+//! Styles of the CSS carousel pseudo-elements (CSS Overflow 5 §3):
+//! `::scroll-marker-group`, `::scroll-marker`, `::column::scroll-marker`
+//! and `::scroll-button()`. They are computed in a pass of their own, after
+//! the element styles, and only when some rule names one of them.
+
+use crate::cascade::{pseudo_style_by, MatchCtx, Vars};
+use crate::computed::ComputedStyle;
+use rabbithole_css::selector::{carousel_state as state, ButtonDirection, CarouselPart, CarouselPseudo};
+use rabbithole_css::{Declaration, PseudoElement};
+use rabbithole_dom::{Document, NodeId};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// The states of carousel pseudo-elements the last layout and the input
+/// determined, by originating element and part (a button by its physical
+/// direction).
+pub type CarouselStates = HashMap<(NodeId, CarouselPart), u16>;
+
+/// The carousel pseudo-element styles of one element.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CarouselStyles {
+    /// `::scroll-marker-group`, on the element whose markers it holds.
+    pub group: Option<Rc<ComputedStyle>>,
+    /// `::scroll-marker`, when its `content` generates it.
+    pub marker: Option<Rc<ComputedStyle>>,
+    /// The generated `::scroll-button()`s, in the order their boxes come
+    /// (block-start, inline-start, inline-end, block-end), each with its
+    /// physical direction.
+    pub buttons: Vec<(ButtonDirection, Rc<ComputedStyle>)>,
+    /// `::column::scroll-marker`: as it is and as the current marker.
+    pub column_marker: Option<(Rc<ComputedStyle>, Rc<ComputedStyle>)>,
+    /// `scroll-target-group: auto`: the element's links are scroll markers.
+    pub target_group: bool,
+}
+
+/// The physical directions of block-start, inline-start, inline-end and
+/// block-end under the writing mode of `style`.
+pub fn button_directions(style: &ComputedStyle) -> [ButtonDirection; 4] {
+    use crate::computed::{Direction, WritingMode};
+    use ButtonDirection::{Down, Left, Right, Up};
+    let rtl = style.direction == Direction::Rtl;
+    let (block_start, mut inline_start) = match style.writing_mode {
+        WritingMode::HorizontalTb => (Up, Left),
+        WritingMode::VerticalRl => (Right, Up),
+        WritingMode::VerticalLr if style.writing_sideways => (Left, Down),
+        WritingMode::VerticalLr => (Left, Up),
+        WritingMode::SidewaysLr => (Left, Down),
+    };
+    let opposite = |d| match d {
+        Up => Down,
+        Down => Up,
+        Left => Right,
+        _ => Left,
+    };
+    if rtl {
+        inline_start = opposite(inline_start);
+    }
+    [block_start, inline_start, opposite(inline_start), opposite(block_start)]
+}
+
+/// The physical direction a `::scroll-button()` argument names on an element
+/// of style `style` (`None` for `*`).
+pub fn physical_direction(style: &ComputedStyle, direction: ButtonDirection) -> Option<ButtonDirection> {
+    let [block_start, inline_start, inline_end, block_end] = button_directions(style);
+    Some(match direction {
+        ButtonDirection::BlockStart => block_start,
+        ButtonDirection::InlineStart => inline_start,
+        ButtonDirection::InlineEnd => inline_end,
+        ButtonDirection::BlockEnd => block_end,
+        ButtonDirection::Any => return None,
+        physical => physical,
+    })
+}
+
+fn declarations(css: &str) -> Vec<Declaration> {
+    rabbithole_css::parse_declaration_list(css)
+}
+
+/// The user-agent rules of the pseudo-elements, as Blink's: markers look
+/// like links, the group is size contained and buttons look like `<button>`.
+fn ua_declarations(part: CarouselPart, states: u16) -> Vec<Declaration> {
+    let mut css = String::new();
+    match part {
+        CarouselPart::Marker | CarouselPart::ColumnMarker => {
+            css.push_str("color: #0000ee; text-decoration: underline; cursor: pointer;");
+        }
+        CarouselPart::Group => css.push_str("display: block; contain: size layout;"),
+        CarouselPart::Button(_) => {
+            css.push_str(
+                "display: inline-block; box-sizing: border-box; margin: 0; font-family: sans-serif; font-size: 13.333px; \
+                 font-style: normal; font-weight: normal; line-height: normal; letter-spacing: normal; word-spacing: normal; \
+                 text-transform: none; text-indent: 0; text-align: center; text-decoration: none; text-shadow: none; \
+                 appearance: auto; border: 1px solid ButtonBorder; background-color: ButtonFace; color: ButtonText; \
+                 padding: 2px 7px; cursor: default; user-select: none;",
+            );
+            if states & state::DISABLED != 0 {
+                css.push_str("color: rgba(16,16,16,0.3); background-color: rgba(239,239,239,0.3); border-color: rgba(118,118,118,0.3);");
+            } else if states & state::ACTIVE != 0 {
+                css.push_str("background-color: #f5f5f5; border-color: #8d8d8d;");
+            } else if states & state::HOVER != 0 {
+                css.push_str("background-color: #e5e5e5; border-color: #4f4f4f;");
+            }
+        }
+        CarouselPart::Column => {}
+    }
+    if states & state::FOCUS_VISIBLE != 0 {
+        css.push_str("outline: 2px solid #101010; outline-offset: 1px;");
+    }
+    declarations(&css)
+}
+
+/// What the cascade of one element's pseudo-elements needs.
+pub(crate) struct Origin<'a> {
+    pub doc: &'a Document,
+    pub node: NodeId,
+    pub style: &'a ComputedStyle,
+    pub vars: &'a Rc<Vars>,
+    pub root_font_size: f32,
+}
+
+/// The style of the pseudo-element `part` (a button by its physical
+/// direction) in the states `states`.
+pub(crate) fn pseudo_style(origin: &Origin<'_>, cx: &MatchCtx<'_, '_, '_>, part: CarouselPart, states: u16) -> ComputedStyle {
+    let accept = |p: Option<PseudoElement>| match p {
+        Some(PseudoElement::Carousel(CarouselPseudo { part: wanted, states: asked })) => {
+            let same = match (wanted, part) {
+                (CarouselPart::Button(wanted), CarouselPart::Button(button)) => {
+                    physical_direction(origin.style, wanted).is_none_or(|w| w == button)
+                }
+                _ => wanted == part,
+            };
+            same && asked & states == asked
+        }
+        _ => false,
+    };
+    let ua = ua_declarations(part, states);
+    pseudo_style_by(origin.doc, origin.node, origin.style, origin.vars, origin.root_font_size, cx, &accept, &ua, true)
+        .map_or_else(|| ComputedStyle::inherit_from(origin.style), |(style, _)| style)
+}

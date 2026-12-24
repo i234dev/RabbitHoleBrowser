@@ -2456,7 +2456,7 @@ impl App {
     fn set_scroll_now(&mut self, x: f32, y: f32) {
         let vp = self.css_viewport();
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        let nx = x.clamp(0.0, tab.max_scroll_x(vp.width));
+        let nx = x.clamp(tab.min_scroll_x(), tab.max_scroll_x(vp.width));
         let ny = y.clamp(0.0, tab.max_scroll(vp.height));
         if (nx, ny) != tab.scroll {
             tab.scroll = (nx, ny);
@@ -2481,7 +2481,7 @@ impl App {
             tab.restore_scroll = None;
             return;
         }
-        if last || (y <= tab.max_scroll(vp.height) + 0.5 && x <= tab.max_scroll_x(vp.width) + 0.5) {
+        if last || (y <= tab.max_scroll(vp.height) + 0.5 && x <= tab.max_scroll_x(vp.width) + 0.5 && x >= tab.min_scroll_x() - 0.5) {
             tab.restore_scroll = None;
             memlog::log_line(&format!("restore scroll to ({x}, {y}) last={last}"));
             self.set_scroll_now(x, y);
@@ -2510,7 +2510,7 @@ impl App {
         }
         let vp = self.css_viewport();
         let Some(tab) = self.tab() else { return };
-        let max = (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height));
+        let (min_x, max) = (tab.min_scroll_x(), (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height)));
         let now = Instant::now();
         let from = tab.scroll;
         match self.scroll_anim.as_mut() {
@@ -2518,7 +2518,7 @@ impl App {
             None => self.scroll_anim = Some(ScrollAnim::new(from, (from.0 + dx, from.1 + dy), now)),
         }
         if let Some(a) = self.scroll_anim.as_mut() {
-            a.clamp_target(max);
+            a.clamp_target(min_x, max);
             if a.target == from {
                 self.scroll_anim = None;
             }
@@ -2530,8 +2530,8 @@ impl App {
     pub(crate) fn scroll_to_smooth(&mut self, x: f32, y: f32) {
         let (cx, cy) = self.scroll_target();
         let vp = self.css_viewport();
-        let max = self.tab().map(|t| (t.max_scroll_x(vp.width), t.max_scroll(vp.height))).unwrap_or((0.0, 0.0));
-        self.scroll_by_smooth(x.clamp(0.0, max.0) - cx, y.clamp(0.0, max.1) - cy);
+        let (min_x, max) = self.tab().map(|t| (t.min_scroll_x(), (t.max_scroll_x(vp.width), t.max_scroll(vp.height)))).unwrap_or_default();
+        self.scroll_by_smooth(x.clamp(min_x, max.0) - cx, y.clamp(0.0, max.1) - cy);
     }
 
     /// Advance the scroll animation.
@@ -2731,8 +2731,9 @@ impl App {
                     let tab = &mut self.tabs[idx];
                     let (x, y) = tab.scroll;
                     let (mx, my) = (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height));
-                    if x > mx || y > my {
-                        tab.scroll = (x.min(mx), y.min(my));
+                    let min_x = tab.min_scroll_x();
+                    if x > mx || x < min_x || y > my {
+                        tab.scroll = (x.clamp(min_x, mx), y.min(my));
                         tab.send(ToContent::Scroll { x: tab.scroll.0, y: tab.scroll.1 });
                     }
                     self.request_redraw();

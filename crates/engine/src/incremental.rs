@@ -60,6 +60,10 @@ pub struct IncrementalState {
     /// Some element was styled as a query container: layout measures them
     /// for container queries and `cq*` units.
     pub(crate) has_containers: bool,
+    /// Some element is `content-visibility: auto`.
+    pub(crate) has_content_auto: bool,
+    /// Some element was styled `scroll-initial-target: nearest`.
+    pub(crate) has_initial_target: bool,
     /// Revision of this document view and the shared host catalog.
     fonts_seen: Option<(u64, u64)>,
     /// `@font-face` rules seen by the styles (count, hash), to load fonts
@@ -712,6 +716,7 @@ impl Engine {
         if fresh {
             let mut se = StyleEngine::new(&page.sheets, &env);
             previous_styles = std::mem::replace(&mut page.styles, se.full(&page.doc, &page.sheets, &opts)).styles;
+            page.content.restyled(&page.doc, &log, None);
             incr.style = Some(se);
             incr.stats.style_full += 1;
             incr.layout_full = true;
@@ -719,6 +724,7 @@ impl Engine {
             let se = incr.style.as_mut().expect("style engine");
             let mut out = se.update(&page.doc, &mut page.styles, &log, &opts, &page.sheets);
             previous_styles = std::mem::take(&mut out.previous);
+            page.content.restyled(&page.doc, &log, Some(&out));
             if debug_enabled() {
                 eprintln!("[incr] style: full={} recomputed={} changed={} mutations={}", out.full, out.recomputed, out.changes.len(), log.entries.len());
                 if out.full || out.recomputed > 500 {
@@ -964,6 +970,8 @@ impl Engine {
         if anim_full || !anim_changes.is_empty() || page.anim.has_removed_targets(&page.doc) {
             self.animations_after_style(page, anim_changes, anim_full);
         }
+        // (The view transition tree follows the rules as they change.)
+        self.vt_update_styles(page);
         if !restyled_bases.is_empty() && !anim_full {
             self.refresh_animation_bases(page, &restyled_bases);
         }
@@ -1086,13 +1094,16 @@ impl Engine {
         let mut clamped = false;
         for _ in 0..4 {
             clamped |= self.flush_layout_once(page);
+            if self.sync_carousel_states(page) {
+                continue;
+            }
             if !page.incr.has_containers {
                 break;
             }
             let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
             let html = page.doc.html_element();
             let root_style = html.and_then(|h| page.styles.get(h).cloned());
-            let found = collect_containers(&page.layout.root, html, root_style.as_deref(), &page.state.containers, motion, &page.layout.applied_fallbacks);
+            let found = collect_containers(&page.layout.root, html, root_style.as_deref(), &page.state.containers, motion, &page.layout.applied_fallbacks, &page.scroll_snapshots);
             if *page.state.containers == found {
                 break;
             }
@@ -1114,8 +1125,11 @@ impl Engine {
 
     fn flush_layout_once(&self, page: &mut Page) -> bool {
         self.flush_style(page);
+        self.update_carousel_styles(page, false);
         self.restore_reattached_images(page);
         page.incr.has_containers |= rabbithole_style::take_containers_seen();
+        page.incr.has_content_auto |= rabbithole_style::take_content_auto_seen();
+        page.incr.has_initial_target |= rabbithole_style::take_initial_target_seen();
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, incr, .. } = page;
         // Inputs changed outside the style system: images, background
@@ -1243,22 +1257,68 @@ impl Engine {
     /// trigger applied, then select the anchor again when the layout
     /// changed or it was invalidated. Nothing to do at the top of the page.
     pub(crate) fn settle_scroll_anchoring(&self, page: &mut Page) {
-        if page.incr.layout_current() {
+        if (page.page_scroll != (0.0, 0.0) || !page.scroll_offsets.is_empty()) && page.incr.layout_current() {
             self.scroll_anchoring(page);
         }
     }
 
-    fn scroll_anchoring(&self, page: &mut Page) {
+    pub(crate) fn scroll_anchoring(&self, page: &mut Page) {
         let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
-        let toggled = std::mem::take(&mut page.incr.abspos_toggled);
-        if page.page_scroll.1 <= 0.0 {
+        if page.page_scroll.1 <= 0.0 && page.scroll_offsets.is_empty() {
+            page.incr.abspos_toggled = false;
             page.scroll_anchor = None;
+            page.element_anchors.clear();
             return;
         }
         if page.incr.anchor_fresh && page.incr.anchor_layouts == layouts {
             return;
         }
-        if let Some(anchor) = page.scroll_anchor.take() {
+        let toggled = std::mem::take(&mut page.incr.abspos_toggled);
+        // Element scrollers first: their offsets do not move the page's
+        // anchor, which lies outside their contents.
+        let mut adjusted = Vec::new();
+        for (node, anchor) in std::mem::take(&mut page.element_anchors) {
+            if toggled {
+                continue;
+            }
+            let Some(dy) = page.layout.scroll_anchor_shift(&page.doc, &page.styles, &anchor) else { continue };
+            adjusted.push((node, anchor.offset.1, dy));
+        }
+        for (node, was, dy) in adjusted {
+            let Some(b) = page.layout.box_of(&page.doc, node) else { continue };
+            let area = crate::scrolling_area(b);
+            let end = b.scroll_end((b.scroll_width.max(area.0), b.scroll_height.max(area.1))).1.max(0.0);
+            // (An offset that something else moved since the selection, other
+            // than a clamp to a smaller scrolling area, is left alone.)
+            if b.scroll_offset.1 != was && b.scroll_offset.1 != b.clamp_scroll_offset((b.scroll_offset.0, was)).1 {
+                continue;
+            }
+            let y = (was + dy).clamp(0.0, end);
+            let offset = (b.scroll_offset.0, y);
+            if offset == b.scroll_offset && page.scroll_offsets.get(&node) == Some(&offset) {
+                continue;
+            }
+            if debug_enabled() {
+                eprintln!("[incr] scroll anchoring of {node:?}: {:.0} -> {y:.0}", b.scroll_offset.1);
+            }
+            page.scroll_offsets.insert(node, offset);
+            page.pointer.scroll_gen = page.pointer.scroll_gen.wrapping_add(1);
+            page.anim.tl_pending |= page.anim.has_timelines();
+            if page.layout.set_scroll_offset(&page.doc, node, offset) {
+                page.incr.scrolled(node, offset);
+                page.incr.dl_dirty = true;
+            } else {
+                page.incr.layout_dirty = true;
+                page.incr.box_dirty.insert(node);
+            }
+            page.scroll_anchored = true;
+            if self.scripting {
+                page.script.queue_element_scroll(&page.doc, node);
+            }
+        }
+        if page.page_scroll.1 <= 0.0 {
+            page.scroll_anchor = None;
+        } else if let Some(anchor) = page.scroll_anchor.take() {
             let shift = if toggled { None } else { page.layout.scroll_anchor_shift(&page.doc, &page.styles, &anchor) };
             if let Some(dy) = shift {
                 let max_y = (page.layout.height - page.viewport.height).max(0.0);
@@ -1277,12 +1337,10 @@ impl Engine {
         self.select_scroll_anchor(page);
     }
 
-    /// Select the scroll anchor in the current (clean) layout.
-    pub(crate) fn select_scroll_anchor(&self, page: &mut Page) {
-        page.incr.anchor_layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
-        page.incr.anchor_fresh = true;
-        // Priority candidate: the focused element when text-editable.
-        let focused = page.state.focused.filter(|&n| {
+    /// The priority candidate of anchor selection: the focused element
+    /// when it is text-editable.
+    fn anchor_priority(page: &Page) -> Option<NodeId> {
+        page.state.focused.filter(|&n| {
             let Some(el) = page.doc.element(n) else { return false };
             let mutable = el.attr("disabled").is_none() && el.attr("readonly").is_none();
             match el.tag.as_str() {
@@ -1290,8 +1348,38 @@ impl Engine {
                 "input" => mutable && matches!(el.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(), "text" | "search" | "url" | "tel" | "email" | "password" | "number" | ""),
                 _ => page.doc.editing_host(n).is_some(),
             }
-        });
+        })
+    }
+
+    /// Select the scroll anchors in the current (clean) layout.
+    pub(crate) fn select_scroll_anchor(&self, page: &mut Page) {
+        page.incr.anchor_layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+        page.incr.anchor_fresh = true;
+        let focused = Self::anchor_priority(page);
         page.scroll_anchor = page.layout.scroll_anchor(page.page_scroll, &page.doc, &page.styles, focused);
+        page.element_anchors.clear();
+        for (&node, offset) in &page.scroll_offsets {
+            if offset.1 <= 0.0 {
+                continue;
+            }
+            if let Some(anchor) = page.layout.element_scroll_anchor(node, &page.doc, &page.styles, focused) {
+                page.element_anchors.push((node, anchor));
+            }
+        }
+    }
+
+    /// Select the anchor of `node` again after it was scrolled (the next
+    /// layout selects it otherwise, without an adjustment).
+    pub(crate) fn reselect_element_anchor(&self, page: &mut Page, node: NodeId) {
+        page.element_anchors.retain(|(n, _)| *n != node);
+        if page.incr.layout_current() && !page.doc.has_mutations() {
+            let focused = Self::anchor_priority(page);
+            if let Some(anchor) = page.layout.element_scroll_anchor(node, &page.doc, &page.styles, focused) {
+                page.element_anchors.push((node, anchor));
+            }
+        } else {
+            page.incr.anchor_fresh = false;
+        }
     }
 
     /// A compositor shows promotable animated elements as layers (see
@@ -1326,9 +1414,13 @@ impl Engine {
 
     /// Rebuild the display list if layout or paint inputs changed.
     pub fn flush_display_list(&self, page: &mut Page) {
+        self.drop_forced_contents(page);
         self.flush_layout(page);
+        self.update_content_relevancy(page);
         self.scroll_anchoring(page);
+        self.scroll_to_initial_targets(page);
         self.resnap_after_layout(page);
+        self.update_scroll_states(page);
         if page.incr.dl_dirty {
             self.rebuild_display_list(page);
         }
@@ -1601,6 +1693,7 @@ fn collect_containers(
     previous: &HashMap<NodeId, rabbithole_css::container::ContainerInfo>,
     motion: Option<(NodeId, (f32, f32))>,
     applied_fallbacks: &HashMap<rabbithole_layout::AnchorKey, String>,
+    snapshots: &HashMap<NodeId, crate::snap::ScrollSnapshot>,
 ) -> HashMap<NodeId, rabbithole_css::container::ContainerInfo> {
     use rabbithole_css::container::{AnchoredInfo, ContainerInfo, ScrollInfo};
     let mut out = HashMap::new();
@@ -1682,6 +1775,13 @@ fn collect_containers(
                                 info.scrolled[0] = dy < 0.0;
                                 info.scrolled[2] = dy > 0.0;
                             }
+                        }
+                    }
+                    if let Some(s) = snapshots.get(&n) {
+                        info.stuck = s.stuck;
+                        info.snapped = s.snapped;
+                        if let Some(sides) = s.root_scrollable {
+                            info.scrollable = sides;
                         }
                     }
                     info

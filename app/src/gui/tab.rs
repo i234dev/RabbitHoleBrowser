@@ -245,6 +245,11 @@ impl Tab {
         (self.content_size().1 - viewport_h).max(0.0)
     }
 
+    /// Lowest horizontal scroll: negative for `vertical-rl` documents.
+    pub fn min_scroll_x(&self) -> f32 {
+        self.frame.as_ref().map_or(0.0, |f| f.min_scroll_x())
+    }
+
     pub fn max_scroll_x(&self, viewport_w: f32) -> f32 {
         (self.content_size().0 - viewport_w).max(0.0)
     }

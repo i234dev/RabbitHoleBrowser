@@ -308,6 +308,8 @@
     const rootIsDoc = root !== null && isDocumentNode(root);
     const rootEl = root !== null && !rootIsDoc ? root : null;
     if (rootEl && !rootEl.isConnected) return noIntersection();
+    // (Skipped contents have geometry only for scripts that ask.)
+    if (N.inSkippedContents(target)) return noIntersection();
     const first = target.getClientRects();
     const r0 = target.getBoundingClientRect();
     if (first.length === 0 && r0.width === 0 && r0.height === 0) return noIntersection();
@@ -754,6 +756,10 @@
       // axes is no resize. Even a 0x0 target is delivered once.
       const inline = b[VERTICAL] ? h : w, block = b[VERTICAL] ? w : h;
       if (rec.inline === inline && rec.block === block) return;
+      // Nothing is observed in skipped contents, and what was last
+      // reported is kept, until they are rendered again. (Only a change
+      // pays for the walk.)
+      if (N.inSkippedContents(target)) return;
       const depth = depthOf(target);
       if (depth <= shallowest) { skipped = true; return; }
       rec.inline = inline;

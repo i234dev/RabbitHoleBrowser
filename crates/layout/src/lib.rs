@@ -19,6 +19,7 @@ mod border_image;
 mod block;
 mod motion;
 mod build;
+pub mod carousel;
 pub mod clip_path;
 mod counters;
 mod damage;

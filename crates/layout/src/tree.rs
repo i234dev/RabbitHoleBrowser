@@ -386,6 +386,23 @@ pub(crate) enum TablePaint {
     ColumnBackgrounds(Vec<TableColumnBackground>),
 }
 
+/// The columns a multi-column container filled.
+#[derive(Clone, Debug, Default)]
+pub struct ColumnRows {
+    /// The distance between the starts of two columns.
+    pub step: f32,
+    /// Each row of columns: its top and how many columns it holds.
+    pub rows: Box<[(f32, u32)]>,
+}
+
+impl ColumnRows {
+    /// Where each column starts, from the start of the first one.
+    pub fn offsets(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
+        let first = self.rows.first().map_or(0.0, |r| r.0);
+        self.rows.iter().flat_map(move |&(top, used)| (0..used).map(move |i| (i as f32 * self.step, top - first)))
+    }
+}
+
 #[derive(Debug)]
 pub struct LayoutBox {
     pub kind: BoxKind,
@@ -561,6 +578,12 @@ pub struct LayoutBox {
     pub(crate) wm_background: Option<Rc<ComputedStyle>>,
     /// Ruby layout role: 1 = a base/annotation pair box, 2 = its base.
     pub(crate) ruby: u8,
+    /// A fieldset's rendered legend: it sits on the border and gives the
+    /// fieldset no baseline (HTML §15.3.12).
+    pub(crate) rendered_legend: bool,
+    /// A table whose baselines are cell edges, none of its rows having a
+    /// baseline-aligned cell: only the table's own container uses them.
+    pub(crate) edge_baselines: bool,
     /// A box of a multi-column flow broken across columns: its fragments
     /// (`rect` is then their union; see `multicol.rs`).
     pub(crate) col_pieces: Option<Box<crate::multicol::ColPieces>>,
@@ -569,6 +592,9 @@ pub struct LayoutBox {
     /// Break data for the enclosing column flow (column rows, grid
     /// lanes or breaks propagated from flex lines).
     pub(crate) column_groups: Option<Box<crate::multicol::ColumnGroups>>,
+    /// The columns a multi-column container filled and the distance between
+    /// their starts (its `::column`s).
+    pub columns: ColumnRows,
 }
 
 /// Orientation of a writing-mode wrapper's contents relative to the space
@@ -664,12 +690,15 @@ impl LayoutBox {
             aligned_inline: false,
             fallback_text: false,
             ruby: 0,
+            rendered_legend: false,
+            edge_baselines: false,
             wm_transform: None,
             motion_transform: std::cell::Cell::new(None),
             wm_kind: WmKind::Cw,
             wm_background: None,
             col_pieces: None,
             column_groups: None,
+            columns: ColumnRows::default(),
             col_rules: None,
         }
     }
@@ -803,6 +832,14 @@ impl LayoutBox {
         }
     }
 
+    /// A point in the coordinates of this box, in those of its contents
+    /// (which a writing mode wrapper turns).
+    pub fn to_contents(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let Some(m) = &self.wm_transform else { return (x, y) };
+        let p = rabbithole_gfx::path::transform_point(&rabbithole_gfx::path::invert(m), rabbithole_gfx::Point::new(x, y));
+        (p.x, p.y)
+    }
+
     /// Padding box rectangle.
     pub fn padding_rect(&self) -> Rect {
         let b = &self.style.border_width;
@@ -890,9 +927,15 @@ impl LayoutBox {
         (if right { -x } else { x }, if bottom { -y } else { y })
     }
 
-    pub(crate) fn clamp_scroll_offset(&self, offset: (f32, f32)) -> (f32, f32) {
+    pub fn clamp_scroll_offset(&self, offset: (f32, f32)) -> (f32, f32) {
         let end = self.scroll_end((self.scroll_width, self.scroll_height));
         (clamp_scroll(offset.0, end.0), clamp_scroll(offset.1, end.1))
+    }
+
+    /// Do its `rect` and those below differ from where they are painted
+    /// (a transform, or a turned writing mode)?
+    pub fn moves_contents(&self) -> bool {
+        self.wm_transform.is_some() || self.style.has_transform()
     }
 
     /// CSS overflow permissions for wheel, keyboard and touch input.
@@ -1275,7 +1318,20 @@ impl LayoutBox {
     /// initial scroll position, CSS Align 3 §9.1: contents moved by a
     /// scroll offset are measured back from it.)
     pub fn first_baseline(&self) -> Option<f32> {
-        let dy = self.scroll_offset.1;
+        self.baseline_set(false)
+    }
+
+    /// Baseline of the last line (absolute y).
+    pub fn last_baseline(&self) -> Option<f32> {
+        self.baseline_set(true)
+    }
+
+    fn baseline_set(&self, last: bool) -> Option<f32> {
+        self.baseline_of(last, false)
+    }
+
+    /// `nested`: asked on behalf of an ancestor of the box's parent.
+    fn baseline_of(&self, last: bool, nested: bool) -> Option<f32> {
         // Layout containment suppresses the baselines (CSS Contain 2 §3.2):
         // one is synthesized.
         if self.wm_wrapper || self.style.contain_layout {
@@ -1283,29 +1339,84 @@ impl LayoutBox {
             // lines are in its own, logical, space): one is synthesized.
             return None;
         }
-        if matches!(self.formatting, Formatting::Flex | Formatting::Grid) && self.flex_baselines[0] != FLEX_BASELINE_UNSET {
-            // An item without a baseline has one synthesized from its
-            // border box's bottom edge.
-            return self.children.get(self.flex_baselines[0] as usize).map(|c| self.clamped_to_scroll_border_box(c.first_baseline().unwrap_or(self.synthesized_baseline_of(c))) + dy);
+        let dy = self.scroll_offset.1;
+        let set = usize::from(last);
+        match self.formatting {
+            // A table's baselines are those of its first and last rows
+            // (CSS 2.1 §17.5.3); its wrapper's captions have no say.
+            Formatting::Table if self.flex_baselines[set] != FLEX_BASELINE_UNSET && !(nested && self.edge_baselines) => return Some(self.rect.y + f32::from_bits(self.flex_baselines[set])),
+            Formatting::TableWrapper => {
+                if let Some(table) = self.children.iter().find(|c| c.formatting == Formatting::Table) {
+                    return table.baseline_of(last, nested);
+                }
+            }
+            Formatting::Flex | Formatting::Grid if self.flex_baselines[set] != FLEX_BASELINE_UNSET => {
+                // An item without a baseline has one synthesized from its
+                // border box's bottom edge.
+                return self.children.get(self.flex_baselines[set] as usize).map(|c| self.clamped_to_scroll_border_box(c.baseline_set(last).unwrap_or(self.synthesized_baseline_of(c))) + dy);
+            }
+            _ => {}
         }
-        if let Some(l) = self.lines.first() {
-            return Some(l.baseline + dy);
-        }
-        self.children
-            .iter()
-            .filter(|c| c.is_in_flow())
-            .find_map(|c| c.first_baseline())
+        let found = if self.style.multicol {
+            self.column_baseline(last)
+        } else {
+            let line = if last { self.lines.last() } else { self.lines.first() };
+            line.map(|l| l.baseline).or_else(|| {
+                let of = |c: &LayoutBox| if c.is_in_flow() && !c.rendered_legend { c.baseline_of(last, true) } else { None };
+                if last { self.children.iter().rev().find_map(of) } else { self.children.iter().find_map(of) }
+            })
+        };
+        found
             // An outside marker's line.
             .or_else(|| self.marker.as_ref().map(|m| m.baseline))
-            .or_else(|| self.synthesized_item_baseline(false))
-            .map(|v| v + dy)
+            .or_else(|| self.synthesized_item_baseline(last))
+            // A scroll container's baseline stays inside its border box
+            // (CSS Align 3 §9.1).
+            .map(|v| self.clamped_to_scroll_border_box(v + dy))
     }
 
-    /// A flex or grid scroll container's baseline stays inside its border
-    /// box (a tall centered item must not push it out).
+    /// A multi-column container takes the highest first (lowest last)
+    /// baseline among the columns of its first (last) row, a spanner
+    /// making a row of its own (CSS Align 3 §9.1).
+    fn column_baseline(&self, last: bool) -> Option<f32> {
+        let pick = |a: f32, b: f32| if last { a.max(b) } else { a.min(b) };
+        if !self.lines.is_empty() {
+            return self.lines.iter().map(|l| l.baseline).reduce(pick);
+        }
+        // Each column has the baseline of its first (last) box, wherever
+        // its margins put the later ones.
+        let mut columns: Vec<f32> = Vec::new();
+        let mut found: Option<f32> = None;
+        let mut row = |c: &LayoutBox| {
+            if !c.is_in_flow() || c.rendered_legend {
+                return false;
+            }
+            let spanner = c.style.column_span_all;
+            if spanner && found.is_some() {
+                return true;
+            }
+            let column = c.rect.x - c.margin.left;
+            if columns.iter().all(|x| (x - column).abs() > 0.5) {
+                if let Some(v) = c.baseline_set(last) {
+                    columns.push(column);
+                    found = Some(found.map_or(v, |w| pick(w, v)));
+                }
+            }
+            spanner && found.is_some()
+        };
+        if last {
+            self.children.iter().rev().any(&mut row);
+        } else {
+            self.children.iter().any(&mut row);
+        }
+        found
+    }
+
+    /// A scroll container's baseline stays inside its border box (a tall
+    /// centered item must not push it out).
     fn clamped_to_scroll_border_box(&self, baseline: f32) -> f32 {
         let scrolls = |o| matches!(o, rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto);
-        if scrolls(self.style.overflow_y) && !self.style.central_baseline() {
+        if scrolls(self.style.overflow_y) {
             baseline.clamp(self.rect.y, self.rect.bottom().max(self.rect.y))
         } else {
             baseline
@@ -1332,28 +1443,6 @@ impl LayoutBox {
         let item = if last { items.last() } else { items.next() };
         // (Orthogonal items keep the margin-box fallback of the container.)
         item.filter(|c| !c.wm_wrapper).map(|c| c.rect.bottom())
-    }
-
-    /// Baseline of the last line (absolute y).
-    pub fn last_baseline(&self) -> Option<f32> {
-        let dy = self.scroll_offset.1;
-        if self.wm_wrapper || self.style.contain_layout {
-            return None;
-        }
-        if matches!(self.formatting, Formatting::Flex | Formatting::Grid) && self.flex_baselines[1] != FLEX_BASELINE_UNSET {
-            return self.children.get(self.flex_baselines[1] as usize).map(|c| self.clamped_to_scroll_border_box(c.last_baseline().unwrap_or(self.synthesized_baseline_of(c))) + dy);
-        }
-        if let Some(l) = self.lines.last() {
-            return Some(l.baseline + dy);
-        }
-        self.children
-            .iter()
-            .rev()
-            .filter(|c| c.is_in_flow())
-            .find_map(|c| c.last_baseline())
-            .or_else(|| self.marker.as_ref().map(|m| m.baseline))
-            .or_else(|| self.synthesized_item_baseline(true))
-            .map(|v| v + dy)
     }
 
     /// Visit every absolutely positioned descendant whose containing block is
@@ -1492,6 +1581,10 @@ pub struct LayoutTree {
     pub height: f32,
     /// Viewport size used for layout (for fixed boxes and sticky).
     pub viewport: (f32, f32),
+    /// How far the document's scrollable overflow reaches left of the
+    /// initial containing block: the page scrolls to negative offsets when
+    /// the root's block axis runs right to left (`vertical-rl`).
+    pub scroll_left: f32,
     /// Box construction used CSS counters or quotes (document-order
     /// state), so boxes cannot be rebuilt piecemeal.
     pub(crate) uses_counters: bool,
@@ -1513,6 +1606,7 @@ impl LayoutTree {
             width: 0.0,
             height: 0.0,
             viewport: (0.0, 0.0),
+            scroll_left: 0.0,
             uses_counters: true,
             resolved_anchor_styles: Default::default(),
             applied_fallbacks: Default::default(),
@@ -1560,6 +1654,12 @@ impl LayoutTree {
     /// own), in document coordinates. None when it has no fragment (not
     /// rendered, or it generates a box: see [`LayoutTree::box_of`]).
     pub fn inline_rect(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<Rect> {
+        self.inline_rect_in(doc, node, false)
+    }
+
+    /// [`LayoutTree::inline_rect`]; with `physical`, mapped out of the
+    /// writing mode wrappers around the line boxes.
+    fn inline_rect_in(&self, doc: &rabbithole_dom::Document, node: NodeId, physical: bool) -> Option<Rect> {
         // The nearest ancestor with a box holds the line boxes (possibly in
         // anonymous block boxes below it).
         let mut cur = doc.flat_parent(node);
@@ -1571,6 +1671,15 @@ impl LayoutTree {
             cur = doc.flat_parent(c);
         };
         let stop = container.node;
+        let mut coordinates = None;
+        if physical {
+            let (mut b, mut m) = self.box_and_coordinates(doc, stop?)?;
+            while b.wm_wrapper {
+                m = b.child_coordinates(m);
+                b = b.children.first()?;
+            }
+            coordinates = m;
+        }
         let inside = |n: NodeId| {
             let mut c = Some(n);
             while let Some(x) = c {
@@ -1584,7 +1693,9 @@ impl LayoutTree {
             }
             false
         };
-        fn walk(b: &LayoutBox, inside: &dyn Fn(NodeId) -> bool, acc: &mut Option<Rect>) {
+        fn walk(b: &LayoutBox, inside: &dyn Fn(NodeId) -> bool, coordinates: Option<Matrix>, physical: bool, acc: &mut Option<Rect>) {
+            // (Lines and children share the box's inner space.)
+            let inner = if physical { b.child_coordinates(coordinates) } else { None };
             for line in &b.lines {
                 for f in &line.fragments {
                     let hit = match &f.kind {
@@ -1592,9 +1703,10 @@ impl LayoutTree {
                         _ => f.node.map(inside).unwrap_or(false),
                     };
                     if hit && (f.rect.w > 0.0 || f.rect.h > 0.0) {
+                        let rect = physical_rect(inner, f.rect);
                         *acc = Some(match acc {
-                            Some(r) => r.union(&f.rect),
-                            None => f.rect,
+                            Some(r) => r.union(&rect),
+                            None => rect,
                         });
                     }
                 }
@@ -1603,12 +1715,12 @@ impl LayoutTree {
                 // Descend into anonymous boxes and boxes of the element's
                 // own descendants (inline-blocks inside it).
                 if c.node.is_none() || c.node.map(inside).unwrap_or(false) {
-                    walk(c, inside, acc);
+                    walk(c, inside, inner, physical, acc);
                 }
             }
         }
         let mut acc = None;
-        walk(container, &inside, &mut acc);
+        walk(container, &inside, coordinates, physical, &mut acc);
         acc
     }
 
@@ -2197,7 +2309,7 @@ impl LayoutTree {
     pub(crate) fn anchor_rect(&self, doc: &rabbithole_dom::Document, key: crate::AnchorKey) -> Option<Rect> {
         self.anchor_box_and_coordinates(doc, key)
             .map(|(b, coordinates)| physical_rect(coordinates, b.rect))
-            .or_else(|| key.1.is_none().then(|| self.inline_rect(doc, key.0)).flatten())
+            .or_else(|| key.1.is_none().then(|| self.inline_rect_in(doc, key.0, true)).flatten())
     }
 
     pub fn box_of_mut(&mut self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<&mut LayoutBox> {

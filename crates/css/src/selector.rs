@@ -119,6 +119,10 @@ pub enum Pseudo {
     /// `:fullscreen`, `:autofill`, ... states
     /// we are never in, but which are valid selectors.
     NeverState,
+    /// `:target-current`, `:target-before` or `:target-after` (a
+    /// `carousel_state` bit): the states of a scroll marker (CSS Overflow 5
+    /// §3.4), matched against `MatchState::scroll_markers`.
+    ScrollMarker(u16),
     /// `:scope` outside scoped contexts is `:root`.
     Scope,
     /// Dynamic states; matched against `MatchState` (never when unset).
@@ -293,6 +297,94 @@ pub enum PseudoElement {
     SearchText,
     /// Anonymous details summary box, with no author-facing selector.
     DetailsSummary,
+    /// A CSS carousel pseudo-element (CSS Overflow 5 §3): `::scroll-marker`,
+    /// `::scroll-marker-group`, `::scroll-button()`, `::column`.
+    Carousel(CarouselPseudo),
+}
+
+/// Which carousel pseudo-element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CarouselPart {
+    /// `::scroll-marker-group`
+    Group,
+    /// `::scroll-marker`
+    Marker,
+    /// `::column`
+    Column,
+    /// `::column::scroll-marker`
+    ColumnMarker,
+    /// `::scroll-button(<direction> | *)`
+    Button(ButtonDirection),
+}
+
+/// The argument of `::scroll-button()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ButtonDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+    BlockStart,
+    BlockEnd,
+    InlineStart,
+    InlineEnd,
+    Any,
+}
+
+impl ButtonDirection {
+    pub fn parse(name: &str) -> Option<ButtonDirection> {
+        use ButtonDirection::*;
+        [("up", Up), ("down", Down), ("left", Left), ("right", Right), ("block-start", BlockStart), ("block-end", BlockEnd), ("inline-start", InlineStart), ("inline-end", InlineEnd), ("*", Any)]
+            .into_iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, d)| d)
+    }
+}
+
+/// The pseudo-classes a carousel pseudo-element selector asks for, as bits
+/// of [`CarouselPseudo::states`].
+pub mod carousel_state {
+    pub const HOVER: u16 = 1;
+    pub const ACTIVE: u16 = 2;
+    pub const FOCUS: u16 = 4;
+    pub const FOCUS_VISIBLE: u16 = 8;
+    pub const FOCUS_WITHIN: u16 = 16;
+    pub const DISABLED: u16 = 32;
+    pub const ENABLED: u16 = 64;
+    pub const TARGET_CURRENT: u16 = 128;
+    pub const TARGET_BEFORE: u16 = 256;
+    pub const TARGET_AFTER: u16 = 512;
+}
+
+/// A carousel pseudo-element selector: the part and the states it requires
+/// of the pseudo-element (not of its originating element).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CarouselPseudo {
+    pub part: CarouselPart,
+    pub states: u16,
+}
+
+impl PseudoElement {
+    const fn carousel(part: CarouselPart) -> PseudoElement {
+        PseudoElement::Carousel(CarouselPseudo { part, states: 0 })
+    }
+
+    /// The carousel pseudo-element a `getComputedStyle` argument names.
+    pub fn parse_carousel(text: &str) -> Option<PseudoElement> {
+        let text = text.trim();
+        if !text.starts_with("::") {
+            return None;
+        }
+        let tokens = crate::Tokenizer::tokenize(text);
+        let mut list = SelectorParser::new(&tokens).parse_list_strict()?;
+        let sel = (list.len() == 1).then(|| list.remove(0))?;
+        let plain = sel.compounds.len() == 1 && sel.compounds[0].tag.is_none() && sel.compounds[0].pseudos.is_empty();
+        match sel.pseudo_element {
+            // (`::scroll-button(*)` names no single box.)
+            Some(e @ PseudoElement::Carousel(c)) if plain && c.states == 0 && c.part != CarouselPart::Button(ButtonDirection::Any) => Some(e),
+            _ => None,
+        }
+    }
 }
 
 /// The kind of a view transition pseudo-element.
@@ -338,6 +430,33 @@ pub fn vt_atom(p: VtPseudo) -> u16 {
             (all.len() - 1) as u16
         }
     }
+}
+
+/// The description behind a [`PseudoElement::ViewTransition`] atom.
+pub fn vt_pseudo_text(atom: u16) -> &'static str {
+    static TEXTS: std::sync::Mutex<Vec<(u16, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut texts = TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = texts.iter().find(|t| t.0 == atom) {
+        return t.1;
+    }
+    let d = vt_pseudo(atom);
+    let part = match d.kind {
+        VtKind::Root => "",
+        VtKind::Group => "-group",
+        VtKind::Children => "-group-children",
+        VtKind::ImagePair => "-image-pair",
+        VtKind::Old => "-old",
+        VtKind::New => "-new",
+    };
+    let mut text = format!("::view-transition{part}");
+    if d.kind != VtKind::Root {
+        let name = d.name.as_deref().map_or_else(|| "*".into(), crate::media::escape_ident);
+        text.push_str(&format!("({name})"));
+    }
+    // (Atoms are never freed, so neither are their texts.)
+    let text: &'static str = Box::leak(text.into_boxed_str());
+    texts.push((atom, text));
+    text
 }
 
 /// The description behind a [`PseudoElement::ViewTransition`] atom.
@@ -471,12 +590,18 @@ impl Selector {
         }
         if let Some(e) = self.pseudo_element {
             s.2 += 1;
+            if let PseudoElement::Carousel(c) = e {
+                s.1 += c.states.count_ones();
+                // (`::column::scroll-marker` names two pseudo-elements.)
+                s.2 += (c.part == CarouselPart::ColumnMarker) as u32;
+            }
             if let PseudoElement::ViewTransition(a) = e {
-                // The name counts as a type selector (`*` as none), each
-                // class as a class selector.
+                // A name, or a list of classes however long, counts as
+                // one type selector and `*` alone as none (CSS View
+                // Transitions 2 §selecting view transition pseudo-elements).
                 let v = vt_pseudo(a);
-                if v.name.is_some() { s.2 += 1; }
-                s.1 += v.classes.len() as u32 + v.only_child as u32;
+                if v.name.is_some() || !v.classes.is_empty() { s.2 += 1; }
+                s.1 += v.only_child as u32;
             }
         }
         s
@@ -814,6 +939,28 @@ impl<'a> SelectorParser<'a> {
                         self.vt_seen = true;
                     }
                     match parsed {
+                        // A carousel pseudo-element's pseudo-classes are
+                        // its own, not the originating element's.
+                        PseudoParse::Class(p) if matches!(c.pseudo_element, Some(PseudoElement::Carousel(_))) => {
+                            let Some(PseudoElement::Carousel(mut x)) = c.pseudo_element else { return None };
+                            use carousel_state as s;
+                            let state = match p {
+                                Pseudo::Hover => s::HOVER,
+                                Pseudo::Active => s::ACTIVE,
+                                Pseudo::Focus => s::FOCUS,
+                                Pseudo::FocusVisible => s::FOCUS_VISIBLE,
+                                Pseudo::FocusWithin => s::FOCUS_WITHIN,
+                                Pseudo::Disabled => s::DISABLED,
+                                Pseudo::Enabled => s::ENABLED,
+                                Pseudo::ScrollMarker(state) => state,
+                                _ => return None,
+                            };
+                            if x.part == CarouselPart::Column {
+                                return None;
+                            }
+                            x.states |= state;
+                            c.pseudo_element = Some(PseudoElement::Carousel(x));
+                        }
                         PseudoParse::Class(p) => {
                             // `:state()` follows `::part()`, not another pseudo-element.
                             if c.pseudo_element.is_some() && matches!(p, Pseudo::State(_)) {
@@ -846,10 +993,14 @@ impl<'a> SelectorParser<'a> {
                             }
                         }
                         PseudoParse::Element(e) => {
-                            if c.pseudo_element.is_some() {
+                            let column = PseudoElement::carousel(CarouselPart::Column);
+                            if c.pseudo_element == Some(column) && e == PseudoElement::carousel(CarouselPart::Marker) {
+                                c.pseudo_element = Some(PseudoElement::carousel(CarouselPart::ColumnMarker));
+                            } else if c.pseudo_element.is_some() {
                                 return None;
+                            } else {
+                                c.pseudo_element = Some(e);
                             }
-                            c.pseudo_element = Some(e);
                         }
                     }
                 }
@@ -975,6 +1126,9 @@ impl<'a> SelectorParser<'a> {
                     "grammar-error" if pseudo_element => Some(PseudoElement::GrammarError),
                     "target-text" if pseudo_element => Some(PseudoElement::TargetText),
                     "search-text" if pseudo_element => Some(PseudoElement::SearchText),
+                    "scroll-marker" if pseudo_element => Some(PseudoElement::carousel(CarouselPart::Marker)),
+                    "scroll-marker-group" if pseudo_element => Some(PseudoElement::carousel(CarouselPart::Group)),
+                    "column" if pseudo_element => Some(PseudoElement::carousel(CarouselPart::Column)),
                     _ => None,
                 };
                 if self.in_has && (pseudo_element || element.is_some()) { return None; }
@@ -992,7 +1146,7 @@ impl<'a> SelectorParser<'a> {
                     // Only the `-webkit-` prefix is accepted for compatibility.
                     let valid = lname.starts_with("-webkit-")
                         || matches!(lname.as_str(), "cue" | "cue-region" | "view-transition" | "details-content" | "checkmark" | "picker-icon"
-                            | "column" | "scroll-marker" | "scroll-marker-group" | "slider-thumb" | "slider-track" | "slider-fill" | "first-letter" | "first-line" | "spelling-error"
+                            | "slider-thumb" | "slider-track" | "slider-fill" | "first-letter" | "first-line" | "spelling-error"
                             | "grammar-error" | "target-text");
                     if !valid {
                         self.unknown_pseudo = true;
@@ -1039,7 +1193,7 @@ impl<'a> SelectorParser<'a> {
                     "picture-in-picture" | "autofill" | "-webkit-autofill"
                     | "-moz-ui-invalid" | "-moz-ui-valid" | "blank" | "closed" | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted"
                     | "volume-locked" | "target-within" | "local-link" | "current" | "past" | "future" | "-moz-focusring" | "has-slotted"
-                    | "target-current" | "filtered" | "interest-source" | "interest-target" | "xr-overlay" => Pseudo::NeverState,
+                    | "filtered" | "interest-source" | "interest-target" | "xr-overlay" => Pseudo::NeverState,
                     "-webkit-any-link" | "-moz-any-link" => Pseudo::AnyLink,
                     "hover" => Pseudo::Hover,
                     "active" => Pseudo::Active,
@@ -1048,6 +1202,9 @@ impl<'a> SelectorParser<'a> {
                     "focus-within" => Pseudo::FocusWithin,
                     "visited" => Pseudo::Visited,
                     "target" => Pseudo::Target,
+                    "target-current" => Pseudo::ScrollMarker(carousel_state::TARGET_CURRENT),
+                    "target-before" => Pseudo::ScrollMarker(carousel_state::TARGET_BEFORE),
+                    "target-after" => Pseudo::ScrollMarker(carousel_state::TARGET_AFTER),
                     "host" => Pseudo::Host(Vec::new()),
                     "defined" => Pseudo::Defined,
                     "heading" => Pseudo::Heading(Vec::new()),
@@ -1100,6 +1257,18 @@ impl<'a> SelectorParser<'a> {
                     }
                     if lname == "view-transition" {
                         return None;
+                    }
+                    if lname == "scroll-button" {
+                        let toks: Vec<&Token> = inner.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+                        let direction = match toks.as_slice() {
+                            [Token::Ident(n)] => ButtonDirection::parse(n),
+                            [Token::Delim('*')] => Some(ButtonDirection::Any),
+                            _ => None,
+                        };
+                        // (An unterminated argument list is not accepted.)
+                        return direction
+                            .filter(|_| self.toks.get(self.pos.wrapping_sub(1)) == Some(&Token::CloseParen))
+                            .map(|d| PseudoParse::Element(PseudoElement::carousel(CarouselPart::Button(d))));
                     }
                     if matches!(lname.as_str(), "view-transition-group" | "view-transition-group-children" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new") {
                         // `<pt-name-selector> <pt-class-selector>? | <pt-class-selector>`:
@@ -1699,6 +1868,23 @@ pub fn canonical_selector_spacing(source: &str) -> String {
                     }
                 }
             }
+            Token::Function(name) if name.eq_ignore_ascii_case("scroll-button") && !minimal => {
+                // The argument is one keyword or `*`: drop the space.
+                out.push_str(raw);
+                i += 1;
+                while let Some((t, raw)) = tokens.get(i) {
+                    if *t == Token::CloseParen {
+                        break;
+                    }
+                    if *t != Token::Whitespace {
+                        out.push_str(raw);
+                    }
+                    i += 1;
+                }
+                out.push(')');
+                i += 1;
+                continue;
+            }
             Token::Function(name) => {
                 let selector_args = ["is", "not", "has", "where", "host", "host-context", "slotted", "matches", "-webkit-any", "-moz-any"]
                     .iter()
@@ -1950,12 +2136,18 @@ pub struct MatchState {
     pub active: Option<NodeId>,
     /// The id named by the URL fragment, for `:target`.
     pub target_id: Option<String>,
+    /// The links of `scroll-target-group` containers that are current,
+    /// before or after the current one (`carousel_state` bits).
+    pub scroll_markers: std::sync::Arc<std::collections::HashMap<NodeId, u16>>,
     /// Links (`<a>` / `<area>` with `href`) whose destination was visited:
     /// they match `:visited` instead of `:link`.
     pub visited: std::sync::Arc<std::collections::HashSet<NodeId>>,
     /// Query containers measured by the last layout (`@container`, `cq*`
     /// units).
     pub containers: std::sync::Arc<std::collections::HashMap<NodeId, crate::container::ContainerInfo>>,
+    /// The `content-visibility: auto` elements that are relevant to the
+    /// user (CSS Contain 2 §4.1); the others skip their contents.
+    pub content_relevant: std::sync::Arc<std::collections::HashSet<NodeId>>,
     /// The scoping root `:scope` matches: the element `querySelector(All)`,
     /// `matches` or `closest` was called on. None: the root element.
     pub scope: Option<NodeId>,
@@ -2678,6 +2870,7 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::PopoverOpen => doc.popover_open(node),
             Pseudo::Fullscreen => doc.is_fullscreen(node),
             Pseudo::NeverState => false,
+            Pseudo::ScrollMarker(bit) => state.scroll_markers.get(&node).is_some_and(|s| s & bit != 0),
             Pseudo::ActiveViewTransition => doc.view_transition_types().is_some() && doc.html_element() == Some(node),
             Pseudo::ActiveViewTransitionType(types) => {
                 doc.html_element() == Some(node)
@@ -3134,7 +3327,10 @@ mod tests {
         assert_eq!(spec, Specificity(0, 1, 1));
         let (v, spec) = one("html::view-transition-group(foo.a.b)");
         assert_eq!((v.kind, v.name.as_deref(), v.classes, v.only_child), (VtKind::Group, Some("foo"), vec!["a".to_string(), "b".to_string()], false));
-        assert_eq!(spec, Specificity(0, 2, 3));
+        assert_eq!(spec, Specificity(0, 0, 3));
+        // Any number of classes weighs as much as a name.
+        let (_, classes) = one("::view-transition-old(*.a.b)");
+        assert_eq!(classes, one("::view-transition-old(foo)").1);
         let (v, spec) = one("::view-transition-old(*):only-child");
         assert_eq!((v.kind, v.name, v.only_child), (VtKind::Old, None, true));
         assert_eq!(spec, Specificity(0, 1, 1));

@@ -1083,6 +1083,9 @@ fn e_outer_html_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
 
 fn e_inner_text_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "innerText")?;
+    if n.doc == 0 {
+        with_env(|env| env.settle_content_relevancy());
+    }
     Ok(Value::str(&crate::inner_text::inner_text(n)))
 }
 
@@ -1582,6 +1585,11 @@ fn offset_position(n: NodeRef) -> (f32, f32) {
     // A missing box must stay at zero even inside a scrolled or positioned
     // container. A real box with zero width and height still has a position.
     let frame = frame_id_of(n.doc);
+    // A sticky box is where the scroll position puts it: apply a pending
+    // scroll anchoring adjustment first, as reading that position does.
+    if n.doc == 0 && with_env(|env| env.computed_style(n.node)).is_some_and(|s| s.position == rabbithole_style::Position::Sticky) {
+        with_env(|env| env.scroll_settled());
+    }
     let Some(r) = node_layout_rect(n, frame) else { return (0.0, 0.0) };
     let parent = offset_parent_of(n);
     let (ox, oy) = offset_origin(n, parent);
@@ -1848,7 +1856,7 @@ fn e_scroll_top_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
         if is_document_scroller(n) {
             with_env(|env| {
                 let (x, _) = env.scroll();
-                env.set_scroll(x, v.max(0.0) as f32);
+                env.set_scroll(x, v as f32);
             });
         } else {
             set_element_scroll(realm, &this, n, None, Some(v * f64::from(element_zoom(n))));
@@ -1877,7 +1885,7 @@ fn e_scroll_left_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
         if is_document_scroller(n) {
             with_env(|env| {
                 let (_, y) = env.scroll();
-                env.set_scroll(v.max(0.0) as f32, y);
+                env.set_scroll(v as f32, y);
             });
         } else {
             set_element_scroll(realm, &this, n, Some(v * f64::from(element_zoom(n))), None);
@@ -1926,14 +1934,35 @@ fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     with_scroll_behavior(behavior, || {
         with_env(|env| env.scroll_preview(true));
         scroll_into_view(n, &block, &inline, ancestors);
+        if n.doc == 0 {
+            with_env(|env| env.scrolled_into_view(n.node));
+        }
         with_env(|env| env.scroll_preview(false));
     });
     Ok(Value::Undefined)
 }
 
+/// Contents hidden by `content-visibility: hidden` cannot be scrolled to (CSS
+/// Contain 2 §4); those `auto` skips are laid out for it.
+pub(crate) fn hidden_contents(node: NodeId) -> bool {
+    with_env(|env| {
+        let mut cur = env.doc().flat_parent(node);
+        while let Some(a) = cur {
+            if env.computed_style(a).is_some_and(|s| s.skips_contents() && !s.content_visibility_auto) {
+                return true;
+            }
+            cur = env.doc().flat_parent(a);
+        }
+        false
+    })
+}
+
 fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAncestors) {
     let only_if_needed = ancestors == ScrollAncestors::IfNeeded;
     if n.doc != 0 || !with_doc(0, |doc| doc.is_connected(n.node)) {
+        return;
+    }
+    if hidden_contents(n.node) {
         return;
     }
     // The new offset along one axis of a scrollport [lo, hi) for a target
@@ -2034,7 +2063,8 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
     let t = node_rect(n);
     let mut c = Some(n.node);
     while let Some(x) = c {
-        if with_env(|env| env.computed_style(x)).map(|s| s.position == rabbithole_style::Position::Sticky || s.position == rabbithole_style::Position::Fixed).unwrap_or(false) {
+        // (A fixed box positioned against its default anchor can move with the document.)
+        if with_env(|env| env.computed_style(x)).map(|s| s.position == rabbithole_style::Position::Sticky || s.position == rabbithole_style::Position::Fixed && !(s.needs_anchor_layout() && s.references_default_anchor())).unwrap_or(false) {
             // Stuck / fixed in the viewport already.
             return;
         }
@@ -2047,8 +2077,13 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
         let (sx, sy) = env.scroll();
         let style = root.and_then(|id| env.computed_style(id));
         let (lo_x, lo_y, hi_x, hi_y) = viewing_region(style.as_deref(), sx, sy, vw, vh);
-        let nx = aligned(sx, lo_x, hi_x, t.x - ml, t.x + t.w + mr, inline, false).max(0.0);
-        let ny = aligned(sy, lo_y, hi_y, t.y - mt, t.y + t.h + mb, block, false).max(0.0);
+        // A vertical root's block axis is x (mirrored in `vertical-rl`).
+        let mode = style.as_deref().map(|s| s.writing_mode).filter(|m| m.is_vertical());
+        let (bx, by) = if mode.is_some() { (block, inline) } else { (inline, block) };
+        let flip_x = mode == Some(rabbithole_style::WritingMode::VerticalRl);
+        // (The embedder clamps to the scroll range.)
+        let nx = aligned(sx, lo_x, hi_x, t.x - ml, t.x + t.w + mr, bx, flip_x);
+        let ny = aligned(sy, lo_y, hi_y, t.y - mt, t.y + t.h + mb, by, false);
         if !only_if_needed || (nx, ny) != (sx, sy) {
             env.set_scroll(nx, ny);
         }
@@ -2247,7 +2282,7 @@ fn focus_target_is_rendered(node: NodeId) -> bool {
             if *last != node || style.display == Display::None || style.visibility != Visibility::Visible {
                 return false;
             }
-            if ancestors.iter().any(|(_, s)| s.display == Display::None || s.content_visibility_hidden) {
+            if ancestors.iter().any(|(_, s)| s.display == Display::None || s.content_visibility_hidden && !s.content_visibility_auto) {
                 return false;
             }
             let doc = env.doc();
@@ -2266,7 +2301,7 @@ fn focus_target_is_rendered(node: NodeId) -> bool {
         let mut ancestor = env.doc().flat_parent(node);
         while let Some(parent) = ancestor {
             if parent == Document::ROOT { return true; }
-            if env.computed_style(parent).is_some_and(|style| style.display == Display::None || style.content_visibility_hidden) {
+            if env.computed_style(parent).is_some_and(|style| style.display == Display::None || style.content_visibility_hidden && !style.content_visibility_auto) {
                 return false;
             }
             let doc = env.doc();
@@ -4059,7 +4094,7 @@ pub(crate) const EVENT_HANDLER_NAMES: &[&str] = &[
     "pointerout", "pointerenter", "pointerleave", "pointercancel", "drag", "dragstart", "dragend", "dragover", "dragenter", "dragleave", "drop",
     "animationstart", "animationend", "animationiteration", "transitionend", "transitionstart", "select", "invalid", "toggle", "play", "pause",
     "ended", "canplay", "loadeddata", "loadedmetadata", "timeupdate", "volumechange", "cut", "copy", "paste", "beforeinput", "compositionstart",
-    "compositionend", "auxclick", "search",
+    "compositionend", "auxclick", "search", "contentvisibilityautostatechange", "scrollsnapchange", "scrollsnapchanging",
 ];
 
 pub(crate) fn install(realm: &mut Realm) {

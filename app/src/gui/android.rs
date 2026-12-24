@@ -524,7 +524,7 @@ impl App {
         let (mx, my) = (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height));
         // A viewport locked with `overflow: hidden` does not follow the finger.
         let (lx, ly) = (tab.state.scroll_lock_x, tab.state.scroll_lock_y);
-        let next = (if lx { x } else { (x - dx / s).clamp(0.0, mx.max(0.0)) }, if ly { y } else { (y - dy / s).clamp(0.0, my.max(0.0)) });
+        let next = (if lx { x } else { (x - dx / s).clamp(tab.min_scroll_x(), mx.max(0.0)) }, if ly { y } else { (y - dy / s).clamp(0.0, my.max(0.0)) });
         self.touch.page_pos = Some(next);
         self.set_scroll(next.0, next.1);
     }
@@ -558,7 +558,7 @@ impl App {
         let (x, y) = (scroll.0 + dx, scroll.1 + dy);
         let vp = self.css_viewport();
         let Some(tab) = self.tab() else { return false };
-        let next = (x.clamp(0.0, tab.max_scroll_x(vp.width).max(0.0)), y.clamp(0.0, tab.max_scroll(vp.height).max(0.0)));
+        let next = (x.clamp(tab.min_scroll_x(), tab.max_scroll_x(vp.width).max(0.0)), y.clamp(0.0, tab.max_scroll(vp.height).max(0.0)));
         self.touch.page_pos = Some(next);
         self.set_scroll(next.0, next.1);
         crash::event(format_args!("touch chained to page"));

@@ -208,7 +208,7 @@
     'overflow-y overscroll-behavior overscroll-behavior-x overscroll-behavior-y padding padding-block padding-block-end padding-block-start ' +
     'padding-bottom padding-inline padding-inline-end padding-inline-start padding-left padding-right padding-top page-break-after ' +
     'page-break-before page-break-inside paint-order path-length perspective perspective-origin place-content place-items place-self pointer-events ' +
-    'position quotes r resize right rotate row-gap rx ry scale scroll-behavior scroll-margin scroll-padding scroll-snap-align scroll-snap-stop ' +
+    'position quotes r resize right rotate row-gap rx ry scale scroll-behavior scroll-margin scroll-padding scroll-snap-align scroll-snap-stop scroll-initial-target ' +
     'scroll-snap-type scrollbar-color scrollbar-gutter scrollbar-width shape-image-threshold shape-margin shape-outside shape-rendering ' +
     'stop-color stop-opacity stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity ' +
     'stroke-width tab-size table-layout text-align text-align-last text-anchor text-decoration text-decoration-color text-decoration-line ' +
@@ -1149,13 +1149,16 @@
   let replaceCheck = false;     // a finished filling animation may replace others
   const cssAnims = new Map();  // engine id -> CSSAnimation / CSSTransition
   const cssTicking = new Set(); // those running (their finish is watched)
+  const cssHeld = new Set();    // ended in skipped contents, not reported yet
 
   function refreshActive() {
     // Frames are only needed for time-driven work. Animations on scroll or
     // view timelines only change when the timeline can have (scrolling,
     // layout), which the host watches: they ask for a frame then.
     let timed = pendingSet.size > 0 || eventQueue.length > 0 || cssTicking.size > 0 || replaceCheck;
-    let watch = false;
+    // What is held in skipped contents is looked at again when the
+    // geometry changes: no frames of its own.
+    let watch = cssHeld.size > 0;
     if (!timed) {
       for (const a of ticking) { if (isProgress(a[S].timeline)) watch = true; else { timed = true; break; } }
     }
@@ -1373,7 +1376,11 @@
   }
   function finishNotification(a) {
     const st = a[S];
+    cssHeld.delete(a);
     if (playStateOf(a) !== 'finished') return;
+    // A CSS animation or transition in skipped contents reports its end
+    // when they are shown again.
+    if (st.external && st.effect && N.inSkippedContents(st.effect[S].target)) { cssHeld.add(a); return; }
     st.finishedState = 'resolved';
     st.finishedResolve(a);
     // Scheduled at the time the end was reached.
@@ -1519,6 +1526,7 @@
         updateFinishedState(a, false, false);
       }
       for (const a of Array.from(cssTicking)) cssRefresh(a);
+      for (const a of Array.from(cssHeld)) if (cssAnims.has(a[S].cssId)) cssRefresh(a); else finishNotification(a);
       replaceCheck = false;
       removeReplaced();
       refreshActive();
@@ -1910,7 +1918,7 @@
     if (st.pendingTask) return;
     const now = playStateOf(a);
     if (now === 'finished' && st.finishedState === 'pending' && (was !== 'finished' || !st.seenFinished)) finishNotification(a);
-    st.seenFinished = now === 'finished';
+    st.seenFinished = now === 'finished' && st.finishedState !== 'pending';
     if (now !== 'finished' && st.finishedState === 'resolved') newFinished(a);
     const runs = now === 'running';
     if (runs !== cssTicking.has(a)) { if (runs) cssTicking.add(a); else cssTicking.delete(a); refreshActive(); }

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use rabbithole_engine::dom::{ControlDirection, ControlSelection, Document, NodeId};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
+use rabbithole_engine::layout::tree::clamp_scroll;
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, LayoutBox};
 use rabbithole_engine::net::Initiator;
 use rabbithole_engine::net::{Request, Url};
@@ -835,6 +836,9 @@ impl Worker {
             // turn, before the messages that arrived meanwhile.
             if t0.elapsed() < SCRIPT_SLICE {
                 self.tick_if_due(timed_out);
+                if timed_out && !self.find.query.is_empty() && self.page.as_ref().and_then(|p| p.find_retry_in()).is_some_and(|d| d.is_zero()) {
+                    self.refresh_find(false);
+                }
             } else {
                 self.tick_deferred = true;
             }
@@ -1136,6 +1140,11 @@ impl Worker {
         if self.ahead_on && self.scroll_dir != 0 && self.active && self.page.is_some() {
             // Come back when the scroll has ended, to prepaint the margins of a page at rest.
             let ms = SCROLL_DIR_TTL.saturating_sub(self.scroll_dir_at.elapsed()).as_secs_f64() * 1000.0 + 1.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
+        // A search has a change in skipped contents to read later.
+        if let Some(d) = self.page.as_ref().filter(|_| !self.find.query.is_empty()).and_then(|p| p.find_retry_in()) {
+            let ms = d.as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
         }
         if self.scroll_event_pending {
@@ -1715,13 +1724,16 @@ impl Worker {
     /// "Print": rasterize the page into A4 pages and write a PDF.
     fn print_pdf(&mut self, path: std::path::PathBuf) {
         let Some(page) = self.page.as_mut() else { return };
-        // Everything is printed: no painted-area shortcut.
+        // Everything is printed: no painted-area shortcut, and nothing
+        // left out for being far from view.
+        self.engine.render_whole_page(page, true);
         page.incr.present_area = None;
         self.engine.present(page);
         let t = Instant::now();
         let pages = crate::gui::pdf::paginate(&page.display_list, &page.fonts, page.viewport.width, page.content_height(), page.background, 2.0);
         let title = if page.title.trim().is_empty() { page.url.to_string() } else { page.title.trim().to_string() };
         let pdf = crate::gui::pdf::write_pdf(&pages, crate::gui::pdf::A4, &title);
+        self.engine.render_whole_page(page, false);
         debug_time("print to PDF", t);
         let msg = match std::fs::write(&path, pdf) {
             Ok(()) => format!("Saved PDF ({} page{}): {}", pages.len(), if pages.len() == 1 { "" } else { "s" }, path.display()),
@@ -2295,18 +2307,16 @@ impl Worker {
         self.set_scroll(x, target);
     }
 
-    fn max_scroll(&self) -> (f32, f32) {
-        let vp = self.view.viewport;
-        match self.page.as_ref() {
-            Some(p) => ((p.content_width() - vp.width).max(0.0), (p.content_height() - vp.height).max(0.0)),
-            None => (0.0, 0.0),
-        }
+    /// The far end of the page's scroll range on each axis; the origin is 0.
+    /// Negative on x for `vertical-rl` documents: clamp with `clamp_scroll`.
+    fn scroll_end(&self) -> (f32, f32) {
+        self.page.as_ref().map_or((0.0, 0.0), |p| p.viewport_scroll_end())
     }
 
     /// The UI scrolled the page.
     fn on_ui_scroll(&mut self, x: f32, y: f32) {
-        let (mx, my) = self.max_scroll();
-        let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        let (end_x, end_y) = self.scroll_end();
+        let (x, y) = (clamp_scroll(x, end_x), clamp_scroll(y, end_y));
         if (x, y) == self.scroll {
             return;
         }
@@ -2336,8 +2346,8 @@ impl Worker {
     /// Scroll requested by the page itself (keys, find, focus, scripts):
     /// apply it and tell the UI.
     fn set_scroll(&mut self, x: f32, y: f32) {
-        let (mx, my) = self.max_scroll();
-        let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        let (end_x, end_y) = self.scroll_end();
+        let (x, y) = (clamp_scroll(x, end_x), clamp_scroll(y, end_y));
         if (x, y) == self.scroll {
             return;
         }
@@ -2511,7 +2521,8 @@ impl Worker {
 
     fn scroll_to_fragment(&mut self, fragment: &str) {
         // An element named by the fragment wins over the special `top`.
-        if let Some(y) = self.page.as_ref().and_then(|p| p.fragment_scroll(fragment)) {
+        let engine = &self.engine;
+        if let Some(y) = self.page.as_mut().and_then(|p| engine.fragment_scroll(p, fragment)) {
             self.set_scroll(0.0, y);
         }
     }
@@ -3511,6 +3522,7 @@ impl Worker {
             scale: s,
             scroll: (sx, sy),
             content: (page.content_width(), page.content_height()),
+            min_scroll_x: page.viewport_scroll_end().0.min(0.0),
             background: if page.background.a > 0 { page.background } else { Color::WHITE },
             scroll_containers: Arc::new(containers),
             blocked_buttons: Arc::new(blocked_buttons),
@@ -3746,9 +3758,10 @@ impl Worker {
                 self.engine.set_page_scroll(page, x, y);
             }
             let (x, y) = self.scroll;
-            let (mx, my) = self.max_scroll();
-            if x > mx || y > my {
-                self.set_scroll(x.min(mx), y.min(my));
+            let (end_x, end_y) = self.scroll_end();
+            let (nx, ny) = (clamp_scroll(x, end_x), y.min(end_y));
+            if (nx, ny) != (x, y) {
+                self.set_scroll(nx, ny);
             }
             if !self.find.query.is_empty() {
                 self.refresh_find(false);
@@ -4577,9 +4590,10 @@ impl Worker {
     // ---------------------------------------------------------------- find
 
     fn refresh_find(&mut self, scroll: bool) {
-        let matches = match self.page.as_ref() {
-            Some(p) if !self.find.query.is_empty() => p.find_text(&p.fonts, &self.find.query),
-            _ => Vec::new(),
+        // (An empty query ends the search of skipped contents.)
+        let matches = match self.page.as_mut() {
+            Some(p) => self.engine.find_in_page(p, &self.find.query),
+            None => Vec::new(),
         };
         self.find.current = self.find.current.min(matches.len().saturating_sub(1));
         self.find.matches = matches;
@@ -4650,6 +4664,7 @@ fn tiled_layer_input<'a>(page: &'a Page, runs: &'a [(LayerKind, std::ops::Range<
         scrollers: &page.display_list.scrollers,
         animated,
         content: (page.content_width(), page.content_height()),
+        min_scroll_x: page.viewport_scroll_end().0.min(0.0),
         page_scroll: page.page_scroll,
         viewport_css: (page.viewport.width, page.viewport.height),
     }

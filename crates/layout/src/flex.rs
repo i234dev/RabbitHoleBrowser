@@ -190,8 +190,12 @@ struct FlexItem {
     align: ItemAlign,
     /// `safe` alignment: overflowing items align to the start.
     align_safe: bool,
-    /// `last baseline` alignment.
+    /// `last baseline` alignment: the item's group is aligned at the
+    /// cross end.
     last_baseline: bool,
+    /// The item asks for the last baseline (across a column the group it
+    /// joins also depends on its block flow).
+    last_preference: bool,
     /// The item sets its own writing mode (an orthogonal flow wrapper).
     orthogonal: bool,
     /// Distance from the margin-box top to the first baseline (row axis).
@@ -498,7 +502,7 @@ impl<'a> Layouter<'a> {
         let mut line_cross: Vec<(f32, f32)> = Vec::new();
         let in_columns = self.in_column_flow && b.flow == Flow::InFlow;
         let mut gaps = Vec::new();
-        let parallel_flow = in_columns && !gap_rules
+        let parallel_flow = in_columns
             && b.children.iter().all(|i| i.flow == Flow::Absolute || (i.flow == Flow::InFlow && !i.clamped && !i.style.visibility_collapse && !i.style.multicol));
         let parallel = parallel_flow && axis == Axis::Column && n_lines > 1 && !style.height.is_auto();
         let parallel_rows = parallel_flow && axis == Axis::Row && n_lines < items.len();
@@ -582,6 +586,15 @@ impl<'a> Layouter<'a> {
             } else {
                 0.0
             };
+            // (A wrap-reverse column's last-baseline group.)
+            let last_above = if wrap_reverse && axis == Axis::Column {
+                line.iter()
+                    .filter(|&&k| participates_in_baseline(&items[k], axis) && items[k].last_baseline)
+                    .map(|&k| items[k].outer_cross(axis) - items[k].below)
+                    .fold(0.0f32, f32::max)
+            } else {
+                0.0
+            };
             for &i in line {
                 let it = &mut items[i];
                 let cross_axis = other(axis);
@@ -616,7 +629,11 @@ impl<'a> Layouter<'a> {
                         ItemAlign::Center => free_cross / 2.0,
                         ItemAlign::Baseline => {
                             if participates_in_baseline(it, axis) {
-                                if it.last_baseline {
+                                if it.last_baseline && wrap_reverse && axis == Axis::Column {
+                                    // The cross end is on the left: the
+                                    // group sits flush against it.
+                                    last_above - (outer - it.below)
+                                } else if it.last_baseline {
                                     lc - line_metrics[li][2] - (outer - it.below)
                                 } else if wrap_reverse && !it.last_baseline {
                                     // Wrap-reverse puts the cross start at the
@@ -889,7 +906,7 @@ impl<'a> Layouter<'a> {
     #[allow(clippy::too_many_arguments)]
     fn measure_flex_item(&mut self, b: &mut LayoutBox, idx: usize, axis: Axis, cbw: f32, cbh: Option<f32>, avail_main: Option<f32>, stretch_line: Option<f32>, container: &ComputedStyle) -> FlexItem {
         let child_style = b.children[idx].style.clone();
-        let edges = ItemEdges::new(&child_style, cbw);
+        let mut edges = ItemEdges::new(&child_style, cbw);
         let bb = child_style.box_sizing == BoxSizing::BorderBox;
         let pb_main = edges.pb(axis);
         let (size_prop, min_prop, max_prop, cross_prop) = match axis {
@@ -898,6 +915,16 @@ impl<'a> Layouter<'a> {
         };
         // A control whose cross size is only the UA's default stretches.
         let cross_prop = if child_style.ua_default_size & (if axis == Axis::Row { 2 } else { 1 }) != 0 { Length::Auto } else { cross_prop };
+        // A `stretch` cross size fills the line whatever the item's
+        // alignment, auto margins counting as zero (CSS Sizing 4 §6).
+        let cross_stretch = rabbithole_style::is_stretch(cross_prop) && !b.children[idx].wm_wrapper;
+        let cross_prop = if cross_stretch { Length::Auto } else { cross_prop };
+        if cross_stretch {
+            match axis {
+                Axis::Row => (edges.auto.top, edges.auto.bottom) = (false, false),
+                Axis::Column => (edges.auto.left, edges.auto.right) = (false, false),
+            }
+        }
         // `stretch` in the main axis: the margin box fills the space.
         let resolve_main = |l: Length| {
             if rabbithole_style::is_stretch(l) {
@@ -942,6 +969,8 @@ impl<'a> Layouter<'a> {
             ItemAlign::FlexEnd if wrap_reverse => ItemAlign::FlexStart,
             a => a,
         };
+
+        let align = if cross_stretch { ItemAlign::Stretch } else { align };
 
         // Items with a preferred aspect ratio and a definite cross size
         // (specified, or stretched in a single-line container with a
@@ -1067,12 +1096,17 @@ impl<'a> Layouter<'a> {
         }
         .max(0.0);
 
+        // A compressible replaced element with a percentage preferred or
+        // maximum size contributes that size with the percentage as zero
+        // (CSS Sizing 3 §5.2.2), not its content's.
+        let compressed = [size_prop, max_prop].into_iter().filter(|l| l.has_percent()).filter_map(|l| resolve_size(l, Some(0.0), bb, pb_main)).reduce(f32::min)
+            .filter(|_| self.compressible(&b.children[idx]));
         // §4.5 automatic minimum size.
         let auto_min = || -> f32 {
             if is_scroll_container(&child_style) {
                 return 0.0;
             }
-            let mut content_based = content_min;
+            let mut content_based = compressed.unwrap_or(content_min);
             // Definite min/max cross sizes limit it through the ratio.
             if ratio.is_some() {
                 if let Some(hi) = transfer(cross_max).filter(|v| v.is_finite()) {
@@ -1127,6 +1161,7 @@ impl<'a> Layouter<'a> {
             // (Across a column the baseline is synthesized at the same edge
             // whichever baseline is asked for.)
             last_baseline: mods.last && align == ItemAlign::Baseline && axis == Axis::Row,
+            last_preference: mods.last && align == ItemAlign::Baseline,
             orthogonal: b.children[idx].wm_wrapper,
             ascent: 0.0,
             below: 0.0,
@@ -1164,7 +1199,10 @@ impl<'a> Layouter<'a> {
                 return c;
             }
         }
-        let original = if unconstrain {
+        // (A column's orthogonal item with a percentage height is measured
+        // without it: its content is not that percentage.)
+        let free_wrapper = child.wm_wrapper && axis == Axis::Column && size.has_percent();
+        let original = if unconstrain || free_wrapper {
             let original = (child.style.clone(), child.intrinsic_cache.take());
             let mut style = (*child.style).clone();
             match axis {
@@ -1178,7 +1216,15 @@ impl<'a> Layouter<'a> {
         // box's own logical block size (its physical width) either.
         // (A column measures the wrapped box laid out at its own inline
         // size: an intrinsic keyword there is the content measure.)
-        let inner_original = if child.wm_wrapper && axis == Axis::Row {
+        let inner_original = if free_wrapper {
+            child.children.first_mut().map(|r| {
+                let original = (r.style.clone(), r.intrinsic_cache.take(), r.layout_cache.take());
+                let mut style = (*r.style).clone();
+                style.width = Length::Auto;
+                r.style = std::rc::Rc::new(style);
+                (original, child.intrinsic_cache.take())
+            })
+        } else if child.wm_wrapper && axis == Axis::Row {
             child.children.first_mut().filter(|r| matches!(r.style.height, Length::Px(_)) || r.style.min_height != Length::Auto || r.style.max_height != Length::Auto).map(|r| {
                 let original = (r.style.clone(), r.intrinsic_cache.take(), r.layout_cache.take());
                 let mut style = (*r.style).clone();
@@ -1371,6 +1417,20 @@ impl<'a> Layouter<'a> {
             // (Only a horizontal right-to-left column mirrors this; in a
             // vertical writing mode the group stays on the line-left side.)
             it.ascent = if b.style.direction == Direction::Rtl && !b.style.writing_mode.is_vertical() { it.outer_cross(axis) - it.edges.margin.left } else { it.edges.margin.left };
+            // An orthogonal item has its own baselines across the column.
+            // One whose block flow runs against the cross axis shares the
+            // group of the opposite preference (Align 3 §9.1), aligned at
+            // the cross end.
+            if it.orthogonal && it.align == ItemAlign::Baseline && b.style.direction != Direction::Rtl {
+                if let (Some(m), Some(inner)) = (child.wm_transform, child.children.first()) {
+                    let line = if it.last_preference { inner.last_baseline() } else { inner.first_baseline() };
+                    let under = child.rect.x;
+                    let at = line.map_or(under, |y| m[2] * y + m[4]);
+                    it.last_baseline = it.last_preference != (m[2] <= 0.0);
+                    it.ascent = at - (child.rect.x - it.edges.margin.left);
+                    it.below = child.rect.right() + it.edges.margin.right - at;
+                }
+            }
             return;
         }
         let margin_top = child.rect.y - it.edges.margin.top;
@@ -1379,6 +1439,22 @@ impl<'a> Layouter<'a> {
         it.ascent = child.first_baseline().unwrap_or(synthesized) - margin_top;
         if it.last_baseline {
             it.below = margin_bottom - child.last_baseline().unwrap_or(synthesized);
+        }
+    }
+
+    /// Whether `b` is a compressible form control (CSS Sizing 3 §5.2.1):
+    /// one with a value of its own, not a button or a toggle. (Images keep
+    /// their content size suggestion, §4.5 taking the smaller of it and
+    /// the resolved size.)
+    fn compressible(&self, b: &LayoutBox) -> bool {
+        // (An orthogonal control is inside its writing-mode wrapper.)
+        let b = if b.wm_wrapper { b.children.first().unwrap_or(b) } else { b };
+        // (Sliders are widgets, known by their node only.)
+        let Some(node) = b.abs_node() else { return false };
+        match self.ctx.doc.tag(node) {
+            Some("textarea" | "select") => true,
+            Some("input") => !matches!(crate::build::input_type(self.ctx.doc, node).as_str(), "button" | "submit" | "reset" | "checkbox" | "radio"),
+            _ => false,
         }
     }
 
@@ -2008,9 +2084,7 @@ fn participates_in_baseline(it: &FlexItem, axis: Axis) -> bool {
     it.align == ItemAlign::Baseline
         && match axis {
             Axis::Row => !it.edges.auto.top && !it.edges.auto.bottom,
-            // Across a column the baselines of items in the container's own
-            // writing mode are synthesized (orthogonal items are not supported).
-            Axis::Column => !it.orthogonal && !it.edges.auto.left && !it.edges.auto.right,
+            Axis::Column => !it.edges.auto.left && !it.edges.auto.right,
         }
 }
 

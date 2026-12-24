@@ -70,7 +70,7 @@ impl Ray {
             } else {
                 // (A unitless zero is not an angle here.)
                 if matches!(a, [Token::Number(..)]) { return None; }
-                let deg = super::angle(a)?.to_degrees();
+                let deg = super::angle_degrees(a)?;
                 if angle.replace(deg).is_some() { return None; }
             }
             i += 1;
@@ -127,7 +127,7 @@ impl OffsetRotate {
             } else {
                 // The angle grammar requires units, even for zero.
                 if matches!(**part,[Token::Number(..)]) { return None; }
-                let angle = super::angle(part)?.to_degrees();
+                let angle = super::angle_degrees(part)?;
                 if degrees.replace(angle).is_some() { return None; }
             }
         }
@@ -260,10 +260,15 @@ fn ray(parts: &[&[Token]], ctx: &LengthContext) -> Option<(Ray, ShapeBox)> {
 
 fn path(parts: &[&[Token]], ctx: &LengthContext) -> Option<Option<ClipPath>> {
     for part in parts {
-        match super::fn_name(part).as_deref() {
-            Some("url") => return None,
-            Some("path" | "polygon" | "shape") if part.iter().any(|t| matches!(t, Token::Ident(k) if k.eq_ignore_ascii_case("evenodd") || k.eq_ignore_ascii_case("nonzero"))) => return None,
-            _ => {}
+        // (Only `path()` takes no fill rule here: Motion Path 1 §2.1.)
+        if super::fn_name(part).as_deref() == Some("path") && part.iter().any(|t| matches!(t, Token::Ident(k) if k.eq_ignore_ascii_case("evenodd") || k.eq_ignore_ascii_case("nonzero"))) {
+            return None;
+        }
+    }
+    // A `url()` keeps its text; it stands alone.
+    if let [c] = parts {
+        if let Some(url) = crate::cascade::url_of(c) {
+            return Some(Some(ClipPath::Url(url)));
         }
     }
     let path = clip_path::parse_shape_value(parts, ctx, ShapeBox::Border)?;

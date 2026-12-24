@@ -457,6 +457,13 @@ impl<'a> FunctionEvaluation<'a> {
         let (body, rest) = function_contents(tail)?;
         if !trim(rest).is_empty() { return None; }
         if name.eq_ignore_ascii_case("media") {
+            // (A lone media feature may be written without parentheses.)
+            let body = trim(body);
+            let bare = matches!(body.first(), Some(Token::Ident(_))) && body.iter().any(|t| matches!(t, Token::Colon | Token::Delim('<' | '>' | '=')));
+            if bare {
+                let wrapped: Vec<Token> = std::iter::once(Token::OpenParen).chain(body.iter().cloned()).chain([Token::CloseParen]).collect();
+                return Some(rabbithole_css::parse_media_tokens(&wrapped).evaluate(self.site.env));
+            }
             return Some(rabbithole_css::parse_media_tokens(body).evaluate(self.site.env));
         }
         if name.eq_ignore_ascii_case("supports") {
@@ -465,14 +472,30 @@ impl<'a> FunctionEvaluation<'a> {
         if !name.eq_ignore_ascii_case("style") {
             return Some(false);
         }
-        // A query that is not understood is false (unknown); one whose
-        // value cannot be substituted (a cycle) makes the if() invalid.
-        INVALID_QUERY.with(|f| f.set(false));
-        let result = self.style_query(trim(body), vars, depth).unwrap_or(false);
-        if INVALID_QUERY.with(|f| f.replace(false)) {
-            return None;
+        // A query that is not understood, or whose value cannot be
+        // substituted, is false. (A cycle through the property being
+        // computed is flagged on its resolution, which then fails.)
+        Some(self.style_query(trim(body), vars, depth).unwrap_or(false))
+    }
+
+    /// What a CSS-wide keyword stands for as the value of `name` on this
+    /// element; `None` is the guaranteed-invalid value.
+    fn keyword_value(self, name: &str, keyword: &str) -> Option<Vec<Token>> {
+        let registered = crate::registered::lookup(name);
+        let initial = || registered.as_ref().and_then(|r| r.initial.as_deref().map(<[Token]>::to_vec));
+        let inherits = registered.as_ref().is_none_or(|r| r.inherits);
+        match keyword {
+            "inherit" => {}
+            "unset" if inherits => {}
+            "initial" | "unset" => return initial(),
+            _ => return None,
         }
-        Some(result)
+        let site = self.site;
+        let parent = if self.pseudo { Some(site.node) } else { site.doc.parent(site.node) };
+        match parent.zip(site.styles).and_then(|(parent, styles)| styles.custom_property(parent, name)) {
+            Some(value) => value,
+            None => initial(),
+        }
     }
 
     /// A style query: one feature, or a boolean expression of
@@ -504,13 +527,18 @@ impl<'a> FunctionEvaluation<'a> {
         let (name, value) = split_at_first(body, &Token::Colon)?;
         let [Token::Ident(name)] = trim(name) else { return None };
         if !name.starts_with("--") { return Some(false); }
-        let actual = self.variable(name, vars, depth + 1);
-        let Some(specified) = substitute_value(value, vars, depth + 1, Some(self)) else {
-            INVALID_QUERY.with(|f| f.set(true));
-            return None;
-        };
+        let mut actual = self.variable(name, vars, depth + 1);
         let registered = crate::registered::lookup(name);
+        if self.locals.is_none() {
+            actual = match actual.as_deref().and_then(wide_keyword) {
+                Some(keyword) => self.keyword_value(name, keyword),
+                // (A registered property always has a value.)
+                None => actual.or_else(|| registered.as_ref().filter(|_| vars.get(name).is_none()).and_then(|r| r.initial.as_deref().map(<[Token]>::to_vec))),
+            };
+        }
+        let Some(specified) = substitute_value(value, vars, depth + 1, Some(self)) else { return Some(false) };
         let expected = match wide_keyword(&specified) {
+            Some(keyword @ ("initial" | "inherit" | "unset")) if self.locals.is_none() => self.keyword_value(name, keyword),
             Some("initial") => match self.locals.and_then(|frame| {
                 let i = frame.rule.signature.parameters.iter().position(|p| p.name == *name)?;
                 Some((frame, i))
@@ -753,9 +781,4 @@ fn boolean(tokens: &[Token], leaf: &dyn Fn(&[Token]) -> Option<bool>, bare: bool
             Some(result)
         }
     }
-}
-
-rabbithole_tls::thread_local! {
-    /// Set when a style query's value cannot be substituted.
-    static INVALID_QUERY: Cell<bool> = const { Cell::new(false) };
 }

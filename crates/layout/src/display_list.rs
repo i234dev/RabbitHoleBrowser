@@ -928,7 +928,7 @@ pub fn capture_backdrop_snapshot(tree: &LayoutTree, ctx: &LayoutContext, filter_
         return None;
     }
     let style = crate::pseudo_style(ctx.styles, n, rabbithole_css::PseudoElement::Marker).filter(|s| s.display != rabbithole_style::Display::None)?;
-    let rect = crate::view_transition::abs_box(&style, Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height), None, None).border;
+    let rect = crate::view_transition::abs_box(&style, Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height), None).border;
     let items = paint_detached_box(ctx, filter_resources, &style, rect);
     Some(crate::view_transition::VtSnapshot { rect, items, backdrop: false })
 }
@@ -1070,6 +1070,9 @@ pub fn build_with_vt(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<
         };
         p.list.items.clear();
         let start = p.list.items.len();
+        // (The snapshot goes under the mapping of the wrappers around the
+        // element: a reflecting one flips its text back.)
+        p.flipped = tree.box_and_coordinates(ctx.doc, n).and_then(|(_, m)| m).is_some_and(|m| m[0] * m[3] - m[1] * m[2] < 0.0);
         p.paint_stacking_context(b, bounds);
         // (A vertical writing mode's own transform stays.)
         if let Some(inverse) = b.transform_matrix().filter(|_| b.wm_transform.is_none()).and_then(crate::tree::invert_matrix) {
@@ -1558,12 +1561,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let clips = self.piece_clips(c, p);
         for d in out {
             let r = d.b.rect;
-            let best = clips.iter().max_by(|a, b| {
-                let area = |x: &Rect| { let i = x.intersect(&r); i.w.max(0.0) * i.h.max(0.0) };
-                area(a).total_cmp(&area(b))
-            });
-            if let (Some(best), Some(slot)) = (best, d.clips.get_mut(at)) {
-                *slot = ClipEdge { rect: *best, radii: [(0.0, 0.0); 4] };
+            // A descendant broken along with the box has a part in
+            // several of its fragments.
+            let area = |x: &Rect| { let i = x.intersect(&r); i.w.max(0.0) * i.h.max(0.0) };
+            let touched = clips.iter().filter(|c| area(c) > 0.0).fold(None::<Rect>, |u, c| Some(u.map_or(*c, |u| u.union(c))));
+            if let (Some(rect), Some(slot)) = (touched.or_else(|| clips.first().copied()), d.clips.get_mut(at)) {
+                *slot = ClipEdge { rect, radii: [(0.0, 0.0); 4] };
             }
         }
     }
@@ -2253,7 +2256,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             if visible && !self.vt_hidden_backdrops.is_some_and(|h| h.contains(&node)) {
                 // The backdrop is a positioned box (UA: `inset: 0`) the
                 // author may size.
-                let rect = crate::view_transition::abs_box(&bs, vp, None, None).border;
+                let rect = crate::view_transition::abs_box(&bs, vp, None).border;
                 let mut items = paint_detached_box(self.ctx, self.filter_resources, &bs, rect);
                 let opacity = paint_effects(&bs).0;
                 if opacity < 1.0 && !items.is_empty() {
@@ -2837,14 +2840,30 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     continue;
                 }
                 // (Unclipped across the column: shadows and outsets.)
-                let clip = Rect::new(piece.rect.x - 1.0e4, piece.rect.y, piece.rect.w + 2.0e4, piece.rect.h);
-                self.list.push(DisplayItem::PushClip(clip));
+                let clone = b.style.box_decoration_clone;
+                let geom = if clone {
+                    // Each fragment is a box of its own, with all its
+                    // borders, padding and shadows.
+                    let border = Rect::new(p.border.x, piece.rect.y - piece.dy, p.border.w, piece.rect.h);
+                    let inset = |outer: Rect, inner: Rect| {
+                        let (left, top) = (inner.x - outer.x, inner.y - outer.y);
+                        let (right, bottom) = (outer.right() - inner.right(), outer.bottom() - inner.bottom());
+                        Rect::new(border.x + left, border.y + top, (border.w - left - right).max(0.0), (border.h - top - bottom).max(0.0))
+                    };
+                    (border, inset(p.border, p.padding), inset(p.border, p.content))
+                } else {
+                    let clip = Rect::new(piece.rect.x - 1.0e4, piece.rect.y, piece.rect.w + 2.0e4, piece.rect.h);
+                    self.list.push(DisplayItem::PushClip(clip));
+                    (p.border, p.padding, p.content)
+                };
                 self.list.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, piece.dx, piece.dy]));
-                self.piece_geom = Some((p.border, p.padding, p.content));
+                self.piece_geom = Some(geom);
                 self.paint_background_and_border(b, skip_bg);
                 self.piece_geom = None;
                 self.list.push(DisplayItem::PopTransform);
-                self.list.push(DisplayItem::PopClip);
+                if !clone {
+                    self.list.push(DisplayItem::PopClip);
+                }
             }
             return;
         }
@@ -3234,9 +3253,18 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if matches!(s.display, rabbithole_style::Display::TableColumn | rabbithole_style::Display::TableColumnGroup) {
             return;
         }
+        // Each cloned fragment has an outline of its own.
+        match b.col_pieces.as_deref().filter(|_| s.box_decoration_clone) {
+            Some(p) => p.pieces.iter().for_each(|piece| self.paint_outline_at(b, piece.rect)),
+            None => self.paint_outline_at(b, b.rect),
+        }
+    }
+
+    fn paint_outline_at(&mut self, b: &LayoutBox, rect: Rect) {
+        let s = &b.style;
         let w = s.outline_width;
         let off = s.used_outline_offset();
-        let r = outline_rect(b.rect, w, off);
+        let r = outline_rect(rect, w, off);
         if !self.visible(&r) {
             return;
         }

@@ -8,7 +8,7 @@
 
 use crate::media::{escape_ident, fmt_num};
 use crate::selector::MatchState;
-use crate::tokenizer::Token;
+use crate::tokenizer::{Token, Tokenizer};
 use rabbithole_dom::{Document, NodeId};
 
 /// A query container measured by layout.
@@ -246,6 +246,50 @@ impl ContainerQuery {
     pub fn conditions(&self) -> Vec<(String, String)> {
         self.clauses.iter().map(|c| (c.name.as_deref().map(escape_ident).unwrap_or_default(), c.query.clone())).collect()
     }
+}
+
+/// `query` (canonical text) with each `style()` custom property value as
+/// `source` wrote it: the value of a custom property is its original text
+/// (CSS Variables 1 §2), numbers and spaces included.
+pub fn keep_style_values(query: &str, source: &str) -> String {
+    let mut out = query.to_string();
+    if !source.contains("--") || source.contains("/*") {
+        return out;
+    }
+    let mut tokenizer = Tokenizer::new(source);
+    let mut toks = Vec::new();
+    while let Some(t) = tokenizer.next_token() {
+        toks.push((t, tokenizer.position()));
+    }
+    let mut from = 0;
+    for (i, (t, _)) in toks.iter().enumerate() {
+        let Token::Ident(name) = t else { continue };
+        if !name.starts_with("--") {
+            continue;
+        }
+        let Some(colon) = (i + 1..toks.len()).find(|&j| toks[j].0 != Token::Whitespace) else { continue };
+        if toks[colon].0 != Token::Colon {
+            continue;
+        }
+        let mut depth = 0usize;
+        let Some(close) = (colon + 1..toks.len()).find(|&j| {
+            match toks[j].0 {
+                Token::OpenParen | Token::Function(_) => depth += 1,
+                Token::CloseParen if depth == 0 => return true,
+                Token::CloseParen => depth -= 1,
+                _ => {}
+            }
+            false
+        }) else { continue };
+        let value: Vec<&Token> = toks[colon + 1..close].iter().map(|(t, _)| t).filter(|t| **t != Token::Whitespace).collect();
+        let canonical = format!("{}: {}", escape_ident(name), ser(&value));
+        let written = format!("{}: {}", escape_ident(name), source[toks[colon].1..toks[close - 1].1].trim());
+        if let Some(at) = out[from..].find(&canonical) {
+            out.replace_range(from + at..from + at + canonical.len(), &written);
+            from += at + written.len();
+        }
+    }
+    out
 }
 
 /// Parse an `@container` prelude; `None` when it is invalid (the rule is
@@ -835,7 +879,17 @@ fn style_range(inner: &[&Token]) -> Option<Condition> {
     }
     operands.push(inner[start..].iter().map(|t| (*t).clone()).collect());
     for o in &operands {
-        if o.is_empty() || o.iter().any(|t| matches!(t, Token::Semicolon | Token::Colon | Token::Comma | Token::Delim('!' | '<' | '>' | '='))) {
+        // (A comma inside a function, as in a `var()` fallback, is fine.)
+        let mut depth = 0usize;
+        let stray = o.iter().any(|t| {
+            match t {
+                Token::OpenParen | Token::Function(_) => depth += 1,
+                Token::CloseParen => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && matches!(t, Token::Semicolon | Token::Colon | Token::Comma | Token::Delim('!' | '<' | '>' | '='))
+        });
+        if o.is_empty() || stray {
             return None;
         }
     }
@@ -1693,6 +1747,14 @@ mod tests {
             let q = parse(&Tokenizer::tokenize(bad)).unwrap();
             assert!(matches!(q.clauses[0].condition, Some(Condition::Unknown(_))), "{bad}");
         }
+    }
+
+    #[test]
+    fn style_values_are_serialized_as_written() {
+        let kept = |src: &str| keep_style_values(&text(src), src);
+        assert_eq!(kept("style(--foo:2.100  )"), "style(--foo: 2.100)");
+        assert_eq!(kept("style(--foo: bar   baz)"), "style(--foo: bar   baz)");
+        assert_eq!(kept("style((--a: 1.0) and (--b:  f( 2 )))"), "style((--a: 1.0) and (--b: f( 2 )))");
     }
 
     #[test]

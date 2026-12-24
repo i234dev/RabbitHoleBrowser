@@ -5,6 +5,7 @@ use crate::frames::FrameNavigation;
 use crate::{Engine, Loader, Page, ScriptSource, Viewport};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::Rect;
+use rabbithole_layout::tree::clamp_scroll;
 use rabbithole_net::{Initiator, FetchError, ReferrerPolicy, Request, Response, Url};
 use rabbithole_script::{DispatchResult, EventDetail, EventInit, HostEnv, ScriptHost};
 use rabbithole_style::ComputedStyle;
@@ -923,6 +924,16 @@ impl EngineEnv<'_> {
         fetcher
     }
 
+    /// Layout for a geometry query on `node`, which lays skipped contents
+    /// out when it is in them.
+    fn layout_for_geometry(&mut self, node: NodeId) {
+        self.ensure_layout();
+        if self.page.client_rect_of(node).is_none() {
+            self.engine.lay_out_skipped(self.page, node);
+            self.engine.lay_out_hidden(self.page, node);
+        }
+    }
+
     /// A frame is as large as its owner's layout makes it: bring that up to
     /// date, then take the frame's content box as the viewport.
     fn sync_frame_viewport(&mut self) {
@@ -1217,6 +1228,40 @@ impl HostEnv for EngineEnv<'_> {
         }
         LinkedSheet::Text(sheet.applicable(doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks, &origin).unwrap_or_else(|| "".into()))
     }
+    fn imported_sheet(&mut self, frame: Option<u64>, node: NodeId, url: &str) -> rabbithole_script::LinkedSheet {
+        use rabbithole_script::LinkedSheet;
+        let loader = &self.engine.loader;
+        let (load_stylesheets, caches) = (loader.load_stylesheets, loader.caches.clone());
+        let page = match frame {
+            None => &*self.page,
+            Some(id) => match self.scriptable_frame_page(id) {
+                Some(page) => &*page,
+                None => return LinkedSheet::NotLoaded,
+            },
+        };
+        let Some(url) = Url::parse_absolute(url) else { return LinkedSheet::NotLoaded };
+        let origin = crate::frames::serialize_origin(&crate::frames::page_origin(page));
+        // Imports are requested without CORS, so no answer opens the sheet of
+        // another origin. That is told without a look at the cache, which
+        // would tell what other pages have loaded.
+        if !matches!(url.scheme.as_str(), "data" | "file") && url.origin() != origin {
+            return LinkedSheet::NotReadable;
+        }
+        if page.doc.blocked_sheets.contains(&node) || url.scheme == "file" && !page.local_files {
+            return LinkedSheet::NotLoaded;
+        }
+        if !load_stylesheets {
+            return LinkedSheet::Text("".into());
+        }
+        let sheet = caches.lock().unwrap().css.get(&crate::css_key(&url, None, "")).cloned();
+        match sheet {
+            None => LinkedSheet::NotLoaded,
+            Some(sheet) if sheet.failed => LinkedSheet::Text("".into()),
+            // (A redirect may have left the origin.)
+            Some(sheet) if !sheet.readable_by(&url, None, &origin, page.local_files) => LinkedSheet::NotReadable,
+            Some(sheet) => LinkedSheet::Text(sheet.applicable(page.doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks, &origin).unwrap_or_else(|| "".into())),
+        }
+    }
     fn opaque_origin(&self) -> bool { self.page.frame_origin_sandboxed }
     fn author_scripts_disabled(&self) -> bool { self.page.frame_scripts_disabled }
     fn storage_denied(&self) -> bool { crate::frames::storage_origin(self.page).is_none() }
@@ -1398,9 +1443,13 @@ impl HostEnv for EngineEnv<'_> {
                 eprintln!("[layout] forced restyle+layout {:?}", t.elapsed());
             }
         }
+        // A selection or focus change makes elements relevant at once.
+        if self.page.incr.has_content_auto && self.engine.content_relevancy_stale(self.page) {
+            self.engine.update_content_relevancy(self.page);
+        }
     }
     fn node_rect(&mut self, node: NodeId) -> Option<Rect> {
-        self.ensure_layout();
+        self.layout_for_geometry(node);
         let r = self.page.layout_rect_of(node);
         // A box broken across columns has its unfragmented size here.
         r.map(|r| self.page.layout.unfragmented_rect(&self.page.doc, node).unwrap_or(r))
@@ -1504,11 +1553,11 @@ impl HostEnv for EngineEnv<'_> {
         self.with_frame_layout(frame, |page| Some(page.range_client_rects(start, end))).unwrap_or_default()
     }
     fn node_client_rects(&mut self, node: NodeId) -> Vec<Rect> {
-        self.ensure_layout();
+        self.layout_for_geometry(node);
         self.page.client_rects_of(node)
     }
     fn node_client_rect(&mut self, node: NodeId) -> Option<Rect> {
-        self.ensure_layout();
+        self.layout_for_geometry(node);
         self.page.client_rect_of(node)
     }
     fn elements_from_point(&mut self, x: f32, y: f32) -> Option<Vec<NodeId>> {
@@ -1603,6 +1652,10 @@ impl HostEnv for EngineEnv<'_> {
         }
         Self::custom_property(self.page, node, pseudo, name)
     }
+    fn computed_custom_property_names(&mut self, node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>) -> Vec<Rc<str>> {
+        self.engine.flush_computed_style(self.page);
+        self.page.incr.style_engine().map_or_else(Vec::new, |se| se.custom_property_names(node, pseudo))
+    }
     fn computed_pseudo_style(&mut self, node: NodeId, pseudo: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
         use rabbithole_css::PseudoElement::*;
         self.engine.flush_computed_style(self.page);
@@ -1612,6 +1665,15 @@ impl HostEnv for EngineEnv<'_> {
         }
         let styles = &self.page.styles;
         match pseudo {
+            Carousel(c) => {
+                // (States come from the last layout.)
+                self.engine.flush_layout(self.page);
+                let page = &*self.page;
+                let se = page.incr.style_engine()?;
+                let base = page.base_url.to_string();
+                let opts = rabbithole_style::StyleOptions { state: &page.state, resolve_url: &crate::resolve_url, document_base: &base };
+                se.carousel_computed(&page.doc, &opts, &page.styles, node, c.part, &page.carousel.states)
+            }
             Placeholder | SliderThumb | ProgressValue | FileSelectorButton => styles.marker.get(node)?.clone(),
             Backdrop if self.page.doc.top_layer.contains(&node) => styles.marker.get(node)?.clone(),
             Selection | TargetText | SearchText | SpellingError | GrammarError | Highlight(_) => {
@@ -1625,10 +1687,12 @@ impl HostEnv for EngineEnv<'_> {
                 se.highlight_computed(&page.doc, &opts, &page.styles, node, pseudo)
             }
             ViewTransition(atom) => {
-                let page = &*self.page;
-                if page.doc.html_element() != Some(node) {
+                if self.page.doc.html_element() != Some(node) {
                     return None;
                 }
+                // (A restyle since the last frame may have replaced them.)
+                self.engine.vt_update_styles(self.page);
+                let page = &*self.page;
                 if let Some(active) = self.engine.vt_pseudo_style(page, atom) {
                     return Some(active);
                 }
@@ -1636,7 +1700,14 @@ impl HostEnv for EngineEnv<'_> {
                 let opts = rabbithole_style::StyleOptions {
                     state: &page.state, resolve_url: &crate::resolve_url, document_base: &page.base_url.to_string(),
                 };
-                se.view_transition_computed(&page.doc, &opts, &page.styles, node, atom)
+                let mut style = se.view_transition_computed(&page.doc, &opts, &page.styles, node, atom)?;
+                // While a transition runs, a part it does not have gets no
+                // animation from the user agent.
+                if page.anim.vt.is_some() && style.animations.iter().any(|a| a.name.starts_with("-ua-")) {
+                    let animations = &mut Rc::make_mut(&mut style).animations;
+                    animations.retain(|a| !a.name.starts_with("-ua-"));
+                }
+                Some(style)
             }
             Before | After | Backdrop => styles.pseudo(node, pseudo).cloned().or_else(|| {
                 // No box: the style the rules give it all the same.
@@ -1698,6 +1769,13 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn element_scroll_offset(&mut self, node: NodeId) -> Option<(f32, f32)> {
         self.ensure_layout();
+        // Reading an offset applies a pending anchoring adjustment (CSS
+        // Scroll Anchoring 1 §2.2); other forced layouts leave it for the
+        // next rendering update, so that changes undone in the same task
+        // move nothing.
+        if !self.page.element_anchors.is_empty() {
+            self.engine.settle_scroll_anchoring(self.page);
+        }
         self.engine.read_element_offset(self.page, node)
     }
     fn set_element_scroll(&mut self, node: NodeId, x: f32, y: f32) -> bool {
@@ -1716,7 +1794,8 @@ impl HostEnv for EngineEnv<'_> {
     fn document_scroll_size(&mut self) -> Option<(f32, f32)> {
         self.ensure_layout();
         let vp = self.page.viewport;
-        Some((self.page.content_width().max(vp.width), self.page.content_height().max(vp.height)))
+        let width = self.page.content_width().max(vp.width) + self.page.layout.scroll_left;
+        Some((width, self.page.content_height().max(vp.height)))
     }
     fn viewport(&self) -> (f32, f32) {
         (self.page.viewport.width, self.page.viewport.height)
@@ -1737,12 +1816,29 @@ impl HostEnv for EngineEnv<'_> {
     fn set_scroll_relative(&mut self, by: bool) {
         self.page.scroll_by = by;
     }
+    fn settle_content_relevancy(&mut self) {
+        if self.page.incr.has_content_auto {
+            self.ensure_layout();
+        }
+    }
     fn scroll_preview(&mut self, on: bool) {
         if on {
             self.page.scroll_preview = Some(Vec::new());
         } else {
             self.engine.end_scroll_preview(self.page);
         }
+    }
+    fn scroll_mark(&mut self) -> u64 {
+        self.page.mark_scrolls()
+    }
+    fn scrolls_since(&self, mark: u64) -> Vec<u64> {
+        self.page.scrolls_since(mark)
+    }
+    fn scroll_outcome(&self, serial: u64) -> Option<bool> {
+        self.page.scroll_outcome(serial)
+    }
+    fn scrolled_into_view(&mut self, node: NodeId) {
+        self.engine.target_scroll_markers(self.page, node);
     }
     fn set_scroll_behavior(&mut self, b: rabbithole_script::ScrollBehavior) {
         self.page.script_scroll_behavior = b;
@@ -1756,11 +1852,9 @@ impl HostEnv for EngineEnv<'_> {
         // Instant: scripts see the new position right away (clamped to the
         // scrollable area); the embedder follows `scroll_to`.
         self.ensure_layout();
-        let vp = self.page.viewport;
-        let max_x = (self.page.content_width() - vp.width).max(0.0);
-        let max_y = (self.page.content_height() - vp.height).max(0.0);
+        let (end_x, end_y) = self.page.viewport_scroll_end();
         let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
-        let (x, y) = (finite(x).clamp(0.0, max_x), finite(y).clamp(0.0, max_y));
+        let (x, y) = (clamp_scroll(finite(x), end_x), clamp_scroll(finite(y), end_y));
         let from = self.page.scroll_by.then_some(self.page.page_scroll);
         let (x, y) = self.engine.snap_position(self.page, None, (x, y), from);
         if self.engine.script_viewport_scroll(self.page, (x, y), from.is_some()) {
@@ -2644,8 +2738,9 @@ impl HostEnv for EngineEnv<'_> {
             None
         };
         rabbithole_css::MatchState {
+            content_relevant: state.content_relevant.clone(),
             focused, focus_visible: state.focus_visible && state.focused == focused, active: state.active,
-            hovered: state.hovered, target_id: state.target_id.clone(), ..Default::default()
+            hovered: state.hovered, target_id: state.target_id.clone(), scroll_markers: state.scroll_markers.clone(), ..Default::default()
         }
     }
 
@@ -3157,6 +3252,13 @@ impl Engine {
         if page.autofocus_due() {
             out.merge(self.flush_document_autofocus(page));
         }
+        // Relevancy is determined as the rendering updates.
+        if self.content_relevancy_stale(page) && self.update_content_relevancy(page) {
+            self.rebuild_display_list(page);
+        }
+        out.merge(self.fire_content_visibility_events(page));
+        self.update_scroll_states(page);
+        out.merge(self.fire_snap_events(page));
         let Some(mut host) = page.script.host.take() else {
             return out;
         };
@@ -3263,7 +3365,10 @@ impl Engine {
         let scroll_anim_out = self.advance_scroll_animations(page);
         let link_out = self.fire_link_events(page);
         let resize_out = self.fire_resize_event(page);
-        let scroll_out = self.fire_scroll_events(page);
+        let mut scroll_out = self.fire_scroll_events(page);
+        // (Also in a page that is not painted: they ask for the next tick.)
+        scroll_out.merge(self.fire_content_visibility_events(page));
+        scroll_out.merge(self.fire_snap_events(page));
         let mut out = self.flush_focus_fixup(page);
         let (result, script_out) = if let Some(deadline) = console_deadline {
             let now = self.start.elapsed().as_secs_f64() * 1000.0;
@@ -3535,6 +3640,10 @@ impl Engine {
         // Instant movements complete in this update. CSSOM View §13
         // appends their scrollend events after pending scroll events.
         for event in ["scroll", "scrollend"] {
+            if event == "scrollend" {
+                // (CSS Scroll Snap 2: the snap events come first.)
+                out.merge(self.fire_snap_events(page));
+            }
             for &target in targets {
                 if !document.is_for(&page.doc) { return out; }
                 if target == Document::ROOT {
@@ -3624,6 +3733,35 @@ impl Engine {
             }
         }
         self.dispatch_dom_event(page, target, event_type, init)
+    }
+
+    /// The queued `scrollsnapchanging` and `scrollsnapchange` events. At the
+    /// viewport they target the document and bubble to the window.
+    pub(crate) fn fire_snap_events(&self, page: &mut Page) -> ScriptOutcome {
+        let mut out = ScriptOutcome::default();
+        for change in std::mem::take(&mut page.snap_changes) {
+            let target = change.node.unwrap_or(Document::ROOT);
+            if !page.doc.is_connected(target) {
+                continue;
+            }
+            for event in ["scrollsnapchanging", "scrollsnapchange"] {
+                let init = EventInit { bubbles: change.node.is_none(), cancelable: false, detail: Some(EventDetail::Snap { block: change.block, inline: change.inline }) };
+                out.merge(self.dispatch_dom_event(page, target, event, init));
+            }
+        }
+        out
+    }
+
+    /// The queued `contentvisibilityautostatechange` events.
+    fn fire_content_visibility_events(&self, page: &mut Page) -> ScriptOutcome {
+        let mut out = ScriptOutcome::default();
+        for (node, skipped) in std::mem::take(&mut page.content.events) {
+            if page.doc.is_connected(node) {
+                let init = EventInit { bubbles: false, cancelable: false, detail: Some(EventDetail::ContentVisibility { skipped }) };
+                out.merge(self.dispatch_dom_event(page, node, "contentvisibilityautostatechange", init));
+            }
+        }
+        out
     }
 
     fn dispatch_dom_event(&self, page: &mut Page, target: NodeId, event_type: &str, init: EventInit) -> ScriptOutcome {
@@ -3732,8 +3870,11 @@ impl Engine {
             }
         }
         self.sync_frames(page);
-        if let Some(y) = page.fragment_scroll(url.fragment.as_deref().unwrap_or("")) {
+        if let Some(y) = self.fragment_scroll(page, url.fragment.as_deref().unwrap_or("")) {
             self.set_instant_page_scroll(page, 0.0, y);
+        }
+        if let Some(target) = url.fragment.as_deref().and_then(|f| page.anchor_node(&rabbithole_net::percent_decode(f))) {
+            self.target_scroll_markers(page, target);
         }
         Some(ScriptOutcome::default())
     }
@@ -4187,7 +4328,7 @@ impl Page {
             due = Some(due.map_or(at, |d| d.min(at)));
         }
         if self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
-            || self.script.focus_fixup_pending.is_some() || self.autofocus_due() {
+            || self.script.focus_fixup_pending.is_some() || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
             due = Some(0.0);
         }
         if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).map(AsyncScriptLoads::next_due) {

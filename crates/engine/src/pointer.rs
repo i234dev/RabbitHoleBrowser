@@ -48,7 +48,7 @@ pub struct PointerState {
     enter_chain: Vec<NodeId>,
     /// Last viewport position of the pointer, for hover refreshes after
     /// the layout or tree changes under a still pointer.
-    last_pos: Option<(f32, f32)>,
+    pub(crate) last_pos: Option<(f32, f32)>,
     /// What the last frame-driven refresh looked at: layout generation,
     /// scroll offset and the over target's state. The next one only hit-tests
     /// when it differs.
@@ -65,7 +65,7 @@ pub struct PointerState {
     /// Target and button of the press in progress.
     pub down: Option<(NodeId, u8)>,
     /// Bitmask of the buttons held down.
-    buttons: u8,
+    pub(crate) buttons: u8,
     /// Keyboard modifiers at the last pointer or key input.
     pub(crate) modifiers: Modifiers,
     /// Presses on an anonymous summary, whose events target its details host.
@@ -582,7 +582,7 @@ impl Page {
         let doc = &self.doc;
         let Some(style) = self.styles.get(n) else { return false };
         let focusable = is_focusable(doc, n)
-            || doc.has_default_details_summary(n) && !style.content_visibility_hidden && !doc.is_inert(n);
+            || doc.has_default_details_summary(n) && !(style.content_visibility_hidden && !style.content_visibility_auto) && !doc.is_inert(n);
         focusable && style.display != Display::Contents && self.focus_target_is_rendered(n)
     }
 
@@ -609,7 +609,7 @@ impl Page {
             if parent == Document::ROOT {
                 return true;
             }
-            if self.styles.get(parent).is_some_and(|s| s.display == Display::None || s.content_visibility_hidden) {
+            if self.styles.get(parent).is_some_and(|s| s.display == Display::None || s.content_visibility_hidden && !s.content_visibility_auto) {
                 return false;
             }
             if doc.is_element(parent, "details") && doc.attr(parent, "open").is_none() {
@@ -1719,6 +1719,10 @@ impl Engine {
         }
         // A script-requested navigation from the click handler wins.
         if out.navigation.is_some() {
+            return (ClickAction::None, out);
+        }
+        if at.is_some() && self.activate_carousel(page, target, x, y) {
+            out.relayout = true;
             return (ClickAction::None, out);
         }
         let Some(a) = act else { return (ClickAction::None, out) };

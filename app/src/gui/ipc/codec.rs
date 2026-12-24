@@ -948,6 +948,7 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
         encode_mattes(&frame.mattes, w);
     }
     frame.content.encode(w);
+    frame.min_scroll_x.encode(w);
     frame.background.encode(w);
     frame.scroll_containers.as_slice().encode(w);
     frame.blocked_buttons.as_slice().encode(w);
@@ -993,6 +994,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     let (remote_revision, mattes) = (u64::decode(r)?, decode_mattes(r)?);
     let content = <(f32, f32)>::decode(r)?;
+    let min_scroll_x = Frame::sanitize_min_scroll_x(f32::decode(r)?);
     let background = Color::decode(r)?;
     let scroll_containers = Vec::<(Rect, bool, bool, bool)>::decode(r)?;
     let blocked_buttons = Vec::<(Rect, bool)>::decode(r)?;
@@ -1027,7 +1029,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         remote_revision,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         mattes: Arc::new(mattes),
-        seq, video: Vec::new(), layers, raster_timing: None, canvas, tiles: None, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers), blocked_buttons: Arc::new(blocked_buttons),
+        seq, video: Vec::new(), layers, raster_timing: None, canvas, tiles: None, origin, scale, scroll, content, min_scroll_x, background, scroll_containers: Arc::new(scroll_containers), blocked_buttons: Arc::new(blocked_buttons),
     })
 }
 
@@ -1980,7 +1982,7 @@ mod tests {
             raster_timing: None,
             canvas: Arc::new(Pixels { width: 3, height: 2, data: vec![1, 2, 3, 0xffffff, 5, 0x123456].into() }),
             tiles: None,
-            origin: (0.0, -100.5), scale: 2.0, scroll: (1.0, 2.0), content: (800.0, 5000.0),
+            origin: (0.0, -100.5), scale: 2.0, scroll: (1.0, 2.0), content: (800.0, 5000.0), min_scroll_x: -640.0,
             background: Color::rgba(1, 2, 3, 4),
             #[cfg(target_os = "android")]
             hold_scroll: false,
@@ -2062,7 +2064,7 @@ mod tests {
         assert_eq!(a.remote_revision, b.remote_revision);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         assert_eq!(*a.mattes, *b.mattes);
-        assert_eq!((a.origin, a.scale, a.scroll, a.content, a.background), (b.origin, b.scale, b.scroll, b.content, b.background));
+        assert_eq!((a.origin, a.scale, a.scroll, a.content, a.min_scroll_x, a.background), (b.origin, b.scale, b.scroll, b.content, b.min_scroll_x, b.background));
         assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data[..]), (b.canvas.width, b.canvas.height, &b.canvas.data[..]));
         assert_eq!(*a.scroll_containers, *b.scroll_containers);
         assert_eq!(*a.blocked_buttons, *b.blocked_buttons);
@@ -2083,6 +2085,16 @@ mod tests {
         match (a, b) {
             (FromContent::Frame(x), FromContent::Frame(y)) => frames_equal(x, y),
             _ => assert_eq!(format!("{a:?}"), format!("{b:?}")),
+        }
+    }
+
+    #[test]
+    fn frame_min_scroll_x_from_content_is_a_safe_clamp_bound() {
+        for (sent, read) in [(f32::NAN, 0.0), (500.0, 0.0), (f32::NEG_INFINITY, 0.0), (f32::INFINITY, 0.0), (-640.0, -640.0)] {
+            let mut f = frame();
+            f.min_scroll_x = sent;
+            let FromContent::Frame(back) = from_bytes(&to_bytes(&FromContent::Frame(f))).unwrap() else { panic!("not a frame") };
+            assert_eq!(back.min_scroll_x, read, "{sent}");
         }
     }
 

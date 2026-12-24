@@ -93,7 +93,9 @@ fn centered_square(r: Rect, s: f32) -> Rect {
 /// author background or border declarations, `appearance` is `auto`)? Those get Blink's 2px rounded corners.
 pub(crate) fn native_rounding(b: &LayoutBox, ctx: &LayoutContext) -> bool {
     let Some(node) = b.node else { return false };
-    if b.pseudo.is_some() {
+    // (A `::scroll-button()` looks like a `<button>`.)
+    let button = matches!(b.pseudo, Some(rabbithole_css::PseudoElement::Carousel(c)) if matches!(c.part, rabbithole_css::selector::CarouselPart::Button(_)));
+    if b.pseudo.is_some() && !button {
         return false;
     }
     let s = &b.style;
@@ -119,6 +121,7 @@ pub(crate) fn native_rounding(b: &LayoutBox, ctx: &LayoutContext) -> bool {
         return false;
     }
     match ctx.doc.tag(node) {
+        _ if button => true,
         Some("button" | "select" | "textarea") => true,
         Some("input") => !matches!(input_type(ctx.doc, node).as_str(), "checkbox" | "radio" | "range" | "image" | "hidden"),
         _ => false,

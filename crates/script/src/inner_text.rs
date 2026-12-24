@@ -202,7 +202,8 @@ impl Collector<'_> {
                 }
                 // Contents of replaced elements and closed <details> (but
                 // their first <summary>) are not rendered.
-                let skip_children = html && replaced(&tag);
+                // (Skipped contents are not rendered either.)
+                let skip_children = html && replaced(&tag) || skips_contents(&style);
                 if !skip_children {
                     if html && tag == "details" && self.doc.read(|doc| doc.attr(id, "open").is_none()) {
                         let summary = self.children(id).into_iter().find(|&c| self.tag(c).is_some_and(|(t, n)| t == "summary" && n == Namespace::Html));
@@ -563,10 +564,22 @@ pub(crate) fn text_from_html(html: &str, width: f32, height: f32) -> String {
     assemble(c.items)
 }
 
+/// Are the contents skipped? (`content-visibility` does not apply to
+/// non-atomic inline boxes.)
+fn skips_contents(s: &ComputedStyle) -> bool {
+    s.content_visibility_hidden && s.display != Display::Inline
+}
+
 /// The innerText getter steps.
 pub(crate) fn inner_text(n: NodeRef) -> String {
     if !being_rendered(n) {
         return with_doc(n.doc, |doc| doc.text_content(n.node));
+    }
+    // Nothing of skipped contents is rendered (CSS Contain 2 §4).
+    let skipped = std::iter::successors(Some(n.node), |&id| with_doc(n.doc, |doc| doc.flat_parent(id)))
+        .any(|id| style_of(n.doc, id).is_some_and(|s| skips_contents(&s)));
+    if skipped {
+        return String::new();
     }
     let mut c = Collector { doc: TextDocument::Live(n.doc), items: Vec::new(), before_in_word: false };
     c.before_in_word = preceding_in_word(&c, n.node);

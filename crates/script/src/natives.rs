@@ -260,9 +260,28 @@ fn linked_sheet_loaded(realm: &mut Realm, _this: Value, args: &[Value]) -> JsRes
 /// the element's document may read the sheet's rules; else its text if
 /// `wantText`, and `true` if not. Null while there is no sheet.
 fn linked_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let sheet = linked_sheet(realm, &arg(args, 0))?;
+    sheet_text(realm, sheet, &arg(args, 1))
+}
+
+/// `importedSheetText(ownerElement, url, wantText)`: the same for the sheet
+/// at `url` that the sheet of `ownerElement` imports, directly or not.
+fn imported_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let owner = arg(args, 0);
+    if matches!(owner, Value::Undefined | Value::Null) {
+        return Ok(Value::Null);
+    }
+    let url = arg_str(realm, args, 1)?;
+    let n = target_node(realm, &owner)?;
+    let frame = frame_id_of(n.doc);
+    let sheet = if n.doc == 0 || frame.is_some() { with_env(|env| env.imported_sheet(frame, n.node, &url)) } else { crate::env::LinkedSheet::NotLoaded };
+    sheet_text(realm, sheet, &arg(args, 2))
+}
+
+fn sheet_text(realm: &mut Realm, sheet: crate::env::LinkedSheet, want: &Value) -> JsResult<Value> {
     use crate::env::LinkedSheet;
-    match linked_sheet(realm, &arg(args, 0))? {
-        LinkedSheet::Text(text) => Ok(if realm.to_boolean(&arg(args, 1)) { Value::str(&text) } else { Value::Bool(true) }),
+    match sheet {
+        LinkedSheet::Text(text) => Ok(if realm.to_boolean(want) { Value::str(&text) } else { Value::Bool(true) }),
         LinkedSheet::NotReadable => Err(crate::misc::dom_exception(realm, "SecurityError", "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules")),
         LinkedSheet::NotLoaded => Ok(Value::Null),
     }
@@ -572,6 +591,33 @@ fn idl_function(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     let name = arg_str(realm, args, 4)?;
     let iface = arg_str(realm, args, 5)?;
     Ok(Value::Object(realm.new_idl_function(t, brand, required, length, &name, &iface)))
+}
+
+/// `scrollPromise()`: a mark before a scroll method. `scrollPromise(mark)`:
+/// the smooth scrolls it started, or `null`. `scrollPromise(undefined, ids)`:
+/// `null` while one of them runs, else whether one was interrupted.
+fn scroll_promise_op(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(ids) = arg(args, 1).as_object() {
+        let len = realm.get_str(Value::Object(ids), "length")?;
+        let len = realm.to_number(len)? as u32;
+        let mut interrupted = false;
+        for i in 0..len {
+            let id = realm.get_str(Value::Object(ids), &i.to_string())?;
+            let id = realm.to_number(id)? as u64;
+            match with_env(|env| env.scroll_outcome(id)) {
+                None => return Ok(Value::Null),
+                Some(cut) => interrupted |= cut,
+            }
+        }
+        return Ok(Value::Bool(interrupted));
+    }
+    let mark = arg(args, 0);
+    if mark.is_undefined() {
+        return Ok(Value::Number(with_env(|env| env.scroll_mark()) as f64));
+    }
+    let mark = realm.to_number(mark)? as u64;
+    let ids: Vec<Value> = with_env(|env| env.scrolls_since(mark)).into_iter().map(|id| Value::Number(id as f64)).collect();
+    Ok(if ids.is_empty() { Value::Null } else { Value::Object(realm.new_array(ids)) })
 }
 
 /// `markHTMLDDA(object)`: give it [[IsHTMLDDA]] (`document.all`).
@@ -1080,6 +1126,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "markHTMLDDA", 1, mark_htmldda);
     realm.define_method(o, "registerProto", 2, register_proto);
     realm.define_method(o, "idl", 6, idl_function);
+    realm.define_method(o, "scrollPromise", 2, scroll_promise_op);
     realm.define_method(o, "setRenderHook", 1, set_render_hook);
     realm.define_method(o, "setResourceTimingHook", 1, set_resource_timing_hook);
     realm.define_method(o, "setResourceTimingWanted", 1, set_resource_timing_wanted);
@@ -1094,6 +1141,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
     realm.define_method(o, "layoutSize", 1, crate::element::layout_size_native);
     realm.define_method(o, "resizeBox", 2, crate::cssom::resize_box_native);
+    realm.define_method(o, "inSkippedContents", 1, crate::cssom::in_skipped_contents_native);
     realm.define_method(o, "frameVisibility", 0, frame_visibility);
     realm.define_method(o, "setFactory", 2, set_factory);
     crate::reporting::install(realm, o);
@@ -1155,6 +1203,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "sheetRefused", 1, sheet_refused);
     realm.define_method(o, "linkedSheetLoaded", 1, linked_sheet_loaded);
     realm.define_method(o, "linkedSheetText", 2, linked_sheet_text);
+    realm.define_method(o, "importedSheetText", 3, imported_sheet_text);
     realm.define_method(o, "isShadowRoot", 1, is_shadow_root);
     realm.define_method(o, "internalsShadowRoot", 1, crate::shadow::internals_shadow_root);
     realm.define_method(o, "nodeKey", 1, node_key);

@@ -1346,3 +1346,274 @@ fn the_contents_of_a_positioned_box_break_with_it() {
     // A monolithic box that would cross the column end moves past it.
     assert_eq!(fx.rect(&tree, "m"), Rect::new(75.0, 0.0, 25.0, 40.0));
 }
+
+#[test]
+fn what_overflows_a_positioned_box_breaks_too() {
+    // A short positioned box with taller contents is a parallel flow all
+    // the same (CSS Fragmentation 3 §4).
+    let fx = Fx::new(r#"<div style="columns:2; width:50px; height:100px; column-gap:0; column-fill:auto">
+        <div style="position:relative; width:30px">
+            <div style="position:absolute; top:0; width:5px; height:10px">
+                <div id=b style="width:25px; height:200px"></div>
+            </div></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "b"), [Rect::new(0.0, 0.0, 25.0, 100.0), Rect::new(25.0, 0.0, 25.0, 100.0)]);
+}
+
+#[test]
+fn a_fixed_box_of_a_transformed_box_in_columns_breaks_with_it() {
+    let fx = Fx::new(r#"<div style="columns:2; width:100px; height:100px; column-gap:0; column-fill:auto">
+        <div style="transform:translateX(0)">
+            <div id=f style="position:fixed; top:0; width:50px; height:200px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "f"), [Rect::new(0.0, 0.0, 50.0, 100.0), Rect::new(50.0, 0.0, 50.0, 100.0)]);
+}
+
+#[test]
+fn a_spanner_shares_the_column_height_row_with_the_columns_around_it() {
+    // CSS Multicol 2 §7: the columns before the spanner are balanced, and
+    // those after it take what is left of the row.
+    let fx = Fx::new(r#"<div style="columns:3; width:200px; column-gap:10px; row-gap:10px; column-height:60px; column-wrap:wrap; column-fill:auto">
+        <div style="height:60px"></div><div style="height:60px"></div>
+        <div id=s style="column-span:all; height:18px"></div>
+        <div id=c style="height:90px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "s"), Rect::new(0.0, 40.0, 200.0, 18.0));
+    // Two pixels of the first row, then columns of the next one.
+    assert_eq!(fx.pieces(&tree, "c")[..3], [Rect::new(0.0, 58.0, 60.0, 2.0), Rect::new(70.0, 58.0, 60.0, 2.0), Rect::new(140.0, 58.0, 60.0, 2.0)]);
+    assert_eq!(fx.pieces(&tree, "c")[3], Rect::new(0.0, 70.0, 60.0, 60.0));
+}
+
+#[test]
+fn the_last_row_of_wrapped_columns_is_balanced_even_inside_one_box() {
+    let fx = Fx::new(r#"<div style="columns:2; width:100px; height:50px; column-gap:0; row-gap:10px; column-wrap:wrap">
+        <div id=c style="height:180px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "c"), [Rect::new(0.0, 0.0, 50.0, 50.0), Rect::new(50.0, 0.0, 50.0, 50.0), Rect::new(0.0, 60.0, 50.0, 40.0), Rect::new(50.0, 60.0, 50.0, 40.0)]);
+}
+
+#[test]
+fn rows_of_column_height_keep_it_after_forced_breaks() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; width:100px; column-height:25px; column-wrap:wrap; gap:0">
+        <div style="height:1px; break-after:column"></div><div style="height:1px; break-after:column"></div>
+        <div style="height:1px; break-after:column"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "mc").h, 50.0);
+}
+
+#[test]
+fn the_cells_of_a_table_row_break_as_parallel_flows() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:70px; column-fill:auto">
+        <div style="display:table; border-spacing:0"><div style="display:table-row">
+            <div id=a style="display:table-cell; width:40px; padding:0"><div style="height:100px"></div></div>
+            <div id=b style="display:table-cell; width:40px; padding:0"><div style="height:50px"></div></div>
+        </div></div></div>"#);
+    let tree = fx.layout();
+    for id in ["a", "b"] {
+        let pieces = fx.pieces(&tree, id);
+        assert_eq!(pieces.len(), 2, "{id}: {pieces:?}");
+        assert_eq!((pieces[0].y, pieces[0].h, pieces[1].y, pieces[1].h), (0.0, 70.0, 0.0, 30.0), "{id}");
+    }
+}
+
+#[test]
+fn what_overflows_a_definite_height_does_not_move_what_follows() {
+    // The overflow is a parallel flow (CSS Fragmentation 3 §4): the next
+    // box starts where the short one ends, not after the pushed content.
+    let fx = Fx::new(r#"<div style="columns:2; width:100px; height:100px; column-gap:0; column-fill:auto">
+        <div style="height:70px"><div style="height:50px"></div><div style="height:80px; overflow:hidden"></div></div>
+        <div id=n style="height:20px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "n"), Rect::new(0.0, 70.0, 50.0, 20.0));
+}
+
+#[test]
+fn balancing_grows_the_columns_to_honour_widows() {
+    // Four one-line columns would break both paragraphs against their
+    // widows (CSS Fragmentation 3 §4.4).
+    let fx = Fx::new(r#"<div id=mc style="columns:4; width:200px; column-gap:0; widows:2; orphans:1; line-height:20px">
+        <div>x<br>x</div><div>x<br>x</div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "mc").h, 40.0);
+}
+
+#[test]
+fn the_items_of_a_grid_row_break_as_parallel_flows() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:70px; column-fill:auto">
+        <div style="display:grid; grid-template-columns:40px 40px; row-gap:10px">
+            <div id=a><div style="height:100px"></div></div><div id=b><div style="height:50px"></div></div>
+            <div id=c style="height:10px"></div><div style="height:10px"></div></div></div>"#);
+    let tree = fx.layout();
+    let a = fx.pieces(&tree, "a");
+    assert_eq!(a.iter().map(|r| (r.x, r.y, r.h)).collect::<Vec<_>>(), [(0.0, 0.0, 70.0), (100.0, 0.0, 30.0)]);
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 40.0, 40.0, 10.0));
+}
+
+#[test]
+fn what_overflows_a_clamped_height_does_not_move_what_follows() {
+    let fx = Fx::new(r#"<div style="columns:2; width:100px; height:100px; column-gap:0; column-fill:auto">
+        <div style="max-height:70px"><div style="height:50px"></div><div style="height:80px; overflow:hidden"></div></div>
+        <div id=n style="height:20px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "n"), Rect::new(0.0, 70.0, 50.0, 20.0));
+}
+
+#[test]
+fn the_last_row_of_a_broken_nested_multicol_keeps_the_full_height() {
+    let fx = Fx::new(r#"<div style="columns:4; width:400px; column-gap:0; height:100px; column-fill:auto">
+        <div id=inner style="columns:2; column-gap:4px; column-rule:4px solid; height:300px">
+            <div style="height:220px"></div><div style="height:150px"></div></div></div>"#);
+    let tree = fx.layout();
+    let rules = fx.find(&tree, "inner").col_rules.as_deref().unwrap();
+    assert_eq!(rules.iter().map(|r| r.rect.h).collect::<Vec<_>>(), [100.0, 100.0]);
+}
+
+#[test]
+fn cloned_decorations_take_room_in_every_column() {
+    // CSS Fragmentation 3 §5.4: each fragment has its own 10px borders
+    // and 5px padding, so a column holds 70px of the 140px content.
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:100px; column-fill:auto">
+        <div id=c style="box-decoration-break:clone; border:solid; border-width:10px 0; padding:5px 0">
+            <div id=child style="height:140px"></div></div></div>
+        <div id=after></div>"#);
+    let tree = fx.layout();
+    let parts = |id| fx.pieces(&tree, id).iter().map(|r| (r.x, r.y, r.h)).collect::<Vec<_>>();
+    assert_eq!(parts("c"), [(0.0, 0.0, 100.0), (100.0, 0.0, 100.0)]);
+    assert_eq!(parts("child"), [(0.0, 15.0, 70.0), (100.0, 15.0, 70.0)]);
+}
+
+#[test]
+fn lines_break_inside_cloned_decorations() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; line-height:20px">
+        <div id=c style="box-decoration-break:clone; border:solid; border-width:10px 0">
+            x<br>x<br>x<br>x</div></div>"#);
+    let tree = fx.layout();
+    // Two lines in each column, between its own two borders.
+    let parts: Vec<_> = fx.pieces(&tree, "c").iter().map(|r| (r.x, r.y, r.h)).collect();
+    assert_eq!(parts, [(0.0, 0.0, 60.0), (100.0, 0.0, 60.0)]);
+}
+
+#[test]
+fn nothing_is_repeated_for_what_overflows_a_cloning_box() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:100px; column-fill:auto">
+        <div style="box-decoration-break:clone; border:solid; border-width:15px 0; height:70px">
+            <div id=child style="height:185px"></div></div></div>"#);
+    let tree = fx.layout();
+    let parts: Vec<_> = fx.pieces(&tree, "child").iter().map(|r| (r.x, r.y, r.h)).collect();
+    assert_eq!(parts, [(0.0, 15.0, 85.0), (100.0, 0.0, 100.0)]);
+}
+
+#[test]
+fn a_flex_item_grows_by_the_repeated_decorations() {
+    let fx = Fx::new(r#"<div style="columns:4; width:400px; column-gap:0; height:100px; column-fill:auto">
+        <div id=c style="display:flex; border:solid; border-width:10px 0; box-decoration-break:clone">
+            <div id=item style="height:320px; width:5px"></div></div></div>"#);
+    let tree = fx.layout();
+    let parts = |id| fx.pieces(&tree, id).iter().map(|r| (r.y, r.h)).collect::<Vec<_>>();
+    assert_eq!(parts("c"), [(0.0, 100.0); 4]);
+    assert_eq!(parts("item"), [(10.0, 80.0); 4]);
+}
+
+#[test]
+fn wrapped_rows_of_columns_carry_both_gap_decorations() {
+    // CSS Gaps 1 §3: column rules break at the row gaps, row rules run
+    // across the column gaps, inset from their own ends.
+    let fx = Fx::new(r#"<div id=mc style="columns:2; width:210px; column-height:40px; column-wrap:wrap; column-gap:10px; row-gap:10px; column-rule:2px solid; row-rule:2px solid; row-rule-inset:5px">
+        <div style="height:40px"></div><div style="height:40px"></div><div style="height:40px"></div><div style="height:40px"></div></div>"#);
+    let tree = fx.layout();
+    let rules: Vec<_> = fx.find(&tree, "mc").col_rules.as_deref().unwrap().iter().map(|r| r.rect).collect();
+    assert_eq!(rules, [Rect::new(104.0, 0.0, 2.0, 40.0), Rect::new(104.0, 50.0, 2.0, 40.0), Rect::new(5.0, 44.0, 200.0, 2.0)]);
+}
+
+#[test]
+fn gap_decorations_follow_a_grid_across_columns() {
+    // The row gap falls at the column end: it is truncated with its rule,
+    // and the column rule stretches to the pushed second row.
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:70px; column-fill:auto">
+        <div id=g style="display:grid; grid-template-columns:40px 40px; grid-template-rows:60px 60px; row-gap:20px; row-rule:10px solid; column-rule:2px solid">
+            <div></div><div></div><div></div><div></div></div></div>"#);
+    let tree = fx.layout();
+    let rules: Vec<_> = fx.find(&tree, "g").col_rules.as_deref().unwrap().iter().map(|r| r.rect).collect();
+    assert_eq!(rules, [Rect::new(39.0, 0.0, 2.0, 130.0)]);
+}
+
+#[test]
+fn gap_rules_of_many_tracks_are_painted_in_linear_time() {
+    let fx = Fx::new(r#"<div id=mc style="columns:1; width:10px; height:10px; column-gap:2px; column-fill:auto; column-rule:2px solid">
+        <div style="height:200000px"></div></div>
+        <div id=g style="display:grid; grid-template-columns:repeat(4, 10px); grid-auto-rows:10px; gap:2px; column-rule:2px solid; row-rule:2px solid"></div>"#);
+    let tree = fx.layout();
+    let style = |id: &str| fx.find(&tree, id).style.clone();
+    let tracks = |n: usize| -> Vec<(f32, f32)> { (0..n).map(|k| (k as f32 * 12.0, 10.0)).collect() };
+
+    let t = std::time::Instant::now();
+    let columns = crate::gap_rules::multicol(&style("mc"), &tracks(20000), &tracks(1), &[20000], (0.0, 0.0), 10.0, false);
+    let multicol = t.elapsed();
+    let areas: Vec<_> = (0..5000).flat_map(|r| (0..4).map(move |c| (c, c + 1, r, r + 1))).collect();
+    let t = std::time::Instant::now();
+    let grid = crate::gap_rules::grid(&style("g"), &tracks(4), &tracks(5000), &areas, (0.0, 0.0), 46.0, false);
+    let grid_time = t.elapsed();
+
+    assert_eq!(columns.len(), 19999);
+    // Three column rules over all the rows and 4999 row rules.
+    assert_eq!(grid.len(), 3 + 4999);
+    // (A scan of every item for every cell takes seconds for either.)
+    let limit = std::time::Duration::from_millis(500);
+    assert!(multicol < limit && grid_time < limit, "{multicol:?} {grid_time:?}");
+}
+
+#[test]
+fn positioned_boxes_take_part_in_balancing_columns() {
+    // Nothing but a 400px positioned box: four columns of 100px.
+    let fx = Fx::new(r#"<div id=mc style="columns:4; column-gap:0; width:100px">
+        <div style="position:relative"><div id=a style="position:absolute; width:25px; height:400px"></div></div></div>"#);
+    let tree = fx.layout();
+    assert!(close(fx.rect(&tree, "mc").h, 100.0), "{:?}", fx.rect(&tree, "mc"));
+    let a = fx.find(&tree, "a").col_pieces.as_deref().expect("broken");
+    assert_eq!(a.pieces.len(), 4);
+    assert!(close(a.pieces[3].rect.x - a.pieces[0].rect.x, 75.0));
+}
+
+#[test]
+fn positioned_boxes_after_a_spanner_break_in_the_columns_after_it() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:100px; height:105px; column-fill:auto">
+        <div style="position:relative"><div style="column-span:all; height:5px"></div>
+        <div id=a style="position:absolute; width:50px; height:200px"></div></div></div>"#);
+    let tree = fx.layout();
+    let mc = fx.rect(&tree, "mc");
+    let a = fx.find(&tree, "a").col_pieces.as_deref().expect("broken");
+    assert_eq!(a.pieces.len(), 2, "{:?}", a.pieces);
+    assert!(close(a.pieces[0].rect.y, mc.y + 5.0) && close(a.pieces[1].rect.y, mc.y + 5.0), "{:?}", a.pieces);
+    assert!(close(a.pieces[1].rect.x, mc.x + 50.0));
+}
+
+#[test]
+fn positioned_boxes_of_nested_columns_follow_the_outer_columns() {
+    let fx = Fx::new(r#"<div id=o style="columns:2; column-gap:0; width:100px; height:100px; column-fill:auto">
+        <div style="columns:2; column-gap:0; column-fill:auto"><div style="position:relative">
+        <div id=a style="position:absolute; width:25px; height:400px"></div></div></div></div>"#);
+    let tree = fx.layout();
+    let o = fx.rect(&tree, "o");
+    let a = fx.find(&tree, "a").col_pieces.as_deref().expect("broken");
+    let union = a.pieces.iter().fold(a.pieces[0].rect, |u, p| u.union(&p.rect));
+    assert!(close(union.x, o.x) && close(union.w, 100.0) && close(union.h, 100.0), "{:?}", a.pieces);
+}
+
+#[test]
+fn a_margin_a_column_ends_in_is_truncated() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:100px; height:100px; column-fill:auto">
+        <div style="height:100px; margin-bottom:50px"></div><div id=b style="height:20px"></div></div>"#);
+    let tree = fx.layout();
+    let (mc, b) = (fx.rect(&tree, "mc"), fx.rect(&tree, "b"));
+    assert!(close(b.y, mc.y) && close(b.x, mc.x + 50.0), "{b:?}");
+}
+
+#[test]
+fn a_start_border_that_does_not_fit_moves_the_box_to_the_next_column() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:100px; height:100px; column-fill:auto">
+        <div style="height:95px"></div><div id=b style="height:40px; border-top:10px solid"></div></div>"#);
+    let tree = fx.layout();
+    let (mc, b) = (fx.rect(&tree, "mc"), fx.rect(&tree, "b"));
+    assert!(close(b.y, mc.y) && close(b.x, mc.x + 50.0) && close(b.h, 50.0), "{b:?}");
+}

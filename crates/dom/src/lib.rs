@@ -385,6 +385,10 @@ pub struct Document {
     /// The last remembered content size (physical width, height) of
     /// elements with `contain-intrinsic-size: auto` (CSS Sizing 4 §6.3).
     pub remembered_sizes: HashMap<NodeId, (Option<f32>, Option<f32>)>,
+    /// `content-visibility: hidden` elements whose contents are laid out
+    /// until the next rendering update, to answer a geometry query
+    /// (CSS Contain 2 §4).
+    pub forced_contents: std::collections::HashSet<NodeId>,
     /// Active texts of constructed stylesheets adopted by the document (key
     /// `Document::ROOT`) or by a shadow root (`adoptedStyleSheets`). An empty
     /// entry tracks a shadow root with only disabled adopted sheets.
@@ -597,6 +601,7 @@ impl Document {
             shadow_roots: HashMap::new(),
             shadow_hosts: HashMap::new(),
             remembered_sizes: HashMap::new(),
+            forced_contents: Default::default(),
             adopted_styles: Tracked::default(),
             css_font_faces: Vec::new(),
             sheet_overrides: Tracked::default(),

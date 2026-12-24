@@ -221,7 +221,7 @@ impl<'a> Layouter<'a> {
             } else {
                 (w, w)
             }
-        } else if (style.contain_size || style.container_size || ((style.contain_inline_size || style.container_inline) && (!style.writing_mode.is_vertical() || style.layout_transposed)))
+        } else if (style.contain_size || style.container_size || ((style.contain_inline_size || style.container_inline) && style.writing_mode.is_vertical() == style.layout_transposed))
             && size_containment_applies(&style)
             && b.kind != BoxKind::Image
         {
@@ -230,18 +230,29 @@ impl<'a> Layouter<'a> {
             if style.multicol && cis_w.is_none() {
                 // Columns of nothing: their widths and gaps still count.
                 crate::multicol::intrinsic(&style, (0.0, 0.0))
+            } else if b.formatting == Formatting::Grid && cis_w.is_none() {
+                // The explicit tracks of an empty grid still have a size.
+                let children = std::mem::take(&mut b.children);
+                let empty = self.intrinsic_contents(b, outer_h);
+                b.children = children;
+                empty
             } else {
                 (w, w)
             }
         } else if b.kind == BoxKind::Image {
             let pct = style.height.has_percent() || style.max_height.has_percent() || style.min_height.has_percent();
             reads_outer |= pct;
+            // A ratio without any natural or specified size contributes
+            // nothing (CSS Sizing 3 §5.2.1).
+            let sizeless = b.ratio_only && style.width.is_auto() && style.height.is_auto() && forced_h.is_none()
+                && !(style.contain_size || style.container_size || style.contain_inline_size || style.container_inline);
             let (w, _) = match forced_h {
                 // A stretched image's width follows its ratio.
                 Some(h) if style.width.is_auto() => match crate::flex::item_ratio(b) {
                     Some(r) => (h * r, h),
                     None => self.replaced_size(b, None, None, pb),
                 },
+                _ if sizeless => (0.0, 0.0),
                 _ => self.replaced_size(b, None, if pct { outer_h } else { None }, pb),
             };
             // A percentage width makes a replaced element compressible: no

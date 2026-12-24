@@ -11,6 +11,8 @@ pub mod animations;
 pub mod census;
 pub mod memreport;
 pub mod consent;
+mod carousel;
+mod content_visibility;
 mod cosmetic;
 pub mod diff;
 mod editing;
@@ -2684,6 +2686,10 @@ impl Loader {
 
 /// Owns the fonts and builds/paints pages. Single-threaded.
 pub struct Engine {
+    /// Lay out the contents of `content-visibility: auto` elements wherever
+    /// they are: for embedders that read the whole page rather than show a
+    /// viewport of it (agents, text and capture commands).
+    pub render_skipped_contents: bool,
     pub indexed_db: rabbithole_script::IndexedDbRegistry,
     /// Registrations survive document navigation within this Engine; no disk persistence yet.
     pub service_workers: rabbithole_script::ServiceWorkerRegistry,
@@ -2838,12 +2844,19 @@ pub struct Page {
     pub scroll_anchored: bool,
     /// Layout count and snap signatures at the last re-snap check.
     pub(crate) snap_layouts: u64,
+    pub(crate) initial_scroll: snap::InitialScroll,
+    pub(crate) scroll_snapshots: std::collections::HashMap<NodeId, snap::ScrollSnapshot>,
     /// A re-snap is running (its own scrolls lay out again).
     pub(crate) snapping: bool,
     /// A `scrollBy` is in progress (snapping keeps its direction).
     pub(crate) scroll_by: bool,
     /// The smooth scrolls being advanced right now (their listeners can ask for them again).
     pub(crate) scroll_in_flight: Vec<keyscroll::ScrollAnimation>,
+    /// The last smooth scroll's serial; those that reached their end; those
+    /// the current scroll method call joined.
+    pub(crate) scroll_serial: u64,
+    pub(crate) scroll_done: Vec<u64>,
+    pub(crate) scroll_joined: Vec<u64>,
     /// Smooth scrolls of a running `scrollIntoView`, laid out at their destination until it ends.
     pub(crate) scroll_preview: Option<Vec<keyscroll::ScrollAnimation>>,
     /// Boxes whose smooth scroll was replaced or cancelled since it was last cleared.
@@ -2851,12 +2864,22 @@ pub struct Page {
     /// The behavior of the scrolls the running script makes.
     pub(crate) script_scroll_behavior: rabbithole_script::ScrollBehavior,
     pub(crate) snap_sigs: Vec<snap::SnapSignature>,
+    pub(crate) carousel: carousel::CarouselPage,
     /// Smooth keyboard scrolls in progress and when the next step is due.
     pub(crate) scroll_animations: Vec<keyscroll::ScrollAnimation>,
     pub(crate) scroll_animation_due: f64,
     /// The scroll anchor selected in the last clean layout (CSS Scroll
     /// Anchoring), invalidated when the page scrolls.
     pub(crate) scroll_anchor: Option<rabbithole_layout::ScrollAnchor>,
+    /// Snap events not yet dispatched.
+    pub(crate) snap_changes: Vec<snap::SnapChange>,
+    /// Scrollers whose snap positions changed during a smooth scroll: it
+    /// snaps again as it ends.
+    pub(crate) snap_held: Vec<Option<NodeId>>,
+    /// `content-visibility: auto` relevancy.
+    pub(crate) content: content_visibility::ContentRelevancy,
+    /// The scroll anchors of scrolled element scroll containers.
+    pub(crate) element_anchors: Vec<(NodeId, rabbithole_layout::ScrollAnchor)>,
     /// Image loading after the first layout (lazy, srcset, scripts).
     pub image_state: images::ImageState,
     /// Stylesheets and web fonts loading in the background.
@@ -2986,6 +3009,7 @@ impl Engine {
         fonts.load_system_fonts();
         let fonts = Rc::new(fonts);
         Engine {
+            render_skipped_contents: false,
             service_workers: Default::default(),
             fonts,
             loader: Loader::new(),
@@ -3016,6 +3040,7 @@ impl Engine {
         rabbithole_style::install_supports_validator();
         let fonts = Rc::new(FontContext::new());
         Engine {
+            render_skipped_contents: false,
             service_workers: Default::default(),
             fonts,
             loader: Loader::new(),
@@ -3381,16 +3406,26 @@ impl Engine {
             requested_scroll: None,
             scroll_anchored: false,
             snap_layouts: 0,
+            initial_scroll: Default::default(),
+            scroll_snapshots: Default::default(),
             snapping: false,
             scroll_by: false,
             scroll_in_flight: Vec::new(),
+            scroll_serial: 0,
+            scroll_done: Vec::new(),
+            scroll_joined: Vec::new(),
             scroll_preview: None,
             scroll_cancelled: Vec::new(),
             script_scroll_behavior: rabbithole_script::ScrollBehavior::Instant,
             snap_sigs: Vec::new(),
+            carousel: Default::default(),
             scroll_animations: Vec::new(),
             scroll_animation_due: 0.0,
             scroll_anchor: None,
+            element_anchors: Vec::new(),
+            content: Default::default(),
+            snap_changes: Vec::new(),
+            snap_held: Vec::new(),
             pointer: pointer::PointerState::default(),
             sheet_signature: 0,
             cosmetic_rescan: false,
@@ -3636,6 +3671,12 @@ impl Engine {
     /// Rebuild only the display list (after scrolling: sticky/fixed boxes
     /// and inner scroll offsets).
     pub fn rebuild_display_list(&self, page: &mut Page) {
+        if page.vt_suppressed() {
+            // The last frame stays; the transition dirties the list again
+            // when it captures the new state or is skipped.
+            page.incr.mark_display_list_clean();
+            return;
+        }
         let vt_paint = self.vt_paint(page);
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, display_list, incr, state, base_url: page_base, url, frame_origin, referrer_policy, svg_filters, anim, resource_timings, .. } = page;
@@ -3732,6 +3773,7 @@ impl Engine {
             return;
         }
         page.page_scroll = (x, y);
+        page.initial_scroll.note_scroll(None);
         page.anim.tl_pending |= page.anim.has_timelines();
         // Scrolling invalidates the scroll anchor; select it again now
         // when the layout is current (else after the next layout, which
@@ -3752,12 +3794,25 @@ impl Engine {
             // Only sticky boxes move: patch their translations in place.
             page.display_list.update_page_scroll((x, y), (page.viewport.width, page.viewport.height));
         }
+        // The viewport's scroll markers (the root's, and the links of scroll
+        // target groups) follow its position.
+        let root = page.doc.html_element();
+        if page.styles.carousel.iter().any(|(&n, c)| c.target_group || Some(n) == root) {
+            self.flush_display_list(page);
+        }
         self.sync_lazy_images(page);
         self.resume_visible_lazy_frames(page);
         // A picture that was left out of the animation clock because it was
         // far from the viewport may be near it now: run the clock again.
         if page.image_state.animation_parked {
             page.image_state.next_frame = Some(std::time::Instant::now());
+        }
+        // Scrolling brings skipped contents into range.
+        if page.incr.layout_current() && !page.doc.has_mutations() && self.update_content_relevancy(page) {
+            self.rebuild_display_list(page);
+        }
+        if page.doc.html_element().and_then(|h| page.styles.get(h)).is_some_and(|s| s.rare.is_some() && snap::snap_type(s).is_some()) {
+            self.note_snap_targets(page, None);
         }
     }
 
@@ -3814,6 +3869,7 @@ impl Engine {
         };
         let (nx, ny) = (snap(info.offset.0, nx, end_x), snap(info.offset.1, ny, end_y));
         let delta = (nx - info.offset.0, ny - info.offset.1);
+        page.initial_scroll.note_scroll(Some(info.node));
         self.apply_scroll_motion(page, info.node, info.axes.to_layout((nx, ny)), Some(delta));
         true
     }
@@ -3865,9 +3921,17 @@ impl Engine {
         } else {
             self.relayout_only(page);
         }
+        self.reselect_element_anchor(page, node);
+        if page.styles.get(node).is_some_and(|s| s.rare.is_some() && snap::snap_type(s).is_some()) {
+            self.note_snap_targets(page, Some(node));
+        }
         // `scroll-state()` queries look at the scroll position.
         if page.incr.has_containers && page.state.containers.get(&node).is_some_and(|c| c.scroll_state.is_some()) {
             self.flush_layout_after_scroll(page, delta.map(|d| (node, d)));
+        }
+        // Scroll markers and buttons follow the scroll position.
+        if !page.styles.carousel.is_empty() {
+            self.flush_display_list(page);
         }
         self.resume_visible_lazy_frames(page);
     }
@@ -3890,14 +3954,15 @@ impl Engine {
     /// `element.scrollTop = ...`). Returns whether it moved.
     pub fn set_element_scroll(&self, page: &mut Page, node: NodeId, x: f32, y: f32) -> bool {
         let relative = page.scroll_by;
-        self.set_element_scroll_with_intent(page, node, x, y, relative)
+        self.set_element_scroll_with_intent(page, node, x, y, relative, true)
     }
 
-    fn set_element_scroll_with_intent(&self, page: &mut Page, node: NodeId, x: f32, y: f32, relative: bool) -> bool {
+    fn set_element_scroll_with_intent(&self, page: &mut Page, node: NodeId, x: f32, y: f32, relative: bool, snap: bool) -> bool {
         let Some((b, _, axes)) = page.layout.scrollport(&page.doc, node) else { return false };
         if !b.scroll_container {
             return false;
         }
+        page.initial_scroll.note_scroll(Some(node));
         let (x, y) = axes.to_layout((x, y));
         // The scrolling area may extend past what layout recorded (content
         // overflowing through negative margins, end padding).
@@ -3907,7 +3972,7 @@ impl Engine {
         let to = (clamp_scroll(x, end.0), clamp_scroll(y, end.1));
         let current = b.scroll_offset;
         let from = page.scroll_by.then_some(current);
-        let to = self.snap_position(page, Some(node), to, from);
+        let to = if snap { self.snap_position(page, Some(node), to, from) } else { to };
         if to == current {
             return false;
         }
@@ -3959,6 +4024,14 @@ impl Engine {
         page.pointer.sequential_focus_start = None;
         page.state.focused = node;
         page.state.focus_visible = node.map(|n| page.focus_should_be_visible(n)).unwrap_or(false);
+        // The focused editable is the anchor's priority candidate.
+        if page.page_scroll.1 > 0.0 || !page.element_anchors.is_empty() {
+            if page.incr.layout_current() && !page.doc.has_mutations() {
+                self.select_scroll_anchor(page);
+            } else {
+                page.incr.anchor_fresh = false;
+            }
+        }
         true
     }
 
@@ -4033,6 +4106,18 @@ fn decode_image(bytes: &[u8], content_type: &str, path: &str, fragment: Option<&
         }
         let mut img = SVG_FONTS.with(|fonts| tree.rasterize(fonts, pw, ph)).with_natural_size(w.round().max(1.0) as u32, h.round().max(1.0) as u32);
         let (iw, ih, viewbox) = tree.intrinsic_size();
+        // A zero `width` or `height` is a natural dimension of zero; a
+        // zero height follows the width through the `viewBox` ratio.
+        let zero = tree.zero_size();
+        if zero.0 || zero.1 {
+            let nw = if zero.0 { 0.0 } else { img.natural_width as f32 };
+            let nh = match viewbox.filter(|v| v.w > 0.0 && v.h > 0.0) {
+                _ if !zero.1 => img.natural_height as f32,
+                Some(v) if !zero.0 => nw * v.h / v.w,
+                _ => 0.0,
+            };
+            (img.natural_width, img.natural_height) = (nw.round() as u32, nh.round() as u32);
+        }
         img.no_ratio = viewbox.is_none() && !(iw.is_some() && ih.is_some());
         // Natural dimensions (CSS Images 3 §4.1 / SVG 2 §8.2): each of
         // width and height when given in absolute units; the ratio from
@@ -4822,7 +4907,7 @@ fn sheet_has_dynamic_rules(sheet: &Stylesheet) -> bool {
     use rabbithole_css::selector::{Compound, Pseudo};
     fn compound_dynamic(c: &Compound) -> bool {
         c.pseudos.iter().any(|p| match p {
-            Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin | Pseudo::Target => true,
+            Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin | Pseudo::Target | Pseudo::ScrollMarker(_) => true,
             Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::NthChildOf(_, _, l) | Pseudo::NthLastChildOf(_, _, l) => l.iter().any(|s| s.compounds.iter().any(compound_dynamic)),
             Pseudo::Nesting(l) => l.iter().any(|s| s.compounds.iter().any(compound_dynamic)),
             Pseudo::Has(l) => l.iter().any(|(_, s)| s.compounds.iter().any(compound_dynamic)),
@@ -4951,6 +5036,14 @@ impl Page {
         self.layout.width
     }
 
+    /// The far end of the viewport's scroll range on each axis; the origin
+    /// is 0. Negative on x when the document overflows to the left
+    /// (`vertical-rl` roots). Clamp with `clamp_scroll`.
+    pub fn viewport_scroll_end(&self) -> (f32, f32) {
+        let x = if self.layout.scroll_left > 0.0 { -self.layout.scroll_left } else { (self.content_width() - self.viewport.width).max(0.0) };
+        (x, (self.content_height() - self.viewport.height).max(0.0))
+    }
+
     /// Element at document coordinates (with the current page scroll, so
     /// fixed boxes are found where they are painted).
     pub fn node_at(&self, x: f32, y: f32) -> Option<NodeId> {
@@ -4962,6 +5055,9 @@ impl Page {
     /// positioned and fixed boxes), transforms, overflow clips,
     /// `visibility` and `pointer-events` match what is painted.
     pub fn node_at_viewport(&self, vx: f32, vy: f32) -> Option<NodeId> {
+        if self.vt_suppressed() {
+            return self.doc.html_element();
+        }
         let node = self.display_list.hits.hit_test(vx, vy, self.page_scroll)?;
         // (Inside an inline `<svg>`, its graphics elements are hit.)
         if self.doc.is_inert(node) || self.incr.svg_trees.contains_key(&node) {
@@ -4972,6 +5068,9 @@ impl Page {
 
     /// All elements under a viewport point, topmost first.
     pub fn nodes_at_viewport(&self, vx: f32, vy: f32) -> Vec<NodeId> {
+        if self.vt_suppressed() {
+            return self.doc.html_element().into_iter().collect();
+        }
         let trees = &self.incr.svg_trees;
         let fonts = &self.fonts;
         let mut svg = |root: NodeId, content: Rect, x: f32, y: f32| match trees.get(&root) {
@@ -5044,10 +5143,23 @@ impl Page {
         let id = fragment.trim_start_matches('#');
         let id = rabbithole_net::percent_decode(id);
         let max = (self.content_height() - self.viewport.height).max(0.0);
-        if let Some(r) = self.anchor_node(&id).and_then(|n| self.rect_of(n)) {
-            return Some(r.y.clamp(0.0, max));
+        if let Some(target) = self.anchor_node(&id) {
+            // Contents hidden by `content-visibility: hidden` cannot be
+            // scrolled to (CSS Contain 2 §4).
+            if self.hidden_contents(target) {
+                return None;
+            }
+            if let Some(r) = self.rect_of(target) {
+                return Some(r.y.clamp(0.0, max));
+            }
         }
         (id.is_empty() || id.eq_ignore_ascii_case("top")).then_some(0.0)
+    }
+
+    /// Is `node` in the contents of a `content-visibility: hidden` element?
+    fn hidden_contents(&self, node: NodeId) -> bool {
+        std::iter::successors(self.doc.flat_parent(node), |&a| self.doc.flat_parent(a))
+            .any(|a| self.styles.get(a).is_some_and(|s| s.skips_contents() && !s.content_visibility_auto))
     }
 
     /// Document-space rectangle of the element with `id` (or `<a name>`).
@@ -5132,7 +5244,7 @@ impl Page {
                 let mut cur = self.doc.flat_parent(node);
                 let mut rect = None;
                 while let Some(parent) = cur {
-                    if self.styles.get(parent).is_some_and(|s| s.display == rabbithole_style::Display::None || s.content_visibility_hidden) {
+                    if self.styles.get(parent).is_some_and(|s| s.display == rabbithole_style::Display::None || s.content_visibility_hidden && !s.content_visibility_auto) {
                         return None;
                     }
                     if rect.is_none() && self.styles.get(parent).is_some_and(|s| s.display == rabbithole_style::Display::Contents) {

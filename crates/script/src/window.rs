@@ -142,14 +142,14 @@ fn loc_set(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 fn scroll_to_fragment(frag: &str) {
+    let Some(target) = with_env(|env| env.doc().element_by_id(frag)) else { return };
+    if crate::element::hidden_contents(target) {
+        return;
+    }
     with_env(|env| {
-        let doc = env.doc();
-        let target = doc.element_by_id(frag);
-        if let Some(t) = target {
-            env.ensure_layout();
-            if let Some(r) = env.node_rect(t) {
-                env.set_scroll(0.0, r.y.max(0.0));
-            }
+        env.ensure_layout();
+        if let Some(r) = env.node_rect(target) {
+            env.set_scroll(0.0, r.y.max(0.0));
         }
     });
 }
@@ -946,31 +946,38 @@ fn make_screen(realm: &mut Realm) -> ObjectId {
     o
 }
 
-fn win_inner_width(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_inner_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(inner_size(with_env(|env| env.fresh_viewport().0))))
 }
 
-fn win_inner_height(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_inner_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(inner_size(with_env(|env| env.fresh_viewport().1))))
 }
 
-fn win_device_pixel_ratio(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_device_pixel_ratio(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(f64::from(with_env(|env| env.device_pixel_ratio()))))
 }
 
-fn win_screen_x(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_screen_x(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(with_env(|env| env.window_screen_position().0) as f64))
 }
 
-fn win_screen_y(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_screen_y(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(with_env(|env| env.window_screen_position().1) as f64))
 }
 
-fn win_scroll_x(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_scroll_x(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll_settled().0))))
 }
 
-fn win_scroll_y(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_scroll_y(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll_settled().1))))
 }
 
@@ -981,7 +988,7 @@ fn win_scroll_to(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
             let (cx, cy) = env.scroll();
             let nx = x.map(|v| v as f32).unwrap_or(cx);
             let ny = y.map(|v| v as f32).unwrap_or(cy);
-            env.set_scroll(nx.max(0.0), ny.max(0.0));
+            env.set_scroll(nx, ny);
         })
     });
     Ok(Value::Undefined)
@@ -993,7 +1000,7 @@ fn win_scroll_by(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
         with_env(|env| {
             let (cx, cy) = env.scroll();
             env.set_scroll_relative(true);
-            env.set_scroll((cx + x.unwrap_or(0.0) as f32).max(0.0), (cy + y.unwrap_or(0.0) as f32).max(0.0));
+            env.set_scroll(cx + x.unwrap_or(0.0) as f32, cy + y.unwrap_or(0.0) as f32);
             env.set_scroll_relative(false);
         })
     });
@@ -1730,7 +1737,18 @@ fn win_replaceable_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
     Ok(Value::Undefined)
 }
 
-fn win_replaceable_value(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+/// A Window attribute getter's receiver check (Web IDL §3.7.6): the global
+/// object of its realm, or null/undefined for it.
+pub(crate) fn window_receiver(realm: &mut Realm, this: &Value) -> JsResult<()> {
+    match this.v() {
+        V::Null | V::Undefined => Ok(()),
+        V::Object(o) if o == realm.global() => Ok(()),
+        _ => Err(realm.throw_type_error("Illegal invocation")),
+    }
+}
+
+fn win_replaceable_value(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(native_captures(realm).into_iter().next().unwrap_or(Value::Undefined))
 }
 
@@ -1851,8 +1869,6 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(g, "structuredClone", 1, win_structured_clone);
     realm.define_method(g, "captureEvents", 1, noop);
     realm.define_method(g, "releaseEvents", 1, noop);
-    realm.define_method(g, "moveTo", 2, noop);
-    realm.define_method(g, "resizeTo", 2, noop);
     realm.define_method(g, "find", 1, ret_false);
     let _ = win_get_computed_style_pseudo;
     let _ = ret_true;

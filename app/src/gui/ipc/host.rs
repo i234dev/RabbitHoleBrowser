@@ -3542,7 +3542,7 @@ pub(crate) mod tests {
             origin: (0.0, 0.0),
             scale: 1.0,
             scroll: (0.0, 0.0),
-            content: (1.0, 1.0),
+            content: (1.0, 1.0), min_scroll_x: 0.0,
             background: Color::WHITE,
             #[cfg(target_os = "android")]
             hold_scroll: false,
@@ -4783,7 +4783,7 @@ pub(crate) mod tests {
             origin: (0.0, 0.0),
             scale: 1.0,
             scroll: (0.0, 0.0),
-            content: (512.0, 256.0),
+            content: (512.0, 256.0), min_scroll_x: 0.0,
             background: Color::WHITE,
             scroll_containers: Arc::new(Vec::new()),
             blocked_buttons: Arc::new(Vec::new()),

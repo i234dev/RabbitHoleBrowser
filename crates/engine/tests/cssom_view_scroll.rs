@@ -295,3 +295,19 @@ fn main_frame_scroll_into_view_sequence_completes() {
     let due = page.next_script_due();
     assert_eq!(out, want, "{info} due={due:?}");
 }
+
+#[test]
+fn scroll_promises_settle_when_the_scroll_ends_or_is_interrupted() {
+    let (e, mut page) = load(PAGE);
+    eval(&e, &mut page, "window.log = []; var box = document.getElementById('box');
+        var note = (name) => (r) => log.push(name + ':' + r.interrupted + ':' + box.scrollTop);
+        box.scrollTo({top: 300, behavior: 'smooth'}).then(note('first'));
+        box.scrollTo({top: 500, behavior: 'smooth'}).then(note('second')); 0");
+    let done = "log.length === 2 ? log.map((l) => l.split(':').slice(0, 2).join(':')).sort().join() : ''";
+    assert_eq!(run_until(&e, &mut page, done, "first:true,second:false"), "first:true,second:false");
+    assert_eq!(eval(&e, &mut page, "log.find((l) => l.startsWith('second'))"), "second:false:500");
+    // A plain assignment interrupts; a bad argument rejects.
+    eval(&e, &mut page, "log = []; box.scrollBy({top: -400, behavior: 'smooth'}).then(note('cut')); box.scrollTop = 20;
+        try { box.scroll(1); } catch (x) { log.push(x.name); } 0");
+    assert_eq!(run_until(&e, &mut page, "log.sort().join()", "TypeError,cut:true:20"), "TypeError,cut:true:20");
+}

@@ -293,6 +293,9 @@ pub struct Frame {
     pub mattes: Arc<Vec<rabbithole_engine::RemoteMatte>>,
     /// Document size (CSS px).
     pub content: (f32, f32),
+    /// Lowest horizontal page scroll: negative when the document overflows
+    /// to the left (`vertical-rl` roots), else 0.
+    pub min_scroll_x: f32,
     /// Page background (fills what the frame does not cover).
     pub background: Color,
     /// Scroll containers (document rect, `position: fixed`, can scroll
@@ -321,6 +324,18 @@ impl std::fmt::Debug for Frame {
 }
 
 impl Frame {
+    /// `min_scroll_x` comes from the content process, which is not trusted,
+    /// and is used as a clamp bound: anything but a finite value up to zero
+    /// reads as zero.
+    pub fn sanitize_min_scroll_x(value: f32) -> f32 {
+        if value.is_finite() && value <= 0.0 { value } else { 0.0 }
+    }
+
+    /// [`Frame::min_scroll_x`], safe to clamp with however the frame arrived.
+    pub fn min_scroll_x(&self) -> f32 {
+        Self::sanitize_min_scroll_x(self.min_scroll_x)
+    }
+
     /// Document rect (CSS px) covered by the pixels.
     #[allow(dead_code)]
     pub fn covered(&self) -> Rect {
@@ -826,7 +841,7 @@ mod tests {
             remote_revision: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             mattes: Default::default(),
-            content: (2.0, 1000.0),
+            content: (2.0, 1000.0), min_scroll_x: 0.0,
             background: Color::WHITE,
             #[cfg(target_os = "android")]
             hold_scroll: false,
@@ -858,7 +873,7 @@ mod tests {
             remote_revision: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             mattes: Default::default(),
-            content: (2.0, 1000.0),
+            content: (2.0, 1000.0), min_scroll_x: 0.0,
             background: Color::rgb(1, 2, 3),
             #[cfg(target_os = "android")]
             hold_scroll: false,

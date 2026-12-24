@@ -97,7 +97,10 @@ thead, thead[hidden] { display: table-header-group; }
 tbody, tbody[hidden] { display: table-row-group; }
 tfoot, tfoot[hidden] { display: table-footer-group; }
 tr, tr[hidden] { display: table-row; }
-td, th { display: table-cell; padding: 1px; vertical-align: middle; }
+/* The rendering section of HTML: rows and cells take their group's alignment. */
+thead, tbody, tfoot, table > tr { vertical-align: middle; }
+tr, td, th { vertical-align: inherit; }
+td, th { display: table-cell; padding: 1px; }
 th { font-weight: bold; text-align: -internal-center; }
 table[border]:not([border="0"]) td, table[border]:not([border="0"]) th { border: 1px solid #a0a0a0; }
 table[border]:not([border="0"]) { border: 1px solid #808080; }
@@ -218,7 +221,7 @@ noscript { display: inline; }
 
 /* ---- view transitions (CSS View Transitions 1 §6) ---- */
 :root { view-transition-name: root; }
-:root::view-transition { position: fixed; inset: 0; display: block; }
+:root::view-transition { position: absolute; inset: 0; display: block; }
 :root::view-transition-group(*) {
   position: absolute; top: 0; left: 0; display: block;
   animation-duration: 0.25s; animation-fill-mode: both;

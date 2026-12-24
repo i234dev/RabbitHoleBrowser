@@ -3,6 +3,7 @@
 //! the closest snap position of the scroll container. User scrolling
 //! (wheel, touch, keys) keeps its own paths.
 
+use std::collections::HashMap;
 use crate::{scrolling_area, Page};
 use rabbithole_dom::NodeId;
 use rabbithole_layout::tree::clamp_scroll;
@@ -52,11 +53,64 @@ impl AreaAxis {
 /// The last geometry checked for an active snap container. A script
 /// can observe one container before the next page-wide check at paint.
 /// Entries are sorted by node so unrelated offset reads never scan them all.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct SnapSignature {
     node: Option<NodeId>,
     hash: u64,
     layout: u64,
+    /// The areas aligned on each axis (x, y) where the container was last
+    /// snapped: a re-snap follows one of them (CSS Scroll Snap 1 §5.3).
+    aligned: [Vec<NodeId>; 2],
+}
+
+/// What [`crate::Engine::snap_compute`] found.
+struct Snapped {
+    hash: u64,
+    /// Where the scroll lands, in layout axes.
+    pos: (f32, f32),
+    /// The areas aligned there on each physical axis.
+    aligned: [Vec<NodeId>; 2],
+    mandatory: bool,
+}
+
+/// A queued `scrollsnapchanging` / `scrollsnapchange` (CSS Scroll Snap 2):
+/// the container (`None`: the viewport) and the selected (block, inline)
+/// targets.
+pub(crate) struct SnapChange {
+    pub node: Option<NodeId>,
+    pub block: Option<NodeId>,
+    pub inline: Option<NodeId>,
+}
+
+/// The selected snap target among the areas aligned at one position: the
+/// focused one (or the one containing focus), then the targeted one, then
+/// the innermost, then one aligned on both axes, then the first in tree
+/// order (CSS Scroll Snap 2 §3).
+fn selected_target(page: &Page, aligned: &[NodeId], other: &[NodeId]) -> Option<NodeId> {
+    if aligned.len() < 2 {
+        return aligned.first().copied();
+    }
+    let doc = &page.doc;
+    let inside = |inner: NodeId, outer: NodeId| std::iter::successors(Some(inner), |&n| doc.flat_parent(n)).any(|n| n == outer);
+    let target = page.state.target_id.as_deref().and_then(|id| doc.element_by_id(id));
+    let mut best = aligned[0];
+    let rank = |n: NodeId| {
+        (
+            page.state.focused.is_some_and(|f| inside(f, n)),
+            target.is_some_and(|t| inside(t, n)),
+            !aligned.iter().any(|&m| m != n && inside(m, n)),
+            other.contains(&n),
+        )
+    };
+    let mut best_rank = rank(best);
+    for &n in &aligned[1..] {
+        let r = rank(n);
+        if r > best_rank {
+            best = n;
+            best_rank = r;
+        }
+    }
+    Some(best)
 }
 
 /// `scroll-snap-type` of a style: (snaps x, snaps y, mandatory).
@@ -223,7 +277,7 @@ impl crate::Engine {
     /// lands once snapped.
     /// `from` is the offset of a relative scroll (`scrollBy`).
     pub(crate) fn snap_position(&self, page: &Page, node: Option<NodeId>, to: (f32, f32), from: Option<(f32, f32)>) -> (f32, f32) {
-        self.snap_compute(page, node, to, from).map_or(to, |(_, pos)| pos)
+        self.snap_compute(page, node, to, from, None).map_or(to, |s| s.pos)
     }
 
     /// Script can read scrollLeft/Top between a layout change and paint.
@@ -239,21 +293,26 @@ impl crate::Engine {
         }
         let key = Some(node);
         let index = page.snap_sigs.binary_search_by_key(&key, |s| s.node);
-        let known = index.ok().map(|i| page.snap_sigs[i]);
-        if known.is_some_and(|s| s.layout == layouts) {
+        let known = index.ok().map(|i| page.snap_sigs[i].clone());
+        if known.as_ref().is_some_and(|s| s.layout == layouts) {
             return Some(offset);
         }
         let mandatory = b.scroll_container && b.style.rare.is_some() && snap_type(&b.style).is_some_and(|t| t.2);
-        let next = if mandatory { self.snap_compute(page, key, current, None) } else { None };
-        let Some((hash, to)) = next else {
+        if mandatory && page.hold_snap(key) {
+            return Some(offset);
+        }
+        let follow = known.as_ref().map(|s| &s.aligned);
+        let next = if mandatory { self.snap_compute(page, key, current, None, follow) } else { None };
+        let Some(Snapped { hash, pos: to, aligned, .. }) = next else {
             // Switching off snap and then enabling it again must re-snap
             // even if the resulting set of positions is unchanged.
             if let Ok(i) = index {
-                page.snap_sigs.remove(i);
+                page.snap_sigs[i].hash = 0;
             }
             return Some(offset);
         };
-        let moved = known.is_none_or(|s| s.hash != hash) && to != current;
+        let changed = known.as_ref().is_none_or(|s| s.hash != hash);
+        let moved = changed && to != current;
         if moved {
             page.snapping = true;
             self.apply_scroll_offset(page, node, to);
@@ -261,7 +320,17 @@ impl crate::Engine {
             page.snapping = false;
         }
         let layout = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
-        let signature = SnapSignature { node: key, hash, layout };
+        // (An offset the user scrolled to, away from any area, keeps the
+        // previous targets.)
+        let aligned = match &known {
+            Some(s) if !changed => s.aligned.clone(),
+            Some(s) => {
+                self.queue_snap_change(page, key, &s.aligned, &aligned);
+                aligned
+            }
+            None => aligned,
+        };
+        let signature = SnapSignature { node: key, hash, layout, aligned };
         match index {
             Ok(i) => page.snap_sigs[i] = signature,
             Err(i) => page.snap_sigs.insert(i, signature),
@@ -302,6 +371,13 @@ impl crate::Engine {
         collect_containers(&page.layout.root, &mut containers);
         let mut seen = Vec::new();
         for c in containers {
+            // (A smooth scroll goes on through layout changes.)
+            if page.hold_snap(c) {
+                if let Ok(i) = page.snap_sigs.binary_search_by_key(&c, |s| s.node) {
+                    seen.push(page.snap_sigs[i].clone());
+                }
+                continue;
+            }
             let cur = match c {
                 None => page.page_scroll,
                 Some(n) => match page.layout.box_of(&page.doc, n) {
@@ -309,10 +385,20 @@ impl crate::Engine {
                     None => continue,
                 },
             };
-            let Some((sig, pos)) = self.snap_compute(page, c, cur, None) else { continue };
-            let known = page.snap_sigs.binary_search_by_key(&c, |s| s.node).ok().map(|i| page.snap_sigs[i].hash);
-            seen.push(SnapSignature { node: c, hash: sig, layout: layouts });
-            if known == Some(sig) || pos == cur {
+            let found = page.snap_sigs.binary_search_by_key(&c, |s| s.node).ok().map(|i| page.snap_sigs[i].clone());
+            let follow = found.as_ref().map(|s| &s.aligned);
+            let Some(Snapped { hash: sig, pos, aligned, .. }) = self.snap_compute(page, c, cur, None, follow) else { continue };
+            let changed = found.as_ref().is_none_or(|s| s.hash != sig);
+            let aligned = match &found {
+                Some(s) if !changed => s.aligned.clone(),
+                Some(s) => {
+                    self.queue_snap_change(page, c, &s.aligned, &aligned);
+                    aligned
+                }
+                None => aligned,
+            };
+            seen.push(SnapSignature { node: c, hash: sig, layout: layouts, aligned });
+            if !changed || pos == cur {
                 continue;
             }
             match c {
@@ -329,12 +415,86 @@ impl crate::Engine {
                 }
             }
         }
+        // The others that were noted: proximity containers keep their
+        // targets, and one that stopped snapping loses them.
+        for mut old in std::mem::take(&mut page.snap_sigs) {
+            let style = old.node.or_else(|| page.doc.html_element()).filter(|&n| page.doc.is_connected(n)).and_then(|n| page.styles.get(n));
+            let Some(style) = style else { continue };
+            if seen.iter().any(|s| s.node == old.node) {
+                continue;
+            }
+            if snap_type(style).is_none() {
+                self.queue_snap_change(page, old.node, &old.aligned, &Default::default());
+                old.aligned = Default::default();
+                old.hash = 0;
+            }
+            seen.push(old);
+        }
         seen.sort_unstable_by_key(|s| s.node);
         page.snap_sigs = seen;
     }
 
+    /// Record where a scroll left a snap container: its selected targets
+    /// changing fires the snap events.
+    pub(crate) fn note_snap_targets(&self, page: &mut Page, node: Option<NodeId>) {
+        if page.snapping || !page.incr.layout_current() {
+            return;
+        }
+        let current = match node {
+            None => page.page_scroll,
+            Some(n) => match page.layout.box_of(&page.doc, n) {
+                Some(b) if b.scroll_container => b.scroll_offset,
+                _ => return,
+            },
+        };
+        let Some(Snapped { hash, pos, aligned, mandatory }) = self.snap_compute(page, node, current, None, None) else { return };
+        // A position between areas of a mandatory container is on the way
+        // to one.
+        if mandatory && ((pos.0 - current.0).abs() > 0.5 || (pos.1 - current.1).abs() > 0.5) {
+            return;
+        }
+        let layout = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+        match page.snap_sigs.binary_search_by_key(&node, |s| s.node) {
+            Ok(i) => {
+                let old = std::mem::replace(&mut page.snap_sigs[i].aligned, aligned.clone());
+                page.snap_sigs[i].hash = hash;
+                self.queue_snap_change(page, node, &old, &aligned);
+            }
+            Err(i) => {
+                self.queue_snap_change(page, node, &Default::default(), &aligned);
+                page.snap_sigs.insert(i, SnapSignature { node, hash, layout, aligned });
+            }
+        }
+    }
+
+    fn queue_snap_change(&self, page: &mut Page, node: Option<NodeId>, old: &[Vec<NodeId>; 2], new: &[Vec<NodeId>; 2]) {
+        if !self.scripting || old == new {
+            return;
+        }
+        // (Targets in shadow trees are retargeted to the container's tree.)
+        let root = page.doc.tree_root(node.unwrap_or(rabbithole_dom::Document::ROOT));
+        let retarget = |mut t: NodeId| {
+            while page.doc.tree_root(t) != root {
+                let Some(host) = page.doc.shadow_host(page.doc.tree_root(t)) else { break };
+                t = host;
+            }
+            t
+        };
+        let pick = |a: &[Vec<NodeId>; 2]| (selected_target(page, &a[0], &a[1]), selected_target(page, &a[1], &a[0]));
+        let (was, (x, y)) = (pick(old), pick(new));
+        if was == (x, y) {
+            return;
+        }
+        let vertical = node.or_else(|| page.doc.html_element()).and_then(|n| page.styles.get(n)).is_some_and(|s| s.writing_mode.is_vertical());
+        let (block, inline) = if vertical { (x, y) } else { (y, x) };
+        page.snap_changes.retain(|c| c.node != node);
+        page.snap_changes.push(SnapChange { node, block: block.map(retarget), inline: inline.map(retarget) });
+    }
+
     /// The signature of a container's snap positions and where `to` lands.
-    fn snap_compute(&self, page: &Page, node: Option<NodeId>, to: (f32, f32), from: Option<(f32, f32)>) -> Option<(u64, (f32, f32))> {
+    /// `follow` are the areas aligned before a layout change: the preferred
+    /// one that still exists decides the position of its axis.
+    fn snap_compute(&self, page: &Page, node: Option<NodeId>, to: (f32, f32), from: Option<(f32, f32)>, follow: Option<&[Vec<NodeId>; 2]>) -> Option<Snapped> {
         let html = page.doc.html_element()?;
         let style = page.styles.get(node.unwrap_or(html))?;
         let (snap_x, snap_y, mandatory) = snap_type(style)?;
@@ -342,7 +502,7 @@ impl crate::Engine {
         let (port, origin, offset, max, axes, scan_root) = match node {
             None => {
                 let vp = page.viewport;
-                let max = ((page.content_width() - vp.width).max(0.0), (page.content_height() - vp.height).max(0.0));
+                let max = page.viewport_scroll_end();
                 ((vp.width, vp.height), (0.0, 0.0), (0.0, 0.0), max, Default::default(), rabbithole_dom::Document::ROOT)
             }
             Some(n) => {
@@ -369,7 +529,8 @@ impl crate::Engine {
         let dx = clamp_scroll(to.0, max.0);
         let dy = clamp_scroll(to.1, max.1);
         let mut areas: Vec<(AreaAxis, AreaAxis)> = Vec::new();
-        for d in page.doc.descendants(scan_root) {
+        let mut nodes = Vec::new();
+        for d in page.doc.shadow_including_descendants(scan_root) {
             if d == html {
                 continue;
             }
@@ -388,11 +549,14 @@ impl crate::Engine {
             // own writing mode, independently on each axis.
             let ax = orient(ax, if r.w + m[3] + m[1] > port_w { st } else { style }, true);
             let ay = orient(ay, if r.h + m[0] + m[2] > port_h { st } else { style }, false);
-            let (x, y) = (r.x + shift.0, r.y + shift.1);
+            // (Taking the scroll offset out again leaves float noise, which
+            // would move the snap position with every offset.)
+            let (x, y) = crate::keyscroll::snap_to_layout_units((r.x + shift.0, r.y + shift.1));
             let mut x = AreaAxis { lo: x - m[3], hi: x + r.w + m[1], align: ax, stop, in_corridor: false };
             let y = AreaAxis { lo: y - m[0], hi: y + r.h + m[2], align: ay, stop, in_corridor: x.touches(dx + pl, port_w) };
             x.in_corridor = y.touches(dy + pt, port_h);
             areas.push((x, y));
+            nodes.push(d);
         }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (snap_x, snap_y).hash(&mut hasher);
@@ -435,7 +599,57 @@ impl crate::Engine {
                 if snap_y { snap_axis(dy, max.1, port_h, pt, &axis_list(false, None), mandatory, from.map(|f| f.1)) } else { dy },
             )
         };
-        Some((sig, axes.to_layout((nx, ny))))
+        let port = (port_w, port_h);
+        let pad = (pl, pt);
+        let mut pos = (nx, ny);
+        if let Some(old) = follow {
+            let followed = |on_x: bool| {
+                let (old, other) = if on_x { (&old[0], &old[1]) } else { (&old[1], &old[0]) };
+                let present: Vec<NodeId> = old.iter().copied().filter(|n| nodes.iter().position(|m| m == n).is_some_and(|i| if on_x { areas[i].0.align } else { areas[i].1.align } != Align::None)).collect();
+                let chosen = selected_target(page, &present, other)?;
+                let i = nodes.iter().position(|&m| m == chosen)?;
+                let (a, pad, port, at, max) = if on_x { (areas[i].0, pad.0, port.0, dx, max.0) } else { (areas[i].1, pad.1, port.1, dy, max.1) };
+                // Any position covering an area larger than the snapport
+                // keeps it snapped: move as little as that needs.
+                if a.hi - a.lo > port {
+                    // (One still covered is left to the usual rules, where
+                    // the areas inside it interrupt the coverage.)
+                    if a.lo - pad <= at && a.hi - pad - port >= at {
+                        return None;
+                    }
+                    return Some((clamp_scroll(at.clamp(a.lo - pad, a.hi - pad - port), max), i));
+                }
+                Some((clamp_scroll(a.aligned(pad, port), max), i))
+            };
+            let x = if snap_x { followed(true) } else { None };
+            let mut y = if snap_y { followed(false) } else { None };
+            // Both cannot be followed when one would leave the other's
+            // area out of view: the second axis is snapped again.
+            if let (Some((x, i)), Some((at_y, j))) = (x, y) {
+                if !areas[i].1.touches(at_y + pad.1, port.1) || !areas[j].0.touches(x + pad.0, port.0) {
+                    y = None;
+                    pos.1 = snap_axis(dy, max.1, port.1, pad.1, &axis_list(false, Some(x)), mandatory, None);
+                }
+            }
+            pos.0 = x.map_or(pos.0, |x| x.0);
+            pos.1 = y.map_or(pos.1, |y| y.0);
+        }
+        let aligned_at = |on_x: bool| -> Vec<NodeId> {
+            if !(if on_x { snap_x } else { snap_y }) {
+                return Vec::new();
+            }
+            areas.iter().zip(&nodes).filter(|((ax, ay), _)| {
+                let (a, b, pad, port, at, max, cross, cross_pad, cross_port) = if on_x {
+                    (ax, ay, pad.0, port.0, pos.0, max.0, pos.1, pad.1, port.1)
+                } else {
+                    (ay, ax, pad.1, port.1, pos.1, max.1, pos.0, pad.0, port.0)
+                };
+                let covers = a.hi - a.lo > port && a.lo - pad <= at + 0.5 && a.hi - pad - port >= at - 0.5;
+                a.align != Align::None && b.touches(cross + cross_pad, cross_port) && (covers || (clamp_scroll(a.aligned(pad, port), max) - at).abs() < 0.5)
+            }).map(|(_, &n)| n).collect()
+        };
+        let aligned = [aligned_at(true), aligned_at(false)];
+        Some(Snapped { hash: sig, pos: axes.to_layout(pos), aligned, mandatory })
     }
 }
 
@@ -452,7 +666,9 @@ fn collect_containers(b: &rabbithole_layout::LayoutBox, out: &mut Vec<Option<Nod
 /// A snap target belongs to its nearest scrolling ancestor, skipping
 /// boxes escaped by absolute positioning. Check for transforms on this
 /// walk so an ordinary target needs no matrix work or extra traversal.
-fn snap_area(page: &Page, html: NodeId, port: Option<NodeId>, d: NodeId, style: &ComputedStyle) -> Option<rabbithole_gfx::Rect> {
+/// The scroll container whose snap area `d` is (`None`: the viewport), and
+/// whether a transform stands between them.
+fn area_container(page: &Page, html: NodeId, d: NodeId, style: &ComputedStyle) -> (Option<NodeId>, bool) {
     let mut escaping = style.position == Position::Absolute;
     let mut transformed = style.has_transform();
     let mut container = None;
@@ -474,11 +690,174 @@ fn snap_area(page: &Page, html: NodeId, port: Option<NodeId>, d: NodeId, style: 
         }
         cur = page.doc.flat_parent(a);
     }
+    (container, transformed)
+}
+
+fn snap_area(page: &Page, html: NodeId, port: Option<NodeId>, d: NodeId, style: &ComputedStyle) -> Option<rabbithole_gfx::Rect> {
+    let (container, transformed) = area_container(page, html, d, style);
     if container != port {
         return None;
     }
     let r = page.layout_rect_of(d)?;
     if transformed { crate::geometry::transformed_snap_area(page, d, port, r) } else { Some(r) }
+}
+
+/// What `scroll-state()` queries see of a container that its own box does
+/// not say, as of the last rendering update.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct ScrollSnapshot {
+    /// Physical sides a sticky container is stuck to.
+    pub(crate) stuck: [bool; 4],
+    /// Selected as the horizontal / vertical snap target.
+    pub(crate) snapped: [bool; 2],
+    /// The viewport's scrollable sides, for the root element.
+    pub(crate) root_scrollable: Option<[bool; 4]>,
+}
+
+fn scroll_snapshots(page: &Page) -> HashMap<NodeId, ScrollSnapshot> {
+    let html = page.doc.html_element();
+    let targets: Vec<(Option<NodeId>, Option<NodeId>)> = page.snap_sigs.iter()
+        .map(|s| (selected_target(page, &s.aligned[0], &s.aligned[1]), selected_target(page, &s.aligned[1], &s.aligned[0])))
+        .collect();
+    let mut out = HashMap::new();
+    for (&n, _) in page.state.containers.iter().filter(|(_, c)| c.scroll_state.is_some()) {
+        let mut s = ScrollSnapshot::default();
+        if page.styles.get(n).is_some_and(|st| st.position == Position::Sticky) {
+            let (dx, dy) = page.layout.sticky_offset_in_document(&page.doc, n, page.page_scroll);
+            s.stuck = [dy > 0.01, dx < -0.01, dy < -0.01, dx > 0.01];
+        }
+        s.snapped = [targets.iter().any(|t| t.0 == Some(n)), targets.iter().any(|t| t.1 == Some(n))];
+        if Some(n) == html {
+            // (The horizontal end is negative when the page extends to the left.)
+            let (end, (x, y)) = (page.viewport_scroll_end(), page.page_scroll);
+            s.root_scrollable = Some([y > 0.5, x < end.0.max(0.0) - 0.5, y < end.1 - 0.5, x > end.0.min(0.0) + 0.5]);
+        }
+        out.insert(n, s);
+    }
+    out
+}
+
+/// What `scroll-initial-target` keeps: the containers something else has
+/// scrolled, which it leaves alone from then on (`None`: the viewport).
+#[derive(Default)]
+pub(crate) struct InitialScroll {
+    layouts: u64,
+    scrolled: std::collections::HashSet<Option<NodeId>>,
+}
+
+impl InitialScroll {
+    pub(crate) fn note_scroll(&mut self, node: Option<NodeId>) {
+        self.scrolled.insert(node);
+    }
+}
+
+/// Where `node` is scrolled to show the area of its descendant `d`, in
+/// layout axes: aligned as `scroll-snap-align` says, `start` without it,
+/// within `scroll-margin` and `scroll-padding`.
+fn initial_position(page: &Page, html: NodeId, node: Option<NodeId>, d: NodeId, st: &ComputedStyle) -> Option<(f32, f32)> {
+    let style = page.styles.get(node.unwrap_or(html))?;
+    let (port, origin, offset, max, axes) = match node {
+        None => {
+            let vp = page.viewport;
+            ((vp.width, vp.height), (0.0, 0.0), (0.0, 0.0), page.viewport_scroll_end(), rabbithole_layout::tree::ScrollAxes::default())
+        }
+        Some(n) => {
+            let (b, p, axes) = page.layout.scrollport(&page.doc, n)?;
+            if !b.scroll_container {
+                return None;
+            }
+            let area = scrolling_area(b);
+            let max = b.scroll_end((b.scroll_width.max(area.0), b.scroll_height.max(area.1)));
+            ((p.w, p.h), (p.x, p.y), axes.to_physical(b.scroll_offset), axes.to_physical(max), axes)
+        }
+    };
+    let r = snap_area(page, html, node, d, st)?;
+    let edges = style.rare.as_ref().and_then(|r| r.scroll()).cloned().unwrap_or_default();
+    let pad = |i: usize, base: f32| edges.padding[i].resolve(base).unwrap_or(0.0);
+    let (pt, pr, pb, pl) = (pad(0, port.1), pad(1, port.0), pad(2, port.1), pad(3, port.0));
+    let (port_w, port_h) = ((port.0 - pl - pr).max(0.0), (port.1 - pt - pb).max(0.0));
+    let m = st.rare.as_ref().and_then(|r| r.scroll()).map(|e| e.margin).unwrap_or([0.0; 4]);
+    let (ax, ay) = snap_align(st, style.writing_mode.is_vertical());
+    let start = |a: Align| if a == Align::None { Align::Start } else { a };
+    let ax = orient(start(ax), if r.w + m[3] + m[1] > port_w { st } else { style }, true);
+    let ay = orient(start(ay), if r.h + m[0] + m[2] > port_h { st } else { style }, false);
+    let (x, y) = (r.x + offset.0 - origin.0, r.y + offset.1 - origin.1);
+    let x = AreaAxis { lo: x - m[3], hi: x + r.w + m[1], align: ax, stop: false, in_corridor: false };
+    let y = AreaAxis { lo: y - m[0], hi: y + r.h + m[2], align: ay, stop: false, in_corridor: false };
+    Some(axes.to_layout((clamp_scroll(x.aligned(pl, port_w), max.0), clamp_scroll(y.aligned(pt, port_h), max.1))))
+}
+
+impl crate::Engine {
+    /// CSS Conditional 5: the scroll state queried is a snapshot taken as
+    /// the rendering updates; one that changed restyles its container.
+    pub(crate) fn update_scroll_states(&self, page: &mut Page) {
+        // (The containers of the last layout: other pages do no work here.)
+        if !page.incr.has_containers || !page.state.containers.values().any(|c| c.scroll_state.is_some()) {
+            return;
+        }
+        self.flush_layout(page);
+        self.resnap_after_layout(page);
+        let found = scroll_snapshots(page);
+        if found != page.scroll_snapshots {
+            page.scroll_snapshots = found;
+            page.incr.invalidate_layout();
+            self.flush_layout(page);
+        }
+    }
+
+    /// CSS Scroll Snap 2 §scroll-initial-target: until something else
+    /// scrolls a container, it shows the first of its targets in tree order.
+    pub(crate) fn scroll_to_initial_targets(&self, page: &mut Page) {
+        if !page.incr.has_initial_target {
+            return;
+        }
+        let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+        if page.initial_scroll.layouts == layouts {
+            return;
+        }
+        page.initial_scroll.layouts = layouts;
+        let Some(html) = page.doc.html_element() else { return };
+        let targets: Vec<NodeId> = page.doc.shadow_including_descendants(rabbithole_dom::Document::ROOT).into_iter()
+            .filter(|&d| d != html && page.styles.get(d).is_some_and(|s| keyword_props::declared(s, "scroll-initial-target") == Some("nearest")))
+            .collect();
+        let mut done: Vec<Option<NodeId>> = Vec::new();
+        for d in targets {
+            // Moving an outer container lays out again: read afresh.
+            let Some(st) = page.styles.get(d) else { continue };
+            if page.layout_rect_of(d).is_none() {
+                continue;
+            }
+            let container = area_container(page, html, d, st).0;
+            if done.contains(&container) || page.initial_scroll.scrolled.contains(&container) {
+                continue;
+            }
+            let current = match container {
+                None => page.page_scroll,
+                Some(n) => match page.layout.box_of(&page.doc, n) {
+                    Some(b) => b.scroll_offset,
+                    None => continue,
+                },
+            };
+            let Some(pos) = initial_position(page, html, container, d, st) else { continue };
+            done.push(container);
+            if pos == current {
+                continue;
+            }
+            match container {
+                None => {
+                    page.page_scroll = pos;
+                    page.requested_scroll = Some(pos);
+                    page.scroll_anchored = true;
+                    page.script.scroll_event_pending = true;
+                    page.incr.dl_dirty = true;
+                }
+                Some(n) => {
+                    self.apply_scroll_offset(page, n, pos);
+                    if self.scripting { page.script.queue_element_scroll(&page.doc, n); }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

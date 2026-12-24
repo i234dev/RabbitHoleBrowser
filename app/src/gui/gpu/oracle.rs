@@ -164,7 +164,7 @@ fn frame(tiles: Option<TiledFrame>, layers: Vec<Arc<PageLayer>>, origin: (f32, f
         remote_revision: 0,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         mattes: Default::default(),
-        content: (700.0, 5000.0),
+        content: (700.0, 5000.0), min_scroll_x: 0.0,
         background: Color::rgb(0xf4, 0xe9, 0xd8),
         scroll_containers: Arc::new(Vec::new()),
         blocked_buttons: Arc::new(Vec::new()),

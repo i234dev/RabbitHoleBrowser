@@ -13,7 +13,7 @@ use std::rc::Rc;
 const REPLACED: &[&str] = &["img", "svg", "video", "canvas", "iframe", "frame", "embed", "object", "audio"];
 
 pub(crate) struct Builder<'a> {
-    ctx: &'a LayoutContext<'a>,
+    pub(crate) ctx: &'a LayoutContext<'a>,
     counters: RefCell<Counters>,
     quotes: RefCell<Quotes>,
     /// Boxes of the previous tree that may be reused.
@@ -241,7 +241,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Build the `::before` / `::after` box of `node`, if it generates one.
-    fn build_pseudo(&self, node: NodeId, which: PseudoElement, in_table_row: bool) -> Option<LayoutBox> {
+    fn build_pseudo(&self, node: NodeId, which: PseudoElement, _in_table_row: bool) -> Option<LayoutBox> {
         let style = pseudo_style(self.ctx.styles, node, which)?;
         if style.display == Display::None {
             return None;
@@ -254,14 +254,20 @@ impl<'a> Builder<'a> {
             self.used_counters.set(true);
             self.ops.set(self.ops.get() + 1);
         }
+        self.build_generated(node, which, style, &items, Vec::new())
+    }
+
+    /// The box of a pseudo-element of `node` with the content `items`, then
+    /// the boxes `inside` it.
+    pub(crate) fn build_generated(&self, node: NodeId, which: PseudoElement, style: Rc<ComputedStyle>, items: &[ContentItem], inside: Vec<LayoutBox>) -> Option<LayoutBox> {
         self.counters.borrow_mut().enter();
         self.apply_counters(Some(node), Some(which), &style);
-        let built = self.build_pseudo_box(node, which, in_table_row, style, items);
-        self.counters.borrow_mut().leave();
+        let built = self.build_pseudo_box(node, which, style, items, inside);
+        self.leave_element();
         built
     }
 
-    fn build_pseudo_box(&self, node: NodeId, which: PseudoElement, in_table_row: bool, style: Rc<ComputedStyle>, items: Vec<ContentItem>) -> Option<LayoutBox> {
+    fn build_pseudo_box(&self, node: NodeId, which: PseudoElement, style: Rc<ComputedStyle>, items: &[ContentItem], inside: Vec<LayoutBox>) -> Option<LayoutBox> {
         let doc = self.doc();
         let mut children: Vec<LayoutBox> = Vec::new();
         let mut text = String::new();
@@ -273,7 +279,7 @@ impl<'a> Builder<'a> {
                 text.clear();
             }
         };
-        for item in &items {
+        for item in items {
             match item {
                 ContentItem::String(s) => text.push_str(s),
                 ContentItem::Attr(name) => {
@@ -321,6 +327,7 @@ impl<'a> Builder<'a> {
             }
         }
         flush_text(&mut text, &mut children);
+        children.extend(inside);
         let out_of_flow = matches!(style.position, Position::Absolute | Position::Fixed);
         let floated = !out_of_flow && style.float != Float::None;
         let kind = if style.content.generated_image().is_some() {
@@ -357,7 +364,6 @@ impl<'a> Builder<'a> {
         };
         b.bfc_root = kind != BoxKind::Inline;
         b.clips = style.overflow_x.clips() || style.overflow_y.clips();
-        let _ = in_table_row;
         if kind == BoxKind::Image {
             return Some(b);
         }
@@ -376,7 +382,13 @@ impl<'a> Builder<'a> {
             if kind == BoxKind::TableCell {
                 b.bfc_root = true;
             }
-            self.finish_container(&mut b, children, false);
+            // (Only the carousel pseudo-elements have boxes of their own to
+            // lay out as flex or grid items.)
+            match style.display {
+                Display::Flex | Display::InlineFlex if matches!(which, PseudoElement::Carousel(_)) => self.finish_flex(&mut b, children),
+                Display::Grid | Display::InlineGrid if matches!(which, PseudoElement::Carousel(_)) => self.finish_grid(&mut b, children),
+                _ => self.finish_container(&mut b, children, false),
+            }
         }
         Some(b)
     }
@@ -423,6 +435,9 @@ impl<'a> Builder<'a> {
                     children.insert(0, bf);
                 }
                 children.extend(after);
+                if self.has_carousel_boxes(h) {
+                    self.add_carousel_boxes(h, &mut children, 0);
+                }
                 children
             }
             None => Vec::new(),
@@ -577,7 +592,8 @@ impl<'a> Builder<'a> {
             self.build_table_column(node, &style, out);
             return;
         }
-        if self.reuse.is_some() && self.reuse_element(node, &style, out) {
+        let carousel = self.has_carousel_boxes(node);
+        if self.reuse.is_some() && !carousel && self.reuse_element(node, &style, out) {
             return;
         }
         let ops0 = self.ops.get();
@@ -598,6 +614,9 @@ impl<'a> Builder<'a> {
                 b.counter_touch = true;
                 b.counter_io = io.clone();
             }
+        }
+        if carousel {
+            self.add_carousel_boxes(node, out, len0);
         }
     }
 
@@ -622,7 +641,7 @@ impl<'a> Builder<'a> {
                     if cs.display == Display::TableColumn {
                         self.counters.borrow_mut().enter();
                         self.apply_counters(Some(c), None, cs);
-                        self.counters.borrow_mut().leave();
+                        self.leave_element();
                         let mut col = LayoutBox::new(BoxKind::Block, Some(c), Rc::new(without_box_edges(cs)));
                         col.formatting = Formatting::None;
                         b.children.push(col);
@@ -630,7 +649,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        self.counters.borrow_mut().leave();
+        self.leave_element();
         out.push(b);
     }
 
@@ -667,12 +686,19 @@ impl<'a> Builder<'a> {
         let style = &prepared.style;
         let children = match prepared.tag {
             "input" | "select" | "textarea" => self.build_control_children(node, prepared.tag, style),
-            _ if style.content_visibility_hidden => Vec::new(),
+            _ if style.content_visibility_hidden && !self.ctx.doc.forced_contents.contains(&node) => Vec::new(),
             "img" => self.build_alt_text(style, prepared.image_alt),
             "frameset" => self.build_frameset_children(node, style),
             _ => self.build_children(node, style, prepared.kind == BoxKind::TableRow),
         };
         self.finish_element(node, prepared, children, out);
+    }
+
+    /// Leave the counter (and quote) scope of an element.
+    fn leave_element(&self) {
+        if let Some(depth) = self.counters.borrow_mut().leave() {
+            self.quotes.borrow_mut().depth = depth;
+        }
     }
 
     #[inline(never)]
@@ -686,10 +712,14 @@ impl<'a> Builder<'a> {
         } else {
             self.counters.borrow_mut().enter();
         }
+        if style.contain_style {
+            let depth = self.quotes.borrow().depth;
+            self.counters.borrow_mut().scope_quotes(depth);
+        }
         self.apply_counters(Some(node), None, &style);
         let prepared = self.prepare_element_inner(node, style, out);
         if prepared.is_none() {
-            self.counters.borrow_mut().leave();
+            self.leave_element();
         }
         prepared
     }
@@ -860,7 +890,7 @@ impl<'a> Builder<'a> {
             "input" => !matches!(input_type(doc, node).as_str(), "checkbox" | "radio"),
             _ => false,
         };
-        let no_generated = no_generated || style.content_visibility_hidden || image_alt.is_some();
+        let no_generated = no_generated || style.content_visibility_hidden && !doc.forced_contents.contains(&node) || image_alt.is_some();
         let marker_box = inside_marker_image.zip(style.list_style_image.as_deref()).map(|((w, h), image)| {
             let mut s = ComputedStyle::inherit_from(&style);
             s.display = Display::Inline;
@@ -955,7 +985,7 @@ impl<'a> Builder<'a> {
         let doc = self.doc();
         let PreparedElement { tag, style, kind, no_generated, .. } = prepared;
         let after = if no_generated { None } else { self.build_pseudo(node, PseudoElement::After, kind == BoxKind::TableRow) };
-        self.counters.borrow_mut().leave();
+        self.leave_element();
         let PendingBox { layout: mut b, mut leading } = self.pending.borrow_mut().pop().expect("prepared box");
         if !leading.is_empty() {
             leading.append(&mut children);
@@ -969,6 +999,11 @@ impl<'a> Builder<'a> {
         }
         if let Some(af) = after {
             children.push(af);
+        }
+        if tag == "fieldset" {
+            if let Some(c) = children.iter_mut().find(|c| c.flow == Flow::InFlow && c.pseudo.is_none()) {
+                c.rendered_legend = c.node.is_some_and(|n| doc.tag(n) == Some("legend"));
+            }
         }
         let is_table_part = matches!(
             style.display,

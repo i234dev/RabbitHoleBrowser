@@ -188,7 +188,7 @@ fn pseudo_elements_have_user_agent_styles_without_a_transition() {
         log.push(cs('::view-transition-group(foo)').borderRadius, cs('::view-transition-group(foo)').animationDuration, cs('::view-transition-image-pair(foo)').animationDuration);
         window.result = log.join(' ');
     "#);
-    assert_eq!(r, "fixed 0px absolute 0.25s absolute 3px 3s 3s");
+    assert_eq!(r, "absolute 0px absolute 0.25s absolute 3px 3s 3s");
 }
 
 fn paint(e: &Engine, page: &mut Page) -> rabbithole_engine::gfx::Canvas {
@@ -411,8 +411,10 @@ fn painted(html: &str, update: &str) -> impl Fn(usize, usize) -> u32 {
 }
 
 /// Old images held at their first frame over a pink background.
+// (A transition ends with its last animation: one that never moves holds it.)
 const HELD: &str = "body { margin: 0; background: white }
-  html::view-transition { background: rgb(255, 192, 203) }
+  @keyframes held { to { visibility: visible } }
+  html::view-transition { background: rgb(255, 192, 203); animation: held 300s }
   html::view-transition-group(*) { animation-duration: 300s; }
   html::view-transition-group(root) { animation: unset; opacity: 0; }
   html::view-transition-old(*) { animation: unset; opacity: 1 }
@@ -526,4 +528,208 @@ fn nested_groups_move_and_clip_inside_their_parent_group() {
     assert_eq!(px(50, 135), 0xff0000, "the child moves with its parent's group");
     assert_eq!(px(25, 135), 0x0000ff, "clipped to the parent's padding box");
     assert_eq!(px(50, 35), 0xffc0cb, "not at its own place");
+}
+
+/// The color painted at (`x`, `y`) of the page as it would be presented.
+fn pixel(e: &Engine, page: &mut Page, x: u32, y: u32) -> [u8; 3] {
+    let mut canvas = rabbithole_engine::gfx::Canvas::new(800, 600);
+    canvas.fill_rect(rabbithole_engine::gfx::Rect::new(0.0, 0.0, 800.0, 600.0), rabbithole_engine::gfx::Color::WHITE);
+    e.render(page, &mut canvas, 0.0, 0.0);
+    let p = canvas.to_rgba8();
+    let i = ((y * 800 + x) * 4) as usize;
+    [p[i], p[i + 1], p[i + 2]]
+}
+
+#[test]
+fn rendering_and_input_are_held_while_the_update_callback_runs() {
+    let (e, mut page) = load("<!doctype html><style>body { margin: 0 } #a { width: 100px; height: 100px; background: rgb(0, 0, 255) }</style><div id=a></div>");
+    let r = run(&e, &mut page, r#"
+        const a = document.getElementById('a');
+        document.startViewTransition(() => {
+            a.style.background = 'rgb(0, 128, 0)';
+            const hit = document.elementFromPoint(10, 10);
+            window.result = hit === document.documentElement ? 'root' : hit.id;
+            return new Promise(() => {});
+        });
+    "#);
+    assert_eq!(r, "root");
+    let _ = e.tick(&mut page);
+    e.relayout_only(&mut page);
+    assert_eq!(pixel(&e, &mut page, 10, 10), [0, 0, 255]);
+}
+
+#[test]
+fn a_frames_transition_holds_only_that_frames_rendering() {
+    let (e, mut page) = load(r#"<!doctype html><style>body { margin: 0 } iframe { display: block; border: 0; width: 100px; height: 100px } #b { width: 100px; height: 100px; background: rgb(255, 0, 0) }</style><iframe id=f srcdoc="<body style='margin: 0; background: rgb(0, 0, 255)'>"></iframe><div id=b></div>"#);
+    let r = run(&e, &mut page, r#"
+        const go = () => {
+            const doc = document.getElementById('f').contentDocument;
+            if (!doc.body || !doc.body.style.background) return setTimeout(go, 10);
+            doc.startViewTransition(() => {
+                doc.body.style.background = 'rgb(0, 128, 0)';
+                document.getElementById('b').style.background = 'rgb(0, 0, 0)';
+                window.result = 'held';
+                return new Promise(() => {});
+            });
+        };
+        go();
+    "#);
+    assert_eq!(r, "held");
+    for _ in 0..3 {
+        let _ = e.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    e.relayout_only(&mut page);
+    assert_eq!(pixel(&e, &mut page, 50, 50), [0, 0, 255]);
+    assert_eq!(pixel(&e, &mut page, 50, 150), [0, 0, 0]);
+}
+
+#[test]
+fn the_old_capture_shows_the_frames_as_they_are_now() {
+    let (e, mut page) = load(r#"<!doctype html><style>body { margin: 0 } iframe { display: block; border: 0; width: 100px; height: 100px } ::view-transition-group(root) { animation-duration: 300s } ::view-transition-old(root) { animation: none; opacity: 1 } ::view-transition-new(root) { animation: none; opacity: 0 }</style><iframe id=f srcdoc="<body style='margin: 0; background: rgb(255, 0, 0)'>"></iframe>"#);
+    let r = run(&e, &mut page, r#"
+        const go = () => {
+            const doc = document.getElementById('f').contentDocument;
+            if (!doc.body || !doc.body.style.background) return setTimeout(go, 10);
+            doc.body.style.background = 'rgb(0, 0, 255)';
+            document.startViewTransition().ready.then(() => { window.result = 'ready'; });
+        };
+        go();
+    "#);
+    assert_eq!(r, "ready");
+    assert_eq!(pixel(&e, &mut page, 50, 50), [0, 0, 255]);
+}
+
+#[test]
+fn filters_of_the_pseudo_elements_apply_to_what_they_paint() {
+    let (e, mut page) = load("<!doctype html><style>body { margin: 0 } #a { width: 100px; height: 100px; background: rgb(255, 0, 0); view-transition-name: a } ::view-transition-group(*) { animation-duration: 300s } ::view-transition-image-pair(a) { filter: invert(1) } ::view-transition-old(a) { animation: none; opacity: 1 } ::view-transition-new(a) { animation: none; opacity: 0 }</style><div id=a></div>");
+    let r = run(&e, &mut page, r#"
+        document.startViewTransition().ready.then(() => { window.result = 'ready'; });
+    "#);
+    assert_eq!(r, "ready");
+    assert_eq!(pixel(&e, &mut page, 50, 50), [0, 255, 255]);
+}
+
+#[test]
+fn the_tree_is_animated_by_real_animations_scripts_can_hold() {
+    let (e, mut page) = load(PAGE);
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition();
+        const root = document.documentElement;
+        t.finished.then(() => { window.result = 'finished early'; });
+        t.ready.then(() => {
+            const all = document.getAnimations();
+            const of = (p) => all.filter((a) => a.effect.pseudoElement === p).map((a) => a.animationName).sort().join('+');
+            const log = [all.every((a) => a.effect.target === root), of('::view-transition-group(card)'), of('::view-transition-old(card)')];
+            for (const a of all) { a.pause(); a.currentTime = 100; }
+            const own = root.animate({ opacity: [0.5, 0.5] }, { duration: 100000, pseudoElement: '::view-transition-new(card)' });
+            log.push(getComputedStyle(root, '::view-transition-new(card)').opacity, document.getAnimations().includes(own));
+            setTimeout(() => { window.result = log.join(' '); }, 400);
+        });
+    "#);
+    assert_eq!(r, "true -ua-view-transition-group-anim-card -ua-mix-blend-mode-plus-lighter+-ua-view-transition-fade-out 0.5 true");
+}
+
+#[test]
+fn a_group_with_one_state_has_no_animation_of_its_own() {
+    let (e, mut page) = load(PAGE);
+    let r = run(&e, &mut page, r#"
+        const cs = (p) => getComputedStyle(document.documentElement, p).animationName;
+        const t = document.startViewTransition(() => document.getElementById('a').remove());
+        t.ready.then(() => { window.result = [cs('::view-transition-group(card)'), cs('::view-transition-old(card)'), cs('::view-transition-new(card)')].join(' '); });
+    "#);
+    assert_eq!(r, "none -ua-view-transition-fade-out none");
+}
+
+#[test]
+fn a_part_of_the_running_transition_reads_its_inherited_timing_once() {
+    let (e, mut page) = load(PAGE);
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition();
+        t.ready.then(() => {
+            const cs = getComputedStyle(document.documentElement, '::view-transition-old(card)');
+            window.result = [cs.animationName, cs.animationDuration, cs.animationPlayState].join(' ');
+        });
+    "#);
+    assert_eq!(r, "-ua-view-transition-fade-out, -ua-mix-blend-mode-plus-lighter 0.25s running");
+}
+
+#[test]
+fn a_group_takes_the_writing_mode_of_its_element() {
+    let (e, mut page) = load(PAGE);
+    let r = run(&e, &mut page, r#"
+        const card = document.getElementById('a');
+        card.style.writingMode = 'vertical-lr';
+        card.style.direction = 'rtl';
+        const t = document.startViewTransition(() => card.remove());
+        t.ready.then(() => {
+            const of = p => getComputedStyle(document.documentElement, p);
+            const old = of('::view-transition-old(card)');
+            window.result = [of('::view-transition-group(card)').writingMode, old.writingMode, old.direction].join(' ');
+        });
+    "#);
+    assert_eq!(r, "vertical-lr vertical-lr rtl");
+}
+
+#[test]
+fn text_captured_inside_a_vertical_lr_wrapper_is_not_mirrored() {
+    let (e, mut page) = load("<!doctype html><style>
+      :root { writing-mode: vertical-lr; view-transition-name: none }
+      body { margin: 0 }
+      #a { width: 100px; height: 200px; font-size: 30px; background: rgb(200, 220, 255); view-transition-name: a }
+      ::view-transition-group(a) { animation-play-state: paused }
+      ::view-transition-old(a) { animation: none }
+      ::view-transition-new(a) { animation: none; opacity: 0 }
+    </style><div id=a>Fjlr</div>");
+    let shot = |e: &Engine, page: &mut Page| {
+        let mut canvas = rabbithole_engine::gfx::Canvas::new(800, 600);
+        canvas.fill_rect(rabbithole_engine::gfx::Rect::new(0.0, 0.0, 800.0, 600.0), rabbithole_engine::gfx::Color::WHITE);
+        e.render(page, &mut canvas, 0.0, 0.0);
+        canvas.to_rgba8()
+    };
+    let live = shot(&e, &mut page);
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition(() => document.getElementById('a').textContent = '');
+        t.ready.then(() => window.result = 'ready');
+    "#);
+    assert_eq!(r, "ready");
+    let held = shot(&e, &mut page);
+    let differ = live.chunks(4).zip(held.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 40)).count();
+    assert!(differ < 20, "{differ} pixels differ");
+}
+
+#[test]
+fn an_image_the_transition_lacks_is_styled_by_the_rules_alone() {
+    let (e, mut page) = load("<!doctype html><style>
+      ::view-transition-new(root) { color: rgb(0, 0, 255) }
+      ::view-transition-new(root):only-child { color: rgb(255, 0, 0) }
+    </style><div id=a></div>");
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition(() => {
+            document.documentElement.style.viewTransitionName = 'none';
+            document.getElementById('a').style.viewTransitionName = 'a';
+        });
+        t.ready.then(() => {
+            const cs = getComputedStyle(document.documentElement, '::view-transition-new(root)');
+            window.result = cs.color + ' ' + cs.animationName;
+        });
+    "#);
+    assert_eq!(r, "rgb(0, 0, 255) none");
+}
+
+#[test]
+fn an_escaped_star_names_a_group_and_is_not_the_wildcard() {
+    let (e, mut page) = load(
+        "<!doctype html><style>#a { view-transition-name: card; }
+        ::view-transition-group(*) { outline-color: rgb(1, 2, 3); }
+        ::view-transition-group(\\*) { outline-color: rgb(4, 5, 6); }</style><div id=a></div>",
+    );
+    let r = run(&e, &mut page, r#"
+        const t = document.startViewTransition();
+        t.ready.then(() => {
+            const color = (name) => getComputedStyle(document.documentElement, `::view-transition-group(${name})`).outlineColor;
+            window.result = [color('card'), color('\\*')].join(' ');
+        });
+    "#);
+    assert_eq!(r, "rgb(1, 2, 3) rgb(4, 5, 6)");
 }

@@ -69,7 +69,7 @@ fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
         origin: (0.0, 0.0),
         scale: 1.0,
         scroll: (0.0, 0.0),
-        content: (canvas.width as f32, content_h),
+        content: (canvas.width as f32, content_h), min_scroll_x: 0.0,
         background: Color::WHITE,
         #[cfg(target_os = "android")]
         hold_scroll: false,

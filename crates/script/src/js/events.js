@@ -58,7 +58,13 @@
   // ------------------------------------------------------------ UI Events
   defaults(g.UIEvent, { detail: 0, view: null, sourceCapabilities: null, which: function () { return this.keyCode !== undefined ? this.keyCode : this.button !== undefined ? this.button + 1 : 0; } });
   method(g.UIEvent, 'initUIEvent', function (type, bubbles, cancelable, view, detail) { this.initEvent(type, bubbles, cancelable); Object.defineProperty(this, 'view', { value: view ?? null, configurable: true }); Object.defineProperty(this, 'detail', { value: detail | 0, configurable: true }); });
-  const MOUSE = { screenX: 0, screenY: 0, clientX: 0, clientY: 0, layerX: 0, layerY: 0, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, button: 0, buttons: 0, relatedTarget: null, pageX: 0, pageY: 0, x: 0, y: 0, offsetX: 0, offsetY: 0, movementX: 0, movementY: 0 };
+  const MOUSE = { screenX: 0, screenY: 0, clientX: 0, clientY: 0, layerX: 0, layerY: 0, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, button: 0, buttons: 0, relatedTarget: null, movementX: 0, movementY: 0,
+    // CSSOM View: an event created by script has no scroll offset or target
+    // box, so these follow the client position. Dispatched events carry
+    // their own values.
+    x: function () { return this.clientX; }, y: function () { return this.clientY; },
+    pageX: function () { return this.clientX; }, pageY: function () { return this.clientY; },
+    offsetX: function () { return this.clientX; }, offsetY: function () { return this.clientY; } };
   defaults(g.MouseEvent, MOUSE);
   const modifierState = function (key) {
     switch (String(key)) {
@@ -207,6 +213,7 @@
     CloseEvent: [1, { wasClean: false, code: 0, reason: '' }],
     SecurityPolicyViolationEvent: [1, { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 }],
     IDBVersionChangeEvent: [1, { oldVersion: 0, newVersion: null }],
+    MediaQueryListEvent: [1, { media: '', matches: false }],
   };
   // unsigned long long (IDBVersionChangeEvent versions), up to 2^53 - 1 here.
   const unsignedLongLong = (v) => { const n = Math.trunc(Number(v)); return Number.isFinite(n) && n >= 0 ? n : 0; };
@@ -276,7 +283,6 @@
     ['DeviceOrientationEvent', g.Event, { alpha: null, beta: null, gamma: null, absolute: false }],
     ['DeviceMotionEvent', g.Event, { acceleration: null, accelerationIncludingGravity: null, rotationRate: null, interval: 0 }],
     ['GamepadEvent', g.Event, { gamepad: null }],
-    ['MediaQueryListEvent', g.Event, { media: '', matches: false }],
     ['FontFaceSetLoadEvent', g.Event, { fontfaces: () => Object.freeze([]) }],
     ['TaskPriorityChangeEvent', g.Event, { previousPriority: 'user-visible' }],
     ['ContentVisibilityAutoStateChangeEvent', g.Event, { skipped: false }],
