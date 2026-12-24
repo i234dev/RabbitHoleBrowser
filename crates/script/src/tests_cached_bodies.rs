@@ -5,9 +5,13 @@ use crate::tests::{run, MockEnv};
 use crate::ScriptHost;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const LARGE: usize = 300_000;
+
+/// `/held?counted` connections the browser has closed.
+static CLOSED: AtomicUsize = AtomicUsize::new(0);
 
 fn answer(mut socket: TcpStream) {
     let mut reader = BufReader::new(socket.try_clone().unwrap());
@@ -38,6 +42,18 @@ fn answer(mut socket: TcpStream) {
                 socket.write_all(part)?;
                 std::thread::sleep(Duration::from_millis(3));
             }
+            Ok(())
+        })(),
+        // Never ends: waits for the browser to close the connection.
+        "/held" => (|| {
+            write!(socket, "HTTP/1.1 200 OK\r\n{head}Content-Length: 1000000\r\n\r\n{}", "x".repeat(100_000))?;
+            let _ = socket.read(&mut [0]);
+            if path.ends_with("?counted") { CLOSED.fetch_add(1, Ordering::SeqCst); }
+            Ok(())
+        })(),
+        "/events" => (|| {
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: one\n\ndata: two\n\n")?;
+            let _ = socket.read(&mut [0]);
             Ok(())
         })(),
         "/echo" => write!(socket, "HTTP/1.1 200 OK\r\n{head}Content-Length: {length}\r\n\r\n{}", String::from_utf8(sent).unwrap()),
@@ -291,4 +307,89 @@ fn clones_of_a_large_body_are_whole_and_one_may_stay_unread() {
         "stream over the cache budget: QuotaExceededError true nothing",
         "request clones: sent sent sent sent sent",
     ]);
+}
+
+/// The connection lasts as long as one side of the response can still read it.
+#[test]
+fn collected_clones_release_the_body() {
+    let mut env = MockEnv::new("<body></body>");
+    env.url = rabbithole_net::Url::parse_absolute(&format!("{}/", serve())).unwrap();
+    env.net = Some(rabbithole_net::Fetcher::isolated());
+    let mut host = ScriptHost::new(&mut env);
+    run(&mut env, &mut host, r#"
+      var state = 'waiting';
+      (async () => {
+        const r = await fetch('/held?counted');
+        globalThis.kept = r.clone();
+        for (let i = 0; i < 20; i++) r.clone();
+        const reader = r.body.getReader();
+        await reader.read();
+        reader.releaseLock();
+        state = 'read';
+      })();
+    "#);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let turn = |env: &mut MockEnv, host: &mut ScriptHost| {
+        env.now += 1.0;
+        let now = env.now;
+        host.run_timers(env, now);
+        host.run_jobs(env);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(Instant::now() < deadline, "{:?}", env.logs);
+    };
+    while run(&mut env, &mut host, "console.log(state);") != ["read"] { turn(&mut env, &mut host); }
+    for _ in 0..20 { host.gc(); turn(&mut env, &mut host); }
+    assert_eq!(CLOSED.load(Ordering::SeqCst), 0, "one clone is still reachable");
+    run(&mut env, &mut host, "delete globalThis.kept;");
+    while CLOSED.load(Ordering::SeqCst) == 0 { host.gc(); turn(&mut env, &mut host); }
+}
+
+/// Whatever a turn delivers, its temporary roots end with it: a page that
+/// lives long must not keep every message, response and event it ever got.
+#[test]
+fn deliveries_leave_no_roots_behind() {
+    let mut env = MockEnv::new("<body></body>");
+    env.url = rabbithole_net::Url::parse_absolute(&format!("{}/", serve())).unwrap();
+    env.net = Some(rabbithole_net::Fetcher::isolated());
+    let worker = env.url.join("/worker.js").unwrap().to_string();
+    env.fetches.insert(worker, (200, "text/javascript".into(), "postMessage('up'); onmessage = e => postMessage(e.data);".into()));
+    let mut host = ScriptHost::new(&mut env);
+    let mut left = Vec::new();
+    for (name, script) in [
+        ("fetch", "fetch('/plain').then(r => r.text()).then(done)"),
+        ("failed fetch", "fetch('http://127.0.0.1:1/').catch(done)"),
+        ("aborted fetch", "{ const a = new AbortController(); fetch('/held', { signal: a.signal }).then(r => { a.abort(); return r.text(); }).catch(done); }"),
+        ("xhr", "{ const x = new XMLHttpRequest(); x.open('GET', '/plain'); x.responseType = 'arraybuffer'; x.onloadend = done; x.send(); }"),
+        ("xhr upload", "{ const x = new XMLHttpRequest(); x.open('POST', '/echo'); x.upload.onprogress = () => {}; x.onloadend = done; x.send('sent'); }"),
+        ("event source", "{ const s = new EventSource('/events'); s.onmessage = e => { if (e.data === 'two') { s.close(); done(); } }; }"),
+        ("timer", "{ let n = 0; const t = setInterval(() => { if (++n === 5) { clearInterval(t); done(); } }, 1); }"),
+        ("ports", "{ const c = new MessageChannel(); c.port2.onmessage = done; c.port1.postMessage({ a: [1] }); }"),
+        ("window message", "onmessage = done; postMessage({ a: 1 }, '*')"),
+        ("broadcast", "{ const a = new BroadcastChannel('b'), b = new BroadcastChannel('b'); b.onmessage = () => { a.close(); b.close(); done(); }; a.postMessage({ a: 1 }); }"),
+        ("worker", "{ const w = new Worker('/worker.js'); let n = 0; w.onmessage = () => { if (++n === 1) w.postMessage({ a: 1 }); else { w.terminate(); done(); } }; }"),
+        ("mutation observer", "new MutationObserver(done).observe(document.body, { attributes: true }); document.body.setAttribute('a', '1')"),
+        ("indexed db", "{ const q = indexedDB.open('d', 1); q.onupgradeneeded = () => q.result.createObjectStore('s').put({ a: 1 }, 1); q.onsuccess = () => { const g = q.result.transaction('s').objectStore('s').get(1); g.onsuccess = done; }; }"),
+        ("cache", "caches.open('c').then(c => c.put('/x', new Response('x')).then(() => c.match('/x'))).then(done)"),
+        ("blob", "{ const f = new FileReader(); f.onload = done; f.readAsText(new Blob(['x'])); }"),
+        ("animation frame", "requestAnimationFrame(done)"),
+        ("idle callback", "requestIdleCallback(done)"),
+    ] {
+        let before = host.realm().native_roots.len();
+        run(&mut env, &mut host, &format!("var finished = false; var done = () => {{ finished = true; }}; {script};"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while run(&mut env, &mut host, "console.log(finished);") != ["true"] {
+            if Instant::now() > deadline {
+                left.push(format!("{name} never arrived"));
+                break;
+            }
+            env.now += 16.0;
+            let now = env.now;
+            host.run_timers(&mut env, now);
+            host.run_jobs(&mut env);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let after = host.realm().native_roots.len();
+        if after != before { left.push(format!("{name} {}", after - before)); }
+    }
+    assert!(left.is_empty(), "roots left: {left:?}\n{:?}", env.errors());
 }
