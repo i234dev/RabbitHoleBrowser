@@ -18,7 +18,7 @@ use glsl::types::{Scalar, Type};
 use program::{Executable, Memory};
 use std::sync::Arc;
 use std::collections::BTreeMap;
-pub use defer::default_framebuffer_rasters;
+pub use defer::{default_framebuffer_rasters, set_stop_check};
 pub use pool::waited;
 pub use texture::{Unpack, MAX_TEXTURE_UNITS};
 

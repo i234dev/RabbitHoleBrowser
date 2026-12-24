@@ -735,6 +735,11 @@ impl StopSignal {
         (at != 0).then(|| Self::clock() + std::time::Duration::from_millis(at - 1))
     }
 
+    /// Whether the calling thread's scripts are stopped now.
+    pub fn due_here() -> bool {
+        STOP.with(|stop| stop.borrow().as_ref().and_then(StopSignal::deadline)).is_some_and(|at| std::time::Instant::now() >= at)
+    }
+
     /// Withdraw a request made to the calling thread: what it runs from here on
     /// is not stopped by it.
     pub fn clear_here() {

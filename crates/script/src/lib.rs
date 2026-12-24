@@ -624,6 +624,7 @@ impl ScriptHost {
     /// `worker`: (name, shared, id) for a worker realm.
     pub(crate) fn new_inner(env: &mut dyn HostEnv, worker: Option<(String, bool, u32)>, shared: Option<&Agent>) -> ScriptHost {
         rabbithole_js::set_waited_clock(rabbithole_webgl::waited);
+        rabbithole_webgl::set_stop_check(rabbithole_js::StopSignal::due_here);
         let is_worker = worker.is_some();
         let (service_context, service_registry) = service_worker::new_context(env, worker.as_ref().map(|w| w.1));
         let service_scope = service_worker::is_worker(&service_context);

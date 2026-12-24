@@ -81,6 +81,40 @@ fn a_deferred_draw_rasterises_only_when_flushed() {
     assert_eq!(later.ctx.deferred_commands(), 0);
 }
 
+thread_local! {
+    static DRAWS_UNTIL_STOP: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// A page that is closed does not go through all the draws that wait first.
+#[test]
+fn a_stop_ends_the_replay_between_two_draws() {
+    rabbithole_webgl::set_stop_check(|| DRAWS_UNTIL_STOP.with(|left| match left.get() {
+        Some(0) => true,
+        Some(n) => {
+            left.set(Some(n - 1));
+            false
+        }
+        None => false,
+    }));
+    let mut later = scene();
+    later.ctx.set_defer_draws(true);
+    for _ in 0..50 {
+        later.draw();
+    }
+    let before = rasters();
+    DRAWS_UNTIL_STOP.with(|left| left.set(Some(3)));
+    later.ctx.flush_deferred();
+    assert_eq!(rasters() - before, 3);
+    assert_eq!(later.ctx.deferred_commands(), 0, "the rest is dropped");
+    DRAWS_UNTIL_STOP.with(|left| left.set(None));
+    let mut now = scene();
+    now.draw();
+    later.ctx.set_defer_draws(false);
+    later.ctx.clear(COLOR_BUFFER_BIT).unwrap();
+    later.draw();
+    assert_eq!(later.pixels(), now.pixels(), "the context can still be used");
+}
+
 #[test]
 fn state_changed_after_a_deferred_draw_does_not_alter_it() {
     let mut now = scene();

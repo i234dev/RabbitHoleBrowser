@@ -16,6 +16,15 @@ use std::collections::HashMap;
 
 /// Commands one list may hold before it is rasterised after all.
 pub(crate) const MAX_DEFERRED_COMMANDS: usize = 2048;
+
+static STOP_CHECK: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// Set how to ask whether the page the calling thread runs is being stopped for
+/// good. Between two draws of a long list that wait to be rasterised a script
+/// is not looked at, and nobody will see the picture. The first check set stays.
+pub fn set_stop_check(check: fn() -> bool) {
+    let _ = STOP_CHECK.set(check);
+}
 /// Estimated bytes of old resource versions one list may keep alive.
 pub(crate) const MAX_DEFERRED_BYTES: usize = 64 << 20;
 
@@ -177,9 +186,13 @@ impl Context {
         self.stencil = stencil;
         Some(Ok(out))
     }
-    /// Runs `list` on this context's planes.
+    /// Runs `list` on this context's planes, up to where the page is stopped
+    /// (see [`set_stop_check`]).
     fn replay(&mut self, list: Vec<Deferred>) {
         for mut d in list {
+            if STOP_CHECK.get().is_some_and(|stopped| stopped()) {
+                break;
+            }
             std::mem::swap(&mut d.state.rgba, &mut self.rgba);
             std::mem::swap(&mut d.state.depth, &mut self.depth);
             std::mem::swap(&mut d.state.stencil, &mut self.stencil);
