@@ -55,6 +55,7 @@ fn make_error(realm: &mut Realm, kind: &str, args: &[Value], msg_index: usize) -
     let default_proto = realm.error_proto_for(kind);
     let proto = realm.proto_from_new_target_checked(default_proto)?;
     let id = realm.alloc(Object::new(Some(proto), ObjectKind::Error));
+    realm.note_new_error(id);
     let msg = arg(args, msg_index);
     let msg_str = if msg.is_undefined() {
         String::new()

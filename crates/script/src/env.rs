@@ -481,6 +481,9 @@ pub trait HostEnv {
         }
     }
     fn log(&mut self, level: &str, msg: &str);
+    /// Log an uncaught exception of a muted script: only the console gets
+    /// its text, not whoever this environment tells about errors.
+    fn log_muted_error(&mut self, msg: &str) { self.log("error", msg); }
     fn alert(&mut self, msg: &str);
     fn confirm(&mut self, msg: &str) -> bool;
     fn prompt(&mut self, msg: &str, default: &str) -> Option<String>;

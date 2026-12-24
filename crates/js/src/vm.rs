@@ -1543,6 +1543,7 @@ impl Realm {
     /// Find a handler for a thrown value, popping frames as needed. Returns
     /// `Err` when the exception escapes the entry frame.
     pub(crate) fn unwind(&mut self, err: Value) -> Result<(), Value> {
+        self.note_thrown(&err);
         loop {
             let frame = match self.frames.last_mut() {
                 Some(f) => f,
@@ -5302,6 +5303,7 @@ impl Realm {
         let Some(site) = site else {
             let src = if strict { format!("\"use strict\";{}", src) } else { src };
             let code = self.compile_escaped(&src, "eval", false, true)?;
+            self.inherit_muting(&code);
             return self.run_script(code);
         };
         let ctx = crate::early::EarlyContext {
@@ -5328,6 +5330,7 @@ impl Realm {
             Err(e) => return Err(self.new_error("SyntaxError", &e.message)),
         };
         self.adopt_code(&code);
+        self.inherit_muting(&code);
         let f = self.make_closure(fi, code);
         self.call(Value::Object(f), Value::Undefined, &[])
     }

@@ -121,7 +121,8 @@ impl Intrinsics {
 }
 
 pub enum Job {
-    Reaction { reaction: PromiseReaction, argument: Value },
+    /// `muted`: the argument is the reason of a muted rejection.
+    Reaction { reaction: PromiseReaction, argument: Value, muted: bool },
     ResolveThenable { promise: ObjectId, thenable: Value, then: Value, ctx: Value },
     Callback { func: Value, this: Value, args: Vec<Value>, ctx: Value },
 }
@@ -481,6 +482,8 @@ pub struct Realm {
     pub gc_enabled: bool,
     /// Rejected promises with no handler yet (HostPromiseRejectionTracker "reject").
     pub unhandled_rejections: Vec<ObjectId>,
+    /// The scripts whose errors the page may not see (see [`crate::muted`]).
+    pub(crate) muted: crate::muted::Muted,
     /// Promises that got a handler after being reported unhandled ("handle").
     pub rejections_handled_late: Vec<ObjectId>,
     /// Maximum JS frames (Chrome allows roughly 10-13k simple frames).
@@ -798,6 +801,7 @@ impl Realm {
             terminating: false,
             gc_enabled: true,
             unhandled_rejections: Vec::new(),
+            muted: Default::default(),
             rejections_handled_late: Vec::new(),
             max_frames: 12_500,
             max_native_depth: 100_000,
@@ -1172,6 +1176,7 @@ impl Realm {
         let proto = self.error_proto_for(kind);
         let id = self.alloc(Object::new(Some(proto), ObjectKind::Error));
         self.define_property(id, "message", Value::str(message), HIDDEN);
+        self.note_new_error(id);
         let stack = self.build_stack_string(kind, message);
         if error_log_enabled() {
             let snippet = self.frames.last().and_then(|f| {
@@ -1345,7 +1350,7 @@ impl Realm {
         let mut tmp = Vec::new();
         for j in &self.jobs {
             match j {
-                Job::Reaction { reaction, argument } => {
+                Job::Reaction { reaction, argument, .. } => {
                     trace_reaction(reaction, &mut tmp);
                     tmp.push(argument.clone());
                 }
@@ -1371,6 +1376,7 @@ impl Realm {
         }
         tmp.push(self.async_ctx.clone());
         tmp.extend(self.new_target_stack.iter().cloned());
+        roots.extend(self.muted.errors);
         roots.extend(self.unhandled_rejections.iter().copied());
         roots.extend(self.rejections_handled_late.iter().copied());
         // (A weak realm's templates live with it, see `prepare_weak_realms`.)
@@ -1954,6 +1960,9 @@ impl Realm {
     /// grace period (see [`Realm::set_watchdog_grace`]). Returns whether a
     /// new deadline was set.
     pub fn begin_task(&mut self) -> bool {
+        if self.frames.is_empty() {
+            self.begin_job_muting(None);
+        }
         match self.task_budget {
             Some(budget) => self.begin_task_with(budget),
             None => false,
@@ -2040,7 +2049,7 @@ impl Realm {
     /// their frames load the same bundles, and so do the documents of a
     /// site. Small scripts are compiled anew; the cache keeps the most
     /// recent scripts up to a total source size.
-    fn compile_script_cached(&mut self, source: &str, filename: &str, completion: bool) -> Result<Rc<FunctionCode>, Value> {
+    pub(crate) fn compile_script_cached(&mut self, source: &str, filename: &str, completion: bool) -> Result<Rc<FunctionCode>, Value> {
         const MIN_LEN: usize = 4 * 1024;
         const MAX_TOTAL: usize = 32 * 1024 * 1024;
         if source.len() < MIN_LEN || source.len() > MAX_TOTAL / 4 {
@@ -2195,7 +2204,7 @@ impl Realm {
             // queue, and the code it runs may trigger a collection.
             let mut job_roots = Vec::new();
             match &job {
-                Job::Reaction { reaction, argument } => {
+                Job::Reaction { reaction, argument, .. } => {
                     crate::heap::trace_reaction(reaction, &mut job_roots);
                     job_roots.push(argument.clone());
                 }
@@ -2214,14 +2223,19 @@ impl Realm {
             }
             self.job_roots.push(job_roots);
             let r = match job {
-                Job::Reaction { reaction, argument } => self.run_reaction(reaction, argument),
+                Job::Reaction { reaction, argument, muted } => {
+                    self.begin_job_muting(muted.then_some(&argument));
+                    self.run_reaction(reaction, argument)
+                }
                 Job::ResolveThenable { promise, thenable, then, ctx } => {
+                    self.begin_job_muting(None);
                     let saved = std::mem::replace(&mut self.async_ctx, ctx);
                     let r = self.run_resolve_thenable(promise, thenable, then);
                     self.async_ctx = saved;
                     r
                 }
                 Job::Callback { func, this, args, ctx } => {
+                    self.begin_job_muting(None);
                     let saved = std::mem::replace(&mut self.async_ctx, ctx);
                     let r = self.call(func, this, &args).map(|_| ());
                     self.async_ctx = saved;
@@ -2230,7 +2244,7 @@ impl Realm {
             };
             self.job_roots.pop();
             if let Err(e) = r {
-                let msg = self.error_to_string(&e);
+                let msg = if self.is_muted_error(&e) { "Script error.".to_string() } else { self.error_to_string(&e) };
                 self.console_emit("error", format!("Uncaught (in job) {}", msg));
             }
             if self.terminating {
@@ -2324,7 +2338,8 @@ impl Realm {
 
     pub fn new_promise_object(&mut self) -> ObjectId {
         let proto = self.intrinsics.promise_proto;
-        self.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false, reported: false, rejection_realm: 0 }))))
+        let muted = self.makes_muted_promise();
+        self.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false, reported: false, muted, rejection_realm: 0 }))))
     }
 
     pub fn resolve_promise(&mut self, promise: ObjectId, value: Value) {

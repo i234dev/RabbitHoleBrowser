@@ -1096,6 +1096,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "resizeBox", 2, crate::cssom::resize_box_native);
     realm.define_method(o, "frameVisibility", 0, frame_visibility);
     realm.define_method(o, "setFactory", 2, set_factory);
+    realm.define_method(o, "reportMuted", 1, crate::host::report_if_muted);
+    realm.define_method(o, "reportCallbackError", 2, crate::host::report_callback_error);
     crate::reporting::install(realm, o);
     realm.define_method(o, "setAdoptedStyles", 3, set_adopted_styles);
     realm.define_method(o, "cssomTryName", 1, crate::cssom::cssom_try_name);

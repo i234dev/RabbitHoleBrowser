@@ -1019,7 +1019,7 @@ fn timer_callback_args(realm: &mut Realm, args: &[Value], method: &str) -> JsRes
             return Ok(None);
         }
         let src = format!("(function() {{\n{}\n}})", code);
-        realm.eval(&src, "timer")?
+        realm.eval_for_running_script(&src, "timer")?
     };
     let delay = match (args.get(1)).map(Value::v) {
         None | Some(V::Undefined) => 0.0,
@@ -1555,6 +1555,14 @@ pub(crate) fn notify_rejections(realm: &mut Realm) -> bool {
             realm.in_realm(target, |realm| {
                 let reason = realm.promise_reason(p);
                 let _reason_root = realm.root(reason.clone());
+                // HostPromiseRejectionTracker: nothing for a muted script.
+                if realm.rejection_is_muted(p) {
+                    if cancelable {
+                        let text = crate::host::quiet_error_text(realm, &reason);
+                        with_env(|env| env.log("warn", &format!("Muted script: unhandled rejection: {text}")));
+                    }
+                    return;
+                }
                 let uncanceled = fire_rejection_event(realm, ty, p, reason.clone(), cancelable);
                 if cancelable && !matches!(uncanceled, Ok(false)) {
                     let msg = realm.error_to_string(&reason);

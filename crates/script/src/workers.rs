@@ -301,6 +301,12 @@ impl HostEnv for WorkerEnv<'_> {
         let file = self.url.path.rsplit('/').next().unwrap_or("").to_string();
         self.outer.log(level, &format!("[worker {file}] {msg}"));
     }
+    fn log_muted_error(&mut self, msg: &str) {
+        // The worker's owner learns that something failed, and no more.
+        self.errors.borrow_mut().push("Uncaught Script error.".into());
+        let file = self.url.path.rsplit('/').next().unwrap_or("").to_string();
+        self.outer.log_muted_error(&format!("[worker {file}] {msg}"));
+    }
     fn alert(&mut self, _msg: &str) {}
     fn confirm(&mut self, _msg: &str) -> bool {
         false

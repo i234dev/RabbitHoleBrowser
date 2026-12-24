@@ -159,12 +159,14 @@ fn fulfill_promise(realm: &mut Realm, promise: ObjectId, value: Value) {
         _ => return,
     };
     for r in reactions {
-        realm.jobs.push_back(Job::Reaction { reaction: r, argument: value.clone() });
+        realm.jobs.push_back(Job::Reaction { reaction: r, argument: value.clone(), muted: false });
     }
 }
 
 pub fn reject_promise(realm: &mut Realm, promise: ObjectId, reason: Value) {
     let rejection_realm = realm.realm_serial;
+    let own = matches!(&realm.obj(promise).kind, ObjectKind::Promise(pd) if pd.muted);
+    let muted = realm.rejects_muted(own, &reason);
     let (reactions, handled) = match &mut realm.obj_mut(promise).kind {
         ObjectKind::Promise(pd) => {
             if pd.state != PromiseState::Pending {
@@ -172,6 +174,7 @@ pub fn reject_promise(realm: &mut Realm, promise: ObjectId, reason: Value) {
             }
             pd.state = PromiseState::Rejected;
             pd.rejection_realm = rejection_realm;
+            pd.muted = muted;
             pd.value = reason.clone();
             pd.fulfill_reactions.clear();
             (std::mem::take(&mut pd.reject_reactions), pd.handled)
@@ -182,7 +185,7 @@ pub fn reject_promise(realm: &mut Realm, promise: ObjectId, reason: Value) {
         realm.unhandled_rejections.push(promise);
     }
     for r in reactions {
-        realm.jobs.push_back(Job::Reaction { reaction: r, argument: reason.clone() });
+        realm.jobs.push_back(Job::Reaction { reaction: r, argument: reason.clone(), muted });
     }
 }
 
@@ -231,7 +234,7 @@ pub fn observe(realm: &mut Realm, promise: ObjectId) {
 
 fn attach_reactions(realm: &mut Realm, promise: ObjectId, fr: PromiseReaction, rr: PromiseReaction) {
     observe(realm, promise);
-    let (state, value) = match &mut realm.obj_mut(promise).kind {
+    let (state, value, muted) = match &mut realm.obj_mut(promise).kind {
         ObjectKind::Promise(pd) => {
             pd.handled = true;
             match pd.state {
@@ -240,13 +243,13 @@ fn attach_reactions(realm: &mut Realm, promise: ObjectId, fr: PromiseReaction, r
                     pd.reject_reactions.push(rr);
                     return;
                 }
-                s => (s, pd.value.clone()),
+                s => (s, pd.value.clone(), pd.muted && s == PromiseState::Rejected),
             }
         }
         _ => return,
     };
     let reaction = if state == PromiseState::Fulfilled { fr } else { rr };
-    realm.jobs.push_back(Job::Reaction { reaction, argument: value });
+    realm.jobs.push_back(Job::Reaction { reaction, argument: value, muted });
 }
 
 /// Native-continuation `then` used by `await`: `on_ok(value)` / `on_err(reason)`
@@ -363,7 +366,8 @@ fn promise_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     realm.test_collect_here(0);
     let default_proto = realm.intrinsics.promise_proto;
     let proto = realm.proto_from_new_target_checked(default_proto)?;
-    let p = realm.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false, reported: false, rejection_realm: 0 }))));
+    let muted = realm.makes_muted_promise();
+    let p = realm.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false, reported: false, muted, rejection_realm: 0 }))));
     realm.native_root(Value::Object(p));
     let (res, rej) = create_resolving_functions(realm, p);
     realm.native_root(Value::Object(res));

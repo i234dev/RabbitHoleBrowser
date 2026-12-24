@@ -405,6 +405,7 @@ fn eval(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
         Err(e) => return Err(realm.new_error("SyntaxError", &e.message)),
     };
     realm.adopt_code(&code);
+    realm.inherit_muting(&code);
     realm.run_script(code)
 }
 
