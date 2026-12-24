@@ -39,6 +39,8 @@ const CASES: &[Case] = &[
     case("shown by an ancestor's display", "<div id=w style='display:none'><canvas id=c width=50 height=50></canvas></div>", "document.getElementById('w').style.display = 'block'"),
     case("shown by visibility", "<canvas id=c width=50 height=50 style='visibility:hidden'></canvas>", "c.style.visibility = 'visible'"),
     case("shown by an ancestor's visibility", "<div id=w style='visibility:hidden'><canvas id=c width=50 height=50></canvas></div>", "document.getElementById('w').style.visibility = 'visible'"),
+    case("shown by an ancestor's content-visibility", "<div id=w style='content-visibility:hidden'><canvas id=c width=50 height=50></canvas></div>", "document.getElementById('w').style.contentVisibility = 'visible'"),
+    case("in skipped content that comes near", "<div id=w style='position:relative;top:9000px;content-visibility:auto;contain-intrinsic-size:50px'><canvas id=c width=50 height=50></canvas></div>", "document.getElementById('w').style.top = '0'"),
     case("of no size at first", "<canvas id=c width=50 height=50 style='width:0;height:0'></canvas>", "c.style.width = c.style.height = '50px'"),
     case("in a clipper of no height that grows", "<div id=w style='height:0;overflow:hidden'><canvas id=c width=50 height=50></canvas></div>", "document.getElementById('w').style.height = '60px'"),
     case("brought back from far away", "<div id=w style='position:relative;left:9000px'><canvas id=c width=50 height=50></canvas></div>", "document.getElementById('w').style.left = '0'"),
