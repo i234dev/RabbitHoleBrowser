@@ -3245,6 +3245,42 @@ pub(crate) mod tests {
         assert!(matches!(next, Some(FromContent::EvalResult(_))), "reported twice");
     }
 
+    /// The thread that watches for tasks that hang sleeps while there is no
+    /// task, and wakes for the next one.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_idle_renderer_does_not_wake_its_watcher_and_a_late_task_still_hangs() {
+        // How often the watcher has gone to sleep.
+        fn sleeps(pid: u32) -> u64 {
+            let task = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().map(|t| t.unwrap().path())
+                .find(|t| std::fs::read_to_string(t.join("comm")).is_ok_and(|name| name.trim_end() == "rabbithole-busy")).expect("the watcher");
+            let status = std::fs::read_to_string(task.join("status")).unwrap();
+            status.lines().find_map(|l| l.strip_prefix("voluntary_ctxt_switches:")).unwrap().trim().parse().unwrap()
+        }
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h, rx) = t.spawn(1, 1, Some(A));
+        load(&h, "<!doctype html><title>t</title>");
+        assert!(until(&rx, 30, |m| matches!(m, FromContent::Committed { .. })).is_some());
+        let pid = pid_of(&h);
+        for _ in 0..2 {
+            // (A page has some work left after its load.)
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let before = sleeps(pid);
+                std::thread::sleep(Duration::from_secs(4));
+                if sleeps(pid) == before { break; }
+                assert!(Instant::now() < deadline, "the watcher of an idle page goes on waking");
+            }
+            assert!(h.busy_since().is_none(), "the end of the last task was reported");
+            let start = Instant::now();
+            h.send(ToContent::Eval("{ const t = Date.now(); while (Date.now() - t < 6000); }".into()));
+            let next = until(&rx, 30, |m| matches!(m, FromContent::Hanging | FromContent::EvalResult(_)));
+            assert!(matches!(next, Some(FromContent::Hanging)), "not reported");
+            assert!(start.elapsed() >= crate::gui::HANG_AFTER - Duration::from_millis(5), "too early: {:?}", start.elapsed());
+            assert!(until(&rx, 30, |m| matches!(m, FromContent::EvalResult(_))).is_some());
+        }
+    }
+
     /// The page threads of a renderer (their names are cut to 15 bytes).
     #[cfg(target_os = "linux")]
     fn page_threads(pid: u32) -> usize {

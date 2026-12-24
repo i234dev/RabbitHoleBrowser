@@ -1152,7 +1152,12 @@ mod tests {
         assert_eq!(store.totals.index_builds, 2);
     }
 
-    /// A page whose list changes at every paint: `small` damage is a 64 px square that moves, else the
+    /// The page has not changed for the whole quiet period, without waiting for it.
+    fn pass_quiet(store: &mut TiledBase) {
+        store.last_change = Instant::now() - store.quiet;
+    }
+
+    /// A page whose list changes at every paint, each time after a quiet period: `small` damage is a 64 px square that moves, else the
     /// whole page. Returns the store, the last list and the canvas after 30 changes.
     fn keep_changing(small: bool) -> (TiledBase, &'static [DisplayItem], Canvas, Vec<bool>) {
         let fonts: &'static FontContext = Box::leak(Box::new(FontContext::new()));
@@ -1162,6 +1167,8 @@ mod tests {
         store.set_prepaint(true);
         store.use_pool = true;
         store.ahead = true;
+        // Far more than a paint takes on a busy machine: only `pass_quiet` ends the period.
+        store.set_quiet(std::time::Duration::from_secs(60));
         let mk = |x: f32| -> &'static [DisplayItem] {
             let mut v = items(90);
             v.push(DisplayItem::Rect { rect: Rect::new(x, 300.0, 60.0, 60.0), color: Color::rgb(230, 50, 50), radius: 0.0 });
@@ -1171,8 +1178,6 @@ mod tests {
         let mut list = mk(100.0);
         let out = store.update(Canvas::new(size.0, size.1), None, &input(list, None, true));
         let mut canvas = out.canvas;
-        // The first batch of a list state waits out the quiet period after the page was painted.
-        std::thread::sleep(QUIET);
         let mut x = 100.0;
         let mut started = Vec::new();
         for _ in 0..30 {
@@ -1180,6 +1185,7 @@ mod tests {
             x = 100.0 + ((x - 100.0 + 7.0) % 400.0);
             list = mk(x);
             let damage = if small { Rect::new(old.min(x) - 2.0, 298.0, (old - x).abs() + 64.0, 64.0) } else { Rect::new(0.0, 0.0, 1080.0, 2100.0) };
+            pass_quiet(&mut store);
             let out = store.update(canvas, Some(0), &input(list, Some(vec![damage]), true));
             started.push(!store.batches.is_empty());
             canvas = out.canvas;
@@ -1195,7 +1201,7 @@ mod tests {
         let (mut store, list, canvas, started) = keep_changing(false);
         assert!(started.iter().all(|s| !s) && store.retry_in().is_some(), "a batch was started for a list that keeps changing");
         // Quiet: the margin is rastered and ends equal to the whole paint of the last list.
-        std::thread::sleep(QUIET);
+        pass_quiet(&mut store);
         let fonts: &'static FontContext = Box::leak(Box::new(FontContext::new()));
         let scale = 2.625f32;
         let size = (1080u32, 2400u32);
