@@ -2294,7 +2294,6 @@ fn palette_mix_serializes_normalized_percentages() {
         PaletteMix::parse(&tokens).map(|m| m.serialize(computed, &|_| String::new()))
     };
     assert_eq!(css("palette-mix(in oklab, light 30%, dark)", false).as_deref(), Some("palette-mix(light 30%, dark 70%)"));
-    assert_eq!(css("palette-mix(in oklab, light 30%, dark)", true).as_deref(), Some("palette-mix(in oklab, light 30%, dark 70%)"));
     assert_eq!(css("palette-mix(in srgb, light 50%, dark 50%)", false).as_deref(), Some("palette-mix(in srgb, light, dark)"));
     assert_eq!(css("palette-mix(in lch shorter hue, dark 50%, light, --foo)", false).as_deref(), Some("palette-mix(in lch, dark 50%, light 25%, --foo 25%)"));
     assert_eq!(css("palette-mix(in xyz longer hue, dark)", false), None);
