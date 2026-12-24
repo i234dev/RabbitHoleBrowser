@@ -336,6 +336,28 @@ pub(crate) fn unsafe_header_names<'a>(headers: impl Iterator<Item = (&'a str, &'
     names
 }
 
+/// The cross-origin resource policy check of one response at `url` (Fetch
+/// 3.7), for a page without an embedder policy: may `client` load it without
+/// CORS? Only the two restricting values restrict; anything else, a list
+/// included, is no policy. The browser itself and its own pages may load all.
+pub fn resource_policy_allows(headers: &[(String, String)], client: &crate::Initiator, url: &Url) -> bool {
+    let Some(origin) = client.origin() else { return true };
+    if origin == url.origin() || matches!(client, crate::Initiator::Opaque(Some(page)) if crate::Initiator::is_browser_page(page)) {
+        return true;
+    }
+    let mut values = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("cross-origin-resource-policy")).map(|(_, value)| value.trim_matches([' ', '\t']));
+    let (Some(policy), None) = (values.next(), values.next()) else { return true };
+    match policy {
+        "same-origin" => false,
+        "same-site" => match client {
+            // A secure page's file does not go to an insecure one.
+            crate::Initiator::Page(page) => crate::url::site_of(&page.host) == crate::url::site_of(&url.host) && (page.scheme == "https" || url.scheme != "https"),
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
 /// CORS check of a response (Fetch 4.9): `Access-Control-Allow-Origin`
 /// must match the request origin (`*` only without credentials), and
 /// `Access-Control-Allow-Credentials: true` is needed with credentials.
@@ -565,6 +587,32 @@ mod tests {
 
         let retained = hv(&[("access-control-allow-origin", "\u{a0}https://a.com\u{85}")]);
         assert!(cors_check(&retained, origin, false).is_err());
+    }
+
+    #[test]
+    fn resource_policies() {
+        use crate::Initiator;
+        let u = |url: &str| Url::parse_absolute(url).unwrap();
+        let page = |url: &str| Initiator::of(&u(url));
+        let allows = |policy: &str, client: Initiator, url: &str| resource_policy_allows(&hv(&[("cross-origin-resource-policy", policy)]), &client, &u(url));
+        let (home, file) = ("https://www.a.test/", "https://cdn.a.test/x");
+        assert!(allows("same-origin", page("https://cdn.a.test/page"), file));
+        assert!(!allows("same-origin", page(home), file) && allows(" same-site\t", page(home), file) && allows("cross-origin", page("https://b.test/"), file));
+        assert!(!allows("same-site", page("https://b.test/"), file));
+        // Same site, whatever the scheme; but no secure file for an insecure page.
+        assert!(!allows("same-site", page("http://www.a.test/"), file) && allows("same-site", page(home), "http://cdn.a.test/x"));
+        assert!(allows("same-site", page("http://www.a.test:8080/"), "http://cdn.a.test/x"));
+        // No policy: other values, other case, lists, several headers.
+        for other in ["", "same", "Same-Origin", "same-origin, same-origin", "same-origin, <>"] {
+            assert!(allows(other, page("https://b.test/"), file), "{other}");
+        }
+        let twice = hv(&[("cross-origin-resource-policy", "same-origin"), ("cross-origin-resource-policy", "same-origin")]);
+        assert!(resource_policy_allows(&twice, &page("https://b.test/"), &u(file)) && resource_policy_allows(&[], &page("https://b.test/"), &u(file)));
+        // An opaque origin is neither the same origin nor the same site.
+        for opaque in [Initiator::Opaque(Some(u(file))), Initiator::Opaque(None)] {
+            assert!(!allows("same-origin", opaque.clone(), file) && !allows("same-site", opaque, file));
+        }
+        assert!(allows("same-origin", Initiator::Browser, file) && allows("same-origin", page("about:home"), file));
     }
 
     #[test]

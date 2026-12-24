@@ -5840,6 +5840,12 @@ pub(crate) mod tests {
             }
             "/nosniff" => respond(&mut stream, "text/plain", "X-Content-Type-Options: nosniff\r\n", b"window.__plain = 1;"),
             "/js" => respond(&mut stream, "text/javascript", "", b"window.__ok = 1;"),
+            "/own-js" => respond(&mut stream, "text/javascript", "Cross-Origin-Resource-Policy: same-origin\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: max-age=600\r\n", b"window.__ok = 1;"),
+            "/site-js" => respond(&mut stream, "text/javascript", "Cross-Origin-Resource-Policy: same-site\r\n", b"window.__ok = 1;"),
+            "/any-js" => respond(&mut stream, "text/javascript", "Cross-Origin-Resource-Policy: cross-origin\r\n", b"window.__ok = 1;"),
+            "/own-hop" => respond_with(&mut stream, "302 Found", "Location: /js\r\nCross-Origin-Resource-Policy: same-origin\r\n", b""),
+            "/to-own" => respond_with(&mut stream, "302 Found", "Location: /own-js\r\n", b""),
+            "/own-font" => respond(&mut stream, "font/woff2", "Cross-Origin-Resource-Policy: same-origin\r\nAccess-Control-Allow-Origin: *\r\n", b"wOF2"),
             "/css" => respond(&mut stream, "text/css", "", b"body{background:#0000ff}"),
             "/png" => respond(&mut stream, "image/png", "", &png),
             "/404" => respond_with(&mut stream, "404 Not Found", "Content-Type: text/html\r\n", b"<html>gone"),
@@ -5932,6 +5938,46 @@ pub(crate) mod tests {
         assert!(body.starts_with(b"<!doctype html>"));
         // The first block of the process was logged once.
         assert!(lock(&process.refused).contains("opaque response"));
+    }
+
+    #[test]
+    fn a_resource_policy_is_checked_before_anything_reaches_the_renderer() {
+        let (pa, pb) = (orb_server(), orb_server());
+        let (a, b, elsewhere) = (format!("http://127.0.0.1:{pa}/"), format!("http://127.0.0.1:{pb}"), format!("http://localhost:{pb}"));
+        let (cfg, _jar) = cfg_with_jar();
+        let (_process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        let (script, no_cors) = (Destination::Script, Some(RequestMode::NoCors));
+        let table: Vec<(String, Destination, Option<RequestMode>, bool)> = vec![
+            (format!("{a}own-js"), script, None, false),
+            (format!("{b}/own-js"), script, None, true),
+            // (The answer to a CORS request may lie in the cache.)
+            (format!("{b}/own-js"), Destination::Empty, Some(RequestMode::Cors), false),
+            (format!("{b}/own-js"), script, None, true),
+            (format!("{b}/own-js"), Destination::Empty, no_cors, true),
+            // A request may not talk its way out of the check.
+            (format!("{b}/own-js"), Destination::Empty, None, true),
+            (format!("{b}/own-js"), Destination::Style, None, true),
+            (format!("{b}/own-hop"), script, None, true),
+            (format!("{b}/to-own"), script, None, true),
+            (format!("{b}/to-own"), Destination::Empty, no_cors, true),
+            (format!("{b}/site-js"), script, None, false),
+            (format!("{elsewhere}/site-js"), script, None, true),
+            (format!("{elsewhere}/any-js"), script, None, false),
+            (format!("{b}/own-font"), Destination::Font, None, false),
+        ];
+        for (id, (url, dest, mode, blocked)) in table.into_iter().enumerate() {
+            let id = id as u64 + 1;
+            raw.send(&ToBrowser::NetTab { id, tab: 1, epoch: 1 });
+            let result = raw.fetch(id, element_request(&url, dest, &a, mode));
+            assert_eq!(result.is_err(), blocked, "{url} for {dest:?} {mode:?}: {:?}", result.as_ref().map(|r| r.0.status));
+            if let Err(e) = result {
+                assert!(e.to_string().contains("Cross-Origin-Resource-Policy"), "{url}: {e}");
+            }
+        }
+        let mut nav = element_request(&format!("{b}/own-js"), Destination::Document, &a, None);
+        nav.mode = Some(RequestMode::Navigate);
+        assert!(raw.fetch(99, nav).is_ok(), "a page may be visited");
     }
 
     #[test]

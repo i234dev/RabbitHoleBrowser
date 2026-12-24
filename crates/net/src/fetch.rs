@@ -2431,6 +2431,9 @@ impl Fetcher {
                     }
                 }
             }
+            if !resource_policy_allows(req, &hop.headers, &url) {
+                return Err(FetchError::Other(format!("{url} blocked by its Cross-Origin-Resource-Policy")));
+            }
             if tainting == ResponseType::Cors {
                 cors::cors_check(&hop.headers, &origin_value, req.credentials == CredentialsMode::Include).map_err(FetchError::Cors)?;
             }
@@ -2772,6 +2775,19 @@ impl Fetcher {
             .map(|r| r.unwrap_or_else(|| Err(FetchError::Other("not fetched".into()))))
             .collect()
     }
+}
+
+/// Does the server let the page of `req` load this response, a redirect
+/// included? Only loads without CORS ask. Whoever sent the request may say that
+/// it checks CORS itself (a font, `metadata_mode`): that holds only for a
+/// response that passes that check.
+fn resource_policy_allows(req: &Request, headers: &[(String, String)], url: &Url) -> bool {
+    if req.dest.is_navigation() || req.mode.is_some_and(|mode| mode != RequestMode::NoCors) || cors_disabled() {
+        return true;
+    }
+    cors::resource_policy_allows(headers, req.client(), url)
+        || req.mode.is_none() && (req.dest == Destination::Font || req.metadata_mode == Some("cors"))
+            && cors::cors_check(headers, req.client().origin().as_deref().unwrap_or("null"), false).is_ok()
 }
 
 /// Opaque Response Blocking for cross-origin no-cors images: MIME types
