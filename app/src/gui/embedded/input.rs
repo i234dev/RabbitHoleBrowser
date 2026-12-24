@@ -807,6 +807,9 @@ fn step(at: f32, max: f32, delta: f32, locked: bool) -> (f32, f32) {
     if locked { return (at, delta); }
     let (low, high) = (max.min(0.0), max.max(0.0));
     let start = at.clamp(low, high);
+    // All of it fits: nothing is left over, not even the rounding of the sum,
+    // which would hand the rest of a touch gesture to the page.
+    if (low..=high).contains(&(start + delta)) { return (start + delta, 0.0); }
     let next = (start + delta).clamp(low, high);
     let used = (next - start).clamp(delta.min(0.0), delta.max(0.0));
     (next, delta - used)
@@ -1136,6 +1139,28 @@ mod tests {
         tree.chain(1, routes[1], got, (false, false));
         near(tree.nodes[0].document.as_ref().unwrap().scroll, (50.0, 0.0));
         near(tree.input.root_scroll.take().unwrap(), (0.0, 10.0));
+    }
+
+    #[test]
+    fn a_drag_the_frame_has_room_for_never_reaches_the_page() {
+        const LONG: (f32, f32) = (4000.0, 4000.0);
+        for map in [None, warp(90.0, 1.0), warp(30.0, 1.0), warp(0.0, 0.6), warp(0.0, 1.7)] {
+            let (mut tree, routes, inboxes) = nest(&[(map, LONG)]);
+            tree.nodes[0].document.as_mut().unwrap().scroll = (1000.0, 1000.0);
+            tree.input.drag.set(Some(routes[0]));
+            tree.input.vertical.set(true);
+            // Device px of a finger at 2.625 px per CSS px.
+            for n in 0..60 {
+                let dy = [7.0, 3.0, 11.0, 1.0, 4.5][n % 5] / 2.625;
+                assert!(tree.route(&ToContent::TouchScroll { x: 100.0, y: 100.0, dx: 0.0, dy }, (0.0, 0.0), None));
+                let got = sent(&inboxes[0]);
+                tree.chain(0, routes[0], got, (false, false));
+                assert_eq!(tree.input.root_scroll.take(), None, "{map:?}, step {n}");
+            }
+            let at = tree.nodes[0].document.as_ref().unwrap().scroll;
+            let moved = out_of_frame(&tree.turns(routes[0]), (at.0 - 1000.0, at.1 - 1000.0));
+            near(moved, (0.0, 26.5 * 12.0 / 2.625));
+        }
     }
 
     #[test]
