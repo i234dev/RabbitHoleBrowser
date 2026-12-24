@@ -46,10 +46,13 @@ pub struct AuxWindowOpen {
 /// Sandboxing flags a document can carry (HTML "sandboxing flag set").
 pub const SANDBOX_NO_POPUPS: u32 = 1;
 pub const SANDBOX_NO_MODALS: u32 = 2;
+/// Set when the top may not be navigated even with transient activation.
 pub const SANDBOX_NO_TOP_NAVIGATION: u32 = 4;
 pub const SANDBOX_NO_DOWNLOADS: u32 = 8;
 /// Popups opened by the document keep its sandbox (no allow-popups-to-escape-sandbox).
 pub const SANDBOX_KEEP_IN_POPUPS: u32 = 16;
+/// The top may not be navigated without transient activation.
+pub const SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED: u32 = 32;
 
 /// What script may see of a linked stylesheet.
 #[derive(Debug, Clone)]
@@ -117,6 +120,10 @@ pub trait HostEnv {
     fn cross_origin_to_top(&self) -> bool { false }
     /// Restrictions of the embedding `sandbox` attribute (`SANDBOX_*` bits).
     fn sandbox_flags(&self) -> u32 { 0 }
+    /// Whether a sandbox applies to the document, whatever it allows.
+    fn sandboxed(&self) -> bool { false }
+    /// Whether the document has transient user activation.
+    fn has_transient_activation(&self) -> bool { false }
     /// Top-level context owned by the embedder; absent in workers/headless hosts.
     fn window_context(&self) -> Option<crate::WindowContext> { None }
     fn base_url(&self) -> Url;

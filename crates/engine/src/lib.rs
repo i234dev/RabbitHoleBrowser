@@ -2956,6 +2956,8 @@ pub struct Page {
     pub(crate) frame_forms_disabled: bool,
     /// The hosting sandbox prevents sharing the creator's origin.
     pub(crate) frame_origin_sandboxed: bool,
+    /// A sandbox applies ([`frames::DocumentSandbox::sandboxed`]).
+    pub(crate) frame_sandboxed: bool,
     /// This document is a `file:` document or inherits the origin of one.
     pub(crate) file_origin: bool,
     /// `rabbithole_script::SANDBOX_*` bits of the hosting sandbox.
@@ -3492,6 +3494,7 @@ impl Engine {
             frame_scripts_disabled: frame.as_ref().is_some_and(|f| f.scripts_disabled),
             frame_forms_disabled: frame.as_ref().is_some_and(|f| f.forms_disabled),
             frame_origin_sandboxed: frame.as_ref().is_some_and(|f| f.origin_sandboxed),
+            frame_sandboxed: frame.as_ref().is_some_and(|f| f.sandboxed),
             file_origin,
             frame_sandbox_flags: frame.as_ref().map_or_else(|| self.remote_sandbox_flags(), |f| f.sandbox_flags),
             frame_ancestor_origins: frame.as_ref().map(|f| f.ancestor_origins.clone()).unwrap_or_default(),
@@ -3524,6 +3527,7 @@ impl Engine {
         page.frame_scripts_disabled |= loaded_sandbox.scripts_disabled;
         page.frame_forms_disabled |= loaded_sandbox.forms_disabled;
         page.frame_sandbox_flags |= loaded_sandbox.flags;
+        page.frame_sandboxed |= loaded_sandbox.sandboxed;
         // A window the embedder opens in a tab of its own cannot take the
         // sandbox with it, so a document whose popups must keep it opens none.
         if page.frame_depth == 0 && !self.aux_windows && (self.window_context.is_some() || self.has_remote_parent())

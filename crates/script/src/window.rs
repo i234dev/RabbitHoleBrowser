@@ -95,8 +95,20 @@ fn loc_get(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::str(&crate::fetch::url_component(&u, &which)))
 }
 
+/// Whether the script calling into this `Location` may navigate its browsing
+/// context. The caller may be of another frame of the agent, whose sandbox
+/// is the one that counts.
+fn caller_may_navigate(realm: &mut Realm) -> bool {
+    let Some(caller) = realm.frame_realm(0).filter(|&caller| caller != realm.current_realm) else { return true };
+    if !crate::agent::multi_realm(realm) {
+        return true;
+    }
+    let target = with_env(|env| env.frame_id());
+    realm.in_realm(caller, |_| with_env(|env| crate::events::allowed_by_sandboxing(env, target)))
+}
+
 fn loc_set(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    if no_browsing_context() {
+    if no_browsing_context() || !caller_may_navigate(realm) {
         return Ok(Value::Undefined);
     }
     let which = native_data::<String>(realm).expect("component");
@@ -300,7 +312,7 @@ fn record_url_change(realm: &mut Realm, url: &str, replace: bool, value: Value) 
 }
 
 fn loc_assign(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    if no_browsing_context() {
+    if no_browsing_context() || !caller_may_navigate(realm) {
         return Ok(Value::Undefined);
     }
     let v = arg_str(realm, args, 0)?;
@@ -311,7 +323,7 @@ fn loc_assign(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value
 }
 
 fn loc_replace(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    if no_browsing_context() {
+    if no_browsing_context() || !caller_may_navigate(realm) {
         return Ok(Value::Undefined);
     }
     let v = arg_str(realm, args, 0)?;
@@ -350,7 +362,7 @@ pub(crate) fn location_getter(_realm: &mut Realm, _this: Value, _: &[Value]) -> 
 }
 
 fn location_setter(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    if no_browsing_context() {
+    if no_browsing_context() || !caller_may_navigate(realm) {
         return Ok(Value::Undefined);
     }
     let v = arg_str(realm, args, 0)?;
