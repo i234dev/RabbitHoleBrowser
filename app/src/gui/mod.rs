@@ -1133,6 +1133,7 @@ impl App {
         let view = self.view_for(self.active.min(self.tabs.len().saturating_sub(1)));
         let site = self.site_for_new_tab(id, context, hint, true);
         tab.content = Some(self.spawn_context_content(id, view, context, site)?);
+        tab.initial_blank = context.is_some();
         tab.view = Some(view);
         self.tabs.insert(insert_at, tab);
         if insert_at <= self.active && self.tabs.len() > 1 {
@@ -2277,7 +2278,8 @@ impl App {
             tab.current_url = Some(url.clone());
             tab.loading = None;
             tab.new_document();
-            if push_history || tab.history.is_empty() {
+            let blank = tab.initial_blank && tab.history.len() == 1;
+            if tab.history.is_empty() || push_history && !blank {
                 tab.push_history(url.clone());
             } else {
                 // Redirects: keep the final URL in the history entry.
@@ -2286,6 +2288,7 @@ impl App {
             if !std::mem::take(&mut tab.keep_source) || push_history {
                 tab.set_source(source);
             }
+            tab.initial_blank &= url_str == "about:blank";
             tab.zoom = zoom;
         }
         if idx == self.active {

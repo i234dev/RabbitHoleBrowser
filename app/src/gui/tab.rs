@@ -107,6 +107,9 @@ pub struct Tab {
     /// The tab whose page opened this one in front of it: shown again when
     /// this one is closed.
     pub return_to: Option<u64>,
+    /// The only history entry is the empty document a window opened by a
+    /// script starts with: the first page takes its place.
+    pub initial_blank: bool,
     /// The tab's content thread (None only in unit tests).
     pub content: Option<ContentHandle>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -210,6 +213,7 @@ impl Tab {
             pressed: Cell::new(None),
             cover: Cover::default(),
             return_to: None,
+            initial_blank: false,
             content: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             embeds: Default::default(),

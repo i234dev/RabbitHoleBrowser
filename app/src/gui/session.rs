@@ -1869,6 +1869,14 @@ mod frame_link_tests {
         assert_eq!(shown(&s), late(2), "closed by the user");
         click(&mut s, 0, 0, none);
         assert_eq!(shown(&s), one(3), "a window");
+        // The empty document it started with is no page to go back to.
+        let history = |s: &Session| s.app.tab().map(|t| (t.index, t.history.len()));
+        assert_eq!(history(&s), Some((0, 1)));
+        s.run_script("eval location.href = '/other'\nwait 1");
+        assert_eq!((shown(&s), history(&s)), (other(3), Some((1, 2))));
+        s.app.go_history(-1);
+        s.run_script("wait 1");
+        assert_eq!(shown(&s), one(3), "back to its first page");
         s.run_script("eval setTimeout(() => window.close(), 0)\nwait 1");
         assert_eq!(shown(&s), late(2), "closed by itself");
         // Android's Back at the start of its history, while its opener is open.
