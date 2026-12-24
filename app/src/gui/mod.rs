@@ -1434,6 +1434,8 @@ impl App {
             self.save_prompt.is_some(),
             self.ui_focus,
             self.tab().is_some_and(|t| t.index > 0),
+            // On a desktop the key only goes through the history.
+            cfg!(target_os = "android") && self.opener_of(self.active).is_some(),
             self.fullscreen_exit_sent.is_some_and(|t| t.elapsed() < FULLSCREEN_BACK_GRACE),
         );
         nav_event(format_args!("back_action {step:?} index={:?} history={:?}", self.tab().map(|t| t.index), self.tab().map(|t| t.history.len())));
@@ -1461,6 +1463,7 @@ impl App {
             }
             BackStep::Ignore => {}
             BackStep::History => self.go_history(-1),
+            BackStep::CloseTab => self.close_to_opener(),
             BackStep::Background => {
                 #[cfg(target_os = "android")]
                 android::move_task_to_back();
@@ -1512,6 +1515,19 @@ impl App {
         }
     }
 
+    /// The tab whose page opened tab `idx` in front of it, while it is open.
+    fn opener_of(&self, idx: usize) -> Option<usize> {
+        self.tabs.get(idx)?.return_to.and_then(|id| self.tab_index(id))
+    }
+
+    /// Close the active tab and show the one whose page opened it.
+    pub(crate) fn close_to_opener(&mut self) {
+        // With an opener it is not the last tab.
+        if self.opener_of(self.active).is_some() {
+            self.close_tab_keep_app(self.active);
+        }
+    }
+
     /// `close_tab` without the event loop: true when the last tab was closed
     /// and the caller must shut the app down (`ui-session` has no event loop).
     pub(crate) fn close_tab_keep_app(&mut self, idx: usize) -> bool {
@@ -1519,9 +1535,9 @@ impl App {
             return false;
         }
         self.scrollbar_drag = None;
+        let opener = self.opener_of(idx).filter(|_| idx == self.active).map(|at| if at > idx { at - 1 } else { at });
         // Dropping the tab's handle shuts its content thread down.
         let tab = self.tabs.remove(idx);
-        let opener = tab.return_to.filter(|_| idx == self.active).and_then(|id| self.tab_index(id));
         self.browsing_contexts.end_session(tab.id);
         self.closed.push(ClosedTab { history: tab.history_strings(), sources: tab.sources.clone(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
         self.session_dirty = true;
@@ -4228,10 +4244,12 @@ pub(crate) enum BackStep {
     /// The press repeats the one that just left fullscreen.
     Ignore,
     History,
+    /// Close a tab a page opened in front of its own: back to that page.
+    CloseTab,
     Background,
 }
 
-pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, focus: UiFocus, can_go_back: bool, fullscreen_just_left: bool) -> BackStep {
+pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, focus: UiFocus, can_go_back: bool, has_opener: bool, fullscreen_just_left: bool) -> BackStep {
     if page_fullscreen {
         BackStep::ExitFullscreen
     } else if popup {
@@ -4246,6 +4264,8 @@ pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, f
         BackStep::Ignore
     } else if can_go_back {
         BackStep::History
+    } else if has_opener {
+        BackStep::CloseTab
     } else {
         BackStep::Background
     }
@@ -4263,25 +4283,29 @@ mod back_step_tests {
     #[test]
     fn fullscreen_takes_the_back_press_before_anything_else() {
         // Even with history to go back to, a popup or a prompt open.
-        assert_eq!(back_step(true, true, true, UiFocus::Page, true, false), BackStep::ExitFullscreen);
-        assert_eq!(back_step(true, false, false, UiFocus::Page, true, false), BackStep::ExitFullscreen);
+        assert_eq!(back_step(true, true, true, UiFocus::Page, true, false, false), BackStep::ExitFullscreen);
+        assert_eq!(back_step(true, false, false, UiFocus::Page, true, false, false), BackStep::ExitFullscreen);
     }
 
     #[test]
     fn without_fullscreen_back_goes_through_the_layers() {
-        assert_eq!(back_step(false, true, false, UiFocus::Page, true, false), BackStep::ClosePopups);
-        assert_eq!(back_step(false, false, true, UiFocus::Page, true, false), BackStep::SavePrompt);
-        assert_eq!(back_step(false, false, false, UiFocus::Find, true, false), BackStep::CloseFind);
-        assert_eq!(back_step(false, false, false, UiFocus::Page, true, false), BackStep::History);
-        assert_eq!(back_step(false, false, false, UiFocus::Page, false, false), BackStep::Background);
+        assert_eq!(back_step(false, true, false, UiFocus::Page, true, false, false), BackStep::ClosePopups);
+        assert_eq!(back_step(false, false, true, UiFocus::Page, true, false, false), BackStep::SavePrompt);
+        assert_eq!(back_step(false, false, false, UiFocus::Find, true, false, false), BackStep::CloseFind);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, true, false, false), BackStep::History);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, false, false, false), BackStep::Background);
+        // A tab a page opened: its own history first, then the page before.
+        assert_eq!(back_step(false, false, false, UiFocus::Page, true, true, false), BackStep::History);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, false, true, false), BackStep::CloseTab);
+        assert_eq!(back_step(false, true, false, UiFocus::Page, false, true, false), BackStep::ClosePopups);
     }
 
     #[test]
     fn a_second_back_right_after_leaving_fullscreen_does_not_reach_the_history() {
-        assert_eq!(back_step(false, false, false, UiFocus::Page, true, true), BackStep::Ignore);
-        assert_eq!(back_step(false, false, false, UiFocus::Page, false, true), BackStep::Ignore);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, true, false, true), BackStep::Ignore);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, false, false, true), BackStep::Ignore);
         // Still fullscreen (the page has not answered yet): the exit is sent again.
-        assert_eq!(back_step(true, false, false, UiFocus::Page, true, true), BackStep::ExitFullscreen);
+        assert_eq!(back_step(true, false, false, UiFocus::Page, true, false, true), BackStep::ExitFullscreen);
     }
 }
 

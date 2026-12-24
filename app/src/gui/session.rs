@@ -1858,6 +1858,17 @@ mod frame_link_tests {
         assert_eq!(shown(&s), one(3), "a window");
         s.run_script("eval setTimeout(() => window.close(), 0)\nwait 1");
         assert_eq!(shown(&s), late(2), "closed by itself");
+        // Android's Back at the start of its history, while its opener is open.
+        click(&mut s, 0, 0, none);
+        s.app.close_to_opener();
+        assert_eq!(shown(&s), late(2), "Back");
+        s.app.close_to_opener();
+        assert_eq!(shown(&s), late(2), "a tab no page opened");
+        click(&mut s, 0, 0, none);
+        s.app.close_tab_keep_app(0);
+        s.app.close_to_opener();
+        assert_eq!(shown(&s), one(2), "without its opener");
+        s.run_script(&format!("open http://127.0.0.1:{port}/late\nwait-load 20"));
         // The user left the page meanwhile.
         press(&mut s, 1, 0, none);
         s.run_script("wait 0.3\ntab 1\nwait 2.5");
