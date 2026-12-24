@@ -328,7 +328,7 @@ impl Tree {
             // The frame's axis the finger moves along, when it is turned.
             let (ax, ay) = into_frame(&self.turns(hit.route), if vertical { (0.0, 1.0) } else { (1.0, 0.0) });
             let vertical = ay.abs() >= ax.abs();
-            let viewport = if vertical { !doc.state.scroll_lock_y && my > 0.0 } else { !doc.state.scroll_lock_x && mx > 0.0 };
+            let viewport = if vertical { !doc.state.scroll_lock_y && my > 0.0 } else { !doc.state.scroll_lock_x && mx != 0.0 };
             let local = self.display.point(hit, css.0, css.1);
             let inner = doc.frame.as_ref().is_some_and(|f| f.scroll_container_at_axis(local, doc.scroll, vertical));
             if viewport || inner {
@@ -1198,6 +1198,12 @@ mod tests {
         assert!(takes(true));
         assert_eq!(tree.input.drag.get(), Some(routes[0]));
         assert!(!takes(false));
+        // A `vertical-rl` document scrolls to negative x.
+        let (mut tree, routes, _inboxes) = nest(&[(None, (900.0, 300.0))]);
+        tree.nodes[0].document.as_mut().unwrap().frame.as_mut().unwrap().min_scroll_x = -600.0;
+        assert!(tree.begin_scroll((100.0, 100.0), (0.0, 0.0), false));
+        assert_eq!(tree.input.drag.get(), Some(routes[0]));
+        assert_eq!(step(-10.0, -600.0, -5.25, false), (-15.25, 0.0));
     }
 
     // Chrome 159 does not turn a wheel step for a turned frame, in its own
