@@ -158,18 +158,16 @@ fn generic_family_oblique_angle_and_large_percentages_round_trip() {
 }
 
 #[test]
-fn text_and_writing_mode_values_are_validated_and_computed() {
+fn text_and_writing_mode_values_are_validated() {
     let out = logs(
         r#"
         const e = document.getElementById('t');
         const set = (p, v) => { e.style[p] = ''; e.style[p] = v; return e.style[p]; };
-        const computed = (p, v) => { set(p, v); return getComputedStyle(e)[p]; };
         console.log(JSON.stringify([
           set('direction', 'auto'), set('writingMode', 'horizontal-tb vertical-rl'), set('writingMode', 'tb-rl') !== '',
           set('textOrientation', 'mixed upright'), set('tabSize', 'calc(40% + 50px)'), set('fontStyle', 'oblique 0deg'),
-          computed('letterSpacing', '110%'), computed('lineBreak', 'normal'), computed('textEmphasisColor', 'rgb(2, 3, 4)'),
         ]));
         "#,
     );
-    assert_eq!(out[0], r#"["","",true,"","","normal","110%","normal","rgb(2, 3, 4)"]"#);
+    assert_eq!(out[0], r#"["","",true,"","","normal"]"#);
 }

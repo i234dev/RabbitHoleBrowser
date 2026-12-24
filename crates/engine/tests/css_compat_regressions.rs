@@ -3710,3 +3710,10 @@ fn border_shape_interpolates_each_of_its_shapes() {
         assert_eq!(eval(&e, &mut page, &at(from, to)), half, "{from} to {to}");
     }
 }
+
+#[test]
+fn text_values_compute_as_specified() {
+    let (e, mut page) = load("<!doctype html><div id=d style='letter-spacing: 110%; line-break: normal; text-emphasis-color: rgb(2, 3, 4)'>text</div>");
+    let js = "const c = getComputedStyle(d); [c.letterSpacing, c.lineBreak, c.textEmphasisColor].join('|')";
+    assert_eq!(eval(&e, &mut page, js), "110%|normal|rgb(2, 3, 4)");
+}
