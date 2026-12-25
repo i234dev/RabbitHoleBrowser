@@ -1776,3 +1776,13 @@ fn a_spanning_cells_width_does_not_constrain_its_merged_column() {
     assert_near!(fx.by_id(&t, "a").rect.w, 290.0);
     assert_near!(fx.by_id(&t, "b").rect.w, 50.0);
 }
+
+#[test]
+fn a_first_row_without_cells_gives_the_table_the_baseline_of_its_top() {
+    let (fx, t) = boxes(
+        "<table id=t><tr></tr><tr><td><div style='height: 20px'></div></td></tr></table>",
+        "table { border-spacing: 10px } td { padding: 0 }",
+    );
+    let table = fx.by_id(&t, "t");
+    assert_near!(table.first_baseline().expect("a table has a baseline") - table.rect.y, 10.0);
+}
