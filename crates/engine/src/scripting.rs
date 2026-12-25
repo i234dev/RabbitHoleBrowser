@@ -1163,30 +1163,41 @@ impl HostEnv for EngineEnv<'_> {
         id == 1 || page.is_some_and(|page| page.pointer.touch.pointer_active(id))
     }
 
-    fn pending_pointer_capture(&mut self, frame: Option<u64>) -> Option<NodeId> {
+    fn pending_pointer_capture(&mut self, frame: Option<u64>, id: i32) -> Option<NodeId> {
         let page = match frame {
             Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id)?,
             _ => &mut *self.page,
         };
-        page.doc.pending_pointer_capture()
+        match page.pointer.touch.parked(id) {
+            Some(finger) => finger.pending.filter(|&node| page.doc.is_connected(node)),
+            None => page.doc.pending_pointer_capture(),
+        }
     }
 
-    fn set_pointer_capture(&mut self, frame: Option<u64>, node: NodeId) {
+    fn set_pointer_capture(&mut self, frame: Option<u64>, id: i32, node: NodeId) {
         let page = match frame {
             Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id),
             _ => Some(&mut *self.page),
         };
-        if let Some(page) = page.filter(|page| page.pointer.pressed || page.pointer.touch.pointer_active_any()) {
+        let Some(page) = page else { return };
+        if let Some(finger) = page.pointer.touch.parked(id) {
+            if !finger.pointer_cancelled {
+                finger.pending = Some(node);
+            }
+        } else if page.pointer.pressed || page.pointer.touch.pointer_active_any() {
             page.doc.set_pending_pointer_capture(Some(node));
         }
     }
 
-    fn release_pointer_capture(&mut self, frame: Option<u64>, node: NodeId) {
+    fn release_pointer_capture(&mut self, frame: Option<u64>, id: i32, node: NodeId) {
         let page = match frame {
             Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id),
             _ => Some(&mut *self.page),
         };
-        if let Some(page) = page.filter(|page| page.doc.pending_pointer_capture() == Some(node)) {
+        let Some(page) = page else { return };
+        if let Some(finger) = page.pointer.touch.parked(id) {
+            finger.pending = finger.pending.filter(|&pending| pending != node);
+        } else if page.doc.pending_pointer_capture() == Some(node) {
             page.doc.set_pending_pointer_capture(None);
         }
     }
@@ -1853,6 +1864,9 @@ impl HostEnv for EngineEnv<'_> {
     fn fresh_viewport(&mut self) -> (f32, f32) {
         self.sync_frame_viewport();
         (self.page.viewport.width, self.page.viewport.height)
+    }
+    fn visual_viewport(&self) -> (f32, f32, f32) {
+        self.page.visual.state()
     }
     fn scroll(&self) -> (f32, f32) {
         self.page.page_scroll

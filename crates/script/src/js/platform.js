@@ -565,13 +565,13 @@
   // ---------------------------------------------------------- VisualViewport
   class VisualViewport extends g.EventTarget {
     constructor() { super(); ILLEGAL(); }
-    get offsetLeft() { return 0; }
-    get offsetTop() { return 0; }
-    get pageLeft() { return g.scrollX; }
-    get pageTop() { return g.scrollY; }
-    get width() { return N.viewportWidth(); }
-    get height() { return N.viewportHeight(); }
-    get scale() { return 1; }
+    get offsetLeft() { return N.visualViewport(1); }
+    get offsetTop() { return N.visualViewport(2); }
+    get pageLeft() { return g.scrollX + N.visualViewport(1); }
+    get pageTop() { return g.scrollY + N.visualViewport(2); }
+    get width() { return N.viewportWidth() / N.visualViewport(0); }
+    get height() { return N.viewportHeight() / N.visualViewport(0); }
+    get scale() { return N.visualViewport(0); }
   }
   tag(VisualViewport, 'VisualViewport');
   N.installHandlers(VisualViewport.prototype, ['resize', 'scroll', 'scrollend']);
@@ -581,6 +581,10 @@
   replaceableWindowValue('visualViewport', vv);
   g.addEventListener('resize', () => vv.dispatchEvent(new Event('resize')));
   g.addEventListener('scroll', () => vv.dispatchEvent(new Event('scroll')));
+  // The embedder fires these when a pinch zoom or a pan of the zoomed page
+  // moved only the visual viewport.
+  g.addEventListener('rh-visualresize', () => vv.dispatchEvent(new Event('resize')));
+  g.addEventListener('rh-visualscroll', () => vv.dispatchEvent(new Event('scroll')));
   // Scripts cannot move or resize the window; the receiver is still checked.
   for (const name of ['moveTo', 'moveBy', 'resizeTo', 'resizeBy']) {
     hidden(g, name, { [name](x, y) { if (!isWindow(this)) throw new TypeError('Illegal invocation'); } }[name]);

@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 
-fn pointer_capture_arguments(realm: &mut Realm, this: &Value, args: &[Value], operation: &str) -> JsResult<(NodeRef, bool)> {
+fn pointer_capture_arguments(realm: &mut Realm, this: &Value, args: &[Value], operation: &str) -> JsResult<(NodeRef, i32, bool)> {
     let node = this_node(realm, this, operation)?;
     if !with_doc(node.doc, |doc| doc.element(node.node).is_some()) {
         return Err(realm.throw_type_error("Illegal invocation: expected an Element."));
@@ -26,11 +26,11 @@ fn pointer_capture_arguments(realm: &mut Realm, this: &Value, args: &[Value], op
         let frame = frame_id_of(node.doc);
         (node.doc == 0 || frame.is_some()) && with_env(|env| env.pointer_active(frame, id))
     };
-    Ok((node, active))
+    Ok((node, id, active))
 }
 
 fn set_pointer_capture(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (node, active_pointer) = pointer_capture_arguments(realm, &this, args, "setPointerCapture")?;
+    let (node, id, active_pointer) = pointer_capture_arguments(realm, &this, args, "setPointerCapture")?;
     if !active_pointer {
         return Err(crate::misc::dom_exception(realm, "NotFoundError", "There is no active pointer with this id."));
     }
@@ -39,28 +39,28 @@ fn set_pointer_capture(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
     }
     let frame = frame_id_of(node.doc);
     if node.doc == 0 || frame.is_some() {
-        with_env(|env| env.set_pointer_capture(frame, node.node));
+        with_env(|env| env.set_pointer_capture(frame, id, node.node));
     }
     Ok(Value::Undefined)
 }
 
 fn release_pointer_capture(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (node, active_pointer) = pointer_capture_arguments(realm, &this, args, "releasePointerCapture")?;
+    let (node, id, active_pointer) = pointer_capture_arguments(realm, &this, args, "releasePointerCapture")?;
     if !active_pointer {
         return Err(crate::misc::dom_exception(realm, "NotFoundError", "There is no active pointer with this id."));
     }
     let frame = frame_id_of(node.doc);
     if node.doc == 0 || frame.is_some() {
-        with_env(|env| env.release_pointer_capture(frame, node.node));
+        with_env(|env| env.release_pointer_capture(frame, id, node.node));
     }
     Ok(Value::Undefined)
 }
 
 fn has_pointer_capture(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (node, active_pointer) = pointer_capture_arguments(realm, &this, args, "hasPointerCapture")?;
+    let (node, id, active_pointer) = pointer_capture_arguments(realm, &this, args, "hasPointerCapture")?;
     let frame = frame_id_of(node.doc);
     let captured = active_pointer && (node.doc == 0 || frame.is_some())
-        && with_env(|env| env.pending_pointer_capture(frame)) == Some(node.node);
+        && with_env(|env| env.pending_pointer_capture(frame, id)) == Some(node.node);
     Ok(Value::Bool(captured))
 }
 

@@ -231,11 +231,11 @@ pub trait HostEnv {
     /// contact in progress) in this document or a bridged frame?
     fn pointer_active(&mut self, _frame: Option<u64>, id: i32) -> bool { id == 1 }
     /// The mouse's requested capture target in this document or a bridged frame.
-    fn pending_pointer_capture(&mut self, _frame: Option<u64>) -> Option<NodeId> { None }
+    fn pending_pointer_capture(&mut self, _frame: Option<u64>, _id: i32) -> Option<NodeId> { None }
     /// Set a capture target in the document receiving the active press.
-    fn set_pointer_capture(&mut self, _frame: Option<u64>, _node: NodeId) {}
+    fn set_pointer_capture(&mut self, _frame: Option<u64>, _id: i32, _node: NodeId) {}
     /// Clear a capture request when the caller owns it.
-    fn release_pointer_capture(&mut self, _frame: Option<u64>, _node: NodeId) {}
+    fn release_pointer_capture(&mut self, _frame: Option<u64>, _id: i32, _node: NodeId) {}
     /// `getClientRects()` boxes of a node (document coordinates): by
     /// default its border box alone.
     fn node_client_rects(&mut self, node: NodeId) -> Vec<Rect> {
@@ -313,6 +313,11 @@ pub trait HostEnv {
     /// the embedder knows it; `None` = the viewport stands for the screen.
     fn screen_size(&self) -> Option<(f32, f32)> {
         None
+    }
+    /// The visual viewport of a pinch zoom: its scale and its offset inside
+    /// the layout viewport. Only the top document's ever differs from this.
+    fn visual_viewport(&self) -> (f32, f32, f32) {
+        (1.0, 0.0, 0.0)
     }
     fn scroll(&self) -> (f32, f32);
     /// The scroll position after bringing layout up to date, with the

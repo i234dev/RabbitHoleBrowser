@@ -1316,6 +1316,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "barsVisible", 0, crate::element::bars_visible);
     realm.define_method(o, "viewportWidth", 0, crate::window::viewport_width);
     realm.define_method(o, "viewportHeight", 0, crate::window::viewport_height);
+    realm.define_method(o, "visualViewport", 1, crate::window::visual_viewport);
     realm.define_method(o, "orientationLock", 1, crate::element::orientation_lock_native);
     realm.define_method(o, "keyboardLock", 1, crate::element::keyboard_lock_native);
     realm.define_method(o, "popoverOpenMode", 1, crate::element::popover_open_mode);

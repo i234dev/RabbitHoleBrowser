@@ -48,6 +48,7 @@ mod sizes;
 mod text;
 mod userscroll;
 mod view_transition;
+mod visual;
 
 pub use select::{SelectStart, TextRun};
 
@@ -2948,6 +2949,8 @@ pub struct Page {
     svg_filters: svg_filters::Cache,
     /// Hover / pressed-button state for pointer events.
     pub pointer: pointer::PointerState,
+    /// Pinch zoom (see [`visual`]).
+    pub(crate) visual: visual::VisualState,
     /// Incremental style/layout state (see [`incremental`]).
     pub incr: incremental::IncrementalState,
     /// Engine-wide id of this document's browsing context.
@@ -3493,6 +3496,7 @@ impl Engine {
             snap_changes: Vec::new(),
             snap_held: Vec::new(),
             pointer: pointer::PointerState::default(),
+            visual: Default::default(),
             sheet_signature: 0,
             cosmetic_rescan: false,
             cosmetic_sheet: None,
