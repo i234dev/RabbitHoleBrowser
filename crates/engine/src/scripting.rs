@@ -102,6 +102,9 @@ pub struct ScriptState {
     /// `<link>` elements whose `load`/`error` event was queued, with the
     /// resource URL it was for (a new `href` fires again).
     pub link_loads: HashMap<NodeId, String>,
+    /// State of the document when [`Engine::queue_link_events`] last found
+    /// nothing waiting, and whether it saw an image preload.
+    pub(crate) links_seen: Option<(u64, bool)>,
     /// The fetched sheet of each loaded stylesheet link, by cache key: held
     /// for CSSOM while the shared cache is trimmed.
     linked_sheets: HashMap<NodeId, (String, std::sync::Arc<crate::CssSheet>)>,
@@ -3577,6 +3580,25 @@ impl Engine {
         }
         let mut roots = vec![Document::ROOT];
         roots.extend(page.doc.connected_shadow_roots());
+        // Nothing to look at since every element had its event: what is read
+        // below changes with the sheet generation, the trees and the base
+        // URL.
+        let seen = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            page.doc.sheet_gen().hash(&mut h);
+            roots.hash(&mut h);
+            page.doc.blocked_sheets.len().hash(&mut h);
+            page.base_url.to_string().hash(&mut h);
+            h.finish()
+        };
+        if let Some((_, image_preload)) = page.script.links_seen.filter(|s| s.0 == seen) {
+            page.image_state.preloads_dirty |= image_preload;
+            return;
+        }
+        page.script.links_seen = None;
+        let mut image_preload = false;
+        let mut waiting = false;
         let mut found: Vec<(NodeId, String, bool)> = Vec::new();
         let mut style_events: Vec<NodeId> = Vec::new();
         for root in roots {
@@ -3613,6 +3635,7 @@ impl Engine {
                 }
                 if crate::images::is_image_preload(&page.doc, n) {
                     page.image_state.preloads_dirty = true;
+                    image_preload = true;
                     continue;
                 }
                 let Some(href) = el.attr("href").map(str::trim).filter(|h| !h.is_empty()) else { continue };
@@ -3638,6 +3661,7 @@ impl Engine {
             page.script.link_events.push((n, "load"));
         }
         if found.is_empty() {
+            page.script.links_seen = Some((seen, image_preload));
             return;
         }
         let caches = self.loader.caches.lock().unwrap();
@@ -3657,6 +3681,7 @@ impl Engine {
                     if entry.failed { "error" } else { "load" }
                 } else {
                     // Not fetched (yet): the next flush that collects it fires.
+                    waiting = true;
                     continue;
                 }
             } else {
@@ -3664,6 +3689,9 @@ impl Engine {
             };
             page.script.link_loads.insert(n, key);
             page.script.link_events.push((n, ev));
+        }
+        if !waiting {
+            page.script.links_seen = Some((seen, image_preload));
         }
     }
 
