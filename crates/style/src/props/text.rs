@@ -986,7 +986,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             };
         }
         "font-stretch"
-        | "font-smoothing" | "text-size-adjust" | "word-spacing-x"
+        | "font-smoothing" | "word-spacing-x"
         | "text-spacing"
         | "-webkit-tap-highlight-color" | "-webkit-touch-callout" => {}
         _ => return false,

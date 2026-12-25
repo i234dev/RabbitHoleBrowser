@@ -13,6 +13,7 @@ pub mod dynamic_range;
 pub mod effects;
 pub mod flex;
 pub mod gaps;
+pub mod grammar;
 pub mod grid;
 pub mod grid_css;
 pub mod keyword_props;

@@ -1354,6 +1354,23 @@ impl DeclList {
                 }
                 if emitted { continue; }
             }
+            if property == "row-gap" || property == "column-gap" {
+                if let (Some((row, row_important)), Some((column, column_important))) = (self.direct("row-gap"), self.direct("column-gap")) {
+                    // A substitution or a CSS-wide keyword stands for the
+                    // whole shorthand only when both longhands share it.
+                    let opaque = |v: &str| v.contains("var(") || matches!(v, "initial" | "inherit" | "unset" | "revert" | "revert-layer");
+                    if row_important == *important && column_important == *important && (row == column && !row.contains("var(") || !opaque(row) && !opaque(column)) {
+                        done.extend(["row-gap", "column-gap"]);
+                        if !out.is_empty() { out.push(' '); }
+                        out.push_str("gap: ");
+                        out.push_str(row);
+                        if row != column { out.push(' '); out.push_str(column); }
+                        if *important { out.push_str(" !important"); }
+                        out.push(';');
+                        continue;
+                    }
+                }
+            }
             let mut emitted = false;
             for shorthand in timeline::shorthands_of(property) {
                 if let Some((v,_)) = self.timeline_shorthand(shorthand).filter(|(_,imp)| imp == important) {
@@ -1558,6 +1575,12 @@ fn prop_name(s: &str) -> String {
     }
 }
 
+/// The flow-relative border color properties.
+fn logical_color(name: &str) -> bool {
+    name.strip_prefix("border-block").or_else(|| name.strip_prefix("border-inline"))
+        .is_some_and(|rest| matches!(rest, "-color" | "-start-color" | "-end-color"))
+}
+
 fn single_color_property(name: &str) -> bool {
     matches!(name, "color" | "background-color" | "border-top-color" | "border-right-color" |
         "border-bottom-color" | "border-left-color" | "outline-color" | "text-decoration-color" |
@@ -1730,11 +1753,11 @@ fn typed_bit(name: &str) -> u8 {
 /// A non-negative number with a known length unit or `%` (`12px`, `.5em`, `50%`) written for a
 /// plain sizing property: valid as written, so it needs no tokenizing.
 fn plain_size_value(name: &str, value: &str) -> bool {
-    let inset = matches!(name, "top" | "right" | "bottom" | "left");
-    if !inset && !matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height") { return false; }
+    // (Insets and margins take negative lengths.)
+    let signed = matches!(name, "top" | "right" | "bottom" | "left" | "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left");
+    if !signed && !matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left") { return false; }
     let v = value.trim();
-    // (Insets take negative lengths.)
-    let v = if inset { v.strip_prefix('-').unwrap_or(v) } else { v };
+    let v = if signed { v.strip_prefix('-').unwrap_or(v) } else { v };
     let split = v.bytes().position(|b| !(b.is_ascii_digit() || b == b'.')).unwrap_or(v.len());
     let (num, unit) = v.split_at(split);
     num.bytes().any(|b| b.is_ascii_digit()) && num.bytes().filter(|&b| b == b'.').count() <= 1
@@ -1748,6 +1771,8 @@ fn checked_value(name: &str, value: &str) -> bool {
 
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
+        || rabbithole_style::props::grammar::covers(name)
+        || logical_color(name)
         || effect_values::handles(name)
         || border_image::handles(name)
         || name == "aspect-ratio"
@@ -1771,6 +1796,8 @@ fn checked_property(name: &str) -> bool {
         || matches!(name, "display" | "reading-flow" | "reading-order" | "unicode-range" | "animation-timing-function" | "transition-timing-function")
         || transforms::handles(name) || timeline::handles(name) || trigger::is_property(name) || gaps::handles(name) || scroll_edge_property(name)
         || matches!(name, "scroll-axis-lock" | "scroll-marker-group" | "scroll-target-group")
+        || name == "box-shadow-color"
+        || matches!(name, "border-block-width" | "border-inline-width" | "border-block-start-width" | "border-block-end-width" | "border-inline-start-width" | "border-inline-end-width")
         || matches!(name, "font-palette" | "dynamic-range-limit" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "border-shape" | "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "position-visibility" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name) || fragmentation_property(name) || page_break_longhand(name).is_some()
 }
 
@@ -1938,6 +1965,33 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     }
     if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random-item"))) {
         return rabbithole_css::function::valid_calls(tokens).then(|| tokens_to_css(tokens));
+    }
+    // The strict grammars shared with `@supports`.
+    {
+        use rabbithole_style::props::grammar;
+        match grammar::valid(name, tokens) {
+            Some(false) => return None,
+            Some(true) => {
+                if let Some(text) = grammar::serialization(name, tokens, &tokens_to_css) { return Some(text); }
+            }
+            None => {}
+        }
+    }
+    if logical_color(name) && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        // One or two colors, each as the physical longhand writes it.
+        let parts = rabbithole_style::values::components(tokens);
+        // (`-start-color` and `-end-color` are longhands: one color.)
+        if parts.len() > if name.ends_with("-start-color") || name.ends_with("-end-color") { 1 } else { 2 } { return None; }
+        let colors: Option<Vec<String>> = parts.iter().map(|c| specified_color("border-top-color", c)).collect();
+        return colors.filter(|c| !c.is_empty()).map(|c| c.join(" "));
+    }
+    if name == "box-shadow-color" && !rabbithole_style::specified_math::pending_substitution(tokens) {
+        let parts = rabbithole_style::values::components(tokens);
+        let colors: Option<Vec<String>> = rabbithole_style::values::split_commas(&parts).iter().map(|item| {
+            let [c] = item.as_slice() else { return None };
+            specified_color("color", c)
+        }).collect();
+        return colors.map(|c| c.join(", "));
     }
     if matches!(name, "overlay" | "table-layout" | "border-collapse" | "border-spacing" | "caption-side" | "empty-cells")
         && rabbithole_style::cascade::supports_declaration(name, tokens) == Some(false) { return None; }
@@ -2543,6 +2597,12 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             if name == "position-try-fallbacks" { use rabbithole_style::props::anchor::TryOption; return TryOption::parse_list(&parts).map(|v| TryOption::list_css(&v,false)); }
             if name == "position-area" { return rabbithole_style::props::anchor::PositionArea::parse(&parts).map(|a| a.to_css(false)); }
             return rabbithole_style::props::flex::specified_alignment(name, &parts);
+        }
+    }
+    if name.ends_with("-width") && (name.starts_with("border-block") || name.starts_with("border-inline")) {
+        let parts = rabbithole_style::values::components(tokens);
+        if parts.len() <= 2 && !parts.is_empty() && parts.iter().all(|c| matches!(c, [Token::Number(n, _)] if *n == 0.0)) {
+            return Some(vec!["0px"; parts.len()].join(" "));
         }
     }
     if let Some((physical, count)) = logical_validation(name) {
@@ -4380,6 +4440,8 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         .to_string(),
         "box-sizing" => if s.box_sizing == rabbithole_style::BoxSizing::BorderBox { "border-box".into() } else { "content-box".into() },
         "float" => match s.float {
+            rabbithole_style::Float::Left if s.float_logical => "inline-start",
+            rabbithole_style::Float::Right if s.float_logical => "inline-end",
             rabbithole_style::Float::None => "none",
             rabbithole_style::Float::Left => "left",
             rabbithole_style::Float::Right => "right",
@@ -4784,6 +4846,15 @@ fn animation_name_css(name: &str) -> String {
     out
 }
 
+/// A keyframes name in a computed value (`none` is the keyword).
+fn computed_animation_name(name: &str) -> String {
+    match name.strip_prefix('"') {
+        Some(string) => format!("\"{string}\""),
+        None if name == "none" => name.to_string(),
+        None => animation_name_css(name),
+    }
+}
+
 /// Computed `transition-*` / `animation-*` longhands for `getComputedStyle`.
 fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
     // (Entries without a property or name are what longer lists of the other
@@ -4799,8 +4870,12 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
         "transition-delay" => list(s.transitions.iter().map(|t| secs(t.delay)).collect(), "0s"),
         "transition-timing-function" => list(s.transitions.iter().map(|t| t.timing.clone()).collect(), "ease"),
         "animation-composition" => list(s.animation_composition.as_deref().unwrap_or_default().iter().map(|op| op.css().to_string()).collect(), "replace"),
-        "animation-name" => list(s.animations.iter().filter(|a| !a.name.is_empty()).map(|a| animation_name_css(&a.name)).collect(), "none"),
-        "animation-duration" => list(timed.iter().map(|a| secs(a.duration)).collect(), "0s"),
+        "animation-name" => list(s.animations.iter().filter(|a| !a.name.is_empty()).map(|a| computed_animation_name(&a.name)).collect(), "none"),
+        // (`auto` resolves to 0s only on the document timeline alone.)
+        "animation-duration" => {
+            let time_based = s.timeline_props().animation_timeline == [rabbithole_style::props::timeline::TimelineSpec::Auto];
+            list(timed.iter().map(|a| if a.duration_auto && !time_based { "auto".into() } else { secs(a.duration) }).collect(), "0s")
+        }
         "animation-delay" => list(timed.iter().map(|a| secs(a.delay)).collect(), "0s"),
         "animation-timing-function" => list(timed.iter().map(|a| a.timing.clone()).collect(), "ease"),
         "animation-iteration-count" => list(timed.iter().map(|a| a.iterations.map(|n| format!("{n}")).unwrap_or_else(|| "infinite".into())).collect(), "1"),
@@ -4826,7 +4901,22 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
             if a.direction != "normal" { parts.push(a.direction.clone()); }
             if a.fill_mode != "none" { parts.push(a.fill_mode.clone()); }
             if a.paused { parts.push("paused".into()); }
-            if (!a.name.is_empty() && a.name != "none") || parts.is_empty() { parts.push(if a.name.is_empty() { "none".to_string() } else { a.name.clone() }); }
+            if (!a.name.is_empty() && a.name != "none") || parts.is_empty() {
+                let name = if a.name.is_empty() { "none".to_string() } else { computed_animation_name(&a.name) };
+                // A name that reads as a keyword of a part left out needs
+                // that part written, or it would be taken for it.
+                let slot = rabbithole_style::props::misc::animation_keyword_slot(&rabbithole_css::Tokenizer::tokenize(&name)).filter(|_| name != "none");
+                let left_out = match slot {
+                    Some(1) if a.timing == "ease" => Some("ease"),
+                    Some(3) if a.iterations == Some(1.0) => Some("1"),
+                    Some(4) if a.direction == "normal" => Some("normal"),
+                    Some(5) if a.fill_mode == "none" => Some("none"),
+                    Some(6) if !a.paused => Some("running"),
+                    _ => None,
+                };
+                parts.extend(left_out.map(str::to_string));
+                parts.push(name);
+            }
             parts.join(" ")
         }).collect(), "none") },
         _ => return None,
