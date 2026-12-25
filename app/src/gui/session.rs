@@ -990,7 +990,8 @@ mod process_tests {
                             "/loop" => to("/loop"),
                             "/cut" => return,
                             // A document that never gets anywhere.
-                            "/stuck" => {
+                            "/stuck" | "/late-stuck" => {
+                                if path == "/late-stuck" { std::thread::sleep(Duration::from_millis(2500)); }
                                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 99\r\n\r\n");
                                 std::thread::sleep(Duration::from_secs(20));
                                 return;
@@ -1128,6 +1129,44 @@ mod process_tests {
                 assert!(s.app.tab().unwrap().leaving.is_none());
                 s.finish();
             }
+        }
+
+        /// Nor is it kept for the next page while the app is hidden, whether
+        /// the app is hidden after the next document has come or before.
+        #[test]
+        fn hiding_the_app_does_not_keep_the_picture_of_the_last_page_for_the_next() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, seen) = serve();
+            // As `enter_background`: a page out of view does not paint.
+            let hide = |s: &mut Session| {
+                s.app.tab().unwrap().send(ToContent::SetActive(false));
+                s.app.release_for_background();
+                s.app.apply_trim(20);
+            };
+            let bytes = |s: &Session| s.app.tab().unwrap().frame.as_ref().map_or(0, |f| f.pixel_bytes());
+
+            let mut s = begin(port);
+            s.command(&format!("eval location.href = 'http://localhost:{port}/stuck'")).unwrap();
+            assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().leaving.is_some()));
+            assert!(bytes(&s) > 0, "no picture on the way");
+            hide(&mut s);
+            assert!(!s.app.tab().unwrap().kept && bytes(&s) == 0, "hidden after the document came: kept");
+            s.finish();
+
+            let mut s = begin(port);
+            s.command(&format!("eval location.href = 'http://localhost:{port}/late-stuck'")).unwrap();
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/late-stuck") == 1));
+            // (What the page still had to paint comes before the app is hidden.)
+            s.pump(Duration::from_millis(500));
+            hide(&mut s);
+            assert!(s.app.tab().unwrap().kept && bytes(&s) > 0, "its own page is on show: kept");
+            assert!(s.pump_until(Duration::from_secs(20), |s| {
+                let tab = s.app.tab().unwrap();
+                assert!(tab.leaving.is_some() || tab.kept, "the page painted again: the case is not tested");
+                tab.leaving.is_some()
+            }));
+            assert!(!s.app.tab().unwrap().kept && bytes(&s) == 0, "hidden before the document came: the picture is back");
+            s.finish();
         }
 
         #[test]

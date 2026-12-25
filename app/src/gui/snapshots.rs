@@ -661,6 +661,102 @@ fn hiding_the_app_keeps_background_tabs_and_only_pressure_discards_them() {
     assert!(app.tabs[active].discarded);
 }
 
+/// The page paints anew when the app comes back, but its thread can be busy
+/// then: until it has, the window shows what it showed before.
+#[test]
+fn the_page_in_front_keeps_its_picture_while_the_app_is_hidden() {
+    use crate::gui::content::FromContent;
+    let _guard = lock();
+    let mut app = headless_app("keep-picture");
+    let idx = app.new_tab(Some("data:text/html,x"), false);
+    app.active = idx;
+    let area = app.chrome().page_area();
+    let (aw, ah) = (area.w as u32, area.h as u32);
+    // A page of rows of many colors, painted far beyond the window, scrolled.
+    let page = |seed: u32| {
+        let mut c = Canvas::new(aw, ah * 3);
+        for (i, px) in c.data.iter_mut().enumerate() { *px = 0xff00_0000 | (i as u32 / aw + seed) * 7919 % 0xff_ffff; }
+        frame_from(&mut c, ah as f32 * 3.0)
+    };
+    // What the window shows, without the bars around the page (the loading line moves with time).
+    let show = |app: &mut App| {
+        app.paint(1200, 800);
+        app.canvas.data.chunks(1200).skip(area.y as usize).take(ah as usize).flatten().copied().collect::<Vec<u32>>()
+    };
+    let same = |a: &[u32], b: &[u32], what: &str| {
+        let bad: Vec<(usize, usize)> = a.iter().zip(b).enumerate().filter(|(_, (p, q))| p != q).map(|(i, _)| (i % 1200, i / 1200)).collect();
+        assert!(a.len() == b.len() && bad.is_empty(), "{what}: {} of {} pixels differ, from {:?} to {:?}", bad.len(), a.len(), bad.first(), bad.last());
+    };
+    let bytes = |app: &App| app.tabs[idx].frame.as_ref().unwrap().pixel_bytes();
+    let hide = |app: &mut App| { app.release_for_background(); app.apply_trim(20); };
+    app.tabs[idx].scroll = (0.0, 333.0);
+    app.tabs[idx].frame = Some(page(1));
+    let before = show(&mut app);
+    let empty = { let f = app.tabs[idx].frame.take(); app.tabs[idx].frame = Some(crate::gui::content::Frame { canvas: Arc::new(crate::gui::content::Pixels::none()), ..f.unwrap() }); show(&mut app) };
+    assert_ne!(before, empty);
+
+    // Hidden and back, twice, before the page has painted.
+    app.tabs[idx].frame = Some(page(1));
+    hide(&mut app);
+    assert_eq!(bytes(&app), (aw * ah * 4) as usize, "only the visible part is kept");
+    same(&show(&mut app), &before, "the page as it was");
+    hide(&mut app);
+    same(&show(&mut app), &before, "hidden again");
+    // The page has painted: its own picture shows, and that is kept next.
+    let (id, epoch) = (app.tabs[idx].id, app.tabs[idx].content.as_ref().unwrap().epoch);
+    app.on_content(None, id, epoch, FromContent::Frame(page(5)));
+    let newer = show(&mut app);
+    assert_ne!(newer, before);
+    hide(&mut app);
+    same(&show(&mut app), &newer, "the newer picture");
+
+    // The system asks for memory: nothing is kept.
+    app.apply_trim(40);
+    assert_eq!(bytes(&app), 0);
+    same(&show(&mut app), &empty, "nothing kept");
+    // Never in a window or at a zoom it was not painted for, nor for a page that has gone.
+    let mut kept = |app: &mut App| { app.tabs[idx].frame = Some(page(1)); app.tabs[idx].kept = false; hide(app); assert!(app.tabs[idx].kept); };
+    kept(&mut app);
+    app.settings.show_bookmarks_bar = !app.settings.show_bookmarks_bar;
+    show(&mut app);
+    assert_eq!(bytes(&app), 0, "another size");
+    app.settings.show_bookmarks_bar = !app.settings.show_bookmarks_bar;
+    kept(&mut app);
+    app.tabs[idx].zoom = 1.5;
+    show(&mut app);
+    assert_eq!(bytes(&app), 0, "another zoom");
+    app.tabs[idx].zoom = 1.0;
+    kept(&mut app);
+    let epoch = app.tabs[idx].content.as_ref().unwrap().epoch;
+    app.on_content(None, id, epoch, FromContent::Committed { url: Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
+    assert!(app.tabs[idx].frame.as_ref().is_none_or(|f| f.pixel_bytes() == 0), "another page");
+    // Hidden after the commit, before the new page has painted: the picture on
+    // show is still the old page's and is not kept under the new address.
+    let next = |app: &mut App, n: u32| {
+        let epoch = app.tabs[idx].content.as_ref().unwrap().epoch;
+        app.on_content(None, id, epoch, FromContent::Committed { url: Url::parse(&format!("https://example.test/{n}")).unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
+    };
+    app.on_content(None, id, epoch, FromContent::Frame(page(1)));
+    next(&mut app, 2);
+    hide(&mut app);
+    assert!(!app.tabs[idx].kept && bytes(&app) == 0, "the page before");
+    app.on_content(None, id, epoch, FromContent::Frame(page(2)));
+    hide(&mut app);
+    assert!(app.tabs[idx].kept, "the new page has painted");
+    // Another renderer takes the tab over.
+    app.replace_renderer(idx, None);
+    assert!(!app.tabs[idx].kept && app.tabs[idx].frame.is_none(), "another renderer");
+    app.tabs[idx].frame = Some(page(1));
+    hide(&mut app);
+    assert!(!app.tabs[idx].kept && bytes(&app) == 0, "a picture carried over to another renderer");
+    app.tabs[idx].outlived = false;
+    // A private window keeps none.
+    app.options.private = true;
+    app.tabs[idx].frame = Some(page(1));
+    hide(&mut app);
+    assert_eq!(bytes(&app), 0);
+}
+
 /// Events that come before the time to wake up do not put it off.
 #[test]
 fn a_time_to_wake_up_is_not_put_off_by_the_events_before_it() {

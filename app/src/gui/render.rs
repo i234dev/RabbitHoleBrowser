@@ -282,6 +282,11 @@ impl App {
         self.sync_view(idx);
         let chrome = self.chrome();
         let area = chrome.page_area();
+        // A kept picture is shown only as it was: not in a window of another size (a turned phone) or zoom.
+        let zoomed = self.page_scale();
+        if let Some(tab) = self.tabs.get_mut(idx).filter(|t| t.kept) {
+            if tab.frame.as_ref().is_some_and(|f| f.canvas_size() != (area.w as u32, area.h as u32) || (f.scale - zoomed).abs() >= 1e-3) { tab.drop_kept(); }
+        }
         let st = scrollstats::start();
         let covered = self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| f.covers_area(w, h, area, t.shown_scroll(), self.page_scale()))).unwrap_or(false);
         clear_outside_page(&mut self.canvas, area, pal().chrome_bg, covered || gpu);
