@@ -1639,6 +1639,29 @@ fn absolute_grid_children_self_end_follows_their_own_direction() {
 }
 
 #[test]
+fn an_orthogonal_items_min_content_row_contribution_is_its_min_content_height() {
+    // The row of a 50px grid takes the two 25px inline blocks on two
+    // vertical lines' height, not their max-content 50px sum.
+    let (fx, t) = boxes(
+        "<div id=c><div id=a><span></span> <span></span></div></div>",
+        "#c { display: grid; width: 100px; height: 30px; font-size: 0 } #a { writing-mode: vertical-lr } span { display: inline-block; width: 25px; height: 25px }",
+    );
+    let wrapper = &fx.by_id(&t, "c").children[0];
+    assert_near!(wrapper.rect.h, 30.0);
+}
+
+#[test]
+fn an_orthogonal_item_of_row_lanes_is_as_wide_as_its_lines_in_the_row() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=a><span></span> <span></span></div></div>",
+        "#c { display: grid-lanes; grid-lanes-direction: row; width: 100px; height: 30px; font-size: 0 } #a { writing-mode: vertical-lr } span { display: inline-block; width: 25px; height: 25px }",
+    );
+    let wrapper = &fx.by_id(&t, "c").children[0];
+    assert_near!(wrapper.rect.h, 30.0);
+    assert_near!(wrapper.rect.w, 50.0);
+}
+
+#[test]
 fn auto_repeat_in_a_border_box_counts_percentage_padding_of_the_containing_block() {
     let (fx, t) = boxes(
         "<div id=p><div id=c></div></div>",

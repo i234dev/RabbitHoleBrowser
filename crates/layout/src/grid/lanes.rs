@@ -633,13 +633,14 @@ impl<'a> Layouter<'a> {
             }
             if tl.inherited.is_none()&&subgrid::requests(&b.children[it.idx])==(false,false) {
                 let h=self.lane_item_height(&mut b.children[it.idx],it,w,cbw);
+                let low=self.orthogonal_min_height(&mut b.children[it.idx],it.edges.margin_sum(Axis::Column)).map_or(h,|low|low.min(h));
                 let st=&b.children[it.idx].style;
                 let auto_min=st.height.is_auto()&&st.min_height.is_auto()&&!crate::flex::is_scroll_container(st);
                 let extras=it.edges.pb_v+it.edges.margin_sum(Axis::Column);
                 for s in Self::lane_positions(it,&tl.tracks) {
                     let end=s+it.span.min(tl.tracks.len());
                     // The automatic minimum fits an area of fixed maximum tracks.
-                    let min=match fixed_max_span(&tl.tracks,s as i32,end as i32,gap) {Some(limit) if auto_min=>h.min(limit.max(extras)),_=>h};
+                    let min=match fixed_max_span(&tl.tracks,s as i32,end as i32,gap) {Some(limit) if auto_min=>low.min(limit.max(extras)),_=>low};
                     // An explicit minimum height with an automatic height is
                     // the minimum contribution (Grid2 §6.6).
                     let minimum=match st.min_height {Length::Px(m) if st.height.is_auto()=>{let bb=st.box_sizing==BoxSizing::BorderBox;let m=if bb {(m-it.edges.pb_v).max(0.)} else {m};(m+extras).min(min)},_=>min};
@@ -871,6 +872,7 @@ impl<'a> Layouter<'a> {
             } else {
                 subgrid::item_block_basis(&tl, s, s + it.span, row_gap, ah)
             };
+            let subgridded=columns||rows;
             let columns=columns.then_some(subgrid::AxisInheritance::Stacking);
             let rows=rows.then(||subgrid::section(&tl,&row_pos,s,s+it.span,row_gap,it.fixed.is_some()));
             let (y, outer_width) = self.with_subgrid(child,columns,rows,cbw,|this,child| {
@@ -887,7 +889,12 @@ impl<'a> Layouter<'a> {
                     this.layout_replaced_sized(child, &lcb, w, Some(h), gi.edges.pb_h, gi.edges.pb_v);
                 } else {
                     this.forced_content_height = if stretch {Some((ah-gi.edges.pb_v-gi.edges.margin_sum(Axis::Column)).max(0.))} else {None};
-                    this.layout_block(child,&lcb,0.,&mut bfc,WidthMode::Fixed(widths[i]));
+                    // The width of an orthogonal item is its block size: it
+                    // follows from the height of its rows.
+                    let orthogonal=!subgridded&&child.wm_wrapper&&child.wm_kind!=crate::tree::WmKind::Flip&&child.style.width.is_auto()
+                        &&child.children.first().is_some_and(|inner|inner.kind!=BoxKind::Image);
+                    let mode=if orthogonal {WidthMode::ShrinkToFit} else {WidthMode::Fixed(widths[i])};
+                    this.layout_block(child,&lcb,0.,&mut bfc,mode);
                     this.forced_content_height = None;
                 }
                 let free=ah-(child.rect.h+margin.top+margin.bottom);
