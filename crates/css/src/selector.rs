@@ -2950,7 +2950,8 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
                 _ => false,
             },
             Pseudo::Open => matches!(el.tag.as_str(), "details" | "dialog") && el.attr("open").is_some(),
-            Pseudo::Modal => doc.is_modal(node),
+            // (A fullscreen element matches too: HTML §4.16.3.)
+            Pseudo::Modal => doc.is_modal(node) || doc.is_fullscreen(node),
             Pseudo::PopoverOpen => doc.popover_open(node),
             Pseudo::Fullscreen => doc.is_fullscreen(node),
             Pseudo::NeverState => false,
