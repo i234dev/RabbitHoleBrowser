@@ -77,6 +77,8 @@ pub struct ViewSize {
     /// The whole display in device pixels, when the embedder knows it
     /// (`screen.width`, `device-width`); `None` = the page area stands for it.
     pub screen: Option<(u32, u32)>,
+    /// Pages say with their viewport meta how they are zoomed (phones).
+    pub viewport_meta: bool,
 }
 
 impl ViewSize {
@@ -84,7 +86,7 @@ impl ViewSize {
     pub fn new(width: u32, height: u32, scale: f32) -> ViewSize {
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let (width, height) = (width.max(1), height.max(1));
-        ViewSize { viewport: Viewport { width: (width as f32 / scale).max(1.0), height: (height as f32 / scale).max(1.0) }, device_scale: scale, scale, width, height, screen: None }
+        ViewSize { viewport: Viewport { width: (width as f32 / scale).max(1.0), height: (height as f32 / scale).max(1.0) }, device_scale: scale, scale, width, height, screen: None, viewport_meta: false }
     }
 
     /// The same view on a display of `width × height` device pixels.

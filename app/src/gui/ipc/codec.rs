@@ -161,14 +161,14 @@ impl Decode for Viewport {
 }
 
 impl Encode for ViewSize {
-    fn encode(&self, w: &mut Writer) { self.viewport.encode(w); self.device_scale.encode(w); self.scale.encode(w); self.width.encode(w); self.height.encode(w); let (sw, sh) = self.screen.unwrap_or((0, 0)); sw.encode(w); sh.encode(w); }
+    fn encode(&self, w: &mut Writer) { self.viewport.encode(w); self.device_scale.encode(w); self.scale.encode(w); self.width.encode(w); self.height.encode(w); let (sw, sh) = self.screen.unwrap_or((0, 0)); sw.encode(w); sh.encode(w); self.viewport_meta.encode(w); }
 }
 impl Decode for ViewSize {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
         let (viewport, device_scale, scale) = (Viewport::decode(r)?, f32::decode(r)?, f32::decode(r)?);
         let (width, height) = (u32::decode(r)?, u32::decode(r)?);
         let (sw, sh) = (u32::decode(r)?, u32::decode(r)?);
-        Ok(ViewSize { viewport, device_scale, scale, width, height, screen: (sw > 0 && sh > 0).then_some((sw, sh)) })
+        Ok(ViewSize { viewport, device_scale, scale, width, height, screen: (sw > 0 && sh > 0).then_some((sw, sh)), viewport_meta: bool::decode(r)? })
     }
 }
 
@@ -1847,7 +1847,7 @@ mod tests {
         r
     }
 
-    fn view() -> ViewSize { ViewSize::new(1200, 800, 2.0).with_screen(1440, 900) }
+    fn view() -> ViewSize { ViewSize { viewport_meta: true, ..ViewSize::new(1200, 800, 2.0).with_screen(1440, 900) } }
     fn mods() -> Modifiers { Modifiers { ctrl: true, shift: false, alt: true, meta: false } }
 
     fn settings() -> ContentSettings {

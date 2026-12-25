@@ -638,6 +638,7 @@ fn a_second_finger_leaves_the_tap_of_the_next_touch_alone() {
 #[test]
 fn viewport_meta_limits_the_pinch_zoom() {
     let mut e = engine();
+    e.viewport_meta = true;
     let mut p = load(&mut e, "");
     assert_eq!(e.pinch_zoom_limits(&p).max, 5.0);
     eval(&e, &mut p, "window.m = document.head.appendChild(document.createElement('meta')); m.name = 'Viewport'");
@@ -684,6 +685,11 @@ fn viewport_meta_limits_the_pinch_zoom() {
 #[test]
 fn a_page_opens_at_its_initial_scale_within_its_limits() {
     let mut e = engine();
+    // A desktop does not ask it.
+    let p = load(&mut e, "<meta name=viewport content='width=device-width,minimum-scale=2'><p>x");
+    assert_eq!(e.pinch_zoom_limits(&p), Default::default());
+    assert_eq!(eval(&e, &mut { p }, "innerWidth"), "800");
+    e.viewport_meta = true;
     for (content, min, max, initial) in [
         ("width=device-width", 1.0, 5.0, 1.0),
         ("width=device-width,initial-scale=2", 1.0, 5.0, 2.0),
@@ -704,6 +710,21 @@ fn a_page_opens_at_its_initial_scale_within_its_limits() {
     for (content, for_phones) in [("", false), ("width=device-width", true), ("width=device-width,initial-scale=1", true), ("width=device-width,initial-scale=0.5", false), ("initial-scale=1", true), ("width=600", false), ("user-scalable=yes", false)] {
         let p = load(&mut e, &format!("<meta name=viewport content='{content}'><p>x"));
         assert_eq!(e.pinch_zoom_limits(&p).for_phones, for_phones, "{content}");
+    }
+}
+
+/// Chrome's numbers for a phone's screen of 360x640.
+#[test]
+fn inner_width_is_that_of_the_page_zoomed_out() {
+    let mut e = engine();
+    let ask = "[innerWidth, innerHeight, document.documentElement.clientWidth, matchMedia('(width: 800px)').matches].join()";
+    for (content, zoom, inner) in [("minimum-scale=2", 2.0, "400,300,800,true"), ("initial-scale=2,user-scalable=no", 2.0, "400,300,800,true"), ("initial-scale=2", 2.0, "800,600,800,true"), ("minimum-scale=0.5", 1.0, "800,600,800,true")] {
+        e.viewport_meta = true;
+        let mut p = load(&mut e, &format!("<meta name=viewport content='width=device-width,{content}'><p>x"));
+        e.set_visual_viewport(&mut p, zoom, 0.0, 0.0);
+        assert_eq!(eval(&e, &mut p, ask), inner, "{content}");
+        e.set_visual_viewport(&mut p, 4.0, 0.0, 0.0);
+        assert_eq!(eval(&e, &mut p, ask), inner, "{content}, zoomed in");
     }
 }
 

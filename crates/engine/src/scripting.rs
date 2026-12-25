@@ -1865,6 +1865,10 @@ impl HostEnv for EngineEnv<'_> {
         self.sync_frame_viewport();
         (self.page.viewport.width, self.page.viewport.height)
     }
+    fn inner_size(&mut self) -> (f32, f32) {
+        let size = self.fresh_viewport();
+        self.engine.inner_size(self.page, size)
+    }
     fn visual_viewport(&self) -> (f32, f32, f32) {
         self.page.visual.state()
     }

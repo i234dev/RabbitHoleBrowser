@@ -74,7 +74,11 @@ impl Engine {
     /// The pinch zoom the document allows and opens with. Only the top
     /// document's `<meta name="viewport">` matters, not its frames'. Cheap to
     /// call on every turn: the document is read again only after it changed.
+    /// Without [`Engine::viewport_meta`] the document has no say.
     pub fn pinch_zoom_limits(&self, page: &Page) -> ZoomLimits {
+        if !self.viewport_meta {
+            return ZoomLimits::default();
+        }
         let epoch = page.doc.epoch();
         if let Some((_, limits)) = page.visual.limits.get().filter(|&(at, _)| at == epoch) {
             return limits;
@@ -82,6 +86,14 @@ impl Engine {
         let limits = limits(&page.doc);
         page.visual.limits.set(Some((epoch, limits)));
         limits
+    }
+
+    /// `innerWidth` and `innerHeight` of a viewport of this size: what the
+    /// screen shows when the page is zoomed out as far as it goes.
+    pub(crate) fn inner_size(&self, page: &Page, (w, h): (f32, f32)) -> (f32, f32) {
+        let top = self.viewport_meta && self.frames.borrow().parent(page.frame_id).is_none();
+        let min = if top { self.pinch_zoom_limits(page).min } else { 1.0 };
+        (w / min, h / min)
     }
 
     /// The embedder zoomed or panned the visual viewport of the top

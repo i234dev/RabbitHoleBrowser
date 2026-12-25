@@ -139,6 +139,7 @@ mod tests {
             }
         });
         let mut s = Session::new(None, false).unwrap();
+        s.app.viewport_meta = true; // (As on a phone.)
         s.command(&format!("open http://127.0.0.1:{port}/")).unwrap();
         s.command("wait-load").unwrap();
         assert_eq!(ask(&mut s, "document.title"), "zoom");

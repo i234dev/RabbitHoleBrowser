@@ -983,12 +983,12 @@ fn make_screen(realm: &mut Realm) -> ObjectId {
 
 fn win_inner_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     window_receiver(realm, &this)?;
-    Ok(Value::Number(inner_size(with_env(|env| env.fresh_viewport().0))))
+    Ok(Value::Number(inner_size(with_env(|env| env.inner_size().0))))
 }
 
 fn win_inner_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     window_receiver(realm, &this)?;
-    Ok(Value::Number(inner_size(with_env(|env| env.fresh_viewport().1))))
+    Ok(Value::Number(inner_size(with_env(|env| env.inner_size().1))))
 }
 
 fn win_device_pixel_ratio(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

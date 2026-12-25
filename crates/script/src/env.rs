@@ -314,6 +314,10 @@ pub trait HostEnv {
     fn screen_size(&self) -> Option<(f32, f32)> {
         None
     }
+    /// `innerWidth` and `innerHeight`, not rounded.
+    fn inner_size(&mut self) -> (f32, f32) {
+        self.fresh_viewport()
+    }
     /// The visual viewport of a pinch zoom: its scale and its offset inside
     /// the layout viewport. Only the top document's ever differs from this.
     fn visual_viewport(&self) -> (f32, f32, f32) {

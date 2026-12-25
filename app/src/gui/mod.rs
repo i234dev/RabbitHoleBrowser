@@ -336,6 +336,8 @@ pub struct App {
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     pub(crate) sink: Sink,
     pub(crate) canvas: Canvas,
+    /// Pages say with a viewport meta how they are zoomed: on phones.
+    pub(crate) viewport_meta: bool,
     /// The unmagnified picture of a zoomed page the CPU shows; empty otherwise.
     pub(crate) zoom_picture: Canvas,
     /// What pages answered to the touch events of a scripted session.
@@ -591,6 +593,7 @@ impl App {
             surface: None,
             sink,
             canvas: Canvas::new(1, 1),
+            viewport_meta: cfg!(target_os = "android"),
             zoom_picture: Canvas::new(0, 0),
             #[cfg(not(target_os = "android"))]
             touch_answers: Vec::new(),
@@ -802,10 +805,11 @@ impl App {
         let area = self.chrome().page_area();
         let zoom = self.tabs.get(idx).map(|t| t.zoom).unwrap_or(1.0);
         let view = ViewSize::new(area.w.max(1.0) as u32, area.h.max(1.0) as u32, self.ui_scale() * zoom);
-        match self.screen_pixels() {
+        let view = match self.screen_pixels() {
             Some((w, h)) => view.with_screen(w, h),
             None => view,
-        }
+        };
+        ViewSize { viewport_meta: self.viewport_meta, ..view }
     }
 
     /// The whole display in device pixels: the full Android window
