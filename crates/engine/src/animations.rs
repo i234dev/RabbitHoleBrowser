@@ -3513,6 +3513,16 @@ struct Animation {
     vars: Option<Box<VarDeps>>,
 }
 
+/// The cascade of an element with the animated values of its custom
+/// properties. Those of unregistered ones stay the same for most frames.
+#[derive(Debug)]
+struct Sampled {
+    base: Rc<ComputedStyle>,
+    values: Vec<rabbithole_css::Declaration>,
+    style: Rc<ComputedStyle>,
+    vars: rabbithole_style::ElementVars,
+}
+
 /// The custom properties some keyframes were resolved with.
 #[derive(Debug, Clone)]
 struct VarDeps {
@@ -3756,8 +3766,8 @@ pub struct AnimationState {
     /// Only properties already registered at the previous style change
     /// can transition between typed values. The registry is shared.
     registrations: Option<rabbithole_style::registered::Registry>,
-    /// Targets with registered values installed in the style engine.
-    sampled: std::collections::HashSet<NodeId>,
+    /// Targets with animated custom properties installed in the style engine.
+    sampled: HashMap<NodeId, Sampled>,
     events: Vec<QueuedEvent>,
     /// Engine time (ms) of the next frame needed.
     next_due: Option<f64>,
@@ -4762,6 +4772,18 @@ impl Engine {
         changed
     }
 
+    /// The effects of `node` over its cascade with the animated custom
+    /// properties. Those already won it: their temporary important priority
+    /// prevents a second addition of a composite keyframe value.
+    fn sampled_overlay(&self, page: &mut Page, node: NodeId, sampled: &Rc<ComputedStyle>, now: f64) -> ComputedStyle {
+        self.refresh_css_frames(page, node, sampled);
+        let mut style = self.css_animation_style(page, node, sampled, now);
+        if page.anim.script_nodes.contains(&node) {
+            self.apply_script_effects(page, node, sampled, &mut style, None);
+        }
+        style
+    }
+
     fn apply_node_overlay(&self, page: &mut Page, node: NodeId, now: f64, pending: &mut Vec<NodeId>) -> bool {
         let Some(base) = page.anim.base.get(&node).cloned() else { return false };
         self.refresh_css_frames(page, node, &base);
@@ -4771,10 +4793,14 @@ impl Engine {
         }
         // (Animated custom properties are not sampled on pseudo-elements.)
         let samples = if is_pseudo(node) { Vec::new() } else { style.sampled_declarations(&base) };
-        let restore = samples.is_empty() && page.anim.sampled.remove(&node);
+        let restore = samples.is_empty() && page.anim.sampled.remove(&node).is_some();
         let mut recascaded = false;
-        if !samples.is_empty() || restore {
-            if !restore { page.anim.sampled.insert(node); }
+        let kept = page.anim.sampled.get(&node).filter(|s| Rc::ptr_eq(&s.base, &base) && s.values == samples && vars_of(page, node).as_ref() == Some(&s.vars)).map(|s| s.style.clone());
+        if let Some(sampled) = kept {
+            // Nothing recomputed the element since and the values are the same.
+            style = self.sampled_overlay(page, node, &sampled, now);
+        } else if !samples.is_empty() || restore {
+            let values = samples.clone();
             let _units = rabbithole_style::values::scope_unit_fonts_shared(&page.fonts, rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
             let base_url = page.base_url.to_string();
             let opts = rabbithole_style::StyleOptions {
@@ -4798,15 +4824,9 @@ impl Engine {
                     }
                 }
                 if !restore {
-                    if let Some(sampled) = page.styles.get(node).cloned() {
-                        // Custom properties already won their cascade.
-                        // Their temporary important priority prevents a
-                        // second addition of a composite keyframe value.
-                        self.refresh_css_frames(page, node, &sampled);
-                        style = self.css_animation_style(page, node, &sampled, now);
-                        if page.anim.script_nodes.contains(&node) {
-                            self.apply_script_effects(page, node, &sampled, &mut style, None);
-                        }
+                    if let Some((sampled, vars)) = page.styles.get(node).cloned().zip(vars_of(page, node)) {
+                        style = self.sampled_overlay(page, node, &sampled, now);
+                        page.anim.sampled.insert(node, Sampled { base, values, style: sampled, vars });
                     }
                 }
             }
@@ -5043,7 +5063,7 @@ impl Engine {
         let now = now_ms(self);
         for n in all {
             if !page.anim.has_effects(n) {
-                if page.anim.sampled.contains(&n) {
+                if page.anim.sampled.contains_key(&n) {
                     self.apply_overlay(page, n, now);
                 }
                 if let Some(base) = page.anim.base.remove(&n) {
@@ -5098,9 +5118,10 @@ impl Engine {
             for f in e.frames.iter() {
                 for (name, _) in &f.decls {
                     if name.starts_with("--") {
-                        if let Some(reg) = page.incr.style_engine().and_then(|s| s.registrations().get(name)) {
-                            out.push(custom::key(name, reg));
-                        }
+                        out.push(match page.incr.style_engine().and_then(|s| s.registrations().get(name)) {
+                            Some(reg) => custom::key(name, reg),
+                            None => custom::unregistered(name),
+                        });
                     } else {
                         props_declared(name, &mut out);
                     }
@@ -5160,6 +5181,8 @@ impl Engine {
             let mut values: Vec<(String, String)> = block.iter().map(|p| (p.name().to_string(), rabbithole_script::computed_style_value(&styled, p.name()))).collect();
             let mut custom_values = Vec::new();
             custom::append_frames(page, &styled, &parent, &decls, root_fs, viewport, &mut custom_values);
+            // (Like Chrome, only the registered ones are listed.)
+            custom_values.retain(|(prop, _)| custom::is_registered(prop));
             for (prop, v) in custom_values {
                 if let Val::Custom(value) = v {
                     values.push((prop.name().to_owned(), custom::serialize(&value)));
@@ -5177,7 +5200,7 @@ impl Engine {
         }
         let base_values = animated.iter().map(|p| {
             let value = match p {
-                Prop::Custom(key) => custom::underlying_css(&base, key),
+                Prop::Custom(key) => custom::underlying_css(page, key_node(a.node), &base, key),
                 _ => rabbithole_script::computed_style_value(&base, p.name()),
             };
             (p.name().to_owned(), value)
@@ -5514,7 +5537,7 @@ impl Engine {
             let previous = style_of(page, *n).cloned();
             if !page.anim.has_effects(*n) {
                 // Last effect ended: back to the base style.
-                if page.anim.sampled.contains(n) {
+                if page.anim.sampled.contains_key(n) {
                     self.apply_overlay(page, *n, now);
                 }
                 if let Some(base) = page.anim.base.remove(n) {
