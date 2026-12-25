@@ -343,7 +343,7 @@ impl Page {
             }
         }
         match self.layout.moved_at_paint(&self.doc, node) {
-            Some(moved) => moved || self.layout.near_scrollports(&self.doc, node, area, margin),
+            Some(moved) => moved || self.layout.near_scrollports(&self.doc, node, area, margin, self.page_scroll),
             // No box: not rendered, unless the layout does not know it yet.
             None => self.script.dom_dirty || !self.incr.layout_current(),
         }
