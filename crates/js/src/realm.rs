@@ -642,6 +642,12 @@ fn waited_time() -> std::time::Duration {
 /// It does not count in full because a slow frame is not an endless one: on a
 /// hot phone a page that loads or draws a large scene comes near its budget
 /// with half of that time counted, and would be stopped with all of it.
+///
+/// Measured on a phone of 2017 with eight cores: an endless loop of large
+/// vertex draws is stopped after 27 s and 120 s of CPU time (all threads), on
+/// the same phone hot and busy with other work after 54 s and 142 s. Without
+/// this share it ran for 121 s and used 493 s. When vertices were shaded by the
+/// task's own thread alone it was 35 s and 36 s.
 const HELPED_PER_COUNTED: u32 = 4;
 
 static HELPED_CLOCK: std::sync::OnceLock<fn() -> std::time::Duration> = std::sync::OnceLock::new();
