@@ -237,7 +237,7 @@ pub fn run_bounds(items: &[DisplayItem], scroll: (f32, f32)) -> Option<Rect> {
         return None;
     }
     let mut out = Vec::new();
-    if !range_damage_in(items, 0, items.len(), scroll, &mut out, false) {
+    if !range_damage_in(items, 0, items.len(), scroll, &mut out, &mut Walk::new(State::default())) {
         return None;
     }
     Some(out.into_iter().reduce(|a, b| a.union(&b)).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0)))
@@ -245,15 +245,42 @@ pub fn run_bounds(items: &[DisplayItem], scroll: (f32, f32)) -> Option<Rect> {
 
 /// Bounds of `items[from..to]` given the state before `from`.
 fn range_damage(items: &[DisplayItem], from: usize, to: usize, scroll: (f32, f32), out: &mut Vec<Rect>) -> bool {
-    range_damage_in(items, from, to, scroll, out, true)
+    range_damage_in(items, from, to, scroll, out, &mut Walk::new(State::clipped(scroll)))
 }
 
-/// [`range_damage`]; `clip`: cut the bounds to the clips around them.
-fn range_damage_in(items: &[DisplayItem], from: usize, to: usize, scroll: (f32, f32), out: &mut Vec<Rect>, clip: bool) -> bool {
-    let mut st = if clip { State::clipped(scroll) } else { State::default() };
-    for it in &items[..from] {
-        st.step(it);
+/// The state before the item `at` of a list. Ranges asked for in list order
+/// go on from the end of the one before instead of from the first item: a
+/// change in every row of a long list walks the list once.
+struct Walk {
+    start: State,
+    st: State,
+    at: usize,
+}
+
+impl Walk {
+    fn new(start: State) -> Walk {
+        Walk { st: start.clone(), start, at: 0 }
     }
+
+    fn go(&mut self, items: &[DisplayItem], to: usize) {
+        if to < self.at {
+            self.st = self.start.clone();
+            self.at = 0;
+        }
+        for it in &items[self.at..to] {
+            self.st.step(it);
+        }
+        self.at = to;
+    }
+}
+
+/// [`range_damage`] with the state kept by `walk`, which says whether the
+/// bounds are cut to the clips around them. `walk` ends at `to` when the
+/// bounds are known.
+fn range_damage_in(items: &[DisplayItem], from: usize, to: usize, scroll: (f32, f32), out: &mut Vec<Rect>, walk: &mut Walk) -> bool {
+    let clip = walk.start.clip_scroll.is_some();
+    walk.go(items, from);
+    let st = &mut walk.st;
     // A changed item inside a layer changes the composite of the layer.
     for i in 0..st.layers.len() {
         match st.layer_device(i, scroll) {
@@ -309,6 +336,7 @@ fn range_damage_in(items: &[DisplayItem], from: usize, to: usize, scroll: (f32, 
             }
         }
     }
+    walk.at = to;
     true
 }
 
@@ -543,9 +571,9 @@ fn changed_rects(a: &[DisplayItem], b: &[DisplayItem], scroll: (f32, f32), equal
     }
     let margin = |v: Vec<Rect>| -> Vec<Rect> { v.into_iter().filter(|r| !r.is_empty()).map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)).collect() };
     // Lists of one length are compared item by item first. Lining them up
-    // (`changed_runs`) tries many places for each change, which costs more
-    // than painting when most rows of a long list change, and it is only
-    // needed when their scopes do not match.
+    // (`changed_runs`) tries many places for each change, is only needed when
+    // their scopes do not match, and leaves out of the lined-up parts what
+    // lies between two changes, a layer that fades there included.
     if a.len() == b.len() {
         let all = [(0, 0, a.len())];
         if pre == a.len() {
@@ -583,9 +611,10 @@ fn changed_rects(a: &[DisplayItem], b: &[DisplayItem], scroll: (f32, f32), equal
     // separate runs: one run from the first to the last would cover the
     // page in between. Each run that opens or closes a scope outside it
     // grows to the whole enclosing scope.
+    let (mut walk_a, mut walk_b) = (Walk::new(State::clipped(scroll)), Walk::new(State::clipped(scroll)));
     for (af, at, bf, bt) in runs {
         let (Some((af, at)), Some((bf, bt))) = (balanced(a, af, at), balanced(b, bf, bt)) else { return None };
-        if !range_damage(a, af, at, scroll, &mut out) || !range_damage(b, bf, bt, scroll, &mut out) {
+        if !range_damage_in(a, af, at, scroll, &mut out, &mut walk_a) || !range_damage_in(b, bf, bt, scroll, &mut out, &mut walk_b) {
             return None;
         }
     }
@@ -1487,6 +1516,41 @@ mod row_tests {
         }).unwrap();
         assert!(!rects.is_empty() && rects.iter().all(|r| r.right() <= 102.0), "{rects:?}");
         assert!(looks.get() <= 4 * a.len(), "{} comparisons for {} items", looks.get(), a.len());
+    }
+
+    /// Every row gets one item more, inside clips, moved boxes and layers: the
+    /// places found on one walk of the lists are those found from the start.
+    #[test]
+    fn a_new_item_in_every_row_is_found_on_one_walk() {
+        let list = |more: bool| {
+            let mut l = Vec::new();
+            for i in 0..60 {
+                let y = i as f32 * 60.0;
+                l.push(rect(y, 400.0, Color::WHITE));
+                l.push(DisplayItem::PushClip(Rect::new(0.0, y, 300.0 - i as f32, 50.0)));
+                l.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 10.0, 5.0]));
+                if i % 7 == 3 { l.push(DisplayItem::PushLayer(Rect::new(0.0, y, 250.0, 40.0))); }
+                l.push(rect(y, 200.0, Color::WHITE));
+                if more { l.push(rect(y + 20.0, 500.0, Color::BLACK)); }
+                if i % 7 == 3 { l.push(DisplayItem::PopLayer(0.5)); }
+                l.push(DisplayItem::PopTransform);
+                l.push(DisplayItem::PopClip);
+                for k in 0..8 { l.push(rect(y + 50.0 + k as f32, 400.0, Color::WHITE)); }
+            }
+            l
+        };
+        let (a, b) = (list(false), list(true));
+        for scroll in [(0.0, 0.0), (15.0, 900.0)] {
+            let runs = changed_runs(&a, &b, 0, 0, &item_eq);
+            assert!(runs.len() >= 50, "{}", runs.len());
+            let mut out = Vec::new();
+            for (af, at, bf, bt) in runs {
+                let ((af, at), (bf, bt)) = (balanced(&a, af, at).unwrap(), balanced(&b, bf, bt).unwrap());
+                assert!(range_damage(&a, af, at, scroll, &mut out) && range_damage(&b, bf, bt, scroll, &mut out));
+            }
+            let out = out.into_iter().filter(|r| !r.is_empty()).map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)).collect();
+            assert_eq!(items_damage(&a, &b, scroll).unwrap(), merge_rects(out));
+        }
     }
 
     /// A layer fades between two changed items that lie outside it.
