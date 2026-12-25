@@ -335,3 +335,21 @@ fn another_first_legend_disables_the_controls_of_the_former_one() {
         page.doc.append_child(f, l);
     });
 }
+
+/// What moves into the fallback content of a slot in use is not rendered.
+#[test]
+fn a_node_moved_into_unused_fallback_content_loses_its_style() {
+    let (engine, mut page) = load(
+        "<!doctype html><html><body><div id=host><template shadowrootmode=open><slot><b>x</b></slot></template><span id=used>1</span></div><p id=a><i>2</i></p></body></html>",
+    );
+    let (host, used, a) = (page.doc.element_by_id("host").unwrap(), page.doc.element_by_id("used").unwrap(), page.doc.element_by_id("a").unwrap());
+    let root = page.doc.shadow_root(host).unwrap();
+    let slot = page.doc.child_elements(root).next().unwrap();
+    restyled(&engine, &mut page, "into the slot", |page| {
+        page.doc.detach(a);
+        page.doc.append_child(slot, a);
+    });
+    assert!(page.styles.get(a).is_none());
+    restyled(&engine, &mut page, "the slot is free", |page| page.doc.detach(used));
+    assert!(page.styles.get(a).is_some());
+}

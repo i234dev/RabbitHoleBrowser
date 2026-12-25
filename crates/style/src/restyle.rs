@@ -2410,8 +2410,9 @@ impl StyleEngine {
             // walk does not come there.
             for mu in &log.entries {
                 if let Mutation::Children { child, .. } = mu {
+                    let fallback_unused = || doc.parent(*child).is_some_and(|p| doc.is_element(p, "slot") && !doc.assigned_nodes(p).is_empty());
                     if doc.element(*child).is_some() && doc.is_connected(*child) && tree.styles.get(*child).is_some_and(Option::is_some)
-                        && !doc.flat_parent(*child).is_some_and(|p| p == Document::ROOT || tree.styles.get(p).is_some_and(Option::is_some))
+                        && (fallback_unused() || !doc.flat_parent(*child).is_some_and(|p| p == Document::ROOT || tree.styles.get(p).is_some_and(Option::is_some)))
                     {
                         clear_styles(doc, tree, *child);
                     }
