@@ -257,6 +257,38 @@ fn an_endless_loop_after_many_given_back_draws_has_only_its_own_budget() {
     low().check_stopped("for (; n < 100; n++) paint(10); for (;;) {}");
 }
 
+/// `vertices` shades 60,000 vertices with a long shader and paints hardly
+/// a pixel.
+const VERTICES: &str = r#"
+  let steps = '';
+  for (let i = 0; i < 40; i++) steps += 'x = sin(x * ' + (i + 1) + '.5) * 0.5 + 0.5;';
+  const q = gl.createProgram();
+  gl.attachShader(q, compile(gl.VERTEX_SHADER, 'attribute vec2 a;void main(){float x = a.x;' + steps + 'gl_Position=vec4(3.0, x, 0.0, 1.0);gl_PointSize=1.0;}'));
+  gl.attachShader(q, compile(gl.FRAGMENT_SHADER, 'void main(){gl_FragColor=vec4(1.0);}'));
+  gl.linkProgram(q);
+  window.vertices = () => { gl.useProgram(q); gl.disableVertexAttribArray(0); gl.drawArrays(gl.POINTS, 0, 60000); gl.enableVertexAttribArray(0); gl.useProgram(p); };
+"#;
+
+/// A tab's thread would shade the vertices of a draw itself, so their time
+/// counts for the task on whatever thread they are; pixels never did.
+#[test]
+fn vertices_shaded_by_the_workers_count_and_pixels_do_not() {
+    if !measurable() {
+        return;
+    }
+    let mut page = low();
+    run(&mut page.env, &mut page.host, VERTICES);
+    let start = rabbithole_webgl::vertex_time();
+    page.task("paint(10);");
+    assert_eq!(rabbithole_webgl::vertex_time(), start, "pixels");
+    page.task("vertices();");
+    assert!(rabbithole_webgl::vertex_time() > start, "vertices");
+    assert_eq!(page.eval("gl.getError()"), "0");
+    run(&mut page.env, &mut page.host, "setTimeout(() => { for (;;) { vertices(); n++; } }, 0)");
+    page.counted(BUDGET);
+    assert!(page.timed_out(), "{:?}", page.env.errors());
+}
+
 /// An out-of-sight canvas in its fourth and later animation frames, where
 /// draws wait to be rasterised; `body` runs in one of those frames. Returns
 /// the draws it made and how many of them were rasterised.

@@ -634,6 +634,29 @@ fn waited_time() -> std::time::Duration {
     WAITED_CLOCK.get().map_or(std::time::Duration::ZERO, |clock| clock())
 }
 
+/// The part of the CPU time of other threads that counts as the task's own:
+/// one second in this many. It is work that would be the task's own if it were
+/// not shared out (the vertices of a draw); without it an endless loop of such
+/// work does as many times more of it as there are threads before it is stopped.
+///
+/// It does not count in full because a slow frame is not an endless one: on a
+/// hot phone a page that loads or draws a large scene comes near its budget
+/// with half of that time counted, and would be stopped with all of it.
+const HELPED_PER_COUNTED: u32 = 4;
+
+static HELPED_CLOCK: std::sync::OnceLock<fn() -> std::time::Duration> = std::sync::OnceLock::new();
+
+/// Set the clock of the CPU time other threads have spent on work of the
+/// calling thread's scripts that counts. It only goes forward. The first one
+/// set stays.
+pub fn set_helped_clock(clock: fn() -> std::time::Duration) {
+    let _ = HELPED_CLOCK.set(clock);
+}
+
+fn helped_time() -> std::time::Duration {
+    HELPED_CLOCK.get().map_or(std::time::Duration::ZERO, |clock| clock())
+}
+
 /// What a wait counts of `budget` when `limit` of it is all a task may wait.
 fn wait_cost(waited: std::time::Duration, budget: std::time::Duration, limit: std::time::Duration) -> std::time::Duration {
     if waited.is_zero() || limit.is_zero() {
@@ -648,8 +671,19 @@ struct WatchOrigin {
     wall: std::time::Instant,
     cpu: std::time::Duration,
     waited: std::time::Duration,
+    helped: std::time::Duration,
     /// The time until the deadline.
     budget: std::time::Duration,
+}
+
+impl WatchOrigin {
+    /// What a task has used of its budget when the clocks stand at `cpu`,
+    /// `waited` and `helped`.
+    fn used(&self, cpu: std::time::Duration, waited: std::time::Duration, helped: std::time::Duration, wait_limit: std::time::Duration) -> std::time::Duration {
+        cpu.saturating_sub(self.cpu)
+            + wait_cost(waited.saturating_sub(self.waited), self.budget, wait_limit)
+            + helped.saturating_sub(self.helped) / HELPED_PER_COUNTED
+    }
 }
 
 /// Exclude `spent` from the watchdog budget of the running task on this
@@ -1997,7 +2031,7 @@ impl Realm {
         self.deadline = deadline;
         let wall = std::time::Instant::now();
         let budget = deadline.map_or(std::time::Duration::ZERO, |d| d.saturating_duration_since(wall));
-        self.watch_origin = thread_cpu_time().map(|cpu| WatchOrigin { wall, cpu, waited: waited_time(), budget });
+        self.watch_origin = thread_cpu_time().map(|cpu| WatchOrigin { wall, cpu, waited: waited_time(), helped: helped_time(), budget });
         self.terminating = false;
         self.grace_pending = None;
         self.expired_this_task = false;
@@ -2109,17 +2143,15 @@ impl Realm {
     }
 
     /// The watchdog's clock: the wall clock at [`Realm::set_deadline`]
-    /// advanced by the CPU time this thread used since, and by a share of the
-    /// time it waited (see `WAIT_LIMIT`), so a script is
+    /// advanced by the CPU time this thread used since, by a share of the
+    /// time it waited (see `WAIT_LIMIT`) and by the work of other threads that
+    /// counts as its own (see `HELPED_PER_COUNTED`), so a script is
     /// stopped for what it costs, not for the machine being busy with
     /// other processes (wall clock where thread CPU time is unavailable).
     #[inline]
     pub(crate) fn watch_now(&self) -> std::time::Instant {
         match (self.watch_origin, thread_cpu_time()) {
-            (Some(o), Some(now)) => {
-                let waited = waited_time().saturating_sub(o.waited);
-                o.wall + now.saturating_sub(o.cpu) + wait_cost(waited, o.budget, self.wait_limit)
-            }
+            (Some(o), Some(cpu)) => o.wall + o.used(cpu, waited_time(), helped_time(), self.wait_limit),
             _ => std::time::Instant::now(),
         }
     }
@@ -2538,6 +2570,18 @@ mod console_watchdog_tests {
             assert_eq!(wait_cost(WAIT_LIMIT, budget, WAIT_LIMIT), budget);
         }
         wait_cost(Duration::MAX, s(30), WAIT_LIMIT);
+    }
+
+    /// Only what other threads did since the task began counts, beside its own
+    /// time and its waiting.
+    #[test]
+    fn the_work_of_other_threads_counts_with_the_tasks_own() {
+        let s = Duration::from_secs;
+        let o = WatchOrigin { wall: std::time::Instant::now(), cpu: s(100), waited: s(200), helped: s(300), budget: s(30) };
+        assert_eq!(o.used(s(100), s(200), s(300), WAIT_LIMIT), Duration::ZERO);
+        assert_eq!(o.used(s(102), s(200), s(300), WAIT_LIMIT), s(2));
+        assert_eq!(o.used(s(102), s(232), s(300), WAIT_LIMIT), s(3));
+        assert_eq!(o.used(s(102), s(232), s(300 + 5 * u64::from(HELPED_PER_COUNTED)), WAIT_LIMIT), s(8));
     }
 }
 

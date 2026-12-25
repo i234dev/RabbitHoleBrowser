@@ -19,7 +19,7 @@ use program::{Executable, Memory};
 use std::sync::Arc;
 use std::collections::BTreeMap;
 pub use defer::{default_framebuffer_rasters, set_stop_check};
-pub use pool::waited;
+pub use pool::{set_cpu_clock, vertex_time, waited};
 pub use texture::{Unpack, MAX_TEXTURE_UNITS};
 
 pub const MAX_DIMENSION: u32 = 4096;

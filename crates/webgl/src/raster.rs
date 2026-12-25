@@ -455,7 +455,7 @@ impl Context {
         } else {
             let queue = std::sync::Mutex::new(out.chunks_mut(VERTEX_CHUNK).enumerate());
             let base: &[u32] = vmem;
-            crate::pool::run_parallel(threads, &|| {
+            crate::pool::run_vertices(threads, &|| {
                 #[cfg(test)]
                 VERTEX_THREADS.lock().unwrap().push(std::thread::current().id());
                 let mut local = base.to_vec();
@@ -1455,6 +1455,34 @@ precision highp float;in vec3 c;flat in int id;out vec4 o;void main(){o=vec4(c.x
                 assert!(!threads.contains(&std::thread::current().id()), "the drawing thread shaded: {case}");
             }
         }
+    }
+
+    /// (The clock of the test: each look at it is one millisecond later on
+    /// its thread, so that each worker of a draw spends one.)
+    #[test]
+    fn the_time_of_the_workers_counts_for_vertices_and_not_for_pixels() {
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            return;
+        }
+        rabbithole_tls::thread_local! {
+            static LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        crate::set_cpu_clock(|| Some(std::time::Duration::from_millis(LOOKS.with(|n| n.replace(n.get() + 1)))));
+        let _one = pool_test_lock();
+        let (v, ix) = grid(96);
+        let (mut c, _) = context(VS, &v, &ix);
+        let ms = || crate::vertex_time().as_millis();
+        let start = ms();
+        VERTEX_THREADS.lock().unwrap().clear();
+        draw(&mut c, POINTS, None, 96 * 96, 1);
+        let workers = VERTEX_THREADS.lock().unwrap().len() as u128;
+        assert!(workers > 0, "not split");
+        assert_eq!(ms() - start, workers, "one millisecond for each worker that shaded vertices");
+        // A draw of few vertices and many pixels on several threads.
+        let waited = crate::waited();
+        crate::pool::run_parallel(4, &|| std::thread::yield_now());
+        assert!(crate::waited() > waited);
+        assert_eq!(ms() - start, workers, "pixels do not count");
     }
 
     #[test]

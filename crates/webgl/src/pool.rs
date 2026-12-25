@@ -6,6 +6,7 @@
 //! and keeps them parked between draws.
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,9 @@ struct Scope {
     f: *const (dyn Fn() + Sync),
     state: Mutex<State>,
     idle: Condvar,
+    /// CPU time of the participants so far (ns), if their work counts as the
+    /// caller's (see [`vertex_time`]).
+    spent: Option<AtomicU64>,
 }
 struct State {
     started: usize,
@@ -48,11 +52,30 @@ const MAX_WORKERS: usize = 32;
 
 rabbithole_tls::thread_local! {
     static WAITED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static VERTEX_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
 /// How long the calling thread has slept so far while workers did its draws.
 pub fn waited() -> Duration {
     WAITED.with(Cell::get)
+}
+
+/// CPU time workers have spent so far on the vertices of the calling thread's
+/// draws, as told by the clock of [`set_cpu_clock`]. Pixels are not in it.
+pub fn vertex_time() -> Duration {
+    VERTEX_TIME.with(Cell::get)
+}
+
+static CPU_CLOCK: OnceLock<fn() -> Option<Duration>> = OnceLock::new();
+
+/// Set the clock of the CPU time of the thread that asks. The first one set
+/// stays; without one [`vertex_time`] is zero.
+pub fn set_cpu_clock(clock: fn() -> Option<Duration>) {
+    let _ = CPU_CLOCK.set(clock);
+}
+
+fn cpu_time() -> Duration {
+    CPU_CLOCK.get().and_then(|clock| clock()).unwrap_or_default()
 }
 
 static POOL: OnceLock<Pool> = OnceLock::new();
@@ -98,7 +121,11 @@ fn participate(pool: &Pool, scope: &Scope) {
     // SAFETY: this participant is counted in `started`, so the caller is still
     // inside `run_parallel` and the closure is alive.
     let f = unsafe { &*scope.f };
+    let start = scope.spent.as_ref().map(|_| cpu_time());
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    if let (Some(spent), Some(start)) = (&scope.spent, start) {
+        spent.fetch_add(cpu_time().saturating_sub(start).as_nanos() as u64, Ordering::Relaxed);
+    }
     // Free again before the caller can return and ask for the next draw.
     pool.queue.lock().unwrap().idle += 1;
     let mut st = scope.state.lock().unwrap();
@@ -118,6 +145,16 @@ fn participate(pool: &Pool, scope: &Scope) {
 /// script, and a thread that never sleeps is not moved to a faster core on phones.
 /// Its sleep is on record in [`waited`].
 pub(crate) fn run_parallel(threads: usize, f: &(dyn Fn() + Sync)) {
+    run(threads, false, f);
+}
+
+/// [`run_parallel`] for vertices: what the workers spend is added to the
+/// caller's [`vertex_time`].
+pub(crate) fn run_vertices(threads: usize, f: &(dyn Fn() + Sync)) {
+    run(threads, true, f);
+}
+
+fn run(threads: usize, vertices: bool, f: &(dyn Fn() + Sync)) {
     if threads <= 1 {
         f();
         return;
@@ -125,7 +162,7 @@ pub(crate) fn run_parallel(threads: usize, f: &(dyn Fn() + Sync)) {
     let pool = pool();
     // SAFETY: only the lifetime is erased; see `Scope::f`.
     let erased: *const (dyn Fn() + Sync) = unsafe { std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(f) };
-    let scope = Arc::new(Scope { f: erased, state: Mutex::new(State { started: 0, finished: 0, closed: false, panic: None }), idle: Condvar::new() });
+    let scope = Arc::new(Scope { f: erased, state: Mutex::new(State { started: 0, finished: 0, closed: false, panic: None }), idle: Condvar::new(), spent: vertices.then(AtomicU64::default) });
     {
         let mut q = pool.queue.lock().unwrap();
         let wanted = threads.min(super::raster::MAX_THREADS);
@@ -167,6 +204,9 @@ pub(crate) fn run_parallel(threads: usize, f: &(dyn Fn() + Sync)) {
     let panic = st.panic.take();
     drop(st);
     WAITED.with(|w| w.set(w.get() + asleep.elapsed()));
+    if let Some(spent) = &scope.spent {
+        VERTEX_TIME.with(|t| t.set(t.get() + Duration::from_nanos(spent.load(Ordering::Relaxed))));
+    }
     if let Some(p) = panic {
         std::panic::resume_unwind(p);
     }
