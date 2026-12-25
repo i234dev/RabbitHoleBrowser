@@ -172,11 +172,13 @@ impl SseParser {
 impl EventSource {
     /// Start an EventSource for `url`. `initiator` is the document URL
     /// (origin for CORS, referrer). Returns immediately; events arrive
-    /// via `poll`. `waker` is called when an event is queued.
+    /// via `poll`. `waker` (else the fetcher's signal) is called when
+    /// an event is queued.
     pub fn connect(fetcher: &Fetcher, url: &Url, with_credentials: bool, referrer: Option<&Url>, client: &Initiator, waker: Option<Waker>) -> Result<EventSource, String> {
         if !url.is_http() {
             return Err(format!("SyntaxError: unsupported EventSource URL scheme '{}'", url.scheme));
         }
+        let waker = waker.or_else(|| fetcher.signal.clone().map(|signal| Arc::new(move || signal.notify()) as Waker));
         let shared = Arc::new(Shared { state: AtomicU8::new(CONNECTING), closed: AtomicBool::new(false), waker });
         let (tx, events) = channel();
         let mut f = fetcher.clone();
