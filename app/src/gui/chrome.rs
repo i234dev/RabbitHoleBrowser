@@ -1043,15 +1043,23 @@ pub fn draw_spinner(canvas: &mut Canvas, center: (f32, f32), radius: f32, t: f32
     }
 }
 
+/// The pieces of [`draw_ring`].
+const RING_STEPS: u32 = 48;
+
+/// How many pieces of the ring are lit at `fraction`.
+pub fn ring_lit(fraction: f32) -> u32 {
+    (0..RING_STEPS).take_while(|&i| (i as f32 / RING_STEPS as f32) < fraction).count() as u32
+}
+
 /// A circular progress ring (downloads button).
 pub fn draw_ring(canvas: &mut Canvas, center: (f32, f32), radius: f32, fraction: f32, width: f32, color: Color, track: Color) {
-    let steps = 48;
-    for i in 0..steps {
-        let f0 = i as f32 / steps as f32;
-        let f1 = (i + 1) as f32 / steps as f32;
+    let lit = ring_lit(fraction);
+    for i in 0..RING_STEPS {
+        let f0 = i as f32 / RING_STEPS as f32;
+        let f1 = (i + 1) as f32 / RING_STEPS as f32;
         let a0 = f0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
         let a1 = f1 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-        let c = if f0 < fraction { color } else { track };
+        let c = if i < lit { color } else { track };
         canvas.draw_line(center.0 + a0.cos() * radius, center.1 + a0.sin() * radius, center.0 + a1.cos() * radius, center.1 + a1.sin() * radius, width, c);
     }
 }

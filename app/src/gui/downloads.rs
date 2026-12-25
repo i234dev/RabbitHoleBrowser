@@ -154,6 +154,12 @@ impl Downloads {
         Some(format!("Downloading {} — {}{}", first.filename, progress, more))
     }
 
+    /// What a desktop window shows of the active downloads: the lit
+    /// pieces of the ring and the text of the status bar.
+    pub fn shown(&self) -> (Option<u32>, Option<String>) {
+        (self.overall_progress().map(super::chrome::ring_lit), self.status_text())
+    }
+
     /// Overall progress (0..1) of active downloads with a known size.
     pub fn overall_progress(&self) -> Option<f32> {
         let (mut done, mut total) = (0u64, 0u64);
