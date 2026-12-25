@@ -359,7 +359,8 @@ fn expand_tracks_for(style: &ComputedStyle, rows: bool, list: &[TrackListItem], 
         return expand_tracks(list, avail, gap);
     }
     let pb = |style: &ComputedStyle, rows: bool| {
-        let pad = crate::block::resolve_edges(&style.padding, 0.0);
+        // (Percentage paddings are of the containing block's width.)
+        let pad = crate::block::resolve_edges(&style.padding, cb.0.unwrap_or(0.0));
         let bw = style.border_width;
         if rows { pad.top + pad.bottom + bw.top + bw.bottom } else { pad.left + pad.right + bw.left + bw.right }
     };
@@ -1241,8 +1242,15 @@ pub(crate) fn sized_against_containing_block(b: &LayoutBox) -> bool {
     b.formatting == crate::tree::Formatting::Grid
         && !b.style.grid_lanes
         && (b.style.min_height.has_percent() || b.style.max_height.has_percent()
-            || ((b.style.min_width.has_percent() || b.style.max_width.has_percent())
+            || ((b.style.min_width.has_percent() || b.style.max_width.has_percent() || percent_padding_in_size(&b.style))
                 && b.style.grid_template_columns.iter().chain(b.style.grid_template_rows.iter()).any(|t| matches!(t, TrackListItem::Repeat { count: None, .. }))))
+}
+
+/// A `border-box` size includes the padding: a percentage one needs the
+/// containing block's width to give the content box.
+fn percent_padding_in_size(style: &ComputedStyle) -> bool {
+    let p = &style.padding;
+    style.box_sizing == BoxSizing::BorderBox && [p.top, p.right, p.bottom, p.left].iter().any(|l| l.has_percent())
 }
 
 /// The content distribution of an axis as laid out left to right (or top to
