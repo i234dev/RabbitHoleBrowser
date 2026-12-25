@@ -475,6 +475,23 @@ pub struct CookieJar {
     /// not the modification time: two writes within the file system's
     /// timestamp granularity (common on Windows) keep the same time.
     synced: Option<u64>,
+    watches: Watches,
+}
+
+/// Who wants to know that the jar changed. A copy of a jar has none.
+#[derive(Default)]
+struct Watches(Vec<std::sync::Weak<dyn Fn() + Send + Sync>>);
+
+impl std::fmt::Debug for Watches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} watches", self.0.len())
+    }
+}
+
+impl Clone for Watches {
+    fn clone(&self) -> Self {
+        Watches::default()
+    }
 }
 
 /// What identifies a stored cookie (RFC 6265bis §5.7, step 23).
@@ -487,6 +504,22 @@ fn key_of(c: &Cookie) -> CookieKey {
 impl CookieJar {
     pub fn new() -> CookieJar {
         CookieJar::default()
+    }
+
+    /// Call `watch` at every change of the jar, before the jar is unlocked:
+    /// it must not block, nor use the jar. (Cookies expire without a call:
+    /// see [`CookieJar::script_cookies_for`].)
+    pub fn watch(&mut self, watch: &std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.watches.0.retain(|w| w.strong_count() > 0);
+        self.watches.0.push(std::sync::Arc::downgrade(watch));
+    }
+
+    fn changed(&self) {
+        for w in &self.watches.0 {
+            if let Some(w) = w.upgrade() {
+                w();
+            }
+        }
     }
 
     /// Store a cookie received over HTTP (replacing one with the same
@@ -529,6 +562,7 @@ impl CookieJar {
                 self.cookies[i] = cookie;
             }
             self.dirty = true;
+            self.changed();
             return true;
         }
         if cookie.is_expired() {
@@ -539,6 +573,7 @@ impl CookieJar {
         self.cookies.push(cookie);
         self.evict(&site);
         self.dirty = true;
+        self.changed();
         true
     }
 
@@ -704,6 +739,7 @@ impl CookieJar {
         self.cookies.retain(|c| !gone.contains(&key_of(c)));
         self.touched.extend(gone);
         self.dirty = true;
+        self.changed();
     }
 
     pub fn len(&self) -> usize {
@@ -726,29 +762,41 @@ impl CookieJar {
             keep
         });
         self.dirty = true;
+        self.changed();
     }
 
     pub fn clear(&mut self) {
         self.cookies.clear();
         self.cleared = true;
         self.dirty = true;
+        self.changed();
     }
 
     /// Remove expired and session cookies (call on shutdown before saving
     /// if session cookies must not persist).
     pub fn purge_session(&mut self) {
         self.cookies.retain(|c| c.expires.is_some() && !c.is_expired());
+        self.changed();
     }
 
     /// Cookies visible to scripts of a top-level document at `url`
     /// (`document.cookie`): excludes HttpOnly, and Partitioned cookies of
     /// other top-level sites.
     pub fn script_cookies(&self, url: &Url) -> String {
+        self.script_cookies_for(url).0
+    }
+
+    /// [`CookieJar::script_cookies`], and for how many seconds at least none
+    /// of them expires (`None`: none ever does).
+    pub fn script_cookies_for(&self, url: &Url) -> (String, Option<u64>) {
         if !url.is_http() {
-            return String::new();
+            return (String::new(), None);
         }
         let partition = format!("{}://{}", url.scheme, crate::url::site_of(&url.host));
-        self.matching(url, |c| !c.http_only && c.partition_key.as_ref().is_none_or(|p| *p == partition)).iter().map(|c| c.pair()).collect::<Vec<_>>().join("; ")
+        let visible = self.matching(url, |c| !c.http_only && c.partition_key.as_ref().is_none_or(|p| *p == partition));
+        // (Whole seconds: the current one has partly gone.)
+        let lasts = visible.iter().filter_map(|c| c.expires).min().map(|t| t.saturating_sub(now() + 1));
+        (visible.iter().map(|c| c.pair()).collect::<Vec<_>>().join("; "), lasts)
     }
 
     /// Serialize in Netscape `cookies.txt` format (persistent cookies only).
@@ -927,6 +975,7 @@ impl CookieJar {
                 None => self.cookies.push(c),
             }
         }
+        self.changed();
     }
 
     /// Count of cookies per domain (diagnostics / settings UI).
@@ -1317,5 +1366,47 @@ mod tests {
         a.sync(&path).unwrap();
         assert_eq!(names(&a), ["CF_Authorization=a", "b=1", "old=1"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every way the jar can change calls its watches, and no reading does.
+    #[test]
+    fn watches_hear_of_every_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let n = std::sync::Arc::new(AtomicUsize::new(0));
+        let w: std::sync::Arc<dyn Fn() + Send + Sync> = { let n = n.clone(); std::sync::Arc::new(move || { n.fetch_add(1, SeqCst); }) };
+        let mut jar = CookieJar::new();
+        jar.watch(&w);
+        let u = url("https://www.example.com/");
+        let heard = |what: &str, want: bool| assert_eq!(n.swap(0, SeqCst) > 0, want, "{what}");
+        jar.store_from_script(&u, "a=1");
+        heard("new", true);
+        jar.store_from_script(&u, "a=2");
+        heard("replaced", true);
+        jar.store_from_script(&u, "a=; max-age=0");
+        heard("removed", true);
+        jar.store_from_script(&u, "a=; max-age=0");
+        heard("nothing to remove", false);
+        jar.store_from_headers(&u, &["b=1; HttpOnly".into(), "c=1; Max-Age=100".into()]);
+        heard("response", true);
+        assert_eq!(jar.script_cookies_for(&u).0, "c=1");
+        assert!((98..=99).contains(&jar.script_cookies_for(&u).1.unwrap()));
+        jar.header_for(&u);
+        heard("reading", false);
+        jar.clear_host("www.example.com");
+        heard("host cleared", true);
+        jar.store_from_script(&u, "d=1");
+        n.store(0, SeqCst);
+        assert_eq!(jar.script_cookies_for(&u), ("d=1".into(), None));
+        jar.delete_associated(&u);
+        heard("associated deleted", true);
+        jar.merge(CookieJar::from_netscape("www.example.com\tFALSE\t/\tFALSE\t4102444800\te\t1\n"));
+        heard("another process's file", true);
+        jar.purge_session();
+        heard("session ended", true);
+        jar.clear();
+        heard("cleared", true);
+        drop(w);
+        jar.store_from_script(&u, "f=1");
+        heard("nobody listens", false);
     }
 }

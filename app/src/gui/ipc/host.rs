@@ -400,6 +400,36 @@ impl LocalSelection {
     }
 }
 
+/// Questions for `document.cookie` answered in this process.
+#[cfg(test)]
+static COOKIE_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// The renderer's right to use an answer to `document.cookie` again. The
+/// jar's change ends it: the message goes into the same queue as the
+/// responses and messages the page could learn of the change from, and before
+/// them.
+struct CookieLease {
+    held: Arc<AtomicBool>,
+    _watch: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl CookieLease {
+    fn new(cookies: Option<&Arc<Mutex<rabbithole_engine::net::CookieJar>>>, out: &Sender<Option<Vec<u8>>>) -> Option<CookieLease> {
+        let jar = cookies?;
+        let held = Arc::new(AtomicBool::new(false));
+        let watch: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let (held, out) = (held.clone(), out.clone());
+            move || {
+                if held.swap(false, Ordering::SeqCst) {
+                    let _ = out.send(Some(to_bytes(&ToRenderer::CookiesChanged)));
+                }
+            }
+        });
+        jar.lock().unwrap().watch(&watch);
+        Some(CookieLease { held, _watch: watch })
+    }
+}
+
 struct Process {
     selection: LocalSelection,
     /// Embedded workers can only join a process from the same top document.
@@ -421,6 +451,8 @@ struct Process {
     exited: AtomicBool,
     tabs: Mutex<HashMap<(u64, u64), Arc<TabEntry>>>,
     cookies: Option<LocalCookieBroker>,
+    /// Takes back answers to `document.cookie` when the jar changes.
+    cookie_lease: Option<CookieLease>,
     pid: u32,
     /// The site key the process was started for (None: it takes no other tab).
     key: Option<String>,
@@ -984,6 +1016,7 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         selection: LocalSelection::default(),
         partition: config.embedding.as_ref().map(|e| e.partition),
         channel: channel.clone(),
+        cookie_lease: CookieLease::new(config.loader.fetcher.cookies.as_ref(), &out),
         out,
         #[cfg(unix)]
         child: Mutex::new(Some(child)),
@@ -2640,9 +2673,16 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
         RpcCall::CookieScript { url } => {
             if !policy::allow_cookie_url(&url, &scope) {
                 process.refuse("cookies", "a document of another site");
-                return RpcReply::Text(Some(String::new()));
+                return RpcReply::Cookies { text: String::new(), lasts: Some(0) };
             }
-            RpcReply::Text(process.cookies.as_ref().map(|c| c.script_cookies(&url)))
+            #[cfg(test)]
+            COOKIE_READS.fetch_add(1, Ordering::SeqCst);
+            // Held from before the read: a change after it is told.
+            if let Some(lease) = &process.cookie_lease {
+                lease.held.store(true, Ordering::SeqCst);
+            }
+            let (text, lasts) = process.cookies.as_ref().map(|c| c.0.lock().unwrap().script_cookies_for(&url)).unwrap_or_default();
+            RpcReply::Cookies { text, lasts }
         }
         RpcCall::CookieStoreScript { url, value } => {
             if !policy::allow_cookie_url(&url, &scope) || !policy::cookie_value_ok(&value) {
@@ -3780,6 +3820,7 @@ pub(crate) mod tests {
             selection: LocalSelection::default(),
             partition: None,
             channel: channel.clone(),
+            cookie_lease: CookieLease::new(cfg.loader.fetcher.cookies.as_ref(), &out),
             out,
             child: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
@@ -3969,7 +4010,7 @@ pub(crate) mod tests {
         assert!(big.is_err(), "{big:?}");
         // The refusals were logged once per kind and the process lives on.
         assert!(lock(&process.refused).contains("network"), "{:?}", lock(&process.refused));
-        assert!(matches!(raw.call(12, RpcCall::CookieScript { url: u("http://127.0.0.1/") }), RpcReply::Text(Some(_))));
+        assert!(matches!(raw.call(12, RpcCall::CookieScript { url: u("http://127.0.0.1/") }), RpcReply::Cookies { .. }));
         let _ = std::fs::remove_file(secret);
     }
 
@@ -3983,6 +4024,7 @@ pub(crate) mod tests {
         let raw = Raw::new(end);
         let text = |reply: RpcReply| match reply {
             RpcReply::Text(t) => t,
+            RpcReply::Cookies { text, .. } => Some(text),
             other => panic!("{other:?}"),
         };
         assert_eq!(text(raw.call(1, RpcCall::CookieScript { url: own.clone() })).as_deref(), Some("a=1"));
@@ -4299,7 +4341,7 @@ pub(crate) mod tests {
         }
         assert_eq!((errors, ends), (1, 1), "the second start with the same id fails, the first completes");
         // The process still answers.
-        assert!(matches!(raw.call(1, RpcCall::CookieScript { url: u("http://127.0.0.1/") }), RpcReply::Text(_)));
+        assert!(matches!(raw.call(1, RpcCall::CookieScript { url: u("http://127.0.0.1/") }), RpcReply::Cookies { .. }));
     }
 
     /// The renderer's network code running in this process against a
@@ -4574,6 +4616,177 @@ pub(crate) mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Scripts that read `document.cookie` in a loop ask the browser once,
+    /// and still see every change: their own at once, and any other no later
+    /// than whatever tells them of it.
+    #[test]
+    fn repeated_cookie_reads_ask_once_and_are_never_behind_what_the_page_knows() {
+        let (tell, told) = std::sync::mpsc::channel::<()>();
+        let told = Arc::new(Mutex::new(told));
+        let port = serve_conn(move |head, mut stream| {
+            let path = path_of(&head);
+            let set = |n: &str| format!("Cache-Control: no-store\r\nSet-Cookie: n={n}; Path=/\r\n");
+            if let Some(n) = path.strip_prefix("/set") {
+                return respond(&mut stream, "text/plain", &set(n), b"ok");
+            }
+            if let Some(n) = path.strip_prefix("/img") {
+                return respond(&mut stream, "image/svg+xml", &set(n), b"<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/>");
+            }
+            if path == "/wait" {
+                let _ = told.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                return respond(&mut stream, "text/plain", "Cache-Control: no-store\r\n", b"go");
+            }
+            respond(&mut stream, "text/html", "", b"<!doctype html><body>x</body>");
+        });
+        let (cfg, jar) = cfg_with_jar();
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, rx) = t.spawn_with(1, 1, Some(KEY_127), cfg.clone());
+        let home = format!("http://127.0.0.1:{port}/");
+        navigate(&handle, &home);
+        eval_until(&handle, &rx, "document.readyState", "complete");
+        eval(&handle, &rx, "document.cookie='a=0; path=/'; window.has = (c) => document.cookie.split('; ').includes(c); 1");
+        let before = COOKIE_READS.load(Ordering::SeqCst);
+        let same = eval(&handle, &rx, "(() => { const s = new Set(); let i = 0; for (; i < 2000; i++) s.add(document.cookie); return [...s].join('|') + ' of ' + i })()");
+        assert!(same.contains("a=0 of 2000"), "{same}");
+        // (Other tests of this process may read as well: a few times.)
+        let asked = COOKIE_READS.load(Ordering::SeqCst) - before;
+        assert!(asked < 50, "2000 reads asked the browser {asked} times");
+
+        let own = eval(&handle, &rx, "(() => { let bad = 0; for (let i = 0; i < 300; i++) { document.cookie = 'a=' + i + '; path=/'; if (!has('a=' + i)) bad++; if (!has('a=' + i)) bad++; } return 'behind ' + bad })()");
+        assert!(own.contains("behind 0"), "own writes: {own}");
+        // Responses that set a cookie, to a request of the script and to a picture's.
+        eval(&handle, &rx, "window.__bad = []; (async () => { for (let i = 0; i < 60; i++) { document.cookie; const p = fetch('/set' + i); for (let k = 0; k < 20; k++) document.cookie; await p; if (!has('n=' + i)) __bad.push(i + ':' + document.cookie); document.cookie; }
+            for (let i = 100; i < 130; i++) { document.cookie; await new Promise((r) => { const m = new Image(); m.onload = m.onerror = r; m.src = '/img' + i; }); if (!has('n=' + i)) __bad.push('img' + i + ':' + document.cookie); } window.__done = 'end' })(); 1");
+        eval_until(&handle, &rx, "window.__done", "end");
+        let bad = eval(&handle, &rx, "'behind ' + __bad.length + ' ' + __bad.slice(0, 3)");
+        assert!(bad.contains("behind 0"), "responses: {bad}");
+
+        // A login in a tab of another process, and then a message about it.
+        let other = TestHost::new(ProcessModel::Site, 12);
+        let (tab, tab_rx) = other.spawn_with(1, 1, Some(KEY_127), cfg.clone());
+        navigate(&tab, &home);
+        eval_until(&tab, &tab_rx, "document.readyState", "complete");
+        eval(&handle, &rx, "document.cookie; window.__login = 'waits'; fetch('/wait').then(() => { window.__login = has('login=1') ? 'seen' : 'behind: ' + document.cookie }); 1");
+        eval(&tab, &tab_rx, "document.cookie = 'login=1; path=/'; 1");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !jar.lock().unwrap().script_cookies(&u(&home)).contains("login=1") {
+            assert!(Instant::now() < deadline, "the other tab's cookie reached the browser");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tell.send(()).unwrap();
+        eval_until(&handle, &rx, "window.__login == 'waits' ? '' : 'over'", "over");
+        let login = eval(&handle, &rx, "window.__login");
+        assert!(login.contains("seen"), "{login}");
+        // A page that only watches the cookie and hears nothing sees it too.
+        eval(&handle, &rx, "window.__w = 'waits'; (function look() { if (has('quiet=1')) window.__w = 'seen'; else setTimeout(look, 5) })(); 1");
+        eval(&tab, &tab_rx, "document.cookie = 'quiet=1; path=/'; 1");
+        eval_until(&handle, &rx, "window.__w", "seen");
+
+        // Another path is another answer.
+        let other_path = eval(&handle, &rx, "document.cookie = 'deep=1; path=/deep'; 'deep ' + has('deep=1')");
+        assert!(other_path.contains("deep false"), "{other_path}");
+        navigate(&handle, &format!("{home}deep/y"));
+        eval_until(&handle, &rx, "location.pathname + document.readyState", "/deep/ycomplete");
+        let after = eval(&handle, &rx, "document.cookie");
+        assert!(after.contains("deep=1") && after.contains("login=1"), "{after}");
+        // The browser's "clear data".
+        eval(&handle, &rx, "document.cookie");
+        jar.lock().unwrap().clear();
+        let cleared = eval(&handle, &rx, "'left:' + document.cookie + ';'");
+        assert!(cleared.contains("left:;"), "{cleared}");
+
+        // A cookie that runs out goes without a word, and not before its time.
+        eval(&handle, &rx, "window.has = (c) => document.cookie.split('; ').includes(c); document.cookie='short=1; max-age=2; path=/'; window.__s = 'waits'; window.t0 = performance.now(); (function look() { if (!has('short=1')) window.__s = 'gone after ' + Math.floor((performance.now() - t0) / 100) / 10; else setTimeout(look, 5) })(); 1");
+        eval_until(&handle, &rx, "window.__s == 'waits' ? '' : 'over'", "over");
+        let gone = eval(&handle, &rx, "window.__s");
+        let secs: f64 = gone.trim_matches(|c: char| c == '\'' || c == '"').trim_start_matches("gone after ").parse().unwrap_or(-1.0);
+        assert!((0.9..3.5).contains(&secs), "{gone}");
+    }
+
+    /// A cookie that changed before a WebSocket or a service worker sent word
+    /// of it is there when the word arrives.
+    #[test]
+    fn cookie_reads_are_never_behind_a_websocket_or_a_service_worker() {
+        let (cfg, jar) = cfg_with_jar();
+        // Stores a cookie, as another tab's login would, and then says so.
+        let ws_port = serve_conn(move |head, mut stream| {
+            let key = header_of(&head, "sec-websocket-key").unwrap();
+            stream.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", accept_key(&key)).as_bytes()).unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            while let Ok(frame) = read_frame(&mut reader, 1 << 20) {
+                if frame.opcode != 0x1 {
+                    break;
+                }
+                let n = String::from_utf8(frame.payload.to_vec()).unwrap();
+                jar.lock().unwrap().store_from_headers(&u("http://127.0.0.1/"), &[format!("ws={n}; Path=/")]);
+                stream.write_all(&ws_frame(0x1, n.as_bytes())).unwrap();
+            }
+        });
+        let port = serve_conn(move |head, mut stream| {
+            let path = path_of(&head);
+            if let Some(n) = path.strip_prefix("/set") {
+                return respond(&mut stream, "text/plain", &format!("Cache-Control: no-store\r\nSet-Cookie: sw={n}; Path=/\r\n"), b"ok");
+            }
+            if path == "/sw.js" {
+                return respond(&mut stream, "text/javascript", "", b"onactivate = (e) => e.waitUntil(clients.claim()); onmessage = (e) => e.waitUntil(fetch('/set' + e.data).then(() => e.source.postMessage(e.data)));");
+            }
+            respond(&mut stream, "text/html", "", b"<!doctype html><body>x</body>");
+        });
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, rx) = t.spawn_with(1, 1, Some(KEY_127), cfg);
+        navigate(&handle, &format!("http://127.0.0.1:{port}/"));
+        eval_until(&handle, &rx, "document.readyState", "complete");
+        // `ask(n)` sends `n`; each answer is checked against the cookie `name`.
+        eval(&handle, &rx, "window.bad = []; window.rounds = (name, ask, over) => { let n = 0; document.cookie; ask(n); return (e) => { if (!document.cookie.split('; ').includes(name + '=' + e.data)) bad.push(name + e.data + ':' + document.cookie); document.cookie; if (++n < 40) ask(n); else window[over] = 'end'; }; }; 1");
+        eval(&handle, &rx, &format!("const ws = new WebSocket('ws://127.0.0.1:{ws_port}/'); ws.onopen = () => {{ ws.onmessage = rounds('ws', (n) => ws.send(String(n)), 'wsOver'); }}; 1"));
+        eval_until(&handle, &rx, "window.wsOver", "end");
+        eval(&handle, &rx, "navigator.serviceWorker.oncontrollerchange = () => { const c = navigator.serviceWorker.controller; navigator.serviceWorker.onmessage = rounds('sw', (n) => c.postMessage(n), 'swOver'); }; navigator.serviceWorker.register('/sw.js').catch((e) => { window.swOver = 'end'; bad.push(String(e)); }); 1");
+        eval_until(&handle, &rx, "window.swOver", "end");
+        let bad = eval(&handle, &rx, "'behind ' + bad.length + ' ' + bad.slice(0, 3)");
+        assert!(bad.contains("behind 0"), "{bad}");
+    }
+
+    /// `document.cookie` goes by the document's present address, which
+    /// `pushState` and `replaceState` change: reading and writing, in a
+    /// frame too, and at once.
+    #[test]
+    fn cookie_reads_and_writes_follow_push_state() {
+        let port = serve_conn(move |_head, mut stream| respond(&mut stream, "text/html", "", b"<!doctype html><body>x</body>"));
+        let (cfg, jar) = cfg_with_jar();
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, rx) = t.spawn_with(1, 1, Some(KEY_127), cfg);
+        let home = format!("http://127.0.0.1:{port}/");
+        navigate(&handle, &home);
+        eval_until(&handle, &rx, "document.readyState", "complete");
+        eval(&handle, &rx, "window.moves = (w, id) => { const d = w.document, h = w.history, out = []; const has = (c) => d.cookie.split('; ').includes(c);
+            const see = () => out.push([has('deep' + id + '=1'), has('own' + id + '=1'), has('deep' + id + '=1')].map(Number).join(''));
+            d.cookie = 'deep' + id + '=1; path=/deep' + id; see();
+            h.pushState(0, '', '/deep' + id + '/x'); see();
+            d.cookie = 'own' + id + '=1'; see();
+            h.replaceState(0, '', '/deep' + id + '/other/y'); see();
+            h.replaceState(0, '', '/'); see();
+            d.cookie = 'own' + id + '=2'; out.push(has('own' + id + '=2'));
+            h.pushState(0, '', '/deep' + id + '/z'); see();
+            try { h.pushState(0, '', 'http://localhost/deep' + id); out.push('moved'); } catch (e) { out.push(e.name); } see();
+            return out.join(' '); }; 1");
+        let want = "000 101 111 111 000 true 111 SecurityError 111";
+        let top = eval(&handle, &rx, "moves(window, 'T')");
+        assert!(top.contains(want), "{top}");
+        // Where each was stored, in the browser's own words.
+        let at = |path: &str| jar.lock().unwrap().script_cookies(&u(&format!("{home}{path}")));
+        assert!(at("deepT/q").contains("ownT=1") && at("deepT/q").contains("ownT=2") && at("").contains("ownT=2") && !at("").contains("ownT=1"), "{} / {}", at("deepT/q"), at(""));
+        // Back to the first entry of this document.
+        eval(&handle, &rx, "history.go(-2); 1");
+        eval_until(&handle, &rx, "location.pathname + (document.cookie.includes('deepT') ? ' deep' : ' top')", "/ top");
+        // A frame's moves are its own, whoever asks.
+        eval(&handle, &rx, "const f = document.createElement('iframe'); f.src = '/frame'; f.onload = () => { window.loaded = 'yes'; }; document.body.append(f); 1");
+        eval_until(&handle, &rx, "window.loaded", "yes");
+        let frame = eval(&handle, &rx, "moves(frames[0], 'F')");
+        assert!(frame.contains(want), "{frame}");
+        let both = eval(&handle, &rx, "[document.cookie.includes('deepF'), frames[0].document.cookie.includes('deepF'), frames[0].eval('document.cookie').includes('deepF'), document.cookie.includes('deepF')].join()");
+        assert!(both.contains("false,true,true,false"), "{both}");
     }
 
     #[test]

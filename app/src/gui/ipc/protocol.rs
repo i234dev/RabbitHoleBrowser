@@ -120,6 +120,10 @@ pub enum ToRenderer {
     /// reading (`want_memory` false: CPU time only). The renderer answers
     /// with [`ToBrowser::Stats`] from a helper thread, never a page thread.
     StatsRequest { seq: u32, want_memory: bool },
+    /// The browser's cookies changed: the answers to [`RpcCall::CookieScript`]
+    /// this process holds are out of date. Sent once after such an answer,
+    /// and before anything the renderer could learn the change from.
+    CookiesChanged,
 }
 
 /// One face of the system font catalog (see [`ToRenderer::FontCatalog`]).
@@ -403,6 +407,8 @@ pub enum RpcReply {
     Id(Option<u64>),
     Info(Option<WindowInfo>),
     Text(Option<String>),
+    /// `document.cookie`, and for how many seconds none of it expires.
+    Cookies { text: String, lasts: Option<u64> },
     /// A `file:` read.
     File(Result<Response, FetchError>),
     /// `localStorage` entries of an origin.
@@ -464,6 +470,7 @@ impl Encode for ToRenderer {
             ToRenderer::FontCatalog { faces } => { w.tag(15); faces.encode(w); }
             ToRenderer::Avc(reply) => { w.tag(16); reply.encode(w); }
             ToRenderer::StatsRequest { seq, want_memory } => { w.tag(17); seq.encode(w); want_memory.encode(w); }
+            ToRenderer::CookiesChanged => w.tag(20),
             ToRenderer::ReleaseTiles { tab, epoch, buffer, slots } => { w.tag(18); tab.encode(w); epoch.encode(w); buffer.encode(w); slots.encode(w); }
             ToRenderer::ResyncTiles { tab, epoch } => { w.tag(19); tab.encode(w); epoch.encode(w); }
             ToRenderer::AudioCredit { stream, frames, latency_s } => { w.tag(13); stream.encode(w); frames.encode(w); latency_s.encode(w); }
@@ -511,6 +518,7 @@ impl Decode for ToRenderer {
             15 => ToRenderer::FontCatalog { faces: Vec::<FontFace>::decode(r)? },
             16 => ToRenderer::Avc(AvcReply::decode(r)?),
             17 => ToRenderer::StatsRequest { seq: u32::decode(r)?, want_memory: bool::decode(r)? },
+            20 => ToRenderer::CookiesChanged,
             18 => ToRenderer::ReleaseTiles { tab: u64::decode(r)?, epoch: u64::decode(r)?, buffer: u32::decode(r)?, slots: Vec::<u32>::decode(r)? },
             19 => ToRenderer::ResyncTiles { tab: u64::decode(r)?, epoch: u64::decode(r)? },
             t => return Err(WireError::Tag("ToRenderer", t)),
@@ -830,6 +838,7 @@ impl Encode for RpcReply {
             RpcReply::Audio(result) => { w.tag(9); encode_result(result, w); }
             RpcReply::IdbChange(result) => { w.tag(10); encode_result(result, w); }
             RpcReply::Cache(reply) => { w.tag(11); reply.encode(w); }
+            RpcReply::Cookies { text, lasts } => { w.tag(12); text.encode(w); lasts.encode(w); }
         }
     }
 }
@@ -857,6 +866,7 @@ impl Decode for RpcReply {
             9 => RpcReply::Audio(decode_result(r)?),
             10 => RpcReply::IdbChange(decode_result(r)?),
             11 => RpcReply::Cache(CacheReply::decode(r)?),
+            12 => RpcReply::Cookies { text: String::decode(r)?, lasts: Option::<u64>::decode(r)? },
             t => return Err(WireError::Tag("RpcReply", t)),
         })
     }
@@ -1106,7 +1116,7 @@ mod tests {
                 assert!(from_bytes::<RpcCall>(&bytes[..n]).is_err());
             }
         }
-        for reply in [RpcReply::None, RpcReply::Bool(true), RpcReply::Id(Some(9)), RpcReply::Text(Some("a=b".into())), RpcReply::Text(None)] {
+        for reply in [RpcReply::None, RpcReply::Bool(true), RpcReply::Id(Some(9)), RpcReply::Text(Some("a=b".into())), RpcReply::Text(None), RpcReply::Cookies { text: "a=b".into(), lasts: Some(3) }, RpcReply::Cookies { text: String::new(), lasts: None }] {
             assert_eq!(format!("{:?}", from_bytes::<RpcReply>(&to_bytes(&reply)).unwrap()), format!("{reply:?}"));
         }
     }
@@ -1461,6 +1471,7 @@ mod tests {
             ToRenderer::ReleaseTiles { tab: 1, epoch: 2, buffer: 3, slots: Vec::new() },
             ToRenderer::ResyncTiles { tab: 4, epoch: 5 },
             ToRenderer::StatsRequest { seq: 10, want_memory: false },
+            ToRenderer::CookiesChanged,
             ToRenderer::FontCatalog { faces: vec![FontFace { file: 3, index: 1, family: "Example Sans".into(), full_name: "Example Sans Bold".into(), weight: 700, italic: false }] },
             ToRenderer::FontCatalog { faces: Vec::new() },
             ToRenderer::Reply { id: 3, payload: RpcReply::Audio(Ok(AudioFormat { stream: 1, rate: 48000, channels: 2, name: "null".into(), latency_s: 0.0 })) },

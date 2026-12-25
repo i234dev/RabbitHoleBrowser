@@ -90,6 +90,9 @@ pub struct ScriptState {
     /// Loading state belongs to the document, including documents without JS.
     pub(crate) load_complete: bool,
     pub(crate) waiting_for_load: bool,
+    /// The window's `load` event is due and starts the next tick: this one
+    /// had already run for [`LOAD_TURN`] when nothing delayed it any more.
+    pub(crate) load_held: bool,
     /// Page scripts not run yet (load-time scripts run in slices, see
     /// [`Engine::run_page_scripts_for`]).
     pub(crate) pending_scripts: Option<std::collections::VecDeque<crate::ScriptSource>>,
@@ -99,6 +102,9 @@ pub struct ScriptState {
     /// `<link>` elements whose `load`/`error` event was queued, with the
     /// resource URL it was for (a new `href` fires again).
     pub link_loads: HashMap<NodeId, String>,
+    /// State of the document when [`Engine::queue_link_events`] last found
+    /// nothing waiting, and whether it saw an image preload.
+    pub(crate) links_seen: Option<(u64, bool)>,
     /// The fetched sheet of each loaded stylesheet link, by cache key: held
     /// for CSSOM while the shared cache is trimmed.
     linked_sheets: HashMap<NodeId, (String, std::sync::Arc<crate::CssSheet>)>,
@@ -2141,13 +2147,15 @@ impl HostEnv for EngineEnv<'_> {
         let request = crate::forms::submit_request_with_entries(self.page, form, submitter, &|_| Vec::new(), Some(entries));
         self.navigate_form_request(form, submitter, request);
     }
-    fn cookies(&mut self) -> String {
-        let url = crate::frames::inherited_url(self.page);
-        self.engine.loader.fetcher.script_cookies(url.as_ref().unwrap_or(&self.page.url))
+    fn cookies(&mut self, url: &Url) -> String {
+        // (The browser checks the site only: the path is this process's word until the browser keeps
+        // a record of every document's address, frames included.)
+        let inherited = crate::frames::inherited_url(self.page);
+        self.engine.loader.fetcher.script_cookies(inherited.as_ref().unwrap_or(url))
     }
-    fn set_cookie(&mut self, value: &str) {
-        let url = crate::frames::inherited_url(self.page);
-        self.engine.loader.fetcher.store_script_cookie(url.as_ref().unwrap_or(&self.page.url), value);
+    fn set_cookie(&mut self, url: &Url, value: &str) {
+        let inherited = crate::frames::inherited_url(self.page);
+        self.engine.loader.fetcher.store_script_cookie(inherited.as_ref().unwrap_or(url), value);
     }
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
         let origin = crate::frames::storage_origin(self.page)?;
@@ -2896,6 +2904,9 @@ pub struct ScriptOutcome {
     pub scroll_to: Option<(f32, f32)>,
 }
 
+/// A tick that ran this long leaves the `load` event to the next one.
+const LOAD_TURN: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Calls of the engine's task pump (a measure of how often a page is woken).
 pub static TICK_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -3354,6 +3365,18 @@ impl Engine {
     }
 
     fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
+        let tick_start = std::time::Instant::now();
+        // The `load` event held back last time: a task of its own, before
+        // whatever became due since. (Something requested in between can
+        // delay it again.)
+        if std::mem::take(&mut page.script.load_held) && console_deadline.is_none()
+            && page.script.waiting_for_load && !page.has_load_delaying_resource()
+        {
+            TICK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            page.push_geometry_stamp();
+            page.script.waiting_for_load = false;
+            return (Ok(()), self.finish_window_load(page));
+        }
         // A script's load/error handler can read its timing. Poll responses
         // first so none arriving after the timing drain can run this tick.
         if let Some(host) = page.script.host.as_mut() {
@@ -3436,9 +3459,17 @@ impl Engine {
                 out.merge(self.flush_document_autofocus(page));
             }
             if page.script.waiting_for_load && !page.has_load_delaying_resource() {
-                page.script.waiting_for_load = false;
-                out.merge(self.finish_window_load(page));
-                page.script.frame_load_pending = page.frame_depth > 0;
+                // The event is a task of its own (HTML "the end", step 9).
+                // After a long tick the embedder paints and handles input
+                // first; the timers, network events and their microtasks of
+                // this tick are done, as they would be without the pause.
+                if page.frame_depth == 0 && console_deadline.is_none() && tick_start.elapsed() >= LOAD_TURN {
+                    page.script.load_held = true;
+                } else {
+                    page.script.waiting_for_load = false;
+                    out.merge(self.finish_window_load(page));
+                    page.script.frame_load_pending = page.frame_depth > 0;
+                }
             }
         }
         out.relayout |= images_changed || img_out.relayout;
@@ -3553,6 +3584,25 @@ impl Engine {
         }
         let mut roots = vec![Document::ROOT];
         roots.extend(page.doc.connected_shadow_roots());
+        // Nothing to look at since every element had its event: what is read
+        // below changes with the sheet generation, the trees and the base
+        // URL.
+        let seen = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            page.doc.sheet_gen().hash(&mut h);
+            roots.hash(&mut h);
+            page.doc.blocked_sheets.len().hash(&mut h);
+            page.base_url.to_string().hash(&mut h);
+            h.finish()
+        };
+        if let Some((_, image_preload)) = page.script.links_seen.filter(|s| s.0 == seen) {
+            page.image_state.preloads_dirty |= image_preload;
+            return;
+        }
+        page.script.links_seen = None;
+        let mut image_preload = false;
+        let mut waiting = false;
         let mut found: Vec<(NodeId, String, bool)> = Vec::new();
         let mut style_events: Vec<NodeId> = Vec::new();
         for root in roots {
@@ -3589,6 +3639,7 @@ impl Engine {
                 }
                 if crate::images::is_image_preload(&page.doc, n) {
                     page.image_state.preloads_dirty = true;
+                    image_preload = true;
                     continue;
                 }
                 let Some(href) = el.attr("href").map(str::trim).filter(|h| !h.is_empty()) else { continue };
@@ -3614,6 +3665,7 @@ impl Engine {
             page.script.link_events.push((n, "load"));
         }
         if found.is_empty() {
+            page.script.links_seen = Some((seen, image_preload));
             return;
         }
         let caches = self.loader.caches.lock().unwrap();
@@ -3633,6 +3685,7 @@ impl Engine {
                     if entry.failed { "error" } else { "load" }
                 } else {
                     // Not fetched (yet): the next flush that collects it fires.
+                    waiting = true;
                     continue;
                 }
             } else {
@@ -3640,6 +3693,9 @@ impl Engine {
             };
             page.script.link_loads.insert(n, key);
             page.script.link_events.push((n, ev));
+        }
+        if !waiting {
+            page.script.links_seen = Some((seen, image_preload));
         }
     }
 
@@ -4367,7 +4423,7 @@ impl Page {
             due = Some(due.map_or(at, |d| d.min(at)));
         }
         if self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
-            || self.script.focus_fixup_pending.is_some() || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
+            || self.script.load_held || self.script.focus_fixup_pending.is_some() || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
             due = Some(0.0);
         }
         if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).map(AsyncScriptLoads::next_due) {

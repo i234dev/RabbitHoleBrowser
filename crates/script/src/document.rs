@@ -4,7 +4,7 @@ use rabbithole_dom::valid_element_local_name;
 use crate::env::with_env;
 use rabbithole_js::V;
 use crate::host::*;
-use crate::node::{self, html_collection, insert_node};
+use crate::node::{self, insert_node, DocumentList};
 use rabbithole_dom::{Document, Namespace, NodeData, NodeId};
 use rabbithole_js::{JsResult, Realm, Value, CONFIGURABLE, ENUMERABLE};
 
@@ -157,7 +157,8 @@ fn d_cookie_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
     if d != 0 {
         return Ok(Value::str(""));
     }
-    Ok(Value::str(&with_env(|env| env.cookies())))
+    let url = crate::window::cookie_url();
+    Ok(Value::str(&with_env(|env| env.cookies(&url))))
 }
 
 fn d_cookie_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -167,7 +168,8 @@ fn d_cookie_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
         return Err(crate::misc::dom_exception(realm, "SecurityError", "The document is sandboxed and lacks the 'allow-same-origin' flag."));
     }
     if d == 0 {
-        with_env(|env| env.set_cookie(&v));
+        let url = crate::window::cookie_url();
+        with_env(|env| env.set_cookie(&url, &v));
     }
     Ok(Value::Undefined)
 }
@@ -232,45 +234,60 @@ fn d_get_element_by_id(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
 fn d_get_elements_by_name(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
     let name = arg_str(realm, args, 0)?;
-    let found: Vec<NodeRef> = with_doc(d, |doc| doc.descendants(Document::ROOT).filter(|&n| doc.attr(n, "name") == Some(name.as_str())).map(|n| NodeRef { doc: d, node: n }).collect());
+    // (Every global name a script asks for in vain comes here as well.)
+    let found: Vec<NodeRef> = with_doc(d, |doc| {
+        let nodes: Vec<NodeId> = match doc.attr_candidates("name", &name).map(<[NodeId]>::to_vec) {
+            Some(mut nodes) => {
+                nodes.retain(|&n| doc.attr(n, "name") == Some(name.as_str()));
+                doc.retain_descendants_in_order(Document::ROOT, &mut nodes);
+                nodes
+            }
+            None => doc.descendants(Document::ROOT).filter(|&n| doc.attr(n, "name") == Some(name.as_str())).collect(),
+        };
+        nodes.into_iter().map(|n| NodeRef { doc: d, node: n }).collect()
+    });
     Ok(node::node_list(realm, found))
 }
 
-fn collection_by_tags(realm: &mut Realm, this: Value, tags: &[&str], extra: impl Fn(&Document, NodeId) -> bool) -> JsResult<Value> {
+/// One of the collections the document keeps: the same live object at each
+/// access ([SameObject]), brought up to date when the document changed.
+fn document_list(realm: &mut Realm, this: Value, list: DocumentList) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
-    let parser_position = parser_snapshot_position(d);
-    let found: Vec<NodeRef> = with_doc(d, |doc| {
-        doc.descendants(Document::ROOT)
-            .filter(|&n| parser_node_is_visible(parser_position, n))
-            .filter(|&n| doc.tag(n).map(|t| tags.contains(&t)).unwrap_or(false) && extra(doc, n))
-            .map(|n| NodeRef { doc: d, node: n })
-            .collect()
-    });
-    Ok(html_collection(realm, found))
+    let object = this.as_object();
+    let slot = rabbithole_js::PropertyKey::from(state().borrow().document_lists[list as usize]);
+    if let Some(collection) = object.and_then(|o| realm.get_own_property(o, &slot)).and_then(|p| p.value.as_object()) {
+        node::refresh_collection(realm, collection);
+        return Ok(Value::Object(collection));
+    }
+    let collection = node::live_html_collection(realm, NodeRef { doc: d, node: Document::ROOT }, node::CollectionQuery::Document(list));
+    if let Some(o) = object {
+        realm.define_property(o, slot, collection.clone(), 0);
+    }
+    Ok(collection)
 }
 
 fn d_forms(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    collection_by_tags(realm, this, &["form"], |_, _| true)
+    document_list(realm, this, DocumentList::Forms)
 }
 
 fn d_images(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    collection_by_tags(realm, this, &["img"], |_, _| true)
+    document_list(realm, this, DocumentList::Images)
 }
 
 fn d_links(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    collection_by_tags(realm, this, &["a", "area"], |doc, n| doc.attr(n, "href").is_some())
+    document_list(realm, this, DocumentList::Links)
 }
 
 fn d_anchors(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    collection_by_tags(realm, this, &["a"], |doc, n| doc.attr(n, "name").is_some())
+    document_list(realm, this, DocumentList::Anchors)
 }
 
 fn d_scripts(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    collection_by_tags(realm, this, &["script"], |_, _| true)
+    document_list(realm, this, DocumentList::Scripts)
 }
 
 fn d_embeds(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    collection_by_tags(realm, this, &["embed"], |_, _| true)
+    document_list(realm, this, DocumentList::Embeds)
 }
 
 fn d_style_sheets(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

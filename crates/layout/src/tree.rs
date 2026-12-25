@@ -1855,6 +1855,10 @@ impl LayoutTree {
     /// `getClientRects()`): one rect per line box it has fragments on, each
     /// the union of the fragments of `node` and its inline descendants there.
     pub fn inline_client_rects(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Vec<Rect> {
+        self.inline_rects(doc, node, false)
+    }
+
+    pub(crate) fn inline_rects(&self, doc: &rabbithole_dom::Document, node: NodeId, every_box: bool) -> Vec<Rect> {
         fn within(doc: &rabbithole_dom::Document, from: NodeId, node: NodeId, stop: Option<NodeId>) -> bool {
             let mut cur = Some(from);
             let mut guard = 0;
@@ -1870,7 +1874,10 @@ impl LayoutTree {
             }
             false
         }
-        fn walk(b: &LayoutBox, container: Option<NodeId>, coordinates: Option<Matrix>, doc: &rabbithole_dom::Document, node: NodeId, out: &mut Vec<Rect>) {
+        // The container of a fragment of `node` is one of its ancestors, and
+        // so are the boxes around it: no other box is entered (`None`: every
+        // box is).
+        fn walk(b: &LayoutBox, container: Option<NodeId>, coordinates: Option<Matrix>, doc: &rabbithole_dom::Document, node: NodeId, ancestors: Option<&[NodeId]>, out: &mut Vec<Rect>) {
             let coordinates = if b.is_top_layer_root() { None } else { coordinates };
             let container = b.node.or(container);
             for line in &b.lines {
@@ -1892,11 +1899,18 @@ impl LayoutTree {
             }
             let coordinates = b.child_coordinates(coordinates);
             for c in &b.children {
-                walk(c, container, coordinates, doc, node, out);
+                if c.node.is_none_or(|n| ancestors.is_none_or(|a| a.binary_search(&n).is_ok())) {
+                    walk(c, container, coordinates, doc, node, ancestors, out);
+                }
             }
         }
+        let ancestors = (!every_box).then(|| {
+            let mut v = flat_ancestors(doc, node);
+            v.sort_unstable();
+            v
+        });
         let mut out = Vec::new();
-        walk(&self.root, None, None, doc, node, &mut out);
+        walk(&self.root, None, None, doc, node, ancestors.as_deref(), &mut out);
         out
     }
 
@@ -2654,6 +2668,11 @@ pub(crate) fn physical_rect(coordinates: Option<Matrix>, rect: Rect) -> Rect {
     coordinates.map_or(rect, |matrix| rabbithole_gfx::path::transform_rect_bounds(&matrix, rect))
 }
 
+/// The flat-tree ancestors of `node`, nearest first.
+fn flat_ancestors(doc: &rabbithole_dom::Document, node: NodeId) -> Vec<NodeId> {
+    std::iter::successors(doc.flat_parent(node), |&n| doc.flat_parent(n)).collect()
+}
+
 /// Child-index path from `root` to the box of `node`, descending only into
 /// anonymous boxes and boxes of `node`'s DOM ancestors.
 fn guided_path(root: &LayoutBox, doc: &rabbithole_dom::Document, node: NodeId) -> Option<Vec<usize>> {
@@ -2665,13 +2684,9 @@ fn guided_path(root: &LayoutBox, doc: &rabbithole_dom::Document, node: NodeId) -
     }
     // Boxes follow the flat tree (shadow trees under their host, slotted
     // nodes under their slot).
-    let mut ancestors = std::collections::HashSet::new();
-    let mut cur = Some(node);
-    while let Some(c) = cur {
-        ancestors.insert(c);
-        cur = doc.flat_parent(c);
-    }
-    fn walk(b: &LayoutBox, node: NodeId, anc: &std::collections::HashSet<NodeId>, path: &mut Vec<usize>) -> bool {
+    let mut ancestors = flat_ancestors(doc, node);
+    ancestors.sort_unstable();
+    fn walk(b: &LayoutBox, node: NodeId, anc: &[NodeId], path: &mut Vec<usize>) -> bool {
         for (i, c) in b.children.iter().enumerate() {
             if c.pseudo.is_some() {
                 continue;
@@ -2681,7 +2696,7 @@ fn guided_path(root: &LayoutBox, doc: &rabbithole_dom::Document, node: NodeId) -
                     path.push(i);
                     return true;
                 }
-                Some(n) if !anc.contains(&n) => continue,
+                Some(n) if anc.binary_search(&n).is_err() => continue,
                 _ => {}
             }
             path.push(i);

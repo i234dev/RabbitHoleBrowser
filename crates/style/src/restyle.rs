@@ -176,26 +176,11 @@ struct InvalidationMap {
     target: u8,
     /// `:target-current`, `:target-before` and `:target-after` on links.
     scroll_marker: u8,
-    /// `:first-child` / `:only-child`: an insertion flips the next
-    /// element sibling at most.
-    first: u8,
-    /// `:last-child` / `:only-child`: the previous element sibling.
-    last: u8,
-    /// `:nth-child()`, `:nth-of-type()`, `:*-of-type`: every following
-    /// sibling.
-    nth_fwd: u8,
-    /// `:nth-last-child()`, `:nth-last-of-type()`, `:*-of-type`: every
-    /// preceding sibling.
-    nth_back: u8,
+    /// Compounds whose match depends on the element's siblings.
+    structural: StructuralDeps,
     empty: u8,
     /// Subject features of the `:empty` relations.
     empty_dep: Dep,
-    /// Subject features of the structural relations (`first`, `last`,
-    /// `nth_*`, `sibling_follow`).
-    structural: Dep,
-    /// Relation of compounds right of a `+`/`~` combinator (elements whose
-    /// match changes when a previous sibling is inserted or removed).
-    sibling_follow: u8,
     /// `:defined`.
     defined: u8,
     /// Some selector uses `:has()`.
@@ -422,8 +407,7 @@ impl InvalidationMap {
             if i > 0 {
                 let before = sel.combinators[i - 1];
                 if matches!(before, Combinator::NextSibling | Combinator::SubsequentSibling) {
-                    self.sibling_follow |= rel;
-                    self.structural.add(rel, self.subject.as_ref());
+                    self.structural.follow.add(c, rel, self.subject.as_ref());
                     self.has_adjacent |= in_has && before == Combinator::NextSibling;
                 }
             }
@@ -496,35 +480,31 @@ impl InvalidationMap {
             }
         }
         for p in &c.pseudos {
-            if matches!(
-                p,
-                Pseudo::FirstChild | Pseudo::LastChild | Pseudo::OnlyChild | Pseudo::NthChildOf(..) | Pseudo::NthLastChildOf(..) | Pseudo::NthChild(..) | Pseudo::NthOfType(..) | Pseudo::FirstOfType | Pseudo::NthLastChild(..) | Pseudo::NthLastOfType(..) | Pseudo::LastOfType | Pseudo::OnlyOfType
-            ) {
-                self.structural.add(rel, subject);
-            }
             match p {
                 Pseudo::Hover => self.hover.add(c, rel, self.subject.as_ref()),
                 Pseudo::Active => self.active.add(c, rel, self.subject.as_ref()),
                 Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin => self.focus.add(c, rel, self.subject.as_ref()),
                 Pseudo::Target => self.target |= rel,
                 Pseudo::ScrollMarker(_) => self.scroll_marker |= rel,
-                Pseudo::FirstChild => self.first |= rel,
-                Pseudo::LastChild => self.last |= rel,
+                Pseudo::FirstChild => self.structural.first.add(c, rel, subject),
+                Pseudo::LastChild => self.structural.last.add(c, rel, subject),
                 Pseudo::OnlyChild => {
-                    self.first |= rel;
-                    self.last |= rel;
+                    self.structural.first.add(c, rel, subject);
+                    self.structural.last.add(c, rel, subject);
                 }
                 Pseudo::NthChildOf(_, _, list) | Pseudo::NthLastChildOf(_, _, list) => {
-                    if matches!(p, Pseudo::NthChildOf(..)) { self.nth_fwd |= rel; } else { self.nth_back |= rel; }
+                    if matches!(p, Pseudo::NthChildOf(..)) { self.structural.nth_fwd.add(c, rel, subject); } else { self.structural.nth_back.add(c, rel, subject); }
                     // A filter change can alter sibling membership, including
                     // complex selectors depending on ancestors or :has().
                     for s in list { self.add_selector_unscoped(s, R_GLOBAL, false, &[]); }
                 }
-                Pseudo::NthChild(..) | Pseudo::NthOfType(..) | Pseudo::FirstOfType => self.nth_fwd |= rel,
-                Pseudo::NthLastChild(..) | Pseudo::NthLastOfType(..) | Pseudo::LastOfType => self.nth_back |= rel,
+                Pseudo::NthChild(..) => self.structural.nth_fwd.add(c, rel, subject),
+                Pseudo::NthLastChild(..) => self.structural.nth_back.add(c, rel, subject),
+                Pseudo::NthOfType(..) | Pseudo::FirstOfType => self.structural.type_fwd.add(c, rel, subject),
+                Pseudo::NthLastOfType(..) | Pseudo::LastOfType => self.structural.type_back.add(c, rel, subject),
                 Pseudo::OnlyOfType => {
-                    self.nth_fwd |= rel;
-                    self.nth_back |= rel;
+                    self.structural.type_fwd.add(c, rel, subject);
+                    self.structural.type_back.add(c, rel, subject);
                 }
                 Pseudo::Empty => {
                     self.empty |= rel;
@@ -671,6 +651,116 @@ fn auto_dir_ancestor(doc: &Document, mut node: NodeId) -> Option<NodeId> {
 #[derive(Default, Debug)]
 struct StateDeps {
     deps: HashMap<(Option<std::sync::Arc<str>>, Option<Box<str>>, Box<[std::sync::Arc<str>]>), Dep>,
+}
+
+/// Dependencies of compounds, found by the most selective of their id,
+/// first class and tag. Like [`StateDeps`] they answer for a superset of the
+/// elements a compound can match (names compare without case, attributes and
+/// pseudo-classes are ignored).
+#[derive(Default, Debug)]
+struct CompoundDeps {
+    /// Compounds without tag, id or class.
+    any: Dep,
+    by_key: HashMap<String, Vec<KeyedDep>>,
+    /// Every relation recorded.
+    rel: u8,
+}
+
+#[derive(Debug)]
+struct KeyedDep {
+    tag: Option<std::sync::Arc<str>>,
+    id: Option<Box<str>>,
+    classes: Box<[std::sync::Arc<str>]>,
+    dep: Dep,
+}
+
+impl CompoundDeps {
+    fn add(&mut self, c: &Compound, rel: u8, subject: Option<&Feature>) {
+        self.rel |= rel;
+        let tag = c.tag.clone().filter(|t| &**t != "*");
+        let key = if let Some(id) = &c.id {
+            format!("#{}", id.to_ascii_lowercase())
+        } else if let Some(cls) = c.classes.first() {
+            format!(".{}", cls.to_ascii_lowercase())
+        } else if let Some(t) = &tag {
+            t.to_ascii_lowercase()
+        } else {
+            self.any.add(rel, subject);
+            return;
+        };
+        let list = self.by_key.entry(key).or_default();
+        match list.iter_mut().find(|k| k.tag == tag && k.id == c.id && k.classes == c.classes) {
+            Some(k) => k.dep.add(rel, subject),
+            None => {
+                let mut dep = Dep::default();
+                dep.add(rel, subject);
+                list.push(KeyedDep { tag, id: c.id.clone(), classes: c.classes.clone(), dep });
+            }
+        }
+    }
+
+    /// Merge into `out` the dependencies of the compounds `el` may match.
+    fn collect(&self, el: &rabbithole_dom::ElementData, out: &mut Dep) {
+        if self.rel == 0 {
+            return;
+        }
+        out.merge(&self.any);
+        if self.by_key.is_empty() {
+            return;
+        }
+        let classes: Vec<&str> = el.attr("class").map(|c| c.split_ascii_whitespace().collect()).unwrap_or_default();
+        let mut look = |key: &str| {
+            for k in self.by_key.get(key).into_iter().flatten() {
+                if k.tag.as_ref().is_none_or(|t| t.eq_ignore_ascii_case(&el.tag))
+                    && k.id.as_ref().is_none_or(|i| el.id().is_some_and(|v| v.eq_ignore_ascii_case(i)))
+                    && k.classes.iter().all(|c| classes.iter().any(|h| h.eq_ignore_ascii_case(c)))
+                {
+                    out.merge(&k.dep);
+                }
+            }
+        };
+        look(&el.tag.to_ascii_lowercase());
+        if let Some(id) = el.id() {
+            look(&format!("#{}", id.to_ascii_lowercase()));
+        }
+        for c in &classes {
+            look(&format!(".{}", c.to_ascii_lowercase()));
+        }
+    }
+}
+
+/// Compounds whose match depends on the siblings of the element, by what
+/// can flip them when a sibling is inserted or removed.
+#[derive(Default, Debug)]
+struct StructuralDeps {
+    /// `:first-child` / `:only-child`: an insertion flips the next element
+    /// sibling at most.
+    first: CompoundDeps,
+    /// `:last-child` / `:only-child`: the previous element sibling.
+    last: CompoundDeps,
+    /// `:nth-child()`: every following sibling.
+    nth_fwd: CompoundDeps,
+    /// `:nth-last-child()`: every preceding sibling.
+    nth_back: CompoundDeps,
+    /// `:nth-of-type()`, `:first-of-type`, `:only-of-type`: the following
+    /// siblings of the same type.
+    type_fwd: CompoundDeps,
+    /// `:nth-last-of-type()`, `:last-of-type`, `:only-of-type`: the
+    /// preceding siblings of the same type.
+    type_back: CompoundDeps,
+    /// Compounds right of a `+` / `~` combinator (their match changes when a
+    /// previous sibling is inserted or removed, or flips itself).
+    follow: CompoundDeps,
+}
+
+impl StructuralDeps {
+    fn rel(&self) -> u8 {
+        self.first.rel | self.last.rel | self.back_rel() | self.nth_fwd.rel | self.type_fwd.rel | self.follow.rel
+    }
+
+    fn back_rel(&self) -> u8 {
+        self.last.rel | self.nth_back.rel | self.type_back.rel
+    }
 }
 
 /// How a change of a feature (class, attribute, dynamic state) of an
@@ -1141,80 +1231,147 @@ impl Marks<'_> {
         }
     }
 
-    /// After `child` was inserted: mark its following (`forward`) or
-    /// preceding element siblings with `all`, and the nearest one with
-    /// `nearest` as well.
-    /// With `feats`, a relation beyond the element itself restyles only
-    /// the elements with one of them in its subtree (queued in `scoped`).
-    fn siblings(&mut self, child: NodeId, forward: bool, all: u8, nearest: u8, feats: Option<&[Feature]>, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
-        if all | nearest == 0 {
-            return;
-        }
-        if (all | nearest) & R_GLOBAL != 0 {
-            self.global = true;
-
-            self.why = "sibling relation (R_GLOBAL)";
-        }
+    /// `child` was inserted (once, and nothing else happened to it): restyle
+    /// what the match of its siblings can change.
+    fn sibling_inserted(&mut self, parent: NodeId, child: NodeId, sd: &StructuralDeps, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
         let doc = self.doc;
-        let step = |n: NodeId| if forward { doc.next_sibling(n) } else { doc.prev_sibling(n) };
-        let mut cur = step(child);
-        let mut first = true;
-        while let Some(s) = cur {
-            cur = step(s);
-            if self.doc.element(s).is_none() {
-                continue;
+        let Some(tag) = doc.element(child).map(|e| e.tag.as_str()) else { return };
+        let mut has = 0;
+        if sd.first.rel | sd.nth_fwd.rel | sd.type_fwd.rel | sd.follow.rel != 0 {
+            let mut nearest = true;
+            let mut cur = doc.next_sibling(child);
+            while let Some(s) = cur {
+                cur = doc.next_sibling(s);
+                let Some(el) = doc.element(s) else { continue };
+                let mut dep = Dep::default();
+                if nearest {
+                    sd.first.collect(el, &mut dep);
+                }
+                sd.nth_fwd.collect(el, &mut dep);
+                if el.tag.eq_ignore_ascii_case(tag) {
+                    sd.type_fwd.collect(el, &mut dep);
+                }
+                sd.follow.collect(el, &mut dep);
+                nearest = false;
+                has |= self.apply_structural(s, &dep, scoped);
+                if sd.nth_fwd.rel | sd.type_fwd.rel | sd.follow.rel == 0 {
+                    break;
+                }
             }
-            let rel = if first { all | nearest } else { all };
-            first = false;
-            if rel == 0 {
-                break;
-            }
-            self.mark_related(s, rel, feats, scoped);
         }
+        if sd.back_rel() != 0 {
+            // The farthest preceding sibling that flips for a compound left
+            // of a `+` / `~`: those after it may match differently too.
+            let mut relates: Option<NodeId> = None;
+            let mut nearest = true;
+            let mut cur = doc.prev_sibling(child);
+            while let Some(s) = cur {
+                cur = doc.prev_sibling(s);
+                let Some(el) = doc.element(s) else { continue };
+                let mut dep = Dep::default();
+                if nearest {
+                    sd.last.collect(el, &mut dep);
+                }
+                sd.nth_back.collect(el, &mut dep);
+                if el.tag.eq_ignore_ascii_case(tag) {
+                    sd.type_back.collect(el, &mut dep);
+                }
+                nearest = false;
+                if (dep.rel | dep.has_rel) & R_SIB != 0 {
+                    relates = Some(s);
+                }
+                has |= self.apply_structural(s, &dep, scoped);
+                if sd.nth_back.rel | sd.type_back.rel == 0 {
+                    break;
+                }
+            }
+            let mut cur = relates.and_then(|s| doc.next_sibling(s));
+            while let Some(s) = cur.filter(|&s| s != child) {
+                cur = doc.next_sibling(s);
+                let Some(el) = doc.element(s) else { continue };
+                let mut dep = Dep::default();
+                sd.follow.collect(el, &mut dep);
+                has |= self.apply_structural(s, &dep, scoped);
+            }
+        }
+        self.structural_has(parent, has);
     }
 
-    /// Mark `node`, whose structural match may have flipped, and what
-    /// relates to it by `rel` (its subtree; see [`Marks::siblings`]).
-    fn mark_related(&mut self, node: NodeId, rel: u8, feats: Option<&[Feature]>, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
-        if rel & !R_SELF == 0 {
-            self.mark(node, N_SELF);
-            return;
+    /// The child elements of `parent` changed in some way: restyle what the
+    /// structural match of any of them can change. `tags`: the types of the
+    /// elements that came or went.
+    fn children_changed(&mut self, parent: NodeId, tags: &[&str], sd: &StructuralDeps, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
+        let doc = self.doc;
+        let mut has = 0;
+        for k in doc.child_elements(parent) {
+            let Some(el) = doc.element(k) else { continue };
+            let mut dep = Dep::default();
+            for d in [&sd.first, &sd.last, &sd.nth_fwd, &sd.nth_back, &sd.follow] {
+                d.collect(el, &mut dep);
+            }
+            if tags.iter().any(|t| el.tag.eq_ignore_ascii_case(t)) {
+                sd.type_fwd.collect(el, &mut dep);
+                sd.type_back.collect(el, &mut dep);
+            }
+            has |= self.apply_structural(k, &dep, scoped);
         }
-        match feats {
-            Some(fs) => {
-                self.mark(node, N_SELF);
+        self.structural_has(parent, has);
+    }
+
+    /// The structural match of `node` may have flipped for compounds with
+    /// dependency `dep`. Related following siblings are not marked here:
+    /// they are right of a combinator, so the sweep of the siblings finds
+    /// them by [`StructuralDeps::follow`]. Returns the relations of compounds
+    /// inside `:has()` arguments, for [`Marks::structural_has`].
+    fn apply_structural(&mut self, node: NodeId, dep: &Dep, scoped: &mut HashMap<NodeId, Vec<Feature>>) -> u8 {
+        if (dep.rel | dep.has_rel) & R_GLOBAL != 0 {
+            self.global = true;
+            self.why = "structural relation (R_GLOBAL)";
+        }
+        if dep.rel & R_SELF != 0 {
+            self.mark(node, N_SELF);
+        }
+        if dep.rel & R_DESC != 0 {
+            if dep.desc_all {
+                self.mark(node, N_SUBTREE);
+            } else {
                 let v = scoped.entry(node).or_default();
-                for f in fs {
+                for f in &dep.desc {
                     add_feature(v, f);
                 }
             }
-            None => self.mark(node, N_SUBTREE),
         }
+        dep.has_rel
     }
 
-    /// Mark the element children of `parent` with `rel` (structural and
-    /// sibling-combinator dependencies after a child list change).
-    fn children(&mut self, parent: NodeId, rel: u8, feats: Option<&[Feature]>, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
-        if rel == 0 {
+    /// Elements among the children of `parent` flipped for compounds inside
+    /// `:has()` arguments with relation `rel`: check the possible subjects
+    /// (the ancestors, the children and, for compounds that are not the last
+    /// one of an argument, those below).
+    fn structural_has(&mut self, parent: NodeId, rel: u8) {
+        if rel & R_HAS == 0 {
             return;
         }
-        if rel & R_GLOBAL != 0 {
-            self.global = true;
-
-            self.why = "child relation (R_GLOBAL)";
-        }
+        self.has_scope(parent);
         let kids: Vec<NodeId> = self.doc.child_elements(parent).collect();
-        if rel & !R_SELF != 0 && feats.is_some() {
-            for k in kids {
-                self.mark_related(k, rel, feats, scoped);
+        for &k in &kids {
+            self.has_subject(k, false);
+            if self.has_sib {
+                self.has_subject(k, true);
             }
-            return;
         }
-        let flag = if rel & !R_SELF != 0 { N_SUBTREE } else { N_SELF };
-        for k in kids {
-            self.mark(k, flag);
+        if rel & (R_DESC | R_SIB) != 0 {
+            self.has_stale.push((parent, false));
+            if self.has_subjects.is_some() {
+                self.has_subtrees.push(parent);
+            } else {
+                for k in kids {
+                    self.mark(k, N_SUBTREE);
+                }
+            }
         }
     }
+
 }
 
 // ------------------------------------------------------------ the engine
@@ -1846,17 +2003,30 @@ impl StyleEngine {
         // content children than changes, the element was not empty before
         // and is not now.
         let empty_may_flip = |p: NodeId| !has_more_content_children(doc, p, content_changes.get(&p).copied().unwrap_or(0));
-        let structural = inval.first | inval.last | inval.nth_fwd | inval.nth_back | inval.sibling_follow;
-        // Features of the subjects related to elements whose structural
-        // match flips (none known: their whole subtrees restyle).
         let sd = &inval.structural;
-        let sfeats: Vec<Feature> = if structural != 0 { sd.desc.iter().chain(sd.sib.iter()).cloned().collect() } else { Vec::new() };
-        let structural_feats: Option<&[Feature]> = ((sd.rel | sd.has_rel) & (R_HAS | R_GLOBAL) == 0 && !sd.desc_all && !sd.sib_all).then_some(&sfeats[..]);
-        if structural != 0 {
+        // Element children that came or went, per parent. One that is not
+        // there now and was logged an even number of times (every entry is
+        // one insertion or one removal) was not there before either: its
+        // siblings match what they matched.
+        let passing = |parent: NodeId, child: NodeId, times: u32| times % 2 == 0 && doc.parent(child) != Some(parent);
+        let mut toggles: HashMap<(NodeId, NodeId), u32> = HashMap::new();
+        let mut came_or_went: HashMap<NodeId, Vec<&str>> = HashMap::new();
+        if sd.rel() != 0 {
             for mu in &log.entries {
                 if let Mutation::Children { parent, child } = mu {
                     *moved.entry(*child).or_default() += 1;
-                    *per_parent.entry(*parent).or_default() += 1;
+                    if doc.element(*child).is_some() {
+                        *toggles.entry((*parent, *child)).or_default() += 1;
+                    }
+                }
+            }
+            for (&(parent, child), &times) in &toggles {
+                if !passing(parent, child, times) {
+                    *per_parent.entry(parent).or_default() += times;
+                    let tags = came_or_went.entry(parent).or_default();
+                    if let Some(tag) = doc.tag(child).filter(|t| !tags.contains(t)) {
+                        tags.push(tag);
+                    }
                 }
             }
         }
@@ -1974,7 +2144,9 @@ impl StyleEngine {
                         // or change which existing elements are adjacent.
                         has_done.insert(parent);
                         m.has_scope(parent);
-                        m.children(parent, R_SELF, None, &mut scoped);
+                        for k in doc.child_elements(parent) {
+                            m.mark(k, N_SELF);
+                        }
                         if inval.has_sib {
                             // Inserted or removed: any child may be a subject
                             // whose `:has(~ ...)` / `:has(+ ...)` changed.
@@ -1984,18 +2156,26 @@ impl StyleEngine {
                             }
                         }
                     }
-                    if doc.element(child).is_some() && structural != 0 && !swept.contains(&parent) {
+                    // The controls in the first legend of a disabled fieldset
+                    // are not disabled: another legend may be the first now.
+                    if doc.is_element(child, "legend") && doc.is_element(parent, "fieldset") && doc.attr(parent, "disabled").is_some() {
+                        if let Some(dep) = inval.attrs.get("disabled") {
+                            m.apply_state(parent, dep, &mut scoped);
+                        }
+                    }
+                    if doc.element(child).is_some() && sd.rel() != 0 && !swept.contains(&parent)
+                        && !passing(parent, child, toggles.get(&(parent, child)).copied().unwrap_or(1))
+                    {
                         let many = per_parent.get(&parent).is_some_and(|&c| c > 4);
                         if !many && doc.parent(child) == Some(parent) && moved.get(&child).is_none_or(|&c| c < 2) {
                             // Inserted: only siblings after it change their
                             // index, only those before it their index from
                             // the end.
-                            m.siblings(child, true, inval.nth_fwd | inval.sibling_follow, inval.first, structural_feats, &mut scoped);
-                            m.siblings(child, false, inval.nth_back, inval.last, structural_feats, &mut scoped);
+                            m.sibling_inserted(parent, child, sd, &mut scoped);
                         } else {
                             // (Marks a superset of what the sweeps above do.)
                             swept.insert(parent);
-                            m.children(parent, structural, structural_feats, &mut scoped);
+                            m.children_changed(parent, came_or_went.get(&parent).map(Vec::as_slice).unwrap_or(&[]), sd, &mut scoped);
                         }
                     }
                     if parent_done.insert(parent) {
@@ -2223,6 +2403,21 @@ impl StyleEngine {
         let global = m.global;
         if global && debug_enabled() {
             eprintln!("[incr] full restyle: {}", if m.why.is_empty() { "other" } else { m.why });
+        }
+        if shadow {
+            // Moved to where nothing is rendered (a child of a host without
+            // a slot for it, the fallback content of a slot in use): the
+            // walk does not come there.
+            for mu in &log.entries {
+                if let Mutation::Children { child, .. } = mu {
+                    let fallback_unused = || doc.parent(*child).is_some_and(|p| doc.is_element(p, "slot") && !doc.assigned_nodes(p).is_empty());
+                    if doc.element(*child).is_some() && doc.is_connected(*child) && tree.styles.get(*child).is_some_and(Option::is_some)
+                        && (fallback_unused() || !doc.flat_parent(*child).is_some_and(|p| p == Document::ROOT || tree.styles.get(p).is_some_and(Option::is_some)))
+                    {
+                        clear_styles(doc, tree, *child);
+                    }
+                }
+            }
         }
         // Removed subtrees lose their styles (unless re-inserted, which
         // marked them for restyle above).

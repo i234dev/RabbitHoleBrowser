@@ -507,10 +507,10 @@ pub trait HostEnv {
     fn font_context(&mut self) -> Option<std::rc::Rc<rabbithole_gfx::FontContext>> {
         None
     }
-    /// `document.cookie` getter.
-    fn cookies(&mut self) -> String;
+    /// `document.cookie` getter, for the document's present address `url`.
+    fn cookies(&mut self, url: &Url) -> String;
     /// `document.cookie` setter (one `Set-Cookie`-like string).
-    fn set_cookie(&mut self, value: &str);
+    fn set_cookie(&mut self, url: &Url, value: &str);
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String>;
     /// `None` removes the key.
     fn storage_set(&mut self, local: bool, key: &str, value: Option<&str>);
