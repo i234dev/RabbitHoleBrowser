@@ -10,7 +10,10 @@ use std::{hash::{Hash, Hasher}, rc::Rc};
 #[derive(Debug)]
 pub(super) struct Property {
     pub(super) name: Rc<str>,
-    registration: Registration,
+    /// `None`: not registered. Such a property animates discretely, and its
+    /// values are plain tokens which the cascade of the sampled style
+    /// resolves (CSS Variables 1 §2).
+    registration: Option<Registration>,
 }
 
 // A changed registration does not change the identity of the property.
@@ -23,7 +26,11 @@ impl Hash for Property {
 }
 
 pub(super) fn key(name: &str, registration: &Registration) -> Prop {
-    Prop::Custom(Rc::new(Property { name: name.into(), registration: registration.clone() }))
+    Prop::Custom(Rc::new(Property { name: name.into(), registration: Some(registration.clone()) }))
+}
+
+pub(super) fn unregistered(name: &str) -> Prop {
+    Prop::Custom(Rc::new(Property { name: name.into(), registration: None }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,6 +108,9 @@ pub(super) enum Value {
     Transforms(Form, Vec<TransformSequence>),
     List(Option<char>, Vec<Item>),
     Discrete(Rc<[Token]>),
+    /// What an unregistered property has without this effect (an implicit
+    /// keyframe): the style does not keep it, the cascade does.
+    Underlying,
 }
 
 fn item(name: &str, value: &[Token], ctx: &LengthContext, current: Color) -> Option<Item> {
@@ -150,7 +160,9 @@ fn typed(reg: &Registration, tokens: &[Token], ctx: &LengthContext, current: Col
 }
 
 pub(super) fn get(style: &ComputedStyle, key: &Property) -> Val {
-    let reg = &key.registration;
+    let Some(reg) = &key.registration else {
+        return Val::Custom(Rc::new(style.registered_value(&key.name).map_or(Value::Underlying, |v| Value::Discrete(v.into()))));
+    };
     let tokens = style.registered_value(&key.name).or(reg.initial.as_deref()).unwrap_or_default();
     typed(reg, tokens, &registered::context(style, style.unzoomed_font_size(), (0.0, 0.0)), style.color)
 }
@@ -189,6 +201,7 @@ fn emit(out: &mut Vec<Token>, item: Item) {
 fn tokens(value: &Value) -> Rc<[Token]> {
     match value {
         Value::Discrete(tokens) => tokens.clone(),
+        Value::Underlying => Rc::from([]),
         Value::Transforms(_, groups) => {
             let css = groups.iter().map(|g| rabbithole_script::transform_functions(&g.ops, &g.names, 1.0))
                 .collect::<Vec<_>>().join(", ");
@@ -209,15 +222,21 @@ fn tokens(value: &Value) -> Rc<[Token]> {
 }
 
 pub(super) fn set(style: &mut ComputedStyle, key: &Property, value: &Value) {
-    style.set_registered_value(key.name.clone(), tokens(value));
+    if *value != Value::Underlying {
+        style.set_registered_value(key.name.clone(), tokens(value));
+    }
 }
 
 pub(super) fn serialize(value: &Value) -> String {
     rabbithole_script::tokens_text(&tokens(value))
 }
 
-pub(super) fn underlying_css(style: &ComputedStyle, key: &Property) -> String {
-    let tokens = style.registered_value(&key.name).or(key.registration.initial.as_deref()).unwrap_or_default();
+pub(super) fn underlying_css(page: &Page, node: NodeId, style: &ComputedStyle, key: &Property) -> String {
+    let Some(reg) = &key.registration else {
+        let value = page.incr.style_engine().and_then(|s| s.custom_property(node, &key.name));
+        return rabbithole_script::tokens_text(&value.unwrap_or_default());
+    };
+    let tokens = style.registered_value(&key.name).or(reg.initial.as_deref()).unwrap_or_default();
     rabbithole_script::tokens_text(tokens)
 }
 
@@ -280,8 +299,11 @@ pub(super) fn append_frames(
 ) {
     let Some(engine) = page.incr.style_engine() else { return };
     for d in decls.iter().rev().filter(|d| d.name.starts_with("--") && !d.important) {
-        let Some(reg) = engine.registrations().get(&d.name) else { continue };
         if out.iter().any(|(p, _)| p.name() == d.name) { continue; }
+        let Some(reg) = engine.registrations().get(&d.name) else {
+            out.push((unregistered(&d.name), Val::Custom(Rc::new(untyped(&d.value)))));
+            continue;
+        };
         let ctx = registered::context(style, root_fs, viewport);
         // A value invalid at computed-value time (an unresolved var(), a
         // mismatch) is a discrete value of its own: it never interpolates
@@ -291,6 +313,16 @@ pub(super) fn append_frames(
             Some(tokens) => out.push((key(&d.name, reg), typed(reg, &tokens, &ctx, style.color))),
             None => out.push((key(&d.name, reg), Val::Custom(Rc::new(Value::Discrete(Rc::from(d.value.as_slice())))))),
         }
+    }
+}
+
+/// A keyframe value of an unregistered property. Only the keywords that
+/// remove the animation's own value differ from what the cascade does.
+fn untyped(value: &[Token]) -> Value {
+    let value = rabbithole_css::function::trim(value);
+    match value {
+        [Token::Ident(k)] if k.eq_ignore_ascii_case("revert") || k.eq_ignore_ascii_case("revert-layer") => Value::Underlying,
+        _ => Value::Discrete(value.into()),
     }
 }
 
@@ -319,7 +351,7 @@ fn references_var(tokens: &[Token]) -> bool {
 /// another property with `var()`? Its value depends on what other
 /// animations produce, so it is only known once they are applied.
 pub(super) fn has_deferred(frames: &[ScriptKeyframe]) -> bool {
-    frames.iter().any(|f| f.values.iter().any(|(p, v)| matches!((p, v), (Prop::Custom(_), Val::Custom(c)) if matches!(&**c, Value::Discrete(t) if references_var(t)))))
+    frames.iter().any(|f| f.values.iter().any(|(p, v)| matches!((p, v), (Prop::Custom(key), Val::Custom(c)) if key.registration.is_some() && matches!(&**c, Value::Discrete(t) if references_var(t)))))
 }
 
 /// The frames with `var()` references substituted from `style`'s own
@@ -341,12 +373,11 @@ pub(super) fn resolve_deferred(
         values: f.values.iter().map(|(p, v)| {
             let resolved = match (p, v) {
                 (Prop::Custom(key), Val::Custom(c)) => match &**c {
-                    Value::Discrete(t) if references_var(t) => {
-                        let reg = &key.registration;
+                    Value::Discrete(t) if references_var(t) => key.registration.as_ref().and_then(|reg| {
                         engine.substitute_vars_with(node, t, &lookup)
                             .and_then(|sub| registered::compute(&reg.syntax, &sub, &ctx))
                             .map(|tokens| typed(reg, &tokens, &ctx, style.color))
-                    }
+                    }),
                     _ => None,
                 },
                 _ => None,

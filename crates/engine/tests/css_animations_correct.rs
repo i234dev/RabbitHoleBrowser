@@ -612,7 +612,7 @@ fn keyframes_with_custom_properties_match_a_fresh_page_after_any_change() {
         @keyframes b { from { color: var(--c); font-size: var(--f) } 40% { transform: translateX(var(--w)); animation-timing-function: var(--e, step-end) } to { color: rgb(200, 0, 0); font-size: 30px; padding-top: 1em } }
         @keyframes c { from { --r: 2px; height: var(--r) } to { --r: var(--w); height: calc(var(--r) + 1px) } }
         @keyframes d { from, to { --own: var(--w); border-left: var(--own) solid var(--c); opacity: var(--o, .5) } }
-        div { --w: 10px; --c: rgb(0, 0, 200); --f: 12px } section { --w: 7px } p { margin: 0 }
+        div { --w: 10px; --c: rgb(0, 0, 200); --f: 12px } p { text-indent: var(--own, 1px) } section { --w: 7px } p { margin: 0 }
         .big { --w: 40px; font-size: 24px } .green { --c: rgb(0, 100, 0); --f: 2em } .m { --m: 5px; --e: linear } .o { --o: .75 } .r { --r: 9px }
         p { animation: 100s linear -30s paused } p:nth-of-type(3n) { animation-delay: -70s }
         .a { animation-name: a } .b { animation-name: b } .c { animation-name: c } .d { animation-name: d } .ab { animation-name: a, b } .cd::before { content: 'x'; display: block; animation: d 100s linear -50s paused, a 100s linear -20s paused }";
@@ -624,7 +624,7 @@ fn keyframes_with_custom_properties_match_a_fresh_page_after_any_change() {
         place.push_str(&format!("{{ const p = document.createElement('p'); p.id = 'p{i}'; p.className = '{}'; $('{}').append(p); }}", kinds[i % 6], boxes[i % 4]));
     }
     body.push_str(&format!("<script>const $ = (i) => document.getElementById(i); if (!$('p0')) {{ {place} }}
-        const seen = ['width', 'height', 'marginLeft', 'paddingTop', 'color', 'fontSize', 'transform', 'borderLeft', 'opacity', '--w', '--r'];
+        const seen = ['width', 'height', 'marginLeft', 'paddingTop', 'color', 'fontSize', 'transform', 'borderLeft', 'opacity', 'textIndent', '--w', '--r', '--own'];
         window.all = () => [...document.querySelectorAll('div, section, p')].flatMap((n) => [null, '::before'].map((q) => {{ const s = getComputedStyle(n, q); return n.id + (q || '') + ':' + seen.map((k) => k[0] === '-' ? s.getPropertyValue(k) : s[k]).join('/'); }})).join('\\n');</script>"));
     // Held, and then running, but so slowly that no value moves in the test.
     let slow = sheet.replace("100s", "1e12s").replace("-30s", "-3e11s").replace("-70s", "-7e11s").replace("-50s", "-5e11s").replace("-20s", "-2e11s").replace(" paused", "");
@@ -688,4 +688,70 @@ fn an_animated_border_style_brings_its_width() {
         "console.log([cs('on', 'borderTopWidth'), $('on').offsetWidth, cs('off', 'borderTopWidth'), $('off').offsetWidth].join());",
     );
     assert_eq!(out, vec!["3px,16,0px,10"]);
+}
+
+#[test]
+fn unregistered_custom_properties_animate_discretely() {
+    let out = held(
+        "@keyframes two { from { --v: blue } to { --v: green } } @keyframes to { to { --v: green } }
+        @keyframes gone { 50% { --v: initial } 100% { --v: 100px } } @keyframes chain { from, to { --v: var(--u) } } @keyframes back { from, to { --v: revert } }
+        .t { --v: red; color: var(--v); animation-timing-function: linear } .t i { color: var(--v); text-indent: 1px } #gone { --v: 50px; width: var(--v) }
+        #hold { --v: red !important } #pseudo::before { content: 'x'; color: var(--v) }",
+        "<div class=t id=two style='animation-name: two'><i id=kid></i></div><div class=t id=to style='animation-name: to'><i id=late></i></div>
+        <section style='width: 200px'><div class=t id=gone style='animation-name: gone'></div></section>
+        <div class=t id=chain style='--u: rgb(1, 2, 3); animation-name: chain'></div><div class=t id=back style='animation-name: back'></div>
+        <div class=t id=hold style='animation-name: two'></div><div class=t id=pseudo style='animation-name: two'></div>",
+        "const at = (i, t, ...of) => { $(i).getAnimations()[0].currentTime = t * 1000; return of.map(([n, p, q]) => p[0] === '-' ? getComputedStyle($(n)).getPropertyValue(p) : getComputedStyle($(n), q)[p]).join('/'); };
+        const all = (i, kid) => [25, 75].map((t) => at(i, t, [i, '--v'], [i, 'color'], [kid, 'color'])).join(' ');
+        console.log(all('two', 'kid'));
+        console.log(all('to', 'late'));
+        console.log([0, 24, 25, 74, 75].map((t) => at('gone', t, ['gone', 'width'])).join(' ') + ' [' + at('gone', 50, ['gone', '--v']) + ']');
+        console.log(at('chain', 10, ['chain', '--v'], ['chain', 'color']), at('back', 10, ['back', '--v']), at('hold', 10, ['hold', '--v'], ['hold', 'color']), at('pseudo', 90, ['pseudo', 'color', '::before']));
+        $('chain').style.setProperty('--u', 'rgb(4, 5, 6)');
+        console.log(cs('chain', 'color'));
+        for (const i of ['two', 'to']) $(i).style.animationName = 'none';
+        console.log(cs('two', 'color'), cs('kid', 'color'), cs('late', 'color'));",
+    );
+    assert_eq!(out, vec![
+        "blue/rgb(0, 0, 255)/rgb(0, 0, 255) green/rgb(0, 128, 0)/rgb(0, 128, 0)",
+        "red/rgb(255, 0, 0)/rgb(255, 0, 0) green/rgb(0, 128, 0)/rgb(0, 128, 0)",
+        "50px 50px 200px 200px 100px []",
+        "rgb(1, 2, 3)/rgb(1, 2, 3) red red/rgb(255, 0, 0) rgb(0, 128, 0)",
+        "rgb(4, 5, 6)",
+        "rgb(255, 0, 0) rgb(255, 0, 0) rgb(255, 0, 0)",
+    ]);
+}
+
+#[test]
+fn script_animations_take_unregistered_custom_properties() {
+    let out = held(
+        "#a { --v: 5px; width: var(--v) }",
+        "<div id=a></div>",
+        "const a = $('a').animate([{ '--v': '10px' }, { '--v': '20px' }], { duration: 1000, fill: 'both' }); a.pause();
+        const at = (t) => { a.currentTime = t; return cs('a', 'width'); };
+        console.log([at(0), at(400), at(600), at(1000)].join());
+        const b = $('a').animate({ '--v': 'calc(var(--w) * 2)' }, { duration: 1000, fill: 'both' }); b.pause(); b.currentTime = 900;
+        $('a').style.setProperty('--w', '7px');
+        console.log(cs('a', 'width'));
+        a.cancel(); b.cancel();
+        console.log(cs('a', 'width'), getComputedStyle($('a')).getPropertyValue('--v'));",
+    );
+    assert_eq!(out, vec!["10px,10px,20px,20px", "14px", "5px 5px"]);
+}
+
+/// A running animation whose custom properties keep their values does not
+/// change the page on every frame.
+#[test]
+fn unchanged_custom_properties_of_a_running_animation_change_nothing() {
+    for (keyframes, moves) in [("from { --v: 10px } to { --v: 20px }", false), ("from { height: 10px } to { height: 1e9px }", true)] {
+        let mut e = engine();
+        let mut p = load(&mut e, &format!("<!doctype html><style>@keyframes k {{ {keyframes} }} div {{ animation: k 1e6s linear; width: var(--v) }}</style><div></div>"));
+        let mut changed = 0;
+        for _ in 0..6 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            changed += usize::from(e.tick(&mut p).relayout);
+            e.update_rendering(&mut p);
+        }
+        assert_eq!(changed > 1, moves, "{keyframes}: {changed}");
+    }
 }

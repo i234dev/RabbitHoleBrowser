@@ -1100,7 +1100,8 @@ impl EngineEnv<'_> {
         pseudo: Option<rabbithole_css::PseudoElement>,
         name: &str,
     ) -> Option<Vec<rabbithole_css::Token>> {
-        if pseudo.is_none() {
+        // (An animated unregistered property has been through the cascade.)
+        if pseudo.is_none() && page.incr.style_engine().is_some_and(|s| s.registrations().contains_key(name)) {
             if let Some(tokens) = page.styles.get(node).and_then(|s| s.registered_value(name)) {
                 return Some(tokens.to_vec());
             }
