@@ -679,6 +679,30 @@ fn a_time_to_wake_up_is_not_put_off_by_the_events_before_it() {
     assert!(app.arm_wakeup(None).is_none() && !app.wake_due(t + ms(5000)), "nothing to wait for any more");
 }
 
+/// A tab that loads is drawn again and again only where that shows.
+#[test]
+fn a_loading_tab_asks_for_redraws_only_where_it_shows() {
+    let mut app = headless_app("loading-redraws");
+    for _ in 0..2 {
+        let id = app.next_tab_id;
+        app.next_tab_id += 1;
+        app.tabs.push(Tab::new(id));
+    }
+    app.active = app.tabs.len() - 1;
+    let behind = app.active - 1;
+    assert!(app.next_wakeup().is_none(), "nothing loads");
+    app.tabs[behind].loading = Some(Url::parse("http://localhost/").unwrap());
+    assert!(app.next_wakeup().is_some(), "it turns in the tab bar");
+    app.force_mobile = true;
+    assert!(app.next_wakeup().is_none(), "a phone has no tab bar");
+    app.active = behind;
+    assert!(app.next_wakeup().is_some(), "the line under the toolbar");
+    app.fullscreen = true;
+    assert!(app.next_wakeup().is_none(), "there is no toolbar");
+    app.force_mobile = false;
+    assert!(app.next_wakeup().is_none(), "nor a tab bar");
+}
+
 /// The bar goes once the page answers, also when another event comes first and
 /// ends the redraws of a busy page.
 #[test]

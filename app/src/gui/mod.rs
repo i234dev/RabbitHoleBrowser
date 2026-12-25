@@ -3823,7 +3823,12 @@ impl App {
 
     /// Any tab (or download) animating?
     fn animating(&self) -> bool {
-        self.tabs.iter().any(|t| t.is_loading()) || self.downloads.active().next().is_some()
+        // The line under the toolbar is the active tab's; where there is a tab
+        // bar each loading tab turns in it.
+        let chrome = self.chrome();
+        let loading = !chrome.fullscreen
+            && if chrome.tab_bar().h > 0.0 { self.tabs.iter().any(|t| t.is_loading()) } else { self.tab().is_some_and(|t| t.is_loading()) };
+        loading || self.downloads.active().next().is_some()
     }
 
     /// The time to wake up at, with `wanted` counted from now: one that is
