@@ -1607,7 +1607,9 @@ impl Engine {
             return Some((list, false));
         }
         let pictures = page.incr.animated_damage(&page.display_list, origin)?;
-        Some((rabbithole_layout::merge_damage(list.into_iter().chain(pictures).collect()), list_changed))
+        // (Joined rectangles and those of the pictures may cut a 3D group again.)
+        let all = rabbithole_layout::merge_damage(list.into_iter().chain(pictures).collect());
+        Some((rabbithole_layout::hold_groups_moved(&page.display_list.items, all, origin, None)?, list_changed))
     }
 
     /// Diagnostics (scroll statistics): why [`Engine::paint_damage_since`]

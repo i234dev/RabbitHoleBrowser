@@ -3087,7 +3087,15 @@ impl Worker {
                         regions.push(Rect::new(0.0, top as f32, w as f32, (bottom - top) as f32));
                     }
                     let full = Rect::new(0.0, 0.0, w as f32, h as f32);
-                    let regions: Vec<Rect> = rabbithole_engine::layout::merge_damage(regions)
+                    let mut regions = rabbithole_engine::layout::merge_damage(regions);
+                    if dy != 0 || old_h != h {
+                        // The rows a scroll exposes may cut a 3D group, which is painted in one piece.
+                        let css = |r: &Rect| Rect::new(r.x / s, r.y / s, r.w / s, r.h / s);
+                        let kept = Rect::new(0.0, -dy as f32, w as f32, old_h as f32);
+                        regions = rabbithole_engine::layout::hold_groups_moved(&page.display_list.items[..base_end], regions.iter().map(css).collect(), origin, Some((css(&kept), css(&full))))
+                            .map_or(vec![full], |held| held.iter().map(|r| Rect::new(r.x * s, r.y * s, r.w * s, r.h * s)).collect());
+                    }
+                    let regions: Vec<Rect> = regions
                         .into_iter()
                         .map(|r| r.intersect(&full))
                         .filter(|r| !r.is_empty())
@@ -3333,14 +3341,14 @@ impl Worker {
                     let own = if reusable && independent_before && !nested_sticky && old_origin == Some(old.key.4) {
                         scroll_layer_rows((&old.items, old.key.4, old.key.1), (items, origin, h), s)
                     } else { None };
-                    let (dy, mut rows) = if let Some(shift) = own {
+                    let (dy, rows) = if let Some(shift) = own {
                         shift
                     } else {
                         let (dy, regions) = layer_update.filter(|_| old.key.1 == h)?;
                         let rows = regions.iter().map(|r| (r.y.max(0.0) as u32, (r.bottom().ceil().max(0.0) as u32).min(h))).filter(|r| r.0 < r.1).collect();
                         (*dy, rows)
                     };
-                    merge_layer_rows(&mut rows);
+                    let rows = hold_group_rows(items, rows, origin, dy, (old.key.1, h), w, s)?;
                     Some(Arc::new(old.layer.shifted(w, h, dy, &rows, |canvas, a, b| {
                         PageLayer::paint_scroll_rows(items, canvas, a, b, s, &page.fonts, origin, fixed_origin);
                     })))
@@ -5127,6 +5135,69 @@ fn scroll_layer_matches_a_full_paint_when_the_overlap_and_display_list_change() 
     for to in [(0., 600.), (1., 0.), (0., 1.25)] {
         assert!(scroll_layer_rows((&items, (0., 0.), 600), (&items, to, 400), 1.).is_none());
     }
+}
+
+/// Rows are as wide as the layer: a 3D group beside the damage was cut by them, once per damaged
+/// strip, and sampled on another grid than in a whole paint.
+#[test]
+fn rows_of_a_layer_do_not_cut_the_3d_groups_beside_the_damage() {
+    use rabbithole_engine::gfx::{mat4, FontContext};
+    use rabbithole_engine::layout::{planes_painted, Group3d};
+    let fonts = FontContext::new();
+    let w = 400;
+    let rect = |x, y, w, h, color| DisplayItem::Rect { rect: Rect::new(x, y, w, h), color, radius: 0. };
+    // A card of 160 x `h` at (200, y), turned about its middle and seen in perspective.
+    let card = |y: f32, h: f32, color| {
+        let (cx, cy) = (280.0, y + h / 2.0);
+        let turned = mat4::mul(&mat4::perspective(Some(500.0)), &mat4::rotate(0.0, 1.0, 0.0, 0.8));
+        let matrix = mat4::mul(&mat4::translate(cx, cy, 0.0), &mat4::mul(&turned, &mat4::translate(-cx, -cy, 0.0)));
+        let stripes = (0..12).map(|i| rect(200., y + i as f32 * h / 12., 160., h / 24., Color::rgb(i * 20, 90, 160)));
+        DisplayItem::Transform3d(Box::new(Group3d { matrix, backface_hidden: false, preserve: false, blend: 0, items: std::iter::once(rect(200., y, 160., h, color)).chain(stripes).collect() }))
+    };
+    let list = |a, b| vec![rect(0., 0., 60., 900., Color::rgb(230, 230, 240)), card(20., 300., Color::WHITE), card(420., 90., Color::WHITE), card(560., 200., Color::WHITE), rect(10., 60., 40., 20., a), rect(10., 200., 40., 20., b)];
+    let (before, now) = (list(Color::WHITE, Color::WHITE), list(Color::BLACK, Color::rgb(200, 0, 0)));
+    for s in [1.0, 2.0, 2.625] {
+        let device = |v: f32| (v * s).round() as u32;
+        for (from, to, old_h, h) in [(0., 0., 640., 640.), (0., 40., 640., 640.), (80., 0., 640., 640.), (0., 0., 480., 640.), (0., 0., 640., 480.)] {
+            let (from, to, old_h, h, w) = ((0., from), (0., to), device(old_h), device(h), device(w as f32));
+            let paint = |items: &[DisplayItem], height, origin| PageLayer::scrolling(items, w, height, s, &fonts, origin, (0., 0.), LayerMotion::Scroll);
+            let pixels = |layer: PageLayer| {
+                let mut cv = Canvas::new(w, h);
+                layer.paint(&mut cv, Rect::new(0., 0., w as f32, h as f32), (0., 0.));
+                cv.data
+            };
+            let old = paint(&before, old_h, from);
+            let n = planes_painted();
+            let want = pixels(paint(&now, h, to));
+            let whole = planes_painted() - n;
+            let (dy, rows) = scroll_layer_rows((&before, from, old_h), (&now, to, h), s).unwrap();
+            let rows = hold_group_rows(&now, rows, to, dy, (old_h, h), w, s).unwrap();
+            let n = planes_painted();
+            let got = pixels(old.shifted(w, h, dy, &rows, |cv, a, b| PageLayer::paint_scroll_rows(&now, cv, a, b, s, &fonts, to, (0., 0.))));
+            let planes = planes_painted() - n;
+            assert!(planes <= whole, "scale {s}, {from:?} to {to:?}: {planes} planes for rows {rows:?}, {whole} for the whole layer");
+            let bad = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            assert_eq!(bad, 0, "scale {s}, {from:?} to {to:?}, rows {rows:?}: pixels that differ from a whole paint");
+        }
+    }
+    // Damage that meets no group paints none.
+    let (dy, rows) = scroll_layer_rows((&before, (0., 330.), 60), (&list(Color::WHITE, Color::WHITE), (0., 330.), 60), 1.).unwrap();
+    assert!(hold_group_rows(&before, rows, (0., 330.), dy, (60, 60), w, 1.).unwrap().is_empty());
+}
+
+/// The rows to paint of a layer with 3D groups: rows are as wide as the layer and may cut a group
+/// that lies beside the damage, which is painted in one piece or not at all. `None`: paint the
+/// layer whole. (`heights`: of the old layer and of the new one, which starts `dy` rows further down.)
+fn hold_group_rows(items: &[DisplayItem], mut rows: Vec<(u32, u32)>, origin: (f32, f32), dy: i64, heights: (u32, u32), w: u32, s: f32) -> Option<Vec<(u32, u32)>> {
+    merge_layer_rows(&mut rows);
+    let band = |a: f32, b: f32| Rect::new(0.0, a / s, w as f32 / s, (b - a) / s);
+    let rects: Vec<Rect> = rows.iter().map(|&(a, b)| band(a as f32, b as f32)).collect();
+    let windows = (band(-dy as f32, heights.0 as f32 - dy as f32), band(0.0, heights.1 as f32));
+    let held = rabbithole_engine::layout::hold_groups_moved(items, rects.clone(), origin, (dy != 0 || heights.0 != heights.1).then_some(windows))?;
+    if held == rects { return Some(rows); }
+    rows.extend(held.iter().map(|r| ((r.y * s).floor().max(0.0) as u32, ((r.bottom() * s).ceil().max(0.0) as u32).min(heights.1))).filter(|r| r.0 < r.1));
+    merge_layer_rows(&mut rows);
+    Some(rows)
 }
 
 fn merge_layer_rows(rows: &mut Vec<(u32, u32)>) {
