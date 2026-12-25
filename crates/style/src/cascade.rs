@@ -2662,7 +2662,9 @@ fn apply_declarations(
     // grid container that element sits in.)
     style.box_parent_display = if parent.display == Display::Contents { parent.box_parent_display } else { parent.display };
     let in_flex_or_grid = !is_root && matches!(style.box_parent_display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
-    if is_root || in_flex_or_grid || style.position == Position::Absolute || style.position == Position::Fixed || style.float != Float::None {
+    // (A `<legend>` is always block-level, as Chrome computes it.)
+    let legend = !pseudo && doc.tag(node) == Some("legend");
+    if is_root || in_flex_or_grid || legend || style.position == Position::Absolute || style.position == Position::Fixed || style.float != Float::None {
         let blockify = |display| match display {
             Display::Inline | Display::InlineBlock | Display::TableCell | Display::TableRow | Display::TableRowGroup
             | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableCaption | Display::TableColumn

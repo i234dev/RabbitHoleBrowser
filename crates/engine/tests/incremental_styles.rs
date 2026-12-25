@@ -304,3 +304,12 @@ fn file_selector_buttons_in_shadow_trees_answer_computed_style() {
     );
     assert_eq!(out, vec!["1px solid, 7px double"]);
 }
+
+#[test]
+fn a_legend_computes_a_block_display() {
+    let out = run(
+        "<fieldset><legend id=a style='display: inline'>a</legend></fieldset><legend id=b style='display: inline'>b</legend><legend id=c style='display: none'>c</legend>",
+        "console.log([cs('a', 'display'), cs('b', 'display'), cs('c', 'display')].join());",
+    );
+    assert_eq!(out, vec!["block,block,none"]);
+}
