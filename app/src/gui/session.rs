@@ -1192,12 +1192,44 @@ mod process_tests {
             s.pump(Duration::from_millis(500));
             hide(&mut s);
             assert!(s.app.tab().unwrap().kept && bytes(&s) > 0, "its own page is on show: kept");
+            let epoch = |s: &Session| s.app.tab().unwrap().content.as_ref().unwrap().epoch;
+            let first = epoch(&s);
             assert!(s.pump_until(Duration::from_secs(20), |s| {
-                let tab = s.app.tab().unwrap();
-                assert!(tab.leaving.is_some() || tab.kept, "the page painted again: the case is not tested");
-                tab.leaving.is_some()
+                assert!(epoch(s) != first || s.app.tab().unwrap().kept, "the page painted again: the case is not tested");
+                epoch(s) != first
             }));
             assert!(!s.app.tab().unwrap().kept && bytes(&s) == 0, "hidden before the document came: the picture is back");
+            s.finish();
+        }
+
+        /// A page that paints all the time sends frames until it hears that the
+        /// app is hidden. The next page of its site leaves none of them.
+        #[test]
+        fn frames_sent_as_the_app_is_hidden_do_not_outlive_their_page() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, seen) = serve();
+            let color = |s: &Session| s.app.tab().unwrap().frame.as_ref().map(|f| f.background);
+            let mut s = begin(port);
+            s.command("eval document.body.style.background = '#c00'; var n = document.body.appendChild(document.createElement('p')); setInterval(() => n.textContent = +n.textContent + 1, 5)").unwrap();
+            let red = Some(rabbithole_engine::gfx::Color::rgb(0xcc, 0, 0));
+            for round in 0..6 {
+                assert!(s.pump_until(Duration::from_secs(20), |s| color(s) == red), "round {round}: {:?}", color(&s));
+                seen.lock().unwrap().clear();
+                s.command("eval location.href = '/slow'").unwrap();
+                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET 127.0.0.1/slow") == 1));
+                s.app.tab().unwrap().send(ToContent::SetActive(false));
+                s.app.in_background = true;
+                s.app.release_for_background();
+                assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "slow"), "round {round}");
+                s.pump(Duration::from_millis(100));
+                assert_eq!(color(&s), None, "round {round}: a picture under the next address");
+                s.app.in_background = false;
+                s.app.tab().unwrap().send(ToContent::SetActive(true));
+                assert!(s.pump_until(Duration::from_secs(10), |s| color(s).is_some_and(|c| Some(c) != red)), "round {round}: its own picture");
+                assert_eq!(s.run_script("open about:blank\nwait-load 20"), 0);
+                assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/start\nwait-load 20")), 0);
+                s.command("eval document.body.style.background = '#c00'; var n = document.body.appendChild(document.createElement('p')); setInterval(() => n.textContent = +n.textContent + 1, 5)").unwrap();
+            }
             s.finish();
         }
 

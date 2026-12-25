@@ -759,6 +759,11 @@ pub fn take_pending_visible() -> Option<bool> {
     PENDING_VISIBLE.lock().ok().and_then(|mut v| v.take())
 }
 
+/// The activity is on its way back into view and the window has not heard yet.
+pub fn coming_back() -> bool {
+    PENDING_VISIBLE.lock().is_ok_and(|v| *v == Some(true))
+}
+
 pub fn take_pending_back() -> bool {
     PENDING_BACK.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or(false)
 }

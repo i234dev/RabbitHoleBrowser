@@ -1280,8 +1280,10 @@ impl App {
             if let Some(old) = self.tabs.get_mut(self.active) {
                 old.send(ToContent::SetActive(false));
                 old.last_used = tab::next_use_stamp();
+                old.turn_away();
             }
             self.scroll_anim = None;
+            self.tabs[idx].turn_away();
         }
         self.active = idx;
         self.tabs[idx].last_used = tab::next_use_stamp();
@@ -1356,6 +1358,7 @@ impl App {
         self.canvas.resize(0, 0);
         self.canvas.data.shrink_to_fit();
         for (i, tab) in self.tabs.iter_mut().enumerate() {
+            tab.turn_away();
             tab.kept &= keep_front && i == self.active;
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             tab.embeds.drop_rasters();
@@ -1404,10 +1407,14 @@ impl App {
         self.drop_ui_buffers(true);
     }
 
+    #[cfg(test)]
+    fn apply_trim(&mut self, level: i32) {
+        self.apply_trim_to(level, self.is_backgrounded());
+    }
+
     /// Act on an `onTrimMemory` level (see `trim_response`).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub(crate) fn apply_trim(&mut self, level: i32) {
-        let hidden = self.is_backgrounded();
+    fn apply_trim_to(&mut self, level: i32, hidden: bool) {
         let r = trim_response(level, hidden);
         memlog::log_line(&format!("trim level={level} response={r:?}"));
         self.trim_live_tabs();
@@ -1478,6 +1485,7 @@ impl App {
             return;
         }
         self.in_background = false;
+        self.tabs.iter_mut().for_each(Tab::turn_away);
         self.apply_perf_overlay();
         self.suspended_at = None;
         // A discarded active tab reloads; otherwise it repaints (its
@@ -2927,6 +2935,10 @@ impl App {
                 self.tabs[idx].frame = Some(frame);
                 self.tabs[idx].leaving = None;
                 (self.tabs[idx].kept, self.tabs[idx].outlived) = (false, false);
+                self.tabs[idx].stale = self.in_background || !active;
+                // Painted before the page heard that the app is hidden: only
+                // what is kept of a picture stays in memory.
+                if self.in_background { self.drop_ui_buffers(true); }
                 self.press_after_frame(tab_id);
                 if active {
                     // The document may have shrunk under the scroll position.
@@ -4179,7 +4191,9 @@ impl ApplicationHandler<UserEvent> for App {
                     crash::event(format_args!("trim memory level={level}"));
                     self.log_memory("trim");
                     crash_native::persist_events(true);
-                    self.apply_trim(level);
+                    // The event loop sleeps while the app is hidden: a level may have
+                    // waited until the user is back, who wants the page as it was.
+                    self.apply_trim_to(level, self.is_backgrounded() && !android::coming_back());
                 }
             }
         }

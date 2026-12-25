@@ -151,6 +151,10 @@ pub struct Tab {
     /// `frame` is of a document that has gone: the one in its place has not
     /// painted yet. Such a picture is never kept.
     pub outlived: bool,
+    /// `frame` is from before the tab was last out of view, or was painted
+    /// then (the app hidden, or another tab in front). Out of view the next
+    /// document does not paint: this picture goes as soon as its own does.
+    pub stale: bool,
     /// Which tiles of the tab's frames the window has: what changed with each frame.
     pub tile_store: super::content::TileStore,
     /// Window damage the tiles give since the page was last drawn.
@@ -257,6 +261,7 @@ impl Tab {
             frame: None,
             kept: false,
             outlived: false,
+            stale: false,
             tile_store: Default::default(),
             tile_damage: Default::default(),
             compositor_sent: false,
@@ -386,6 +391,19 @@ impl Tab {
         if std::mem::take(&mut self.kept) {
             if let Some(f) = &mut self.frame { f.canvas = Arc::new(super::content::Pixels::none()); }
         }
+    }
+
+    /// Show nothing until the page paints: no pixels, layers or color of the
+    /// last frame are left.
+    pub(crate) fn drop_picture(&mut self) {
+        (self.frame, self.leaving, self.kept) = (None, None, false);
+    }
+
+    /// The tab goes out of view, or is back in it: from here on its picture
+    /// is `stale`, and one that has outlived its document is gone.
+    pub(crate) fn turn_away(&mut self) {
+        self.stale = true;
+        if self.outlived { self.drop_picture(); }
     }
 
     /// Document size (CSS px) of the last frame.
@@ -536,8 +554,8 @@ impl Tab {
     pub fn reset_page_state(&mut self) {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { self.embeds = Default::default(); }
-        // The picture on show is of the page that goes, and so is a kept one.
-        self.drop_kept();
+        // The picture on show is of the page that goes.
+        if self.stale { self.drop_picture(); }
         self.outlived = true;
         self.find.count = 0;
         self.find.current = 0;

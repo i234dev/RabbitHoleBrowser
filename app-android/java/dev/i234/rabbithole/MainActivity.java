@@ -178,12 +178,14 @@ public class MainActivity extends RendererActivity {
 
     @Override
     protected void onStart() {
-        super.onStart();
+        // Before super, which wakes the event loop: what waited there since the
+        // app was hidden (memory levels) must find it on its way back.
         try {
             nativeVisible(true);
         } catch (UnsatisfiedLinkError e) {
             // Native side not registered yet: it starts in the foreground.
         }
+        super.onStart();
     }
 
     @Override
