@@ -281,3 +281,14 @@ fn media_query_lists_report_after_resize_in_the_order_they_were_made() {
     let out: Vec<String> = p.take_console().into_iter().map(|(_, m)| m).collect();
     assert_eq!(out, vec!["resize first second"]);
 }
+
+#[test]
+fn a_root_that_starts_to_snap_is_snapped_without_a_new_layout() {
+    let out = run(
+        "<style>body { margin: 0 } #tall { height: 4000px } #t { position: absolute; top: 100px; height: 10px; width: 10px; scroll-snap-align: start }</style><div id=tall></div><div id=t></div>",
+        "const root = document.documentElement, out = [root.scrollTop];
+        root.style.scrollSnapType = 'y mandatory'; out.push(root.scrollTop);
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["0 100"]);
+}

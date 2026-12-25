@@ -1890,6 +1890,9 @@ impl HostEnv for EngineEnv<'_> {
     fn scroll_settled(&mut self) -> (f32, f32) {
         self.ensure_layout();
         self.engine.settle_scroll_anchoring(self.page);
+        if crate::snap::root_snap_type(self.page) != self.page.snap_root {
+            self.engine.resnap_after_layout(self.page);
+        }
         self.page.page_scroll
     }
     fn set_scroll(&mut self, x: f32, y: f32) {
