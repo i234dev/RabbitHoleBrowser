@@ -418,6 +418,19 @@ fn hist_state(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> 
     Ok(state().borrow().history_state.clone())
 }
 
+fn hist_scroll_restoration(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::str(if with_env(|env| env.manual_scroll_restoration()) { "manual" } else { "auto" }))
+}
+
+/// (A value that is not of the enumeration changes nothing.)
+fn hist_set_scroll_restoration(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let value = realm.to_string(args.first().cloned().unwrap_or(Value::Undefined))?.to_string();
+    if value == "auto" || value == "manual" {
+        with_env(|env| env.set_manual_scroll_restoration(value == "manual"));
+    }
+    Ok(Value::Undefined)
+}
+
 fn hist_push(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     hist_update(realm, args, true)
 }
@@ -523,7 +536,7 @@ fn make_history(realm: &mut Realm) -> ObjectId {
     let o = realm.new_object_with_proto(Some(p));
     realm.define_accessor(o, "length", Some(hist_length), None, ACC);
     realm.define_accessor(o, "state", Some(hist_state), None, ACC);
-    realm.define_property(o, "scrollRestoration", Value::str("auto"), ALL);
+    realm.define_accessor(o, "scrollRestoration", Some(hist_scroll_restoration), Some(hist_set_scroll_restoration), ACC);
     realm.define_method(o, "pushState", 3, hist_push);
     realm.define_method(o, "replaceState", 3, hist_replace);
     realm.define_method(o, "back", 0, hist_back);

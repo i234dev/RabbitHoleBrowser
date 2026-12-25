@@ -314,6 +314,12 @@ pub trait HostEnv {
     fn screen_size(&self) -> Option<(f32, f32)> {
         None
     }
+    /// `history.scrollRestoration` is `manual`: the embedder leaves the scroll
+    /// alone when it comes back to this document.
+    fn manual_scroll_restoration(&self) -> bool {
+        false
+    }
+    fn set_manual_scroll_restoration(&mut self, _manual: bool) {}
     /// `innerWidth` and `innerHeight`, not rounded.
     fn inner_size(&mut self) -> (f32, f32) {
         self.fresh_viewport()

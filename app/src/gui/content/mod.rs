@@ -409,6 +409,9 @@ pub struct PageState {
     pub zoom_initial: f32,
     /// So much narrower than the screen the page wants to be laid out.
     pub zoom_layout: f32,
+    /// The page scrolls itself when it is gone back to
+    /// (`history.scrollRestoration`).
+    pub manual_scroll: bool,
     /// The viewport meta does not rule out double-tap zoom.
     pub double_tap: bool,
 }

@@ -1121,7 +1121,7 @@ impl App {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { tab.early = None; }
         tab.leaving = None;
-        tab.keep_zoom();
+        tab.keep_view();
         tab.frame = None;
         tab.reset_page_state();
         tab.document = 0;
@@ -1769,9 +1769,10 @@ impl App {
         // scroll is zero (a stale non-zero value would look like a manual
         // scroll and cancel the restore when the page reloads). A discard
         // before an earlier restore finished keeps that restore.
-        tab.keep_zoom();
+        tab.keep_view();
         let at = std::mem::take(&mut tab.scroll);
         tab.restore_scroll = Some(at).filter(|s| *s != (0.0, 0.0)).or(tab.restore_scroll);
+        tab.restores_entry = false;
         if tab.current_url.is_none() {
             tab.current_url = tab.history.get(tab.index).cloned();
         }
@@ -2400,7 +2401,7 @@ impl App {
         let zoom = self.zoom_for_host(&host);
         {
             let tab = &mut self.tabs[idx];
-            tab.keep_zoom();
+            tab.keep_view();
             tab.reset_page_state();
             #[cfg(target_os = "android")]
             {
@@ -2428,7 +2429,7 @@ impl App {
             } else {
                 // Redirects: keep the final URL in the history entry.
                 tab.replace_history(url.clone());
-                tab.restore_zoom();
+                tab.restore_view();
             }
             if !std::mem::take(&mut tab.keep_source) || push_history {
                 tab.set_source(source);
@@ -2699,6 +2700,9 @@ impl App {
         }
         let vp = self.css_viewport();
         let Some(tab) = self.tabs.get_mut(idx) else { return };
+        if tab.restores_entry && tab.state.manual_scroll {
+            tab.restore_scroll = None;
+        }
         let Some((x, y)) = tab.restore_scroll else { return };
         if tab.scroll != (0.0, 0.0) {
             memlog::log_line(&format!("restore scroll cancelled: scrolled to {:?}", tab.scroll));

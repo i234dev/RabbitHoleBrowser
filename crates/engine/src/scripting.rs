@@ -1865,6 +1865,12 @@ impl HostEnv for EngineEnv<'_> {
         self.sync_frame_viewport();
         (self.page.viewport.width, self.page.viewport.height)
     }
+    fn manual_scroll_restoration(&self) -> bool {
+        self.page.manual_scroll_restoration
+    }
+    fn set_manual_scroll_restoration(&mut self, manual: bool) {
+        self.page.manual_scroll_restoration = manual;
+    }
     fn inner_size(&mut self) -> (f32, f32) {
         let size = self.fresh_viewport();
         self.engine.inner_size(self.page, size)

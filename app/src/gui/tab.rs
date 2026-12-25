@@ -117,6 +117,9 @@ pub struct Tab {
     pub discarded: bool,
     /// Scroll position to restore once a discarded tab has reloaded.
     pub restore_scroll: Option<(f32, f32)>,
+    /// That is of a history entry gone back to: the page can say it scrolls
+    /// itself.
+    pub restores_entry: bool,
     /// Pages the UI generated (`LoadHtml`) that have not committed yet: their
     /// commits carry the URL they stand for and say nothing about the process
     /// (site process model).
@@ -195,8 +198,9 @@ pub struct Tab {
     pub opened_at: Option<f32>,
     /// What was on screen of the entry being loaded again.
     pub restore_visual: Option<super::visual::Visual>,
-    /// The zoomed entries of `history`: address, screen and page scroll.
-    zooms: Vec<Option<(Url, super::visual::Visual, (f32, f32))>>,
+    /// The entries of `history` left zoomed or scrolled: address, screen and
+    /// page scroll.
+    views: Vec<Option<(Url, Option<super::visual::Visual>, (f32, f32))>>,
     /// The entry whose document is shown.
     shown_entry: Option<usize>,
     /// Navigation requested, document not committed yet.
@@ -267,6 +271,7 @@ impl Tab {
             embeds: Default::default(),
             discarded: false,
             restore_scroll: None,
+            restores_entry: false,
             generated_docs: 0,
             shortcut_asked: false,
             keep_source: false,
@@ -301,7 +306,7 @@ impl Tab {
             zoomed_by_hand: false,
             opened_at: None,
             restore_visual: None,
-            zooms: Vec::new(),
+            views: Vec::new(),
             shown_entry: None,
             loading: None,
             load_phase: None,
@@ -461,19 +466,23 @@ impl Tab {
 
     /// The document shown goes away: remember what was on screen, for when
     /// its entry is loaded again.
-    pub fn keep_zoom(&mut self) {
+    pub fn keep_view(&mut self) {
         let Some(i) = self.shown_entry.take().filter(|&i| i < self.history.len()) else { return };
-        self.zooms.resize(self.history.len(), None);
+        self.views.resize(self.history.len(), None);
         let url = self.current_url.clone().unwrap_or_else(|| self.history[i].clone());
-        self.zooms[i] = (self.visual.zoomed() || self.zoomed_by_hand).then_some((url, self.visual, self.scroll));
+        // (Its scroll is the page's own business when it says so.)
+        let scroll = if self.state.manual_scroll { (0.0, 0.0) } else { self.scroll };
+        let visual = (self.visual.zoomed() || self.zoomed_by_hand).then_some(self.visual);
+        self.views[i] = (visual.is_some() || scroll != (0.0, 0.0)).then_some((url, visual, scroll));
     }
 
     /// The current entry was loaded again: show what was on screen of it.
-    pub fn restore_zoom(&mut self) {
-        let Some(Some((url, visual, scroll))) = self.zooms.get(self.index) else { return };
+    pub fn restore_view(&mut self) {
+        let Some(Some((url, visual, scroll))) = self.views.get(self.index) else { return };
         if self.history.get(self.index) == Some(url) {
-            self.restore_visual = Some(*visual);
+            self.restore_visual = *visual;
             self.restore_scroll = Some(*scroll).filter(|s| *s != (0.0, 0.0));
+            self.restores_entry = self.restore_scroll.is_some();
         }
     }
 
@@ -502,7 +511,7 @@ impl Tab {
         let source = self.source_at(self.index);
         if !self.history.is_empty() {
             self.history.truncate(self.index + 1);
-            self.zooms.truncate(self.index + 1);
+            self.views.truncate(self.index + 1);
         }
         self.sources.resize(self.history.len(), EntrySource::default());
         self.sources.push(source);

@@ -2904,6 +2904,8 @@ pub struct Page {
     pub cosmetic_sheet: Option<Stylesheet>,
     /// Scroll position requested by scripts (consumed by the UI).
     pub requested_scroll: Option<(f32, f32)>,
+    /// `history.scrollRestoration` is `manual`.
+    pub manual_scroll_restoration: bool,
     /// A layout moved `page_scroll` to keep the scroll anchor in place
     /// (the embedder follows and clears it).
     pub scroll_anchored: bool,
@@ -3479,6 +3481,7 @@ impl Engine {
             has_dynamic_rules,
             script: ScriptState::default(),
             requested_scroll: None,
+            manual_scroll_restoration: false,
             scroll_anchored: false,
             snap_layouts: 0,
             initial_scroll: Default::default(),

@@ -323,6 +323,32 @@ mod tests {
         s.finish();
     }
 
+    /// As Chrome, unless the page says it does that itself.
+    #[test]
+    fn back_and_reload_show_an_unzoomed_page_where_it_was_too() {
+        for (script, back) in [("", 1500.0), ("history.scrollRestoration='nonsense'", 1500.0), ("history.scrollRestoration='manual'", 0.0)] {
+            let mut s = open(&format!("{TALL}<script>{script}</script>"));
+            let at = |s: &mut Session, how: &str, y: f32| {
+                s.command("wait-load").unwrap();
+                s.pump(Duration::from_millis(500));
+                assert_eq!((s.app.visual(), s.app.tab().unwrap().scroll.1), (Default::default(), y), "{how} {script}");
+                near(ask(s, "scrollY").parse().unwrap(), y);
+            };
+            ask(&mut s, "scrollTo(0,1500)");
+            at(&mut s, "scrolled", 1500.0);
+            ask(&mut s, "location.href = '/other'");
+            s.pump(Duration::from_millis(300));
+            at(&mut s, "another page", 0.0);
+            s.command("back").unwrap();
+            at(&mut s, "back", back);
+            ask(&mut s, "scrollTo(0,700)");
+            at(&mut s, "scrolled", 700.0);
+            s.command("reload").unwrap();
+            at(&mut s, "reload", if back > 0.0 { 700.0 } else { 0.0 });
+            s.finish();
+        }
+    }
+
     #[test]
     fn a_double_tap_zooms_only_a_wide_page_not_made_for_phones() {
         let mut s = open(TALL);
