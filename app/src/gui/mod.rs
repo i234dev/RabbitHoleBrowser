@@ -3106,6 +3106,7 @@ impl App {
                 self.fit_visual(idx);
             }
             FromContent::Reveal(rect) => self.reveal_on_screen(idx, rect),
+            FromContent::VisualTo { x, y } => self.move_visual(idx, x, y),
             FromContent::BlockAt(rect) => self.double_tap_block(idx, rect),
             FromContent::TouchAck { seq, prevented, touch_action } => {
                 // Only the document that took the finger can answer for it.

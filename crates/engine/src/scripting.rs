@@ -1868,6 +1868,9 @@ impl HostEnv for EngineEnv<'_> {
     fn visual_viewport(&self) -> (f32, f32, f32) {
         self.page.visual.state()
     }
+    fn show_from(&mut self, x: f32, y: f32) -> (f32, f32) {
+        self.page.show_from(x, y)
+    }
     fn scroll(&self) -> (f32, f32) {
         self.page.page_scroll
     }
@@ -2927,6 +2930,8 @@ pub struct ScriptOutcome {
     pub dialogs: Vec<Dialog>,
     /// Scroll position requested by scripts.
     pub scroll_to: Option<(f32, f32)>,
+    /// Offset of the visual viewport requested by scripts (a zoomed page).
+    pub visual_to: Option<(f32, f32)>,
 }
 
 /// A tick that ran this long leaves the `load` event to the next one.
@@ -3507,6 +3512,7 @@ impl Engine {
         if out.scroll_to.is_none() {
             out.scroll_to = img_out.scroll_to;
         }
+        out.visual_to = out.visual_to.or(img_out.visual_to);
         (result, out)
     }
 
@@ -3991,7 +3997,11 @@ impl Engine {
         }
         self.sync_frames(page);
         if let Some(y) = self.fragment_scroll(page, url.fragment.as_deref().unwrap_or("")) {
-            self.set_instant_page_scroll(page, 0.0, y);
+            let (x, y) = match page.visual.zoomed {
+                Some((_, x, _)) => page.show_from(page.page_scroll.0 + x, y),
+                None => (0.0, y),
+            };
+            self.set_instant_page_scroll(page, x, y);
         }
         if let Some(target) = url.fragment.as_deref().and_then(|f| page.anchor_node(&rabbithole_net::percent_decode(f))) {
             self.target_scroll_markers(page, target);
@@ -4267,6 +4277,7 @@ impl Engine {
         out.new_windows = std::mem::take(&mut page.script.new_windows);
         out.dialogs = std::mem::take(&mut page.script.dialogs);
         out.scroll_to = page.requested_scroll.take();
+        out.visual_to = page.visual.moved.take();
         if let Ok(mut ls) = self.local_storage.lock() {
             let _ = ls.save();
         }

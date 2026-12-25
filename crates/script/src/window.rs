@@ -174,7 +174,10 @@ fn scroll_to_fragment(frag: &str) {
     with_env(|env| {
         env.ensure_layout();
         if let Some(r) = env.node_rect(target) {
-            env.set_scroll(0.0, r.y.max(0.0));
+            let (scale, x, _) = env.visual_viewport();
+            let x = if scale > 1.0 { env.scroll().0 + x } else { 0.0 };
+            let (x, y) = env.show_from(x, r.y.max(0.0));
+            env.set_scroll(x, y);
         }
     });
 }

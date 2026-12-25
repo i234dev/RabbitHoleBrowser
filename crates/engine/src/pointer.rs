@@ -211,6 +211,7 @@ impl ScriptOutcome {
         if o.scroll_to.is_some() {
             self.scroll_to = o.scroll_to;
         }
+        self.visual_to = o.visual_to.or(self.visual_to);
     }
 }
 

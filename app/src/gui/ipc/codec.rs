@@ -1735,6 +1735,7 @@ impl Encode for FromContent {
             FromContent::ReloadEntry(url) => { w.tag(40); url.encode(w); }
             FromContent::Reveal(rect) => { w.tag(43); rect.encode(w); }
             FromContent::BlockAt(rect) => { w.tag(44); rect.encode(w); }
+            FromContent::VisualTo { x, y } => { w.tag(45); x.encode(w); y.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1815,6 +1816,7 @@ impl FromContent {
             36 => FromContent::RemoteMessage(rabbithole_engine::RemoteMessage::decode(r)?),
             43 => FromContent::Reveal(Rect::decode(r)?),
             44 => FromContent::BlockAt(Option::<Rect>::decode(r)?),
+            45 => FromContent::VisualTo { x: f32::decode(r)?, y: f32::decode(r)? },
             t => return Err(WireError::Tag("FromContent", t)),
         })
     }
@@ -1905,7 +1907,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
-            F::LayerProps { .. } => 39, F::Reveal(_) => 43, F::BlockAt(_) => 44,
+            F::LayerProps { .. } => 39, F::Reveal(_) => 43, F::BlockAt(_) => 44, F::VisualTo { .. } => 45,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::Arrived(_) => unreachable!("not a protocol variant"),
             F::ContextHandoff { .. } | F::Hanging | F::PopupBlocked(_) => unreachable!("not a protocol variant"),
         }
@@ -2115,6 +2117,7 @@ mod tests {
             F::NoDocument,
             F::Reveal(Rect::new(10.0, 2000.5, 30.0, 12.0)),
             F::BlockAt(Some(Rect::new(1.0, 2.0, 3.0, 4.0))),
+            F::VisualTo { x: 12.5, y: 300.0 },
         ]
     }
 
@@ -2254,7 +2257,7 @@ mod tests {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
         assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54]).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
-        assert_eq!(from, (0..FROM_COUNT).chain([43, 44]).collect::<Vec<_>>());
+        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45]).collect::<Vec<_>>());
     }
 
     #[test]

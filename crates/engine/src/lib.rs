@@ -3684,6 +3684,7 @@ impl Engine {
         if out.scroll_to.is_some() {
             page.requested_scroll = out.scroll_to;
         }
+        page.visual.moved = out.visual_to.or(page.visual.moved);
         self.shrink_oversized_images(page);
         // `<meta http-equiv="refresh" content="N; url=...">` (N <= 5 s is
         // followed right away; longer delays are left to the user).
@@ -5227,7 +5228,8 @@ impl Page {
     pub fn fragment_scroll(&self, fragment: &str) -> Option<f32> {
         let id = fragment.trim_start_matches('#');
         let id = rabbithole_net::percent_decode(id);
-        let max = (self.content_height() - self.viewport.height).max(0.0);
+        // (The screen can show the end of a zoomed page alone.)
+        let max = (self.content_height() - self.viewport.height / self.visual.state().0).max(0.0);
         if let Some(target) = self.anchor_node(&id) {
             // Contents hidden by `content-visibility: hidden` cannot be
             // scrolled to (CSS Contain 2 §4).

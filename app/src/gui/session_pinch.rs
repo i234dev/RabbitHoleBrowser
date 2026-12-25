@@ -343,6 +343,59 @@ mod tests {
         s.finish();
     }
 
+    /// Chrome 159, 360x640 at scale 2.5: the screen moves over the layout
+    /// viewport first, the page scrolls by the rest; focus moves no more than
+    /// it must, `scrollTo` never moves the screen.
+    #[test]
+    fn scripts_bring_an_element_on_the_zoomed_screen() {
+        let mut s = open("<style>body{margin:0;height:5000px}input{position:absolute;left:700px;top:3000px;width:100px;height:20px;padding:0;border:0}
+            #f{position:fixed;left:600px;top:500px;width:50px;height:20px}</style><input id=i><a id=t name=t style='position:absolute;top:2000px'>t</a><a id=end style='position:absolute;top:4700px'>e</a><a id=l href='#end'>l</a><button id=f>f</button>");
+        s.pinch("0 0 4").unwrap();
+        let vp = s.app.css_viewport();
+        let room = vp.height * 0.75;
+        ask(&mut s, "scrollTo(0,500)");
+        s.pump(Duration::from_millis(200));
+        assert_eq!((s.app.visual().x, s.app.visual().y, s.app.tab().unwrap().scroll.1), (0.0, 0.0, 500.0));
+        // Scripts see it at once.
+        let told = ask(&mut s, "log=0;visualViewport.addEventListener('scroll',()=>log++);i.scrollIntoView();[visualViewport.pageTop,visualViewport.offsetTop,visualViewport.offsetLeft].join(' ')");
+        let told: Vec<f32> = told.split(' ').map(|v| v.parse().unwrap()).collect();
+        s.pump(Duration::from_millis(300));
+        let v = s.app.visual();
+        near(told[0], 3000.0);
+        near(v.y, room);
+        near(told[1], v.y);
+        near(v.x, 800.0 - vp.width / 4.0);
+        near(told[2], v.x);
+        near(s.app.tab().unwrap().scroll.1, 3000.0 - room);
+        assert_eq!(ask(&mut s, "log"), "1");
+        // Focus: in the middle when it was off screen, across nothing changes.
+        ask(&mut s, "scrollTo(0,0);i.focus()");
+        s.pump(Duration::from_millis(300));
+        near(s.app.visual().x, v.x);
+        near(s.app.visual().y, room);
+        near(s.app.tab().unwrap().scroll.1, 3010.0 - vp.height / 8.0 - room);
+        // It is on screen: nothing moves.
+        let before = (s.app.visual(), s.app.tab().unwrap().scroll);
+        ask(&mut s, "i.blur();i.focus()");
+        s.pump(Duration::from_millis(200));
+        assert_eq!((s.app.visual(), s.app.tab().unwrap().scroll), before);
+        // A fixed box: only the screen moves.
+        ask(&mut s, "f.scrollIntoView()");
+        s.pump(Duration::from_millis(200));
+        near(s.app.visual().y, 500.0f32.min(room));
+        assert_eq!(s.app.tab().unwrap().scroll, before.1);
+        // A link to a place in the page.
+        ask(&mut s, "location.hash='t'");
+        s.pump(Duration::from_millis(400));
+        near(s.app.visual().y + s.app.tab().unwrap().scroll.1, 2000.0);
+        // To the very end of it, which the page cannot scroll to alone.
+        ask(&mut s, "l.click()");
+        s.pump(Duration::from_millis(500));
+        near(s.app.visual().scale, 4.0);
+        near(s.app.visual().y + s.app.tab().unwrap().scroll.1, 4700.0);
+        s.finish();
+    }
+
     #[test]
     fn a_page_opens_at_the_scale_it_asks_for() {
         for (content, scale, out) in [("initial-scale=2", 2.0, 1.0), ("minimum-scale=2", 2.0, 2.0), ("initial-scale=2,user-scalable=no", 2.0, 2.0), ("initial-scale=2,maximum-scale=1", 1.0, 1.0)] {

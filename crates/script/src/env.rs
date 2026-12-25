@@ -319,6 +319,12 @@ pub trait HostEnv {
     fn visual_viewport(&self) -> (f32, f32, f32) {
         (1.0, 0.0, 0.0)
     }
+    /// The screen shall show the document from (`x`, `y`) on: a zoomed page
+    /// moves its visual viewport over the layout viewport first. Returns
+    /// where the page itself has to scroll for the rest.
+    fn show_from(&mut self, x: f32, y: f32) -> (f32, f32) {
+        (x, y)
+    }
     fn scroll(&self) -> (f32, f32);
     /// The scroll position after bringing layout up to date, with the
     /// scroll anchoring adjustment it makes (what `scrollTop` and

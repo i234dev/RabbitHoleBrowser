@@ -37,7 +37,11 @@ impl Default for ZoomLimits {
 pub(crate) struct VisualState {
     /// Scale and offset (CSS px inside the layout viewport), when they are
     /// not 1, 0, 0.
-    zoomed: Option<(f32, f32, f32)>,
+    pub(crate) zoomed: Option<(f32, f32, f32)>,
+    /// A script moved it here (`scrollIntoView`, `focus`): for the embedder.
+    pub(crate) moved: Option<(f32, f32)>,
+    /// The offset the last `scroll` event was for.
+    heard: (f32, f32),
     /// The limits, at the document mutation count they were read at.
     limits: Cell<Option<(u64, ZoomLimits)>>,
 }
@@ -45,6 +49,24 @@ pub(crate) struct VisualState {
 impl VisualState {
     pub(crate) fn state(&self) -> (f32, f32, f32) {
         self.zoomed.unwrap_or((1.0, 0.0, 0.0))
+    }
+}
+
+impl Page {
+    /// The screen shall show the document from (`x`, `y`) on: the visual
+    /// viewport of a zoomed page moves first, and the page has to scroll to
+    /// the result for the rest. Scripts see the new offset at once; its event
+    /// comes when the embedder has followed ([`ScriptOutcome::visual_to`]).
+    pub(crate) fn show_from(&mut self, x: f32, y: f32) -> (f32, f32) {
+        let ((sx, sy), vp) = (self.page_scroll, self.viewport);
+        let Some((scale, vx, vy)) = self.visual.zoomed.as_mut() else { return (x, y) };
+        let inside = |at: f32, size: f32| at.clamp(0.0, (size - size / *scale).max(0.0));
+        let to = (inside(x - sx, vp.width), inside(y - sy, vp.height));
+        if to != (*vx, *vy) {
+            (*vx, *vy) = to;
+            self.visual.moved = Some(to);
+        }
+        (x - to.0, y - to.1)
     }
 }
 
@@ -71,14 +93,15 @@ impl Engine {
         if !(scale.is_finite() && scale > 0.0 && x.is_finite() && y.is_finite()) {
             return out;
         }
-        let (old_scale, old_x, old_y) = page.visual.state();
+        let old_scale = page.visual.state().0;
+        let heard = std::mem::replace(&mut page.visual.heard, (x, y));
         page.visual.zoomed = Some((scale, x, y)).filter(|&v| v != (1.0, 0.0, 0.0));
         // Internal events, like `rh-mediachange`: the bootstrap turns them
         // into the events of `visualViewport`.
         if scale != old_scale {
             out.merge(self.dispatch_window_event(page, "rh-visualresize"));
         }
-        if (x, y) != (old_x, old_y) {
+        if (x, y) != heard {
             out.merge(self.dispatch_window_event(page, "rh-visualscroll"));
         }
         out

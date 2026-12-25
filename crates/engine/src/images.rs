@@ -2131,6 +2131,7 @@ impl Engine {
             if o.scroll_to.is_some() {
                 out.scroll_to = o.scroll_to;
             }
+            out.visual_to = o.visual_to.or(out.visual_to);
         }
         out
     }

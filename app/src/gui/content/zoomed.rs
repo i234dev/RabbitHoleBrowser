@@ -20,6 +20,8 @@ pub(super) struct Zoom {
     pub visual: Visual,
     /// Two fingers are on the page: the window scales the picture it has.
     pub pinching: bool,
+    /// A script moved the screen; the window has not answered yet.
+    asked: bool,
     /// This is a frame of another process on a page magnified by so much, of
     /// whose viewport this part is on screen. (Its scripts are not told: a
     /// frame has a visual viewport of its own.)
@@ -54,10 +56,12 @@ impl Worker {
     pub(super) fn on_visual_viewport(&mut self, visual: Visual, pinching: bool) {
         let vp = self.view.viewport;
         let visual = visual.clamped((vp.width, vp.height));
-        if (visual, pinching) == (self.zoom.visual, self.zoom.pinching) {
+        // (The page's own idea of it may be what a script asked for.)
+        let asked = std::mem::take(&mut self.zoom.asked);
+        if !asked && (visual, pinching) == (self.zoom.visual, self.zoom.pinching) {
             return;
         }
-        let moved = visual != self.zoom.visual;
+        let moved = asked || visual != self.zoom.visual;
         self.zoom.visual = visual;
         self.zoom.pinching = pinching;
         if !visual.zoomed() {
@@ -110,6 +114,12 @@ impl Worker {
             self.zoom.complete = true;
             self.dirty = true;
         }
+    }
+
+    /// A script moved the screen over the layout viewport: the window follows.
+    pub(super) fn move_visual(&mut self, x: f32, y: f32) {
+        self.zoom.asked = true;
+        self.send(FromContent::VisualTo { x, y });
     }
 
     /// Bring `r` on screen for the user, when the page is zoomed (the page

@@ -226,6 +226,22 @@ impl App {
         }
     }
 
+    /// A script moved the screen over the layout viewport. (Not from under two
+    /// fingers.)
+    pub(crate) fn move_visual(&mut self, idx: usize, x: f32, y: f32) {
+        let (vp, active) = (self.viewport_size(idx), idx == self.active);
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        if !tab.pinching {
+            tab.visual = Visual { x, y, ..tab.visual }.clamped(vp);
+        }
+        // (Echoed in any case, for both sides to agree.)
+        let Visual { scale, x, y } = tab.visual;
+        tab.send(ToContent::VisualViewport { scale, x, y, pinching: tab.pinching });
+        if active {
+            self.request_redraw();
+        }
+    }
+
     /// The page brought `r` (document CSS px) into its viewport for the user
     /// (a match of the find bar, a focused field): it must be on screen too.
     pub(crate) fn reveal_on_screen(&mut self, idx: usize, r: Rect) {

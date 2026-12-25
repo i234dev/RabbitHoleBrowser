@@ -508,6 +508,9 @@ pub enum FromContent {
     /// The page scrolled to bring this document rectangle into its viewport
     /// for the user (find, focus): a zoomed screen moves to it as well.
     Reveal(Rect),
+    /// A script moved the visual viewport of its zoomed page inside the layout
+    /// viewport (`scrollIntoView`, `focus`).
+    VisualTo { x: f32, y: f32 },
     /// The block `ToContent::BlockAt` asked for (document CSS px).
     BlockAt(Option<Rect>),
     /// A wheel or touch step that no inner container consumed.

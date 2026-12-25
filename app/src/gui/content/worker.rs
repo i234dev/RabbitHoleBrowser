@@ -2720,7 +2720,13 @@ impl Worker {
         // An element named by the fragment wins over the special `top`.
         let engine = &self.engine;
         if let Some(y) = self.page.as_mut().and_then(|p| engine.fragment_scroll(p, fragment)) {
-            self.set_scroll(0.0, y);
+            // A zoomed screen moves to it over the layout viewport first.
+            let (visual, vp) = (self.zoom.visual, self.view.viewport);
+            let (seen, rest) = visual.pan(0.0, y - self.scroll.1 - visual.y, (vp.width, vp.height));
+            if seen != visual {
+                self.move_visual(seen.x, seen.y);
+            }
+            self.set_scroll(0.0, if visual.zoomed() { self.scroll.1 + rest.1 } else { y });
         }
     }
 
@@ -4049,6 +4055,9 @@ impl Worker {
             let pending = self.scroll_event_pending;
             self.set_scroll(x, y);
             self.scroll_event_pending = pending;
+        }
+        if let Some((x, y)) = out.visual_to {
+            self.move_visual(x, y);
         }
         if let Some(nav) = out.navigation {
             // A fragment of the current document stays in it (HTML
