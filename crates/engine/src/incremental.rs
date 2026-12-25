@@ -965,7 +965,10 @@ impl Engine {
                     continue;
                 }
                 let old = page.anim.base_style(n).or_else(|| previous_styles.get(n).cloned().flatten());
-                if let Some(old) = old.filter(|o| **o != **new) {
+                // (One with no style before may have one to start from.)
+                if old.is_none() && page.incr.style_engine().is_some_and(|e| e.has_starting_style()) {
+                    anim_changes.push((n, None, Some(new.clone())));
+                } else if let Some(old) = old.filter(|o| **o != **new) {
                     anim_changes.push((n, Some(old), Some(new.clone())));
                 }
             }

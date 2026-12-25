@@ -234,3 +234,17 @@ fn forwarded_parts_follow_the_attributes_that_forward_them() {
     );
     assert_eq!(out, vec!["(111)0px(333) (222)0px(333) (999)0px(999) (111)0px(333) (999)0px(999)"]);
 }
+
+#[test]
+fn elements_transition_from_their_starting_style() {
+    let out = run(
+        "<style>b { transition: color 100s steps(2, start); color: rgb(0, 128, 0) }
+        @starting-style { b { color: rgb(0, 0, 0) } }
+        .shown::before { content: 'x' }</style><b id=t></b><b id=u style='display:none'></b><div id=c></div>",
+        "const out = [cs('t', 'color'), cs('u', 'color')];
+        $('u').style.display = ''; out.push(cs('u', 'color'));
+        const made = document.createElement('b'); $('c').append(made); out.push(getComputedStyle(made).color);
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["rgb(0, 64, 0) rgb(0, 128, 0) rgb(0, 64, 0) rgb(0, 64, 0)"]);
+}

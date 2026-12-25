@@ -123,10 +123,32 @@ pub(crate) struct IndexedRule {
     /// Some declaration is `revert` / `revert-layer`.
     pub(crate) uses_rollback: bool,
     uses_custom_function: bool,
+    /// Inside `@starting-style`: matches only while [`with_starting_rules`].
+    pub(crate) starting: bool,
+}
+
+thread_local! {
+    static STARTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the `@starting-style` rules in the cascade.
+pub(crate) fn with_starting_rules<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STARTING.set(false);
+        }
+    }
+    STARTING.set(true);
+    let _restore = Restore;
+    f()
 }
 
 impl IndexedRule {
     fn scoped_state(&self, doc: &Document, node: NodeId, state: &MatchState) -> Option<(Option<MatchState>, u32)> {
+        if self.starting && !STARTING.get() {
+            return None;
+        }
         let Some(scopes) = &self.scopes else { return Some((None, u32::MAX)) };
         let parent = |node| doc.parent(node).filter(|&p| doc.element(p).is_some() && !doc.is_shadow_root(p));
         let mut state = state.clone();
@@ -186,6 +208,9 @@ impl IndexedRule {
 
     fn match_proximity<'a>(&'a self, doc: &Document, node: NodeId, cx: &MatchCtx<'a, '_, '_>) -> Option<u32> {
         if self.quirks_only && doc.quirks_mode != rabbithole_dom::QuirksMode::Quirks {
+            return None;
+        }
+        if self.starting && !STARTING.get() {
             return None;
         }
         if self.scopes.is_none() {
@@ -402,6 +427,7 @@ impl RuleIndex {
                 self.rules.push(IndexedRule {
                     is_ua,
                     quirks_only: false,
+                    starting: rule.flags & rabbithole_css::RULE_STARTING_STYLE != 0,
                     selector: SharedSelector::new(&rule.selectors, sel_idx),
                     specificity: sel.specificity(),
                     decls: decls.clone(),
@@ -546,6 +572,8 @@ pub(crate) struct ScopeIndex {
     pub(crate) has_size_query_functions: bool,
     /// Some rule has an `@container` query that asks about styles.
     pub(crate) has_style_queries: bool,
+    /// Some rule is inside `@starting-style`.
+    pub(crate) has_starting_rules: bool,
     /// Some rule has an `@container` query.
     pub(crate) has_container_queries: bool,
     /// Some rule styles a carousel pseudo-element.
@@ -610,7 +638,7 @@ impl ScopeIndex {
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
         ua_only.add_ua_rules(&ua_rules, env);
-        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, has_container_queries: false, has_carousel: false, registrations: crate::registered::build(author, env) };
+        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, has_starting_rules: false, has_container_queries: false, has_carousel: false, registrations: crate::registered::build(author, env) };
         ix.rebuild_shadow(author, env);
         ix
     }
@@ -800,6 +828,7 @@ impl ScopeIndex {
             self.root_sources.insert(root, key);
         }
         let scopes = || std::iter::once(&self.doc).chain(self.by_root.values().map(|&i| &self.shadow[i]));
+        self.has_starting_rules = scopes().any(|index| index.rules.iter().any(|r| r.starting));
         self.has_style_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.as_ref().is_some_and(|q| q.iter().any(|q| q.uses_style()))));
         self.has_container_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.is_some()));
         self.has_carousel = scopes().any(|index| index.rules.iter().any(|r| {

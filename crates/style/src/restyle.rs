@@ -2970,6 +2970,36 @@ impl StyleEngine {
         Some(out)
     }
 
+    /// Some sheet has `@starting-style` rules.
+    pub fn has_starting_style(&self) -> bool {
+        self.index.has_starting_rules
+    }
+
+    /// The style `node` transitions from when it has none before: its
+    /// cascade with the `@starting-style` rules, under its parent's current
+    /// style (CSS Transitions 2 §3.4). `which` names a pseudo-element.
+    pub fn starting_style(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, node: NodeId, which: Option<rabbithole_css::PseudoElement>) -> Option<Rc<ComputedStyle>> {
+        if !self.index.has_starting_rules {
+            return None;
+        }
+        crate::cascade::with_starting_rules(|| {
+            if let Some(which) = which {
+                return self.pseudo_computed_without_box(doc, opts, tree, node, which);
+            }
+            let parent_node = doc.flat_parent(node).filter(|&p| doc.element(p).is_some());
+            let parent = parent_node.and_then(|p| tree.get(p)).cloned().unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+            let vars = parent_node.and_then(|p| self.vars.get(p).cloned().flatten()).unwrap_or_else(Vars::empty);
+            let matcher = SelectorMatcher::new(doc, opts.state);
+            let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
+            crate::registered::activate(&self.index.registrations);
+            let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+            let mut candidates = Vec::new();
+            let mut matched: Vec<Matched> = Vec::new();
+            let mut decls = DeclCache::default();
+            Some(compute_element(doc, node, &parent, &vars, tree.root_font_size, &cx, &mut decls, None, &mut candidates, &mut matched, None).style)
+        })
+    }
+
     pub fn style_chain_from(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>) -> Option<Rc<ComputedStyle>> {
         self.style_chain_with_vars(doc, opts, target, tree).map(|(style, _)| style)
     }

@@ -4229,7 +4229,14 @@ impl Engine {
                     continue;
                 }
             };
-            let before = page.anim.base.get(&node).cloned().or(old.clone());
+            let mut before = page.anim.base.get(&node).cloned().or(old.clone());
+            // An element that was not rendered transitions from its
+            // `@starting-style`.
+            if !new.transitions.is_empty() && before.as_ref().is_none_or(|b| b.display.is_none()) {
+                if let Some(start) = self.starting_style(page, node) {
+                    before = Some(start);
+                }
+            }
             // A recomputation that only dropped our overlay is not a change.
             if let Some(b) = &before {
                 if Rc::ptr_eq(b, &new) || **b == *new {
@@ -4282,6 +4289,14 @@ impl Engine {
         if page.anim.active() {
             page.anim.next_due = Some(now);
         }
+    }
+
+    fn starting_style(&self, page: &Page, key: NodeId) -> Option<Rc<ComputedStyle>> {
+        let engine = page.incr.style_engine().filter(|engine| engine.has_starting_style())?;
+        let _units = rabbithole_style::values::scope_unit_fonts_shared(&page.fonts, rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+        let base_url = page.base_url.to_string();
+        let opts = rabbithole_style::StyleOptions { state: &page.state, resolve_url: &crate::resolve_url, document_base: &base_url };
+        engine.starting_style(&page.doc, &opts, &page.styles, key_node(key), rabbithole_script::key_pseudo(key))
     }
 
     fn sync_transitions(&self, page: &mut Page, node: NodeId, before: &ComputedStyle, after: &ComputedStyle, now: f64) {
