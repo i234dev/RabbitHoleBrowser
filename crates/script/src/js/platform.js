@@ -619,15 +619,15 @@
     });
     if (g.MediaQueryListEvent) Object.defineProperty(g.MediaQueryListEvent, 'length', { value: 1, configurable: true });
     const recheck = () => {
-      for (let i = live.length - 1; i >= 0; i--) {
+      // In the order the lists were created (CSSOM View §4.2).
+      for (let i = 0, n = live.length; i < n; i++) {
         const m = live[i];
         const now = m.matches;
         if (now !== m[S].last) { m[S].last = now; m.dispatchEvent(new g.MediaQueryListEvent('change', { media: m.media, matches: now })); }
       }
     };
-    g.addEventListener('resize', recheck);
-    // The embedder fires this when only the device pixel ratio changed
-    // (zoom, a display change): lists re-evaluate, but no `resize` happens.
+    // The embedder fires this after the resize listeners ran, and when only
+    // the device pixel ratio changed (zoom, a display change).
     g.addEventListener('rh-mediachange', recheck);
   }
 

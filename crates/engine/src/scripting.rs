@@ -3732,7 +3732,10 @@ impl Engine {
         if first {
             return ScriptOutcome::default();
         }
-        self.dispatch_window_event(page, "resize")
+        let mut out = self.dispatch_window_event(page, "resize");
+        // Media queries are evaluated after the resize steps (HTML §8.1.7.3).
+        out.merge(self.dispatch_window_event(page, "rh-mediachange"));
+        out
     }
 
     fn fire_scroll_events(&self, page: &mut Page) -> ScriptOutcome {

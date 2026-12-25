@@ -261,3 +261,23 @@ fn target_follows_fragment_navigations() {
     );
     assert_eq!(out, vec!["rgb(0, 0, 0) 0px false; rgb(0, 128, 0) 3px true; rgb(0, 0, 0) 0px false"]);
 }
+
+#[test]
+fn media_query_lists_report_after_resize_in_the_order_they_were_made() {
+    let mut e = Engine::new_bundled_fonts_only();
+    e.scripting = true;
+    let url = Url::parse("https://example.test/").unwrap();
+    let mut p = e.load_html("<!doctype html><iframe id=f width=200 height=100 style='border: 0'></iframe>", url, Viewport { width: 400.0, height: 300.0 });
+    let settle = |e: &mut Engine, p: &mut _| e.settle_for_snapshot(p, std::time::Duration::from_millis(100));
+    settle(&mut e, &mut p);
+    p.take_console();
+    e.eval_in_page(&mut p, "window.log = []; const f = document.getElementById('f'), w = f.contentWindow;
+        w.matchMedia('(min-width: 150px)').addEventListener('change', () => log.push('first'));
+        w.matchMedia('(max-height: 50px)').addEventListener('change', () => log.push('second'));
+        w.addEventListener('resize', () => log.push('resize'));
+        requestAnimationFrame(() => requestAnimationFrame(() => { f.width = '100'; f.height = '50'; })); 0");
+    settle(&mut e, &mut p);
+    e.eval_in_page(&mut p, "console.log(log.join(' ')); 0");
+    let out: Vec<String> = p.take_console().into_iter().map(|(_, m)| m).collect();
+    assert_eq!(out, vec!["resize first second"]);
+}
