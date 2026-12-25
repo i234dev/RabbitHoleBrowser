@@ -3559,7 +3559,8 @@ fn auto_direction(doc: &Document, node: NodeId) -> Option<bool> {
                 return Some(d);
             }
         } else if let Some(e) = doc.element(c) {
-            if matches!(e.tag.as_str(), "bdi" | "script" | "style" | "textarea") || e.attr("dir").is_some() {
+            if matches!(e.tag.as_str(), "bdi" | "script" | "style" | "textarea")
+                || e.attr("dir").is_some_and(|d| ["ltr", "rtl", "auto"].iter().any(|v| d.trim().eq_ignore_ascii_case(v))) {
                 continue;
             }
             if let Some(d) = auto_direction(doc, c) {
