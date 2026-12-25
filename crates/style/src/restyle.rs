@@ -1915,6 +1915,13 @@ impl StyleEngine {
                     }
                     // (`exportparts` renames the parts of nested shadow trees.)
                     m.mark(node, if name == "exportparts" { N_SUBTREE } else { N_SELF });
+                    if name == "dir" {
+                        // `dir=auto` skips the content of descendants with
+                        // a `dir` of their own.
+                        if let Some(a) = doc.parent(node).and_then(|p| auto_dir_ancestor(doc, p)) {
+                            m.apply(a, inval.dir_auto | R_SELF);
+                        }
+                    }
                     let mut dep = inval.attrs.get(name.as_str()).cloned().unwrap_or_default();
                     let new = doc.attr(node, name);
                     if let Some(sels) = inval.attr_sels.get(name.as_str()) {

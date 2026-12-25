@@ -49,10 +49,12 @@ fn text_changes_turn_the_direction_of_auto_elements() {
         const out = [all()];
         $('b').firstChild.data = $('c').firstChild.data = '\\u05ea'; out.push(all());
         $('b').textContent = $('c').textContent = 'a'; out.push(all());
-        $('b').remove(); $('a').append('\\u05ea'); out.push([cs('a', 'direction')].join());
+        $('a').prepend(Object.assign(document.createElement('p'), { dir: 'rtl', textContent: '\\u05ea' })); out.push(all());
+        $('a').firstChild.dir = ''; out.push(all());
+        $('a').firstChild.remove(); $('b').remove(); $('a').append('\\u05ea'); out.push([cs('a', 'direction')].join());
         console.log(out.join(' '));",
     );
-    assert_eq!(out, vec!["ltr,ltr,ltr rtl,rtl,rtl ltr,ltr,ltr rtl"]);
+    assert_eq!(out, vec!["ltr,ltr,ltr rtl,rtl,rtl ltr,ltr,ltr ltr,ltr,ltr rtl,rtl,ltr rtl"]);
 }
 
 #[test]
@@ -100,20 +102,21 @@ fn style_queries_follow_the_line_height_they_compare() {
 }
 
 #[test]
-fn a_box_at_its_fallback_position_stays_there_when_another_box_changes() {
-    let boxes: String = (0..3).map(|i| format!("<div class=cb><div class=abs id=t{i}></div></div>")).collect();
+fn a_box_at_its_fallback_position_stays_there_when_another_box_comes() {
     let out = run(
-        &format!("<style>body {{ margin: 0 }} .cb {{ position: relative; width: 100px; height: 50px }} .abs {{ position: absolute; left: 0; width: 150px; height: 5px; position-try-fallbacks: --f }}
-        .hide {{ position-visibility: no-overflow }} @position-try --f {{ width: 50px; left: 50px }}</style>{boxes}"),
-        "const all = () => [0, 1, 2].map((i) => $('t' + i).offsetLeft + ':' + $('t' + i).offsetWidth).join();
-        const out = [all()];
-        $('t1').style.height = '6px'; out.push(all());
-        $('t2').style.width = '10px'; out.push(all());
-        $('t2').style.width = ''; out.push(all());
-        $('t0').className = 'abs hide'; $('t0').style.left = '1px'; out.push(all());
+        "<style>body { margin: 0 } .cb { position: relative; width: 100px; height: 50px } .abs { position: absolute; left: 0; width: 150px; height: 5px; position-try-fallbacks: --f }
+        .hide { position-visibility: no-overflow; left: 1px; position-try-fallbacks: none } @position-try --f { width: 50px; left: 50px }</style>",
+        "const boxes = [], all = () => boxes.map((b) => b.offsetLeft + ':' + b.offsetWidth).join(), out = [];
+        // (All within one task: no frame has recorded the chosen options yet.)
+        for (const c of ['abs', 'abs', 'abs hide', 'abs']) {
+            const cb = document.createElement('div'); cb.className = 'cb'; cb.innerHTML = `<div class='${c}'></div>`;
+            document.body.append(cb); boxes.push(cb.firstChild); out.push(all());
+        }
+        boxes[0].style.height = '6px'; out.push(all());
+        boxes[2].style.width = '10px'; out.push(all());
         console.log(out.join(' '));",
     );
-    assert_eq!(out, vec!["50:50,50:50,50:50 50:50,50:50,50:50 50:50,50:50,0:10 50:50,50:50,50:50 50:50,50:50,50:50"]);
+    assert_eq!(out, vec!["50:50 50:50,50:50 50:50,50:50,1:150 50:50,50:50,1:150,50:50 50:50,50:50,1:150,50:50 50:50,50:50,1:10,50:50"]);
 }
 
 #[test]
