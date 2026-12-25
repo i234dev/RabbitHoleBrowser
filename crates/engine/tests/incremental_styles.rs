@@ -292,3 +292,15 @@ fn a_root_that_starts_to_snap_is_snapped_without_a_new_layout() {
     );
     assert_eq!(out, vec!["0 100"]);
 }
+
+#[test]
+fn file_selector_buttons_in_shadow_trees_answer_computed_style() {
+    let out = run(
+        "<style>input::file-selector-button { border-top-width: 1px; border-top-style: solid } #h::part(p)::file-selector-button { border-top-width: 7px }</style><div id=h></div><input type=file id=f>",
+        "const r = $('h').attachShadow({ mode: 'open' });
+        r.innerHTML = '<style>::file-selector-button { border: 3px double black }</style><input type=file part=p>';
+        const of = (e) => { const s = getComputedStyle(e, '::file-selector-button'); return s.borderTopWidth + ' ' + s.borderTopStyle; };
+        console.log(of($('f')) + ', ' + of(r.querySelector('input')));",
+    );
+    assert_eq!(out, vec!["1px solid, 7px double"]);
+}
