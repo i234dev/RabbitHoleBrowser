@@ -177,8 +177,11 @@ pub extern "system" fn Java_dev_i234_rabbithole_IsolatedRenderer_startNative<'l>
             .unwrap_or(3);
             log::info!("isolation id={id} renderer exiting code={code}");
             // The library has process-wide brokers and worker threads. A
-            // subsequent bind must get a fresh isolated process.
-            std::process::exit(code);
+            // subsequent bind must get a fresh isolated process. Not `exit`:
+            // it destroys what those threads still use (a mutex, and the
+            // process ends as a crash). Nothing is left to be written here.
+            // SAFETY: ends the process without running any more of its code.
+            unsafe { libc::_exit(code) };
         });
         Ok(started.is_ok())
     })
