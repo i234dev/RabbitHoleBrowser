@@ -2870,7 +2870,14 @@ pub(crate) fn complete_form_submission(realm: &mut Realm, form: NodeRef, submitt
             }));
             let _ = crate::element::close_dialog(realm, NodeRef { doc: form.doc, node: dialog }, result, None);
         }
-    } else if let Some(entries) = entries {
+        return;
+    }
+    if crate::csp::has_policies() {
+        if let Some(url) = with_env(|env| env.submission_url(form.node, submitter, entries.as_deref())) {
+            if crate::csp::blocks(realm, "form-action", &url, None, None) { return; }
+        }
+    }
+    if let Some(entries) = entries {
         with_env(|env| env.submit_form_entries(form.node, submitter, &entries));
     } else {
         with_env(|env| env.submit_form(form.node, submitter));

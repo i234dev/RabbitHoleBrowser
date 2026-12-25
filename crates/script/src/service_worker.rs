@@ -1356,6 +1356,9 @@ impl ServiceWorkerNavigationHandle {
                 let Some(mut next) = self.target.join(location.trim()).filter(|u| u.is_http()) else { return self.finish(Err("Invalid service worker navigation redirect".into())) };
                 if next.fragment.is_none() { next.fragment = self.target.fragment.clone(); }
                 if next.origin() != self.target.origin() { self.request.headers.retain(|(name,_)| !name.eq_ignore_ascii_case("authorization")); }
+                if let Some(refused) = self.request.form_action.as_ref().and_then(|form| form.refuses(&next)) {
+                    return self.finish(Err(refused.to_string()));
+                }
                 self.request.follow_navigation_redirect(&next);
                 if let Some(policy) = rabbithole_net::ReferrerPolicy::from_headers(&response.headers) { self.request.referrer_policy = policy; }
                 self.target = next; self.redirects += 1;

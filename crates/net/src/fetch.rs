@@ -426,6 +426,8 @@ pub struct Request {
     pub priority: Option<Priority>,
     /// Checked for every redirect target (`None`: nothing to check).
     pub redirect_check: Option<RedirectCheck>,
+    /// The rules for the redirects of a submitted form.
+    pub form_action: Option<crate::csp::FormAction>,
     /// Offered every redirect target (`None`: the fetch follows them all).
     pub redirect_handoff: Option<RedirectHandoff>,
     /// Abandons the request while it waits for its response head.
@@ -468,6 +470,7 @@ impl Request {
             cache: CacheMode::Default,
             priority: None,
             redirect_check: None,
+            form_action: None,
             redirect_handoff: None,
             cancel: None,
             metadata_dest: None,
@@ -2490,6 +2493,9 @@ impl Fetcher {
                         let next = next_full.without_fragment();
                         if req.redirect_check.as_ref().is_some_and(|check| (check.0)(&next)) {
                             return Err(FetchError::Other(format!("redirect to {next} blocked by Content Security Policy")));
+                        }
+                        if let Some(refused) = req.form_action.as_ref().and_then(|form| form.refuses(&next)) {
+                            return Err(FetchError::Other(refused.to_string()));
                         }
                         // Fetch §4.4 (HTTP-redirect fetch): any request
                         // redirected away from a cross-origin URL has a

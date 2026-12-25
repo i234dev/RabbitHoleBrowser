@@ -13,6 +13,7 @@
 //! start, whatever the page does meanwhile. No body is read here.
 
 use super::*;
+use rabbithole_engine::net::csp::RefusedForm;
 use rabbithole_engine::net::{BrokeredResponse, RedirectHandoff};
 
 /// How a navigation without a renderer ended.
@@ -30,13 +31,15 @@ pub(crate) enum End {
     Document(Answer),
     /// Neither: a download, or no content.
     Nothing,
+    /// A redirect the submitting document does not allow its forms.
+    Refused(RefusedForm),
     /// From site to site without an end.
     TooMany,
 }
 
 impl std::fmt::Debug for Arrived {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let end = match self.end { End::Document(_) => "document", End::Nothing => "nothing", End::TooMany => "too many redirects" };
+        let end = match self.end { End::Document(_) => "document", End::Nothing => "nothing", End::Refused(_) => "refused", End::TooMany => "too many redirects" };
         write!(f, "Arrived({}, {end})", self.token)
     }
 }
@@ -109,6 +112,10 @@ pub(crate) fn start(request: Request, push_history: bool, by_page: bool, to: For
 fn ask(mut request: Request, to: &ForTab, stop: &AtomicBool, handoffs: &mut u8) -> End {
     let source = crate::profile::EntrySource::of(&request);
     request.dest = rabbithole_engine::net::Destination::Document;
+    // (A redirect that a service worker gave has not been judged.)
+    if let Some(form) = request.form_action.as_ref().filter(|_| request.navigation_redirect.is_some()).and_then(|form| form.refuses(&request.url)) {
+        return End::Refused(form);
+    }
     loop {
         let asked = request.clone();
         let (result, next) = hop(request, to);
@@ -124,7 +131,10 @@ fn ask(mut request: Request, to: &ForTab, stop: &AtomicBool, handoffs: &mut u8) 
         }
         let response = match result {
             Ok(response) => response,
-            Err(error) => return answer(asked, Err(error)),
+            Err(error) => return match RefusedForm::parse(&error.to_string()) {
+                Some(form) => End::Refused(form),
+                None => answer(asked, Err(error)),
+            },
         };
         if matches!(response.status, 204 | 205) {
             drop(Open(Some(Ok(response))));
@@ -138,7 +148,9 @@ fn ask(mut request: Request, to: &ForTab, stop: &AtomicBool, handoffs: &mut u8) 
     }
 }
 
-fn answer(request: Request, result: Result<BrokeredResponse, FetchError>) -> End {
+fn answer(mut request: Request, result: Result<BrokeredResponse, FetchError>) -> End {
+    // (Nothing the next site has to know.)
+    request.form_action = None;
     End::Document(Answer { request, open: Arc::new(Mutex::new(Some(Open(Some(result))))) })
 }
 

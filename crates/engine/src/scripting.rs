@@ -2131,6 +2131,15 @@ impl HostEnv for EngineEnv<'_> {
         engine.frames.borrow_mut().history_url_changed(page.frame_id, &href);
         true
     }
+    fn submission_url(&mut self, form: NodeId, submitter: Option<NodeId>, entries: Option<&[(String, rabbithole_script::FormSubmissionValue)]>) -> Option<Url> {
+        // (A `javascript:` action does nothing here, but a policy may name it.)
+        let doc = &self.page.doc;
+        let action = submitter.and_then(|node| doc.attr(node, "formaction")).or_else(|| doc.attr(form, "action"));
+        if let Some(url) = action.and_then(Url::parse_absolute).filter(|url| url.scheme == "javascript") {
+            return Some(url);
+        }
+        crate::forms::unchecked_request(self.page, form, submitter, &|_| Vec::new(), entries).map(|request| request.url)
+    }
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
         let request = crate::forms::submission_request(self.page, form, submitter, &|_| Vec::new());
         self.navigate_form_request(form, submitter, request);
@@ -4082,6 +4091,28 @@ impl Engine {
         page.script.host = Some(host);
         let outcome = self.settle(page, false);
         (out, outcome)
+    }
+
+    /// A form's navigation ended at a redirect its document's policy refuses:
+    /// report it there, if that is `page` or a frame in it.
+    pub fn report_refused_form(&self, page: &mut Page, refused: &rabbithole_net::csp::RefusedForm) -> ScriptOutcome {
+        self.note_refused_form(page, refused);
+        self.settle(page, false)
+    }
+
+    /// [`Self::report_refused_form`], for a caller that settles the page.
+    pub(crate) fn note_refused_form(&self, page: &mut Page, refused: &rabbithole_net::csp::RefusedForm) {
+        let source = if page.frame_id == refused.source { Some(&mut *page) } else { crate::frames::find_frame_page_mut(page, refused.source) };
+        if let Some(source) = source {
+            if let Some(mut host) = source.script.host.take() {
+                {
+                    let mut env = EngineEnv { engine: self, page: source };
+                    host.csp_report_refused_form(&mut env, refused);
+                    host.run_jobs(&mut env);
+                }
+                source.script.host = Some(host);
+            }
+        }
     }
 
     /// Content Security Policy for a `javascript:` link `node` of `page`:

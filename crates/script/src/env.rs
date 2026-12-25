@@ -575,6 +575,10 @@ pub trait HostEnv {
     /// Submit a form (build the request and navigate); `submitter` is the
     /// button used, if any.
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>);
+    /// The address the submission would go to, for `form-action`.
+    fn submission_url(&mut self, _form: NodeId, _submitter: Option<NodeId>, _entries: Option<&[(String, FormSubmissionValue)]>) -> Option<Url> {
+        None
+    }
     /// Submit the entry list after a `formdata` handler has changed it.
     fn submit_form_entries(&mut self, form: NodeId, submitter: Option<NodeId>, _entries: &[(String, FormSubmissionValue)]) {
         self.submit_form(form, submitter);

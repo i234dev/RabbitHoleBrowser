@@ -972,6 +972,8 @@ mod process_tests {
                         while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 { head.push(byte[0]); }
                         let head = String::from_utf8_lossy(&head).into_owned();
                         let field = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                        let mut sent = vec![0; field("content-length").parse().unwrap_or(0)];
+                        let _ = stream.read_exact(&mut sent);
                         let (host, path) = (field("host"), head.split_whitespace().nth(1).unwrap_or_default().to_string());
                         let host = host.split(':').next().unwrap_or_default().to_string();
                         if path != "/favicon.ico" { log.lock().unwrap().push(format!("{} {host}{path} site={} cookie={} referer={}", head.split(' ').next().unwrap_or_default(), field("sec-fetch-site"), field("cookie"), field("referer"))); }
@@ -999,6 +1001,9 @@ mod process_tests {
                                 std::thread::sleep(Duration::from_millis(if path == "/slow" { 1500 } else { 4000 }));
                                 ("200 OK", String::new(), page("slow"))
                             }
+                            // Its forms may go to its own site only.
+                            "/form" => ("200 OK", "Content-Security-Policy: form-action 'self'\r\n".into(), page("form") + "<iframe name=inner></iframe><form method=post><input name=q value=1></form><script>window.refused = []; document.addEventListener('securitypolicyviolation', e => refused.push(e.effectiveDirective + ' ' + e.blockedURI)); function go(action, target) { const f = document.forms[0]; f.action = action; f.target = target || ''; f.submit(); }</script>"),
+                            "/to-here" => ("307 Temporary Redirect", "Location: /end\r\n".into(), String::new()),
                             "/start" => ("200 OK", "Set-Cookie: strict=1; SameSite=Strict\r\nSet-Cookie: lax=1; SameSite=Lax\r\n".into(), page("start")),
                             _ => ("200 OK", String::new(), page("end")),
                         };
@@ -1051,6 +1056,33 @@ mod process_tests {
                 }
             }
             assert!(s.pump_until(Duration::from_secs(10), |s| s.app.downloads.items.len() == 6), "{} files", s.app.downloads.items.len());
+            assert_eq!(s.stats.crashes, 0);
+            s.finish();
+        }
+
+        #[test]
+        fn a_form_goes_only_where_its_page_lets_it() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, seen) = serve();
+            let mut s = Session::new(None, false).unwrap();
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/form\nwait-load 20\neval window.mark = 7")), 0);
+            for (n, (action, target)) in [("http://localhost:PORT/end", ""), ("/to-end", ""), ("/to-end", "inner"), ("/to-end-twice", "")].into_iter().enumerate() {
+                let action = action.replace("PORT", &port.to_string());
+                seen.lock().unwrap().clear();
+                s.command(&format!("eval go('{action}', '{target}')")).unwrap();
+                s.pump_until(Duration::from_secs(5), |s| s.command("eval refused.length").unwrap() == (n + 1).to_string());
+                let named = if action.starts_with('/') { format!("http://127.0.0.1:{port}{action}") } else { action.clone() };
+                assert_eq!(s.command(&format!("eval refused[{n}]")).unwrap(), format!("'form-action {named}'"), "{action} {target}");
+                over(&mut s, &action);
+                assert_eq!(s.run_script("expect-eval window.mark 7\nexpect-url /form"), 0, "{action} {target}");
+                let asked = seen.lock().unwrap().clone();
+                assert!(!asked.iter().any(|r| r.contains(" localhost/")), "{action}: {asked:?}");
+                assert_eq!(asked.len(), action.starts_with('/') as usize, "{action}: {asked:?}");
+            }
+            // Its own site, redirect and all.
+            s.command("eval go('/to-here')").unwrap();
+            assert_eq!(s.run_script("wait-load 20\nexpect-url /end"), 0);
+            assert_eq!(count(&seen, "POST 127.0.0.1/end"), 1);
             assert_eq!(s.stats.crashes, 0);
             s.finish();
         }

@@ -291,3 +291,24 @@ fn custom_element_form_values_reach_get_and_multipart_requests() {
     let last = multipart.find("name=\"last\"\r\n\r\ntail").unwrap();
     assert!(before < text && text < upload && upload < after && after < last);
 }
+
+#[test]
+fn form_action_decides_where_a_form_may_go() {
+    let submit = |policy: &str, action: &str| {
+        let (engine, mut page) = setup(&format!(
+            "<!doctype html><head><meta http-equiv=content-security-policy content=\"{policy}\"></head>\
+             <body><form action='{action}'><input name=q value=1></form></body>"));
+        let form = page.doc.child_elements(page.doc.body().unwrap()).next().unwrap();
+        let request = page.submit_request(form, None, &|_| vec![]);
+        let told = engine.eval_in_page(&mut page, "const seen = []; document.addEventListener('securitypolicyviolation', \
+            e => seen.push([e.violatedDirective, e.blockedURI, e.disposition].join(' '))); document.forms[0].submit(); seen.join()");
+        (request.map(|r| (r.url.to_string(), r.form_action.is_some())), told)
+    };
+    let allowed = |rules| (Some(("https://example.test/go?q=1".to_string(), rules)), "''".to_string());
+    assert_eq!(submit("form-action 'self'", "/go"), allowed(true));
+    // Nothing falls back to default-src.
+    assert_eq!(submit("default-src 'none'; script-src 'unsafe-inline'", "/go"), allowed(false));
+    assert_eq!(submit("form-action 'none'", "/go"), (None, "'form-action https://example.test/go?q=1 enforce'".into()));
+    assert_eq!(submit("form-action 'self'", "https://other.test/go"), (None, "'form-action https://other.test/go?q=1 enforce'".into()));
+    assert_eq!(submit("form-action 'none'", "javascript:void 0"), (None, "'form-action javascript enforce'".into()));
+}

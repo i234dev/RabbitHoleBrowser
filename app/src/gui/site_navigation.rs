@@ -316,6 +316,10 @@ impl App {
         let answer = match arrived.end {
             early::End::Document(answer) => answer,
             early::End::Nothing => return self.no_document(idx),
+            early::End::Refused(form) => {
+                self.tabs[idx].send(ToContent::FormRefused(form));
+                return self.no_document(idx);
+            }
             early::End::TooMany => {
                 let retry = self.tabs[idx].initial_get.take();
                 return self.stop_site_navigation(idx, Notice::Redirects, retry, asked.push_history);

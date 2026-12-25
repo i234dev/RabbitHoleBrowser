@@ -203,6 +203,20 @@ pub(crate) fn report_violation(realm: &mut Realm, violation: &Violation, blocked
     report(realm, violation, blocked, None);
 }
 
+/// Report a form's navigation that a redirect ended.
+pub(crate) fn report_refused_form(realm: &mut Realm, refused: &csp::RefusedForm) {
+    let policies: Vec<_> = policies().into_iter().filter(|p| p.directive("form-action").is_some()).collect();
+    for policy in refused.by.iter().filter_map(|&i| policies.get(i as usize)) {
+        let violation = Violation {
+            effective_directive: "form-action".into(),
+            violated_directive: "form-action".into(),
+            original_policy: policy.serialized.clone(),
+            report_only: policy.report_only,
+        };
+        report_violation(realm, &violation, &refused.url);
+    }
+}
+
 /// While alive, violations carry no source position (those of fetches
 /// made for the document that no script of it raised).
 pub(crate) struct NoSource(bool);
