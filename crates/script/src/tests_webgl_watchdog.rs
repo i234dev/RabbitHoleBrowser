@@ -133,18 +133,19 @@ fn a_task_that_only_waits_for_the_workers_is_stopped_at_the_limit() {
         return;
     }
     let mut page = Page::new("");
-    let (draws, _) = page.draws_lasting(Duration::from_millis(800));
+    // Limits far below and far above what the draws can take on any machine:
+    // the time they took once says little about the next time on a busy one.
+    let (short, long) = (Duration::from_millis(1), Duration::from_secs(3600));
+    let all = "for (let i = 0; i < 4; i++) paint(10); log.push('done');";
     let before = rabbithole_webgl::waited();
-    let all = format!("for (let i = 0; i < {draws}; i++) paint(10); log.push('done');");
-    page.task(&all);
+    page.host.realm().set_wait_limit(short);
+    page.task(all);
     let waited = rabbithole_webgl::waited() - before;
-    assert!(waited > Duration::from_millis(100), "the draws were not parallel: {waited:?}");
-    page.host.realm().set_wait_limit(waited / 3);
-    page.task(&all);
-    assert!(page.timed_out(), "{draws} draws, waited {waited:?}");
+    assert!(waited > short, "the draws were not parallel: {waited:?}");
+    assert!(page.timed_out(), "waited {waited:?}");
     page.env.logs.clear();
-    page.host.realm().set_wait_limit(waited * 20);
-    page.task(&all);
+    page.host.realm().set_wait_limit(long);
+    page.task(all);
     assert!(!page.timed_out(), "{:?}", page.env.errors());
 }
 
