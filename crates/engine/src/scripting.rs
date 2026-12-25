@@ -90,6 +90,9 @@ pub struct ScriptState {
     /// Loading state belongs to the document, including documents without JS.
     pub(crate) load_complete: bool,
     pub(crate) waiting_for_load: bool,
+    /// The window's `load` event is due and starts the next tick: this one
+    /// had already run for [`LOAD_TURN`] when nothing delayed it any more.
+    pub(crate) load_held: bool,
     /// Page scripts not run yet (load-time scripts run in slices, see
     /// [`Engine::run_page_scripts_for`]).
     pub(crate) pending_scripts: Option<std::collections::VecDeque<crate::ScriptSource>>,
@@ -2894,6 +2897,9 @@ pub struct ScriptOutcome {
     pub scroll_to: Option<(f32, f32)>,
 }
 
+/// A tick that ran this long leaves the `load` event to the next one.
+const LOAD_TURN: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Calls of the engine's task pump (a measure of how often a page is woken).
 pub static TICK_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -3352,6 +3358,18 @@ impl Engine {
     }
 
     fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
+        let tick_start = std::time::Instant::now();
+        // The `load` event held back last time: a task of its own, before
+        // whatever became due since. (Something requested in between can
+        // delay it again.)
+        if std::mem::take(&mut page.script.load_held) && console_deadline.is_none()
+            && page.script.waiting_for_load && !page.has_load_delaying_resource()
+        {
+            TICK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            page.push_geometry_stamp();
+            page.script.waiting_for_load = false;
+            return (Ok(()), self.finish_window_load(page));
+        }
         // A script's load/error handler can read its timing. Poll responses
         // first so none arriving after the timing drain can run this tick.
         if let Some(host) = page.script.host.as_mut() {
@@ -3434,9 +3452,17 @@ impl Engine {
                 out.merge(self.flush_document_autofocus(page));
             }
             if page.script.waiting_for_load && !page.has_load_delaying_resource() {
-                page.script.waiting_for_load = false;
-                out.merge(self.finish_window_load(page));
-                page.script.frame_load_pending = page.frame_depth > 0;
+                // The event is a task of its own (HTML "the end", step 9).
+                // After a long tick the embedder paints and handles input
+                // first; the timers, network events and their microtasks of
+                // this tick are done, as they would be without the pause.
+                if page.frame_depth == 0 && console_deadline.is_none() && tick_start.elapsed() >= LOAD_TURN {
+                    page.script.load_held = true;
+                } else {
+                    page.script.waiting_for_load = false;
+                    out.merge(self.finish_window_load(page));
+                    page.script.frame_load_pending = page.frame_depth > 0;
+                }
             }
         }
         out.relayout |= images_changed || img_out.relayout;
@@ -4365,7 +4391,7 @@ impl Page {
             due = Some(due.map_or(at, |d| d.min(at)));
         }
         if self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
-            || self.script.focus_fixup_pending.is_some() || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
+            || self.script.load_held || self.script.focus_fixup_pending.is_some() || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
             due = Some(0.0);
         }
         if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).map(AsyncScriptLoads::next_due) {
