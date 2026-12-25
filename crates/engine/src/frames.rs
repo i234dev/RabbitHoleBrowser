@@ -2817,7 +2817,7 @@ impl Engine {
 
     fn navigate_frame_action(&self, page: &mut Page, node: NodeId, navigation: FrameNavigation) {
         match navigation {
-            FrameNavigation::Navigate(url) => self.navigate_frame_node(page, node, url, None),
+            FrameNavigation::Navigate(url) => self.navigate_frame_node(page, node, url, None, false),
             FrameNavigation::ReloadSrcdoc(url) => self.reload_frame_srcdoc(page, node, url),
             FrameNavigation::Load(request) => self.navigate_frame_request(page, node, *request),
             FrameNavigation::NavigateFrom { url, referrer, referrer_policy, initiator, user_activation } => {
@@ -2894,9 +2894,9 @@ impl Engine {
         page.frames.children[i].replaced_load = true;
     }
 
-    /// Load `url` in the frame hosted by `node`.
-    pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url, policy: Option<rabbithole_net::ReferrerPolicy>) {
-        let mut request = Request::get(url).with_user_activation(false);
+    /// Load `url` in the frame hosted by `node`; `pressed`: the user clicked for it.
+    pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url, policy: Option<rabbithole_net::ReferrerPolicy>, pressed: bool) {
+        let mut request = Request::get(url).with_user_activation(pressed);
         if let Some(child) = page.frames.get(node).and_then(|frame| frame.page.as_ref()) {
             request = request.with_referer(child.navigation_source_url()).from_client(child.client()).with_referrer_policy(policy.unwrap_or(child.referrer_policy));
         }
@@ -3100,15 +3100,17 @@ impl Engine {
             return Some(crate::pointer::PointerUp { target: None, clicked: None, action: crate::ClickAction::None, outcome: out });
         };
         page.frames.children[index].dirty = true;
+        // (Not when the browser clicks a consent dialog by itself.)
+        let pressed = !page.pointer.automatic;
         let action = match up.action {
             crate::ClickAction::Navigate { url, new_tab: false, referrer_policy } => {
-                self.navigate_frame_node(page, node, url, referrer_policy);
+                self.navigate_frame_node(page, node, url, referrer_policy, pressed);
                 crate::ClickAction::Changed
             }
             crate::ClickAction::Submit { form, submitter } => {
                 let req = page.frame_mut(node).and_then(|c| c.page.as_ref()).and_then(|p| p.submit_request(form, submitter, &|_| Vec::new()));
                 if let Some(req) = req {
-                    self.load_frame_request(page, node, req);
+                    self.load_frame_request(page, node, req.with_user_activation(pressed));
                 }
                 crate::ClickAction::Changed
             }

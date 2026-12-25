@@ -15,7 +15,8 @@ fn embedder_request(page: &Page, url: Url, policy: Option<rabbithole_engine::net
     Request::get(url).with_referer(page.navigation_source_url()).with_referrer_policy(policy.unwrap_or(page.referrer_policy))
 }
 
-type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
+/// Path, `Referer` and whether the request says that the user asked for it.
+type Seen = Arc<Mutex<Vec<(String, Option<String>, bool)>>>;
 type Document = Arc<Mutex<(String, String)>>;
 
 /// A server of `page` (headers, body) at paths ending in `.html`; every
@@ -41,7 +42,7 @@ fn serve(page: Document, seen: Seen) -> u16 {
                 let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
                 let length: usize = get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
                 let _ = stream.read_exact(&mut vec![0; length]);
-                seen.lock().unwrap().push((path.clone(), get("referer")));
+                seen.lock().unwrap().push((path.clone(), get("referer"), get("sec-fetch-user").as_deref() == Some("?1")));
                 let (headers, body) = if path.split('?').next().unwrap_or_default().ends_with(".html") { page.lock().unwrap().clone() } else { (String::new(), "ok".into()) };
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{headers}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             });
@@ -165,7 +166,7 @@ fn run(case: &Case, n: usize, ports: (u16, u16), page_slot: &Document, seen: &Se
     let path = format!("/c{n}/t");
     let deadline = Instant::now() + Duration::from_millis(1500);
     loop {
-        if let Some(found) = seen.lock().unwrap().iter().find(|(p, _)| p.split('?').next() == Some(path.as_str())) {
+        if let Some(found) = seen.lock().unwrap().iter().find(|(p, ..)| p.split('?').next() == Some(path.as_str())) {
             return (place, found.1.clone());
         }
         if let Some(nav) = engine.take_page_navigation(&mut page).or(outcome.navigation.take()) {
@@ -233,6 +234,54 @@ fn every_way_of_navigating_sends_the_referrer_the_policy_allows() {
     assert!(wrong.is_empty(), "{} of {} wrong:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
 }
 
+/// Only what the user pressed says so (`Sec-Fetch-User`): not the frames of a
+/// page as it loads, nor what its scripts do without a press.
+#[test]
+fn a_frame_navigates_for_the_user_only_after_a_press() {
+    let page: Document = Default::default();
+    let seen: Seen = Default::default();
+    let port = serve(page.clone(), seen.clone());
+    let origin = format!("http://127.0.0.1:{port}");
+    let said = |path: &str| seen.lock().unwrap().iter().find(|(p, ..)| p.split('?').next() == Some(path)).unwrap_or_else(|| panic!("no request for {path}")).2;
+    let mut engine = Engine::new_bundled_fonts_only();
+    for (path, script) in [("/plain", ""), ("/scripted", "<script>var a = 1</script>")] {
+        *page.lock().unwrap() = (String::new(), format!("<!doctype html>{script}<iframe src='{path}'></iframe>"));
+        let mut loaded = engine.load(&format!("{origin}/main.html"), VIEW).expect("page");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while loaded.frames_loading() && Instant::now() < deadline {
+            engine.tick(&mut loaded);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!said(path), "{path}: the page loaded its frame by itself");
+    }
+    let mut wrong = Vec::new();
+    for (n, &way) in WAYS.iter().enumerate() {
+        let case = Case { way, attribute: "-", document: "default", push: false, same: true };
+        let (place, _) = run(&case, n, (port, port), &page, &seen);
+        let said = said(&format!("/c{n}/t"));
+        if place != "frame" || said != way.ends_with("-real") {
+            wrong.push(format!("{way}: {place}, by the user: {said}"));
+        }
+    }
+    // A link and a form inside a frame, clicked there.
+    for (path, inside) in [("/in-link", "<a href='/in-link' style='display:block;height:100px'>x</a>"), ("/in-form", "<form action='/in-form'><button style='width:200px;height:100px'>x</button></form>")] {
+        *page.lock().unwrap() = (String::new(), format!("<!doctype html><body style='margin:0'><iframe style='border:0' srcdoc=\"<body style='margin:0'>{inside}\"></iframe>"));
+        let mut loaded = engine.load(&format!("{origin}/main.html"), VIEW).expect("page");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while loaded.frames_loading() && Instant::now() < deadline {
+            engine.tick(&mut loaded);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        engine.click_at(&mut loaded, 50.0, 50.0, Default::default());
+        while !seen.lock().unwrap().iter().any(|(p, ..)| p.split('?').next() == Some(path)) && Instant::now() < deadline {
+            engine.tick(&mut loaded);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if !said(path) { wrong.push(format!("{path}: the user clicked it")); }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The address follows the document: back with `history.back()`, and not kept
 /// by the next document of a frame or by one `document.open()` rewrote.
 #[test]
@@ -254,7 +303,7 @@ fn the_history_address_belongs_to_the_document_it_was_set_in() {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    let referrer = |path: &str| seen.lock().unwrap().iter().find(|(p, _)| p == path).unwrap_or_else(|| panic!("no request for {path}: {:?}", seen.lock().unwrap())).1.clone();
+    let referrer = |path: &str| seen.lock().unwrap().iter().find(|(p, ..)| p == path).unwrap_or_else(|| panic!("no request for {path}: {:?}", seen.lock().unwrap())).1.clone();
 
     run("history.pushState(null, '', '/pushed.html')");
     run("history.back()");

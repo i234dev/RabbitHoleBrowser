@@ -1290,10 +1290,8 @@ impl HostEnv for EngineEnv<'_> {
         self.page.frame_ancestor_origins.last().is_some_and(|top| crate::frames::is_opaque_origin(&own) || *top != own)
     }
     fn sandboxed(&self) -> bool { self.page.frame_sandboxed }
-    // (Not `Page::user_activation_active`, which answers yes without a host:
-    // the host is out of the page while its scripts run.)
     fn has_transient_activation(&self) -> bool {
-        self.page.script.user_press || self.page.script.user_activation_until.is_some_and(|until| until > std::time::Instant::now())
+        self.page.user_activation_active()
     }
     fn frame_cross_origin(&mut self, id: u64) -> bool {
         id != self.page.frame_id && self.scriptable_frame_page_exists(id) && self.scriptable_frame_page(id).is_none()
@@ -2131,7 +2129,7 @@ impl HostEnv for EngineEnv<'_> {
         true
     }
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
-        let request = self.page.submit_request(form, submitter, &|_| Vec::new());
+        let request = crate::forms::submission_request(self.page, form, submitter, &|_| Vec::new());
         self.navigate_form_request(form, submitter, request);
     }
     fn submit_form_entries(&mut self, form: NodeId, submitter: Option<NodeId>, entries: &[(String, rabbithole_script::FormSubmissionValue)]) {
@@ -4181,9 +4179,9 @@ impl Page {
     /// not navigated) stands for the document that created it.
     /// Whether this document has transient user activation now.
     pub(crate) fn user_activation_active(&self) -> bool {
-        // Without a script host nothing tracks gestures: the page's own
-        // navigations are the user's.
-        self.script.host.is_none() || self.script.user_activation_until.is_some_and(|until| until > std::time::Instant::now())
+        // (No answer from there being no host: a document that has not run a
+        // script yet has none, and it is out of the page while scripts run.)
+        self.script.user_press || self.script.user_activation_until.is_some_and(|until| until > std::time::Instant::now())
     }
 
     /// Who the requests this document makes are for. Its origin is
