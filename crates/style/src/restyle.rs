@@ -1720,7 +1720,7 @@ impl StyleEngine {
         // not tell the animation engine).
         let keyframes_changed = std::mem::take(&mut self.keyframes_changed);
         if !keyframes_changed.is_empty() {
-            let names = |s: &Option<Rc<ComputedStyle>>| s.as_ref().is_some_and(|s| s.animations.iter().any(|a| keyframes_changed.contains(&a.name)));
+            let names = |s: &Option<Rc<ComputedStyle>>| s.as_ref().is_some_and(|s| s.animations.iter().any(|a| keyframes_changed.iter().any(|k| k == crate::props::misc::plain_keyframes_name(&a.name))));
             if [&tree.styles, &tree.before, &tree.after, &tree.marker, &tree.first_letter, &tree.first_line].iter().any(|v| v.iter().any(names)) {
                 self.has_cache.clear();
                 self.forced.clear();

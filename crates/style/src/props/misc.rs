@@ -247,6 +247,12 @@ fn string_name(s: &str) -> String {
     if s.eq_ignore_ascii_case("none") { format!("\"{s}") } else { s.to_string() }
 }
 
+/// The name of the `@keyframes` rule an [`Animation::name`] stands for (see
+/// [`string_name`]).
+pub fn plain_keyframes_name(name: &str) -> &str {
+    name.strip_prefix('"').filter(|n| n.eq_ignore_ascii_case("none")).unwrap_or(name)
+}
+
 fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
     if comps.len() == 1 && values::is_ident(comps[0], "none") {
         return Vec::new();

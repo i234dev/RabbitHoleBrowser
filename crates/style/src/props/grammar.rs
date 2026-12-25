@@ -120,8 +120,8 @@ fn with_tree_counts(tokens: &[Token]) -> Vec<Token> {
 }
 
 /// Whether `tokens` are a valid value of `name`. `None` when the property has
-/// no grammar here, or the value is only known after substitution (`var()`
-/// and friends) or is a CSS-wide keyword.
+/// no grammar here, the value is only known after substitution (`var()`
+/// and friends), is a CSS-wide keyword, or is left to the property's parser.
 pub fn valid(name: &str, tokens: &[Token]) -> Option<bool> {
     let kind = kind(name)?;
     let mut counting = false;
@@ -151,7 +151,10 @@ pub fn valid(name: &str, tokens: &[Token]) -> Option<bool> {
             return None;
         }
     }
-    Some(!comps.is_empty() && check(kind, name, &comps))
+    let valid = !comps.is_empty() && check(kind, name, &comps);
+    // (Only told apart from other invalid values here.)
+    let partial = kind == Kind::OutlineColor || (kind == Kind::Cursor && comps.len() == 1);
+    if valid && partial { None } else { Some(valid) }
 }
 
 /// A `<length-percentage>`; `math` functions are left to their parsers.
@@ -445,7 +448,7 @@ mod tests {
     fn keyword_and_color_values() {
         all("float", true, &["none", "left", "right", "inline-start", "inline-end"]);
         all("float", false, &["center", "left right"]);
-        all("outline-color", true, &["red", "#123"]);
+        assert_eq!(check("outline-color", "red"), None);
         all("outline-color", false, &["none", "invert"]);
         all("color-scheme", true, &["normal", "light dark", "only light"]);
         all("margin-trim", false, &["inline", "inline-start"]);
