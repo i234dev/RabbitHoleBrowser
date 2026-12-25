@@ -241,6 +241,9 @@ pub enum ToContent {
     /// offset in CSS px. While `pinching` the UI scales the picture it has;
     /// after it a sharp one is painted.
     VisualViewport { scale: f32, x: f32, y: f32, pinching: bool },
+    /// To a frame of another process on a zoomed page: how much the page is
+    /// magnified (1: not) and what is on screen of this frame's viewport (CSS px).
+    Sharpen { scale: f32, seen: Rect },
     /// A double tap at a viewport point (CSS px): what block is there?
     BlockAt { x: f32, y: f32 },
     /// Pointer at viewport CSS coordinates (may be outside the page area

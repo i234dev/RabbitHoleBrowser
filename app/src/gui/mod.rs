@@ -434,6 +434,8 @@ pub struct App {
     crash_banner: Option<String>,
     pub(crate) scroll_anim: Option<ScrollAnim>,
     zoom_anim: Option<double_tap::ZoomAnim>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    rest: embedded::sharp::Rest,
     /// The session changed since it was last saved.
     pub(crate) session_dirty: bool,
     pub(crate) session_saved: Instant,
@@ -656,6 +658,8 @@ impl App {
                 .unwrap_or_else(|| crash::report_words("unexpected", "")),
             scroll_anim: None,
             zoom_anim: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            rest: Default::default(),
             session_dirty: false,
             session_saved: Instant::now(),
             recovered_crash,
@@ -2764,6 +2768,8 @@ impl App {
     /// Advance the scroll animation.
     pub(crate) fn tick_scroll(&mut self) {
         self.tick_zoom();
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        self.tick_frames_rest();
         let Some(a) = self.scroll_anim else { return };
         let now = Instant::now();
         let (x, y) = a.position(now);
@@ -4304,6 +4310,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.expire_popup_notice(Instant::now());
         // (Not in the background, where nothing is painted.)
         let notice = self.popup_redraw.filter(|_| self.suspended_at.is_none() && !self.hidden);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let notice = notice.into_iter().chain(self.frames_rest_at());
         let wakeup = self.next_wakeup().into_iter().chain(notice).min();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).chain(self.expire_leaving()).min();

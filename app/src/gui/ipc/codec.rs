@@ -1531,6 +1531,7 @@ impl Encode for ToContent {
             ToContent::Compositor(on) => { w.tag(45); on.encode(w); }
             ToContent::ScrollHeld(on) => { w.tag(51); on.encode(w); }
             ToContent::VisualViewport { scale, x, y, pinching } => { w.tag(52); scale.encode(w); x.encode(w); y.encode(w); pinching.encode(w); }
+            ToContent::Sharpen { scale, seen } => { w.tag(54); scale.encode(w); seen.encode(w); }
             ToContent::BlockAt { x, y } => { w.tag(53); x.encode(w); y.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteSiblings { origin, peers } => { w.tag(46); origin.encode(w); peers.encode(w); }
@@ -1664,6 +1665,7 @@ impl Decode for ToContent {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             48 => ToContent::RemoteFullscreen { id: u64::decode(r)?, navigation: u64::decode(r)?, on: bool::decode(r)? },
             52 => ToContent::VisualViewport { scale: f32::decode(r)?, x: f32::decode(r)?, y: f32::decode(r)?, pinching: bool::decode(r)? },
+            54 => ToContent::Sharpen { scale: f32::decode(r)?, seen: Rect::decode(r)? },
             53 => ToContent::BlockAt { x: f32::decode(r)?, y: f32::decode(r)? },
             t => return Err(WireError::Tag("ToContent", t)),
         })
@@ -1875,7 +1877,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteSiblings { .. } => 46,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::FrameGrant(_) => 47,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteFullscreen { .. } => 48,
-            T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44, T::VisualViewport { .. } => 52, T::BlockAt { .. } => 53,
+            T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44, T::VisualViewport { .. } => 52, T::BlockAt { .. } => 53, T::Sharpen { .. } => 54,
             T::Compositor(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 45 } else { 42 },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::FormRefused(_) => 50,
             T::ScrollHeld(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 51 } else { 44 },
@@ -1983,6 +1985,7 @@ mod tests {
             T::ScrollHeld(true),
             T::VisualViewport { scale: 2.5, x: 10.0, y: 20.5, pinching: true },
             T::BlockAt { x: 12.0, y: 30.5 },
+            T::Sharpen { scale: 2.0, seen: Rect::new(1.0, 2.5, 30.0, 40.0) },
         ]
     }
 
@@ -2249,7 +2252,7 @@ mod tests {
     #[test]
     fn samples_cover_every_variant_once() {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
-        assert_eq!(to, (0..TO_COUNT).chain([52, 53]).collect::<Vec<_>>());
+        assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54]).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
         assert_eq!(from, (0..FROM_COUNT).chain([43, 44]).collect::<Vec<_>>());
     }

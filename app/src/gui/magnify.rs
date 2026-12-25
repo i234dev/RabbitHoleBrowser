@@ -122,6 +122,13 @@ impl App {
         if let Some(s) = tab.frame.as_ref().and_then(|f| sharp(f, m, tab.shown_scroll(), scale, &holes)) {
             s.draw(&mut self.canvas);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.zoom_rests() {
+            let tab = &self.tabs[self.active];
+            if let Some(root) = &tab.frame {
+                tab.embeds.draw_sharp(&mut self.canvas, m, root);
+            }
+        }
     }
 }
 
@@ -278,6 +285,24 @@ impl Sharp<'_> {
     /// another zoom are left out: fingers are on the page, and the magnified
     /// picture does for them.
     pub fn draw(&self, dst: &mut Canvas) {
+        self.draw_spans(dst, |_, _, from, to| vec![(from, to)]);
+    }
+
+    /// The same, only the pixels `shows` says yes to.
+    pub fn draw_where(&self, dst: &mut Canvas, shows: impl Fn(i32, i32) -> bool) {
+        self.draw_spans(dst, |_, y, from, to| {
+            let mut spans: Vec<(i32, i32)> = Vec::new();
+            for x in (from..to).filter(|&x| shows(x, y)) {
+                match spans.last_mut() {
+                    Some(s) if s.1 == x => s.1 = x + 1,
+                    _ => spans.push((x, x + 1)),
+                }
+            }
+            spans
+        });
+    }
+
+    fn draw_spans(&self, dst: &mut Canvas, spans: impl Fn(&Piece, i32, i32, i32) -> Vec<(i32, i32)>) {
         if self.k != 1.0 {
             return;
         }
@@ -287,11 +312,12 @@ impl Sharp<'_> {
             let part = p.part.intersect(&window);
             for y in part.y..part.bottom() {
                 let row = y as usize * w;
-                let out = &mut dst.data[row + part.x as usize..row + part.right() as usize];
+                for (x0, x1) in spans(p, y, part.x, part.right()) {
+                let out = &mut dst.data[row + x0 as usize..row + x1 as usize];
                 match &p.tile.data {
                     TileData::Solid(c) => out.fill(c & 0xff_ffff),
                     TileData::Pixels(b) => {
-                        let from = ((y - p.whole.y) * TS + part.x - p.whole.x) as usize;
+                        let from = ((y - p.whole.y) * TS + x0 - p.whole.x) as usize;
                         if let Some(src) = b.as_slice().get(from..from + out.len()) {
                             for (o, s) in out.iter_mut().zip(src) {
                                 *o = s & 0xff_ffff;
@@ -299,6 +325,7 @@ impl Sharp<'_> {
                         }
                     }
                     TileData::Unchanged => {}
+                }
                 }
             }
         }

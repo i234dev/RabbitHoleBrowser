@@ -1524,6 +1524,7 @@ impl Worker {
             }
             ToContent::Resize(view) => self.resize(view),
             ToContent::VisualViewport { scale, x, y, pinching } => self.on_visual_viewport(crate::gui::visual::Visual { scale, x, y }, pinching),
+            ToContent::Sharpen { scale, seen } => self.on_sharpen(scale, seen),
             ToContent::BlockAt { x, y } => {
                 let block = self.page.as_ref().and_then(|p| p.block_at_viewport(x, y));
                 self.send(FromContent::BlockAt(block));
@@ -2737,7 +2738,7 @@ impl Worker {
     /// frame can carry tile layers.
     fn animated_layers_possible(&self) -> bool {
         // (The sharp picture of a zoomed page is painted whole, so its animations are too.)
-        self.compositor && self.tiled_layers_on && self.tiled_base && self.tile_transport && !self.zoom.visual.zoomed()
+        self.compositor && self.tiled_layers_on && self.tiled_base && self.tile_transport && !self.zoom.on()
     }
 
     /// With a compositor: when nothing but the properties of the frame's animated layers changed
@@ -3335,7 +3336,7 @@ impl Worker {
         // over a copy.
         // A paint with no pixel to change and nothing drawn over the page, after a frame
         // the UI has, may need no frame at all: its pixels are copied only if it does.
-        let defer_copy = !transport && plan.is_none() && !self.zoom.visual.zoomed() && no_pixel_damage && partial_paint && overlays_idle && !skip_send_off()
+        let defer_copy = !transport && plan.is_none() && !self.zoom.on() && no_pixel_damage && partial_paint && overlays_idle && !skip_send_off()
             && video_paint.is_none() && !video_update && self.last_sent.as_ref().is_some_and(|l| l.layers.is_empty());
         // The frame can use the cache's own pixels when nothing is painted over
         // them (layers carry the overlays; with no plan an idle overlay set

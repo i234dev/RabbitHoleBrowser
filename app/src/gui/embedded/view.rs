@@ -11,7 +11,7 @@ pub(super) struct Placement {
     pub route: Route,
     pub origin: (f32, f32),
     pub interactive: bool,
-    clip: Rect,
+    pub(super) clip: Rect,
     pub(super) scroll: (f32, f32),
     revision: u64,
     token: u8,
@@ -68,7 +68,16 @@ impl Scratch {
     }
 }
 
+impl Placement {
+    pub(super) fn token(&self) -> u8 { self.token }
+}
+
 impl Display {
+    /// Whose pixel is at a point of the picture (device px)?
+    pub(super) fn owner(&self, x: f32, y: f32) -> Option<u8> {
+        if self.valid { self.surface.hit(x, y) } else { None }
+    }
+
     /// Do not depend on the renderer advancing its sequence number.
     pub(super) fn frame_changed(&mut self, route: Route) {
         if self.scratch.painted.is_some_and(|v| v.route == route) {

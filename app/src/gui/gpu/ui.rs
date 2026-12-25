@@ -259,6 +259,12 @@ impl App {
             count_path(Some(CpuReason::Unproven("zoom")));
             return None;
         }
+        // At rest the CPU draws the sharp pictures of frames of other processes.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if magnify.is_some() && self.zoom_rests() && self.tab().is_some_and(|t| t.embeds.has_sharp()) {
+            count_path(Some(CpuReason::Unproven("zoomed-frames")));
+            return None;
+        }
         let set = self.patch_set(area, area_px, scale, &overlays, magnify.is_some());
         let clear = self.gpu_clearances(set.embeds_ok, set.overlays_ok);
         let holes = if magnify.is_some() { self.picture_holes(area, scale) } else { Vec::new() };

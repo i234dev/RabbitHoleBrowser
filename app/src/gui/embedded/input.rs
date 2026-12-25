@@ -1080,7 +1080,7 @@ mod tests {
                 popups_disabled: false, containers: Vec::new(), fullscreen: false,
             };
             let document = Document {
-                handle, url: Some(url), view: ViewSize::new(300, 300, 1.0), scroll: (0.0, 0.0), frame: Some(frame(content, Vec::new())),
+                handle, url: Some(url), view: ViewSize::new(300, 300, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: Some(frame(content, Vec::new())),
                 state: PageState::default(), revision: 0, handoffs: 0, retry: None, touched: Default::default(),
                 first_url: None, started: Instant::now(),
             };

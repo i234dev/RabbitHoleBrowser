@@ -20,6 +20,10 @@ pub(super) struct Zoom {
     pub visual: Visual,
     /// Two fingers are on the page: the window scales the picture it has.
     pub pinching: bool,
+    /// This is a frame of another process on a page magnified by so much, of
+    /// whose viewport this part is on screen. (Its scripts are not told: a
+    /// frame has a visual viewport of its own.)
+    frame: Option<(f32, Rect)>,
     pub detail: Detail,
     /// When the picture may be completed.
     quiet_at: Option<Instant>,
@@ -31,7 +35,12 @@ impl Zoom {
     /// A new document: unzoomed.
     pub fn reset(&mut self) {
         self.detail.clear();
-        *self = Zoom { detail: std::mem::take(&mut self.detail), ..Zoom::default() };
+        *self = Zoom { detail: std::mem::take(&mut self.detail), frame: self.frame, ..Zoom::default() };
+    }
+
+    /// Is a sharp picture wanted?
+    pub fn on(&self) -> bool {
+        self.visual.zoomed() || self.frame.is_some()
     }
 
     /// Time until the picture is completed.
@@ -66,10 +75,26 @@ impl Worker {
         }
     }
 
+    /// The page this frame is on is magnified, or not any more.
+    pub(super) fn on_sharpen(&mut self, scale: f32, seen: Rect) {
+        let vp = self.view.viewport;
+        let seen = seen.intersect(&Rect::new(0.0, 0.0, vp.width, vp.height));
+        self.zoom.frame = (scale.is_finite() && scale > 1.0 && !seen.is_empty()).then(|| (scale.min(10.0), seen));
+        if self.zoom.on() {
+            self.zoomed_page_moved();
+        } else {
+            self.zoom.quiet_at = None;
+            if !self.zoom.detail.is_empty() {
+                self.zoom.detail.clear();
+                self.dirty = true;
+            }
+        }
+    }
+
     /// The page scrolled or the screen moved over it: paint at once what the
     /// picture lacks, the rest when it is quiet.
     pub(super) fn zoomed_page_moved(&mut self) {
-        if !self.zoom.visual.zoomed() || self.zoom.pinching {
+        if !self.zoom.on() || self.zoom.pinching {
             return;
         }
         self.zoom.quiet_at = Some(Instant::now() + QUIET);
@@ -96,19 +121,19 @@ impl Worker {
     }
 
     fn detail_scale(&self) -> f32 {
-        self.view.scale * self.zoom.visual.scale
+        self.view.scale * self.zoom.frame.map_or(self.zoom.visual.scale, |f| f.0)
     }
 
     /// What the screen shows of the document (CSS px).
     fn on_screen(&self) -> Rect {
         let vp = self.view.viewport;
-        self.zoom.visual.rect((vp.width, vp.height)).translate(self.scroll.0, self.scroll.1)
+        self.zoom.frame.map_or_else(|| self.zoom.visual.rect((vp.width, vp.height)), |f| f.1).translate(self.scroll.0, self.scroll.1)
     }
 
     /// Add the sharp picture of what is on screen to a frame just painted.
     pub(super) fn paint_detail(&mut self, frame: &mut Frame) {
         // (Only a frame of tiles has room for it.)
-        if !self.zoom.visual.zoomed() || !self.tile_transport {
+        if !self.zoom.on() || !self.tile_transport {
             return;
         }
         let mut detail = std::mem::take(&mut self.zoom.detail);
