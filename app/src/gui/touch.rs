@@ -54,18 +54,20 @@ pub fn touch_route(over_popup: bool, over_container: bool) -> TouchRoute {
 }
 
 /// `touch-action` as it travels in `FromContent::TouchAck`: the pans the
-/// page allows at the touch point, and pinch zoom (the engine's double-tap
-/// bit plays no part here: there is no double-tap zoom).
+/// page allows at the touch point, and zooming.
 pub const TOUCH_ACTION_PAN_X: u8 = 1;
 pub const TOUCH_ACTION_PAN_Y: u8 = 2;
 /// Two fingers may zoom.
 pub const TOUCH_ACTION_PINCH: u8 = 4;
+/// A double tap may zoom.
+pub const TOUCH_ACTION_DOUBLE_TAP: u8 = 8;
 /// `touch-action: auto`: any pan, and zoom.
-pub const TOUCH_ACTION_AUTO: u8 = TOUCH_ACTION_PAN_X | TOUCH_ACTION_PAN_Y | TOUCH_ACTION_PINCH;
+pub const TOUCH_ACTION_AUTO: u8 = TOUCH_ACTION_PAN_X | TOUCH_ACTION_PAN_Y | TOUCH_ACTION_PINCH | TOUCH_ACTION_DOUBLE_TAP;
 
 /// The wire bits of an engine `touch-action`.
 pub fn action_bits(action: rabbithole_engine::TouchAction) -> u8 {
     (if action.allows_pan(false) { TOUCH_ACTION_PAN_X } else { 0 }) | (if action.allows_pan(true) { TOUCH_ACTION_PAN_Y } else { 0 }) | (if action.contains(rabbithole_engine::TouchAction::PINCH) { TOUCH_ACTION_PINCH } else { 0 })
+        | (if action.contains(rabbithole_engine::TouchAction::DOUBLE_TAP) { TOUCH_ACTION_DOUBLE_TAP } else { 0 })
 }
 
 /// Does `touch-action` (wire bits) allow a pan along the vertical or
@@ -187,6 +189,11 @@ impl Gesture {
         } else {
             PinchAnswer::Wait
         }
+    }
+
+    /// May a double tap with this finger zoom, as far as the page has said?
+    pub fn double_taps(&self) -> bool {
+        !self.prevented && self.action.is_none_or(|a| a & TOUCH_ACTION_DOUBLE_TAP != 0)
     }
 
     /// Decided together with another finger.

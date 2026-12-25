@@ -13,7 +13,7 @@ use winit::dpi::PhysicalPosition;
 
 /// Distance (window px) between the fingers when they go down.
 const SPAN: f32 = 120.0;
-const SLOP: f32 = 16.0;
+const SLOP: f32 = 16.0; // (Of the distance: two of one finger's.)
 const STEPS: usize = 8;
 
 fn numbers(arg: &str, least: usize) -> Result<Vec<f32>, String> {
@@ -66,7 +66,7 @@ impl Session {
         let action = answers.iter().filter(|a| a.0 <= 2).fold(TOUCH_ACTION_AUTO, |bits, a| bits & a.2);
         let zooms = self.app.tab().is_some_and(|t| t.can_pinch());
         let taken = !prevented && action & TOUCH_ACTION_PINCH != 0 && zooms;
-        let mut pinch = Pinch::new(down, SLOP);
+        let mut pinch = Pinch::new(down, SLOP / 2.0);
         for (i, at) in past.into_iter().enumerate() {
             pinch.moved(i, at);
         }
@@ -96,6 +96,18 @@ impl Session {
         self.pump(Duration::from_millis(500));
         let v = self.app.visual();
         Ok(format!("{}scale={:.3} x={:.1} y={:.1} scroll={:.1},{:.1}", if taken { "" } else { "refused " }, v.scale, v.x, v.y, scroll.0, scroll.1))
+    }
+
+    pub(super) fn double_tap(&mut self, arg: &str) -> Result<String, String> {
+        let v = numbers(arg, 2)?;
+        if !self.app.double_tap_zooms() {
+            return Ok("no double-tap zoom here".into());
+        }
+        let (x, y) = self.app.visual().to_layout((v[0], v[1]));
+        self.app.double_tap(x, y);
+        self.pump(Duration::from_millis(900));
+        let v = self.app.visual();
+        Ok(format!("scale={:.3} x={:.1} y={:.1}", v.scale, v.x, v.y))
     }
 
     pub(super) fn pan(&mut self, arg: &str) -> Result<String, String> {
@@ -307,6 +319,27 @@ mod tests {
         assert_eq!((s.app.visual(), ask(&mut s, "location.pathname+visualViewport.scale").as_str()), (Default::default(), "/other1"));
         s.command("back").unwrap();
         same(&mut s, "back");
+        s.finish();
+    }
+
+    #[test]
+    fn a_double_tap_zooms_only_a_wide_page_not_made_for_phones() {
+        let mut s = open(TALL);
+        assert!(s.double_tap("200 200").unwrap().starts_with("no"));
+        s.finish();
+        // Wide, but made for phones: Chrome's own answer is no.
+        let mut s = open("<meta name=viewport content='width=device-width'><style>body{width:3000px}</style><p>x");
+        assert!(s.double_tap("200 200").unwrap().starts_with("no"));
+        s.finish();
+        let mut s = open("<style>body{margin:0;width:3000px;height:4000px}#a{position:absolute;left:100px;top:300px;width:400px;height:200px}</style><p id=a>some <b id=b>text</b></p>");
+        s.double_tap("120 310").unwrap();
+        let v = s.app.visual();
+        near(v.scale, 1.2);
+        // The paragraph, not the word, in the middle of the screen or as near as the page's edge lets it.
+        assert!(v.x < 1.0, "{v:?}");
+        s.pinch("120 310 3").unwrap();
+        s.double_tap("50 50").unwrap();
+        near(s.app.visual().scale, 1.0);
         s.finish();
     }
 

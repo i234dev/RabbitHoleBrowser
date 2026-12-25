@@ -155,7 +155,7 @@ impl App {
     }
 
     /// Scroll the page (the layout viewport) by the user's hand.
-    fn scroll_layout(&mut self, from: Point, dx: f32, dy: f32) -> Point {
+    pub(super) fn scroll_layout(&mut self, from: Point, dx: f32, dy: f32) -> Point {
         let (x, y) = from;
         let vp = self.css_viewport();
         let Some(tab) = self.tab() else { return from };

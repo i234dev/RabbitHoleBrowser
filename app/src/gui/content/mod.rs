@@ -241,6 +241,8 @@ pub enum ToContent {
     /// offset in CSS px. While `pinching` the UI scales the picture it has;
     /// after it a sharp one is painted.
     VisualViewport { scale: f32, x: f32, y: f32, pinching: bool },
+    /// A double tap at a viewport point (CSS px): what block is there?
+    BlockAt { x: f32, y: f32 },
     /// Pointer at viewport CSS coordinates (may be outside the page area
     /// during a drag, clamped by the UI).
     PointerMove { x: f32, y: f32, mods: Modifiers },
@@ -386,6 +388,8 @@ pub struct PageState {
     /// The smallest scale, and the one the page opens with (0 = not known yet).
     pub zoom_min: f32,
     pub zoom_initial: f32,
+    /// The viewport meta does not rule out double-tap zoom.
+    pub double_tap: bool,
 }
 
 /// `screen.orientation.lock()` keywords.
@@ -501,6 +505,8 @@ pub enum FromContent {
     /// The page scrolled to bring this document rectangle into its viewport
     /// for the user (find, focus): a zoomed screen moves to it as well.
     Reveal(Rect),
+    /// The block `ToContent::BlockAt` asked for (document CSS px).
+    BlockAt(Option<Rect>),
     /// A wheel or touch step that no inner container consumed.
     ScrollBy { dx: f32, dy: f32, precise: bool },
     /// Go back (-1) or forward (1) in the tab's history (Backspace).

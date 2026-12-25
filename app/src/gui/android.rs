@@ -16,6 +16,7 @@ use winit::platform::android::activity::AndroidApp;
 
 use super::content::{ToContent, TouchPhase as Phase};
 use super::crash;
+use super::double_tap::{SLOP, TIMEOUT};
 use super::touch::{self, fling_step, fling_velocity, touch_route, Gesture, Owner, TouchRoute, Verdict};
 use super::{App, UiFocus};
 
@@ -109,6 +110,11 @@ pub struct TouchState {
     stale_press: bool,
     /// Top document and remote worker/point under the original finger.
     pub(super) press_target: Option<(u64, u64, (u64, i32, i32))>,
+    /// A tap on a page where a double tap zooms, not a click yet: when, where
+    /// and its press target.
+    waiting_tap: Option<(Instant, PhysicalPosition<f64>, Option<(u64, u64, (u64, i32, i32))>)>,
+    /// The finger that is down may be the second of two taps.
+    second_tap: bool,
     /// Recent drag samples (time, dx, dy) for the fling velocity.
     pub(super) samples: Vec<(Instant, f32, f32)>,
     /// Active fling: velocity (physical px/s) and last tick.
@@ -194,6 +200,8 @@ impl App {
         self.touch.page_pos = None;
         self.touch.samples.clear();
         self.touch.tapped = None;
+        self.touch.waiting_tap = None;
+        self.stop_zoom();
     }
 
     pub(crate) fn dismiss_resized_popup(&mut self) {
@@ -254,6 +262,17 @@ impl App {
                     return; // A third finger, or one beside a menu's.
                 }
                 self.touch.unpaired_at = None;
+                self.stop_zoom();
+                self.touch.second_tap = false;
+                if let Some((_, first, _)) = self.touch.waiting_tap {
+                    let near = (SLOP * self.ui_scale()) as f64;
+                    if (pos.x - first.x).hypot(pos.y - first.y) < near {
+                        self.touch.waiting_tap = None;
+                        self.touch.second_tap = true;
+                    } else {
+                        self.click_waiting_tap(event_loop);
+                    }
+                }
                 self.touch.fling = None;
                 self.touch.samples.clear();
                 self.scroll_anim = None;
@@ -345,6 +364,7 @@ impl App {
                 }
                 self.touch.finger = None;
                 crash::event(format_args!("touch up {:.0},{:.0} dragging={}", pos.x, pos.y, f.dragging));
+                let double_taps = self.touch.gesture.as_ref().is_none_or(|g| g.double_taps());
                 if f.touching && !f.consumed {
                     self.finish_touch(Phase::End, touch.id, pos);
                 }
@@ -400,17 +420,19 @@ impl App {
                     self.clear_touch_hover();
                     return;
                 }
-                // A tap: a full left click where the finger went down.
-                crash::event(format_args!("tap {:.0},{:.0}", f.start.x, f.start.y));
-                self.touch.tapped = Some(now);
-                self.cursor = f.start;
-                self.touch.clicking = true;
-                self.handle_cursor_moved();
-                self.handle_mouse_down(MouseButton::Left, event_loop);
-                self.handle_mouse_up(MouseButton::Left, event_loop);
-                self.touch.clicking = false;
-                self.clear_touch_hover();
-                self.request_redraw();
+                if f.on_page && double_taps && self.double_tap_zooms() {
+                    if self.touch.second_tap {
+                        crash::event(format_args!("double tap {:.0},{:.0}", f.start.x, f.start.y));
+                        self.clear_touch_hover();
+                        if let Some((x, y)) = self.to_css(f.start) {
+                            self.double_tap(x, y);
+                        }
+                    } else {
+                        self.touch.waiting_tap = Some((now, f.start, self.touch.press_target));
+                    }
+                    return;
+                }
+                self.click_tap(f.start, now, event_loop);
             }
             TouchPhase::Cancelled => {
                 if !self.touch.finger.is_some_and(|f| f.id == touch.id) { return; }
@@ -424,6 +446,31 @@ impl App {
                 self.touch.samples.clear();
                 self.clear_touch_hover();
             }
+        }
+    }
+
+    /// A tap: a full left click where the finger went down.
+    fn click_tap(&mut self, at: PhysicalPosition<f64>, now: Instant, event_loop: &ActiveEventLoop) {
+        crash::event(format_args!("tap {:.0},{:.0}", at.x, at.y));
+        self.touch.tapped = Some(now);
+        self.cursor = at;
+        self.touch.clicking = true;
+        self.handle_cursor_moved();
+        self.handle_mouse_down(MouseButton::Left, event_loop);
+        self.handle_mouse_up(MouseButton::Left, event_loop);
+        self.touch.clicking = false;
+        self.clear_touch_hover();
+        self.request_redraw();
+    }
+
+    /// No second tap came: the first one is a click, if what it was on is
+    /// still there.
+    fn click_waiting_tap(&mut self, event_loop: &ActiveEventLoop) {
+        let Some((at, pos, target)) = self.touch.waiting_tap.take() else { return };
+        if target == self.press_target(pos) && !self.popup_open() {
+            self.click_tap(pos, at, event_loop);
+        } else {
+            self.clear_touch_hover();
         }
     }
 
@@ -653,6 +700,9 @@ impl App {
                 self.touch.fling = if stuck { None } else { next.map(|n| (n, now)) };
             }
         }
+        if self.touch.finger.is_none() && self.touch.waiting_tap.is_some_and(|t| now >= t.0 + TIMEOUT) {
+            self.click_waiting_tap(event_loop);
+        }
         // The page's answers did not come in time: the browser pans.
         if self.touch.gesture.as_ref().and_then(|g| g.deadline()).is_some_and(|d| now >= d) {
             self.settle_pinch(now, false);
@@ -739,6 +789,8 @@ impl App {
         let persist = super::crash_native::persist_due();
         let touch = if self.touch.fling.is_some() {
             Some(Instant::now() + Duration::from_millis(8))
+        } else if let Some((at, ..)) = self.touch.waiting_tap.filter(|_| self.touch.finger.is_none()) {
+            Some(at + TIMEOUT)
         } else if let Some(d) = self.pinch_deadline() {
             Some(d)
         } else if let Some(f) = self.touch.finger.filter(|f| !f.popup && !f.crossed && !f.consumed && !f.paired) {

@@ -177,6 +177,7 @@ fn is_user_input(m: &ToContent) -> bool {
             | ToContent::Touch { .. }
             | ToContent::TouchPointerCancel { .. }
             | ToContent::VisualViewport { .. }
+            | ToContent::BlockAt { .. }
             | ToContent::Key(_)
             | ToContent::Text(_)
     )
@@ -1345,6 +1346,7 @@ impl Worker {
             zoom_max: zoom.max,
             zoom_min: zoom.min,
             zoom_initial: zoom.initial,
+            double_tap: !zoom.for_phones,
         };
         if !console_lines.is_empty() {
             self.send(FromContent::Console(console_lines));
@@ -1522,6 +1524,10 @@ impl Worker {
             }
             ToContent::Resize(view) => self.resize(view),
             ToContent::VisualViewport { scale, x, y, pinching } => self.on_visual_viewport(crate::gui::visual::Visual { scale, x, y }, pinching),
+            ToContent::BlockAt { x, y } => {
+                let block = self.page.as_ref().and_then(|p| p.block_at_viewport(x, y));
+                self.send(FromContent::BlockAt(block));
+            }
             ToContent::SetActive(active) => {
                 self.active = active;
                 rabbithole_engine::script::set_page_hidden(!active);

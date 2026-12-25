@@ -21,11 +21,14 @@ pub struct ZoomLimits {
     pub max: f32,
     /// The scale the document opens with.
     pub initial: f32,
+    /// It says it is made for phones: a double tap is no zoom there, however
+    /// wide its content is.
+    pub for_phones: bool,
 }
 
 impl Default for ZoomLimits {
     fn default() -> ZoomLimits {
-        ZoomLimits { min: 1.0, max: DEFAULT_MAX_SCALE, initial: 1.0 }
+        ZoomLimits { min: 1.0, max: DEFAULT_MAX_SCALE, initial: 1.0, for_phones: false }
     }
 }
 
@@ -96,7 +99,7 @@ fn limits(doc: &Document) -> ZoomLimits {
 /// What a viewport meta's `content` says about scales, read as Chrome does.
 fn parse_limits(content: &str) -> ZoomLimits {
     let separator = |c: char| c.is_ascii_whitespace() || matches!(c, '=' | ',' | ';' | '\0');
-    let (mut maximum, mut minimum, mut initial, mut scalable, mut device_width) = (None, None, None, true, false);
+    let (mut maximum, mut minimum, mut initial, mut scalable, mut width) = (None, None, None, true, None);
     let content = content.to_ascii_lowercase();
     let mut rest = content.as_str();
     loop {
@@ -114,7 +117,7 @@ fn parse_limits(content: &str) -> ZoomLimits {
             "maximum-scale" => maximum = scale_value(value),
             "minimum-scale" => minimum = scale_value(value),
             "initial-scale" => initial = scale_value(value),
-            "width" => device_width = value == "device-width",
+            "width" => width = Some(value == "device-width"),
             "user-scalable" => {
                 scalable = match value {
                     "yes" | "device-width" | "device-height" => true,
@@ -130,13 +133,18 @@ fn parse_limits(content: &str) -> ZoomLimits {
     let max = maximum.unwrap_or(DEFAULT_MAX_SCALE).max(minimum.unwrap_or(0.0)).max(1.0);
     // Without `width=device-width` these scales go with a layout of another
     // width, which there is not: the page opens unzoomed.
-    let (min, initial) = if device_width {
+    let unzoomed = initial.is_some_and(|v| v >= 1.0) || minimum.is_some_and(|v| v >= 1.0);
+    let for_phones = match width {
+        Some(device) => device && (unzoomed || initial.is_none()),
+        None => unzoomed,
+    };
+    let (min, initial) = if width == Some(true) {
         let min = minimum.unwrap_or(1.0).max(1.0);
         (min, initial.unwrap_or(min).clamp(min, max))
     } else {
         (1.0, 1.0)
     };
-    if scalable { ZoomLimits { min, max, initial } } else { ZoomLimits { min: initial, max: initial, initial } }
+    if scalable { ZoomLimits { min, max, initial, for_phones } } else { ZoomLimits { min: initial, max: initial, initial, for_phones } }
 }
 
 /// A `maximum-scale` or `minimum-scale` value; `None` (negative) is ignored.

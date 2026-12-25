@@ -185,6 +185,10 @@ pub struct Tab {
     pub visual: super::visual::Visual,
     /// Two fingers are changing `visual`.
     pub pinching: bool,
+    /// The document point of a double tap the page is asked about, and the
+    /// scale the last one led to.
+    pub double_tapped: Option<(f32, f32)>,
+    pub double_tap_scale: Option<f32>,
     /// The user zoomed this document: its own scale no longer counts.
     pub zoomed_by_hand: bool,
     /// The scale the document asked to open with, once applied.
@@ -292,6 +296,8 @@ impl Tab {
             zoom: 1.0,
             visual: Default::default(),
             pinching: false,
+            double_tapped: None,
+            double_tap_scale: None,
             zoomed_by_hand: false,
             opened_at: None,
             restore_visual: None,
@@ -558,6 +564,7 @@ impl Tab {
         self.pinching = false;
         self.zoomed_by_hand = false;
         self.opened_at = None;
+        (self.double_tapped, self.double_tap_scale) = (None, None);
         if std::mem::take(&mut self.visual).zoomed() {
             let super::visual::Visual { scale, x, y } = self.visual;
             self.send(ToContent::VisualViewport { scale, x, y, pinching: false });

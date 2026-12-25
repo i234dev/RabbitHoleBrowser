@@ -701,6 +701,10 @@ fn a_page_opens_at_its_initial_scale_within_its_limits() {
         let l = e.pinch_zoom_limits(&p);
         assert_eq!((l.min, l.max, l.initial), (min, max, initial), "{content}");
     }
+    for (content, for_phones) in [("", false), ("width=device-width", true), ("width=device-width,initial-scale=1", true), ("width=device-width,initial-scale=0.5", false), ("initial-scale=1", true), ("width=600", false), ("user-scalable=yes", false)] {
+        let p = load(&mut e, &format!("<meta name=viewport content='{content}'><p>x"));
+        assert_eq!(e.pinch_zoom_limits(&p).for_phones, for_phones, "{content}");
+    }
 }
 
 #[test]

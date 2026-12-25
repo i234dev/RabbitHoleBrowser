@@ -596,6 +596,7 @@ impl Encode for PageState {
         self.zoom_max.encode(w);
         self.zoom_min.encode(w);
         self.zoom_initial.encode(w);
+        self.double_tap.encode(w);
     }
 }
 impl Decode for PageState {
@@ -622,6 +623,7 @@ impl Decode for PageState {
             zoom_max: f32::decode(r)?,
             zoom_min: f32::decode(r)?,
             zoom_initial: f32::decode(r)?,
+            double_tap: bool::decode(r)?,
         })
     }
 }
@@ -1529,6 +1531,7 @@ impl Encode for ToContent {
             ToContent::Compositor(on) => { w.tag(45); on.encode(w); }
             ToContent::ScrollHeld(on) => { w.tag(51); on.encode(w); }
             ToContent::VisualViewport { scale, x, y, pinching } => { w.tag(52); scale.encode(w); x.encode(w); y.encode(w); pinching.encode(w); }
+            ToContent::BlockAt { x, y } => { w.tag(53); x.encode(w); y.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteSiblings { origin, peers } => { w.tag(46); origin.encode(w); peers.encode(w); }
             // (Test-only message: never sent between processes.)
@@ -1661,6 +1664,7 @@ impl Decode for ToContent {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             48 => ToContent::RemoteFullscreen { id: u64::decode(r)?, navigation: u64::decode(r)?, on: bool::decode(r)? },
             52 => ToContent::VisualViewport { scale: f32::decode(r)?, x: f32::decode(r)?, y: f32::decode(r)?, pinching: bool::decode(r)? },
+            53 => ToContent::BlockAt { x: f32::decode(r)?, y: f32::decode(r)? },
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1728,6 +1732,7 @@ impl Encode for FromContent {
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
             FromContent::ReloadEntry(url) => { w.tag(40); url.encode(w); }
             FromContent::Reveal(rect) => { w.tag(43); rect.encode(w); }
+            FromContent::BlockAt(rect) => { w.tag(44); rect.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1807,6 +1812,7 @@ impl FromContent {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             36 => FromContent::RemoteMessage(rabbithole_engine::RemoteMessage::decode(r)?),
             43 => FromContent::Reveal(Rect::decode(r)?),
+            44 => FromContent::BlockAt(Option::<Rect>::decode(r)?),
             t => return Err(WireError::Tag("FromContent", t)),
         })
     }
@@ -1869,7 +1875,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteSiblings { .. } => 46,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::FrameGrant(_) => 47,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteFullscreen { .. } => 48,
-            T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44, T::VisualViewport { .. } => 52,
+            T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44, T::VisualViewport { .. } => 52, T::BlockAt { .. } => 53,
             T::Compositor(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 45 } else { 42 },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::FormRefused(_) => 50,
             T::ScrollHeld(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 51 } else { 44 },
@@ -1897,7 +1903,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
-            F::LayerProps { .. } => 39, F::Reveal(_) => 43,
+            F::LayerProps { .. } => 39, F::Reveal(_) => 43, F::BlockAt(_) => 44,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::Arrived(_) => unreachable!("not a protocol variant"),
             F::ContextHandoff { .. } | F::Hanging | F::PopupBlocked(_) => unreachable!("not a protocol variant"),
         }
@@ -1976,6 +1982,7 @@ mod tests {
             T::FormRefused(RefusedForm { source: 3, by: vec![0, 2], url: url("https://a.test/send") }),
             T::ScrollHeld(true),
             T::VisualViewport { scale: 2.5, x: 10.0, y: 20.5, pinching: true },
+            T::BlockAt { x: 12.0, y: 30.5 },
         ]
     }
 
@@ -2060,6 +2067,7 @@ mod tests {
                 zoom_max: 3.0,
                 zoom_min: 1.5,
                 zoom_initial: 2.0,
+                double_tap: true,
             }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
             F::EvalResult("42".into()),
@@ -2103,6 +2111,7 @@ mod tests {
             F::Redirected { url: url("https://other.test/back?code=1#top"), referrer_policy: ReferrerPolicy::Origin },
             F::NoDocument,
             F::Reveal(Rect::new(10.0, 2000.5, 30.0, 12.0)),
+            F::BlockAt(Some(Rect::new(1.0, 2.0, 3.0, 4.0))),
         ]
     }
 
@@ -2240,9 +2249,9 @@ mod tests {
     #[test]
     fn samples_cover_every_variant_once() {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
-        assert_eq!(to, (0..TO_COUNT).chain([52]).collect::<Vec<_>>());
+        assert_eq!(to, (0..TO_COUNT).chain([52, 53]).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
-        assert_eq!(from, (0..FROM_COUNT).chain([43]).collect::<Vec<_>>());
+        assert_eq!(from, (0..FROM_COUNT).chain([43, 44]).collect::<Vec<_>>());
     }
 
     #[test]

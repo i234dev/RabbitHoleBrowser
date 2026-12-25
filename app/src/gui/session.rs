@@ -419,6 +419,9 @@ impl Session {
             // Two fingers around a point of the page area (CSS px).
             #[cfg(not(target_os = "android"))]
             "pinch" => self.pinch(arg),
+            // Two taps at a point of the page area (CSS px).
+            #[cfg(not(target_os = "android"))]
+            "double-tap" => self.double_tap(arg),
             // One finger over the page.
             #[cfg(not(target_os = "android"))]
             "pan" => self.pan(arg),

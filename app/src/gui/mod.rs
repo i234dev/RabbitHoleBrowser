@@ -33,6 +33,7 @@ pub mod external;
 pub mod input;
 pub mod ipc;
 mod interact;
+mod double_tap;
 mod magnify;
 mod adblock_ui;
 pub mod shortcut;
@@ -432,6 +433,7 @@ pub struct App {
     /// Name of the report selected for the "closed unexpectedly" bar at startup.
     crash_banner: Option<String>,
     pub(crate) scroll_anim: Option<ScrollAnim>,
+    zoom_anim: Option<double_tap::ZoomAnim>,
     /// The session changed since it was last saved.
     pub(crate) session_dirty: bool,
     pub(crate) session_saved: Instant,
@@ -653,6 +655,7 @@ impl App {
                 .and_then(|d| d.banner_report(crash::unix_now()).map(|n| crash::report_words(crash::name_kind(&n), &d.read(&n).unwrap_or_default())))
                 .unwrap_or_else(|| crash::report_words("unexpected", "")),
             scroll_anim: None,
+            zoom_anim: None,
             session_dirty: false,
             session_saved: Instant::now(),
             recovered_crash,
@@ -2760,6 +2763,7 @@ impl App {
 
     /// Advance the scroll animation.
     pub(crate) fn tick_scroll(&mut self) {
+        self.tick_zoom();
         let Some(a) = self.scroll_anim else { return };
         let now = Instant::now();
         let (x, y) = a.position(now);
@@ -3096,6 +3100,7 @@ impl App {
                 self.fit_visual(idx);
             }
             FromContent::Reveal(rect) => self.reveal_on_screen(idx, rect),
+            FromContent::BlockAt(rect) => self.double_tap_block(idx, rect),
             FromContent::TouchAck { seq, prevented, touch_action } => {
                 // Only the document that took the finger can answer for it.
                 #[cfg(target_os = "android")]
@@ -4046,7 +4051,7 @@ impl App {
         // The "not responding" bar counts the seconds. (`FromContent::Hanging`
         // says when it is due: a page that is only busy needs no redraw.)
         let hanging = self.active_hanging();
-        if self.scroll_anim.is_some() {
+        if self.scroll_anim.is_some() || self.zoom_anim.is_some() {
             Some(Instant::now() + Duration::from_millis(8))
         } else if self.show_stats {
             Some(Instant::now() + Duration::from_millis(50))

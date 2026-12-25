@@ -38,6 +38,10 @@ pub struct Pinch {
     slop: f32,
 }
 
+/// The distance between the fingers has to change by this many slops, as in
+/// Chrome.
+const SPAN_SLOPS: f32 = 2.0;
+
 fn distance(a: Point, b: Point) -> f32 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
@@ -53,7 +57,7 @@ impl Pinch {
 
     /// Fingers almost on top of each other give no usable ratio.
     fn span_now(&self) -> f32 {
-        distance(self.at[0], self.at[1]).max(2.0 * self.slop)
+        distance(self.at[0], self.at[1]).max(2.0 * SPAN_SLOPS * self.slop)
     }
 
     fn middle_now(&self) -> Point {
@@ -77,13 +81,13 @@ impl Pinch {
 
     /// The fingers moved enough to ask who owns the gesture.
     pub fn crossed(&self) -> bool {
-        self.waiting() && ((self.span_now() - self.span).abs() > self.slop || distance(self.middle_now(), self.middle) > self.slop)
+        self.waiting() && ((self.span_now() - self.span).abs() > SPAN_SLOPS * self.slop || distance(self.middle_now(), self.middle) > self.slop)
     }
 
     /// The gesture is the browser's. What the fingers did so far does not
     /// count: the page starts to move from where it is, without a jump.
     pub fn start(&mut self) {
-        self.scaling = (self.span_now() - self.span).abs() > self.slop;
+        self.scaling = (self.span_now() - self.span).abs() > SPAN_SLOPS * self.slop;
         self.state = State::Active;
         self.span = self.span_now();
         self.middle = self.middle_now();
@@ -104,7 +108,7 @@ impl Pinch {
         if self.scaling {
             ratio = span / self.span;
             self.span = span;
-        } else if (span - self.span).abs() > self.slop {
+        } else if (span - self.span).abs() > SPAN_SLOPS * self.slop {
             self.scaling = true;
             self.span = span;
         }
@@ -118,7 +122,7 @@ mod tests {
     use super::*;
 
     fn two(a: Point, b: Point) -> Pinch {
-        Pinch::new([a, b], 16.0)
+        Pinch::new([a, b], 8.0)
     }
 
     #[test]
