@@ -559,20 +559,34 @@ fn flex_flow_values(tokens: &[Token]) -> Option<[String; 2]> {
     if parts.is_empty() || parts.len() > 3 { return None; }
     let mut direction: Option<String> = None;
     let mut wrap: Vec<String> = Vec::new();
+    // (The words of `<flex-wrap>` stand together.)
+    let mut wrap_ended = false;
     for c in &parts {
         let k = rabbithole_style::values::ident(c)?;
         match k.as_str() {
             "row" | "row-reverse" | "column" | "column-reverse" => {
                 if direction.replace(k).is_some() { return None; }
+                wrap_ended = !wrap.is_empty();
             }
-            "nowrap" | "wrap" | "wrap-reverse" | "balance" => wrap.push(k),
+            "nowrap" | "wrap" | "wrap-reverse" | "balance" if !wrap_ended => wrap.push(k),
             _ => return None,
         }
     }
     let wrap = if wrap.is_empty() { "nowrap".to_string() } else { wrap.join(" ") };
     rabbithole_style::install_supports_validator();
     if rabbithole_style::cascade::supports_declaration("flex-wrap", &rabbithole_css::Tokenizer::tokenize(&wrap)) != Some(true) { return None; }
+    let wrap = canonical_flex_wrap(wrap);
     Some([direction.unwrap_or_else(|| "row".into()), wrap])
+}
+
+/// The canonical form of a valid `flex-wrap` value: `wrap` is implied by
+/// `balance`, which comes last.
+fn canonical_flex_wrap(wrap: String) -> String {
+    let words: Vec<&str> = wrap.split_ascii_whitespace().collect();
+    if !words.contains(&"balance") {
+        return wrap;
+    }
+    if words.contains(&"wrap-reverse") { "wrap-reverse balance" } else { "balance" }.to_string()
 }
 
 fn flex_component(name: &str, c: &[Token]) -> Option<String> {
@@ -2056,7 +2070,8 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         }
         rabbithole_style::install_supports_validator();
         if rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) { return None; }
-        return Some(tokens_to_css(tokens).to_ascii_lowercase());
+        let value = tokens_to_css(tokens).to_ascii_lowercase();
+        return Some(if name == "flex-wrap" { canonical_flex_wrap(value) } else { value });
     }
     if let Some(v) = textdecor::specified(name, tokens) {
         return v;
@@ -5485,6 +5500,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "flex-basis",
     "flex-direction",
     "flex-grow",
+    "flex-line-count",
     "flex-shrink",
     "flex-wrap",
     "float",

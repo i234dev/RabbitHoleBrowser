@@ -7085,7 +7085,7 @@ pub fn integer_validator(name: &str) -> Option<fn(&[&[Token]]) -> bool> {
         "initial-letter" => |v| props::keyword_props::specified("initial-letter", v).is_some(),
         "column-count" | "-webkit-column-count" | "-moz-column-count" => |v| matches!(v, [c] if props::multicol::column_count(c).is_some()),
         "orphans" | "widows" => |v| matches!(v, [c] if props::multicol::positive_integer(c).is_some()),
-        "flex-line-count" => |v| matches!(v, [c] if values::is_ident(c, "auto") || values::integer_at_least(c, 1.0).is_some()),
+        "flex-line-count" => |v| matches!(v, [c] if values::integer_at_least(c, 1.0).is_some()),
         "-webkit-line-clamp" => |v| matches!(v, [c] if values::is_ident(c, "none") || values::integer_at_least(c, 1.0).is_some()),
         "counter-reset" => |v| !v.is_empty() && props::content::parse_resets(v).is_some(),
         "counter-increment" | "counter-set" => |v| !v.is_empty() && props::content::parse_counters(v, 0).is_some(),
