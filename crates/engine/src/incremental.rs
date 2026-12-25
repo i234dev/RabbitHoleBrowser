@@ -2053,7 +2053,13 @@ fn check_styles(doc: &Document, inc: &rabbithole_style::StyledTree, full: &rabbi
                 (None, None) => true,
                 _ => false,
             };
-            if !same {
+            let pseudo = match what {
+                "::before" => Some(rabbithole_css::PseudoElement::Before),
+                "::after" => Some(rabbithole_css::PseudoElement::After),
+                "::marker" => Some(rabbithole_css::PseudoElement::Marker),
+                _ => None,
+            };
+            if !same && !pseudo.is_some_and(|p| rabbithole_script::pseudo_key(n, Some(p)).is_some_and(animated)) {
                 let path: Vec<String> = {
                     let mut v = Vec::new();
                     let mut cur = Some(n);

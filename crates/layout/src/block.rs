@@ -915,6 +915,7 @@ impl<'a> Layouter<'a> {
             scroll_left,
             uses_counters,
             resolved_anchor_styles: Default::default(),
+            anchor_hidden: Vec::new(),
             applied_fallbacks: Default::default(),
             viewport_anchored: false,
             clamped_scroll: self.clamped_scroll,

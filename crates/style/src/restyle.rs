@@ -241,6 +241,9 @@ enum Feature {
     Attr(String),
     /// An attribute selector with a value (`[class*=x]`, `[type=a]`).
     AttrValue(rabbithole_css::selector::AttrSelector),
+    /// The styled elements are below the ones with the feature: the parts
+    /// of a shadow host, the elements assigned to a slot.
+    Below(Box<Feature>),
 }
 
 impl Feature {
@@ -275,6 +278,7 @@ impl Feature {
                 let v = el.attrs.iter().find(|(n, _)| n.eq_ignore_ascii_case(&a.name)).map(|(_, v)| v.as_str());
                 rabbithole_css::selector::attr_value_matches(a, v)
             }
+            Feature::Below(f) => f.matches(el),
         }
     }
 }
@@ -347,8 +351,9 @@ impl InvalidationMap {
     /// Record a rule's selector (its subject compound gives the feature of
     /// the elements it styles).
     fn add_top_selector(&mut self, sel: &Selector) {
-        self.subject = sel.compounds.last().and_then(Feature::of);
-        self.add_selector(sel, R_SELF, false, &[]);
+        let below = sel.compounds.last().is_some_and(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Slotted(_) | Pseudo::Part(_))));
+        self.subject = sel.compounds.last().and_then(Feature::of).map(|f| if below { Feature::Below(Box::new(f)) } else { f });
+        self.add_selector(sel, if below { R_SELF | R_DESC } else { R_SELF }, false, &[]);
         self.subject = None;
     }
 
@@ -422,7 +427,11 @@ impl InvalidationMap {
                     self.has_adjacent |= in_has && before == Combinator::NextSibling;
                 }
             }
+            // The compound with the feature of `Feature::Below` may lose it:
+            // everything below its element is restyled.
+            let below = if i == last && matches!(self.subject, Some(Feature::Below(_))) { self.subject.take() } else { None };
             self.add_compound(c, rel, in_has, if i == last { same } else { &[] });
+            self.subject = below.or(self.subject.take());
         }
     }
 
@@ -1014,7 +1023,7 @@ impl Marks<'_> {
         }
         let doc = self.doc;
         let up = |n: NodeId| if self.shadow { doc.parent(n).or_else(|| doc.shadow_host(n)) } else { doc.parent(n) };
-        let mut found: Vec<NodeId> = Vec::new();
+        let mut found: Vec<(NodeId, u8)> = Vec::new();
         for &root in scoped.keys() {
             if !doc.is_connected(root) {
                 continue;
@@ -1040,8 +1049,15 @@ impl Marks<'_> {
                     active.extend(fs.iter());
                 }
                 if let Some(el) = doc.element(n) {
-                    if active.iter().any(|f| f.matches(el)) {
-                        found.push(n);
+                    let mut flag = 0;
+                    for f in &active {
+                        let own = if matches!(f, Feature::Below(_)) { N_SUBTREE } else { N_SELF };
+                        if flag & own == 0 && f.matches(el) {
+                            flag |= own;
+                        }
+                    }
+                    if flag != 0 {
+                        found.push((n, flag));
                     }
                 }
                 let len = active.len();
@@ -1060,8 +1076,8 @@ impl Marks<'_> {
             let roots: Vec<String> = scoped.iter().map(|(n, fs)| format!("<{}> {:?}", doc.tag(*n).unwrap_or("?"), fs)).take(6).collect();
             eprintln!("[incr] {} elements restyled for features: {roots:?}", found.len());
         }
-        for n in found {
-            self.mark(n, N_SELF);
+        for (n, flag) in found {
+            self.mark(n, flag);
         }
     }
 
@@ -1070,7 +1086,8 @@ impl Marks<'_> {
     /// sibling combinator, their preceding siblings). Where a `:has()` whose
     /// compound relates to other elements flipped, restyle those as well.
     fn has_scope(&mut self, node: NodeId) {
-        let mut cur = Some(node);
+        // (The children of a shadow root changed: see below.)
+        let mut cur = if self.doc.is_shadow_root(node) { self.doc.shadow_host(node) } else { Some(node) };
         while let Some(a) = cur {
             self.has_subject(a, false);
             if self.has_sib {
@@ -1712,6 +1729,14 @@ impl StyleEngine {
             let previous = std::mem::replace(tree, self.full(doc, author, opts)).styles;
             return RestyleOutcome { full: true, previous, ..Default::default() };
         }
+        // The root element is gone (replaced by one that is not `html` or
+        // `svg`): no pass visits what still has a style.
+        if doc.html_element().or_else(|| doc.svg_root()).is_none() && tree.styles.iter().any(Option::is_some) {
+            self.has_cache.clear();
+            self.forced.clear();
+            let previous = std::mem::replace(tree, self.full(doc, author, opts)).styles;
+            return RestyleOutcome { full: true, previous, ..Default::default() };
+        }
         if self.aux_dirty {
             self.collect_aux(tree, author, opts);
         }
@@ -1888,7 +1913,8 @@ impl StyleEngine {
                     if !doc.is_connected(node) {
                         continue;
                     }
-                    m.mark(node, N_SELF);
+                    // (`exportparts` renames the parts of nested shadow trees.)
+                    m.mark(node, if name == "exportparts" { N_SUBTREE } else { N_SELF });
                     let mut dep = inval.attrs.get(name.as_str()).cloned().unwrap_or_default();
                     let new = doc.attr(node, name);
                     if let Some(sels) = inval.attr_sels.get(name.as_str()) {
@@ -1969,11 +1995,9 @@ impl StyleEngine {
                         if inval.empty != 0 && empty_may_flip(parent) {
                             m.apply_state(parent, &inval.empty_dep, &mut scoped);
                         }
-                        if inval.dir_auto != 0 {
-                            // Content of a `dir=auto` element: its direction.
-                            if let Some(a) = auto_dir_ancestor(doc, parent) {
-                                m.apply(a, inval.dir_auto);
-                            }
+                        // Content of a `dir=auto` element: its direction.
+                        if let Some(a) = auto_dir_ancestor(doc, parent) {
+                            m.apply(a, inval.dir_auto | R_SELF);
                         }
                     }
                     if doc.element(child).is_none() && doc.element(parent).is_some() {
@@ -1986,9 +2010,9 @@ impl StyleEngine {
                         if inval.empty != 0 && doc.is_connected(p) && empty_may_flip(p) {
                             m.apply_state(p, &inval.empty_dep, &mut scoped);
                         }
-                        if inval.dir_auto != 0 && doc.is_connected(p) {
+                        if doc.is_connected(p) {
                             if let Some(a) = auto_dir_ancestor(doc, p) {
-                                m.apply(a, inval.dir_auto);
+                                m.apply(a, inval.dir_auto | R_SELF);
                             }
                         }
                     }
@@ -2035,6 +2059,17 @@ impl StyleEngine {
                     if dep.rel | dep.has_rel != 0 {
                         m.apply_state(e, &dep, &mut scoped);
                     }
+                }
+            }
+        }
+        // The focus moved to an ancestor or a descendant: both chains hold
+        // the element, but only one of them matches `:focus` on it.
+        if old_state.focused != new_state.focused && !inval.focus.is_empty() {
+            for (e, chain) in [(old_state.focused, &new_chains[2]), (new_state.focused, &self.state_chains[2])] {
+                let Some(e) = e.filter(|e| chain.contains(e) && doc.is_connected(*e)) else { continue };
+                let dep = inval.focus.relation(doc, e);
+                if dep.rel | dep.has_rel != 0 {
+                    m.apply_state(e, &dep, &mut scoped);
                 }
             }
         }
@@ -2322,6 +2357,11 @@ impl StyleEngine {
                 // Container queries by name (and style queries) of the whole
                 // subtree select among the ancestors' names.
                 if old.as_ref().is_some_and(|o| o.container_names != out.style.container_names) {
+                    force = true;
+                }
+                // A style query compares lengths in the font units of the
+                // container it asks, which can be any ancestor.
+                if self.index.has_style_queries && old.as_ref().is_some_and(|o| o.font_size != out.style.font_size || o.line_height_px() != out.style.line_height_px()) {
                     force = true;
                 }
                 let style = match &old {

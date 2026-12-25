@@ -3877,6 +3877,7 @@ impl ComputedStyle {
             && self.font_monospace_only == o.font_monospace_only
             && self.font_size_keyword == o.font_size_keyword
             && self.font_size == o.font_size
+            && self.computed_font_size() == o.computed_font_size()
             && self.font_weight == o.font_weight
             && self.font_stretch == o.font_stretch
             && self.font_style == o.font_style
@@ -3917,6 +3918,9 @@ impl ComputedStyle {
             && self.ws_nowrap == o.ws_nowrap
             && self.list_style_type == o.list_style_type
             && self.list_style_position == o.list_style_position
+            && self.list_style_image == o.list_style_image
+            && self.text_emphasis_auto == o.text_emphasis_auto
+            && self.interpolate_size_keywords == o.interpolate_size_keywords
             && self.visibility == o.visibility
             && self.visibility_collapse == o.visibility_collapse
             && self.cursor == o.cursor

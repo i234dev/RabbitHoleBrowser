@@ -1565,6 +1565,8 @@ impl LayoutBox {
 pub struct LayoutTree {
     /// Anchor query results in physical CSS axes, before writing-mode normalization.
     pub resolved_anchor_styles: std::collections::HashMap<crate::AnchorKey,Rc<ComputedStyle>>,
+    /// Elements with a box `position-visibility` hid.
+    pub(crate) anchor_hidden: Vec<NodeId>,
     /// The `position-try-fallbacks` option each anchor-positioned box uses, as canonical text
     /// (boxes at their base position are absent): what `anchored(fallback)` queries see.
     pub applied_fallbacks: std::collections::HashMap<crate::AnchorKey,String>,
@@ -1609,6 +1611,7 @@ impl LayoutTree {
             scroll_left: 0.0,
             uses_counters: true,
             resolved_anchor_styles: Default::default(),
+            anchor_hidden: Vec::new(),
             applied_fallbacks: Default::default(),
             viewport_anchored: false,
             clamped_scroll: false,
