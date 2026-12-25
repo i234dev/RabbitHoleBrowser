@@ -94,6 +94,22 @@ fn participants(
     invalid
 }
 
+/// The custom properties a font property reads with `var()`.
+pub(super) fn feeding_font(doc: &Document, node: NodeId, local: &[Matched]) -> Vec<String> {
+    // (Only the declarations that win: `local` is in cascade order.)
+    let mut set: Vec<&str> = Vec::new();
+    let mut out = Vec::new();
+    for m in local.iter().rev().filter(|m| m.decl.name.starts_with("font")) {
+        let name = m.decl.name.as_str();
+        if set.iter().any(|&s| s == name || s == "font") {
+            continue;
+        }
+        set.push(name);
+        out.extend(references(doc, node, &m.decl.value));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve<'a>(
     doc: &Document, node: NodeId, root: bool, local: &mut [Matched<'a>],

@@ -198,3 +198,18 @@ fn style_queries_read_svg_attributes_by_their_written_names() {
     );
     assert_eq!(out, vec!["rgb(1, 1, 1) rgb(2, 2, 2)"]);
 }
+
+#[test]
+fn registered_lengths_that_feed_a_font_property_measure_the_parent() {
+    let out = run(
+        "<style>@property --w { syntax: '<number>'; inherits: false; initial-value: 0 }
+        @property --p { syntax: '<percentage>'; inherits: false; initial-value: 0% }
+        #c { font-size: 30px } #t { font-size: 10px; --w: calc(1 * tan(atan2(1em, 1px))) }</style><div id=c><div id=t></div></div>",
+        "const t = $('t'), get = (n) => getComputedStyle(t).getPropertyValue(n);
+        const out = [get('--w')];
+        t.style.fontWeight = 'var(--w)'; out.push(get('--w'), cs('t', 'fontWeight'));
+        t.style.setProperty('--p', 'calc(1% * tan(atan2(1em, 1px)))'); out.push(get('--p'));
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["10 30 30 10%"]);
+}

@@ -1616,7 +1616,8 @@ fn absolute_urls(tokens: &[Token], resolve: &dyn Fn(&str) -> Option<String>) -> 
 
 /// Compute the registered properties an element declares (`pending`)
 /// against its own units.
-fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle, root_font_size: f32, env: &MediaEnv) -> Rc<Vars> {
+#[allow(clippy::too_many_arguments)]
+fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle, parent: &ComputedStyle, fed: &[String], root_font_size: f32, env: &MediaEnv) -> Rc<Vars> {
     let registry = crate::registered::active();
     let ctx = crate::registered::context(style, root_font_size, (env.width, env.height));
     crate::values::set_calc_context(ctx);
@@ -1625,7 +1626,22 @@ fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle,
     let mut out = Vars::child_of(&vars);
     for name in pending {
         let (Some(reg), Some(value)) = (registry.get(name), vars.get(name)) else { continue };
-        if let Some(computed) = crate::registered::compute(&reg.syntax, value, &ctx) {
+        let computed = if fed.contains(name) {
+            let ctx = crate::registered::context(parent, root_font_size, (env.width, env.height));
+            crate::values::set_calc_context(ctx);
+            if crate::values::uses_cap_unit(value) {
+                crate::values::set_element_cap(parent);
+            }
+            let out = crate::registered::compute(&reg.syntax, value, &ctx);
+            if crate::values::uses_cap_unit(value) {
+                crate::values::set_element_cap(style);
+            }
+            crate::values::set_calc_context(crate::registered::context(style, root_font_size, (env.width, env.height)));
+            out
+        } else {
+            crate::registered::compute(&reg.syntax, value, &ctx)
+        };
+        if let Some(computed) = computed {
             if computed[..] != *value {
                 out.insert_with_origin(name, Rc::from(computed), vars.from_attr(name));
             }
@@ -1895,7 +1911,10 @@ fn cascade_matched(
     let vars = if pending.is_empty() {
         vars
     } else {
-        compute_registered(vars, &pending, &style, if is_root { style.unzoomed_font_size() } else { root_font_size }, env)
+        // (What feeds a font property measures the parent's font, like the
+        // property itself: css-values issue 8169, as Chrome does.)
+        let fed = font_cycles::feeding_font(doc, node, &local);
+        compute_registered(vars, &pending, &style, parent, &fed, if is_root { style.unzoomed_font_size() } else { root_font_size }, env)
     };
 
     // A changed registered value matters for transitions even if no
