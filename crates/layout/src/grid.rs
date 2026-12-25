@@ -1850,9 +1850,14 @@ impl<'a> Layouter<'a> {
                 if c.flow != Flow::Absolute {
                     continue;
                 }
+                // `self-start` / `self-end` follow the item's own writing
+                // mode on each axis (Align 3 §6.1).
+                let own = if c.wm_wrapper { c.children.first().map_or(&c.style, |r| &r.style) } else { &c.style };
+                let own_far = |horizontal: bool| crate::block::self_start_is_far(style.writing_mode, own.writing_mode, own.direction == rabbithole_style::Direction::Rtl, horizontal);
+                let vertical = style.writing_mode.is_vertical();
                 let factor = (
-                    static_align_factor(c.style.justify_self, c.style.justify_self_flags, style.justify_items, style.justify_items_flags, rtl, c.style.direction == rabbithole_style::Direction::Rtl),
-                    static_align_factor(c.style.align_self, c.style.align_self_flags, style.align_items, style.align_items_flags, false, false),
+                    static_align_factor(c.style.justify_self, c.style.justify_self_flags, style.justify_items, style.justify_items_flags, rtl, own_far(!vertical)),
+                    static_align_factor(c.style.align_self, c.style.align_self_flags, style.align_items, style.align_items_flags, false, own_far(vertical)),
                 );
                 // With the grid as containing block, auto lines are the
                 // padding edges (§9.1); otherwise the static position is

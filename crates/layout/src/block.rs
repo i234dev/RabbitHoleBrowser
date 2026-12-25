@@ -362,7 +362,7 @@ fn abs_align_fraction_bl(align: ItemAlign, mods: rabbithole_style::AlignMods, rt
 /// Whether a box's own start side on a physical axis is at the high end
 /// of the layout coordinate of its alignment container (for `self-start`
 /// / `self-end`). `axis_horizontal`: the physical axis aligned.
-fn self_start_is_far(cb_wm: rabbithole_style::WritingMode, item_wm: rabbithole_style::WritingMode, item_rtl: bool, axis_horizontal: bool) -> bool {
+pub(crate) fn self_start_is_far(cb_wm: rabbithole_style::WritingMode, item_wm: rabbithole_style::WritingMode, item_rtl: bool, axis_horizontal: bool) -> bool {
     use rabbithole_style::WritingMode as W;
     if axis_horizontal {
         let start_right = match item_wm {

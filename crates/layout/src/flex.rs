@@ -751,16 +751,17 @@ impl<'a> Layouter<'a> {
                 Axis::Column => (container_cross, main_extent),
             };
             for c in b.children.iter_mut().filter(|c| c.flow == Flow::Absolute) {
-                // (Items in another writing mode keep the start position.)
-                if c.style.writing_mode != style.writing_mode {
-                    continue;
-                }
                 let (align, flags) = match c.style.align_self {
                     ItemAlign::Auto => (style.align_items, style.align_items_flags),
                     a => (a, c.style.align_self_flags),
                 };
                 let mods = rabbithole_style::AlignMods::of_item(align, flags);
-                let flip_self = axis == Axis::Column && c.style.direction != style.direction;
+                // `self-start` / `self-end` follow the child's own writing
+                // mode (Align 3 §6.1); the factor is turned with the cross
+                // axis below.
+                let own = if c.wm_wrapper { c.children.first().map_or(&c.style, |r| &r.style) } else { &c.style };
+                let cross_horizontal = (axis == Axis::Column) != style.writing_mode.is_vertical();
+                let flip_self = crate::block::self_start_is_far(style.writing_mode, own.writing_mode, own.direction == Direction::Rtl, cross_horizontal) ^ flip_cross;
                 let at_end = match (mods.pos, align) {
                     (AlignPos::Start | AlignPos::Left | AlignPos::Right, _) => Some(false),
                     (AlignPos::End, _) => Some(true),

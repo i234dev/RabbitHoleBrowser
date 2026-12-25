@@ -1599,6 +1599,30 @@ fn absolute_aspect_ratio_boxes_stretch_only_where_alignment_says() {
 }
 
 #[test]
+fn absolute_flex_children_of_another_writing_mode_take_their_own_start() {
+    // `vertical-lr` with `rtl`: the child's inline start is the bottom.
+    let (fx, t) = boxes(
+        "<div id=c><div id=a></div></div>",
+        "#c { display: flex; flex-flow: column; writing-mode: vertical-rl; width: 100px; height: 100px; position: relative }
+         #a { position: absolute; width: 20px; height: 20px; writing-mode: vertical-lr; direction: rtl; align-self: self-start }",
+    );
+    // (Logical space: x is the page's vertical axis.)
+    assert_near!(fx.by_id(&t, "c").children[0].rect.x, 80.0);
+}
+
+#[test]
+fn absolute_grid_children_self_end_follows_their_own_direction() {
+    // `vertical-lr` with `rtl`: the item's inline end is the top.
+    let (fx, t) = boxes(
+        "<div id=c><div id=a></div></div>",
+        "#c { display: grid; position: relative; width: 100px; height: 100px }
+         #a { position: absolute; width: 20px; height: 20px; writing-mode: vertical-lr; direction: rtl; align-self: self-end }",
+    );
+    // (The vertical box's physical geometry is its wrapper's.)
+    assert_near!(fx.by_id(&t, "c").children[0].rect.y, 0.0);
+}
+
+#[test]
 fn a_contained_drop_down_takes_its_contain_intrinsic_size() {
     let (fx, t) = boxes(
         "<select id=a><option>a rather long option label</option></select>",
