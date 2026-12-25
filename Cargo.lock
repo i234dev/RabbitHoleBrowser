@@ -2368,7 +2368,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rabbithole"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "arboard",
  "cgl",
@@ -2398,14 +2398,14 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-adblock"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "flate2",
 ]
 
 [[package]]
 name = "rabbithole-agent"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "image",
  "rabbithole-engine",
@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-android"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "android_logger",
  "dirs",
@@ -2439,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-css"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "rabbithole-dom",
  "rabbithole-html",
@@ -2448,11 +2448,11 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-dom"
-version = "0.2.81"
+version = "0.2.82"
 
 [[package]]
 name = "rabbithole-engine"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "image",
  "rabbithole-adblock",
@@ -2472,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-gfx"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "avif-parse",
  "brotli-decompressor 4.0.3",
@@ -2488,21 +2488,21 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-html"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "rabbithole-dom",
 ]
 
 [[package]]
 name = "rabbithole-jit"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "rabbithole-tls",
 ]
 
 [[package]]
 name = "rabbithole-js"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "rabbithole-jit",
  "rabbithole-tls",
@@ -2512,7 +2512,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-layout"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "image",
  "rabbithole-css",
@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-media"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "libloading",
  "opus",
@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-net"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "boring",
  "boring-sys",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-rtc"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "rabbithole-net",
  "rcgen",
@@ -2572,7 +2572,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-sandbox"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
@@ -2581,7 +2581,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-script"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "aes 0.8.4",
  "aws-lc-rs",
@@ -2611,7 +2611,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-style"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "rabbithole-css",
  "rabbithole-dom",
@@ -2622,7 +2622,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-svg"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "rabbithole-css",
  "rabbithole-dom",
@@ -2634,18 +2634,18 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-tls"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "rabbithole-unicode"
-version = "0.2.81"
+version = "0.2.82"
 
 [[package]]
 name = "rabbithole-wasm"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "rabbithole-jit",
  "rabbithole-tls",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-wasm-js"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "rabbithole-js",
  "rabbithole-tls",
@@ -2662,11 +2662,11 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-webgl"
-version = "0.2.81"
+version = "0.2.82"
 
 [[package]]
 name = "rabbithole-wpt"
-version = "0.2.81"
+version = "0.2.82"
 dependencies = [
  "libc",
  "rabbithole-engine",

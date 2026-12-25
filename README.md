@@ -151,7 +151,7 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.81)
+## Status (v0.2.82)
 
 This is mainly a security release; updating is recommended. The browser
 process keeps its own record of the document in each tab and frame, and
