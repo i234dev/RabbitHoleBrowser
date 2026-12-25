@@ -424,9 +424,9 @@ impl Page {
         self.doc.form_controls(form).find(|&n| self.doc.is_submit_button(n))
     }
 
-    /// Build the submission request for a form.
+    /// Build the submission request for a form that a click of the user submits.
     pub fn submit_request(&self, form: NodeId, submitter: Option<NodeId>, files: &dyn Fn(NodeId) -> Vec<ChosenFile>) -> Option<Request> {
-        submission_request(self, form, submitter, files)
+        submission_request(self, form, submitter, files).map(|request| request.with_user_activation(true))
     }
 
     /// Placeholder text of a control.
