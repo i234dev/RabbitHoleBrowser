@@ -710,6 +710,10 @@ fn the_page_in_front_keeps_its_picture_while_the_app_is_hidden() {
     hide(&mut app);
     same(&show(&mut app), &newer, "the newer picture");
 
+    // A level that waited until the app was on its way back takes nothing of the tab in front.
+    for level in [40, 60, 80] { app.apply_trim_to(level, false); }
+    same(&show(&mut app), &newer, "back after the system asked for memory");
+    hide(&mut app);
     // The system asks for memory: nothing is kept.
     app.apply_trim(40);
     assert_eq!(bytes(&app), 0);

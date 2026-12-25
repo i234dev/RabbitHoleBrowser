@@ -1407,10 +1407,14 @@ impl App {
         self.drop_ui_buffers(true);
     }
 
+    #[cfg(test)]
+    fn apply_trim(&mut self, level: i32) {
+        self.apply_trim_to(level, self.is_backgrounded());
+    }
+
     /// Act on an `onTrimMemory` level (see `trim_response`).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub(crate) fn apply_trim(&mut self, level: i32) {
-        let hidden = self.is_backgrounded();
+    fn apply_trim_to(&mut self, level: i32, hidden: bool) {
         let r = trim_response(level, hidden);
         memlog::log_line(&format!("trim level={level} response={r:?}"));
         self.trim_live_tabs();
@@ -4187,7 +4191,9 @@ impl ApplicationHandler<UserEvent> for App {
                     crash::event(format_args!("trim memory level={level}"));
                     self.log_memory("trim");
                     crash_native::persist_events(true);
-                    self.apply_trim(level);
+                    // The event loop sleeps while the app is hidden: a level may have
+                    // waited until the user is back, who wants the page as it was.
+                    self.apply_trim_to(level, self.is_backgrounded() && !android::coming_back());
                 }
             }
         }
