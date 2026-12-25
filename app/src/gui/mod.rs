@@ -1331,17 +1331,37 @@ impl App {
         memlog::purge_later();
     }
 
+    /// The visible part of the tab in front, one picture of the page area
+    /// without the margins around it. The page paints anew when the app
+    /// comes back, but its thread may be busy until then.
+    fn keep_front_picture(&mut self) {
+        let (area, scale) = (self.chrome().page_area(), self.page_scale());
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let Some(frame) = tab.frame.as_ref().filter(|_| !tab.kept && !tab.outlived && !self.options.private) else { return };
+        let (w, h) = (area.w as u32, area.h as u32);
+        if frame.canvas_size().0 == 0 || w == 0 || h == 0 || (frame.scale - scale).abs() >= 1e-3 { return; }
+        let mut canvas = Canvas::new(w, h);
+        let at = Rect::new(0.0, 0.0, w as f32, h as f32);
+        frame.present(&mut canvas, at, tab.scroll, scale);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        tab.embeds.present(frame, &mut canvas, at, tab.scroll, scale);
+        tab.keep_picture(content::Pixels::from_canvas(&mut canvas));
+    }
+
     /// App out of view: the UI's own large buffers go; they are rebuilt on
-    /// the next redraw or repaint.
-    pub(crate) fn drop_ui_buffers(&mut self) {
+    /// the next redraw or repaint. `keep_front`: but not what the tab in
+    /// front shows (the system has not asked for memory).
+    pub(crate) fn drop_ui_buffers(&mut self, keep_front: bool) {
+        if keep_front { self.keep_front_picture(); }
         self.canvas.resize(0, 0);
         self.canvas.data.shrink_to_fit();
-        for tab in &mut self.tabs {
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            tab.kept &= keep_front && i == self.active;
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             tab.embeds.drop_rasters();
             if let Some(f) = &mut tab.frame {
                 // The content thread repaints when the tab is shown again.
-                f.canvas = Arc::new(content::Pixels { width: 0, height: 0, data: Vec::new().into() });
+                if !tab.kept { f.canvas = Arc::new(content::Pixels::none()); }
                 f.tiles = None;
                 f.layers.clear();
                 f.video.clear();
@@ -1372,7 +1392,7 @@ impl App {
         self.discard_background_tabs();
         self.trim_live_tabs();
         if no_surface {
-            self.drop_ui_buffers();
+            self.drop_ui_buffers(false);
         }
     }
 
@@ -1381,7 +1401,7 @@ impl App {
     /// (`trim_response`, onLowMemory, the 30 s heap check) discards them.
     pub(crate) fn release_for_background(&mut self) {
         self.trim_live_tabs();
-        self.drop_ui_buffers();
+        self.drop_ui_buffers(true);
     }
 
     /// Act on an `onTrimMemory` level (see `trim_response`).
@@ -1392,7 +1412,8 @@ impl App {
         memlog::log_line(&format!("trim level={level} response={r:?}"));
         self.trim_live_tabs();
         if hidden {
-            self.drop_ui_buffers();
+            // (Every hide sends a level that is no sign of pressure.)
+            self.drop_ui_buffers(r == TrimResponse::Caches);
         }
         if r != TrimResponse::Caches {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -2905,6 +2926,7 @@ impl App {
                 }
                 self.tabs[idx].frame = Some(frame);
                 self.tabs[idx].leaving = None;
+                (self.tabs[idx].kept, self.tabs[idx].outlived) = (false, false);
                 self.press_after_frame(tab_id);
                 if active {
                     // The document may have shrunk under the scroll position.

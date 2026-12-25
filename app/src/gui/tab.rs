@@ -145,6 +145,12 @@ pub struct Tab {
     /// `frame` is the last picture of a page that has left for another
     /// renderer's, which has not sent one yet.
     pub leaving: Option<Leaving>,
+    /// `frame` has only the picture of the visible part, kept while the app
+    /// is out of view and shown until the page has painted again.
+    pub kept: bool,
+    /// `frame` is of a document that has gone: the one in its place has not
+    /// painted yet. Such a picture is never kept.
+    pub outlived: bool,
     /// Which tiles of the tab's frames the window has: what changed with each frame.
     pub tile_store: super::content::TileStore,
     /// Window damage the tiles give since the page was last drawn.
@@ -249,6 +255,8 @@ impl Tab {
             isolation_notice: None,
             last_used: next_use_stamp(),
             frame: None,
+            kept: false,
+            outlived: false,
             tile_store: Default::default(),
             tile_damage: Default::default(),
             compositor_sent: false,
@@ -359,6 +367,25 @@ impl Tab {
 
     pub fn is_loading(&self) -> bool {
         self.loading.is_some() || self.load_phase.is_some()
+    }
+
+    /// From now on the frame shows this picture of the page area at the
+    /// current scroll, and nothing else.
+    pub(crate) fn keep_picture(&mut self, picture: super::content::Pixels) {
+        let Some(f) = &mut self.frame else { return };
+        // (What does not scroll with the page is part of the picture.)
+        #[cfg(target_os = "android")]
+        { f.hold_scroll |= f.has_moving_layers(); }
+        f.canvas = Arc::new(picture);
+        (f.origin, f.scroll) = (self.scroll, self.scroll);
+        self.kept = true;
+    }
+
+    /// The kept picture is of another page, or of another size.
+    pub(crate) fn drop_kept(&mut self) {
+        if std::mem::take(&mut self.kept) {
+            if let Some(f) = &mut self.frame { f.canvas = Arc::new(super::content::Pixels::none()); }
+        }
     }
 
     /// Document size (CSS px) of the last frame.
@@ -509,6 +536,9 @@ impl Tab {
     pub fn reset_page_state(&mut self) {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { self.embeds = Default::default(); }
+        // The picture on show is of the page that goes, and so is a kept one.
+        self.drop_kept();
+        self.outlived = true;
         self.find.count = 0;
         self.find.current = 0;
         self.scroll = (0.0, 0.0);

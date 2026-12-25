@@ -211,6 +211,11 @@ impl Pixels {
         Pixels { width, height, data: data.to_vec().into() }
     }
 
+    /// No picture.
+    pub fn none() -> Pixels {
+        Pixels { width: 0, height: 0, data: Vec::new().into() }
+    }
+
     /// Take the pixels of a painted canvas.
     pub fn from_canvas(canvas: &mut Canvas) -> Pixels {
         Pixels { width: canvas.width, height: canvas.height, data: std::mem::take(&mut canvas.data).into() }
