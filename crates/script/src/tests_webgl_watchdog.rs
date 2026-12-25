@@ -78,6 +78,22 @@ impl Page {
         self.step()
     }
 
+    /// Runs `body` as a task until raster workers did a draw of it: other
+    /// tests of this process may hold them all.
+    fn task_on_workers(&mut self, body: &str) {
+        // (The bound only ends a hang.)
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        let before = rabbithole_webgl::waited();
+        loop {
+            self.task(body);
+            if rabbithole_webgl::waited() > before {
+                return;
+            }
+            assert!(std::time::Instant::now() < end, "no worker ever took a draw: {body}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn eval(&mut self, src: &str) -> String {
         run(&mut self.env, &mut self.host, &format!("console.log(String({src}))")).remove(0)
     }
@@ -102,16 +118,19 @@ impl Page {
 }
 
 /// Without a thread CPU clock the watchdog counts wall time, and with one
-/// core no draw is parallel.
-fn measurable() -> bool {
-    thread_cpu_time().is_some() && std::thread::available_parallelism().map_or(1, |n| n.get()) > 1
+/// core no draw is parallel: `None`. Otherwise a test holds what it gets while
+/// it runs, so that these tests run one after another: side by side their draws
+/// ask for more raster workers than there may be, and the draws left without
+/// any are shaded by the tab thread, in its own time.
+fn measurable() -> Option<std::sync::MutexGuard<'static, ()>> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let can = thread_cpu_time().is_some() && std::thread::available_parallelism().map_or(1, |n| n.get()) > 1;
+    can.then(|| ONE.lock().unwrap_or_else(|failed| failed.into_inner()))
 }
 
 #[test]
 fn parallel_draws_do_not_use_up_the_task_budget() {
-    if !measurable() {
-        return;
-    }
+    let Some(_one) = measurable() else { return };
     let mut page = Page::new("window.preserve = true;");
     // Draws lasting far longer than the budget: were the tab thread shading
     // its share of them, it would run out.
@@ -129,9 +148,7 @@ fn parallel_draws_do_not_use_up_the_task_budget() {
 /// once it has waited for the workers as long as a task may.
 #[test]
 fn a_task_that_only_waits_for_the_workers_is_stopped_at_the_limit() {
-    if !measurable() {
-        return;
-    }
+    let Some(_one) = measurable() else { return };
     let mut page = Page::new("");
     // Limits far below and far above what the draws can take on any machine:
     // the time they took once says little about the next time on a busy one.
@@ -175,9 +192,7 @@ fn deferred_frame(draws: usize) -> Page {
 
 #[test]
 fn a_deferred_frame_replayed_in_a_task_does_not_use_up_its_budget() {
-    if !measurable() {
-        return;
-    }
+    let Some(_one) = measurable() else { return };
     let draws = Page::new("").draws_lasting(Duration::from_millis(1200)).0.min(200);
     let mut page = deferred_frame(draws);
     let rasters = rabbithole_webgl::default_framebuffer_rasters();
@@ -234,17 +249,13 @@ fn low() -> Page {
 
 #[test]
 fn a_loop_of_parallel_draws_alone_is_stopped() {
-    if !measurable() {
-        return;
-    }
+    let Some(_one) = measurable() else { return };
     low().check_stopped("for (;;) { paint(10); n++; }");
 }
 
 #[test]
 fn a_loop_of_parallel_draws_that_catches_the_timeout_is_stopped_for_good() {
-    if !measurable() {
-        return;
-    }
+    let Some(_one) = measurable() else { return };
     let mut page = low();
     page.check_stopped("for (;;) { try { paint(10); n++; } catch (e) { caught++; } }");
     assert_ne!(page.eval("caught"), "0", "the first error is catchable");
@@ -252,9 +263,7 @@ fn a_loop_of_parallel_draws_that_catches_the_timeout_is_stopped_for_good() {
 
 #[test]
 fn an_endless_loop_after_many_given_back_draws_has_only_its_own_budget() {
-    if !measurable() {
-        return;
-    }
+    let Some(_one) = measurable() else { return };
     low().check_stopped("for (; n < 100; n++) paint(10); for (;;) {}");
 }
 
@@ -274,15 +283,13 @@ const VERTICES: &str = r#"
 /// counts for the task on whatever thread they are; pixels never did.
 #[test]
 fn vertices_shaded_by_the_workers_count_and_pixels_do_not() {
-    if !measurable() {
-        return;
-    }
+    let Some(_one) = measurable() else { return };
     let mut page = low();
     run(&mut page.env, &mut page.host, VERTICES);
     let start = rabbithole_webgl::vertex_time();
-    page.task("paint(10);");
+    page.task_on_workers("paint(10);");
     assert_eq!(rabbithole_webgl::vertex_time(), start, "pixels");
-    page.task("vertices();");
+    page.task_on_workers("vertices();");
     assert!(rabbithole_webgl::vertex_time() > start, "vertices");
     assert_eq!(page.eval("gl.getError()"), "0");
     run(&mut page.env, &mut page.host, "setTimeout(() => { for (;;) { vertices(); n++; } }, 0)");
@@ -314,9 +321,7 @@ fn in_a_deferred_frame(budget: Duration, setup: &str, body: &str) -> (u64, u64) 
 
 #[test]
 fn a_loop_of_deferred_draws_is_stopped_and_its_list_stays_bounded() {
-    if !measurable() {
-        return;
-    }
+    let Some(_one) = measurable() else { return };
     // (A tiny viewport: thousands of replays have to stay quick.)
     // (And a longer budget: the list has to fill up.)
     let (drawn, rasterised) = in_a_deferred_frame(Duration::from_secs(4), "gl.viewport(0, 0, 4, 4);", "for (;;) { gl.drawArrays(gl.TRIANGLES, 0, 3); n++; }");
@@ -328,8 +333,6 @@ fn a_loop_of_deferred_draws_is_stopped_and_its_list_stays_bounded() {
 
 #[test]
 fn a_loop_of_deferred_draws_and_readbacks_is_stopped() {
-    if !measurable() {
-        return;
-    }
+    let Some(_one) = measurable() else { return };
     in_a_deferred_frame(BUDGET, "", "for (;;) { gl.drawArrays(gl.TRIANGLES, 0, 3); seen(); n++; }");
 }
