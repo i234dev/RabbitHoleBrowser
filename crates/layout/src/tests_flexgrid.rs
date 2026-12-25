@@ -1599,6 +1599,16 @@ fn absolute_aspect_ratio_boxes_stretch_only_where_alignment_says() {
 }
 
 #[test]
+fn a_contained_drop_down_takes_its_contain_intrinsic_size() {
+    let (fx, t) = boxes(
+        "<select id=a><option>a rather long option label</option></select>",
+        "select { contain: size; contain-intrinsic-size: 40px 0px; padding: 0; border: 0 }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.h, 0.0);
+    assert!(fx.by_id(&t, "a").rect.w < 70.0);
+}
+
+#[test]
 fn stretch_aligned_absolute_replaced_boxes_fill_the_inset_space() {
     let (fx, t) = boxes(
         "<div id=c><canvas id=a width=10 height=10></canvas></div>",

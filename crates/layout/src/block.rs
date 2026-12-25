@@ -1608,7 +1608,8 @@ impl<'a> Layouter<'a> {
                 h = h.max(fe);
             }
             // Empty text fields, buttons and menus are one line tall.
-            if b.pseudo.is_none() && h < 0.5 && self.is_line_control(b) {
+            // (A contained control's `contain-intrinsic-height` is its content.)
+            if b.pseudo.is_none() && h < 0.5 && self.is_line_control(b) && !((style.contain_size || style.container_size) && style.contain_intrinsic_height.is_some()) {
                 let font = self.font_for(&style);
                 h = style.line_height.unwrap_or_else(|| self.ctx.fonts.normal_line_height(font, style.font_size));
             }

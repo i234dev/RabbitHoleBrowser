@@ -932,7 +932,10 @@ impl<'a> Builder<'a> {
             "input" => self.build_input(node, style),
             "select" => {
                 let (kids, min_w) = self.build_select(node, style);
-                let min_w = min_w.filter(|_| !style.field_sizing_content());
+                // (Size containment with a `contain-intrinsic-width` sizes
+                // the control as if it had no options.)
+                let contained = (style.contain_size || style.container_size) && style.contain_intrinsic_width.is_some();
+                let min_w = min_w.filter(|_| !style.field_sizing_content() && !contained);
                 if let Some(w) = min_w {
                     // Wide enough for the longest option (a menu sizes to
                     // its options, not to the selected one).
