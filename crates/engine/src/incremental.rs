@@ -2046,6 +2046,8 @@ fn check_styles(doc: &Document, inc: &rabbithole_style::StyledTree, full: &rabbi
             ("::before", inc.before.get(n).cloned().flatten(), full.before.get(n).cloned().flatten()),
             ("::after", inc.after.get(n).cloned().flatten(), full.after.get(n).cloned().flatten()),
             ("::marker", inc.marker.get(n).cloned().flatten(), full.marker.get(n).cloned().flatten()),
+            ("::first-letter", inc.first_letter.get(n).cloned().flatten(), full.first_letter.get(n).cloned().flatten()),
+            ("::first-line", inc.first_line.get(n).cloned().flatten(), full.first_line.get(n).cloned().flatten()),
         ];
         for (what, a, b) in pairs {
             let same = match (&a, &b) {
@@ -2053,7 +2055,15 @@ fn check_styles(doc: &Document, inc: &rabbithole_style::StyledTree, full: &rabbi
                 (None, None) => true,
                 _ => false,
             };
-            if !same {
+            let pseudo = match what {
+                "::before" => Some(rabbithole_css::PseudoElement::Before),
+                "::after" => Some(rabbithole_css::PseudoElement::After),
+                "::marker" => Some(rabbithole_css::PseudoElement::Marker),
+                "::first-letter" => Some(rabbithole_css::PseudoElement::FirstLetter),
+                "::first-line" => Some(rabbithole_css::PseudoElement::FirstLine),
+                _ => None,
+            };
+            if !same && !pseudo.is_some_and(|p| rabbithole_script::pseudo_key(n, Some(p)).is_some_and(animated)) {
                 let path: Vec<String> = {
                     let mut v = Vec::new();
                     let mut cur = Some(n);

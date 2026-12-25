@@ -322,7 +322,11 @@ pub fn layout_incremental(prev: LayoutTree, ctx: &LayoutContext, damage: &Layout
         return prev;
     }
     let mut tainted = HashSet::new();
-    for &n in &damage.dirty {
+    // Anchored boxes hold the style of their fallback option or resolved
+    // anchor functions, or are hidden: the first pass starts from the
+    // elements' own styles, as a layout from scratch does.
+    let anchored = prev.resolved_anchor_styles.keys().map(|(n, _)| *n).chain(prev.anchor_hidden.iter().copied());
+    for n in damage.dirty.iter().copied().chain(anchored) {
         let mut cur = Some(n);
         while let Some(c) = cur {
             if !tainted.insert(c) {

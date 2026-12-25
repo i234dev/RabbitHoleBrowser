@@ -1,0 +1,129 @@
+//! Changes that an incremental restyle or layout must notice: each flush is
+//! compared with a computation from scratch (`RH_VERIFY_INCREMENTAL`), whose
+//! mismatches reach the script as errors.
+
+use rabbithole_engine::net::Url;
+use rabbithole_engine::{Engine, Viewport};
+
+/// Load `html`, run `script` (which logs) and return what it logged.
+fn run(html: &str, script: &str) -> Vec<String> {
+    std::env::set_var("RH_VERIFY_INCREMENTAL", "1");
+    let mut e = Engine::new_bundled_fonts_only();
+    e.scripting = true;
+    let url = Url::parse("https://example.test/").unwrap();
+    let mut p = e.load_html(&format!("<!doctype html>{html}"), url, Viewport { width: 400.0, height: 300.0 });
+    e.settle_for_snapshot(&mut p, std::time::Duration::from_millis(50));
+    p.take_console();
+    e.eval_in_page(&mut p, &format!("const $ = (i) => document.getElementById(i), cs = (n, k) => getComputedStyle(typeof n === 'string' ? $(n) : n)[k];\n{script}; 0"));
+    p.take_console().into_iter().map(|(_, m)| m).collect()
+}
+
+#[test]
+fn every_inherited_property_reaches_the_children() {
+    let out = run(
+        "<div id=a><p id=b></p></div>",
+        "const seen = [];
+        for (const [k, v] of [['listStyleImage', 'url(\"data:,a\")'], ['textEmphasisPosition', 'over right'], ['textEmphasisPosition', 'under left'], ['interpolateSize', 'allow-keywords'], ['fontSizeAdjust', '0.7']]) {
+            $('b').offsetTop; $('a').style[k] = v; $('b').offsetTop; seen.push(cs('b', k) === cs('a', k) && cs('b', k) !== '');
+        }
+        console.log(seen.join());",
+    );
+    assert_eq!(out, vec!["true,true,true,true,true"]);
+}
+
+#[test]
+fn the_element_that_gives_the_focus_to_a_descendant_loses_its_style() {
+    let out = run(
+        "<style>:focus { color: rgb(1, 1, 1) } :focus-within { text-indent: 1px }</style><div id=a tabindex=0><p id=b tabindex=0></p></div>",
+        "const all = () => ['a', 'b'].map((i) => { $(i).offsetTop; return cs(i, 'color'); }).join('/');
+        for (const i of ['a', 'b', 'a']) { $(i).focus(); console.log(all()); }",
+    );
+    assert_eq!(out, vec!["rgb(1, 1, 1)/rgb(1, 1, 1)", "rgb(0, 0, 0)/rgb(1, 1, 1)", "rgb(1, 1, 1)/rgb(1, 1, 1)"]);
+}
+
+#[test]
+fn text_changes_turn_the_direction_of_auto_elements() {
+    let out = run(
+        "<div id=a dir=auto><p id=b>a</p></div><bdi id=c>a</bdi>",
+        "const all = () => { $('a').offsetTop; return ['a', 'b', 'c'].map((i) => cs(i, 'direction')).join(); };
+        const out = [all()];
+        $('b').firstChild.data = $('c').firstChild.data = '\\u05ea'; out.push(all());
+        $('b').textContent = $('c').textContent = 'a'; out.push(all());
+        $('a').prepend(Object.assign(document.createElement('p'), { dir: 'rtl', textContent: '\\u05ea' })); out.push(all());
+        $('a').firstChild.dir = ''; out.push(all());
+        $('a').firstChild.remove(); $('b').remove(); $('a').append('\\u05ea'); out.push([cs('a', 'direction')].join());
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["ltr,ltr,ltr rtl,rtl,rtl ltr,ltr,ltr ltr,ltr,ltr rtl,rtl,ltr rtl"]);
+}
+
+#[test]
+fn slotted_elements_and_parts_follow_what_their_selectors_name() {
+    let out = run(
+        "<style>.on #h::part(p) { color: rgb(1, 1, 1) } #h.own::part(p) { color: rgb(2, 2, 2) }</style><div id=w><div id=h><b id=l></b></div></div>",
+        "const root = $('h').attachShadow({ mode: 'open' });
+        root.innerHTML = '<style>.o ::slotted(b) { color: rgb(3, 3, 3) } .i::slotted(b) { color: rgb(4, 4, 4) }</style><div><u part=p>x</u><slot></slot></div>';
+        const u = root.querySelector('u'), box = root.querySelector('div'), slot = root.querySelector('slot');
+        const all = () => { $('w').offsetTop; return cs(u, 'color') + cs('l', 'color'); };
+        const out = [all()];
+        for (const [n, c] of [[$('w'), 'on'], [$('h'), 'own'], [$('h'), ''], [$('w'), ''], [box, 'o'], [slot, 'i'], [slot, ''], [box, '']]) { n.className = c; out.push(all()); }
+        console.log(out.join(' ').replaceAll('rgb', '').replaceAll(', ', ''));",
+    );
+    assert_eq!(out, vec!["(000)(000) (111)(000) (222)(000) (111)(000) (000)(000) (000)(333) (000)(444) (000)(333) (000)(000)"]);
+}
+
+#[test]
+fn a_host_that_has_something_follows_the_children_of_its_shadow_root() {
+    let out = run(
+        "<div id=h></div>",
+        "const root = $('h').attachShadow({ mode: 'open' });
+        root.innerHTML = '<style>:host:has(.x) { color: rgb(1, 1, 1) }</style><i></i>';
+        const all = () => { $('h').offsetTop; return cs('h', 'color'); };
+        const out = [all()], n = document.createElement('b'); n.className = 'x';
+        for (const step of [() => root.prepend(n), () => n.remove(), () => root.append(n), () => n.remove()]) { step(); out.push(all()); }
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["rgb(0, 0, 0) rgb(1, 1, 1) rgb(0, 0, 0) rgb(1, 1, 1) rgb(0, 0, 0)"]);
+}
+
+#[test]
+fn style_queries_follow_the_line_height_they_compare() {
+    let out = run(
+        "<style>@container style(1rlh > 28px) { #r { color: rgb(1, 1, 1) } } @container style(1lh > 40px) { #l { color: rgb(1, 1, 1) } }</style>
+        <div id=c><p style='font-size: 10px; line-height: 12px'><b id=r></b></p></div><p id=q><b id=l></b></p>",
+        "const all = () => { $('c').offsetTop; return cs('r', 'color') + cs('l', 'color'); };
+        const out = [all()];
+        document.documentElement.style.lineHeight = '30px'; out.push(all());
+        $('q').style.lineHeight = '50px'; out.push(all());
+        document.documentElement.style.lineHeight = ''; $('q').style.lineHeight = ''; out.push(all());
+        console.log(out.join(' ').replaceAll('rgb', '').replaceAll(', ', ''));",
+    );
+    assert_eq!(out, vec!["(000)(000) (111)(000) (111)(111) (000)(000)"]);
+}
+
+#[test]
+fn a_box_at_its_fallback_position_stays_there_when_another_box_comes() {
+    let out = run(
+        "<style>body { margin: 0 } .cb { position: relative; width: 100px; height: 50px } .abs { position: absolute; left: 0; width: 150px; height: 5px; position-try-fallbacks: --f }
+        .hide { position-visibility: no-overflow; left: 1px; position-try-fallbacks: none } @position-try --f { width: 50px; left: 50px }</style>",
+        "const boxes = [], all = () => boxes.map((b) => b.offsetLeft + ':' + b.offsetWidth).join(), out = [];
+        // (All within one task: no frame has recorded the chosen options yet.)
+        for (const c of ['abs', 'abs', 'abs hide', 'abs']) {
+            const cb = document.createElement('div'); cb.className = 'cb'; cb.innerHTML = `<div class='${c}'></div>`;
+            document.body.append(cb); boxes.push(cb.firstChild); out.push(all());
+        }
+        boxes[0].style.height = '6px'; out.push(all());
+        boxes[2].style.width = '10px'; out.push(all());
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["50:50 50:50,50:50 50:50,50:50,1:150 50:50,50:50,1:150,50:50 50:50,50:50,1:150,50:50 50:50,50:50,1:10,50:50"]);
+}
+
+#[test]
+fn a_page_whose_root_is_replaced_keeps_no_old_styles() {
+    let out = run(
+        "<div id=a>text</div>",
+        "const a = $('a'); document.body.offsetTop; document.replaceChild(a, document.documentElement); a.offsetTop; console.log(document.documentElement === a);",
+    );
+    assert_eq!(out, vec!["true"]);
+}

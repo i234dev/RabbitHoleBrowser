@@ -999,5 +999,6 @@ pub(crate) fn hide_targets(ctx: &LayoutContext, tree: &mut LayoutTree, areas: &H
     }
     for id in hidden_targets(ctx,tree,areas) {
         if let Some(b) = tree.anchor_box_mut(ctx.doc,id) { hide(b); }
+        tree.anchor_hidden.push(id.0);
     }
 }

@@ -915,6 +915,7 @@ impl<'a> Layouter<'a> {
             scroll_left,
             uses_counters,
             resolved_anchor_styles: Default::default(),
+            anchor_hidden: Vec::new(),
             applied_fallbacks: Default::default(),
             viewport_anchored: false,
             clamped_scroll: self.clamped_scroll,
@@ -1711,7 +1712,8 @@ impl<'a> Layouter<'a> {
         }
         b.fixed = style.position == Position::Fixed;
         self.finish_scroll_container(b);
-        if let Some(fl) = b.node.filter(|_| self.ctx.styles.any_first_line).and_then(|n| self.ctx.styles.pseudo(n, rabbithole_css::PseudoElement::FirstLine)) {
+        // (Reused contents carry the first line's colors already.)
+        if let Some(fl) = b.node.filter(|_| self.ctx.styles.any_first_line && !b.reused_layout).and_then(|n| self.ctx.styles.pseudo(n, rabbithole_css::PseudoElement::FirstLine)) {
             crate::first_letter::apply_first_line_color(b, fl);
         }
         if recheck_floats && b.rect.h > 1.0 {
