@@ -1356,3 +1356,62 @@ fn webgl_shader_limits_match_get_parameter() {
     assert!(out[0].contains("gl_MaxCombinedTextureImageUnits=16:true") && out[1].contains("gl_MaxFragmentInputVectors=15:true"), "{out:?}");
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
+
+#[test]
+fn webgl_surface_is_copied_once_per_read_not_once_per_draw() {
+    let (mut env, mut host) = setup("<canvas id=a width=2 height=2></canvas><canvas id=b width=2 height=2></canvas>");
+    run(&mut env, &mut host, r#"
+      const gl = document.getElementById('a').getContext('webgl', { preserveDrawingBuffer: true, premultipliedAlpha: false });
+      globalThis.gl = gl;
+    "#);
+    crate::webgl::SYNCS.with(|n| n.set(0));
+    run(&mut env, &mut host, r#"
+      for (let i = 0; i < 5; i++) { gl.clearColor(i / 4, 0.5, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); }
+    "#);
+    // The page is presented once at the end of the task: one copy for the five clears.
+    let after_draws = crate::webgl::SYNCS.with(|n| n.get());
+    assert_eq!(after_draws, 1, "the surface was copied {after_draws} times for 5 clears and one present");
+    // Reading the canvas finds the surface up to date and the last clear in it.
+    let out = run(&mut env, &mut host, r#"
+      const copy = document.getElementById('b').getContext('2d');
+      copy.drawImage(document.getElementById('a'), 0, 0);
+      console.log(Array.from(copy.getImageData(0, 0, 1, 1).data).join(','));
+      console.log(document.getElementById('a').toDataURL().startsWith('data:image/png'));
+    "#);
+    assert_eq!(out, ["255,128,0,255", "true"]);
+    let reads = crate::webgl::SYNCS.with(|n| n.get());
+    assert_eq!(reads, 1, "reads after the present copied the surface again ({reads} copies)");
+}
+
+#[test]
+fn work_on_other_canvases_does_not_copy_a_drawing_buffer() {
+    let (mut env, mut host) = setup("<canvas id=a width=2 height=2></canvas>");
+    run(&mut env, &mut host, "globalThis.gl = document.getElementById('a').getContext('webgl', { preserveDrawingBuffer: true }); globalThis.kept = [];");
+    crate::webgl::SYNCS.with(|n| n.set(0));
+    run(&mut env, &mut host, r#"
+      for (let i = 0; i < 5; i++) { gl.clearColor(i / 4, 0.5, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); kept.push(new OffscreenCanvas(4, 4)); }
+    "#);
+    host.gc();
+    let copies = crate::webgl::SYNCS.with(|n| n.get());
+    assert_eq!(copies, 1, "{copies} copies for one present");
+}
+
+#[test]
+fn webgl_discard_clears_the_buffer_but_keeps_the_presented_surface() {
+    let (mut env, mut host) = setup("<canvas id=a width=2 height=2></canvas><canvas id=b width=2 height=2></canvas>");
+    let out = run(&mut env, &mut host, r#"
+      const gl = document.getElementById('a').getContext('webgl');
+      gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+      globalThis.gl = gl;
+    "#);
+    assert!(out.is_empty());
+    // The microtask at the end of the script presents the frame and discards the buffer.
+    let out = run(&mut env, &mut host, r#"
+      const px = new Uint8Array(4); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      console.log(Array.from(px).join(','));
+      const copy = document.getElementById('b').getContext('2d');
+      copy.drawImage(document.getElementById('a'), 0, 0);
+      console.log(Array.from(copy.getImageData(0, 0, 1, 1).data).join(','));
+    "#);
+    assert_eq!(out, ["0,0,0,0", "255,0,0,255"]);
+}

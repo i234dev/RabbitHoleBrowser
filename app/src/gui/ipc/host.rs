@@ -3310,7 +3310,20 @@ pub(crate) mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn the_endless_script_of_a_closed_tab_is_stopped_in_a_shared_process() {
-        for endless in ["for (;;) {}", "for (;;) { try { for (;;) {} } catch (e) {} }", "const f = () => Promise.resolve().then(f); f()"] {
+        // Draws large enough for the raster threads, which both tabs use.
+        let draws = |n: &str| format!("{{ const gl = document.createElement('canvas').getContext('webgl'); gl.canvas.width = gl.canvas.height = 512; gl.viewport(0, 0, 512, 512);
+            const p = gl.createProgram();
+            for (const [kind, source] of [[gl.VERTEX_SHADER, 'attribute vec2 a; varying vec2 v; void main() {{ v = a; gl_Position = vec4(a, 0.0, 1.0); }}'],
+                [gl.FRAGMENT_SHADER, 'precision mediump float; varying vec2 v; void main() {{ float x = v.y; for (int i = 0; i < 40; i++) x = sin(x * 3.0 + v.x); gl_FragColor = vec4(1.0, x * 0.001, 0.0, 1.0); }}']]) {{
+                const s = gl.createShader(kind); gl.shaderSource(s, source); gl.compileShader(s); gl.attachShader(p, s); }}
+            gl.linkProgram(p); gl.useProgram(p); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+            const a = gl.getAttribLocation(p, 'a'); gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0); gl.enableVertexAttribArray(a);
+            const px = new Uint8Array(4);
+            for (let i = 0; i < {n}; i++) {{ gl.drawArrays(gl.TRIANGLES, 0, 3); gl.readPixels(9, 9, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); }}
+            'red ' + px[0] }}");
+        let endless_draws = draws("Infinity");
+        for endless in ["for (;;) {}", "for (;;) { try { for (;;) {} } catch (e) {} }", "const f = () => Promise.resolve().then(f); f()", "for (;;) localStorage.setItem('k', String(Math.random()))", &endless_draws] {
             let t = TestHost::new(ProcessModel::Site, 12);
             let (h1, rx1) = t.spawn(1, 1, Some(A));
             let (h2, rx2) = t.spawn(2, 1, Some(A));
@@ -3341,6 +3354,9 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert!(eval(&h2, &rx2, "'left ' + localStorage.getItem('left')").contains("left yes"), "{endless}");
+            // Nothing the tabs share is left locked or missing.
+            assert!(eval(&h2, &rx2, "localStorage.setItem('k', 'mine'); 'k ' + localStorage.getItem('k')").contains("k mine"), "{endless}");
+            assert!(eval(&h2, &rx2, &draws("3")).contains("red 255"), "{endless}");
             assert!(!gone(pid, 1), "the process survives");
         }
     }

@@ -1,9 +1,13 @@
-//! Experimental, dependency-free software WebGL rendering. See README.md
+//! Experimental software WebGL rendering. See README.md
 //! for the supported GLSL subset and explicit implementation limits.
+#[cfg(test)]
+mod alloc_count;
 mod blend;
+mod defer;
 mod format;
 mod framebuffer;
 pub mod gl;
+mod pool;
 mod preprocessor;
 mod raster;
 mod glsl;
@@ -11,8 +15,11 @@ mod program;
 mod texture;
 mod vertex_array;
 use glsl::types::{Scalar, Type};
-use program::Executable;
+use program::{Executable, Memory};
+use std::sync::Arc;
 use std::collections::BTreeMap;
+pub use defer::{default_framebuffer_rasters, set_stop_check};
+pub use pool::{set_cpu_clock, vertex_time, waited};
 pub use texture::{Unpack, MAX_TEXTURE_UNITS};
 
 pub const MAX_DIMENSION: u32 = 4096;
@@ -66,7 +73,9 @@ struct ShaderObject {
 #[derive(Clone, Debug, Default)]
 struct Program {
     attached: Vec<u32>,
-    executable: Option<Executable>,
+    executable: Option<Arc<Executable>>,
+    /// Uniform values of `executable`.
+    memory: Arc<Memory>,
     log: String,
     deleted: bool,
     bindings: BTreeMap<String, u32>,
@@ -87,7 +96,7 @@ pub(crate) struct Feedback {
     pub primitives: u64,
     pub program: u32,
 }
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Buffer {
     target: Option<u32>,
     deleted: bool,
@@ -135,6 +144,14 @@ pub struct ActiveInfo {
 /// lower-left origin and returns rows from bottom to top.
 #[derive(Debug)]
 pub struct Context {
+    /// (unit, target slot, complete) of the textures the current draw samples; empty outside draws.
+    complete_cache: Vec<(u32, usize, bool)>,
+    /// Vertex shader runs so far (tests count work with it).
+    vertex_runs: u64,
+    /// Shades vertices as a shader that carries state must: every index, on
+    /// the calling thread. The reference of the tests.
+    #[cfg(test)]
+    serial_vertices: bool,
     width: u32,
     height: u32,
     rgba: Vec<u8>,
@@ -179,6 +196,9 @@ pub struct Context {
     rasterizer_discard: bool,
     /// Fragments that passed the depth test, for occlusion queries.
     samples_passed: u64,
+    /// Draws into the default framebuffer that are recorded, not rasterised,
+    /// and what is known about the planes (see `defer.rs`).
+    deferral: defer::Deferral,
     /// WebGL extensions enabled through getExtension.
     extensions: std::collections::BTreeSet<String>,
     max_glsl_version: u32,
@@ -190,7 +210,7 @@ pub struct Context {
     next_location: i32,
     shaders: BTreeMap<u32, ShaderObject>,
     programs: BTreeMap<u32, Program>,
-    buffers: BTreeMap<u32, Buffer>,
+    buffers: BTreeMap<u32, Arc<Buffer>>,
     array_buffer: u32,
     /// WebGL 2 generic binding points (copy, uniform, transform feedback, pixel buffers).
     other_buffers: BTreeMap<u32, u32>,
@@ -200,7 +220,7 @@ pub struct Context {
     current_program: u32,
     attributes: [Attribute; MAX_VERTEX_ATTRIBS as usize],
     buffer_bytes: usize,
-    textures: BTreeMap<u32, texture::Texture>,
+    textures: BTreeMap<u32, Arc<texture::Texture>>,
     bound_textures: [u32; MAX_TEXTURE_UNITS as usize],
     /// Cube map, 3D and 2D array bindings per unit.
     bound_other: [[u32; 3]; MAX_TEXTURE_UNITS as usize],
@@ -245,6 +265,10 @@ impl Context {
     pub fn new(width: u32, height: u32) -> Result<Self> {
         let n = dimensions(width, height)?;
         Ok(Self {
+            complete_cache: Vec::new(),
+            vertex_runs: 0,
+            #[cfg(test)]
+            serial_vertices: false,
             width,
             height,
             rgba: filled(n * 4, 0)?,
@@ -282,6 +306,7 @@ impl Context {
             current_feedback: 0,
             rasterizer_discard: false,
             samples_passed: 0,
+            deferral: defer::Deferral::default(),
             extensions: std::collections::BTreeSet::new(),
             max_glsl_version: 100,
             current_vertex_array: 0,
@@ -355,10 +380,25 @@ impl Context {
             }
         }
         self.depth = depth;
+        self.deferral.forget();
         self.stencil = if self.stencil_channel { filled(n, 0u8)? } else { Vec::new() };
         self.width = width;
         self.height = height;
         Ok(())
+    }
+    /// Gives the default framebuffer the contents `resize` to the same size would: cleared
+    /// color (opaque alpha without an alpha channel), depth 1 and stencil 0. The buffers are
+    /// reused, so presenting a frame does not reallocate them.
+    pub fn reset_drawing_buffer(&mut self) {
+        self.rgba.fill(0);
+        if !self.alpha_channel {
+            for pixel in self.rgba.chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+        }
+        self.depth.fill(1.);
+        self.stencil.fill(0);
+        self.deferral.drawn = false;
     }
     pub fn viewport(&mut self, x: i32, y: i32, w: u32, h: u32) -> Result<()> {
         if w > i32::MAX as u32 || h > i32::MAX as u32 {
@@ -511,7 +551,15 @@ impl Context {
         {
             return Err(Error::InvalidOperation);
         }
-        self.with_draw_framebuffer(|ctx| ctx.clear_current(mask))
+        self.deferrable(defer::Call::Clear(mask), |ctx| {
+            ctx.with_draw_framebuffer(|ctx| {
+                if ctx.stop_to_defer() {
+                    return Ok(());
+                }
+                ctx.before_default_write();
+                ctx.clear_current(mask)
+            })
+        })
     }
     /// clearBuffer{fv,iv,uiv}(COLOR, i): fills draw buffer `i` with values of `kind`
     /// (0 float, 1 int, 2 uint), honouring the scissor and color mask.
@@ -823,11 +871,13 @@ impl Context {
         let p = self.programs.get_mut(&id).unwrap();
         match result {
             Ok(e) => {
-                p.executable = Some(e);
+                p.memory = Arc::new(Memory::new(&e));
+                p.executable = Some(Arc::new(e));
                 p.log.clear();
             }
             Err(e) => {
                 p.executable = None;
+                p.memory = Arc::default();
                 p.log = e;
             }
         }
@@ -859,6 +909,7 @@ impl Context {
         let mut e = program::link(vertex, fragment, &p.bindings, &mut self.next_location, max_varyings)?;
         e.feedback = program::feedback_layout(&e, &p.feedback.0)?;
         e.feedback_mode = p.feedback.1;
+        e.independent_vertices = e.computes_independent_vertices();
         if e.feedback_mode == 0x8C8D && e.feedback.len() > 4 {
             return Err("too many separate transform feedback varyings".into());
         }
@@ -885,7 +936,7 @@ impl Context {
         let problem = match p.executable.as_ref() {
             None => Some("program has no successfully linked executable"),
             Some(executable) => {
-                let samplers = executable.samplers();
+                let samplers = executable.samplers(&p.memory);
                 let invalid_unit = samplers.iter().any(|(u, _)| *u >= MAX_TEXTURE_UNITS);
                 let mut conflict = false;
                 for (i, (u, t)) in samplers.iter().enumerate() {
@@ -938,7 +989,7 @@ impl Context {
         Ok(())
     }
     fn executable(&self, id: u32) -> Result<&Executable> {
-        self.programs.get(&id).and_then(|p| p.executable.as_ref()).ok_or(Error::InvalidOperation)
+        self.programs.get(&id).and_then(|p| p.executable.as_deref()).ok_or(Error::InvalidOperation)
     }
     pub fn get_attrib_location(&self, id: u32, name: &str) -> Result<i32> {
         Ok(self.executable(id)?.attribute_location(name))
@@ -960,7 +1011,7 @@ impl Context {
         Ok(self.get_uniform_numbers(id, location)?.into_iter().map(|v| v as f32).collect())
     }
     pub fn get_uniform_numbers(&self, id: u32, location: i32) -> Result<Vec<f64>> {
-        let (cells, ty) = self.executable(id)?.read_uniform(location).ok_or(Error::InvalidOperation)?;
+        let (cells, ty) = self.executable(id)?.read_uniform(&self.programs[&id].memory, location).ok_or(Error::InvalidOperation)?;
         let k = ty.scalar_kind().unwrap_or(Scalar::Int);
         Ok(cells
             .iter()
@@ -986,7 +1037,8 @@ impl Context {
             return Err(Error::InvalidValue);
         }
         let current = self.current_program;
-        let e = self.programs.get_mut(&current).and_then(|p| p.executable.as_mut()).ok_or(Error::InvalidOperation)?;
+        let p = self.programs.get_mut(&current).ok_or(Error::InvalidOperation)?;
+        let e = p.executable.as_ref().ok_or(Error::InvalidOperation)?;
         let (slot, elem) = e.slot(location).ok_or(Error::InvalidOperation)?;
         let ty = slot.ty.clone();
         let array = slot.size > 1;
@@ -1023,7 +1075,7 @@ impl Context {
                 Scalar::Bool => (*v != 0.0) as u32,
             })
             .collect();
-        e.write_uniform(location, &cells);
+        e.write_uniform(Arc::make_mut(&mut p.memory), location, &cells);
         Ok(())
     }
     pub fn uniform_f32_components(&mut self, location: i32, components: u32, values: &[f32]) -> Result<()> {
@@ -1059,7 +1111,8 @@ impl Context {
             return Err(Error::InvalidValue);
         }
         let current = self.current_program;
-        let e = self.programs.get_mut(&current).and_then(|p| p.executable.as_mut()).ok_or(Error::InvalidOperation)?;
+        let p = self.programs.get_mut(&current).ok_or(Error::InvalidOperation)?;
+        let e = p.executable.as_ref().ok_or(Error::InvalidOperation)?;
         let (slot, _) = e.slot(location).ok_or(Error::InvalidOperation)?;
         if slot.ty != Type::matrix(cols, rows) || (slot.size == 1 && values.len() != n) {
             return Err(Error::InvalidOperation);
@@ -1073,7 +1126,7 @@ impl Context {
                 }
             }
         }
-        e.write_uniform(location, &cells);
+        e.write_uniform(Arc::make_mut(&mut p.memory), location, &cells);
         Ok(())
     }
     pub fn create_buffer(&mut self) -> u32 {
@@ -1082,7 +1135,7 @@ impl Context {
         }
         let id = self.id();
         if id != 0 {
-            self.buffers.insert(id, Buffer::default());
+            self.buffers.insert(id, Arc::default());
         }
         id
     }
@@ -1104,7 +1157,7 @@ impl Context {
             let element = target == gl::ELEMENT_ARRAY_BUFFER;
             match b.target {
                 Some(t) if !copy && (t == gl::ELEMENT_ARRAY_BUFFER) != element => return Err(Error::InvalidOperation),
-                None if !copy => b.target = Some(if element { gl::ELEMENT_ARRAY_BUFFER } else { gl::ARRAY_BUFFER }),
+                None if !copy => Arc::make_mut(b).target = Some(if element { gl::ELEMENT_ARRAY_BUFFER } else { gl::ARRAY_BUFFER }),
                 _ => {}
             }
         }
@@ -1303,7 +1356,9 @@ impl Context {
             return Err(Error::InvalidValue);
         }
         let e = self.programs.get_mut(&program).and_then(|p| p.executable.as_mut()).ok_or(Error::InvalidOperation)?;
-        e.blocks.get_mut(index as usize).ok_or(Error::InvalidValue)?.binding = binding;
+        if e.blocks.get(index as usize).ok_or(Error::InvalidValue)?.binding != binding {
+            Arc::make_mut(e).blocks[index as usize].binding = binding;
+        }
         Ok(())
     }
     /// getActiveUniforms for a list of indices (block members follow plain uniforms).
@@ -1368,7 +1423,7 @@ impl Context {
             return Err(Error::InvalidValue);
         }
         let chunk = self.buffers[&r].bytes[from..from + size].to_vec();
-        self.buffers.get_mut(&w).unwrap().bytes[to..to + size].copy_from_slice(&chunk);
+        Arc::make_mut(self.buffers.get_mut(&w).unwrap()).bytes[to..to + size].copy_from_slice(&chunk);
         Ok(())
     }
     /// getBufferSubData (WebGL 2).
@@ -1406,7 +1461,10 @@ impl Context {
                 if !matches!((target, kind), (Normalized | Float, 0) | (Int, 1) | (Uint, 2)) {
                     return Err(Error::InvalidOperation);
                 }
-                self.with_draw_framebuffer(|ctx| ctx.clear_color_buffer(drawbuffer as usize, v, kind))
+                self.with_draw_framebuffer(|ctx| {
+                    ctx.before_default_write();
+                    ctx.clear_color_buffer(drawbuffer as usize, v, kind)
+                })
             }
             gl::DEPTH | gl::STENCIL | gl::DEPTH_STENCIL => {
                 if drawbuffer != 0 {
@@ -1422,7 +1480,10 @@ impl Context {
                     self.clear_stencil = v[0] as i32;
                     mask |= gl::STENCIL_BUFFER_BIT;
                 }
-                let r = self.with_draw_framebuffer(|ctx| ctx.clear_current(mask));
+                let r = self.with_draw_framebuffer(|ctx| {
+                    ctx.before_default_write();
+                    ctx.clear_current(mask)
+                });
                 (self.clear_depth, self.clear_stencil) = saved;
                 r
             }
@@ -1445,26 +1506,33 @@ impl Context {
         if let Some(bytes) = bytes {
             data.copy_from_slice(bytes);
         }
-        self.buffers.get_mut(&id).unwrap().bytes = data;
+        let b = self.buffers.get_mut(&id).unwrap();
+        match Arc::get_mut(b) {
+            Some(b) => b.bytes = data,
+            // A recorded draw keeps the old bytes; they need no copy.
+            None => *b = Arc::new(Buffer { target: b.target, deleted: b.deleted, bytes: data }),
+        }
         self.buffer_bytes = self.buffer_bytes - old + len;
         Ok(())
     }
     pub fn buffer_sub_data(&mut self, target: u32, offset: usize, bytes: &[u8]) -> Result<()> {
         let id = self.bound_buffer(target)?;
-        let b = &mut self.buffers.get_mut(&id).unwrap().bytes;
+        let b = self.buffers.get_mut(&id).unwrap();
         let end = offset.checked_add(bytes.len()).ok_or(Error::InvalidValue)?;
-        let dst = b.get_mut(offset..end).ok_or(Error::InvalidValue)?;
-        dst.copy_from_slice(bytes);
+        if b.bytes.get(offset..end).is_none() {
+            return Err(Error::InvalidValue);
+        }
+        Arc::make_mut(b).bytes[offset..end].copy_from_slice(bytes);
         Ok(())
     }
     pub fn delete_buffer(&mut self, id: u32) -> Result<()> {
         if id == 0 {
             return Ok(());
         }
-        self.buffers
-            .get_mut(&id)
-            .ok_or(Error::InvalidValue)?
-            .deleted = true;
+        let b = self.buffers.get_mut(&id).ok_or(Error::InvalidValue)?;
+        if !b.deleted {
+            Arc::make_mut(b).deleted = true;
+        }
         if self.array_buffer == id {
             self.array_buffer = 0;
         }
@@ -1585,7 +1653,8 @@ impl Context {
         }
         let end = first.checked_add(count).ok_or(Error::InvalidValue)?;
         let indices: Vec<u32> = (first..end).collect();
-        self.draw_instances(mode, &indices, instances)
+        let call = defer::Call::ArraysInstanced { mode, first, count, instances };
+        self.deferrable(call, |ctx| ctx.draw_instances(mode, &indices, instances))
     }
     pub fn draw_elements_instanced(
         &mut self,
@@ -1598,7 +1667,8 @@ impl Context {
         if self.context_version != 2 && !self.has_ext("ANGLE_instanced_arrays") {
             return Err(Error::InvalidOperation);
         }
-        self.draw_elements_instances(mode, count, kind, offset, instances)
+        let call = defer::Call::ElementsInstanced { mode, count, kind, offset, instances };
+        self.deferrable(call, |ctx| ctx.draw_elements_instances(mode, count, kind, offset, instances))
     }
     pub fn draw_arrays(&mut self, mode: u32, first: u32, count: u32) -> Result<()> {
         validate_mode(mode)?;
@@ -1607,10 +1677,12 @@ impl Context {
         }
         let end = first.checked_add(count).ok_or(Error::InvalidValue)?;
         let indices: Vec<u32> = (first..end).collect();
-        self.draw(mode, &indices)
+        let call = defer::Call::Arrays { mode, first, count };
+        self.deferrable(call, |ctx| ctx.draw(mode, &indices))
     }
     pub fn draw_elements(&mut self, mode: u32, count: u32, kind: u32, offset: usize) -> Result<()> {
-        self.draw_elements_instances(mode, count, kind, offset, 1)
+        let call = defer::Call::Elements { mode, count, kind, offset };
+        self.deferrable(call, |ctx| ctx.draw_elements_instances(mode, count, kind, offset, 1))
     }
     fn draw_elements_instances(
         &mut self,

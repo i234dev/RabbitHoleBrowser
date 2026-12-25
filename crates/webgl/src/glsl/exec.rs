@@ -150,7 +150,9 @@ fn put<const N: usize>(mem: &mut [u32], d: usize, t: &[u32; N], n: usize) {
 pub(crate) fn run(prog: &Program, mem: &mut [u32], tex: &dyn Textures, budget: u64) -> Outcome {
     let code = &prog.code;
     let mut pc = prog.entry as usize;
-    let mut stack: Vec<usize> = Vec::with_capacity(16);
+    // Return addresses of active calls; a fixed array, as this runs once per fragment.
+    let mut stack = [0usize; 64];
+    let mut depth = 0usize;
     let mut steps = 0u64;
     loop {
         steps += 1;
@@ -340,16 +342,20 @@ pub(crate) fn run(prog: &Program, mem: &mut [u32], tex: &dyn Textures, budget: u
                 }
             }
             Op::Call(t) => {
-                if stack.len() >= 64 {
+                if depth >= stack.len() {
                     return Outcome::Aborted;
                 }
-                stack.push(pc);
+                stack[depth] = pc;
+                depth += 1;
                 pc = *t as usize;
             }
-            Op::Ret => match stack.pop() {
-                Some(r) => pc = r,
-                None => return Outcome::Done,
-            },
+            Op::Ret => {
+                if depth == 0 {
+                    return Outcome::Done;
+                }
+                depth -= 1;
+                pc = stack[depth];
+            }
             Op::Discard => return Outcome::Discarded,
             Op::Halt => return Outcome::Done,
             Op::Switch { sel, unsigned, cases, default } => {
@@ -396,12 +402,17 @@ fn texture(t: Tex, b: Builtin, args: &[(Addr, Type)], mem: &[u32], tex: &dyn Tex
         }
         _ => {}
     }
-    let c: Vec<f32> = cells(1).iter().map(|x| f(*x)).collect();
+    // Texture coordinates are at most four cells (projective cube/array lookups).
+    let mut c = [0f32; 4];
+    let n = cells(1).len().min(4);
+    for (d, x) in c.iter_mut().zip(cells(1)) {
+        *d = f(*x);
+    }
     let dims = if dim == SamplerDim::D2 { 2 } else { 3 };
     let mut coord = [0f32; 3];
     let mut compare = None;
     if t.proj {
-        let q = *c.last().unwrap();
+        let q = c[n - 1];
         for i in 0..dims {
             coord[i] = c[i] / q;
         }

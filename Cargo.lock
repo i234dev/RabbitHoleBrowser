@@ -2467,6 +2467,7 @@ dependencies = [
  "rabbithole-style",
  "rabbithole-svg",
  "rabbithole-tls",
+ "rabbithole-webgl",
  "serde_json",
 ]
 
@@ -2663,6 +2664,9 @@ dependencies = [
 [[package]]
 name = "rabbithole-webgl"
 version = "0.2.82"
+dependencies = [
+ "rabbithole-tls",
+]
 
 [[package]]
 name = "rabbithole-wpt"

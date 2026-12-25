@@ -5,6 +5,7 @@
 //! recursion), so an invocation is a straight run over one memory image.
 pub(crate) mod ast;
 pub(crate) mod builtins;
+pub(crate) mod carried;
 pub(crate) mod codegen;
 pub(crate) mod exec;
 pub(crate) mod front;

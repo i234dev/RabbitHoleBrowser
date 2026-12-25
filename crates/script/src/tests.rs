@@ -73,6 +73,13 @@ pub(crate) struct MockEnv {
     pub(crate) viewport: (f32, f32),
     pub(crate) dpr: f32,
     pub(crate) screen: Option<(f32, f32)>,
+    /// Canvas bitmaps the page handed over (`set_canvas_image`).
+    pub(crate) canvas_images: u32,
+    /// Take canvas surfaces like the engine does (`set_canvas_surface`), and
+    /// read their pixels later.
+    pub(crate) takes_canvas_surfaces: bool,
+    /// The surfaces taken: (canvas element, surface).
+    pub(crate) canvas_surfaces: Vec<(NodeId, u32)>,
 }
 
 impl MockEnv {
@@ -106,6 +113,9 @@ impl MockEnv {
             viewport: (1000.0, 800.0),
             dpr: 1.0,
             screen: None,
+            canvas_images: 0,
+            takes_canvas_surfaces: false,
+            canvas_surfaces: Vec::new(),
         }
     }
 
@@ -116,6 +126,23 @@ impl MockEnv {
 }
 
 impl HostEnv for MockEnv {
+    fn set_canvas_image(&mut self, _node: NodeId, _width: u32, _height: u32, _rgba: Option<Vec<u8>>) {
+        self.canvas_images += 1;
+    }
+    fn set_canvas_surface(&mut self, node: NodeId, surface: u32, _width: u32, _height: u32) -> bool {
+        if self.takes_canvas_surfaces {
+            self.canvas_surfaces.retain(|c| c.0 != node);
+            self.canvas_surfaces.push((node, surface));
+        }
+        self.takes_canvas_surfaces
+    }
+    /// Near when the node's rect touches the viewport widened by a viewport
+    /// height (a node without a rect: unknown, near).
+    fn canvas_near_viewport(&mut self, node: NodeId) -> bool {
+        let Some(r) = self.rects.get(&node) else { return true };
+        let (top, bottom) = (self.scroll.1 - self.viewport.1, self.scroll.1 + 2.0 * self.viewport.1);
+        r.y + r.h >= top && r.y <= bottom
+    }
     /// Every `<link>` of the mock document has a loaded, readable sheet.
     fn linked_sheet(&mut self, _frame: Option<u64>, node: NodeId) -> crate::LinkedSheet {
         if self.doc.is_element(node, "link") { crate::LinkedSheet::Text("".into()) } else { crate::LinkedSheet::NotLoaded }

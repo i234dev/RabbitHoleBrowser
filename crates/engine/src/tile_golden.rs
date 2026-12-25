@@ -40,7 +40,7 @@ pub fn compare_page(engine: &Engine, page: &Page, scale: f32, max_height: f32, t
     let (w, h) = ((css_w * scale).ceil() as u32, (css_h * scale).ceil() as u32);
     let mut whole = Canvas::new(w, h);
     engine.render_scaled(page, &mut whole, 0.0, 0.0, scale);
-    let list = engine.display_list_to_paint(page);
+    let list = engine.display_list_to_paint(page, None);
     let view = TileView { scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: page.background, layer_shift: None };
     let whole_fallback = needs_whole_paint_base(&list.items);
     let tiled = if whole_fallback {
@@ -98,7 +98,7 @@ impl LayerGoldenResult {
 pub fn compare_layers(engine: &Engine, page: &Page, scale: f32, max_height: f32, tile: u32) -> Option<Vec<LayerGoldenResult>> {
     use rabbithole_layout::display_list::LayerKind;
     use rabbithole_layout::paint::{raster_layer_grid, sticky_shift, LayerMotion, PageLayer, TileView};
-    let list = engine.display_list_to_paint(page);
+    let list = engine.display_list_to_paint(page, None);
     let plan = list.layer_plan().ok()?;
     let (vw, vh) = (page.viewport.width.max(1.0), page.viewport.height.max(1.0));
     let (vdw, vdh) = ((vw * scale).ceil() as u32, (vh * scale).ceil() as u32);

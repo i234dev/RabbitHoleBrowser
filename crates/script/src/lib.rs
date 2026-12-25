@@ -136,6 +136,10 @@ mod tests_cached_bodies;
 #[cfg(test)]
 mod tests_realm_guard;
 #[cfg(test)]
+mod tests_webgl_defer;
+#[cfg(test)]
+mod tests_webgl_watchdog;
+#[cfg(test)]
 mod tests_webgl_uniform_validation;
 #[cfg(test)]
 mod tests_webgl_matrix_validation;
@@ -626,6 +630,10 @@ impl ScriptHost {
 
     /// `worker`: (name, shared, id) for a worker realm.
     pub(crate) fn new_inner(env: &mut dyn HostEnv, worker: Option<(String, bool, u32)>, shared: Option<&Agent>) -> ScriptHost {
+        rabbithole_js::set_waited_clock(rabbithole_webgl::waited);
+        rabbithole_js::set_helped_clock(rabbithole_webgl::vertex_time);
+        rabbithole_webgl::set_cpu_clock(rabbithole_js::realm::thread_cpu_time);
+        rabbithole_webgl::set_stop_check(rabbithole_js::StopSignal::due_here);
         let is_worker = worker.is_some();
         let (service_context, service_registry) = service_worker::new_context(env, worker.as_ref().map(|w| w.1));
         let service_scope = service_worker::is_worker(&service_context);
@@ -702,6 +710,7 @@ impl ScriptHost {
             rafs: Vec::new(),
             next_timer_id: 1,
             last_frame: now,
+            frame_serial: 0,
             render_suppressed: false,
             vt_pending: false,
             vt_hook: None,
@@ -1624,6 +1633,7 @@ impl ScriptHost {
                     let st = state();
                     let mut st = st.borrow_mut();
                     st.last_frame = now_ms;
+                    st.frame_serial += 1;
                     std::mem::take(&mut st.rafs)
                 };
                 let origin = state().borrow().time_origin;
@@ -1741,6 +1751,11 @@ impl ScriptHost {
     /// Is the document hidden (`document.hidden`)?
     pub fn is_hidden(&self) -> bool {
         self.state.borrow().hidden
+    }
+
+    /// Number of animation frames run so far.
+    pub fn frame_serial(&self) -> u64 {
+        self.state.borrow().frame_serial
     }
 
     /// Earliest time (ms, same clock as `now_ms`) at which a timer or

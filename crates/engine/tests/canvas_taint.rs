@@ -87,6 +87,11 @@ fn other_origin() -> String {
 /// Runs `cases` (the entries of a JS object of async functions) in a page of
 /// its own origin; returns `name:verdict` for each, sorted.
 fn run(cases: &str) -> String {
+    sorted(open(cases))
+}
+
+/// The page of [`run`] once its cases are done.
+fn open(cases: &str) -> (rabbithole_engine::Engine, rabbithole_engine::Page) {
     let other = other_origin();
     let cases = cases.replace("OTHER", &other);
     let page = format!("<!doctype html><body><script>{}</script><script>main({{{cases}}})</script>", LIBRARY.replace("OTHER", &other));
@@ -110,11 +115,20 @@ fn run(cases: &str) -> String {
             _ => missing(),
         }
     });
-    collect(&format!("{origin}/"))
+    settled(&format!("{origin}/"))
 }
 
 /// Loads `url` and waits for its `done`; returns `out` sorted.
 fn collect(url: &str) -> String {
+    sorted(settled(url))
+}
+
+fn sorted((mut engine, mut page): (rabbithole_engine::Engine, rabbithole_engine::Page)) -> String {
+    engine.eval_in_page(&mut page, "out.sort().join(' ')").trim_matches('\'').to_string()
+}
+
+/// Loads `url` and waits for its `done`.
+fn settled(url: &str) -> (rabbithole_engine::Engine, rabbithole_engine::Page) {
     let mut engine = rabbithole_engine::Engine::new_bundled_fonts_only();
     engine.scripting = true;
     engine.loader.load_scripts = true;
@@ -126,7 +140,7 @@ fn collect(url: &str) -> String {
         engine.tick(&mut page);
         std::thread::sleep(Duration::from_millis(2));
     }
-    engine.eval_in_page(&mut page, "out.sort().join(' ')").trim_matches('\'').to_string()
+    (engine, page)
 }
 
 const SERVICE_WORKER: &str = r#"
@@ -1333,4 +1347,88 @@ fn crossorigin_images_of_local_scheme_frames_ask_as_their_document() {
     want.extend(["exact", "star"].map(|kind| format!("/{kind}-sandboxed.png null")));
     want.sort();
     assert_eq!(asked, want);
+}
+
+/// A WebGL canvas far below the viewport, textured with a green 2D canvas and
+/// drawn in sixteen animation frames, so that its frames are deferred. Right
+/// after the last draw, before anything can have replayed it, the page tries
+/// to put a picture of another origin where the draw would take it from.
+const DEFERRED: &str = r#"
+  const spacer = document.createElement('div'); spacer.style.height = '4000px';
+  const c = canvas(), source = canvas();
+  document.body.append(spacer, c);
+  const paint = source.getContext('2d'); paint.fillStyle = '#00ff00'; paint.fillRect(0, 0, 20, 10);
+  const gl = c.getContext('webgl');
+  const shader = (kind, text) => { const s = gl.createShader(kind); gl.shaderSource(s, text); gl.compileShader(s); return s; };
+  const program = gl.createProgram();
+  gl.attachShader(program, shader(gl.VERTEX_SHADER, 'attribute vec2 position;void main(){gl_Position=vec4(position,0.0,1.0);}'));
+  gl.attachShader(program, shader(gl.FRAGMENT_SHADER, 'precision mediump float;uniform sampler2D t;void main(){gl_FragColor=texture2D(t,vec2(0.5));}'));
+  gl.linkProgram(program); gl.useProgram(program);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0); gl.enableVertexAttribArray(0);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, name, value);
+  const upload = from => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, from);
+  const update = from => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, from);
+  upload(source);
+  const other = await image('OTHER/plain.png?deferred');
+  await new Promise(done => {
+    let frame = 0;
+    const tick = () => {
+      // (The frames rasterised before the deferring starts are blue, so a
+      // surface nobody replayed does not pass for the drawn one.)
+      gl.clearColor(0, 0, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+      if (frame >= 8) gl.drawArrays(gl.TRIANGLES, 0, 3);
+      if (++frame < 16) return requestAnimationFrame(tick);
+      const refused = [may(() => upload(other)), may(() => update(other))];
+      paint.drawImage(other, 0, 0);
+      refused.push(may(() => upload(source)), may(() => update(source)));
+      window.refused = refused.join(',');
+      done();
+    };
+    requestAnimationFrame(tick);
+  });
+  const green = d => { for (let i = 0; i < 20 * 10 * 4; i += 4) if (d[i] !== 0 || d[i + 1] !== 255 || d[i + 2] !== 0 || d[i + 3] !== 255) return 'pixel-' + d.slice(i, i + 4).join('-'); return 'green'; };
+  const drawn = from => { const x = canvas().getContext('2d'); x.drawImage(from, 0, 0); return green(x.getImageData(0, 0, 20, 10).data); };
+  const ways = {
+    // (The presented frame has left the drawing buffer: draw it again, from
+    // the texture as it was uploaded.)
+    readPixels: () => { gl.clear(gl.COLOR_BUFFER_BIT); gl.drawArrays(gl.TRIANGLES, 0, 3); const p = new Uint8Array(20 * 10 * 4); gl.readPixels(0, 0, 20, 10, gl.RGBA, gl.UNSIGNED_BYTE, p); return green(p); },
+    getImageData: () => drawn(c),
+    toDataURL: async () => drawn(await image(c.toDataURL())),
+    toBlob: async () => drawn(await createImageBitmap(await new Promise(r => c.toBlob(r)))),
+    createImageBitmap: async () => drawn(await createImageBitmap(c)),
+    structuredClone: async () => drawn(structuredClone(await createImageBitmap(c))),
+    postMessage: async () => { const bitmap = await createImageBitmap(c); return drawn(await new Promise(r => { onmessage = e => r(e.data); postMessage(bitmap, '*'); })); },
+  };
+  window.ask = how => { window.answer = undefined; (async () => ways[how]())().then(a => { window.answer = a; }, e => { window.answer = e.name; }); };
+  return 'ready';
+"#;
+
+/// Deferred draws hold what was uploaded when each call was made, checked
+/// then: a source of another origin is refused at the call, a source that
+/// stops being readable later changes nothing, and the canvas stays readable
+/// by every way there is, both when the read replays the frame and after.
+#[test]
+fn deferred_draws_keep_the_origin_answer_of_their_uploads() {
+    for way in ["readPixels", "getImageData", "toDataURL", "toBlob", "createImageBitmap", "structuredClone", "postMessage"] {
+        let start = rabbithole_webgl::default_framebuffer_rasters();
+        let (mut engine, mut page) = open(&format!("deferred: async () => {{ {DEFERRED} }}"));
+        assert_eq!(engine.eval_in_page(&mut page, "out.join(' ')"), "'deferred:ready'", "{way}");
+        assert_eq!(engine.eval_in_page(&mut page, "refused"), "'no,no,no,no'", "{way}");
+        // (A clear and a draw in each frame: 32 if none waited.)
+        let drawn = rabbithole_webgl::default_framebuffer_rasters() - start;
+        assert!(drawn <= 8, "{way}: not deferred, {drawn} rasterised");
+        for when in ["replaying", "replayed"] {
+            engine.eval_in_page(&mut page, &format!("ask('{way}')"));
+            let end = Instant::now() + Duration::from_secs(20);
+            while engine.eval_in_page(&mut page, "String(answer)") == "'undefined'" {
+                assert!(Instant::now() < end, "{way} {when}: no answer");
+                engine.tick(&mut page);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(engine.eval_in_page(&mut page, "answer"), "'green'", "{way} {when}");
+        }
+    }
 }

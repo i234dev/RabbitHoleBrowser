@@ -475,6 +475,14 @@ pub trait HostEnv {
     fn video_near_viewport(&mut self, _node: NodeId) -> bool {
         true
     }
+    /// The canvas `node` may show in (or near) the area being shown. False
+    /// only when the engine knows no pixel of it can be visible soon: its box
+    /// is far outside the viewport or an ancestor's scrollport, it has no box
+    /// (display:none), or it is hidden. Any doubt (layout not current, sticky
+    /// boxes, frames) answers true.
+    fn canvas_near_viewport(&mut self, _node: NodeId) -> bool {
+        true
+    }
     /// The play button of the blocked video `node` is visible at the viewport
     /// point (`x`, `y`), inside its touch target, with nothing painted over it.
     fn video_button_hit(&mut self, _node: NodeId, _x: f32, _y: f32) -> bool {

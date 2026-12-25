@@ -6,6 +6,51 @@ const MAX_WORK: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INSTANCES: u32 = 1 << 20;
 const MAX_INSTANCE_VERTICES: usize = 4_194_304;
 const MAX_PREPARED_BYTES: usize = 64 * 1024 * 1024;
+/// Vertex shader work (runs x instructions, loops not counted) from which it
+/// is shared out over the raster threads.
+const PARALLEL_VERTEX_WORK: usize = 256 * 1024;
+/// Vertices a thread takes at a time.
+const VERTEX_CHUNK: usize = 256;
+/// Vertex outputs of several instances held at once, when split.
+const VERTEX_BATCH: usize = 64 * 1024;
+#[cfg(test)]
+static VERTEX_THREADS: std::sync::Mutex<Vec<std::thread::ThreadId>> = std::sync::Mutex::new(Vec::new());
+
+/// What one run of the vertex shader produced.
+struct Shaded {
+    vertex: Vertex,
+    captured: Vec<u32>,
+}
+
+/// The distinct indices in first-use order, and where each position of
+/// `indices` finds its own; `None` when none repeats.
+fn unique_indices(indices: &[u32]) -> (std::borrow::Cow<'_, [u32]>, Option<Vec<u32>>) {
+    let (Some(&low), Some(&high)) = (indices.iter().min(), indices.iter().max()) else { return (indices.into(), None) };
+    let range = (high - low) as usize + 1;
+    let mut unique = Vec::new();
+    let mut slots = Vec::with_capacity(indices.len());
+    let mut add = |at: &mut u32, index: u32| {
+        if *at == u32::MAX {
+            *at = unique.len() as u32;
+            unique.push(index);
+        }
+        slots.push(*at);
+    };
+    // A table over the range of the indices, unless they are far apart.
+    if range <= indices.len().saturating_mul(4) + 1024 {
+        let mut table = vec![u32::MAX; range];
+        indices.iter().for_each(|&i| add(&mut table[(i - low) as usize], i));
+    } else {
+        let mut table = std::collections::HashMap::new();
+        indices.iter().for_each(|&i| add(table.entry(i).or_insert(u32::MAX), i));
+    }
+    if unique.len() == indices.len() {
+        (indices.into(), None)
+    } else {
+        (unique.into(), Some(slots))
+    }
+}
+
 #[derive(Clone)]
 struct Vertex {
     position: [f64; 4],
@@ -145,7 +190,9 @@ impl Context {
             .ok_or(Error::InvalidOperation)?
             .clone();
         self.validate_arrays_for_instances(indices.iter().copied().max(), instances)?;
-        self.validate_samplers(&executable)?;
+        let memory = self.programs[&self.current_program].memory.clone();
+        self.validate_samplers(&executable, &memory)?;
+        self.prime_completeness(&executable, &memory);
         let lines = matches!(mode, gl::LINES | gl::LINE_STRIP | gl::LINE_LOOP);
         let minimum = if mode == gl::POINTS { 1 } else if lines { 2 } else { 3 };
         if indices.len() < minimum || instances == 0 {
@@ -170,8 +217,8 @@ impl Context {
         }
         let mut captured: Vec<Vec<u32>> = Vec::new();
         let mut segments: Vec<[Vertex; 2]> = Vec::new();
-        let mut vmem = executable.vs_mem.clone();
-        let mut fmem = executable.fs_mem.clone();
+        let mut vmem = memory.vs.clone();
+        let mut fmem = memory.fs.clone();
         // Uniform blocks read their bound buffer ranges; a missing or short one is an error.
         for b in &executable.blocks {
             for i in 0..b.instances {
@@ -192,71 +239,62 @@ impl Context {
         if instances > MAX_INSTANCES || vertex_work > MAX_INSTANCE_VERTICES || work > MAX_WORK {
             return Err(Error::OutOfMemory);
         }
+        // Validation is complete: a draw that can wait stops before any vertex
+        // runs (transform feedback needs the vertex outputs now).
+        if !capture && self.stop_to_defer() {
+            return Ok(());
+        }
+        self.before_default_write();
         let rect = self.clip_rect(true);
         if rect[0] >= rect[2] || rect[1] >= rect[3] {
             return Ok(());
         }
         let mut triangles = Vec::new();
         let mut prepared_bytes = 0usize;
+        // Indices that repeat are shaded once, when that cannot change anything.
+        let independent = executable.independent_vertices;
+        #[cfg(test)]
+        let independent = independent && !self.serial_vertices;
+        let (unique, slots) = if independent { unique_indices(indices) } else { (std::borrow::Cow::Borrowed(indices), None) };
+        let slot = |i: usize| slots.as_ref().map_or(i, |s| s[i] as usize);
+        let per = unique.len();
+        let split = independent && per.saturating_mul(instances as usize).saturating_mul(executable.vertex.program.code.len()) >= PARALLEL_VERTEX_WORK;
+        // Instances shaded together: bounded, so their outputs are too.
+        let batch = if split { (VERTEX_BATCH / per).max(1) as u32 } else { 1 };
+        let mut shaded: Vec<Shaded> = Vec::new();
+        let count_vertices = indices.len();
         for instance in 0..instances {
-            let mut vertices = Vec::new();
-            vertices
-                .try_reserve_exact(indices.len())
-                .map_err(|_| Error::OutOfMemory)?;
-            for &index in indices {
-                for a in &executable.attributes {
-                    self.write_attribute(a, index, instance, &mut vmem);
-                }
-                if let Some(at) = executable.vertex_id {
-                    vmem[at as usize] = index;
-                }
-                if let Some(at) = executable.instance_id {
-                    vmem[at as usize] = instance;
-                }
-                if executable.vertex.run(&mut vmem, &TexAccess(self, None)) == glsl::Outcome::Aborted {
-                    return Err(Error::OutOfMemory);
-                }
-                let p = executable.position as usize;
-                let position = std::array::from_fn(|i| f32::from_bits(vmem[p + i]) as f64);
-                let mut varyings = Vec::new();
-                for v in &executable.varyings {
-                    let cells = &vmem[v.vs as usize..(v.vs + v.cells) as usize];
-                    if v.float {
-                        varyings.extend(cells.iter().map(|c| f32::from_bits(*c) as f64));
-                    } else {
-                        varyings.extend(cells.iter().map(|c| *c as f64));
-                    }
-                }
-                let point_size = executable.point_size.map_or(1.0, |a| f32::from_bits(vmem[a as usize]) as f64);
-                vertices.push(Vertex { position, varyings, point_size });
-                if capture {
-                    let mut out = Vec::new();
-                    for v in &executable.feedback {
-                        out.extend_from_slice(&vmem[v.addr as usize..(v.addr + v.cells) as usize]);
-                    }
-                    captured.push(out);
-                }
+            if instance % batch == 0 {
+                drop(std::mem::take(&mut shaded));
+                let these = instance..instances.min(instance.saturating_add(batch));
+                self.vertex_runs += (per * these.len()) as u64;
+                shaded = self.shade_vertices(&executable, &unique, these, &mut vmem, capture, split)?;
             }
+            let block = &shaded[(instance % batch) as usize * per..][..per];
+            if capture {
+                captured.extend((0..count_vertices).map(|i| block[slot(i)].captured.clone()));
+            }
+            let vertex = |i: usize| &block[slot(i)].vertex;
             if mode == gl::POINTS {
-                points.extend(vertices);
+                points.extend((0..count_vertices).map(|i| vertex(i).clone()));
                 continue;
             }
             if lines {
-                let n = vertices.len();
+                let n = count_vertices;
                 let pairs: Vec<(usize, usize)> = match mode {
                     gl::LINES => (0..n / 2).map(|i| (2 * i, 2 * i + 1)).collect(),
                     gl::LINE_STRIP => (0..n - 1).map(|i| (i, i + 1)).collect(),
                     _ => (0..n).map(|i| (i, (i + 1) % n)).collect(),
                 };
                 for (a, b) in pairs {
-                    segments.push([vertices[a].clone(), vertices[b].clone()]);
+                    segments.push([vertex(a).clone(), vertex(b).clone()]);
                 }
                 continue;
             }
             let count = if mode == gl::TRIANGLES {
-                vertices.len() / 3
+                count_vertices / 3
             } else {
-                vertices.len() - 2
+                count_vertices - 2
             };
             for i in 0..count {
                 let ix = match mode {
@@ -270,7 +308,7 @@ impl Context {
                         }
                     }
                 };
-                let input = ix.map(|i| vertices[i].clone());
+                let input = ix.map(|i| vertex(i).clone());
                 if input
                     .iter()
                     .any(|v| v.position.iter().any(|v| !v.is_finite()))
@@ -388,6 +426,85 @@ impl Context {
         }
         Ok(())
     }
+    /// Runs the vertex shader for `indices` in each of `instances`; the
+    /// results are in that order. With `split` the work is shared out over the
+    /// raster threads, each with its own copy of the shader's memory: only for
+    /// shaders that carry nothing from one vertex to the next.
+    fn shade_vertices(&self, e: &Executable, indices: &[u32], instances: std::ops::Range<u32>, vmem: &mut [u32], capture: bool, split: bool) -> Result<Vec<Shaded>> {
+        let per = indices.len();
+        let n = per * instances.len();
+        let mut out: Vec<Option<Shaded>> = Vec::new();
+        out.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
+        out.resize_with(n, || None);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let run = |at: usize, part: &mut [Option<Shaded>], vmem: &mut [u32]| {
+            for (i, to) in part.iter_mut().enumerate() {
+                let i = at + i;
+                match self.shade_vertex(e, indices[i % per], instances.start + (i / per) as u32, vmem, capture) {
+                    Some(v) => *to = Some(v),
+                    None => {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+        };
+        let threads = if split { std::thread::available_parallelism().map_or(1, |t| t.get()).min(MAX_THREADS).min(n.div_ceil(VERTEX_CHUNK)) } else { 1 };
+        if threads <= 1 {
+            run(0, &mut out, vmem);
+        } else {
+            let queue = std::sync::Mutex::new(out.chunks_mut(VERTEX_CHUNK).enumerate());
+            let base: &[u32] = vmem;
+            crate::pool::run_vertices(threads, &|| {
+                #[cfg(test)]
+                VERTEX_THREADS.lock().unwrap().push(std::thread::current().id());
+                let mut local = base.to_vec();
+                loop {
+                    let next = queue.lock().unwrap().next();
+                    let Some((chunk, part)) = next else { break };
+                    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    run(chunk * VERTEX_CHUNK, part, &mut local);
+                }
+            });
+        }
+        out.into_iter().collect::<Option<Vec<_>>>().ok_or(Error::OutOfMemory)
+    }
+    /// One run of the vertex shader; `None` when it was aborted.
+    fn shade_vertex(&self, executable: &Executable, index: u32, instance: u32, vmem: &mut [u32], capture: bool) -> Option<Shaded> {
+        for a in &executable.attributes {
+            self.write_attribute(a, index, instance, vmem);
+        }
+        if let Some(at) = executable.vertex_id {
+            vmem[at as usize] = index;
+        }
+        if let Some(at) = executable.instance_id {
+            vmem[at as usize] = instance;
+        }
+        if executable.vertex.run(vmem, &TexAccess(self, None)) == glsl::Outcome::Aborted {
+            return None;
+        }
+        let p = executable.position as usize;
+        let position = std::array::from_fn(|i| f32::from_bits(vmem[p + i]) as f64);
+        let mut varyings = Vec::new();
+        for v in &executable.varyings {
+            let cells = &vmem[v.vs as usize..(v.vs + v.cells) as usize];
+            if v.float {
+                varyings.extend(cells.iter().map(|c| f32::from_bits(*c) as f64));
+            } else {
+                varyings.extend(cells.iter().map(|c| *c as f64));
+            }
+        }
+        let point_size = executable.point_size.map_or(1.0, |a| f32::from_bits(vmem[a as usize]) as f64);
+        let mut captured = Vec::new();
+        if capture {
+            for v in &executable.feedback {
+                captured.extend_from_slice(&vmem[v.addr as usize..(v.addr + v.cells) as usize]);
+            }
+        }
+        Some(Shaded { vertex: Vertex { position, varyings, point_size }, captured })
+    }
     /// Rasterizes the prepared triangles of a draw in order. Large draws split
     /// the framebuffer into bands of rows shaded on several threads; each band
     /// still sees every triangle in draw order, so depth, stencil and blending
@@ -432,10 +549,19 @@ impl Context {
                     wide: std::array::from_fn(|i| wide.get_mut(i).and_then(|w| w.as_mut()).map(|(fmt, parts)| (*fmt, take(parts, b)))),
                     extra: std::array::from_fn(|i| extra.get_mut(i).and_then(|w| w.as_mut()).map(|parts| take(parts, b))),
                     samples: 0,
+                    derivs: Derivs::default(),
                 });
             }
             let ctx: &Context = self;
             let run = |band: &mut Band, fmem: &mut [u32]| {
+                #[cfg(test)]
+                if parallel {
+                    let mut seen = PARALLEL_THREADS.lock().unwrap();
+                    let id = std::thread::current().id();
+                    if !seen.contains(&id) {
+                        seen.push(id);
+                    }
+                }
                 for t in triangles {
                     if t.bounds[1] < band.rows.1 && t.bounds[3] > band.rows.0 {
                         ctx.rasterize_band(t, e, fmem, band, parallel);
@@ -451,17 +577,13 @@ impl Context {
             } else {
                 let queue = std::sync::Mutex::new(bands.into_iter());
                 let total = std::sync::atomic::AtomicU64::new(0);
-                std::thread::scope(|s| {
-                    for _ in 0..threads {
-                        s.spawn(|| {
-                            let mut local = fmem.to_vec();
-                            loop {
-                                let next = queue.lock().unwrap().next();
-                                let Some(mut band) = next else { break };
-                                run(&mut band, &mut local);
-                                total.fetch_add(band.samples, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        });
+                crate::pool::run_parallel(threads, &|| {
+                    let mut local = fmem.to_vec();
+                    loop {
+                        let next = queue.lock().unwrap().next();
+                        let Some(mut band) = next else { break };
+                        run(&mut band, &mut local);
+                        total.fetch_add(band.samples, std::sync::atomic::Ordering::Relaxed);
                     }
                 });
                 total.into_inner()
@@ -481,7 +603,9 @@ impl Context {
     /// row above the band is shaded first without output, so derivatives at
     /// the band's first row have their neighbours.
     fn rasterize_band(&self, t: &Triangle, e: &Executable, fmem: &mut [u32], band: &mut Band, warm: bool) {
-        let derivs = std::cell::RefCell::new(Derivs::default());
+        let mut scratch = std::mem::take(&mut band.derivs);
+        scratch.clear();
+        let derivs = std::cell::RefCell::new(scratch);
         let v = &t.vertices;
         // Polygon offset: factor × max depth slope + units × the smallest resolvable step.
         let offset = if self.polygon_offset {
@@ -608,6 +732,7 @@ impl Context {
                 }
             }
         }
+        band.derivs = derivs.into_inner();
     }
     /// Blends normalized fragment output `cells` into four RGBA8 bytes under the color mask.
     fn blend_bytes(&self, cells: [u32; 4], dst: &mut [u8], opaque: bool) {
@@ -631,7 +756,7 @@ const BAND_ROWS: usize = 16;
 /// Estimated shading work (samples × fragment code size) above which a draw
 /// runs on several threads.
 const PARALLEL_WORK: usize = 4 * 1024 * 1024;
-const MAX_THREADS: usize = 8;
+pub(crate) const MAX_THREADS: usize = 8;
 
 /// The framebuffer images of one band of rows during a triangle pass.
 struct Band<'a> {
@@ -645,6 +770,9 @@ struct Band<'a> {
     wide: [Option<(format::Format, &'a mut [[u32; 4]])>; framebuffer::MAX_COLOR_ATTACHMENTS],
     extra: [Option<&'a mut [u8]>; 3],
     samples: u64,
+    /// Derivative history; kept across the triangles of the band so its tables keep their
+    /// capacity (they are cleared for every triangle).
+    derivs: Derivs,
 }
 impl Band<'_> {
     fn stencil_apply(&mut self, ctx: &Context, at: usize, front: bool, depth: Option<bool>) -> bool {
@@ -792,7 +920,7 @@ impl Context {
         for &(binding, start, cells) in &streams {
             let (id, offset, _) = f.buffers[binding];
             let mut at = offset + f.written[binding];
-            let bytes = &mut self.buffers.get_mut(&id).unwrap().bytes;
+            let bytes = &mut Arc::make_mut(self.buffers.get_mut(&id).unwrap()).bytes;
             for v in &sequence {
                 for c in &v[start..start + cells] {
                     bytes[at..at + 4].copy_from_slice(&c.to_le_bytes());
@@ -1019,6 +1147,14 @@ pub(super) struct Derivs {
     est: SiteMap<u32, ([f32; 4], [f32; 4])>,
 }
 
+impl Derivs {
+    fn clear(&mut self) {
+        self.last.clear();
+        self.rows.clear();
+        self.est.clear();
+    }
+}
+
 /// Texture access for shader execution.
 pub(super) struct TexAccess<'a>(pub(super) &'a Context, pub(super) Option<&'a std::cell::RefCell<Derivs>>);
 impl glsl::Textures for TexAccess<'_> {
@@ -1051,5 +1187,360 @@ impl glsl::Textures for TexAccess<'_> {
         d.rows.insert((site, x), (y, v));
         d.est.insert(site, (dx, dy));
         (dx, dy)
+    }
+}
+
+/// Threads that shaded a band of a parallel draw (test builds only).
+#[cfg(test)]
+static PARALLEL_THREADS: std::sync::Mutex<Vec<std::thread::ThreadId>> = std::sync::Mutex::new(Vec::new());
+
+/// Held by tests that look at which threads the pool uses.
+#[cfg(test)]
+pub(crate) fn pool_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use crate::gl::*;
+
+    /// Both tests run parallel draws; the thread count is only meaningful alone.
+    use super::pool_test_lock;
+
+    fn heavy_context() -> Context {
+        let mut c = Context::new_webgl2(512, 512).unwrap();
+        let p = c.create_program();
+        let mut body = String::new();
+        for i in 0..40 {
+            body.push_str(&format!("x = sin(x * {}.5 + uv.x) * 0.5 + 0.5;", i + 1));
+        }
+        let fs = format!("#version 300 es\nprecision highp float;in vec2 uv;out vec4 o;void main(){{float x = uv.y;{body}o=vec4(x,uv,1.0);}}");
+        for (kind, src) in [
+            (VERTEX_SHADER, "#version 300 es\nlayout(location=0) in vec2 a;out vec2 uv;void main(){uv=a*0.5+0.5;gl_Position=vec4(a,0.0,1.0);}".to_string()),
+            (FRAGMENT_SHADER, fs),
+        ] {
+            let s = c.create_shader(kind).unwrap();
+            c.shader_source(s, &src).unwrap();
+            c.compile_shader(s).unwrap();
+            assert!(c.shader_compile_status(s).unwrap(), "{}", c.shader_info_log(s).unwrap());
+            c.attach_shader(p, s).unwrap();
+        }
+        c.link_program(p).unwrap();
+        c.use_program(p).unwrap();
+        let b = c.create_buffer();
+        c.bind_buffer(ARRAY_BUFFER, b).unwrap();
+        let v: Vec<u8> = [-1f32, -1., 1., -1., -1., 1., 1., -1., 1., 1., -1., 1.].iter().flat_map(|x| x.to_le_bytes()).collect();
+        c.buffer_data(ARRAY_BUFFER, &v).unwrap();
+        c.vertex_attrib_pointer(0, 2, FLOAT, false, 0, 0).unwrap();
+        c.enable_vertex_attrib_array(0, true).unwrap();
+        c
+    }
+
+    #[test]
+    fn parallel_draws_reuse_a_fixed_set_of_threads() {
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            return;
+        }
+        let _one = pool_test_lock();
+        PARALLEL_THREADS.lock().unwrap().clear();
+        let mut c = heavy_context();
+        for _ in 0..12 {
+            c.draw_arrays(TRIANGLES, 0, 6).unwrap();
+        }
+        let used = PARALLEL_THREADS.lock().unwrap().len();
+        assert!(used > 1, "the draw never ran in parallel");
+        // (Draws of other tests may have been running, on other workers.)
+        assert!(used <= 32, "12 parallel draws ran on {used} different threads");
+        assert!(!PARALLEL_THREADS.lock().unwrap().contains(&std::thread::current().id()), "the drawing thread shaded a band");
+    }
+
+    #[test]
+    fn parallel_result_matches_the_serial_pass() {
+        let _one = pool_test_lock();
+        let mut c = heavy_context();
+        c.draw_arrays(TRIANGLES, 0, 6).unwrap();
+        let parallel = c.read_pixels(0, 0, 512, 512).unwrap();
+        // A 16-row viewport scissor draws the same pixels as a serial pass.
+        let mut d = heavy_context();
+        d.enable_scissor(true);
+        let mut serial = Vec::new();
+        for y in 0..32 {
+            d.scissor(0, y * 16, 512, 16).unwrap();
+            d.draw_arrays(TRIANGLES, 0, 6).unwrap();
+        }
+        serial.extend(d.read_pixels(0, 0, 512, 512).unwrap());
+        assert!(parallel == serial, "parallel and serial passes differ");
+    }
+}
+
+#[cfg(test)]
+mod derivative_tables_tests {
+    use super::*;
+    use crate::gl::*;
+
+    /// A grid of `n` x `n` quads over the viewport, shaded with implicit-derivative texture reads.
+    fn grid_context(n: usize) -> Context {
+        let mut c = Context::new_webgl2(64, 64).unwrap();
+        let p = c.create_program();
+        for (kind, src) in [
+            (VERTEX_SHADER, "#version 300 es\nlayout(location=0) in vec2 a;out vec2 uv;void main(){uv=a*0.5+0.5;gl_Position=vec4(a,0.0,1.0);}"),
+            (FRAGMENT_SHADER, "#version 300 es\nprecision mediump float;uniform sampler2D t;in vec2 uv;out vec4 o;void main(){o=texture(t,uv)+vec4(fwidth(uv.x));}"),
+        ] {
+            let s = c.create_shader(kind).unwrap();
+            c.shader_source(s, src).unwrap();
+            c.compile_shader(s).unwrap();
+            c.attach_shader(p, s).unwrap();
+        }
+        c.link_program(p).unwrap();
+        c.use_program(p).unwrap();
+        let t = c.create_texture();
+        c.bind_texture(TEXTURE_2D, t).unwrap();
+        c.tex_image_2d(TEXTURE_2D, 0, RGBA, 4, 4, 0, RGBA, UNSIGNED_BYTE, Some(&[120u8; 64])).unwrap();
+        c.generate_mipmap(TEXTURE_2D).unwrap();
+        let mut v = Vec::new();
+        for j in 0..n {
+            for i in 0..n {
+                let (x0, y0) = (-1.0 + 2.0 * i as f32 / n as f32, -1.0 + 2.0 * j as f32 / n as f32);
+                let (x1, y1) = (x0 + 2.0 / n as f32, y0 + 2.0 / n as f32);
+                v.extend([x0, y0, x1, y0, x0, y1, x1, y0, x1, y1, x0, y1]);
+            }
+        }
+        let b = c.create_buffer();
+        c.bind_buffer(ARRAY_BUFFER, b).unwrap();
+        c.buffer_data(ARRAY_BUFFER, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        c.vertex_attrib_pointer(0, 2, FLOAT, false, 0, 0).unwrap();
+        c.enable_vertex_attrib_array(0, true).unwrap();
+        c
+    }
+
+    fn allocations_of_a_draw(n: usize) -> usize {
+        let mut c = grid_context(n);
+        c.draw_arrays(TRIANGLES, 0, (n * n * 6) as u32).unwrap();
+        let before = crate::alloc_count::count();
+        c.draw_arrays(TRIANGLES, 0, (n * n * 6) as u32).unwrap();
+        crate::alloc_count::count() - before
+    }
+
+    #[test]
+    fn shading_fragments_does_not_allocate_per_fragment() {
+        // 8 triangles cover 64 x 64 = 4096 fragments; the heap work of a draw is per triangle
+        // and per band, not per fragment (it was about one allocation per texture lookup).
+        let n = allocations_of_a_draw(2);
+        assert!(n < 1000, "a draw of 4096 fragments made {n} heap allocations");
+    }
+}
+
+#[cfg(test)]
+mod vertex_stage_tests {
+    use super::*;
+    use crate::gl::*;
+
+    use super::pool_test_lock;
+
+    const VS: &str = "#version 300 es
+layout(location=0) in vec2 a;uniform sampler2D t;out vec3 c;flat out int id;
+float wave(float x){float s=0.0;for(int i=0;i<6;i++){if(i>2){s+=sin(x*float(i));}else{s-=cos(x);}}return s;}
+void main(){c=texelFetch(t,ivec2(gl_VertexID&3,gl_InstanceID&3),0).rgb+vec3(wave(a.x)*0.05);id=gl_VertexID;
+gl_PointSize=3.0;gl_Position=vec4(a+vec2(float(gl_InstanceID)*0.07,wave(a.y)*0.01),0.0,1.0);}";
+    const FS: &str = "#version 300 es
+precision highp float;in vec3 c;flat in int id;out vec4 o;void main(){o=vec4(c.xy,float(id&255)/255.0,1.0);}";
+
+    /// Vertices of a grid of `n` x `n` points and the indices of its quads.
+    fn grid(n: u32) -> (Vec<f32>, Vec<u32>) {
+        let at = |i: u32| -0.9 + 1.6 * i as f32 / (n - 1) as f32;
+        // (Jittered, so that consecutive vertices of a plain array make triangles.)
+        let v = (0..n * n).flat_map(|i| [at(i % n), at(i / n) + 0.05 * (i % 3) as f32 * (i % 3) as f32]).collect();
+        let mut ix = Vec::new();
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                let i = y * n + x;
+                ix.extend([i, i + 1, i + n, i + 1, i + n + 1, i + n]);
+            }
+            ix.push(u32::MAX);
+        }
+        (v, ix)
+    }
+
+    fn context(vs: &str, v: &[f32], ix: &[u32]) -> (Context, u32) {
+        let mut c = Context::new_webgl2(64, 64).unwrap();
+        let p = c.create_program();
+        for (kind, src) in [(VERTEX_SHADER, vs), (FRAGMENT_SHADER, FS)] {
+            let s = c.create_shader(kind).unwrap();
+            c.shader_source(s, src).unwrap();
+            c.compile_shader(s).unwrap();
+            assert!(c.shader_compile_status(s).unwrap(), "{}", c.shader_info_log(s).unwrap());
+            c.attach_shader(p, s).unwrap();
+        }
+        c.transform_feedback_varyings(p, vec!["c".into(), "id".into()], 0x8C8C).unwrap();
+        c.link_program(p).unwrap();
+        assert!(c.program_link_status(p).unwrap(), "{}", c.program_info_log(p).unwrap());
+        c.use_program(p).unwrap();
+        let t = c.create_texture();
+        c.bind_texture(TEXTURE_2D, t).unwrap();
+        let texels: Vec<u8> = (0..64).map(|i| (i * 4) as u8).collect();
+        c.tex_image_2d(TEXTURE_2D, 0, RGBA, 4, 4, 0, RGBA, UNSIGNED_BYTE, Some(&texels)).unwrap();
+        c.tex_parameter_i(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST as i32).unwrap();
+        let b = c.create_buffer();
+        c.bind_buffer(ARRAY_BUFFER, b).unwrap();
+        c.buffer_data(ARRAY_BUFFER, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        c.vertex_attrib_pointer(0, 2, FLOAT, false, 0, 0).unwrap();
+        c.enable_vertex_attrib_array(0, true).unwrap();
+        let e = c.create_buffer();
+        c.bind_buffer(ELEMENT_ARRAY_BUFFER, e).unwrap();
+        c.buffer_data(ELEMENT_ARRAY_BUFFER, &ix.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        (c, p)
+    }
+
+    /// The picture and the captured bytes of one draw.
+    fn draw(c: &mut Context, mode: u32, elements: Option<u32>, count: u32, instances: u32) -> (Vec<u8>, Vec<u8>) {
+        const CAPTURE: u32 = 0x8C8E;
+        const BYTES: usize = 1 << 22;
+        let out = c.create_buffer();
+        c.bind_buffer(CAPTURE, out).unwrap();
+        c.buffer_data(CAPTURE, &vec![0; BYTES]).unwrap();
+        c.bind_buffer_range(CAPTURE, 0, out, 0, BYTES as i64).unwrap();
+        c.clear(COLOR_BUFFER_BIT).unwrap();
+        let primitive = match mode {
+            POINTS => POINTS,
+            LINES | LINE_STRIP | LINE_LOOP => LINES,
+            _ => TRIANGLES,
+        };
+        c.begin_transform_feedback(primitive).unwrap();
+        match elements {
+            Some(n) => c.draw_elements_instanced(mode, n, UNSIGNED_INT, 0, instances),
+            None => c.draw_arrays_instanced(mode, 0, count, instances),
+        }
+        .unwrap_or_else(|e| panic!("mode {mode} {elements:?} {count} x{instances}: {e:?}"));
+        c.end_transform_feedback().unwrap();
+        let captured = c.get_buffer_sub_data(CAPTURE, 0, BYTES).unwrap();
+        (c.read_pixels(0, 0, 64, 64).unwrap(), captured)
+    }
+
+    #[test]
+    fn repeated_indices_are_shaded_once_per_instance() {
+        let (v, ix) = grid(5);
+        let (mut c, _) = context(VS, &v, &ix);
+        let before = c.vertex_runs;
+        c.draw_elements_instanced(TRIANGLES, 24, UNSIGNED_INT, 0, 3).unwrap();
+        // Four quads of one row: ten corners, not twenty-four.
+        assert_eq!(c.vertex_runs - before, 10 * 3);
+    }
+
+    /// Each vertex shaded once, by the pool and not by the drawing thread,
+    /// and every byte as the serial stage makes it.
+    #[test]
+    fn split_vertex_shading_gives_the_serial_result() {
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            return;
+        }
+        let _one = pool_test_lock();
+        let (v, ix) = grid(96);
+        let (all, row) = (ix.len() as u32, 95 * 6);
+        let (mut c, _) = context(VS, &v, &ix);
+        for mode in [POINTS, LINES, LINE_STRIP, LINE_LOOP, TRIANGLES, TRIANGLE_STRIP, TRIANGLE_FAN] {
+            for (elements, count, instances) in [(Some(all), 0, 1), (None, 96 * 96, 1), (None, 240, 300), (Some(row), 0, 100)] {
+                c.serial_vertices = true;
+                let serial = draw(&mut c, mode, elements, count, instances);
+                c.serial_vertices = false;
+                VERTEX_THREADS.lock().unwrap().clear();
+                let split = draw(&mut c, mode, elements, count, instances);
+                let case = format!("mode {mode} elements {elements:?} count {count} x{instances}");
+                assert!(serial.0 == split.0, "picture differs: {case}");
+                assert!(serial.1 == split.1, "capture differs: {case}");
+                assert!(serial.0.iter().any(|b| *b != 0) && serial.1.iter().any(|b| *b != 0), "nothing drawn: {case}");
+                let threads = VERTEX_THREADS.lock().unwrap();
+                assert!(!threads.is_empty(), "not split: {case}");
+                assert!(!threads.contains(&std::thread::current().id()), "the drawing thread shaded: {case}");
+            }
+        }
+    }
+
+    /// (The clock of the test: each look at it is one millisecond later on
+    /// its thread, so that each worker of a draw spends one.)
+    #[test]
+    fn the_time_of_the_workers_counts_for_vertices_and_not_for_pixels() {
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            return;
+        }
+        rabbithole_tls::thread_local! {
+            static LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        crate::set_cpu_clock(|| Some(std::time::Duration::from_millis(LOOKS.with(|n| n.replace(n.get() + 1)))));
+        let _one = pool_test_lock();
+        let (v, ix) = grid(96);
+        let (mut c, _) = context(VS, &v, &ix);
+        let ms = || crate::vertex_time().as_millis();
+        let start = ms();
+        VERTEX_THREADS.lock().unwrap().clear();
+        draw(&mut c, POINTS, None, 96 * 96, 1);
+        let workers = VERTEX_THREADS.lock().unwrap().len() as u128;
+        assert!(workers > 0, "not split");
+        assert_eq!(ms() - start, workers, "one millisecond for each worker that shaded vertices");
+        // A draw of few vertices and many pixels on several threads.
+        let waited = crate::waited();
+        crate::pool::run_parallel(4, &|| std::thread::yield_now());
+        assert!(crate::waited() > waited);
+        assert_eq!(ms() - start, workers, "pixels do not count");
+    }
+
+    #[test]
+    fn a_deferred_draw_replays_to_the_same_picture() {
+        let _one = pool_test_lock();
+        let (v, ix) = grid(48);
+        let mut pictures = Vec::new();
+        for (serial, defer) in [(true, false), (false, true)] {
+            let (mut c, _) = context(VS, &v, &ix);
+            c.serial_vertices = serial;
+            c.set_defer_draws(defer);
+            c.clear(COLOR_BUFFER_BIT).unwrap();
+            c.draw_elements_instanced(TRIANGLES, ix.len() as u32, UNSIGNED_INT, 0, 2).unwrap();
+            assert_eq!(c.deferred_commands() > 0, defer);
+            c.flush_deferred();
+            pictures.push(c.read_pixels(0, 0, 64, 64).unwrap());
+        }
+        assert!(pictures[0] == pictures[1]);
+    }
+
+    #[test]
+    fn an_aborted_vertex_on_a_worker_leaves_the_picture_alone() {
+        let _one = pool_test_lock();
+        let (v, ix) = grid(192);
+        let vs = "#version 300 es
+layout(location=0) in vec2 a;out vec3 c;flat out int id;
+void main(){c=vec3(1.0);id=0;int n=0;while(gl_VertexID==30000){n++;}gl_Position=vec4(a,float(n),1.0);gl_PointSize=3.0;}";
+        let (mut c, _) = context(vs, &v, &ix);
+        let before = c.read_pixels(0, 0, 64, 64).unwrap();
+        VERTEX_THREADS.lock().unwrap().clear();
+        assert!(c.draw_arrays(POINTS, 0, 192 * 192).is_err());
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) > 1 {
+            assert!(!VERTEX_THREADS.lock().unwrap().is_empty(), "not split");
+        }
+        assert!(c.read_pixels(0, 0, 64, 64).unwrap() == before);
+        c.draw_arrays(POINTS, 0, 20000).unwrap();
+        assert!(c.read_pixels(0, 0, 64, 64).unwrap() != before);
+    }
+
+    #[test]
+    fn only_shaders_that_carry_nothing_between_vertices_are_reordered() {
+        let independent = |body: &str| {
+            let vs = format!("#version 300 es\nlayout(location=0) in vec2 a;uniform vec4 u[8];uniform int k;out vec3 c;flat out int id;\n{body}");
+            let (c, p) = context(&vs, &[0.0; 6], &[0]);
+            c.programs[&p].executable.as_ref().unwrap().independent_vertices
+        };
+        let done = "id=0;gl_Position=vec4(a,0.0,1.0);";
+        assert!(independent(&format!("void main(){{c=vec3(1.0);{done}}}")));
+        assert!(independent(&format!("void main(){{vec3 t;if(a.x>0.0){{t=vec3(1.0);}}else{{t=u[k].xyz;}}c=t;{done}}}")));
+        assert!(independent(&format!("float f(float x){{if(x>0.0){{return x;}}return -x;}}void main(){{c=vec3(f(a.x),f(a.y),f(1.0));{done}}}")));
+        assert!(independent(&format!("struct S{{vec2 p;float w;}};void g(out S s){{s.p=a;s.w=2.0;}}void main(){{S s;g(s);c=vec3(s.p,s.w);for(int i=0;i<k;i++){{c+=u[i].xyz;}}{done}}}")));
+        assert!(independent(&format!("void main(){{switch(k){{case 0:c=vec3(0.0);break;default:c=vec3(1.0);}}{done}}}")));
+        // A global counted up, a variable and an output written on one path only.
+        assert!(!independent(&format!("float n;void main(){{n+=1.0;c=vec3(n);{done}}}")));
+        assert!(!independent(&format!("void main(){{vec3 t;if(a.x>0.0){{t=vec3(1.0);}}c=t;{done}}}")));
+        assert!(!independent(&format!("void main(){{if(a.x>0.0){{c=vec3(1.0);}}{done}}}")));
+        assert!(!independent(&format!("void main(){{if(a.x>0.0){{c.z=1.0;}}c.xy=a;{done}}}")));
+        assert!(!independent(&format!("float n;void f(){{n=n+a.x;}}void main(){{f();c=vec3(n);{done}}}")));
+        assert!(!independent(&format!("void main(){{float t[4];t[k]=a.x;c=vec3(t[0]);{done}}}")));
     }
 }

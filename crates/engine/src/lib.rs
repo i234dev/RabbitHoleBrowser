@@ -4108,7 +4108,8 @@ impl Engine {
             let full = Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32);
             canvas.fill_rect(full, page.background);
         }
-        let list = self.display_list_to_paint(page);
+        let area = Rect::new(scroll_x, scroll_y, canvas.width as f32 / scale, canvas.height as f32 / scale);
+        let list = self.display_list_to_paint(page, Some(area));
         if (scale - 1.0).abs() > 1e-3 {
             canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
             rabbithole_layout::paint(&list, canvas, &page.fonts, scroll_x, scroll_y);

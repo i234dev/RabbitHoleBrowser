@@ -61,7 +61,7 @@ impl Default for Unpack {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Texture {
     /// TEXTURE_2D, TEXTURE_CUBE_MAP, TEXTURE_3D or TEXTURE_2D_ARRAY; 0 until first bound.
     pub(super) target: u32,
@@ -189,6 +189,8 @@ impl Texture {
     }
     /// Texture completeness (GLES 3.0 §3.8.13) for the given context version.
     fn complete(&self, p: &Params, webgl1: bool) -> bool {
+        #[cfg(test)]
+        COMPLETE_CALLS.with(|c| c.set(c.get() + 1));
         let base = self.base_level;
         let Some(b) = self.level(0, base) else { return false };
         if b.w == 0 || b.h == 0 || b.d == 0 {
@@ -291,7 +293,7 @@ impl Context {
         }
         let id = self.id();
         if id != 0 {
-            self.textures.insert(id, Texture::default());
+            self.textures.insert(id, Arc::default());
         }
         id
     }
@@ -315,13 +317,18 @@ impl Context {
             if t.target != 0 && t.target != target {
                 return Err(Error::InvalidOperation);
             }
-            if t.target == 0 {
-                t.target = target;
-                if target == gl::TEXTURE_CUBE_MAP {
-                    t.faces = vec![Vec::new(); 6];
+            // (Binding what is bound already changes nothing: no copy of a
+            // texture a recorded draw holds.)
+            if t.target == 0 || !t.bound {
+                let t = Arc::make_mut(t);
+                if t.target == 0 {
+                    t.target = target;
+                    if target == gl::TEXTURE_CUBE_MAP {
+                        t.faces = vec![Vec::new(); 6];
+                    }
                 }
+                t.bound = true;
             }
-            t.bound = true;
         }
         let unit = self.active_texture_unit;
         if slot == 0 {
@@ -336,6 +343,33 @@ impl Context {
             self.bound_textures.get(unit).copied().unwrap_or(0)
         } else {
             self.bound_other.get(unit).map_or(0, |b| b[slot - 1])
+        }
+    }
+    /// Evaluates the completeness of the sampled texture of every active sampler once,
+    /// before a draw; shading then reads the result instead of re-checking every level
+    /// for every sample.
+    pub(super) fn prime_completeness(&mut self, e: &Executable, memory: &Memory) {
+        let mut cache = std::mem::take(&mut self.complete_cache);
+        cache.clear();
+        for (unit, ty) in e.samplers(memory) {
+            let slot = sampler_slot(&ty);
+            if cache.iter().any(|&(u, s, _)| u == unit && s == slot) {
+                continue;
+            }
+            let id = self.unit_texture(unit as usize, slot);
+            if let Some(t) = self.textures.get(&id) {
+                let ok = t.complete(&self.unit_params(unit, t), !self.webgl2());
+                cache.push((unit, slot, ok));
+            }
+        }
+        self.complete_cache = cache;
+    }
+    /// Completeness of `t` as sampled on `unit`: the value computed for the current draw
+    /// when there is one.
+    fn texture_complete(&self, unit: u32, slot: usize, t: &Texture, p: &Params) -> bool {
+        match self.complete_cache.iter().find(|&&(u, s, _)| u == unit && s == slot) {
+            Some(&(_, _, ok)) => ok,
+            None => t.complete(p, !self.webgl2()),
         }
     }
     /// Sampling parameters on `unit`: the bound sampler object's, else the texture's.
@@ -437,7 +471,7 @@ impl Context {
     }
 
     fn store_level(&mut self, id: u32, face: usize, level: u32, l: Level) -> Result<()> {
-        let t = self.textures.get_mut(&id).unwrap();
+        let t = Arc::make_mut(self.textures.get_mut(&id).unwrap());
         let old = t.bytes();
         if t.faces.len() <= face {
             t.faces.resize(face + 1, Vec::new());
@@ -574,7 +608,7 @@ impl Context {
     }
 
     fn write_region(&mut self, id: u32, face: usize, level: u32, at: [i32; 3], size: [u32; 3], texels: &[[u32; 4]]) {
-        let t = self.textures.get_mut(&id).unwrap();
+        let t = Arc::make_mut(self.textures.get_mut(&id).unwrap());
         let Some(Some(l)) = t.faces.get_mut(face).and_then(|f| f.get_mut(level as usize)) else { return };
         for z in 0..size[2] as usize {
             for y in 0..size[1] as usize {
@@ -624,7 +658,7 @@ impl Context {
                 d = (d / 2).max(1);
             }
         }
-        self.textures.get_mut(&id).unwrap().immutable_levels = levels as u32;
+        Arc::make_mut(self.textures.get_mut(&id).unwrap()).immutable_levels = levels as u32;
         Ok(())
     }
 
@@ -640,6 +674,9 @@ impl Context {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn copy_tex_image_2d(&mut self, target: u32, level: i32, internal: u32, x: i32, y: i32, w: i32, h: i32, border: i32) -> Result<()> {
+        if self.read_framebuffer == 0 {
+            self.flush_deferred();
+        }
         self.read_buffer()?;
         if level < 0 || w < 0 || h < 0 || border != 0 {
             return Err(Error::InvalidValue);
@@ -698,6 +735,9 @@ impl Context {
 
     #[allow(clippy::too_many_arguments)]
     pub fn copy_tex_sub_image(&mut self, target: u32, level: i32, xoff: i32, yoff: i32, zoff: i32, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
+        if self.read_framebuffer == 0 {
+            self.flush_deferred();
+        }
         self.read_buffer()?;
         let (id, face, l) = self.sub_target(target, level, xoff, yoff, zoff, w, h, 1)?;
         if self.read_buffer_kind() != framebuffer::BufferKind::Normalized {
@@ -854,7 +894,7 @@ impl Context {
         let webgl2 = self.webgl2();
         let anisotropic = self.has_ext("EXT_texture_filter_anisotropic");
         let (id, _) = self.bound_texture(target)?;
-        let t = self.textures.get_mut(&id).unwrap();
+        let t = Arc::make_mut(self.textures.get_mut(&id).unwrap());
         let value = ivalue as u32;
         let wrap = |v: u32| matches!(v, gl::CLAMP_TO_EDGE | gl::REPEAT | gl::MIRRORED_REPEAT);
         match pname {
@@ -963,7 +1003,7 @@ impl Context {
         if t.deleted {
             return Ok(());
         }
-        t.deleted = true;
+        Arc::make_mut(t).deleted = true;
         for bound in self.bound_textures.iter_mut().chain(self.bound_other.iter_mut().flatten()) {
             if *bound == id {
                 *bound = 0;
@@ -977,9 +1017,9 @@ impl Context {
         let v: Vec<f64> = values.iter().map(|x| *x as f64).collect();
         self.uniform_values(location, 1, gl::INT, &v)
     }
-    pub(super) fn validate_samplers(&self, e: &Executable) -> Result<()> {
+    pub(super) fn validate_samplers(&self, e: &Executable, memory: &Memory) -> Result<()> {
         // A texture that is both sampled and the draw target is a feedback loop.
-        for (unit, ty) in e.samplers() {
+        for (unit, ty) in e.samplers(memory) {
             let slot = sampler_slot(&ty);
             let id = self.unit_texture(unit as usize, slot);
             if id != 0 && self.draw_textures().contains(&id) {
@@ -1002,7 +1042,7 @@ impl Context {
     pub(super) fn fetch(&self, unit: u32, dim: SamplerDim, p: [i32; 3], lod: i32) -> [u32; 4] {
         let id = self.unit_texture(unit as usize, dim_slot(dim));
         let Some(t) = self.textures.get(&id) else { return [0; 4] };
-        if !t.complete(&self.unit_params(unit, t), !self.webgl2()) {
+        if !self.texture_complete(unit, dim_slot(dim), t, &self.unit_params(unit, t)) {
             return [0; 4];
         }
         let level = t.base_level as i32 + lod;
@@ -1020,7 +1060,7 @@ impl Context {
         let id = self.unit_texture(unit as usize, dim_slot(dim));
         let Some(t) = self.textures.get(&id) else { return black };
         let p = self.unit_params(unit, t);
-        if !t.complete(&p, !self.webgl2()) {
+        if !self.texture_complete(unit, dim_slot(dim), t, &p) {
             return match t.level(0, t.base_level).map(|l| l.fmt.kind) {
                 Some(Kind::Int | Kind::Uint) => [0, 0, 0, 1],
                 _ => black,
@@ -1090,7 +1130,7 @@ impl Context {
     /// Rebuilds the texels of a texture that was rendered into.
     pub(super) fn pull_texture_surface(&mut self, id: u32) {
         if let Some(t) = self.textures.get_mut(&id) {
-            t.pull_surface();
+            Arc::make_mut(t).pull_surface();
         }
     }
 }
@@ -1281,5 +1321,48 @@ impl Context {
             0x84FE if self.has_ext("EXT_texture_filter_anisotropic") => p.anisotropy as f64,
             _ => return Err(Error::InvalidEnum),
         })
+    }
+}
+
+#[cfg(test)]
+rabbithole_tls::thread_local! {
+    pub(crate) static COMPLETE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod completeness_tests {
+    use super::*;
+    use crate::gl::*;
+
+    #[test]
+    fn completeness_is_evaluated_once_per_draw_not_per_sample() {
+        let mut c = Context::new_webgl2(32, 32).unwrap();
+        let p = c.create_program();
+        for (kind, src) in [
+            (VERTEX_SHADER, "#version 300 es\nlayout(location=0) in vec2 a;out vec2 uv;void main(){uv=a*0.5+0.5;gl_Position=vec4(a,0.0,1.0);}"),
+            (FRAGMENT_SHADER, "#version 300 es\nprecision mediump float;uniform sampler2D t;in vec2 uv;out vec4 o;void main(){o=texture(t,uv);}"),
+        ] {
+            let s = c.create_shader(kind).unwrap();
+            c.shader_source(s, src).unwrap();
+            c.compile_shader(s).unwrap();
+            c.attach_shader(p, s).unwrap();
+        }
+        c.link_program(p).unwrap();
+        c.use_program(p).unwrap();
+        let t = c.create_texture();
+        c.bind_texture(TEXTURE_2D, t).unwrap();
+        c.tex_image_2d(TEXTURE_2D, 0, RGBA, 4, 4, 0, RGBA, UNSIGNED_BYTE, Some(&[200u8; 64])).unwrap();
+        c.generate_mipmap(TEXTURE_2D).unwrap();
+        let b = c.create_buffer();
+        c.bind_buffer(ARRAY_BUFFER, b).unwrap();
+        let v: Vec<u8> = [-1f32, -1., 1., -1., -1., 1., 1., -1., 1., 1., -1., 1.].iter().flat_map(|x| x.to_le_bytes()).collect();
+        c.buffer_data(ARRAY_BUFFER, &v).unwrap();
+        c.vertex_attrib_pointer(0, 2, FLOAT, false, 0, 0).unwrap();
+        c.enable_vertex_attrib_array(0, true).unwrap();
+        COMPLETE_CALLS.with(|n| n.set(0));
+        c.draw_arrays(TRIANGLES, 0, 6).unwrap();
+        let calls = COMPLETE_CALLS.with(|n| n.get());
+        assert_eq!(c.read_pixels(5, 5, 1, 1).unwrap(), [200, 200, 200, 200]);
+        assert!(calls <= 1, "completeness was evaluated {calls} times for one draw of 1024 samples");
     }
 }

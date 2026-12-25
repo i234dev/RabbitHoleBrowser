@@ -101,14 +101,14 @@ pub fn canvas_hard_mark() -> u64 {
 /// and so a collection asked for, on this thread.
 #[doc(hidden)]
 pub fn take_canvas_growth_requests() -> u64 {
-    store(|st| std::mem::take(&mut st.requests))
+    store_unsynced(|st| std::mem::take(&mut st.requests))
 }
 
 /// Test hook: the most budgeted bytes a realm of this thread has held since
 /// the last call.
 #[doc(hidden)]
 pub fn take_canvas_peak() -> u64 {
-    store(|st| std::mem::take(&mut st.peak))
+    store_unsynced(|st| std::mem::take(&mut st.peak))
 }
 
 fn budget() -> u64 {
@@ -225,7 +225,7 @@ impl Surface {
         }
     }
 
-    fn new(width: u32, height: u32) -> Surface {
+    pub(crate) fn new(width: u32, height: u32) -> Surface {
         let attr = (width, height);
         let (width, height, rgba) = match zeroed(width, height) {
             Some(rgba) => (width, height, rgba),
@@ -536,7 +536,25 @@ fn fonts() -> Rc<FontContext> {
     FALLBACK_FONTS.with(|f| f.borrow_mut().get_or_insert_with(|| Rc::new(FontContext::new())).clone())
 }
 
+/// Access to the canvas store. WebGL canvases whose drawing buffer changed since their
+/// surface was last copied are brought up to date first, so every reader sees the
+/// current image; the copy is made once however many draws came before.
 pub(crate) fn store<R>(f: impl FnOnce(&mut CanvasStore) -> R) -> R {
+    store_unsynced(|c| {
+        c.webgl.sync_dirty(&mut c.surfaces);
+        f(c)
+    })
+}
+
+/// Rasterises what WebGL deferred for surface `id`, which is about to be read.
+fn materialize(id: u32, page_read: bool) {
+    store_unsynced(|c| c.webgl.materialize(id, &mut c.surfaces, page_read));
+}
+
+/// Access to the canvas store without copying pending WebGL drawing into the surfaces.
+/// For the WebGL bridge itself, which is the writer, and for accounts that look at no
+/// pixels: an operation on one canvas must not copy the buffers of all the others.
+pub(crate) fn store_unsynced<R>(f: impl FnOnce(&mut CanvasStore) -> R) -> R {
     CANVASES.with(|st| {
         let mut st = st.borrow_mut();
         st.reap();
@@ -576,7 +594,7 @@ pub(crate) fn document_gone(realm: &mut Realm, owner: u64, nodes: &[ObjectId], a
 
 /// Free the surfaces whose canvases have been collected.
 pub(crate) fn reap() {
-    store(|_| ());
+    store_unsynced(|_| ());
 }
 
 rabbithole_tls::thread_local! {
@@ -1210,6 +1228,7 @@ fn draw(s: &mut Surface, op: Op) {
 
 fn with_surface<R>(realm: &mut Realm, id: &Value, f: impl FnOnce(&mut Realm, &mut Surface) -> JsResult<R>) -> JsResult<R> {
     let id = sources::surface_id(realm, id)?;
+    materialize(id, true);
     let surface = store(|st| st.surfaces.remove(&id));
     let Some(mut s) = surface else { return Err(realm.throw_type_error("canvas surface is gone")) };
     let r = f(realm, &mut s);
@@ -1598,6 +1617,7 @@ fn canvas_fill_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
 /// The pixels of surface `id` with its recorded drawing done: (width,
 /// height, straight RGBA), or None (no such surface, or empty).
 pub(crate) fn surface_pixels(id: u32) -> Option<(u32, u32, Vec<u8>)> {
+    materialize(id, false);
     store(|st| {
         let s = st.surfaces.get_mut(&id)?;
         s.flush();

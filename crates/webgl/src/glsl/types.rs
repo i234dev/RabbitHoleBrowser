@@ -123,6 +123,7 @@ impl Type {
         }
     }
     /// Size in cells, including arrays and structure members.
+    #[inline]
     pub fn cells(&self) -> usize {
         let one = match &self.base {
             Base::Void => 0,

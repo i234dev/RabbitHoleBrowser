@@ -6,6 +6,7 @@
 
 use crate::canvas2d::{self, Surface};
 use crate::host::{arg, arg_str, object_from};
+use rabbithole_dom::NodeId;
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_webgl::Context;
 use std::collections::HashMap;
@@ -21,41 +22,174 @@ pub(crate) struct WebGlStore {
     pub(crate) contexts: HashMap<u32, DrawingContext>,
 }
 
+impl WebGlStore {
+    /// Copies the drawing buffer of every context that was drawn to since its last copy.
+    pub(crate) fn sync_dirty(&mut self, surfaces: &mut HashMap<u32, Surface>) {
+        for (id, record) in &mut self.contexts {
+            if record.dirty {
+                // A surface lent out for the duration of a canvas call stays dirty.
+                if let Some(surface) = surfaces.get_mut(id) {
+                    record.dirty = false;
+                    record.sync(surface);
+                    // The surface holds a newer picture than a deferred one.
+                    record.ctx.drop_deferred_presentation();
+                }
+            }
+        }
+    }
+
+    /// Rasterises what was deferred for context `id` into its surface, for
+    /// whoever is about to read that surface. Deferred work is left alone by
+    /// every other access to the store. `page_read`: the page asks, so this
+    /// canvas is not deferred again (it would pay for its frames twice).
+    pub(crate) fn materialize(&mut self, id: u32, surfaces: &mut HashMap<u32, Surface>, page_read: bool) {
+        let Some(record) = self.contexts.get_mut(&id) else { return };
+        if !record.has_deferred() {
+            return;
+        }
+        let Some(surface) = surfaces.get_mut(&id) else { return };
+        if record.ctx.deferred_commands() > 0 {
+            record.ctx.flush_deferred();
+            record.dirty = true;
+        }
+        if record.dirty {
+            record.dirty = false;
+            record.sync(surface);
+            record.ctx.drop_deferred_presentation();
+        } else {
+            let taken = if canvas2d::may_allocate() {
+                record.ctx.take_deferred_presentation()
+            } else {
+                record.ctx.drop_deferred_presentation();
+                blank(surface);
+                None
+            };
+            match taken {
+                Some(Ok(rgba)) => {
+                    record.copy_pixels(&rgba, surface);
+                }
+                Some(Err(_)) => blank(surface),
+                None => {}
+            }
+        }
+        record.visibility.read |= page_read;
+    }
+}
+
+/// What a surface is left with when its picture could not be allocated.
+fn blank(surface: &mut Surface) {
+    (surface.width, surface.height) = (0, 0);
+    surface.rgba = Vec::new();
+    surface.recharge();
+}
+
 pub(crate) struct DrawingContext {
     ctx: Context,
     alpha: bool,
     premultiplied: bool,
+    /// preserveDrawingBuffer: the buffer is never deferred.
+    preserve: bool,
+    /// The default framebuffer changed after the surface was last copied from it.
+    dirty: bool,
+    /// Rasterising only when someone can see it (see [`Visibility`]).
+    visibility: Visibility,
+}
+
+/// Decides whether the draws of a canvas animated by animation frames are
+/// deferred because nobody sees the canvas.
+///
+/// A draw or clear is deferred (validated and recorded, rasterised only when
+/// the canvas pixels are needed) when all of this holds: the target is the
+/// default framebuffer, `preserveDrawingBuffer` is false, the canvas drew in at
+/// least three consecutive animation frames before, the engine says the canvas
+/// is out of sight, and the page never made a read that had deferred work to
+/// wait for. Deferring is exact, so a wrong guess costs time, never pixels.
+#[derive(Default)]
+struct Visibility {
+    /// The canvas element (known after its first presentation).
+    owner: Option<NodeId>,
+    /// Animation frame (host serial) of the last draw and how many frames in
+    /// a row, before that one, had a draw.
+    last_frame: u64,
+    run: u32,
+    /// Cached answer of the engine for `checked_frame`.
+    checked_frame: u64,
+    visible: bool,
+    /// The page read the canvas: defer no more.
+    read: bool,
+}
+
+/// Frames in a row a canvas must have drawn before its draws can be deferred.
+const DEFER_AFTER_FRAMES: u32 = 3;
+
+fn deferring_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RH_WEBGL_SKIP").is_none_or(|v| v != "0"))
+}
+
+/// `unpremultiply[a * 256 + c]`: color channel `c` of a pixel with alpha `a`, divided by it
+/// and rounded to nearest, the same value the per-pixel division gives.
+fn unpremultiply_table() -> &'static [u8] {
+    static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = vec![0u8; 256 * 256];
+        for a in 1..256u32 {
+            for c in 0..256u32 {
+                t[(a * 256 + c) as usize] = ((c * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+        t
+    })
+}
+
+#[cfg(test)]
+rabbithole_tls::thread_local! {
+    /// Number of drawing-buffer copies made on this thread.
+    pub(crate) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl DrawingContext {
+    fn has_deferred(&self) -> bool {
+        self.ctx.deferred_commands() > 0 || self.ctx.has_deferred_presentation()
+    }
+
     /// False when the surface's copy of the buffer could not be allocated.
     fn sync(&self, surface: &mut Surface) -> bool {
+        self.copy_pixels(self.ctx.framebuffer_rgba(), surface)
+    }
+
+    /// Converts `rgba` (the drawing buffer's layout) into the surface.
+    fn copy_pixels(&self, rgba: &[u8], surface: &mut Surface) -> bool {
+        #[cfg(test)]
+        SYNCS.with(|n| n.set(n.get() + 1));
         let (w, h) = self.ctx.dimensions();
         surface.width = w;
         surface.height = h;
         surface.rgba.clear();
-        let pixels = self.ctx.framebuffer_rgba();
-        if !canvas2d::may_allocate() || surface.rgba.try_reserve_exact(pixels.len()).is_err() {
-            (surface.width, surface.height) = (0, 0);
-            surface.rgba = Vec::new();
-            surface.recharge();
+        if !canvas2d::may_allocate() || surface.rgba.try_reserve_exact(rgba.len()).is_err() {
+            blank(surface);
             return false;
         }
-        surface.rgba.extend_from_slice(pixels);
+        surface.rgba.extend_from_slice(rgba);
         surface.recharge();
-        for pixel in surface.rgba.chunks_exact_mut(4) {
-            if !self.alpha {
+        if !self.alpha {
+            for pixel in surface.rgba.chunks_exact_mut(4) {
                 pixel[3] = 255;
-            } else if self.premultiplied {
-                // The GL buffer is interpreted as premultiplied by the page
-                // compositor; Canvas2D's source surfaces use straight RGBA.
-                let a = pixel[3] as u32;
-                for channel in &mut pixel[..3] {
-                    *channel = if a == 0 {
-                        0
-                    } else {
-                        ((*channel as u32 * 255 + a / 2) / a).min(255) as u8
-                    };
+            }
+        } else if self.premultiplied {
+            // The GL buffer is interpreted as premultiplied by the page
+            // compositor; Canvas2D's source surfaces use straight RGBA.
+            let table = unpremultiply_table();
+            for pixel in surface.rgba.chunks_exact_mut(4) {
+                match pixel[3] {
+                    255 => {}
+                    0 => pixel[..3].fill(0),
+                    a => {
+                        let row = &table[a as usize * 256..a as usize * 256 + 256];
+                        for channel in &mut pixel[..3] {
+                            *channel = row[*channel as usize];
+                        }
+                    }
                 }
             }
         }
@@ -174,6 +308,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let version = number(realm, args, 5)? as u32;
     let depth = realm.to_boolean(&arg(args, 6));
     let stencil = realm.to_boolean(&arg(args, 7));
+    let preserve = realm.to_boolean(&arg(args, 8));
     let _room = canvas2d::make_room(realm, u64::from(w) * u64::from(h) * 4, Some(id), args);
     let before = canvas2d::charged();
     let result = match version {
@@ -197,6 +332,9 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
                 ctx,
                 alpha,
                 premultiplied,
+                preserve,
+                dirty: false,
+                visibility: Visibility::default(),
             };
             if !context.sync(store.surfaces.get_mut(&id).expect("checked canvas")) {
                 return Err(OUT_OF_MEMORY);
@@ -219,6 +357,7 @@ pub(crate) fn resize_surface(id: u32, w: u32, h: u32) -> Result<(), u32> {
             .ctx
             .resize(w.max(1), h.max(1))
             .map_err(|e| e.code())?;
+        record.dirty = false;
         if let Some(surface) = store.surfaces.get_mut(&id) {
             surface.attr = (w, h);
             record.sync(surface);
@@ -255,10 +394,12 @@ fn discard(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     let result = canvas2d::store(|store| {
         let record = store.webgl.contexts.get_mut(&id).ok_or(INVALID_OPERATION)?;
-        let (w, h) = record.ctx.dimensions();
         // Discard the GL drawing buffer after presentation. The Surface is
-        // deliberately retained: it is the image already handed to the page.
-        record.ctx.resize(w, h).map_err(|e| e.code())?;
+        // deliberately retained: it is the image already handed to the page
+        // (the store was brought up to date on entry). The buffers are cleared in
+        // place rather than reallocated. A deferred frame becomes the deferred
+        // picture.
+        record.ctx.present_drawing_buffer();
         Ok(Reply::Void)
     });
     Ok(response(realm, result))
@@ -663,11 +804,32 @@ impl Command {
         matches!(
             self,
             Self::Clear(_)
+                | Self::ClearBuffer(..)
                 | Self::BlitFramebuffer(..)
                 | Self::DrawArrays(..)
                 | Self::DrawElements(..)
                 | Self::DrawArraysInstanced(..)
                 | Self::DrawElementsInstanced(..)
+        )
+    }
+
+    /// Commands that can be deferred for a canvas nobody sees.
+    fn deferrable(&self) -> bool {
+        matches!(
+            self,
+            Self::Clear(_) | Self::DrawArrays(..) | Self::DrawElements(..) | Self::DrawArraysInstanced(..) | Self::DrawElementsInstanced(..)
+        )
+    }
+
+    /// Commands that look at the read framebuffer.
+    fn reads(&self) -> bool {
+        matches!(
+            self,
+            Self::ReadPixels(..)
+                | Self::ReadPixelsWide(..)
+                | Self::BlitFramebuffer(..)
+                | Self::CopyTexImage(..)
+                | Self::CopyTexSubImage(..)
         )
     }
 
@@ -1186,20 +1348,36 @@ fn command(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         return Ok(response(realm, Err(INVALID_OPERATION)));
     };
     let draws = command.draws();
-    let result = canvas2d::store(|store| {
+    // Decided before the canvas store is borrowed: the engine is asked.
+    let defer = command.deferrable() && may_defer(id);
+    let reads = command.reads();
+    let queries = matches!(command, Command::SamplesPassed);
+    // The surface is copied when something reads it, not after every draw.
+    let result = canvas2d::store_unsynced(|store| {
         let record = store.webgl.contexts.get_mut(&id).ok_or(INVALID_OPERATION)?;
-        let result = command.execute(record);
-        if draws
-            && result.is_ok()
+        let waiting = record.ctx.deferred_commands() > 0;
+        // Occlusion queries need the rasteriser's counts: with them, and after
+        // a read that had to wait, nothing is deferred any more.
+        if queries {
+            record.visibility.read = true;
+        }
+        if queries || reads && record.ctx.reads_default_framebuffer() {
+            record.visibility.read |= waiting;
+            record.ctx.flush_deferred();
+        }
+        let to_default = draws
             && record
                 .ctx
                 .framebuffer_binding(rabbithole_webgl::gl::FRAMEBUFFER)
                 .unwrap_or(0)
-                == 0
-        {
-            if let Some(surface) = store.surfaces.get_mut(&id) {
-                record.sync(surface);
-            }
+                == 0;
+        record.ctx.set_defer_draws(defer && to_default && !record.preserve && !record.visibility.read);
+        let result = command.execute(record);
+        record.ctx.set_defer_draws(false);
+        // The planes changed, by this command or by what it had to run first.
+        let flushed = waiting && record.ctx.deferred_commands() == 0;
+        if record.ctx.default_framebuffer_drawn() && (to_default && result.is_ok() || flushed) {
+            record.dirty = true;
         }
         result
     });
@@ -1209,9 +1387,61 @@ fn command(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     Ok(response(realm, result))
 }
 
+/// Counts this draw as one of the canvas's animation-frame draws and says
+/// whether it may be deferred: the canvas has drawn in enough consecutive
+/// animation frames and the engine says nobody can see it.
+fn may_defer(id: u32) -> bool {
+    if !deferring_enabled() {
+        return false;
+    }
+    let (frame, hidden) = {
+        let state = crate::host::state();
+        let st = state.borrow();
+        (st.frame_serial, st.hidden)
+    };
+    let (owner, cached) = canvas2d::store_unsynced(|store| {
+        let Some(record) = store.webgl.contexts.get_mut(&id) else { return (None, None) };
+        let v = &mut record.visibility;
+        if frame != v.last_frame {
+            v.run = if v.last_frame != 0 && frame == v.last_frame + 1 { v.run + 1 } else { 0 };
+            v.last_frame = frame;
+        }
+        if v.read || record.preserve || v.run < DEFER_AFTER_FRAMES {
+            return (None, None);
+        }
+        (v.owner, (v.checked_frame == frame).then_some(v.visible))
+    });
+    let Some(owner) = owner else { return false };
+    let visible = match cached {
+        Some(visible) => visible,
+        None => {
+            let visible = !hidden && crate::env::with_env(|env| env.canvas_near_viewport(owner));
+            canvas2d::store_unsynced(|store| {
+                if let Some(record) = store.webgl.contexts.get_mut(&id) {
+                    record.visibility.checked_frame = frame;
+                    record.visibility.visible = visible;
+                }
+            });
+            visible
+        }
+    };
+    !visible
+}
+
+/// The canvas element of WebGL surface `id` is known (first presentation).
+/// Returns whether its picture is still deferred.
+pub(crate) fn present_info(id: u32, node: NodeId) -> bool {
+    canvas2d::store_unsynced(|store| {
+        store.webgl.contexts.get_mut(&id).is_some_and(|record| {
+            record.visibility.owner = Some(node);
+            record.has_deferred()
+        })
+    })
+}
+
 pub(crate) fn install(realm: &mut Realm, target: ObjectId) {
     realm.define_method(target, "webglLimits", 0, limits);
-    realm.define_method(target, "webglNew", 7, create);
+    realm.define_method(target, "webglNew", 9, create);
     realm.define_method(target, "webglResize", 3, resize);
     realm.define_method(target, "webglCall", 2, command);
     realm.define_method(target, "webglLose", 1, lose);
@@ -1232,4 +1462,35 @@ fn unpack_args(realm: &mut Realm, args: &[Value], at: usize) -> JsResult<rabbith
         flip_y: realm.to_boolean(&arg(args, at + 6)),
         premultiply: realm.to_boolean(&arg(args, at + 7)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lent_out_surface_stays_dirty() {
+        let mut ctx = Context::new(1, 1).unwrap();
+        ctx.clear_color([1.0, 0.0, 0.0, 1.0]);
+        ctx.clear(rabbithole_webgl::gl::COLOR_BUFFER_BIT).unwrap();
+        let mut store = WebGlStore::default();
+        store.contexts.insert(1, DrawingContext { ctx, alpha: true, premultiplied: false, preserve: false, dirty: true, visibility: Visibility::default() });
+        let mut surfaces = HashMap::new();
+        store.sync_dirty(&mut surfaces);
+        assert!(store.contexts[&1].dirty, "the pending copy was dropped while the surface was lent out");
+        surfaces.insert(1, Surface::new(1, 1));
+        store.sync_dirty(&mut surfaces);
+        assert!(!store.contexts[&1].dirty);
+        assert_eq!(surfaces[&1].rgba, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn unpremultiply_table_matches_the_division() {
+        let t = unpremultiply_table();
+        for a in 1..256u32 {
+            for c in 0..256u32 {
+                assert_eq!(t[(a * 256 + c) as usize] as u32, ((c * 255 + a / 2) / a).min(255), "a={a} c={c}");
+            }
+        }
+    }
 }
