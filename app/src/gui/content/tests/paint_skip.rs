@@ -270,27 +270,25 @@ fn a_bar_that_changes_while_scrolled_is_shown_in_every_mode() {
     let html = |bar: &str, script: &str| format!(
         "<!doctype html><html><body style='margin:0;font:16px sans-serif;color:#fff'>{bar}<div style='height:3000px;background:linear-gradient(#eee,#9ad)'></div><script>{script}</script></body></html>");
     let mut bad = Vec::new();
-    let mut tab = 830;
     for (name, bar, change) in BARS {
         // (A frame's document is there once the page has loaded.)
         let at = |ms: u32| html(bar, &format!("addEventListener('load',function(){{setTimeout(function(){{{change}}},{ms})}})"));
         for (mode, tiles, layers, wire, limit) in modes {
             set(tiles, layers, wire, limit);
-            let got = changed_while_scrolled(tab, &at(300));
+            let got = changed_while_scrolled(unique_tab(), &at(300));
             // The reference: the same change before the page is scrolled.
             let want = {
-                let (sink, rx) = sink();
-                let h = spawn(tab + 1000, &sink);
+                let (tab, (sink, rx)) = (unique_tab(), sink());
+                let h = spawn(tab, &sink);
                 load(&h, &at(0));
-                let Some((_, FromContent::Frame(mut last))) = wait_for(&rx, tab + 1000, Duration::from_secs(30), is_frame) else { panic!("reference frame") };
-                if let Some(f) = settle(&h, &rx, tab + 1000) { last = f; }
+                let Some((_, FromContent::Frame(mut last))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("reference frame") };
+                if let Some(f) = settle(&h, &rx, tab) { last = f; }
                 [1800.0, 1900.0].map(|y| {
                     h.send(ToContent::Scroll { x: 0.0, y });
-                    if let Some(f) = settle(&h, &rx, tab + 1000) { last = f; }
+                    if let Some(f) = settle(&h, &rx, tab) { last = f; }
                     shown_scrolled(&last, y)
                 })
             };
-            tab += 1;
             for (step, (g, w)) in got.iter().zip(&want).enumerate() {
                 let n = mismatches(g, w);
                 if n != 0 { bad.push(format!("{name}, {mode}, step {step}: {n} pixels")); }
