@@ -387,6 +387,17 @@ impl<'a> Layouter<'a> {
         // twice per level on every layout).
         for it in items.iter_mut() {
             let child = &b.children[it.idx];
+            // Inside a relayout for definiteness the second one below is
+            // not run: a single line of a definite height already knows
+            // its items' stretched size (§9.8).
+            if axis == Axis::Row && it.stretches && child.kind != BoxKind::Image && self.definite_relayouts > 0 && !is_multi_line(&b.style) && depends_on_definite_height(child) {
+                if let Some(line) = cb.height {
+                    let (min, max) = self.height_limits(&child.style, cb.height, it.edges.pb_v);
+                    let inner = (line - it.edges.pb_v - it.edges.margin_sum(Axis::Column)).max(0.0).min(max).max(min);
+                    self.layout_flex_item(b, it, axis, cbw, cb.height, Some(inner));
+                    continue;
+                }
+            }
             if axis == Axis::Row && it.stretches && child.kind != BoxKind::Image && self.definite_relayouts == 0 && depends_on_definite_height(child) {
                 if let Some(&(main, w, h, cross, ascent)) = child.flex_measure.as_deref() {
                     if main == it.main && w == cbw && h == cb.height {

@@ -1623,6 +1623,15 @@ fn absolute_grid_children_self_end_follows_their_own_direction() {
 }
 
 #[test]
+fn nested_stretched_flex_containers_keep_definite_percentage_heights() {
+    let (fx, t) = boxes(
+        "<div id=c><div><div><div id=a><div style='height: 50px'></div></div></div></div></div>",
+        "#c { display: flex; width: 100px; height: 50px } #c > div { display: flex } #c div { min-width: 0; min-height: 0 } #a { height: 50%; overflow: hidden }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.h, 25.0);
+}
+
+#[test]
 fn a_contained_drop_down_takes_its_contain_intrinsic_size() {
     let (fx, t) = boxes(
         "<select id=a><option>a rather long option label</option></select>",
