@@ -276,9 +276,11 @@ impl<'a> Layouter<'a> {
         let rtl = style.direction == Direction::Rtl;
         let reverse_main = dir_reverse ^ (axis == Axis::Row && rtl);
         let wrap_reverse = style.flex_wrap == FlexWrap::WrapReverse;
-        // `left`/`right` name physical sides only along a horizontal axis.
+        // `left`/`right` name physical sides along a horizontal axis, and
+        // line-left / line-right along a vertical inline axis (Align 3 §5.1).
         let physical = match (axis, style.writing_mode) {
-            (Axis::Row, wm) if !wm.is_vertical() => Some(reverse_main),
+            (Axis::Row, rabbithole_style::WritingMode::SidewaysLr) => Some(!reverse_main),
+            (Axis::Row, _) => Some(reverse_main),
             // A column's block axis is horizontal in vertical writing modes.
             (Axis::Column, rabbithole_style::WritingMode::VerticalRl) => Some(!dir_reverse),
             (Axis::Column, rabbithole_style::WritingMode::VerticalLr | rabbithole_style::WritingMode::SidewaysLr) => Some(dir_reverse),

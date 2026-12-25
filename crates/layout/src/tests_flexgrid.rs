@@ -1641,3 +1641,13 @@ fn stretch_aligned_absolute_replaced_boxes_fill_the_inset_space() {
     assert_near!(fx.by_id(&t, "a").rect.w, 40.0);
     assert_near!(fx.by_id(&t, "a").rect.h, 40.0);
 }
+
+#[test]
+fn justify_content_right_is_line_right_along_a_vertical_main_axis() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=a></div></div>",
+        "#c { display: flex; writing-mode: vertical-rl; justify-content: right; width: 20px; height: 100px } #a { width: 20px; height: 10px }",
+    );
+    // (Logical space: x is the inline axis, the page's vertical one.)
+    assert_near!(fx.by_id(&t, "a").rect.x, 90.0);
+}
