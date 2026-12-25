@@ -3419,6 +3419,7 @@ impl Engine {
             }
         }
         let has_dynamic_rules = loaded.sheets.iter().any(sheet_has_dynamic_rules);
+        let target = target_id(loaded.url.fragment.as_deref());
         let loaded_sandbox = loaded.sandbox;
         let mut frame = self.frame_context.borrow_mut().take();
         let inherited_policy = frame.as_mut().and_then(|f| f.inherited_policy.take());
@@ -3465,7 +3466,7 @@ impl Engine {
             background: Color::TRANSPARENT,
             page_scroll: (0.0, 0.0),
             scroll_offsets: HashMap::new(),
-            state: MatchState::default(),
+            state: MatchState { target_id: target, ..Default::default() },
             has_dynamic_rules,
             script: ScriptState::default(),
             requested_scroll: None,
@@ -4981,6 +4982,11 @@ fn stylesheet_signature(doc: &Document) -> u64 {
     }
     }
     h.finish()
+}
+
+/// The id `:target` matches for a URL with this fragment.
+pub(crate) fn target_id(fragment: Option<&str>) -> Option<String> {
+    fragment.filter(|f| !f.is_empty()).map(rabbithole_net::percent_decode)
 }
 
 fn sheet_has_dynamic_rules(sheet: &Stylesheet) -> bool {

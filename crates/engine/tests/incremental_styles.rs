@@ -248,3 +248,16 @@ fn elements_transition_from_their_starting_style() {
     );
     assert_eq!(out, vec!["rgb(0, 64, 0) rgb(0, 128, 0) rgb(0, 64, 0) rgb(0, 64, 0)"]);
 }
+
+#[test]
+fn target_follows_fragment_navigations() {
+    let out = run(
+        "<style>:target { color: rgb(0, 128, 0) } div:has(:target) { text-indent: 3px }</style><div id=c><b id=t></b></div>",
+        "const all = () => cs('t', 'color') + ' ' + cs('c', 'textIndent') + ' ' + $('t').matches(':target');
+        const out = [all()];
+        location.hash = 't'; out.push(all());
+        location.hash = ''; out.push(all());
+        console.log(out.join('; '));",
+    );
+    assert_eq!(out, vec!["rgb(0, 0, 0) 0px false; rgb(0, 128, 0) 3px true; rgb(0, 0, 0) 0px false"]);
+}

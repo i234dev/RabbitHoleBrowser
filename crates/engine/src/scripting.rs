@@ -2099,6 +2099,13 @@ impl HostEnv for EngineEnv<'_> {
             nav.reload_srcdoc = self.page.srcdoc.is_some();
         }
     }
+    fn set_target_fragment(&mut self, fragment: &str) {
+        let target = crate::target_id(Some(fragment));
+        if self.page.state.target_id != target {
+            self.page.state.target_id = target;
+            self.page.script.dom_dirty |= self.page.has_dynamic_rules;
+        }
+    }
     fn history_url_changed(&mut self, url: &str) {
         if !Url::parse(url).is_some_and(|url| rabbithole_script::can_rewrite_url(&self.page.url, &url)) {
             return;
@@ -3959,6 +3966,10 @@ impl Engine {
             self.ensure_script_host(page);
             if page.script.host.is_none() { return None; }
         }
+        // (Before the events, whose listeners may read `:target` styles.)
+        let target = crate::target_id(url.fragment.as_deref());
+        let retargeted = page.state.target_id != target;
+        page.state.target_id = target;
         // The loaded resource keeps its URL (base URL, reloads) unless only
         // the fragment changed.
         if page.url.without_fragment() == url.without_fragment() {
@@ -3976,6 +3987,9 @@ impl Engine {
             }
         }
         self.sync_frames(page);
+        if retargeted && page.has_dynamic_rules {
+            self.restyle(page);
+        }
         if let Some(y) = self.fragment_scroll(page, url.fragment.as_deref().unwrap_or("")) {
             self.set_instant_page_scroll(page, 0.0, y);
         }
