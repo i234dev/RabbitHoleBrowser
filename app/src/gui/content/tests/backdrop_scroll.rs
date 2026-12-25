@@ -142,7 +142,7 @@ fn a_page_and_a_bar_that_change_items_together_do_not_reraster_the_tiles() {
 
 /// A blurred bar over a page whose script puts it in one of many states: `set(n)`.
 fn page_with_states(script: &str) -> String {
-    page("<b>menu</b> <span id=in>0</span>", &format!(
+    page("<b>menu</b> <span id=in>0</span> <canvas id=own width=40 height=20></canvas><span style='filter:opacity(.7)'><canvas id=nested width=40 height=20></canvas></span>", &format!(
         "{script}\nvar B=document.body,far=B.appendChild(document.createElement('div')),box=B.appendChild(document.createElement('div'));\
          far.style.cssText='position:absolute;top:300px;left:20px';\
          box.style.cssText='position:absolute;width:30px;height:30px;background:#c33';\
@@ -188,6 +188,8 @@ fn a_blurred_bar_shows_every_change_under_it() {
         // A canvas under the bar drawn again, a fixed box between the page and the bar and one above it,
         // and a second blurred bar over the first.
         "cv.getContext('2d').fillStyle='#0a0';cv.getContext('2d').fillRect(0,0,80,40)", "cv.getContext('2d').clearRect(20,10,30,20)",
+        // Canvases of the bar itself, one of them in a filtered group.
+        "own.getContext('2d').fillRect(5,5,20,10)", "nested.getContext('2d').fillRect(5,5,20,10)", "nested.getContext('2d').clearRect(9,7,6,4)", "own.getContext('2d').clearRect(9,7,6,4)",
         "low.style.display='block'", "low.style.left='140px'", "high.style.display='block'", "high.style.top='20px'",
         "two.style.display='block'", "two.style.left='90px'", "box.style.left='120px'", "bar.style.background='rgba(0,80,0,.3)'",
         "bar.style.opacity='.6'", "box.style.left='60px'", "bar.style.transform='translate(13px,7px)'", "box.style.left='90px'",
@@ -215,15 +217,22 @@ fn a_blurred_bar_shows_every_change_under_it() {
     assert!(wrong.is_empty(), "differ from a fresh paint:\n{}", wrong.join("\n"));
 }
 
-/// A moving picture under a blurred bar keeps moving in it: the bar shows each of its two frames,
-/// the same way every time.
+/// A moving picture under a blurred bar keeps moving in it, and so does one of the bar's own items, also
+/// inside a filtered or a 3D group: the frames show each of its two pictures, the same way every time.
 #[test]
 fn a_blurred_bar_follows_a_moving_picture_under_it() {
     let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
-    for tiles in [true, false] {
+    let img = |style: &str| format!("<img src='{}' style='{style}'>", super::anim_rects::GIF);
+    let places = [
+        ("under the bar", String::new(), img("position:absolute;top:10px;left:50px")),
+        ("in the bar", img(""), String::new()),
+        ("in a filtered group of the bar", format!("<div style='filter:opacity(.7)'>{}</div>", img("")), String::new()),
+        ("in a 3D group of the bar", format!("<div style='width:60px;perspective:300px'><div style='transform:rotateY(30deg)'>{}</div></div>", img("")), String::new()),
+    ];
+    for (n, (place, bar, under), tiles) in places.iter().enumerate().flat_map(|(n, p)| [(n, p, true), (n, p, false)]) {
         rabbithole_engine::tiles::set_test_override(Some(tiles));
-        let tab = if tiles { 32_031 } else { 32_033 };
-        let html = page("", "").replace("<script>", &format!("<img src='{}' style='position:absolute;top:10px;left:50px'><script>", super::anim_rects::GIF));
+        let tab = 32_031 + n as u64 * 4 + if tiles { 0 } else { 2 };
+        let html = page(bar, "").replace("<script>", &format!("{under}<script>"));
         // (The page is never idle.)
         let (sink, rx) = sink();
         let h = spawn(tab, &sink);
@@ -242,7 +251,7 @@ fn a_blurred_bar_follows_a_moving_picture_under_it() {
         }
         drop(h);
         let times: Vec<usize> = seen.iter().map(|s| s.1).collect();
-        assert!(times.len() == 2 && times.iter().all(|n| *n >= 2), "tiles {tiles}: pictures shown and how often: {times:?}");
+        assert!(times.len() == 2 && times.iter().all(|n| *n >= 2), "{place}, tiles {tiles}: pictures shown and how often: {times:?}");
     }
     rabbithole_engine::tiles::set_test_override(None);
 }
