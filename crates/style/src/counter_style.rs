@@ -201,19 +201,26 @@ pub fn validate_descriptor(name: &str, value: &str) -> Option<String> {
     if !known.contains(&name) || comps.is_empty() {
         return None;
     }
-    if name != "speak-as" {
+    if name == "speak-as" {
+        // `auto | bullets | numbers | words | spell-out | <counter-style-name>`
+        let [c] = comps.as_slice() else { return None };
+        if !matches!(c, [Token::Ident(n)] if name_extendable(n)) {
+            return None;
+        }
+    } else {
         apply_descriptor(&mut r, name, &comps)?;
     }
-    let mut out = String::new();
-    for c in &comps {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        for t in c.iter() {
-            out.push_str(&token_text(t));
-        }
-    }
-    Some(out)
+    let text = |c: &[Token]| c.iter().map(token_text).collect::<String>();
+    // `<integer> && <symbol>` is written integer first.
+    let integer_first = |g: &[&[Token]]| match g {
+        [a, b] if integer(a).is_none() => format!("{} {}", text(b), text(a)),
+        _ => g.iter().map(|c| text(c)).collect::<Vec<_>>().join(" "),
+    };
+    Some(match name {
+        "pad" => integer_first(&comps),
+        "additive-symbols" => values::split_commas(&comps).iter().map(|g| integer_first(g)).collect::<Vec<_>>().join(", "),
+        _ => comps.iter().map(|c| text(c)).collect::<Vec<_>>().join(" "),
+    })
 }
 
 fn token_text(t: &Token) -> String {
@@ -229,6 +236,12 @@ fn token_text(t: &Token) -> String {
 
 /// `@counter-style` descriptors; `None` when the rule is invalid.
 pub fn parse_rule(name: &str, decls: &[Declaration]) -> Option<CounterStyleRule> {
+    name_allowed(name).then(|| build_rule(name, decls)).flatten()
+}
+
+/// As [`parse_rule`], also for the predefined styles whose names authors
+/// may not redefine.
+fn build_rule(name: &str, decls: &[Declaration]) -> Option<CounterStyleRule> {
     let mut r = CounterStyleRule { name: name.to_string(), ..Default::default() };
     for d in decls {
         let comps = values::components(&d.value);
@@ -262,7 +275,7 @@ fn builtin() -> HashMap<String, Rc<CounterStyleRule>> {
     let mut out = HashMap::new();
     let mut visit = |rule: &rabbithole_css::Rule| {
         if let rabbithole_css::Rule::CounterStyle { name, declarations } = rule {
-            if let Some(r) = parse_rule(name, declarations) {
+            if let Some(r) = build_rule(name, declarations) {
                 out.insert(name.clone(), Rc::new(r));
             }
         }
@@ -777,5 +790,21 @@ mod tests {
         m.insert("w".into(), Rc::new(parse_rule("w", &decls).expect("valid")));
         assert_eq!(counter_text("w", 0, &m), "X");
         assert_eq!(counter_text("w", 1, &m), "I");
+    }
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+
+    #[test]
+    fn descriptors_accept_either_order_and_reject_reserved_words() {
+        assert_eq!(validate_descriptor("pad", "\"X\" 10").as_deref(), Some("10 \"X\""));
+        assert_eq!(validate_descriptor("additive-symbols", "\"X\" 1").as_deref(), Some("1 \"X\""));
+        assert!(validate_descriptor("speak-as", "spell-out").is_some());
+        for value in ["none", "inherit", "bullets numbers"] {
+            assert!(validate_descriptor("speak-as", value).is_none(), "{value}");
+        }
+        assert!(parse_rule("decimal", &rabbithole_css::parse_declaration_list("symbols: a")).is_none());
     }
 }
