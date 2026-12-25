@@ -280,10 +280,10 @@ impl HostEnv for WorkerEnv<'_> {
         self.outer.open_event_source_for(url, with_credentials, client)
     }
     fn navigate(&mut self, _url: Url, _replace: bool) {}
-    fn cookies(&mut self) -> String {
+    fn cookies(&mut self, _url: &Url) -> String {
         String::new()
     }
-    fn set_cookie(&mut self, _value: &str) {}
+    fn set_cookie(&mut self, _url: &Url, _value: &str) {}
     fn storage_get(&mut self, _local: bool, _key: &str) -> Option<String> {
         None
     }

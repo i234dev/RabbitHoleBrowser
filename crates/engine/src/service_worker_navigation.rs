@@ -50,8 +50,8 @@ impl HostEnv for NavigationEnv<'_> {
     }
     fn font_context(&mut self) -> Option<Rc<rabbithole_gfx::FontContext>> { Some(self.engine.fonts.clone()) }
     fn navigate(&mut self, _: Url, _: bool) {}
-    fn cookies(&mut self) -> String { String::new() }
-    fn set_cookie(&mut self, _: &str) {}
+    fn cookies(&mut self, _url: &Url) -> String { String::new() }
+    fn set_cookie(&mut self, _url: &Url, _: &str) {}
     fn storage_get(&mut self, _: bool, _: &str) -> Option<String> { None }
     fn storage_set(&mut self, _: bool, _: &str, _: Option<&str>) {}
     fn storage_keys(&mut self, _: bool) -> Vec<String> { Vec::new() }

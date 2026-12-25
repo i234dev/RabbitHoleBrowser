@@ -37,8 +37,21 @@ pub(crate) fn referrer_source(document_url: Url) -> Url {
             return base;
         }
     }
+    moved_url(&document_url).unwrap_or(document_url)
+}
+
+/// Where `pushState`, `replaceState` or a fragment navigation moved the
+/// running document from `document_url`.
+fn moved_url(document_url: &Url) -> Option<Url> {
     let moved = crate::host::try_state().and_then(|s| s.try_borrow().ok().and_then(|s| s.location_override.clone()));
-    moved.and_then(|href| Url::parse_absolute(&href)).filter(|u| can_rewrite_url(&document_url, u)).unwrap_or(document_url)
+    moved.and_then(|href| Url::parse_absolute(&href)).filter(|u| can_rewrite_url(document_url, u))
+}
+
+/// The address `document.cookie` reads and writes for: the document's
+/// present URL.
+pub(crate) fn cookie_url() -> Url {
+    let document_url = with_env(|env| env.document_url());
+    moved_url(&document_url).unwrap_or(document_url)
 }
 
 /// HTML "can have its URL rewritten": whether a document at `document`

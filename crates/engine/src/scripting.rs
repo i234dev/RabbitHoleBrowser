@@ -2145,13 +2145,15 @@ impl HostEnv for EngineEnv<'_> {
         let request = crate::forms::submit_request_with_entries(self.page, form, submitter, &|_| Vec::new(), Some(entries));
         self.navigate_form_request(form, submitter, request);
     }
-    fn cookies(&mut self) -> String {
-        let url = crate::frames::inherited_url(self.page);
-        self.engine.loader.fetcher.script_cookies(url.as_ref().unwrap_or(&self.page.url))
+    fn cookies(&mut self, url: &Url) -> String {
+        // (The browser checks the site only: the path is this process's word until the browser keeps
+        // a record of every document's address, frames included.)
+        let inherited = crate::frames::inherited_url(self.page);
+        self.engine.loader.fetcher.script_cookies(inherited.as_ref().unwrap_or(url))
     }
-    fn set_cookie(&mut self, value: &str) {
-        let url = crate::frames::inherited_url(self.page);
-        self.engine.loader.fetcher.store_script_cookie(url.as_ref().unwrap_or(&self.page.url), value);
+    fn set_cookie(&mut self, url: &Url, value: &str) {
+        let inherited = crate::frames::inherited_url(self.page);
+        self.engine.loader.fetcher.store_script_cookie(inherited.as_ref().unwrap_or(url), value);
     }
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
         let origin = crate::frames::storage_origin(self.page)?;

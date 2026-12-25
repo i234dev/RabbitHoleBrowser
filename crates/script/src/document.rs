@@ -157,7 +157,8 @@ fn d_cookie_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
     if d != 0 {
         return Ok(Value::str(""));
     }
-    Ok(Value::str(&with_env(|env| env.cookies())))
+    let url = crate::window::cookie_url();
+    Ok(Value::str(&with_env(|env| env.cookies(&url))))
 }
 
 fn d_cookie_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -167,7 +168,8 @@ fn d_cookie_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
         return Err(crate::misc::dom_exception(realm, "SecurityError", "The document is sandboxed and lacks the 'allow-same-origin' flag."));
     }
     if d == 0 {
-        with_env(|env| env.set_cookie(&v));
+        let url = crate::window::cookie_url();
+        with_env(|env| env.set_cookie(&url, &v));
     }
     Ok(Value::Undefined)
 }

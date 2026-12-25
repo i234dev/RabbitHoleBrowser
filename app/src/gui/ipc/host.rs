@@ -4743,6 +4743,47 @@ pub(crate) mod tests {
         assert!(bad.contains("behind 0"), "{bad}");
     }
 
+    /// `document.cookie` goes by the document's present address, which
+    /// `pushState` and `replaceState` change: reading and writing, in a
+    /// frame too, and at once.
+    #[test]
+    fn cookie_reads_and_writes_follow_push_state() {
+        let port = serve_conn(move |_head, mut stream| respond(&mut stream, "text/html", "", b"<!doctype html><body>x</body>"));
+        let (cfg, jar) = cfg_with_jar();
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (handle, rx) = t.spawn_with(1, 1, Some(KEY_127), cfg);
+        let home = format!("http://127.0.0.1:{port}/");
+        navigate(&handle, &home);
+        eval_until(&handle, &rx, "document.readyState", "complete");
+        eval(&handle, &rx, "window.moves = (w, id) => { const d = w.document, h = w.history, out = []; const has = (c) => d.cookie.split('; ').includes(c);
+            const see = () => out.push([has('deep' + id + '=1'), has('own' + id + '=1'), has('deep' + id + '=1')].map(Number).join(''));
+            d.cookie = 'deep' + id + '=1; path=/deep' + id; see();
+            h.pushState(0, '', '/deep' + id + '/x'); see();
+            d.cookie = 'own' + id + '=1'; see();
+            h.replaceState(0, '', '/deep' + id + '/other/y'); see();
+            h.replaceState(0, '', '/'); see();
+            d.cookie = 'own' + id + '=2'; out.push(has('own' + id + '=2'));
+            h.pushState(0, '', '/deep' + id + '/z'); see();
+            try { h.pushState(0, '', 'http://localhost/deep' + id); out.push('moved'); } catch (e) { out.push(e.name); } see();
+            return out.join(' '); }; 1");
+        let want = "000 101 111 111 000 true 111 SecurityError 111";
+        let top = eval(&handle, &rx, "moves(window, 'T')");
+        assert!(top.contains(want), "{top}");
+        // Where each was stored, in the browser's own words.
+        let at = |path: &str| jar.lock().unwrap().script_cookies(&u(&format!("{home}{path}")));
+        assert!(at("deepT/q").contains("ownT=1") && at("deepT/q").contains("ownT=2") && at("").contains("ownT=2") && !at("").contains("ownT=1"), "{} / {}", at("deepT/q"), at(""));
+        // Back to the first entry of this document.
+        eval(&handle, &rx, "history.go(-2); 1");
+        eval_until(&handle, &rx, "location.pathname + (document.cookie.includes('deepT') ? ' deep' : ' top')", "/ top");
+        // A frame's moves are its own, whoever asks.
+        eval(&handle, &rx, "const f = document.createElement('iframe'); f.src = '/frame'; f.onload = () => { window.loaded = 'yes'; }; document.body.append(f); 1");
+        eval_until(&handle, &rx, "window.loaded", "yes");
+        let frame = eval(&handle, &rx, "moves(frames[0], 'F')");
+        assert!(frame.contains(want), "{frame}");
+        let both = eval(&handle, &rx, "[document.cookie.includes('deepF'), frames[0].document.cookie.includes('deepF'), frames[0].eval('document.cookie').includes('deepF'), document.cookie.includes('deepF')].join()");
+        assert!(both.contains("false,true,true,false"), "{both}");
+    }
+
     #[test]
     fn local_storage_persists_in_the_browsers_object_and_survives_a_new_tab() {
         let (cfg, _jar) = cfg_with_jar();

@@ -252,10 +252,10 @@ impl HostEnv for MockEnv {
     fn navigate(&mut self, url: Url, replace: bool) {
         self.navigations.push((url.to_string(), replace));
     }
-    fn cookies(&mut self) -> String {
+    fn cookies(&mut self, _url: &Url) -> String {
         self.cookies.clone()
     }
-    fn set_cookie(&mut self, value: &str) {
+    fn set_cookie(&mut self, _url: &Url, value: &str) {
         self.cookies = value.split(';').next().unwrap_or("").to_string();
     }
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
