@@ -5392,3 +5392,41 @@ fn an_image_button_without_an_image_shows_its_alt_text() {
     let r = tree.box_in_document(&fx.doc, fx.find(&tree, "input")[0].node.unwrap()).unwrap().1;
     assert!(r.w > 20.0 && r.h > 8.0, "{r:?}");
 }
+
+/// The rectangles of an inline come from the boxes of its ancestors alone:
+/// the same ones, in the same order, as from every box of the page.
+#[test]
+fn inline_rects_are_those_of_a_walk_over_every_box() {
+    let long = "word <b>bold <i>slanted text</i> more</b> and <a>a link with <u>several words</u></a> ".repeat(6);
+    let blocks = [
+        "<div class=box><p>TEXT</p></div>",
+        "<div class='box turned'><p>TEXT</p></div>",
+        "<div class='box cols'><p>TEXT</p><p><span>TEXT</span></p></div>",
+        "<div class='box vertical'><p>TEXT</p></div>",
+        "<div class='box flex'><span>TEXT</span><p>TEXT</p></div>",
+        "<table class=box><tr><td><span>TEXT</span></td><td>TEXT</td></tr></table>",
+        "<span class=box>before <div>TEXT</div> after <em class=ib>TEXT</em></span>",
+        "<div class=box><span class=rel>TEXT<b class=abs>TEXT</b></span><span class=fixed>TEXT</span></div>",
+        "<div class='box contents'><span>TEXT</span></div>",
+        "<ul class=box><li>TEXT</li><li><span class=quoted>TEXT</span></li></ul>",
+    ]
+    .map(|b| b.replace("TEXT", &long))
+    .concat();
+    let fx = Fixture::new(
+        &blocks,
+        "body{margin:0;font:16px/20px monospace} .box{width:240px} .turned{transform:rotate(20deg) scale(1.5)} .cols{columns:3;column-gap:8px;width:500px} \
+         .vertical{writing-mode:vertical-rl;height:200px} .flex{display:flex;flex-wrap:wrap} .ib{display:inline-block;width:100px} .rel{position:relative} \
+         .abs{position:absolute;left:5px;top:5px} .fixed{position:fixed;right:0} .contents{display:contents} .quoted::before{content:'before'} b{padding:0 3px}",
+    );
+    let t = fx.layout();
+    let (mut several, mut checked) = (0, 0);
+    for n in fx.doc.descendants(Document::ROOT).filter(|&n| fx.doc.element(n).is_some()) {
+        let rects = t.inline_client_rects(&fx.doc, n);
+        if t.box_of(&fx.doc, n).is_none() {
+            assert_eq!(rects, t.inline_rects(&fx.doc, n, true), "<{}> {n}", fx.doc.tag(n).unwrap());
+            checked += 1;
+            several += (rects.len() > 1) as usize;
+        }
+    }
+    assert!(checked > 300 && several > 60, "inlines {checked}, on several lines {several}");
+}
