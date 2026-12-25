@@ -59,6 +59,51 @@ rabbithole_tls::thread_local! {
     static VERTICAL_WRITING_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+rabbithole_tls::thread_local! {
+    /// The cap height (em) of the font of the element being styled.
+    static ELEMENT_CAP: std::cell::Cell<f32> = const { std::cell::Cell::new(0.7) };
+    /// The root element's style, for `rex`, `rch`, `rcap`, `ric` and `rlh`.
+    static ROOT_STYLE: std::cell::RefCell<Option<std::rc::Rc<crate::ComputedStyle>>> = const { std::cell::RefCell::new(None) };
+    /// One of those root units was read.
+    static ROOT_UNITS_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `cap` follows the font of `style` from here on.
+pub(crate) fn set_element_cap(style: &crate::ComputedStyle) {
+    ELEMENT_CAP.with(|c| c.set(font_cap_height(style).unwrap_or(0.7)));
+}
+
+pub(crate) fn set_root_style(style: Option<std::rc::Rc<crate::ComputedStyle>>) {
+    ROOT_STYLE.with(|r| *r.borrow_mut() = style);
+}
+
+pub(crate) fn take_root_units_seen() -> bool {
+    ROOT_UNITS_SEEN.with(|c| c.replace(false))
+}
+
+/// A unit measured on the root element's font, in its `rem`.
+fn root_unit(unit: &str) -> f32 {
+    ROOT_UNITS_SEEN.with(|c| c.set(true));
+    let root = ROOT_STYLE.with(|r| r.borrow().clone());
+    let Some(root) = root else {
+        return match unit { "rex" | "rch" => 0.5, "ric" => 1.0, "rcap" => 0.7, _ => 1.2 };
+    };
+    match unit {
+        "rex" => font_units(&root).1,
+        "rch" => font_units(&root).0,
+        "ric" => font_units(&root).2,
+        "rcap" => font_cap_height(&root).unwrap_or(0.7),
+        _ if root.font_size > 0.0 => root.line_height_px() / root.font_size,
+        _ => 1.2,
+    }
+}
+
+/// Does `value` hold a unit measured on a font that [`dimension`] has to be
+/// told about (`cap`, or `lh` of the root)?
+pub(crate) fn uses_cap_unit(value: &[Token]) -> bool {
+    value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("cap")))
+}
+
 /// Record the writing-mode axis the inline and block viewport units follow.
 pub fn set_vertical_writing_mode(vertical: bool) {
     VERTICAL_WRITING_MODE.with(|c| c.set(vertical));
@@ -1182,6 +1227,8 @@ pub(crate) fn dimension(v: f32, unit: &str) -> Option<LengthValue> {
         "ex" => LengthValue::Ex(v),
         "ic" => LengthValue::Ic(v),
         "lh" => LengthValue::Lh(v),
+        "cap" => LengthValue::Em(v * ELEMENT_CAP.with(|c| c.get())),
+        "rex" | "rch" | "ric" | "rcap" | "rlh" => LengthValue::Rem(v * root_unit(unit)),
         "pt" => LengthValue::Px(v * 4.0 / 3.0),
         "pc" => LengthValue::Px(v * 16.0),
         "cm" => LengthValue::Px(v * 96.0 / 2.54),

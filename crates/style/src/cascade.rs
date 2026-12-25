@@ -1297,7 +1297,7 @@ fn compute_element_shared<'a>(
     need_attrs |= functions.is_some() && scopes.has_functions;
     rollback |= style_attr.iter().any(|d| rollback_keyword(d).is_some());
     // `attr()` reads this element's attributes: no style sharing.
-    let _attrs = need_attrs.then(|| AttrScope::enter(doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default(), tree_position(doc, node)));
+    let _attrs = need_attrs.then(|| AttrScope::enter(doc, node));
     let share = if need_attrs || scoped_rules || functions.is_some() || sample_attr { None } else { share };
     let (cq_w, cq_h) = if opts.state.containers.is_empty() { (env.width, env.height) } else { rabbithole_css::container::unit_basis(doc, node, opts.state, env) };
     let key = share.as_ref().map(|_| ShareKey {
@@ -2222,6 +2222,12 @@ fn apply_declarations(
     // (`line-height: normal` comes from font metrics: the line heights
     // are only computed for declarations with `lh` units.)
     let uses_lh = resolved.iter().any(|(_, value)| value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
+    // (Custom properties too: a registered one computes its `cap`.)
+    let uses_cap = resolved.iter().any(|(_, value)| crate::values::uses_cap_unit(value))
+        || local.iter().any(|m| crate::values::uses_cap_unit(&m.decl.value));
+    if uses_cap {
+        crate::values::set_element_cap(parent);
+    }
     // Pass 1: font-size (em resolves against the parent's font-size) and
     // color-scheme (system colors and light-dark() use the final scheme).
     let (pch, pex, pic) = crate::values::font_units(parent);
@@ -2288,6 +2294,9 @@ fn apply_declarations(
         font_probe.font_size = style.font_size;
     }
     let (ch, ex, ic) = crate::values::font_units(&font_probe);
+    if uses_cap {
+        crate::values::set_element_cap(&font_probe);
+    }
     // The element's line height (for `lh`): its own `line-height`, whose
     // `lh` units refer to the parent's.
     let lh = if !uses_lh {
@@ -2686,7 +2695,7 @@ pub(crate) fn resolve_keyframe_functions(
     let budget = std::cell::Cell::new(65_536);
     let functions = FunctionSite::for_element(doc, node, scopes, env, state, Some(source), &budget);
     let evaluation = functions.evaluation_in_scope(scope, &[], false);
-    let _attrs = AttrScope::enter(doc.element(node).map(|el| el.attrs.clone()).unwrap_or_default(), tree_position(doc, node));
+    let _attrs = AttrScope::enter(doc, node);
     declarations.iter().filter_map(|decl| {
         let mut decl = decl.clone();
         // (A custom property's count is computed with its registration,
@@ -2728,7 +2737,7 @@ pub(crate) fn resolve_keyframe_vars(doc: &Document, node: NodeId, declarations: 
         layered = layer;
         &layered
     };
-    let _attrs = AttrScope::enter(doc.element(node).map(|el| el.attrs.clone()).unwrap_or_default(), tree_position(doc, node));
+    let _attrs = AttrScope::enter(doc, node);
     declarations.iter().map(|d| {
         let mut d = d.clone();
         let is_custom = d.name.starts_with("--");
@@ -2798,6 +2807,10 @@ pub fn apply_over_resolving(
                 style.font_size = px * MONO_SCALE;
             }
         }
+    }
+    let uses_cap = decls.iter().any(|d| crate::values::uses_cap_unit(&d.value));
+    if uses_cap {
+        crate::values::set_element_cap(&style);
     }
     let (ch, ex, ic) = crate::values::font_units(&style);
     let len = LengthContext { zoom: style.effective_zoom, font_size: style.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(&style) };
@@ -3031,35 +3044,33 @@ rabbithole_tls::thread_local! {
     static TREE_POS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Makes an element's attributes available to `attr()` for a scope.
-struct AttrScope;
+/// Makes an element's attributes available to `attr()` for a scope. (It
+/// keeps what the scope around it had: a query asks another element while
+/// one is being styled.)
+struct AttrScope {
+    attrs: Option<Vec<(String, String)>>,
+    position: (u32, u32),
+    position_read: bool,
+}
 
 impl AttrScope {
-    fn enter(attrs: Vec<(String, String)>, tree_pos: (u32, u32)) -> AttrScope {
-        ELEMENT_ATTRS.with(|a| *a.borrow_mut() = Some(attrs));
-        TREE_POS.with(|p| p.set(tree_pos));
-        TREE_POS_READ.with(|r| r.set(false));
-        AttrScope
+    fn enter(doc: &Document, node: NodeId) -> AttrScope {
+        let attrs = doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default();
+        AttrScope {
+            attrs: ELEMENT_ATTRS.with(|a| a.replace(Some(attrs))),
+            position: TREE_POS.with(|p| p.replace(tree_position(doc, node))),
+            position_read: TREE_POS_READ.with(|r| r.replace(false)),
+        }
     }
 }
 
-/// An element's 1-based index among its element siblings and their count.
-pub fn tree_position(doc: &Document, node: NodeId) -> (u32, u32) {
-    let Some(parent) = doc.parent(node) else { return (1, 1) };
-    let mut index = 0;
-    let mut count = 0;
-    for c in doc.child_elements(parent) {
-        count += 1;
-        if c == node {
-            index = count;
-        }
-    }
-    (index.max(1), count.max(1))
-}
+pub use rabbithole_css::tree_counting::position as tree_position;
 
 impl Drop for AttrScope {
     fn drop(&mut self) {
-        ELEMENT_ATTRS.with(|a| *a.borrow_mut() = None);
+        ELEMENT_ATTRS.with(|a| *a.borrow_mut() = self.attrs.take());
+        TREE_POS.with(|p| p.set(self.position));
+        TREE_POS_READ.with(|r| r.set(self.position_read));
     }
 }
 
@@ -8005,7 +8016,7 @@ pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &Compu
         .then(|| FunctionSite::new(doc, node, cx, &function_budget));
     let functions = site.as_ref().map(|site| site.with_origin(parent, vars));
     let _attrs = functions.is_some()
-        .then(|| AttrScope::enter(doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default(), tree_position(doc, node)));
+        .then(|| AttrScope::enter(doc, node));
     // Custom properties set in the highlight pseudo apply to it.
     let vars = custom_properties(&local, vars, None, functions.as_ref(), true);
     // The properties the highlight sets: the winning declaration of each,

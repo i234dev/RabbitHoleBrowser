@@ -8,6 +8,7 @@ pub mod position_try;
 pub mod selector;
 pub mod supports;
 pub mod tokenizer;
+pub mod tree_counting;
 
 pub use selector::{matches, matches_with, MatchState, PseudoElement, Selector, Specificity};
 pub use media::{parse_media_query, parse_media_tokens, FeatureTest, MediaAlternative, MediaCondition, MediaFeature, MediaOp, MediaPrefix, MediaQuery, MediaValue};

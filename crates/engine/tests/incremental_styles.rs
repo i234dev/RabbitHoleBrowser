@@ -127,3 +127,50 @@ fn a_page_whose_root_is_replaced_keeps_no_old_styles() {
     );
     assert_eq!(out, vec!["true"]);
 }
+
+#[test]
+fn sibling_counts_follow_the_siblings_that_come_and_go() {
+    let out = run(
+        "<style>@property --n { syntax: '<integer>'; inherits: true; initial-value: 0 }
+        @property --len { syntax: '<length>'; inherits: true; initial-value: 0px }
+        #t { z-index: sibling-index(); --n: sibling-count() } #u { order: var(--n) }
+        .box { container-type: inline-size; width: 100px } #q { --m: no }
+        @container (width = calc(100px * sibling-index())) { #q { color: rgb(1, 1, 1) } }
+        @container style(--len: calc(100px * sibling-index())) { #q { --m: yes } }</style>
+        <div><i id=a></i><b id=t><u id=u></u></b><i style='order: sibling-index()' id=s></i></div>
+        <div id=w><i id=r></i><div class=box style='--len: 100px'><b id=q></b></div></div>",
+        "const all = () => [cs('t', 'zIndex'), cs('u', 'order'), cs('s', 'order'), cs('q', 'color'), getComputedStyle($('q')).getPropertyValue('--m')].join(' ');
+        const out = [all()];
+        $('a').remove(); $('r').remove(); out.push(all());
+        $('w').prepend(document.createElement('i')); out.push(all());
+        console.log(out.join(' | '));",
+    );
+    assert_eq!(out, vec!["2 3 3 rgb(0, 0, 0) no | 1 2 2 rgb(1, 1, 1) yes | 1 2 2 rgb(0, 0, 0) no"]);
+}
+
+#[test]
+fn keyframes_follow_the_siblings_and_units_they_compute_with() {
+    let out = run(
+        "<style>@keyframes a { from { z-index: sibling-index(); margin-left: 2em } to { z-index: 1; margin-left: 0px } }
+        #t { animation: a 1000s step-end; position: relative; font-size: 10px }</style><div><i id=r></i><b id=t></b></div>",
+        "const all = () => cs('t', 'zIndex') + ' ' + cs('t', 'marginLeft');
+        const out = [all()];
+        $('r').remove(); out.push(all());
+        $('t').style.fontSize = '20px'; out.push(all());
+        console.log(out.join(', '));",
+    );
+    assert_eq!(out, vec!["2 20px, 1 20px, 1 40px"]);
+}
+
+#[test]
+fn root_font_units_follow_the_root() {
+    let out = run(
+        "<style>html { font-size: 10px; line-height: 2 } body { line-height: 3 } #a { width: 10rlh } #b { width: 10rcap; font-size: 30px } #c { width: 10cap }</style>
+        <div id=a></div><div id=b></div><div id=c></div>",
+        "const all = () => [cs('a', 'width'), cs('b', 'width') !== '0px', cs('c', 'width') !== '0px', CSS.supports('width', '1rex') && CSS.supports('width', '1ric') && CSS.supports('width', '1rch')].join(',');
+        const out = [all()];
+        document.documentElement.style.lineHeight = '4'; out.push(all());
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["200px,true,true,true 400px,true,true,true"]);
+}

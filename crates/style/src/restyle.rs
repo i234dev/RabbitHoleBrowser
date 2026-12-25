@@ -1483,6 +1483,11 @@ pub struct StyleEngine {
     /// Elements restyled by the next update whatever changed (see
     /// [`StyleEngine::restyle_elements`]).
     forced: Vec<NodeId>,
+    /// Elements whose style read `sibling-index()` or `sibling-count()`, by
+    /// the parent whose children were counted: restyled when those change.
+    counting: HashMap<NodeId, HashSet<NodeId>>,
+    /// Some style used a unit of the root's font other than `rem`.
+    root_units_used: bool,
     /// `@keyframes` names added or removed by the last sheet update: an
     /// element whose animations name one needs the full recomputation.
     keyframes_changed: Vec<String>,
@@ -1727,6 +1732,8 @@ impl StyleEngine {
             share_inputs: None,
             forced: Vec::new(),
             keyframes_changed: Vec::new(),
+            counting: HashMap::new(),
+            root_units_used: false,
         }
     }
 
@@ -1823,8 +1830,18 @@ impl StyleEngine {
         self.defined_seen = doc.defined_custom.clone();
         crate::props::text::set_feature_values(self.feature_values.clone());
         crate::color_profile::set_names(self.color_profiles.clone());
+        self.counting.clear();
+        rabbithole_css::tree_counting::take_reads();
         self.walk(doc, &mut tree, opts, true, &mut Vec::new(), None);
+        self.note_tree_reads();
         tree
+    }
+
+    fn note_tree_reads(&mut self) {
+        self.root_units_used |= crate::values::take_root_units_seen();
+        for (parent, reader) in rabbithole_css::tree_counting::take_reads() {
+            self.counting.entry(parent).or_default().insert(reader);
+        }
     }
 
     /// `@font-face` rules and `@keyframes` of `author`.
@@ -2044,7 +2061,9 @@ impl StyleEngine {
         let mut changes = Vec::new();
         crate::props::text::set_feature_values(self.feature_values.clone());
         crate::color_profile::set_names(self.color_profiles.clone());
+        rabbithole_css::tree_counting::take_reads();
         let recomputed = self.walk(doc, tree, opts, false, &mut changes, None);
+        self.note_tree_reads();
         RestyleOutcome { full: false, changes, recomputed, flat_changed, previous: Vec::new() }
     }
 
@@ -2071,6 +2090,16 @@ impl StyleEngine {
         for n in forced {
             if n < doc.nodes.len() && doc.is_connected(n) {
                 m.mark(n, N_SELF);
+            }
+        }
+        if !self.counting.is_empty() {
+            for mu in &log.entries {
+                let Mutation::Children { parent, .. } = mu else { continue };
+                for &n in self.counting.get(parent).into_iter().flatten() {
+                    if n < doc.nodes.len() && doc.is_connected(n) {
+                        m.mark(n, N_SELF);
+                    }
+                }
             }
         }
         let mut removed: Vec<NodeId> = Vec::new();
@@ -2660,6 +2689,7 @@ impl StyleEngine {
         let root_parent = parent.and_then(|p| tree.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
         let pvars = parent.and_then(|p| self.vars.get(p)?.clone()).unwrap_or_else(Vars::empty);
         let root_fs = if start == html { 16.0 } else { tree.root_font_size };
+        crate::values::set_root_style(tree.styles.get(html).cloned().flatten());
         let mut stack = vec![Step::Enter { node: start, parent: root_parent, pvars, root_fs, force: all, pchange: 0 }];
         let mut recomputed = 0;
         while let Some(step) = stack.pop() {
@@ -2694,9 +2724,18 @@ impl StyleEngine {
                 self.sibling_dep[node] = out.sibling_dep;
                 self.any_sibling_dep |= out.sibling_dep;
                 if node == html {
+                    crate::values::set_root_style(Some(out.style.clone()));
                     if old.as_ref().map(|o| o.font_size != out.style.font_size).unwrap_or(false) {
                         // rem units everywhere depend on it.
                         force = true;
+                    }
+                    // `rex`, `rcap`, `rlh`... also follow the root's font
+                    // and line height.
+                    let other_font = |o: &Rc<ComputedStyle>| o.font_family_list != out.style.font_family_list || o.font_family != out.style.font_family
+                        || o.font_weight != out.style.font_weight || o.is_italic() != out.style.is_italic() || o.line_height_px() != out.style.line_height_px();
+                    if self.root_units_used && old.as_ref().is_some_and(other_font) {
+                        force = true;
+                        share = ShareCache::default();
                     }
                     root_fs = out.style.unzoomed_font_size();
                     tree.root_font_size = root_fs;

@@ -3634,10 +3634,19 @@ struct FrameContext {
     base: ComputedStyle,
     parent: Rc<ComputedStyle>,
     registrations: Option<rabbithole_style::registered::Registry>,
+    /// What `rem`, `rlh` and viewport units resolve against.
+    root: (f32, (f32, f32)),
 }
 
 impl FrameContext {
+    fn root_of(page: &Page) -> (f32, (f32, f32)) {
+        (page.styles.root_font_size, (page.viewport.width, page.viewport.height))
+    }
+
     fn matches(&self, page: &Page, base: &ComputedStyle, parent: Option<&Rc<ComputedStyle>>) -> bool {
+        if self.root != Self::root_of(page) {
+            return false;
+        }
         let registrations = page.incr.style_engine().map(|s| s.registrations());
         parent.map_or(true, |p| Rc::ptr_eq(p, &self.parent) || **p == *self.parent)
             && self.base == *base
@@ -3649,14 +3658,24 @@ impl FrameContext {
 }
 
 /// Whether a keyframe declaration computes differently with the style around
-/// it: custom properties, `currentcolor`, CSS-wide keywords and `var()`.
+/// it: custom properties, `currentcolor`, CSS-wide keywords, `var()` and
+/// relative units.
 fn context_dependent(d: &rabbithole_css::Declaration) -> bool {
     use rabbithole_css::Token;
     d.name.starts_with("--") || d.value.iter().any(|t| match t {
-        Token::Ident(i) => ["currentcolor", "inherit", "unset", "revert", "revert-layer"].iter().any(|k| i.eq_ignore_ascii_case(k)),
+        Token::Ident(i) => ["currentcolor", "inherit", "unset", "revert", "revert-layer", "revert-rule"].iter().any(|k| i.eq_ignore_ascii_case(k)),
         Token::Function(f) => f.eq_ignore_ascii_case("var"),
+        Token::Dimension(_, unit) => relative_unit(unit),
         _ => false,
     })
+}
+
+/// A font- or viewport-relative length unit (container units are followed
+/// with their container).
+fn relative_unit(unit: &str) -> bool {
+    let unit = unit.to_ascii_lowercase();
+    let font = unit.strip_prefix('r').unwrap_or(&unit);
+    matches!(font, "em" | "ex" | "ch" | "cap" | "ic" | "lh") || ["vw", "vh", "vmin", "vmax", "vi", "vb"].iter().any(|v| unit.ends_with(v))
 }
 
 /// Where an animation's current time lies relative to its active interval.
@@ -4639,6 +4658,7 @@ impl Engine {
                 base: after.clone(),
                 parent: parent.clone(),
                 registrations: page.incr.style_engine().map(|s| s.registrations().clone()),
+                root: FrameContext::root_of(page),
             }));
             if let Some(i) = existing.filter(|_| refresh) {
                 let a = &mut page.anim.animations[i];
