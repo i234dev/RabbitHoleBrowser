@@ -1462,6 +1462,15 @@ impl<'a> Layouter<'a> {
         let margin_top = child.rect.y - it.edges.margin.top;
         let margin_bottom = child.rect.bottom() + it.edges.margin.bottom;
         let synthesized = if b.style.central_baseline() { child.rect.y + child.rect.h / 2.0 } else { child.rect.bottom() };
+        // An item whose block flow runs against the cross axis shares the
+        // group of the opposite preference (Align 3 §9.1).
+        if it.align == ItemAlign::Baseline && crate::grid::runs_against(&b.style, child) {
+            let at = crate::grid::line_baseline(child, !it.last_preference).unwrap_or(synthesized);
+            it.last_baseline = !it.last_preference;
+            it.ascent = at - margin_top;
+            it.below = margin_bottom - at;
+            return;
+        }
         it.ascent = child.first_baseline().unwrap_or(synthesized) - margin_top;
         if it.last_baseline {
             it.below = margin_bottom - child.last_baseline().unwrap_or(synthesized);

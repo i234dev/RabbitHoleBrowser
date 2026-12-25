@@ -26,6 +26,7 @@ mod pass;
 mod item_measure;
 mod traversal;
 mod baseline;
+pub(crate) use baseline::{line_baseline, runs_against};
 pub(crate) mod subgrid;
 #[cfg(test)]
 mod tests;

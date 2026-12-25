@@ -1599,6 +1599,22 @@ fn absolute_aspect_ratio_boxes_stretch_only_where_alignment_says() {
 }
 
 #[test]
+fn percentage_height_items_stay_out_of_row_baselines_of_intrinsic_rows() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=a></div><div id=b></div></div>",
+        "#c { display: grid; grid-template-columns: 50px 50px; align-items: baseline } #a { height: 50px } #b { height: 200% }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.y, 0.0);
+    assert_near!(fx.by_id(&t, "b").rect.y, 0.0);
+    // A baseline of its own contents does not depend on the height.
+    let (fx, t) = boxes(
+        "<div id=c><div id=a style='padding-top: 20px'>x</div><div id=b>x</div></div>",
+        "#c { display: grid; grid-template-columns: 50px 50px; align-items: baseline; line-height: 10px } #b { height: 50% }",
+    );
+    assert_near!(fx.by_id(&t, "b").rect.y, 20.0);
+}
+
+#[test]
 fn absolute_flex_children_of_another_writing_mode_take_their_own_start() {
     // `vertical-lr` with `rtl`: the child's inline start is the bottom.
     let (fx, t) = boxes(
@@ -1669,4 +1685,18 @@ fn justify_content_right_is_line_right_along_a_vertical_main_axis() {
     );
     // (Logical space: x is the inline axis, the page's vertical one.)
     assert_near!(fx.by_id(&t, "a").rect.x, 90.0);
+}
+
+#[test]
+fn baseline_of_a_block_flipped_item_is_measured_from_its_own_side() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=a><span></span></div><div id=b><span></span><br><span></span></div></div>",
+        "#c { display: flex; writing-mode: vertical-lr; align-items: baseline; width: 200px; height: 200px; font-size: 0; line-height: 40px }
+         #b { writing-mode: vertical-rl } span { display: inline-block; width: 10px; height: 10px }",
+    );
+    // It aligns with the last-baseline group, at the far side of the line
+    // (logical y is the page's x here).
+    let c = fx.by_id(&t, "c");
+    assert_near!(c.children[0].rect.y, 0.0);
+    assert_near!(c.children[1].rect.y, 120.0);
 }
