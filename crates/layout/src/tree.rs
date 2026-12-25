@@ -1164,6 +1164,51 @@ impl LayoutBox {
     }
 }
 
+/// The scrollport and the containing block sticky boxes keep to, on the way
+/// from the root of a tree down to a box.
+struct StickyPort {
+    viewport: Rect,
+    port: Rect,
+    cb: Rect,
+}
+
+impl StickyPort {
+    fn new(scroll: (f32, f32), size: (f32, f32)) -> StickyPort {
+        let viewport = Rect::new(scroll.0, scroll.1, size.0, size.1);
+        StickyPort { viewport, port: viewport, cb: Rect::default() }
+    }
+
+    /// The displacement of `b`, a box reached. An inner sticky offset is
+    /// relative to its already displaced ancestor.
+    fn enter(&mut self, b: &LayoutBox) -> (f32, f32) {
+        if b.style.position != Position::Sticky { return (0.0, 0.0); }
+        let (x, y) = b.sticky_offset(self.port, self.cb);
+        self.port = self.port.translate(-x, -y);
+        (x, y)
+    }
+
+    /// Go on to the children of `b`.
+    fn leave_into(&mut self, b: &LayoutBox, root: bool) {
+        self.cb = b.flow_containing_block(self.cb);
+        // Scrolling an element already translated its contents in layout.
+        // Measure insets inside the scroller's padding. Paint clips
+        // without a scroll container do not replace the scrollport.
+        if b.scroll_container && !root {
+            self.port = b.content_rect;
+        }
+    }
+
+    /// `b`, a child, is the next box: some are placed by the viewport.
+    fn reached(&mut self, b: &LayoutBox) {
+        if b.is_top_layer_root() {
+            self.port = self.viewport;
+        }
+        if b.fixed && b.flow == Flow::Absolute {
+            self.port = Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h);
+        }
+    }
+}
+
 /// `position: sticky` displacement of a box with border box `br`, margin
 /// box `mr` and insets `inset`, for a scrollport and containing block
 /// content rect: the border box is kept `inset` inside the scrollport,
@@ -1912,20 +1957,27 @@ impl LayoutTree {
 
     /// Whether the box intersects the viewport and its ancestor scrollports,
     /// allowing the given distance ahead of scrollable edges for lazy loads.
-    pub fn near_scrollports(&self, doc: &rabbithole_dom::Document, node: NodeId, viewport: Rect, margin: f32) -> bool {
+    /// Sticky boxes are where they stick with the page scrolled to `scroll`.
+    pub fn near_scrollports(&self, doc: &rabbithole_dom::Document, node: NodeId, viewport: Rect, margin: f32, scroll: (f32, f32)) -> bool {
         let Some(path) = guided_path(&self.root, doc, node) else { return false };
+        // The ancestors, each with its displacement (outermost first).
         let mut ancestor_boxes = Vec::with_capacity(path.len());
         let mut b = &self.root;
+        let mut port = StickyPort::new(scroll, self.viewport);
         for i in path {
-            ancestor_boxes.push(b);
+            let moved = port.enter(b);
+            ancestor_boxes.push((b, moved));
+            port.leave_into(b, std::ptr::eq(b, &self.root));
             b = &b.children[i];
+            port.reached(b);
         }
+        let moved = port.enter(b);
         if b.clamped {
             return false;
         }
-        let mut bounds = b.transformed_bounds(b.rect);
+        let mut bounds = b.transformed_bounds(b.rect).translate(moved.0, moved.1);
         let mut fixed = b.fixed;
-        for ancestor in ancestor_boxes.into_iter().rev() {
+        for (ancestor, moved) in ancestor_boxes.into_iter().rev() {
             if ancestor.clamped {
                 return false;
             }
@@ -1942,7 +1994,7 @@ impl LayoutTree {
                 }
                 bounds = Rect::new(left, top, right - left, bottom - top);
             }
-            bounds = ancestor.transformed_bounds(bounds);
+            bounds = ancestor.transformed_bounds(bounds).translate(moved.0, moved.1);
             fixed |= ancestor.fixed;
         }
         if fixed {
@@ -2068,39 +2120,23 @@ impl LayoutTree {
         mut visit: impl FnMut(NodeId, (f32, f32)),
     ) -> (f32, f32) {
         let Some(path) = guided_path(&self.root, doc, node) else { return (0.0, 0.0) };
-        let viewport = Rect::new(scroll.0, scroll.1, self.viewport.0, self.viewport.1);
-        let mut port = viewport;
-        let mut cb = Rect::default();
+        let mut port = StickyPort::new(scroll, self.viewport);
         let mut coordinates = None;
         let mut b = &self.root;
         for index in path {
-            // An inner sticky offset is relative to its already displaced
-            // ancestor. An intervening scrollport sets its own origin below.
-            if b.style.position == Position::Sticky {
-                let (x, y) = b.sticky_offset(port, cb);
-                if let Some(id) = b.node {
-                    visit(id, physical_vector(coordinates, (x, y)));
-                }
-                port = port.translate(-x, -y);
+            let moved = port.enter(b);
+            if let (Position::Sticky, Some(id)) = (b.style.position, b.node) {
+                visit(id, physical_vector(coordinates, moved));
             }
-            cb = b.flow_containing_block(cb);
-            // Scrolling an element already translated its contents in layout.
-            // Measure insets inside the scroller's padding. Paint clips
-            // without a scroll container do not replace the scrollport.
-            if b.scroll_container && !std::ptr::eq(b, &self.root) {
-                port = b.content_rect;
-            }
+            port.leave_into(b, std::ptr::eq(b, &self.root));
             coordinates = b.child_coordinates(coordinates);
             b = &b.children[index];
             if b.is_top_layer_root() {
                 coordinates = None;
-                port = viewport;
             }
-            if b.fixed && b.flow == Flow::Absolute {
-                port = Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
-            }
+            port.reached(b);
         }
-        physical_vector(coordinates, b.sticky_offset(port, cb))
+        physical_vector(coordinates, port.enter(b))
     }
 
     /// The used motion-path transform, including the element's other CSS

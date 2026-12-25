@@ -1382,7 +1382,7 @@ impl Page {
 
     fn lazy_frame_near_viewport(&self, node: NodeId) -> bool {
         let viewport = Rect::new(self.page_scroll.0, self.page_scroll.1, self.viewport.width, self.viewport.height);
-        self.layout.near_scrollports(&self.doc, node, viewport, LAZY_FRAME_MARGIN)
+        self.layout.near_scrollports(&self.doc, node, viewport, LAZY_FRAME_MARGIN, self.page_scroll)
     }
 
     /// Any frame load still in progress (this page or below)?
@@ -2245,7 +2245,7 @@ impl Engine {
             // Far from the area being painted: keep the last raster (the
             // frame stays unpainted and is rasterized once it comes near).
             if let (Some(area), true) = (page.incr.present_area, c.image.is_some()) {
-                if !page.layout.near_scrollports(&page.doc, c.node, area, 0.0) {
+                if !page.layout.near_scrollports(&page.doc, c.node, area, 0.0, page.page_scroll) {
                     continue;
                 }
             }

@@ -5207,7 +5207,13 @@ impl Page {
                 return None;
             }
             if let Some(r) = self.rect_of(target) {
-                return Some(r.y.clamp(0.0, max));
+                // Below what the page keeps free at the top, as for
+                // `scrollIntoView` (CSS Scroll Snap 1 §4, §5).
+                let edges = |node: NodeId| self.styles.get(node).and_then(|s| s.rare.as_ref()?.scroll());
+                let margin = edges(target).map_or(0.0, |e| e.margin[0]);
+                let padding = self.doc.html_element().and_then(edges)
+                    .and_then(|e| e.padding[0].resolve(self.viewport.height)).unwrap_or(0.0).max(0.0);
+                return Some((r.y - margin - padding).clamp(0.0, max));
             }
         }
         (id.is_empty() || id.eq_ignore_ascii_case("top")).then_some(0.0)

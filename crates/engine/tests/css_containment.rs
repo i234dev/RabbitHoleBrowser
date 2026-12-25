@@ -121,6 +121,18 @@ fn the_embedder_scrolls_to_a_fragment_in_skipped_contents() {
     assert_eq!(e.fragment_scroll(&mut page, "#t"), Some(5030.0));
 }
 
+/// A heading under a fixed bar: the page says how much to keep free above it.
+#[test]
+fn the_embedder_scrolls_to_a_fragment_below_its_scroll_margin() {
+    for (css, y) in [("", 2000.0), ("h2 { scroll-margin-top: 80px }", 1920.0), ("html { scroll-padding-top: 10% }", 1940.0),
+        ("html { scroll-padding: 30px } h2 { scroll-margin: 80px 0 100px }", 1890.0), ("h2 { scroll-margin-top: 3000px }", 0.0)] {
+        let (e, mut page) = load(&format!("<!doctype html><style>body, h2 {{ margin: 0 }} {css}</style><div style='height: 2000px'></div><h2 id=t>target</h2><div style='height: 3000px'></div>"));
+        e.flush_display_list(&mut page);
+        assert_eq!(e.fragment_scroll(&mut page, "#t"), Some(y), "{css}");
+        assert_eq!(e.fragment_scroll(&mut page, "#top"), Some(0.0), "{css}");
+    }
+}
+
 #[test]
 fn an_embedder_reading_the_whole_page_skips_nothing() {
     let mut e = Engine::new_bundled_fonts_only();

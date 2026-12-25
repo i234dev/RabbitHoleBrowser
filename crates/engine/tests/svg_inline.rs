@@ -87,6 +87,30 @@ fn present_leaves_far_svgs_for_later() {
     assert_eq!(p.incr.svg_rasters, 2);
 }
 
+/// The icons of a bar that sticks to the window are drawn where they show,
+/// also when the page opens far below their place in it.
+#[test]
+fn present_draws_the_svgs_of_a_stuck_bar() {
+    let icon = |id: &str| format!("<svg id={id} style='display:block' width=50 height=50><rect width=50 height=50 fill=red /></svg>");
+    let bar = format!("<div style='position:sticky;top:0'>{}</div>", icon("a"));
+    // One inside another: the inner one sticks 60 px down in the outer one.
+    let nested = format!("<div style='position:sticky;top:0;height:300px'><div style='position:sticky;top:60px'>{}</div></div>", icon("a"));
+    // It ends with its section, long before the window.
+    let ended = format!("<div style='height:400px'>{bar}</div>");
+    for (name, bar, at) in [("bar", bar, Some(25)), ("nested", nested, Some(85)), ("ended", ended, None)] {
+        let mut e = engine();
+        let mut p = load(&mut e, &format!("{STYLE}{bar}<div style='height:9000px'></div>"));
+        e.set_page_scroll(&mut p, 0.0, 5000.0);
+        p.incr.present_area = Some(rabbithole_engine::gfx::Rect::new(0.0, 4700.0, 400.0, 900.0));
+        e.present(&mut p);
+        assert_eq!(p.incr.svg_rasters, u64::from(at.is_some()), "{name}");
+        let Some(y) = at else { continue };
+        let mut c = rabbithole_engine::gfx::Canvas::new(400, 300);
+        e.render(&p, &mut c, 0.0, 5000.0);
+        assert_eq!(c.data[y * 400 + 25] & 0xff_ffff, 0xff0000, "{name}: the icon shows");
+    }
+}
+
 #[test]
 fn animated_svg_content_updates_pixels_and_hit_testing_without_rebuilding_the_page() {
     use std::time::Duration;

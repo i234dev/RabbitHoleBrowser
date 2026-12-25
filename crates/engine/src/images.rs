@@ -1494,7 +1494,9 @@ impl Engine {
             if lazy && !script_nodes.contains(&n) && page.doc.is_connected(n) {
                 let near = !page.frame_hidden && rects.get(&n).is_some_and(|r| {
                     !r.intersect(&view).is_empty() || r.is_empty() && r.y >= view.y && r.y <= view.bottom()
-                });
+                })
+                    // A sticky box can be far from where its page has it.
+                    || !page.frame_hidden && !page.display_list.sticky.is_empty() && page.layout.near_scrollports(&page.doc, n, auto_view, LAZY_MARGIN, page.page_scroll);
                 if !near {
                     DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     page.image_state.reqs.insert(n, Req { url: key, cors, density, status: Status::Deferred, delays_load: false, removed: false });
@@ -1505,7 +1507,7 @@ impl Engine {
                 && existing.is_none_or(|r| r.status == Status::Deferred) {
                 // No box: its place is not known, load it as before.
                 let near = page.layout.box_of(&page.doc, n).is_none()
-                    || page.layout.near_scrollports(&page.doc, n, auto_view, auto_margin)
+                    || page.layout.near_scrollports(&page.doc, n, auto_view, auto_margin, page.page_scroll)
                     || page.image_state.force_rect.is_some_and(|f| page.rect_of(n).is_some_and(|r| !r.intersect(&f).is_empty()));
                 if !near {
                     DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
