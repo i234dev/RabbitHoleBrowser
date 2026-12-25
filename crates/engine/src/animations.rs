@@ -5181,6 +5181,8 @@ impl Engine {
             let mut values: Vec<(String, String)> = block.iter().map(|p| (p.name().to_string(), rabbithole_script::computed_style_value(&styled, p.name()))).collect();
             let mut custom_values = Vec::new();
             custom::append_frames(page, &styled, &parent, &decls, root_fs, viewport, &mut custom_values);
+            // (Like Chrome, only the registered ones are listed.)
+            custom_values.retain(|(prop, _)| custom::is_registered(prop));
             for (prop, v) in custom_values {
                 if let Val::Custom(value) = v {
                     values.push((prop.name().to_owned(), custom::serialize(&value)));

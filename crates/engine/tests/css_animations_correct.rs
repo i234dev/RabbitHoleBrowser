@@ -778,3 +778,26 @@ fn a_pseudo_element_has_the_used_size_of_its_box() {
     );
     assert_eq!(logs(&mut p), vec!["100px,30px,10px,90px,100px", "178px,18.5px,22px,20px,64px", "auto,auto 50%,auto,10%", "40px,1px 20px,7px", "auto,static,block,rgb(255, 0, 0),none"]);
 }
+
+#[test]
+fn a_pseudo_element_without_a_box_resolves_random_and_attr() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>#a::before { scale: random(2, 300); width: attr(data-w px); --r: random(5, 6); height: calc(var(--r) * 1px) }</style><div id=a data-w=7></div><script>
+        const s = getComputedStyle(document.getElementById('a'), '::before'), v = parseFloat(s.scale), h = parseFloat(s.height);
+        console.log(v >= 2 && v <= 300, s.width, h >= 5 && h <= 6);</script>",
+    );
+    assert_eq!(logs(&mut p), vec!["true 7px true"]);
+}
+
+#[test]
+fn keyframes_list_the_registered_custom_properties_only() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>@property --n { syntax: '<number>'; inherits: false; initial-value: 0 } @keyframes k { to { --n: 2; --v: 3; color: red } } div { animation: k 9s }</style><div></div><script>
+        console.log(document.querySelector('div').getAnimations()[0].effect.getKeyframes().map((k) => Object.keys(k).filter((n) => n.startsWith('--') || n === 'color').sort().join()).join(' '));</script>",
+    );
+    assert_eq!(logs(&mut p), vec!["--n,color --n,color"]);
+}

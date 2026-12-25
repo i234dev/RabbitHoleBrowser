@@ -33,6 +33,10 @@ pub(super) fn unregistered(name: &str) -> Prop {
     Prop::Custom(Rc::new(Property { name: name.into(), registration: None }))
 }
 
+pub(super) fn is_registered(prop: &Prop) -> bool {
+    matches!(prop, Prop::Custom(p) if p.registration.is_some())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Unit {
     Number,

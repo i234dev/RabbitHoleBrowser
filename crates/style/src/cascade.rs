@@ -7949,8 +7949,15 @@ pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &Compu
         let (w, h) = rabbithole_css::container::pseudo_unit_basis(doc, node, cx.opts.state, cx.env);
         crate::values::set_container_unit_basis(w, h);
     }
+    let need_attrs = local.iter().any(|m| uses_attr(m.decl));
+    let function_budget = std::cell::Cell::new(65_536);
+    let site = (need_attrs || vars.has_random || local.iter().any(|m| has_call(&m.decl.value)))
+        .then(|| FunctionSite::new(doc, node, cx, &function_budget));
+    let functions = site.as_ref().map(|site| site.with_origin(parent, vars));
+    let _attrs = functions.is_some()
+        .then(|| AttrScope::enter(doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default(), tree_position(doc, node)));
     // Custom properties set in the highlight pseudo apply to it.
-    let vars = custom_properties(&local, vars, None, None, true);
+    let vars = custom_properties(&local, vars, None, functions.as_ref(), true);
     // The properties the highlight sets: the winning declaration of each,
     // unless it is invalid or rolls back (`unset`, `revert`).
     let mut winners: HashMap<String, &Declaration> = HashMap::new();
@@ -7971,7 +7978,7 @@ pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &Compu
         .filter(|(n, d)| !(n == "color" && is_ident(d, &["currentcolor", "inherit"])))
         .map(|(n, d)| if (n == "background-color" || n == "background") && is_ident(d, &["currentcolor"]) { "background-color:currentcolor".to_string() } else { n })
         .collect();
-    Some((apply_declarations(doc, node, &local, &vars, parent, root_font_size, cx.env, cx.opts, false, true, None), names, authored))
+    Some((apply_declarations(doc, node, &local, &vars, parent, root_font_size, cx.env, cx.opts, false, true, functions.as_ref()), names, authored))
 }
 
 /// Whether any rule of the index styles the pseudo-element `which`.
