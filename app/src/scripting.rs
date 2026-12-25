@@ -89,24 +89,40 @@ pub fn query_selector(doc: &Document, selector: &str) -> Result<Option<NodeId>, 
 pub fn settle(engine: &Engine, page: &mut Page, wait_ms: u64) -> Option<PendingNavigation> {
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     let mut navigation = None;
+    let signal = engine.loader.fetcher.signal.as_ref();
     loop {
-        let Some(due) = page.next_script_due() else { break };
+        // (Counted before asking what is due, or an arrival in between is slept through.)
+        let seen = signal.map(|s| s.arrivals());
+        let due = match page.next_script_due() {
+            Some(due) => due,
+            None if signal.is_some() && page.waits_for_network() => f64::INFINITY,
+            None => break,
+        };
         let now_ms = engine.start.elapsed().as_secs_f64() * 1000.0;
         let now = Instant::now();
         if now >= deadline {
             break;
         }
         if due > now_ms {
-            let wait = Duration::from_millis((due - now_ms).ceil() as u64).min(deadline.saturating_duration_since(now));
+            let left = deadline.saturating_duration_since(now);
+            let wait = Duration::from_millis((due - now_ms).ceil().min(left.as_millis() as f64 + 1.0) as u64).min(left);
             if wait.is_zero() {
                 break;
             }
             // Idle until the next task: collector work first.
             let until = Instant::now() + wait;
             engine.idle_gc(page, until);
-            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+            let rest = until.saturating_duration_since(Instant::now());
+            match signal.zip(seen) {
+                Some((signal, seen)) => signal.wait(seen, Some(rest)),
+                None => std::thread::sleep(rest),
+            }
             if Instant::now() >= deadline {
                 break;
+            }
+            if Instant::now() < until {
+                // Something arrived: it says when it is due.
+                continue;
             }
         }
         let dbg = std::env::var_os("RH_DEBUG_SCRIPTS").is_some();
