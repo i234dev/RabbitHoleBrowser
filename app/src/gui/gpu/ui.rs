@@ -25,9 +25,10 @@ pub struct SceneJob {
 /// Compare exactly the canvas texels sampled by this frame. The GPU reads
 /// the page from tiles, except for window quads such as embeds and overlays.
 /// Android and desktop use the same damage for the same scene.
+/// `rows`: nothing else of the canvas changed since the last frame.
 pub(crate) fn window_damage(
     tracker: &mut crate::gui::present_damage::DamageTracker, canvas: &[u32],
-    size: (usize, usize), key: u64, scene: Option<&SceneJob>,
+    size: (usize, usize), key: u64, scene: Option<&SceneJob>, rows: Option<std::ops::Range<usize>>,
 ) -> crate::gui::present_damage::Damage {
     let (w, h) = size;
     let Some(job) = scene else { return tracker.diff(canvas, w, h, key) };
@@ -36,6 +37,9 @@ pub(crate) fn window_damage(
             x: q.src.0 as usize, y: q.src.1 as usize, w: q.dest.w as usize, h: q.dest.h as usize,
         }
     });
+    if let Some(damage) = rows.and_then(|rows| tracker.diff_rows(canvas, w, h, key, regions.clone(), rows)) {
+        return Some(damage);
+    }
     tracker.diff_regions(canvas, w, h, key, regions)
 }
 
@@ -347,7 +351,7 @@ mod tests {
         let mut scene = SceneJob { plan, epoch: 0, patches: vec![patch] };
         let mut tracker = DamageTracker::default();
         let mut data = vec![0; 80];
-        let mut diff = |pixels: &[u32], job: &SceneJob| window_damage(&mut tracker, pixels, (10, 8), 42, Some(job));
+        let mut diff = |pixels: &[u32], job: &SceneJob| window_damage(&mut tracker, pixels, (10, 8), 42, Some(job), None);
         assert_eq!(diff(&data, &scene), None);
         data[50] = 9; // in a GPU tile, outside the patch
         assert!(diff(&data, &scene).unwrap().is_empty());
@@ -361,7 +365,7 @@ mod tests {
         data[1] = 1;
         data[79] = 1;
         assert_eq!(diff(&data, &scene), Some(DRect { x: 1, y: 0, w: 1, h: 1 }));
-        let full = window_damage(&mut tracker, &data, (10, 8), 42, None);
+        let full = window_damage(&mut tracker, &data, (10, 8), 42, None, None);
         assert_eq!(full, Some(DRect { x: 0, y: 0, w: 10, h: 8 }));
     }
 

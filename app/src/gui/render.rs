@@ -72,7 +72,18 @@ impl App {
         let on_gpu = scene.is_some();
         let paint_t = std::time::Instant::now();
         let patches = scene.as_ref().map(|s| s.patches.clone());
-        let mut picture = self.paint_scene(w, h, patches.as_deref());
+        let line = self.line_due.replace(false);
+        let line = !self.other_redraw.replace(false) && line && self.line_can_step(w, h);
+        if !line { self.paint_no += 1; }
+        // Android: a step of the loading line touches its rows only, if the
+        // canvas holds the last paint (its buffers take turns).
+        #[cfg(target_os = "android")]
+        let step = if line && on_gpu && threaded && self.presenter.holds() == self.paint_no { self.step_line() } else { None };
+        #[cfg(not(target_os = "android"))]
+        let step: Option<std::ops::Range<usize>> = None;
+        let mut picture = if step.is_some() { None } else { self.paint_scene(w, h, patches.as_deref()) };
+        #[cfg(target_os = "android")]
+        self.presenter.set_holds(self.paint_no, step);
         #[cfg(target_os = "android")]
         super::gpu::ui::counters::redraw(paint_t.elapsed().as_micros() as u64);
         drop(compose);
@@ -97,7 +108,7 @@ impl App {
                 let bg = self.window_bg(on_gpu);
                 let size = (w as usize, h as usize);
                 let key = [size.0, size.1, bg as usize].iter().fold(0xcbf2_9ce4_8422_2325u64, |acc, &v| (acc ^ v as u64).wrapping_mul(0x100_0000_01b3));
-                let dirty = super::gpu::ui::window_damage(&mut self.present_damage, &self.canvas.data, size, key, scene.as_ref());
+                let dirty = super::gpu::ui::window_damage(&mut self.present_damage, &self.canvas.data, size, key, scene.as_ref(), None);
                 let input = super::gpu::desktop::FrameInput { canvas: &self.canvas.data, size, bg, dirty, scene: scene.as_ref() };
                 let present = perf::timer(Counter::PresentNs);
                 let shown = self.gpu_desktop.present(&window, &input);
@@ -250,6 +261,7 @@ impl App {
     /// [`App::gpu_scene`] proved nothing else is painted over the page area.
     pub(crate) fn paint_scene(&mut self, w: u32, h: u32, gpu: Option<&[super::gpu::scene::IRect]>) -> Option<(rabbithole_engine::script::FrameTiming, &'static str)> {
         self.downloads_moved = false;
+        self.line_strip = None;
         if self.canvas.width != w || self.canvas.height != h {
             // With the GPU the page area is never painted: do not make it resident.
             #[cfg(any(test, target_os = "android"))]
@@ -365,6 +377,9 @@ impl App {
         self.draw_perf_overlay(area);
         self.draw_popups();
         scrollstats::end(Stat::UiChromeUs, st);
+        // Whatever was drawn over the line would be lost in a step of it.
+        let (canvas, w) = (&self.canvas, w as usize);
+        self.line_strip = self.line_strip.take().filter(|s| canvas.data[s.rows.start * w..s.rows.end * w] == s.drawn[..]);
         picture
     }
 
@@ -680,10 +695,40 @@ impl App {
     /// The loading animation along the bottom of the toolbar.
     fn draw_toolbar_progress(&mut self) {
         if self.tab().is_some_and(|t| t.is_loading()) {
-            let t_anim = self.anim_start.elapsed().as_secs_f32() / 1.4;
-            let bar = self.chrome().progress_bar();
-            draw_progress(&mut self.canvas, bar, t_anim);
+            let (bar, phase) = (self.chrome().progress_bar(), self.line_phase());
+            let (w, h) = (self.canvas.width as usize, self.canvas.height as usize);
+            let row = |y: f32| (y.max(0.0) as usize).min(h);
+            let rows = row(bar.y.floor())..row(bar.bottom().ceil());
+            let under = self.canvas.data[rows.start * w..rows.end * w].to_vec();
+            draw_progress(&mut self.canvas, bar, phase);
+            let drawn = self.canvas.data[rows.start * w..rows.end * w].to_vec();
+            self.line_strip = Some(LineStrip { rows, width: w, under, drawn });
         }
+    }
+
+    /// Where the loading line is, in passes along the bar.
+    fn line_phase(&self) -> f32 {
+        #[cfg(test)]
+        if let Some(t) = self.line_at { return t; }
+        self.anim_start.elapsed().as_secs_f32() / 1.4
+    }
+
+    /// Is the last paint good for all but the line?
+    pub(crate) fn line_can_step(&self, w: u32, h: u32) -> bool {
+        (self.canvas.width, self.canvas.height) == (w, h)
+            && self.line_strip.as_ref().is_some_and(|s| s.width == w as usize)
+            && self.toolbar_cache.key.is_some() && self.toolbar_cache.key == self.toolbar_key()
+    }
+
+    /// Move the loading line on the canvas, which holds the last paint.
+    /// Returns the rows it touched.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn step_line(&mut self) -> Option<std::ops::Range<usize>> {
+        let (bar, phase) = (self.chrome().progress_bar(), self.line_phase());
+        let LineStrip { rows, width, under, .. } = self.line_strip.as_ref()?;
+        self.canvas.data[rows.start * width..rows.end * width].copy_from_slice(under);
+        draw_progress(&mut self.canvas, bar, phase);
+        Some(rows.clone())
     }
 
     /// Hash of everything the mobile toolbar and bottom bar show apart from
@@ -1136,6 +1181,14 @@ impl App {
             m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s);
         }
     }
+}
+
+/// The pixel rows of the loading line in the last paint, without and with it.
+pub(crate) struct LineStrip {
+    rows: std::ops::Range<usize>,
+    width: usize,
+    under: Vec<u32>,
+    drawn: Vec<u32>,
 }
 
 /// Pixel rows of the bars drawn by `draw_toolbar`, kept between frames.

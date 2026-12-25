@@ -226,6 +226,8 @@ impl Drop for WindowRef {
 struct Job {
     window: Option<WindowRef>,
     canvas: Vec<u32>,
+    /// The paint `canvas` holds.
+    holds: u64,
     size: (usize, usize),
     full: (usize, usize),
     origin: (usize, usize),
@@ -282,12 +284,15 @@ impl Sink for NativeSink {
     }
 }
 
+/// A canvas buffer and which paint it holds (see [`Presenter::holds`]).
+type Painted = (Vec<u32>, u64);
+
 #[derive(Default)]
 struct Slots {
     /// The newest frame not yet taken by the present thread.
     pending: Option<Job>,
     /// Buffers the present thread finished with.
-    spare: Vec<Vec<u32>>,
+    spare: Vec<Painted>,
     /// The present thread is copying a frame.
     busy: bool,
     /// The UI wanted a buffer and got none: redraw once one is back.
@@ -320,6 +325,10 @@ pub struct Presenter {
     shared: Option<Arc<Shared>>,
     /// The UI canvas holds no buffer (it was handed over).
     lent: bool,
+    /// The paint the UI canvas's buffer holds.
+    holds: u64,
+    /// The rows that alone changed in the frame about to be queued.
+    rows: Option<std::ops::Range<usize>>,
     /// The second buffer exists (the first is the UI canvas's own).
     second: bool,
     /// Starting the present thread failed.
@@ -410,7 +419,7 @@ impl Presenter {
             Some(buffer) => buffer,
             None if !self.second => {
                 self.second = true;
-                Vec::new()
+                Painted::default()
             }
             // Both buffers are queued or being presented.
             None => {
@@ -421,7 +430,8 @@ impl Presenter {
             }
         };
         drop(slots);
-        take_buffer(canvas, buffer);
+        take_buffer(canvas, buffer.0);
+        self.holds = buffer.1;
         self.lent = false;
         true
     }
@@ -449,14 +459,15 @@ impl Presenter {
         // saves); the CPU path keeps its opt-in.
         let gpu = super::gpu::enabled();
         let scene = self.scene.take();
+        let rows = self.rows.take();
         let dirty = if present_damage::enabled() || gpu {
             let key = [full.0, full.1, origin.0, origin.1, bg as usize].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| (h ^ v as u64).wrapping_mul(0x100_0000_01b3));
-            super::gpu::ui::window_damage(&mut self.tracker, &canvas.data, size, key, scene.as_ref())
+            super::gpu::ui::window_damage(&mut self.tracker, &canvas.data, size, key, scene.as_ref(), rows)
         } else {
             None
         };
         let reveal = self.cover.take();
-        let mut job = Job { window, canvas: std::mem::take(&mut canvas.data), size, full, origin, bg, dirty, gpu, reveal, scene };
+        let mut job = Job { window, canvas: std::mem::take(&mut canvas.data), holds: self.holds, size, full, origin, bg, dirty, gpu, reveal, scene };
         let mut slots = shared.slots();
         // A frame replaced before it was shown leaves its changes to this one.
         if let Some(old) = &slots.pending {
@@ -466,17 +477,33 @@ impl Presenter {
         let reuse = match slots.pending.replace(job) {
             Some(old) => {
                 scrollstats::count(Stat::UiDropped);
-                Some(old.canvas)
+                Some((old.canvas, old.holds))
             }
             None => slots.spare.pop(),
         };
         drop(slots);
         shared.work.notify_one();
         match reuse {
-            Some(buffer) => take_buffer(canvas, buffer),
+            Some((buffer, holds)) => {
+                take_buffer(canvas, buffer);
+                self.holds = holds;
+            }
             None => self.lent = true,
         }
         true
+    }
+
+    /// Which paint the canvas holds: what [`Self::set_holds`] said of its
+    /// buffer (0: unknown). The buffers take turns, so it can be an older one.
+    pub fn holds(&self) -> u64 {
+        self.holds
+    }
+
+    /// The canvas now holds `paint`, whole. `rows`: it differs from the frame
+    /// queued last in these rows only.
+    pub fn set_holds(&mut self, paint: u64, rows: Option<std::ops::Range<usize>>) {
+        self.holds = paint;
+        self.rows = rows;
     }
 
     /// The page of the frame about to be queued is drawn by the GPU from
@@ -531,7 +558,9 @@ impl Presenter {
         let mut spare = spare.into_iter();
         if self.lent {
             // A buffer still in flight comes back as a spare later.
-            take_buffer(canvas, spare.next().unwrap_or_default());
+            let (buffer, holds) = spare.next().unwrap_or_default();
+            take_buffer(canvas, buffer);
+            self.holds = holds;
             self.lent = false;
         }
         if release {
@@ -642,7 +671,7 @@ fn run(shared: &Shared, redraw: fn(), mut sink: impl Sink) {
         }
         let posted = sink.present(&job);
         last_posted = posted;
-        let Job { window, canvas, reveal, .. } = job;
+        let Job { window, canvas, holds, reveal, .. } = job;
         drop(window);
         let reveal = match reveal {
             Some(reveal) if posted => {
@@ -654,7 +683,7 @@ fn run(shared: &Shared, redraw: fn(), mut sink: impl Sink) {
         let wake = {
             let mut slots = shared.slots();
             slots.busy = false;
-            slots.spare.push(canvas);
+            slots.spare.push((canvas, holds));
             slots.failed |= !posted;
             slots.reveal = slots.reveal.or(reveal);
             let wake = std::mem::take(&mut slots.waiting) || !posted;
@@ -786,7 +815,7 @@ mod tests {
         }
         // With a buffer to paint into (a third one, for this test), each new
         // frame takes the place of the waiting one and hands its buffer back.
-        p.shared(redraw).slots().spare.push(Vec::new());
+        p.shared(redraw).slots().spare.push(Default::default());
         for value in 3..=100 {
             queue(&mut p, &mut canvas, value);
         }
@@ -875,7 +904,7 @@ mod tests {
             assert!(p.queue(None, &mut canvas, (w, h), (0, 0), 0, redraw));
         }
         p.drain(&mut canvas, false, std::time::Duration::from_secs(10));
-        let spare: usize = p.shared.as_ref().unwrap().slots().spare.iter().map(|b| resident_bytes(b)).sum();
+        let spare: usize = p.shared.as_ref().unwrap().slots().spare.iter().map(|b| resident_bytes(&b.0)).sum();
         let total = resident + spare + p.tracker.retained_bytes();
         // Three window-sized buffers used to be resident (30 MB); now only the
         // painted rows of each (about 3 x 29 % of one window here).

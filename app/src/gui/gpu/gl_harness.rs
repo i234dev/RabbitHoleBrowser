@@ -470,7 +470,7 @@ fn gl_patches() {
         assert_eq!(p.cpu, None);
         let job = super::super::ui::SceneJob { plan: p, epoch: 1, patches };
         let size = (TARGET.0 as usize, TARGET.1 as usize);
-        let dirty = super::super::ui::window_damage(&mut tracker, &win.data, size, 1, Some(&job));
+        let dirty = super::super::ui::window_damage(&mut tracker, &win.data, size, 1, Some(&job), None);
         let upload = super::super::plan::window_upload(dirty, size, i > 0);
         if i == 1 { assert_eq!(upload, UploadPlan::Skip); }
         if i == 2 { assert_eq!(super::super::plan::plan_bytes(upload, size), 4); }
