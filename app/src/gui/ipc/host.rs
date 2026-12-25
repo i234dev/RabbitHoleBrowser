@@ -949,6 +949,11 @@ impl Host {
         if last {
             process.closing.store(true, Ordering::SeqCst);
             procs.retain(|p| !Arc::ptr_eq(p, process));
+            // Nobody is left to hear it: a hung page would go on playing
+            // until its script is stopped.
+            if let Some(audio) = lock(&process.audio).take() {
+                audio.close();
+            }
         }
         last
     }
@@ -1737,8 +1742,15 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             // Audio belongs to the process, not to a tab.
             match &call {
                 RpcCall::AudioOpen => {
+                    let mut audio = lock(&process.audio);
+                    // (Read under the lock: see `Host::finish_tab`.)
+                    if process.closing.load(Ordering::SeqCst) {
+                        drop(audio);
+                        process.send(&ToRenderer::Reply { id, payload: RpcReply::Audio(Err("the tab is closed".into())) });
+                        return true;
+                    }
                     let new = open_audio(process.out.clone(), id);
-                    if let Some(old) = lock(&process.audio).replace(new) {
+                    if let Some(old) = audio.replace(new) {
                         old.close();
                     }
                     return true;
@@ -5430,7 +5442,12 @@ pub(crate) mod tests {
                 let _ = stream.write_all(body);
                 return;
             }
-            let page = if let Some(file) = path.strip_prefix("/video/") {
+            const HANG: &str = "setTimeout(function(){for(;;){}},1500);";
+            let page = if path == "/busy/element" {
+                format!("<!doctype html><body><audio id=a loop src=\"/f/tone.ogg\"></audio><script>document.getElementById('a').play();{HANG}</script></body>")
+            } else if path == "/busy/graph" {
+                format!("<!doctype html><body><script>var c=new AudioContext(),o=c.createOscillator();o.connect(c.destination);o.start();{HANG}</script></body>")
+            } else if let Some(file) = path.strip_prefix("/video/") {
                 format!("<!doctype html><body style=\"margin:0;background:#fff\"><video id=v width=128 height=96 muted loop src=\"/f/{file}\"></video><script>var v=document.getElementById('v');v.muted=true;v.play();</script></body>")
             } else if let Some(file) = path.strip_prefix("/audio/") {
                 format!("<!doctype html><body><audio id=a loop src=\"/f/{file}\"></audio><script>var a=document.getElementById('a');a.play();</script></body>")
@@ -5508,6 +5525,34 @@ pub(crate) mod tests {
 
     /// Only one test at a time may replace the browser's audio device.
     static AUDIO_TEST: Mutex<()> = Mutex::new(());
+
+    /// Closing a tab, and Stop in the "not responding" bar, drop the tab's
+    /// renderer: a page in an endless script falls silent then, not when the
+    /// script is stopped.
+    #[test]
+    fn a_hung_page_falls_silent_when_its_tab_is_closed() {
+        let _one = AUDIO_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ChildEnv::set(&[("RH_AUTOPLAY", "1")]);
+        let port = media_server();
+        for kind in ["element", "graph"] {
+            let capture = rabbithole_engine::script::media_audio::install_capture();
+            let t = TestHost::new(ProcessModel::Site, 12);
+            let (handle, rx) = t.spawn(1, 1, Some(KEY_127));
+            navigate(&handle, &format!("http://127.0.0.1:{port}/busy/{kind}"));
+            assert!(until(&rx, 60, |m| matches!(m, FromContent::Hanging)).is_some(), "{kind}: the page hangs");
+            assert!(capture.non_silent().0 > 2000, "{kind}: it was heard: {:?}", capture.non_silent());
+            let (opened, closed) = capture.opened_closed();
+            assert!(closed < opened, "{kind}: the device is open: {opened}/{closed}");
+            let left = Instant::now();
+            drop(handle);
+            while { let (opened, closed) = capture.opened_closed(); closed < opened } {
+                assert!(left.elapsed() < Duration::from_secs(30), "{kind}: the device stays open");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            eprintln!("{kind}: silent after {:?}", left.elapsed());
+            assert!(left.elapsed() < Duration::from_secs(2), "{kind}: heard for {:?} more", left.elapsed());
+        }
+    }
 
     #[test]
     fn audio_from_a_sandboxed_renderer_reaches_the_browsers_device_and_dies_with_the_renderer() {
