@@ -420,6 +420,8 @@
         return;
       }
       if (allowed && (important || !allowed.has(name) || (allowed !== counterDescriptors && !CSS.supports(name, value)) || (allowed === counterDescriptors && N.cssomCounterDescriptor(name, value) === null))) return;
+      // `<integer> && <symbol>` is serialized integer first.
+      if (allowed === counterDescriptors && (name === 'pad' || name === 'additive-symbols') && !value.includes('(')) value = N.cssomCounterDescriptor(name, value);
       if (pageDescriptor(kind, name)) {
         const descriptor = N.cssomPageDescriptor(name, value);
         if (descriptor !== null) appendDeclaration(out, name, descriptor, important);
@@ -1444,7 +1446,8 @@
           r[S].condition = (parts[0] === null ? '' : `(${parts[0]})`) + (parts[1] === null ? '' : `${parts[0] === null ? '' : ' '}to (${parts[1]})`);
           break;
         }
-        case 'starting-style': r = group(CSSStartingStyleRule, 0, 'starting-style'); break;
+        // (It takes no prelude.)
+        case 'starting-style': if (rest !== '') return null; r = group(CSSStartingStyleRule, 0, 'starting-style'); break;
         case 'document': case '-moz-document': r = group(CSSGroupingRule, 0, name); break;
         case 'function': {
           const signature = N.cssomFunctionSignature(rest);
@@ -1524,6 +1527,7 @@
           break;
         }
         case 'counter-style':
+          if (N.cssomCounterName(rest) === null) return null;
           r = newRule(CSSCounterStyleRule, TYPES.COUNTER_STYLE_RULE, { condition: rest });
           r[S].style = makeDecl(r, block, counterDescriptors);
           r[S].text = () => `@counter-style ${r[S].condition} { ${r[S].style.cssText} }`;
@@ -1587,7 +1591,9 @@
       // A stylesheet drops invalid selector lists. insertRule turns the
       // same parse failure into a SyntaxError.
       const namespaces = prelude.includes('|') ? selectorNamespaces(r) : '';
-      if (!N.cssomValidSelector(prelude, insideStyle && !!styleAncestor(parent, true), namespaces, !insideStyle)) return null;
+      // Directly in `@scope`, a selector may be relative to the scope root.
+      const relative = !styleAncestor(parent, true) && inScopedBlock(parent) && /(^|,)\s*[>+~]/.test(prelude);
+      if (!N.cssomValidSelector(prelude, relative || (insideStyle && !!styleAncestor(parent, true)), namespaces, !insideStyle && !relative)) return null;
       const nested = block.includes('{') ? parseNestedBody(block, r, true) : null;
       const declarations = nested ? nested.leading : block;
       if (insideStyle || nested) r[S].style = makeDecl(r, declarations, undefined, parseDecls(declarations));

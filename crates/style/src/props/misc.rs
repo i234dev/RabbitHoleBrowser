@@ -225,6 +225,34 @@ fn parse_transitions(comps: &[&[Token]]) -> Vec<Transition> {
     out
 }
 
+/// The longhand of the `animation` shorthand a keyword belongs to, by its
+/// place in the serialization: 1 easing, 3 count, 4 direction, 5 fill mode,
+/// 6 play state.
+pub fn animation_keyword_slot(c: &[Token]) -> Option<usize> {
+    if matches!(c, [Token::Ident(_)]) && timing_name(c).is_some() {
+        return Some(1);
+    }
+    Some(match values::ident(c)?.as_str() {
+        "infinite" => 3,
+        "normal" | "reverse" | "alternate" | "alternate-reverse" => 4,
+        "none" | "forwards" | "backwards" | "both" => 5,
+        "running" | "paused" => 6,
+        _ => return None,
+    })
+}
+
+/// A keyframes name given as a string. `"none"` is not the keyword: it is
+/// kept with a leading quote, which the computed value writes as a string.
+fn string_name(s: &str) -> String {
+    if s.eq_ignore_ascii_case("none") { format!("\"{s}") } else { s.to_string() }
+}
+
+/// The name of the `@keyframes` rule an [`Animation::name`] stands for (see
+/// [`string_name`]).
+pub fn plain_keyframes_name(name: &str) -> &str {
+    name.strip_prefix('"').filter(|n| n.eq_ignore_ascii_case("none")).unwrap_or(name)
+}
+
 fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
     if comps.len() == 1 && values::is_ident(comps[0], "none") {
         return Vec::new();
@@ -235,6 +263,7 @@ fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
             name: String::new(),
             name_scope: None,
             duration: 0.0,
+            duration_auto: false,
             delay: 0.0,
             timing: "ease".into(),
             iterations: Some(1.0),
@@ -246,9 +275,21 @@ fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
             range_end: Default::default(),
         };
         let mut times = 0;
+        // A keyword whose longhand is already given is the keyframes name.
+        let mut used = [false; 8];
         for c in item {
+            let slot = animation_keyword_slot(c);
+            if let Some(slot) = slot {
+                if std::mem::replace(&mut used[slot], true) {
+                    if let [Token::Ident(s)] = c {
+                        a.name = s.clone();
+                    }
+                    continue;
+                }
+            }
             if let Some(s) = super::seconds(c) {
                 if times == 0 {
+                    a.duration_auto = false;
                     a.duration = s;
                 } else {
                     a.delay = s;
@@ -276,7 +317,7 @@ fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
                     }
                 }
             } else if let [Token::String(s)] = c {
-                a.name = s.clone();
+                a.name = string_name(s);
             }
         }
         // (An entry without a name still counts: the lists of the other
@@ -331,7 +372,7 @@ fn each_animation<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn(
     let old = style.animations.len();
     for i in old..vals.len() {
         let mut entry = match old {
-            0 => Animation { name: String::new(), name_scope: None, duration: 0.0, delay: 0.0, timing: "ease".into(), iterations: Some(1.0), direction: "normal".into(), fill_mode: "none".into(), paused: false, timeline: Default::default(), range_start: Default::default(), range_end: Default::default() },
+            0 => Animation { name: String::new(), name_scope: None, duration: 0.0, duration_auto: false, delay: 0.0, timing: "ease".into(), iterations: Some(1.0), direction: "normal".into(), fill_mode: "none".into(), paused: false, timeline: Default::default(), range_start: Default::default(), range_end: Default::default() },
             _ => style.animations[i % old].clone(),
         };
         entry.name.clear();
@@ -365,7 +406,8 @@ pub(crate) fn apply_animation_names(name: &str, comps: &[&[Token]], style: &mut 
             animation.name_scope = scope;
         }
     } else if let Some(names) = single_list(comps, |tokens| match tokens {
-        [Token::Ident(name) | Token::String(name)] => Some(name.clone()),
+        [Token::Ident(name)] => Some(name.clone()),
+        [Token::String(name)] => Some(string_name(name)),
         _ => None,
     }) {
         if comps.len() == 1 && values::is_ident(comps[0], "none") {
@@ -720,7 +762,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             // The first of `light` / `dark` listed is the preferred scheme
             // (we render light: `dark` alone or first switches controls).
             let kws: Vec<String> = comps.iter().filter_map(|c| values::ident(c)).collect();
-            if !kws.is_empty() {
+            let valid = super::keyword_props::valid("color-scheme", comps, &|_| None) == Some(true);
+            if valid {
+                super::keyword_props::apply("color-scheme", comps, style, &|_| None);
                 style.color_scheme_dark = kws.iter().find(|k| *k == "light" || *k == "dark").is_some_and(|k| k == "dark");
             }
         }
@@ -773,8 +817,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "animation" | "animation-name" => apply_animation_names(name, comps, style, None),
         "animation-duration" => {
             // (`auto` is the initial duration; it is 0s for time-based animations.)
-            if let Some(v) = single_list(comps, |c| if values::is_ident(c, "auto") { Some(0.0) } else { duration(c) }) {
-                each_animation(style, v, |a, d| a.duration = d);
+            if let Some(v) = single_list(comps, |c| if values::is_ident(c, "auto") { Some((0.0, true)) } else { duration(c).map(|d| (d, false)) }) {
+                each_animation(style, v, |a, (d, auto)| (a.duration, a.duration_auto) = (d, auto));
             }
         }
         "animation-delay" => {
@@ -938,20 +982,17 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "margin-trim" => {
-            // `none | block | inline | [block-start || inline-start ||
-            // block-end || inline-end]`
+            // `none | block | [block-start || block-end]` (the inline sides
+            // are not accepted, as in Chrome).
             let kws: Option<Vec<String>> = comps.iter().map(|c| values::ident(c)).collect();
             let Some(kws) = kws else { return true };
             let bits = match kws.as_slice() {
                 [k] if k == "none" => Some(0),
                 [k] if k == "block" => Some(MARGIN_TRIM_BLOCK_START | MARGIN_TRIM_BLOCK_END),
-                [k] if k == "inline" => Some(MARGIN_TRIM_INLINE_START | MARGIN_TRIM_INLINE_END),
                 _ => kws.iter().try_fold(0u8, |acc, k| {
                     let bit = match k.as_str() {
                         "block-start" => MARGIN_TRIM_BLOCK_START,
                         "block-end" => MARGIN_TRIM_BLOCK_END,
-                        "inline-start" => MARGIN_TRIM_INLINE_START,
-                        "inline-end" => MARGIN_TRIM_INLINE_END,
                         _ => return None,
                     };
                     (acc & bit == 0).then_some(acc | bit)
@@ -1005,7 +1046,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "column-gap-x"
         | "image-orientation" | "speak" | "size" | "marks" | "quotes-x" | "all-x"
-        | "anchor-name" | "position-anchor" | "forced-color-adjust"
+        | "anchor-name" | "position-anchor"
         | "-webkit-box-sizing" | "-moz-box-sizing" | "-webkit-user-drag" | "-webkit-user-modify" | "-webkit-locale"
         | "-webkit-margin-before" | "-webkit-margin-after" | "-webkit-margin-start" | "-webkit-margin-end"
         | "-webkit-padding-start" | "-webkit-padding-end" | "-webkit-border-image" | "border-image" | "border-image-source"

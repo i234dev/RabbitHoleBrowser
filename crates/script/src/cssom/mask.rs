@@ -166,12 +166,26 @@ fn lists(parts: &[&[Token]]) -> Option<Vec<String>> {
 
 /// The specified value of `mask`, as [`background::specified`].
 pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> {
-    if name != "mask" {
+    // (The layered longhands take the grammar of their background twins.)
+    let twin = match name {
+        "mask-position" => Some("background-position"),
+        "mask-size" => Some("background-size"),
+        "mask-repeat" => Some("background-repeat"),
+        _ => None,
+    };
+    if twin.is_none() && name != "mask" {
         return None;
     }
     let parts = components(tokens);
     if matches!(parts.as_slice(), [c] if ident(c).is_some_and(|k| css_wide(&k))) || substituted(tokens) {
         return None;
+    }
+    if let Some(twin) = twin {
+        // (`<position>` has no three-value form, unlike `<bg-position>`.)
+        let three = |l: &[&[Token]]| twin == "background-position" && l.len() == 3;
+        let items: Option<Vec<String>> = split_commas(&parts).iter()
+            .map(|l| if three(l) { None } else { background::item(twin, l) }).collect();
+        return Some(items.map(|i| i.join(", ")));
     }
     Some(lists(&parts).map(|_| tokens_to_css(tokens)))
 }

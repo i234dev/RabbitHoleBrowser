@@ -81,6 +81,9 @@ props! {
     46 "scroll-marker-group", false, "none";
     47 "scroll-target-group", false, "none";
     48 "dynamic-range-limit", true, "no-limit";
+    49 "color-scheme", true, "normal";
+    50 "forced-color-adjust", true, "auto";
+    51 "text-size-adjust", true, "auto";
 }
 
 /// The property a name stands for (aliases included).
@@ -88,6 +91,7 @@ fn canonical(name: &str) -> &str {
     match name {
         "color-adjust" | "-webkit-print-color-adjust" => "print-color-adjust",
         "-ms-touch-action" => "touch-action",
+        "-webkit-text-size-adjust" | "-moz-text-size-adjust" | "-ms-text-size-adjust" => "text-size-adjust",
         _ => name,
     }
 }
@@ -524,6 +528,20 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         },
         "scrollbar-width" => single(comps, &["auto", "thin", "none"])?,
         "shape-rendering" => single(comps, &["auto", "optimizespeed", "crispedges", "geometricprecision"])?,
+        "color-scheme" => {
+            let tokens: Vec<Token> = comps.iter().flat_map(|c| c.iter().cloned().chain([Token::Whitespace])).collect();
+            if super::grammar::valid(name, &tokens) != Some(true) { return None; }
+            super::grammar::serialization(name, &tokens, &|c| match c { [Token::Ident(k)] => rabbithole_css::media::escape_ident(k), _ => String::new() })?
+        }
+        "forced-color-adjust" => single(comps, &["auto", "none", "preserve-parent-color"])?,
+        // (Text is never inflated here: the value only computes. `none` is 100%.)
+        "text-size-adjust" => match comps {
+            [c] if values::is_ident(c, "auto") => "auto".into(),
+            [c] if values::is_ident(c, "none") => "100%".into(),
+            [[Token::Percentage(p)]] if *p >= 0.0 => format!("{}%", num_css(*p)),
+            [c @ [Token::Function(_), ..]] => format!("{}%", num_css(values::calc_percentage(c)?.max(0.0) as f32)),
+            _ => return None,
+        },
         "text-box-edge" => match comps {
             [a] if values::is_ident(a, "auto") => "auto".into(),
             [a] => one_of(a, &["text", "cap", "ex", "ideographic", "ideographic-ink", "alphabetic"])?,

@@ -363,6 +363,11 @@ fn set_svg_tokens(s: &mut ComputedStyle, name: &str, t: Vec<rabbithole_css::Toke
     }
 }
 
+/// The number of a computed `<percentage>`.
+fn percentage(css: &str) -> Option<f32> {
+    css.strip_suffix('%')?.parse().ok()
+}
+
 /// Dash arrays interpolate after repeating both to the least common
 /// multiple of their lengths (SVG 2 §13.5.7).
 fn lerp_dashes(a: &[Length], b: &[Length], t: f32) -> Option<Vec<Length>> {
@@ -470,7 +475,7 @@ discrete_props![
     "scroll-snap-stop", "scroll-snap-type", "scrollbar-gutter", "scrollbar-width", "shape-rendering", "text-box-edge",
     "text-box-trim", "text-decoration-skip", "text-group-align", "text-rendering", "text-spacing-trim", "touch-action",
     "view-transition-class", "view-transition-name", "view-transition-group", "content-visibility",
-    "scroll-axis-lock", "scroll-marker-group", "scroll-target-group",
+    "scroll-axis-lock", "scroll-marker-group", "scroll-target-group", "color-scheme", "forced-color-adjust", "text-size-adjust",
 ];
 
 const FONT_DISCRETE: &[&str] = &["font-family", "font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-language-override"];
@@ -506,6 +511,7 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
         "background" => &["background-image", "background-clip", "background-origin", "background-attachment", "background-repeat", "background-blend-mode"],
         "mask" => &["mask-mode", "mask-repeat", "mask-composite"],
         "color-adjust" => &["print-color-adjust"],
+        "-webkit-text-size-adjust" | "-moz-text-size-adjust" | "-ms-text-size-adjust" => &["text-size-adjust"],
         _ => &[],
     };
     let single = if discrete.is_empty() && out.len() == before { discrete_name(lower.as_str()) } else { None };
@@ -3183,6 +3189,15 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             rabbithole_style::props::keyword_props::apply(x.name, &rabbithole_style::values::components(&tokens), &mut style, &|_| None);
             Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style), hiding: None })
         }
+        (Val::Discrete(x), Val::Discrete(y)) if x.name == "text-size-adjust" && y.name == "text-size-adjust" && x.css != y.css => {
+            let (Some(p), Some(q)) = (percentage(&x.css), percentage(&y.css)) else { return discrete() };
+            let value = lerp(p, q, t).max(0.0);
+            let tokens = [rabbithole_css::Token::Percentage((value * 1e3).round() / 1e3)];
+            let mut style = (*x.style).clone();
+            rabbithole_style::props::keyword_props::apply(x.name, &[&tokens], &mut style, &|_| None);
+            let css = rabbithole_script::computed_style_value(&style, x.name);
+            Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style), hiding: None })
+        }
         // (Oblique angles interpolate, `normal` as 0deg; `italic` is discrete.)
         (Val::FontStyle(k, a), Val::FontStyle(l, b)) if *k != 1 && *l != 1 => {
             if t == 0.0 { a_val(a, k) } else if t == 1.0 { a_val(b, l) } else { Val::FontStyle(3, lerp(*a, *b, t).clamp(-90.0, 90.0)) }
@@ -4245,7 +4260,7 @@ impl Engine {
         }
         // Discrete properties transition only with `allow-discrete`.
         let mut discrete: Vec<Prop> = page.anim.transitions.iter().filter(|t| t.node == node && matches!(t.prop, Prop::Discrete(_) | Prop::Custom(_))).map(|t| t.prop.clone()).collect();
-        // (`font-palette`, `dynamic-range-limit` and `background-image`
+        // (`font-palette`, `dynamic-range-limit`, `text-size-adjust` and `background-image`
         // interpolate, the last by switching halfway between two images, so
         // they transition without that.)
         for t in after.transitions.iter().filter(|t| !t.allow_discrete) {
@@ -4256,6 +4271,9 @@ impl Engine {
             }
             if all || names(&["dynamic-range-limit"]) {
                 discrete.push(Prop::Discrete("dynamic-range-limit"));
+            }
+            if all || names(&["text-size-adjust", "-webkit-text-size-adjust", "-moz-text-size-adjust", "-ms-text-size-adjust"]) {
+                discrete.push(Prop::Discrete("text-size-adjust"));
             }
             if all || names(&["background-image", "background"]) {
                 discrete.push(Prop::Discrete("background-image"));
@@ -5258,7 +5276,7 @@ impl Engine {
                 id,
                 node: a.node,
                 transition: false,
-                name: a.name.clone(),
+                name: rabbithole_style::props::misc::plain_keyframes_name(&a.name).to_owned(),
                 start_time: a.clock.start,
                 hold_time: a.clock.hold,
                 pending: a.clock.pending,
@@ -5702,7 +5720,7 @@ impl Engine {
             let init = EventInit {
                 bubbles: true,
                 cancelable: matches!(e.ty, "transitionrun" | "transitionstart" | "transitionend" | "transitioncancel") && false,
-                detail: Some(EventDetail::Animation { name: e.name, elapsed: e.elapsed, pseudo, transition: e.transition }),
+                detail: Some(EventDetail::Animation { name: rabbithole_style::props::misc::plain_keyframes_name(&e.name).to_owned(), elapsed: e.elapsed, pseudo, transition: e.transition }),
             };
             let o = self.dispatch_event(page, key_node(e.node), e.ty, init);
             out.merge(o);
@@ -6360,6 +6378,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, 0.5).is_some(),
         (Val::Sizes(x), Val::Sizes(y)) => zip_lists(x, y, |p, q| lerp_bg_size(p, q, 0.5)).is_some(),
         (Val::FontStyle(k, _), Val::FontStyle(l, _)) => *k != 1 && *l != 1,
+        (Val::Discrete(x), Val::Discrete(y)) if x.name == "text-size-adjust" => x.name == y.name && percentage(&x.css).is_some() && percentage(&y.css).is_some(),
         (Val::Discrete(x), Val::Discrete(y)) => matches!(x.name, "font-palette" | "dynamic-range-limit" | "background-image") && x.name == y.name,
         (Val::Chars(x), Val::Chars(y)) => (0..3).all(|i| (x[i] == rabbithole_style::HYPHENATE_AUTO) == (y[i] == rabbithole_style::HYPHENATE_AUTO)),
         (Val::Fl(x), Val::Fl(y)) => lerp_filters(x, y, 0.5).is_some(),

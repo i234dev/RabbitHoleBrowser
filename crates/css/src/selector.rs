@@ -264,6 +264,10 @@ pub enum Combinator {
     SubsequentSibling,
 }
 
+/// [`SelectorParser::control`] values.
+const CONTROL_ICON: u8 = 1;
+const CONTROL_PICKER: u8 = 2;
+
 /// Pseudo-elements a selector can target. `matches()` only checks the
 /// element part; the cascade applies rules with a pseudo-element to that
 /// pseudo-element's style.
@@ -687,6 +691,10 @@ pub struct SelectorParser<'a> {
     vt_seen: bool,
     /// The last compound parsed has a view transition pseudo-element.
     vt_last: bool,
+    /// The last pseudo parsed was a part of a form control (`::checkmark`,
+    /// `::picker-icon`: [`CONTROL_ICON`]; `::picker(select)`:
+    /// [`CONTROL_PICKER`]).
+    control: u8,
     /// The end of the input closes open attribute selectors (a whole
     /// selector string, as `querySelector` parses it; not a rule prelude,
     /// which ends at its block).
@@ -695,11 +703,11 @@ pub struct SelectorParser<'a> {
 
 impl<'a> SelectorParser<'a> {
     pub fn new(toks: &'a [Token]) -> Self {
-        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, support_query: false, compound_only: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
+        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, support_query: false, compound_only: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false, control: 0 }
     }
 
     pub(crate) fn nested(toks: &'a [Token], parent: Arc<Vec<Selector>>) -> Self {
-        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, support_query: false, compound_only: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
+        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, support_query: false, compound_only: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false, control: 0 }
     }
 
     pub(crate) fn scoped(toks: &'a [Token], parent: Arc<Vec<Selector>>) -> Self {
@@ -707,7 +715,7 @@ impl<'a> SelectorParser<'a> {
     }
 
     fn subparser(&self, toks: &'a [Token]) -> Self {
-        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, support_query: self.support_query, compound_only: self.compound_only, unknown_pseudo: false, eof_closes: self.eof_closes, vt_pseudo: 0, vt_seen: false, vt_last: false }
+        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, support_query: self.support_query, compound_only: self.compound_only, unknown_pseudo: false, eof_closes: self.eof_closes, vt_pseudo: 0, vt_seen: false, vt_last: false, control: 0 }
     }
 
     fn nesting(&self) -> Pseudo {
@@ -847,6 +855,8 @@ impl<'a> SelectorParser<'a> {
     }
 
     fn parse_compound(&mut self) -> Option<Compound> {
+        // The form-control pseudo-element this compound ends with, if any.
+        let mut control = 0u8;
         let mut c = Compound::default();
         let (mut classes, mut attrs, mut pseudos) = (Vec::new(), Vec::new(), Vec::new());
         let mut any = false;
@@ -886,8 +896,10 @@ impl<'a> SelectorParser<'a> {
         // (of a functional one) may follow.
         let mut vt = 0u8;
         loop {
-            // Only pseudo-classes may follow a pseudo-element.
-            if c.pseudo_element.is_some() && matches!(self.peek(), Some(Token::Delim('&' | '.') | Token::Hash(_) | Token::OpenBracket)) {
+            // Only pseudo-classes may follow a pseudo-element (`::slotted()`
+            // included).
+            if (c.pseudo_element.is_some() || control != 0 || pseudos.iter().any(|p| matches!(p, Pseudo::Slotted(_))))
+                && matches!(self.peek(), Some(Token::Delim('&' | '.') | Token::Hash(_) | Token::OpenBracket)) {
                 return None;
             }
             if vt != 0 {
@@ -938,6 +950,17 @@ impl<'a> SelectorParser<'a> {
                         vt = std::mem::take(&mut self.vt_pseudo);
                         self.vt_seen = true;
                     }
+                    let part = std::mem::take(&mut self.control);
+                    if pseudo_element {
+                        // A control's icons take no pseudo-element, and follow
+                        // none; its picker may be followed by others.
+                        if control == CONTROL_ICON || (part != 0 && control == 0 && c.pseudo_element.is_some()) {
+                            return None;
+                        }
+                        if part != 0 {
+                            control = part;
+                        }
+                    }
                     match parsed {
                         // A carousel pseudo-element's pseudo-classes are
                         // its own, not the originating element's.
@@ -962,6 +985,11 @@ impl<'a> SelectorParser<'a> {
                             c.pseudo_element = Some(PseudoElement::Carousel(x));
                         }
                         PseudoParse::Class(p) => {
+                            // `:host` is the shadow host itself, not a state
+                            // of one of its pseudo-elements.
+                            if c.pseudo_element.is_some() && matches!(p, Pseudo::Host(_) | Pseudo::HostContext(_)) {
+                                return None;
+                            }
                             // `:state()` follows `::part()`, not another pseudo-element.
                             if c.pseudo_element.is_some() && matches!(p, Pseudo::State(_)) {
                                 return None;
@@ -993,8 +1021,19 @@ impl<'a> SelectorParser<'a> {
                             }
                         }
                         PseudoParse::Element(e) => {
+                            // The text-styling pseudo-elements do not apply to
+                            // slotted elements.
+                            if pseudos.iter().any(|p| matches!(p, Pseudo::Slotted(_)))
+                                && matches!(e, PseudoElement::FirstLine | PseudoElement::FirstLetter | PseudoElement::Selection | PseudoElement::TargetText
+                                    | PseudoElement::SpellingError | PseudoElement::GrammarError | PseudoElement::SearchText | PseudoElement::Highlight(_)) {
+                                return None;
+                            }
                             let column = PseudoElement::carousel(CarouselPart::Column);
-                            if c.pseudo_element == Some(column) && e == PseudoElement::carousel(CarouselPart::Marker) {
+                            // (`::before::marker` is valid; no box for it is
+                            // made yet, so it selects nothing.)
+                            if e == PseudoElement::Marker && matches!(c.pseudo_element, Some(PseudoElement::Before | PseudoElement::After)) {
+                                pseudos.push(Pseudo::Never);
+                            } else if c.pseudo_element == Some(column) && e == PseudoElement::carousel(CarouselPart::Marker) {
                                 c.pseudo_element = Some(PseudoElement::carousel(CarouselPart::ColumnMarker));
                             } else if c.pseudo_element.is_some() {
                                 return None;
@@ -1011,7 +1050,8 @@ impl<'a> SelectorParser<'a> {
         if !any {
             return None;
         }
-        self.vt_last = vt != 0;
+        // (Nothing is inside these: no combinator may follow.)
+        self.vt_last = vt != 0 || control != 0;
         c.classes = classes.into_boxed_slice();
         c.attrs = attrs.into_boxed_slice();
         c.pseudos = pseudos.into_boxed_slice();
@@ -1154,6 +1194,9 @@ impl<'a> SelectorParser<'a> {
                         if lname.starts_with("view-transition") {
                             self.vt_seen = true;
                         }
+                    }
+                    if matches!(lname.as_str(), "checkmark" | "picker-icon") {
+                        self.control = CONTROL_ICON;
                     }
                     return Some(PseudoParse::Class(Pseudo::Never));
                 }
@@ -1332,6 +1375,15 @@ impl<'a> SelectorParser<'a> {
                         }
                         return (!names.is_empty()).then_some(PseudoParse::Class(Pseudo::Part(names)));
                     }
+                    if lname == "picker" {
+                        let mut words = inner.iter().filter(|t| !matches!(t, Token::Whitespace));
+                        if !matches!((words.next(), words.next()), (Some(Token::Ident(n)), None) if n.eq_ignore_ascii_case("select")) {
+                            return None;
+                        }
+                        self.control = CONTROL_PICKER;
+                    } else if !(matches!(lname.as_str(), "cue" | "cue-region") || lname.starts_with("-webkit-")) {
+                        self.unknown_pseudo = true;
+                    }
                     return Some(PseudoParse::Class(Pseudo::Never));
                 }
                 Some(PseudoParse::Class(match lname.as_str() {
@@ -1340,6 +1392,10 @@ impl<'a> SelectorParser<'a> {
                         let mut sub = self.subparser(inner);
                         sub.compound_only = true;
                         let list = sub.parse_list()?;
+                        // (One compound selector, not a list.)
+                        if list.len() != 1 {
+                            return None;
+                        }
                         if lname == "host" {
                             Pseudo::Host(list)
                         } else {
@@ -1368,8 +1424,8 @@ impl<'a> SelectorParser<'a> {
                                 if subject.tag.is_none() { subject.namespace = None; }
                             }
                         }
-                        // (Highlight pseudo-elements cannot be negated.)
-                        if lname == "not" && list.iter().any(|s| matches!(s.pseudo_element, Some(PseudoElement::Selection | PseudoElement::TargetText | PseudoElement::SpellingError | PseudoElement::GrammarError | PseudoElement::SearchText | PseudoElement::Highlight(_)))) {
+                        // (Pseudo-elements cannot be negated.)
+                        if lname == "not" && list.iter().any(|s| s.pseudo_element.is_some()) {
                             return None;
                         }
                         if lname != "not" { list.retain(|s| s.pseudo_element.is_none()); }
@@ -3943,5 +3999,34 @@ mod input_directionality_tests {
         doc.set_control_value(r, Some("\u{05EA}"));
         assert!(is_rtl(&doc, x), "the dirty value decides");
         assert!(!is_rtl(&doc, r), "a radio button's value is not used");
+    }
+}
+
+#[cfg(test)]
+mod strict_pseudo_tests {
+    use super::SelectorParser;
+    use crate::Tokenizer;
+
+    fn parses(text: &str) -> bool {
+        SelectorParser::new(&Tokenizer::tokenize(text)).parse_list_strict().is_some()
+    }
+
+    #[test]
+    fn pseudo_elements_take_only_what_may_follow_them() {
+        for text in [
+            "::checkmark", "a.b[c]::picker-icon", "::picker(select)", "::picker(SELECT)", "::picker(select)::before",
+            "::picker(select)::picker(select)", "::part(a)::checkmark", "::slotted(*)::picker(select)", "::before::marker",
+            "::after::marker", "::slotted(a)::before", "::-webkit-scrollbar", "::cue(b)",
+        ] {
+            assert!(parses(text), "{text}");
+        }
+        for text in [
+            "::after::checkmark", "::marker::picker-icon", "::placeholder::picker(select)", "::checkmark::after",
+            "::checkmark *", "::picker(select) *", "::picker(foo)", "::picker()", "::has-slotted(foo)",
+            "::slotted(*).c", "::slotted(*)[a]", "::slotted(*)::first-line", "::slotted(*)::selection",
+            "::file-selector-button:host", ":host(.a, .b)", ":host-context(.a, .b)", ":not(::before)",
+        ] {
+            assert!(!parses(text), "{text}");
+        }
     }
 }

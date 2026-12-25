@@ -115,7 +115,8 @@ fn single_transition(item: &[&[Token]]) -> bool {
     for c in item {
         if is_time(c) {
             times += 1;
-            if times > 2 {
+            // (The first time is the duration, which is not negative.)
+            if times > 2 || (times == 1 && !duration(c)) {
                 return false;
             }
         } else if easing(c) {

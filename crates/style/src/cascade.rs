@@ -4148,8 +4148,8 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "position-visibility" => to.position_visibility = from.position_visibility,
         "anchor-scope" => to.anchor_scope = from.anchor_scope.clone(),
         "anchor-name" => to.anchor_names = from.anchor_names.clone(),
-        "float" => to.float = from.float,
-        "clear" => to.clear = from.clear,
+        "float" => (to.float, to.float_logical) = (from.float, from.float_logical),
+        "clear" => (to.clear, to.clear_logical) = (from.clear, from.clear_logical),
         "flex-direction" => to.flex_direction = from.flex_direction,
         "width" => to.width = from.width,
         "height" => to.height = from.height,
@@ -4779,7 +4779,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "image-rendering" => (to.image_rendering_pixelated, to.image_rendering) = (from.image_rendering_pixelated, from.image_rendering),
         "image-orientation" => to.image_orientation_none = from.image_orientation_none,
         "accent-color" => to.accent_color = from.accent_color,
-        "color-scheme" => to.color_scheme_dark = from.color_scheme_dark,
+        "color-scheme" => {
+            to.color_scheme_dark = from.color_scheme_dark;
+            props::keyword_props::copy("color-scheme", from, to);
+        }
         "content" => to.copy_content(from),
         "counter-reset" => to.counter_reset = from.counter_reset.clone(),
         "counter-set" => to.counter_set = from.counter_set.clone(),
@@ -6335,6 +6338,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                     "right" | "inline-end" => Float::Right,
                     _ => return,
                 };
+                style.float_logical = kw.starts_with("inline-");
             }
         }
         "clear" => {
@@ -6346,6 +6350,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                     "both" => Clear::Both,
                     _ => return,
                 };
+                style.clear_logical = kw.starts_with("inline-");
             }
         }
         "flex-direction" => {
@@ -7111,6 +7116,10 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
+    }
+    // (Unimplemented properties with a grammar there stay unsupported.)
+    if let Some(valid) = props::grammar::valid(name, value) {
+        return Some(valid && recognizes_property(name));
     }
     if matches!(name, "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color") {
         return Some(props::text::text_stroke_parts(name, &values::components(value), &values::calc_context()).is_some());

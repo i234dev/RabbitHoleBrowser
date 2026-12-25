@@ -250,6 +250,7 @@ impl StyledTree {
         mut scope: Option<NodeId>,
         name: &str,
     ) -> Option<(Option<NodeId>, &[(Vec<f32>, Vec<Declaration>)])> {
+        let name = props::misc::plain_keyframes_name(name);
         if let Some(frames) = (!self.vt_keyframes.is_empty()).then(|| self.vt_keyframes.get(name)).flatten() {
             return Some((None, frames.as_ref()));
         }
@@ -266,6 +267,7 @@ impl StyledTree {
     /// The `@keyframes` frames [`StyledTree::keyframes_for`] finds, shared: an
     /// animation keeps them to notice that its rule changed.
     pub fn keyframes_shared(&self, doc: &Document, scope: Option<NodeId>, name: &str) -> Option<Rc<[(Vec<f32>, Vec<Declaration>)]>> {
+        let name = props::misc::plain_keyframes_name(name);
         if let Some(frames) = self.vt_keyframes.get(name) {
             return Some(frames.clone());
         }
@@ -276,6 +278,7 @@ impl StyledTree {
     /// The defining stylesheet is the base for relative URLs, even
     /// when a shadow host supplied the winning keyframes.
     pub fn keyframe_base(&self, definition_scope: Option<NodeId>, name: &str) -> Option<&str> {
+        let name = props::misc::plain_keyframes_name(name);
         self.keyframes.get(&definition_scope.unwrap_or(Document::ROOT))?.get(name)?.base_url.as_deref()
     }
 

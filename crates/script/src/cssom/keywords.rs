@@ -83,6 +83,16 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
                 _ => format!("{} {}", one(width), one(height)),
             }
         }
+        "margin-trim" => {
+            use rabbithole_style::{MARGIN_TRIM_BLOCK_END as END, MARGIN_TRIM_BLOCK_START as START};
+            match (s.margin_trim & START != 0, s.margin_trim & END != 0) {
+                (true, true) => "block".into(),
+                (true, false) => "block-start".into(),
+                (false, true) => "block-end".into(),
+                (false, false) => "none".into(),
+            }
+        }
+        "clear" if s.clear_logical && s.clear != rabbithole_style::Clear::Both => (if s.clear == rabbithole_style::Clear::Left { "inline-start" } else { "inline-end" }).into(),
         "clear" => kebab(s.clear),
         "object-fit" if s.object_fit == rabbithole_style::ObjectFit::CoverScaleDown => "cover scale-down".into(),
         "object-fit" => kebab(s.object_fit),

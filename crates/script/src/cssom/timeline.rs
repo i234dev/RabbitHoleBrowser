@@ -326,8 +326,13 @@ fn expand_animation(parts: &[&[Token]]) -> Option<Longhands> {
                 }
                 times += 1;
             } else if let Some(tn) = rabbithole_style::props::misc::timing_name(c) {
-                if timing.replace(tn).is_some() {
-                    return None;
+                // (A second keyword of one longhand is the keyframes name.)
+                if timing.is_some() {
+                    if !matches!(c, [Token::Ident(_)]) || name.replace(tokens_to_css(c)).is_some() {
+                        return None;
+                    }
+                } else {
+                    timing = Some(tn);
                 }
             } else if let Some(k) = ident(c) {
                 let slot = match k.as_str() {
@@ -336,10 +341,10 @@ fn expand_animation(parts: &[&[Token]]) -> Option<Longhands> {
                     "forwards" | "backwards" | "both" => &mut fill,
                     "running" | "paused" => &mut state,
                     "none" => {
-                        if name.is_none() {
-                            name = Some("none".to_string());
-                        } else if fill.is_none() {
+                        if fill.is_none() {
                             fill = Some("none".to_string());
+                        } else if name.is_none() {
+                            name = Some("none".to_string());
                         } else {
                             return None;
                         }
@@ -353,7 +358,9 @@ fn expand_animation(parts: &[&[Token]]) -> Option<Longhands> {
                         continue;
                     }
                 };
-                if slot.replace(k).is_some() {
+                if slot.is_none() {
+                    *slot = Some(k);
+                } else if name.replace(tokens_to_css(c)).is_some() {
                     return None;
                 }
             } else if let [Token::String(_)] = c {
@@ -455,6 +462,13 @@ pub(super) fn shorthand(name: &str, get: &dyn Fn(&str) -> Option<String>) -> Opt
                     parts.push(state);
                 }
                 if nm != "none" || parts.is_empty() {
+                    // A name that reads as a keyword of a part left out
+                    // needs that part written.
+                    let slot = rabbithole_style::props::misc::animation_keyword_slot(&rabbithole_css::Tokenizer::tokenize(&nm)).filter(|_| nm != "none");
+                    let defaults = [(1, "ease"), (3, "1"), (4, "normal"), (5, "none"), (6, "running")];
+                    if let Some((_, default)) = defaults.into_iter().find(|&(i, default)| Some(i) == slot && g(i) == default) {
+                        parts.push(default.to_string());
+                    }
                     parts.push(nm);
                 }
                 out.push(parts.join(" "));

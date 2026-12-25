@@ -801,3 +801,28 @@ fn keyframes_list_the_registered_custom_properties_only() {
     );
     assert_eq!(logs(&mut p), vec!["--n,color --n,color"]);
 }
+
+#[test]
+fn a_string_names_the_keyframes_called_none() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>@keyframes \"none\" { from, to { width: 7px } } #a { animation: \"none\" 9s } #b { animation: none 9s; width: 3px }</style><div id=a></div><div id=b></div><script>
+        const of = (i) => { const n = document.getElementById(i); return [getComputedStyle(n).width, getComputedStyle(n).animationName, n.getAnimations().map((a) => a.animationName)].join(); };
+        console.log(of('a'), of('b'));</script>",
+    );
+    assert_eq!(logs(&mut p), vec!["7px,\"none\",none 3px,none,"]);
+}
+
+#[test]
+fn text_size_adjust_interpolates_and_color_scheme_flips() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><div id=a></div><script>
+        const n = document.getElementById('a');
+        const at = (k, from, to, t) => { const a = n.animate({ [k]: [from, to] }, 1000); a.pause(); a.currentTime = t; const v = getComputedStyle(n)[k]; a.cancel(); return v; };
+        console.log(at('textSizeAdjust', '60%', '50%', 300), at('textSizeAdjust', 'auto', '50%', 300), at('colorScheme', 'normal', 'dark', 600), at('forcedColorAdjust', 'auto', 'none', 400));</script>",
+    );
+    assert_eq!(logs(&mut p), vec!["57% auto dark auto"]);
+}

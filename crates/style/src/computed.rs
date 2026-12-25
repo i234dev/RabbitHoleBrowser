@@ -2711,6 +2711,8 @@ pub struct Animation {
     /// Tree scope of the declaration that supplied the name.
     pub name_scope: Option<rabbithole_dom::NodeId>,
     pub duration: f32,
+    /// `animation-duration: auto` was given (`duration` is then zero).
+    pub duration_auto: bool,
     pub delay: f32,
     pub timing: String,
     /// `None` = infinite
@@ -2847,6 +2849,10 @@ pub struct ComputedStyle {
     pub position_try_fallbacks: Option<std::rc::Rc<[crate::props::anchor::TryOption]>>,
     pub float: Float,
     pub clear: Clear,
+    /// `float` / `clear` were given as `inline-start` / `inline-end` (the
+    /// computed value keeps the keyword; layout takes the side).
+    pub float_logical: bool,
+    pub clear_logical: bool,
     pub flex_direction: FlexDirection,
 
     pub width: Length,
@@ -3453,6 +3459,8 @@ impl ComputedStyle {
             position_try_fallbacks: None,
             float: Float::None,
             clear: Clear::None,
+            float_logical: false,
+            clear_logical: false,
             flex_direction: FlexDirection::Row,
             width: Length::Auto,
             height: Length::Auto,
