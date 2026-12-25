@@ -28,7 +28,7 @@ pub mod color_profile;
 
 pub use computed::*;
 pub use color_spaces::{alpha_parts, layer_parts, color_to_wide, interpolate as interpolate_color, interpolate_wide, wide_to_color, ComputedColor, ColorInterp, HueMethod, InterpSpace, Wide};
-pub use restyle::{RestyleOutcome, StyleChange, StyleEngine};
+pub use restyle::{ElementVars, RestyleOutcome, StyleChange, StyleEngine};
 pub use rabbithole_css::{Declaration, MatchState, MediaEnv, PseudoElement, Stylesheet};
 
 use rabbithole_dom::{Document, NodeId};

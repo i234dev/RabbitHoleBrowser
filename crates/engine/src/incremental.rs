@@ -976,7 +976,7 @@ impl Engine {
                 })
                 .collect()
         };
-        if anim_full || !anim_changes.is_empty() || page.anim.has_removed_targets(&page.doc) {
+        if anim_full || !anim_changes.is_empty() || page.anim.has_removed_targets(&page.doc) || !self.var_targets(page).is_empty() {
             self.animations_after_style(page, anim_changes, anim_full);
         }
         // (The view transition tree follows the rules as they change.)

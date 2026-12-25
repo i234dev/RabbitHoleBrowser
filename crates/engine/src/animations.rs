@@ -1819,7 +1819,16 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (FontStretch, Val::F(w)) => s.font_stretch = w.max(0.0),
         (FontSizeAdjust, Val::Adjust(a)) => s.font_size_adjust = a.map(|(m, v)| (m, v.map(|v| v.max(0.0)))),
         (FontVariationSettings, Val::Axes(a)) => s.font_variation_settings.clone_from(a),
-        (Discrete(name), Val::Discrete(d)) => rabbithole_style::cascade::copy_computed_property(name, &d.style, s),
+        (Discrete(name), Val::Discrete(d)) => {
+            rabbithole_style::cascade::copy_computed_property(name, &d.style, s);
+            // (A side has its computed width again once it has a style.)
+            if name.starts_with("border-") && name.ends_with("-style") {
+                let widths = s.computed_border_widths();
+                for (side, width) in [widths.top, widths.right, widths.bottom, widths.left].into_iter().enumerate() {
+                    rabbithole_style::cascade::apply_animated_border_width(s, side, width);
+                }
+            }
+        }
         (OutlineOffset, Val::F(o)) => s.outline_offset = *o,
         (WordSpacing, Val::F(w)) => s.word_spacing = *w,
         (TextIndent, Val::Indent(l, flags)) => {
@@ -3452,6 +3461,9 @@ impl Transition {
 
 #[derive(Debug, Clone)]
 struct Keyframe {
+    /// `animation-timing-function` in the keyframe: how the properties go
+    /// from it to the next one (`None`: as the animation says).
+    easing: Option<Easing>,
     composite: Option<Composite>,
     offset: f32,
     values: Vec<(Prop, Val)>,
@@ -3497,6 +3509,76 @@ struct Animation {
     /// What else the frames were computed from, for keyframes whose values
     /// depend on the element's or its parent's style or on a registration.
     context: Option<Box<FrameContext>>,
+    /// The custom properties its frames refer to.
+    vars: Option<Box<VarDeps>>,
+}
+
+/// The custom properties some keyframes were resolved with.
+#[derive(Debug, Clone)]
+struct VarDeps {
+    vars: rabbithole_style::ElementVars,
+    names: Vec<Rc<str>>,
+    values: Vec<Option<Vec<rabbithole_css::Token>>>,
+}
+
+impl VarDeps {
+    /// `None` when no declaration has a `var()`.
+    fn of<'d>(vars: &rabbithole_style::ElementVars, decls: impl Iterator<Item = &'d rabbithole_css::Declaration>) -> Option<Box<VarDeps>> {
+        let mut names: Vec<Rc<str>> = Vec::new();
+        for d in decls.filter(|d| has_var(&d.value)) {
+            for t in &d.value {
+                if let rabbithole_css::Token::Ident(name) = t {
+                    if name.starts_with("--") && !names.iter().any(|n| **n == **name) {
+                        names.push(Rc::from(&**name));
+                    }
+                }
+            }
+        }
+        (!names.is_empty()).then(|| Box::new(VarDeps { vars: vars.clone(), values: vars.values(&names), names }))
+    }
+
+    /// Do the properties still have the values the keyframes have?
+    fn current(&mut self, now: &rabbithole_style::ElementVars) -> bool {
+        if self.vars == *now {
+            return true;
+        }
+        let same = now.values(&self.names) == self.values;
+        if same {
+            self.vars = now.clone();
+        }
+        same
+    }
+}
+
+fn has_var(value: &[rabbithole_css::Token]) -> bool {
+    value.iter().any(|t| matches!(t, rabbithole_css::Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env")))
+}
+
+/// The custom properties of an animation target now.
+fn vars_of(page: &Page, key: NodeId) -> Option<rabbithole_style::ElementVars> {
+    page.incr.style_engine().map(|s| s.element_vars(key_node(key), key_pseudo(key)))
+}
+
+/// A keyframe's declarations with `var()` and `env()` resolved for the target
+/// `key` (`custom`: in custom properties too).
+fn with_vars<'d>(
+    page: &Page, key: NodeId, vars: Option<&rabbithole_style::ElementVars>, decls: std::borrow::Cow<'d, [rabbithole_css::Declaration]>, custom: bool,
+) -> std::borrow::Cow<'d, [rabbithole_css::Declaration]> {
+    match (page.incr.style_engine(), vars) {
+        (Some(engine), Some(vars)) if decls.iter().any(|d| has_var(&d.value)) =>
+            std::borrow::Cow::Owned(engine.resolve_keyframe_vars(&page.doc, key_node(key), vars, &decls, custom)),
+        _ => decls,
+    }
+}
+
+/// A CSS animation's `@keyframes` resolved for its target.
+struct CssFrames {
+    frames: Vec<Keyframe>,
+    animates_transform: bool,
+    cq: Option<(f32, f32)>,
+    /// Some value depends on the style around it (see `context_dependent`).
+    dependent: bool,
+    vars: Option<Box<VarDeps>>,
 }
 
 /// The inputs of context-dependent keyframe values.
@@ -3739,6 +3821,8 @@ struct ScriptFrames {
     parent: usize,
     /// The property registrations (pointer identity).
     registry: usize,
+    /// The custom properties they refer to.
+    vars: Option<Box<VarDeps>>,
     frames: Vec<ScriptKeyframe>,
     /// The styles themselves: while held, a change of either is a new
     /// allocation, so the pointer identities above cannot be reused.
@@ -4122,6 +4206,10 @@ impl Engine {
             }
         }
         page.anim.registrations = page.incr.style_engine().map(|style| style.registrations().clone());
+        let vars = self.var_targets(page);
+        touched.extend(vars.into_iter().filter(|n| page.anim.base.contains_key(n)));
+        let mut seen = std::collections::HashSet::new();
+        touched.retain(|&n| seen.insert(n));
         for n in touched {
             self.apply_overlay(page, n, now);
         }
@@ -4304,6 +4392,104 @@ impl Engine {
         }
     }
 
+    /// The frames of the `@keyframes` rule `name` for the target `node` with
+    /// the base style `after`; `None` without such a rule.
+    fn resolve_css_frames(&self, page: &Page, node: NodeId, name_scope: Option<NodeId>, name: &str, after: &ComputedStyle, parent: &ComputedStyle) -> Option<CssFrames> {
+        let (definition_scope, raw) = page.styles.keyframes_for(&page.doc, name_scope, name)?;
+        let viewport = (page.viewport.width, page.viewport.height);
+        let root_fs = page.styles.root_font_size;
+        let vars = raw.iter().any(|(_, decls)| decls.iter().any(|d| has_var(&d.value))).then(|| vars_of(page, node)).flatten();
+        let mut frames: Vec<Keyframe> = Vec::new();
+        let mut animates_transform = false;
+        let dependent = raw.iter().any(|(_, decls)| decls.iter().any(context_dependent));
+        let uses_cq = raw.iter().any(|(_, decls)| {
+            decls.iter().any(|d| d.value.iter().any(|t| matches!(t, rabbithole_css::Token::Dimension(_, u) if u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq"))))
+        });
+        let cq = uses_cq.then(|| rabbithole_css::container::unit_basis(&page.doc, key_node(node), &page.state, &crate::media_env(page.viewport, false)));
+        for (offsets, decls) in raw {
+            if let Some((w, h)) = cq {
+                rabbithole_style::values::set_container_unit_basis(w, h);
+            }
+            let decls = page.incr.style_engine().map_or_else(
+                || std::borrow::Cow::Borrowed(decls.as_slice()),
+                |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(node), definition_scope, decls),
+            );
+            // Only some properties animate on a pseudo-element.
+            let decls: std::borrow::Cow<[rabbithole_css::Declaration]> = if is_pseudo(node) && decls.iter().any(|d| !key_allows(node, &d.name)) {
+                std::borrow::Cow::Owned(decls.iter().filter(|d| key_allows(node, &d.name)).cloned().collect())
+            } else {
+                decls
+            };
+            let decls = with_vars(page, node, vars.as_ref(), decls, true);
+            let styled = rabbithole_style::cascade::apply_over_resolving(after, parent, &decls, root_fs, viewport,
+                &|raw| animation_url(page, page.styles.keyframe_base(definition_scope, name), raw));
+            let mut declared: Vec<Prop> = Vec::new();
+            for d in decls.iter() {
+                props_declared(&d.name, &mut declared);
+            }
+            animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
+            let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, after.interpolate_size_keywords))).collect();
+            custom::append_frames(page, &styled, parent, &decls, root_fs, viewport, &mut values);
+            let easing = decls.iter().rev().find(|d| !d.important && matches!(d.name.as_str(), "animation-timing-function" | "-webkit-animation-timing-function"))
+                .and_then(|d| rabbithole_style::props::misc::timing_name(rabbithole_css::function::trim(&d.value)))
+                .map(|name| parse_easing(&name));
+            for &o in offsets {
+                let composite = decls.iter().any(|d| !d.important && d.name == "animation-composition")
+                    .then(|| styled.animation_composition.as_deref().and_then(|ops| ops.first().copied()))
+                    .flatten();
+                frames.push(Keyframe { easing: easing.clone(), composite, offset: o.clamp(0.0, 1.0), values: values.clone() });
+            }
+        }
+        frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+        let vars = vars.and_then(|v| VarDeps::of(&v, raw.iter().flat_map(|(_, decls)| decls.iter())));
+        Some(CssFrames { frames, animates_transform, cq, dependent, vars })
+    }
+
+    /// Resolve the CSS keyframes of `node` again whose custom properties
+    /// changed since; the animations keep their time.
+    fn refresh_css_frames(&self, page: &mut Page, node: NodeId, base: &ComputedStyle) {
+        if !page.anim.animations.iter().any(|a| a.node == node && a.vars.is_some()) {
+            return;
+        }
+        let Some(now) = vars_of(page, node) else { return };
+        for i in 0..page.anim.animations.len() {
+            let a = &mut page.anim.animations[i];
+            if a.node != node || a.vars.as_mut().is_none_or(|v| v.current(&now)) {
+                continue;
+            }
+            let (name, scope) = (a.name.clone(), a.name_scope);
+            let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+            let parent = parent_key(page, node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+            if let Some(new) = self.resolve_css_frames(page, node, scope, &name, base, &parent) {
+                let a = &mut page.anim.animations[i];
+                (a.frames, a.animates_transform, a.vars) = (new.frames, new.animates_transform, new.vars);
+            }
+        }
+    }
+
+    /// Targets of effects whose keyframes refer to a custom property that
+    /// has another value now.
+    pub(crate) fn var_targets(&self, page: &mut Page) -> Vec<NodeId> {
+        let Page { anim, incr, .. } = page;
+        let Some(engine) = incr.style_engine() else { return Vec::new() };
+        let vars = |key: NodeId| engine.element_vars(key_node(key), key_pseudo(key));
+        let mut out: Vec<NodeId> = anim.animations.iter_mut()
+            .filter_map(|a| (!a.vars.as_mut()?.current(&vars(a.node))).then_some(a.node))
+            .collect();
+        if anim.script_frames.values().any(|f| f.vars.is_some()) {
+            if let Some(reg) = &anim.script {
+                for e in reg.borrow().effects.iter() {
+                    if anim.script_frames.get_mut(&e.id).and_then(|f| f.vars.as_mut()).is_some_and(|v| !v.current(&vars(e.node))) {
+                        out.push(e.node);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     fn sync_animations(&self, page: &mut Page, node: NodeId, before: Option<&ComputedStyle>, after: &ComputedStyle, now: f64) {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let old_names: Vec<_> = before.map(|b| b.animations.iter().map(|a| (a.name.as_str(), a.name_scope)).collect()).unwrap_or_default();
@@ -4397,48 +4583,8 @@ impl Engine {
             if existing.is_none() && old_names.contains(&(spec.name.as_str(), name_scope)) && page.anim.base.contains_key(&node) {
                 continue;
             }
-            let Some((definition_scope, raw)) = page.styles.keyframes_for(&page.doc, name_scope, &spec.name) else { continue };
             let parent = parent_key(page, node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
-            let viewport = (page.viewport.width, page.viewport.height);
-            let root_fs = page.styles.root_font_size;
-            let mut frames: Vec<Keyframe> = Vec::new();
-            let mut animates_transform = false;
-            let dependent = raw.iter().any(|(_, decls)| decls.iter().any(context_dependent));
-            let uses_cq = raw.iter().any(|(_, decls)| {
-                decls.iter().any(|d| d.value.iter().any(|t| matches!(t, rabbithole_css::Token::Dimension(_, u) if u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq"))))
-            });
-            let cq = uses_cq.then(|| rabbithole_css::container::unit_basis(&page.doc, key_node(node), &page.state, &crate::media_env(page.viewport, false)));
-            for (offsets, decls) in raw {
-                if let Some((w, h)) = cq {
-                    rabbithole_style::values::set_container_unit_basis(w, h);
-                }
-                let decls = page.incr.style_engine().map_or_else(
-                    || std::borrow::Cow::Borrowed(decls.as_slice()),
-                    |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(node), definition_scope, decls),
-                );
-                // Only some properties animate on a pseudo-element.
-                let decls: std::borrow::Cow<[rabbithole_css::Declaration]> = if is_pseudo(node) && decls.iter().any(|d| !key_allows(node, &d.name)) {
-                    std::borrow::Cow::Owned(decls.iter().filter(|d| key_allows(node, &d.name)).cloned().collect())
-                } else {
-                    decls
-                };
-                let styled = rabbithole_style::cascade::apply_over_resolving(after, &parent, &decls, root_fs, viewport,
-                    &|raw| animation_url(page, page.styles.keyframe_base(definition_scope, &spec.name), raw));
-                let mut declared: Vec<Prop> = Vec::new();
-                for d in decls.iter() {
-                    props_declared(&d.name, &mut declared);
-                }
-                animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
-                let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, after.interpolate_size_keywords))).collect();
-                custom::append_frames(page, &styled, &parent, &decls, root_fs, viewport, &mut values);
-                for &o in offsets {
-                    let composite = decls.iter().any(|d| !d.important && d.name == "animation-composition")
-                        .then(|| styled.animation_composition.as_deref().and_then(|ops| ops.first().copied()))
-                        .flatten();
-                    frames.push(Keyframe { composite, offset: o.clamp(0.0, 1.0), values: values.clone() });
-                }
-            }
-            frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+            let Some(CssFrames { frames, animates_transform, cq, dependent, vars }) = self.resolve_css_frames(page, node, name_scope, &spec.name, after, &parent) else { continue };
             let context = dependent.then(|| Box::new(FrameContext {
                 base: after.clone(),
                 parent: parent.clone(),
@@ -4446,7 +4592,7 @@ impl Engine {
             }));
             if let Some(i) = existing.filter(|_| refresh) {
                 let a = &mut page.anim.animations[i];
-                (a.frames, a.animates_transform, a.cq, a.context) = (frames, animates_transform, cq, context);
+                (a.frames, a.animates_transform, a.cq, a.context, a.vars) = (frames, animates_transform, cq, context, vars);
                 continue;
             }
             // A move into a shadow tree can change the matching keyframes
@@ -4489,6 +4635,7 @@ impl Engine {
                 cq,
                 raw: current_raw,
                 context,
+                vars,
             };
             let mut animation = animation;
             if animation.tl.is_some() {
@@ -4617,6 +4764,7 @@ impl Engine {
 
     fn apply_node_overlay(&self, page: &mut Page, node: NodeId, now: f64, pending: &mut Vec<NodeId>) -> bool {
         let Some(base) = page.anim.base.get(&node).cloned() else { return false };
+        self.refresh_css_frames(page, node, &base);
         let mut style = self.css_animation_style(page, node, &base, now);
         if page.anim.script_nodes.contains(&node) {
             self.apply_script_effects(page, node, &base, &mut style, None);
@@ -4654,6 +4802,7 @@ impl Engine {
                         // Custom properties already won their cascade.
                         // Their temporary important priority prevents a
                         // second addition of a composite keyframe value.
+                        self.refresh_css_frames(page, node, &sampled);
                         style = self.css_animation_style(page, node, &sampled, now);
                         if page.anim.script_nodes.contains(&node) {
                             self.apply_script_effects(page, node, &sampled, &mut style, None);
@@ -4760,10 +4909,13 @@ impl Engine {
                 break;
             }
             let Some(progress) = e.progress else { continue };
-            let fresh = page.anim.script_frames.get(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key && f.registry == registry_key);
+            let needs_vars = page.anim.script_frames.get(&e.id).is_some_and(|f| f.vars.is_some());
+            let vars = if needs_vars { vars_of(page, node) } else { None };
+            let fresh = page.anim.script_frames.get_mut(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key && f.registry == registry_key
+                && f.vars.as_mut().is_none_or(|v| vars.as_ref().is_some_and(|now| v.current(now))));
             if !fresh {
-                let frames = self.resolve_script_frames(page, node, base, &e.frames);
-                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, registry: registry_key, frames, _held: (base.clone(), parent_rc.clone(), page.incr.style_engine().map(|s| s.registrations().clone())) });
+                let (frames, vars) = self.resolve_script_frames(page, node, base, &e.frames);
+                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, registry: registry_key, vars, frames, _held: (base.clone(), parent_rc.clone(), page.incr.style_engine().map(|s| s.registrations().clone())) });
             }
             let Some(sf) = page.anim.script_frames.get(&e.id) else { continue };
             // (`composite`, then ` accumulate` for an accumulating
@@ -4807,12 +4959,14 @@ impl Engine {
 
     /// Computed values of script keyframes, as `@keyframes` frames are
     /// computed for CSS animations.
-    fn resolve_script_frames(&self, page: &Page, node: NodeId, base: &ComputedStyle, frames: &[rabbithole_script::WebAnimKeyframe]) -> Vec<ScriptKeyframe> {
+    fn resolve_script_frames(&self, page: &Page, node: NodeId, base: &ComputedStyle, frames: &[rabbithole_script::WebAnimKeyframe]) -> (Vec<ScriptKeyframe>, Option<Box<VarDeps>>) {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let parent = parent_key(page, node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
         let viewport = (page.viewport.width, page.viewport.height);
         let root_fs = page.styles.root_font_size;
-        frames
+        let vars = vars_of(page, node);
+        let mut var_decls: Vec<rabbithole_css::Declaration> = Vec::new();
+        let resolved = frames
             .iter()
             .map(|f| {
                 let text: String = f.decls.iter().filter(|(p, _)| key_allows(node, p)).map(|(p, v)| format!("{p}: {v};")).collect();
@@ -4823,6 +4977,10 @@ impl Engine {
                     || std::borrow::Cow::Borrowed(decls.as_slice()),
                     |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(node), page.doc.containing_shadow_root(key_node(node)), &decls),
                 );
+                // (Those in custom properties wait for what other effects make
+                // of the property: see `apply_script_effects`.)
+                var_decls.extend(decls.iter().filter(|d| has_var(&d.value)).cloned());
+                let decls = with_vars(page, node, vars.as_ref(), decls, false);
                 let styled = rabbithole_style::cascade::apply_over_resolving(base, &parent, &decls, root_fs, viewport,
                     &|raw| animation_url(page, None, raw));
                 let mut declared: Vec<Prop> = Vec::new();
@@ -4844,7 +5002,8 @@ impl Engine {
                 }
                 ScriptKeyframe { offset: f.offset as f32, easing: parse_easing(&f.easing), composite: Composite::parse(&f.composite), values }
             })
-            .collect()
+            .collect();
+        (resolved, vars.and_then(|v| VarDeps::of(&v, var_decls.iter())))
     }
 
     /// Apply changes of the script animations' effects (Web Animations) to
@@ -4964,6 +5123,7 @@ impl Engine {
         let parent = parent_key(page, a.node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
         let viewport = (page.viewport.width, page.viewport.height);
         let root_fs = page.styles.root_font_size;
+        let vars = vars_of(page, a.node);
         let mut rows = Vec::new();
         let mut animated: Vec<Prop> = Vec::new();
         for (offsets, decls) in raw {
@@ -4971,6 +5131,7 @@ impl Engine {
                 || std::borrow::Cow::Borrowed(decls.as_slice()),
                 |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(a.node), scope, decls),
             );
+            let decls = with_vars(page, a.node, vars.as_ref(), decls, true);
             let mut easing = String::new();
             let mut composite = String::new();
             let mut kept: Vec<rabbithole_css::Declaration> = Vec::new();
@@ -6235,30 +6396,30 @@ fn animation_values(a: &Animation, base: &ComputedStyle, now: f64) -> Vec<(Prop,
         let ops = base.animation_composition.as_deref().unwrap_or_default();
         let default = if ops.is_empty() { Composite::Replace } else { ops[a.index % ops.len()] };
         let underlying = get(base, pr.clone());
-        let mut ks: Vec<(f32, Val)> = a.frames.iter().filter_map(|f| {
+        let mut ks: Vec<(f32, Val, &Easing)> = a.frames.iter().filter_map(|f| {
             let (_, value) = f.values.iter().find(|(q, _)| *q == pr)?;
             let composed = match f.composite.unwrap_or(default) {
                 Composite::Replace => value.clone(),
                 Composite::Add => compose_values(pr.clone(), &underlying, value, false),
                 Composite::Accumulate => compose_values(pr.clone(), &underlying, value, true),
             };
-            Some((f.offset, composed))
+            Some((f.offset, composed, f.easing.as_ref().unwrap_or(&a.easing)))
         }).collect();
         if ks.first().map(|k| k.0 > 0.0).unwrap_or(true) {
-            ks.insert(0, (0.0, underlying.clone()));
+            ks.insert(0, (0.0, underlying.clone(), &a.easing));
         }
         if ks.last().map(|k| k.0 < 1.0).unwrap_or(true) {
-            ks.push((1.0, underlying));
+            ks.push((1.0, underlying, &a.easing));
         }
         let mut j = 0;
         while j + 1 < ks.len() - 1 && p > ks[j + 1].0 {
             j += 1;
         }
-        let (o0, v0) = &ks[j];
-        let (o1, v1) = &ks[(j + 1).min(ks.len() - 1)];
+        let (o0, v0, easing) = &ks[j];
+        let (o1, v1, _) = &ks[(j + 1).min(ks.len() - 1)];
         let span = (o1 - o0).max(1e-6);
         let local_t = ((p - o0) / span).clamp(0.0, 1.0);
-        out.push((pr, interpolate(v0, v1, ease(&a.easing, local_t))));
+        out.push((pr, interpolate(v0, v1, ease(easing, local_t))));
     }
     out
 }

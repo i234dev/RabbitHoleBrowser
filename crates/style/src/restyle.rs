@@ -1330,6 +1330,30 @@ fn env_eq(a: &MediaEnv, b: &MediaEnv) -> bool {
     a.width == b.width && a.height == b.height && a.screen == b.screen && a.scripting == b.scripting
 }
 
+/// The custom properties of an element at some moment. Two are equal when
+/// nothing recomputed them in between.
+#[derive(Clone)]
+pub struct ElementVars(Rc<Vars>);
+
+impl PartialEq for ElementVars {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for ElementVars {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ElementVars({:p})", self.0)
+    }
+}
+
+impl ElementVars {
+    /// The computed values of the properties `names`.
+    pub fn values(&self, names: &[Rc<str>]) -> Vec<Option<Vec<rabbithole_css::Token>>> {
+        names.iter().map(|name| crate::cascade::resolve_custom_property(name, &self.0)).collect()
+    }
+}
+
 /// Parent change bits passed down the walk.
 const P_ANY: u8 = 1;
 const P_INH: u8 = 2;
@@ -1475,6 +1499,20 @@ impl StyleEngine {
         let vars = self.vars.get(node).and_then(Option::as_deref).unwrap_or(&empty);
         let source = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
         std::borrow::Cow::Owned(crate::cascade::resolve_keyframe_functions(doc, node, scope, declarations, vars, &self.index, &self.env, &self.state, &source))
+    }
+
+    /// The custom properties of an element or pseudo-element as of now.
+    pub fn element_vars(&self, node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>) -> ElementVars {
+        let of_pseudo = pseudo.and_then(|p| self.pseudo_vars.get(&node)?.iter().find(|(kind, _)| *kind == p)).map(|(_, vars)| vars.clone());
+        ElementVars(of_pseudo.or_else(|| self.vars.get(node).cloned().flatten()).unwrap_or_else(Vars::empty))
+    }
+
+    /// `declarations` of a keyframe with `var()` and `env()` resolved for an
+    /// element with the custom properties `vars`. `custom`: in the values of
+    /// custom properties too.
+    pub fn resolve_keyframe_vars(&self, doc: &Document, node: NodeId, vars: &ElementVars, declarations: &[rabbithole_css::Declaration], custom: bool) -> Vec<rabbithole_css::Declaration> {
+        crate::registered::activate(&self.index.registrations);
+        crate::cascade::resolve_keyframe_vars(doc, node, declarations, &vars.0, custom)
     }
 
     /// Does any rule use `:hover`/`:focus`/`:active`/`:target`?
