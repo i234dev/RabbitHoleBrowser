@@ -4479,10 +4479,19 @@ pub(crate) fn scroll_contents(b: &mut LayoutBox, dx: f32, dy: f32) {
     }
 }
 
-/// Max right / bottom extents of the tree (border boxes and lines).
+/// Max right / bottom extents of the tree (border boxes and lines, where
+/// their transforms put them).
 fn bounds(b: &LayoutBox) -> (f32, f32) {
     if b.is_top_layer_root() || b.fixed && b.flow == Flow::Absolute {
         return (0.0, 0.0);
+    }
+    if b.style.has_transform() {
+        // Where the transform puts it, as in a scroll container (it contains
+        // its out-of-flow descendants). What is wholly before the origin
+        // cannot be scrolled to.
+        let origin = ScrollBounds { x: 0.0, y: 0.0, right: false, bottom: false, scroll_container: true, size: (0.0, 0.0) };
+        let r = content_bounds_scoped(b, true, true, false, MarginArea::None, OverflowProjection::into_scroller(&origin));
+        return if r.is_empty() || r.right() <= 0.0 || r.bottom() <= 0.0 { (0.0, 0.0) } else { (r.right(), r.bottom()) };
     }
     let mut r = b.rect.right();
     let mut btm = b.rect.bottom();

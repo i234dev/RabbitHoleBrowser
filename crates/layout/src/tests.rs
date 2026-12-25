@@ -4429,6 +4429,25 @@ fn transformed_descendants_are_checked_in_scroll_coordinates_before_union() {
 }
 
 #[test]
+fn the_document_scrolls_to_where_transforms_put_its_boxes() {
+    for (style, extra) in [
+        // A dialog centred by its own size: nothing to scroll to.
+        ("position:relative;left:50%;top:50%;width:100%;height:80%;transform:translate(-50%,-50%)", (0., 0.)),
+        ("position:absolute;left:50%;top:50%;width:100%;height:80%;transform:translate(-50%,-50%)", (0., 0.)),
+        ("width:100%;height:100%;transform:translate(30px,40px)", (30., 40.)),
+        ("width:100%;height:100%;transform:translate(-100%,40px)", (0., 0.)),
+        ("width:100%;height:100%;transform:translate(30px,-100%)", (0., 0.)),
+        ("width:100%;height:100%;transform:translate(-30px,-40px)", (0., 0.)),
+        ("width:100%;height:100%;transform:translate(30px,40px);overflow:hidden", (30., 40.)),
+        ("position:fixed;width:100%;height:100%;transform:translate(30px,40px)", (0., 0.)),
+    ] {
+        let fx = Fixture::new(&format!("<div style='{style}'><div style='height:10px'>x</div></div>"), "html,body{margin:0;height:100%}");
+        let tree = fx.layout();
+        assert_eq!((tree.width - tree.viewport.0, tree.height - tree.viewport.1), extra, "{style}");
+    }
+}
+
+#[test]
 fn a_scroll_offset_cannot_change_which_transformed_overflow_is_reachable() {
     let mut fx = Fixture::new("<div id=s><div></div><div></div></div>",
         "html,body{margin:0} div{width:100px;height:100px} #s{position:relative;overflow:auto}
