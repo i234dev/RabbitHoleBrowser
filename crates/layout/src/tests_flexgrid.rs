@@ -1749,6 +1749,16 @@ fn baseline_of_a_block_flipped_item_is_measured_from_its_own_side() {
 }
 
 #[test]
+fn a_spanning_percentage_is_shared_by_the_columns_it_spans() {
+    let (fx, t) = boxes(
+        "<table><tr><td colspan=2 style='width: 40%'></td><td></td></tr><tr><td id=a><div style='width: 10px'></div></td><td id=b><div style='width: 30px'></div></td><td></td></tr></table>",
+        "table { width: 400px; border-spacing: 0 } td { padding: 0; height: 10px }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.w, 40.0);
+    assert_near!(fx.by_id(&t, "b").rect.w, 120.0);
+}
+
+#[test]
 fn a_spanning_cells_width_does_not_constrain_its_merged_column() {
     let (fx, t) = boxes(
         "<table><tr><td id=a colspan=10></td><td id=b></td></tr></table>",

@@ -643,6 +643,24 @@ impl<'a> Layouter<'a> {
         }
     }
 
+    /// The part of a spanning cell's percentage that its columns do not
+    /// have yet goes to the columns without one, in proportion to their
+    /// maximum widths, or evenly when they are all empty (CSS Tables 3
+    /// §3.8.3).
+    fn apply_colspan_percentage(cols: &mut Columns, range: Range<usize>, percent: f32) {
+        let has: f32 = cols.pct[range.clone()].iter().flatten().sum();
+        let rest: Vec<usize> = range.filter(|&c| cols.pct[c].is_none()).collect();
+        let surplus = percent - has;
+        if surplus <= 0.0 || rest.is_empty() {
+            return;
+        }
+        let total: f32 = rest.iter().map(|&c| cols.max[c]).sum();
+        for &c in &rest {
+            let part = if total > 0.0 { cols.max[c] / total } else { 1.0 / rest.len() as f32 };
+            cols.pct[c] = Some(surplus * part);
+        }
+    }
+
     /// Per-column min/max widths (cell border boxes).
     fn column_constraints(&mut self, table: &mut LayoutBox, g: &Grid) -> Columns {
         let n = g.ncols;
@@ -713,6 +731,11 @@ impl<'a> Layouter<'a> {
                 _ => None,
             };
             let (s, e) = (info.col, info.col + info.colspan);
+            if info.colspan > 1 {
+                if let Some(p) = pct {
+                    Self::apply_colspan_percentage(&mut cols, s..e, p);
+                }
+            }
             if info.colspan == 1 {
                 cols.min[s] = cols.min[s].max(cmin);
                 cols.max[s] = cols.max[s].max(cmax);
@@ -730,7 +753,7 @@ impl<'a> Layouter<'a> {
                 let declared = fixed.is_some();
                 let fixed = |c: usize| cols.fixed[c].is_some() && cols.pct[c].is_none();
                 let auto = |c: usize| cols.fixed[c].is_none() && cols.pct[c].is_none();
-                if !table.style.border_collapse && range.clone().any(fixed) && range.clone().any(auto) {
+                if !table.style.border_collapse && range.clone().any(fixed) && range.clone().any(auto) || range.clone().any(|c| cols.pct[c].is_some()) {
                     Self::apply_mixed_colspan_widths(&mut cols, range, cmin - gaps, cmax - gaps);
                     continue;
                 }
@@ -815,18 +838,23 @@ impl<'a> Layouter<'a> {
             return min.to_vec();
         }
         let mut out = min.to_vec();
-        // Percentage columns first.
+        // Percentage columns first; when there is not room for all of them
+        // each gets the same part of what it is missing (CSS Tables 3
+        // §3.9.3, the min-content-percentage guess).
         let mut remaining = w - sum_min;
         let mut pct_total = 0.0;
-        for c in 0..n {
-            if let Some(p) = pct[c] {
-                let p = p.min(100.0 - pct_total).max(0.0);
-                pct_total += p;
-                let want = (w * p / 100.0).max(min[c]);
-                let add = (want - min[c]).min(remaining).max(0.0);
-                out[c] += add;
-                remaining -= add;
+        let want: Vec<f32> = (0..n).map(|c| pct[c].map_or(0.0, |p| {
+            let p = p.min(100.0 - pct_total).max(0.0);
+            pct_total += p;
+            (w * p / 100.0 - min[c]).max(0.0)
+        })).collect();
+        let total: f32 = want.iter().sum();
+        if total > 0.0 {
+            let part = (remaining / total).min(1.0);
+            for c in 0..n {
+                out[c] += want[c] * part;
             }
+            remaining -= total * part;
         }
         let fixed: Vec<usize> = (0..n).filter(|&c| pct[c].is_none() && fixed_widths[c].is_some()).collect();
         let auto: Vec<usize> = (0..n).filter(|&c| pct[c].is_none() && fixed_widths[c].is_none()).collect();
@@ -855,7 +883,8 @@ impl<'a> Layouter<'a> {
             } else {
                 (0..n).collect()
             };
-            let weights: Vec<f32> = targets.iter().map(|&c| out[c]).collect();
+            // (Percentage columns share it by their percentages.)
+            let weights: Vec<f32> = targets.iter().map(|&c| pct[c].filter(|p| *p > 0.0).unwrap_or(out[c])).collect();
             let mut add = vec![0.0; targets.len()];
             spread(&mut add, &weights, remaining);
             for (k, &c) in targets.iter().enumerate() {
