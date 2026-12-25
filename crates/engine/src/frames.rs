@@ -16,7 +16,7 @@ use rabbithole_net::Initiator;
 use crate::scripting::{EngineEnv, PendingNavigation, ScriptOutcome};
 use crate::{Engine, Loaded, Page, Viewport};
 use rabbithole_dom::{Document, NodeId};
-use rabbithole_gfx::{Canvas, Image, Rect};
+use rabbithole_gfx::{Canvas, Color, Image, Rect};
 use rabbithole_layout::LayoutBox;
 use rabbithole_net::{Destination, ReferrerPolicy, Request, Url};
 use rabbithole_script::EventInit;
@@ -240,6 +240,41 @@ enum PendingFrameDocument {
     Fetching { response: FrameFetch, since: std::time::Instant },
 }
 
+/// Whether the page shows where its frame's document `child` paints nothing.
+/// It does unless the document has a background of its own, or another color
+/// scheme than the frame's element (CSS Color Adjustment 1: then its canvas is
+/// opaque).
+fn shows_through(element: Option<&Rc<rabbithole_style::ComputedStyle>>, child: &Page) -> bool {
+    let dark = |style: Option<&Rc<rabbithole_style::ComputedStyle>>| style.is_some_and(|s| s.color_scheme_dark);
+    child.background.a < 255 && dark(element) == dark(child.doc.html_element().and_then(|html| child.styles.get(html)))
+}
+
+/// RGBA pixels of a frame painted into `canvas` and, if the page shows
+/// through it, over `black`.
+fn frame_pixels(canvas: &Canvas, black: Option<&Canvas>) -> Vec<u8> {
+    let Some(black) = black else { return canvas.to_rgba8() };
+    let mut out = vec![0; canvas.data.len() * 4];
+    canvas.write_unmatted_region(black, &mut out, (0, 0, canvas.width, canvas.height));
+    out
+}
+
+/// The whole of a frame's document as RGBA pixels. `clear`: see [`shows_through`].
+fn paint_frame(child: &Page, list: &rabbithole_layout::DisplayList, (pw, ph): (u32, u32), scale: f32, clear: bool) -> Vec<u8> {
+    let over = |backdrop: Color| {
+        let mut canvas = Canvas::new(pw, ph);
+        canvas.clear(backdrop);
+        if child.background.a == 255 {
+            canvas.fill_rect(Rect::new(0.0, 0.0, pw as f32, ph as f32), child.background);
+        }
+        let (sx, sy) = child.page_scroll;
+        canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        rabbithole_layout::paint(list, &mut canvas, &child.fonts, sx, sy);
+        canvas.pop_transform();
+        canvas
+    };
+    frame_pixels(&over(Color::WHITE), clear.then(|| over(Color::BLACK)).as_ref())
+}
+
 impl PendingFrameDocument {
     fn fetching(response: FrameFetch) -> Self {
         Self::Fetching { response, since: std::time::Instant::now() }
@@ -322,6 +357,8 @@ pub struct ChildFrame {
     /// The child changed since `image` was painted (it is painted again
     /// when the page is presented).
     unpainted: bool,
+    /// See [`shows_through`], as of `image`.
+    clear: bool,
     pub(crate) image: Option<Arc<Image>>,
     /// The child painted at device scale 1, kept to repaint only what
     /// changed (like the top-level page) instead of everything.
@@ -1694,7 +1731,7 @@ impl Engine {
                 }
                 None => {
                     let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
-                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None, plane: None, implied_fullscreen: false, popup: false });
+                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, clear: false, image: None, canvas: None, plane: None, implied_fullscreen: false, popup: false });
                     if matches!(page.doc.tag(node), Some("iframe" | "frame")) {
                         page.doc.track_frame_owner(node);
                     }
@@ -2133,7 +2170,7 @@ impl Engine {
         }
         // Source Blank: a `src` attribute shows up as a change on the next
         // sync and starts the real load.
-        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None, plane: None, implied_fullscreen: false, popup });
+        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size, script_only: false, dirty: true, unpainted: false, clear: false, image: None, canvas: None, plane: None, implied_fullscreen: false, popup });
         if !popup {
             page.doc.track_frame_owner(node);
         }
@@ -2254,7 +2291,9 @@ impl Engine {
             page.incr.frame_rasters += 1;
             let natural = attr_size(&page.doc, c.node);
             let natural = (natural.0.round() as u32, natural.1.round() as u32);
-            let raster = self.render_frame_damage(child, c.size, &mut c.canvas, c.image.as_deref(), natural);
+            let clear = shows_through(page.styles.get(c.node), child);
+            if std::mem::replace(&mut c.clear, clear) != clear { c.canvas = None; }
+            let raster = self.render_frame_damage(child, c.size, &mut c.canvas, c.image.as_deref(), natural, clear);
             // A new video picture in the frame is a video update of this
             // page too (paint statistics, video-only damage).
             if std::mem::take(&mut child.incr.video_frame_pending) {
@@ -2315,8 +2354,8 @@ impl Engine {
     /// canvas, repainting only the regions whose display items changed
     /// since the last paint (the same pixels as a full repaint). `old`,
     /// the previous raster, gives the pixels outside those regions; None
-    /// when nothing changed and `old` can stay.
-    fn render_frame_damage(&self, child: &mut Page, size: (f32, f32), kept: &mut Option<Canvas>, old: Option<&Image>, natural: (u32, u32)) -> Option<Image> {
+    /// when nothing changed and `old` can stay. `clear`: see [`shows_through`].
+    fn render_frame_damage(&self, child: &mut Page, size: (f32, f32), kept: &mut Option<Canvas>, old: Option<&Image>, natural: (u32, u32), clear: bool) -> Option<Image> {
         let scale = self.device_pixel_ratio.max(1.0);
         let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
@@ -2330,7 +2369,26 @@ impl Engine {
         let damage = self.render_damage_scaled(child, canvas, scale);
         // The previous raster holds this canvas' pixels before the repaint.
         let old = old.filter(|o| !fresh && o.width == pw && o.height == ph && o.anim.is_none() && o.vector.is_none());
-        let Some(old) = old else { return Some(Image::new(pw, ph, canvas.to_rgba8())) };
+        // The canvas has no transparency: a frame that shows the page under it
+        // is painted over black too, and the two give it.
+        let mut black = (clear && !(old.is_some() && damage.is_empty())).then(|| self.frame_black.take().filter(|c| (c.width, c.height) == (pw, ph)).unwrap_or_else(|| Canvas::new(pw, ph)));
+        if let Some(black) = &mut black {
+            match old {
+                Some(_) => self.repaint_regions(child, black, &damage, scale, Color::BLACK),
+                None => self.render_scaled_over(child, black, child.page_scroll, scale, Color::BLACK),
+            }
+        }
+        let image = self.frame_image(canvas, black.as_ref(), damage, old, natural);
+        if black.is_some() { self.frame_black.replace(black); }
+        image
+    }
+
+    /// The picture of a frame from its canvas, and from the one over `black`
+    /// when the page under it shows: `old` with the `damage` renewed.
+    fn frame_image(&self, canvas: &Canvas, black: Option<&Canvas>, damage: Vec<Rect>, old: Option<&Image>, natural: (u32, u32)) -> Option<Image> {
+        let (pw, ph) = (canvas.width, canvas.height);
+        let whole = || Image::new(pw, ph, frame_pixels(canvas, black));
+        let Some(old) = old else { return Some(whole()) };
         if damage.is_empty() {
             return ((old.natural_width, old.natural_height) != natural).then(|| old.clone().with_natural_size(natural.0, natural.1));
         }
@@ -2348,31 +2406,34 @@ impl Engine {
             .collect();
         let area: u64 = regions.iter().map(|&(x0, y0, x1, y1)| (x1 - x0) as u64 * (y1 - y0) as u64).sum();
         if area * 2 > pw as u64 * ph as u64 {
-            return Some(Image::new(pw, ph, canvas.to_rgba8()));
+            return Some(match black {
+                // (Only the damage is painted over black.)
+                Some(black) if area < pw as u64 * ph as u64 => {
+                    let mut rgba = old.rgba.as_ref().clone();
+                    for region in regions { canvas.write_unmatted_region(black, &mut rgba, region); }
+                    Image::new(pw, ph, rgba)
+                }
+                _ => whole(),
+            });
         }
         // The parent can still display the previous frame during a patch.
         let mut rgba = old.rgba.as_ref().clone();
         for (x0, y0, x1, y1) in regions {
-            canvas.write_rgba8_region(&mut rgba, x0, y0, x1, y1);
+            match black {
+                Some(black) => canvas.write_unmatted_region(black, &mut rgba, (x0, y0, x1, y1)),
+                None => canvas.write_rgba8_region(&mut rgba, x0, y0, x1, y1),
+            }
         }
         Some(Image::new(pw, ph, rgba))
     }
 
     /// Paint a child page's display list `list` at its scroll position
     /// into an image of the frame's size (device pixels).
-    pub(crate) fn render_frame(&self, child: &Page, list: &rabbithole_layout::DisplayList, size: (f32, f32)) -> Image {
+    pub(crate) fn render_frame(&self, child: &Page, list: &rabbithole_layout::DisplayList, size: (f32, f32), clear: bool) -> Image {
         let scale = self.device_pixel_ratio.max(1.0);
         let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
-        let mut canvas = Canvas::new(pw, ph);
-        if child.background.a == 255 {
-            canvas.fill_rect(Rect::new(0.0, 0.0, pw as f32, ph as f32), child.background);
-        }
-        let (sx, sy) = child.page_scroll;
-        canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
-        rabbithole_layout::paint(list, &mut canvas, &child.fonts, sx, sy);
-        canvas.pop_transform();
-        Image::new(pw, ph, canvas.to_rgba8())
+        Image::new(pw, ph, paint_frame(child, list, (pw, ph), scale, clear))
     }
 
     /// (old, new) images of the frames of `page` changed since they were
@@ -2389,7 +2450,7 @@ impl Engine {
             }
             let list = self.display_list_to_paint(child, None);
             let natural = attr_size(&page.doc, c.node);
-            let img = self.render_frame(child, &list, c.size).with_natural_size(natural.0.round() as u32, natural.1.round() as u32);
+            let img = self.render_frame(child, &list, c.size, c.clear).with_natural_size(natural.0.round() as u32, natural.1.round() as u32);
             swaps.push((old.clone(), Arc::new(img)));
         }
         swaps

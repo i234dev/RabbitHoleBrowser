@@ -109,7 +109,7 @@ fn retained_paint_and_measurement_use_document_private_fallback() {
 #[test]
 fn iframe_font_view_is_independent_of_retained_parent_and_new_pages() {
     let engine = make_engine();
-    let html = format!("<!doctype html><style>body{{font:20px Scoped}}</style><p>WWWiii</p><iframe srcdoc='<!doctype html><style>body{{font:20px Scoped}}</style><p>WWWiii {PRIVATE_CHAR}</p>'></iframe>");
+    let html = format!("<!doctype html><style>body{{font:20px Scoped}}</style><p>WWWiii</p><iframe srcdoc='<!doctype html><style>html{{background:#fff}}body{{font:20px Scoped}}</style><p>WWWiii {PRIVATE_CHAR}</p>'></iframe>");
     let mut parent = page(&engine, &html, "Scoped", SANS);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while parent.frames.children.first().and_then(|f| f.page.as_ref()).is_none() && std::time::Instant::now() < deadline {
@@ -129,6 +129,7 @@ fn iframe_font_view_is_independent_of_retained_parent_and_new_pages() {
     let iframe = parent.frames.children[0].node;
     let child = parent.frames.children[0].page.as_ref().unwrap();
     let child_before = engine.snapshot(child);
+    // (Its background is opaque, so the two show the same.)
     let composed = parent.images.get(&iframe).expect("composed child raster");
     assert_eq!(composed.pixels(), child_before.rgba.as_slice());
     let mut wrong = rabbithole_engine::gfx::Canvas::new(child_before.width, child_before.height);
@@ -150,7 +151,7 @@ fn iframe_font_view_is_independent_of_retained_parent_and_new_pages() {
 fn late_host_registration_recomputes_retained_unit_geometry() {
     let mut engine = make_engine();
     engine.scripting = false;
-    let html = "<!doctype html><style>#units{font:20px Late;width:10ch;height:1ex}</style><div id=units>WWWiii</div><iframe srcdoc='<!doctype html><style>#units{font:20px Late;width:10ch;height:1ex}</style><div id=units>WWWiii</div>'></iframe>";
+    let html = "<!doctype html><style>#units{font:20px Late;width:10ch;height:1ex}</style><div id=units>WWWiii</div><iframe srcdoc='<!doctype html><style>html{background:#fff}#units{font:20px Late;width:10ch;height:1ex}</style><div id=units>WWWiii</div>'></iframe>";
     let mut a = engine.load_html(html, Url::parse("https://example.test/late-font").unwrap(), VIEWPORT);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while a.frames.children.first().and_then(|f| f.page.as_ref()).is_none() && std::time::Instant::now() < deadline {

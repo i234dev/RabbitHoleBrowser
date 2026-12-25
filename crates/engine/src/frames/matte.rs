@@ -851,17 +851,10 @@ fn stand_in_raster(c: &mut ChildFrame, shown: &Arc<Image>, path: &[usize], marke
     };
     let animated = inner_animated || list_animated(&child.display_list.items);
     swap(&mut child.display_list.items, &target, &stand_in);
-    let mut canvas = Canvas::new(pw, ph);
-    // As `Engine::render_scaled` starts: white, then an opaque background.
-    canvas.clear(rabbithole_gfx::Color::WHITE);
-    if child.background.a == 255 { canvas.fill_rect(Rect::new(0.0, 0.0, pw as f32, ph as f32), child.background); }
-    let (sx, sy) = child.page_scroll;
-    canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
-    rabbithole_layout::paint(&child.display_list, &mut canvas, &child.fonts, sx, sy);
-    canvas.pop_transform();
+    let rgba = paint_frame(child, &child.display_list, (pw, ph), scale, c.clear);
     swap(&mut child.display_list.items, &stand_in, &target);
     let mut image = (**shown).clone();
-    image.rgba = Arc::new(canvas.to_rgba8());
+    image.rgba = Arc::new(rgba);
     Some((Arc::new(image), animated))
 }
 
