@@ -1749,6 +1749,15 @@ fn baseline_of_a_block_flipped_item_is_measured_from_its_own_side() {
 }
 
 #[test]
+fn fixed_layout_columns_share_a_spanned_width_without_the_spacing() {
+    let (fx, t) = boxes(
+        "<table><tr><td colspan=2 style='width: 110px'></td><td></td></tr><tr><td id=c></td><td></td><td></td></tr></table>",
+        "table { table-layout: fixed; width: 300px; border-spacing: 10px } td { padding: 0; height: 10px }",
+    );
+    assert_near!(fx.by_id(&t, "c").rect.w, 50.0);
+}
+
+#[test]
 fn a_spanning_percentage_is_shared_by_the_columns_it_spans() {
     let (fx, t) = boxes(
         "<table><tr><td colspan=2 style='width: 40%'></td><td></td></tr><tr><td id=a><div style='width: 10px'></div></td><td id=b><div style='width: 30px'></div></td><td></td></tr></table>",

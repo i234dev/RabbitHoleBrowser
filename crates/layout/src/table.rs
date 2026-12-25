@@ -902,6 +902,7 @@ impl<'a> Layouter<'a> {
         let mut widths: Vec<Option<f32>> = g.col_widths.iter().map(plain).collect();
         let mut percent: Vec<bool> = g.col_widths.iter().map(|l| matches!(l, Length::Percent(_))).collect();
         let mut border_floors = Vec::new();
+        let spacing = self.spacing(table).0;
         let rtl = table.style.direction == rabbithole_style::Direction::Rtl;
         // Only the first row participates in fixed column sizing.
         for info in g.cells.iter().take_while(|c| c.row == 0) {
@@ -919,13 +920,26 @@ impl<'a> Layouter<'a> {
             }
             let ex = cell_extras(&cell.style);
             let Some(cw) = plain(&cell.style.width) else { continue };
-            let cw = if cell.style.box_sizing == BoxSizing::BorderBox { cw } else { cw + ex };
+            let cw = if cell.style.box_sizing == BoxSizing::BorderBox { cw.max(ex) } else { cw + ex };
             let span = info.colspan as f32;
+            // (A length covers the spacing between the columns too; a
+            // percentage is shared as it is.)
+            let share = if matches!(cell.style.width, Length::Percent(_)) { cw / span } else { (cw - (span - 1.0) * spacing).max(0.0) / span };
             for c in info.col..info.col + info.colspan {
                 if widths[c].is_none() {
-                    widths[c] = Some(cw / span);
+                    widths[c] = Some(share);
                     percent[c] = matches!(cell.style.width, Length::Percent(_));
                 }
+            }
+        }
+        // Percentages that do not fit beside the lengths share the room the
+        // lengths leave.
+        let sum = |percentages: bool| widths.iter().zip(&percent).filter(|(_, &p)| p == percentages).filter_map(|(x, _)| *x).sum::<f32>();
+        let (lengths, percentages) = (sum(false), sum(true));
+        if percentages > 0.0 && w > 0.0 && lengths + percentages > w + 0.01 {
+            let part = (w - lengths).max(0.0) / percentages;
+            for (x, _) in widths.iter_mut().zip(&percent).filter(|(_, &p)| p) {
+                *x = x.map(|x| x * part);
             }
         }
         let used: f32 = widths.iter().flatten().sum();
@@ -958,7 +972,10 @@ impl<'a> Layouter<'a> {
             width.unwrap_or_else(|| share.max(border_floors.get(c).copied().unwrap_or(0.0)))
         }).collect();
         let total: f32 = out.iter().sum();
-        if free == 0 && total < w && total > 0.0 {
+        if free == 0 && total == 0.0 && w > 0.0 && !out.is_empty() {
+            let each = w / out.len() as f32;
+            out.fill(each);
+        } else if free == 0 && total < w && total > 0.0 {
             // All columns sized: the extra goes to them proportionally,
             // to the non-percentage ones when there are any.
             let fixed: f32 = out.iter().zip(&percent).filter(|(_, p)| !**p).map(|(x, _)| *x).sum();
