@@ -129,6 +129,12 @@ fn scan(b: &mut LayoutBox, fl: &Rc<ComputedStyle>, origin: &Rc<ComputedStyle>, i
                             // The box now holds content of an ancestor's
                             // pseudo-element: never reuse it on its own.
                             c.counter_touch = true;
+                            // Nor what an earlier layout made of its items.
+                            c.pieces = None;
+                            c.intrinsic_cache = None;
+                            c.flex_content_cache = None;
+                            c.layout_cache = None;
+                            c.contents_fp.set(None);
                         }
                         return r;
                     }
@@ -407,10 +413,15 @@ mod tests {
 
 /// `::first-line` (CSS 2.1 §5.12.1), for its color: the text of the first
 /// formatted line of `b` (possibly inside a descendant block) whose color
-/// is inherited from `b` takes the pseudo-element's color.
+/// is inherited from `b` takes the pseudo-element's color. The blocks between
+/// `b` and that line are not reused without `b`: the line is the first one
+/// only as long as nothing comes before it.
 pub(crate) fn apply_first_line_color(b: &mut LayoutBox, fl: &ComputedStyle) {
     let origin = b.style.color;
     let font_size = b.style.font_size;
+    let own_cache = b.layout_cache.take();
+    forget_first_line_layouts(b);
+    b.layout_cache = own_cache;
     if fl.background_color.a > 0 || fl.background_layers.iter().any(|l| !matches!(l.image, rabbithole_style::BackgroundImage::None)) {
         if let Some(line) = first_line_box(b).and_then(|c| c.lines.first_mut()) {
             add_first_line_background(line, fl, font_size);
@@ -520,6 +531,20 @@ fn first_line_box_style(style: &rabbithole_style::ComputedStyle, origin: rabbith
         }
     }
     s
+}
+
+/// Drop the layout cache entries from `b` down to its first formatted line.
+fn forget_first_line_layouts(b: &mut LayoutBox) {
+    b.layout_cache = None;
+    match b.formatting {
+        Formatting::Inline => b.children.iter_mut().filter(|k| is_initial_letter(k)).for_each(|k| k.layout_cache = None),
+        Formatting::Block => {
+            if let Some(c) = b.children.iter_mut().find(|c| c.flow.is_in_flow() && has_line(c)) {
+                forget_first_line_layouts(c);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn first_line_box(b: &mut LayoutBox) -> Option<&mut LayoutBox> {
