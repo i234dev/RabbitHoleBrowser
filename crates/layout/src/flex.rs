@@ -2070,11 +2070,10 @@ fn natural_ratio(b: &LayoutBox) -> Option<f32> {
     if b.kind != BoxKind::Image {
         return None;
     }
-    let (w, h) = match b.image.as_ref().filter(|i| !i.broken) {
-        Some(img) if img.no_ratio => return None,
-        Some(img) => img.natural_size(),
-        None => (b.attr_size.0.unwrap_or(0.0), b.attr_size.1.unwrap_or(0.0)),
-    };
+    if let Some(img) = b.image.as_ref().filter(|i| !i.broken) {
+        return img.natural_ratio();
+    }
+    let (w, h) = (b.attr_size.0.unwrap_or(0.0), b.attr_size.1.unwrap_or(0.0));
     (w > 0.0 && h > 0.0).then(|| w / h)
 }
 

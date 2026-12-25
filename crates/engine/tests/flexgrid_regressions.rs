@@ -160,6 +160,31 @@ fn a_zero_width_or_height_is_a_natural_dimension_of_an_svg_image() {
 }
 
 #[test]
+fn an_svg_image_with_a_zero_size_takes_its_ratio_from_the_viewbox() {
+    let img = |style: &str, attrs: &str| format!("<img style='{style}' src='data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 {attrs}></svg>'>");
+    let (zero, both) = ("width=%220%22 height=%2250%22 viewBox=%220 0 2 1%22", "width=%220%22 height=%220%22 viewBox=%220 0 2 1%22");
+    let images = [
+        img("width: 100px", zero),
+        img("height: 100px", zero),
+        img("", zero),
+        img("min-width: 20px", zero),
+        img("width: 100px", both),
+        img("", both),
+        // Without a `viewBox` there is no ratio.
+        img("width: 100px", "width=%220%22 height=%2250%22"),
+    ]
+    .concat();
+    let css = "<!doctype html><style>body { margin: 0 } img { display: block; flex: none; justify-self: start }</style>";
+    // (The used main size of a flex item is definite, zero included, and gives
+    // the cross size through the ratio.)
+    for (parent, natural) in [("display: block", 50), ("display: flex; align-items: start; width: 900px", 0), ("display: grid; width: 900px; align-items: start", 50)] {
+        let html = format!("{css}<div style='{parent}'>{images}</div>");
+        assert_eq!(offsets(&html, "img", "Width"), "100 200 0 20 100 0 100", "{parent}");
+        assert_eq!(offsets(&html, "img", "Height"), format!("50 100 {natural} 10 50 0 50"), "{parent}");
+    }
+}
+
+#[test]
 fn grid_rows_align_inside_a_maximum_height() {
     let html = "<!doctype html><style>body { margin: 0 }</style>\
         <div style='position: relative; display: grid; grid-template-rows: 150px; max-height: 100px; align-content: unsafe end'><div id=a></div></div>";

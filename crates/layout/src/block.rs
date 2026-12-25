@@ -2831,7 +2831,10 @@ impl<'a> Layouter<'a> {
         // (A `<video>` without media has the same 300x150 fallback size.)
         let frame = contained || b.node.is_some_and(|n| matches!(self.ctx.doc.tag(n), Some("iframe" | "frame")) || (b.image.is_none() && self.ctx.doc.tag(n) == Some("video")));
         let ratio_size = if frame || b.image.as_ref().is_some_and(|i| i.no_ratio) { (0.0, 0.0) } else { natural.unwrap_or((attr_size.0.unwrap_or(0.0), attr_size.1.unwrap_or(0.0))) };
-        let natural_ratio = if inline_svg.is_some() && !frame { svg_ratio } else if ratio_size.0 > 0.0 && ratio_size.1 > 0.0 { Some(ratio_size.0 / ratio_size.1) } else { None };
+        // An SVG image with a zero width or height keeps that size, but its
+        // ratio is the `viewBox` one (CSS Values 4, "degenerate ratio").
+        let zero_image = b.image.as_ref().filter(|i| !i.broken && !frame && inline_svg.is_none() && i.has_zero_size());
+        let natural_ratio = if inline_svg.is_some() && !frame { svg_ratio } else if let Some(img) = zero_image { img.natural_ratio() } else if ratio_size.0 > 0.0 && ratio_size.1 > 0.0 { Some(ratio_size.0 / ratio_size.1) } else { None };
         let css_ratio = style.aspect_ratio();
         // `auto <ratio>` prefers the natural ratio.
         let ratio = if style.aspect_ratio_auto { natural_ratio.or(css_ratio) } else { css_ratio.or(natural_ratio) };
@@ -2887,7 +2890,7 @@ impl<'a> Layouter<'a> {
             l @ (Length::Calc(..) | Length::Math(_)) => cb_h.map(|c| adj_h(l.resolve_or_zero(c))),
             Length::Auto | Length::MinContent | Length::MaxContent | Length::FitContent => None,
         };
-        let (iw, ih) = match (iw > 0.0, ih > 0.0, ratio) {
+        let (iw, ih) = match (iw > 0.0, ih > 0.0, ratio.filter(|_| zero_image.is_none())) {
             (true, false, Some(r)) => (iw, iw / r),
             (false, true, Some(r)) => (ih * r, ih),
             _ => (iw, ih),
@@ -2904,7 +2907,7 @@ impl<'a> Layouter<'a> {
         let fill_width = !contained && (b.ratio_only
             || b.image.as_ref().and_then(|i| i.vector.as_ref()).is_some_and(|v| v.width.is_none())
                 && b.node.and_then(|n| self.ctx.doc.tag(n)).is_some_and(|t| matches!(t, "object" | "embed"))
-            || b.image.as_ref().filter(|i| !i.broken).and_then(|i| i.vector.as_ref()).is_some_and(|v| v.width.is_none() && v.height.is_none() && v.ratio.is_some()));
+            || b.image.as_ref().filter(|i| !i.broken).and_then(|i| i.vector.as_ref()).is_some_and(|v| v.width.is_none() && v.height.is_none() && v.ratio.is_some() && v.zero_size == (false, false)));
         let size_for = |sw: Option<f32>, sh: Option<f32>| {
             let sw = match (sw, sh) {
                 (None, None) if fill_width => Some(self.abs_fill_width.get().or(cbw).map(|c| (c - pb_h).max(0.0)).unwrap_or(300.0)),

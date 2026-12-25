@@ -142,8 +142,9 @@ impl ImageMetrics {
     fn of(node:&LayoutBox)->Self {
         let (mut width,mut height)=node.image.as_ref().filter(|image|!image.broken).map(|image|image.natural_size()).unwrap_or((node.attr_size.0.unwrap_or(0.),node.attr_size.1.unwrap_or(0.)));
         let explicit=node.style.aspect_ratio().filter(|ratio|*ratio>0.&&ratio.is_finite());
-        let ratio=explicit.or_else(||(width>0.&&height>0.).then(||width/height));
-        if let Some(ratio)=ratio {
+        let zero=node.image.as_ref().filter(|image|!image.broken&&image.has_zero_size());
+        let ratio=explicit.or_else(||match zero {Some(image)=>image.natural_ratio(),None=>(width>0.&&height>0.).then(||width/height)});
+        if let Some(ratio)=ratio.filter(|_|zero.is_none()) {
             if width>0.&&height<=0. {height=width/ratio;}
             else if height>0.&&width<=0. {width=height*ratio;}
         }
