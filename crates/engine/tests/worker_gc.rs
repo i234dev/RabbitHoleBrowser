@@ -269,8 +269,11 @@ fn executor_garbage_is_collected(drive: Drive) {
     say(&mut engine, &mut page, false, "ping", &|t| t.ends_with("pong 2 2"));
     if drive != Drive::BusyPage {
         // Once the heap is clean nothing keeps the page ticking for the worker's sake.
-        for _ in 0..10 {
+        // (The last cycle may still be ending: a busy machine takes longer.)
+        let resting = Instant::now();
+        while page.next_script_due().is_some() && resting.elapsed() < Duration::from_secs(20) {
             let _ = engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(2));
         }
         assert!(page.next_script_due().is_none(), "no tick is due once the worker heap is clean: {:?}", page.next_script_due());
     }

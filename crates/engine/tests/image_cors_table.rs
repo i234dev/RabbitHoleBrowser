@@ -213,10 +213,10 @@ const TABLE: &[(&str, &str)] = &[
     ("css-mask/star", "1[cors +O] paint G- rt1"),
     ("css-mask/exact", "1[cors +O] paint G- rt1"),
     ("css-mask/redir", "1[cors +O] paint -- rt1"),
-    ("css-shape/none", "0[] text at 40 rt0"),  // Known gap. Chrome: 1[cors +O] text at 40 rt1
-    ("css-shape/star", "0[] text at 40 rt0"),  // Known gap. Chrome: 1[cors +O] text at 20 rt1
-    ("css-shape/exact", "0[] text at 40 rt0"),  // Known gap. Chrome: 1[cors +O] text at 20 rt1
-    ("css-shape/redir", "0[] text at 40 rt0"),  // Known gap. Chrome: 1[cors +O] text at 40 rt1
+    ("css-shape/none", "1[cors +O] text at 40 rt1"),
+    ("css-shape/star", "1[cors +O] text at 20 rt1"),
+    ("css-shape/exact", "1[cors +O] text at 20 rt1"),
+    ("css-shape/redir", "1[cors +O] text at 40 rt1"),
     ("order plain-then-cors/vary", "2[no-cors +C; cors +O] load w40 tainted > load w40 yes rt2"),
     ("order plain-then-cors/novary", "1[no-cors +C] load w40 tainted > error w0 - rt2"),
     ("order plain-then-cors/star", "1[no-cors +C] load w40 tainted > load w40 yes rt2"),  // (Entries: not measured in Chrome.)
@@ -397,6 +397,45 @@ fn a_same_origin_picture_is_asked_for_once_if_it_may_be_kept() {
     let mut asked = log.lock().unwrap().clone();
     asked.sort();
     assert_eq!(asked, ["/p/cors-first", "/p/nostore", "/p/nostore", "/p/plain-first", "/p/together"]);
+}
+
+/// A `shape-outside` image shows its alpha channel through layout: the lines
+/// follow it only when the response allows the page's origin, also after a
+/// redirect to another origin. Otherwise the float keeps its box.
+#[test]
+fn a_shape_image_is_used_only_when_the_response_allows_the_page() {
+    let page_origin: Arc<Mutex<String>> = Arc::default();
+    let allowed = page_origin.clone();
+    let other = serve(move |asked| {
+        let mut headers = vec![("Content-Type", "image/png".into()), ("Cache-Control", "no-store".into())];
+        let allow = match asked.path.as_str() {
+            "/star" => Some("*".to_string()),
+            "/exact" => Some(allowed.lock().unwrap().clone()),
+            "/another" => Some("http://another.example".to_string()),
+            _ => None,
+        };
+        headers.extend(allow.map(|a| ("Access-Control-Allow-Origin", a)));
+        ("200 OK", headers, PNG.to_vec())
+    });
+    let remote = other.clone();
+    let own = serve(move |asked| {
+        if asked.path == "/same" {
+            return ("200 OK", vec![("Content-Type", "image/png".into())], PNG.to_vec());
+        }
+        if let Some(to) = asked.path.strip_prefix("/redirect") {
+            return ("302 Found", vec![("Location", format!("{remote}{to}"))], Vec::new());
+        }
+        let floats: String = ["/same".to_string(), format!("{remote}/none"), format!("{remote}/star"), format!("{remote}/exact"), format!("{remote}/another"), "/redirect/none".into(), "/redirect/star".into()]
+            .iter()
+            .map(|u| format!("<div style='height:42px;clear:both'><div style='float:left;width:40px;height:40px;shape-outside:url({u})'></div><span>x</span></div>"))
+            .collect();
+        let page = format!("<!doctype html><style>body{{margin:0;font:12px monospace}}</style>{floats}<script>var done = true;</script>");
+        ("200 OK", vec![("Content-Type", "text/html".into()), ("Cache-Control", "no-store".into())], page.into_bytes())
+    });
+    *page_origin.lock().unwrap() = own.clone();
+    let (mut engine, mut page) = settle(&format!("{own}/"));
+    let offsets = "[...document.querySelectorAll('span')].map(s => Math.round(s.getBoundingClientRect().left - s.parentNode.getBoundingClientRect().left)).join()";
+    assert_eq!(engine.eval_in_page(&mut page, offsets), "'20,40,20,20,40,40,20'");
 }
 
 /// Masks of the page's own: a `data:` URL, a file of its origin, a `blob:`

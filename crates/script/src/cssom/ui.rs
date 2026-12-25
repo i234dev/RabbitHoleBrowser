@@ -42,6 +42,10 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
     if !matches!(name, "-webkit-text-stroke" | "-webkit-text-stroke-width" | "outline" | "outline-width" | "outline-style" | "outline-offset" | "resize" | "box-sizing" | "user-select" | "field-sizing" | "cursor" | "shape-margin") || deferred(tokens) {
         return None;
     }
+    // (A cursor image is a file: `image-set()` takes no gradient there.)
+    if name == "cursor" && tokens.iter().any(|t| matches!(t, Token::Function(f) if f.to_ascii_lowercase().ends_with("gradient"))) {
+        return Some(None);
+    }
     // (Cursor images go through the generic path.)
     if name == "cursor" && tokens.iter().any(|t| matches!(t, Token::Function(_) | Token::Url(_))) {
         return None;

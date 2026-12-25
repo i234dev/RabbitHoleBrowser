@@ -863,3 +863,83 @@ fn first_contentful_paint_includes_an_image_replaced_by_a_stylesheet() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// What a frame that does nothing else loads late arrives in it, and then neither the frame nor
+/// the page above it asks to be run again. (The time to look for the answer was always ten
+/// milliseconds ahead: the frame ran only when something else was due in it, and if the load ended
+/// after that, never again. The page was woken for it for ever.)
+fn late_load_in_a_frame(frame: &str, add: &str, gated: bool, shows: &str) {
+    let mut routes = Routes::new();
+    let inner = "<!doctype html><p id=p style=margin:0><span id=s>Hello wide world</span></p>";
+    route(&mut routes, "/", "text/html", format!("<!doctype html><body><p>top</p>{frame}</body>"), false);
+    route(&mut routes, "/in", "text/html", inner, false);
+    route(&mut routes, "/outer", "text/html", "<!doctype html><iframe id=f src=/in></iframe>", false);
+    route(&mut routes, "/late.css", "text/css", "#p { width: 77px }", gated);
+    route(&mut routes, "/late.ttf", "font/ttf", include_bytes!("../../../assets/fonts/DejaVuSerif-Bold.ttf").to_vec(), gated);
+    let (origin, gate) = serve(routes);
+    let (engine, mut page) = open(&origin);
+    let rests = |p: &Page| p.next_script_due().is_none();
+    run_until(&engine, &mut page, |p| p.document_load_complete() && rests(p));
+    fn innermost(p: &Page) -> &Page {
+        p.frames.children.first().and_then(|c| c.page.as_deref()).map_or(p, innermost)
+    }
+    let state = format!("(() => {{ let w = window; while (w.document.getElementById('f')) w = w.document.getElementById('f').contentWindow; const d = w.document; return {shows} }})()");
+    let before = eval(&engine, &mut page, &state);
+    let _ = eval(&engine, &mut page, &format!("{{ let w = window; while (w.document.getElementById('f')) w = w.document.getElementById('f').contentWindow; const d = w.document; {} }} 1", add.replace("ORIGIN", &origin)));
+    let _ = eval(&engine, &mut page, &state);
+    let _ = engine.tick(&mut page);
+    assert!(!gated || innermost(&page).resources_in_flight(), "the load was not seen");
+    // While it waits, one look in ten milliseconds, no more.
+    if gated {
+        // The frame's time comes: it does not move away with the clock.
+        std::thread::sleep(Duration::from_millis(30));
+        let due = innermost(&page).next_script_due().expect("the frame has a load in flight");
+        let now = engine.start.elapsed().as_secs_f64() * 1000.0;
+        assert!(due <= now, "the frame is still due in {} ms", due - now);
+        let polls = std::cell::Cell::new(0);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(300) {
+            let due = page.next_script_due().expect("a load is in flight");
+            let now = engine.start.elapsed().as_secs_f64() * 1000.0;
+            if due > now { std::thread::sleep(Duration::from_secs_f64((due - now) / 1000.0)); }
+            let _ = engine.tick(&mut page);
+            polls.set(polls.get() + 1);
+        }
+        assert!(polls.get() <= 40, "{} runs of the page in 300 ms", polls.get());
+        gate.open();
+    }
+    run_until(&engine, &mut page, |p| !innermost(p).resources_in_flight());
+    run_until(&engine, &mut page, rests);
+    let after = eval(&engine, &mut page, &state);
+    assert_eq!(after != before, gated, "the frame showed {before}, then {after}");
+}
+
+const SHEET: &str = "const l = d.createElement('link'); l.rel = 'stylesheet'; l.href = 'ORIGIN/late.css'; d.head.appendChild(l)";
+const FONT: &str = "const s = d.createElement('style'); s.textContent = \"@font-face { font-family: 'Late Font'; src: url(ORIGIN/late.ttf) } #s { font: 20px 'Late Font', sans-serif }\"; d.head.appendChild(s)";
+const WIDTH: &str = "w.getComputedStyle(d.getElementById('p')).width";
+const FACE: &str = "[...d.fonts].map(f => f.status).join()";
+
+#[test]
+fn a_late_stylesheet_arrives_in_an_idle_frame() {
+    late_load_in_a_frame("<iframe id=f src=/in></iframe>", SHEET, true, WIDTH);
+}
+
+#[test]
+fn a_late_font_arrives_in_an_idle_frame() {
+    late_load_in_a_frame("<iframe id=f src=/in></iframe>", FONT, true, FACE);
+}
+
+#[test]
+fn a_late_font_arrives_in_a_frame_of_a_frame() {
+    late_load_in_a_frame("<iframe id=f src=/outer></iframe>", FONT, true, FACE);
+}
+
+#[test]
+fn a_late_stylesheet_arrives_in_a_hidden_frame() {
+    late_load_in_a_frame("<div style='visibility:hidden;height:0;overflow:hidden'><iframe id=f src=/in></iframe></div>", SHEET, true, WIDTH);
+}
+
+#[test]
+fn a_late_stylesheet_that_fails_lets_the_page_rest() {
+    late_load_in_a_frame("<iframe id=f src=/in></iframe>", &SHEET.replace("late.css", "missing.css"), false, WIDTH);
+}

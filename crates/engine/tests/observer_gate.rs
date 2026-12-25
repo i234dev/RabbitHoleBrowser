@@ -1,0 +1,153 @@
+//! Intersection and resize observers measure again only when boxes or
+//! styles may have changed. These tests run with the verification mode on:
+//! a rendering update that would have been skipped is carried out and ends
+//! the process if an observer has something to report.
+
+use rabbithole_engine::net::Url;
+use rabbithole_engine::{Engine, Page, Viewport};
+use std::time::Duration;
+
+const VP: Viewport = Viewport { width: 800.0, height: 600.0 };
+
+fn load(body: &str) -> (Engine, Page) {
+    static ON: std::sync::Once = std::sync::Once::new();
+    ON.call_once(|| std::env::set_var("RH_VERIFY_OBSERVERS", "1"));
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.load_scripts = true;
+    let html = format!("<!doctype html><style>body {{ margin: 0 }} .hide {{ display: none }} .t {{ width: 50px; height: 20px }} .far {{ margin-top: 3000px }}
+        @keyframes away {{ from, to {{ transform: translateX(3000px) }} }}</style><body>{body}
+        <script>window.log = []; const io = (o, ...ts) => {{ const i = new IntersectionObserver(l => {{ for (const e of l) log.push(e.target.id + (e.isIntersecting ? '+' : '-') + (e.isVisible ? 'v' : '')) }}, o); ts.forEach(t => i.observe(t)); return i }};
+        const ro = (box, t) => new ResizeObserver(l => {{ for (const e of l) log.push(e.target.id + ':' + (box === 'content-box' ? e.contentRect.width : e.devicePixelContentBoxSize[0].inlineSize)) }}).observe(t, {{ box }});</script></body>");
+    let mut page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), VP);
+    frames(&mut engine, &mut page);
+    (engine, page)
+}
+
+/// A few frames, a second apart.
+fn frames(engine: &mut Engine, page: &mut Page) {
+    for _ in 0..4 {
+        engine.start -= Duration::from_secs(1);
+        let _ = engine.tick(page);
+        let _ = engine.update_rendering(page);
+        engine.flush_display_list(page);
+    }
+}
+
+/// Run `js` and give what the observers reported because of it.
+fn after(engine: &mut Engine, page: &mut Page, js: &str) -> String {
+    let r = engine.eval_in_page(page, &format!("log.length = 0; {js}; 1"));
+    assert_eq!(r, "1", "{js}");
+    frames(engine, page);
+    engine.eval_in_page(page, "log.sort().join(' ')").trim_matches('\'').to_string()
+}
+
+#[test]
+fn what_an_observer_can_see_reaches_it() {
+    let (mut e, mut p) = load(
+        "<div id=a class=t></div><div id=menu class=hide><div id=m class=t></div></div>
+         <div id=box style='width:200px;height:100px;overflow:auto'><div id=in class=t></div><div style='height:900px'></div><div id=low class=t></div></div>
+         <div id=v class=t style='background:red'></div><div id=far class='t far'></div>",
+    );
+    let mut wrong = Vec::new();
+    let mut on = |js: &str, want: &str| {
+        let got = after(&mut e, &mut p, js);
+        if got != want {
+            wrong.push(format!("after {js}: {got:?}, not {want:?}"));
+        }
+    };
+    on("io({}, a, m, far); io({ root: box }, low); io({ rootMargin: '4000px' }, document.getElementById('in')); io({ trackVisibility: true, delay: 100 }, v)", "a+ far- in+ low- m- v+v");
+    on("ro('content-box', a); ro('device-pixel-content-box', v)", "a:50 v:50");
+    // Nothing on the screen changes.
+    on("document.head.appendChild(document.createElement('link')).rel = 'prefetch'", "");
+    on("a.dataset.n = 1; a.title = 'x'", "");
+    // Classes, inline styles, sheets.
+    on("menu.className = ''", "m+");
+    on("menu.className = 'hide'", "m-");
+    on("window.s = document.head.appendChild(document.createElement('style')); s.textContent = '#a { width: 80px }'", "a:80");
+    on("s.sheet.deleteRule(0)", "a:50");
+    on("s.sheet.insertRule('.far { margin-top: 0 !important }')", "far+");
+    on("s.remove()", "far-");
+    on("v.style.paddingRight = '9px'; v.style.boxSizing = 'border-box'", "v:41");
+    // Moves without layout.
+    on("a.style.transform = 'translateX(2000px)'", "a-");
+    on("a.style.transform = ''", "a+");
+    on("a.style.animation = 'away 100s infinite'", "a-");
+    on("a.style.animation = ''", "a+");
+    on("window.w = a.animate([{ transform: 'translateX(3000px)' }, { transform: 'translateX(3000px)' }], { duration: 1e6 })", "a-");
+    on("w.cancel()", "a+");
+    on("v.style.opacity = '0.5'", "v+");
+    // Scrolling a box and the page.
+    on("box.scrollTop = 900", "in- low+");
+    on("box.scrollTop = 0", "in+ low-");
+    on("scrollTo(0, 3000)", "a- far+ v-");
+    on("scrollTo(0, 0)", "a+ far- v+");
+    // The tree.
+    on("window.n = document.createElement('p'); n.id = 'n'; n.className = 't'; window.o = io({}, n)", "");
+    on("document.body.prepend(n)", "n+");
+    on("n.remove()", "n-");
+    on("o.unobserve(n); document.body.prepend(n)", "");
+    on("o.observe(n)", "n+");
+    on("box.appendChild(n); box.scrollTop = 0", "n-");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_frame_moved_by_its_parent_sees_it() {
+    let (mut e, mut p) = load(
+        "<iframe id=f srcdoc=\"<body style='margin:0'><div id=d style='width:20px;height:20px'></div><script>new IntersectionObserver(l => { for (const e of l) parent.log.push('d' + (e.isIntersecting ? '+' : '-')) }).observe(d)</script>\"></iframe>",
+    );
+    frames(&mut e, &mut p);
+    assert_eq!(after(&mut e, &mut p, "f.style.marginTop = '4000px'"), "d-");
+    assert_eq!(after(&mut e, &mut p, "f.style.marginTop = ''"), "d+");
+}
+
+/// Images that wait to come near the viewport: by attribute and by an observer.
+#[test]
+fn lazy_pictures_load_when_they_come_near() {
+    let dot = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+    let (mut e, mut p) = load(&format!("<div id=pad style='height:9000px'></div><img id=l loading=lazy src='{dot}' width=10 height=10><img id=o data-src='{dot}' width=10 height=10>"));
+    let start = "const i = new IntersectionObserver(l => { for (const e of l) if (e.isIntersecting) { e.target.src = e.target.dataset.src; i.unobserve(e.target) } }); i.observe(o);
+        l.onload = () => log.push('l'); o.onload = () => log.push('o')";
+    assert_eq!(after(&mut e, &mut p, start), "");
+    assert_eq!(after(&mut e, &mut p, "document.head.appendChild(document.createElement('meta'))"), "");
+    assert_eq!(after(&mut e, &mut p, "pad.style.height = '0'"), "l o");
+}
+
+/// Random changes under observation: the verification mode finds a skipped
+/// update that an observer would have reported.
+#[test]
+fn random_changes_are_never_missed() {
+    let seeds: u64 = std::env::var("RH_FUZZ_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    for seed in 1..=seeds {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ seed.wrapping_mul(0x1234_5678_9abc);
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let body: String = (0..12).map(|i| format!("<section id=s{i} style='overflow:auto;height:80px'><div id=d{i} class=t><b id=b{i}>x{i}</b></div><div style='height:200px'></div></section>")).collect();
+        let (mut e, mut p) = load(&body);
+        after(&mut e, &mut p, "for (let i = 0; i < 12; i++) { io({ threshold: [0, .5, 1] }, window['d' + i], window['b' + i]); io({ root: window['s' + i] }, window['b' + i]); ro('content-box', window['d' + i]) }");
+        for _ in 0..60 {
+            let (a, b) = (next(12), next(12));
+            let js = match next(13) {
+                0 => format!("d{a}.className = '{}'", ["t", "hide", "", "far"][next(4)]),
+                1 => format!("d{a}.style.width = '{}px'", next(90)),
+                2 => format!("s{a}.style.height = '{}px'", next(120)),
+                3 => format!("s{a}.scrollTop = {}", next(200)),
+                4 => format!("scrollTo(0, {})", next(900)),
+                5 => format!("d{a}.style.transform = '{}'", ["", "translateX(1500px)", "scale(2)", "rotate(30deg)"][next(4)]),
+                6 => format!("d{a}.style.animation = '{}'", ["", "away 9s"][next(2)]),
+                7 => format!("s{a}.append(d{b})"),
+                8 => format!("s{a}.style.clipPath = '{}'", ["", "inset(0 0 60px)"][next(2)]),
+                9 => format!("d{a}.dataset.k = {b}"),
+                10 => "document.head.append(document.createElement('link'))".to_string(),
+                11 => format!("b{a}.textContent = '{}'", ["", "word", "several words here"][next(3)]),
+                _ => format!("{{ const s = document.createElement('style'); s.textContent = '#d{a} {{ height: {b}px }}'; document.head.append(s) }}"),
+            };
+            after(&mut e, &mut p, &js);
+        }
+    }
+}

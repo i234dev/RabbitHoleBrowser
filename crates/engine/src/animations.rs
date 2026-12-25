@@ -73,6 +73,7 @@ enum Prop {
     BackdropFilter,
     ClipPath,
     ShapeOutside,
+    BorderShape,
     OffsetDistance,
     OffsetRotate,
     OffsetPosition,
@@ -456,9 +457,9 @@ discrete_props![
     "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
     "text-underline-position", "text-emphasis-position", "text-emphasis-style", "hyphenate-character", "text-decoration-skip-ink", "line-break",
     "text-wrap-style", "row-rule-style", "column-rule-break", "row-rule-break", "column-rule-visibility-items",
-    "row-rule-visibility-items", "rule-overlap", "font-palette",
+    "row-rule-visibility-items", "rule-overlap", "font-palette", "dynamic-range-limit",
     "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "backface-visibility",
-    "background-image", "background-clip", "background-origin", "background-attachment", "background-repeat", "cursor", "font-family", "text-decoration-line",
+    "background-image", "background-clip", "background-origin", "background-attachment", "background-repeat", "background-blend-mode", "cursor", "font-family", "text-decoration-line",
     "border-image-repeat", "mask-border-repeat", "mask-border-mode",
     "mask-composite", "mask-mode", "mask-repeat", "position-try-fallbacks", "position-try-order", "transform-box",
     "transform-style", "display", "overflow-clip-margin",
@@ -502,7 +503,7 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
         "outline" => &["outline-style"],
         "position-try" => &["position-try-order", "position-try-fallbacks"],
         "list-style" => &["list-style-type", "list-style-position", "list-style-image"],
-        "background" => &["background-image", "background-clip", "background-origin", "background-attachment", "background-repeat"],
+        "background" => &["background-image", "background-clip", "background-origin", "background-attachment", "background-repeat", "background-blend-mode"],
         "mask" => &["mask-mode", "mask-repeat", "mask-composite"],
         "color-adjust" => &["print-color-adjust"],
         _ => &[],
@@ -576,6 +577,7 @@ const ALL: &[Prop] = &[
     Prop::BackdropFilter,
     Prop::ClipPath,
     Prop::ShapeOutside,
+    Prop::BorderShape,
     Prop::OffsetDistance,
     Prop::OffsetRotate,
     Prop::OffsetPosition,
@@ -750,6 +752,7 @@ impl Prop {
             Prop::BackdropFilter => "backdrop-filter",
             Prop::ClipPath => "clip-path",
             Prop::ShapeOutside => "shape-outside",
+            Prop::BorderShape => "border-shape",
             Prop::OffsetDistance => "offset-distance",
             Prop::OffsetRotate => "offset-rotate",
             Prop::OffsetPosition => "offset-position",
@@ -1023,6 +1026,8 @@ enum Val {
     V(Visibility, bool),
     Fl(Vec<FilterOp>),
     Cp(Option<std::sync::Arc<ClipPath>>, bool),
+    /// `border-shape` (`None` = `none`).
+    Bsh(Option<std::sync::Arc<rabbithole_style::BorderShape>>),
     /// `column-count` (`None` = `auto`, discrete).
     Count(Option<u32>),
     /// `column-width` (`None` = `auto`, discrete).
@@ -1347,6 +1352,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         BackdropFilter => Val::Fl(s.backdrop_filters.clone()),
         ClipPath => Val::Cp(s.clip_path.clone(), false),
         ShapeOutside => Val::Cp(s.shape_outside.clone(), s.shape_outside_position_explicit),
+        BorderShape => Val::Bsh(s.border_shape.clone()),
         ShapeMargin => Val::L(s.shape_margin),
         OffsetDistance => Val::L(s.motion().distance),
         OffsetRotate => Val::MotionRotation(s.motion().rotate),
@@ -1696,11 +1702,11 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         }
         (Color, Val::Cw(c)) => {
             s.color = c.to_gfx();
-            s.color_components = Some(std::rc::Rc::new(rabbithole_style::ComputedColor(*c)));
+            s.color_components = Some(std::sync::Arc::new(rabbithole_style::ComputedColor(*c)));
         }
         (BackgroundColor, Val::Cw(c)) => {
             s.background_color = c.to_gfx();
-            s.background_color_components = Some(std::rc::Rc::new(rabbithole_style::ComputedColor(*c)));
+            s.background_color_components = Some(std::sync::Arc::new(rabbithole_style::ComputedColor(*c)));
         }
         (BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor, Val::Cw(c)) => {
             rabbithole_style::cascade::apply_animated_border_color(s, border_side(p), c.to_gfx());
@@ -1813,7 +1819,16 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (FontStretch, Val::F(w)) => s.font_stretch = w.max(0.0),
         (FontSizeAdjust, Val::Adjust(a)) => s.font_size_adjust = a.map(|(m, v)| (m, v.map(|v| v.max(0.0)))),
         (FontVariationSettings, Val::Axes(a)) => s.font_variation_settings.clone_from(a),
-        (Discrete(name), Val::Discrete(d)) => rabbithole_style::cascade::copy_computed_property(name, &d.style, s),
+        (Discrete(name), Val::Discrete(d)) => {
+            rabbithole_style::cascade::copy_computed_property(name, &d.style, s);
+            // (A side has its computed width again once it has a style.)
+            if name.starts_with("border-") && name.ends_with("-style") {
+                let widths = s.computed_border_widths();
+                for (side, width) in [widths.top, widths.right, widths.bottom, widths.left].into_iter().enumerate() {
+                    rabbithole_style::cascade::apply_animated_border_width(s, side, width);
+                }
+            }
+        }
         (OutlineOffset, Val::F(o)) => s.outline_offset = *o,
         (WordSpacing, Val::F(w)) => s.word_spacing = *w,
         (TextIndent, Val::Indent(l, flags)) => {
@@ -1908,6 +1923,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.shape_outside = c.clone();
             s.shape_outside_position_explicit = *explicit;
         }
+        (BorderShape, Val::Bsh(shape)) => s.border_shape = shape.clone(),
         (ShapeMargin, Val::L(l)) => s.shape_margin = match *l {
             Length::Px(px) => Length::Px(px.max(0.0)),
             Length::Percent(pct) => Length::Percent(pct.max(0.0)),
@@ -2274,11 +2290,16 @@ fn lerp_control(a: &ControlPoint, b: &ControlPoint, t: f32) -> Option<ControlPoi
 /// [`lerp_lp`], with the ends exactly as given (`0%` stays a percentage
 /// where mixed units would make it `0px`).
 fn lerp_end(a: &Length, b: &Length, t: f32) -> Option<Length> {
+    // (Likewise a `0px` end of a percentage is `0%`.)
+    let given = |end: &Length, other: &Length| match (end, other) {
+        (Length::Px(v), Length::Percent(_)) if *v == 0.0 => Length::Percent(0.0),
+        _ => *end,
+    };
     if t == 0.0 && len_parts(b).is_some() {
-        return Some(*a);
+        return Some(given(a, b));
     }
     if t == 1.0 && len_parts(a).is_some() {
-        return Some(*b);
+        return Some(given(b, a));
     }
     lerp_lp(a, b, t)
 }
@@ -2383,19 +2404,10 @@ fn lerp_shape(a: &BasicShape, b: &BasicShape, t: f32) -> Option<BasicShape> {
             let source = asrc.as_deref().and_then(|written| path_data_with_letters(written, &path)).map(Into::into);
             Path { evenodd: *ae, path, source }
         }
+        // (Commands must agree as written: `by` against `to`, or `hline`
+        // against `line`, is discrete, as in Chrome.)
         (Shape { evenodd: ae, from: af, cmds: ac }, Shape { evenodd: be, from: bf, cmds: bc }) if ae == be && ac.len() == bc.len() => {
-            let direct: Option<Vec<ShapeCommand>> = ac.iter().zip(bc).map(|(p, q)| lerp_command(p, q, t)).collect();
-            let cmds = match direct {
-                Some(c) => c,
-                None => {
-                    // CSS Shapes 2 §4.2.1: mismatched `by` / `to` (and
-                    // `hline` / `vline` against `line`) interpolate in
-                    // absolute form.
-                    let (x, y) = (absolute_commands(*af, ac)?, absolute_commands(*bf, bc)?);
-                    let (x, y) = unify_lines(x, *af, y, *bf)?;
-                    x.iter().zip(&y).map(|(p, q)| lerp_command(p, q, t)).collect::<Option<Vec<_>>>()?
-                }
-            };
+            let cmds = ac.iter().zip(bc).map(|(p, q)| lerp_command(p, q, t)).collect::<Option<Vec<_>>>()?;
             Shape { evenodd: *ae, from: lerp_pair(af, bf, t)?, cmds }
         }
         // `path()` interpolates with `shape()` as its equivalent shape.
@@ -2420,89 +2432,6 @@ fn add_lp(a: Length, b: Length) -> Option<Length> {
 
 fn add_pair(a: &(Length, Length), b: &(Length, Length)) -> Option<(Length, Length)> {
     Some((add_lp(a.0, b.0)?, add_lp(a.1, b.1)?))
-}
-
-/// `shape()` commands with every end point made absolute (`to`).
-fn absolute_commands(from: (Length, Length), cmds: &[ShapeCommand]) -> Option<Vec<ShapeCommand>> {
-    use ShapeCommand::*;
-    let (mut cx, mut cy) = from;
-    let (mut sx, mut sy) = from;
-    let mut out = Vec::with_capacity(cmds.len());
-    for c in cmds {
-        let end = |by: bool, x: Length, y: Length| -> Option<(Length, Length)> { if by { Some((add_lp(cx, x)?, add_lp(cy, y)?)) } else { Some((x, y)) } };
-        let cmd = match c {
-            Move { by, x, y } => {
-                (cx, cy) = end(*by, *x, *y)?;
-                (sx, sy) = (cx, cy);
-                Move { by: false, x: cx, y: cy }
-            }
-            Line { by, x, y } => {
-                (cx, cy) = end(*by, *x, *y)?;
-                Line { by: false, x: cx, y: cy }
-            }
-            HLine { by, x } => {
-                cx = if *by { add_lp(cx, *x)? } else { *x };
-                HLine { by: false, x: cx }
-            }
-            VLine { by, y } => {
-                cy = if *by { add_lp(cy, *y)? } else { *y };
-                VLine { by: false, y: cy }
-            }
-            Arc { by, x, y, rx, ry, cw, large, rotation } => {
-                (cx, cy) = end(*by, *x, *y)?;
-                Arc { by: false, x: cx, y: cy, rx: *rx, ry: *ry, cw: *cw, large: *large, rotation: *rotation }
-            }
-            Close => {
-                (cx, cy) = (sx, sy);
-                Close
-            }
-            // Control points relative to the start of a `by` segment do
-            // not survive the conversion: keep curves as they are.
-            Curve { by: false, .. } | Smooth { by: false, .. } => c.clone(),
-            _ => return None,
-        };
-        out.push(cmd);
-    }
-    Some(out)
-}
-
-/// Make `hline` / `vline` paired with `line` (absolute commands) a `line`.
-fn unify_lines(mut a: Vec<ShapeCommand>, af: (Length, Length), mut b: Vec<ShapeCommand>, bf: (Length, Length)) -> Option<(Vec<ShapeCommand>, Vec<ShapeCommand>)> {
-    use ShapeCommand::*;
-    fn as_lines(cmds: &[ShapeCommand], from: (Length, Length)) -> Vec<Option<ShapeCommand>> {
-        // The current point before each command.
-        let mut cur: Option<(Length, Length)> = Some(from);
-        let mut start = cur;
-        let mut out = Vec::with_capacity(cmds.len());
-        for c in cmds {
-            let line = match (c, cur) {
-                (HLine { x, .. }, Some((_, y))) => Some(Line { by: false, x: *x, y }),
-                (VLine { y, .. }, Some((x, _))) => Some(Line { by: false, x, y: *y }),
-                (Line { .. }, _) => Some(c.clone()),
-                _ => None,
-            };
-            cur = match c {
-                Move { x, y, .. } => {
-                    start = Some((*x, *y));
-                    start
-                }
-                Line { x, y, .. } | Arc { x, y, .. } | Curve { x, y, .. } | Smooth { x, y, .. } => Some((*x, *y)),
-                HLine { x, .. } => cur.map(|(_, y)| (*x, y)),
-                VLine { y, .. } => cur.map(|(x, _)| (x, *y)),
-                Close => start,
-            };
-            out.push(line);
-        }
-        out
-    }
-    let (la, lb) = (as_lines(&a, af), as_lines(&b, bf));
-    for i in 0..a.len() {
-        if std::mem::discriminant(&a[i]) != std::mem::discriminant(&b[i]) {
-            a[i] = la[i].clone()?;
-            b[i] = lb[i].clone()?;
-        }
-    }
-    Some((a, b))
 }
 
 /// The `shape()` equivalent of a `path()` (absolute px commands).
@@ -2632,6 +2561,19 @@ fn lerp_clip(a: &ClipPath, b: &ClipPath, t: f32) -> Option<ClipPath> {
         (ClipPath::Shape(x, bx), ClipPath::Shape(y, by)) if bx == by => Some(ClipPath::Shape(lerp_shape(x, y, t)?, *bx)),
         _ => None,
     }
+}
+
+/// `border-shape` interpolates shape by shape, in the same boxes. A lone
+/// shape stands for two equal ones.
+fn lerp_border_shape(a: &rabbithole_style::BorderShape, b: &rabbithole_style::BorderShape, t: f32) -> Option<rabbithole_style::BorderShape> {
+    Some(rabbithole_style::BorderShape {
+        outer: lerp_clip(&a.outer, &b.outer, t)?,
+        inner: match (&a.inner, &b.inner) {
+            (None, None) => None,
+            (x, y) => Some(lerp_clip(x.as_ref().unwrap_or(&a.outer), y.as_ref().unwrap_or(&b.outer), t)?),
+        },
+        explicit_at: [0, 1].map(|i| a.explicit_at[i] || b.explicit_at[i]),
+    })
 }
 
 fn animation_url(page: &Page, stylesheet: Option<&str>, raw: &str) -> Option<String> {
@@ -2805,7 +2747,7 @@ fn lerp_filter(a: &FilterOp, b: &FilterOp, t: f32) -> Option<FilterOp> {
                 Val::C(c) => c,
                 _ => *bc,
             };
-            DropShadow { x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), blur: lerp(*ab, *bb, t), color, current: *cur_a || *cur_b }
+            DropShadow { x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), blur: lerp(*ab, *bb, t), color, current: *cur_a && *cur_b }
         }
         _ => return None,
     })
@@ -2844,7 +2786,7 @@ fn accumulate_filters(x: &[FilterOp], y: &[FilterOp]) -> Option<Vec<FilterOp>> {
             (HueRotate(a), HueRotate(b)) => HueRotate(a + b),
             (DropShadow { x: ax, y: ay, blur: ab, color: ac, current: ca }, DropShadow { x: bx, y: by, blur: bb, color: bc, current: cb }) => {
                 let ch = |p: u8, q: u8| (p as u16 + q as u16).min(255) as u8;
-                DropShadow { x: ax + bx, y: ay + by, blur: ab + bb, color: Color { r: ch(ac.r, bc.r), g: ch(ac.g, bc.g), b: ch(ac.b, bc.b), a: ch(ac.a, bc.a) }, current: ca || cb }
+                DropShadow { x: ax + bx, y: ay + by, blur: ab + bb, color: Color { r: ch(ac.r, bc.r), g: ch(ac.g, bc.g), b: ch(ac.b, bc.b), a: ch(ac.a, bc.a) }, current: ca && cb }
             }
             _ => return None,
         })
@@ -3233,6 +3175,14 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
                 None => discrete(),
             }
         }
+        // `dynamic-range-limit` interpolates as a mix of its endpoints.
+        (Val::Discrete(x), Val::Discrete(y)) if x.name == "dynamic-range-limit" && y.name == "dynamic-range-limit" && x.css != y.css => {
+            let Some(css) = rabbithole_style::props::dynamic_range::interpolate(&x.css, &y.css, t) else { return discrete() };
+            let mut style = (*x.style).clone();
+            let tokens = rabbithole_css::Tokenizer::tokenize(&css);
+            rabbithole_style::props::keyword_props::apply(x.name, &rabbithole_style::values::components(&tokens), &mut style, &|_| None);
+            Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style), hiding: None })
+        }
         // (Oblique angles interpolate, `normal` as 0deg; `italic` is discrete.)
         (Val::FontStyle(k, a), Val::FontStyle(l, b)) if *k != 1 && *l != 1 => {
             if t == 0.0 { a_val(a, k) } else if t == 1.0 { a_val(b, l) } else { Val::FontStyle(3, lerp(*a, *b, t).clamp(-90.0, 90.0)) }
@@ -3258,6 +3208,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             Some(c) => Val::Cp(Some(std::sync::Arc::new(c)), *a_at || *b_at),
             None => discrete(),
         },
+        (Val::Bsh(Some(x)), Val::Bsh(Some(y))) => lerp_border_shape(x, y, t).map_or_else(discrete, |s| Val::Bsh(Some(std::sync::Arc::new(s)))),
         (Val::V(x, xc), Val::V(y, yc)) => {
             // Visible in between when either end is visible; `hidden` and
             // `collapse` otherwise swap discretely.
@@ -3510,6 +3461,9 @@ impl Transition {
 
 #[derive(Debug, Clone)]
 struct Keyframe {
+    /// `animation-timing-function` in the keyframe: how the properties go
+    /// from it to the next one (`None`: as the animation says).
+    easing: Option<Easing>,
     composite: Option<Composite>,
     offset: f32,
     values: Vec<(Prop, Val)>,
@@ -3555,6 +3509,76 @@ struct Animation {
     /// What else the frames were computed from, for keyframes whose values
     /// depend on the element's or its parent's style or on a registration.
     context: Option<Box<FrameContext>>,
+    /// The custom properties its frames refer to.
+    vars: Option<Box<VarDeps>>,
+}
+
+/// The custom properties some keyframes were resolved with.
+#[derive(Debug, Clone)]
+struct VarDeps {
+    vars: rabbithole_style::ElementVars,
+    names: Vec<Rc<str>>,
+    values: Vec<Option<Vec<rabbithole_css::Token>>>,
+}
+
+impl VarDeps {
+    /// `None` when no declaration has a `var()`.
+    fn of<'d>(vars: &rabbithole_style::ElementVars, decls: impl Iterator<Item = &'d rabbithole_css::Declaration>) -> Option<Box<VarDeps>> {
+        let mut names: Vec<Rc<str>> = Vec::new();
+        for d in decls.filter(|d| has_var(&d.value)) {
+            for t in &d.value {
+                if let rabbithole_css::Token::Ident(name) = t {
+                    if name.starts_with("--") && !names.iter().any(|n| **n == **name) {
+                        names.push(Rc::from(&**name));
+                    }
+                }
+            }
+        }
+        (!names.is_empty()).then(|| Box::new(VarDeps { vars: vars.clone(), values: vars.values(&names), names }))
+    }
+
+    /// Do the properties still have the values the keyframes have?
+    fn current(&mut self, now: &rabbithole_style::ElementVars) -> bool {
+        if self.vars == *now {
+            return true;
+        }
+        let same = now.values(&self.names) == self.values;
+        if same {
+            self.vars = now.clone();
+        }
+        same
+    }
+}
+
+fn has_var(value: &[rabbithole_css::Token]) -> bool {
+    value.iter().any(|t| matches!(t, rabbithole_css::Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env")))
+}
+
+/// The custom properties of an animation target now.
+fn vars_of(page: &Page, key: NodeId) -> Option<rabbithole_style::ElementVars> {
+    page.incr.style_engine().map(|s| s.element_vars(key_node(key), key_pseudo(key)))
+}
+
+/// A keyframe's declarations with `var()` and `env()` resolved for the target
+/// `key` (`custom`: in custom properties too).
+fn with_vars<'d>(
+    page: &Page, key: NodeId, vars: Option<&rabbithole_style::ElementVars>, decls: std::borrow::Cow<'d, [rabbithole_css::Declaration]>, custom: bool,
+) -> std::borrow::Cow<'d, [rabbithole_css::Declaration]> {
+    match (page.incr.style_engine(), vars) {
+        (Some(engine), Some(vars)) if decls.iter().any(|d| has_var(&d.value)) =>
+            std::borrow::Cow::Owned(engine.resolve_keyframe_vars(&page.doc, key_node(key), vars, &decls, custom)),
+        _ => decls,
+    }
+}
+
+/// A CSS animation's `@keyframes` resolved for its target.
+struct CssFrames {
+    frames: Vec<Keyframe>,
+    animates_transform: bool,
+    cq: Option<(f32, f32)>,
+    /// Some value depends on the style around it (see `context_dependent`).
+    dependent: bool,
+    vars: Option<Box<VarDeps>>,
 }
 
 /// The inputs of context-dependent keyframe values.
@@ -3797,6 +3821,8 @@ struct ScriptFrames {
     parent: usize,
     /// The property registrations (pointer identity).
     registry: usize,
+    /// The custom properties they refer to.
+    vars: Option<Box<VarDeps>>,
     frames: Vec<ScriptKeyframe>,
     /// The styles themselves: while held, a change of either is a new
     /// allocation, so the pointer identities above cannot be reused.
@@ -3831,6 +3857,11 @@ impl AnimationState {
                 continue;
             }
             match value {
+                Val::Cp(Some(shape), _) => {
+                    if let ClipPath::Image(i) = &**shape {
+                        i.for_each_url(&mut |u| visit(&crate::images::mask_key(u)));
+                    }
+                }
                 Val::Img(i) => i.for_each_url(visit),
                 Val::Imgs(list) => list.iter().for_each(|i| i.for_each_url(visit)),
                 Val::Discrete(d) if d.name == "list-style-image" => {
@@ -4175,6 +4206,10 @@ impl Engine {
             }
         }
         page.anim.registrations = page.incr.style_engine().map(|style| style.registrations().clone());
+        let vars = self.var_targets(page);
+        touched.extend(vars.into_iter().filter(|n| page.anim.base.contains_key(n)));
+        let mut seen = std::collections::HashSet::new();
+        touched.retain(|&n| seen.insert(n));
         for n in touched {
             self.apply_overlay(page, n, now);
         }
@@ -4200,13 +4235,17 @@ impl Engine {
         }
         // Discrete properties transition only with `allow-discrete`.
         let mut discrete: Vec<Prop> = page.anim.transitions.iter().filter(|t| t.node == node && matches!(t.prop, Prop::Discrete(_) | Prop::Custom(_))).map(|t| t.prop.clone()).collect();
-        // (`font-palette` and `background-image` interpolate, the latter by
-        // switching halfway between two images, so they transition without that.)
+        // (`font-palette`, `dynamic-range-limit` and `background-image`
+        // interpolate, the last by switching halfway between two images, so
+        // they transition without that.)
         for t in after.transitions.iter().filter(|t| !t.allow_discrete) {
             let all = t.property.trim().eq_ignore_ascii_case("all");
             let names = |wanted: &[&str]| t.property.split(',').any(|n| wanted.iter().any(|w| n.trim().eq_ignore_ascii_case(w)));
             if all || names(&["font-palette"]) {
                 discrete.push(Prop::Discrete("font-palette"));
+            }
+            if all || names(&["dynamic-range-limit"]) {
+                discrete.push(Prop::Discrete("dynamic-range-limit"));
             }
             if all || names(&["background-image", "background"]) {
                 discrete.push(Prop::Discrete("background-image"));
@@ -4353,6 +4392,104 @@ impl Engine {
         }
     }
 
+    /// The frames of the `@keyframes` rule `name` for the target `node` with
+    /// the base style `after`; `None` without such a rule.
+    fn resolve_css_frames(&self, page: &Page, node: NodeId, name_scope: Option<NodeId>, name: &str, after: &ComputedStyle, parent: &ComputedStyle) -> Option<CssFrames> {
+        let (definition_scope, raw) = page.styles.keyframes_for(&page.doc, name_scope, name)?;
+        let viewport = (page.viewport.width, page.viewport.height);
+        let root_fs = page.styles.root_font_size;
+        let vars = raw.iter().any(|(_, decls)| decls.iter().any(|d| has_var(&d.value))).then(|| vars_of(page, node)).flatten();
+        let mut frames: Vec<Keyframe> = Vec::new();
+        let mut animates_transform = false;
+        let dependent = raw.iter().any(|(_, decls)| decls.iter().any(context_dependent));
+        let uses_cq = raw.iter().any(|(_, decls)| {
+            decls.iter().any(|d| d.value.iter().any(|t| matches!(t, rabbithole_css::Token::Dimension(_, u) if u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq"))))
+        });
+        let cq = uses_cq.then(|| rabbithole_css::container::unit_basis(&page.doc, key_node(node), &page.state, &crate::media_env(page.viewport, false)));
+        for (offsets, decls) in raw {
+            if let Some((w, h)) = cq {
+                rabbithole_style::values::set_container_unit_basis(w, h);
+            }
+            let decls = page.incr.style_engine().map_or_else(
+                || std::borrow::Cow::Borrowed(decls.as_slice()),
+                |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(node), definition_scope, decls),
+            );
+            // Only some properties animate on a pseudo-element.
+            let decls: std::borrow::Cow<[rabbithole_css::Declaration]> = if is_pseudo(node) && decls.iter().any(|d| !key_allows(node, &d.name)) {
+                std::borrow::Cow::Owned(decls.iter().filter(|d| key_allows(node, &d.name)).cloned().collect())
+            } else {
+                decls
+            };
+            let decls = with_vars(page, node, vars.as_ref(), decls, true);
+            let styled = rabbithole_style::cascade::apply_over_resolving(after, parent, &decls, root_fs, viewport,
+                &|raw| animation_url(page, page.styles.keyframe_base(definition_scope, name), raw));
+            let mut declared: Vec<Prop> = Vec::new();
+            for d in decls.iter() {
+                props_declared(&d.name, &mut declared);
+            }
+            animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
+            let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, after.interpolate_size_keywords))).collect();
+            custom::append_frames(page, &styled, parent, &decls, root_fs, viewport, &mut values);
+            let easing = decls.iter().rev().find(|d| !d.important && matches!(d.name.as_str(), "animation-timing-function" | "-webkit-animation-timing-function"))
+                .and_then(|d| rabbithole_style::props::misc::timing_name(rabbithole_css::function::trim(&d.value)))
+                .map(|name| parse_easing(&name));
+            for &o in offsets {
+                let composite = decls.iter().any(|d| !d.important && d.name == "animation-composition")
+                    .then(|| styled.animation_composition.as_deref().and_then(|ops| ops.first().copied()))
+                    .flatten();
+                frames.push(Keyframe { easing: easing.clone(), composite, offset: o.clamp(0.0, 1.0), values: values.clone() });
+            }
+        }
+        frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+        let vars = vars.and_then(|v| VarDeps::of(&v, raw.iter().flat_map(|(_, decls)| decls.iter())));
+        Some(CssFrames { frames, animates_transform, cq, dependent, vars })
+    }
+
+    /// Resolve the CSS keyframes of `node` again whose custom properties
+    /// changed since; the animations keep their time.
+    fn refresh_css_frames(&self, page: &mut Page, node: NodeId, base: &ComputedStyle) {
+        if !page.anim.animations.iter().any(|a| a.node == node && a.vars.is_some()) {
+            return;
+        }
+        let Some(now) = vars_of(page, node) else { return };
+        for i in 0..page.anim.animations.len() {
+            let a = &mut page.anim.animations[i];
+            if a.node != node || a.vars.as_mut().is_none_or(|v| v.current(&now)) {
+                continue;
+            }
+            let (name, scope) = (a.name.clone(), a.name_scope);
+            let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+            let parent = parent_key(page, node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+            if let Some(new) = self.resolve_css_frames(page, node, scope, &name, base, &parent) {
+                let a = &mut page.anim.animations[i];
+                (a.frames, a.animates_transform, a.vars) = (new.frames, new.animates_transform, new.vars);
+            }
+        }
+    }
+
+    /// Targets of effects whose keyframes refer to a custom property that
+    /// has another value now.
+    pub(crate) fn var_targets(&self, page: &mut Page) -> Vec<NodeId> {
+        let Page { anim, incr, .. } = page;
+        let Some(engine) = incr.style_engine() else { return Vec::new() };
+        let vars = |key: NodeId| engine.element_vars(key_node(key), key_pseudo(key));
+        let mut out: Vec<NodeId> = anim.animations.iter_mut()
+            .filter_map(|a| (!a.vars.as_mut()?.current(&vars(a.node))).then_some(a.node))
+            .collect();
+        if anim.script_frames.values().any(|f| f.vars.is_some()) {
+            if let Some(reg) = &anim.script {
+                for e in reg.borrow().effects.iter() {
+                    if anim.script_frames.get_mut(&e.id).and_then(|f| f.vars.as_mut()).is_some_and(|v| !v.current(&vars(e.node))) {
+                        out.push(e.node);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     fn sync_animations(&self, page: &mut Page, node: NodeId, before: Option<&ComputedStyle>, after: &ComputedStyle, now: f64) {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let old_names: Vec<_> = before.map(|b| b.animations.iter().map(|a| (a.name.as_str(), a.name_scope)).collect()).unwrap_or_default();
@@ -4446,48 +4583,8 @@ impl Engine {
             if existing.is_none() && old_names.contains(&(spec.name.as_str(), name_scope)) && page.anim.base.contains_key(&node) {
                 continue;
             }
-            let Some((definition_scope, raw)) = page.styles.keyframes_for(&page.doc, name_scope, &spec.name) else { continue };
             let parent = parent_key(page, node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
-            let viewport = (page.viewport.width, page.viewport.height);
-            let root_fs = page.styles.root_font_size;
-            let mut frames: Vec<Keyframe> = Vec::new();
-            let mut animates_transform = false;
-            let dependent = raw.iter().any(|(_, decls)| decls.iter().any(context_dependent));
-            let uses_cq = raw.iter().any(|(_, decls)| {
-                decls.iter().any(|d| d.value.iter().any(|t| matches!(t, rabbithole_css::Token::Dimension(_, u) if u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq"))))
-            });
-            let cq = uses_cq.then(|| rabbithole_css::container::unit_basis(&page.doc, key_node(node), &page.state, &crate::media_env(page.viewport, false)));
-            for (offsets, decls) in raw {
-                if let Some((w, h)) = cq {
-                    rabbithole_style::values::set_container_unit_basis(w, h);
-                }
-                let decls = page.incr.style_engine().map_or_else(
-                    || std::borrow::Cow::Borrowed(decls.as_slice()),
-                    |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(node), definition_scope, decls),
-                );
-                // Only some properties animate on a pseudo-element.
-                let decls: std::borrow::Cow<[rabbithole_css::Declaration]> = if is_pseudo(node) && decls.iter().any(|d| !key_allows(node, &d.name)) {
-                    std::borrow::Cow::Owned(decls.iter().filter(|d| key_allows(node, &d.name)).cloned().collect())
-                } else {
-                    decls
-                };
-                let styled = rabbithole_style::cascade::apply_over_resolving(after, &parent, &decls, root_fs, viewport,
-                    &|raw| animation_url(page, page.styles.keyframe_base(definition_scope, &spec.name), raw));
-                let mut declared: Vec<Prop> = Vec::new();
-                for d in decls.iter() {
-                    props_declared(&d.name, &mut declared);
-                }
-                animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
-                let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, after.interpolate_size_keywords))).collect();
-                custom::append_frames(page, &styled, &parent, &decls, root_fs, viewport, &mut values);
-                for &o in offsets {
-                    let composite = decls.iter().any(|d| !d.important && d.name == "animation-composition")
-                        .then(|| styled.animation_composition.as_deref().and_then(|ops| ops.first().copied()))
-                        .flatten();
-                    frames.push(Keyframe { composite, offset: o.clamp(0.0, 1.0), values: values.clone() });
-                }
-            }
-            frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+            let Some(CssFrames { frames, animates_transform, cq, dependent, vars }) = self.resolve_css_frames(page, node, name_scope, &spec.name, after, &parent) else { continue };
             let context = dependent.then(|| Box::new(FrameContext {
                 base: after.clone(),
                 parent: parent.clone(),
@@ -4495,7 +4592,7 @@ impl Engine {
             }));
             if let Some(i) = existing.filter(|_| refresh) {
                 let a = &mut page.anim.animations[i];
-                (a.frames, a.animates_transform, a.cq, a.context) = (frames, animates_transform, cq, context);
+                (a.frames, a.animates_transform, a.cq, a.context, a.vars) = (frames, animates_transform, cq, context, vars);
                 continue;
             }
             // A move into a shadow tree can change the matching keyframes
@@ -4538,6 +4635,7 @@ impl Engine {
                 cq,
                 raw: current_raw,
                 context,
+                vars,
             };
             let mut animation = animation;
             if animation.tl.is_some() {
@@ -4666,6 +4764,7 @@ impl Engine {
 
     fn apply_node_overlay(&self, page: &mut Page, node: NodeId, now: f64, pending: &mut Vec<NodeId>) -> bool {
         let Some(base) = page.anim.base.get(&node).cloned() else { return false };
+        self.refresh_css_frames(page, node, &base);
         let mut style = self.css_animation_style(page, node, &base, now);
         if page.anim.script_nodes.contains(&node) {
             self.apply_script_effects(page, node, &base, &mut style, None);
@@ -4703,6 +4802,7 @@ impl Engine {
                         // Custom properties already won their cascade.
                         // Their temporary important priority prevents a
                         // second addition of a composite keyframe value.
+                        self.refresh_css_frames(page, node, &sampled);
                         style = self.css_animation_style(page, node, &sampled, now);
                         if page.anim.script_nodes.contains(&node) {
                             self.apply_script_effects(page, node, &sampled, &mut style, None);
@@ -4809,10 +4909,13 @@ impl Engine {
                 break;
             }
             let Some(progress) = e.progress else { continue };
-            let fresh = page.anim.script_frames.get(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key && f.registry == registry_key);
+            let needs_vars = page.anim.script_frames.get(&e.id).is_some_and(|f| f.vars.is_some());
+            let vars = if needs_vars { vars_of(page, node) } else { None };
+            let fresh = page.anim.script_frames.get_mut(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key && f.registry == registry_key
+                && f.vars.as_mut().is_none_or(|v| vars.as_ref().is_some_and(|now| v.current(now))));
             if !fresh {
-                let frames = self.resolve_script_frames(page, node, base, &e.frames);
-                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, registry: registry_key, frames, _held: (base.clone(), parent_rc.clone(), page.incr.style_engine().map(|s| s.registrations().clone())) });
+                let (frames, vars) = self.resolve_script_frames(page, node, base, &e.frames);
+                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, registry: registry_key, vars, frames, _held: (base.clone(), parent_rc.clone(), page.incr.style_engine().map(|s| s.registrations().clone())) });
             }
             let Some(sf) = page.anim.script_frames.get(&e.id) else { continue };
             // (`composite`, then ` accumulate` for an accumulating
@@ -4856,12 +4959,14 @@ impl Engine {
 
     /// Computed values of script keyframes, as `@keyframes` frames are
     /// computed for CSS animations.
-    fn resolve_script_frames(&self, page: &Page, node: NodeId, base: &ComputedStyle, frames: &[rabbithole_script::WebAnimKeyframe]) -> Vec<ScriptKeyframe> {
+    fn resolve_script_frames(&self, page: &Page, node: NodeId, base: &ComputedStyle, frames: &[rabbithole_script::WebAnimKeyframe]) -> (Vec<ScriptKeyframe>, Option<Box<VarDeps>>) {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let parent = parent_key(page, node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
         let viewport = (page.viewport.width, page.viewport.height);
         let root_fs = page.styles.root_font_size;
-        frames
+        let vars = vars_of(page, node);
+        let mut var_decls: Vec<rabbithole_css::Declaration> = Vec::new();
+        let resolved = frames
             .iter()
             .map(|f| {
                 let text: String = f.decls.iter().filter(|(p, _)| key_allows(node, p)).map(|(p, v)| format!("{p}: {v};")).collect();
@@ -4872,6 +4977,10 @@ impl Engine {
                     || std::borrow::Cow::Borrowed(decls.as_slice()),
                     |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(node), page.doc.containing_shadow_root(key_node(node)), &decls),
                 );
+                // (Those in custom properties wait for what other effects make
+                // of the property: see `apply_script_effects`.)
+                var_decls.extend(decls.iter().filter(|d| has_var(&d.value)).cloned());
+                let decls = with_vars(page, node, vars.as_ref(), decls, false);
                 let styled = rabbithole_style::cascade::apply_over_resolving(base, &parent, &decls, root_fs, viewport,
                     &|raw| animation_url(page, None, raw));
                 let mut declared: Vec<Prop> = Vec::new();
@@ -4893,7 +5002,8 @@ impl Engine {
                 }
                 ScriptKeyframe { offset: f.offset as f32, easing: parse_easing(&f.easing), composite: Composite::parse(&f.composite), values }
             })
-            .collect()
+            .collect();
+        (resolved, vars.and_then(|v| VarDeps::of(&v, var_decls.iter())))
     }
 
     /// Apply changes of the script animations' effects (Web Animations) to
@@ -5013,6 +5123,7 @@ impl Engine {
         let parent = parent_key(page, a.node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
         let viewport = (page.viewport.width, page.viewport.height);
         let root_fs = page.styles.root_font_size;
+        let vars = vars_of(page, a.node);
         let mut rows = Vec::new();
         let mut animated: Vec<Prop> = Vec::new();
         for (offsets, decls) in raw {
@@ -5020,6 +5131,7 @@ impl Engine {
                 || std::borrow::Cow::Borrowed(decls.as_slice()),
                 |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(a.node), scope, decls),
             );
+            let decls = with_vars(page, a.node, vars.as_ref(), decls, true);
             let mut easing = String::new();
             let mut composite = String::new();
             let mut kept: Vec<rabbithole_css::Declaration> = Vec::new();
@@ -6216,6 +6328,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Indent(x, f), Val::Indent(y, g)) => f == g && lerp_lp(x, y, 0.5).is_some(),
         (Val::T(x), Val::T(y)) => lerp_transforms(x, y, 0.5).is_some(),
         (Val::Cp(Some(x), _), Val::Cp(Some(y), _)) => lerp_clip(x, y, 0.5).is_some(),
+        (Val::Bsh(Some(x)), Val::Bsh(Some(y))) => lerp_border_shape(x, y, 0.5).is_some(),
         (Val::Ratio(Some(x), f), Val::Ratio(Some(y), g)) => f == g && ratio_log(*x).is_some() && ratio_log(*y).is_some(),
         (Val::Slice(x, f), Val::Slice(y, g)) => f == g && lerp_slices(x, y, 0.5).is_some(),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, 0.5).is_some(),
@@ -6224,7 +6337,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, 0.5).is_some(),
         (Val::Sizes(x), Val::Sizes(y)) => zip_lists(x, y, |p, q| lerp_bg_size(p, q, 0.5)).is_some(),
         (Val::FontStyle(k, _), Val::FontStyle(l, _)) => *k != 1 && *l != 1,
-        (Val::Discrete(x), Val::Discrete(y)) => matches!(x.name, "font-palette" | "background-image") && x.name == y.name,
+        (Val::Discrete(x), Val::Discrete(y)) => matches!(x.name, "font-palette" | "dynamic-range-limit" | "background-image") && x.name == y.name,
         (Val::Chars(x), Val::Chars(y)) => (0..3).all(|i| (x[i] == rabbithole_style::HYPHENATE_AUTO) == (y[i] == rabbithole_style::HYPHENATE_AUTO)),
         (Val::Fl(x), Val::Fl(y)) => lerp_filters(x, y, 0.5).is_some(),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, 0.5).is_some(),
@@ -6283,30 +6396,30 @@ fn animation_values(a: &Animation, base: &ComputedStyle, now: f64) -> Vec<(Prop,
         let ops = base.animation_composition.as_deref().unwrap_or_default();
         let default = if ops.is_empty() { Composite::Replace } else { ops[a.index % ops.len()] };
         let underlying = get(base, pr.clone());
-        let mut ks: Vec<(f32, Val)> = a.frames.iter().filter_map(|f| {
+        let mut ks: Vec<(f32, Val, &Easing)> = a.frames.iter().filter_map(|f| {
             let (_, value) = f.values.iter().find(|(q, _)| *q == pr)?;
             let composed = match f.composite.unwrap_or(default) {
                 Composite::Replace => value.clone(),
                 Composite::Add => compose_values(pr.clone(), &underlying, value, false),
                 Composite::Accumulate => compose_values(pr.clone(), &underlying, value, true),
             };
-            Some((f.offset, composed))
+            Some((f.offset, composed, f.easing.as_ref().unwrap_or(&a.easing)))
         }).collect();
         if ks.first().map(|k| k.0 > 0.0).unwrap_or(true) {
-            ks.insert(0, (0.0, underlying.clone()));
+            ks.insert(0, (0.0, underlying.clone(), &a.easing));
         }
         if ks.last().map(|k| k.0 < 1.0).unwrap_or(true) {
-            ks.push((1.0, underlying));
+            ks.push((1.0, underlying, &a.easing));
         }
         let mut j = 0;
         while j + 1 < ks.len() - 1 && p > ks[j + 1].0 {
             j += 1;
         }
-        let (o0, v0) = &ks[j];
-        let (o1, v1) = &ks[(j + 1).min(ks.len() - 1)];
+        let (o0, v0, easing) = &ks[j];
+        let (o1, v1, _) = &ks[(j + 1).min(ks.len() - 1)];
         let span = (o1 - o0).max(1e-6);
         let local_t = ((p - o0) / span).clamp(0.0, 1.0);
-        out.push((pr, interpolate(v0, v1, ease(&a.easing, local_t))));
+        out.push((pr, interpolate(v0, v1, ease(easing, local_t))));
     }
     out
 }

@@ -591,6 +591,12 @@ pub enum WhiteSpace {
 }
 
 impl ComputedStyle {
+    /// The computed border widths: unlike `border_width`, not zeroed for a
+    /// side whose style is `none` or `hidden` (CSS Backgrounds 4).
+    pub fn computed_border_widths(&self) -> Edges<f32> {
+        self.computed_border_width
+    }
+
     /// Are the contents skipped (CSS Contain 2 §4): hidden, or `auto` and
     /// not relevant now? It does not apply to boxless and inline boxes.
     pub fn skips_contents(&self) -> bool {
@@ -1205,7 +1211,7 @@ pub struct GradientStop {
     /// (`color` is its sRGB clip); `None` for legacy sRGB colors.
     pub wide: Option<crate::Wide>,
     /// Unclipped color in its original coordinate system for CSSOM.
-    pub components: Option<std::rc::Rc<crate::ComputedColor>>,
+    pub components: Option<std::sync::Arc<crate::ComputedColor>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1231,9 +1237,27 @@ pub enum RadialSize {
     Explicit(Length, Length),
 }
 
+/// An `image-set()`: the candidate for this display, and every option (the
+/// computed value keeps them all, CSS Images 4 §2.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageSet {
+    pub used: BackgroundImage,
+    pub options: Vec<ImageSetOption>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageSetOption {
+    pub image: BackgroundImage,
+    /// In dppx.
+    pub resolution: f32,
+    /// The argument of `type()`.
+    pub mime: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BackgroundImage {
     None,
+    Set(Box<ImageSet>),
     /// Resolved-as-written URL string (the engine resolves it against the
     /// stylesheet / document base).
     Url(String),
@@ -1249,7 +1273,7 @@ pub enum BackgroundImage {
     CrossFade(Vec<(BackgroundImage, Option<f32>)>),
     /// A `<color>` operand of `cross-fade()`: a solid image with no natural
     /// size (and the color's own notation, for CSSOM).
-    Solid(Color, Option<std::rc::Rc<crate::ComputedColor>>),
+    Solid(Color, Option<std::sync::Arc<crate::ComputedColor>>),
     LinearGradient {
         direction: GradientDirection,
         stops: Vec<GradientStop>,
@@ -1278,10 +1302,26 @@ pub enum BackgroundImage {
 }
 
 impl BackgroundImage {
+    /// The image to show: an `image-set()`'s chosen candidate.
+    pub fn used(&self) -> &BackgroundImage {
+        match self {
+            BackgroundImage::Set(set) => set.used.used(),
+            other => other,
+        }
+    }
+
+    pub fn into_used(self) -> BackgroundImage {
+        match self {
+            BackgroundImage::Set(set) => set.used.into_used(),
+            other => other,
+        }
+    }
+
     /// Calls `f` with every URL the image may show.
     pub fn for_each_url(&self, f: &mut dyn FnMut(&String)) {
         match self {
             BackgroundImage::Url(u) | BackgroundImage::ScaledUrl(u, _) => f(u),
+            BackgroundImage::Set(set) => set.used.for_each_url(f),
             BackgroundImage::Fallback(list) => list.iter().for_each(|i| i.for_each_url(f)),
             BackgroundImage::CrossFade(list) => list.iter().for_each(|(i, _)| i.for_each_url(f)),
             _ => {}
@@ -1552,12 +1592,15 @@ pub struct BackgroundSpec {
     pub size: Option<Vec<BackgroundSize>>,
     pub pos_x: Option<Vec<Length>>,
     pub pos_y: Option<Vec<Length>>,
+    /// `background-blend-mode`, as blend mode indexes; `None` when every
+    /// layer is `normal`. (Not set per layer: it survives layer changes.)
+    pub blend: Option<Vec<u8>>,
 }
 
 impl BackgroundSpec {
     pub fn is_empty(&self) -> bool {
         self.attachment.is_none() && self.clip.is_none() && self.origin.is_none() && self.repeat.is_none()
-            && self.size.is_none() && self.pos_x.is_none() && self.pos_y.is_none()
+            && self.size.is_none() && self.pos_x.is_none() && self.pos_y.is_none() && self.blend.is_none()
     }
 }
 
@@ -1598,7 +1641,14 @@ pub struct BackgroundLayer {
     pub mask_composite: u8,
     /// `mask-mode` of a mask layer: match-source, alpha, luminance.
     pub mask_mode: u8,
+    /// A `mask-origin` / `mask-clip` keyword [`BoxArea`] does not name, as
+    /// an index into [`MASK_BOXES`] plus one (0: the box of `origin` /
+    /// `clip`, which also says how a CSS box renders the keyword).
+    pub mask_origin_box: u8,
+    pub mask_clip_box: u8,
 }
+
+pub const MASK_BOXES: [&str; 4] = ["fill-box", "stroke-box", "view-box", "no-clip"];
 
 /// `mask-composite` keywords by value.
 pub const MASK_COMPOSITE: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
@@ -1620,6 +1670,8 @@ impl Default for BackgroundLayer {
             fixed: false,
             mask_composite: 0,
             mask_mode: 0,
+            mask_origin_box: 0,
+            mask_clip_box: 0,
         }
     }
 }
@@ -1790,7 +1842,7 @@ impl Default for GapAxis {
 }
 
 /// See [`GapAxis::modern`].
-pub type ModernGapColors = (Vec<GapEntry<Option<Color>>>, Vec<GapEntry<Option<std::rc::Rc<crate::ComputedColor>>>>);
+pub type ModernGapColors = (Vec<GapEntry<Option<Color>>>, Vec<GapEntry<Option<std::sync::Arc<crate::ComputedColor>>>>);
 
 /// The CSS Gaps 1 properties of a container.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -2239,7 +2291,12 @@ pub enum ObjectFit {
     Cover,
     None,
     ScaleDown,
+    /// `cover scale-down`: the smaller of `none` and `cover`.
+    CoverScaleDown,
 }
+
+/// `image-rendering` keywords by value.
+pub const IMAGE_RENDERING: [&str; 5] = ["auto", "smooth", "high-quality", "pixelated", "crisp-edges"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -2284,6 +2341,18 @@ pub enum ShapeBox {
     Fill,
     Stroke,
     View,
+}
+
+/// `border-shape` (CSS Borders 4 §"border-shape"): with one shape the
+/// border is stroked along it; with two, the border fills the area between
+/// them and the background stays inside the second.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BorderShape {
+    /// The shape and its reference box ([`ClipPath::Shape`]).
+    pub outer: ClipPath,
+    pub inner: Option<ClipPath>,
+    /// Whether the outer and inner shape wrote their `at` position.
+    pub explicit_at: [bool; 2],
 }
 
 /// `<shape-radius>` of `circle()` / `ellipse()`.
@@ -2418,7 +2487,16 @@ pub enum ClipPath {
     Box(ShapeBox),
     /// `url(#id)`: an SVG `<clipPath>` element of the document.
     Url(String),
+    /// `shape-outside: <image>`: the shape follows its alpha channel
+    /// (CSS Shapes 1 §3.2). No other property takes one.
+    Image(BackgroundImage),
 }
+
+/// Paint threads share computed shapes.
+const _: fn() = || {
+    fn shared<T: Send + Sync>() {}
+    shared::<ClipPath>();
+};
 
 /// `writing-mode` (`sideways-rl` is treated as `vertical-rl`: Latin text
 /// is set sideways in both).
@@ -2796,8 +2874,8 @@ pub struct ComputedStyle {
 
     pub color: Color,
     pub background_color: Color,
-    pub color_components: Option<std::rc::Rc<crate::ComputedColor>>,
-    pub background_color_components: Option<std::rc::Rc<crate::ComputedColor>>,
+    pub color_components: Option<std::sync::Arc<crate::ComputedColor>>,
+    pub background_color_components: Option<std::sync::Arc<crate::ComputedColor>>,
     /// Resolved URL string of `background-image: url(...)`, if any.
     pub background_image: Option<String>,
     pub opacity: f32,
@@ -2998,9 +3076,8 @@ pub struct ComputedStyle {
     /// Names of the properties declared `!important` for an element with
     /// animations (they do not override them); `None` otherwise.
     pub important: Option<std::rc::Rc<Vec<String>>>,
-    /// `border-shape` with a single shape: the box's background and border
-    /// are clipped to it (`None` = `none`).
-    pub border_shape: Option<std::sync::Arc<ClipPath>>,
+    /// `border-shape` (`None` = `none`).
+    pub border_shape: Option<std::sync::Arc<BorderShape>>,
     /// `corner-shape` (top-left, top-right, bottom-right, bottom-left).
     pub corner_shape: [CornerShape; 4],
     /// Legacy `clip: rect(top, right, bottom, left)` offsets from the
@@ -3252,6 +3329,9 @@ pub struct ComputedStyle {
     /// `image-rendering: pixelated | crisp-edges` (nearest-neighbour
     /// scaling). Inherited.
     pub image_rendering_pixelated: bool,
+    /// The `image-rendering` keyword as computed: an index into
+    /// [`IMAGE_RENDERING`].
+    pub image_rendering: u8,
     /// `image-orientation: none`: EXIF orientation is not applied.
     pub image_orientation_none: bool,
     /// `accent-color` (`None` = auto). Inherited.
@@ -3614,6 +3694,7 @@ impl ComputedStyle {
             aspect_ratio_terms: None,
             aspect_ratio_auto: false,
             image_rendering_pixelated: false,
+            image_rendering: 0,
             image_orientation_none: false,
             accent_color: None,
             color_scheme_dark: false,
@@ -3656,7 +3737,7 @@ impl ComputedStyle {
         self.contain_layout || self.contain_paint || self.contain_size || self.contain_inline_size || self.contain_style || self.container_inline
     }
 
-    pub(crate) fn resolve_color_components(&self, tokens: &[rabbithole_css::Token]) -> Option<std::rc::Rc<crate::ComputedColor>> {
+    pub(crate) fn resolve_color_components(&self, tokens: &[rabbithole_css::Token]) -> Option<std::sync::Arc<crate::ComputedColor>> {
         if crate::values::is_ident(tokens, "currentcolor") {
             self.color_components.clone()
         } else {
@@ -3740,6 +3821,7 @@ impl ComputedStyle {
             font_features: parent.font_features.clone(),
             font_variation_settings: parent.font_variation_settings.clone(),
             image_rendering_pixelated: parent.image_rendering_pixelated,
+            image_rendering: parent.image_rendering,
             image_orientation_none: parent.image_orientation_none,
             accent_color: parent.accent_color,
             color_scheme_dark: parent.color_scheme_dark,
@@ -3855,6 +3937,7 @@ impl ComputedStyle {
             && self.font_features == o.font_features
             && self.font_variation_settings == o.font_variation_settings
             && self.image_rendering_pixelated == o.image_rendering_pixelated
+            && self.image_rendering == o.image_rendering
             && self.image_orientation_none == o.image_orientation_none
             && self.accent_color == o.accent_color
             && self.color_scheme_dark == o.color_scheme_dark
@@ -4291,14 +4374,29 @@ fn zoom_image(image: &mut BackgroundImage, ratio: f32) {
         Fallback(list) => list.iter_mut().for_each(|img| zoom_image(img, ratio)),
         CrossFade(list) => list.iter_mut().for_each(|(img, _)| zoom_image(img, ratio)),
         None | Url(_) | ScaledUrl(..) | Solid(..) => {}
+        Set(set) => {
+            zoom_image(&mut set.used, ratio);
+            set.options.iter_mut().for_each(|o| zoom_image(&mut o.image, ratio));
+        }
     }
 }
 
 fn zoom_shape(clip: &mut Option<std::sync::Arc<ClipPath>>, ratio: f32) {
     let Some(clip) = clip else { return };
+    if matches!(**clip, ClipPath::Image(_)) {
+        if let ClipPath::Image(image) = std::sync::Arc::make_mut(clip) {
+            zoom_image(image, ratio);
+        }
+        return;
+    }
     // A reference or an SVG path contains no computed CSS lengths.
     if matches!(**clip, ClipPath::Url(_) | ClipPath::Box(_) | ClipPath::Shape(BasicShape::Path { .. }, _)) { return; }
-    let ClipPath::Shape(shape, _) = std::sync::Arc::make_mut(clip) else { return };
+    zoom_clip(std::sync::Arc::make_mut(clip), ratio);
+}
+
+fn zoom_clip(clip: &mut ClipPath, ratio: f32) {
+    let ClipPath::Shape(shape, _) = clip else { return };
+    if matches!(shape, BasicShape::Path { .. }) { return; }
     let length = |v: &mut Length| zoom_length(v, ratio);
     let pair = |p: &mut (Length, Length)| zoom_pair(p, ratio);
     let radius = |r: &mut ShapeRadius| if let ShapeRadius::Len(v) = r { length(v); };
@@ -4355,8 +4453,15 @@ fn zoom_explicit_lengths(s: &mut ComputedStyle, ratio: f32) {
     for layer in s.background_layers.iter_mut().chain(s.mask_layers.iter_mut()) {
         zoom_image(&mut layer.image, ratio);
     }
-    for shape in [&mut s.clip_path, &mut s.shape_outside, &mut s.border_shape] {
+    for shape in [&mut s.clip_path, &mut s.shape_outside] {
         zoom_shape(shape, ratio);
+    }
+    if let Some(shape) = s.border_shape.as_mut() {
+        let shape = std::sync::Arc::make_mut(shape);
+        zoom_clip(&mut shape.outer, ratio);
+        if let Some(inner) = shape.inner.as_mut() {
+            zoom_clip(inner, ratio);
+        }
     }
     if let Some(m) = s.motion.as_mut() {
         zoom_shape(&mut m.path, ratio);

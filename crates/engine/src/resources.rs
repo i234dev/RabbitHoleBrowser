@@ -60,6 +60,8 @@ pub struct ResourceLoads {
     pub(crate) sheets_arrived: bool,
     /// Engine clock origin (for due times).
     clock: Option<Instant>,
+    /// When the finished loads were last looked for (engine clock, ms).
+    polled: f64,
     /// The window `load` event was dispatched: stylesheets and fonts the
     /// page needs from now on load in the background. (Before, they load
     /// at once: resources requested during loading delay `load`, which
@@ -84,6 +86,7 @@ impl Default for ResourceLoads {
             blocked: Vec::new(),
             sheets_arrived: false,
             clock: None,
+            polled: 0.0,
             background: false,
             requested: HashSet::new(),
         }
@@ -108,7 +111,9 @@ impl ResourceLoads {
         let mut due: Option<f64> = None;
         let mut at = |t: f64| due = Some(due.map_or(t, |d: f64| d.min(t)));
         if self.in_flight() {
-            at(now + 10.0);
+            // (Counted from the last look: a time that moves with the clock
+            // never comes, and a frame is only run once its time has come.)
+            at(self.polled + 10.0);
         }
         for w in self.waiting.values() {
             if now < w.started + w.block {
@@ -217,6 +222,7 @@ impl Engine {
         if !page.resources.in_flight() && page.resources.waiting.is_empty() && page.resources.blocked.is_empty() {
             return false;
         }
+        page.resources.polled = self.now_ms();
         let mut css = false;
         let mut fonts = false;
         while let Ok(done) = page.resources.rx.try_recv() {

@@ -33,6 +33,7 @@ mod element;
 pub use element::{clear_keyboard_lock, clear_orientation_lock, keyboard_lock, orientation_lock, set_orientation_supported};
 mod env;
 mod events;
+pub use events::{allowed_by_sandboxing, choose_navigable, link_target, Navigable};
 pub mod focus;
 mod fetch;
 mod frames;
@@ -131,6 +132,8 @@ mod tests_service_worker;
 #[cfg(test)]
 mod tests_webgl;
 #[cfg(test)]
+mod tests_cached_bodies;
+#[cfg(test)]
 mod tests_realm_guard;
 #[cfg(test)]
 mod tests_webgl_defer;
@@ -149,7 +152,7 @@ mod tests_webgl_facing;
 #[cfg(test)]
 mod tests_webgl_color_types;
 
-pub use env::{LinkedSheet, AuxWindowOpen, ScrollBehavior, FormSubmissionValue, HostEnv, SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION};
+pub use env::{LinkedSheet, AuxWindowOpen, ScrollBehavior, FormSubmissionValue, HostEnv, SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION, SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED};
 pub use windows::PopupGeometry;
 pub use window::can_rewrite_url;
 pub use host::{NodeRef, SessionChange, TargetKey};
@@ -697,8 +700,10 @@ impl ScriptHost {
             input_event_transfer: realm.new_private_symbol(rabbithole_js::JsStr::new("InputEvent.dataTransfer")),
             focus_event_view: realm.new_private_symbol(rabbithole_js::JsStr::new("FocusEvent.view")),
             error_event_arguments: realm.new_private_symbol(rabbithole_js::JsStr::new("ErrorEvent.arguments")),
-            listeners: HashMap::default(),
-            listener_counts: HashMap::default(),
+            listeners: Default::default(),
+            listener_counts: Default::default(),
+            listened: Default::default(),
+            listened_reads: Default::default(),
             timers: Vec::new(),
             rafs: Vec::new(),
             next_timer_id: 1,
@@ -900,6 +905,7 @@ impl ScriptHost {
             realm.switch_realm(self.index);
         }
         let mark = realm.stack_mark();
+        let native_roots = realm.native_roots.len();
         // The outermost entry is one task for Long Tasks timing.
         let outermost = TASK_DEPTH.with(|d| { let v = d.get(); d.set(v + 1); v == 0 });
         let task_start = std::time::Instant::now();
@@ -925,6 +931,10 @@ impl ScriptHost {
             self.report_long_task(task_ms);
         }
         let realm = self.agent.realm_mut();
+        // Natives called straight from the host leave their temporary roots
+        // to their caller: they end with the entry, or whatever a turn
+        // delivers would last as long as the page.
+        realm.native_roots.truncate(native_roots);
         if realm.current_realm != outer_realm {
             realm.switch_realm(outer_realm);
         }
@@ -1276,7 +1286,7 @@ impl ScriptHost {
     pub fn invalidate_animated_box(&mut self, doc: &Document, node: NodeId, local_transform: impl FnOnce() -> bool) {
         let mut st = self.state.borrow_mut();
         let r = &mut st.render;
-        if !r.active || r.dirty {
+        if !r.active || r.dirty == natives::RenderDirt::Invalid {
             return;
         }
         let affected = |&target: &NodeId| {
@@ -1290,20 +1300,22 @@ impl ScriptHost {
             }
             false
         };
-        r.dirty = r.transform_targets.as_ref().is_none_or(|targets| !local_transform() || targets.iter().any(affected));
+        if r.transform_targets.as_ref().is_none_or(|targets| !local_transform() || targets.iter().any(affected)) {
+            r.invalidate();
+        }
     }
 
     /// Something that observers depend on changed outside of scripts
     /// (e.g. an inner scroll container scrolled): run the "update the
     /// rendering" hook (IntersectionObserver / ResizeObserver) soon.
     pub fn invalidate_rendering(&mut self) {
-        self.state.borrow_mut().render.dirty = true;
+        self.state.borrow_mut().render.invalidate();
     }
 
     /// Dispatch an event on `window` (`load`, `resize`, `scroll`, ...).
     pub fn dispatch_window_event(&mut self, env: &mut dyn HostEnv, event_type: &str) -> DispatchResult {
         if matches!(event_type, "scroll" | "resize") {
-            self.state.borrow_mut().render.dirty = true;
+            self.state.borrow_mut().render.invalidate();
         }
         if event_type == "scroll" {
             // Viewport scrolling fires `scroll` at the Document, bubbling
@@ -1817,15 +1829,19 @@ impl ScriptHost {
 
     /// Does any node listen for `event_type` (anywhere), or the window?
     pub fn any_listener_for(&self, event_type: &str) -> bool {
-        let st = self.state.borrow();
-        st.listener_counts.iter().any(|((_, t), c)| t == event_type && *c > 0)
+        self.state.borrow().listened().types.contains(event_type)
     }
 
     /// Does a listener that may cancel `event_type` (not passive) exist
     /// anywhere? (Wheel input must wait for those before scrolling.)
     pub fn any_blocking_listener_for(&self, event_type: &str) -> bool {
-        let st = self.state.borrow();
-        st.listeners.values().flatten().any(|l| l.ty == event_type && !l.passive && !l.removed.get())
+        self.state.borrow().listened().blocking.contains(event_type)
+    }
+
+    /// How often the listener tables were read through for the questions
+    /// about any listener of the page.
+    pub fn listener_table_reads(&self) -> u64 {
+        self.state.borrow().listened_reads.get()
     }
 
     /// `(blocking, any)` for touch input: a non-passive `touchstart` or
@@ -1833,21 +1849,7 @@ impl ScriptHost {
     /// `pointer*` listener exists. Handlers set through `on<type>`
     /// count as non-passive except on the window.
     pub fn touch_listeners(&self) -> (bool, bool) {
-        let st = self.state.borrow();
-        let mut any = false;
-        let mut blocking = false;
-        for ((key, ty), count) in &st.listener_counts {
-            if *count == 0 { continue; }
-            if ty.starts_with("touch") || ty.starts_with("pointer") || ty.ends_with("pointercapture") { any = true; }
-            if ty != "touchstart" && ty != "touchmove" { continue; }
-            let registered: Vec<_> = st.listeners.get(key).map(|l| l.iter().filter(|l| l.ty == *ty && !l.removed.get()).collect()).unwrap_or_default();
-            if registered.iter().any(|l| !l.passive) {
-                blocking = true;
-            } else if *count > registered.len() && !matches!(key, TargetKey::Window) {
-                blocking = true;
-            }
-        }
-        (blocking, any)
+        self.state.borrow().listened().touch
     }
 
     /// Does the element have a callable `on<ty>` handler property set by script?

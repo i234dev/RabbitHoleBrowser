@@ -1327,9 +1327,9 @@ fn compute_element_shared<'a>(
 /// css-ui-4 appearance-disabling properties: author backgrounds and borders
 /// (longhands and shorthands) devolve a native widget.
 fn disables_native_appearance(name: &str) -> bool {
-    // (CSS UI 4 lists the properties that do: `background-repeat` and `background-blend-mode` are not among them.)
+    // (CSS UI 4 lists the properties that do: `background-repeat`, `background-blend-mode` and `border-shape` are not among them.)
     (name.starts_with("background") && !matches!(name, "background-blend-mode" | "background-repeat"))
-        || (name.starts_with("border") && !matches!(name, "border-collapse" | "border-spacing"))
+        || (name.starts_with("border") && !matches!(name, "border-collapse" | "border-spacing" | "border-shape"))
 }
 
 /// The layer-order key of layer `name` in the author sheet at position
@@ -1975,6 +1975,8 @@ fn current_color_longhand(name: &str) -> Option<&'static str> {
         "text-decoration-color" => "text-decoration-color",
         "text-shadow" => "text-shadow",
         "box-shadow" => "box-shadow",
+        "filter" | "-webkit-filter" => "filter",
+        "backdrop-filter" | "-webkit-backdrop-filter" => "backdrop-filter",
         _ => return None,
     })
 }
@@ -2454,7 +2456,7 @@ fn apply_declarations(
     // metric at value × computed size (em lengths above used the computed
     // size).
     style.font_size_unadjusted = None;
-    if let Some((metric, Some(value))) = style.font_size_adjust {
+    if let Some((metric, value)) = style.font_size_adjust {
         let (ch, ex, ic) = crate::values::font_units(&style);
         let aspect = match metric {
             FontSizeAdjust::ExHeight => Some(ex),
@@ -2463,9 +2465,16 @@ fn apply_declarations(
             FontSizeAdjust::CapHeight => crate::values::font_cap_height(&style),
         };
         if let Some(a) = aspect.filter(|a| *a > 0.0) {
-            let computed = style.font_size;
-            style.font_size_unadjusted = Some(computed);
-            style.font_size = (computed * value / a).max(0.0);
+            match value {
+                Some(value) => {
+                    let computed = style.font_size;
+                    style.font_size_unadjusted = Some(computed);
+                    style.font_size = (computed * value / a).max(0.0);
+                }
+                // `from-font` computes to the first font's own ratio,
+                // which descendants inherit (the size stays).
+                None => style.font_size_adjust = Some((metric, Some(a))),
+            }
         }
     }
     style.resolve_spacing_pct();
@@ -2678,9 +2687,58 @@ pub(crate) fn resolve_keyframe_functions(
     }).collect()
 }
 
+/// Does a value have a `var()` or an `env()`?
+pub(crate) fn uses_var(value: &[Token]) -> bool {
+    value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env")))
+}
+
+/// The declarations of a keyframe with the custom properties of its element
+/// (`vars`) and of the keyframe itself put in for `var()`, and `env()`
+/// resolved. What cannot be resolved, or is not valid for the property then,
+/// computes as `unset`, as in the cascade (CSS Variables 1 §3.1). `custom`:
+/// also in the values of custom properties; those stay as written if invalid.
+pub(crate) fn resolve_keyframe_vars(doc: &Document, node: NodeId, declarations: &[Declaration], vars: &Rc<Vars>, custom: bool) -> Vec<Declaration> {
+    // (Registered ones animate: their current value is in `vars` already.)
+    let own: Vec<&Declaration> = declarations.iter()
+        .filter(|d| d.name.starts_with("--") && !d.important && crate::registered::lookup(&d.name).is_none() && wide_keyword(rabbithole_css::function::trim(&d.value)).is_none())
+        .collect();
+    let layered;
+    let vars = if own.is_empty() {
+        &**vars
+    } else {
+        let mut layer = Vars::child_of(vars);
+        for d in own {
+            layer.insert(&d.name, Rc::from(d.value.as_slice()));
+        }
+        layered = layer;
+        &layered
+    };
+    let _attrs = AttrScope::enter(doc.element(node).map(|el| el.attrs.clone()).unwrap_or_default(), tree_position(doc, node));
+    declarations.iter().map(|d| {
+        let mut d = d.clone();
+        let is_custom = d.name.starts_with("--");
+        // (No browser takes one in a keyframe's timing function: it falls back
+        // to the animation's own.)
+        if !uses_var(&d.value) || is_custom && !custom || d.name.starts_with("animation-") {
+            return d;
+        }
+        let value = substitute_property(&d.value, vars, None).filter(|v| {
+            let v = rabbithole_css::function::trim(v);
+            is_custom || wide_keyword(v).is_some() || supports_declaration(&d.name, v) != Some(false)
+        });
+        match value {
+            Some(v) => d.value = v,
+            None if is_custom => {}
+            None => d.value = vec![Token::Ident("unset".into())],
+        }
+        d
+    }).collect()
+}
+
 /// The style `base` with `decls` (e.g. one `@keyframes` frame) applied
 /// on top, as the cascade would apply them after the element's own
-/// declarations. `var()` references are left unresolved (dropped).
+/// declarations. Declarations with a `var()` are dropped: see
+/// [`crate::restyle::StyleEngine::resolve_keyframe_vars`].
 pub fn apply_over(base: &ComputedStyle, parent: &ComputedStyle, decls: &[Declaration], root_font_size: f32, viewport: (f32, f32)) -> ComputedStyle {
     apply_over_resolving(base, parent, decls, root_font_size, viewport, &|raw| Some(raw.to_string()))
 }
@@ -4037,7 +4095,7 @@ fn is_inherited(name: &str) -> bool {
             | "font-synthesis" | "font-synthesis-style" | "font-synthesis-small-caps" | "font-synthesis-weight" | "font-synthesis-position" | "caret-color" | "text-justify" | "hyphenate-character" | "text-decoration-skip-ink"
             | "font-size-adjust" | "font-variant-ligatures" | "font-variant-position" | "font-variant-numeric" | "font-variant-east-asian"
             | "font-variant-alternates" | "font-feature-settings" | "font-language-override" | "font-optical-sizing"
-            | "orphans" | "widows" | "interpolate-size" | "writing-mode" | "-webkit-writing-mode" | "text-orientation" | "-webkit-text-orientation" | "text-combine-upright" | "-webkit-text-combine"
+            | "orphans" | "widows" | "interpolate-size" | "image-rendering" | "image-orientation" | "writing-mode" | "-webkit-writing-mode" | "text-orientation" | "-webkit-text-orientation" | "text-combine-upright" | "-webkit-text-combine"
     )
 }
 
@@ -4492,6 +4550,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
                 }
             }
         }
+        "background-blend-mode" => props::background::copy_spec(to, from, prop),
         "background-position-x" | "background-position-y" => {
             props::background::copy_spec(to, from, prop);
             let x = prop.ends_with('x');
@@ -4716,7 +4775,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "object-position" => to.object_position = from.object_position,
         "object-view-box" => to.object_view_box = from.object_view_box,
         "aspect-ratio" => { to.aspect_ratio_terms = from.aspect_ratio_terms; to.aspect_ratio_auto = from.aspect_ratio_auto; }
-        "image-rendering" => to.image_rendering_pixelated = from.image_rendering_pixelated,
+        "image-rendering" => (to.image_rendering_pixelated, to.image_rendering) = (from.image_rendering_pixelated, from.image_rendering),
         "image-orientation" => to.image_orientation_none = from.image_orientation_none,
         "accent-color" => to.accent_color = from.accent_color,
         "color-scheme" => to.color_scheme_dark = from.color_scheme_dark,
@@ -4736,9 +4795,12 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "appearance" | "-webkit-appearance" => to.appearance = from.appearance,
         "transition-behavior" => {
             let behavior = &from.transitions;
+            if to.transitions.is_empty() && !behavior.is_empty() {
+                to.transitions.push(Transition { property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into(), allow_discrete: false });
+            }
             if to.transitions.len() < behavior.len() {
                 to.transitions.resize_with(behavior.len(), || Transition {
-                    property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into(), allow_discrete: false,
+                    property: String::new(), duration: 0.0, delay: 0.0, timing: "ease".into(), allow_discrete: false,
                 });
             }
             for (i, entry) in to.transitions.iter_mut().enumerate() {
@@ -5138,7 +5200,7 @@ fn border_width(c: &[Token], ctx: &LengthContext) -> Option<f32> {
         // Widths snap to whole device pixels, never below 1px when not
         // zero (Blink).
         Length::Px(v) if v > 0.0 && v < 1.0 => Some(1.0),
-        Length::Px(v) => Some((v.max(0.0) + 0.01).floor()),
+        Length::Px(v) => Some((v.max(0.0) + 0.0005).floor()),
         _ => None,
     }
 }
@@ -5555,6 +5617,9 @@ fn css_generic_font_family(component: &[Token]) -> Option<String> {
 
 struct FontShorthand {
     style: Option<FontStyle>,
+    /// `oblique` was given, with its angle if one followed.
+    oblique: bool,
+    oblique_angle: Option<Vec<Token>>,
     small_caps: bool,
     weight: Option<Vec<Token>>,
     /// Width keyword (`font-stretch`), in percent.
@@ -5582,6 +5647,8 @@ fn parse_font_shorthand(value: &[Token]) -> Option<FontShorthand> {
         if values::ident(c).is_some_and(|k| matches!(k.as_str(), "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar")) {
             return Some(FontShorthand {
                 style: None,
+                oblique: false,
+                oblique_angle: None,
                 small_caps: false,
                 weight: None,
                 stretch: None,
@@ -5591,20 +5658,40 @@ fn parse_font_shorthand(value: &[Token]) -> Option<FontShorthand> {
             });
         }
     }
-    let mut out = FontShorthand { style: None, small_caps: false, weight: None, stretch: None, size: None, line_height: None, family: Vec::new() };
+    let mut out = FontShorthand { style: None, oblique: false, oblique_angle: None, small_caps: false, weight: None, stretch: None, size: None, line_height: None, family: Vec::new() };
     let mut i = 0;
+    let mut slots = 0;
     while i < comps.len() {
         let c = comps[i];
-        if is_size_component(c) {
+        // (A calculation of a number is a weight, not a size.)
+        let math_number = matches!(c, [Token::Function(_), ..]) && values::number(c).is_some();
+        if !math_number && is_size_component(c) {
             break;
         }
         // Four optional slots: style, variant, weight and width. `normal`
         // can occupy any remaining slot, but repeated non-normal fields
         // cannot be rescued by a later zero size.
-        if i == 4 { return None; }
+        if slots == 4 { return None; }
+        slots += 1;
         if let Some(kw) = values::ident(c) {
             match kw.as_str() {
-                "italic" | "oblique" if out.style.is_none() => out.style = Some(FontStyle::Italic),
+                "italic" if out.style.is_none() => out.style = Some(FontStyle::Italic),
+                "oblique" if out.style.is_none() => {
+                    out.style = Some(FontStyle::Italic);
+                    out.oblique = true;
+                    // `oblique <angle [-90deg, 90deg]>?` (math clamps).
+                    if let Some(a) = comps.get(i + 1) {
+                        if matches!(a, [Token::Dimension(..)] | [Token::Function(_), ..]) {
+                            if let Some(d) = props::angle_degrees(a) {
+                                if matches!(a, [Token::Dimension(..)]) && d.abs() > 90.0 {
+                                    return None;
+                                }
+                                out.oblique_angle = Some(a.to_vec());
+                                i += 1;
+                            }
+                        }
+                    }
+                }
                 "normal" => {}
                 "bold" | "bolder" | "lighter" if out.weight.is_none() => out.weight = Some(c.to_vec()),
                 "small-caps" if !out.small_caps => out.small_caps = true,
@@ -5616,7 +5703,7 @@ fn parse_font_shorthand(value: &[Token]) -> Option<FontShorthand> {
                 _ => return None,
             }
         } else if let Some(n) = values::number(c) {
-            if out.weight.is_none() && (1.0..=1000.0).contains(&n) {
+            if out.weight.is_none() && (math_number || (1.0..=1000.0).contains(&n)) {
                 out.weight = Some(c.to_vec());
             } else {
                 return None;
@@ -6042,8 +6129,11 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         // For markers the inherited value may also be a presentation
         // attribute. Keep the keyword so the renderer and CSSOM follow
         // the actual ancestor chain, overriding the child's own attribute.
-        if (values::is_ident(value, "inherit") || values::is_ident(value, "unset"))
-            && SVG_INHERITED.contains(&name) && !svg_marker_property(name)
+        if ((values::is_ident(value, "inherit") || values::is_ident(value, "unset"))
+            && SVG_INHERITED.contains(&name) && !svg_marker_property(name))
+            // `inherit` on a property that does not inherit takes the
+            // parent's declaration too (`path-length` and `d` below).
+            || (values::is_ident(value, "inherit") && matches!(name, "flood-color" | "flood-opacity" | "lighting-color" | "stop-color" | "stop-opacity" | "vector-effect"))
         {
             match parent.svg_props.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()) {
                 Some(v) => match style.svg_props.iter_mut().find(|(n, _)| n == name) {
@@ -6536,6 +6626,12 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 if style.rare.is_some() {
                     clear_font_oblique(style);
                 }
+                if f.oblique {
+                    let keyword = [Token::Ident("oblique".to_string())];
+                    let mut parts: Vec<&[Token]> = vec![&keyword];
+                    parts.extend(f.oblique_angle.as_deref());
+                    apply_font_style_rare(&parts, style);
+                }
                 style.font_stretch = f.stretch.map_or(100.0, values::keyword_stretch_exact);
                 style.set_font_weight(f.weight.as_deref().and_then(|w| weight_of(w, parent)).unwrap_or(400.0));
                 style.line_height = match &f.line_height {
@@ -6823,6 +6919,9 @@ const SUPPORTS_PROBE: &[(&str, &str)] = &[
     ("columns", "7px 3 / 7px"), ("column-wrap", "wrap"), ("column-fill", "auto"), ("column-span", "all"), ("column-rule", "7px dotted rgb(1, 2, 3)"),
     ("break-before", "column"), ("break-after", "column"), ("break-inside", "avoid-column"), ("orphans", "7"), ("widows", "7"),
     ("column-gap", "7px"), ("row-gap", "7px"), ("box-decoration-break", "clone"),
+    // (So that their zero, initial or clamped values are told apart.)
+    ("text-indent", "7px"), ("word-spacing", "7px"), ("outline-offset", "7px"), ("scroll-margin", "7px"),
+    ("shape-image-threshold", "0.5"),
 ];
 
 /// Properties every value of which `SUPPORTS_PROBE` detects.
@@ -6876,10 +6975,11 @@ fn apply_font_style_rare(comps: &[&[Token]], style: &mut ComputedStyle) {
             Some("oblique") => Some(Some(None)),
             _ => return,
         },
-        [c, a] if values::is_ident(c, "oblique") => match props::angle(a) {
-            // (Literal angles out of range are invalid; math clamps.)
-            Some(r) if matches!(a, [Token::Dimension(..)]) && r.to_degrees().abs() > 90.0 + 1e-3 => return,
-            Some(r) => Some(Some(Some(r.to_degrees().clamp(-90.0, 90.0)))),
+        [c, a] if values::is_ident(c, "oblique") => match props::angle_degrees(a) {
+            // (Literal angles out of range are invalid; math clamps.
+            // Degrees are kept without a round trip through radians.)
+            Some(d) if matches!(a, [Token::Dimension(..)]) && d.abs() > 90.0 => return,
+            Some(d) => Some(Some(Some(d.clamp(-90.0, 90.0)))),
             None => return,
         },
         _ => return,
@@ -7062,6 +7162,14 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if let Some(valid) = keyword_only_valid(name, value) {
         return Some(valid);
     }
+    // The probe below cannot see an invalid value of these.
+    if name == "font" {
+        return Some(crate::specified_math::pending_substitution(value) || parse_font_shorthand(value).is_some());
+    }
+    if matches!(name, "font-stretch" | "font-width") {
+        return Some(crate::specified_math::pending_substitution(value)
+            || matches!(values::components(value).as_slice(), [c] if values::font_stretch_value(c).is_some()));
+    }
     if matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis") {
         return Some(crate::specified_math::pending_substitution(value)
             || props::flex::valid_flex(name, &values::components(value)));
@@ -7094,6 +7202,10 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if name == "all" {
         // Only the CSS-wide keywords (and `var()`, above) are values of `all`.
         return Some(false);
+    }
+    if name == "border-shape" {
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        return Some(props::clip_path::parse_border_shape(&values::components(value), &ctx).is_some());
     }
     if matches!(name, "clip-path" | "-webkit-clip-path") && wide_keyword(value).is_none() {
         // (Kept as tokens for the SVG renderer too: validate here.)

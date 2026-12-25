@@ -3110,7 +3110,7 @@ impl<'a> Layouter<'a> {
         let dx = fx + m.left - child.rect.x;
         let dy = fy + m.top - child.rect.y;
         child.translate(dx, dy);
-        bfc.set_shape(child, cb.width);
+        bfc.set_shape(child, cb.width, self.ctx.background_images);
     }
 
     /// Lay out an atomic inline-level box (inline-block / image) at a

@@ -337,8 +337,8 @@ fn place(s: &ComputedStyle, snap: &VtSnapshot, rect: Rect) -> Rect {
         ObjectFit::Contain => contain(),
         ObjectFit::Cover => crate::background::fit_ratio(ratio, boxed, true),
         ObjectFit::None => natural,
-        ObjectFit::ScaleDown => {
-            let c = contain();
+        ObjectFit::ScaleDown | ObjectFit::CoverScaleDown => {
+            let c = if s.object_fit == ObjectFit::CoverScaleDown { crate::background::fit_ratio(ratio, boxed, true) } else { contain() };
             if natural.0 * natural.1 <= c.0 * c.1 { natural } else { c }
         }
     };

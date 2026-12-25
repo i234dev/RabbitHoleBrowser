@@ -286,6 +286,7 @@ fn gap_value(c: &[Token], ctx: &ApplyCtx) -> Option<Length> {
     // A calculation is clamped to the range instead.
     super::len_no_auto(c, ctx).map(|l| match l {
         Length::Px(v) if v < 0.0 => Length::ZERO,
+        Length::Percent(v) if v < 0.0 => Length::Percent(0.0),
         l => l,
     })
 }

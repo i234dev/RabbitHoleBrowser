@@ -147,7 +147,7 @@
     'orphans', 'widows', 'flex-line-count', '-webkit-line-clamp', 'line-clamp', 'max-lines', 'continue', 'block-ellipsis', 'text-overflow',
     'scroll-axis-lock', 'scroll-marker-group', 'scroll-target-group', 'counter-reset', 'counter-increment', 'counter-set', 'content', 'quotes',
     'list-style', 'list-style-position', 'list-style-type', 'list-style-image',
-    'hyphenate-limit-lines', 'hyphenate-limit-chars',
+    'hyphenate-limit-lines', 'hyphenate-limit-chars', 'dynamic-range-limit', 'border-shape',
     'x', 'y', 'cx', 'cy', 'r', 'rx', 'ry', 'd',
     '-webkit-text-stroke', '-webkit-text-stroke-width', '-webkit-text-stroke-color', '-webkit-text-fill-color',
     'marker', 'marker-start', 'marker-mid', 'marker-end',

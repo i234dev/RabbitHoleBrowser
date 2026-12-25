@@ -140,6 +140,8 @@ pub struct IncrementalState {
     /// Styles of unrendered elements computed since the last style flush
     /// (`getComputedStyle` inside `display: none` subtrees).
     unrendered: std::cell::RefCell<HashMap<NodeId, Option<std::rc::Rc<rabbithole_style::ComputedStyle>>>>,
+    /// How many were computed over the life of the page.
+    unrendered_computed: std::cell::Cell<usize>,
     /// Mutation log entries scanned since the last style flush, whether
     /// one changed the style sheets, and the nodes they changed (see
     /// [`Engine::style_chain_without_flush`]).
@@ -401,6 +403,12 @@ impl IncrementalState {
         }
     }
 
+    /// How many styles of unrendered elements were computed so far (each
+    /// along its whole ancestor chain).
+    pub fn unrendered_styles(&self) -> usize {
+        self.unrendered_computed.get()
+    }
+
     /// A new display list replaced `old`.
     pub(crate) fn display_list_replaced(&mut self, old: rabbithole_layout::DisplayList) {
         if let CanvasSync::Current(s) = self.canvas {
@@ -568,6 +576,7 @@ impl Engine {
             return s.clone();
         }
         let s = self.unrendered_style_uncached(page, node);
+        page.incr.unrendered_computed.set(page.incr.unrendered_computed.get() + 1);
         page.incr.unrendered.borrow_mut().insert(node, s.clone());
         s
     }
@@ -970,7 +979,7 @@ impl Engine {
                 })
                 .collect()
         };
-        if anim_full || !anim_changes.is_empty() || page.anim.has_removed_targets(&page.doc) {
+        if anim_full || !anim_changes.is_empty() || page.anim.has_removed_targets(&page.doc) || !self.var_targets(page).is_empty() {
             self.animations_after_style(page, anim_changes, anim_full);
         }
         // (The view transition tree follows the rules as they change.)
@@ -1159,8 +1168,8 @@ impl Engine {
             let mut bg_now: Vec<(String, usize)> = background_images.iter().map(|(k, v)| (k.clone(), img_ptr(v))).collect();
             bg_now.sort();
             // Background images reach layout only as generated `content:
-            // url()` images; any other use (backgrounds, border images) is
-            // painted from the display list.
+            // url()` and `shape-outside` images; any other use (backgrounds,
+            // border images) is painted from the display list.
             let changed: HashSet<&str> = bg_now
                 .iter()
                 .filter(|e| incr.bg_seen.binary_search(e).is_err())
@@ -1601,7 +1610,9 @@ impl Engine {
             return Some((list, false));
         }
         let pictures = page.incr.animated_damage(&page.display_list, origin)?;
-        Some((rabbithole_layout::merge_damage(list.into_iter().chain(pictures).collect()), list_changed))
+        // (Joined rectangles and those of the pictures may cut a 3D group again.)
+        let all = rabbithole_layout::merge_damage(list.into_iter().chain(pictures).collect());
+        Some((rabbithole_layout::hold_groups_moved(&page.display_list.items, all, origin, None)?, list_changed))
     }
 
     /// Diagnostics (scroll statistics): why [`Engine::paint_damage_since`]
@@ -1655,8 +1666,9 @@ impl Engine {
     }
 }
 
-/// Some content image (of `::before`, `::after`, `::marker` or an element
-/// replaced by `content: <image>`) shows one of the images `urls` names.
+/// Some image layout reads shows one of the images `urls` names: a content
+/// image (of `::before`, `::after`, `::marker` or an element replaced by
+/// `content: <image>`) or a `shape-outside` image.
 fn generated_content_uses(styles: &rabbithole_style::StyledTree, urls: &HashSet<&str>) -> bool {
     if urls.is_empty() {
         return false;
@@ -1678,6 +1690,10 @@ fn generated_content_uses(styles: &rabbithole_style::StyledTree, urls: &HashSet<
 fn style_uses_urls(s: &rabbithole_style::ComputedStyle, urls: &HashSet<&str>) -> bool {
     let mut used = false;
     s.content.for_each_url(&mut |u| used |= urls.contains(u.as_str()));
+    // (A shape image moves the lines around its float.)
+    if let Some(image) = crate::images::shape_image(s) {
+        image.for_each_url(&mut |u| used |= urls.contains(crate::images::mask_key(u).as_str()));
+    }
     if let Some(image) = s.list_style_image.as_deref() {
         image.for_each_url(&mut |u| used |= urls.contains(u.as_str()));
     }
@@ -1900,6 +1916,11 @@ fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &
             dirty.extend(doc.descendants(root).filter(|&d| doc.is_element(d, "slot")));
         }
     };
+    // Nothing in a `<head>` that is not displayed has a box (the links,
+    // scripts and styles pages keep adding there), or had one: a change of
+    // its display is a style change, and damages it.
+    let head = doc.head().filter(|&h| styles.styles.get(h).and_then(|s| s.as_ref()).is_some_and(|s| s.display.is_none()));
+    let unboxed = |n: NodeId| head.is_some_and(|h| n == h || doc.parent(n) == Some(h));
     let mut parents_done: HashSet<NodeId> = HashSet::new();
     // Numbered list markers count their `li` siblings: an inserted or
     // removed child renumbers the ordinal markers after it (all of them in
@@ -1914,6 +1935,9 @@ fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &
     let mut renumbered_all: HashSet<NodeId> = HashSet::new();
     for m in &log.entries {
         match m {
+            Mutation::Attr { node, .. } | Mutation::Node { node } if unboxed(*node) => {}
+            Mutation::Children { parent, .. } if unboxed(*parent) => {}
+            Mutation::Text { node } if doc.parent(*node).is_some_and(&unboxed) => {}
             Mutation::Attr { node, name, .. } => {
                 // These reach the boxes of HTML elements only through their
                 // styles: when no style changed, the boxes stay as they are.

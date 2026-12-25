@@ -312,6 +312,19 @@ struct CachedLayer {
     layer: Arc<PageLayer>,
 }
 
+/// A fixed layer that reads what is below it, with the pixels it read:
+/// reused while both its items and those pixels are the same.
+struct CachedBackdrop {
+    /// Raster size, scale and font generation.
+    key: (u32, u32, f32, (u64, u64)),
+    items: Vec<DisplayItem>,
+    /// Where the page was, and the layers under this one.
+    at: ((f32, f32), (f32, f32)),
+    under: Vec<Arc<PageLayer>>,
+    read: Vec<u32>,
+    layer: Arc<PageLayer>,
+}
+
 /// Paint statistics (tests, `RH_DEBUG_CONTENT`).
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct PaintStats {
@@ -327,6 +340,8 @@ pub(crate) struct PaintStats {
     pub layer_patches: u64,
     /// Device pixels the fixed layer rasters covered (a whole layer, or the rectangles of a patch).
     pub layer_raster_area: u64,
+    /// Fixed layers with a backdrop effect rastered.
+    pub backdrop_rasters: u64,
     /// Paints whose frame equalled the one already sent, so none was sent.
     pub skipped: u64,
     /// Paints made while animation steps were throttled (the paint before it saw no change).
@@ -590,6 +605,7 @@ struct Worker {
     /// The fixed runs the mobile layer budget last turned down.
     #[cfg(any(test, target_os = "android"))]
     over_budget: Option<OverBudget>,
+    backdrop_cache: Vec<CachedBackdrop>,
     fixed_trace: Option<&'static str>,
     paint_stats: PaintStats,
     /// Node outlined for the devtools Elements view.
@@ -730,6 +746,7 @@ impl Worker {
             layer_cache: Vec::new(),
             #[cfg(any(test, target_os = "android"))]
             over_budget: None,
+            backdrop_cache: Vec::new(),
             fixed_trace: None,
             paint_stats: PaintStats::default(),
             inspect: None,
@@ -2038,6 +2055,7 @@ impl Worker {
         if self.fast_images_active {
             self.cache = None;
             self.layer_cache.clear();
+            self.backdrop_cache.clear();
             self.tiles.reset();
             self.layer_tiles.reset();
         }
@@ -2068,6 +2086,7 @@ impl Worker {
         self.reset_scale_tracking();
         self.cache = None;
         self.layer_cache.clear();
+        self.backdrop_cache.clear();
         self.painted = None;
         self.dirty = true;
     }
@@ -2109,7 +2128,8 @@ impl Worker {
         let (cn, cb, cun, cub) = self.engine.loader.image_cache_stats();
         let (ff, fb, gn, gb) = self.engine.fonts.memory_report();
         let paint = self.cache.as_ref().map(|c| c.canvas.bytes()).unwrap_or(0);
-        let layers: usize = self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum();
+        let layers: usize = self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum::<usize>()
+            + self.backdrop_cache.iter().map(|c| c.layer.approx_bytes() + c.read.len() * 4).sum::<usize>();
         crate::gui::memlog::log_line(&format!("{label} tab={} caches {}", self.tab_id, self.engine.loader.cache_report()));
         if let Some(page) = self.page.as_mut().filter(|_| crate::gui::memlog::census_enabled()) {
             // On demand only (a report was asked for): walks the whole heap.
@@ -2157,6 +2177,7 @@ impl Worker {
         self.reset_scale_tracking();
         self.cache = None;
         self.layer_cache.clear();
+        self.backdrop_cache.clear();
         self.fixed_trace = None;
         self.inspect = None;
         self.sent_hover = ("default", None);
@@ -2713,6 +2734,7 @@ impl Worker {
             self.paint_stats.scale_cache_drops += 1;
             self.cache = None;
             self.layer_cache.clear();
+            self.backdrop_cache.clear();
             // Tiles drawn with the quicker scaling (pool or tab thread: the set goes with the raster jobs)
             // must not outlive it either: they are rastered exact again.
             self.tiles.reset();
@@ -3112,7 +3134,15 @@ impl Worker {
                         regions.push(Rect::new(0.0, top as f32, w as f32, (bottom - top) as f32));
                     }
                     let full = Rect::new(0.0, 0.0, w as f32, h as f32);
-                    let regions: Vec<Rect> = rabbithole_engine::layout::merge_damage(regions)
+                    let mut regions = rabbithole_engine::layout::merge_damage(regions);
+                    if dy != 0 || old_h != h {
+                        // The rows a scroll exposes may cut a 3D group, which is painted in one piece.
+                        let css = |r: &Rect| Rect::new(r.x / s, r.y / s, r.w / s, r.h / s);
+                        let kept = Rect::new(0.0, -dy as f32, w as f32, old_h as f32);
+                        regions = rabbithole_engine::layout::hold_groups_moved(&page.display_list.items[..base_end], regions.iter().map(css).collect(), origin, Some((css(&kept), css(&full))))
+                            .map_or(vec![full], |held| held.iter().map(|r| Rect::new(r.x * s, r.y * s, r.w * s, r.h * s)).collect());
+                    }
+                    let regions: Vec<Rect> = regions
                         .into_iter()
                         .map(|r| r.intersect(&full))
                         .filter(|r| !r.is_empty())
@@ -3231,6 +3261,7 @@ impl Worker {
         let pp_layers_t = Instant::now();
         let mut layers = Vec::new();
         let mut cache = Vec::new();
+        let mut backdrops = std::mem::take(&mut self.backdrop_cache);
         if let Some(frames) = &tile_layers {
             // Tiled layers: bands over the canvas, or tiles in the frame.
             if !transport {
@@ -3253,17 +3284,45 @@ impl Worker {
                 let items = &page.display_list.items[range.clone()];
                 let kind = *kind;
                 if kind == LayerKind::FixedBackdrop {
-                    // Depends on the pixels below: painted every frame.
+                    // Depends on the pixels below: painted again when they change.
                     let t = Instant::now();
                     let bd_t = Instant::now();
-                    let below = match &below_tiles {
+                    let key = (w, self.view.height, s, fonts);
+                    let at = (origin, (sx, sy));
+                    let old = backdrops.iter().position(|c| c.key == key && DisplayList::same_fixed_items(&c.items, items)).map(|i| backdrops.swap_remove(i));
+                    // Nothing changed below it: neither the page's pixels nor its place nor the layers between.
+                    let untouched = no_pixel_damage && partial_paint && video_paint.is_none() && !video_update
+                        && old.as_ref().is_some_and(|c| c.at == at && c.under.len() == layers.len() && c.under.iter().zip(&layers).all(|(a, b)| Arc::ptr_eq(a, b)));
+                    let below = || match &below_tiles {
                         Some(tf) => viewport_below_tiles(tf, background, origin, (sx, sy), s, (w, self.view.height), &layers),
                         None => viewport_below(&cv, background, origin, (sx, sy), s, self.view.height, &layers),
                     };
-                    let layer = PageLayer::fixed_backdrop(items, w, self.view.height, s, &page.fonts, &below);
-                    debug_time("fixed backdrop layer", t);
+                    let (how, cached) = match old {
+                        Some(c) if untouched => {
+                            if verify_backdrops() {
+                                assert!(PageLayer::fixed_backdrop_reads(items, s, &below()) == c.read, "the page changed under a backdrop layer without damage");
+                            }
+                            ("fixed backdrop layer, untouched", c)
+                        }
+                        old => {
+                            let below = below();
+                            let read = PageLayer::fixed_backdrop_reads(items, s, &below);
+                            let (how, layer) = match old {
+                                Some(c) if c.read == read => ("fixed backdrop layer, same below", c.layer),
+                                old => {
+                                    self.paint_stats.backdrop_rasters += 1;
+                                    let before = old.as_ref().map(|c| &*c.layer);
+                                    (if before.is_some() { "fixed backdrop layer, effects only" } else { "fixed backdrop layer" },
+                                        Arc::new(PageLayer::fixed_backdrop(items, w, self.view.height, s, &page.fonts, &below, before)))
+                                }
+                            };
+                            (how, CachedBackdrop { key, items: items.to_vec(), at, under: layers.clone(), read, layer })
+                        }
+                    };
+                    debug_time(how, t);
                     pp.backdrop_us += bd_t.elapsed().as_micros() as u64;
-                    if !layer.is_empty() { layers.push(Arc::new(layer)); }
+                    if !cached.layer.is_empty() { layers.push(cached.layer.clone()); }
+                    self.backdrop_cache.push(cached);
                     continue;
                 }
                 if let LayerKind::StickyBackdrop(n) = kind {
@@ -3329,14 +3388,14 @@ impl Worker {
                     let own = if reusable && independent_before && !nested_sticky && old_origin == Some(old.key.4) {
                         scroll_layer_rows((&old.items, old.key.4, old.key.1), (items, origin, h), s)
                     } else { None };
-                    let (dy, mut rows) = if let Some(shift) = own {
+                    let (dy, rows) = if let Some(shift) = own {
                         shift
                     } else {
                         let (dy, regions) = layer_update.filter(|_| old.key.1 == h)?;
                         let rows = regions.iter().map(|r| (r.y.max(0.0) as u32, (r.bottom().ceil().max(0.0) as u32).min(h))).filter(|r| r.0 < r.1).collect();
                         (*dy, rows)
                     };
-                    merge_layer_rows(&mut rows);
+                    let rows = hold_group_rows(items, rows, origin, dy, (old.key.1, h), w, s)?;
                     Some(Arc::new(old.layer.shifted(w, h, dy, &rows, |canvas, a, b| {
                         PageLayer::paint_scroll_rows(items, canvas, a, b, s, &page.fonts, origin, fixed_origin);
                     })))
@@ -3505,6 +3564,7 @@ impl Worker {
             // on what this process keeps between paints.
             if self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum::<usize>() > FLATTENED_CACHE_BYTES {
                 self.layer_cache.clear();
+                self.backdrop_cache.clear();
             }
             (Some(Pixels::from_canvas(&mut canvas)), true)
         } else {
@@ -5286,6 +5346,69 @@ fn scroll_layer_matches_a_full_paint_when_the_overlap_and_display_list_change() 
     }
 }
 
+/// Rows are as wide as the layer: a 3D group beside the damage was cut by them, once per damaged
+/// strip, and sampled on another grid than in a whole paint.
+#[test]
+fn rows_of_a_layer_do_not_cut_the_3d_groups_beside_the_damage() {
+    use rabbithole_engine::gfx::{mat4, FontContext};
+    use rabbithole_engine::layout::{planes_painted, Group3d};
+    let fonts = FontContext::new();
+    let w = 400;
+    let rect = |x, y, w, h, color| DisplayItem::Rect { rect: Rect::new(x, y, w, h), color, radius: 0. };
+    // A card of 160 x `h` at (200, y), turned about its middle and seen in perspective.
+    let card = |y: f32, h: f32, color| {
+        let (cx, cy) = (280.0, y + h / 2.0);
+        let turned = mat4::mul(&mat4::perspective(Some(500.0)), &mat4::rotate(0.0, 1.0, 0.0, 0.8));
+        let matrix = mat4::mul(&mat4::translate(cx, cy, 0.0), &mat4::mul(&turned, &mat4::translate(-cx, -cy, 0.0)));
+        let stripes = (0..12).map(|i| rect(200., y + i as f32 * h / 12., 160., h / 24., Color::rgb(i * 20, 90, 160)));
+        DisplayItem::Transform3d(Box::new(Group3d { matrix, backface_hidden: false, preserve: false, blend: 0, items: std::iter::once(rect(200., y, 160., h, color)).chain(stripes).collect() }))
+    };
+    let list = |a, b| vec![rect(0., 0., 60., 900., Color::rgb(230, 230, 240)), card(20., 300., Color::WHITE), card(420., 90., Color::WHITE), card(560., 200., Color::WHITE), rect(10., 60., 40., 20., a), rect(10., 200., 40., 20., b)];
+    let (before, now) = (list(Color::WHITE, Color::WHITE), list(Color::BLACK, Color::rgb(200, 0, 0)));
+    for s in [1.0, 2.0, 2.625] {
+        let device = |v: f32| (v * s).round() as u32;
+        for (from, to, old_h, h) in [(0., 0., 640., 640.), (0., 40., 640., 640.), (80., 0., 640., 640.), (0., 0., 480., 640.), (0., 0., 640., 480.)] {
+            let (from, to, old_h, h, w) = ((0., from), (0., to), device(old_h), device(h), device(w as f32));
+            let paint = |items: &[DisplayItem], height, origin| PageLayer::scrolling(items, w, height, s, &fonts, origin, (0., 0.), LayerMotion::Scroll);
+            let pixels = |layer: PageLayer| {
+                let mut cv = Canvas::new(w, h);
+                layer.paint(&mut cv, Rect::new(0., 0., w as f32, h as f32), (0., 0.));
+                cv.data
+            };
+            let old = paint(&before, old_h, from);
+            let n = planes_painted();
+            let want = pixels(paint(&now, h, to));
+            let whole = planes_painted() - n;
+            let (dy, rows) = scroll_layer_rows((&before, from, old_h), (&now, to, h), s).unwrap();
+            let rows = hold_group_rows(&now, rows, to, dy, (old_h, h), w, s).unwrap();
+            let n = planes_painted();
+            let got = pixels(old.shifted(w, h, dy, &rows, |cv, a, b| PageLayer::paint_scroll_rows(&now, cv, a, b, s, &fonts, to, (0., 0.))));
+            let planes = planes_painted() - n;
+            assert!(planes <= whole, "scale {s}, {from:?} to {to:?}: {planes} planes for rows {rows:?}, {whole} for the whole layer");
+            let bad = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            assert_eq!(bad, 0, "scale {s}, {from:?} to {to:?}, rows {rows:?}: pixels that differ from a whole paint");
+        }
+    }
+    // Damage that meets no group paints none.
+    let (dy, rows) = scroll_layer_rows((&before, (0., 330.), 60), (&list(Color::WHITE, Color::WHITE), (0., 330.), 60), 1.).unwrap();
+    assert!(hold_group_rows(&before, rows, (0., 330.), dy, (60, 60), w, 1.).unwrap().is_empty());
+}
+
+/// The rows to paint of a layer with 3D groups: rows are as wide as the layer and may cut a group
+/// that lies beside the damage, which is painted in one piece or not at all. `None`: paint the
+/// layer whole. (`heights`: of the old layer and of the new one, which starts `dy` rows further down.)
+fn hold_group_rows(items: &[DisplayItem], mut rows: Vec<(u32, u32)>, origin: (f32, f32), dy: i64, heights: (u32, u32), w: u32, s: f32) -> Option<Vec<(u32, u32)>> {
+    merge_layer_rows(&mut rows);
+    let band = |a: f32, b: f32| Rect::new(0.0, a / s, w as f32 / s, (b - a) / s);
+    let rects: Vec<Rect> = rows.iter().map(|&(a, b)| band(a as f32, b as f32)).collect();
+    let windows = (band(-dy as f32, heights.0 as f32 - dy as f32), band(0.0, heights.1 as f32));
+    let held = rabbithole_engine::layout::hold_groups_moved(items, rects.clone(), origin, (dy != 0 || heights.0 != heights.1).then_some(windows))?;
+    if held == rects { return Some(rows); }
+    rows.extend(held.iter().map(|r| ((r.y * s).floor().max(0.0) as u32, ((r.bottom() * s).ceil().max(0.0) as u32).min(heights.1))).filter(|r| r.0 < r.1));
+    merge_layer_rows(&mut rows);
+    Some(rows)
+}
+
 fn merge_layer_rows(rows: &mut Vec<(u32, u32)>) {
     rows.sort_unstable();
     rows.dedup_by(|next, previous| {
@@ -5424,6 +5547,13 @@ fn viewport_below(cv: &Canvas, background: Color, origin: (f32, f32), scroll: (f
         layer.paint(&mut below, area, layer.position(area, at, at, scroll, s));
     }
     below
+}
+
+/// Tests and debug builds, and runs with `RH_VERIFY_BACKDROPS=1`: read what is under a backdrop
+/// layer also when nothing is said to have changed there, and compare.
+fn verify_backdrops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(any(test, debug_assertions)) || std::env::var("RH_VERIFY_BACKDROPS").is_ok_and(|v| v == "1"))
 }
 
 /// Whether a plan with backdrop layers may travel as tiles (`RH_NO_BACKDROP_TILES=1`: as a canvas).

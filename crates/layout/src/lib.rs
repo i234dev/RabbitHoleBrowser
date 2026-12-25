@@ -44,7 +44,7 @@ mod widgets;
 mod wm;
 mod filter;
 mod paint3d;
-pub use paint3d::project_rect;
+pub use paint3d::{planes_painted, project_rect};
 mod bidi;
 #[cfg(test)]
 mod tests;
@@ -59,12 +59,12 @@ mod tests_wm;
 #[cfg(test)]
 mod tests_multicol;
 
-pub use damage::{item_bounds as display_item_bounds, anim_key, AnimSpace, AnimTable, AnimUse, diagnose as display_list_damage_diag, damage as display_list_damage, items_damage, run_bounds as items_bounds, picture_damage as picture_display_list_damage, video_damage as video_display_list_damage, merge_rects as merge_damage, with_damage_window};
+pub use damage::{item_bounds as display_item_bounds, anim_key, AnimSpace, AnimTable, AnimUse, diagnose as display_list_damage_diag, damage as display_list_damage, items_damage, hold_groups_moved, run_bounds as items_bounds, picture_damage as picture_display_list_damage, video_damage as video_display_list_damage, merge_rects as merge_damage, with_damage_window};
 pub use incremental::{layout_incremental, take_cache_stats, LayoutDamage};
 pub use anchor::AnchorKey;
 pub use scroll_anchor::ScrollAnchor;
 pub use item_index::{IndexStats, ItemIndex};
-pub use display_list::{AnimatedRun, DisplayItem, DisplayList, LayerKind, LayerPlan, ScrollerSpan, StickyPatch, HitEntry, HitList, HitScope, HitScopeNode};
+pub use display_list::{AnimatedRun, DisplayItem, DisplayList, Group3d, LayerKind, LayerPlan, ScrollerSpan, StickyPatch, HitEntry, HitList, HitScope, HitScopeNode};
 pub use tree::{
     BoxKind, Flow, Formatting, Fragment, FragmentKind, InlineItem, LayoutBox, LayoutTree, LineBox, Marker, ScrollInfo,
 };

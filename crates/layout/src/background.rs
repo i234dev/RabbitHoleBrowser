@@ -321,6 +321,10 @@ pub(crate) fn paint_backgrounds(
         .map(|(fixed, local)| local && !fixed)
         .or_else(|| layers.last().map(|l| l.local && !l.fixed))
         .unwrap_or(false);
+    // `background-blend-mode`: the layers mix with each other and the
+    // color, never with what is under the box (Compositing 1 §10.3).
+    let blend = spec.and_then(|s| s.blend.as_deref());
+    let group = list.items.len();
     if !style.background_color.is_transparent() {
         match geom.scrolled().filter(|_| color_local) {
             // `local` moves the color with the scrolled contents, seen
@@ -337,11 +341,32 @@ pub(crate) fn paint_backgrounds(
         }
     }
     // Layers: the first layer is on top, so paint from the last.
-    for layer in layers.iter().rev() {
+    for (i, layer) in layers.iter().enumerate().rev() {
         if matches!(layer.image, BackgroundImage::None) {
             continue;
         }
+        let from = list.items.len();
         paint_layer(list, geom, layer, images, viewport, style, None);
+        blend_from(list, from, blend, i, geom.border);
+    }
+    if blend.is_some() {
+        isolate_from(list, group, geom.border);
+    }
+}
+
+/// Mix the items from `from` on (layer `i`) with what is below them.
+fn blend_from(list: &mut DisplayList, from: usize, modes: Option<&[u8]>, i: usize, bounds: Rect) {
+    let Some(mode) = modes.filter(|m| !m.is_empty()).map(|m| m[i % m.len()]).filter(|m| *m != 0) else { return };
+    if from < list.items.len() {
+        let items = list.items.split_off(from);
+        list.items.push(DisplayItem::Blended { bounds, mode, opacity: 1.0, items });
+    }
+}
+
+fn isolate_from(list: &mut DisplayList, from: usize, bounds: Rect) {
+    if from < list.items.len() {
+        let items = list.items.split_off(from);
+        list.items.push(DisplayItem::Isolated { bounds, items });
     }
 }
 
@@ -361,13 +386,17 @@ pub(crate) fn paint_canvas_layers(list: &mut DisplayList, geom: &BoxGeometry, st
     } else {
         &style.background_layers
     };
-    for layer in layers.iter().rev() {
+    // (Blending layers of the canvas mix with its color, painted before.)
+    let blend = style.background_spec.as_deref().and_then(|s| s.blend.as_deref());
+    for (i, layer) in layers.iter().enumerate().rev() {
         if matches!(layer.image, BackgroundImage::None) {
             continue;
         }
         let mut layer = layer.clone();
         layer.local = false;
+        let from = list.items.len();
         paint_layer(list, geom, &layer, images, viewport, style, Some(canvas));
+        blend_from(list, from, blend, i, canvas);
     }
 }
 
@@ -423,6 +452,7 @@ enum LayerImage<'a> {
 fn layer_image<'a>(image: &'a BackgroundImage, images: &HashMap<String, Arc<Image>>, style: &ComputedStyle) -> Option<LayerImage<'a>> {
     match image {
         BackgroundImage::None => None,
+        BackgroundImage::Set(set) => layer_image(&set.used, images, style),
         BackgroundImage::Url(url) => images.get(url).filter(|i| !i.broken).map(|i| LayerImage::Raster(oriented(i, style), 1.0)),
         BackgroundImage::ScaledUrl(url, res) => images.get(url).filter(|i| !i.broken && *res > 0.0).map(|i| LayerImage::Raster(oriented(i, style), *res)),
         BackgroundImage::Fallback(list) => list.iter().find_map(|i| layer_image(i, images, style)),
@@ -525,6 +555,133 @@ fn raster_premul(image: &LayerImage, w: u32, h: u32, images: &HashMap<String, Ar
             Some(acc)
         }
     }
+}
+
+/// The float area of `shape-outside: <image>` (CSS Shapes 1 §3.2): the
+/// image drawn over the content box, as one rectangle for each run of pixel
+/// rows with the same first and last pixel of alpha above `threshold` (lines
+/// only meet the outer edges of the shape).
+///
+/// `all` is the page's image map, and only its CORS entries are read: the
+/// layout shows the alpha channel to the page. `None`: no shape (not loaded,
+/// or the response did not allow this origin).
+///
+/// Rasterizing is remembered (see [`ShapeKey`]): floats are laid out again
+/// and again with nothing changed.
+pub(crate) fn shape_image_contours(image: &BackgroundImage, all: &HashMap<String, Arc<Image>>, style: &ComputedStyle, content: Rect, threshold: f32) -> Option<Vec<Vec<Point>>> {
+    let mut images = HashMap::new();
+    let mut sources = Vec::new();
+    image.for_each_url(&mut |u| {
+        if let Some(i) = all.get(&format!("{}{u}", crate::MASK_IMAGE_KEY_PREFIX)) {
+            images.insert(u.clone(), i.clone());
+            sources.push((u.clone(), Arc::downgrade(i)));
+        }
+    });
+    if image.has_url() && images.is_empty() {
+        return None;
+    }
+    let key = ShapeKey {
+        image: image.clone(),
+        sources,
+        size: [content.w.to_bits(), content.h.to_bits()],
+        threshold: threshold.to_bits(),
+        unoriented: style.image_orientation_none,
+        zoom: style.effective_zoom.to_bits(),
+    };
+    let cached = SHAPE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        // (Images the pages have dropped take their shapes with them.)
+        cache.retain(|(k, _)| k.sources.iter().all(|(_, i)| i.strong_count() > 0));
+        let at = cache.iter().position(|(k, _)| *k == key)?;
+        let entry = cache.remove(at);
+        let contours = entry.1.clone();
+        cache.push(entry);
+        Some(contours)
+    });
+    let contours = match cached {
+        Some(contours) => contours,
+        None => {
+            let contours = raster_shape(image, &images, style, (content.w, content.h), threshold)?;
+            SHAPE_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.len() >= SHAPE_CACHE_LEN {
+                    cache.remove(0);
+                }
+                cache.push((key, contours.clone()));
+            });
+            contours
+        }
+    };
+    Some(contours.iter().map(|c| c.iter().map(|p| Point::new(p.x + content.x, p.y + content.y)).collect()).collect())
+}
+
+/// Everything a shape image's contours depend on. A URL's image is told
+/// apart by its allocation, which the weak reference keeps from being
+/// reused: an entry never answers for another response.
+struct ShapeKey {
+    image: BackgroundImage,
+    sources: Vec<(String, std::sync::Weak<Image>)>,
+    size: [u32; 2],
+    threshold: u32,
+    unoriented: bool,
+    zoom: u32,
+}
+
+impl PartialEq for ShapeKey {
+    fn eq(&self, o: &ShapeKey) -> bool {
+        self.size == o.size && self.threshold == o.threshold && self.unoriented == o.unoriented && self.zoom == o.zoom
+            && self.sources.len() == o.sources.len()
+            && self.sources.iter().zip(&o.sources).all(|(a, b)| a.0 == b.0 && std::sync::Weak::ptr_eq(&a.1, &b.1))
+            && self.image == o.image
+    }
+}
+
+const SHAPE_CACHE_LEN: usize = 32;
+
+rabbithole_tls::thread_local! {
+    /// The most recently used last.
+    static SHAPE_CACHE: std::cell::RefCell<Vec<(ShapeKey, std::rc::Rc<Vec<Vec<Point>>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SHAPE_RASTERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many shape images this thread has rasterized (for tests).
+#[cfg(test)]
+fn shape_rasters() -> u64 {
+    SHAPE_RASTERS.with(std::cell::Cell::get)
+}
+
+/// The contours of `image` in a content box of `size` at the origin.
+fn raster_shape(image: &BackgroundImage, images: &HashMap<String, Arc<Image>>, style: &ComputedStyle, size: (f32, f32), threshold: f32) -> Option<std::rc::Rc<Vec<Vec<Point>>>> {
+    SHAPE_RASTERS.with(|n| n.set(n.get() + 1));
+    let resolved = layer_image(image, images, style)?;
+    let (w, h) = (size.0.round().max(0.0), size.1.round().max(0.0));
+    if w < 1.0 || h < 1.0 {
+        return Some(Default::default());
+    }
+    const MAX_PIXELS: f32 = 4_000_000.0;
+    let scale = (MAX_PIXELS / (w * h)).sqrt().min(1.0);
+    // (A gradient's lengths are not scaled with its box.)
+    if scale < 1.0 && matches!(resolved, LayerImage::Gradient(_)) {
+        return None;
+    }
+    let (pw, ph) = (((w * scale).round() as u32).max(1), ((h * scale).round() as u32).max(1));
+    let Some(pixels) = raster_premul(&resolved, pw, ph, images, style) else { return Some(Default::default()) };
+    let (sx, sy) = (size.0 / pw as f32, size.1 / ph as f32);
+    // (First and last opaque pixel, first row, end row.)
+    let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (y, row) in pixels.chunks_exact(pw as usize).enumerate() {
+        let Some(first) = row.iter().position(|p| p[3] > threshold) else { continue };
+        let last = row.iter().rposition(|p| p[3] > threshold).unwrap_or(first);
+        match runs.last_mut() {
+            Some(run) if run.0 == first && run.1 == last && run.3 == y => run.3 = y + 1,
+            _ => runs.push((first, last, y, y + 1)),
+        }
+    }
+    Some(std::rc::Rc::new(runs.into_iter().map(|(first, last, top, bottom)| {
+        let (x0, x1) = (first as f32 * sx, (last + 1) as f32 * sx);
+        let (y0, y1) = (top as f32 * sy, bottom as f32 * sy);
+        vec![Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)]
+    }).collect()))
 }
 
 /// A `cross-fade()` drawn into an image of the tile size (device pixels,
@@ -1450,5 +1607,34 @@ mod space_tiling_tests {
         assert!(tile_origins(BackgroundRepeat::Space, 0., 100., 0., 0., 0., 100.).is_empty());
         assert!(tile_origins(BackgroundRepeat::Space, 0., 100., f32::NAN, 0., 0., 100.).is_empty());
         assert!(tile_origins(BackgroundRepeat::Space, 0., 100., 10., 0., 100., 0.).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod shape_cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_shape_image_is_rasterized_once_per_response_and_size() {
+        let image = BackgroundImage::Url("https://a.test/s.png".into());
+        let key = format!("{}https://a.test/s.png", crate::MASK_IMAGE_KEY_PREFIX);
+        let response = |alpha: u8| Arc::new(Image::new(2, 2, [[0, 0, 0, alpha]; 4].concat()));
+        let style = ComputedStyle::initial();
+        let at = |all: &HashMap<String, Arc<Image>>, x: f32, w: f32, threshold: f32| shape_image_contours(&image, all, &style, Rect::new(x, 0.0, w, 2.0), threshold);
+        let start = shape_rasters();
+        let all = HashMap::from([(key.clone(), response(255))]);
+        let first = at(&all, 0.0, 2.0, 0.0).expect("a shape");
+        assert_eq!(at(&all, 0.0, 2.0, 0.0), Some(first.clone()));
+        // Moved, not resized: the same shape, elsewhere.
+        assert_eq!(at(&all, 5.0, 2.0, 0.0).expect("a shape")[0][0].x, first[0][0].x + 5.0);
+        assert_eq!(shape_rasters(), start + 1);
+        at(&all, 0.0, 4.0, 0.0);
+        at(&all, 0.0, 2.0, 0.5);
+        assert_eq!(shape_rasters(), start + 3);
+        // Refused (not in the map), or another response under the same URL.
+        assert_eq!(at(&HashMap::new(), 0.0, 2.0, 0.0), None);
+        let other = HashMap::from([(key, response(0))]);
+        assert_eq!(at(&other, 0.0, 2.0, 0.0), Some(Vec::new()));
+        assert_eq!(shape_rasters(), start + 4);
     }
 }

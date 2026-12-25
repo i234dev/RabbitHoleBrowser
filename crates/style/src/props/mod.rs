@@ -9,6 +9,7 @@ pub mod background;
 pub mod clip_path;
 pub mod content;
 pub mod corners;
+pub mod dynamic_range;
 pub mod effects;
 pub mod flex;
 pub mod gaps;

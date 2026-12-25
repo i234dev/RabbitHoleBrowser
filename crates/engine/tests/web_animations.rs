@@ -614,6 +614,9 @@ fn settle_ticks(e: &mut Engine, p: &mut Page, n: usize) {
 #[test]
 fn a_scroll_timeline_script_animation_lets_the_page_idle_and_follows_scrolling() {
     let mut e = engine();
+    // (No request for the page's icon: the page looks for its answer every
+    // 25 ms, and this test wants no frame due.)
+    e.loader.load_images = false;
     let mut p = load(
         &mut e,
         &format!(

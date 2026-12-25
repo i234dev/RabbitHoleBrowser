@@ -183,7 +183,7 @@ impl FontContext {
                 Some(static_font) => std::borrow::Cow::Owned(static_font),
                 None => sfnt,
             };
-            return self.register_sfnt(family, lo, italic, stretch, unicode_range, metric_overrides, face).into_iter().collect();
+            return self.register_sfnt(family, (lo, hi), italic, stretch, unicode_range, metric_overrides, face).into_iter().collect();
         }
         let mut out = Vec::new();
         for w in weights {
@@ -191,13 +191,13 @@ impl FontContext {
                 Some(static_font) => std::borrow::Cow::Owned(static_font),
                 None => std::borrow::Cow::Borrowed(sfnt.as_ref()),
             };
-            out.extend(self.register_sfnt(family, w, italic, stretch, unicode_range, metric_overrides, face));
+            out.extend(self.register_sfnt(family, (w, w), italic, stretch, unicode_range, metric_overrides, face));
         }
         out
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn register_sfnt(&self, family: &str, weight: u16, italic: bool, stretch: (u16, u16), unicode_range: Option<&[(u32, u32)]>, metric_overrides: crate::MetricOverrides, sfnt: std::borrow::Cow<[u8]>) -> Option<FontId> {
+    fn register_sfnt(&self, family: &str, (weight, weight_hi): (u16, u16), italic: bool, stretch: (u16, u16), unicode_range: Option<&[(u32, u32)]>, metric_overrides: crate::MetricOverrides, sfnt: std::borrow::Cow<[u8]>) -> Option<FontId> {
         // An empty or full range is no restriction.
         let unicode_range: Option<Rc<[(u32, u32)]>> = unicode_range
             .filter(|r| !r.iter().any(|&(lo, hi)| lo == 0 && hi >= 0x10FFFF))
@@ -227,6 +227,7 @@ impl FontContext {
                 if slot.generic.is_none()
                     && slot.family_lower == family_lower
                     && slot.weight == weight
+                    && slot.weight_hi == weight_hi
                     && slot.italic == italic
                     && slot.stretch == stretch
                     && slot.unicode_range == unicode_range
@@ -270,6 +271,7 @@ impl FontContext {
             family_lower,
             family,
             weight,
+            weight_hi,
             italic,
             stretch,
             generic: None,
@@ -306,6 +308,7 @@ impl FontContext {
                 family_lower: f.family.to_ascii_lowercase(),
                 family: f.family,
                 weight: f.weight,
+                weight_hi: f.weight,
                 italic: f.italic,
                 stretch: (100, 100),
                 generic: None,

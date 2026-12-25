@@ -947,6 +947,14 @@ pub(crate) fn for_each_css_image(styles: &rabbithole_style::StyledTree, mut visi
     }
 }
 
+/// The image of `shape-outside`.
+pub(crate) fn shape_image(style: &rabbithole_style::ComputedStyle) -> Option<&rabbithole_style::BackgroundImage> {
+    match style.shape_outside.as_deref() {
+        Some(rabbithole_style::ClipPath::Image(image)) => Some(image),
+        _ => None,
+    }
+}
+
 fn style_images(style: &rabbithole_style::ComputedStyle) -> impl Iterator<Item = &rabbithole_style::BackgroundImage> {
     let border = style.border_image.as_deref().map(|b| &b.source);
     let list = style.list_style_image.as_deref().filter(|_| style.display == rabbithole_style::Display::ListItem);
@@ -960,7 +968,7 @@ pub(crate) fn css_images_changed(change: &rabbithole_style::StyleChange) -> bool
     }
     let Some(old) = &change.old else { return false };
     let Some(new) = &change.new else { return true };
-    old.content != new.content || style_images(old).ne(style_images(new))
+    old.content != new.content || shape_image(old) != shape_image(new) || style_images(old).ne(style_images(new))
 }
 
 pub(crate) fn style_image_urls(style: &rabbithole_style::ComputedStyle, visit: &mut dyn FnMut(&String)) {
@@ -970,6 +978,10 @@ pub(crate) fn style_image_urls(style: &rabbithole_style::ComputedStyle, visit: &
     // (Masks are asked for, and so kept, under names of their own.)
     for layer in style.mask_layers.iter() {
         layer.image.for_each_url(&mut |u| visit(&mask_key(u)));
+    }
+    // (Layout reads a shape image's alpha: it is asked for like a mask.)
+    if let Some(image) = shape_image(style) {
+        image.for_each_url(&mut |u| visit(&mask_key(u)));
     }
     style.content.for_each_url(visit);
 }
@@ -1006,6 +1018,14 @@ fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Im
                 }
             });
         }
+    }
+    if let Some(image) = shape_image(&b.style).filter(|_| !b.rect.intersect(view).is_empty()) {
+        image.for_each_url(&mut |u| {
+            let key = mask_key(u);
+            if !have.contains_key(&key) && !out.contains(&key) {
+                out.push(key);
+            }
+        });
     }
     // `content: url()` shows an image in place of the element or pseudo-element;
     // the page load fetches only a capped number of them up front.

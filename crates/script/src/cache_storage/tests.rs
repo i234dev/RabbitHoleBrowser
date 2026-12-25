@@ -306,3 +306,127 @@ fn cache_storage_broker_accepts_the_js_cache_encoding_after_a_renderer_change() 
             Array.from(new Uint8Array(await r.arrayBuffer())).join(',')));
     "#), ["203 stored 0,255"]);
 }
+
+/// An entry of FIRST with real metadata: `(status, type, response URL, headers)`.
+fn saved(key: &str, (status, kind, url, headers): (u16, &str, &str, &str), body: &[u8]) -> CacheEntry {
+    CacheEntry {
+        meta: format!(r#"{{"request":{{"url":"{FIRST}/{key}","headers":[]}},"response":{{"status":{status},"statusText":"","headers":[{headers}],"url":"{url}","type":"{kind}","redirected":false}}}}"#),
+        ..entry(key, body)
+    }
+}
+
+const TEXT: &str = r#"["content-type","text/plain"]"#;
+const LOST: (u16, &str, &str, &str) = (200, "cors", SECOND, TEXT);
+
+fn marker(path: &Path) -> PathBuf {
+    path.with_file_name("cache.storage.bodies-checked")
+}
+
+/// A file as the earlier version leaves it: no marker beside it.
+fn spoiled(path: &Path) {
+    let store = CacheStorage::open(path).unwrap();
+    let id = store.open_cache(FIRST.into(), "saved".into()).unwrap();
+    for entry in [
+        saved("lost", LOST, b""),
+        saved("lost-too", (404, "basic", FIRST, r#"["content-length","12"]"#), b""),
+        saved("whole", LOST, b"bytes"),
+        saved("empty", (200, "basic", FIRST, r#"["content-length","0"]"#), b""),
+        saved("no-content", (204, "basic", FIRST, TEXT), b""),
+        saved("opaque", (0, "opaque", "", ""), b""),
+        saved("made-by-the-page", (200, "default", "", TEXT), b""),
+    ] { put(&store, id, FIRST, entry); }
+    drop(store);
+    fs::remove_file(marker(path)).unwrap();
+}
+
+const STAY: [&str; 5] = ["whole", "empty", "no-content", "opaque", "made-by-the-page"];
+
+fn saved_keys(store: &CacheStorage) -> Vec<String> {
+    keys(store, store.find(FIRST, "saved").unwrap().unwrap(), FIRST)
+}
+
+#[test]
+fn cache_storage_forgets_once_what_was_saved_without_its_body() {
+    let scratch = Scratch::new();
+    let path = scratch.path();
+    spoiled(&path);
+    let before = fs::read(&path).unwrap();
+
+    // Until a snapshot is saved, every start repeats the pass.
+    for _ in 0..2 {
+        assert_eq!(saved_keys(&CacheStorage::open(&path).unwrap()), STAY);
+        assert_eq!(fs::read(&path).unwrap(), before, "a start does not rewrite the file");
+        assert!(!marker(&path).exists());
+    }
+    let store = CacheStorage::open(&path).unwrap();
+    let id = store.find(FIRST, "saved").unwrap().unwrap();
+    // This one really is empty and says nothing about it.
+    put(&store, id, FIRST, saved("later", LOST, b""));
+    assert!(marker(&path).exists());
+    drop(store);
+
+    let after = fs::read(&path).unwrap();
+    let again = CacheStorage::open(&path).unwrap();
+    assert_eq!(saved_keys(&again), [&STAY[..], &["later"]].concat(), "the second start touches nothing");
+    assert_eq!(fs::read(&path).unwrap(), after);
+    // The format is the one earlier versions read.
+    assert_eq!(&after[..8], b"RHCACH01");
+}
+
+#[test]
+fn cache_storage_marks_a_new_or_sound_file_at_once() {
+    let scratch = Scratch::new();
+    let path = scratch.path();
+    drop(CacheStorage::open(&path).unwrap());
+    assert!(marker(&path).exists() && !path.exists());
+    let store = CacheStorage::open(&path).unwrap();
+    let id = store.open_cache(FIRST.into(), "saved".into()).unwrap();
+    put(&store, id, FIRST, saved("whole", LOST, b"bytes"));
+    drop(store);
+    fs::remove_file(marker(&path)).unwrap();
+    let before = fs::read(&path).unwrap();
+    drop(CacheStorage::open(&path).unwrap());
+    assert!(marker(&path).exists());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn cache_storage_starts_when_the_pass_cannot_be_saved() {
+    let scratch = Scratch::new();
+    let path = scratch.path();
+    spoiled(&path);
+    fs::create_dir(scratch.0.join("moved")).unwrap();
+    let store = CacheStorage::open(&path).unwrap();
+    let id = store.find(FIRST, "saved").unwrap().unwrap();
+    let good = scratch.0.join("moved/cache.storage");
+    fs::rename(&path, &good).unwrap();
+    fs::create_dir(&path).unwrap();
+    let (revision, _) = store.query(id, FIRST, "", false, false).unwrap();
+    assert!(store.replace(id, FIRST, revision, &[], vec![saved("late", LOST, b"x")]).is_err());
+    assert!(!marker(&path).exists(), "a failed save leaves no marker");
+    assert_eq!(saved_keys(&store), STAY);
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&good, &path).unwrap();
+    put(&store, id, FIRST, saved("late", LOST, b"x"));
+    assert!(marker(&path).exists());
+}
+
+/// The cost of the pass at a start; run by hand with `--ignored --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn cache_storage_pass_cost() {
+    let scratch = Scratch::new();
+    let path = scratch.path();
+    let store = CacheStorage::open(&path).unwrap();
+    let id = store.open_cache(FIRST.into(), "saved".into()).unwrap();
+    let (revision, _) = store.query(id, FIRST, "", false, false).unwrap();
+    let body = vec![b'x'; 900];
+    let entries = (0..12_000).map(|n| saved(&format!("k{n}"), LOST, if n % 4 == 0 { b"" } else { &body })).collect();
+    assert!(store.replace(id, FIRST, revision, &[], entries).unwrap());
+    drop(store);
+    for forget in [false, true, false, true, false, true] {
+        let start = std::time::Instant::now();
+        let (_, forgotten) = disk::read(&path, forget).unwrap();
+        println!("forget {forget}: {:?}, {forgotten} left out, {} bytes", start.elapsed(), fs::metadata(&path).unwrap().len());
+    }
+}

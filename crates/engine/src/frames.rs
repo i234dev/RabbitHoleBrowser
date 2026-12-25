@@ -935,6 +935,76 @@ pub(crate) fn frame_access_origin(page: &Page, shared: bool) -> Option<String> {
     (!shared || (!page.frame_origin_sandboxed && !is_opaque_origin(&origin))).then_some(origin)
 }
 
+/// The browsing context `name` stands for in the document `source` (HTML
+/// "find a navigable by target name"): itself, the frames below it, the rest
+/// of its tree (the nearest ancestor's subtree first), then a popup. A
+/// sandboxed document gets no further than the frames below it. Outside
+/// those, the document needs the origin of the frame or of one of the frame's
+/// ancestors.
+pub(crate) fn named_target(engine: &Engine, source: &Page, name: &str) -> Option<u64> {
+    if source.frame_name.as_deref() == Some(name) {
+        return Some(source.frame_id);
+    }
+    if let Some(id) = named_below(source, name, None, &|_| false, true) {
+        return Some(id);
+    }
+    if source.frame_sandboxed {
+        return None;
+    }
+    // (Under a parent in another process the frames above may be sandboxed
+    // without this process knowing: nothing is looked up through them.)
+    if !engine.has_remote_parent() {
+        let mut ancestors: Vec<&Page> = Vec::new();
+        let mut id = source.frame_id;
+        for _ in 0..32 {
+            let registry = engine.frames.borrow();
+            // A popup is the top of its own tree.
+            if registry.is_aux(id) { break; }
+            let Some(parent) = registry.parent(id) else { break };
+            drop(registry);
+            let Some(page) = ancestor_page(parent) else { break };
+            ancestors.push(page);
+            id = parent;
+        }
+        let origin = frame_access_origin(source, true);
+        let same = |page: &Page| origin.is_some() && frame_access_origin(page, true) == origin;
+        let mut searched = source.frame_id;
+        for (level, page) in ancestors.iter().enumerate() {
+            let allowed = ancestors[level..].iter().any(|page| same(page));
+            if allowed && page.frame_name.as_deref() == Some(name) {
+                return Some(page.frame_id);
+            }
+            if let Some(id) = named_below(page, name, Some(searched), &same, allowed) {
+                return Some(id);
+            }
+            searched = page.frame_id;
+        }
+    }
+    engine.frames.borrow().named_aux(name)
+}
+
+/// The first frame below `page` in tree order that is named `name` and may be
+/// reached: `allowed` from here up, or by the `same` origin on the way down.
+/// The subtree of frame `skip` is left out.
+fn named_below(page: &Page, name: &str, skip: Option<u64>, same: &dyn Fn(&Page) -> bool, allowed: bool) -> Option<u64> {
+    for node in page.doc.shadow_including_descendants(Document::ROOT) {
+        let Some(child) = page.frames.get(node).filter(|c| !c.popup && Some(c.id) != skip) else { continue };
+        // (A frame running detached from its owner is reached from there.)
+        let inner: Option<&Page> = match child.page.as_deref() {
+            Some(inner) => Some(inner),
+            None => detached_page(child.id).map(|inner| &*inner),
+        };
+        let allowed = allowed || inner.is_some_and(same);
+        if allowed && page.doc.attr(node, "name") == Some(name) {
+            return Some(child.id);
+        }
+        if let Some(id) = inner.and_then(|inner| named_below(inner, name, None, same, allowed)) {
+            return Some(id);
+        }
+    }
+    None
+}
+
 /// The page of frame `id` anywhere below `page`.
 pub(crate) fn find_frame_page_mut(page: &mut Page, id: u64) -> Option<&mut Page> {
     for c in page.frames.children.iter_mut() {
@@ -964,13 +1034,6 @@ fn find_box_mut(b: &mut LayoutBox, node: NodeId) -> Option<&mut LayoutBox> {
         return Some(b);
     }
     b.children.iter_mut().find_map(|c| find_box_mut(c, node))
-}
-
-fn find_box(b: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
-    if b.node == Some(node) && b.pseudo.is_none() {
-        return Some(b);
-    }
-    b.children.iter().find_map(|c| find_box(c, node))
 }
 
 impl Page {
@@ -1238,7 +1301,7 @@ impl Page {
 
     /// Content box (document coordinates) of the iframe hosting `frame`.
     pub fn frame_content_rect(&self, node: NodeId) -> Option<Rect> {
-        find_box(&self.layout.root, node).map(|b| b.content_rect)
+        self.layout.box_of(&self.doc, node).map(|b| b.content_rect)
     }
 
     /// The child frame (iframe element, child page) at viewport point
@@ -2039,7 +2102,7 @@ impl Engine {
         let origin_sandboxed = !escapes && DocumentSandbox::for_frame(page, node).opaque_origin;
         let hidden = !popup && (page.frame_hidden || rect.is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), file_origin: page.file_origin, scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), file_origin: page.file_origin, scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -2641,7 +2704,7 @@ impl Engine {
         let origin_sandboxed = !escapes && (sandbox.opaque || DocumentSandbox::for_frame(page, node).opaque_origin);
         let hidden = !popup && (page.frame_hidden || page.frame_content_rect(node).is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, takes_creator_origin, origin_sandboxed), file_origin: takes_creator_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, ancestor_origins, inherited_policy: if takes_creator_origin { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, takes_creator_origin, origin_sandboxed), file_origin: takes_creator_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, ancestor_origins, inherited_policy: if takes_creator_origin { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
@@ -3336,6 +3399,8 @@ pub(crate) struct FrameContext {
     pub origin: Option<String>,
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
+    /// [`DocumentSandbox::sandboxed`] of the container.
+    pub sandboxed: bool,
     pub origin_sandboxed: bool,
     /// The inherited origin is a `file:` document's.
     pub file_origin: bool,
@@ -3406,6 +3471,9 @@ fn frame_forms_disabled(page: &Page, node: NodeId) -> bool {
 /// What sandboxing takes from a document. `Default` takes nothing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DocumentSandbox {
+    /// An iframe `sandbox` attribute or a CSP `sandbox` directive applies,
+    /// whatever it allows.
+    pub sandboxed: bool,
     pub opaque_origin: bool,
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
@@ -3416,16 +3484,20 @@ pub(crate) struct DocumentSandbox {
 /// The restrictions of a sandboxed document given the `allow-*` `tokens`
 /// (of an iframe's `sandbox` attribute or a CSP `sandbox` directive).
 pub(crate) fn parse_sandbox(tokens: &str) -> DocumentSandbox {
-    use rabbithole_script::{SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION};
+    use rabbithole_script::{SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION, SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED};
     let lacks = |permission: &str| !tokens.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(permission));
     let mut flags = 0;
     if lacks("allow-popups-to-escape-sandbox") { flags |= SANDBOX_KEEP_IN_POPUPS; }
     if lacks("allow-popups") { flags |= SANDBOX_NO_POPUPS; }
     if lacks("allow-modals") { flags |= SANDBOX_NO_MODALS; }
     if lacks("allow-downloads") { flags |= SANDBOX_NO_DOWNLOADS; }
-    // The by-user-activation variant is accepted as allowing navigation.
-    if lacks("allow-top-navigation") && lacks("allow-top-navigation-by-user-activation") { flags |= SANDBOX_NO_TOP_NAVIGATION; }
-    DocumentSandbox { opaque_origin: lacks("allow-same-origin"), scripts_disabled: lacks("allow-scripts"), forms_disabled: lacks("allow-forms"), flags }
+    // `allow-top-navigation` lifts both restrictions, its by-user-activation
+    // variant only the one on an activated document.
+    if lacks("allow-top-navigation") {
+        flags |= SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED;
+        if lacks("allow-top-navigation-by-user-activation") { flags |= SANDBOX_NO_TOP_NAVIGATION; }
+    }
+    DocumentSandbox { sandboxed: true, opaque_origin: lacks("allow-same-origin"), scripts_disabled: lacks("allow-scripts"), forms_disabled: lacks("allow-forms"), flags }
 }
 
 /// Whether a response from `url` gives its own document an opaque origin,
@@ -3450,6 +3522,7 @@ impl DocumentSandbox {
     /// those of the page and those of an iframe's `sandbox` attribute.
     pub(crate) fn for_frame(page: &Page, node: NodeId) -> DocumentSandbox {
         let own = DocumentSandbox {
+            sandboxed: page.frame_sandboxed,
             opaque_origin: page.frame_origin_sandboxed,
             scripts_disabled: page.frame_scripts_disabled,
             forms_disabled: page.frame_forms_disabled,
@@ -3464,6 +3537,7 @@ impl DocumentSandbox {
     /// Both sets of restrictions.
     pub(crate) fn restrict(self, other: DocumentSandbox) -> DocumentSandbox {
         DocumentSandbox {
+            sandboxed: self.sandboxed || other.sandboxed,
             opaque_origin: self.opaque_origin || other.opaque_origin,
             scripts_disabled: self.scripts_disabled || other.scripts_disabled,
             forms_disabled: self.forms_disabled || other.forms_disabled,

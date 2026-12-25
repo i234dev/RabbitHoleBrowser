@@ -569,6 +569,33 @@ pub(crate) fn group_bounds(g: &Group3d, surface: &Matrix, dx: f32, dy: f32) -> O
     Some(out.unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0)))
 }
 
+/// Like [`group_bounds`], but `None` when a corner of a plane lies at or
+/// behind the viewer: its projection has no useful bounds.
+pub(crate) fn front_bounds(g: &Group3d, surface: &Matrix) -> Option<Rect> {
+    let mut planes = Vec::new();
+    collect(g, &mat4::IDENTITY4, &[], &mut planes);
+    let c = mat4::from_2d(surface);
+    let behind = planes.iter().any(|p| {
+        let d = mat4::mul(&c, &p.m);
+        extent(p.items.iter().copied()).is_some_and(|e| {
+            // (With the margin `group_bounds` adds.)
+            let e = Rect::new(e.x - 1.0, e.y - 1.0, e.w + 2.0, e.h + 2.0);
+            rect_poly(e).iter().any(|&(x, y)| {
+                let w = mat4::map_homogeneous(&d, x, y)[3];
+                !w.is_finite() || w <= MIN_W
+            })
+        })
+    });
+    if behind { None } else { group_bounds(g, surface, 0.0, 0.0) }
+}
+
+rabbithole_tls::thread_local!(static PLANES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+/// Planes of 3D groups painted on this thread so far (diagnostics and tests).
+pub fn planes_painted() -> u64 {
+    PLANES.with(|n| n.get())
+}
+
 /// Paint a 3D group onto the canvas.
 pub(crate) fn paint_group(g: &Group3d, canvas: &mut Canvas, fonts: &dyn TextRaster, st: &State, device_view: Rect) {
     let region = canvas.clip().intersect(&device_view).intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32));
@@ -600,6 +627,7 @@ pub(crate) fn paint_group(g: &Group3d, canvas: &mut Canvas, fonts: &dyn TextRast
             continue;
         }
         if let Some(tex) = render_plane(&p.items, &d, &ds, canvas.origin, region, fonts, st, Some(&*canvas)) {
+            PLANES.with(|n| n.set(n.get() + 1));
             comp.draw(&tex, &d);
         }
     }

@@ -281,6 +281,9 @@ fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
         }
         // (An entry without a name still counts: the lists of the other
         // longhands and the serialization keep it.)
+        if a.name.is_empty() {
+            a.name = "none".into();
+        }
         out.push(a);
     }
     out
@@ -299,13 +302,24 @@ fn each_transition<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn
             0 => Transition { allow_discrete: false, property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into() },
             _ => style.transitions[i % old].clone(),
         };
-        entry.property = "all".into();
+        if i > 0 {
+            // (`transition-property` sets how many there are.)
+            entry.property.clear();
+        }
         style.transitions.push(entry);
     }
     let n = style.transitions.len();
     for i in 0..n {
         f(&mut style.transitions[i], vals[i % vals.len()].clone());
     }
+}
+
+/// `transition-property` sets the number of transitions: what the other lists
+/// have beyond it is kept, for their computed values, without a property.
+fn set_transition_properties(style: &mut ComputedStyle, names: Vec<String>) {
+    let count = names.len();
+    each_transition(style, names, |t, p| t.property = p);
+    style.transitions.iter_mut().skip(count).for_each(|t| t.property.clear());
 }
 
 fn each_animation<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn(&mut Animation, T)) {
@@ -357,10 +371,14 @@ pub(crate) fn apply_animation_names(name: &str, comps: &[&[Token]], style: &mut 
         if comps.len() == 1 && values::is_ident(comps[0], "none") {
             style.animations.clear();
         } else {
+            // (The names set the number of animations, as `transition-property`
+            // does that of transitions.)
+            let count = names.len();
             each_animation(style, names, |animation, name| {
                 animation.name = name;
                 animation.name_scope = scope;
             });
+            style.animations.iter_mut().skip(count).for_each(|animation| animation.name.clear());
         }
     }
 }
@@ -724,7 +742,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 if v.len() > 1 && v.iter().any(|n| n == "none") {
                     // (`none` cannot be listed with other properties.)
                 } else {
-                    each_transition(style, v, |t, p| t.property = p);
+                    set_transition_properties(style, v);
                 }
             }
         }
@@ -773,8 +791,11 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             let v = single_list(comps, |c| {
                 if values::is_ident(c, "infinite") {
                     Some(None)
+                } else if values::negative_literal(c) {
+                    None
                 } else {
-                    values::number(c).map(Some)
+                    // (A calculation is clamped to the range instead.)
+                    values::number(c).map(|n| Some(n.max(0.0)))
                 }
             });
             if let Some(v) = v {
@@ -839,6 +860,16 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             _ => {}
         },
         "object-fit" => {
+            if let [a, b] = comps {
+                let pair = [values::ident(a), values::ident(b)];
+                let has = |k: &str| pair.iter().any(|w| w.as_deref() == Some(k));
+                if has("scale-down") && has("contain") {
+                    style.object_fit = ObjectFit::ScaleDown;
+                } else if has("scale-down") && has("cover") {
+                    style.object_fit = ObjectFit::CoverScaleDown;
+                }
+                return true;
+            }
             if let Some(kw) = values::ident(c0) {
                 style.object_fit = match kw.as_str() {
                     "fill" => ObjectFit::Fill,
@@ -852,7 +883,17 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "image-rendering" => {
             if let Some(kw) = values::ident(c0) {
-                style.image_rendering_pixelated = matches!(kw.as_str(), "pixelated" | "crisp-edges" | "-webkit-optimize-contrast" | "optimizespeed" | "-moz-crisp-edges");
+                // (The legacy keywords compute to what they stand for.)
+                let index = match kw.as_str() {
+                    "auto" => 0,
+                    "smooth" | "optimizequality" => 1,
+                    "high-quality" => 2,
+                    "pixelated" => 3,
+                    "crisp-edges" | "-webkit-optimize-contrast" | "optimizespeed" | "-moz-crisp-edges" => 4,
+                    _ => return true,
+                };
+                style.image_rendering = index;
+                style.image_rendering_pixelated = index >= 3;
             }
         }
         "object-position" => {

@@ -45,6 +45,8 @@ use super::{App, GuiOptions};
 use crate::profile::PrivateProfile;
 
 const FRAME: Duration = Duration::from_millis(16);
+/// The answer to an `eval` whose page was replaced or closed before it ran.
+const PAGE_GONE: &str = "the page went away before it answered";
 /// Time a click, key or navigation gets to start a load before `wait-load`.
 const SETTLE: Duration = Duration::from_millis(600);
 /// The longest wait for the start page.
@@ -469,7 +471,14 @@ impl Session {
                 let (js, expected) = arg.rsplit_once(char::is_whitespace).ok_or_else(|| format!("{cmd} needs JS and the expected text"))?;
                 let deadline = Instant::now() + Duration::from_secs(20);
                 loop {
-                    let got = self.eval(js.trim())?;
+                    let got = match self.eval(js.trim()) {
+                        // The next page may be the one waited for.
+                        Err(e) if e == PAGE_GONE && cmd == "wait-eval" && Instant::now() < deadline => {
+                            self.pump(FRAME);
+                            continue;
+                        }
+                        got => got?,
+                    };
                     let plain = got.trim().trim_matches('"').trim_matches('\'');
                     if got.trim() == expected || plain == expected {
                         return Ok(got);
@@ -569,13 +578,17 @@ impl Session {
     pub(crate) fn eval(&mut self, js: &str) -> Result<String, String> {
         let Some(tab) = self.app.tab() else { return Err("no tab".into()) };
         let Some(content) = tab.content.as_ref() else { return Err("tab has no content".into()) };
-        self.pending_eval = Some((tab.id, content.epoch));
+        let asked = (tab.id, content.epoch);
+        self.pending_eval = Some(asked);
         self.eval_result = None;
         self.app.send_active(ToContent::Eval(js.to_string()));
-        let got = self.pump_until(Duration::from_secs(20), |s| s.eval_result.is_some());
+        // A page that closed or went on to another process does not answer.
+        let gone = |s: &Session| !s.app.tabs.iter().any(|t| t.content.as_ref().is_some_and(|c| (t.id, c.epoch) == asked));
+        let got = self.pump_until(Duration::from_secs(20), |s| s.eval_result.is_some() || gone(&*s));
         self.pending_eval = None;
         match (got, self.eval_result.take()) {
             (true, Some(r)) => Ok(r.trim().to_string()),
+            (true, None) => Err(PAGE_GONE.into()),
             _ => Err("no result within 20 s".into()),
         }
     }
@@ -1307,6 +1320,34 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert!(s.app.change_setting("theme", "light"));
         assert_eq!(s.run_script(&format!("wait 2\n{shown} true")), 0);
         let _ = std::fs::remove_dir_all(&dir);
+        s.finish();
+    }
+
+    /// A page that went on to another process while it was busy does not
+    /// answer any more: said at once, and a script waits for the next page.
+    #[test]
+    fn an_eval_does_not_wait_for_a_page_that_has_gone() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false).unwrap();
+        for wait in [false, true] {
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\nexpect-eval document.title A")), 0);
+            s.eval("setTimeout(() => { const end = Date.now() + 9000; while (Date.now() < end); }); 1").unwrap();
+            s.pump(Duration::from_millis(200));
+            // Its link to the other site is followed once it has been asked.
+            let (id, epoch) = s.app.tab().map(|t| (t.id, t.content.as_ref().unwrap().epoch)).unwrap();
+            let client = rabbithole_engine::net::Initiator::of(&rabbithole_engine::net::Url::parse(&format!("http://127.0.0.1:{p}/a")).unwrap());
+            let request = rabbithole_engine::net::Request::get(rabbithole_engine::net::Url::parse(&format!("http://localhost:{p}/b")).unwrap()).from_client(client);
+            (s.app.sink)(id, epoch, FromContent::Navigate { request, push_history: true });
+            let start = Instant::now();
+            if wait {
+                assert_eq!(s.run_script("wait-eval document.title B"), 0);
+            } else {
+                assert_eq!(s.eval("document.title"), Err(PAGE_GONE.to_string()));
+            }
+            assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+        }
         s.finish();
     }
 

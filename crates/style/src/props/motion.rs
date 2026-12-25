@@ -273,7 +273,7 @@ fn path(parts: &[&[Token]], ctx: &LengthContext) -> Option<Option<ClipPath>> {
     }
     let path = clip_path::parse_shape_value(parts, ctx, ShapeBox::Border)?;
     match &path {
-        Some(ClipPath::Url(_) | ClipPath::Box(ShapeBox::Margin | ShapeBox::HalfBorder) |
+        Some(ClipPath::Url(_) | ClipPath::Image(_) | ClipPath::Box(ShapeBox::Margin | ShapeBox::HalfBorder) |
             ClipPath::Shape(_, ShapeBox::Margin | ShapeBox::HalfBorder)) => None,
         _ => Some(path),
     }

@@ -73,8 +73,11 @@
       g.Event.prototype.stopImmediatePropagation.call(this);
       const response = Promise.resolve(value).then(r => {
         if (N.fetchBodyUnusable(r)) throw new TypeError('Response body is already used or locked');
-        N.swFetchResponse(event.fetchId, r);
-        state.resolve();
+        // The page gets a stream of the worker's own once it has ended.
+        const signal = fetchSignals.get(event.fetchId)?.signal;
+        const own = N.handOverFetchBody(r, N.bodyLimit('response'), () => new TypeError('Response body is too large'), signal);
+        const reply = body => { N.swFetchResponse(event.fetchId, r, body?.bytes); state.resolve(); };
+        return own ? own.then(reply) : reply();
       }, e => { throw e; }).catch(error => {
         N.swFetchFailed(event.fetchId);
         state.reject(new DOMException('Service worker response failed.', 'NetworkError'));

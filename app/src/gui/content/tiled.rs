@@ -1155,6 +1155,7 @@ mod tests {
     /// The page has not changed for the whole quiet period, without waiting for it.
     fn pass_quiet(store: &mut TiledBase) {
         store.last_change = Instant::now() - store.quiet;
+        store.hot.clear();
     }
 
     /// A page whose list changes at every paint, each time after a quiet period: `small` damage is a 64 px square that moves, else the
