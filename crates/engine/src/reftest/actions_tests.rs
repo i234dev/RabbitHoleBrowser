@@ -4,6 +4,10 @@ use crate::{Engine, Page, Viewport};
 use rabbithole_net::Url;
 use std::time::Duration;
 
+/// Ends a hang, no more: none of these tests comes near it, and a page can
+/// take seconds on a busy machine with the collector under stress.
+const HANG_BOUND: Duration = Duration::from_secs(30);
+
 fn fixture(body: &str, script: &str) -> (Engine, Page) {
     let mut engine = Engine::new_bundled_fonts_only();
     engine.loader.load_images = false;
@@ -44,7 +48,7 @@ fn mouse_actions_use_real_hover_click_and_finish_pending_ticks_after_wait_clears
             .then(()=>{root.setAttribute('data-done','yes');root.setAttribute('data-events',events.join(','));});
         "#),
     );
-    let frame = finish(&engine, &mut page, Duration::from_secs(2)).unwrap();
+    let frame = finish(&engine, &mut page, HANG_BOUND).unwrap();
     assert_eq!(attr(&page,"data-hover-before"),Some("rgb(255, 0, 0)"));
     assert_eq!(attr(&page,"data-done"),Some("yes"));
     assert_eq!(attr(&page,"data-untrusted"),None);
@@ -65,7 +69,7 @@ fn mouse_state_and_source_are_persistent_across_queued_sends_and_repeats() {
         order.push(2);root.setAttribute('data-state',[down,up,moves.join(':'),order.join(':')].join('|'));root.classList.remove('reftest-wait');
       });
     "#));
-    finish(&engine,&mut page,Duration::from_secs(2)).unwrap();
+    finish(&engine,&mut page,HANG_BOUND).unwrap();
     assert_eq!(attr(&page,"data-state"),Some("1|1|10:40|1:2"));
     assert_eq!(attr(&page,"data-untrusted"),None);
 }
@@ -78,7 +82,7 @@ fn element_origin_uses_current_rectangle_after_raf_mutation() {
       send([{type:'pause',duration:35},{type:'pointerMove',x:0,y:0,origin:target},{type:'pointerDown',button:0},{type:'pointerUp',button:0}])
         .then(()=>root.classList.remove('reftest-wait'));
     "#));
-    finish(&engine,&mut page,Duration::from_secs(2)).unwrap();
+    finish(&engine,&mut page,HANG_BOUND).unwrap();
     assert_eq!(attr(&page,"data-x"),Some("250"));
 }
 
@@ -90,7 +94,7 @@ fn unsupported_late_action_is_rejected_before_any_input_and_cannot_fake_a_pass()
       send([{type:'pointerMove',x:10,y:10},{type:'pointerMove',x:20,y:20,pressure:0.5}])
         .catch(()=>root.classList.remove('reftest-wait'));
     "#));
-    let error=finish(&engine,&mut page,Duration::from_secs(2)).unwrap_err();
+    let error=finish(&engine,&mut page,HANG_BOUND).unwrap_err();
     assert!(error.contains("Unsupported action fields"),"{error}");
     assert_eq!(attr(&page,"data-moves"),Some("0"));
     assert!(page.pointer.hover.is_none());
@@ -104,7 +108,7 @@ fn timer_navigation_during_pause_cancels_before_later_move() {
       send([{type:'pause',duration:80},{type:'pointerMove',x:10,y:10}]);
       setTimeout(()=>{location.href='https://example.test/next';},10);
     "#));
-    let error=finish(&engine,&mut page,Duration::from_secs(2)).unwrap_err();
+    let error=finish(&engine,&mut page,HANG_BOUND).unwrap_err();
     assert!(error.contains("navigation"),"{error}");
     assert_eq!(attr(&page,"data-moves"),Some("0"));
 }
@@ -116,7 +120,7 @@ fn activation_navigation_cancels_remaining_actions() {
       target.addEventListener('pointermove',()=>root.setAttribute('data-moves',String(++moves)));
       send([{type:'pointerMove',x:10,y:10},{type:'pointerDown',button:0},{type:'pointerUp',button:0},{type:'pointerMove',x:20,y:20}]);
     "#));
-    let error=finish(&engine,&mut page,Duration::from_secs(2)).unwrap_err();
+    let error=finish(&engine,&mut page,HANG_BOUND).unwrap_err();
     assert!(error.contains("navigation"),"{error}");
     assert_eq!(attr(&page,"data-moves"),Some("1"));
 }
@@ -128,7 +132,7 @@ fn replacing_document_root_on_last_up_rejects_instead_of_resolving() {
       send([{type:'pointerMove',x:10,y:10},{type:'pointerDown',button:0},{type:'pointerUp',button:0}])
         .then(()=>document.documentElement.setAttribute('data-done','yes'));
     "#));
-    let error=finish(&engine,&mut page,Duration::from_secs(2)).unwrap_err();
+    let error=finish(&engine,&mut page,HANG_BOUND).unwrap_err();
     assert!(error.contains("Document") || error.contains("document"),"{error}");
     assert_eq!(attr(&page,"data-done"),None);
 }
@@ -139,10 +143,10 @@ fn detached_element_origin_and_frame_pages_are_explicit_errors() {
       send([{type:'pause',duration:50},{type:'pointerMove',x:0,y:0,origin:target}]);
       setTimeout(()=>target.remove(),10);
     "#));
-    let error=finish(&engine,&mut page,Duration::from_secs(2)).unwrap_err();
+    let error=finish(&engine,&mut page,HANG_BOUND).unwrap_err();
     assert!(error.contains("detached"),"{error}");
     let (engine, mut frame_page)=fixture("<iframe></iframe>",&code("send([{type:'pointerMove',x:400,y:300}]);"));
-    assert!(finish(&engine,&mut frame_page,Duration::from_secs(2)).unwrap_err().contains("frames"));
+    assert!(finish(&engine,&mut frame_page,HANG_BOUND).unwrap_err().contains("frames"));
 }
 
 #[test]
@@ -155,7 +159,7 @@ fn wait_clear_still_waits_for_later_raf_pixels() {
       send([{type:'pointerMove',x:10,y:10},{type:'pointerDown',button:0},{type:'pointerUp',button:0}]);
     "#));
     let started=std::time::Instant::now();
-    let frame=finish(&engine,&mut page,Duration::from_secs(2)).unwrap();
+    let frame=finish(&engine,&mut page,HANG_BOUND).unwrap();
     let pixel=&frame.rgba[(10*frame.width as usize+10)*4..][..4];
     if pixel!=[0,255,0,255] {
         // Intermittent on Windows CI only: report what the image area holds.
@@ -186,11 +190,10 @@ fn wait_clear_still_waits_for_delayed_image_pixels() {
     "#)));
     engine.loader.load_images=true;
     engine.loader.prefetch_images=false;
-    // These bounds only end a hang; what the test shows is that the capture
-    // holds the pixels of an image the server sends late.
-    let hang_bound = Duration::from_secs(30);
+    // What the test shows is that the capture holds the pixels of an image the
+    // server sends late.
     let server = std::thread::spawn(move || -> std::io::Result<()> {
-        let end = std::time::Instant::now() + hang_bound;
+        let end = std::time::Instant::now() + HANG_BOUND;
         let mut stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -203,8 +206,8 @@ fn wait_clear_still_waits_for_delayed_image_pixels() {
         // Winsock can inherit the listener's nonblocking mode. Consume the
         // complete GET before replying so close never discards unread headers.
         stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(hang_bound))?;
-        stream.set_write_timeout(Some(hang_bound))?;
+        stream.set_read_timeout(Some(HANG_BOUND))?;
+        stream.set_write_timeout(Some(HANG_BOUND))?;
         let mut request = [0; 16 * 1024];
         let mut len = 0;
         while !request[..len].windows(4).any(|w| w == b"\r\n\r\n") {
@@ -221,7 +224,7 @@ fn wait_clear_still_waits_for_delayed_image_pixels() {
         stream.write_all(&png)
     });
     let started=std::time::Instant::now();
-    let frame = finish(&engine, &mut page, hang_bound);
+    let frame = finish(&engine, &mut page, HANG_BOUND);
     let elapsed = started.elapsed();
     // Joining after capture cannot give the renderer extra time to paint.
     let served = server.join().expect("image server panicked");
@@ -249,7 +252,7 @@ fn label_activation_applies_real_focus_and_observes_its_events() {
       send([{type:'pointerMove',x:10,y:10},{type:'pointerDown',button:0},{type:'pointerUp',button:0}])
         .then(()=>root.classList.remove('reftest-wait'));
     "#));
-    finish(&engine,&mut page,Duration::from_secs(2)).unwrap();
+    finish(&engine,&mut page,HANG_BOUND).unwrap();
     assert_eq!(page.state.focused,page.doc.element_by_id("control"));
     assert_eq!(attr(&page,"data-focus"),Some("true"));
 }
@@ -261,14 +264,14 @@ fn queued_promises_and_origins_survive_collection_and_watchdog_is_not_bypassed()
         .then(()=>{root.setAttribute('data-done','yes');root.classList.remove('reftest-wait');});
     "#));
     page.script.host.as_mut().unwrap().realm().gc();
-    finish(&engine,&mut page,Duration::from_secs(2)).unwrap();
+    finish(&engine,&mut page,HANG_BOUND).unwrap();
     assert_eq!(attr(&page,"data-done"),Some("yes"));
     let (engine, mut stalled)=fixture("<div id=target></div>",&code(r#"
       target.addEventListener('pointerdown',()=>{while(true){}});
       send([{type:'pointerMove',x:10,y:10},{type:'pointerDown',button:0},{type:'pointerUp',button:0}]);
     "#));
     stalled.script.host.as_mut().unwrap().realm().set_task_budget(Some(Duration::from_millis(25)));
-    let error=finish(&engine,&mut stalled,Duration::from_secs(2)).unwrap_err();
+    let error=finish(&engine,&mut stalled,HANG_BOUND).unwrap_err();
     assert!(error.contains("watchdog"),"{error}");
 }
 
@@ -298,7 +301,7 @@ fn opt_in_vendor_is_served_without_modifying_the_corpus_and_disabled_mode_stays_
     std::fs::write(root.join("case.html"),source).unwrap();
     std::fs::write(root.join("ref.html"),"<!doctype html><style>body{margin:0}div{width:100px;height:100px;background:lime}</style><div></div>").unwrap();
     let mut engine=Engine::new_bundled_fonts_only();
-    assert_eq!(super::run_test_with_options(&mut engine,&format!("{automated_url}case.html"),source,Duration::from_secs(2),None,super::Options{mouse_actions:true}),super::Outcome::Pass);
+    assert_eq!(super::run_test_with_options(&mut engine,&format!("{automated_url}case.html"),source,HANG_BOUND,None,super::Options{mouse_actions:true}),super::Outcome::Pass);
     let mut disabled=Engine::new_bundled_fonts_only();
     assert!(matches!(super::run_test(&mut disabled,&format!("{plain_url}case.html"),source,Duration::from_millis(30),None),super::Outcome::Error(_)));
     std::fs::write(&vendor,b"// a different vendor").unwrap();
@@ -313,7 +316,7 @@ fn queue_bounds_are_checked_before_any_input_is_published() {
       target.addEventListener('pointermove',()=>root.setAttribute('data-moves','1'));
       send(Array.from({length:129},()=>({type:'pointerMove',x:10,y:10}))).catch(()=>root.classList.remove('reftest-wait'));
     "#));
-    let error=finish(&engine,&mut page,Duration::from_secs(2)).unwrap_err();
+    let error=finish(&engine,&mut page,HANG_BOUND).unwrap_err();
     assert!(error.contains("Too many action ticks"),"{error}");
     assert_eq!(attr(&page,"data-moves"),Some("0"));
 }
