@@ -12,6 +12,7 @@ use rabbithole_engine::dom::{ControlDirection, ControlSelection, Document, NodeI
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::tree::clamp_scroll;
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, LayoutBox};
+use rabbithole_engine::net::csp::RefusedForm;
 use rabbithole_engine::net::Initiator;
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::script::EventInit;
@@ -1623,6 +1624,8 @@ impl Worker {
                     self.after_script_activity();
                 }
             }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::FormRefused(form) => self.form_refused(&form),
             ToContent::ShortcutLinks => {
                 if let Some(page) = self.page.as_ref() {
                     let links = crate::gui::shortcut::scan_page(page);
@@ -1986,6 +1989,13 @@ impl Worker {
                 // this content).
                 self.navigation_client = None;
                 self.pending = None;
+            }
+            LoadResult::Loaded(Err(e)) if self.config.embedding.is_none() && RefusedForm::parse(&e).is_some() => {
+                self.navigation_client = None;
+                self.pending = None;
+                self.send(FromContent::NoDocument);
+                self.send(FromContent::Loading(self.load_phase));
+                if let Some(form) = RefusedForm::parse(&e) { self.form_refused(&form); }
             }
             LoadResult::Loaded(Err(e)) => {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -4534,6 +4544,10 @@ impl Worker {
         }
         self.publish_edit_selection();
         self.dirty = true;
+    }
+
+    fn form_refused(&mut self, form: &RefusedForm) {
+        let _ = self.page_op(|engine, page| ((), engine.report_refused_form(page, form)));
     }
 
     /// Submit the form containing `control`.

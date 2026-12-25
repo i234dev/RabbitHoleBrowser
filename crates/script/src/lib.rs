@@ -1958,6 +1958,11 @@ impl ScriptHost {
         self.enter(env, |realm| crate::csp::blocks(realm, effective, url, None, Some(n)))
     }
 
+    /// Report a form's navigation that a redirect ended.
+    pub fn csp_report_refused_form(&mut self, env: &mut dyn HostEnv, refused: &rabbithole_net::csp::RefusedForm) {
+        self.enter(env, |realm| crate::csp::report_refused_form(realm, refused));
+    }
+
     /// Report the Content Security Policy violations of a stylesheet:
     /// `<link>` element `node` for `url`, or inline content `source` (a
     /// `<style>` element's text for `style-src-elem`, a `style` attribute

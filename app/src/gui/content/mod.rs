@@ -177,6 +177,9 @@ pub struct KeyInput {
 pub enum ToContent {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteLoaded { id: u64, navigation: u64, document: u64 },
+    /// A redirect ended the navigation of a form of this page: report it.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    FormRefused(rabbithole_engine::net::csp::RefusedForm),
     /// The browser's answer to which policy features this embedded document
     /// got from the frames above; sent before its response.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]

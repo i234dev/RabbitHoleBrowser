@@ -152,6 +152,7 @@ impl DocumentState {
             request.cache = source.cache;
         }
         request.referrer_policy = source.referrer_policy;
+        request.form_action = source.form_action.clone();
         // Only a browser page in a process without web sites acts for the user.
         let own = self.committed.as_ref().map_or_else(Initiator::default, |url| {
             if Initiator::is_browser_page(url) && scope.primary_url().is_none() { Initiator::Browser } else { self.client_of(url) }

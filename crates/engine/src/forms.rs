@@ -226,6 +226,23 @@ pub(crate) fn submit_request_with_entries(
     files: &dyn Fn(NodeId) -> Vec<ChosenFile>,
     entries: Option<&[(String, rabbithole_script::FormSubmissionValue)]>,
 ) -> Option<Request> {
+    let mut request = unchecked_request(page, form, submitter, files, entries)?;
+    let policies = crate::page_csp(page);
+    if rabbithole_net::csp::check_url(&policies, "form-action", &request.url, false).iter().any(|v| !v.report_only) {
+        return None;
+    }
+    request.form_action = rabbithole_net::csp::FormAction::new(&policies, page.frame_id, &request.url);
+    Some(request)
+}
+
+/// The submission's request, before `form-action` has its say.
+pub(crate) fn unchecked_request(
+    page: &Page,
+    form: NodeId,
+    submitter: Option<NodeId>,
+    files: &dyn Fn(NodeId) -> Vec<ChosenFile>,
+    entries: Option<&[(String, rabbithole_script::FormSubmissionValue)]>,
+) -> Option<Request> {
     use rabbithole_net::fetch::form_line_endings;
     use rabbithole_script::FormSubmissionValue;
     if page.frame_forms_disabled { return None; }

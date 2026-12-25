@@ -34,6 +34,7 @@ use rabbithole_engine::net::{Initiator,
     Request, RequestHeaderValue, RequestMode, Url,
 };
 use rabbithole_engine::net::{FetchError, Response, ResponseType};
+use rabbithole_engine::net::csp::{FormAction, RefusedForm};
 use rabbithole_engine::net::CookieContext;
 use rabbithole_engine::script::{WindowInfo, WindowMessage, WindowOpenRequest};
 use rabbithole_engine::style::{Edges, FilterOp, Length};
@@ -267,6 +268,7 @@ impl Encode for Request {
         self.cache.encode(w);
         self.priority.encode(w);
         self.user_activation.encode(w);
+        self.form_action.as_ref().map(FormAction::parts).encode(w);
         self.script_encoding.is_some().encode(w);
         if let Some(name) = self.script_encoding {
             w.byte_vec(name.as_bytes());
@@ -291,6 +293,7 @@ impl Decode for Request {
         req.cache = CacheMode::decode(r)?;
         req.priority = Option::<Priority>::decode(r)?;
         req.user_activation = bool::decode(r)?;
+        req.form_action = Option::<(Vec<(String, Url, bool)>, u64, Url)>::decode(r)?.and_then(FormAction::from_parts);
         // `beacon` and `render_blocking` label Resource Timing only; neither
         // crosses the process boundary.
         if bool::decode(r)? {
@@ -1428,6 +1431,8 @@ impl Encode for ToContent {
             ToContent::TraverseSameDocument(url) => { w.tag(4); url.encode(w); }
             ToContent::Stop => w.tag(5),
             ToContent::ForgetStorage => w.tag(49),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::FormRefused(form) => { w.tag(50); (form.source, form.by.clone(), form.url.clone()).encode(w); }
             ToContent::ExitFullscreen => w.tag(39),
             ToContent::TrimMemory => w.tag(6),
             ToContent::Settle => w.tag(7),
@@ -1546,6 +1551,11 @@ impl Decode for ToContent {
             4 => ToContent::TraverseSameDocument(Url::decode(r)?),
             5 => ToContent::Stop,
             49 => ToContent::ForgetStorage,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            50 => {
+                let (source, by, url) = Decode::decode(r)?;
+                ToContent::FormRefused(RefusedForm { source, by, url })
+            }
             6 => ToContent::TrimMemory,
             7 => ToContent::Settle,
             8 => ToContent::MemReport(known(&MEM_LABELS, &String::decode(r)?)),
@@ -1847,13 +1857,14 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteFullscreen { .. } => 48,
             T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44,
             T::Compositor(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 45 } else { 42 },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::FormRefused(_) => 50,
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestTouchCompat => 253,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
             #[cfg(test)] T::TestIdle { .. } => 252,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 50 } else { 44 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 51 } else { 44 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1946,6 +1957,8 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::RemoteFullscreen { id: 8, navigation: 12, on: true },
             T::ForgetStorage,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            T::FormRefused(RefusedForm { source: 3, by: vec![0, 2], url: url("https://a.test/send") }),
         ]
     }
 
@@ -2298,6 +2311,23 @@ mod tests {
         assert!(back.redirect_check.is_none());
         assert_eq!(format!("{:?}", back), format!("{:?}", { let mut r = r.clone(); r.redirect_check = None; r }));
         assert_eq!(back.headers[1].1.as_bytes(), &[0xff, 0x80, 0x00]);
+    }
+
+    #[test]
+    fn a_submitted_form_takes_its_rules_along() {
+        let own = url("https://a.test/form");
+        let policies: Vec<_> = [("form-action 'self' https://b.test/ok", false), ("img-src *", false), ("form-action 'none'", true)].iter()
+            .flat_map(|(text, report_only)| rabbithole_engine::net::csp::parse_header(text, &own, *report_only)).collect();
+        let mut r = request();
+        r.form_action = FormAction::new(&policies, 7, &url("https://a.test/send?q=1"));
+        let back: Request = from_bytes(&to_bytes(&r)).unwrap();
+        assert_eq!(back.form_action, r.form_action);
+        let form = back.form_action.unwrap();
+        assert_eq!(form.refuses(&url("https://b.test/other/path")), None, "a redirect is not matched by path");
+        let refused = form.refuses(&url("https://c.test/secret")).unwrap();
+        assert_eq!(refused, RefusedForm { source: 7, by: vec![0], url: url("https://a.test/send?q=1") });
+        assert_eq!(RefusedForm::parse(&format!("fetch failed: {refused}")), Some(refused));
+        assert_eq!(FormAction::new(&policies[1..2], 7, &own), None);
     }
 
     #[test]

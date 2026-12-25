@@ -123,6 +123,12 @@ fn shape_ok(req: &Request) -> Result<(), Refusal> {
     if total > MAX_HEADER_BYTES {
         return Err(Refusal("headers too large"));
     }
+    if let Some(form) = &req.form_action {
+        let (policies, _, url) = form.parts();
+        if !url_ok(&url) || policies.iter().map(|(text, own, _)| text.len() + own.path.len()).sum::<usize>() > MAX_HEADER_BYTES {
+            return Err(Refusal("policies too large"));
+        }
+    }
     if let Some(body) = &req.body {
         if body.data.len() > MAX_BODY {
             return Err(Refusal("body too large"));

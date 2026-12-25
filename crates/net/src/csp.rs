@@ -84,6 +84,7 @@ pub fn fallback_list(effective: &str) -> &'static [&'static str] {
         "media-src" => &["media-src", "default-src"],
         "font-src" => &["font-src", "default-src"],
         "img-src" => &["img-src", "default-src"],
+        "form-action" => &["form-action"],
         _ => &[],
     }
 }
@@ -175,6 +176,71 @@ pub fn check_style_element(policies: &[Policy], url: &Url, nonce: Option<&str>, 
         out.push(Violation { effective_directive: "style-src-elem".to_string(), violated_directive: name.to_string(), original_policy: p.serialized.clone(), report_only: p.report_only });
     }
     out
+}
+
+/// The `form-action` rules of the document whose form a navigation submits.
+/// They go with the request, wherever its redirects are followed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormAction {
+    policies: std::sync::Arc<Vec<Policy>>,
+    /// The submitting document's frame id, in its own process.
+    source: u64,
+    /// The address submitted to, which reports name.
+    url: Url,
+}
+
+impl FormAction {
+    /// None: none of `policies` has the directive.
+    pub fn new(policies: &[Policy], source: u64, url: &Url) -> Option<FormAction> {
+        let policies: Vec<_> = policies.iter().filter(|p| p.directive("form-action").is_some()).cloned().collect();
+        (!policies.is_empty()).then(|| FormAction { policies: policies.into(), source, url: url.clone() })
+    }
+
+    /// The refusal of a redirect to `next`.
+    pub fn refuses(&self, next: &Url) -> Option<RefusedForm> {
+        let by: Vec<u32> = (0u32..).zip(self.policies.iter())
+            .filter(|(_, p)| !p.report_only && p.check_url("form-action", next, true).is_some()).map(|(i, _)| i).collect();
+        (!by.is_empty()).then(|| RefusedForm { source: self.source, by, url: self.url.clone() })
+    }
+
+    pub fn parts(&self) -> (Vec<(String, Url, bool)>, u64, Url) {
+        (self.policies.iter().map(|p| (p.serialized.clone(), p.self_url.clone(), p.report_only)).collect(), self.source, self.url.clone())
+    }
+
+    pub fn from_parts((policies, source, url): (Vec<(String, Url, bool)>, u64, Url)) -> Option<FormAction> {
+        let policies: Vec<_> = policies.iter().filter_map(|(text, own, report_only)| parse_policy(text, own, *report_only)).collect();
+        FormAction::new(&policies, source, &url)
+    }
+}
+
+/// A form's navigation stopped at a redirect, as its document reports it: it
+/// is not told where the redirect led.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedForm {
+    pub source: u64,
+    /// The policies that refused, among those with the directive.
+    pub by: Vec<u32>,
+    pub url: Url,
+}
+
+const REFUSED_FORM: &str = "form redirect refused by Content Security Policy:";
+
+/// As the text of the fetch's error, which [`RefusedForm::parse`] reads.
+impl std::fmt::Display for RefusedForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let by: Vec<_> = self.by.iter().map(u32::to_string).collect();
+        write!(f, "{REFUSED_FORM} {} {} {}", self.source, by.join(","), self.url)
+    }
+}
+
+impl RefusedForm {
+    pub fn parse(error: &str) -> Option<RefusedForm> {
+        let (_, rest) = error.split_once(REFUSED_FORM)?;
+        let mut parts = rest.trim_start().splitn(3, ' ');
+        let source = parts.next()?.parse().ok()?;
+        let by = parts.next()?.split(',').map(str::parse).collect::<Result<_, _>>().ok()?;
+        Some(RefusedForm { source, by, url: Url::parse_absolute(parts.next()?)? })
+    }
 }
 
 /// Check a framed response against its `frame-ancestors` directives (CSP3

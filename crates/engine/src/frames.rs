@@ -2675,8 +2675,16 @@ impl Engine {
         // Downloading a response leaves the current document in place, and
         // so does one without content.
         // An initial download still needs the empty fallback below.
+        // So does a form's navigation that a redirect ended.
+        let refused = result.as_ref().err().and_then(|error| rabbithole_net::csp::RefusedForm::parse(error));
+        if let Some(refused) = &refused {
+            let id = page.frames.children[i].id;
+            self.note_refused_form(page, refused);
+            out.relayout = true;
+            if page.frames.children.get(i).is_none_or(|frame| frame.id != id) { return; }
+        }
         let frame = &page.frames.children[i];
-        if matches!(result, Ok(Loaded::Download(_) | Loaded::NoContent)) && !frame.initial_document && frame.page.is_some() {
+        if (refused.is_some() || matches!(result, Ok(Loaded::Download(_) | Loaded::NoContent))) && !frame.initial_document && frame.page.is_some() {
             return;
         }
         if self.frame_isolation.is_some() {
