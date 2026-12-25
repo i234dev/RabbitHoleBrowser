@@ -410,4 +410,21 @@ mod tests {
             s.finish();
         }
     }
+
+    #[test]
+    fn a_page_without_a_width_fills_the_screen_at_its_initial_scale() {
+        let mut s = open(&format!("<meta name=viewport content='initial-scale=2'>{TALL}<script>hit='';addEventListener('click',e=>hit=e.clientX+' '+e.clientY)</script>"));
+        s.pump(Duration::from_millis(500));
+        assert_eq!(s.app.visual(), Default::default());
+        assert_eq!(ask(&mut s, "[innerWidth,document.documentElement.clientWidth,visualViewport.width,visualViewport.scale,devicePixelRatio,matchMedia('(width: 600px)').matches].join(' ')"), "600 600 600 2 1 true");
+        assert_eq!(pixel(&mut s, 400.0, 39.0), 0x0000ff, "twice as tall");
+        assert_ne!(pixel(&mut s, 400.0, 41.0), 0x0000ff);
+        s.command("click 100 60").unwrap();
+        assert_eq!(ask(&mut s, "hit"), "100 60");
+        // 5 times the screen at most, as any page.
+        s.pinch("300 200 9").unwrap();
+        near(s.app.visual().scale, 2.5);
+        near(ask(&mut s, "visualViewport.scale").parse().unwrap(), 5.0);
+        s.finish();
+    }
 }

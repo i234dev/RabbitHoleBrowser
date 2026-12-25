@@ -638,7 +638,7 @@ fn a_second_finger_leaves_the_tap_of_the_next_touch_alone() {
 #[test]
 fn viewport_meta_limits_the_pinch_zoom() {
     let mut e = engine();
-    e.viewport_meta = true;
+    e.viewport_meta = Some(1.0);
     let mut p = load(&mut e, "");
     assert_eq!(e.pinch_zoom_limits(&p).max, 5.0);
     eval(&e, &mut p, "window.m = document.head.appendChild(document.createElement('meta')); m.name = 'Viewport'");
@@ -689,7 +689,7 @@ fn a_page_opens_at_its_initial_scale_within_its_limits() {
     let p = load(&mut e, "<meta name=viewport content='width=device-width,minimum-scale=2'><p>x");
     assert_eq!(e.pinch_zoom_limits(&p), Default::default());
     assert_eq!(eval(&e, &mut { p }, "innerWidth"), "800");
-    e.viewport_meta = true;
+    e.viewport_meta = Some(1.0);
     for (content, min, max, initial) in [
         ("width=device-width", 1.0, 5.0, 1.0),
         ("width=device-width,initial-scale=2", 1.0, 5.0, 2.0),
@@ -699,8 +699,10 @@ fn a_page_opens_at_its_initial_scale_within_its_limits() {
         ("width=device-width,initial-scale=2,maximum-scale=1", 1.0, 1.0, 1.0),
         ("width=device-width,initial-scale=2,user-scalable=no", 2.0, 2.0, 2.0),
         ("width=device-width,initial-scale=0.5", 1.0, 5.0, 1.0),
+        // Laid out half as wide: the scales are of that.
+        ("initial-scale=2", 1.0, 2.5, 1.0),
+        ("initial-scale=2,user-scalable=no", 1.0, 1.0, 1.0),
         // A layout of another width, which there is not.
-        ("initial-scale=2", 1.0, 5.0, 1.0),
         ("width=600,initial-scale=2", 1.0, 5.0, 1.0),
     ] {
         let p = load(&mut e, &format!("<meta name=viewport content='{content}'><p>x"));
@@ -713,19 +715,37 @@ fn a_page_opens_at_its_initial_scale_within_its_limits() {
     }
 }
 
+#[test]
+fn a_page_without_a_width_is_laid_out_as_its_initial_scale_says() {
+    let mut e = engine();
+    e.viewport_meta = Some(1.0);
+    for (content, layout) in [("", 1.0), ("initial-scale=1", 1.0), ("initial-scale=2", 2.0), ("initial-scale=0.5", 1.0), ("minimum-scale=2", 1.0), ("initial-scale=1,minimum-scale=2", 2.0),
+        ("initial-scale=3,maximum-scale=2", 2.0), ("initial-scale=2,width=device-width", 1.0), ("initial-scale=2,height=device-height", 1.0)] {
+        let p = load(&mut e, &format!("<meta name=viewport content='{content}'><p>x"));
+        assert_eq!(e.pinch_zoom_limits(&p).layout, layout, "{content}");
+    }
+}
+
 /// Chrome's numbers for a phone's screen of 360x640.
 #[test]
 fn inner_width_is_that_of_the_page_zoomed_out() {
     let mut e = engine();
     let ask = "[innerWidth, innerHeight, document.documentElement.clientWidth, matchMedia('(width: 800px)').matches].join()";
     for (content, zoom, inner) in [("minimum-scale=2", 2.0, "400,300,800,true"), ("initial-scale=2,user-scalable=no", 2.0, "400,300,800,true"), ("initial-scale=2", 2.0, "800,600,800,true"), ("minimum-scale=0.5", 1.0, "800,600,800,true")] {
-        e.viewport_meta = true;
+        e.viewport_meta = Some(1.0);
         let mut p = load(&mut e, &format!("<meta name=viewport content='width=device-width,{content}'><p>x"));
         e.set_visual_viewport(&mut p, zoom, 0.0, 0.0);
         assert_eq!(eval(&e, &mut p, ask), inner, "{content}");
         e.set_visual_viewport(&mut p, 4.0, 0.0, 0.0);
         assert_eq!(eval(&e, &mut p, ask), inner, "{content}, zoomed in");
     }
+    // The view is as narrow as the page asked: the scale tells.
+    let mut p = load(&mut e, "<meta name=viewport content='initial-scale=2'><p>x");
+    e.viewport_meta = Some(2.0);
+    let vv = "[innerWidth, visualViewport.scale, visualViewport.width].join()";
+    assert_eq!(eval(&e, &mut p, vv), "800,2,800");
+    e.set_visual_viewport(&mut p, 2.0, 0.0, 0.0);
+    assert_eq!(eval(&e, &mut p, vv), "800,4,400");
 }
 
 #[test]

@@ -77,8 +77,9 @@ pub struct ViewSize {
     /// The whole display in device pixels, when the embedder knows it
     /// (`screen.width`, `device-width`); `None` = the page area stands for it.
     pub screen: Option<(u32, u32)>,
-    /// Pages say with their viewport meta how they are zoomed (phones).
-    pub viewport_meta: bool,
+    /// Pages say with their viewport meta how they are zoomed (phones), and
+    /// this one asked to be laid out so much narrower than the screen.
+    pub viewport_meta: Option<f32>,
 }
 
 impl ViewSize {
@@ -86,12 +87,25 @@ impl ViewSize {
     pub fn new(width: u32, height: u32, scale: f32) -> ViewSize {
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let (width, height) = (width.max(1), height.max(1));
-        ViewSize { viewport: Viewport { width: (width as f32 / scale).max(1.0), height: (height as f32 / scale).max(1.0) }, device_scale: scale, scale, width, height, screen: None, viewport_meta: false }
+        ViewSize { viewport: Viewport { width: (width as f32 / scale).max(1.0), height: (height as f32 / scale).max(1.0) }, device_scale: scale, scale, width, height, screen: None, viewport_meta: None }
     }
 
     /// The same view on a display of `width × height` device pixels.
     pub fn with_screen(mut self, width: u32, height: u32) -> ViewSize {
         self.screen = (width > 0 && height > 0).then_some((width, height));
+        self
+    }
+
+    /// The same view, heeding viewport metas, with the page laid out `zoom`
+    /// times narrower and magnified as much. The document is not told of
+    /// another pixel ratio, nor of another screen.
+    pub fn with_viewport_meta(mut self, zoom: f32) -> ViewSize {
+        let zoom = if zoom.is_finite() { zoom.clamp(1.0, 10.0) } else { 1.0 };
+        if zoom > 1.0 {
+            self.scale *= zoom;
+            self.viewport = Viewport { width: (self.width as f32 / self.scale).max(1.0), height: (self.height as f32 / self.scale).max(1.0) };
+        }
+        self.viewport_meta = Some(zoom);
         self
     }
 
@@ -393,6 +407,8 @@ pub struct PageState {
     /// The smallest scale, and the one the page opens with (0 = not known yet).
     pub zoom_min: f32,
     pub zoom_initial: f32,
+    /// So much narrower than the screen the page wants to be laid out.
+    pub zoom_layout: f32,
     /// The viewport meta does not rule out double-tap zoom.
     pub double_tap: bool,
 }

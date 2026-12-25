@@ -318,6 +318,11 @@ pub trait HostEnv {
     fn inner_size(&mut self) -> (f32, f32) {
         self.fresh_viewport()
     }
+    /// How much larger than one of the screen a CSS pixel is because the page
+    /// asked for a narrow layout: a part of `visualViewport.scale`.
+    fn layout_zoom(&self) -> f32 {
+        1.0
+    }
     /// The visual viewport of a pinch zoom: its scale and its offset inside
     /// the layout viewport. Only the top document's ever differs from this.
     fn visual_viewport(&self) -> (f32, f32, f32) {

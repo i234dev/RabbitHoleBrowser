@@ -447,6 +447,13 @@ impl Tab {
         (min, or(self.state.zoom_max, super::visual::MAX_SCALE).max(min))
     }
 
+    /// How much narrower than the screen the page is laid out, and how much
+    /// larger it is shown for that.
+    pub fn layout_zoom(&self) -> f32 {
+        let v = self.state.zoom_layout;
+        if v.is_finite() { v.clamp(1.0, 10.0) } else { 1.0 }
+    }
+
     pub fn can_pinch(&self) -> bool {
         let (min, max) = self.zoom_limits();
         max > min

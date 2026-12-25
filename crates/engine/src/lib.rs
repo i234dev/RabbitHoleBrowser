@@ -2784,8 +2784,10 @@ pub struct Engine {
     pub device_pixel_ratio: f32,
     /// The whole display in CSS pixels, when the embedder knows it (see [`Engine::set_screen_size`]).
     pub screen_size: Option<(f32, f32)>,
-    /// Heed the viewport meta of top documents (phones).
-    pub viewport_meta: bool,
+    /// Heed the viewport meta of top documents (phones), and how many times
+    /// narrower than the screen the view is because the document asked for it
+    /// ([`ZoomLimits::layout`]). `None`: only the size of the view counts.
+    pub viewport_meta: Option<f32>,
     /// How `confirm()`/`prompt()` are answered on newly built pages
     /// (before their scripts run).
     pub dialog_policy: scripting::DialogPolicy,
@@ -3092,7 +3094,7 @@ impl Engine {
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
             screen_size: None,
-            viewport_meta: false,
+            viewport_meta: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
             link_download: None,
@@ -3125,7 +3127,7 @@ impl Engine {
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
             screen_size: None,
-            viewport_meta: false,
+            viewport_meta: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
             link_download: None,

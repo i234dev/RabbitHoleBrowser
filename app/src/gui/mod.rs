@@ -792,7 +792,8 @@ impl App {
     }
 
     pub(crate) fn page_scale(&self) -> f32 {
-        self.ui_scale() * self.tabs.get(self.active).map(|t| t.zoom).unwrap_or(1.0)
+        let layout = |t: &Tab| if self.viewport_meta { t.layout_zoom() } else { 1.0 };
+        self.ui_scale() * self.tabs.get(self.active).map(|t| t.zoom * layout(t)).unwrap_or(1.0)
     }
 
     /// CSS viewport of the active tab.
@@ -809,7 +810,10 @@ impl App {
             Some((w, h)) => view.with_screen(w, h),
             None => view,
         };
-        ViewSize { viewport_meta: self.viewport_meta, ..view }
+        if !self.viewport_meta {
+            return view;
+        }
+        view.with_viewport_meta(self.tabs.get(idx).map_or(1.0, Tab::layout_zoom))
     }
 
     /// The whole display in device pixels: the full Android window
@@ -3107,6 +3111,7 @@ impl App {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 let s = self.tabs[idx].embeds.root_state(s);
                 self.tabs[idx].state = s;
+                self.sync_view(idx);
                 self.fit_visual(idx);
             }
             FromContent::Reveal(rect) => self.reveal_on_screen(idx, rect),

@@ -1869,6 +1869,10 @@ impl HostEnv for EngineEnv<'_> {
         let size = self.fresh_viewport();
         self.engine.inner_size(self.page, size)
     }
+    fn layout_zoom(&self) -> f32 {
+        let top = self.engine.frames.borrow().parent(self.page.frame_id).is_none();
+        self.engine.viewport_meta.filter(|_| top).unwrap_or(1.0)
+    }
     fn visual_viewport(&self) -> (f32, f32, f32) {
         self.page.visual.state()
     }

@@ -24,11 +24,15 @@ pub struct ZoomLimits {
     /// It says it is made for phones: a double tap is no zoom there, however
     /// wide its content is.
     pub for_phones: bool,
+    /// The page is laid out this much narrower than the screen, and shown as
+    /// much larger (`initial-scale=2` without a width). The scales above are
+    /// relative to that.
+    pub layout: f32,
 }
 
 impl Default for ZoomLimits {
     fn default() -> ZoomLimits {
-        ZoomLimits { min: 1.0, max: DEFAULT_MAX_SCALE, initial: 1.0, for_phones: false }
+        ZoomLimits { min: 1.0, max: DEFAULT_MAX_SCALE, initial: 1.0, for_phones: false, layout: 1.0 }
     }
 }
 
@@ -76,7 +80,7 @@ impl Engine {
     /// call on every turn: the document is read again only after it changed.
     /// Without [`Engine::viewport_meta`] the document has no say.
     pub fn pinch_zoom_limits(&self, page: &Page) -> ZoomLimits {
-        if !self.viewport_meta {
+        if self.viewport_meta.is_none() {
             return ZoomLimits::default();
         }
         let epoch = page.doc.epoch();
@@ -91,7 +95,7 @@ impl Engine {
     /// `innerWidth` and `innerHeight` of a viewport of this size: what the
     /// screen shows when the page is zoomed out as far as it goes.
     pub(crate) fn inner_size(&self, page: &Page, (w, h): (f32, f32)) -> (f32, f32) {
-        let top = self.viewport_meta && self.frames.borrow().parent(page.frame_id).is_none();
+        let top = self.viewport_meta.is_some() && self.frames.borrow().parent(page.frame_id).is_none();
         let min = if top { self.pinch_zoom_limits(page).min } else { 1.0 };
         (w / min, h / min)
     }
@@ -134,7 +138,7 @@ fn limits(doc: &Document) -> ZoomLimits {
 /// What a viewport meta's `content` says about scales, read as Chrome does.
 fn parse_limits(content: &str) -> ZoomLimits {
     let separator = |c: char| c.is_ascii_whitespace() || matches!(c, '=' | ',' | ';' | '\0');
-    let (mut maximum, mut minimum, mut initial, mut scalable, mut width) = (None, None, None, true, None);
+    let (mut maximum, mut minimum, mut initial, mut scalable, mut width, mut height) = (None, None, None, true, None, false);
     let content = content.to_ascii_lowercase();
     let mut rest = content.as_str();
     loop {
@@ -152,6 +156,7 @@ fn parse_limits(content: &str) -> ZoomLimits {
             "maximum-scale" => maximum = scale_value(value),
             "minimum-scale" => minimum = scale_value(value),
             "initial-scale" => initial = scale_value(value),
+            "height" => height = true,
             "width" => width = Some(value == "device-width"),
             "user-scalable" => {
                 scalable = match value {
@@ -166,8 +171,13 @@ fn parse_limits(content: &str) -> ZoomLimits {
     // A minimum above the maximum raises it. The zoom never ends below 1,
     // the width the page is laid out at.
     let max = maximum.unwrap_or(DEFAULT_MAX_SCALE).max(minimum.unwrap_or(0.0)).max(1.0);
-    // Without `width=device-width` these scales go with a layout of another
-    // width, which there is not: the page opens unzoomed.
+    // Without a width, the scale the page opens with says how wide it is laid
+    // out: so that it fills the screen.
+    let layout = match (width, initial) {
+        (None, Some(v)) if !height => v.min(max).max(minimum.unwrap_or(0.0)).max(1.0),
+        _ => 1.0,
+    };
+    // Any other width there is not: the page opens unzoomed.
     let unzoomed = initial.is_some_and(|v| v >= 1.0) || minimum.is_some_and(|v| v >= 1.0);
     let for_phones = match width {
         Some(device) => device && (unzoomed || initial.is_none()),
@@ -179,7 +189,8 @@ fn parse_limits(content: &str) -> ZoomLimits {
     } else {
         (1.0, 1.0)
     };
-    if scalable { ZoomLimits { min, max, initial, for_phones } } else { ZoomLimits { min: initial, max: initial, initial, for_phones } }
+    let max = (max / layout).max(1.0);
+    if scalable { ZoomLimits { min, max, initial, for_phones, layout } } else { ZoomLimits { min: initial, max: initial, initial, for_phones, layout } }
 }
 
 /// A `maximum-scale` or `minimum-scale` value; `None` (negative) is ignored.

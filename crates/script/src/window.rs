@@ -922,11 +922,13 @@ pub(crate) fn viewport_height(_realm: &mut Realm, _this: Value, _: &[Value]) -> 
     Ok(Value::Number(with_env(|env| env.fresh_viewport().1) as f64))
 }
 
-/// The scale (`index` 0) or the offset (1: x, 2: y) of the visual viewport.
+/// The scale (`index` 0) or the offset (1: x, 2: y) of the visual viewport,
+/// or its scale on the layout viewport (3).
 pub(crate) fn visual_viewport(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let index = realm.to_number(args.first().cloned().unwrap_or(Value::Undefined))?;
-    let (scale, x, y) = with_env(|env| env.visual_viewport());
-    Ok(Value::Number(crate::element::exact(if index == 1.0 { x } else if index == 2.0 { y } else { scale })))
+    let ((scale, x, y), zoom) = with_env(|env| (env.visual_viewport(), env.layout_zoom()));
+    let value = if index == 1.0 { x } else if index == 2.0 { y } else if index == 3.0 { scale } else { scale * zoom };
+    Ok(Value::Number(crate::element::exact(value)))
 }
 
 /// `innerWidth` / `innerHeight` are integers (CSSOM View: the viewport

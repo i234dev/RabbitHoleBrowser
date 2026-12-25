@@ -1347,6 +1347,7 @@ impl Worker {
             zoom_max: zoom.max,
             zoom_min: zoom.min,
             zoom_initial: zoom.initial,
+            zoom_layout: zoom.layout,
             double_tap: !zoom.for_phones,
         };
         if !console_lines.is_empty() {

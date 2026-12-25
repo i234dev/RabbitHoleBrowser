@@ -168,7 +168,7 @@ impl Decode for ViewSize {
         let (viewport, device_scale, scale) = (Viewport::decode(r)?, f32::decode(r)?, f32::decode(r)?);
         let (width, height) = (u32::decode(r)?, u32::decode(r)?);
         let (sw, sh) = (u32::decode(r)?, u32::decode(r)?);
-        Ok(ViewSize { viewport, device_scale, scale, width, height, screen: (sw > 0 && sh > 0).then_some((sw, sh)), viewport_meta: bool::decode(r)? })
+        Ok(ViewSize { viewport, device_scale, scale, width, height, screen: (sw > 0 && sh > 0).then_some((sw, sh)), viewport_meta: Option::<f32>::decode(r)? })
     }
 }
 
@@ -596,6 +596,7 @@ impl Encode for PageState {
         self.zoom_max.encode(w);
         self.zoom_min.encode(w);
         self.zoom_initial.encode(w);
+        self.zoom_layout.encode(w);
         self.double_tap.encode(w);
     }
 }
@@ -623,6 +624,7 @@ impl Decode for PageState {
             zoom_max: f32::decode(r)?,
             zoom_min: f32::decode(r)?,
             zoom_initial: f32::decode(r)?,
+            zoom_layout: f32::decode(r)?,
             double_tap: bool::decode(r)?,
         })
     }
@@ -1847,7 +1849,7 @@ mod tests {
         r
     }
 
-    fn view() -> ViewSize { ViewSize { viewport_meta: true, ..ViewSize::new(1200, 800, 2.0).with_screen(1440, 900) } }
+    fn view() -> ViewSize { ViewSize::new(1200, 800, 2.0).with_screen(1440, 900).with_viewport_meta(2.0) }
     fn mods() -> Modifiers { Modifiers { ctrl: true, shift: false, alt: true, meta: false } }
 
     fn settings() -> ContentSettings {
@@ -2072,6 +2074,7 @@ mod tests {
                 zoom_max: 3.0,
                 zoom_min: 1.5,
                 zoom_initial: 2.0,
+                zoom_layout: 1.25,
                 double_tap: true,
             }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
