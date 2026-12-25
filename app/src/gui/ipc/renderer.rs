@@ -118,6 +118,20 @@ pub(super) struct Rpc {
     // None once the reader exits. Registration and disconnect share this
     // lock so a concurrent caller can never wait on a closed channel.
     waiting: Mutex<Option<HashMap<u64, SyncSender<RpcReply>>>>,
+    /// Counts what makes answers to `document.cookie` out of date: the
+    /// browser's word that its cookies changed, and writes of this process.
+    cookie_changes: AtomicU64,
+    cookie_read: Mutex<Option<CookieRead>>,
+}
+
+/// The last answer to `document.cookie`.
+struct CookieRead {
+    url: Url,
+    text: String,
+    /// [`Rpc::cookie_changes`] when it was asked for.
+    changes: u64,
+    /// When the first cookie in it expires.
+    until: Option<Instant>,
 }
 
 struct RpcReader<'a>(&'a Rpc);
@@ -160,6 +174,29 @@ impl Rpc {
             calls.remove(&id);
         }
         reply
+    }
+
+    /// `document.cookie` for `url`. Scripts read it in loops, and every
+    /// question stops the page until the browser answered: an answer holds
+    /// until the browser takes it back ([`ToRenderer::CookiesChanged`]),
+    /// this process writes a cookie, or one of the cookies expires.
+    fn script_cookies(&self, url: &Url) -> String {
+        let changes = self.cookie_changes.load(Ordering::SeqCst);
+        let at = Instant::now();
+        if let Some(r) = lock(&self.cookie_read).as_ref() {
+            if r.changes == changes && r.url == *url && r.until.is_none_or(|t| at < t) {
+                return r.text.clone();
+            }
+        }
+        let RpcReply::Cookies { text, lasts } = self.call(0, 0, RpcCall::CookieScript { url: url.clone() }) else { return String::new() };
+        // (A change since the question has moved the count on.)
+        let until = lasts.map(|s| at + Duration::from_secs(s.min(1 << 30)));
+        *lock(&self.cookie_read) = Some(CookieRead { url: url.clone(), text: text.clone(), changes, until });
+        text
+    }
+
+    fn cookies_changed(&self) {
+        self.cookie_changes.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Run `call` in the browser without waiting. Calls are processed in
@@ -426,13 +463,11 @@ impl CookieBroker for RemoteCookieBroker {
     }
     fn store_response_cookies(&self, _url: &Url, _ctx: &CookieContext, _set_cookie_values: &[String]) {}
     fn script_cookies(&self, url: &Url) -> String {
-        match self.0.call(0, 0, RpcCall::CookieScript { url: url.clone() }) {
-            RpcReply::Text(Some(text)) => text,
-            _ => String::new(),
-        }
+        self.0.script_cookies(url)
     }
     fn store_script_cookie(&self, url: &Url, value: &str) {
         self.0.notify(0, 0, RpcCall::CookieStoreScript { url: url.clone(), value: value.to_string() });
+        self.0.cookies_changed();
     }
 }
 
@@ -2142,7 +2177,7 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
     let out = Out(tx, #[cfg(target_os = "macos")] channel.clone());
     let proc = Arc::new(Proc {
         out: out.clone(),
-        rpc: Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(Some(HashMap::new())) }),
+        rpc: Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(Some(HashMap::new())), cookie_changes: AtomicU64::new(0), cookie_read: Mutex::new(None) }),
         net: Arc::new(Net::new(out.clone())),
         tabs: Mutex::new(HashMap::new()),
         base: OnceLock::new(),
@@ -2294,6 +2329,7 @@ fn read_message(channel: &Channel) -> Result<Option<super::transport::Message>, 
 fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
     match msg {
         ToRenderer::Reply { id, payload } => rpc.reply(id, payload),
+        ToRenderer::CookiesChanged => rpc.cookies_changed(),
         ToRenderer::NetHead { id, result } => net.on_head(id, result),
         ToRenderer::NetData { id, chunk } => net.on_data(id, chunk),
         ToRenderer::NetEnd { id, error } => net.on_end(id, error),
@@ -2334,7 +2370,7 @@ fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
 pub(super) fn connect_for_tests(channel: Arc<Channel>) -> (Arc<Net>, Arc<Rpc>) {
     let (tx, rx) = queue();
     let out = Out(tx, #[cfg(target_os = "macos")] channel.clone());
-    let rpc = Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(Some(HashMap::new())) });
+    let rpc = Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(Some(HashMap::new())), cookie_changes: AtomicU64::new(0), cookie_read: Mutex::new(None) });
     let net = Arc::new(Net::new(out));
     {
         let channel = channel.clone();
