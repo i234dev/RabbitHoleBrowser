@@ -3431,6 +3431,35 @@ impl<'a> Layouter<'a> {
         if let (Some(start), Some(end)) = (t, btm) {
             if start + end > cb.h { btm = Some(cb.h - start); }
         }
+        // A `justify-self` / `align-self` of `stretch` makes the automatic
+        // size of a replaced box fill the inset-modified containing block,
+        // where `normal` keeps its natural size (CSS Position 3 §4.1).
+        let replaced = if c.wm_wrapper { c.children.first().is_some_and(|r| r.kind == BoxKind::Image) } else { c.kind == BoxKind::Image };
+        let fill_x = replaced && style.width.is_auto() && style.justify_self == ItemAlign::Stretch && l.is_some() && r.is_some();
+        let fill_y = replaced && style.height.is_auto() && style.align_self == ItemAlign::Stretch && t.is_some() && btm.is_some();
+        let unfilled = (fill_x || fill_y).then(|| {
+            let saved = c.style.clone();
+            let stretched = std::rc::Rc::make_mut(&mut style);
+            if fill_x { stretched.width = rabbithole_style::stretch_length(); }
+            if fill_y { stretched.height = rabbithole_style::stretch_length(); }
+            c.style = style.clone();
+            // (The image inside a writing-mode wrapper is transposed.)
+            let inner = c.wm_wrapper.then(|| c.children.first_mut()).flatten().map(|r| {
+                let saved = r.style.clone();
+                let turned = std::rc::Rc::make_mut(&mut r.style);
+                if turned.layout_transposed {
+                    if fill_x { turned.height = rabbithole_style::stretch_length(); }
+                    if fill_y { turned.width = rabbithole_style::stretch_length(); }
+                } else {
+                    if fill_x { turned.width = rabbithole_style::stretch_length(); }
+                    if fill_y { turned.height = rabbithole_style::stretch_length(); }
+                }
+                r.layout_cache = None;
+                saved
+            });
+            c.layout_cache = None;
+            (saved, inner)
+        });
         let ml = style.margin.left.resolve_or_zero(cb.w);
         let mr = style.margin.right.resolve_or_zero(cb.w);
         let mt = style.margin.top.resolve_or_zero(cb.w);
@@ -3441,11 +3470,13 @@ impl<'a> Layouter<'a> {
         let ratio = style.aspect_ratio().filter(|r| *r > 0.0 && c.kind != BoxKind::Image);
         let mut ratio_stretched_height = None;
         // A table's auto width is shrink-to-fit, even between two insets.
-        let table = matches!(c.formatting, Formatting::Table | Formatting::TableWrapper);
+        // (An orthogonal table is inside its writing-mode wrapper.)
+        let formatting = if c.wm_wrapper { c.children.first().map_or(c.formatting, |r| r.formatting) } else { c.formatting };
+        let table = matches!(formatting, Formatting::Table | Formatting::TableWrapper);
         let limit_stretch_w = rabbithole_style::is_stretch(style.min_width) || rabbithole_style::is_stretch(style.max_width);
         let any_stretch_w = limit_stretch_w || rabbithole_style::is_stretch(style.width);
         let (mut mode, mut avail) = match (l, r, style.width.is_auto()) {
-            (Some(l), Some(r), true) if table || (anchored.is_some() && style.justify_self != ItemAlign::Stretch) => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
+            (Some(l), Some(r), true) if table && style.justify_self != ItemAlign::Stretch || (anchored.is_some() && style.justify_self != ItemAlign::Stretch) => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
             // An auto width between two insets is fit-content when
             // `justify-self` aligns the box (CSS Align §6.1, Position §4).
             (Some(l), Some(r), true) if static_rect.is_some()
@@ -3487,15 +3518,23 @@ impl<'a> Layouter<'a> {
                     if style.box_sizing == BoxSizing::BorderBox && !style.aspect_ratio_auto { ((height + pb_v) * ratio - pb_h).max(0.0) } else { height * ratio }
                 };
                 let definite_h = self.resolve_height(&style, Some(cb.h), pb_v);
+                // `align-self: stretch` stretches the height whatever the
+                // horizontal insets; `justify-self: stretch` keeps the
+                // filled width, and a self-position in the inline axis
+                // takes the box out of stretching (CSS Position 3 §4).
+                let fill_w = style.justify_self == ItemAlign::Stretch && l.is_some() && r.is_some();
+                let self_w = !matches!(style.justify_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch);
                 let stretched_h = match (t, btm, l, r) {
-                    (Some(t), Some(bt), _, _) if style.height.is_auto() && (l.is_none() || r.is_none()) => Some((cb.h - t - bt - mt - mb - pb_v).max(0.0)),
+                    (Some(t), Some(bt), _, _) if style.height.is_auto() && (l.is_none() || r.is_none() || style.align_self == ItemAlign::Stretch) => Some((cb.h - t - bt - mt - mb - pb_v).max(0.0)),
                     _ => None,
                 };
                 if definite_h.is_none() {
                     ratio_stretched_height = stretched_h;
                 }
                 let (min_content, max_content) = self.intrinsic(c);
-                let mut width = if let Some(height) = definite_h.or(stretched_h) {
+                let mut width = if let (true, Some(left), Some(right)) = (fill_w, l, r) {
+                    (cb.w - left - right - ml - mr - pb_h).max(0.0)
+                } else if let Some(height) = definite_h.or(stretched_h) {
                     let mut width = from_height(height);
                     if style.min_width.is_auto()
                         && !matches!(style.overflow_x, rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto)
@@ -3503,10 +3542,10 @@ impl<'a> Layouter<'a> {
                         width = width.max(min_content);
                     }
                     width
-                } else if let (Some(left), Some(right)) = (l, r) {
+                } else if let (false, Some(left), Some(right)) = (self_w, l, r) {
                     (cb.w - left - right - ml - mr - pb_h).max(0.0)
                 } else {
-                    shrink_to_fit(min_content, max_content, (cb.w - l.or(r).unwrap_or(0.0) - ml - mr - pb_h).max(0.0))
+                    shrink_to_fit(min_content, max_content, (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - ml - mr - pb_h).max(0.0))
                 };
                 // Definite constraints in the opposite axis also constrain
                 // an automatic width. A minimum wins over a smaller maximum.
@@ -3576,6 +3615,14 @@ impl<'a> Layouter<'a> {
         self.abs_fill_width.set(saved_fill);
         self.stretch_ignores_margins = saved_ignore;
         self.forced_content_height = None;
+        if let Some((saved, inner)) = unfilled {
+            c.style = saved;
+            c.layout_cache = None;
+            if let (Some(saved), Some(r)) = (inner, c.children.first_mut()) {
+                r.style = saved;
+                r.layout_cache = None;
+            }
+        }
         // With both insets and a definite size, auto margins share the
         // remaining space (CSS 2.1 §10.3.7 / §10.6.4: centering with
         // `inset: 0; margin: auto`).

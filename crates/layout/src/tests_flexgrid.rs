@@ -1550,3 +1550,60 @@ fn column_flex_container_intrinsic_width_counts_the_baseline_alignment_of_its_it
     assert_near!(fx.by_id(&t, "a3").rect.x, 50.0);
     assert_near!(fx.by_id(&t, "d").rect.w, 50.0);
 }
+
+fn boxes(html: &str, css: &str) -> (Fx, LayoutTree) {
+    let fx = Fx::new(html, &format!("body {{ margin: 0 }} {css}"));
+    let tree = fx.layout();
+    (fx, tree)
+}
+
+#[test]
+fn absolute_vertical_table_with_auto_margins_is_as_wide_as_its_content() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=t><div style='width: 30px; height: 20px'></div></div></div>",
+        "#c { position: relative; width: 200px; height: 100px } #t { display: table; position: absolute; left: 0; right: 0; margin: auto; writing-mode: vertical-rl }",
+    );
+    // (The vertical box's physical geometry is its wrapper's.)
+    let wrapper = &fx.by_id(&t, "c").children[0];
+    assert_near!(wrapper.rect.w, 30.0);
+    assert_near!(wrapper.rect.x, 85.0);
+}
+
+#[test]
+fn absolute_tables_shrink_to_fit_unless_justify_self_stretches_them() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=t><div style='width: 30px; height: 20px'></div></div></div>",
+        "#c { position: relative; width: 200px; height: 100px } #t { display: table; position: absolute; left: 0; right: 0 }",
+    );
+    assert_near!(fx.by_id(&t, "t").rect.w, 30.0);
+    let (fx, t) = boxes(
+        "<div id=c><div id=t><div style='width: 30px; height: 20px'></div></div></div>",
+        "#c { position: relative; width: 200px; height: 100px } #t { display: table; position: absolute; left: 0; right: 0; justify-self: stretch }",
+    );
+    assert_near!(fx.by_id(&t, "t").rect.w, 200.0);
+}
+
+#[test]
+fn absolute_aspect_ratio_boxes_stretch_only_where_alignment_says() {
+    let css = "#c { position: relative; width: 60px; height: 60px } #c > div { position: absolute; inset: 5px 10px; aspect-ratio: 1; min-width: 20px; min-height: 20px }";
+    for (align, w, h) in [
+        ("justify-self: start; align-self: start", 20.0, 20.0),
+        ("justify-self: stretch; align-self: start", 40.0, 40.0),
+        ("justify-self: start; align-self: stretch", 50.0, 50.0),
+        ("justify-self: stretch; align-self: stretch", 40.0, 50.0),
+    ] {
+        let (fx, t) = boxes(&format!("<div id=c><div id=a style='{align}'></div></div>"), css);
+        assert_near!(fx.by_id(&t, "a").rect.w, w);
+        assert_near!(fx.by_id(&t, "a").rect.h, h);
+    }
+}
+
+#[test]
+fn stretch_aligned_absolute_replaced_boxes_fill_the_inset_space() {
+    let (fx, t) = boxes(
+        "<div id=c><canvas id=a width=10 height=10></canvas></div>",
+        "#c { position: relative; width: 60px; height: 60px } #a { position: absolute; inset: 5px 10px; justify-self: stretch; align-self: start }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.w, 40.0);
+    assert_near!(fx.by_id(&t, "a").rect.h, 40.0);
+}
