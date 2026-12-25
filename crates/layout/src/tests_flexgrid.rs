@@ -1623,6 +1623,16 @@ fn absolute_grid_children_self_end_follows_their_own_direction() {
 }
 
 #[test]
+fn intrinsic_cross_limits_of_replaced_flex_items_are_their_natural_size() {
+    let (fx, t) = boxes(
+        "<div id=c><canvas id=a width=50 height=50 style='height: 0; min-height: max-content'></canvas></div>",
+        "#c { display: flex; width: 300px } canvas { display: block }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.w, 50.0);
+    assert_near!(fx.by_id(&t, "a").rect.h, 50.0);
+}
+
+#[test]
 fn nested_stretched_flex_containers_keep_definite_percentage_heights() {
     let (fx, t) = boxes(
         "<div id=c><div><div><div id=a><div style='height: 50px'></div></div></div></div></div>",

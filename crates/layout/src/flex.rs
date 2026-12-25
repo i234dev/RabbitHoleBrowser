@@ -1010,8 +1010,20 @@ impl<'a> Layouter<'a> {
         };
         // (Cross limits only matter for ratios and stretched sizes.)
         let (cross_min, cross_max) = if ratio.is_some() || stretch_line.is_some() {
-            let lo = resolve_size(cross_min_prop, avail_cross, bb, pb_cross).unwrap_or(0.0);
-            (lo, resolve_size(cross_max_prop, avail_cross, bb, pb_cross).unwrap_or(f32::INFINITY).max(lo))
+            // An intrinsic keyword limit of a replaced item is its automatic
+            // size in that axis (CSS Sizing 3 §5.1).
+            let natural = (is_replaced && (cross_min_prop.is_intrinsic() || cross_max_prop.is_intrinsic())).then(|| {
+                let mut st = (*child_style).clone();
+                (st.width, st.min_width, st.max_width) = (Length::Auto, Length::Auto, Length::Auto);
+                (st.height, st.min_height, st.max_height) = (Length::Auto, Length::Auto, Length::Auto);
+                let original = std::mem::replace(&mut b.children[idx].style, std::rc::Rc::new(st));
+                let size = self.replaced_size(&b.children[idx], Some(cbw), cbh, edges.pb_h);
+                b.children[idx].style = original;
+                if axis == Axis::Row { size.1 } else { size.0 }
+            });
+            let limit = |l: Length| if l.is_intrinsic() { natural } else { resolve_size(l, avail_cross, bb, pb_cross) };
+            let lo = limit(cross_min_prop).unwrap_or(0.0);
+            (lo, limit(cross_max_prop).unwrap_or(f32::INFINITY).max(lo))
         } else {
             (0.0, f32::INFINITY)
         };
