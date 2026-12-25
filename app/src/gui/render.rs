@@ -249,6 +249,7 @@ impl App {
     /// cross-site children composed by the CPU. Only valid when
     /// [`App::gpu_scene`] proved nothing else is painted over the page area.
     pub(crate) fn paint_scene(&mut self, w: u32, h: u32, gpu: Option<&[super::gpu::scene::IRect]>) -> Option<(rabbithole_engine::script::FrameTiming, &'static str)> {
+        self.downloads_moved = false;
         if self.canvas.width != w || self.canvas.height != h {
             // With the GPU the page area is never painted: do not make it resident.
             #[cfg(any(test, target_os = "android"))]
@@ -716,8 +717,6 @@ impl App {
         self.is_bookmarked().hash(&mut h);
         self.hover_button.map(|b| ToolButton::ALL.iter().position(|x| *x == b)).hash(&mut h);
         self.tabs.len().hash(&mut h);
-        self.downloads.overall_progress().map(f32::to_bits).hash(&mut h);
-        self.downloads.active().next().is_some().hash(&mut h);
         self.url_field.text.hash(&mut h);
         (self.url_field.caret, self.url_field.selection()).hash(&mut h);
         self.url_edited.hash(&mut h);

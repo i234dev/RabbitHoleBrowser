@@ -436,6 +436,8 @@ pub struct App {
     pub(crate) stats: UiStats,
     /// Show the frame-time overlay (Ctrl+Shift+U).
     pub(crate) show_stats: bool,
+    /// What the window says of the downloads has changed since the last paint.
+    pub(crate) downloads_moved: bool,
     /// The performance overlay's sampler (running only while the setting is on).
     pub(crate) perf_sampler: Option<overlay::Sampler>,
     /// A tap on the play button of a blocked video that the page has not answered yet.
@@ -632,6 +634,7 @@ impl App {
             autocookies,
             stats: UiStats::new(std::env::var_os("RH_UI_STATS").is_some()),
             show_stats: false,
+            downloads_moved: false,
             perf_sampler: None,
             button_press: None,
             press_candidate: None,
@@ -3210,6 +3213,8 @@ impl App {
                 self.set_status(format!("Downloading {filename}…"));
             }
             DownloadEvent::Progress { id, done, total } => {
+                // (Up to hundreds a second on a fast line.)
+                let before = self.downloads.shown();
                 if let Some(d) = self.downloads.get_mut(id) {
                     d.progress(done, Instant::now());
                     if total.is_some() {
@@ -3219,7 +3224,8 @@ impl App {
                     android::download_progress(id, &d.filename, d.done, d.total);
                 }
                 self.refresh_downloads_page(false);
-                self.request_redraw();
+                // The phone layout has neither the button with the ring nor a status bar.
+                self.downloads_moved |= !self.chrome().mobile && self.downloads.shown() != before;
             }
             DownloadEvent::Paused { id, done } => {
                 if let Some(d) = self.downloads.get_mut(id) {
@@ -3821,14 +3827,13 @@ impl App {
         }
     }
 
-    /// Any tab (or download) animating?
+    /// Any tab animating?
     fn animating(&self) -> bool {
         // The line under the toolbar is the active tab's; where there is a tab
         // bar each loading tab turns in it.
         let chrome = self.chrome();
-        let loading = !chrome.fullscreen
-            && if chrome.tab_bar().h > 0.0 { self.tabs.iter().any(|t| t.is_loading()) } else { self.tab().is_some_and(|t| t.is_loading()) };
-        loading || self.downloads.active().next().is_some()
+        !chrome.fullscreen
+            && if chrome.tab_bar().h > 0.0 { self.tabs.iter().any(|t| t.is_loading()) } else { self.tab().is_some_and(|t| t.is_loading()) }
     }
 
     /// The time to wake up at, with `wanted` counted from now: one that is
@@ -3856,7 +3861,7 @@ impl App {
             Some(Instant::now() + Duration::from_millis(8))
         } else if self.show_stats {
             Some(Instant::now() + Duration::from_millis(50))
-        } else if self.animating() {
+        } else if self.animating() || self.downloads_moved {
             // (Each step draws the whole window.)
             Some(Instant::now() + Duration::from_millis(100))
         } else if hanging || self.button_press.is_some() {
@@ -4069,6 +4074,8 @@ impl ApplicationHandler<UserEvent> for App {
         if self.wake_due(Instant::now()) || matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.expire_toasts();
             self.tick_scroll();
+            // (A hidden window does not paint.)
+            self.downloads_moved = false;
             rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsTimer, 1);
             self.request_redraw();
         }

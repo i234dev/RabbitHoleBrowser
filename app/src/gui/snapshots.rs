@@ -704,6 +704,49 @@ fn a_loading_tab_asks_for_redraws_only_where_it_shows() {
     assert!(app.next_wakeup().is_none(), "nor a tab bar");
 }
 
+#[test]
+fn a_download_asks_for_a_redraw_only_when_what_shows_of_it_changes() {
+    use super::downloads::DownloadItem;
+    use super::loader::DownloadEvent;
+    let mut app = headless_app("download-redraws");
+    let id = app.next_tab_id;
+    app.next_tab_id += 1;
+    app.tabs.push(Tab::new(id));
+    app.active = app.tabs.len() - 1;
+    app.downloads.items.clear();
+    app.downloads.items.push(DownloadItem::new(1, "u".into(), "a.bin".into(), "/tmp/a.bin".into(), Some(1_000_000), true, Default::default()));
+    for mobile in [true, false] {
+        app.force_mobile = mobile;
+        app.downloads.get_mut(1).unwrap().done = 0;
+        app.paint(1200, 800);
+        assert!(app.next_wakeup().is_none(), "a download that stands still draws nothing");
+        // 1000 messages of a thousandth each.
+        let (mut asked, now) = (0, std::time::Instant::now());
+        for i in 1..=1000u64 {
+            app.on_download(DownloadEvent::Progress { id: 1, done: i * 1000, total: Some(1_000_000) });
+            if let Some(at) = app.next_wakeup() {
+                assert!(at >= now + std::time::Duration::from_millis(100), "ten a second at most");
+                asked += 1;
+                let before = app.canvas.data.clone();
+                app.paint(1200, 800);
+                assert!(app.canvas.data != before, "mobile {mobile}, message {i}: there is something new to see");
+                assert!(app.next_wakeup().is_none(), "once");
+            }
+        }
+        // (48 pieces of the ring, 100 numbers in the text.)
+        let expected = if mobile { 0..=0 } else { 100..=148 };
+        assert!(expected.contains(&asked), "mobile {mobile}: {asked} redraws");
+    }
+    // Without a size the status bar counts what has come.
+    app.downloads.get_mut(1).unwrap().total = None;
+    for (mobile, done) in [(true, 5_000_000), (false, 9_000_000)] {
+        app.force_mobile = mobile;
+        app.paint(1200, 800);
+        app.on_download(DownloadEvent::Progress { id: 1, done, total: None });
+        assert_eq!(app.next_wakeup().is_some(), !mobile, "mobile {mobile}");
+    }
+}
+
 /// The bar goes once the page answers, also when another event comes first and
 /// ends the redraws of a busy page.
 #[test]
