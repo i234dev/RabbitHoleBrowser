@@ -231,6 +231,17 @@ impl ContainerQuery {
         self.clauses.iter().any(|c| c.condition.as_ref().is_some_and(|c| c.uses().1))
     }
 
+    /// The attributes its `style()` queries read with `attr()`.
+    pub fn attributes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for c in &self.clauses {
+            if let Some(c) = &c.condition {
+                c.attributes(&mut out);
+            }
+        }
+        out
+    }
+
     /// The canonical `conditionText`.
     pub fn text(&self) -> String {
         self.clauses.iter().map(Clause::text).collect::<Vec<_>>().join(", ")
@@ -1121,6 +1132,28 @@ impl Condition {
         }
     }
 
+    /// The attributes `attr()` reads in the values of `style()` queries.
+    fn attributes(&self, out: &mut Vec<String>) {
+        match self {
+            Condition::Not(c) | Condition::Wrapped(_, c) | Condition::Group(c) => c.attributes(out),
+            Condition::And(l) | Condition::Or(l) => l.iter().for_each(|c| c.attributes(out)),
+            Condition::Style(_, Some(value)) => {
+                let mut tokens = value.iter();
+                while let Some(t) = tokens.next() {
+                    if matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("attr")) {
+                        if let Some(Token::Ident(name)) = tokens.clone().find(|t| !matches!(t, Token::Whitespace)) {
+                            out.push(name.clone());
+                            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                                out.push(name.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The axes the condition needs a container to support.
     fn axes(&self, a: &mut Axes) {
         match self {
@@ -1204,8 +1237,13 @@ impl Condition {
                 // `var()` in the query reads the container's own custom
                 // properties; an unresolvable reference makes the value
                 // guaranteed-invalid.
-                let mut w = if w.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
-                    match src.substitute(n, w) {
+                let attr = w.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("attr")));
+                let mut w = if attr || w.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
+                    let substituted = match ev.tree {
+                        Some((doc, ..)) => src.substitute_on(doc, n, w),
+                        None => src.substitute(n, w),
+                    };
+                    match substituted {
                         Some(v) => v,
                         None => return Some(have.is_none()),
                     }
@@ -1433,6 +1471,11 @@ pub trait StyleSource {
     /// properties of `n` (`None` when it has none or cannot be resolved).
     fn substitute(&self, _n: NodeId, _value: &[Token]) -> Option<Vec<Token>> {
         None
+    }
+    /// Like [`Self::substitute`], with `attr()` reading the attributes of
+    /// `n` too.
+    fn substitute_on(&self, _doc: &Document, n: NodeId, value: &[Token]) -> Option<Vec<Token>> {
+        self.substitute(n, value)
     }
     /// The value a CSS-wide keyword (`initial`, `inherit`, `unset`) gives
     /// custom property `name` on `n`: `Some(None)` is the guaranteed-invalid

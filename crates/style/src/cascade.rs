@@ -1095,6 +1095,11 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
         [fs, lh, rfs, rlh]
     }
 
+    fn substitute_on(&self, doc: &Document, n: NodeId, value: &[Token]) -> Option<Vec<Token>> {
+        let _attrs = AttrScope::enter(doc, n);
+        self.substitute(n, value)
+    }
+
     fn substitute(&self, n: NodeId, value: &[Token]) -> Option<Vec<Token>> {
         let vars = self.vars_of(n)?;
         substitute_vars(value, &vars, 0)
@@ -3175,8 +3180,8 @@ fn attr_descriptor(inner: &[Token]) -> Option<(String, AttrKind, Option<&[Token]
     // `[<ns-prefix>? '|']? <ident>`: only the null namespace (`*|` is
     // invalid in attr()).
     let (name, rest) = match head.as_slice() {
-        [Token::Ident(n), rest @ ..] => (n.to_ascii_lowercase(), rest),
-        [Token::Delim('|'), Token::Ident(n), rest @ ..] => (n.to_ascii_lowercase(), rest),
+        [Token::Ident(n), rest @ ..] => (n.to_string(), rest),
+        [Token::Delim('|'), Token::Ident(n), rest @ ..] => (n.to_string(), rest),
         _ => return None,
     };
     let kind = match rest {
@@ -3219,10 +3224,13 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
     } else {
         inner
     };
-    let (name, kind, fallback) = attr_descriptor(inner)?;
+    let (written, kind, fallback) = attr_descriptor(inner)?;
+    // (An SVG or MathML attribute keeps its case, `viewBox`; an HTML one
+    // is in lower case however the value names it.)
+    let name = written.to_ascii_lowercase();
     attr_origin::note();
     if evaluation.is_some_and(|e| !e.reads_attribute(&name)) { return None; }
-    let raw = ELEMENT_ATTRS.with(|a| a.borrow().as_ref().and_then(|attrs| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone())));
+    let raw = ELEMENT_ATTRS.with(|a| a.borrow().as_ref().and_then(|attrs| attrs.iter().find(|(n, _)| *n == written).or_else(|| attrs.iter().find(|(n, _)| *n == name)).map(|(_, v)| v.clone())));
     // (A fallback in braces may contain bare commas: `{Arial, sans-serif}`.)
     let use_fallback = |fb: Option<&[Token]>| -> Option<Vec<Token>> { substitute_value(rabbithole_css::function::unbrace(fb?), vars, depth + 1, evaluation) };
     let Some(raw) = raw else {

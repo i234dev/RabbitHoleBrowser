@@ -174,3 +174,27 @@ fn root_font_units_follow_the_root() {
     );
     assert_eq!(out, vec!["200px,true,true,true 400px,true,true,true"]);
 }
+
+#[test]
+fn style_queries_read_the_attributes_of_their_container() {
+    let out = run(
+        "<style>#c { --v: 'a b' } @container style(--v: attr(data-v)) { #t { color: rgb(1, 1, 1) } }</style><div id=c data-v=''><b id=t></b></div>",
+        "const all = () => { $('c').offsetTop; return cs('t', 'color'); };
+        const out = [all()];
+        $('c').setAttribute('data-v', 'a b'); out.push(all());
+        $('c').removeAttribute('data-v'); out.push(all());
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["rgb(0, 0, 0) rgb(1, 1, 1) rgb(0, 0, 0)"]);
+}
+
+#[test]
+fn style_queries_read_svg_attributes_by_their_written_names() {
+    let out = run(
+        "<style>#c { --v: '1 1' } #t { color: rgb(1, 1, 1) } @container style(--v: attr(viewBox)) { #t { color: rgb(2, 2, 2) } }</style><svg id=c viewBox=''><foreignObject id=t>x</foreignObject></svg>",
+        "const out = [cs('t', 'color')];
+        $('c').setAttribute('viewBox', '1 1'); out.push(cs('t', 'color'));
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["rgb(1, 1, 1) rgb(2, 2, 2)"]);
+}

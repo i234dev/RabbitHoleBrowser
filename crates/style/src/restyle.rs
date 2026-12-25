@@ -325,6 +325,12 @@ impl InvalidationMap {
 
     fn add_rule(&mut self, rule: &IndexedRule) {
         self.add_top_selector(&rule.selector);
+        // A query reading `attr()` asks an ancestor of what the rule styles.
+        for query in rule.container.iter().flat_map(|q| q.iter()) {
+            for name in query.attributes() {
+                add_attr_dep(&mut self.attrs, &name, R_SELF | R_DESC, None);
+            }
+        }
         if let Some(scopes) = &rule.scopes {
             for scope in scopes.iter() {
                 for selectors in scope.start.iter().chain(scope.end.iter()) {

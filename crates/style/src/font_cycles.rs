@@ -38,6 +38,7 @@ fn references(doc: &Document, node: NodeId, tokens: &[Token]) -> Vec<String> {
             } else if f.eq_ignore_ascii_case("attr") {
                 let Some((args, rest)) = rabbithole_css::function::function_contents(&tokens[i..]) else { continue };
                 let Some((name, kind, _)) = attr_descriptor(args) else { continue };
+                let name = name.to_ascii_lowercase();
                 let Some(raw) = doc.attr(node, &name) else { continue };
                 // A successfully substituted attribute does not depend on
                 // the variables in its unused fallback.
