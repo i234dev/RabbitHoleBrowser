@@ -47,6 +47,8 @@ struct CellInfo {
     col: usize,
     rowspan: usize,
     colspan: usize,
+    /// It spans columns in the markup, whether or not they were merged.
+    spanning: bool,
 }
 
 struct MeasuredCell {
@@ -138,6 +140,44 @@ fn uses_fixed_layout(style: &ComputedStyle) -> bool {
 }
 
 /// Build the slot grid of a table (HTML table model, simplified).
+/// In the automatic layout a column in which no cell starts, and which no
+/// `col` gives a width, takes no room and no border spacing (CSS Tables 3,
+/// "track merging"): it is removed from the grid. The first `explicit`
+/// columns come from `col` elements: they stay where a cell spans them.
+/// Returns the columns left.
+fn merge_columns(g: &mut Grid, ncols: usize, explicit: usize) -> usize {
+    if g.cells.is_empty() {
+        return ncols;
+    }
+    let mut kept: Vec<bool> = g.col_widths.iter().map(|w| !matches!(w, Length::Auto | Length::Px(0.0))).collect();
+    for c in &g.cells {
+        kept[c.col] = true;
+        kept[c.col..(c.col + c.colspan).min(explicit).max(c.col)].fill(true);
+    }
+    if kept.iter().all(|&k| k) {
+        return ncols;
+    }
+    // The new index of each old column line.
+    let mut line = Vec::with_capacity(ncols + 1);
+    let mut n = 0;
+    for &k in &kept {
+        line.push(n);
+        n += usize::from(k);
+    }
+    line.push(n);
+    for c in &mut g.cells {
+        c.colspan = line[c.col + c.colspan] - line[c.col];
+        c.col = line[c.col];
+    }
+    for b in &mut g.col_boxes {
+        b.span = line[(b.first + b.span).min(ncols)] - line[b.first.min(ncols)];
+        b.first = line[b.first.min(ncols)];
+    }
+    let mut old = kept.iter();
+    g.col_widths.retain(|_| old.next() == Some(&true));
+    n
+}
+
 fn build_grid(table: &LayoutBox, doc: &rabbithole_dom::Document) -> Grid {
     let mut g = Grid::default();
     // Row order: the first header group, then the body, then the first
@@ -243,13 +283,16 @@ fn build_grid(table: &LayoutBox, doc: &rabbithole_dom::Document) -> Grid {
                     *slot = true;
                 }
             }
-            g.cells.push(CellInfo { row_path: g.rows[r], idx, row: r, col, rowspan, colspan });
+            g.cells.push(CellInfo { row_path: g.rows[r], idx, row: r, col, rowspan, colspan, spanning: colspan > 1 });
             col += colspan;
             ncols = ncols.max(col);
         }
     }
-    g.ncols = ncols;
     g.col_widths.resize(ncols, Length::Auto);
+    if !uses_fixed_layout(&table.style) {
+        ncols = merge_columns(&mut g, ncols, ncol_elems);
+    }
+    g.ncols = ncols;
     g.slots = vec![vec![None; ncols]; nrows];
     for (i, c) in g.cells.iter().enumerate() {
         for rr in c.row..c.row + c.rowspan {
@@ -673,7 +716,9 @@ impl<'a> Layouter<'a> {
             if info.colspan == 1 {
                 cols.min[s] = cols.min[s].max(cmin);
                 cols.max[s] = cols.max[s].max(cmax);
-                if let Some(f) = fixed {
+                // (A spanning cell's width does not constrain its columns,
+                // also when they merged into one, Tables 3 §3.8.)
+                if let Some(f) = fixed.filter(|_| !info.spanning) {
                     cols.fixed[s] = Some(cols.fixed[s].unwrap_or(0.0).max(f));
                 }
                 if let Some(p) = pct {

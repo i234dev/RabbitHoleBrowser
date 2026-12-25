@@ -1700,6 +1700,21 @@ fn a_contained_drop_down_takes_its_contain_intrinsic_size() {
 }
 
 #[test]
+fn auto_layout_merges_columns_that_no_cell_starts_in() {
+    let (fx, t) = boxes(
+        "<table id=t><tr><td id=a colspan=10></td></tr></table>",
+        "table { border-spacing: 10px } td { width: 50px; padding: 0; height: 10px }",
+    );
+    assert_near!(fx.by_id(&t, "t").rect.w, 70.0);
+    // Two `col` elements keep the columns their cell spans.
+    let (fx, t) = boxes(
+        "<table id=t><col><col><tr><td id=a colspan=2 style='width: auto'></td></tr></table>",
+        "table { border-spacing: 10px } td { padding: 0; height: 10px }",
+    );
+    assert_near!(fx.by_id(&t, "t").rect.w, 30.0);
+}
+
+#[test]
 fn stretch_aligned_absolute_replaced_boxes_fill_the_inset_space() {
     let (fx, t) = boxes(
         "<div id=c><canvas id=a width=10 height=10></canvas></div>",
@@ -1731,4 +1746,14 @@ fn baseline_of_a_block_flipped_item_is_measured_from_its_own_side() {
     let c = fx.by_id(&t, "c");
     assert_near!(c.children[0].rect.y, 0.0);
     assert_near!(c.children[1].rect.y, 120.0);
+}
+
+#[test]
+fn a_spanning_cells_width_does_not_constrain_its_merged_column() {
+    let (fx, t) = boxes(
+        "<table><tr><td id=a colspan=10></td><td id=b></td></tr></table>",
+        "table { width: 400px; border-spacing: 20px } td { width: 50px; padding: 0; height: 10px }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.w, 290.0);
+    assert_near!(fx.by_id(&t, "b").rect.w, 50.0);
 }
