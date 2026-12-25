@@ -62,6 +62,8 @@ pub enum LoadOutcome {
     Page(Box<LoadedPage>),
     /// The response became a download (events follow with its progress).
     Download,
+    /// The response has no content: the page stays, nothing is shown.
+    NoContent,
 }
 
 /// What a load worker delivers to the content thread, in this order.
@@ -137,7 +139,9 @@ fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEv
     job.loader.retry_failed_images();
     let result = match job.response {
         Some(response) => {
-            if rabbithole_engine::is_download(response.header("content-disposition"), &response.content_type) {
+            if matches!(response.status, 204 | 205) {
+                Ok(Loaded::NoContent)
+            } else if rabbithole_engine::is_download(response.header("content-disposition"), &response.content_type) {
                 let length = response.body.len() as u64;
                 Ok(Loaded::Download(StreamedResponse { url: response.url, status: response.status, content_type: response.content_type, charset: response.charset, headers: response.headers, status_text: response.status_text, content_length: Some(length), reader: Box::new(std::io::Cursor::new(response.body)) }))
             } else if response.status >= 400 && response.body.is_empty() {
@@ -158,6 +162,7 @@ fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEv
             (Ok(LoadOutcome::Page(Box::new(p))), None)
         }
         Ok(Loaded::Download(stream)) => (Ok(LoadOutcome::Download), Some(stream)),
+        Ok(Loaded::NoContent) => (Ok(LoadOutcome::NoContent), None),
         // The browser took the response over: nothing is left to save here.
         Err(e) if e.to_string().contains(DOWNLOAD_TAKEN_MARKER) => (Ok(LoadOutcome::Download), None),
         Err(e) => (Err(e.to_string()), None),

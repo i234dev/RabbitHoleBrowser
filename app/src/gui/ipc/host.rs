@@ -70,6 +70,7 @@ use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromCon
 use crate::gui::loader::{self, DownloadPrefs};
 
 mod nav;
+pub(crate) mod early;
 mod document;
 mod admission;
 mod frame_gate;
@@ -942,6 +943,7 @@ impl Host {
         let mut procs = lock(&self.procs);
         let mut tabs = lock(&process.tabs);
         tabs.remove(&(tab, epoch));
+        early::withdraw((process.pid, tab, epoch));
         // The tab's H.264 decoders end with it (closed or navigated away).
         #[cfg(target_os = "android")]
         process.avc.close_tab(tab, epoch);
@@ -1482,6 +1484,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 (entry.sink)(tab, epoch, request);
                 return true;
             }
+            if matches!(msg, FromContent::NoDocument) { lock(&entry.document).stayed(); }
             match &mut msg {
                 FromContent::Navigate { request, .. } | FromContent::OpenTab(request) => {
                     let mut rebuilt = match &entry.embedded {
@@ -2327,7 +2330,9 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         RedirectCheck(Arc::new(move |url: &Url| !ask_redirect(&process, &stream, id, url)))
     });
     let opaque_limit = (fetcher.max_body as u64).saturating_add(1);
-    let mut response = match (LocalNetworkBroker { fetcher }).run(&plan.request, cancellable, check.as_ref()) {
+    // (The browser may have the answer already: see `early`.)
+    let offered = nav.and_then(|(tab, epoch)| early::take((process.pid, tab, epoch), &plan.request));
+    let mut response = match offered.unwrap_or_else(|| (LocalNetworkBroker { fetcher }).run(&plan.request, cancellable, check.as_ref())) {
         Ok(response) => response,
         Err(e) => {
             if let (FetchError::Blocked(_), Some(t)) = (&e, &tab) {

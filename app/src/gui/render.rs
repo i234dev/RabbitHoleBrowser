@@ -283,12 +283,12 @@ impl App {
         let chrome = self.chrome();
         let area = chrome.page_area();
         let st = scrollstats::start();
-        let covered = self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| f.covers_area(w, h, area, t.scroll, self.page_scale()))).unwrap_or(false);
+        let covered = self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| f.covers_area(w, h, area, t.shown_scroll(), self.page_scale()))).unwrap_or(false);
         clear_outside_page(&mut self.canvas, area, pal().chrome_bg, covered || gpu);
         scrollstats::end(Stat::UiClearUs, st);
         let st = scrollstats::start();
         let scale = self.page_scale();
-        let picture = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.scroll))) {
+        let picture = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.shown_scroll()))) {
             Some((frame, scroll)) if gpu => {
                 let rects: Vec<Rect> = patches.iter().map(|r| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)).collect();
                 if rects.is_empty() { None } else { frame.present_patches(&mut self.canvas, area, &rects, scroll, scale) }
@@ -302,7 +302,7 @@ impl App {
         if let Some(tab) = self.tabs.get_mut(idx) {
             if tab.frame.as_ref().is_some_and(|f| f.tiles.is_some()) {
                 let full = (area.w * area.h) as u64;
-                let px = match tab.tile_damage.take_window(tab.scroll, scale, (area.x as i32, area.y as i32)) {
+                let px = match tab.tile_damage.take_window(tab.shown_scroll(), scale, (area.x as i32, area.y as i32)) {
                     None => full,
                     Some(rects) => rects.iter().map(|&(l, t, r, b)| ((r.min((area.x + area.w) as i32) - l.max(area.x as i32)).max(0) as u64) * ((b.min((area.y + area.h) as i32) - t.max(area.y as i32)).max(0) as u64)).sum::<u64>().min(full),
                 };
@@ -313,9 +313,10 @@ impl App {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if let Some(tab) = self.tabs.get_mut(idx) {
+            let scroll = tab.shown_scroll();
             if let Some(frame) = &tab.frame {
                 let t = scrollstats::start();
-                tab.embeds.present(frame, &mut self.canvas, area, tab.scroll, scale);
+                tab.embeds.present(frame, &mut self.canvas, area, scroll, scale);
                 scrollstats::end(Stat::UiEmbedUs, t);
                 tab.embeds.update_focus(&mut tab.state);
             }

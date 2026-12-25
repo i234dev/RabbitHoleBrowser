@@ -1068,6 +1068,9 @@ pub enum Loaded {
     /// The response is not displayable (binary, or `Content-Disposition:
     /// attachment`); the body is still unread so it can be streamed to disk.
     Download(StreamedResponse),
+    /// The response asks to stay where one is (204 No Content, 205 Reset
+    /// Content): no document comes of it.
+    NoContent,
 }
 
 /// Is a navigation response saved instead of shown? `Content-Disposition:
@@ -1167,6 +1170,9 @@ impl Loader {
             } else {
                 "Unsupported cross-site frame redirect".into()
             }));
+        }
+        if matches!(stream.status, 204 | 205) {
+            return Ok(Loaded::NoContent);
         }
         if is_download(stream.header("content-disposition"), &stream.content_type) {
             return Ok(Loaded::Download(stream));
