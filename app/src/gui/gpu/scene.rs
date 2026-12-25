@@ -16,6 +16,7 @@
 use super::sprites;
 use crate::gui::content::tiles::{tree_valid, PatchStep, TileData, TileLayerKind, TILE_PIXELS};
 use crate::gui::content::{clip_ints, Frame, TileBuf, TileKey};
+use crate::gui::magnify::{Magnify, Sharp};
 use rabbithole_engine::gfx::{Color, Rect};
 use rabbithole_engine::layout::paint::{PageLayer, TILE_SIZE};
 use std::collections::HashSet;
@@ -323,6 +324,8 @@ pub struct SceneInput<'a> {
     pub clear: Clearances,
     pub thumb: Option<ThumbSpec>,
     pub patch: PatchInfo<'a>,
+    /// The page is zoomed (pinch zoom), with the sharp tiles there are.
+    pub zoom: Option<(Magnify, Option<Sharp<'a>>)>,
 }
 
 /// Rectangles of the page area the CPU composes while the GPU draws the
@@ -419,6 +422,17 @@ pub struct ScenePlan {
     /// into the window canvas) and the window texture shows it.
     pub cpu: Option<CpuReason>,
     pub stats: PlanStats,
+    /// `Some`: `quads` draw the unmagnified page into a texture, and the
+    /// window shows this.
+    pub zoom: Option<ZoomPlan>,
+}
+
+/// How the window shows a zoomed page.
+#[derive(Clone)]
+pub struct ZoomPlan {
+    pub magnify: Magnify,
+    /// Drawn after the magnified page: the chrome, the sharp tiles, the thumb.
+    pub quads: Vec<Quad>,
 }
 
 /// The plan that shows the window texture as it is: the CPU composed the
@@ -431,7 +445,12 @@ impl ScenePlan {
     fn cpu(target: (u32, u32), area: IRect, reason: CpuReason) -> ScenePlan {
         let full = IRect::new(0, 0, target.0 as i32, target.1 as i32);
         let quads = if full.is_empty() { Vec::new() } else { vec![window_quad(full)] };
-        ScenePlan { target, area, quads, needed: Needed::default(), cpu: Some(reason), stats: PlanStats::default() }
+        ScenePlan { target, area, quads, needed: Needed::default(), cpu: Some(reason), stats: PlanStats::default(), zoom: None }
+    }
+
+    /// The quads that read the window texture.
+    pub fn window_quads(&self) -> impl Iterator<Item = &Quad> + Clone {
+        self.quads.iter().chain(self.zoom.iter().flat_map(|z| &z.quads)).filter(|q| q.source == Source::Window)
     }
 }
 
@@ -712,6 +731,36 @@ impl Builder {
         }
     }
 
+    /// The sharp tiles of a zoomed page, in window px.
+    fn sharp(&mut self, s: &Sharp) {
+        for p in &s.pieces {
+            let (source, tile) = match &p.tile.data {
+                TileData::Solid(c) => (Source::Solid(c & 0xff_ffff), false),
+                TileData::Pixels(b) if b.as_slice().len() == TILE_PIXELS => {
+                    if self.seen_tiles.insert(p.tile.key) {
+                        self.needed.tiles.push(NeededTile { key: p.tile.key, gen: p.tile.gen, buf: b.clone(), visible: true, patch: None });
+                    }
+                    (Source::Tex(TexKey::Tile { tab: self.tab, key: p.tile.key }), true)
+                }
+                _ => continue,
+            };
+            let xf = (tile && s.k != 1.0).then(|| {
+                // From the tile's (rounded) corner in the window to its px.
+                let i = 1.0 / s.k;
+                let off = |v: i32, at: f32, whole: i32| (whole as f32 - at) * i - v as f32;
+                let (x, y) = p.page;
+                Xf { inv: [i, 0.0, 0.0, i, off(x, s.at.0, p.whole.x), off(y, s.at.1, p.whole.y)], base: (p.whole.x, p.whole.y), origin: (0, 0), cell: (0, 0) }
+            });
+            self.quads.push(Quad { source, dest: p.part, src: (p.part.x - p.whole.x, p.part.y - p.whole.y), blend: Blend::Opaque, opacity: 1.0, xf });
+            self.stats.quads += 1;
+            if tile {
+                self.stats.tile_quads += 1;
+            } else {
+                self.stats.solid_quads += 1;
+            }
+        }
+    }
+
     fn sprite(&mut self, key: sprites::SpriteKey, dest: IRect) {
         let all = self.area;
         if self.push(Source::Tex(TexKey::Sprite(key)), dest, (0, 0), all, Blend::Over) && self.seen_sprites.insert(key) {
@@ -772,10 +821,12 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
         return ScenePlan::cpu(inp.target, area, reason);
     }
     let (Some(frame), Some(t)) = (frame, tiles) else { unreachable!("cpu_reason checked the frame") };
+    // Zoomed: only what is on screen of the layout viewport is needed.
+    let page_area = inp.zoom.as_ref().map_or(area, |(m, _)| m.visible().intersect(&area));
     let mut b = Builder {
         tab: inp.tab,
-        area,
-        prefetch: area.grow(cfg.prefetch_px.max(0)),
+        area: page_area,
+        prefetch: page_area.grow(cfg.prefetch_px.max(0)),
         quads: Vec::new(),
         needed: Needed { tab: inp.tab, ..Needed::default() },
         stats: PlanStats::default(),
@@ -798,11 +849,12 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
             b.stats.quads += 1;
         }
     }
+    let chrome = if inp.zoom.is_some() { std::mem::take(&mut b.quads) } else { Vec::new() };
     // The page background where the frame has no pixels.
     let covers = frame.covers_area(w, h, inp.area, inp.scroll, inp.scale);
     if !covers {
         let bg = if frame.background.a > 0 { Color { a: 255, ..frame.background } } else { Color::WHITE };
-        b.push(Source::Solid(bg.to_u32()), area, (0, 0), area, Blend::Opaque);
+        b.push(Source::Solid(bg.to_u32()), page_area, (0, 0), page_area, Blend::Opaque);
         b.stats.solid_quads += 1;
     }
     let (s, fx, fy) = frame.placement(inp.area, inp.scroll, inp.scale);
@@ -810,7 +862,7 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
     b.tiles(frame, 0, base, Blend::Opaque);
     let painted = frame.painted_origin(inp.area, s);
     for (i, info) in t.tree.layers.iter().enumerate().skip(1) {
-        if info.kind == TileLayerKind::Base {
+        if info.kind == TileLayerKind::Base || info.kind.is_detail() {
             continue;
         }
         if info.kind == TileLayerKind::Animated {
@@ -833,16 +885,28 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
     // The CPU order is page, scrollbar thumb, then what the CPU composed in
     // the page area (children, video, overlays): the GPU thumb goes under the
     // patches, and inside a patch the canvas holds the CPU thumb.
-    if let Some(thumb) = &inp.thumb {
+    if let Some(thumb) = inp.thumb.as_ref().filter(|_| inp.zoom.is_none()) {
         b.thumb(thumb);
     }
     for r in inp.patch.rects {
-        let d = r.intersect(&area).intersect(&target_rect);
+        let d = r.intersect(&page_area).intersect(&target_rect);
         if !d.is_empty() {
             b.quads.push(window_quad(d));
             b.stats.quads += 1;
             b.stats.patch_quads += 1;
         }
     }
-    ScenePlan { target: inp.target, area, quads: b.quads, needed: b.needed, cpu: None, stats: b.stats }
+    let zoom = inp.zoom.as_ref().map(|(magnify, sharp)| {
+        let page = std::mem::replace(&mut b.quads, chrome);
+        b.area = area;
+        if let Some(s) = sharp {
+            b.sharp(s);
+        }
+        // The thumb goes over all of the page.
+        if let Some(thumb) = &inp.thumb {
+            b.thumb(thumb);
+        }
+        ZoomPlan { magnify: *magnify, quads: std::mem::replace(&mut b.quads, page) }
+    });
+    ScenePlan { target: inp.target, area, quads: b.quads, needed: b.needed, cpu: None, stats: b.stats, zoom }
 }

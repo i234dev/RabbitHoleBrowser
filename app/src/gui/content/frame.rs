@@ -361,7 +361,7 @@ impl Frame {
     /// scroll (fixed or sticky bands, or the layers above a tiled page's
     /// base). Without any, everything is baked at the painted scroll.
     pub fn has_moving_layers(&self) -> bool {
-        !self.layers.is_empty() || self.tiles.as_ref().is_some_and(|t| t.tree.layers.len() > 1)
+        !self.layers.is_empty() || self.tiles.as_ref().is_some_and(|t| t.tree.layers.iter().skip(1).any(|l| !l.kind.is_detail()))
     }
 
     /// The same frame with its tiles composed into a canvas (what a peer
@@ -586,7 +586,7 @@ impl Frame {
     fn blend_tile_layers(&self, dst: &mut Canvas, t: &TiledFrame, area: Rect, base: (i32, i32), clip: Rect, scroll: (f32, f32), s: f32) {
         let Some((cx0, cy0, cx1, cy1)) = clip_ints(dst.width, dst.height, clip) else { return };
         let painted = self.painted_origin(area, s);
-        for (i, info) in t.tree.layers.iter().enumerate().skip(1) {
+        for (i, info) in t.tree.layers.iter().enumerate().skip(1).filter(|(_, l)| !l.kind.is_detail()) {
             if info.kind == super::tiles::TileLayerKind::Animated {
                 // Moved and faded by the compositor properties, on the page grid: its origin lies where the base's window corner does, less that corner's grid position.
                 if let Some(p) = &info.props {

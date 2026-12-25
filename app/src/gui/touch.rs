@@ -54,16 +54,18 @@ pub fn touch_route(over_popup: bool, over_container: bool) -> TouchRoute {
 }
 
 /// `touch-action` as it travels in `FromContent::TouchAck`: the pans the
-/// page allows at the touch point (the engine's pinch and double-tap bits
-/// play no part in who owns a one-finger gesture).
+/// page allows at the touch point, and pinch zoom (the engine's double-tap
+/// bit plays no part here: there is no double-tap zoom).
 pub const TOUCH_ACTION_PAN_X: u8 = 1;
 pub const TOUCH_ACTION_PAN_Y: u8 = 2;
-/// `touch-action: auto`: any pan.
-pub const TOUCH_ACTION_AUTO: u8 = TOUCH_ACTION_PAN_X | TOUCH_ACTION_PAN_Y;
+/// Two fingers may zoom.
+pub const TOUCH_ACTION_PINCH: u8 = 4;
+/// `touch-action: auto`: any pan, and zoom.
+pub const TOUCH_ACTION_AUTO: u8 = TOUCH_ACTION_PAN_X | TOUCH_ACTION_PAN_Y | TOUCH_ACTION_PINCH;
 
 /// The wire bits of an engine `touch-action`.
 pub fn action_bits(action: rabbithole_engine::TouchAction) -> u8 {
-    (if action.allows_pan(false) { TOUCH_ACTION_PAN_X } else { 0 }) | (if action.allows_pan(true) { TOUCH_ACTION_PAN_Y } else { 0 })
+    (if action.allows_pan(false) { TOUCH_ACTION_PAN_X } else { 0 }) | (if action.allows_pan(true) { TOUCH_ACTION_PAN_Y } else { 0 }) | (if action.contains(rabbithole_engine::TouchAction::PINCH) { TOUCH_ACTION_PINCH } else { 0 })
 }
 
 /// Does `touch-action` (wire bits) allow a pan along the vertical or
@@ -109,6 +111,20 @@ pub enum Verdict {
     Decided(Owner),
 }
 
+/// What one finger's document says to a pinch.
+#[cfg(any(test, target_os = "android"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinchAnswer {
+    /// Its answers are awaited.
+    Wait,
+    /// The browser may zoom.
+    Allowed,
+    /// `touch-action` forbids it (the finger may still pan).
+    Forbidden,
+    /// A listener cancelled its events: the page keeps the finger.
+    Prevented,
+}
+
 /// The touch events of one finger: which cancelable messages the page
 /// answered, and who owns the gesture. No I/O: `android.rs` sends the
 /// messages and feeds back the acks.
@@ -141,6 +157,41 @@ impl Gesture {
     /// A gesture whose first message is numbered `seq`.
     pub fn starting_at(seq: u32) -> Self {
         Gesture { next_seq: seq, ..Default::default() }
+    }
+
+    /// Two fingers take their numbers from one row.
+    pub fn continue_at(&mut self, seq: u32) {
+        self.next_seq = seq;
+    }
+
+    /// Is message `seq` one of this finger's that waits for an answer?
+    pub fn awaits(&self, seq: u32) -> bool {
+        self.unacked.contains(&seq)
+    }
+
+    /// May two fingers, one of them this one, zoom? Asked once they moved
+    /// enough, like [`Gesture::verdict`], and as patient; it decides nothing.
+    pub fn pinch_answer(&mut self, now: std::time::Instant, blocking: bool, force: bool) -> PinchAnswer {
+        if self.owner == Owner::Page || (self.owner == Owner::Undecided && self.prevented) {
+            return PinchAnswer::Prevented;
+        }
+        if self.action.is_some_and(|a| a & TOUCH_ACTION_PINCH == 0) {
+            return PinchAnswer::Forbidden;
+        }
+        if self.owner == Owner::Browser {
+            return PinchAnswer::Allowed;
+        }
+        let (since, required) = self.waiting.get_or_insert_with(|| (now, self.unacked.clone()));
+        if !blocking || required.is_empty() || force || now.saturating_duration_since(*since) >= TOUCH_ACK_TIMEOUT {
+            PinchAnswer::Allowed
+        } else {
+            PinchAnswer::Wait
+        }
+    }
+
+    /// Decided together with another finger.
+    pub fn give_to(&mut self, owner: Owner) {
+        self.owner = owner;
     }
 
     /// The number the next message would get.

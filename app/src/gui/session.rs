@@ -52,6 +52,10 @@ const SETTLE: Duration = Duration::from_millis(600);
 /// The longest wait for the start page.
 const START_PAGE: Duration = Duration::from_secs(20);
 
+#[cfg(not(target_os = "android"))]
+#[path = "session_pinch.rs"]
+mod pinch;
+
 type Msg = (u64, u64, FromContent);
 
 fn wheel_input(arg: &str) -> Result<[f32; 4], &'static str> {
@@ -412,6 +416,12 @@ impl Session {
                 // before the renderer supplies its next frame.
                 Ok(String::new())
             }
+            // Two fingers around a point of the page area (CSS px).
+            #[cfg(not(target_os = "android"))]
+            "pinch" => self.pinch(arg),
+            // One finger over the page.
+            #[cfg(not(target_os = "android"))]
+            "pan" => self.pan(arg),
             "click-text" => {
                 need("the text")?;
                 let js = format!(
@@ -1151,7 +1161,8 @@ mod process_tests {
             let next = format!("http://localhost:{port}/stuck");
             for commits in [false, true] {
                 let mut s = begin(port);
-                s.app.tabs[s.app.active].scroll = (0.0, 40.0);
+                let zoom = crate::gui::visual::Visual { scale: 2.0, x: 10.0, y: 20.0 };
+                (s.app.tabs[s.app.active].scroll, s.app.tabs[s.app.active].visual) = ((0.0, 40.0), zoom);
                 s.command(&format!("eval location.href = '{next}'")).unwrap();
                 assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().leaving.is_some()));
                 assert!(s.app.url_field.text.ends_with("/start"), "{}", s.app.url_field.text);
@@ -1168,6 +1179,7 @@ mod process_tests {
                 let tab = s.app.tab().unwrap();
                 assert!(tab.frame.is_some(), "commits {commits}: no picture on the way");
                 assert_eq!(tab.shown_scroll(), (0.0, 40.0), "commits {commits}: the picture moved");
+                assert_eq!(tab.shown_visual(), zoom, "commits {commits}: the picture lost its zoom");
                 let limit = Duration::from_millis(if commits { 500 } else { 3000 });
                 assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tab().unwrap().frame.is_none()), "commits {commits}: it stays");
                 let took = since.elapsed();

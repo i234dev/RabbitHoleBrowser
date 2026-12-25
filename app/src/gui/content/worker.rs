@@ -176,6 +176,7 @@ fn is_user_input(m: &ToContent) -> bool {
             | ToContent::TouchScroll { .. }
             | ToContent::Touch { .. }
             | ToContent::TouchPointerCancel { .. }
+            | ToContent::VisualViewport { .. }
             | ToContent::Key(_)
             | ToContent::Text(_)
     )
@@ -480,6 +481,9 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
 #[path = "remote.rs"]
 mod remote;
 
+#[path = "zoomed.rs"]
+mod zoomed;
+
 struct Worker {
     /// Tests: who waits for the tab to be idle (see `ToContent::TestIdle`).
     #[cfg(test)]
@@ -619,6 +623,8 @@ struct Worker {
     inspect: Option<NodeId>,
     sent_hover: (&'static str, Option<Url>),
     sent_state: PageState,
+    /// Pinch zoom: what the screen shows and its sharp picture.
+    zoom: zoomed::Zoom,
     /// Whether keyboard scrolling starts in an inner scroller, for the
     /// (scroll target, layout generation) it was computed for.
     inner_scroll_target: bool,
@@ -761,6 +767,7 @@ impl Worker {
             inspect: None,
             sent_hover: ("default", None),
             sent_state: PageState::default(),
+            zoom: Default::default(),
             inner_scroll_target: false,
             inner_scroll_key: None,
             sent_title: String::new(),
@@ -1197,6 +1204,10 @@ impl Worker {
             let ms = d.as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
         }
+        if let Some(d) = self.zoom.quiet_in().filter(|_| self.active && self.page.is_some()) {
+            let ms = d.as_secs_f64() * 1000.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
         if self.ahead_on && self.scroll_dir != 0 && self.active && self.page.is_some() {
             // Come back when the scroll has ended, to prepaint the margins of a page at rest.
             let ms = SCROLL_DIR_TTL.saturating_sub(self.scroll_dir_at.elapsed()).as_secs_f64() * 1000.0 + 1.0;
@@ -1323,6 +1334,7 @@ impl Worker {
         }
         let orientation = if fullscreen { OrientationLock::parse(rabbithole_engine::script::orientation_lock().as_deref()) } else { OrientationLock::None };
         let console_lines = lines;
+        let zoom_max = self.engine.pinch_zoom_max(page);
         let state = PageState {
             editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1330,6 +1342,7 @@ impl Worker {
             has_selection: self.has_selection(), wheel_listeners, wheel_blocking, touch_blocking, touch_listeners, scroll_lock_x, scroll_lock_y,
             inner_scroll_target, blocked: self.blocked_here(), fullscreen, media, orientation,
             keyboard_lock: fullscreen && rabbithole_engine::script::keyboard_lock(),
+            zoom_max,
         };
         if !console_lines.is_empty() {
             self.send(FromContent::Console(console_lines));
@@ -1351,6 +1364,7 @@ impl Worker {
         if self.active && self.scale_anim_until.is_some_and(|t| Instant::now() >= t) {
             self.dirty = true;
         }
+        self.complete_detail();
         if self.dirty && self.active {
             // "Update the rendering": observers see this frame's layout and
             // what their callbacks change is in the frame painted now.
@@ -1505,6 +1519,7 @@ impl Worker {
                 }
             }
             ToContent::Resize(view) => self.resize(view),
+            ToContent::VisualViewport { scale, x, y, pinching } => self.on_visual_viewport(crate::gui::visual::Visual { scale, x, y }, pinching),
             ToContent::SetActive(active) => {
                 self.active = active;
                 rabbithole_engine::script::set_page_hidden(!active);
@@ -2129,6 +2144,7 @@ impl Worker {
         self.drop_paint_cache();
         self.tiles.reset();
         self.layer_tiles.reset();
+        self.zoom.detail.clear();
         if let Some(page) = self.page.as_mut() {
             page.incr.forget_canvas();
         }
@@ -2180,7 +2196,7 @@ impl Worker {
         let m = self.page.as_mut().map(|p| p.memory_report()).unwrap_or_default();
         let (cn, cb, cun, cub) = self.engine.loader.image_cache_stats();
         let (ff, fb, gn, gb) = self.engine.fonts.memory_report();
-        let paint = self.cache.as_ref().map(|c| c.canvas.bytes()).unwrap_or(0);
+        let paint = self.cache.as_ref().map(|c| c.canvas.bytes()).unwrap_or(0) + self.zoom.detail.bytes();
         let layers: usize = self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum::<usize>()
             + self.backdrop_cache.iter().map(|c| c.layer.approx_bytes() + c.read.len() * 4).sum::<usize>();
         crate::gui::memlog::log_line(&format!("{label} tab={} caches {}", self.tab_id, self.engine.loader.cache_report()));
@@ -2226,6 +2242,7 @@ impl Worker {
         self.find.matches.clear();
         self.find.current = 0;
         self.scroll = (0.0, 0.0);
+        self.zoom.reset();
         self.scrolled_containers.clear();
         self.asked_scrolls.clear();
         self.painted = None;
@@ -2435,7 +2452,10 @@ impl Worker {
         let Some(page) = self.page.as_ref() else { return };
         let Some(rect) = page.layout_rect_of(node) else { return };
         let (x, y) = self.scroll;
-        let Some(target) = keyboard_scroll_y(rect, y, self.view.viewport.height) else { return };
+        let Some(target) = keyboard_scroll_y(rect, y, self.view.viewport.height) else {
+            if !in_fixed(page, node) { self.reveal(rect); }
+            return;
+        };
         if self.engine.viewport_scroll_lock(page).1 { return; }
         // A document scroll cannot reliably reposition a fixed or sticky
         // control. Its layout coordinates can differ from its visual ones.
@@ -2448,6 +2468,7 @@ impl Worker {
             ancestor = page.doc.flat_parent(n);
         }
         self.set_scroll(x, target);
+        self.reveal(rect);
     }
 
     /// The far end of the page's scroll range on each axis; the origin is 0.
@@ -2496,6 +2517,7 @@ impl Worker {
         if self.needs_repaint_at_scroll() {
             self.dirty = true;
         }
+        self.zoomed_page_moved();
         self.dispatch_scroll_event();
     }
 
@@ -2682,6 +2704,7 @@ impl Worker {
         } else if r.bottom() > sy + vh {
             self.set_scroll(sx, r.bottom() - vh + 20.0);
         }
+        self.reveal(r);
     }
 
     fn scroll_to_fragment(&mut self, fragment: &str) {
@@ -2705,7 +2728,8 @@ impl Worker {
     /// May promoted animations (a compositor shows them as layers) be used? Only where the
     /// frame can carry tile layers.
     fn animated_layers_possible(&self) -> bool {
-        self.compositor && self.tiled_layers_on && self.tiled_base && self.tile_transport
+        // (The sharp picture of a zoomed page is painted whole, so its animations are too.)
+        self.compositor && self.tiled_layers_on && self.tiled_base && self.tile_transport && !self.zoom.visual.zoomed()
     }
 
     /// With a compositor: when nothing but the properties of the frame's animated layers changed
@@ -2720,7 +2744,7 @@ impl Worker {
 
     fn follow_animation(&mut self) -> bool {
         let Some(fol) = self.anim_follow.as_ref() else { return if self.compositor { Self::follow_refused(self.tab_id, 0) } else { false } };
-        if !self.compositor || !self.active || self.fast_images_active || self.scale_anim_until.is_some() {
+        if !self.animated_layers_possible() || !self.active || self.fast_images_active || self.scale_anim_until.is_some() {
             return Self::follow_refused(self.tab_id, 1);
         }
         let Some(page) = self.page.as_mut() else { return Self::follow_refused(self.tab_id, 99) };
@@ -3303,7 +3327,7 @@ impl Worker {
         // over a copy.
         // A paint with no pixel to change and nothing drawn over the page, after a frame
         // the UI has, may need no frame at all: its pixels are copied only if it does.
-        let defer_copy = !transport && plan.is_none() && no_pixel_damage && partial_paint && overlays_idle && !skip_send_off()
+        let defer_copy = !transport && plan.is_none() && !self.zoom.visual.zoomed() && no_pixel_damage && partial_paint && overlays_idle && !skip_send_off()
             && video_paint.is_none() && !video_update && self.last_sent.as_ref().is_some_and(|l| l.layers.is_empty());
         // The frame can use the cache's own pixels when nothing is painted over
         // them (layers carry the overlays; with no plan an idle overlay set
@@ -3751,6 +3775,8 @@ impl Worker {
             scroll_containers: Arc::new(containers),
             blocked_buttons: Arc::new(blocked_buttons),
         };
+        self.paint_detail(&mut frame);
+        let page = self.page.as_mut().expect("page");
         self.paint_stats.nanos += paint_start.elapsed().as_nanos() as u64;
         #[cfg(test)]
         {
@@ -3768,7 +3794,7 @@ impl Worker {
             layers: frame.layers.clone(),
             origin: frame.origin, scale: frame.scale, scroll: frame.scroll, content: frame.content, background: frame.background,
             remote_revision: frame_remote_revision(&frame), mattes: frame_mattes(&frame), containers: frame.scroll_containers.clone(),
-            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev, l.props)).collect())),
+            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation() + self.zoom.detail.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev, l.props)).collect())),
         };
         let same_as_sent = pure_frame && no_pixel_damage && partial_paint && (plan_is_some || defer_copy || transport) && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
             && !skip_send_off()
@@ -3892,14 +3918,20 @@ impl Worker {
 
     /// Selection, find highlights, focus ring and caret.
     fn paint_overlays(&self, canvas: &mut Canvas, part: Overlays, origin: (f32, f32), fixed_at: (f32, f32)) {
+        self.paint_overlays_at(canvas, self.view.scale, part, origin, fixed_at);
+    }
+
+    /// [`Worker::paint_overlays`] on a canvas of `s` device px per CSS px.
+    fn paint_overlays_at(&self, canvas: &mut Canvas, s: f32, part: Overlays, origin: (f32, f32), fixed_at: (f32, f32)) {
         let Some(page) = self.page.as_ref() else { return };
-        let s = self.view.scale;
+        // Lines that are so many device px wide grow with a pinch zoom.
+        let line = s / self.view.scale;
         let place = |node: Option<NodeId>, r: Rect| {
             self.overlay_origin(page, node, part, origin, fixed_at).map(|o| Rect::new((r.x - o.0) * s, (r.y - o.1) * s, r.w * s, r.h * s))
         };
         if let Some(r) = self.inspect.and_then(|n| page.rect_of(n).and_then(|r| place(Some(n), r))) {
             canvas.fill_rect(r, rabbithole_engine::gfx::Color::rgba(0x6f, 0xa8, 0xdc, 110));
-            canvas.stroke_rect(r, [1.0; 4], [rabbithole_engine::gfx::Color::rgb(0x1a, 0x73, 0xe8); 4], [0; 4], 0.0);
+            canvas.stroke_rect(r, [line; 4], [rabbithole_engine::gfx::Color::rgb(0x1a, 0x73, 0xe8); 4], [0; 4], 0.0);
         }
         // The selection inside the text control being edited (document
         // selections are painted with the page).
@@ -3920,7 +3952,7 @@ impl Worker {
         }
         if let Some(n) = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page) {
             if let Some(r) = page.rect_of(n).and_then(|r| place(Some(n), r)) {
-                canvas.stroke_rect(Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0), [2.0; 4], [ACCENT; 4], [0; 4], 3.0);
+                canvas.stroke_rect(Rect::new(r.x - 2.0 * line, r.y - 2.0 * line, r.w + 4.0 * line, r.h + 4.0 * line), [2.0 * line; 4], [ACCENT; 4], [0; 4], 3.0 * line);
             }
         }
         if let Some(edit) = &self.edit {
@@ -3928,7 +3960,7 @@ impl Worker {
                 let rel = page.caret_x(&page.fonts, edit.node, edit.buf.caret).unwrap_or(4.0);
                 let cx = screen.x + rel * s;
                 let pad = (3.0 * s).min(screen.h / 4.0);
-                canvas.stroke_rect(screen, [1.5; 4], [ACCENT; 4], [0; 4], 2.0);
+                canvas.stroke_rect(screen, [1.5 * line; 4], [ACCENT; 4], [0; 4], 2.0 * line);
                 canvas.fill_rect(Rect::new(cx, screen.y + pad, (1.0 * s).max(1.0), (screen.h - 2.0 * pad).max(2.0)), TEXT);
             }
         }
@@ -5744,6 +5776,7 @@ fn coalesce(batch: Vec<Inbox>) -> Vec<Inbox> {
             Inbox::Ui(ToContent::PointerMove { .. }) => (1, 0),
             Inbox::Ui(ToContent::Scroll { .. }) => (2, 0),
             Inbox::Ui(ToContent::Resize(_)) => (3, 0),
+            Inbox::Ui(ToContent::VisualViewport { .. }) => (5, 0),
             // Non-cancelable moves of one finger (the browser took the
             // gesture): none is answered, the latest says it all. A
             // cancelable one needs its own answer and always stays.

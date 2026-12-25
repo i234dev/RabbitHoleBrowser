@@ -42,6 +42,8 @@ impl Tree {
             return;
         }
         let Some((anchor, clip)) = self.display.control(route, rect) else { return };
+        // The list is placed in the unmagnified picture of the page.
+        app.set_visual(Default::default(), false);
         let chrome = app.chrome();
         let target = Select { route, node, control: rect, anchor, bounds: Rect::default() };
         let mut selected = None;

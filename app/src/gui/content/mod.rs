@@ -13,6 +13,7 @@
 //! and below), so the UI can scroll the last frame immediately while the
 //! content thread is busy and catch up later.
 
+mod detail;
 mod frame;
 pub(in crate::gui) mod hang;
 mod tile_store;
@@ -235,6 +236,11 @@ pub enum ToContent {
     SetActive(bool),
     /// The page scroll position (CSS px) set by the UI.
     Scroll { x: f32, y: f32 },
+    /// The part of the layout viewport the screen shows, changed by two
+    /// fingers or by moving over a zoomed page: a scale of 1 or more and an
+    /// offset in CSS px. While `pinching` the UI scales the picture it has;
+    /// after it a sharp one is painted.
+    VisualViewport { scale: f32, x: f32, y: f32, pinching: bool },
     /// Pointer at viewport CSS coordinates (may be outside the page area
     /// during a drag, clamped by the UI).
     PointerMove { x: f32, y: f32, mods: Modifiers },
@@ -374,6 +380,9 @@ pub struct PageState {
     /// The fullscreen page asked for the keyboard (`keyboardLock`): Escape
     /// goes to it, holding it leaves fullscreen.
     pub keyboard_lock: bool,
+    /// The largest pinch zoom the page's `viewport` meta allows (0: the
+    /// default). See `Tab::max_zoom`.
+    pub zoom_max: f32,
 }
 
 /// `screen.orientation.lock()` keywords.
@@ -486,6 +495,9 @@ pub enum FromContent {
     Dialog(String),
     /// The page scrolled itself (scripts, find, focus, keys).
     ScrollTo { x: f32, y: f32 },
+    /// The page scrolled to bring this document rectangle into its viewport
+    /// for the user (find, focus): a zoomed screen moves to it as well.
+    Reveal(Rect),
     /// A wheel or touch step that no inner container consumed.
     ScrollBy { dx: f32, dy: f32, precise: bool },
     /// Go back (-1) or forward (1) in the tab's history (Backspace).

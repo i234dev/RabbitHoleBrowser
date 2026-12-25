@@ -293,6 +293,21 @@ impl App {
         scrollstats::end(Stat::UiClearUs, st);
         let st = scrollstats::start();
         let scale = self.page_scale();
+        // A zoomed page is composed as ever, on a canvas of its own, and drawn
+        // magnified from there (with the GPU: from a texture).
+        let magnify = self.magnify(w, h);
+        if let Some(m) = magnify.filter(|_| !gpu) {
+            if (self.zoom_picture.width, self.zoom_picture.height) != (w, h) {
+                self.zoom_picture = rabbithole_engine::gfx::Canvas::new(w, h);
+            }
+            std::mem::swap(&mut self.canvas, &mut self.zoom_picture);
+            if !covered {
+                let a = m.area;
+                self.canvas.fill_rect(Rect::new(a.x as f32, a.y as f32, a.w as f32, a.h as f32), pal().chrome_bg);
+            }
+        } else if self.zoom_picture.width > 0 {
+            self.zoom_picture = rabbithole_engine::gfx::Canvas::new(0, 0);
+        }
         let picture = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.shown_scroll()))) {
             Some((frame, scroll)) if gpu => {
                 let rects: Vec<Rect> = patches.iter().map(|r| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)).collect();
@@ -333,13 +348,19 @@ impl App {
             self.draw_embedded_placeholders(chrome.s);
             self.draw_embedded_select(chrome.s);
         }
+        if let Some(m) = magnify.filter(|_| !gpu) {
+            std::mem::swap(&mut self.canvas, &mut self.zoom_picture);
+            let picture = std::mem::replace(&mut self.zoom_picture, rabbithole_engine::gfx::Canvas::new(0, 0));
+            self.draw_magnified(&m, &picture);
+            self.zoom_picture = picture;
+        }
         scrollstats::end(Stat::UiFrameUs, st);
         let st = scrollstats::start();
         // With the GPU the thumb is drawn here too: it shows only inside the patches,
         // where the CPU order (page, thumb, overlays) must hold.
-        if let Some(tab) = self.tabs.get(self.active).filter(|_| !gpu || !patches.is_empty()) {
-            let vp = self.css_viewport();
-            draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1);
+        if let Some(tab) = self.tabs.get(self.active).filter(|_| !gpu || (!patches.is_empty() && magnify.is_none())) {
+            let (vp, visual) = (self.css_viewport(), tab.visual);
+            draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height / visual.scale, tab.scroll.1 + visual.y);
         }
         if let Some(message) = self.tab().and_then(|tab| tab.isolation_notice) {
             // This state has no content process. Use only native chrome and

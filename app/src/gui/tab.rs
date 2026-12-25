@@ -47,6 +47,7 @@ pub const MAX_NETWORK: usize = 1000;
 pub struct Leaving {
     pub until: Instant,
     scroll: (f32, f32),
+    visual: super::visual::Visual,
 }
 
 /// How long it stays while the next document has not come.
@@ -180,6 +181,10 @@ pub struct Tab {
     /// thread follows).
     pub scroll: (f32, f32),
     pub zoom: f32,
+    /// What part of the layout viewport the screen shows (pinch zoom).
+    pub visual: super::visual::Visual,
+    /// Two fingers are changing `visual`.
+    pub pinching: bool,
     /// Navigation requested, document not committed yet.
     pub loading: Option<Url>,
     /// The browser's own request for the page `loading` names, while the page
@@ -275,6 +280,8 @@ impl Tab {
             document: 0,
             scroll: (0.0, 0.0),
             zoom: 1.0,
+            visual: Default::default(),
+            pinching: false,
             loading: None,
             load_phase: None,
             find: FindState::default(),
@@ -411,6 +418,13 @@ impl Tab {
         self.frame.as_ref().map(|f| f.content).unwrap_or((0.0, 0.0))
     }
 
+    /// How far two fingers may zoom the page in: 1 when it forbids it. The
+    /// number comes from the content process, which is not trusted.
+    pub fn max_zoom(&self) -> f32 {
+        let max = self.state.zoom_max;
+        if max.is_finite() && max >= 1.0 { max.min(10.0) } else { super::visual::MAX_SCALE }
+    }
+
     /// Maximum vertical scroll for a CSS viewport height.
     pub fn max_scroll(&self, viewport_h: f32) -> f32 {
         (self.content_size().1 - viewport_h).max(0.0)
@@ -492,6 +506,13 @@ impl Tab {
     pub fn new_document(&mut self) {
         self.document += 1;
         self.popup_notice = None;
+        // A page starts unzoomed; what was still on its way to the content
+        // thread about the last one must not zoom this one.
+        self.pinching = false;
+        if std::mem::take(&mut self.visual).zoomed() {
+            let super::visual::Visual { scale, x, y } = self.visual;
+            self.send(ToContent::VisualViewport { scale, x, y, pinching: false });
+        }
     }
 
     /// Whether history entry `target` belongs to the document shown, so
@@ -513,7 +534,7 @@ impl Tab {
     /// for another renderer's.
     pub fn keep_leaving(&mut self, picture: Frame, scroll: (f32, f32)) {
         self.frame = Some(picture);
-        self.leaving = Some(Leaving { until: Instant::now() + LEAVING_LOADS, scroll });
+        self.leaving = Some(Leaving { until: Instant::now() + LEAVING_LOADS, scroll, visual: self.visual });
     }
 
     /// The next document is here, and its address is on show.
@@ -525,6 +546,11 @@ impl Tab {
     /// picture of the last one.
     pub fn shown_scroll(&self) -> (f32, f32) {
         self.leaving.as_ref().map_or(self.scroll, |l| l.scroll)
+    }
+
+    /// The pinch zoom `frame` is shown with (as above).
+    pub fn shown_visual(&self) -> super::visual::Visual {
+        self.leaving.as_ref().map_or(self.visual, |l| l.visual)
     }
 
     /// The load of another history entry ended without a document, or another

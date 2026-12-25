@@ -33,6 +33,7 @@ pub mod external;
 pub mod input;
 pub mod ipc;
 mod interact;
+mod magnify;
 mod adblock_ui;
 pub mod shortcut;
 pub mod loader;
@@ -54,6 +55,10 @@ pub mod stats;
 pub mod tab;
 pub mod tabstrip;
 pub mod touch;
+pub mod visual;
+mod pinch;
+#[cfg(target_os = "android")]
+mod two_fingers;
 
 #[cfg(test)]
 mod snapshots;
@@ -330,6 +335,11 @@ pub struct App {
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     pub(crate) sink: Sink,
     pub(crate) canvas: Canvas,
+    /// The unmagnified picture of a zoomed page the CPU shows; empty otherwise.
+    pub(crate) zoom_picture: Canvas,
+    /// What pages answered to the touch events of a scripted session.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) touch_answers: Vec<(u32, bool, u8)>,
     /// Android: the present thread and the second canvas buffer.
     #[cfg(target_os = "android")]
     pub(crate) presenter: android_present::Presenter,
@@ -577,6 +587,9 @@ impl App {
             surface: None,
             sink,
             canvas: Canvas::new(1, 1),
+            zoom_picture: Canvas::new(0, 0),
+            #[cfg(not(target_os = "android"))]
+            touch_answers: Vec::new(),
             #[cfg(target_os = "android")]
             presenter: Default::default(),
             #[cfg(not(target_os = "android"))]
@@ -819,6 +832,7 @@ impl App {
             self.with_embeds(idx, |tree, app| tree.sync_scale(app, idx));
             #[cfg(target_os = "android")]
             if let Some((x, y)) = reveal { self.set_scroll(x, y); }
+            self.fit_visual(idx);
         }
     }
 
@@ -830,7 +844,7 @@ impl App {
             return None;
         }
         let s = self.page_scale();
-        Some(((x - area.x) / s, (y - area.y) / s))
+        Some(self.visual().to_layout(((x - area.x) / s, (y - area.y) / s)))
     }
 
     /// CSS coordinates of a window position, clamped into the page area
@@ -840,7 +854,7 @@ impl App {
         let s = self.page_scale();
         let x = (pos.x as f32).clamp(area.x, area.right() - 1.0);
         let y = (pos.y as f32).clamp(area.y, area.bottom() - 1.0);
-        ((x - area.x) / s, (y - area.y) / s)
+        self.visual().to_layout(((x - area.x) / s, (y - area.y) / s))
     }
 
     /// Document rect → physical window rect.
@@ -848,7 +862,10 @@ impl App {
         let area = self.chrome().page_area();
         let s = self.page_scale();
         let scroll = self.tabs.get(self.active).map(|t| t.scroll).unwrap_or((0.0, 0.0));
-        Rect::new(area.x + (r.x - scroll.0) * s, area.y + (r.y - scroll.1) * s, r.w * s, r.h * s)
+        let visual = self.visual();
+        let (x, y) = visual.to_screen((r.x - scroll.0, r.y - scroll.1));
+        let zoomed = s * visual.scale;
+        Rect::new(area.x + x * s, area.y + y * s, r.w * zoomed, r.h * zoomed)
     }
 
     pub(crate) fn tab(&self) -> Option<&Tab> {
@@ -2719,7 +2736,7 @@ impl App {
     /// Tell the page when a scroll of the user starts and when it is over:
     /// one message each, none for the steps between.
     pub(crate) fn sync_scroll_held(&mut self) {
-        let moving = self.scrollbar_drag.is_some() || self.scroll_anim.is_some();
+        let moving = self.scrollbar_drag.is_some() || self.scroll_anim.is_some() || self.tab().is_some_and(|t| t.pinching);
         #[cfg(target_os = "android")]
         let moving = moving || self.touch.scrolls_page();
         let now = if moving { self.tab().map(|t| t.id) } else { None };
@@ -3069,7 +3086,9 @@ impl App {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 let s = self.tabs[idx].embeds.root_state(s);
                 self.tabs[idx].state = s;
+                self.fit_visual(idx);
             }
+            FromContent::Reveal(rect) => self.reveal_on_screen(idx, rect),
             FromContent::TouchAck { seq, prevented, touch_action } => {
                 // Only the document that took the finger can answer for it.
                 #[cfg(target_os = "android")]
@@ -3077,7 +3096,9 @@ impl App {
                     self.touch_ack(seq, prevented, touch_action);
                 }
                 #[cfg(not(target_os = "android"))]
-                let _ = (seq, prevented, touch_action);
+                if active && self.tabs[idx].embeds.accepts_root_touch_ack() {
+                    self.touch_answers.push((seq, prevented, touch_action));
+                }
             }
             FromContent::ShortcutLinks(links) => {
                 if let Some(links) = self.asked_shortcut(idx, links) {

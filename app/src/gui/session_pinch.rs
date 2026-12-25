@@ -1,0 +1,297 @@
+//! `pinch X Y RATIO [DX DY]` and `pan DX DY` of a scripted session: fingers on
+//! the page, with the events the page gets for them and its say in it. The
+//! window's gesture code (Android) has its own states; the page, the zoom and
+//! the drawing are the same.
+
+use super::Session;
+use crate::gui::content::{ToContent, TouchPhase as Phase};
+use crate::gui::pinch::Pinch;
+use crate::gui::touch::{TOUCH_ACTION_AUTO, TOUCH_ACTION_PINCH};
+use rabbithole_engine::Modifiers;
+use std::time::Duration;
+use winit::dpi::PhysicalPosition;
+
+/// Distance (window px) between the fingers when they go down.
+const SPAN: f32 = 120.0;
+const SLOP: f32 = 16.0;
+const STEPS: usize = 8;
+
+fn numbers(arg: &str, least: usize) -> Result<Vec<f32>, String> {
+    let v: Vec<f32> = arg.split_whitespace().map(|v| v.parse::<f32>().ok().filter(|v| v.is_finite()).ok_or(format!("{v:?} is not a number"))).collect::<Result<_, _>>()?;
+    if v.len() < least { Err(format!("needs {least} numbers")) } else { Ok(v) }
+}
+
+impl Session {
+    fn finger(&mut self, seq: u32, phase: Phase, id: u32, at: (f32, f32), cancelable: bool) -> bool {
+        let css = self.app.to_css_clamped(PhysicalPosition::new(at.0 as f64, at.1 as f64));
+        let Some(tab) = self.app.tab() else { return false };
+        if phase == Phase::Start && id == 1 {
+            tab.embeds.second_finger();
+        }
+        tab.send(ToContent::Touch { seq, phase, id, x: css.0, y: css.1, mods: Modifiers::default(), cancelable });
+        tab.embeds.touch_delivered()
+    }
+
+    pub(super) fn pinch(&mut self, arg: &str) -> Result<String, String> {
+        let v = numbers(arg, 3)?;
+        let (ratio, drag) = (v[2], (v.get(3).copied().unwrap_or(0.0), v.get(4).copied().unwrap_or(0.0)));
+        if !(0.05..=20.0).contains(&ratio) {
+            return Err("pinch needs a ratio from 0.05 to 20".into());
+        }
+        let (area, s) = (self.app.chrome().page_area(), self.app.page_scale());
+        let middle = (area.x + v[0] * s, area.y + v[1] * s);
+        // The fingers go down so far apart that the closing ones end SPAN apart.
+        let first = if ratio < 1.0 { SPAN / ratio } else { SPAN };
+        let pair = |span: f32, t: f32| {
+            let (x, y) = (middle.0 + drag.0 * s * t, middle.1 + drag.1 * s * t);
+            [(x - span / 2.0, y), (x + span / 2.0, y)]
+        };
+        let mut seq = 0;
+        let mut next = || { seq += 1; seq };
+        self.app.touch_answers.clear();
+        let down = pair(first, 0.0);
+        let mut asked = 0;
+        for (id, at) in down.into_iter().enumerate() {
+            asked += self.finger(next(), Phase::Start, id as u32, at, true) as usize;
+        }
+        // Past the slop before the zoom starts, as on a screen.
+        let past = pair(first + if ratio < 1.0 { -SLOP - 1.0 } else { SLOP + 1.0 }, 0.0);
+        for (id, at) in past.into_iter().enumerate() {
+            asked += self.finger(next(), Phase::Move, id as u32, at, true) as usize;
+        }
+        self.pump_until(Duration::from_secs(5), |s| s.app.touch_answers.len() >= asked);
+        let answers = std::mem::take(&mut self.app.touch_answers);
+        let prevented = answers.iter().any(|a| a.1);
+        // (Only the answers to the first events carry `touch-action`.)
+        let action = answers.iter().filter(|a| a.0 <= 2).fold(TOUCH_ACTION_AUTO, |bits, a| bits & a.2);
+        let zooms = self.app.tab().is_some_and(|t| t.max_zoom() > 1.0 || t.visual.zoomed());
+        let taken = !prevented && action & TOUCH_ACTION_PINCH != 0 && zooms;
+        let mut pinch = Pinch::new(down, SLOP);
+        for (i, at) in past.into_iter().enumerate() {
+            pinch.moved(i, at);
+        }
+        let mut scroll = self.app.tab().ok_or("no tab")?.scroll;
+        if taken {
+            pinch.start();
+            for id in 0..2 {
+                self.app.send_active(ToContent::TouchPointerCancel { id, mods: Modifiers::default() });
+            }
+        }
+        let start = first + if ratio < 1.0 { -SLOP - 1.0 } else { SLOP + 1.0 };
+        for i in 1..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            for (id, at) in pair(start * ratio.powf(t), t).into_iter().enumerate() {
+                pinch.moved(id, at);
+                self.finger(next(), Phase::Move, id as u32, at, !taken);
+            }
+            if let Some(step) = pinch.step() {
+                scroll = self.app.pinch_by(scroll, step.ratio, step.from, step.to);
+            }
+            self.step();
+        }
+        for (id, at) in pair(start * ratio, 1.0).into_iter().enumerate() {
+            self.finger(next(), Phase::End, id as u32, at, !taken);
+        }
+        self.app.end_pinch();
+        self.pump(Duration::from_millis(500));
+        let v = self.app.visual();
+        Ok(format!("{}scale={:.3} x={:.1} y={:.1} scroll={:.1},{:.1}", if taken { "" } else { "refused " }, v.scale, v.x, v.y, scroll.0, scroll.1))
+    }
+
+    pub(super) fn pan(&mut self, arg: &str) -> Result<String, String> {
+        let v = numbers(arg, 2)?;
+        let scroll = self.app.tab().ok_or("no tab")?.scroll;
+        let scale = self.app.visual().scale;
+        let (x, y) = self.app.pan_viewports(scroll, v[0] / scale, v[1] / scale);
+        self.pump(Duration::from_millis(500));
+        let v = self.app.visual();
+        Ok(format!("scale={:.3} x={:.1} y={:.1} scroll={x:.1},{y:.1}", v.scale, v.x, v.y))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    
+    /// A session showing `html`, served from this machine.
+    fn open(html: &str) -> Session {
+        use std::io::{Read, Write};
+        let page = format!("<!doctype html><title>zoom</title>{html}");
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in server.incoming() {
+                let Ok(mut c) = conn else { return };
+                let _ = c.read(&mut [0; 4096]);
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+            }
+        });
+        let mut s = Session::new(None, false).unwrap();
+        s.command(&format!("open http://127.0.0.1:{port}/")).unwrap();
+        s.command("wait-load").unwrap();
+        assert_eq!(ask(&mut s, "document.title"), "zoom");
+        s
+    }
+
+    /// What `js` gives, a string without its quotes.
+    fn ask(s: &mut Session, js: &str) -> String {
+        s.eval(js).unwrap().trim_matches('\'').to_string()
+    }
+
+    fn near(a: f32, b: f32) {
+        assert!((a - b).abs() < 0.6, "{a} is not {b}");
+    }
+
+    /// The window at a point of the page area (px), and the picture around it.
+    fn pixel(s: &mut Session, x: f32, y: f32) -> u32 {
+        let _ = s.app.paint(1200, 800);
+        let area = s.app.chrome().page_area();
+        let c = &s.app.canvas;
+        c.data[(area.y + y) as usize * c.width as usize + (area.x + x) as usize] & 0xff_ffff
+    }
+
+    const TALL: &str = "<style>body{margin:0;height:5000px}#bar{position:fixed;left:0;top:0;width:100%;height:20px;background:#00f}
+        #lines{position:absolute;left:0;top:100px;width:600px;height:300px;background:repeating-linear-gradient(90deg,#f00 0 1px,#0f0 1px 2px)}</style>
+        <div id=lines></div><div id=bar></div>";
+
+    #[test]
+    fn two_fingers_zoom_the_page_and_the_page_hears_of_it() {
+        let mut s = open(&format!("{TALL}<script>log=[];
+            for (const t of ['touchstart','touchmove','touchend']) addEventListener(t, e => log.push(t + e.touches.length));
+            visualViewport.addEventListener('resize', () => log.push('resize'));
+            visualViewport.addEventListener('scroll', () => log.push('scroll'));
+            addEventListener('resize', () => log.push('WINDOW'));</script>"));
+        let inner = ask(&mut s, "innerWidth+' '+innerHeight");
+        s.pinch("300 200 3").unwrap();
+        let v = s.app.visual();
+        near(v.scale, 3.0);
+        // What was under the fingers is under them still.
+        let (x, y) = v.to_layout((300.0, 200.0));
+        near(x, 300.0);
+        near(y, 200.0);
+        let told: Vec<f32> = ask(&mut s, "[visualViewport.scale,visualViewport.offsetLeft,visualViewport.offsetTop,visualViewport.width*visualViewport.scale].join(' ')").split(' ').map(|v| v.parse().unwrap()).collect();
+        for (a, b) in told.iter().zip([v.scale, v.x, v.y, 1200.0]) {
+            near(*a, b);
+        }
+        assert_eq!(ask(&mut s, "innerWidth+' '+innerHeight"), inner);
+        let log = ask(&mut s, "log.join(' ')");
+        assert!(log.starts_with("touchstart1 touchstart2 touchmove2") && log.contains("resize") && log.contains("scroll") && log.ends_with("touchend1 touchend0"), "{log}");
+        assert!(!log.contains("WINDOW"), "{log}");
+        // Zooming out ends at the page as it was.
+        s.pinch("300 200 0.1").unwrap();
+        assert_eq!(s.app.visual(), Default::default());
+        assert_eq!(ask(&mut s, "visualViewport.scale+' '+visualViewport.offsetTop"), "1 0");
+        s.finish();
+    }
+
+    #[test]
+    fn the_picture_is_sharp_after_the_gesture_and_input_lands_where_it_shows() {
+        let mut s = open(&format!("{TALL}<script>hit='';addEventListener('click',e=>hit=e.clientX+' '+e.clientY)</script>"));
+        s.pinch("300 200 3").unwrap();
+        // Lines of one CSS px, three px wide now, without a blurred edge.
+        let _ = s.app.paint(1200, 800);
+        let area = s.app.chrome().page_area();
+        let from = (area.y as usize + 200) * 1200;
+        let row: Vec<u32> = s.app.canvas.data[from + 100..from + 700].iter().map(|p| p & 0xff_ffff).collect();
+        assert!(row.iter().all(|&p| p == 0xff0000 || p == 0x00ff00), "{:x?}", &row[..20]);
+        let changes = row.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!((196..=203).contains(&changes), "{changes} edges in 200 CSS px");
+        let (x, y) = s.app.to_css(PhysicalPosition::new((area.x + 330.0) as f64, (area.y + 260.0) as f64)).unwrap();
+        near(x, 310.0);
+        near(y, 220.0);
+        s.command(&format!("click {x} {y}")).unwrap();
+        let hit = ask(&mut s, "hit");
+        near(hit.split(' ').next().unwrap().parse().unwrap(), 310.0);
+        s.finish();
+    }
+
+    #[test]
+    fn a_finger_moves_the_screen_first_and_then_the_page() {
+        let mut s = open(TALL);
+        s.pinch("0 0 2").unwrap();
+        let vp = s.app.css_viewport();
+        s.pan("0 100").unwrap();
+        near(s.app.visual().y, 50.0);
+        assert_eq!(s.app.tab().unwrap().scroll.1, 0.0);
+        // The fixed bar belongs to the layout viewport: it went off screen.
+        assert_ne!(pixel(&mut s, 400.0, 5.0), 0x0000ff);
+        s.pan(&format!("0 {}", vp.height + 200.0)).unwrap();
+        near(s.app.visual().y, vp.height / 2.0);
+        near(s.app.tab().unwrap().scroll.1, 150.0);
+        near(ask(&mut s, "scrollY").parse().unwrap(), 150.0);
+        s.pan("0 -10000").unwrap();
+        assert_eq!((s.app.visual().y, s.app.tab().unwrap().scroll.1), (0.0, 0.0));
+        assert_eq!(pixel(&mut s, 400.0, 5.0), 0x0000ff);
+        assert_eq!(pixel(&mut s, 400.0, 39.0), 0x0000ff, "twice as tall");
+        assert_ne!(pixel(&mut s, 400.0, 41.0), 0x0000ff);
+        s.finish();
+    }
+
+    #[test]
+    fn a_page_can_keep_or_forbid_the_pinch() {
+        for (html, why) in [
+            ("<meta name=viewport content='width=device-width,user-scalable=no'><p>x", "user-scalable=no"),
+            ("<meta name=viewport content='maximum-scale=1'><p>x", "maximum-scale=1"),
+            ("<style>html{touch-action:pan-y}</style><p>x", "touch-action"),
+            ("<script>addEventListener('touchstart',e=>e.preventDefault(),{passive:false})</script><p>x", "touchstart"),
+            ("<script>addEventListener('touchmove',e=>{if(e.touches.length==2)e.preventDefault()},{passive:false})</script><p>x", "touchmove"),
+        ] {
+            let mut s = open(html);
+            let r = s.pinch("300 200 2").unwrap();
+            assert!(r.starts_with("refused") && !s.app.visual().zoomed(), "{why}: {r}");
+            s.finish();
+        }
+        for (html, max) in [("<meta name=viewport content='maximum-scale=2.5'><p>x", 2.5), ("<style>html{touch-action:manipulation}</style><p>x", 5.0), ("<meta name=viewport content='maximum-scale=99'><p>x", 10.0)] {
+            let mut s = open(html);
+            s.pinch("300 200 20").unwrap();
+            near(s.app.visual().scale, max);
+            s.finish();
+        }
+    }
+
+    #[test]
+    fn scroll_snap_does_not_pull_a_zoomed_page() {
+        let mut s = open("<style>html{scroll-snap-type:y mandatory}body{margin:0}section{height:100vh;scroll-snap-align:start}</style><section>a</section><section>b</section><section>c</section>");
+        let page = s.app.css_viewport().height;
+        s.pinch("300 200 2 0 -30").unwrap();
+        let v = s.app.visual();
+        assert_eq!(s.app.tab().unwrap().scroll.1, 0.0);
+        s.pan("0 100").unwrap();
+        s.pump(Duration::from_millis(800));
+        near(s.app.visual().y, v.y + 50.0);
+        assert_eq!(s.app.tab().unwrap().scroll.1, 0.0, "only the screen moved");
+        // Zooming out over the page boundary: at rest on a snap position.
+        s.pan(&format!("0 {}", page * 1.8)).unwrap();
+        s.pinch("300 200 0.1").unwrap();
+        s.pump(Duration::from_millis(1500));
+        let at = s.app.tab().unwrap().scroll.1 / page;
+        assert!((at - at.round()).abs() < 0.01, "{at} pages");
+        s.finish();
+    }
+
+    #[test]
+    fn the_find_bar_brings_a_match_on_screen() {
+        let mut s = open("<style>body{margin:0;height:4000px}p{position:absolute;left:900px;top:2500px}</style><p>needle");
+        s.pinch("0 0 4").unwrap();
+        s.app.tab().unwrap().send(ToContent::Find("needle".into()));
+        s.pump(Duration::from_millis(600));
+        let r = ask(&mut s, "(r=>r.x+' '+r.y)(document.querySelector('p').getBoundingClientRect())");
+        let (x, y) = r.split_once(' ').unwrap();
+        let (x, y): (f32, f32) = (x.parse().unwrap(), y.parse().unwrap());
+        let vp = s.app.css_viewport();
+        let shown = s.app.visual().rect((vp.width, vp.height));
+        assert!(shown.contains(x + 5.0, y + 5.0), "{shown:?} does not hold {x},{y}");
+        s.finish();
+    }
+
+    #[test]
+    fn a_new_page_is_not_zoomed() {
+        let mut s = open(TALL);
+        s.pinch("300 200 3").unwrap();
+        s.command("reload").unwrap();
+        s.command("wait-load").unwrap();
+        assert_eq!(s.app.visual(), Default::default());
+        assert_eq!(ask(&mut s, "visualViewport.scale"), "1");
+        s.finish();
+    }
+}

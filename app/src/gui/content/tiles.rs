@@ -193,6 +193,18 @@ pub enum TileLayerKind {
     /// rastered at its rest position, without its animated transform and
     /// opacity.
     Animated,
+    /// The sharp picture of a zoomed page (`detail.rs`): the last layer,
+    /// opaque, on a page grid of its own `scale` (device px per CSS px, as
+    /// `f32` bits). `loose`: it only holds at the scroll of the frame.
+    Detail { scale: u32, loose: bool },
+}
+
+impl TileLayerKind {
+    /// Not a layer of the page at the frame's scale: whoever walks those
+    /// leaves it out.
+    pub fn is_detail(&self) -> bool {
+        matches!(self, TileLayerKind::Detail { .. })
+    }
 }
 
 /// What a compositor does to an [`TileLayerKind::Animated`] layer. The
@@ -607,7 +619,7 @@ impl TiledFrame {
         use rabbithole_engine::style::{Edges, Length};
         let mut out = Vec::new();
         for (i, info) in self.tree.layers.iter().enumerate().skip(1) {
-            if info.kind == TileLayerKind::Animated {
+            if info.kind == TileLayerKind::Animated || info.kind.is_detail() {
                 continue;
             }
             let motion = match (info.kind, &info.sticky) {
@@ -731,6 +743,10 @@ pub fn tree_valid(tree: &LayerTree) -> bool {
             && l.sticky.as_ref().map_or(true, anchor_valid)
             && (i == 0) == (l.kind == TileLayerKind::Base)
             && (l.kind == TileLayerKind::Animated) == l.props.is_some()
+            && match l.kind {
+                TileLayerKind::Detail { scale, .. } => i + 1 == tree.layers.len() && (0.01..=1000.0).contains(&f32::from_bits(scale)),
+                _ => true,
+            }
             && l.props.as_ref().map_or(true, LayerProps::valid)
     })
 }

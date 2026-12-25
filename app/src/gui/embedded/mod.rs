@@ -1054,7 +1054,9 @@ impl Tree {
                     app.touch_ack(seq, prevented, touch_action);
                 }
                 #[cfg(not(target_os = "android"))]
-                let _ = (seq, prevented, touch_action);
+                if active && self.accepts_touch_ack(Some(sender)) {
+                    app.touch_answers.push((seq, prevented, touch_action));
+                }
                 return;
             }
             FromContent::SelectDropdown { node, options, rect } if active => {

@@ -57,7 +57,7 @@ fn render_html(html: &str, url: &str, w: u32, h: u32) -> Canvas {
     canvas
 }
 
-fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
+pub(super) fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
     Frame {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         remote_revision: 0,

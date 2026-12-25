@@ -42,7 +42,8 @@ impl SoftBackend {
     /// The pixel of window position (`x`, `y`) of an animated cell, resampled
     /// bilinearly (premultiplied) as `animated::blend_with_props` does, or
     /// `None` when the position belongs to another cell or shows nothing.
-    fn resample(&self, slot: usize, xf: &super::scene::Xf, x: i32, y: i32) -> Option<u32> {
+    /// `opaque`: a tile without alpha or a border, whose edge pixels go on.
+    fn resample(&self, slot: usize, xf: &super::scene::Xf, x: i32, y: i32, opaque: bool) -> Option<u32> {
         let [ia, ib, ic, id, ie, iff] = xf.inv;
         let (gx, gy) = (x as f32 + 0.5 - xf.base.0 as f32, y as f32 + 0.5 - xf.base.1 as f32);
         let (ox, oy) = (xf.origin.0 as f32, xf.origin.1 as f32);
@@ -51,13 +52,13 @@ impl SoftBackend {
         let (tx, ty) = (rx - fx0, ry - fy0);
         let (ix, iy) = (fx0 as i64, fy0 as i64);
         let (cx, cy) = (xf.cell.0 as i64, xf.cell.1 as i64);
-        if ix < cx || ix >= cx + super::scene::CELL as i64 || iy < cy || iy >= cy + super::scene::CELL as i64 {
+        if !opaque && (ix < cx || ix >= cx + super::scene::CELL as i64 || iy < cy || iy >= cy + super::scene::CELL as i64) {
             return None;
         }
         let cell = &self.slots[slot];
         let texel = |dx: i64, dy: i64| -> [u32; 4] {
-            let p = cell[((iy + dy - cy) * 256 + (ix + dx - cx)) as usize];
-            [p >> 24, (p >> 16) & 255, (p >> 8) & 255, p & 255]
+            let p = cell[((iy + dy - cy).clamp(0, 255) * 256 + (ix + dx - cx).clamp(0, 255)) as usize];
+            [if opaque { 255 } else { p >> 24 }, (p >> 16) & 255, (p >> 8) & 255, p & 255]
         };
         let t = [texel(0, 0), texel(1, 0), texel(0, 1), texel(1, 1)];
         let w = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty];
@@ -87,7 +88,7 @@ impl SceneBackend for SoftBackend {
         }
         self.uploads += 1;
     }
-    fn begin(&mut self, _target: (u32, u32)) {
+    fn begin(&mut self, _target: (u32, u32), _page: bool) {
         if let Some(c) = self.sentinel {
             self.out.fill(c);
         }
@@ -104,7 +105,7 @@ impl SceneBackend for SoftBackend {
                         (Target::Window, _) => self.window[y * self.w + x],
                         (Target::Array, _) if i.slot < 0 => i.color,
                         (Target::Array, None) => self.slots[i.slot as usize][(i.src.1 + dy) as usize * 256 + (i.src.0 + dx) as usize],
-                        (Target::Array, Some(xf)) => match self.resample(i.slot as usize, xf, x as i32, y as i32) {
+                        (Target::Array, Some(xf)) => match self.resample(i.slot as usize, xf, x as i32, y as i32, b.blend == Blend::Opaque) {
                             Some(p) => p,
                             None => continue,
                         },
@@ -118,6 +119,15 @@ impl SceneBackend for SoftBackend {
                 }
             }
         }
+    }
+    fn magnify(&mut self, m: &crate::gui::magnify::Magnify) {
+        use rabbithole_engine::gfx::Canvas;
+        let (w, h) = (self.w as u32, self.h as u32);
+        let fill = self.sentinel.map(|c| vec![c; self.out.len()]).unwrap_or_else(|| self.window.clone());
+        let page = Canvas::from_pixels(w, h, std::mem::replace(&mut self.out, fill));
+        let mut out = Canvas::from_pixels(w, h, std::mem::take(&mut self.out));
+        m.draw(&mut out, &page);
+        self.out = std::mem::take(&mut out.data);
     }
     fn end(&mut self) {}
 }

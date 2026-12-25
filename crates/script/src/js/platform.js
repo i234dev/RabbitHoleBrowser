@@ -580,9 +580,9 @@
   try { delete g.visualViewport; } catch (e) {}
   replaceableWindowValue('visualViewport', vv);
   g.addEventListener('resize', () => vv.dispatchEvent(new Event('resize')));
-  g.addEventListener('scroll', () => vv.dispatchEvent(new Event('scroll')));
   // The embedder fires these when a pinch zoom or a pan of the zoomed page
-  // moved only the visual viewport.
+  // moved the visual viewport over the layout viewport. (A scroll of the page
+  // itself is no scroll of this one.)
   g.addEventListener('rh-visualresize', () => vv.dispatchEvent(new Event('resize')));
   g.addEventListener('rh-visualscroll', () => vv.dispatchEvent(new Event('scroll')));
   // Scripts cannot move or resize the window; the receiver is still checked.

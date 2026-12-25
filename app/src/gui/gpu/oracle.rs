@@ -8,7 +8,9 @@ use super::scene::*;
 use super::tile_cache::{CacheConfig, CacheError, TileCache};
 use crate::gui::content::tiles::TILE_PIXELS;
 use crate::gui::content::tiles::{LayerProps, PatchRect, PatchStep};
-use crate::gui::content::TileStore;
+use crate::gui::content::{clip_ints, TileStore};
+use crate::gui::magnify::{sharp, Magnify, Sharp};
+use crate::gui::visual::Visual;
 use crate::gui::content::{Frame, LayerInfo, LayerTree, Pixels, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::display_list::StickyAnchor;
@@ -37,12 +39,13 @@ impl SceneBackend for Recorder {
         self.uploads.push((slot, w, h));
         self.rects.push((slot, x, y, w, h));
     }
-    fn begin(&mut self, _: (u32, u32)) {
+    fn begin(&mut self, _: (u32, u32), _: bool) {
         self.batches.clear();
     }
     fn draw(&mut self, b: &Batch) {
         self.batches.push((b.target, b.blend, b.instances.len()));
     }
+    fn magnify(&mut self, _: &crate::gui::magnify::Magnify) {}
     fn end(&mut self) {}
 }
 
@@ -126,7 +129,7 @@ fn tiled(specs: &[LayerSpec], scale: f32, what: &dyn Fn(usize, i32, i32) -> (u64
             for c in c0..=c1 {
                 let (gen, t) = what(i, c, r);
                 let data = match t {
-                    Tile::Pix(seed) if i == 0 => TileData::Pixels(base_pixels(seed)),
+                    Tile::Pix(seed) if i == 0 || info.kind.is_detail() => TileData::Pixels(base_pixels(seed)),
                     Tile::Pix(seed) => TileData::Pixels(layer_pixels(seed)),
                     Tile::Solid(p) => TileData::Solid(p),
                     Tile::Unchanged => TileData::Unchanged,
@@ -182,7 +185,7 @@ fn chrome(w: u32, h: u32) -> Canvas {
 }
 
 fn input<'a>(frame: &'a Frame, area: Rect, scroll: (f32, f32), scale: f32, target: (u32, u32)) -> SceneInput<'a> {
-    SceneInput { frame: Some(frame), scroll, scale, area, target, tab: 7, clear: Clearances::all(), thumb: None, patch: PatchInfo::default() }
+    SceneInput { frame: Some(frame), scroll, scale, area, target, tab: 7, clear: Clearances::all(), thumb: None, patch: PatchInfo::default(), zoom: None }
 }
 
 fn first_diff(a: &Canvas, b: &Canvas) -> Option<(u32, u32, u32, u32)> {
@@ -217,7 +220,121 @@ fn origin_for(dev: (i32, i32)) -> (f32, f32) {
     (dev.0 as f32 / DPR, dev.1 as f32 / DPR)
 }
 
+/// A page with a fixed layer and the sharp tiles of a zoom of `sharp` at
+/// (50, 100) CSS px in the viewport, painted at page scroll `scroll_y`.
+fn zoomed_frame(sharp: f32, scroll_y: f32) -> Frame {
+    let page = ((50.0 * DPR * sharp) as i32, ((scroll_y + 100.0) * DPR * sharp) as i32);
+    let start = (page.0.div_euclid(256) * 256, page.1.div_euclid(256) * 256);
+    let specs = [
+        base_spec((0, 600), (700, 1300)),
+        LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 330), offset: (0, 0), sticky: None, props: None },
+        LayerSpec { kind: TileLayerKind::Detail { scale: (DPR * sharp).to_bits(), loose: false }, origin: (start.0, start.1 - 512), size: (1024, 1280), offset: (0, 512), sticky: None, props: None },
+    ];
+    let t = tiled(&specs, DPR, &|l, c, r| if l == 2 && (c + r) % 5 == 0 { (1, Tile::Solid(0x00_20_40_60)) } else { plain(l, c, r) });
+    frame(Some(t), vec![], origin_for((0, 600)), DPR, (0.0, scroll_y))
+}
+
+/// The CPU's picture of a zoomed page over `window`, and the plan for the GPU.
+fn zoomed(f: &Frame, visual: Visual, scroll: (f32, f32), window: Canvas) -> (Canvas, ScenePlan) {
+    let area = page_area();
+    let (x0, y0, x1, y1) = clip_ints(TARGET.0, TARGET.1, area).unwrap();
+    let m = Magnify::new(visual, IRect::new(x0, y0, x1 - x0, y1 - y0), DPR).unwrap();
+    let mut picture = Canvas::new(TARGET.0, TARGET.1);
+    f.present(&mut picture, area, scroll, DPR);
+    let mut cpu = window;
+    m.draw(&mut cpu, &picture);
+    let tiles = sharp(f, &m, scroll, DPR, &[]);
+    if let Some(s) = &tiles {
+        s.draw(&mut cpu);
+    }
+    let mut inp = input(f, area, scroll, DPR, TARGET);
+    inp.zoom = Some((m, tiles));
+    let p = plan(&inp, &SceneConfig::default());
+    assert_eq!(p.cpu, None);
+    (cpu, p)
+}
+
+/// Page scrolls and zooms: at rest, and with the page or the screen moved
+/// since the sharp tiles were painted.
+fn zoom_cases() -> Vec<(&'static str, Visual, f32)> {
+    let v = Visual { scale: 2.0, x: 50.0, y: 100.0 };
+    vec![
+        ("at rest", v, 240.0),
+        ("the screen moved", Visual { x: 70.3, y: 60.9, ..v }, 240.0),
+        ("the page moved under a fixed bar", Visual { y: 0.0, ..v }, 251.7),
+        ("another zoom, only magnified", Visual { scale: 3.3, ..v }, 240.0),
+    ]
+}
+
 // ---------------------------------------------------------------- oracle tests
+
+#[test]
+fn a_zoomed_page_is_the_same_from_tiles_as_from_the_canvas() {
+    for (name, visual, scroll_y) in zoom_cases() {
+        let mut f = zoomed_frame(2.0, 240.0);
+        if name.ends_with("only magnified") {
+            // (The CPU leaves tiles of another zoom out; the GPU scales them.)
+            let t = f.tiles.take().unwrap();
+            let mut tree = (*t.tree).clone();
+            tree.layers.pop();
+            let updates = t.updates.iter().filter(|u| u.key.layer < 2).cloned().collect();
+            f.tiles = Some(TiledFrame::new(Arc::new(tree), updates));
+        }
+        assert!(f.tiles.as_ref().unwrap().valid());
+        let (cpu, p) = zoomed(&f, visual, (0.0, scroll_y), chrome(TARGET.0, TARGET.1));
+        // Only what is on screen is needed of the page itself.
+        let base = p.needed.tiles.iter().filter(|t| t.key.layer == 0 && t.visible).count();
+        assert!(base <= 3 * 3, "{name}: {base} base tiles");
+        let mut be = soft(chrome(TARGET.0, TARGET.1));
+        // (The page's texture is not cleared: whatever was in it must not show.)
+        let mut cache = TileCache::new(CacheConfig::default());
+        execute(&mut cache, &p, 1, &mut be).expect("fits");
+        assert_eq!(first_diff(&out_canvas(&be), &cpu), None, "{name}");
+    }
+}
+
+#[test]
+fn sharp_tiles_give_way_to_a_fixed_bar_that_moved() {
+    let f = zoomed_frame(2.0, 240.0);
+    let area = IRect::new(0, 41, 700, 800);
+    let m = Magnify::new(Visual { scale: 2.0, x: 50.0, y: 0.0 }, area, DPR).unwrap();
+    let covered = |s: &Sharp| -> i64 { s.pieces.iter().map(|p| p.part.w as i64 * p.part.h as i64).sum() };
+    let still = sharp(&f, &m, (0.0, 240.0), DPR, &[]).unwrap();
+    let moved = sharp(&f, &m, (0.0, 245.0), DPR, &[]).unwrap();
+    // The bar is 330 px tall: twice that on screen is left to the magnified picture.
+    assert!(moved.pieces.iter().all(|p| p.part.y >= 41 + 2 * 330 - 1), "{:?}", moved.pieces.iter().map(|p| p.part).collect::<Vec<_>>());
+    assert!(covered(&still) > covered(&moved));
+    // A hole (a frame of another process) is left out too.
+    let hole = Rect::new(200.0, 300.0, 50.0, 50.0);
+    let with = sharp(&f, &m, (0.0, 240.0), DPR, &[hole]).unwrap();
+    let w = m.to_window(hole);
+    assert!(covered(&with) <= covered(&still) - (w.w * w.h) as i64 + 400);
+}
+
+#[test]
+fn tiles_of_another_zoom_are_scaled_without_gaps() {
+    let mut f = zoomed_frame(2.0, 240.0);
+    for u in &mut f.tiles.as_mut().unwrap().updates {
+        if u.key.layer == 2 {
+            u.data = TileData::Pixels(TileBuf::owned(Arc::new(vec![0x00_12_34_56; 65536])).unwrap());
+        }
+    }
+    for scale in [1.7, 2.35] {
+        let visual = Visual { scale, x: 60.0, y: 110.0 };
+        let (_, p) = zoomed(&f, visual, (0.0, 240.0), chrome(TARGET.0, TARGET.1));
+        let mut be = soft(chrome(TARGET.0, TARGET.1));
+        execute(&mut TileCache::new(CacheConfig::default()), &p, 1, &mut be).expect("fits");
+        let out = out_canvas(&be);
+        let (x0, y0, x1, y1) = p.zoom.as_ref().unwrap().quads.iter().filter(|q| q.xf.is_some())
+            .fold((i32::MAX, i32::MAX, 0, 0), |b, q| (b.0.min(q.dest.x), b.1.min(q.dest.y), b.2.max(q.dest.right()), b.3.max(q.dest.bottom())));
+        assert!(x1 - x0 > 400 && y1 - y0 > 400, "{x0},{y0},{x1},{y1}");
+        for y in y0..y1 {
+            for x in x0..x1 {
+                assert_eq!(out.data[(y * 700 + x) as usize] & 0xff_ffff, 0x12_34_56, "({x}, {y}) at {scale}");
+            }
+        }
+    }
+}
 
 #[test]
 fn base_tiles_at_scrolls_mid_tile_and_fractional_dpr() {
