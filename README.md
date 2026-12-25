@@ -153,16 +153,15 @@ process failure affects the tabs it hosts. The start-up log and
 
 ## Status (v0.2.82)
 
-This is mainly a security release; updating is recommended. The browser
-process keeps its own record of the document in each tab and frame, and
-decides from it which client, cookies and referrer a request carries. Pixels,
-style rules, script errors and timings of other origins stay unreadable
-unless their server allows it, and the MCP server and agent mode refuse
-private addresses and local files by default. `sessionStorage` lasts for the
-life of its tab, WebAssembly modules can be posted to workers, and small pages
-load faster. On the official CSS tests the named assertions passing rose from
-95.56 % to 95.85 % against 0.2.80 on the same machine (see the table below).
-See the [release notes](CHANGELOG.md#0281) for the full list and known limits.
+This release repairs sign-ins that end with a redirect to another site and
+files that a page stores for its next visit. Pages can no longer open tabs
+without a press, a page that hangs is reported by itself and can be stopped,
+and a closed page ends its scripts. On Android scrolling shows fewer blank
+areas and an idle page lets the processor rest. Pages with 3D boxes, blurred
+bars or many listeners repaint and compute less. On the official CSS tests the
+named assertions passing rose from 95.85 % to 97.22 % against 0.2.81 on the
+same machine (see the table below). See the
+[release notes](CHANGELOG.md#0282) for the full list and known limits.
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|

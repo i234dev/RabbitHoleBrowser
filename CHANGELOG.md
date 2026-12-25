@@ -6,6 +6,79 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.82
+
+Sign-in: a sign-in that goes through a site with a service worker and then
+returns to another site no longer ends on an error page. 0.2.80 and 0.2.81
+did the same.
+
+Stored files: a page that keeps a copy of a network response
+(`response.clone()`) in Cache Storage stores its whole body again. 0.2.81
+stored such copies empty, which left icons black or files missing on the next
+visit. Empty entries it left behind are dropped once and asked for again.
+
+Windows and tabs: a page can no longer open a tab without a press of the user;
+a small notice offers to open it. Tabs a page opens come to the front, and
+Back closes them. Escape and Back always leave full screen. The "not
+responding" bar comes by itself, and closing or stopping a page ends its
+scripts within seconds.
+
+Android: on a Galaxy S8 scrolling shows far fewer blank areas; heavy pages can
+still show them while they load. Frames of other sites follow the finger, and
+the launch screen stays until the first picture. Pages with many sticky or
+fixed boxes appear. An idle page no longer wakes the processor about ten times
+a second.
+
+Performance: a page with 3D boxes repaints only what changed. A fixed bar with
+a backdrop filter is not blurred again while nothing changes. Pages with many
+listeners, observed elements or frames do less work after each step, and an
+idle frame that waits for a font or style sheet receives it and lets the page
+rest. Responses a page has finished with are released; they stayed in memory
+until the page was closed.
+On a recorded shop page the processor time up to ten seconds after the load
+fell from 7.67 to 5.74 s on an Apple M3 Pro; the load itself takes as long as
+before, and so do small pages
+([record](docs/benchmarks/page-load-2026-12-25-v0.2.82.md)).
+
+CSS: `border-shape`, `background-blend-mode`, `shape-outside` with images, line
+clamping, scroll markers and buttons, `content-visibility: auto` with skipped
+layout, scroll snap events, smooth scrolls that glide in boxes with scroll
+snap, and table rows, grid rows, margins and decorations across columns.
+Keyframes may use `var()` and `env()`, also in `Element.animate()`; they had
+no effect before. A timing function inside a keyframe applies to its interval.
+On the official CSS tests, measured against the published 0.2.81 on the same
+machine, the named assertions passing rose from 95.85 % to 97.22 % and the
+CSS visual reftests from 84.06 % to 85.57 %
+([record](docs/benchmarks/wpt-css-2026-12-25-v0.2.82.md)).
+
+Origins: `Cross-Origin-Resource-Policy` is honoured. `importScripts()` loads
+scripts of other origins without CORS and follows the
+`Content-Security-Policy`. Errors of scripts of another origin stay muted when
+they happen later. The clipboard in frames follows the permissions policy.
+
+Fixes: `load` and `error` events of images that arrive very early, canvases
+drawn before they are inserted, animated pictures that come into view on an
+idle page, links that name a frame anywhere in the page, and answers a service
+worker builds from its own stream.
+
+### Changes to be aware of
+
+- `window.open()` without a press returns `null`.
+- A sandboxed frame with `allow-top-navigation-by-user-activation` may move the
+  top page only after a press.
+- A worker script of another origin needs a JavaScript MIME type.
+- A timing function inside a keyframe is followed, so some existing animations
+  move differently.
+- A `clip-path` whose shape has a position of three values, such as
+  `circle(at right 10px top)`, is ignored, and `background: red text` colors
+  only the text, as the specifications ask.
+- Borders are rounded down to whole device pixels, but never below one.
+- `DOMContentLoaded` can come later on a page with a costly SVG picture.
+- Known problem: an `<img>` of an SVG with `width="0"`, a height and a
+  `viewBox` that gets its width only from CSS is shown too low.
+- A page receives an answer that a service worker builds from its own stream
+  only once the stream has ended, up to 32 MiB.
+
 ## 0.2.81
 
 This is mainly a security release; updating is recommended.
