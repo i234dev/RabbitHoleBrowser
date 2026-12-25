@@ -785,6 +785,15 @@ fn view_transition_types(realm: &mut Realm, _this: Value, args: &[Value]) -> JsR
     Ok(Value::Undefined)
 }
 
+/// `afterNetwork(f)`: call `f` once, when a stylesheet or font may have
+/// arrived since now.
+fn after_network(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let f = arg(args, 0);
+    crate::host::root_value(realm, &f);
+    state().borrow_mut().network_waiters.push(f);
+    Ok(Value::Undefined)
+}
+
 /// `fontLoadsPending()`: whether the engine still loads web fonts or
 /// stylesheets in the background.
 fn font_loads_pending(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -1158,6 +1167,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setViewTransitionHook", 1, set_view_transition_hook);
     realm.define_method(o, "viewTransitionPending", 1, view_transition_pending);
     realm.define_method(o, "fontLoadsPending", 0, font_loads_pending);
+    realm.define_method(o, "afterNetwork", 1, after_network);
     realm.define_method(o, "loadFontFamilies", 1, load_font_families);
     realm.define_method(o, "setCanvasImage", 4, set_canvas_image);
     realm.define_method(o, "installHandlers", 2, install_handlers);

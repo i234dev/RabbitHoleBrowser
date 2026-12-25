@@ -62,6 +62,7 @@ pub struct ResourceLoads {
     clock: Option<Instant>,
     /// When the finished loads were last looked for (engine clock, ms).
     polled: f64,
+    look: rabbithole_net::wake::Look,
     /// The window `load` event was dispatched: stylesheets and fonts the
     /// page needs from now on load in the background. (Before, they load
     /// at once: resources requested during loading delay `load`, which
@@ -87,6 +88,7 @@ impl Default for ResourceLoads {
             sheets_arrived: false,
             clock: None,
             polled: 0.0,
+            look: Default::default(),
             background: false,
             requested: HashSet::new(),
         }
@@ -110,7 +112,7 @@ impl ResourceLoads {
         let now = Instant::now().saturating_duration_since(origin).as_secs_f64() * 1000.0;
         let mut due: Option<f64> = None;
         let mut at = |t: f64| due = Some(due.map_or(t, |d: f64| d.min(t)));
-        if self.in_flight() {
+        if self.in_flight() && self.look.stale() {
             // (Counted from the last look: a time that moves with the clock
             // never comes, and a frame is only run once its time has come.)
             at(self.polled + 10.0);
@@ -155,6 +157,7 @@ impl Engine {
         std::thread::spawn(move || {
             loader.fetch_css_with_imports(&fresh, env);
             let _ = tx.send(Done::Css(fresh.iter().map(|r| loader.css_request_key(r)).collect()));
+            loader.notify_arrival();
         });
     }
 
@@ -189,6 +192,7 @@ impl Engine {
         std::thread::spawn(move || {
             loader.fetch_fonts_into_cache(&fetch);
             let _ = tx.send(Done::Fonts(fetch.urls.iter().map(|u| u.to_string()).collect()));
+            loader.notify_arrival();
         });
     }
 
@@ -223,6 +227,7 @@ impl Engine {
             return false;
         }
         page.resources.polled = self.now_ms();
+        page.resources.look.take(self.loader.fetcher.signal.as_ref());
         let mut css = false;
         let mut fonts = false;
         while let Ok(done) = page.resources.rx.try_recv() {
