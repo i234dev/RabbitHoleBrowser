@@ -589,6 +589,13 @@ pub(crate) fn front_bounds(g: &Group3d, surface: &Matrix) -> Option<Rect> {
     if behind { None } else { group_bounds(g, surface, 0.0, 0.0) }
 }
 
+thread_local!(static PLANES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+/// Planes of 3D groups painted on this thread so far (diagnostics and tests).
+pub fn planes_painted() -> u64 {
+    PLANES.with(|n| n.get())
+}
+
 /// Paint a 3D group onto the canvas.
 pub(crate) fn paint_group(g: &Group3d, canvas: &mut Canvas, fonts: &dyn TextRaster, st: &State, device_view: Rect) {
     let region = canvas.clip().intersect(&device_view).intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32));
@@ -620,6 +627,7 @@ pub(crate) fn paint_group(g: &Group3d, canvas: &mut Canvas, fonts: &dyn TextRast
             continue;
         }
         if let Some(tex) = render_plane(&p.items, &d, &ds, canvas.origin, region, fonts, st, Some(&*canvas)) {
+            PLANES.with(|n| n.set(n.get() + 1));
             comp.draw(&tex, &d);
         }
     }

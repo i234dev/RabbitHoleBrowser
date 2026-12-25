@@ -453,25 +453,60 @@ pub fn video_damage(old: &DisplayList, new: &DisplayList, scroll: (f32, f32)) ->
 
 fn damage_by(a: &[DisplayItem], b: &[DisplayItem], scroll: (f32, f32), equal: impl Fn(&DisplayItem, &DisplayItem) -> bool) -> Option<Vec<Rect>> {
     let rects = changed_rects(a, b, scroll, equal)?;
-    if rects.is_empty() || !b.iter().any(|i| matches!(i, DisplayItem::Transform3d(_))) {
-        return Some(rects);
-    }
+    if rects.is_empty() { return Some(rects); }
     hold_groups(b, rects, scroll)
+}
+
+/// Does the item paint a 3D group (itself, or in a group that is composited
+/// from its own pixels)?
+fn has_group3d(it: &DisplayItem) -> bool {
+    use DisplayItem as D;
+    match it {
+        D::Transform3d(_) => true,
+        D::Filtered { items, .. } | D::Isolated { items, .. } | D::Blended { items, .. } | D::LayerMask(items) => items.iter().any(has_group3d),
+        D::MaskComposite(layers) => layers.iter().any(|(items, ..)| items.iter().any(has_group3d)),
+        _ => false,
+    }
 }
 
 /// Grow the rectangles that meet a 3D group until they hold what shows of
 /// it: a group is one texture sampled over its visible part, so painting a
-/// piece of it alone would resample it on another grid.
-fn hold_groups(items: &[DisplayItem], mut rects: Vec<Rect>, scroll: (f32, f32)) -> Option<Vec<Rect>> {
+/// piece of it alone would resample it on another grid (and draw its vector
+/// pictures again at another size).
+fn hold_groups(items: &[DisplayItem], rects: Vec<Rect>, scroll: (f32, f32)) -> Option<Vec<Rect>> {
+    hold_groups_moved(items, rects, scroll, None)
+}
+
+/// [`hold_groups`] for the rectangles an embedder is about to paint, once it
+/// has widened them to rows, joined them or added what a scroll exposes.
+/// `windows`: what the kept pixels show and what they are to show now, both
+/// relative to `scroll`. A group that the edge of either cuts was painted
+/// from another part of itself and is painted again. `None`: a group has no
+/// bounds, paint everything.
+pub fn hold_groups_moved(items: &[DisplayItem], mut rects: Vec<Rect>, scroll: (f32, f32), windows: Option<(Rect, Rect)>) -> Option<Vec<Rect>> {
+    if !items.iter().any(has_group3d) {
+        return Some(rects);
+    }
     let mut st = State::clipped(scroll);
     let mut groups = Vec::new();
     for it in items {
         if let DisplayItem::Transform3d(g) = it {
             groups.push(st.group_device(g, scroll)?);
+        } else if has_group3d(it) {
+            groups.push(st.to_device(item_bounds(it)?, scroll)?);
         }
         st.step(it);
     }
-    let groups: Vec<Rect> = groups.into_iter().filter(|g| !g.is_empty()).map(|g| Rect::new(g.x - 2.0, g.y - 2.0, g.w + 4.0, g.h + 4.0)).collect();
+    let groups = groups.into_iter().filter(|g| !g.is_empty()).map(|g| Rect::new(g.x - 2.0, g.y - 2.0, g.w + 4.0, g.h + 4.0));
+    let groups: Vec<Rect> = match windows {
+        None => groups.collect(),
+        Some((old, new)) => groups.filter_map(|g| {
+            let shows = g.intersect(&new);
+            if shows.is_empty() { return None; }
+            if g.intersect(&old) != shows { rects.push(shows); }
+            Some(shows)
+        }).collect(),
+    };
     loop {
         let mut grown = false;
         for r in &mut rects {
@@ -1521,5 +1556,24 @@ mod group3d_tests {
         let d = items_damage(&with(Color::WHITE), &with(Color::BLACK), (0.0, 0.0)).expect("bounded");
         assert!(d.iter().any(|r| r.y <= 200.0 && r.bottom() >= 250.0 && r.x <= 12.0 && r.right() >= 88.0), "{d:?}");
         assert!(d.iter().all(|r| r.y > 190.0 && r.bottom() < 260.0), "{d:?}");
+    }
+
+    /// Rectangles widened or joined after the damage was found hold the
+    /// groups they meet, and a group cut by the edge of what is kept is
+    /// painted again.
+    #[test]
+    fn widened_rectangles_hold_the_groups_they_meet() {
+        let l = list(0.7, Color::WHITE, Color::WHITE);
+        let strip = Rect::new(-1000.0, 210.0, 3000.0, 5.0);
+        let held = hold_groups_moved(&l, vec![strip], (0.0, 0.0), None).unwrap();
+        assert!(held.len() == 1 && held[0].y <= 200.0 && held[0].bottom() >= 250.0, "{held:?}");
+        let inside = vec![DisplayItem::Filtered { bounds: Rect::new(0.0, 200.0, 100.0, 50.0), filters: Vec::new(), svg: None, items: l[1..4].to_vec() }];
+        let held = hold_groups_moved(&inside, vec![strip], (0.0, 0.0), None).unwrap();
+        assert!(held[0].y <= 200.0 && held[0].bottom() >= 250.0, "in a filter: {held:?}");
+        let below = vec![Rect::new(-1000.0, 300.0, 3000.0, 5.0)];
+        assert_eq!(hold_groups_moved(&l, below.clone(), (0.0, 0.0), None).unwrap(), below);
+        let window = |y: f32| Rect::new(0.0, y, 300.0, 400.0);
+        assert_eq!(hold_groups_moved(&l, Vec::new(), (0.0, 0.0), Some((window(100.0), window(0.0)))).unwrap(), Vec::new());
+        assert_eq!(hold_groups_moved(&l, Vec::new(), (0.0, 0.0), Some((window(220.0), window(0.0)))).unwrap().len(), 1);
     }
 }
