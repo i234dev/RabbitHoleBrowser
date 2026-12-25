@@ -69,72 +69,13 @@
     return out;
   }
   function splitRulesRaw(src, declarations) {
-    const out = [];
-    let i = 0, n = src.length, start = 0;
-    let depth = 0, prelude = null, blockStart = 0;
-    const closes = [];
-    while (i < n) {
-      const c = src[i];
-      if (c === '\\') { i += 2; continue; }
-      if (c === '/' && src[i + 1] === '*') {
-        const e = src.indexOf('*/', i + 2);
-        if (depth === 0 && prelude === null) {
-          // Drop comments from preludes.
-          src = src.slice(0, i) + ' ' + src.slice(e < 0 ? n : e + 2);
-          n = src.length;
-          continue;
-        }
-        i = e < 0 ? n : e + 2;
-        continue;
-      }
-      if (c === '"' || c === "'") {
-        i++;
-        while (i < n && src[i] !== c) { if (src[i] === '\\') i++; i++; }
-        i++;
-        continue;
-      }
-      if (c === '(' || c === '[') {
-        closes.push(c === '(' ? ')' : ']');
-        i++;
-        continue;
-      }
-      if (closes.length) {
-        if (c === closes[closes.length - 1]) closes.pop();
-        i++;
-        continue;
-      }
-      if (c === '{') {
-        if (depth === 0) {
-          const head = src.slice(start, i);
-          if (!declarations || !/^\s*--[^\s:]+\s*:/.test(head)) {
-            prelude = head;
-            blockStart = i + 1;
-          }
-        }
-        depth++;
-      } else if (c === '}') {
-        depth--;
-        if (depth === 0 && prelude !== null) {
-          out.push({ prelude: prelude.trim(), block: src.slice(blockStart, i) });
-          prelude = null;
-          start = i + 1;
-        } else if (depth < 0) { depth = 0; start = i + 1; }
-      } else if (c === ';' && depth === 0) {
-        const p = src.slice(start, i).trim();
-        if (p) out.push({ prelude: p, block: null });
-        start = i + 1;
-      }
-      i++;
-    }
-    if (depth > 0 && prelude !== null) out.push({ prelude: prelude.trim(), block: src.slice(blockStart) });
-    else if (!declarations) {
-      // Text after the last rule that is no rule (insertRule rejects it).
-      const tail = src.slice(start).trim();
-      if (tail) out.tail = tail;
-    } else if (declarations) {
-      const tail = src.slice(start).trim();
-      if (tail) out.push({ prelude: tail, block: null });
-    }
+    // Prelude and block (null for a statement) of each chunk in turn, then
+    // the text after the last rule, if any.
+    const flat = N.splitRules(src, declarations), out = [];
+    let i = 0;
+    for (; i + 1 < flat.length; i += 2) out.push({ prelude: flat[i], block: flat[i + 1] });
+    // (insertRule rejects a rule followed by it.)
+    if (i < flat.length) out.tail = flat[i];
     return out;
   }
 

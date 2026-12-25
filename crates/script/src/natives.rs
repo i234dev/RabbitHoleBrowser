@@ -1253,6 +1253,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "sheetGen", 1, sheet_gen);
     realm.define_method(o, "setSheetsPending", 1, set_sheets_pending);
     realm.define_method(o, "cssomCount", 1, cssom_count);
+    realm.define_method(o, "splitRules", 2, crate::css_split::native);
     realm.define_method(o, "setSheetText", 2, set_sheet_text);
     realm.define_method(o, "sheetRefused", 1, sheet_refused);
     realm.define_method(o, "linkedSheetLoaded", 1, linked_sheet_loaded);

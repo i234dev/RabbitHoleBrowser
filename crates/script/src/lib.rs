@@ -13,6 +13,7 @@ pub use agent::Agent;
 pub use canvas2d::{fail_canvas_allocation, canvas_pixel_bytes, override_canvas_budget, take_canvas_peak, take_canvas_growth_requests, canvas_hard_mark};
 mod aria;
 mod compression;
+mod css_split;
 mod cssom;
 pub use cssom::transforms::transform_functions;
 mod deferred;
