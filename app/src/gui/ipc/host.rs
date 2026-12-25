@@ -640,6 +640,16 @@ impl Process {
         }
     }
 
+    /// `closing` was set: the threads that wait for the renderer end.
+    fn wake_streams(&self) {
+        let streams: Vec<_> = lock(&self.streams).values().cloned().collect();
+        for stream in streams {
+            // (One that has just read `closing` is asleep once this is free.)
+            drop(lock(&stream.state));
+            stream.cv.notify_all();
+        }
+    }
+
     /// Take a slot for work that has no stream (a file read); false at the cap.
     fn take_slot(&self) -> bool {
         #[allow(deprecated)]
@@ -989,6 +999,11 @@ impl Host {
                 audio.close();
             }
         }
+        drop(tabs);
+        drop(procs);
+        if last {
+            process.wake_streams();
+        }
         last
     }
 }
@@ -1239,7 +1254,7 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
         let (msg, handed_off) = match inbox {
             Inbox::Ui(msg) => (msg, false),
             Inbox::ContextHandoff(msg) => (msg, true),
-            Inbox::Load { .. } | Inbox::Download(_) | Inbox::TilesReady => continue,
+            Inbox::Load { .. } | Inbox::Download(_) | Inbox::TilesReady | Inbox::Network => continue,
         };
         if matches!(&msg, ToContent::ContextNavigate { .. }) {
             if let Some(site) = context_handoff_site(&process.scope(), &msg) {
@@ -1355,6 +1370,7 @@ fn reader_loop(process: Arc<Process>) {
         let _tabs = lock(&process.tabs);
         process.closing.store(true, Ordering::SeqCst);
     }
+    process.wake_streams();
     #[cfg(windows)]
     let _ = process.monitor.send(Lifecycle::Closing);
     // The process may still be referenced by network workers. Release its
@@ -2286,7 +2302,7 @@ fn ask_redirect(process: &Process, stream: &NetStream, id: u64, url: &Url) -> bo
         if state.cancelled || process.closing.load(Ordering::SeqCst) || left.is_zero() {
             return false;
         }
-        state = stream.cv.wait_timeout(state, left.min(Duration::from_millis(200))).unwrap_or_else(|e| e.into_inner()).0;
+        state = stream.cv.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -2301,7 +2317,7 @@ fn wait_window(process: &Process, stream: &NetStream) -> bool {
         if state.outstanding < NET_WINDOW {
             return true;
         }
-        state = stream.cv.wait_timeout(state, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
+        state = stream.cv.wait(state).unwrap_or_else(|e| e.into_inner());
     }
 }
 
