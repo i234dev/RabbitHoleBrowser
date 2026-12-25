@@ -103,6 +103,24 @@ fn lazy_images_load_when_scrolled_near() {
     assert!(page.images.contains_key(&l), "lazy image loads near the viewport");
 }
 
+/// A bar that sticks far below its place in the page: opened there (an
+/// anchor), its pictures were never near before.
+#[test]
+fn images_of_a_stuck_bar_load_where_it_sticks() {
+    let mut engine = engine_without_prefetch();
+    let html = r#"<body style="margin:0"><div style="height:8000px"></div><div style="height:12000px"><div style="position:sticky;top:0">
+        <img id=eager src="red_20x10.png" width=20 height=10><img id=lazy loading=lazy src="blue_40x20.png" width=20 height=10></div></div><div style="height:9000px"></div></body>"#;
+    let mut page = engine.load_html(html, base(), VP);
+    settle(&engine, &mut page);
+    let (eager, lazy) = (by_id(&page, "eager"), by_id(&page, "lazy"));
+    // Past the end of what it sticks to it is far again.
+    for (y, near) in [(0.0, false), (27_000.0, false), (14_000.0, true)] {
+        engine.set_page_scroll(&mut page, 0.0, y);
+        settle(&engine, &mut page);
+        assert_eq!((page.images.contains_key(&eager), page.images.contains_key(&lazy)), (near, near), "scrolled to {y}");
+    }
+}
+
 #[test]
 fn srcset_density_follows_device_pixel_ratio() {
     let mut engine = Engine::new_bundled_fonts_only();

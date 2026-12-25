@@ -2290,7 +2290,7 @@ impl Worker {
             if !self.active || !keyboard_shrink(before, view) { return false; }
             let Some(page) = self.page.as_ref() else { return false };
             let visible = Rect::new(self.scroll.0, self.scroll.1, before.viewport.width, before.viewport.height);
-            page.layout.near_scrollports(&page.doc, node, visible, 0.0)
+            page.layout.near_scrollports(&page.doc, node, visible, 0.0, self.scroll)
         });
         let scale_changed = (view.device_scale - self.view.device_scale).abs() > 1e-4;
         let screen_changed = view.screen_css() != self.view.screen_css();

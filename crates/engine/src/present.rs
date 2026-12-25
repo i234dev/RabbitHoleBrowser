@@ -305,7 +305,7 @@ impl Page {
             return true;
         }
         let viewport = Rect::new(self.page_scroll.0, self.page_scroll.1, self.viewport.width, self.viewport.height);
-        self.layout.near_scrollports(&self.doc, node, viewport, self.viewport.height)
+        self.layout.near_scrollports(&self.doc, node, viewport, self.viewport.height, self.page_scroll)
     }
 
     /// Does the embedder composite pictures of this size for `node` itself?
@@ -498,7 +498,7 @@ impl Engine {
                 Some(area) => {
                     // Placeholders outside the painted area stay pending.
                     let near: std::collections::HashSet<NodeId> = page.incr.pending_svgs.iter()
-                        .filter(|p| page.layout.near_scrollports(&page.doc, p.node, area, 0.0)).map(|p| p.node).collect();
+                        .filter(|p| page.layout.near_scrollports(&page.doc, p.node, area, 0.0, page.page_scroll)).map(|p| p.node).collect();
                     self.raster_svgs(page, |p| near.contains(&p.node));
                 }
             }
