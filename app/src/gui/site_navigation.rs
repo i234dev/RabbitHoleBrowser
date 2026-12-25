@@ -1,7 +1,7 @@
 //! Admission and recovery for site-bound top-level documents. A denied
 //! navigation must not reach the old worker, even during a redirect.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{sites, App, ContentHandle, Request, ToContent, Url};
 
@@ -229,7 +229,8 @@ impl App {
         }
         let notice = if handoffs.is_none() { Notice::Redirects } else { Notice::Full };
         let tab = &mut self.tabs[idx];
-        let live = tab.current_url.as_ref().is_some_and(|url| {
+        // (A chain without an end is an error to show, whatever the tab shows.)
+        let live = handoffs.is_some() && tab.current_url.as_ref().is_some_and(|url| {
             (url.is_http() || url.scheme == "file")
                 && tab.content.as_ref().is_some_and(|c| c.process_hosts(&sites::key_for_url(url)))
         });
@@ -252,6 +253,151 @@ impl App {
             self.stop_site_navigation(idx, notice, retry, push);
         }
         false
+    }
+
+    /// Ask for a page of another site while the tab keeps the one it shows
+    /// (see `ipc::host::early`). False: the renderer goes first, as when there
+    /// is nothing to keep or no room for the new process yet.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    pub(super) fn ask_early(&mut self, idx: usize, req: &Request, push: bool) -> bool {
+        use super::ipc::host::early;
+        let Some(tab) = self.tabs.get(idx) else { return false };
+        let shows = tab.frame.is_some() && tab.leaving.is_none() && !tab.discarded && tab.isolation_notice.is_none();
+        let Some(content) = tab.content.as_ref().filter(|_| shows && req.url.is_http()) else { return false };
+        let key = sites::key_for_url(&req.url);
+        if content.process_hosts(&key) || !sites::can_start(tab.id, self.next_epoch, Some(&key)) { return false; }
+        let redirect = req.navigation_redirect.is_some();
+        let Some(handoffs) = sites::handoffs(tab.handoffs, redirect) else { return false };
+        let to = early::ForTab {
+            tab: tab.id,
+            epoch: content.epoch,
+            home: content.site().map(str::to_string),
+            handoffs,
+            fetcher: self.early_fetcher(),
+            settings: self.content_settings(),
+            next_download_id: self.next_download_id.clone(),
+            sink: self.sink.clone(),
+        };
+        // A load of the page's own site that has no document yet is over.
+        let other = !redirect && tab.early.is_none() && tab.loading.is_some();
+        let by_page = tab.by_page;
+        let Some(asked) = early::start(req.clone(), push, by_page, to) else { return false };
+        if other { tab.send(ToContent::Stop); }
+        let tab = &mut self.tabs[idx];
+        tab.handoffs = handoffs;
+        if !redirect {
+            tab.initial_get = (req.method == "GET").then(|| req.url.clone());
+            tab.retry_push = push && tab.initial_get.is_some();
+        }
+        self.begin_tab_navigation(idx, req.url.clone(), &req.method);
+        self.tabs[idx].early = Some(asked);
+        true
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn early_fetcher(&self) -> rabbithole_engine::net::Fetcher {
+        let mut fetcher = self.engine.loader.fetcher.clone();
+        fetcher.observer = None;
+        fetcher.timing = None;
+        fetcher.log = None;
+        fetcher.network_broker = None;
+        fetcher.cookie_broker = None;
+        fetcher.accept_language = self.content_settings().accept_language;
+        fetcher
+    }
+
+    /// The answer to [`Self::ask_early`]: now the tab changes its renderer, or
+    /// keeps its page if no document came.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    pub(super) fn on_arrived(&mut self, tab_id: u64, arrived: super::ipc::host::early::Arrived) {
+        use super::ipc::host::early;
+        let Some(idx) = self.tab_index(tab_id) else { return };
+        let Some(asked) = self.tabs[idx].early.take_if(|asked| asked.token == arrived.token) else { return };
+        let answer = match arrived.end {
+            early::End::Document(answer) => answer,
+            early::End::Nothing => return self.no_document(idx),
+            early::End::TooMany => {
+                let retry = self.tabs[idx].initial_get.take();
+                return self.stop_site_navigation(idx, Notice::Redirects, retry, asked.push_history);
+            }
+        };
+        let (req, push) = (answer.request.clone(), asked.push_history);
+        let started = self.tabs[idx].load_started;
+        self.wake_tab(idx, false);
+        // (The next count adds this hop itself.)
+        self.tabs[idx].handoffs = arrived.handoffs.saturating_sub(req.navigation_redirect.is_some() as u8);
+        // The picture of the page stays until the next page has one.
+        let tab = &mut self.tabs[idx];
+        let epoch = tab.content.as_ref().map(|c| c.epoch);
+        let picture = tab.frame.take().map(|frame| (frame, tab.scroll));
+        let ready = self.prepare_site_navigation(idx, &req, push);
+        let tab = &mut self.tabs[idx];
+        let same = tab.content.as_ref().map(|c| c.epoch) == epoch;
+        if let Some((frame, scroll)) = picture.filter(|_| same || ready) {
+            if same {
+                tab.frame = Some(frame);
+                tab.scroll = scroll;
+            } else {
+                tab.keep_leaving(frame, scroll);
+            }
+        }
+        if !ready {
+            // (What the tab showed is still there, or a notice is.)
+            tab.loading = None;
+            tab.load_started = None;
+            tab.forget_traversal();
+            if idx == self.active { self.sync_url_field(); }
+            self.request_redraw();
+            return;
+        }
+        let tab = &mut self.tabs[idx];
+        tab.generated_docs = 0;
+        tab.redirect_swapped = false;
+        tab.keep_source = false;
+        tab.nav_not_replayable = !matches!(req.method.as_str(), "GET" | "HEAD");
+        tab.loading = Some(req.url.clone());
+        tab.load_started = started;
+        // (Without a process it asks again itself.)
+        if let Some((pid, epoch)) = tab.content.as_ref().and_then(|c| Some((c.binding_id()?, c.epoch))) {
+            answer.offer((pid, tab_id, epoch));
+        }
+        tab.send(ToContent::Navigate { request: req, push_history: push });
+        self.request_redraw();
+    }
+
+    /// Take down the pictures of pages left too long ago (see
+    /// [`super::tab::Leaving`]); when the next one is due.
+    pub(super) fn expire_leaving(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        for idx in 0..self.tabs.len() {
+            if self.tabs[idx].leaving.as_ref().is_none_or(|l| l.until > now) { continue; }
+            self.tabs[idx].drop_leaving();
+            if idx == self.active { self.request_redraw(); }
+        }
+        self.tabs.iter().filter_map(|tab| Some(tab.leaving.as_ref()?.until)).min()
+    }
+
+    /// The navigation of tab `idx` ended without a document: what it shows
+    /// stays. A tab that shows nothing, opened for this, has no use any more.
+    pub(super) fn no_document(&mut self, idx: usize) {
+        let tab = &mut self.tabs[idx];
+        tab.loading = None;
+        tab.load_started = None;
+        tab.handoffs = 0;
+        tab.initial_get = None;
+        // (The document that stays was loaded by its address.)
+        tab.nav_not_replayable = false;
+        tab.forget_traversal();
+        tab.drop_leaving();
+        let empty = tab.document == 0 || tab.initial_blank && tab.history.len() <= 1;
+        if tab.for_link && empty && self.tabs.len() > 1 {
+            self.close_tab_keep_app(idx);
+            // (Nothing to open again.)
+            self.closed.pop();
+            return;
+        }
+        if idx == self.active { self.sync_url_field(); }
+        self.request_redraw();
     }
 
     /// A browser-generated page carries the address it represents. A web

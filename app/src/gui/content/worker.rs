@@ -504,9 +504,13 @@ struct Worker {
     /// Who asked for the document being loaded, for its history entry.
     committing: EntrySource,
     navigation_client: Option<(u64, rabbithole_engine::script::ServiceWorkerClient)>,
+    /// The generation of the committed page: its script sources can arrive
+    /// while a later navigation still waits for its answer.
+    document_generation: u64,
     /// The committed page waits for its script sources.
     awaiting_scripts: bool,
-    /// Load-time scripts are running in slices (since when).
+    /// Load-time scripts are running in slices (since when). They rest while
+    /// a navigation waits for its answer (see [`Worker::load_scripts_due`]).
     running_scripts: Option<Instant>,
     /// The last turn skipped running timers to paint first.
     tick_deferred: bool,
@@ -690,6 +694,7 @@ impl Worker {
             navigation_client: None,
             #[cfg(test)]
             idle_waiters: Vec::new(),
+            document_generation: 0,
             awaiting_scripts: false,
             running_scripts: None,
             tick_deferred: false,
@@ -877,7 +882,7 @@ impl Worker {
             let t1 = Instant::now();
             self.flush_scroll_event();
             let t2 = Instant::now();
-            if self.running_scripts.is_some() && t1 - t0 < SCRIPT_SLICE {
+            if self.load_scripts_due() && t1 - t0 < SCRIPT_SLICE {
                 self.continue_scripts();
             }
             // After a long stretch of event handlers or scripts, paint and
@@ -1085,7 +1090,7 @@ impl Worker {
     fn settle_step(&self) -> SettleStep {
         match &self.settle_pending {
             None => SettleStep::Wait,
-            Some(p) => settle_step(p.since.elapsed(), self.last_input.elapsed(), self.gc_more, self.running_scripts.is_some() || self.tick_deferred || self.teardown_more),
+            Some(p) => settle_step(p.since.elapsed(), self.last_input.elapsed(), self.gc_more, self.load_scripts_due() || self.tick_deferred || self.teardown_more),
         }
     }
 
@@ -1150,7 +1155,7 @@ impl Worker {
 
     /// How long to wait for messages before running timers.
     fn next_wakeup(&self) -> Option<Duration> {
-        if self.running_scripts.is_some() || self.tick_deferred || (!self.scrolled_containers.is_empty() && self.page.is_some()) {
+        if self.load_scripts_due() || self.tick_deferred || (!self.scrolled_containers.is_empty() && self.page.is_some()) {
             return Some(Duration::ZERO);
         }
         let mut wait: Option<f64> = self.service_worker_navigation.as_ref().map(|_| 10.0);
@@ -1336,7 +1341,8 @@ impl Worker {
         }
         if matches!(self.load_phase, Some("Loading images" | "Loading")) && self.remaining_load_phase().is_none() {
             self.load_phase = None;
-            self.send(FromContent::Loading(None));
+            // (The loading line is the navigation's now.)
+            if !self.navigating() { self.send(FromContent::Loading(None)); }
         }
         if self.active && self.scale_anim_until.is_some_and(|t| Instant::now() >= t) {
             self.dirty = true;
@@ -1465,8 +1471,11 @@ impl Worker {
             ToContent::Stop => {
                 self.service_worker_navigation = None;
                 self.navigation_client = None;
-                if self.pending.take().is_some() || self.awaiting_scripts || self.load_phase.is_some() {
+                let navigating = self.pending.take().is_some();
+                if navigating || self.awaiting_scripts || self.load_phase.is_some() {
                     self.generation += 1;
+                    // (What a navigation held back is stopped with it.)
+                    if navigating { self.running_scripts = None; }
                     self.awaiting_scripts = false;
                     self.load_phase = None;
                     self.send(FromContent::Loading(None));
@@ -1846,17 +1855,15 @@ impl Worker {
         if let Some(page) = self.page.as_mut() {
             if page.has_scripts() {
                 let _ = self.engine.dispatch_window_event(page, "beforeunload");
-                self.engine.unload_page(page);
             }
         }
+        // It stays, whole, until the answer brings a document: a download or
+        // a response without content leaves it as it was.
         self.generation += 1;
         self.service_worker_navigation = None;
         self.navigation_client = None;
         self.pending = Some((request.url.clone(), push_history));
         self.committing = EntrySource::of(&request);
-        self.awaiting_scripts = false;
-        self.running_scripts = None;
-        self.load_phase = None;
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.config.embedding.is_some() {
             // The browser validates the grant and response before releasing
@@ -1930,7 +1937,8 @@ impl Worker {
     }
 
     fn on_load(&mut self, generation: u64, result: LoadResult) {
-        if generation != self.generation {
+        let current = if matches!(result, LoadResult::Scripts(_)) { self.document_generation } else { self.generation };
+        if generation != current {
             return; // stale (stopped or superseded)
         }
         match result {
@@ -1941,6 +1949,7 @@ impl Worker {
                     return;
                 }
                 let push = self.pending.take().map(|(_, p)| p).unwrap_or(true);
+                self.leave_page();
                 let t = Instant::now();
                 let mut page = self.engine.build_page_unscripted(*loaded, self.view.viewport);
                 if let Some((generation, client)) = self.navigation_client.take() {
@@ -1952,7 +1961,13 @@ impl Worker {
                 // First paint now, before the scripts arrive and run.
                 self.flush();
             }
-            LoadResult::Loaded(Ok(LoadOutcome::Download)) => {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            LoadResult::Loaded(Ok(LoadOutcome::NoContent)) if self.config.embedding.is_some() => {
+                // (The frame's process has nothing else to show.)
+                let (url, push) = self.pending.take().unwrap_or_else(|| (crate::gui::about_url(), true));
+                self.show_html("<!doctype html>", url, push);
+            }
+            LoadResult::Loaded(Ok(outcome @ (LoadOutcome::Download | LoadOutcome::NoContent))) => {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 if self.config.embedding.is_some() {
                     self.reject_embedding();
@@ -1960,8 +1975,10 @@ impl Worker {
                 }
                 self.navigation_client = None;
                 let url = self.pending.take().map(|(u, _)| u.to_string()).unwrap_or_default();
-                self.send(FromContent::Loading(None));
-                self.send(FromContent::Status(format!("Downloading {url}")));
+                self.send(FromContent::NoDocument);
+                // The page goes on where it was.
+                self.send(FromContent::Loading(self.load_phase));
+                if matches!(outcome, LoadOutcome::Download) { self.send(FromContent::Status(format!("Downloading {url}"))); }
             }
             LoadResult::Loaded(Err(e)) if e.contains(loader::MOVED_MARKER) => {
                 // The browser moved this navigation to another process: it
@@ -1986,13 +2003,32 @@ impl Worker {
                     return;
                 }
                 self.awaiting_scripts = false;
-                self.send(FromContent::Loading(Some("Running scripts")));
+                self.load_phase = Some("Running scripts");
+                if !self.navigating() { self.send(FromContent::Loading(self.load_phase)); }
                 let Some(page) = self.page.as_mut() else { return };
                 page.scripts = scripts;
                 self.engine.start_page_load_scripts(page);
                 self.running_scripts = Some(Instant::now());
                 self.continue_scripts();
             }
+        }
+    }
+
+    /// A navigation waits for its answer.
+    fn navigating(&self) -> bool {
+        self.pending.is_some() || self.service_worker_navigation.is_some()
+    }
+
+    /// Load-time scripts are to run now: not those of a page that is about to
+    /// be left, unless it stays after all.
+    fn load_scripts_due(&self) -> bool {
+        self.running_scripts.is_some() && !self.navigating()
+    }
+
+    /// Another document takes the place of this one.
+    fn leave_page(&mut self) {
+        if let Some(page) = self.page.as_mut().filter(|page| page.has_scripts()) {
+            self.engine.unload_page(page);
         }
     }
 
@@ -2030,6 +2066,7 @@ impl Worker {
 
     /// Show generated HTML (internal and error pages).
     fn show_html(&mut self, html: &str, url: Url, push_history: bool) {
+        self.leave_page();
         let page = self.engine.load_html(html, url, self.view.viewport);
         self.awaiting_scripts = false;
         self.install(page, push_history);
@@ -2163,6 +2200,7 @@ impl Worker {
             page.pointer.touch_compat = true;
             page
         };
+        self.document_generation = self.generation;
         self.running_scripts = None;
         // The old page's settle is moot; the new load asks again.
         self.settle_pending = None;

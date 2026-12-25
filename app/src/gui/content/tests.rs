@@ -34,6 +34,7 @@ mod scroll_ahead;
 mod scroll_batch;
 mod scroll_reuse;
 mod spa;
+mod staying;
 mod throttle;
 mod touch;
 mod tiled_base;

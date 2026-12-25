@@ -236,6 +236,14 @@ impl DocumentState {
         }
     }
 
+    /// The load brought no document: nothing that was asked for or delivered
+    /// speaks for what the tab shows.
+    pub(super) fn stayed(&mut self) {
+        self.issued = None;
+        self.loading = None;
+        self.delivered = None;
+    }
+
     /// Whether the tab may show `url` as its document.
     pub(super) fn may_show(&self, url: &Url, scope: &Scope) -> bool {
         let named = self.issued.iter().chain(&self.loading).map(|r| &r.url).chain(self.delivered.iter().map(|(url, _)| url)).any(|u| same_target(u, url));
@@ -314,6 +322,21 @@ impl DocumentState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_load_without_a_document_leaves_no_claim_to_its_address() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        let scope = Scope::new(vec!["https://a.test".into()], true);
+        let mut state = DocumentState::default();
+        let go = |to: &str| ToContent::Navigate { request: Request::get(url(to)).from_client(Initiator::Browser), push_history: true };
+        state.sent(&go("https://a.test/page"));
+        assert!(state.commit(&url("https://a.test/page"), false, &scope).is_some());
+        state.sent(&go("https://b.test/file"));
+        assert!(state.may_show(&url("https://b.test/file"), &scope));
+        state.stayed();
+        assert!(!state.may_show(&url("https://b.test/file"), &scope));
+        assert!(state.may_show(&url("https://a.test/page"), &scope));
+    }
 
     #[test]
     fn a_browser_page_in_a_web_process_does_not_act_for_the_user() {

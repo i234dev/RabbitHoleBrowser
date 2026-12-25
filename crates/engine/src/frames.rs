@@ -2611,10 +2611,11 @@ impl Engine {
     /// A child document arrived: build it (running its scripts) and fire
     /// `load` on the iframe.
     fn install_frame(&self, page: &mut Page, i: usize, result: Result<Loaded, String>, client: Option<rabbithole_script::ServiceWorkerClient>, out: &mut ScriptOutcome) {
-        // Downloading a response leaves the current document in place.
+        // Downloading a response leaves the current document in place, and
+        // so does one without content.
         // An initial download still needs the empty fallback below.
         let frame = &page.frames.children[i];
-        if matches!(result, Ok(Loaded::Download(_))) && !frame.initial_document && frame.page.is_some() {
+        if matches!(result, Ok(Loaded::Download(_) | Loaded::NoContent)) && !frame.initial_document && frame.page.is_some() {
             return;
         }
         if self.frame_isolation.is_some() {
@@ -2691,7 +2692,7 @@ impl Engine {
             // A failed load shows an empty error document with an opaque
             // origin, which the embedder cannot reach (`contentDocument` is null).
             Err(_) => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("data:text/html,").expect("data URL"), vp),
-            // Downloads show an empty frame.
+            // Downloads and responses without content show an empty frame.
             _ => self.loader.for_files_of(page).load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp),
         };
         let about_or_javascript = matches!(loaded.url.scheme.as_str(), "about" | "javascript");

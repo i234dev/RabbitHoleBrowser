@@ -259,7 +259,7 @@ impl App {
         let clear = self.gpu_clearances(set.embeds_ok, set.overlays_ok);
         let tab = self.tabs.get(self.active)?;
         let thumb = PageScrollbar::new(area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1).map(|b| ThumbSpec { rect: b.thumb, color: pal().scroll_thumb });
-        let input = SceneInput { frame: tab.frame.as_ref(), scroll: tab.scroll, scale, area, target: (w, h), tab: tab.id, clear, thumb, patch: PatchInfo { rects: &set.rects, video_patched: set.video_ok } };
+        let input = SceneInput { frame: tab.frame.as_ref(), scroll: tab.shown_scroll(), scale, area, target: (w, h), tab: tab.id, clear, thumb, patch: PatchInfo { rects: &set.rects, video_patched: set.video_ok } };
         let mut p = plan(&input, &SceneConfig::default());
         let capacity = cache_config().capacity_slots;
         if p.cpu.is_none() {
@@ -297,10 +297,10 @@ impl App {
         let (embeds, video) = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (t, f))) {
             Some((tab, frame)) => {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-                let embeds = tab.embeds.patch_rects(frame, area, tab.scroll, scale);
+                let embeds = tab.embeds.patch_rects(frame, area, tab.shown_scroll(), scale);
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
                 let embeds: Vec<rabbithole_engine::gfx::Rect> = { let _ = tab; Vec::new() };
-                (embeds, frame.video_rects(area, tab.scroll, scale))
+                (embeds, frame.video_rects(area, tab.shown_scroll(), scale))
             }
             None => return set,
         };

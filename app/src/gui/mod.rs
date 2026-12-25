@@ -1080,6 +1080,9 @@ impl App {
     /// to paint, receive a pointer release or traverse in place.
     fn replace_renderer(&mut self, idx: usize, replacement: Option<(ContentHandle, ViewSize)>) {
         let tab = &mut self.tabs[idx];
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        { tab.early = None; }
+        tab.leaving = None;
         tab.frame = None;
         tab.reset_page_state();
         tab.document = 0;
@@ -1188,6 +1191,7 @@ impl App {
         let opener = creator.map(|index| self.tabs[index].id);
         let at = creator.unwrap_or(self.active) + 1;
         if let Some(index) = self.insert_context_tab(at.max(self.first_unpinned()), Some(context), None) {
+            self.tabs[index].for_link = true;
             if front {
                 self.bring_to_front(index, opener);
                 if let Some(window) = &self.window { window.focus_window(); }
@@ -1236,6 +1240,7 @@ impl App {
         } else if self.tabs.len() == 1 {
             self.activate_tab(insert_at);
         }
+        self.tabs[insert_at].for_link = true;
         self.navigate_request(insert_at, request, true);
     }
 
@@ -1891,6 +1896,16 @@ impl App {
             return;
         }
         crash::event(format_args!("nav start {url}"));
+        // (A redirect goes on with the load it belongs to.)
+        if req.navigation_redirect.is_none() {
+            let tab = &mut self.tabs[idx];
+            tab.by_page = std::mem::take(&mut tab.page_asks);
+            if push_history { tab.forget_traversal(); }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if sites::active() && self.ask_early(idx, &req, push_history) {
+            return;
+        }
         // Site processes: a document of another site goes to the renderer of
         // that site (the request, body included, is sent after the swap).
         if sites::active() && !self.prepare_site_navigation(idx, &req, push_history) {
@@ -1902,6 +1917,8 @@ impl App {
 
     fn begin_tab_navigation(&mut self, idx: usize, url: Url, method: &str) {
         let tab = &mut self.tabs[idx];
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        { tab.early = None; }
         tab.generated_docs = 0;
         tab.redirect_swapped = false;
         tab.keep_source = false;
@@ -1918,7 +1935,8 @@ impl App {
             self.scrollbar_drag = None;
             self.ui_focus = UiFocus::Page;
             self.url_edited = false;
-            self.url_field.set_text(&url.to_string());
+            let address = self.tabs[idx].display_url();
+            self.url_field.set_text(&address);
             self.close_popups();
             self.scroll_anim = None;
         }
@@ -1933,6 +1951,9 @@ impl App {
         }
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         let parsed = Url::parse(url).unwrap_or_else(about_url);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        { tab.early = None; }
+        tab.by_page = false;
         tab.loading = tab.current_url.is_none().then(|| parsed.clone());
         tab.generated_docs = tab.generated_docs.saturating_add(1);
         self.tabs[idx].send(ToContent::LoadHtml { html: html.to_string(), url: parsed, push_history });
@@ -2321,7 +2342,9 @@ impl App {
             tab.title = title.clone();
             tab.current_url = Some(url.clone());
             tab.loading = None;
+            tab.traversed_from = None;
             tab.new_document();
+            tab.commit_leaving();
             let blank = tab.initial_blank && tab.history.len() == 1;
             if tab.history.is_empty() || push_history && !blank {
                 tab.push_history(url.clone());
@@ -2384,7 +2407,9 @@ impl App {
             self.set_status(site_navigation::Notice::Full.hint());
             return;
         }
-        self.tabs[idx].index = target;
+        let tab = &mut self.tabs[idx];
+        let from = std::mem::replace(&mut tab.index, target);
+        if !same_document && tab.frame.is_some() { tab.traversed_from.get_or_insert(from); }
         if same_document {
             if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
             let tab = &mut self.tabs[idx];
@@ -2438,6 +2463,22 @@ impl App {
         if !tab.is_loading() {
             return;
         }
+        // The browser's own request: the page has nothing to stop.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if tab.early.take().is_some() {
+            tab.loading = None;
+            tab.load_started = None;
+            tab.handoffs = 0;
+            tab.initial_get = None;
+            tab.nav_not_replayable = false;
+            tab.forget_traversal();
+            self.sync_url_field();
+            self.set_status("Stopped");
+            self.request_redraw();
+            return;
+        }
+        tab.forget_traversal();
+        tab.drop_leaving();
         tab.loading = None;
         tab.load_phase = None;
         // A content thread stuck in a long task cannot read the request.
@@ -2740,9 +2781,35 @@ impl App {
             self.on_download(d);
             return;
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if let FromContent::Arrived(arrived) = msg { return self.on_arrived(tab_id, arrived); }
         let Some(idx) = self.tab_index(tab_id) else { return };
         if self.tabs[idx].content.as_ref().map(|c| c.epoch) != Some(epoch) {
             return; // from a replaced content thread
+        }
+        // The page on show goes on while the browser asks for the next one, but
+        // the load the tab shows is not that page's.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if let Some(early) = &self.tabs[idx].early {
+            match &msg {
+                FromContent::Loading(_) | FromContent::Status(_) | FromContent::NoDocument => return,
+                // What the user asked for only the user replaces.
+                FromContent::Navigate { request, .. } if !early.by_page && !request.user_activation => return,
+                FromContent::HistoryGo(_) | FromContent::ReloadEntry(_) if !early.by_page => return,
+                // A document or a crash of the page's own changes the page only.
+                FromContent::Committed { .. } | FromContent::Crashed(_) => {
+                    let tab = &mut self.tabs[idx];
+                    let kept = (tab.early.take(), tab.loading.take(), tab.load_started, tab.by_page, tab.nav_not_replayable, tab.initial_get.take(), tab.retry_push);
+                    self.on_content(event_loop, tab_id, epoch, msg);
+                    if let Some(idx) = self.tab_index(tab_id) {
+                        let tab = &mut self.tabs[idx];
+                        (tab.early, tab.loading, tab.load_started, tab.by_page, tab.nav_not_replayable, tab.initial_get, tab.retry_push) = kept;
+                        if idx == self.active { self.sync_url_field(); }
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
         if let FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } = &msg {
             if !sites::same_document_url(self.tabs[idx].current_url.as_ref(), url) { return; }
@@ -2837,6 +2904,7 @@ impl App {
                     }
                 }
                 self.tabs[idx].frame = Some(frame);
+                self.tabs[idx].leaving = None;
                 self.press_after_frame(tab_id);
                 if active {
                     // The document may have shrunk under the scroll position.
@@ -2906,11 +2974,8 @@ impl App {
                 if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
                 let tab = &mut self.tabs[idx];
                 tab.current_url = Some(url.clone());
-                if push_history {
-                    tab.push_history(url);
-                } else {
-                    tab.replace_history(url);
-                }
+                let gone = tab.own_history(|tab| if push_history { tab.push_history(url) } else { tab.replace_history(url) });
+                if gone && active { self.stop_loading(); }
                 self.session_dirty = true;
                 if active {
                     self.sync_url_field();
@@ -2920,7 +2985,7 @@ impl App {
             FromContent::HistoryGo(delta) => self.go_history_tab(idx, delta as isize),
             FromContent::HistoryTraversed { delta, url } => {
                 if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
-                self.tabs[idx].follow_traversal(delta as isize, url);
+                self.tabs[idx].own_history(|tab| tab.follow_traversal(delta as isize, url));
                 self.session_dirty = true;
                 if active {
                     self.sync_url_field();
@@ -2998,11 +3063,16 @@ impl App {
                     self.handle_internal_action(idx, &request.url);
                     return;
                 }
+                self.tabs[idx].page_asks = true;
                 self.navigate_request(idx, request, push_history);
+                if let Some(idx) = self.tab_index(tab_id) { self.tabs[idx].page_asks = false; }
             }
             FromContent::OpenTab(request) => self.open_page_tab(idx, request),
             // (The browser's end of the channel makes a `Navigate` of it.)
             FromContent::Redirected { .. } => {}
+            FromContent::NoDocument => self.no_document(idx),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            FromContent::Arrived(_) => {}
             FromContent::PopupBlocked(_) => {
                 let blocked = self.browsing_contexts.take_blocked(tab_id);
                 self.popup_blocked(idx, blocked);
@@ -4140,7 +4210,7 @@ impl ApplicationHandler<UserEvent> for App {
         let notice = self.popup_redraw.filter(|_| self.suspended_at.is_none() && !self.hidden);
         let wakeup = self.next_wakeup().into_iter().chain(notice).min();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-        let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).min();
+        let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).chain(self.expire_leaving()).min();
         let wakeup = self.arm_wakeup(wakeup);
         // Android waits for whole milliseconds, rounded down: a millisecond
         // more, not to wake just before the time and wait again.

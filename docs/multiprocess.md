@@ -121,6 +121,29 @@ old worker are ignored. `App::replace_renderer` clears the old raster,
 page state and pending interactions. History entries survive a swap.
 Scroll position and unsaved form state can be lost on reload.
 
+**The page stays until a document comes.** For a page of another site the
+browser asks first (`app/src/gui/ipc/host/early.rs`) while the tab keeps its
+renderer, its page and its input. The request is fixed when it starts: later
+changes of the page do not alter who asked for it. Each hop between sites is
+planned under the policy of its own site. When the response head is there, a
+download goes to the download manager and a 204 or 205 ends the load. Either
+way the tab is as it was. For a document `App::on_arrived` swaps the renderer
+and offers it the open response, so the server is asked once. The offer
+belongs to one tab and epoch and is dropped with them. The body is not read
+in between, and the last picture of the old page stays until the new page has
+one. If the pool has no free place, or the tab shows nothing, the swap comes
+first as described above. A navigation another window starts in this one
+(`ContextNavigate`) also swaps first.
+
+In the same process the renderer keeps its page the same way. `pagehide` and
+`unload` run when a document takes the page's place. A load that brings none
+ends with `FromContent::NoDocument`. A tab opened for a link closes if it
+gets only a download.
+
+While a load that the page started is pending, the address field keeps the
+address of the page on show. An address the user chose shows at once, and
+the page cannot replace that load without a user gesture.
+
 If admission fails, a compatible live page stays usable, including any
 editable form. Otherwise the browser can display a notice without a renderer
 or page input. A retry can use the original GET. The browser never lends

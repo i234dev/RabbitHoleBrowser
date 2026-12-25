@@ -160,7 +160,7 @@ pub fn sanitize_filename(name: &str) -> String {
 }
 
 /// HTTP request body for POST/PUT.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Body {
     pub content_type: String,
     pub data: Vec<u8>,

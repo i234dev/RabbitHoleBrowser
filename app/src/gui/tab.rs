@@ -42,6 +42,18 @@ pub(super) fn is_passive_key(key: &str) -> bool {
 /// Requests kept per tab for the devtools Network view.
 pub const MAX_NETWORK: usize = 1000;
 
+/// The picture of a page that was left: what the user sees until the next
+/// page has one. It is not what the address stands for, so not for long.
+pub struct Leaving {
+    pub until: Instant,
+    scroll: (f32, f32),
+}
+
+/// How long it stays while the next document has not come.
+const LEAVING_LOADS: Duration = Duration::from_secs(3);
+/// And once that document is here, with its address on show.
+const LEAVING_COMMITTED: Duration = Duration::from_millis(500);
+
 /// Devtools state of a tab (Elements and Network views).
 #[derive(Debug, Default)]
 pub struct Inspector {
@@ -89,6 +101,8 @@ pub struct Tab {
     /// The tab whose page opened this one in front of it: shown again when
     /// this one is closed.
     pub return_to: Option<u64>,
+    /// Opened for a link or by a page: it closes when only a download comes.
+    pub for_link: bool,
     /// The only history entry is the empty document a window opened by a
     /// script starts with: the first page takes its place.
     pub initial_blank: bool,
@@ -128,6 +142,9 @@ pub struct Tab {
     pub(super) last_used: u64,
     /// Latest painted frame.
     pub frame: Option<Frame>,
+    /// `frame` is the last picture of a page that has left for another
+    /// renderer's, which has not sent one yet.
+    pub leaving: Option<Leaving>,
     /// Which tiles of the tab's frames the window has: what changed with each frame.
     pub tile_store: super::content::TileStore,
     /// Window damage the tiles give since the page was last drawn.
@@ -155,6 +172,18 @@ pub struct Tab {
     pub zoom: f32,
     /// Navigation requested, document not committed yet.
     pub loading: Option<Url>,
+    /// The browser's own request for the page `loading` names, while the page
+    /// on show stays (see `ipc::host::early`).
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    pub(super) early: Option<super::ipc::host::early::Early>,
+    /// The page on show started that load: the address stays the page's own
+    /// until another document takes its place.
+    pub by_page: bool,
+    /// The request about to be made is one of the page on show.
+    pub page_asks: bool,
+    /// The history entry on show, while the load of another one (`index`) has
+    /// brought no document yet.
+    pub traversed_from: Option<usize>,
     /// Loading after the commit (scripts, images).
     pub load_phase: Option<&'static str>,
     pub find: FindState,
@@ -196,6 +225,13 @@ impl Tab {
             pressed: Cell::new(None),
             cover: Cover::default(),
             return_to: None,
+            for_link: false,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            early: None,
+            leaving: None,
+            by_page: false,
+            page_asks: false,
+            traversed_from: None,
             initial_blank: false,
             content: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -297,6 +333,8 @@ impl Tab {
 
     pub fn display_url(&self) -> String {
         match (&self.loading, &self.current_url) {
+            // (Or a page could show itself under another's address.)
+            (Some(_), Some(u)) if self.by_page => u.to_string(),
             (Some(u), _) => u.to_string(),
             (None, Some(u)) => u.to_string(),
             _ => String::new(),
@@ -419,6 +457,52 @@ impl Tab {
             && self.history.len() == self.history_docs.len()
             && self.history_docs.get(target) == Some(&self.document)
             && self.history_docs.get(self.index) == Some(&self.document)
+    }
+
+    /// No picture follows: the one of the page that left goes too.
+    pub fn drop_leaving(&mut self) {
+        if self.leaving.take().is_some() { self.frame = None; }
+    }
+
+    /// Go on showing `picture`, scrolled to `scroll`: its page has been left
+    /// for another renderer's.
+    pub fn keep_leaving(&mut self, picture: Frame, scroll: (f32, f32)) {
+        self.frame = Some(picture);
+        self.leaving = Some(Leaving { until: Instant::now() + LEAVING_LOADS, scroll });
+    }
+
+    /// The next document is here, and its address is on show.
+    pub fn commit_leaving(&mut self) {
+        if let Some(l) = &mut self.leaving { l.until = l.until.min(Instant::now() + LEAVING_COMMITTED); }
+    }
+
+    /// Where `frame` is shown: the next page's scroll is not that of the
+    /// picture of the last one.
+    pub fn shown_scroll(&self) -> (f32, f32) {
+        self.leaving.as_ref().map_or(self.scroll, |l| l.scroll)
+    }
+
+    /// The load of another history entry ended without a document, or another
+    /// load takes its place: the entry on show is the current one again.
+    pub fn forget_traversal(&mut self) {
+        if let Some(from) = self.traversed_from.take() {
+            self.index = from.min(self.history.len().saturating_sub(1));
+        }
+    }
+
+    /// The page on show changes its own history (`change`) while another entry
+    /// may be loading. True when that one is gone from the list.
+    pub fn own_history(&mut self, change: impl FnOnce(&mut Tab)) -> bool {
+        let Some(from) = self.traversed_from else { change(self); return false };
+        let target = self.index;
+        self.index = from.min(self.history.len().saturating_sub(1));
+        change(self);
+        if target >= self.history.len() || target == self.index {
+            self.traversed_from = None;
+            return true;
+        }
+        self.traversed_from = Some(std::mem::replace(&mut self.index, target));
+        false
     }
 
     /// Clear per-page UI state when a new document replaces the old one.

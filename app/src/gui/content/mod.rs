@@ -463,6 +463,13 @@ pub enum FromContent {
     /// redirect to `url`, a site this process is not for. The browser makes
     /// the request for it (a renderer sends this, and the UI never sees it).
     Redirected { url: Url, referrer_policy: rabbithole_engine::net::ReferrerPolicy },
+    /// The navigation ended without a document (a download, or a response
+    /// without content): what the tab showed stays.
+    NoDocument,
+    /// A navigation the browser asked for itself has its answer (never sent by
+    /// a renderer).
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    Arrived(crate::gui::ipc::host::early::Arrived),
     /// The browser blocked a window (never sent by a renderer): the request of
     /// a frame, or none when the context registry has the details.
     PopupBlocked(Option<Request>),

@@ -465,6 +465,11 @@ impl Agent {
                 }
             };
             match loaded {
+                Loaded::NoContent => {
+                    let msg = format!("{} answered without content: the page stays.", short_url(&req.url.to_string()));
+                    self.tabs[ti].events.push(msg.clone());
+                    return Ok(msg);
+                }
                 Loaded::Download(stream) => {
                     self.next_download += 1;
                     let d = Download {
@@ -1012,6 +1017,7 @@ impl Agent {
                             } else { lines.push(format!("{what} → frame was removed during navigation")); }
                         }
                         Ok(Loaded::Download(download)) => lines.push(format!("{what} → frame download {} (not saved)",esc(&download.suggested_filename()))),
+                        Ok(Loaded::NoContent) => lines.push(format!("{what} → no content, the frame stays")),
                         Err(error) => lines.push(format!("{what} → frame navigation failed: {error}")),
                     }
                 }

@@ -62,7 +62,7 @@ pub(super) fn redirected(entry: &TabEntry, url: &Url, policy: ReferrerPolicy, sc
 }
 
 /// The same navigation target, fragments aside.
-fn same_target(a: &Url, b: &Url) -> bool {
+pub(super) fn same_target(a: &Url, b: &Url) -> bool {
     a.without_fragment().to_string() == b.without_fragment().to_string()
 }
 
@@ -136,15 +136,25 @@ impl NavWatch {
 
     /// Is this response a download (the loader's rule)?
     pub(super) fn is_download(&self, response: &BrokeredResponse) -> bool {
-        let (disposition, content_type) = response.disposition_and_type();
-        rabbithole_engine::is_download(disposition.as_deref(), &content_type)
+        is_download(response)
     }
 
     /// Hand the open response to the download manager.
     pub(super) fn save(&self, response: BrokeredResponse) {
         let settings = lock(&self.entry.settings).clone();
-        let prefs = DownloadPrefs { dir: settings.download_dir, ask: settings.ask_download, next_id: self.entry.next_download_id.clone() };
-        let (sink, tab, epoch) = (self.entry.sink.clone(), self.tab, self.epoch);
-        loader::spawn_save_stream(response.into_streamed(), self.source.clone(), prefs, move |d| sink(tab, epoch, FromContent::Download(d)));
+        save(response, self.source.clone(), &settings, &self.entry.next_download_id, &self.entry.sink, (self.tab, self.epoch));
     }
+}
+
+/// Is this response a download (the loader's rule)?
+pub(super) fn is_download(response: &BrokeredResponse) -> bool {
+    let (disposition, content_type) = response.disposition_and_type();
+    rabbithole_engine::is_download(disposition.as_deref(), &content_type)
+}
+
+/// Hand an open response to the download manager.
+pub(super) fn save(response: BrokeredResponse, source: crate::profile::EntrySource, settings: &ContentSettings, next_id: &Arc<AtomicU64>, sink: &Sink, (tab, epoch): (u64, u64)) {
+    let prefs = DownloadPrefs { dir: settings.download_dir.clone(), ask: settings.ask_download, next_id: next_id.clone() };
+    let sink = sink.clone();
+    loader::spawn_save_stream(response.into_streamed(), source, prefs, move |d| sink(tab, epoch, FromContent::Download(d)));
 }

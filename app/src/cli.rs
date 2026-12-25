@@ -143,6 +143,7 @@ impl Session {
         let mut page = match loaded {
             Loaded::Page(p) => self.engine.build_page(p, viewport),
             Loaded::Download(s) => return Err(format!("{} is a download ({}), not a page", s.url, s.content_type)),
+            Loaded::NoContent => return Err(format!("{} has no content", req.url)),
         };
         // Follow redirects requested by the page itself (script during load
         // or timers, `<meta http-equiv=refresh>`), up to a few hops.
@@ -159,6 +160,7 @@ impl Session {
             match self.load_top_level(&nav.request, viewport).map_err(|e| e.to_string())? {
                 Loaded::Page(p) => page = self.engine.build_page(p, viewport),
                 Loaded::Download(s) => return Err(format!("{} is a download ({}), not a page", s.url, s.content_type)),
+                Loaded::NoContent => break,
             }
         }
         self.flush_console(&mut page);
