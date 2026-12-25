@@ -453,6 +453,17 @@ pub struct App {
     pub(crate) perf_frames: perfstat::FrameMeter,
     /// A redraw other than the overlay's own was asked for since the last one.
     pub(crate) real_redraw: std::cell::Cell<bool>,
+    /// The loading line is due for a step (see `App::only_the_line_moves`).
+    pub(crate) line_due: std::cell::Cell<bool>,
+    /// A redraw was asked for, for any other reason, since the last one.
+    pub(crate) other_redraw: std::cell::Cell<bool>,
+    /// The loading line of the last paint and what is under it.
+    pub(crate) line_strip: Option<render::LineStrip>,
+    /// Counts the paints that may differ in more than the loading line.
+    pub(crate) paint_no: u64,
+    /// Where the loading line stands in a test.
+    #[cfg(test)]
+    pub(crate) line_at: Option<f32>,
     /// The last redraw showed the "not responding" bar.
     hang_bar_drawn: bool,
     /// The last redraw showed the notice of a blocked window: when the one
@@ -643,6 +654,12 @@ impl App {
             overlay_layouts: Default::default(),
             perf_frames: Default::default(),
             real_redraw: std::cell::Cell::new(false),
+            line_due: std::cell::Cell::new(false),
+            other_redraw: std::cell::Cell::new(false),
+            line_strip: None,
+            paint_no: 0,
+            #[cfg(test)]
+            line_at: None,
             hang_bar_drawn: false,
             popup_redraw: None,
             wake_at: None,
@@ -851,6 +868,11 @@ impl App {
     }
 
     pub(crate) fn request_redraw(&self) {
+        self.other_redraw.set(true);
+        self.ask_for_redraw();
+    }
+
+    fn ask_for_redraw(&self) {
         self.real_redraw.set(true);
         // Android: a parked redraw runs when the present thread returns a
         // canvas buffer. Asking again before that would spin the loop.
@@ -3836,6 +3858,15 @@ impl App {
             && if chrome.tab_bar().h > 0.0 { self.tabs.iter().any(|t| t.is_loading()) } else { self.tab().is_some_and(|t| t.is_loading()) }
     }
 
+    /// The timer runs for the loading line under a phone's toolbar and for
+    /// nothing else that changes with time.
+    pub(crate) fn only_the_line_moves(&self) -> bool {
+        let chrome = self.chrome();
+        chrome.mobile && chrome.tab_bar().h <= 0.0 && self.animating()
+            && !self.downloads_moved && self.toasts.is_empty() && self.scroll_anim.is_none() && self.button_press.is_none()
+            && !self.show_stats && !self.settings.performance_overlay && self.popup_redraw.is_none() && !self.active_hanging()
+    }
+
     /// The time to wake up at, with `wanted` counted from now: one that is
     /// set stays, or the events that come before it would put it off.
     fn arm_wakeup(&mut self, wanted: Option<Instant>) -> Option<Instant> {
@@ -4072,12 +4103,18 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(not(target_os = "android"))]
         let _ = event_loop;
         if self.wake_due(Instant::now()) || matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            let line = self.only_the_line_moves();
             self.expire_toasts();
             self.tick_scroll();
             // (A hidden window does not paint.)
             self.downloads_moved = false;
             rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsTimer, 1);
-            self.request_redraw();
+            if line {
+                self.line_due.set(true);
+                self.ask_for_redraw();
+            } else {
+                self.request_redraw();
+            }
         }
     }
 

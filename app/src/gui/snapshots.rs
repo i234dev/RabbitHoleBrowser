@@ -679,6 +679,41 @@ fn a_time_to_wake_up_is_not_put_off_by_the_events_before_it() {
     assert!(app.arm_wakeup(None).is_none() && !app.wake_due(t + ms(5000)), "nothing to wait for any more");
 }
 
+/// A step of the loading line on the last paint gives the pixels of a paint.
+#[test]
+fn a_step_of_the_loading_line_is_the_same_as_a_paint() {
+    let _guard = lock();
+    let mut app = headless_app("line-step");
+    populate(&mut app);
+    app.force_mobile = true;
+    let active = app.active;
+    app.tabs[active].loading = Some(Url::parse("http://localhost/").unwrap());
+    app.toasts.clear();
+    let (w, h) = (412, 800);
+    app.line_at = Some(0.3);
+    app.paint(w, h);
+    app.paint(w, h);
+    let first = app.canvas.data.clone();
+    assert!(app.only_the_line_moves() && app.line_can_step(w, h));
+    app.line_at = Some(0.6);
+    let rows = app.step_line().expect("a step");
+    let stepped = app.canvas.data.clone();
+    app.paint(w, h);
+    assert!(stepped == app.canvas.data, "the same as a paint");
+    let differs = |y: usize| first[y * w as usize..(y + 1) * w as usize] != stepped[y * w as usize..(y + 1) * w as usize];
+    let changed: Vec<usize> = (0..h as usize).filter(|&y| differs(y)).collect();
+    assert!(!changed.is_empty() && changed.iter().all(|y| rows.contains(y)), "{changed:?} in {rows:?}");
+    assert!(rows.len() <= 10, "a strip: {rows:?}");
+    // Not with other pixels, another address, or something that has its own time.
+    assert!(!app.line_can_step(w, h + 1));
+    app.url_field.set_text("http://localhost/other");
+    assert!(!app.line_can_step(w, h));
+    app.paint(w, h);
+    assert!(app.line_can_step(w, h));
+    app.toasts.push(("a note".into(), std::time::Instant::now()));
+    assert!(!app.only_the_line_moves());
+}
+
 /// A tab that loads is drawn again and again only where that shows.
 #[test]
 fn a_loading_tab_asks_for_redraws_only_where_it_shows() {

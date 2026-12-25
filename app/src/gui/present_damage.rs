@@ -89,6 +89,34 @@ impl DamageTracker {
         self.diff_regions(cur, w, h, key, std::iter::once(DRect { x: 0, y: 0, w, h }))
     }
 
+    /// [`Self::diff_regions`] when only `rows` can have changed since the last
+    /// call: those are compared, the rest is taken as it was. None when the
+    /// previous canvas is not known part for part, and all must be compared.
+    pub fn diff_rows(&mut self, cur: &[u32], w: usize, h: usize, key: u64,
+        regions: impl Iterator<Item = DRect> + Clone, rows: std::ops::Range<usize>) -> Option<DRect>
+    {
+        let known = |r: &DRect| self.regions.iter().any(|(o, _)| o == r);
+        if !self.valid || self.size != (w, h) || self.key != key || w.checked_mul(h) != Some(cur.len())
+            || !regions.clone().filter(|r| !r.is_empty()).all(|r| known(&r)) {
+            return None;
+        }
+        let mut damage = DRect { x: 0, y: 0, w: 0, h: 0 };
+        for (r, prev) in &mut self.regions {
+            let (top, bottom) = (r.y.max(rows.start), r.bottom().min(rows.end));
+            if top >= bottom || !regions.clone().any(|o| o == *r) { continue; }
+            let part = DRect { x: r.x, y: top, w: r.w, h: bottom - top };
+            let held = &mut prev[(top - r.y) * r.w..(bottom - r.y) * r.w];
+            if let Some(changed) = diff_rect(held, cur, w, part) {
+                for y in changed.y..changed.bottom() {
+                    let at = (y - top) * r.w + (changed.x - r.x);
+                    held[at..at + changed.w].copy_from_slice(&cur[y * w + changed.x..y * w + changed.right()]);
+                }
+                damage = damage.union(changed);
+            }
+        }
+        Some(damage)
+    }
+
     /// Compare just the parts of the canvas the presenter reads. In a tiled
     /// scene these are the chrome and the CPU-composed patches (e.g. embeds).
     /// Always refresh a new or moved region: the texture between regions can
@@ -209,6 +237,25 @@ mod tests {
     fn lcg(seed: &mut u64) -> u32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (*seed >> 33) as u32
+    }
+
+    /// Told which rows changed, the tracker reports and remembers what a full
+    /// comparison would, and looks at nothing else.
+    #[test]
+    fn diff_rows_compares_only_those_rows() {
+        let (w, h) = (10, 8);
+        let bars = [DRect { x: 0, y: 0, w: 10, h: 3 }, DRect { x: 0, y: 6, w: 10, h: 2 }];
+        let mut t = DamageTracker::default();
+        let mut c = vec![1u32; w * h];
+        assert_eq!(t.diff_rows(&c, w, h, 0, bars.iter().copied(), 2..3), None, "nothing to compare with");
+        assert_eq!(t.diff_regions(&c, w, h, 0, bars.iter().copied()), None);
+        c[2 * w + 4] = 2;
+        c[2 * w + 7] = 2;
+        assert_eq!(t.diff_rows(&c, w, h, 0, bars.iter().copied(), 2..4), Some(DRect { x: 4, y: 2, w: 4, h: 1 }));
+        assert_eq!(t.diff_regions(&c, w, h, 0, bars.iter().copied()), Some(DRect { x: 0, y: 0, w: 0, h: 0 }), "remembered");
+        assert_eq!(t.diff_rows(&c, w, h, 1, bars.iter().copied(), 2..3), None, "another place in the window");
+        let moved = [DRect { x: 0, y: 1, w: 10, h: 3 }];
+        assert_eq!(t.diff_rows(&c, w, h, 0, moved.iter().copied(), 2..3), None, "another region");
     }
 
     #[test]
