@@ -639,7 +639,7 @@ fn a_second_finger_leaves_the_tap_of_the_next_touch_alone() {
 fn viewport_meta_limits_the_pinch_zoom() {
     let mut e = engine();
     let mut p = load(&mut e, "");
-    assert_eq!(e.pinch_zoom_max(&p), 5.0);
+    assert_eq!(e.pinch_zoom_limits(&p).max, 5.0);
     eval(&e, &mut p, "window.m = document.head.appendChild(document.createElement('meta')); m.name = 'Viewport'");
     for (content, max) in [
         ("", 5.0),
@@ -667,17 +667,40 @@ fn viewport_meta_limits_the_pinch_zoom() {
         ("maximum-scale=4, user-scalable=no", 1.0),
     ] {
         eval(&e, &mut p, &format!("m.content = {content:?}"));
-        assert_eq!(e.pinch_zoom_max(&p), max, "{content}");
+        assert_eq!(e.pinch_zoom_limits(&p).max, max, "{content}");
     }
     // The last one in the document counts, one without content does not.
     eval(&e, &mut p, "m.content = 'maximum-scale=2'; window.n = document.body.appendChild(document.createElement('meta')); n.name = 'viewport'");
-    assert_eq!(e.pinch_zoom_max(&p), 2.0);
+    assert_eq!(e.pinch_zoom_limits(&p).max, 2.0);
     eval(&e, &mut p, "n.content = 'maximum-scale=3'");
-    assert_eq!(e.pinch_zoom_max(&p), 3.0);
+    assert_eq!(e.pinch_zoom_limits(&p).max, 3.0);
     eval(&e, &mut p, "n.remove()");
-    assert_eq!(e.pinch_zoom_max(&p), 2.0);
+    assert_eq!(e.pinch_zoom_limits(&p).max, 2.0);
     eval(&e, &mut p, "m.remove()");
-    assert_eq!(e.pinch_zoom_max(&p), 5.0);
+    assert_eq!(e.pinch_zoom_limits(&p).max, 5.0);
+}
+
+/// What Chrome opens such pages with, as measured with a phone's viewport.
+#[test]
+fn a_page_opens_at_its_initial_scale_within_its_limits() {
+    let mut e = engine();
+    for (content, min, max, initial) in [
+        ("width=device-width", 1.0, 5.0, 1.0),
+        ("width=device-width,initial-scale=2", 1.0, 5.0, 2.0),
+        ("width=device-width,minimum-scale=2", 2.0, 5.0, 2.0),
+        ("width=device-width,initial-scale=1,minimum-scale=2", 2.0, 5.0, 2.0),
+        ("width=device-width,initial-scale=8", 1.0, 5.0, 5.0),
+        ("width=device-width,initial-scale=2,maximum-scale=1", 1.0, 1.0, 1.0),
+        ("width=device-width,initial-scale=2,user-scalable=no", 2.0, 2.0, 2.0),
+        ("width=device-width,initial-scale=0.5", 1.0, 5.0, 1.0),
+        // A layout of another width, which there is not.
+        ("initial-scale=2", 1.0, 5.0, 1.0),
+        ("width=600,initial-scale=2", 1.0, 5.0, 1.0),
+    ] {
+        let p = load(&mut e, &format!("<meta name=viewport content='{content}'><p>x"));
+        let l = e.pinch_zoom_limits(&p);
+        assert_eq!((l.min, l.max, l.initial), (min, max, initial), "{content}");
+    }
 }
 
 #[test]

@@ -1334,7 +1334,7 @@ impl Worker {
         }
         let orientation = if fullscreen { OrientationLock::parse(rabbithole_engine::script::orientation_lock().as_deref()) } else { OrientationLock::None };
         let console_lines = lines;
-        let zoom_max = self.engine.pinch_zoom_max(page);
+        let zoom = self.engine.pinch_zoom_limits(page);
         let state = PageState {
             editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1342,7 +1342,9 @@ impl Worker {
             has_selection: self.has_selection(), wheel_listeners, wheel_blocking, touch_blocking, touch_listeners, scroll_lock_x, scroll_lock_y,
             inner_scroll_target, blocked: self.blocked_here(), fullscreen, media, orientation,
             keyboard_lock: fullscreen && rabbithole_engine::script::keyboard_lock(),
-            zoom_max,
+            zoom_max: zoom.max,
+            zoom_min: zoom.min,
+            zoom_initial: zoom.initial,
         };
         if !console_lines.is_empty() {
             self.send(FromContent::Console(console_lines));

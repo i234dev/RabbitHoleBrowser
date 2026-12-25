@@ -51,6 +51,7 @@ mod view_transition;
 mod visual;
 
 pub use select::{SelectStart, TextRun};
+pub use visual::ZoomLimits;
 
 pub use forms::{ChosenFile, ControlKind};
 pub use pointer::{ClickAction, Modifiers};

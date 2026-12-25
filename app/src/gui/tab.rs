@@ -185,6 +185,16 @@ pub struct Tab {
     pub visual: super::visual::Visual,
     /// Two fingers are changing `visual`.
     pub pinching: bool,
+    /// The user zoomed this document: its own scale no longer counts.
+    pub zoomed_by_hand: bool,
+    /// The scale the document asked to open with, once applied.
+    pub opened_at: Option<f32>,
+    /// What was on screen of the entry being loaded again.
+    pub restore_visual: Option<super::visual::Visual>,
+    /// The zoomed entries of `history`: address, screen and page scroll.
+    zooms: Vec<Option<(Url, super::visual::Visual, (f32, f32))>>,
+    /// The entry whose document is shown.
+    shown_entry: Option<usize>,
     /// Navigation requested, document not committed yet.
     pub loading: Option<Url>,
     /// The browser's own request for the page `loading` names, while the page
@@ -282,6 +292,11 @@ impl Tab {
             zoom: 1.0,
             visual: Default::default(),
             pinching: false,
+            zoomed_by_hand: false,
+            opened_at: None,
+            restore_visual: None,
+            zooms: Vec::new(),
+            shown_entry: None,
             loading: None,
             load_phase: None,
             find: FindState::default(),
@@ -418,11 +433,35 @@ impl Tab {
         self.frame.as_ref().map(|f| f.content).unwrap_or((0.0, 0.0))
     }
 
-    /// How far two fingers may zoom the page in: 1 when it forbids it. The
-    /// number comes from the content process, which is not trusted.
-    pub fn max_zoom(&self) -> f32 {
-        let max = self.state.zoom_max;
-        if max.is_finite() && max >= 1.0 { max.min(10.0) } else { super::visual::MAX_SCALE }
+    /// How far the page may be zoomed out and in: the same when it forbids a
+    /// pinch. The numbers come from the content process, which is not trusted.
+    pub fn zoom_limits(&self) -> (f32, f32) {
+        let or = |v: f32, default: f32| if v.is_finite() && v >= 1.0 { v.min(10.0) } else { default };
+        let min = or(self.state.zoom_min, 1.0);
+        (min, or(self.state.zoom_max, super::visual::MAX_SCALE).max(min))
+    }
+
+    pub fn can_pinch(&self) -> bool {
+        let (min, max) = self.zoom_limits();
+        max > min
+    }
+
+    /// The document shown goes away: remember what was on screen, for when
+    /// its entry is loaded again.
+    pub fn keep_zoom(&mut self) {
+        let Some(i) = self.shown_entry.take().filter(|&i| i < self.history.len()) else { return };
+        self.zooms.resize(self.history.len(), None);
+        let url = self.current_url.clone().unwrap_or_else(|| self.history[i].clone());
+        self.zooms[i] = (self.visual.zoomed() || self.zoomed_by_hand).then_some((url, self.visual, self.scroll));
+    }
+
+    /// The current entry was loaded again: show what was on screen of it.
+    pub fn restore_zoom(&mut self) {
+        let Some(Some((url, visual, scroll))) = self.zooms.get(self.index) else { return };
+        if self.history.get(self.index) == Some(url) {
+            self.restore_visual = Some(*visual);
+            self.restore_scroll = Some(*scroll).filter(|s| *s != (0.0, 0.0));
+        }
     }
 
     /// Maximum vertical scroll for a CSS viewport height.
@@ -450,6 +489,7 @@ impl Tab {
         let source = self.source_at(self.index);
         if !self.history.is_empty() {
             self.history.truncate(self.index + 1);
+            self.zooms.truncate(self.index + 1);
         }
         self.sources.resize(self.history.len(), EntrySource::default());
         self.sources.push(source);
@@ -486,6 +526,12 @@ impl Tab {
         if let Some(d) = self.history_docs.get_mut(i) {
             *d = self.document;
         }
+        self.shown_entry = Some(i);
+    }
+
+    /// The document shown moved to its entry `i`.
+    pub fn shown_entry_is(&mut self, i: usize) {
+        self.shown_entry = Some(i);
     }
 
     /// The document moved itself `delta` entries through its own history,
@@ -495,6 +541,7 @@ impl Tab {
         let target = self.index as isize + delta;
         if target >= 0 && self.same_document_entry(target as usize) {
             self.index = target as usize;
+            self.shown_entry = Some(self.index);
             self.history[self.index] = url.clone();
         } else {
             self.replace_history(url.clone());
@@ -509,6 +556,8 @@ impl Tab {
         // A page starts unzoomed; what was still on its way to the content
         // thread about the last one must not zoom this one.
         self.pinching = false;
+        self.zoomed_by_hand = false;
+        self.opened_at = None;
         if std::mem::take(&mut self.visual).zoomed() {
             let super::visual::Visual { scale, x, y } = self.visual;
             self.send(ToContent::VisualViewport { scale, x, y, pinching: false });

@@ -383,6 +383,9 @@ pub struct PageState {
     /// The largest pinch zoom the page's `viewport` meta allows (0: the
     /// default). See `Tab::max_zoom`.
     pub zoom_max: f32,
+    /// The smallest scale, and the one the page opens with (0 = not known yet).
+    pub zoom_min: f32,
+    pub zoom_initial: f32,
 }
 
 /// `screen.orientation.lock()` keywords.

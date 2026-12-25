@@ -175,9 +175,11 @@ impl App {
         let at = |p: Point| ((p.0 - area.x) / s, (p.1 - area.y) / s);
         let vp = self.viewport_size(self.active);
         let Some(tab) = self.tab() else { return scroll };
-        let (visual, max) = (tab.visual, tab.max_zoom());
-        // (A page may lower its limit while it is zoomed.)
-        let scale = (visual.scale * ratio).clamp(1.0, max.max(1.0));
+        let (visual, (min, max)) = (tab.visual, tab.zoom_limits());
+        let scale = (visual.scale * ratio).clamp(min, max);
+        if let Some(tab) = self.tab_mut() {
+            tab.zoomed_by_hand = true;
+        }
         let (next, rest) = visual.zoom_about(scale, at(from), at(to), vp);
         self.set_visual(next, true);
         if rest == (0.0, 0.0) { scroll } else { self.scroll_layout(scroll, rest.0, rest.1) }
@@ -193,16 +195,28 @@ impl App {
         }
     }
 
-    /// After a new view size or a new limit from the page.
+    /// After a new view size or new limits from the page; and a new document
+    /// opens as it asks to, or as it was left.
     pub(crate) fn fit_visual(&mut self, idx: usize) {
         let vp = self.viewport_size(idx);
         let active = idx == self.active;
         let Some(tab) = self.tabs.get_mut(idx) else { return };
-        if !tab.visual.zoomed() {
-            return;
+        let (min, max) = tab.zoom_limits();
+        let mut wanted = tab.visual;
+        // (The first state of a document says how; a script may change it.)
+        if tab.state.zoom_max > 0.0 && !tab.zoomed_by_hand {
+            let initial = tab.state.zoom_initial;
+            let initial = if initial.is_finite() { initial.clamp(min, max) } else { min };
+            if tab.opened_at != Some(initial) {
+                let first = tab.opened_at.replace(initial).is_none();
+                wanted = Visual { scale: initial, x: 0.0, y: 0.0 };
+                if let Some(left) = tab.restore_visual.take().filter(|_| first) {
+                    wanted = left;
+                    tab.zoomed_by_hand = true;
+                }
+            }
         }
-        let scale = tab.visual.scale.min(tab.max_zoom());
-        let fitted = Visual { scale, ..tab.visual }.clamped(vp);
+        let fitted = Visual { scale: wanted.scale.clamp(min, max), ..wanted }.clamped(vp);
         if fitted != tab.visual {
             tab.visual = fitted;
             tab.send(ToContent::VisualViewport { scale: fitted.scale, x: fitted.x, y: fitted.y, pinching: tab.pinching });

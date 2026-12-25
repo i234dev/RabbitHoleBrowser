@@ -13,14 +13,30 @@ use crate::{Engine, Page};
 /// The largest scale a document without limits can be pinched to.
 const DEFAULT_MAX_SCALE: f32 = 5.0;
 
+/// What a document lets a pinch zoom do: scales of 1 (the width the page is
+/// laid out at) or more.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoomLimits {
+    pub min: f32,
+    pub max: f32,
+    /// The scale the document opens with.
+    pub initial: f32,
+}
+
+impl Default for ZoomLimits {
+    fn default() -> ZoomLimits {
+        ZoomLimits { min: 1.0, max: DEFAULT_MAX_SCALE, initial: 1.0 }
+    }
+}
+
 /// Visual viewport state kept per page.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VisualState {
     /// Scale and offset (CSS px inside the layout viewport), when they are
     /// not 1, 0, 0.
     zoomed: Option<(f32, f32, f32)>,
-    /// The maximum scale, at the document mutation count it was read at.
-    max_scale: Cell<Option<(u64, f32)>>,
+    /// The limits, at the document mutation count they were read at.
+    limits: Cell<Option<(u64, ZoomLimits)>>,
 }
 
 impl VisualState {
@@ -30,18 +46,17 @@ impl VisualState {
 }
 
 impl Engine {
-    /// The largest pinch zoom scale the document allows (1: none). Only the
-    /// top document's `<meta name="viewport">` matters, not its frames'.
-    /// Cheap to call on every turn: the document is read again only after it
-    /// changed.
-    pub fn pinch_zoom_max(&self, page: &Page) -> f32 {
+    /// The pinch zoom the document allows and opens with. Only the top
+    /// document's `<meta name="viewport">` matters, not its frames'. Cheap to
+    /// call on every turn: the document is read again only after it changed.
+    pub fn pinch_zoom_limits(&self, page: &Page) -> ZoomLimits {
         let epoch = page.doc.epoch();
-        if let Some((_, max)) = page.visual.max_scale.get().filter(|&(at, _)| at == epoch) {
-            return max;
+        if let Some((_, limits)) = page.visual.limits.get().filter(|&(at, _)| at == epoch) {
+            return limits;
         }
-        let max = max_scale(&page.doc);
-        page.visual.max_scale.set(Some((epoch, max)));
-        max
+        let limits = limits(&page.doc);
+        page.visual.limits.set(Some((epoch, limits)));
+        limits
     }
 
     /// The embedder zoomed or panned the visual viewport of the top
@@ -67,21 +82,21 @@ impl Engine {
     }
 }
 
-/// The maximum scale of the last `<meta name="viewport" content>`.
-fn max_scale(doc: &Document) -> f32 {
+/// The limits of the last `<meta name="viewport" content>`.
+fn limits(doc: &Document) -> ZoomLimits {
     let content = doc.descendants(Document::ROOT).filter_map(|node| {
         let element = doc.element(node)?;
         let viewport = element.ns == Namespace::Html && element.tag == "meta"
             && element.attr("name").is_some_and(|name| name.eq_ignore_ascii_case("viewport"));
         if viewport { element.attr("content") } else { None }
     }).last();
-    content.map_or(DEFAULT_MAX_SCALE, parse_max_scale)
+    content.map_or_else(ZoomLimits::default, parse_limits)
 }
 
-/// The maximum scale a viewport meta's `content` allows, read as Chrome does.
-fn parse_max_scale(content: &str) -> f32 {
+/// What a viewport meta's `content` says about scales, read as Chrome does.
+fn parse_limits(content: &str) -> ZoomLimits {
     let separator = |c: char| c.is_ascii_whitespace() || matches!(c, '=' | ',' | ';' | '\0');
-    let (mut maximum, mut minimum, mut scalable) = (None, None, true);
+    let (mut maximum, mut minimum, mut initial, mut scalable, mut device_width) = (None, None, None, true, false);
     let content = content.to_ascii_lowercase();
     let mut rest = content.as_str();
     loop {
@@ -98,6 +113,8 @@ fn parse_max_scale(content: &str) -> f32 {
         match key {
             "maximum-scale" => maximum = scale_value(value),
             "minimum-scale" => minimum = scale_value(value),
+            "initial-scale" => initial = scale_value(value),
+            "width" => device_width = value == "device-width",
             "user-scalable" => {
                 scalable = match value {
                     "yes" | "device-width" | "device-height" => true,
@@ -108,16 +125,18 @@ fn parse_max_scale(content: &str) -> f32 {
             _ => {}
         }
     }
-    if !scalable {
-        return 1.0;
-    }
     // A minimum above the maximum raises it. The zoom never ends below 1,
     // the width the page is laid out at.
-    let mut max = maximum.unwrap_or(DEFAULT_MAX_SCALE);
-    if let Some(minimum) = minimum {
-        max = max.max(minimum);
-    }
-    max.max(1.0)
+    let max = maximum.unwrap_or(DEFAULT_MAX_SCALE).max(minimum.unwrap_or(0.0)).max(1.0);
+    // Without `width=device-width` these scales go with a layout of another
+    // width, which there is not: the page opens unzoomed.
+    let (min, initial) = if device_width {
+        let min = minimum.unwrap_or(1.0).max(1.0);
+        (min, initial.unwrap_or(min).clamp(min, max))
+    } else {
+        (1.0, 1.0)
+    };
+    if scalable { ZoomLimits { min, max, initial } } else { ZoomLimits { min: initial, max: initial, initial } }
 }
 
 /// A `maximum-scale` or `minimum-scale` value; `None` (negative) is ignored.

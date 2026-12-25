@@ -74,7 +74,7 @@ impl App {
         });
         let slop = TOUCH_SLOP * self.ui_scale();
         let mut pinch = Pinch::new([at(first.pos), at(pos)], slop);
-        let zooms = self.tab().is_some_and(|t| t.max_zoom() > 1.0 || t.visual.zoomed());
+        let zooms = self.tab().is_some_and(|t| t.can_pinch());
         if first.page_owned || !zooms {
             pinch.refuse();
         }

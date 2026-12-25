@@ -594,6 +594,8 @@ impl Encode for PageState {
         self.orientation.code().encode(w);
         self.keyboard_lock.encode(w);
         self.zoom_max.encode(w);
+        self.zoom_min.encode(w);
+        self.zoom_initial.encode(w);
     }
 }
 impl Decode for PageState {
@@ -618,6 +620,8 @@ impl Decode for PageState {
             orientation: crate::gui::content::OrientationLock::from_code(u8::decode(r)?),
             keyboard_lock: bool::decode(r)?,
             zoom_max: f32::decode(r)?,
+            zoom_min: f32::decode(r)?,
+            zoom_initial: f32::decode(r)?,
         })
     }
 }
@@ -2054,6 +2058,8 @@ mod tests {
                 orientation: crate::gui::content::OrientationLock::Landscape,
                 keyboard_lock: true,
                 zoom_max: 3.0,
+                zoom_min: 1.5,
+                zoom_initial: 2.0,
             }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
             F::EvalResult("42".into()),

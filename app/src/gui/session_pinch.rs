@@ -64,7 +64,7 @@ impl Session {
         let prevented = answers.iter().any(|a| a.1);
         // (Only the answers to the first events carry `touch-action`.)
         let action = answers.iter().filter(|a| a.0 <= 2).fold(TOUCH_ACTION_AUTO, |bits, a| bits & a.2);
-        let zooms = self.app.tab().is_some_and(|t| t.max_zoom() > 1.0 || t.visual.zoomed());
+        let zooms = self.app.tab().is_some_and(|t| t.can_pinch());
         let taken = !prevented && action & TOUCH_ACTION_PINCH != 0 && zooms;
         let mut pinch = Pinch::new(down, SLOP);
         for (i, at) in past.into_iter().enumerate() {
@@ -285,13 +285,42 @@ mod tests {
     }
 
     #[test]
-    fn a_new_page_is_not_zoomed() {
+    fn reload_and_back_show_what_was_on_screen_and_a_new_page_is_not_zoomed() {
         let mut s = open(TALL);
         s.pinch("300 200 3").unwrap();
+        s.pan("0 2700").unwrap();
+        let (left, scroll) = (s.app.visual(), s.app.tab().unwrap().scroll);
+        assert!(scroll.1 > 100.0 && left.zoomed());
+        let same = |s: &mut Session, how: &str| {
+            s.command("wait-load").unwrap();
+            s.pump(Duration::from_millis(500));
+            let (v, at) = (s.app.visual(), s.app.tab().unwrap().scroll);
+            assert!((v.scale - left.scale).abs() < 1e-3 && (v.x - left.x).abs() < 0.5 && (v.y - left.y).abs() < 0.5, "{how}: {v:?}, not {left:?}");
+            assert!((at.1 - scroll.1).abs() < 1.0, "{how}: scrolled to {at:?}, not {scroll:?}");
+            near(ask(s, "visualViewport.scale").parse().unwrap(), left.scale);
+        };
         s.command("reload").unwrap();
+        same(&mut s, "reload");
+        ask(&mut s, "location.href = '/other'");
+        s.pump(Duration::from_millis(300));
         s.command("wait-load").unwrap();
-        assert_eq!(s.app.visual(), Default::default());
-        assert_eq!(ask(&mut s, "visualViewport.scale"), "1");
+        assert_eq!((s.app.visual(), ask(&mut s, "location.pathname+visualViewport.scale").as_str()), (Default::default(), "/other1"));
+        s.command("back").unwrap();
+        same(&mut s, "back");
         s.finish();
+    }
+
+    #[test]
+    fn a_page_opens_at_the_scale_it_asks_for() {
+        for (content, scale, out) in [("initial-scale=2", 2.0, 1.0), ("minimum-scale=2", 2.0, 2.0), ("initial-scale=2,user-scalable=no", 2.0, 2.0), ("initial-scale=2,maximum-scale=1", 1.0, 1.0)] {
+            let mut s = open(&format!("<meta name=viewport content='width=device-width,{content}'>{TALL}"));
+            s.pump(Duration::from_millis(300));
+            near(s.app.visual().scale, scale);
+            assert_eq!((s.app.visual().x, s.app.visual().y), (0.0, 0.0));
+            near(ask(&mut s, "visualViewport.scale").parse().unwrap(), scale);
+            s.pinch("300 200 0.2").unwrap();
+            near(s.app.visual().scale, out);
+            s.finish();
+        }
     }
 }

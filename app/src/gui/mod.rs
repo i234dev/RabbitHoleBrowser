@@ -1103,6 +1103,7 @@ impl App {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { tab.early = None; }
         tab.leaving = None;
+        tab.keep_zoom();
         tab.frame = None;
         tab.reset_page_state();
         tab.document = 0;
@@ -1161,6 +1162,7 @@ impl App {
         tab.loading = None;
         tab.load_started = None;
         tab.restore_scroll = None;
+        tab.restore_visual = None;
         let html = pages::error_page(&url.to_string(), reason);
         tab.generated_docs = 1;
         tab.redirect_swapped = false;
@@ -1730,9 +1732,9 @@ impl App {
         tab.send(ToContent::SetActive(idx == self.active));
         if load {
             let url = hint.map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
-            let restore = tab.restore_scroll.take();
+            let (restore, visual) = (tab.restore_scroll.take(), tab.restore_visual.take());
             self.navigate_entry(idx, &url, false);
-            self.tabs[idx].restore_scroll = restore;
+            (self.tabs[idx].restore_scroll, self.tabs[idx].restore_visual) = (restore, visual);
         }
     }
 
@@ -1749,6 +1751,7 @@ impl App {
         // scroll is zero (a stale non-zero value would look like a manual
         // scroll and cancel the restore when the page reloads). A discard
         // before an earlier restore finished keeps that restore.
+        tab.keep_zoom();
         let at = std::mem::take(&mut tab.scroll);
         tab.restore_scroll = Some(at).filter(|s| *s != (0.0, 0.0)).or(tab.restore_scroll);
         if tab.current_url.is_none() {
@@ -1973,6 +1976,7 @@ impl App {
         tab.keep_source = false;
         tab.nav_not_replayable = !matches!(method, "GET" | "HEAD");
         tab.restore_scroll = None;
+        tab.restore_visual = None;
         tab.loading = Some(url.clone());
         tab.load_phase = None;
         tab.load_started = Some(Instant::now());
@@ -2378,6 +2382,7 @@ impl App {
         let zoom = self.zoom_for_host(&host);
         {
             let tab = &mut self.tabs[idx];
+            tab.keep_zoom();
             tab.reset_page_state();
             #[cfg(target_os = "android")]
             {
@@ -2405,6 +2410,7 @@ impl App {
             } else {
                 // Redirects: keep the final URL in the history entry.
                 tab.replace_history(url.clone());
+                tab.restore_zoom();
             }
             if !std::mem::take(&mut tab.keep_source) || push_history {
                 tab.set_source(source);
@@ -2468,6 +2474,7 @@ impl App {
             if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
             let tab = &mut self.tabs[idx];
             tab.current_url = Some(url.clone());
+            tab.shown_entry_is(target);
             tab.send(ToContent::TraverseSameDocument(url));
             self.session_dirty = true;
             if idx == self.active {
