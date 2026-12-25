@@ -694,7 +694,9 @@ fn the_not_responding_bar_is_drawn_over_once_the_page_answers() {
     let busy = |app: &App, since| app.tabs[app.active].content.as_ref().unwrap().set_busy(since);
     app.paint(1200, 800);
     assert!(!app.hang_bar_outdated(), "nothing was drawn");
+    assert!(app.next_wakeup().is_none(), "nothing to wake up for");
     busy(&app, super::content::now_ms());
+    assert!(app.next_wakeup().is_none(), "a busy page alone is not drawn again and again");
     std::thread::sleep(super::HANG_AFTER + std::time::Duration::from_millis(50));
     let without = app.canvas.data.clone();
     app.paint(1200, 800);

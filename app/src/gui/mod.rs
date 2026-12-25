@@ -3844,13 +3844,14 @@ impl App {
             return Some(t + Duration::from_secs(30) + Duration::from_millis(50));
         }
         let transient = self.status.as_ref().map(|(_, t)| t.elapsed() < Duration::from_secs(4)).unwrap_or(false) || !self.toasts.is_empty();
-        // Watch a busy content thread so the "not responding" bar shows up.
-        let busy = self.tab().and_then(|t| t.content.as_ref()).and_then(|c| c.busy_for()).is_some();
+        // The "not responding" bar counts the seconds. (`FromContent::Hanging`
+        // says when it is due: a page that is only busy needs no redraw.)
+        let hanging = self.active_hanging();
         if self.scroll_anim.is_some() {
             Some(Instant::now() + Duration::from_millis(8))
         } else if self.animating() || self.show_stats {
             Some(Instant::now() + Duration::from_millis(50))
-        } else if busy || self.button_press.is_some() {
+        } else if hanging || self.button_press.is_some() {
             // (A pending press moves its ring a step each time.)
             Some(Instant::now() + if self.button_press.is_some() { press::RING_STEP } else { Duration::from_millis(250) })
         } else if transient || self.session_dirty {
