@@ -122,6 +122,17 @@ impl Worker {
         self.send(FromContent::VisualTo { x, y });
     }
 
+    /// The page was laid out again in another width: a zoomed screen goes on
+    /// showing what it did.
+    pub(super) fn show_anchor(&mut self, anchor: rabbithole_engine::ScreenAnchor) {
+        let Some(page) = self.page.as_mut() else { return };
+        let Some((x, y)) = page.show_anchor(anchor) else { return };
+        if let Some((x, y)) = page.take_visual_move() {
+            self.move_visual(x, y);
+        }
+        self.set_scroll(x, y);
+    }
+
     /// Bring `r` on screen for the user, when the page is zoomed (the page
     /// itself has scrolled already).
     pub(super) fn reveal(&self, r: Rect) {

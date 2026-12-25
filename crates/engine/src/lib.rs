@@ -51,7 +51,7 @@ mod view_transition;
 mod visual;
 
 pub use select::{SelectStart, TextRun};
-pub use visual::ZoomLimits;
+pub use visual::{ScreenAnchor, ZoomLimits};
 
 pub use forms::{ChosenFile, ControlKind};
 pub use pointer::{ClickAction, Modifiers};
@@ -5283,10 +5283,14 @@ impl Page {
     /// The box of the innermost block under a viewport point (document
     /// coordinates): what a double tap zooms to.
     pub fn block_at_viewport(&self, x: f32, y: f32) -> Option<Rect> {
+        self.block_node_at_viewport(x, y).map(|(_, rect)| rect)
+    }
+
+    pub(crate) fn block_node_at_viewport(&self, x: f32, y: f32) -> Option<(NodeId, Rect)> {
         let mut node = Some(self.node_at_viewport(x, y)?);
         while let Some(n) = node {
             if let Some((_, rect)) = self.layout.box_in_document(&self.doc, n).filter(|(b, _)| !b.is_inline_level()) {
-                return Some(rect);
+                return Some((n, rect));
             }
             node = self.doc.flat_parent(n);
         }

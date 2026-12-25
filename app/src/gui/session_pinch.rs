@@ -427,4 +427,37 @@ mod tests {
         near(ask(&mut s, "visualViewport.scale").parse().unwrap(), 5.0);
         s.finish();
     }
+
+    /// Chrome 159: the scale stays, and what was at the middle of the top edge.
+    #[test]
+    fn turning_the_phone_keeps_the_zoom() {
+        // The block moves up and gets narrower in a narrower window.
+        let mut s = open("<style>body{margin:0;height:5000px}#a{height:50vw}#b{margin:0 25%;height:2000px}</style><div id=a></div><div id=b></div>");
+        s.pinch("500 600 2.5").unwrap();
+        s.pan("100 1500").unwrap();
+        let scale = s.app.visual().scale;
+        // Where in the block the middle of the top edge of the screen is.
+        let place = |s: &mut Session| -> Vec<f32> {
+            let at = ask(s, "(r=>[(visualViewport.offsetLeft+visualViewport.width/2-r.x)/r.width,visualViewport.offsetTop-r.y,visualViewport.scale,scrollY].join(' '))(b.getBoundingClientRect())");
+            let at: Vec<f32> = at.split(' ').map(|v| v.parse().unwrap()).collect();
+            near(at[2], scale);
+            near(at[3], s.app.tab().unwrap().scroll.1);
+            assert_eq!(s.app.visual().scale, scale);
+            at
+        };
+        let turn = |s: &mut Session, w: u32, h: u32| {
+            s.app.windowless_size = winit::dpi::PhysicalSize::new(w, h);
+            s.app.sync_view(0);
+            s.pump(Duration::from_millis(400));
+        };
+        let before = place(&mut s);
+        assert!(before[0] > 0.0 && before[0] < 1.0 && before[1] > 50.0, "{before:?}");
+        for (w, h) in [(800, 1200), (1200, 800)] {
+            turn(&mut s, w, h);
+            assert_eq!(s.app.css_viewport().width, w as f32);
+            let now = place(&mut s);
+            assert!((now[0] - before[0]).abs() < 0.01 && (now[1] - before[1]).abs() < 1.5, "{now:?}, not {before:?}");
+        }
+        s.finish();
+    }
 }

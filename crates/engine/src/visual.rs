@@ -5,7 +5,7 @@
 
 use std::cell::Cell;
 
-use rabbithole_dom::{Document, Namespace};
+use rabbithole_dom::{Document, Namespace, NodeId};
 
 use crate::scripting::ScriptOutcome;
 use crate::{Engine, Page};
@@ -56,7 +56,41 @@ impl VisualState {
     }
 }
 
+/// What is at the middle of the top edge of a zoomed screen: a block, and how
+/// far along and down it that point is (0 to 1).
+#[derive(Debug, Clone, Copy)]
+pub struct ScreenAnchor {
+    pub node: NodeId,
+    at: (f32, f32),
+}
+
 impl Page {
+    /// What the user has before them, to find it again in a layout of another
+    /// width (the phone is turned). `None` on a page that is not zoomed.
+    pub fn screen_anchor(&self) -> Option<ScreenAnchor> {
+        let (scale, x, y) = self.visual.zoomed?;
+        let (x, y) = (x + self.viewport.width / scale / 2.0, y);
+        let (node, rect) = self.block_node_at_viewport(x, y)?;
+        let part = |at: f32, start: f32, size: f32| if size > 0.0 { ((at - start) / size).clamp(0.0, 1.0) } else { 0.0 };
+        let (x, y) = (x + self.page_scroll.0, y + self.page_scroll.1);
+        Some(ScreenAnchor { node, at: (part(x, rect.x, rect.w), part(y, rect.y, rect.h)) })
+    }
+
+    /// Show the same place again: moves the visual viewport and returns where
+    /// the page has to scroll for the rest.
+    pub fn show_anchor(&mut self, anchor: ScreenAnchor) -> Option<(f32, f32)> {
+        let scale = self.visual.zoomed?.0;
+        let (_, rect) = self.layout.box_in_document(&self.doc, anchor.node)?;
+        let x = rect.x + rect.w * anchor.at.0 - self.viewport.width / scale / 2.0;
+        let y = rect.y + rect.h * anchor.at.1;
+        Some(self.show_from(x.max(0.0), y.max(0.0)))
+    }
+
+    /// Where a script, or [`Page::show_anchor`], moved the visual viewport.
+    pub fn take_visual_move(&mut self) -> Option<(f32, f32)> {
+        self.visual.moved.take()
+    }
+
     /// The screen shall show the document from (`x`, `y`) on: the visual
     /// viewport of a zoomed page moves first, and the page has to scroll to
     /// the result for the rest. Scripts see the new offset at once; its event

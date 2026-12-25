@@ -336,6 +336,8 @@ pub struct App {
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     pub(crate) sink: Sink,
     pub(crate) canvas: Canvas,
+    /// The size of the window when there is none (sessions, tests).
+    pub(crate) windowless_size: PhysicalSize<u32>,
     /// Pages say with a viewport meta how they are zoomed: on phones.
     pub(crate) viewport_meta: bool,
     /// The unmagnified picture of a zoomed page the CPU shows; empty otherwise.
@@ -593,6 +595,7 @@ impl App {
             surface: None,
             sink,
             canvas: Canvas::new(1, 1),
+            windowless_size: PhysicalSize::new(1200, 800),
             viewport_meta: cfg!(target_os = "android"),
             zoom_picture: Canvas::new(0, 0),
             #[cfg(not(target_os = "android"))]
@@ -748,7 +751,7 @@ impl App {
             let (l, t, r, b) = self.android_window().rect;
             return PhysicalSize::new((r - l) as u32, (b - t) as u32);
         }
-        self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(1200, 800))
+        self.window.as_ref().map(|w| w.inner_size()).unwrap_or(self.windowless_size)
     }
 
     /// UI scale (device pixels per logical pixel).

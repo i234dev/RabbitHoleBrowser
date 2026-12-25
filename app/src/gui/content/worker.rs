@@ -2435,9 +2435,14 @@ impl Worker {
         let Some(page) = self.page.as_mut() else { return };
         let resized = page.viewport != view.viewport;
         if resized || scale_changed {
+            let turned = page.viewport.width != view.viewport.width;
+            let anchor = page.screen_anchor().filter(|a| turned && !in_fixed(page, a.node));
             self.engine.relayout(page, view.viewport);
             self.engine.flush_display_list(page);
             self.adopt_anchor_scroll();
+            if let Some(anchor) = anchor {
+                self.show_anchor(anchor);
+            }
         }
         self.dirty = true;
         if resized {
