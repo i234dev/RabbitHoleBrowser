@@ -461,6 +461,9 @@ pub fn run_child(url: &str, timeout: Duration, verbose: bool) -> i32 {
     let mut engine = Engine::new_bundled_fonts_only();
     // Pages load their @font-face fonts, as in a browser.
     engine.loader.load_fonts = true;
+    // Images load wherever they are, as in the browser window (only the
+    // command line and the agent wait for scrolling).
+    engine.loader.defer_offscreen_images = false;
     // `window.open()` creates popups as browsing contexts of the test page
     // (the runner has no tabs), so tests can script and close them.
     engine.aux_windows = true;

@@ -437,6 +437,23 @@ fn wrapper(req: &Request, cfg: &Config) -> Option<Response> {
         );
         return Some(Response::new(200, "text/html", body));
     }
+    // (The same worker script serves the three kinds, as in wptserve.)
+    if let Some(base) = p.strip_suffix(".any.sharedworker.html") {
+        let meta = read_meta(&format!("{base}.any.js"))?;
+        let body = format!(
+            "<!doctype html>\n<meta charset=utf-8>\n{}\n<script src=\"/resources/testharness.js\"></script>\n<script src=\"/resources/testharnessreport.js\"></script>\n<div id=log></div>\n<script>\nfetch_tests_from_worker(new SharedWorker(\"{base}.any.worker.js{query}\"));\n</script>\n",
+            html_meta(&meta)
+        );
+        return Some(Response::new(200, "text/html", body));
+    }
+    if let Some(base) = p.strip_suffix(".any.serviceworker.html") {
+        let meta = read_meta(&format!("{base}.any.js"))?;
+        let body = format!(
+            "<!doctype html>\n<meta charset=utf-8>\n{}\n<script src=\"/resources/testharness.js\"></script>\n<script src=\"/resources/testharnessreport.js\"></script>\n<div id=log></div>\n<script>\n(async function() {{\n  const scope = 'does/not/exist';\n  let reg = await navigator.serviceWorker.getRegistration(scope);\n  if (reg) await reg.unregister();\n  reg = await navigator.serviceWorker.register(\"{base}.any.worker.js{query}\", {{scope}});\n  fetch_tests_from_worker(reg.installing);\n}})();\n</script>\n",
+            html_meta(&meta)
+        );
+        return Some(Response::new(200, "text/html", body));
+    }
     if let Some(base) = p.strip_suffix(".any.worker.js") {
         let js = format!("{base}.any.js");
         let meta = read_meta(&js)?;
