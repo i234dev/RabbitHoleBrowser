@@ -1,0 +1,319 @@
+//! Which elements a child list change restyles through sibling-dependent
+//! selectors (`:first-child`, `:nth-*`, `*-of-type`, `+`, `~`, inside `:not()`,
+//! `:is()` and `:has()`): enough, compared with a full restyle over random
+//! sequences of DOM changes, and few, on pages with such rules.
+
+use rabbithole_engine::dom::NodeId;
+use rabbithole_engine::net::Url;
+use rabbithole_engine::{Engine, Page, Viewport};
+
+fn load(html: &str) -> (Engine, Page) {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = false;
+    engine.loader.load_scripts = false;
+    engine.loader.load_images = false;
+    engine.loader.load_fonts = false;
+    let url = Url::parse("https://example.test/").unwrap();
+    let page = engine.load_html(html, url, Viewport { width: 800.0, height: 600.0 });
+    (engine, page)
+}
+
+/// xorshift64*
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+    }
+
+    fn pick<'a, T>(&mut self, v: &'a [T]) -> &'a T {
+        &v[self.below(v.len())]
+    }
+}
+
+const TAGS: [&str; 4] = ["div", "p", "span", "section"];
+const CLASSES: [&str; 4] = ["a", "b", "c", "d"];
+
+fn simple(r: &mut Rng) -> String {
+    match r.below(7) {
+        0 => "*".into(),
+        1 | 2 => r.pick(&TAGS).to_string(),
+        3 => format!("{}.{}", r.pick(&TAGS), r.pick(&CLASSES)),
+        4 => format!("#i{}", r.below(8)),
+        _ => format!(".{}", r.pick(&CLASSES)),
+    }
+}
+
+fn structural(r: &mut Rng) -> String {
+    let s = [
+        ":first-child", ":last-child", ":only-child", ":nth-child(odd)", ":nth-child(3)", ":nth-last-child(2)", ":nth-last-child(even)",
+        ":first-of-type", ":last-of-type", ":only-of-type", ":nth-of-type(2)", ":nth-last-of-type(2)", ":empty",
+        ":nth-child(2 of .a)", ":nth-last-child(1 of .b)",
+    ];
+    r.pick(&s).to_string()
+}
+
+fn compound(r: &mut Rng, depth: usize) -> String {
+    let base = simple(r);
+    match r.below(9) {
+        0 | 1 => base,
+        2..=4 => format!("{base}{}", structural(r)),
+        5 => format!("{base}:not({})", structural(r)),
+        6 if depth < 2 => format!("{base}:is({}, {})", complex(r, depth + 1), structural(r)),
+        7 if depth < 2 => format!("{base}:not({})", complex(r, depth + 1)),
+        8 if depth == 0 => {
+            let comb = r.pick(&["", "> ", "+ ", "~ "]).to_string();
+            format!("{base}:has({comb}{})", complex(r, 1))
+        }
+        _ => format!("{base}{}", structural(r)),
+    }
+}
+
+fn complex(r: &mut Rng, depth: usize) -> String {
+    let mut s = compound(r, depth);
+    for _ in 0..r.below(3) {
+        s.push_str(r.pick(&[" ", " > ", " + ", " ~ ", " + ", " ~ "]));
+        s.push_str(&compound(r, depth));
+    }
+    s
+}
+
+fn sheet(r: &mut Rng) -> String {
+    let props = ["color: rgb(1, 2, 3)", "margin-left: 7px", "--v: 1", "display: none", "padding-top: 3px", "font-size: 21px", "text-indent: 4px"];
+    let mut css = String::new();
+    for i in 0..3 + r.below(5) {
+        let pseudo = match r.below(12) {
+            0 => "::before",
+            1 => "::first-line",
+            _ => "",
+        };
+        // (Distinct values, so that a rule missing or in excess shows.)
+        let prop = r.pick(&props).replace("rgb(1", &format!("rgb({}", 10 + i)).replace("7px", &format!("{}px", 7 + i));
+        css.push_str(&format!("{}{pseudo} {{ {prop} }}\n", complex(r, 0)));
+    }
+    css
+}
+
+fn random_element(r: &mut Rng, page: &mut Page, deep: usize) -> NodeId {
+    let mut attrs = Vec::new();
+    if r.below(3) > 0 {
+        let mut c = r.pick(&CLASSES).to_string();
+        if r.below(3) == 0 {
+            c = format!("{c} {}", r.pick(&CLASSES));
+        }
+        attrs.push(("class".to_string(), c));
+    }
+    if r.below(5) == 0 {
+        attrs.push(("id".to_string(), format!("i{}", r.below(8))));
+    }
+    if r.below(4) == 0 {
+        attrs.push(("slot".to_string(), "s".to_string()));
+    }
+    let tag = *r.pick(&TAGS);
+    let e = page.doc.create_element(tag, attrs);
+    if deep > 0 {
+        for _ in 0..r.below(3) {
+            let k = random_element(r, page, deep - 1);
+            page.doc.append_child(e, k);
+        }
+    }
+    if r.below(3) == 0 {
+        let t = page.doc.create_text("text");
+        page.doc.append_child(e, t);
+    }
+    e
+}
+
+/// The elements changes are made to: inside `#root` and in the shadow tree,
+/// except the host and the slots (what is assigned to a slot stays).
+fn places(page: &Page) -> Vec<NodeId> {
+    let root = page.doc.element_by_id("root").unwrap();
+    let host = page.doc.element_by_id("host").unwrap();
+    let mut v: Vec<NodeId> = page.doc.descendants(root).collect();
+    if let Some(shadow) = page.doc.shadow_root(host) {
+        v.retain(|&n| n != host);
+        let slots: Vec<NodeId> = page.doc.descendants(shadow).filter(|&n| page.doc.tag(n) == Some("slot")).collect();
+        v.extend(page.doc.descendants(shadow).filter(|&n| page.doc.tag(n) != Some("style") && !slots.iter().any(|&s| page.doc.descendants(s).any(|d| d == n))));
+    }
+    v.retain(|&n| page.doc.element(n).is_some());
+    v
+}
+
+fn change(r: &mut Rng, page: &mut Page, out: &mut Vec<NodeId>) -> String {
+    let all = places(page);
+    let fixed: Vec<NodeId> = {
+        let (root, host) = (page.doc.element_by_id("root").unwrap(), page.doc.element_by_id("host").unwrap());
+        let assigned = page.doc.shadow_root(host).is_some().then(|| page.doc.child_elements(host).collect::<Vec<_>>());
+        // (A shadow root is a place for children, not a node to move.)
+        [root, host].into_iter().chain(assigned.into_iter().flatten()).chain(page.doc.shadow_root(host)).collect()
+    };
+    let parent = *r.pick(&all);
+    let kids: Vec<NodeId> = page.doc.children(parent).collect();
+    let before = if kids.is_empty() || r.below(3) == 0 { None } else { Some(*r.pick(&kids)) };
+    match r.below(10) {
+        0..=2 => {
+            let e = random_element(r, page, 2);
+            page.doc.insert_before(parent, e, before);
+            format!("insert <{}> {e} into {parent} before {before:?}", page.doc.tag(e).unwrap())
+        }
+        // Inserted and taken out again, as feature tests do.
+        3 => {
+            let e = random_element(r, page, 1);
+            page.doc.insert_before(parent, e, before);
+            page.doc.detach(e);
+            if r.below(3) == 0 {
+                page.doc.insert_before(parent, e, None);
+            }
+            format!("passing {e} in {parent}")
+        }
+        4 | 5 => {
+            let e = *r.pick(&all);
+            if fixed.contains(&e) || page.doc.parent(e).is_none() || page.doc.descendants(e).any(|n| fixed.contains(&n)) {
+                return "nothing".into();
+            }
+            page.doc.detach(e);
+            out.push(e);
+            format!("remove {e}")
+        }
+        6 => {
+            // Back from outside, perhaps to another parent.
+            let Some(e) = out.pop() else { return "nothing".into() };
+            if page.doc.parent(e).is_none() && page.doc.is_connected(parent) {
+                page.doc.insert_before(parent, e, before.filter(|&b| b != e));
+            }
+            format!("bring back {e} to {parent}")
+        }
+        7 => {
+            let e = *r.pick(&all);
+            if fixed.contains(&e) || page.doc.descendants(e).any(|n| n == parent || fixed.contains(&n)) || before == Some(e) {
+                return "nothing".into();
+            }
+            page.doc.insert_before(parent, e, before);
+            format!("move {e} into {parent} before {before:?}")
+        }
+        8 => {
+            let e = *r.pick(&all);
+            if fixed.contains(&e) {
+                return "nothing".into();
+            }
+            let c = *r.pick(&CLASSES);
+            page.doc.set_attr(e, "class", Some(c));
+            format!("class {c} on {e}")
+        }
+        _ => {
+            let t = page.doc.create_text("more");
+            page.doc.insert_before(parent, t, before);
+            format!("text into {parent}")
+        }
+    }
+}
+
+fn sequences(seeds: std::ops::Range<u64>, doctype: &str, shadow: bool) {
+    let mut failed = Vec::new();
+    for seed in seeds.clone() {
+        let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ (seed + 1).wrapping_mul(0x1234_5678_9ABC_DEF1));
+        let (css, inner) = (sheet(&mut r), sheet(&mut r));
+        let template = if shadow {
+            format!("<template shadowrootmode=open><style>{inner} ::slotted(.a) {{ margin-top: 2px }}</style><p class=a>4</p><slot name=s><span>5</span></slot><section><p class=c>11</p></section><slot></slot><p class=b>6</p></template>")
+        } else {
+            String::new()
+        };
+        let html = format!(
+            "{doctype}<html><head><style>{css}</style></head><body><div id=root><p class=a>1</p><div class=b><span>2</span><span class=c>3</span></div>\
+             <div id=host class=c>{template}<span class=a slot=s>7</span><p>8</p></div><section class=d><p>9</p></section></div><p class=b>10</p></body></html>"
+        );
+        let (engine, mut page) = load(&html);
+        assert_eq!(page.doc.shadow_root(page.doc.element_by_id("host").unwrap()).is_some(), shadow, "the shadow tree");
+        let mut out = Vec::new();
+        for step in 0..14 {
+            let mut done = Vec::new();
+            for _ in 0..1 + r.below(4) * r.below(3) {
+                done.push(change(&mut r, &mut page, &mut out));
+            }
+            engine.restyle(&mut page);
+            if let Err(e) = engine.check_incremental(&mut page) {
+                failed.push(format!("seed {seed} step {step}: {e}\nchanges: {done:#?}\nsheet:\n{css}\nshadow sheet:\n{inner}"));
+                break;
+            }
+        }
+    }
+    for f in &failed {
+        eprintln!("{}", f.lines().next().unwrap_or_default());
+    }
+    let shown = failed.iter().min_by_key(|f| f.len()).cloned().unwrap_or_default();
+    assert!(failed.is_empty(), "{} of {} sequences differ from a full restyle; the shortest:\n{shown}", failed.len(), seeds.count());
+}
+
+#[test]
+fn random_child_changes_match_a_full_restyle() {
+    sequences(0..500, "<!doctype html>", false);
+}
+
+#[test]
+fn random_child_changes_match_a_full_restyle_in_quirks_mode() {
+    sequences(1000..1150, "", false);
+}
+
+#[test]
+fn random_child_changes_in_a_shadow_tree_match_a_full_restyle() {
+    sequences(2000..2300, "<!doctype html>", true);
+}
+
+/// A page of 40 sections with 20 paragraphs each.
+fn long_page(css: &str) -> (Engine, Page) {
+    let section = format!("<div class=section><h2>t</h2>{}</div>", "<p class=item><span>x</span></p>".repeat(20));
+    load(&format!("<!doctype html><html><head><style>{css}</style></head><body>{}</body></html>", section.repeat(40)))
+}
+
+fn restyled(engine: &Engine, page: &mut Page, what: &str, change: impl FnOnce(&mut Page)) -> u64 {
+    let before = page.incr.stats.elements_restyled;
+    let full = page.incr.stats.style_full;
+    change(page);
+    engine.restyle(page);
+    if let Err(e) = engine.check_incremental(page) {
+        panic!("{what}: {e}");
+    }
+    assert_eq!(page.incr.stats.style_full, full, "{what}: restyled everything");
+    page.incr.stats.elements_restyled - before
+}
+
+/// One node appended to `<body>`, or passing through the document, does not
+/// restyle what is inside its siblings because of rules about other elements.
+#[test]
+fn a_node_appended_to_the_body_restyles_few_elements() {
+    let (engine, mut page) = long_page(
+        ".grid > :first-child * { color: red } .menu:last-child * { color: blue } ul:nth-last-child(2) * { margin: 1px }
+         * + .note * { padding: 1px } script:last-of-type ~ * * { color: green } .x:not(.y:last-child) * { margin: 2px }
+         .wide:last-of-type > * { margin: 3px }",
+    );
+    let body = page.doc.body().unwrap();
+    let html = page.doc.parent(body).unwrap();
+    for tag in ["script", "div"] {
+        let n = restyled(&engine, &mut page, tag, |page| {
+            let s = page.doc.create_element(tag, vec![]);
+            page.doc.append_child(body, s);
+        });
+        assert!(n <= 45, "<{tag}> appended: {n} elements");
+    }
+    let n = restyled(&engine, &mut page, "passing", |page| {
+        let s = page.doc.create_element("div", vec![]);
+        page.doc.append_child(html, s);
+        page.doc.detach(s);
+    });
+    assert!(n <= 3, "a <div> passing through <html>: {n} elements");
+}
+
+/// `:last-of-type` depends on the siblings of the same type only.
+#[test]
+fn of_type_rules_reach_siblings_of_the_type_only() {
+    let (engine, mut page) = long_page("body > :last-of-type * { color: red }");
+    let body = page.doc.body().unwrap();
+    let n = restyled(&engine, &mut page, "script", |page| {
+        let s = page.doc.create_element("script", vec![]);
+        page.doc.append_child(body, s);
+    });
+    assert!(n <= 45, "<script> appended: {n} elements");
+}
