@@ -219,6 +219,23 @@ impl Bounds {
     }
 }
 
+/// The straight RGBA pixel seen as `white` over white and `black` over black.
+fn unmatte(white: u32, black: u32) -> [u8; 4] {
+    let of = |p: u32, shift: u32| (p >> shift & 255) as i32;
+    if white == black {
+        return [of(black, 16) as u8, of(black, 8) as u8, of(black, 0) as u8, 255];
+    }
+    // What of the white comes through, the same in every channel but for
+    // rounding (and blend modes, which have no single answer).
+    let through = [16, 8, 0].map(|s| of(white, s) - of(black, s)).iter().sum::<i32>();
+    let a = 255 - ((through + 1) / 3).clamp(0, 255);
+    if a == 0 {
+        return [0; 4];
+    }
+    let c = |s: u32| ((of(black, s) * 255 + a / 2) / a).min(255) as u8;
+    [c(16), c(8), c(0), a as u8]
+}
+
 /// Gamma lookup applied to glyph coverage for dark text (mild boost that
 /// brings thin stems closer to what GPU/Skia text looks like).
 fn text_gamma_lut() -> &'static [u8; 256] {
@@ -603,6 +620,22 @@ impl Canvas {
                 o[1] = (p >> 8) as u8;
                 o[2] = p as u8;
                 o[3] = 255;
+            }
+        }
+    }
+
+    /// The picture that gives this canvas over white and `black` over black,
+    /// written for the pixels of [x0, x1) × [y0, y1) into `out`, a straight
+    /// RGBA buffer of the canvas' size.
+    pub fn write_unmatted_region(&self, black: &Canvas, out: &mut [u8], (x0, y0, x1, y1): (u32, u32, u32, u32)) {
+        assert_eq!((self.width, self.height), (black.width, black.height), "two canvases of one size");
+        let (w, x1, y1) = (self.width as usize, x1.min(self.width) as usize, y1.min(self.height) as usize);
+        let x0 = (x0 as usize).min(x1);
+        for y in (y0 as usize).min(y1)..y1 {
+            let row = y * w;
+            let pixels = self.data[row + x0..row + x1].iter().zip(&black.data[row + x0..row + x1]);
+            for (o, (&white, &black)) in out[(row + x0) * 4..(row + x1) * 4].chunks_exact_mut(4).zip(pixels) {
+                o.copy_from_slice(&unmatte(white & 0xff_ffff, black & 0xff_ffff));
             }
         }
     }

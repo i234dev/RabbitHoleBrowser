@@ -2786,6 +2786,8 @@ pub struct Engine {
     frame_isolation: Option<Box<frames::FrameIsolation>>,
     /// Set while a frame's page is being built.
     pub(crate) frame_context: std::cell::RefCell<Option<frames::FrameContext>>,
+    /// The last canvas a frame was painted over black in, for the next one.
+    pub(crate) frame_black: std::cell::RefCell<Option<Canvas>>,
     /// URLs (without fragment) of the documents loaded so far (pages and
     /// frames): links to them match `:visited`.
     pub visited: std::cell::RefCell<HashSet<String>>,
@@ -3081,6 +3083,7 @@ impl Engine {
             frames: Default::default(),
             edit_clipboard: Default::default(),
             frame_context: Default::default(),
+            frame_black: Default::default(),
             frame_isolation: None,
             auto_lazy_frames: std::env::var_os("RABBITHOLE_AUTO_LAZY_FRAMES").is_none_or(|v| v != "0"),
             visited: Default::default(),
@@ -3112,6 +3115,7 @@ impl Engine {
             frames: Default::default(),
             edit_clipboard: Default::default(),
             frame_context: Default::default(),
+            frame_black: Default::default(),
             frame_isolation: None,
             auto_lazy_frames: std::env::var_os("RABBITHOLE_AUTO_LAZY_FRAMES").is_none_or(|v| v != "0"),
             visited: Default::default(),
@@ -4101,9 +4105,14 @@ impl Engine {
     /// Child frames changed since [`Engine::present`] are painted from
     /// their current content (slower than presenting first).
     pub fn render_scaled(&self, page: &Page, canvas: &mut Canvas, scroll_x: f32, scroll_y: f32, scale: f32) {
+        self.render_scaled_over(page, canvas, (scroll_x, scroll_y), scale, Color::WHITE);
+    }
+
+    /// [`Self::render_scaled`] over `backdrop`.
+    pub(crate) fn render_scaled_over(&self, page: &Page, canvas: &mut Canvas, (scroll_x, scroll_y): (f32, f32), scale: f32, backdrop: Color) {
         // (A translucent background is painted by the display list over the
-        // white backdrop; filling it here too would apply it twice.)
-        canvas.clear(Color::WHITE);
+        // backdrop; filling it here too would apply it twice.)
+        canvas.clear(backdrop);
         if page.background.a == 255 {
             let full = Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32);
             canvas.fill_rect(full, page.background);

@@ -1120,7 +1120,7 @@ mod video_tests {
                 let c = &page.frames.children[0];
                 let image = c.image.clone().expect("frame raster");
                 let child = c.page.as_deref().unwrap();
-                let full = engine.render_frame(child, &child.display_list, c.size);
+                let full = engine.render_frame(child, &child.display_list, c.size, false);
                 assert_eq!((image.width, image.height), (full.width, full.height), "scale {scale}");
                 assert!(image.rgba == full.rgba, "damage raster differs from a full repaint at scale {scale}, phase {phase}");
             }

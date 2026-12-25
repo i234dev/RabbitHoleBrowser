@@ -1525,7 +1525,7 @@ impl Engine {
         page.incr.animated.clear();
         page.incr.canvas = CanvasSync::Current(new);
         let damage: Vec<Rect> = damage.into_iter().map(|r| r.intersect(&full)).filter(|r| !r.is_empty()).collect();
-        self.repaint_regions(page, canvas, &damage, 1.0);
+        self.repaint_regions(page, canvas, &damage, 1.0, rabbithole_gfx::Color::WHITE);
         damage
     }
 
@@ -1570,7 +1570,7 @@ impl Engine {
         if damage.len() == 1 && damage[0] == full {
             self.render_scaled(page, canvas, scroll.0, scroll.1, scale);
         } else {
-            self.repaint_regions(page, canvas, &damage, scale);
+            self.repaint_regions(page, canvas, &damage, scale, rabbithole_gfx::Color::WHITE);
         }
         damage
     }
@@ -1634,14 +1634,14 @@ impl Engine {
         page.incr.canvas = CanvasSync::Current(origin);
     }
 
-    fn repaint_regions(&self, page: &Page, canvas: &mut rabbithole_gfx::Canvas, damage: &[rabbithole_gfx::Rect], scale: f32) {
+    pub(crate) fn repaint_regions(&self, page: &Page, canvas: &mut rabbithole_gfx::Canvas, damage: &[rabbithole_gfx::Rect], scale: f32, backdrop: rabbithole_gfx::Color) {
         use rabbithole_gfx::Rect;
         let scroll = page.page_scroll;
         let damage = rabbithole_layout::merge_damage(damage.to_vec());
         // Mostly everything: one full pass is cheaper than several clipped.
         let area: f32 = damage.iter().map(|r| r.w * r.h).sum();
         if area > 0.6 * canvas.width as f32 * canvas.height as f32 {
-            self.render_scaled(page, canvas, scroll.0, scroll.1, scale);
+            self.render_scaled_over(page, canvas, scroll, scale, backdrop);
             return;
         }
         let scaled = (scale - 1.0).abs() > 1e-3;
@@ -1649,7 +1649,7 @@ impl Engine {
             // Snap to whole pixels so the repaint covers what it clips.
             let r = Rect::new(r.x.floor(), r.y.floor(), (r.right().ceil() - r.x.floor()).max(0.0), (r.bottom().ceil() - r.y.floor()).max(0.0));
             canvas.push_clip(r);
-            canvas.fill_rect(r, rabbithole_gfx::Color::WHITE);
+            canvas.fill_rect(r, backdrop);
             if page.background.a == 255 {
                 canvas.fill_rect(r, page.background);
             }

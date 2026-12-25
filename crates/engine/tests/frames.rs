@@ -2087,15 +2087,20 @@ fn removed_frame_realm_leaves_the_parent_ranges_alone() {
 
 /// A frame repainted after small changes (text, colors, a shadowed card
 /// moving) keeps its canvas and repaints only the changed regions; every
-/// result must equal painting the child from scratch.
+/// result must equal painting the child from scratch. The page shows through
+/// a frame without a background: there it is compared over white.
 #[test]
 fn damage_repainted_frames_match_full_paints() {
+    for background in ["background:#fff", ""] { damage_repaints(background); }
+}
+
+fn damage_repaints(background: &str) {
     let mut e = engine();
     let mut items = String::new();
     for i in 0..12 {
         items.push_str(&format!(r#"<li id="i{i}" style="padding:3px;box-shadow:0 2px 6px rgba(0,0,0,.4);margin:6px">item {i}</li>"#));
     }
-    let inner = format!(r#"<!doctype html><body style="margin:4px;font:14px sans-serif"><ul>{items}</ul><script>
+    let inner = format!(r#"<!doctype html><body style="margin:4px;font:14px sans-serif;{background}"><ul>{items}</ul><script>
         function step(n) {{
             document.getElementById('i' + (n % 12)).textContent = 'changed ' + n;
             document.getElementById('i' + ((n * 5) % 12)).style.background = n % 2 ? '#fe8' : '#8ef';
@@ -2120,7 +2125,16 @@ fn damage_repainted_frames_match_full_paints() {
         let mut full = rabbithole_engine::gfx::Canvas::new(shown.width, shown.height);
         let (sx, sy) = c.page_scroll;
         e.render(c, &mut full, sx, sy);
-        assert!(full.to_rgba8() == shown.pixels(), "step {n}: damage repaint differs from a full paint");
+        if !background.is_empty() {
+            assert!(full.to_rgba8() == shown.pixels(), "step {n}: damage repaint differs from a full paint");
+            continue;
+        }
+        let pixels = shown.pixels();
+        assert!(pixels.chunks_exact(4).any(|p| p[3] == 0), "step {n}: the page shows through");
+        // (Straight alpha of 8 bits: a level of rounding.)
+        let over = |c: u8, a: u8| (c as u32 * a as u32 + 255 * (255 - a as u32) + 127) / 255;
+        let off = full.to_rgba8().chunks_exact(4).zip(pixels.chunks_exact(4)).flat_map(|(f, p)| (0..3).map(move |i| over(p[i], p[3]).abs_diff(f[i] as u32))).max();
+        assert!(off <= Some(1), "step {n}: damage repaint is {off:?} off a full paint");
     }
 }
 
