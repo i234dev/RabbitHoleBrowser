@@ -329,8 +329,8 @@ impl App {
         // The picture of the page stays until the next page has one.
         let tab = &mut self.tabs[idx];
         let epoch = tab.content.as_ref().map(|c| c.epoch);
-        // (One kept while the app is hidden goes with its page.)
-        tab.drop_kept();
+        // (Out of view the next page may not paint: see `Tab::stale`.)
+        if tab.stale { tab.drop_picture(); }
         let picture = tab.frame.take().map(|frame| (frame, tab.scroll));
         let ready = self.prepare_site_navigation(idx, &req, push);
         let tab = &mut self.tabs[idx];

@@ -687,7 +687,7 @@ fn the_page_in_front_keeps_its_picture_while_the_app_is_hidden() {
         let bad: Vec<(usize, usize)> = a.iter().zip(b).enumerate().filter(|(_, (p, q))| p != q).map(|(i, _)| (i % 1200, i / 1200)).collect();
         assert!(a.len() == b.len() && bad.is_empty(), "{what}: {} of {} pixels differ, from {:?} to {:?}", bad.len(), a.len(), bad.first(), bad.last());
     };
-    let bytes = |app: &App| app.tabs[idx].frame.as_ref().unwrap().pixel_bytes();
+    let bytes = |app: &App| app.tabs[idx].frame.as_ref().map_or(0, |f| f.pixel_bytes());
     let hide = |app: &mut App| { app.release_for_background(); app.apply_trim(20); };
     app.tabs[idx].scroll = (0.0, 333.0);
     app.tabs[idx].frame = Some(page(1));
@@ -755,6 +755,81 @@ fn the_page_in_front_keeps_its_picture_while_the_app_is_hidden() {
     app.tabs[idx].frame = Some(page(1));
     hide(&mut app);
     assert_eq!(bytes(&app), 0);
+}
+
+/// Out of view (the app hidden, or another tab in front) the next page does not
+/// paint when it takes the place of the one on show. What the user finds on the
+/// way back under its address is never a picture of the last one, whichever
+/// way that one came and in whichever order.
+#[test]
+fn no_picture_of_the_last_page_waits_under_the_address_of_the_next() {
+    use crate::gui::content::{FromContent, LayerInfo, LayerTree, Pixels, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
+    const PAGE: u32 = 0xff12_3456;
+    const BEHIND: u32 = 0xff65_4321;
+    let _guard = lock();
+    let frame = |tiles: bool, (w, h): (u32, u32)| {
+        let mut c = Canvas::new(w, h * 2);
+        c.data.fill(PAGE);
+        let mut f = frame_from(&mut c, h as f32 * 2.0);
+        f.background = Color::rgb(0x65, 0x43, 0x21);
+        if tiles {
+            f.canvas = Arc::new(Pixels::default());
+            let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None };
+            let at = (0..h.div_ceil(256)).flat_map(|row| (0..w.div_ceil(256)).map(move |col| (col, row)));
+            let updates = at.map(|(col, row)| TileUpdate { key: TileKey { layer: 0, col: col as _, row: row as _ }, gen: 1, data: TileData::Solid(PAGE), patch: None }).collect();
+            f.tiles = Some(TiledFrame::new(Arc::new(LayerTree { layers: vec![base], scale: 1.0, background: Color::WHITE }), updates));
+        }
+        f
+    };
+    let mut wrong = Vec::new();
+    for hidden in [true, false] {
+        for tiles in [false, true] {
+            for order in ["frame commit", "commit", "frame back commit", "back commit", "frame frame commit", "commit old", "first", "first commit", "frame", "none"] {
+                let mut app = headless_app("last-picture");
+                let other = app.new_tab(Some("data:text/html,other"), false);
+                let idx = app.new_tab(Some("data:text/html,x"), false);
+                app.activate_tab(idx);
+                let (id, epoch) = (app.tabs[idx].id, app.tabs[idx].content.as_ref().unwrap().epoch);
+                let area = app.chrome().page_area();
+                let size = (area.w as u32, area.h as u32);
+                let commit = |app: &mut App| app.on_content(None, id, epoch, FromContent::Committed { url: Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
+                let shown = |app: &mut App, color: u32| {
+                    app.paint(1200, 800);
+                    app.canvas.data.chunks(1200).skip(area.y as usize).take(area.h as usize).flatten().filter(|p| **p == color).count()
+                };
+                app.on_content(None, id, epoch, FromContent::Frame(frame(tiles, size)));
+                assert!(shown(&mut app, PAGE) > 100_000, "the page is on show");
+                // (In view the last picture stays until the next page paints.)
+                if order.starts_with("first") { commit(&mut app); }
+                if hidden {
+                    app.in_background = true;
+                    app.release_for_background();
+                    app.apply_trim(20);
+                } else {
+                    app.activate_tab(other);
+                }
+                let back = |app: &mut App| if hidden { app.in_background = false } else { app.activate_tab(idx) };
+                let mut away = true;
+                for step in order.split(' ') {
+                    match step {
+                        // Painted before the page heard that it is out of view.
+                        "frame" => app.on_content(None, id, epoch, FromContent::Frame(frame(tiles, size))),
+                        // Of the renderer the tab had before.
+                        "old" => app.on_content(None, id, epoch.wrapping_sub(1), FromContent::Frame(frame(tiles, size))),
+                        "commit" => commit(&mut app),
+                        "back" => { back(&mut app); away = false; }
+                        _ => {}
+                    }
+                }
+                if away { back(&mut app); }
+                let (page, behind) = (shown(&mut app, PAGE), shown(&mut app, BEHIND));
+                if ["frame", "none"].contains(&order) {
+                    assert!(page > 100_000, "its own page is on show again: hidden {hidden} tiles {tiles} {order}");
+                } else if page + behind > 0 { wrong.push(format!("{} {} [{order}]: {page} pixels of the page, {behind} of its background", if hidden { "hidden" } else { "other tab" }, if tiles { "tiles" } else { "canvas" })); }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} cases:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// Events that come before the time to wake up do not put it off.
