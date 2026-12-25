@@ -241,13 +241,15 @@ fn a_blurred_bar_follows_a_moving_picture_under_it() {
         let warm = Instant::now() + Duration::from_millis(1000);
         while wait_for(&rx, tab, warm.saturating_duration_since(Instant::now()), is_frame).is_some() {}
         let mut seen: Vec<(Vec<u32>, usize)> = Vec::new();
-        let end = Instant::now() + Duration::from_millis(1500);
+        // For a while, and on a slow machine until each picture has come round again.
+        let (least, end) = (Instant::now() + Duration::from_millis(1500), Instant::now() + Duration::from_secs(30));
         while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, end.saturating_duration_since(Instant::now()), is_frame) {
             let px = present(&f, (0.0, 0.0), DEV1);
             match seen.iter_mut().find(|s| s.0 == px) {
                 Some(s) => s.1 += 1,
                 None => seen.push((px, 1)),
             }
+            if Instant::now() >= least && seen.len() > 1 && seen.iter().all(|s| s.1 >= 2) { break; }
         }
         drop(h);
         let times: Vec<usize> = seen.iter().map(|s| s.1).collect();

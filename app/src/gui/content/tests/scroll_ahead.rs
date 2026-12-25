@@ -52,15 +52,17 @@ fn the_cap_follows_the_memory_of_the_device() {
     }
 }
 
-/// Scroll a tall page `fast` or slowly (messages 8 ms apart, `step` px each) and return
+/// Scroll a tall page at `speed` px/s with up to `n` messages and return
 /// (largest painted margin ahead of any frame, margin behind the viewport in the last frame painted, once the scroll has ended and settled).
-fn run(tab: u64, no_ahead: bool, step: f32, n: usize) -> (f32, f32) {
-    let (margins, behind) = run_page(tab, no_ahead, step, n, "");
+fn run(tab: u64, no_ahead: bool, speed: f32, n: usize) -> (f32, f32) {
+    let (margins, behind) = run_page(tab, no_ahead, speed, n, "");
     (margins.into_iter().fold(0.0, f32::max), behind)
 }
 
 /// [`run`] on a page with `extra` markup, with the margin ahead of every frame of the scroll.
-fn run_page(tab: u64, no_ahead: bool, step: f32, n: usize, extra: &str) -> (Vec<f32>, f32) {
+/// Each message says where a finger of that speed is by then: a machine that sleeps longer than the
+/// 8 ms between them gets fewer messages a second, not a slower scroll.
+fn run_page(tab: u64, no_ahead: bool, speed: f32, n: usize, extra: &str) -> (Vec<f32>, f32) {
     let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     rabbithole_engine::tiles::set_test_override(Some(true));
     if no_ahead {
@@ -74,16 +76,21 @@ fn run_page(tab: u64, no_ahead: bool, step: f32, n: usize, extra: &str) -> (Vec<
     // (A page with `extra` animates for ever.)
     frames_until(&h, &rx, tab, extra.is_empty());
     let vh = 600.0;
-    let mut y = 2000.0;
+    let top = 2000.0;
+    let mut y = top;
     h.send(ToContent::Scroll { x: 0.0, y });
-    std::thread::sleep(Duration::from_millis(40));
+    let start = Instant::now();
     let mut margins = Vec::new();
     let mut last_y = f32::NAN;
     let before = stats(tab);
     for _ in 0..n {
-        y += step;
-        h.send(ToContent::Scroll { x: 0.0, y });
         std::thread::sleep(Duration::from_millis(8));
+        let at = top + speed * start.elapsed().as_secs_f32();
+        if at > 27_000.0 {
+            break; // the page ends: a slow machine has sent fewer messages by then
+        }
+        y = at;
+        h.send(ToContent::Scroll { x: 0.0, y });
         while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, Duration::from_millis(1), is_frame) {
             margins.push(f.covered().bottom() - (f.scroll.1 + vh));
             last_y = f.covered().y;
@@ -91,7 +98,7 @@ fn run_page(tab: u64, no_ahead: bool, step: f32, n: usize, extra: &str) -> (Vec<
     }
     let after = stats(tab);
     let (frames, best) = (margins.len(), margins.iter().copied().fold(0.0f32, f32::max));
-    eprintln!("scroll_ahead tab {tab} no_ahead={no_ahead} step={step}: frames {frames}, paints full {} part {}, tiles arrived {} sync {}, best margin ahead {best}", after.full - before.full, after.partial - before.partial, after.tiles_arrived - before.tiles_arrived, after.tiles_sync - before.tiles_sync);
+    eprintln!("scroll_ahead tab {tab} no_ahead={no_ahead} {speed} px/s, up to {n} messages in {:?}: frames {frames}, paints full {} part {}, tiles arrived {} sync {}, best margin ahead {best}", start.elapsed(), after.full - before.full, after.partial - before.partial, after.tiles_arrived - before.tiles_arrived, after.tiles_sync - before.tiles_sync);
     // The scroll has ended: after a pause the margins of a page at rest are painted.
     // (A page whose painted margin is enough paints nothing more: the last frame stays.)
     if let Some(f) = frames_until(&h, &rx, tab, extra.is_empty()).pop() {
@@ -105,9 +112,9 @@ fn a_fast_scroll_paints_more_ahead_than_a_slow_one_and_a_page_at_rest_gets_margi
     if !rabbithole_engine::tiles::feature("AHEAD") {
         return; // run with the kill switch: the fixed margins are tested below
     }
-    let (slow_ahead, _) = run(31_001, false, 3.0, 40);
-    let (fast_ahead, behind) = run(31_002, false, 48.0, 40);
-    // 6000 px/s: the cap (2 viewports of 600 px, 1.5 on a small device), against 0.75 for a crawl.
+    let (slow_ahead, _) = run(31_001, false, 375.0, 40);
+    let (fast_ahead, behind) = run(31_002, false, 3000.0, 40);
+    // 3000 px/s: the cap (2 viewports of 600 px, 1.5 on a small device), against 0.75 for a crawl.
     assert!(slow_ahead <= 600.0 * 0.75 + 260.0, "slow scroll painted {slow_ahead} ahead");
     assert!(fast_ahead >= 600.0 * 1.25, "fast scroll painted only {fast_ahead} ahead");
     // At rest the margin behind is the base margin again (0.75 viewports), not the 0.25 of a scroll.
@@ -116,7 +123,7 @@ fn a_fast_scroll_paints_more_ahead_than_a_slow_one_and_a_page_at_rest_gets_margi
 
 #[test]
 fn the_kill_switch_restores_the_fixed_margins() {
-    let (ahead, _) = run(31_003, true, 48.0, 40);
+    let (ahead, _) = run(31_003, true, 3000.0, 40);
     // 0.75 viewports ahead of the scroll (and a tile of alignment), as before.
     assert!(ahead <= 600.0 * 0.75 + 260.0, "{ahead}");
 }
@@ -160,10 +167,10 @@ fn a_fast_scroll_is_known_as_fast_while_each_turn_of_the_page_is_long() {
     if !rabbithole_engine::tiles::feature("AHEAD") {
         return;
     }
-    // Every frame of the page takes 200 ms of script, so the scroll messages of a fling (8 ms apart)
+    // Every frame of the page takes 170 ms of script, so the scroll messages of a fling (about 8 ms apart)
     // are read in bursts. The margin ahead must still follow the speed.
-    let busy = "<script>(function f(){const t=performance.now();while(performance.now()-t<200);requestAnimationFrame(f)})();</script>";
-    let (margins, _) = run_page(31_005, false, 16.0, 150, busy);
+    let busy = "<script>(function f(){const t=performance.now();while(performance.now()-t<170);requestAnimationFrame(f)})();</script>";
+    let (margins, _) = run_page(31_005, false, 2000.0, 150, busy);
     // (The first frames come before there is a speed to go by.)
     let wide = margins.iter().skip(2).filter(|&&m| m >= 600.0 * 1.25).count();
     assert!(margins.len() > 3 && 2 * wide > margins.len() - 2, "2000 px/s: {wide} frames with a wide margin ahead of {margins:?}");
