@@ -755,3 +755,26 @@ fn unchanged_custom_properties_of_a_running_animation_change_nothing() {
         assert_eq!(changed > 1, moves, "{keyframes}: {changed}");
     }
 }
+
+#[test]
+fn a_pseudo_element_has_the_used_size_of_its_box() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>body { margin: 0 } #a { width: 200px; padding: 10px; position: relative }
+        #a::before { content: ''; display: block; width: 50%; height: 30px; padding: 5% 3px; margin-left: auto; border: 2px solid }
+        #a::after { content: ''; position: absolute; box-sizing: border-box; left: 10%; right: 20px; padding: 0 4px; height: 25% }
+        #b::before { content: 'x' } #b::after { content: none; width: 50%; margin-left: 10% }
+        #c { zoom: 2 } #c::before { content: ''; display: block; width: 40px; height: 1px } #d { height: 40px; writing-mode: vertical-rl } #d::before { content: ''; display: block; inline-size: 50%; block-size: 7px }</style>
+        <div id=a></div><div id=b></div><div id=c></div><div id=d></div><script>
+        const of = (i, q, ...p) => { const s = getComputedStyle(document.getElementById(i), q); return p.map((k) => s[k]).join(); };
+        console.log(of('a', '::before', 'width', 'height', 'paddingTop', 'marginLeft', 'inlineSize'));
+        console.log(of('a', '::after', 'width', 'height', 'left', 'right', 'top'));
+        console.log(of('b', '::before', 'width', 'height'), of('b', '::after', 'width', 'height', 'marginLeft'));
+        console.log(of('c', '::before', 'width', 'height'), of('d', '::before', 'inlineSize', 'width'));
+        document.body.append(Object.assign(document.createElement('p'), { id: 'e', style: 'width: 9px; position: relative; display: flex; color: red' }));
+        console.log(of('e', '::before', 'width', 'position', 'display', 'color', 'content'));
+        </script>",
+    );
+    assert_eq!(logs(&mut p), vec!["100px,30px,10px,90px,100px", "178px,18.5px,22px,20px,64px", "auto,auto 50%,auto,10%", "40px,1px 20px,7px", "auto,static,block,rgb(255, 0, 0),none"]);
+}

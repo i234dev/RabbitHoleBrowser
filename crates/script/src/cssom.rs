@@ -4001,6 +4001,63 @@ pub(crate) fn computed_value_of_style(s: &ComputedStyle, prop: &str) -> String {
     if stored_unzoomed(prop) { value } else { unzoom_css(&value, s.effective_zoom) }
 }
 
+/// The resolved value of `prop` on a pseudo-element of `n`: the used value
+/// of the properties CSSOM lists for it when the pseudo-element has a box,
+/// else the computed one.
+fn pseudo_value(n: NodeRef, pseudo: PseudoElement, prop: &str, s: std::rc::Rc<ComputedStyle>) -> String {
+    let name = physical_property(prop, s.writing_mode, s.direction == rabbithole_style::Direction::Rtl).unwrap_or_else(|| prop.to_string());
+    let fixed = |l: &Length| matches!(l, Length::Px(_));
+    let edge = match name.as_str() {
+        "margin-top" => Some((&s.margin.top, true, 0)),
+        "margin-right" => Some((&s.margin.right, true, 1)),
+        "margin-bottom" => Some((&s.margin.bottom, true, 2)),
+        "margin-left" => Some((&s.margin.left, true, 3)),
+        "padding-top" => Some((&s.padding.top, false, 0)),
+        "padding-right" => Some((&s.padding.right, false, 1)),
+        "padding-bottom" => Some((&s.padding.bottom, false, 2)),
+        "padding-left" => Some((&s.padding.left, false, 3)),
+        _ => None,
+    };
+    let used = || with_env(|env| env.pseudo_box(n.node, pseudo));
+    let value = match name.as_str() {
+        size @ ("width" | "height") => {
+            let (border, horizontal) = (&s.border_width, size == "width");
+            match used().filter(|_| s.display != Display::None) {
+                Some(b) => {
+                    let (full, edges) = if horizontal {
+                        (b.rect.w, border.left + border.right + b.padding[1] + b.padding[3])
+                    } else {
+                        (b.rect.h, border.top + border.bottom + b.padding[0] + b.padding[2])
+                    };
+                    px(if s.box_sizing == rabbithole_style::BoxSizing::BorderBox { full } else { (full - edges).max(0.0) })
+                }
+                None => computed_length_css(if horizontal { &s.width } else { &s.height }),
+            }
+        }
+        inset @ ("top" | "right" | "bottom" | "left") => {
+            let start = (pseudo != PseudoElement::Backdrop).then_some(n.node);
+            resolved_inset_of(&s, inset, || used().map(|b| b.rect), || containing_block_from(n, start, s.position, true)).unwrap_or_default()
+        }
+        _ => match edge.filter(|(l, _, _)| !fixed(l)) {
+            Some((l, margin, i)) => match used() {
+                Some(b) => px(if margin { b.margin[i] } else { b.padding[i] }),
+                None => position_css(l),
+            },
+            None => {
+                // (Percentages of these refer to the box itself.)
+                let sized = match prop {
+                    "transform" => !s.transform.is_empty(),
+                    "transform-origin" | "perspective-origin" => true,
+                    _ => false,
+                };
+                let rect = if sized { used().map(|b| b.rect) } else { None };
+                computed_from_style(&s, prop, rect.unwrap_or_default(), Default::default())
+            }
+        },
+    };
+    if s.effective_zoom == 1.0 || stored_unzoomed(prop) { value } else { unzoom_css(&value, s.effective_zoom) }
+}
+
 fn layout_rect(n: NodeRef) -> Option<rabbithole_gfx::Rect> {
     if n.doc == 0 {
         return with_env(|env| env.node_rect(n.node));
@@ -4012,6 +4069,14 @@ fn layout_rect(n: NodeRef) -> Option<rabbithole_gfx::Rect> {
 /// without a layout box. Positioned boxes resolve percentages, and relative
 /// and absolutely positioned boxes also expose used values for auto insets.
 fn resolved_inset(n: NodeRef, s: &ComputedStyle, prop: &str) -> Option<String> {
+    resolved_inset_of(s, prop, || layout_rect(n), || containing_block(n, s.position, true))
+}
+
+/// The same for a box with the border rectangle `rect` (`None` without a
+/// box) in the containing block `cb`.
+fn resolved_inset_of(
+    s: &ComputedStyle, prop: &str, rect: impl FnOnce() -> Option<rabbithole_gfx::Rect>, cb: impl FnOnce() -> rabbithole_gfx::Rect,
+) -> Option<String> {
     let (value, opposite, vertical, start) = match prop {
         "top" => (&s.inset.top, &s.inset.bottom, true, true),
         "bottom" => (&s.inset.bottom, &s.inset.top, true, false),
@@ -4023,8 +4088,8 @@ fn resolved_inset(n: NodeRef, s: &ComputedStyle, prop: &str) -> Option<String> {
         || matches!(value, Length::Px(_)) || (value.is_auto() && s.position == Position::Sticky) {
         return Some(position_css(value));
     }
-    let Some(rect) = layout_rect(n) else { return Some(position_css(value)); };
-    let cb = containing_block(n, s.position, true);
+    let Some(rect) = rect() else { return Some(position_css(value)); };
+    let cb = cb();
     let base = if vertical { cb.h } else { cb.w };
     if !value.is_auto() && !value.is_anchor_query() { return Some(length_css(value, base)); }
     if s.position == Position::Relative {
@@ -4045,6 +4110,13 @@ fn resolved_inset(n: NodeRef, s: &ComputedStyle, prop: &str) -> Option<String> {
 /// of the nearest positioned ancestor for absolute positioning, the
 /// viewport for fixed, else the parent's content box.
 fn containing_block(n: NodeRef, position: Position, sticky_inset: bool) -> rabbithole_gfx::Rect {
+    let parent = with_doc(n.doc, |doc| doc.flat_parent(n.node));
+    containing_block_from(n, parent, position, sticky_inset)
+}
+
+/// The containing block of a box in the document of `n` whose nearest
+/// element around it is `cur`.
+fn containing_block_from(n: NodeRef, mut cur: Option<rabbithole_dom::NodeId>, position: Position, sticky_inset: bool) -> rabbithole_gfx::Rect {
     let viewport = || {
         let (w, h) = with_env(|env| {
             if n.doc == 0 { env.viewport() } else { frame_id_of(n.doc).and_then(|frame| env.frame_viewport(frame)).unwrap_or_default() }
@@ -4052,7 +4124,6 @@ fn containing_block(n: NodeRef, position: Position, sticky_inset: bool) -> rabbi
         rabbithole_gfx::Rect { x: 0.0, y: 0.0, w, h }
     };
     let out_of_flow = matches!(position, Position::Fixed | Position::Absolute);
-    let mut cur = with_doc(n.doc, |doc| doc.flat_parent(n.node));
     while let Some(p) = cur {
         let is_element = with_doc(n.doc, |doc| doc.element(p).is_some());
         if !is_element {
@@ -5017,7 +5088,7 @@ fn read_style_value(realm: &mut Realm, reference: ComputedReference, property: &
         }
         Some(pseudo) => with_env(|env| env.computed_pseudo_style(node.node, pseudo))
             .map(|style| anchor_style(node, Some(pseudo), property, None, style))
-            .map(|style| computed_from_style(&style, property, Default::default(), Default::default()))
+            .map(|style| pseudo_value(node, pseudo, property, style))
             .or_else(|| computed_value(node, property)),
         None => style_value(node, property, stage),
     };

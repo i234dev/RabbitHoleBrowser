@@ -2945,13 +2945,8 @@ impl StyleEngine {
     /// The style of `::before`, `::after` or `::backdrop` of `node` when it
     /// has no box (no `content`, `display: none`, an originating element
     /// that is not rendered): what `getComputedStyle(node, "::before")`
-    /// reports. `None` when no rule styles it.
+    /// reports. Without a rule it only inherits.
     pub fn pseudo_computed_without_box(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, node: NodeId, which: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
-        // (Only container queries depend on the originating element's
-        // state in a way the plain computed-style fallback cannot follow.)
-        if !self.index.has_container_queries || !self.has_pseudo_rules(which) {
-            return None;
-        }
         let origin = match tree.get(node) {
             Some(s) => s.clone(),
             None => self.style_chain_from(doc, opts, node, Some(tree))?,
@@ -2961,7 +2956,12 @@ impl StyleEngine {
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
         let vars = self.vars.get(node).cloned().flatten().unwrap_or_else(Vars::empty);
-        crate::cascade::highlight_pseudo_style(doc, node, &origin, &vars, tree.root_font_size, &cx, which, true).map(|(s, _)| Rc::new(s))
+        let mut style = crate::cascade::highlight_pseudo_style(doc, node, &origin, &vars, tree.root_font_size, &cx, which, true)
+            .map_or_else(|| ComputedStyle::inherit_from(&origin), |(s, _)| s);
+        if style.display == Display::Inline && matches!(origin.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid) {
+            style.display = Display::Block;
+        }
+        Some(Rc::new(style))
     }
 
     /// Highlight pseudo-element (`::selection`, `::highlight(name)`)

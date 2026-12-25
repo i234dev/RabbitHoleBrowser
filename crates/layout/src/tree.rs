@@ -1962,12 +1962,17 @@ impl LayoutTree {
     /// `::after`) of `node`, in document coordinates. Generated content
     /// that makes no box of its own (plain inline text) has none.
     pub fn pseudo_box_rect(&self, node: NodeId, pseudo: PseudoElement) -> Option<Rect> {
-        fn walk(b: &LayoutBox, coordinates: Option<Matrix>, node: NodeId, pseudo: PseudoElement) -> Option<Rect> {
+        self.pseudo_box(node, pseudo).map(|(_, rect)| rect)
+    }
+
+    /// That box and its physical border rectangle in document coordinates.
+    pub fn pseudo_box(&self, node: NodeId, pseudo: PseudoElement) -> Option<(&LayoutBox, Rect)> {
+        fn walk(b: &LayoutBox, coordinates: Option<Matrix>, node: NodeId, pseudo: PseudoElement) -> Option<(&LayoutBox, Rect)> {
             let inner = b.child_coordinates(coordinates);
             for child in &b.children {
                 let c = if child.is_top_layer_root() { None } else { inner };
                 if child.node == Some(node) && child.pseudo == Some(pseudo) {
-                    return Some(physical_rect(c, child.rect));
+                    return Some((child, physical_rect(c, child.rect)));
                 }
                 if let Some(r) = walk(child, c, node, pseudo) {
                     return Some(r);

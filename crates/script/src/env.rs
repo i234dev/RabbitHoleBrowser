@@ -14,6 +14,15 @@ pub enum FormSubmissionValue {
     File { filename: String, mime: String, bytes: Vec<u8> },
 }
 
+/// The box of a pseudo-element: its border rectangle in document coordinates
+/// and its used margins and paddings (top, right, bottom, left).
+#[derive(Clone, Copy, Debug)]
+pub struct PseudoBox {
+    pub rect: Rect,
+    pub margin: [f32; 4],
+    pub padding: [f32; 4],
+}
+
 /// How a script-driven scroll moves (CSSOM View `ScrollBehavior`): `Instant`
 /// jumps, `Smooth` animates, `Auto` follows the `scroll-behavior` property of
 /// the scrolling box. Scripts set it around the scroll calls they make; the
@@ -182,9 +191,8 @@ pub trait HostEnv {
         -> Option<rabbithole_gfx::font::SvgTextMetrics> { None }
     /// Nearest rendered SVG viewport in user units, for geometry lengths.
     fn svg_viewport(&mut self, _node: NodeId) -> Option<(f32, f32)> { None }
-    /// Border box of the generated box of `::before` (else `::after`) of a
-    /// node, in document coordinates.
-    fn pseudo_rect(&mut self, _node: NodeId, _after: bool) -> Option<Rect> {
+    /// The box a pseudo-element of a node generates in the current layout.
+    fn pseudo_box(&mut self, _node: NodeId, _pseudo: rabbithole_css::PseudoElement) -> Option<PseudoBox> {
         None
     }
     /// Convert a point or quad, or return the corners of all fragments

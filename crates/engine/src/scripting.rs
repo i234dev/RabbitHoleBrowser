@@ -1554,10 +1554,11 @@ impl HostEnv for EngineEnv<'_> {
             Some((content.w, content.h))
         })
     }
-    fn pseudo_rect(&mut self, node: NodeId, after: bool) -> Option<Rect> {
+    fn pseudo_box(&mut self, node: NodeId, pseudo: rabbithole_css::PseudoElement) -> Option<rabbithole_script::PseudoBox> {
         self.ensure_layout();
-        let pseudo = if after { rabbithole_css::PseudoElement::After } else { rabbithole_css::PseudoElement::Before };
-        self.page.layout.pseudo_box_rect(node, pseudo)
+        let (b, rect) = self.page.layout.pseudo_box(node, pseudo).filter(|(b, _)| b.kind != rabbithole_layout::BoxKind::Inline)?;
+        let (margin, padding) = crate::geometry::box_edges(b);
+        Some(rabbithole_script::PseudoBox { rect, margin, padding })
     }
     fn geometry(
         &mut self,
