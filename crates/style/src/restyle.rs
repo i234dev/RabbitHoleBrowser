@@ -2156,6 +2156,13 @@ impl StyleEngine {
                             }
                         }
                     }
+                    // The controls in the first legend of a disabled fieldset
+                    // are not disabled: another legend may be the first now.
+                    if doc.is_element(child, "legend") && doc.is_element(parent, "fieldset") && doc.attr(parent, "disabled").is_some() {
+                        if let Some(dep) = inval.attrs.get("disabled") {
+                            m.apply_state(parent, dep, &mut scoped);
+                        }
+                    }
                     if doc.element(child).is_some() && sd.rel() != 0 && !swept.contains(&parent)
                         && !passing(parent, child, toggles.get(&(parent, child)).copied().unwrap_or(1))
                     {

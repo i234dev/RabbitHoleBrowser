@@ -317,3 +317,21 @@ fn of_type_rules_reach_siblings_of_the_type_only() {
     });
     assert!(n <= 45, "<script> appended: {n} elements");
 }
+
+/// Controls in the first legend of a disabled fieldset are enabled: which
+/// legend is the first changes with the fieldset's children.
+#[test]
+fn another_first_legend_disables_the_controls_of_the_former_one() {
+    let (engine, mut page) = load(
+        "<!doctype html><html><head><style>:disabled { color: red } :enabled + b { color: blue }</style></head><body>\
+         <fieldset id=f disabled><legend id=l><p><input><b>1</b></p></legend><legend><input><b>2</b></legend></fieldset></body></html>",
+    );
+    let (f, l) = (page.doc.element_by_id("f").unwrap(), page.doc.element_by_id("l").unwrap());
+    let new = page.doc.create_element("legend", vec![]);
+    restyled(&engine, &mut page, "a new first legend", |page| page.doc.insert_before(f, new, Some(l)));
+    restyled(&engine, &mut page, "the first legend removed", |page| page.doc.detach(new));
+    restyled(&engine, &mut page, "the first legend moved to the end", |page| {
+        page.doc.detach(l);
+        page.doc.append_child(f, l);
+    });
+}
