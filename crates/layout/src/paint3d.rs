@@ -589,7 +589,7 @@ pub(crate) fn front_bounds(g: &Group3d, surface: &Matrix) -> Option<Rect> {
     if behind { None } else { group_bounds(g, surface, 0.0, 0.0) }
 }
 
-thread_local!(static PLANES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+rabbithole_tls::thread_local!(static PLANES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
 
 /// Planes of 3D groups painted on this thread so far (diagnostics and tests).
 pub fn planes_painted() -> u64 {

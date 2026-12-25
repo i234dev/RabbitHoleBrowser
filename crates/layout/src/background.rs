@@ -638,7 +638,7 @@ impl PartialEq for ShapeKey {
 
 const SHAPE_CACHE_LEN: usize = 32;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// The most recently used last.
     static SHAPE_CACHE: std::cell::RefCell<Vec<(ShapeKey, std::rc::Rc<Vec<Vec<Point>>>)>> = const { std::cell::RefCell::new(Vec::new()) };
     static SHAPE_RASTERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
