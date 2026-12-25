@@ -3854,8 +3854,11 @@ impl App {
         let hanging = self.active_hanging();
         if self.scroll_anim.is_some() {
             Some(Instant::now() + Duration::from_millis(8))
-        } else if self.animating() || self.show_stats {
+        } else if self.show_stats {
             Some(Instant::now() + Duration::from_millis(50))
+        } else if self.animating() {
+            // (Each step draws the whole window.)
+            Some(Instant::now() + Duration::from_millis(100))
         } else if hanging || self.button_press.is_some() {
             // (A pending press moves its ring a step each time.)
             Some(Instant::now() + if self.button_press.is_some() { press::RING_STEP } else { Duration::from_millis(250) })

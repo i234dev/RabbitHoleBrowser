@@ -692,7 +692,8 @@ fn a_loading_tab_asks_for_redraws_only_where_it_shows() {
     let behind = app.active - 1;
     assert!(app.next_wakeup().is_none(), "nothing loads");
     app.tabs[behind].loading = Some(Url::parse("http://localhost/").unwrap());
-    assert!(app.next_wakeup().is_some(), "it turns in the tab bar");
+    let now = std::time::Instant::now();
+    assert!(app.next_wakeup().is_some_and(|at| at >= now + std::time::Duration::from_millis(100)), "it turns in the tab bar, ten steps a second");
     app.force_mobile = true;
     assert!(app.next_wakeup().is_none(), "a phone has no tab bar");
     app.active = behind;
