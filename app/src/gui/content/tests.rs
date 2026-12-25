@@ -43,6 +43,7 @@ mod layer_tiles;
 mod fixed_patch;
 mod hidden_release;
 mod gpu_anim;
+mod network_wake;
 mod scroller_tiles;
 mod video_press;
 mod video_ring;
