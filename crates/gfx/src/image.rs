@@ -516,6 +516,22 @@ impl Image {
         (self.natural_width as f32, self.natural_height as f32)
     }
 
+    /// Whether a zero `width` or `height` attribute gives a vector image a
+    /// natural dimension of zero.
+    pub fn has_zero_size(&self) -> bool {
+        self.vector.as_ref().is_some_and(|v| v.zero_size.0 || v.zero_size.1)
+    }
+
+    /// The natural ratio (width / height). A zero dimension gives none, so
+    /// that of a vector image is then the one of its `viewBox`.
+    pub fn natural_ratio(&self) -> Option<f32> {
+        if self.has_zero_size() {
+            return self.vector.as_ref().and_then(|v| v.ratio);
+        }
+        let (w, h) = self.natural_size();
+        (!self.no_ratio && w > 0.0 && h > 0.0).then(|| w / h)
+    }
+
     /// Natural width, height and aspect ratio, each optional (a vector
     /// image may lack any of them; a raster image has all three).
     pub fn natural_dimensions(&self) -> (Option<f32>, Option<f32>, Option<f32>) {
