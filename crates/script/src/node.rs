@@ -95,6 +95,33 @@ pub(crate) enum CollectionQuery {
     TagNameNs(Option<String>, String),
     /// `Element.children`.
     Children,
+    /// `document.forms`, `.links` and the like.
+    Document(DocumentList),
+}
+
+/// The collections a document keeps, each always the same object.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum DocumentList {
+    Forms,
+    Images,
+    Links,
+    Anchors,
+    Scripts,
+    Embeds,
+}
+
+impl DocumentList {
+    fn holds(self, doc: &Document, n: NodeId) -> bool {
+        let Some(el) = doc.element(n) else { return false };
+        match self {
+            DocumentList::Forms => el.tag == "form",
+            DocumentList::Images => el.tag == "img",
+            DocumentList::Links => matches!(el.tag.as_str(), "a" | "area") && el.attr("href").is_some(),
+            DocumentList::Anchors => el.tag == "a" && el.attr("name").is_some(),
+            DocumentList::Scripts => el.tag == "script",
+            DocumentList::Embeds => el.tag == "embed",
+        }
+    }
 }
 
 /// A live collection: the query, its root and the DOM state it was last
@@ -139,6 +166,15 @@ fn collection_nodes(live: &LiveCollection) -> Vec<NodeRef> {
                 kids.retain(|child| parser_node_is_visible(Some(position), child.node));
             }
             kids
+        }
+        CollectionQuery::Document(list) => {
+            let position = parser_snapshot_position(root.doc);
+            with_doc(root.doc, |doc| {
+                doc.descendants(Document::ROOT)
+                    .filter(|&n| parser_node_is_visible(position, n) && list.holds(doc, n))
+                    .map(|n| NodeRef { doc: root.doc, node: n })
+                    .collect()
+            })
         }
         CollectionQuery::ClassNames(classes) => with_doc(root.doc, |doc| {
             // Document-wide lookups of a rare class go through the class index.
@@ -206,9 +242,9 @@ fn collection_nodes(live: &LiveCollection) -> Vec<NodeRef> {
 
 fn collection_stamp(live: &LiveCollection) -> (u64, Option<NodeId>) {
     let epoch = with_doc(live.root.doc, |doc| doc.epoch());
-    // Only `children` hides nodes the parser has not yet reached.
+    // Only these hide nodes the parser has not yet reached.
     let cursor = match live.query {
-        CollectionQuery::Children => parser_snapshot_position(live.root.doc).map(|(cursor, _)| cursor),
+        CollectionQuery::Children | CollectionQuery::Document(_) => parser_snapshot_position(live.root.doc).map(|(cursor, _)| cursor),
         _ => None,
     };
     (epoch, cursor)

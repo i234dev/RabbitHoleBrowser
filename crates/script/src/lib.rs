@@ -116,6 +116,8 @@ mod tests_workers_loading;
 #[cfg(test)]
 mod tests_url_lifetime;
 #[cfg(test)]
+mod tests_document_lists;
+#[cfg(test)]
 mod tests_canvas_lifetime;
 #[cfg(test)]
 mod tests_canvas_fonts;
@@ -666,6 +668,8 @@ impl ScriptHost {
             realm.new_private_symbol(rabbithole_js::JsStr::new("URL.queryList")),
             realm.new_private_symbol(rabbithole_js::JsStr::new("URLSearchParams.url")),
         );
+        let document_lists = ["forms", "images", "links", "anchors", "scripts", "embeds"]
+            .map(|name| realm.new_private_symbol(rabbithole_js::JsStr::new(&format!("Document.{name}"))));
         // Windows of one site share a cluster; a document with an opaque
         // origin and a worker start in one of their own (a dedicated worker
         // then takes its owner's, see `finish_worker`).
@@ -691,6 +695,7 @@ impl ScriptHost {
             shared_range_lifetime: realm.new_private_symbol(rabbithole_js::JsStr::new("Range.lifetime")),
             parsed_selectors: HashMap::default(),
             url_links,
+            document_lists,
             fetch_slots: fetch::FETCH_SLOTS.iter().map(|name| agent::shared_private_symbol(realm, &format!("fetch.slot.{name}"))).collect(),
             pair_iterator_owner: realm.new_private_symbol(rabbithole_js::JsStr::new("iterator.owner")),
             form_data_files: realm.new_private_symbol(rabbithole_js::JsStr::new("FormData.files")),
