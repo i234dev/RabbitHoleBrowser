@@ -213,3 +213,24 @@ fn registered_lengths_that_feed_a_font_property_measure_the_parent() {
     );
     assert_eq!(out, vec!["10 30 30 10%"]);
 }
+
+#[test]
+fn forwarded_parts_follow_the_attributes_that_forward_them() {
+    let out = run(
+        "<style>#h::part(out) { color: rgb(1, 1, 1) } #h::part(out):disabled { color: rgb(2, 2, 2) } #h::part(out)::selection { color: rgb(3, 3, 3) }
+        #h::part(in) { text-indent: 5px }</style><div id=h></div>",
+        "const a = $('h').attachShadow({ mode: 'open' });
+        a.innerHTML = '<div exportparts=\"in: out\"></div>';
+        const mid = a.firstChild, b = mid.attachShadow({ mode: 'open' });
+        b.innerHTML = '<style>input { color: rgb(9, 9, 9) }</style><input part=in>';
+        const i = b.querySelector('input');
+        const all = () => { $('h').offsetTop; return cs(i, 'color') + cs(i, 'textIndent') + getComputedStyle(i, '::selection').color; };
+        const out = [all()];
+        i.disabled = true; out.push(all());
+        mid.setAttribute('exportparts', 'none'); out.push(all());
+        mid.setAttribute('exportparts', 'x, in : out'); i.disabled = false; out.push(all());
+        i.setAttribute('part', 'other'); out.push(all());
+        console.log(out.join(' ').replaceAll('rgb', '').replaceAll(', ', ''));",
+    );
+    assert_eq!(out, vec!["(111)0px(333) (222)0px(333) (999)0px(999) (111)0px(333) (999)0px(999)"]);
+}

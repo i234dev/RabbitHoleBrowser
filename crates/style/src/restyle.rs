@@ -349,6 +349,18 @@ impl InvalidationMap {
         self.subject = sel.compounds.last().and_then(Feature::of).map(|f| if below { Feature::Below(Box::new(f)) } else { f });
         self.add_selector(sel, if below { R_SELF | R_DESC } else { R_SELF }, false, &[]);
         self.subject = None;
+        // Which parts a host forwards, and under what names.
+        if let Some((c, at)) = sel.compounds.last().and_then(|c| c.pseudos.iter().position(|p| matches!(p, Pseudo::Part(_))).map(|at| (c, at))) {
+            // The pseudo-classes after `::part()` are states of the part,
+            // whatever the host is.
+            if at + 1 < c.pseudos.len() {
+                let part = Compound { pseudos: c.pseudos[at + 1..].into(), ..Default::default() };
+                self.add_compound(&part, R_SELF | R_DESC, false, &[]);
+            }
+            for name in ["part", "exportparts"] {
+                add_attr_dep(&mut self.attrs, name, R_SELF | R_DESC, None);
+            }
+        }
     }
 
     /// [`InvalidationMap::add_selector`] for a selector nested where the
@@ -3172,7 +3184,7 @@ impl StyleEngine {
         let index = self.index.for_scope(None);
         index.part.iter().any(|&i| {
             let r = &index.rules[i];
-            r.decls.iter().any(|d| d.name.eq_ignore_ascii_case(property)) && rabbithole_css::selector::matches_part(&matcher, &r.selector, doc, node, host, false)
+            r.decls.iter().any(|d| d.name.eq_ignore_ascii_case(property)) && rabbithole_css::selector::matches_part(&matcher, &r.selector, doc, node, &doc.attr(node, "part").map(|p| p.split_ascii_whitespace().collect::<Vec<_>>()).unwrap_or_default(), host, false)
         })
     }
 

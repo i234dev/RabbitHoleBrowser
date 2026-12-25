@@ -48,6 +48,20 @@ enum Rank {
     UaImportant = 7,
 }
 
+impl Rank {
+    /// The rank of an `!important` declaration of the same origin and tree.
+    fn important(self, important: bool) -> Rank {
+        match self {
+            _ if !important => self,
+            Rank::UaNormal => Rank::UaImportant,
+            Rank::ShadowNormal => Rank::ShadowImportant,
+            Rank::AuthorNormal => Rank::AuthorImportant,
+            Rank::PartNormal => Rank::PartImportant,
+            other => other,
+        }
+    }
+}
+
 /// One selector of a parsed rule's list, shared with the sheet instead of
 /// cloned.
 pub(crate) struct SharedSelector {
@@ -496,8 +510,15 @@ pub(crate) struct Matched<'a> {
 }
 
 impl Matched<'_> {
-    fn cascade_order(&self) -> (Rank, Specificity, std::cmp::Reverse<u32>, u32) {
-        (self.rank, self.specificity, std::cmp::Reverse(self.proximity), self.order)
+    fn cascade_order(&self) -> (Rank, u8, Specificity, std::cmp::Reverse<u32>, u32) {
+        // (`::part()` rules of several trees: the outer one is the context
+        // that wins, before specificity.)
+        let context = match self.tree {
+            DeclarationTree::Part(depth) if self.rank == Rank::PartImportant => u8::MAX - depth,
+            DeclarationTree::Part(depth) => depth,
+            _ => 0,
+        };
+        (self.rank, context, self.specificity, std::cmp::Reverse(self.proximity), self.order)
     }
 }
 
@@ -1211,44 +1232,20 @@ fn compute_element_shared<'a>(
             }
         }
     }
-    // `::part()` rules of the tree of the host whose shadow tree holds
-    // this element.
-    if doc.element(node).is_some_and(|e| e.attr("part").is_some()) {
-        if let Some(host) = doc.containing_shadow_root(node).and_then(|r| doc.shadow_host(r)) {
-            // The host's tree, then (`:host::part()`) the part's own tree.
-            for own_tree in [false, true] {
-                let ix = scopes.for_scope(if own_tree { doc.containing_shadow_root(node) } else { doc.containing_shadow_root(host) });
-                for &pi in &ix.part {
-                    let r = &ix.rules[pi];
-                    let Some((scoped, proximity)) = r.scoped_state(doc, host, opts.state) else { continue };
-                    let matches = scoped.as_ref().map_or_else(
-                        || matches_part(cx.matcher, &r.selector, doc, node, host, own_tree),
-                        |state| matches_part(&rabbithole_css::selector::SelectorMatcher::new(doc, state), &r.selector, doc, node, host, own_tree),
-                    );
-                    if matches && r.container_matches(doc, node, cx) {
-                        need_attrs |= r.uses_attr;
-                        rollback |= r.uses_rollback;
-                        need_functions |= r.uses_custom_function;
-                        scoped_rules |= scoped.is_some();
-                        rules.push((ix as *const RuleIndex as usize | 3, pi as u32));
-                        // Anchor names are tree-scoped: those of the host's
-                        // tree never match the shadow tree's (without
-                        // tree-scoped references, they are left out).
-                        for d in r.decls.iter().filter(|d| own_tree || !matches!(d.name.as_str(), "anchor-scope" | "anchor-name" | "position-anchor")) {
-                            let rank = match (own_tree, d.important) {
-                                (false, false) => Rank::PartNormal,
-                                (false, true) => Rank::PartImportant,
-                                (true, false) => Rank::AuthorNormal,
-                                (true, true) => Rank::AuthorImportant,
-                            };
-                            let tree = if own_tree { DeclarationTree::Element } else { DeclarationTree::Part };
-                            matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree });
-                        }
-                    }
-                }
-            }
+    for_each_part_rule(doc, node, cx, |ix, pi, r, proximity, scoped, rank, tree| {
+        need_attrs |= r.uses_attr;
+        rollback |= r.uses_rollback;
+        need_functions |= r.uses_custom_function;
+        scoped_rules |= scoped;
+        rules.push((ix as *const RuleIndex as usize | 3, pi as u32));
+        // Anchor names are tree-scoped: those of the host's tree never
+        // match the shadow tree's (without tree-scoped references, they are
+        // left out).
+        let own_tree = tree == DeclarationTree::Element;
+        for d in r.decls.iter().filter(|d| own_tree || !matches!(d.name.as_str(), "anchor-scope" | "anchor-name" | "position-anchor")) {
+            matched.push(Matched { rank: rank.important(d.important), specificity: layered(r.specificity, r.layer, d.important), proximity, order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree });
         }
-    }
+    });
     // `::slotted()` rules of the shadow tree this element is slotted into.
     if let Some(slot) = doc.assigned_slot(node) {
         let ix = scopes.for_scope(doc.containing_shadow_root(slot));
@@ -1380,6 +1377,53 @@ fn layered(s: Specificity, layer: u32, important: bool) -> Specificity {
         (l, true) => 0xFFFF - l.min(0xFFFE),
     };
     Specificity((rank << 16) | s.0.min(0xFFFF), s.1, s.2)
+}
+
+/// The `::part()` rules that match `node`: those of the host whose shadow
+/// tree holds it, and, as far as `exportparts` forwards its names, of the
+/// hosts around that one. `found` gets each rule with its scope's index, its
+/// number there, its proximity, whether `@scope` limits it, the rank of its
+/// normal declarations and the tree it comes from.
+fn for_each_part_rule<'a>(
+    doc: &Document, node: NodeId, cx: &MatchCtx<'a, '_, '_>,
+    mut found: impl FnMut(&'a RuleIndex, usize, &'a IndexedRule, u32, bool, Rank, DeclarationTree),
+) {
+    let Some(part) = doc.element(node).and_then(|e| e.attr("part")) else { return };
+    let mut names: Vec<&str> = part.split_ascii_whitespace().collect();
+    let mut root = doc.containing_shadow_root(node);
+    let mut depth = 0u8;
+    while let Some(host) = root.and_then(|r| doc.shadow_host(r)) {
+        if names.is_empty() {
+            break;
+        }
+        let outer = doc.containing_shadow_root(host);
+        // The host's tree, then (`:host::part()`) the host's own shadow tree.
+        for own_tree in [false, true] {
+            let ix = cx.scopes.for_scope(if own_tree { root } else { outer });
+            for &pi in &ix.part {
+                let r = &ix.rules[pi];
+                let Some((scoped, proximity)) = r.scoped_state(doc, host, cx.opts.state) else { continue };
+                let matches = scoped.as_ref().map_or_else(
+                    || matches_part(cx.matcher, &r.selector, doc, node, &names, host, own_tree),
+                    |state| matches_part(&rabbithole_css::selector::SelectorMatcher::new(doc, state), &r.selector, doc, node, &names, host, own_tree),
+                );
+                if matches && r.container_matches(doc, node, cx) {
+                    // (The further out the tree, the stronger its normal
+                    // declarations and the weaker its important ones.)
+                    let (rank, tree) = match (own_tree, depth) {
+                        (true, 0) => (Rank::AuthorNormal, DeclarationTree::Element),
+                        (true, _) => (Rank::PartNormal, DeclarationTree::Part(depth - 1)),
+                        (false, _) => (Rank::PartNormal, DeclarationTree::Part(depth)),
+                    };
+                    found(ix, pi, r, proximity, scoped.is_some(), rank, tree);
+                }
+            }
+        }
+        let Some(forwarded) = doc.attr(host, "exportparts") else { break };
+        names = rabbithole_css::selector::exported_parts(forwarded, &names);
+        root = outer;
+        depth = depth.saturating_add(1);
+    }
 }
 
 /// The pseudo-element of a form control whose style is kept in the
@@ -8024,6 +8068,17 @@ pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &Compu
             local.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: ci as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: None, tree: DeclarationTree::Element });
         }
     }
+    for_each_part_rule(doc, node, cx, |_, pi, r, proximity, _, rank, tree| {
+        if !accept(r.selector.pseudo_element) {
+            return;
+        }
+        for d in r.decls.iter() {
+            if !with_font && (d.name.eq_ignore_ascii_case("font-size") || d.name.eq_ignore_ascii_case("line-height")) {
+                continue;
+            }
+            local.push(Matched { rank: rank.important(d.important), specificity: layered(r.specificity, r.layer, d.important), proximity, order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: None, tree });
+        }
+    });
     // Generated user-agent declarations win over the other user-agent rules (but not author ones).
     for d in extra {
         local.push(Matched { rank: Rank::UaNormal, specificity: Specificity(u32::MAX, u32::MAX, u32::MAX), proximity: 0, order: 0, decl: d, base: None, pseudo: None, tree: DeclarationTree::Element });
