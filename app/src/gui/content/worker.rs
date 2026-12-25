@@ -312,6 +312,19 @@ struct CachedLayer {
     layer: Arc<PageLayer>,
 }
 
+/// A fixed layer that reads what is below it, with the pixels it read:
+/// reused while both its items and those pixels are the same.
+struct CachedBackdrop {
+    /// Raster size, scale and font generation.
+    key: (u32, u32, f32, (u64, u64)),
+    items: Vec<DisplayItem>,
+    /// Where the page was, and the layers under this one.
+    at: ((f32, f32), (f32, f32)),
+    under: Vec<Arc<PageLayer>>,
+    read: Vec<u32>,
+    layer: Arc<PageLayer>,
+}
+
 /// Paint statistics (tests, `RH_DEBUG_CONTENT`).
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct PaintStats {
@@ -323,6 +336,8 @@ pub(crate) struct PaintStats {
     pub nanos: u64,
     /// Fixed layers rastered from their items (not reused or moved).
     pub layer_rasters: u64,
+    /// Fixed layers with a backdrop effect rastered.
+    pub backdrop_rasters: u64,
     /// Paints whose frame equalled the one already sent, so none was sent.
     pub skipped: u64,
     /// Paints made while animation steps were throttled (the paint before it saw no change).
@@ -580,6 +595,7 @@ struct Worker {
     compositor: bool,
     anim_follow: Option<AnimFollow>,
     layer_cache: Vec<CachedLayer>,
+    backdrop_cache: Vec<CachedBackdrop>,
     fixed_trace: Option<&'static str>,
     paint_stats: PaintStats,
     /// Node outlined for the devtools Elements view.
@@ -717,6 +733,7 @@ impl Worker {
             compositor: fake_compositor(),
             anim_follow: None,
             layer_cache: Vec::new(),
+            backdrop_cache: Vec::new(),
             fixed_trace: None,
             paint_stats: PaintStats::default(),
             inspect: None,
@@ -1992,6 +2009,7 @@ impl Worker {
         if self.fast_images_active {
             self.cache = None;
             self.layer_cache.clear();
+            self.backdrop_cache.clear();
             self.tiles.reset();
             self.layer_tiles.reset();
         }
@@ -2022,6 +2040,7 @@ impl Worker {
         self.reset_scale_tracking();
         self.cache = None;
         self.layer_cache.clear();
+        self.backdrop_cache.clear();
         self.painted = None;
         self.dirty = true;
     }
@@ -2063,7 +2082,8 @@ impl Worker {
         let (cn, cb, cun, cub) = self.engine.loader.image_cache_stats();
         let (ff, fb, gn, gb) = self.engine.fonts.memory_report();
         let paint = self.cache.as_ref().map(|c| c.canvas.bytes()).unwrap_or(0);
-        let layers: usize = self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum();
+        let layers: usize = self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum::<usize>()
+            + self.backdrop_cache.iter().map(|c| c.layer.approx_bytes() + c.read.len() * 4).sum::<usize>();
         crate::gui::memlog::log_line(&format!("{label} tab={} caches {}", self.tab_id, self.engine.loader.cache_report()));
         if let Some(page) = self.page.as_mut().filter(|_| crate::gui::memlog::census_enabled()) {
             // On demand only (a report was asked for): walks the whole heap.
@@ -2110,6 +2130,7 @@ impl Worker {
         self.reset_scale_tracking();
         self.cache = None;
         self.layer_cache.clear();
+        self.backdrop_cache.clear();
         self.fixed_trace = None;
         self.inspect = None;
         self.sent_hover = ("default", None);
@@ -2666,6 +2687,7 @@ impl Worker {
             self.paint_stats.scale_cache_drops += 1;
             self.cache = None;
             self.layer_cache.clear();
+            self.backdrop_cache.clear();
             // Tiles drawn with the quicker scaling (pool or tab thread: the set goes with the raster jobs)
             // must not outlive it either: they are rastered exact again.
             self.tiles.reset();
@@ -3184,6 +3206,7 @@ impl Worker {
         let pp_layers_t = Instant::now();
         let mut layers = Vec::new();
         let mut cache = Vec::new();
+        let mut backdrops = std::mem::take(&mut self.backdrop_cache);
         if let Some(frames) = &tile_layers {
             // Tiled layers: bands over the canvas, or tiles in the frame.
             if !transport {
@@ -3206,17 +3229,45 @@ impl Worker {
                 let items = &page.display_list.items[range.clone()];
                 let kind = *kind;
                 if kind == LayerKind::FixedBackdrop {
-                    // Depends on the pixels below: painted every frame.
+                    // Depends on the pixels below: painted again when they change.
                     let t = Instant::now();
                     let bd_t = Instant::now();
-                    let below = match &below_tiles {
+                    let key = (w, self.view.height, s, fonts);
+                    let at = (origin, (sx, sy));
+                    let old = backdrops.iter().position(|c| c.key == key && DisplayList::same_fixed_items(&c.items, items)).map(|i| backdrops.swap_remove(i));
+                    // Nothing changed below it: neither the page's pixels nor its place nor the layers between.
+                    let untouched = no_pixel_damage && partial_paint && video_paint.is_none() && !video_update
+                        && old.as_ref().is_some_and(|c| c.at == at && c.under.len() == layers.len() && c.under.iter().zip(&layers).all(|(a, b)| Arc::ptr_eq(a, b)));
+                    let below = || match &below_tiles {
                         Some(tf) => viewport_below_tiles(tf, background, origin, (sx, sy), s, (w, self.view.height), &layers),
                         None => viewport_below(&cv, background, origin, (sx, sy), s, self.view.height, &layers),
                     };
-                    let layer = PageLayer::fixed_backdrop(items, w, self.view.height, s, &page.fonts, &below);
-                    debug_time("fixed backdrop layer", t);
+                    let (how, cached) = match old {
+                        Some(c) if untouched => {
+                            if verify_backdrops() {
+                                assert!(PageLayer::fixed_backdrop_reads(items, s, &below()) == c.read, "the page changed under a backdrop layer without damage");
+                            }
+                            ("fixed backdrop layer, untouched", c)
+                        }
+                        old => {
+                            let below = below();
+                            let read = PageLayer::fixed_backdrop_reads(items, s, &below);
+                            let (how, layer) = match old {
+                                Some(c) if c.read == read => ("fixed backdrop layer, same below", c.layer),
+                                old => {
+                                    self.paint_stats.backdrop_rasters += 1;
+                                    let before = old.as_ref().map(|c| &*c.layer);
+                                    (if before.is_some() { "fixed backdrop layer, effects only" } else { "fixed backdrop layer" },
+                                        Arc::new(PageLayer::fixed_backdrop(items, w, self.view.height, s, &page.fonts, &below, before)))
+                                }
+                            };
+                            (how, CachedBackdrop { key, items: items.to_vec(), at, under: layers.clone(), read, layer })
+                        }
+                    };
+                    debug_time(how, t);
                     pp.backdrop_us += bd_t.elapsed().as_micros() as u64;
-                    if !layer.is_empty() { layers.push(Arc::new(layer)); }
+                    if !cached.layer.is_empty() { layers.push(cached.layer.clone()); }
+                    self.backdrop_cache.push(cached);
                     continue;
                 }
                 if let LayerKind::StickyBackdrop(n) = kind {
@@ -3438,6 +3489,7 @@ impl Worker {
             // on what this process keeps between paints.
             if self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum::<usize>() > FLATTENED_CACHE_BYTES {
                 self.layer_cache.clear();
+                self.backdrop_cache.clear();
             }
             (Some(Pixels::from_canvas(&mut canvas)), true)
         } else {
@@ -5215,6 +5267,13 @@ fn viewport_below(cv: &Canvas, background: Color, origin: (f32, f32), scroll: (f
         layer.paint(&mut below, area, layer.position(area, at, at, scroll, s));
     }
     below
+}
+
+/// Tests and debug builds, and runs with `RH_VERIFY_BACKDROPS=1`: read what is under a backdrop
+/// layer also when nothing is said to have changed there, and compare.
+fn verify_backdrops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(any(test, debug_assertions)) || std::env::var("RH_VERIFY_BACKDROPS").is_ok_and(|v| v == "1"))
 }
 
 /// Whether a plan with backdrop layers may travel as tiles (`RH_NO_BACKDROP_TILES=1`: as a canvas).

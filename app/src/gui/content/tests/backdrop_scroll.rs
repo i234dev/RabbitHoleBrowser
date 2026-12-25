@@ -1,5 +1,6 @@
 //! A header that blurs what is under it (`backdrop-filter` on a fixed box) is a layer painted again
-//! at every scroll position, but the page's own pixels are not: the base canvas keeps its rows
+//! when its items or the pixels under it change (at every scroll position), but the page's own
+//! pixels are not: the base canvas keeps its rows
 //! (also when its height follows the speed of the scroll or the header's items change) and only
 //! what the scroll or the change exposes is painted. The settled frame is the same as a fresh paint.
 use super::tiled_base::{present, stats, DEV1, SWITCH};
@@ -137,4 +138,120 @@ fn a_page_and_a_bar_that_change_items_together_do_not_repaint_the_page() {
 #[test]
 fn a_page_and_a_bar_that_change_items_together_do_not_reraster_the_tiles() {
     page_and_bar_change_together(true, 32_007);
+}
+
+/// A blurred bar over a page whose script puts it in one of many states: `set(n)`.
+fn page_with_states(script: &str) -> String {
+    page("<b>menu</b> <span id=in>0</span> <canvas id=own width=40 height=20></canvas><span style='filter:opacity(.7)'><canvas id=nested width=40 height=20></canvas></span>", &format!(
+        "{script}\nvar B=document.body,far=B.appendChild(document.createElement('div')),box=B.appendChild(document.createElement('div'));\
+         far.style.cssText='position:absolute;top:300px;left:20px';\
+         box.style.cssText='position:absolute;width:30px;height:30px;background:#c33';\
+         var cv=B.appendChild(document.createElement('canvas'));cv.width=80;cv.height=40;cv.style.cssText='position:absolute;top:5px;left:300px';\
+         function fixed(z,c){{var e=B.appendChild(document.createElement('div'));e.style.cssText='display:none;position:fixed;top:30px;left:20px;width:90px;height:50px;z-index:'+z+';'+c;return e}}\
+         var low=fixed(2,'background:#36c'),high=fixed(4,'background:rgba(200,0,90,.5)'),two=fixed(5,'backdrop-filter:blur(6px) invert(1);border-radius:9px');"))
+}
+
+/// A page that repaints beside a blurred bar does not blur the bar again: neither its items nor the
+/// pixels under it changed.
+#[test]
+fn a_blurred_bar_is_not_blurred_again_when_nothing_under_it_changed() {
+    let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    for tiles in [true, false] {
+        rabbithole_engine::tiles::set_test_override(Some(tiles));
+        let tab = if tiles { 32_011 } else { 32_013 };
+        let html = page_with_states("function go(k){var t=setInterval(function(){far.textContent='tick '+(++k);if(k>=12)clearInterval(t)},80)}");
+        let (h, rx) = spawn_with(tab, &html);
+        let before = stats(tab);
+        h.send(ToContent::Eval("go(0)".into()));
+        let frame = settle(&h, &rx, tab).expect("frames while the page changes");
+        let after = stats(tab);
+        assert!(after.partial + after.full >= before.partial + before.full + 6, "the page changed several times");
+        assert_eq!(after.backdrop_rasters, before.backdrop_rasters, "tiles {tiles}: the bar was blurred again");
+        let (h2, rx2) = spawn_with(tab + 1000, &html);
+        h2.send(ToContent::Eval("go(11)".into()));
+        let want = settle(&h2, &rx2, tab + 1000).expect("fresh frame");
+        let bad = mismatches(&present(&frame, (0.0, 0.0), DEV1), &present(&want, (0.0, 0.0), DEV1));
+        assert_eq!(bad, 0, "tiles {tiles}: {bad} pixels differ from a fresh paint");
+    }
+    rabbithole_engine::tiles::set_test_override(None);
+}
+
+/// Every change that a blurred bar shows reaches it: boxes under it and across its edge, its own
+/// items, the page's background, and back to a state it had before.
+#[test]
+fn a_blurred_bar_shows_every_change_under_it() {
+    let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let states = [
+        "box.style.top='10px'", "box.style.left='200px'", "box.style.top='59px'", "box.style.top='60px'", "box.style.top='62px'", "box.style.top='61px'",
+        "box.style.top='10px';box.style.left='0px'", "document.getElementById('in').textContent='7'", "document.body.style.background='#123'",
+        "bar.style.backdropFilter='blur(9px)'", "bar.style.height='90px'", "bar.style.backdropFilter='none'", "bar.style.backdropFilter='blur(9px)'", "far.textContent='x'",
+        // A canvas under the bar drawn again, a fixed box between the page and the bar and one above it,
+        // and a second blurred bar over the first.
+        "cv.getContext('2d').fillStyle='#0a0';cv.getContext('2d').fillRect(0,0,80,40)", "cv.getContext('2d').clearRect(20,10,30,20)",
+        // Canvases of the bar itself, one of them in a filtered group.
+        "own.getContext('2d').fillRect(5,5,20,10)", "nested.getContext('2d').fillRect(5,5,20,10)", "nested.getContext('2d').clearRect(9,7,6,4)", "own.getContext('2d').clearRect(9,7,6,4)",
+        "low.style.display='block'", "low.style.left='140px'", "high.style.display='block'", "high.style.top='20px'",
+        "two.style.display='block'", "two.style.left='90px'", "box.style.left='120px'", "bar.style.background='rgba(0,80,0,.3)'",
+        "bar.style.opacity='.6'", "box.style.left='60px'", "bar.style.transform='translate(13px,7px)'", "box.style.left='90px'",
+        "bar.style.transform='scale(.8)'", "box.style.left='70px'", "bar.style.transform='rotate(3deg)'", "box.style.left='75px'", "bar.style.opacity='1';bar.style.transform='none'",
+        "scrollTo(0,37)", "scrollTo(0,1490)", "scrollTo(0,1491)", "scrollTo(0,0)",
+    ];
+    let mut wrong = Vec::new();
+    for tiles in [true, false] {
+        rabbithole_engine::tiles::set_test_override(Some(tiles));
+        let tab = if tiles { 32_021 } else { 32_023 };
+        let html = page_with_states("");
+        let (h, rx) = spawn_with(tab, &html);
+        let mut shown = Vec::new();
+        for n in 0..states.len() {
+            h.send(ToContent::Eval(states[n].into()));
+            if let Some(f) = settle(&h, &rx, tab) { shown = present(&f, f.scroll, DEV1); }
+            let (h2, rx2) = spawn_with(tab + 1000 + n as u64 * 2, &html);
+            h2.send(ToContent::Eval(states[..=n].join(";")));
+            let want = settle(&h2, &rx2, tab + 1000 + n as u64 * 2).expect("fresh frame");
+            let bad = mismatches(&shown, &present(&want, want.scroll, DEV1));
+            if bad != 0 { wrong.push(format!("tiles {tiles}, after {}: {bad} pixels", states[n])); }
+        }
+    }
+    rabbithole_engine::tiles::set_test_override(None);
+    assert!(wrong.is_empty(), "differ from a fresh paint:\n{}", wrong.join("\n"));
+}
+
+/// A moving picture under a blurred bar keeps moving in it, and so does one of the bar's own items, also
+/// inside a filtered or a 3D group: the frames show each of its two pictures, the same way every time.
+#[test]
+fn a_blurred_bar_follows_a_moving_picture_under_it() {
+    let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let img = |style: &str| format!("<img src='{}' style='{style}'>", super::anim_rects::GIF);
+    let places = [
+        ("under the bar", String::new(), img("position:absolute;top:10px;left:50px")),
+        ("in the bar", img(""), String::new()),
+        ("in a filtered group of the bar", format!("<div style='filter:opacity(.7)'>{}</div>", img("")), String::new()),
+        ("in a 3D group of the bar", format!("<div style='width:60px;perspective:300px'><div style='transform:rotateY(30deg)'>{}</div></div>", img("")), String::new()),
+    ];
+    for (n, (place, bar, under), tiles) in places.iter().enumerate().flat_map(|(n, p)| [(n, p, true), (n, p, false)]) {
+        rabbithole_engine::tiles::set_test_override(Some(tiles));
+        let tab = 32_031 + n as u64 * 4 + if tiles { 0 } else { 2 };
+        let html = page(bar, "").replace("<script>", &format!("{under}<script>"));
+        // (The page is never idle.)
+        let (sink, rx) = sink();
+        let h = spawn(tab, &sink);
+        load(&h, &html);
+        wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+        let warm = Instant::now() + Duration::from_millis(1000);
+        while wait_for(&rx, tab, warm.saturating_duration_since(Instant::now()), is_frame).is_some() {}
+        let mut seen: Vec<(Vec<u32>, usize)> = Vec::new();
+        let end = Instant::now() + Duration::from_millis(1500);
+        while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, end.saturating_duration_since(Instant::now()), is_frame) {
+            let px = present(&f, (0.0, 0.0), DEV1);
+            match seen.iter_mut().find(|s| s.0 == px) {
+                Some(s) => s.1 += 1,
+                None => seen.push((px, 1)),
+            }
+        }
+        drop(h);
+        let times: Vec<usize> = seen.iter().map(|s| s.1).collect();
+        assert!(times.len() == 2 && times.iter().all(|n| *n >= 2), "{place}, tiles {tiles}: pictures shown and how often: {times:?}");
+    }
+    rabbithole_engine::tiles::set_test_override(None);
 }
