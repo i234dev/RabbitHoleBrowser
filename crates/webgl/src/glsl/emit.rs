@@ -36,6 +36,11 @@ const PLAIN_TRIPS: u64 = 4096;
 /// written out in place, as a driver does. Large real shaders are some tens of
 /// thousands.
 const MAX_EXPANDED: u64 = 300_000;
+/// Most function calls among them. A phone driver's memory grows with their
+/// square: 95 MB for 4,095, 1.2 GB for 16,383, and four times as many took all
+/// of the phone's memory and restarted it. The largest real shader seen makes
+/// 864.
+const MAX_CALLS: u64 = 4096;
 /// Arrays longer than this are zeroed by a loop, not a constructor.
 const LOOP_ZERO: u32 = 16;
 
@@ -429,24 +434,27 @@ impl<'a, 'n> Stage<'a, 'n> {
     /// Count each call site, even when two sites have the same callee. Global
     /// initializers run in the prologue of main and need the same check.
     fn check_expansion(&self, order: &[FnId]) -> R {
-        let size = |body: &[Stmt], costs: &[u64]| {
-            let mut total = 0u64;
+        // (statements and expressions, calls)
+        let size = |body: &[Stmt], costs: &[(u64, u64)]| {
+            let (mut total, mut calls) = (0u64, 0u64);
             for s in body {
                 walk(Node::S(s), |n, _| {
                     total = total.saturating_add(1);
                     if let Node::E(Expr { kind: ExprKind::Call(g, _), .. }) = n {
-                        total = total.saturating_add(costs[*g]);
+                        total = total.saturating_add(costs[*g].0);
+                        calls = calls.saturating_add(costs[*g].1).saturating_add(1);
                     }
                 });
             }
-            total
+            (total, calls)
         };
-        let mut costs = vec![0; self.m.funcs.len()];
+        let mut costs = vec![(0, 0); self.m.funcs.len()];
         for &f in order.iter().rev() {
             let body = self.m.funcs[f].body.as_deref().ok_or("missing function body")?;
             costs[f] = size(body, &costs);
         }
-        if costs[self.m.main].saturating_add(size(&self.m.globals, &costs)) > MAX_EXPANDED {
+        let (main, globals) = (costs[self.m.main], size(&self.m.globals, &costs));
+        if main.0.saturating_add(globals.0) > MAX_EXPANDED || main.1.saturating_add(globals.1) > MAX_CALLS {
             return Err("the shader's function calls expand to too much code".into());
         }
         Ok(())
@@ -1047,38 +1055,15 @@ impl<'a, 'n> Stage<'a, 'n> {
         }
         let name = self.names.fresh("h");
         if width == 1 {
-            // Up to 2^19 radians the first two parts of 2 pi (201/32 and
-            // 127/65536) times the integral turn count are exact in float.
-            // Beyond that use the 64 bits of 1/(2 pi) at this exponent. The
-            // table is 2/pi in base 2^32, with a leading zero word. For a
-            // significand m and biased exponent E the turn count is
-            // m * (2/pi) * 2^(E-152). We only need its low 32 fractional
-            // bits. Form the high half of m * lo with 16-bit products.
+            // 2 pi in three parts. The first two (201/32 and 127/65536) times
+            // the turn count are exact in float up to 2^19 radians, where the
+            // argument itself moves in steps of 1/32. Past that the result
+            // loses precision with the argument: a full reduction there made one
+            // phone driver take half as long again to compile.
             self.helpers.push_str(&format!(r#"highp float {name}(highp float x) {{
-    highp float a = abs(x);
-    if (!(a >= 1024.0) || isinf(x)) {{ return x; }}
-    if (a <= 524288.0) {{
-        highp float k = floor(x * 0.15915494309189535 + 0.5);
-        return ((x - k * 6.28125) - k * 0.0019378662109375) + k * 0.00000255903135127;
-    }}
-    const highp uint digits[7] = uint[7](0u, 0xa2f9836eu, 0x4e441529u, 0xfc2757d1u, 0xf534ddc0u, 0xdb629599u, 0x3c439041u);
-    highp uint bits = floatBitsToUint(a);
-    highp uint m = (bits & 8388607u) | 8388608u;
-    highp uint n = (bits >> 23u) - 120u;
-    highp int j = int(n >> 5u);
-    highp uint r = n & 31u;
-    highp uint hi = digits[j];
-    highp uint lo = digits[j + 1];
-    if (r != 0u) {{
-        hi = (hi << r) | (lo >> (32u - r));
-        lo = (lo << r) | (digits[j + 2] >> (32u - r));
-    }}
-    highp uint ml = m & 65535u;
-    highp uint mh = m >> 16u;
-    highp uint t = ((ml * (lo & 65535u)) >> 16u) + mh * (lo & 65535u);
-    highp uint carry = mh * (lo >> 16u) + (t >> 16u) + (((t & 65535u) + ml * (lo >> 16u)) >> 16u);
-    highp float angle = float(int(m * hi + carry)) * 1.4629180792671596e-9;
-    return x < 0.0 ? -angle : angle;
+    if (abs(x) < 1024.0) {{ return x; }}
+    highp float k = floor(x * 0.15915494309189535 + 0.5);
+    return ((x - k * 6.28125) - k * 0.0019378662109375) + k * 0.00000255903135127;
 }}
 "#));
         } else {
@@ -1206,8 +1191,9 @@ impl<'a, 'n> Stage<'a, 'n> {
         name
     }
 
-    /// Keep a separate derivative site for each implicit lookup. The sampler
-    /// is opaque but its other arguments are values and evaluated once.
+    /// The sampler is opaque but its other arguments are values and evaluated
+    /// once. A lookup with an implicit level gets a function of its own: our
+    /// interpreter takes derivatives by the place of the lookup in the text.
     fn texture(&mut self, t: Tex, args: &[Expr], out: &mut String) -> R {
         let [sampler, coord, ..] = args else { return Err("missing texture arguments".into()) };
         let offset = t.offset_argument();
@@ -1267,6 +1253,20 @@ impl<'a, 'n> Stage<'a, 'n> {
             params.push_str(", highp float bias");
         }
 
+        // The driver chooses the level where the page leaves it to GL, and
+        // filters with anisotropy where asked: the sampler object holds the
+        // clamps, and a missing texture is a black one with a single level.
+        if !self.c.vertex && !t.lod && !t.grad {
+            let proj = if t.proj { "Proj" } else { "" };
+            let (suffix, offset) = if t.offset { ("Offset", format!(", {offset}")) } else { ("", String::new()) };
+            let bias = if t.bias { ", bias" } else { "" };
+            self.helpers.push_str(&format!("{precision}{ret} {name}({params}) {{\nreturn texture{proj}{suffix}(s, p{offset}{bias});\n}}\n"));
+            if self.helpers.len() > MAX_TEXT {
+                return Err(too_long());
+            }
+            return Ok(name);
+        }
+
         let black = if shadow { "0.0".to_string() } else { format!("{ret}(0, 0, 0, 1)") };
         let mut body = format!("if (state.x < 0.0) {{ return {black}; }}\n");
         let coord = if t.proj {
@@ -1282,17 +1282,14 @@ impl<'a, 'n> Stage<'a, 'n> {
         // of a cube do not enter the software rasteriser's footprint.
         let level = if t.lod {
             "requested"
-        } else if !t.grad && self.c.vertex {
+        } else if !t.grad {
             "0.0"
         } else {
             let (n, fields) = if dim == SamplerDim::D3 { (3, "xyz") } else { (2, "xy") };
-            if !t.grad {
-                body.push_str(&format!("highp vec{n} dx = dFdx({coord}.{fields});\nhighp vec{n} dy = dFdy({coord}.{fields});\n"));
-            }
             body.push_str(&format!("highp vec{n} extent = vec{n}(textureSize(s, 0).{fields});\n"));
             body.push_str(&format!("highp float rho = max(length(dx.{fields} * extent), length(dy.{fields} * extent));\n"));
             body.push_str("highp float level = rho > 0.0 && !isinf(rho) ? log2(rho) : 0.0;\n");
-            if t.bias { "level + bias" } else { "level" }
+            "level"
         };
         body.push_str(&format!("highp float l = {select}({level}, state);\n"));
         let suffix = if t.offset { "Offset" } else { "" };

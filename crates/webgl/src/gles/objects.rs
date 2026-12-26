@@ -13,6 +13,7 @@ use crate::program::{Executable, Memory, UniformSlot};
 use crate::texture::Params;
 use crate::{gl, Context};
 
+const TEXTURE_MAX_ANISOTROPY: u32 = 0x84FE;
 const DEPTH_STENCIL_RENDERBUFFER: u32 = gl::DEPTH24_STENCIL8;
 const COLOR: u32 = 0x1800;
 /// Cached framebuffer objects; the oldest goes first.
@@ -102,8 +103,8 @@ pub(crate) fn uniform_cells<'a>(slot: &UniformSlot, memory: &'a Memory) -> Optio
 }
 
 /// Sampling parameters as words, to tell whether a sampler object needs setting.
-pub(crate) fn params_key(p: &Params) -> [u32; 7] {
-    [p.min, p.mag, p.wrap_s, p.wrap_t, p.wrap_r, p.compare_mode, p.compare_func]
+pub(crate) fn params_key(p: &Params) -> [u32; 10] {
+    [p.min, p.mag, p.wrap_s, p.wrap_t, p.wrap_r, p.min_lod.to_bits(), p.max_lod.to_bits(), p.compare_mode, p.compare_func, p.anisotropy.to_bits()]
 }
 
 pub(crate) struct Tex {
@@ -173,7 +174,9 @@ pub(crate) struct Objects {
     // change the executable's Arc but keep the same program and locations.
     programs: HashMap<u32, Program>,
     dummies: HashMap<(usize, Class), glow::Texture>,
-    samplers: Vec<Option<(glow::Sampler, [u32; 7])>>,
+    samplers: Vec<Option<(glow::Sampler, [u32; 10])>>,
+    /// Largest anisotropy the device filters with; 1 without the extension.
+    pub anisotropy: f32,
 }
 
 pub(crate) unsafe fn compile(g: &glow::Context, kind: u32, source: &str) -> Result<glow::Shader, String> {
@@ -504,9 +507,13 @@ impl Objects {
             ] {
                 g.sampler_parameter_i32(sampler, name, value as i32);
             }
-            // The shader has already clamped the level. Keep GL's wide
-            // default LOD range and isotropic filter: Context::sample uses
-            // the longer of the two gradients even with anisotropy enabled.
+            // For the lookups whose level the driver chooses; the shader has
+            // clamped the others already.
+            g.sampler_parameter_f32(sampler, gl::TEXTURE_MIN_LOD, p.min_lod);
+            g.sampler_parameter_f32(sampler, gl::TEXTURE_MAX_LOD, p.max_lod);
+            if self.anisotropy > 1.0 {
+                g.sampler_parameter_f32(sampler, TEXTURE_MAX_ANISOTROPY, p.anisotropy.clamp(1.0, self.anisotropy));
+            }
             self.samplers[i] = Some((sampler, key));
         }
         g.bind_sampler(unit, Some(sampler));
@@ -577,11 +584,11 @@ mod tests {
     }
 
     #[test]
-    fn native_sampling_leaves_level_selection_to_the_shader() {
+    fn a_sampler_follows_its_level_clamps_and_anisotropy() {
         let p = Params::default();
-        let other = Params { min_lod: 2.0, max_lod: 3.0, anisotropy: 8.0, ..p };
-        assert_eq!(params_key(&p), params_key(&other));
-        assert_ne!(params_key(&p), params_key(&Params { min: gl::NEAREST, ..p }));
+        for other in [Params { min_lod: 2.0, ..p }, Params { max_lod: 3.0, ..p }, Params { anisotropy: 8.0, ..p }, Params { min: gl::NEAREST, ..p }] {
+            assert_ne!(params_key(&p), params_key(&other));
+        }
     }
 
     #[test]

@@ -247,7 +247,7 @@ fn large_angles(cx: &mut Context) -> Result<(), String> {
     let p = program(cx, FLAT_VS, "precision highp float; uniform vec4 color;
         void main(){ vec2 a = sin(color.xy); gl_FragColor = vec4(0.5 + 0.5 * vec3(a, cos(color.z)), 1.0); }")?;
     array(cx, p, "p", 2, &QUAD)?;
-    color(cx, p, [366_437.0, -366_437.0, 1_000_000_000.0, 0.0])?;
+    color(cx, p, [366_437.0, -366_437.0, 524_288.0, 0.0])?;
     ok("draw", cx.draw_arrays(gl::TRIANGLES, 0, 6))
 }
 
@@ -299,9 +299,7 @@ fn implicit_mipmaps(cx: &mut Context) -> Result<(), String> {
                      textureProj(s, vec3(uv, 2.0)).x, 1.0);
         }")?;
     array(cx, p, "p", 2, &QUAD)?;
-    let s = level_colors(cx)?;
-    cx.enable_extension("EXT_texture_filter_anisotropic");
-    ok("anisotropy", cx.sampler_parameter(s, 0x84FE, 4.0, 4))?;
+    level_colors(cx)?;
     ok("draw", cx.draw_arrays(gl::TRIANGLES, 0, 6))?;
     let pixel = ok("implicit levels", cx.read_pixels(32, 32, 1, 1))?;
     if pixel != [160, 240, 80, 255] {
