@@ -1627,3 +1627,15 @@ fn column_fill_auto_without_a_height_fills_one_column() {
     let b = fx.rect(&tree, "b");
     assert!(close(b.x, 0.0) && close(b.y, 50.0), "{b:?}");
 }
+
+#[test]
+fn margins_and_gaps_between_flex_and_grid_lines_end_with_the_column() {
+    for (display, item) in [("flex;flex-wrap:wrap", "width:100px"), ("grid", ""), ("flex;flex-direction:column", "")] {
+        let item = format!("height:90px; margin-bottom:10px; break-inside:avoid; {item}");
+        let fx = Fx::new(&format!(r#"<div style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
+            <div style="display:{display}; row-gap:6px"><div style="{item}"></div><div id=b style="{item}"></div></div></div>"#));
+        let tree = fx.layout();
+        let b = fx.rect(&tree, "b");
+        assert!(close(b.x, 100.0) && close(b.y, 0.0), "{display}: {b:?}\n{}", tree.dump());
+    }
+}

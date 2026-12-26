@@ -246,16 +246,37 @@ pub(crate) fn record_grid_rows(grid: &mut LayoutBox, rows: &[(f32, f32)], mut it
             let reserve = (item.style.height.is_auto()).then(|| (item.content_rect.bottom() - used).max(0.0));
             order.push(FlexMember::new(i, n == 0, reserve));
         }
-        if !lines.is_empty() && row_gap > 0.0 {
+        if !lines.is_empty() {
             gaps.push(FlexGap { item: line[0].0, end: top, size: row_gap });
         }
         lines.push(FlexRow::new((top, height), grid, &order[start..]));
     }
+    trim_margin_tails(grid, &mut gaps);
     let mut edges = FlexBreaks::default();
     if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
         edges = FlexBreaks { before: first.edges.before, after: last.edges.after };
     }
     edges.store(grid, gaps, order, lines);
+}
+
+/// The margin that ends a line of items goes with the gap after it: both
+/// are dropped when a column ends there (CSS Fragmentation 3 §5.2). Gaps
+/// that are left with no size are removed.
+pub(crate) fn trim_margin_tails(b: &LayoutBox, gaps: &mut Vec<FlexGap>) {
+    for gap in gaps.iter_mut() {
+        let top = b.content_rect.y + gap.end - gap.size;
+        // The lowest border box before the gap, and its margin.
+        let above = b.children.iter()
+            .filter(|c| c.flow == Flow::InFlow && !c.clamped && c.rect.y < top - EPS)
+            .map(|c| (c.rect.bottom(), c.margin.bottom))
+            .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        if let Some((bottom, margin)) = above {
+            if bottom < top - EPS && bottom + margin >= top - EPS {
+                gap.size += top - bottom;
+            }
+        }
+    }
+    gaps.retain(|g| g.size > EPS);
 }
 
 /// Rows of a nested multi-column container or horizontal grid lanes.
@@ -942,9 +963,20 @@ impl Collector {
                     let forced = before == BreakBetween::Force;
                     let avoid_before = before == BreakBetween::Avoid;
                     let here = self.evs.len() as u32;
-                    if b.formatting == Formatting::Block {
+                    // (Margins of stacked flex and grid items do not
+                    // collapse: they add up, with the gap between them.)
+                    if current.is_none() && matches!(b.formatting, Formatting::Block | Formatting::Flex | Formatting::Grid) {
                         let gap = above.map_or(0.0, |(bottom, _)| c.rect.y - bottom);
-                        if gap > EPS && above.is_some_and(|(_, margin)| gap <= margin.max(c.margin.top) + EPS) {
+                        if gap > EPS && above.is_some_and(|(_, margin)| {
+                            if b.formatting == Formatting::Block {
+                                gap <= margin.max(c.margin.top) + EPS
+                            } else {
+                                // (The start margin of a flex or grid item
+                                // is kept after a break.)
+                                margin > EPS && c.margin.top <= EPS
+                                    && gap <= margin + b.flex_gap_before(i).map_or(0.0, |(top, bottom)| bottom - top) + EPS
+                            }
+                        }) {
                             self.margins.push(here as usize);
                         }
                         above = Some((c.rect.bottom(), c.margin.bottom));
