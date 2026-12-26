@@ -76,6 +76,7 @@ mod webcrypto;
 pub use webcrypto::{integrity_has_hash, integrity_matches};
 pub use csp::digest_base64;
 mod webgl;
+pub mod webgl_gpu;
 mod webgl_trace;
 pub use webgl_trace::set_webgl_trace_dir;
 mod natives;
