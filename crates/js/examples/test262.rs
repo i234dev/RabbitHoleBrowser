@@ -7,7 +7,8 @@
 //!   --timeout SECS         per-mode CPU budget inside the engine (default 10)
 //!   --wall SECS            per-test wall-clock limit; the worker is killed past it (default 120)
 //!   --out DIR              write summary.txt, results.txt, failures.txt there (default target dir)
-//!   --compare FILE         list regressions against a baseline; exit 1 if any
+//!   --compare FILE         list regressions against a baseline; exit 1 if any, or
+//!                          if a run of the whole suite has not as many tests
 //!   --write-baseline FILE  write a baseline (commit, per-directory counts, failing paths)
 //!   --single PATH          run one test in-process and print the outcome
 //! ```
@@ -69,6 +70,7 @@ fn main() {
         println!("{} {} {}", o.status.as_str(), o.path, o.message);
         return;
     }
+    let whole = subs.is_empty();
     let tests = discover(&suite, &subs);
     let commit = suite_commit(&suite);
     eprintln!("test262 {} ({}): {} files, {} workers", suite.display(), commit, tests.len(), threads);
@@ -123,7 +125,14 @@ fn main() {
         for r in &regressions {
             println!("REGRESSION {} {} {}", r.status.as_str(), r.path, r.message);
         }
-        if !regressions.is_empty() {
+        let counts = if whole { count_differences(&results, &base) } else { Vec::new() };
+        if !whole {
+            println!("(part of the suite: the number of tests is not compared)");
+        }
+        for d in &counts {
+            println!("ANOTHER NUMBER OF TESTS {d}");
+        }
+        if !regressions.is_empty() || !counts.is_empty() {
             std::process::exit(1);
         }
     }
