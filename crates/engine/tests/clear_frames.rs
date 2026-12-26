@@ -53,6 +53,8 @@ fn the_page_shows_where_a_frame_paints_nothing() {
         (framed("<style>html{background:#0f0}</style>"), ["#00ff00", "#00ff00"]),
         (framed("<body style='background:linear-gradient(#0f0,#0f0)'>"), ["#00ff00", "#00ff00"]),
         // Another color scheme than the element's.
+        (framed("<style>:root{color-scheme:dark}</style><body style='margin:0'><div style='width:40px;height:40px;background:#00f'></div>"), ["#0000ff", "#121212"]),
+        (format!("<style>iframe{{color-scheme:dark}}</style>{}", framed("<style>:root{color-scheme:dark}</style><body style='margin:0'><div style='width:40px;height:40px;background:#00f'></div>")), ["#0000ff", "#ffee00"]),
         (format!("<style>iframe{{color-scheme:dark}}</style>{}", framed(BLUE_BOX)), ["#0000ff", "#ffffff"]),
     ] {
         let (engine, mut page) = load(&body);

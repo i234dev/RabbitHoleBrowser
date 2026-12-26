@@ -21,10 +21,12 @@ use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypr
 use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
 use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
 
-use super::frame::{Frame, Pixels, VideoLayer};
+use super::frame::{Backdrop, Frame, Pixels, VideoLayer};
 use super::tiled;
 use super::tiled_layers;
 use rabbithole_engine::layout::paint::{paint_items, paint_items_region, LayerMotion, PageLayer};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+use rabbithole_engine::{UnderCanvas, UnderItems, UnderRun};
 use super::{now_ms, ContentConfig, ContentSettings, DomRow, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, TouchPhase as ToContentTouch, ViewSize};
 use crate::gui::chrome::{ACCENT, FIND_CURRENT, FIND_MATCH, SELECTION, TEXT};
 use crate::gui::input::TextBuffer;
@@ -251,6 +253,8 @@ struct PaintCache {
     /// that gained or lost items (a fixed bar's contents changing) leaves the base pixels valid.
     fixed_split: Option<(usize, Vec<LayerKind>)>,
     fixed_scroll: Option<(f32, f32)>,
+    /// Painted for a document whose every item is in the layers.
+    clear: bool,
     canvas: CacheCanvas,
     origin: (f32, f32),
     scale: f32,
@@ -444,6 +448,9 @@ struct LastSent {
     remote_revision: u64,
     /// The owner's mattes: a different matte is a different frame even when every pixel is equal.
     mattes: Arc<Vec<rabbithole_engine::RemoteMatte>>,
+    backdrop: Backdrop,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    unders: Arc<Vec<rabbithole_engine::RemoteUnder>>,
     containers: Arc<Vec<super::frame::ScrollContainer>>,
     /// The tiles of the frame: the store's generation counter, the window's
     /// device origin and size.
@@ -2918,6 +2925,25 @@ impl Worker {
         // (`RH_NO_PAGE_LAYERS` paints a single canvas, for comparisons.)
         let layered = (!page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none()) || !page.display_list.animated.is_empty())
             && !no_page_layers();
+        // An embedded document without an opaque background sends every pixel
+        // in premultiplied layers, over a canvas that holds nothing of it: the
+        // browser can then put it over what its owner painted there. It
+        // depends on the document alone. One whose effects read the pixels
+        // below them (backdrop-filter, blend modes) is sent opaque, painted as
+        // always: in layers of their own they would read only the document's
+        // pixels, not the white the frame is seen on today.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let embedded = self.config.embedding.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+        let embedded = false;
+        let clear = embedded && page.background.a < 255 && !reads_below(&page.display_list.items);
+        if self.cache.as_ref().is_some_and(|c| c.clear != clear) {
+            self.cache = None;
+            self.layer_cache.clear();
+            self.backdrop_cache.clear();
+            self.tiles.reset();
+            self.layer_tiles.reset();
+        }
         let plan_t = scrollstats::start();
         // Layers that are tiles cost no raster per run and frame: such a page may be cut finer.
         let plan_limit = if self.tiled_layers_on && self.tiled_base { tiled_layers::MAX_PIECES } else { LayerPlan::MAX_LAYERS };
@@ -2954,7 +2980,7 @@ impl Worker {
             }
             Ok(plan)
         });
-        let independent = plan.as_ref().is_ok_and(|p| layers_are_scroll_free(&page.display_list, p));
+        let mut independent = plan.as_ref().is_ok_and(|p| layers_are_scroll_free(&page.display_list, p));
         // A marker baked into a moving clip cannot move independently of
         // that clip. Use one raster in that case, so the browser can apply
         // the painted scroll offset to all its children's anchors.
@@ -2985,12 +3011,22 @@ impl Worker {
         // that has a backdrop layer cannot have tiles for them, so they join the base tiles instead.
         #[cfg(target_os = "android")]
         let plan = plan.map(|p| if self.tiled_layers_on && self.tiled_base && crate::lab::isolated() { fold_leading_scroll_layers(p) } else { p });
+        let has_page_fixed = !page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none());
+        // Nothing stays in the base of a clear document, with or without a plan.
+        let plan = if clear {
+            let plan = layers_only(plan, page.display_list.items.len(), plan_limit);
+            // (The whole list in one scrolling layer: a fixed box in it may be
+            // inside a group, where the runs are not looked for.)
+            independent = layers_are_scroll_free(&page.display_list, &plan) && !(has_page_fixed && plan.layers.iter().all(|l| l.0 == LayerKind::Scroll));
+            Some(plan)
+        } else {
+            plan
+        };
         let plan_is_some = plan.is_some();
         // Can pixels of the previous frame be shifted and reused when the
         // page scrolls? Not with fixed backgrounds (the list is rebuilt per
         // scroll position) or fixed / sticky content outside its own layer
         // (it would be painted for one scroll position inside the canvas).
-        let has_page_fixed = !page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none());
         let reusable = scroll_free && match &plan {
             Some(_) => independent,
             None => !has_page_fixed,
@@ -3013,7 +3049,10 @@ impl Worker {
         let base_end = fixed_split.unwrap_or(page.display_list.items.len());
         let fixed_origin = (sx - origin.0, sy - origin.1);
         let raster_view = Rect::new(0.0, 0.0, w as f32, h as f32);
-        let background = page.background;
+        // As it shows; the list paints a translucent one itself. What the base
+        // of a clear document is filled with over white: nothing.
+        let background = if clear { Color::TRANSPARENT } else { over_white(page.background) };
+        let list_paints_it = page.background.a < 255;
         // Without reusable pixels the damage is relative to the viewport.
         let fixed_scroll = (fixed && !reusable).then_some(self.scroll);
         // Damage is relative to the viewport when fixed items are present.
@@ -3095,7 +3134,7 @@ impl Worker {
         // Android merges the rows of content above sticky boxes into the base's pixels, which
         // tiles do not hold: a page with such layers as bands is sent as a canvas (layers that
         // are tiles travel in the frame and need no merge).
-        let merges_into_base = cfg!(target_os = "android") && tile_layers.is_none() && plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| matches!(l.0, LayerKind::Scroll | LayerKind::Animated(_))));
+        let merges_into_base = cfg!(target_os = "android") && !clear && tile_layers.is_none() && plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| matches!(l.0, LayerKind::Scroll | LayerKind::Animated(_))));
         // (A backdrop layer reads only the rows under it: those are composed from the tiles below,
         // and the layer travels beside them.)
         let transport = tiled_ok && self.tile_transport && (backdrop_tiles() || !backdrop) && (plan.is_some() || overlays_idle) && !merges_into_base;
@@ -3158,6 +3197,7 @@ impl Worker {
                 origin: dev_origin,
                 size: (w, h),
                 background,
+                list_paints_it,
                 damage: if reuse.is_some() { damage } else { None },
                 focus_row: ((sy + vp.height / 2.0) * s) as i32,
                 view_rows: ((sy * s).floor() as i32, ((sy + vp.height) * s).ceil() as i32),
@@ -3274,7 +3314,7 @@ impl Worker {
                         for r in &regions {
                             cv.push_clip(*r);
                             cv.fill_rect(*r, Color::WHITE);
-                            if background.a > 0 {
+                            if !list_paints_it {
                                 cv.fill_rect(*r, background);
                             }
                             cv.pop_clip();
@@ -3321,7 +3361,7 @@ impl Worker {
             None => {
                 let mut cv = spare.unwrap_or_else(|| Canvas::new(w, h));
                 cv.clear(Color::WHITE);
-                if background.a > 0 {
+                if !list_paints_it {
                     cv.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background);
                 }
                 // Fixed content (interleaved in stacking order) is painted
@@ -3380,12 +3420,22 @@ impl Worker {
         let mut layers = Vec::new();
         let mut cache = Vec::new();
         let mut backdrops = std::mem::take(&mut self.backdrop_cache);
+        // Which items went into which layer of the frame (counted from the base), for
+        // what lies under its remote frames.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let unders_due = self.remote.has_children();
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let mut under_runs = if unders_due { vec![UnderRun { items: UnderItems::Range(0..base_end), layer: 0, motion: LayerMotion::Scroll }] } else { Vec::new() };
         if let Some(frames) = &tile_layers {
             // Tiled layers: bands over the canvas, or tiles in the frame.
             if !transport {
                 for f in frames.iter() {
                     if let Some(l) = self.layer_tiles.page_layer(f) {
                         layers.push(l);
+                        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                        if let (true, Some(p)) = (unders_due, &plan) {
+                            under_runs.extend(self.layer_tiles.under_items(f, &p.layers).map(|items| UnderRun { items, layer: layers.len() as u16, motion: f.motion }));
+                        }
                     }
                 }
             }
@@ -3565,7 +3615,11 @@ impl Worker {
                 if let Some(t) = trace_t {
                     trace_layer(kind, how, items.len(), t.elapsed(), rabbithole_engine::layout::paint::take_item_profile());
                 }
-                if !layer.is_empty() { layers.push(layer.clone()); }
+                if !layer.is_empty() {
+                    layers.push(layer.clone());
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                    if unders_due { under_runs.push(UnderRun { items: UnderItems::Range(range.clone()), layer: layers.len() as u16, motion }); }
+                }
                 cache.push(CachedLayer { kind, motion, key, items: items.to_vec(), layer });
             }
         }
@@ -3621,7 +3675,7 @@ impl Worker {
         #[cfg(target_os = "android")]
         let mut merged = false;
         #[cfg(target_os = "android")]
-        let frame_pixels = if share_base && !defer_copy && plan.is_some() && frame_pixels.is_none() && scroll_rows_can_merge(&layers, nested_sticky) {
+        let frame_pixels = if !clear && share_base && !defer_copy && plan.is_some() && frame_pixels.is_none() && scroll_rows_can_merge(&layers, nested_sticky) {
             // Merging paints into the frame's pixels: they need their own copy.
             // (Not when every scrolling layer lies above a layer that can draw
             // anywhere, such as a fixed header: nothing would be merged.)
@@ -3632,7 +3686,7 @@ impl Worker {
         };
         #[cfg(target_os = "android")]
         let frame_pixels = match frame_pixels {
-            Some(Pixels { width, height, data: super::frame::PixelData::Owned(data) }) if layers.iter().any(|l| l.motion == LayerMotion::Scroll) => {
+            Some(Pixels { width, height, data: super::frame::PixelData::Owned(data) }) if !clear && layers.iter().any(|l| l.motion == LayerMotion::Scroll) => {
                 merged = true;
                 pure_frame = false;
                 let t = scrollstats::start();
@@ -3692,6 +3746,22 @@ impl Worker {
         // only a flattened frame (or one without layers) is held.
         #[cfg(target_os = "android")]
         let hold_scroll = crate::lab::isolated() && has_page_fixed && (no_layers || flattened) && scroll_dependent;
+        // The bands of a clear document travel inside the frame message, which
+        // is bounded: past the bound, they are flattened and sent opaque.
+        let oversized = clear && exported.is_none() && layers.iter().map(|l| l.approx_bytes()).sum::<usize>() > CLEAR_LAYER_BYTES;
+        let (frame_pixels, scroll_dependent) = if oversized {
+            pure_frame = false;
+            let mut canvas = canvas_below(&cv, fixed_origin, s, (sx, sy), &layers);
+            let moving = layers.iter().any(|l| l.motion != LayerMotion::Scroll);
+            layers.clear();
+            (Some(Pixels::from_canvas(&mut canvas)), scroll_dependent || moving)
+        } else {
+            (frame_pixels, scroll_dependent)
+        };
+        #[cfg(target_os = "android")]
+        let whole = !flattened && !oversized;
+        #[cfg(not(target_os = "android"))]
+        let whole = !oversized;
         let mut cache_canvas = std::mem::replace(&mut cv, Canvas::new(1, 1));
         // The frame and the cache hold one buffer; the next paint takes it back
         // once the frame is gone.
@@ -3701,7 +3771,7 @@ impl Worker {
             None if transport => CacheCanvas::Tiled { width: w, height: h },
             None => CacheCanvas::Own(cache_canvas),
         };
-        self.cache = Some(PaintCache { fixed_tail, fixed_split: split_kinds, fixed_scroll, canvas: cache_canvas, origin, scale: s });
+        self.cache = Some(PaintCache { fixed_tail, fixed_split: split_kinds, fixed_scroll, clear, canvas: cache_canvas, origin, scale: s });
 
         let page = self.page.as_mut().expect("page");
         let mut buttons = Vec::new();
@@ -3759,9 +3829,42 @@ impl Worker {
         } else {
             Arc::default()
         };
+        // What lies under the remote frames inside their own layers, for those without a background.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let unders = if unders_due {
+            if let (true, Some(frames), Some(p)) = (transport, &tile_layers, &plan) {
+                under_runs.extend(frames.iter().enumerate().filter_map(|(i, f)| {
+                    self.layer_tiles.under_items(f, &p.layers).map(|items| UnderRun { items, layer: i as u16 + 1, motion: f.motion })
+                }));
+            }
+            #[cfg(target_os = "android")]
+            if flattened {
+                // Everything went into the base, at the painted scroll.
+                under_runs = vec![UnderRun { items: UnderItems::Range(0..page.display_list.items.len()), layer: 0, motion: LayerMotion::Scroll }];
+            } else if merged {
+                // Rows of some layers went into the base: which ones is not known here.
+                under_runs.clear();
+            }
+            // The bands went into one canvas.
+            if oversized { under_runs.clear(); }
+            let canvas = UnderCanvas { scale: s, scroll: (sx, sy), origin, size: (w, h), viewport: (self.view.width, self.view.height), fill: if list_paints_it { Color::TRANSPARENT } else { background } };
+            Arc::new(page.remote_frame_unders(canvas, &under_runs))
+        } else {
+            Arc::default()
+        };
         let mut frame = Frame {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             mattes,
+            // A frame with a video is sent opaque: its picture is composited
+            // over the layers against an opaque page.
+            backdrop: if clear && whole && video.is_empty() {
+                let dark = page.doc.html_element().and_then(|html| page.styles.get(html)).is_some_and(|s| s.color_scheme_dark);
+                Backdrop::Clear { dark }
+            } else {
+                Backdrop::Opaque
+            },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            unders,
             #[cfg(target_os = "android")]
             hold_scroll,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -3780,7 +3883,7 @@ impl Worker {
                 super::tiles::TiledFrame::new(Arc::new(super::tiles::LayerTree {
                     layers: infos,
                     scale: s,
-                    background: if page.background.a > 0 { page.background } else { Color::WHITE },
+                    background: if background.a > 0 { background } else { Color::WHITE },
                 }), updates)
             }),
             origin,
@@ -3788,7 +3891,7 @@ impl Worker {
             scroll: (sx, sy),
             content: (page.content_width(), page.content_height()),
             min_scroll_x: page.viewport_scroll_end().0.min(0.0),
-            background: if page.background.a > 0 { page.background } else { Color::WHITE },
+            background: if background.a > 0 { background } else { Color::WHITE },
             scroll_containers: Arc::new(containers),
             blocked_buttons: Arc::new(blocked_buttons),
         };
@@ -3809,6 +3912,9 @@ impl Worker {
             layers: frame.layers.clone(),
             origin: frame.origin, scale: frame.scale, scroll: frame.scroll, content: frame.content, background: frame.background,
             remote_revision: frame_remote_revision(&frame), mattes: frame_mattes(&frame), containers: frame.scroll_containers.clone(),
+            backdrop: frame.backdrop,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            unders: frame.unders.clone(),
             tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev, l.props)).collect())),
         };
         let same_as_sent = pure_frame && no_pixel_damage && partial_paint && (plan_is_some || defer_copy || transport) && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
@@ -3816,6 +3922,7 @@ impl Worker {
             && self.last_sent.as_ref().is_some_and(|l| l.layers.len() == sig.layers.len() && l.layers.iter().zip(&sig.layers).all(|(a, b)| Arc::ptr_eq(a, b)) && l.tiles == sig.tiles && l.origin == sig.origin && l.scale == sig.scale && l.scroll == sig.scroll
                 && l.content == sig.content && l.background == sig.background && l.remote_revision == sig.remote_revision
                 && (Arc::ptr_eq(&l.mattes, &sig.mattes) || *l.mattes == *sig.mattes)
+                && l.backdrop == sig.backdrop && same_unders(l, &sig)
                 && (Arc::ptr_eq(&l.containers, &sig.containers) || *l.containers == *sig.containers));
         if same_as_sent {
             self.frame_seq -= 1;
@@ -4910,6 +5017,12 @@ enum Overlays {
 const FLATTENED_CACHE_BYTES: usize = 64 << 20;
 
 /// The layer tree of a frame whose base layer is tiles: the base layer's window.
+/// A page's background as it shows on white (or none).
+fn over_white(c: Color) -> Color {
+    let mix = |v: u8| ((v as u32 * c.a as u32 + 255 * (255 - c.a as u32) + 127) / 255) as u8;
+    if c.a == 0 { c } else { Color { r: mix(c.r), g: mix(c.g), b: mix(c.b), a: 255 } }
+}
+
 fn tile_tree(dev_origin: (i32, i32), size: (u32, u32), scale: f32, background: Color) -> Arc<super::tiles::LayerTree> {
     Arc::new(super::tiles::LayerTree {
         layers: vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None, props: None }],
@@ -4937,6 +5050,31 @@ fn tiled_layer_input<'a>(page: &'a Page, runs: &'a [(LayerKind, std::ops::Range<
         page_scroll: page.page_scroll,
         viewport_css: (page.viewport.width, page.viewport.height),
     }
+}
+
+/// Most raster bytes the layers of a clear document may put in its frame.
+const CLEAR_LAYER_BYTES: usize = 48 << 20;
+
+/// Does anything of the list read the pixels below it in other layers?
+/// (A group paints its items apart: what they read stays inside it.)
+fn reads_below(items: &[DisplayItem]) -> bool {
+    items.iter().any(|item| matches!(item, DisplayItem::BackdropFilter { .. } | DisplayItem::LayerBlend(_) | DisplayItem::Blended { .. })
+        || matches!(item, DisplayItem::Transform3d(g) if g.blend != 0))
+}
+
+/// `plan` with every item of a list of `items` in its layers and none in the
+/// base: what was the base becomes the first, scrolling, layer. Without a plan,
+/// or without room for one more layer (`limit`), the whole list is one.
+fn layers_only(plan: Option<LayerPlan>, items: usize, limit: usize) -> LayerPlan {
+    if let Some(mut plan) = plan {
+        if plan.base == 0 { return plan; }
+        if plan.layers.len() < limit {
+            plan.layers.insert(0, (LayerKind::Scroll, 0..plan.base));
+            plan.base = 0;
+            return plan;
+        }
+    }
+    LayerPlan { base: 0, layers: vec![(LayerKind::Scroll, 0..items)] }
 }
 
 /// Does a sticky box sit inside another one? Its own travel then adds to
@@ -6163,6 +6301,11 @@ fn skip_send_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("RH_NO_SKIP_SEND").is_some())
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn same_unders(a: &LastSent, b: &LastSent) -> bool { Arc::ptr_eq(&a.unders, &b.unders) || *a.unders == *b.unders }
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+fn same_unders(_: &LastSent, _: &LastSent) -> bool { true }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 fn frame_remote_revision(f: &Frame) -> u64 { f.remote_revision }

@@ -262,6 +262,11 @@ pub enum ToBrowser {
     /// the browser granted this tab (`BUFFER_TILES`), the rest are colours
     /// or `Unchanged`.
     TileFrame { tab: u64, epoch: u64, meta: Vec<u8> },
+    /// The pixels of a piece of what lies under a frame of another process
+    /// (`UnderPiece::stamp`), sent before the first frame that names it. The
+    /// browser keeps those the last frame named.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    UnderPiece { tab: u64, epoch: u64, stamp: u64, pixels: rabbithole_engine::MattePixels },
     /// The tab's document is gone: it has run what it runs on leaving.
     Unloaded { tab: u64, epoch: u64 },
     /// The tab's busy state changed: None idle, else how long ago the
@@ -572,6 +577,8 @@ impl Encode for ToBrowser {
                 write_tile_frame_message(w, *tab, *epoch, |w| w.bytes(meta));
             }
             ToBrowser::Busy { tab, epoch, since_ms_ago } => { w.tag(2); tab.encode(w); epoch.encode(w); since_ms_ago.encode(w); }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToBrowser::UnderPiece { tab, epoch, stamp, pixels } => { w.tag(26); tab.encode(w); epoch.encode(w); stamp.encode(w); super::codec::encode_under_pixels(pixels, w); }
             ToBrowser::Unloaded { tab, epoch } => { w.tag(24); tab.encode(w); epoch.encode(w); }
             ToBrowser::Call { id, tab, epoch, call } => { w.tag(3); id.encode(w); tab.encode(w); epoch.encode(w); call.encode(w); }
             ToBrowser::Download { tab, epoch, request } => { w.tag(4); tab.encode(w); epoch.encode(w); request.encode(w); }
@@ -664,6 +671,8 @@ impl ToBrowser {
             0 => ToBrowser::FromTab { tab: u64::decode(r)?, epoch: u64::decode(r)?, msg: FromContent::decode_message(r, allow_inline_frame)? },
             1 => ToBrowser::Frame { tab: u64::decode(r)?, epoch: u64::decode(r)?, buffer: u32::decode(r)?, buffer_len: u64::decode(r)?, meta: r.byte_vec()? },
             2 => ToBrowser::Busy { tab: u64::decode(r)?, epoch: u64::decode(r)?, since_ms_ago: Option::<u64>::decode(r)? },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            26 => ToBrowser::UnderPiece { tab: u64::decode(r)?, epoch: u64::decode(r)?, stamp: u64::decode(r)?, pixels: super::codec::decode_under_pixels(r)? },
             24 => ToBrowser::Unloaded { tab: u64::decode(r)?, epoch: u64::decode(r)? },
             3 => ToBrowser::Call { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, call: RpcCall::decode(r)? },
             4 => ToBrowser::Download { tab: u64::decode(r)?, epoch: u64::decode(r)?, request: Request::decode(r)? },
@@ -1314,6 +1323,7 @@ mod tests {
             frame_policy: Vec::new(),
             containers: Vec::new(),
             fullscreen: false,
+            dark: false,
         };
         let placement = RemoteFrame {
             id: 12,
@@ -1453,6 +1463,8 @@ mod tests {
             ToBrowser::AudioData { stream: 1, samples: vec![0.0, -0.5, 1.0, 0.25] },
             ToBrowser::AudioData { stream: 1, samples: Vec::new() },
             ToBrowser::TileFrame { tab: 1, epoch: 2, meta: vec![1, 2, 3] },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToBrowser::UnderPiece { tab: 1, epoch: 2, stamp: 3, pixels: vec![0xff00_0001, 0x8040_2010].into() },
             ToBrowser::NetTab { id: 7, tab: 3, epoch: 2 },
             ToBrowser::AllocBuffer { id: 1, tab: 2, epoch: 3, kind: BUFFER_VIDEO, stream: 4, len: 4096 },
             ToBrowser::FreeBuffer { tab: 2, epoch: 3, kind: BUFFER_FRAME, stream: 0, buffer: 9 },

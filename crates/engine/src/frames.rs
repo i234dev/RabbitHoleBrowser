@@ -28,6 +28,8 @@ use std::sync::Arc;
 
 mod remote;
 mod matte;
+mod under;
+pub use under::{RemoteUnder, UnderCanvas, UnderItems, UnderPiece, UnderRun, MAX_UNDER_BYTES, MAX_UNDER_FRAMES, MAX_UNDER_PIECES, UNDER_PIECE};
 pub use remote::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
 pub(crate) use remote::{embedding_headers, FrameIsolation, InheritedPolicy};
 
@@ -241,13 +243,12 @@ enum PendingFrameDocument {
     Fetching { response: FrameFetch, since: std::time::Instant, next: std::time::Instant, look: rabbithole_net::wake::Look },
 }
 
-/// Whether the page shows where its frame's document `child` paints nothing.
-/// It does unless the document has a background of its own, or another color
-/// scheme than the frame's element (CSS Color Adjustment 1: then its canvas is
-/// opaque).
-fn shows_through(element: Option<&Rc<rabbithole_style::ComputedStyle>>, child: &Page) -> bool {
-    let dark = |style: Option<&Rc<rabbithole_style::ComputedStyle>>| style.is_some_and(|s| s.color_scheme_dark);
-    child.background.a < 255 && dark(element) == dark(child.doc.html_element().and_then(|html| child.styles.get(html)))
+/// `Canvas` in the dark color scheme.
+pub const DARK_CANVAS: [u8; 3] = [18, 18, 18];
+
+/// Whether the style of an element uses the dark color scheme.
+fn is_dark(style: Option<&Rc<rabbithole_style::ComputedStyle>>) -> bool {
+    style.is_some_and(|s| s.color_scheme_dark)
 }
 
 /// How the picture of a frame's document is made.
@@ -258,9 +259,8 @@ pub(crate) enum Backdrop {
     /// The same but for the pixels at its edges, which are as in `Clear`: the
     /// page may blend those with what is around the frame.
     Rimmed(Color),
-    /// The page shows where the document paints nothing (see
-    /// [`shows_through`]): painted over white and over black, and what differs
-    /// between the two is transparent.
+    /// The page shows where the document paints nothing: painted over white
+    /// and over black, and what differs between the two is transparent.
     Clear,
 }
 
@@ -271,8 +271,13 @@ impl Backdrop {
     /// picture is `image`, in the page that paints `list` at `scale`. Without
     /// a list it is not looked for a color.
     fn of(element: Option<&Rc<rabbithole_style::ComputedStyle>>, child: &Page, image: Option<&Arc<Image>>, list: Option<&rabbithole_layout::DisplayList>, scale: f32) -> Backdrop {
-        if !shows_through(element, child) {
-            return Backdrop::WHITE;
+        if child.background.a == 255 { return Backdrop::WHITE; }
+        // A document of another color scheme than the element's is opaque, on
+        // the canvas of its own scheme (CSS Color Adjustment 1).
+        let dark = is_dark(child.doc.html_element().and_then(|html| child.styles.get(html)));
+        if is_dark(element) != dark {
+            let [r, g, b] = DARK_CANVAS;
+            return if dark { Backdrop::Solid(Color::rgb(r, g, b)) } else { Backdrop::WHITE };
         }
         // The element's own background is all that shows: the document can be
         // painted over it at once.
@@ -618,6 +623,9 @@ pub struct Frames {
     matte_index: Option<((u64, u64), rabbithole_layout::ItemIndex)>,
     /// Regions of the display list rastered for mattes so far (tests and benchmarks).
     matte_rasters: u64,
+    /// The last `remote_frame_unders` answers, and how many were rastered.
+    under_cache: under::UnderCache,
+    under_rasters: u64,
     /// Rasters of local children with their remote frame painted black or white, for nested mattes.
     nested_stand_ins: Vec<(matte::StandInKey, Arc<Image>)>,
 }

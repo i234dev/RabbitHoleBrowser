@@ -151,6 +151,9 @@ mod tests {
             remote_revision: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             mattes: Default::default(),
+            backdrop: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            unders: Default::default(),
             seq: 1,
             canvas: Arc::new(Pixels::from_slice(1, 1, &[PAGE])),
             tiles: None,

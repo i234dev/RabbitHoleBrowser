@@ -14,6 +14,7 @@ use rabbithole_engine::net::{Request, Url};
 
 mod animated_idle;
 mod backdrop_scroll;
+mod clear;
 mod consent;
 mod vertical_scroll;
 mod editing;
@@ -39,6 +40,7 @@ mod throttle;
 mod touch;
 mod tiled_base;
 mod tiled_transport;
+mod translucent_canvas;
 mod layer_tiles;
 mod fixed_patch;
 mod hidden_release;

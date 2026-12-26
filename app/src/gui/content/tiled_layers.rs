@@ -29,6 +29,7 @@
 use super::tiled_scrollers::{scroll_diff, split_run, Piece, ScrollerPiece};
 use super::tiles::{LayerInfo, LayerProps, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TILE_BYTES};
 use rabbithole_engine::gfx::{FontContext, Rect};
+use rabbithole_engine::UnderItems;
 use rabbithole_engine::layout::display_list::StickyAnchor;
 use rabbithole_engine::layout::paint::parallel::{raster_tiles, TileJob, TileSource};
 use rabbithole_engine::layout::paint::pool::{Priority, RasterPool};
@@ -703,6 +704,17 @@ impl TiledLayers {
         let layer = Arc::new(if f.offset == (0, 0) { layer } else { layer.offset_by(f.offset.0 as f32, f.offset.1 as f32) });
         run.page_layer = Some((layer.clone(), key));
         (!layer.is_empty()).then_some(layer)
+    }
+
+    /// The items layer `f` was painted from, for what lies under a remote
+    /// frame in it. `None` when it holds none, and for a layer whose pixels lie
+    /// where its items do not (one the compositor animates, a scroller).
+    pub fn under_items(&self, f: &RunFrame, plan: &[(LayerKind, Range<usize>)]) -> Option<UnderItems> {
+        let run = self.runs.get(f.run)?;
+        if f.animated.is_some() || run.scroller.is_some() || !run.items.iter().any(|i| matches!(i, DisplayItem::Image { image, .. } if image.frame_raster)) { return None; }
+        if self.runs.len() == plan.len() { return Some(UnderItems::Range(plan[f.run].1.clone())); }
+        // A plan run cut around its scrollers. (A sticky one may have moved since.)
+        (!matches!(run.kind, LayerKind::Sticky(_))).then(|| UnderItems::Cut(run.items.clone()))
     }
 
     /// The `LayerInfo` of run `i` as layer `id` of a tree.
