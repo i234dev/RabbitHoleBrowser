@@ -159,3 +159,11 @@ fn relative_percentages_resolve_in_an_absolute_box_of_percentage_height() {
     let tree = fx.layout();
     assert_eq!(fx.block(&tree, "t").rect.y, 10.0);
 }
+
+#[test]
+fn percentage_padding_of_a_shrink_to_fit_absolute_box_is_of_its_containing_block() {
+    let fx = Fx::new("<div style='position:relative;padding:10px;width:30px;height:80px'>\
+        <div id=t style='position:absolute;left:50px;top:0;padding:0 50%'></div></div>");
+    let tree = fx.layout();
+    assert_eq!(fx.block(&tree, "t").rect.w, 50.0);
+}

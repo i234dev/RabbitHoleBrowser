@@ -3652,7 +3652,21 @@ impl<'a> Layouter<'a> {
         // against the containing block.)
         let fill = (c.kind == BoxKind::Image).then(|| (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - ml - mr).max(0.0));
         let saved_fill = self.abs_fill_width.replace(fill);
+        // Percentage paddings are of the containing block, not of the
+        // space shrink-to-fit is given past an inset (CSS 2.1 §8.4).
+        let p = style.padding;
+        let unpadded = (avail != cb.w && !c.wm_wrapper && [p.top, p.right, p.bottom, p.left].iter().any(|v| v.has_percent())).then(|| {
+            let saved = c.style.clone();
+            let mut s = (*saved).clone();
+            let px = |v: Length| Length::Px(v.resolve_or_zero(cb.w));
+            (s.padding.top, s.padding.right, s.padding.bottom, s.padding.left) = (px(p.top), px(p.right), px(p.bottom), px(p.left));
+            c.style = std::rc::Rc::new(s);
+            saved
+        });
         self.layout_block(c, &inner_cb, cb.y, &mut bfc, mode);
+        if let Some(saved) = unpadded {
+            c.style = saved;
+        }
         self.abs_fill_width.set(saved_fill);
         self.stretch_ignores_margins = saved_ignore;
         self.forced_content_height = None;
