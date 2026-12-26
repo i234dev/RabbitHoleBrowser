@@ -3083,6 +3083,12 @@ impl Engine {
         None
     }
 
+    /// The load was stopped: no more of its scripts run, and nothing waits for
+    /// them any longer.
+    pub fn stop_page_scripts(&self, page: &mut Page) {
+        page.script.parser_waits_at = None;
+    }
+
     /// Are load-time scripts still waiting to run?
     pub fn page_scripts_pending(&self, page: &Page) -> bool {
         page.script.pending_scripts.is_some()
