@@ -939,6 +939,41 @@ fn selectedcontent_option_removals_coalesce_within_one_microtask() {
     assert_eq!(out, ["two zero", "two 1", "two true"]);
 }
 
+/// Queued records and the subtrees an observer still follows keep naming the
+/// same nodes when those move between documents before delivery, in both
+/// directions and in the middle of many nodes that no record names.
+#[test]
+fn queued_mutation_records_follow_nodes_that_change_document() {
+    let (mut env, mut host) = setup("<ul></ul>");
+    let out = run(&mut env, &mut host, r#"
+        const ul = document.querySelector('ul');
+        const records = [];
+        const observer = new MutationObserver(list => records.push(...list));
+        observer.observe(document, {childList: true, attributes: true, subtree: true});
+        const parse = html => new DOMParser().parseFromString(html, 'text/html').body;
+        const fill = () => { const from = parse('<li><b>1</b></li><li>2</li><li>3</li>'); ul.replaceChildren(...from.childNodes); };
+        fill();
+        const first = ul.firstChild, bold = first.firstChild;
+        fill();                                  // `first` is removed, and still followed
+        const other = document.implementation.createHTMLDocument('');
+        other.body.append(first);                // out of the observed document
+        bold.setAttribute('a', '1');
+        fill();
+        ul.append(first);                        // and back in
+        bold.setAttribute('b', '2');
+        for (let i = 0; i < 20; i++) fill();
+        const third = parse('<i></i>');
+        third.append(first);                     // into a parsed document
+        queueMicrotask(() => {
+            const named = records.filter(r => [...r.addedNodes, ...r.removedNodes].includes(first));
+            console.log(named.map(r => [...r.addedNodes].includes(first) ? 'added' : 'removed').join());
+            console.log(records.filter(r => r.type === 'attributes').map(r => `${r.attributeName}:${r.target === bold}`).join());
+            console.log(records.every(r => r.target === ul || r.target === bold), first.ownerDocument === third.ownerDocument);
+        });
+    "#);
+    assert_eq!(out, ["added,removed,added,removed", "a:true,b:true", "true true"]);
+}
+
 #[test]
 fn custom_element_reactions_keep_the_registered_lifecycle_functions() {
     let (mut env, mut host) = setup("<div></div>");

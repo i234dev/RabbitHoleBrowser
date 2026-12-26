@@ -249,6 +249,110 @@ fn shows_through(element: Option<&Rc<rabbithole_style::ComputedStyle>>, child: &
     child.background.a < 255 && dark(element) == dark(child.doc.html_element().and_then(|html| child.styles.get(html)))
 }
 
+/// How the picture of a frame's document is made.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Backdrop {
+    /// Over this color, which gives an opaque picture.
+    Solid(Color),
+    /// The page shows where the document paints nothing (see
+    /// [`shows_through`]): painted over white and over black, and what differs
+    /// between the two is transparent.
+    Clear,
+}
+
+impl Backdrop {
+    const WHITE: Backdrop = Backdrop::Solid(Color::WHITE);
+
+    /// For the frame of `element`, whose document is `child` and whose last
+    /// picture is `image`, in the page that paints `list` at `scale`. Without
+    /// a list it is not looked for a color.
+    fn of(element: Option<&Rc<rabbithole_style::ComputedStyle>>, child: &Page, image: Option<&Arc<Image>>, list: Option<&rabbithole_layout::DisplayList>, scale: f32) -> Backdrop {
+        if !shows_through(element, child) {
+            return Backdrop::WHITE;
+        }
+        match (element, image, list) {
+            // The element's own background is all that shows: the document can
+            // be painted over it at once.
+            (Some(element), Some(image), Some(list)) if element.background_color.a == 255 && painted_on(&list.items, image, element.background_color, scale) && !reads_backdrop(&child.display_list.items) => Backdrop::Solid(element.background_color),
+            _ => Backdrop::Clear,
+        }
+    }
+}
+
+/// Whether `items` paint `image` straight onto a rectangle of the opaque
+/// `color` that covers all of it: in the same scope, with nothing that meets
+/// the image in between. Whatever happens to that scope then (it moves, fades,
+/// is captured) happens to both; only a clip with soft edges works on each
+/// item by itself, so it must not cut them. `false` whenever that is not
+/// certain.
+fn painted_on(items: &[rabbithole_layout::DisplayItem], image: &Arc<Image>, color: Color, scale: f32) -> bool {
+    use rabbithole_layout::DisplayItem as D;
+    let mut found = items.iter().enumerate().filter(|(_, it)| matches!(it, D::Image { image: i, .. } if Arc::ptr_eq(i, image)));
+    // (More than one: the box is in several columns or pages.)
+    let (Some((at, D::Image { rect, opacity, .. })), None) = (found.next(), found.next()) else { return false };
+    if *opacity != 1.0 {
+        return false;
+    }
+    let holds = |outer: &Rect, by: f32| outer.x + by <= rect.x && outer.y + by <= rect.y && outer.right() - by >= rect.right() && outer.bottom() - by >= rect.bottom();
+    // An edge that both could blend with must lie a pixel away from the image,
+    // unless boxes snap to device pixels: at scale 1, moved by whole pixels.
+    let (away, snaps) = ((1.0 / scale).max(1.0), |shift: &Option<(f32, f32)>| scale == 1.0 && shift.is_some_and(|(x, y)| x.fract() == 0.0 && y.fract() == 0.0));
+    // The scopes open before `items[under]`: how far the transforms move it
+    // (`None`: they do more than that), and the clips.
+    let scopes = |under: usize| {
+        let (mut shifts, mut clips) = (vec![Some((0.0f32, 0.0f32))], Vec::new());
+        for it in &items[..under] {
+            let shift = *shifts.last().unwrap_or(&None);
+            match it {
+                D::PushTransform(m) => shifts.push(shift.filter(|_| m[..4] == [1.0, 0.0, 0.0, 1.0]).map(|(x, y)| (x + m[4], y + m[5]))),
+                D::PopTransform => { shifts.pop(); }
+                D::PushClip(r) => clips.push(shift.map(|(x, y)| (r.translate(x, y), snaps(&shift)))),
+                D::PushClipRounded(r, radii) => clips.push(shift.filter(|_| radii.iter().all(|&(h, v)| h == 0.0 && v == 0.0)).map(|(x, y)| (r.translate(x, y), false))),
+                D::PushClipPath { .. } => clips.push(None),
+                D::PopClip => { clips.pop(); }
+                _ => {}
+            }
+        }
+        (*shifts.last().unwrap_or(&None), clips)
+    };
+    let (shift, clips) = scopes(at);
+    let Some((x, y)) = shift else { return false };
+    let near = if snaps(&shift) { 0.0 } else { away };
+    // What clips the background clips the image too (a box paints its
+    // backgrounds and its content under a clip each), and never softly.
+    let cut_hard = |under: usize| scopes(under).1.iter().all(|clip| clips.contains(clip) && clip.is_some_and(|(r, hard)| hard || holds(&r.translate(-x, -y), away)));
+    for (i, it) in items[..at].iter().enumerate().rev() {
+        match it {
+            D::Rect { rect: r, color: c, radius } if !r.intersect(rect).is_empty() => return *radius == 0.0 && *c == color && holds(r, near) && cut_hard(i),
+            // A border around the image.
+            D::Border { rect: r, widths: [top, right, bottom, left], radii, .. } if radii.iter().all(|&(h, v)| h == 0.0 && v == 0.0) && holds(&r.inset(*top, *right, *bottom, *left), near) => {}
+            // The image's own clip: what it lets through is the image over
+            // the background either way.
+            D::PushClip(_) | D::PushClipRounded(..) | D::PopClip => {}
+            // Another scope begins or ends.
+            D::PushClipPath { .. } | D::PushTransform(_) | D::PopTransform | D::PushLayer(_) | D::PopLayer(_) | D::LayerMask(_) | D::MaskComposite(_) | D::LayerBlend(_) | D::PushFixed | D::PopFixed => return false,
+            _ => if rabbithole_layout::display_item_bounds(it).is_none_or(|b| !b.intersect(rect).is_empty()) { return false },
+        }
+    }
+    false
+}
+
+/// Whether some item takes its colors from what is below it. Over a color it
+/// would mix with that; in a frame that shows the page it has always been
+/// painted over white and black. (A blur is an average, which comes out
+/// the same either way.)
+fn reads_backdrop(items: &[rabbithole_layout::DisplayItem]) -> bool {
+    use rabbithole_layout::DisplayItem as D;
+    items.iter().any(|it| match it {
+        D::BackdropFilter { filters, .. } => !filters.iter().all(|f| matches!(f, rabbithole_style::FilterOp::Blur(_))),
+        D::Blended { .. } | D::LayerBlend(_) => true,
+        D::Filtered { items, .. } | D::Isolated { items, .. } | D::LayerMask(items) => reads_backdrop(items),
+        D::MaskComposite(layers) => layers.iter().any(|l| reads_backdrop(&l.0)),
+        D::Transform3d(group) => group.blend != 0 || reads_backdrop(&group.items),
+        _ => false,
+    })
+}
+
 /// RGBA pixels of a frame painted into `canvas` and, if the page shows
 /// through it, over `black`.
 fn frame_pixels(canvas: &Canvas, black: Option<&Canvas>) -> Vec<u8> {
@@ -258,8 +362,8 @@ fn frame_pixels(canvas: &Canvas, black: Option<&Canvas>) -> Vec<u8> {
     out
 }
 
-/// The whole of a frame's document as RGBA pixels. `clear`: see [`shows_through`].
-fn paint_frame(child: &Page, list: &rabbithole_layout::DisplayList, (pw, ph): (u32, u32), scale: f32, clear: bool) -> Vec<u8> {
+/// The whole of a frame's document as RGBA pixels.
+fn paint_frame(child: &Page, list: &rabbithole_layout::DisplayList, (pw, ph): (u32, u32), scale: f32, backdrop: Backdrop) -> Vec<u8> {
     let over = |backdrop: Color| {
         let mut canvas = Canvas::new(pw, ph);
         canvas.clear(backdrop);
@@ -272,7 +376,10 @@ fn paint_frame(child: &Page, list: &rabbithole_layout::DisplayList, (pw, ph): (u
         canvas.pop_transform();
         canvas
     };
-    frame_pixels(&over(Color::WHITE), clear.then(|| over(Color::BLACK)).as_ref())
+    match backdrop {
+        Backdrop::Solid(color) => frame_pixels(&over(color), None),
+        Backdrop::Clear => frame_pixels(&over(Color::WHITE), Some(&over(Color::BLACK))),
+    }
 }
 
 impl PendingFrameDocument {
@@ -357,8 +464,8 @@ pub struct ChildFrame {
     /// The child changed since `image` was painted (it is painted again
     /// when the page is presented).
     unpainted: bool,
-    /// See [`shows_through`], as of `image`.
-    clear: bool,
+    /// What `image` was painted over.
+    pub(crate) backdrop: Backdrop,
     pub(crate) image: Option<Arc<Image>>,
     /// The child painted at device scale 1, kept to repaint only what
     /// changed (like the top-level page) instead of everything.
@@ -1731,7 +1838,7 @@ impl Engine {
                 }
                 None => {
                     let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
-                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, clear: false, image: None, canvas: None, plane: None, implied_fullscreen: false, popup: false });
+                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, backdrop: Backdrop::WHITE, image: None, canvas: None, plane: None, implied_fullscreen: false, popup: false });
                     if matches!(page.doc.tag(node), Some("iframe" | "frame")) {
                         page.doc.track_frame_owner(node);
                     }
@@ -2170,7 +2277,7 @@ impl Engine {
         }
         // Source Blank: a `src` attribute shows up as a change on the next
         // sync and starts the real load.
-        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size, script_only: false, dirty: true, unpainted: false, clear: false, image: None, canvas: None, plane: None, implied_fullscreen: false, popup });
+        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), holding: false, size, script_only: false, dirty: true, unpainted: false, backdrop: Backdrop::WHITE, image: None, canvas: None, plane: None, implied_fullscreen: false, popup });
         if !popup {
             page.doc.track_frame_owner(node);
         }
@@ -2291,9 +2398,13 @@ impl Engine {
             page.incr.frame_rasters += 1;
             let natural = attr_size(&page.doc, c.node);
             let natural = (natural.0.round() as u32, natural.1.round() as u32);
-            let clear = shows_through(page.styles.get(c.node), child);
-            if std::mem::replace(&mut c.clear, clear) != clear { c.canvas = None; }
-            let raster = self.render_frame_damage(child, c.size, &mut c.canvas, c.image.as_deref(), natural, clear);
+            // (What the document paints now decides, not what it last did.)
+            self.flush_display_list(child);
+            let list = (!page.incr.clear_frames_only).then_some(&page.display_list);
+            let backdrop = Backdrop::of(page.styles.get(c.node), child, c.image.as_ref(), list, self.device_pixel_ratio);
+            if std::mem::replace(&mut c.backdrop, backdrop) != backdrop { c.canvas = None; }
+            let raster = self.render_frame_damage(child, c.size, &mut c.canvas, c.image.as_deref(), natural, backdrop);
+            if raster.is_some() && backdrop == Backdrop::Clear { page.incr.clear_frame_rasters += 1; }
             // A new video picture in the frame is a video update of this
             // page too (paint statistics, video-only damage).
             if std::mem::take(&mut child.incr.video_frame_pending) {
@@ -2354,8 +2465,8 @@ impl Engine {
     /// canvas, repainting only the regions whose display items changed
     /// since the last paint (the same pixels as a full repaint). `old`,
     /// the previous raster, gives the pixels outside those regions; None
-    /// when nothing changed and `old` can stay. `clear`: see [`shows_through`].
-    fn render_frame_damage(&self, child: &mut Page, size: (f32, f32), kept: &mut Option<Canvas>, old: Option<&Image>, natural: (u32, u32), clear: bool) -> Option<Image> {
+    /// when nothing changed and `old` can stay.
+    fn render_frame_damage(&self, child: &mut Page, size: (f32, f32), kept: &mut Option<Canvas>, old: Option<&Image>, natural: (u32, u32), backdrop: Backdrop) -> Option<Image> {
         let scale = self.device_pixel_ratio.max(1.0);
         let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
@@ -2366,7 +2477,11 @@ impl Engine {
             fresh = true;
         }
         let canvas = kept.as_mut().expect("kept frame canvas");
-        let damage = self.render_damage_scaled(child, canvas, scale);
+        let (color, clear) = match backdrop {
+            Backdrop::Solid(color) => (color, false),
+            Backdrop::Clear => (Color::WHITE, true),
+        };
+        let damage = self.render_damage_scaled_over(child, canvas, scale, color);
         // The previous raster holds this canvas' pixels before the repaint.
         let old = old.filter(|o| !fresh && o.width == pw && o.height == ph && o.anim.is_none() && o.vector.is_none());
         // The canvas has no transparency: a frame that shows the page under it
@@ -2429,28 +2544,47 @@ impl Engine {
 
     /// Paint a child page's display list `list` at its scroll position
     /// into an image of the frame's size (device pixels).
-    pub(crate) fn render_frame(&self, child: &Page, list: &rabbithole_layout::DisplayList, size: (f32, f32), clear: bool) -> Image {
+    pub(crate) fn render_frame(&self, child: &Page, list: &rabbithole_layout::DisplayList, size: (f32, f32), backdrop: Backdrop) -> Image {
         let scale = self.device_pixel_ratio.max(1.0);
         let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
-        Image::new(pw, ph, paint_frame(child, list, (pw, ph), scale, clear))
+        Image::new(pw, ph, paint_frame(child, list, (pw, ph), scale, backdrop))
+    }
+
+    /// What the picture of the frame `c` is to be painted over, as `page`
+    /// paints the last one now.
+    fn backdrop_now(&self, page: &Page, c: &ChildFrame) -> Backdrop {
+        let list = (!page.incr.clear_frames_only).then_some(&page.display_list);
+        match &c.page {
+            Some(child) if c.image.is_some() && !c.script_only && !c.popup => Backdrop::of(page.styles.get(c.node), child, c.image.as_ref(), list, self.device_pixel_ratio),
+            _ => c.backdrop,
+        }
+    }
+
+    /// The page can come to show another color under a frame while nothing
+    /// changes in the frame: such frames are to be painted again.
+    pub(crate) fn check_backdrops(&self, page: &mut Page) {
+        for i in 0..page.frames.children.len() {
+            let c = &page.frames.children[i];
+            if !c.unpainted && self.backdrop_now(page, c) != c.backdrop {
+                page.frames.children[i].unpainted = true;
+            }
+        }
     }
 
     /// (old, new) images of the frames of `page` changed since they were
     /// last rasterized, painted now from their current content.
     pub(crate) fn frame_swaps(&self, page: &Page) -> Vec<(Arc<Image>, Arc<Image>)> {
         let mut swaps = Vec::new();
-        if !frames_unpainted(page) {
-            return swaps;
-        }
         for c in &page.frames.children {
             let (Some(old), Some(child)) = (c.image.as_ref(), c.page.as_ref()) else { continue };
-            if !c.unpainted && !frames_unpainted(child) {
+            let backdrop = self.backdrop_now(page, c);
+            if backdrop == c.backdrop && !c.unpainted && !frames_unpainted(child) {
                 continue;
             }
             let list = self.display_list_to_paint(child, None);
             let natural = attr_size(&page.doc, c.node);
-            let img = self.render_frame(child, &list, c.size, c.clear).with_natural_size(natural.0.round() as u32, natural.1.round() as u32);
+            let img = self.render_frame(child, &list, c.size, backdrop).with_natural_size(natural.0.round() as u32, natural.1.round() as u32);
             swaps.push((old.clone(), Arc::new(img)));
         }
         swaps

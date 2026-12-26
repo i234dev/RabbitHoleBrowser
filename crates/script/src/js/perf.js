@@ -872,14 +872,18 @@
       if (document.documentElement) addTree(document.documentElement, 600);
       if (g.MutationObserver) {
         mo = new g.MutationObserver((records) => {
+          const walked = new Set();
           for (const m of records) {
-            if (m.type === 'childList') { for (const n of m.addedNodes) addTree(n); }
-            else if (m.type === 'attributes') addTree(m.target, 500);
+            // (Nodes already gone again are not painted; back in the page they
+            // come with a record of their own.)
+            if (m.type === 'childList') { for (const n of m.addedNodes) if (n.isConnected) addTree(n); }
+            else if (m.type === 'attributes') { if (!walked.has(m.target)) { walked.add(m.target); if (m.target.isConnected) addTree(m.target, 500); } }
             else if (m.target.parentElement) push(m.target.parentElement);
           }
           schedule();
         });
         mo.observe(document, { childList: true, attributes: true, characterData: true, subtree: true });
+        N.observePresent(mo);
       }
       schedule();
     };

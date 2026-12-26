@@ -111,6 +111,11 @@ pub struct IncrementalState {
     pub present_area: Option<rabbithole_gfx::Rect>,
     /// Child frame rasters made (this page and below), for tests and benches.
     pub frame_rasters: u64,
+    /// Those of them painted twice, for a frame the page shows through.
+    pub clear_frame_rasters: u64,
+    /// Paint every frame the page shows through twice, whatever is under it:
+    /// what tests compare the shorter way with.
+    pub clear_frames_only: bool,
     /// Inline SVG rasters made, for tests and benches.
     pub svg_rasters: u64,
     /// Canvases (element, 2D surface) whose drawing is taken when the
@@ -1543,6 +1548,12 @@ impl Engine {
     /// pixels, the same pixels as [`Engine::render_scaled`]. Returns the
     /// repainted device rectangles.
     pub fn render_damage_scaled(&self, page: &mut Page, canvas: &mut rabbithole_gfx::Canvas, scale: f32) -> Vec<rabbithole_gfx::Rect> {
+        self.render_damage_scaled_over(page, canvas, scale, rabbithole_gfx::Color::WHITE)
+    }
+
+    /// [`Engine::render_damage_scaled`] over `backdrop`, the same as for the
+    /// last paint into `canvas`.
+    pub(crate) fn render_damage_scaled_over(&self, page: &mut Page, canvas: &mut rabbithole_gfx::Canvas, scale: f32, backdrop: rabbithole_gfx::Color) -> Vec<rabbithole_gfx::Rect> {
         use rabbithole_gfx::Rect;
         self.present(page);
         let scroll = page.page_scroll;
@@ -1568,9 +1579,9 @@ impl Engine {
         page.incr.animated.clear();
         page.incr.canvas = CanvasSync::Current(scroll);
         if damage.len() == 1 && damage[0] == full {
-            self.render_scaled(page, canvas, scroll.0, scroll.1, scale);
+            self.render_scaled_over(page, canvas, scroll, scale, backdrop);
         } else {
-            self.repaint_regions(page, canvas, &damage, scale, rabbithole_gfx::Color::WHITE);
+            self.repaint_regions(page, canvas, &damage, scale, backdrop);
         }
         damage
     }

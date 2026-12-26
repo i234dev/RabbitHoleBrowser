@@ -563,12 +563,19 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], removed_fro
     let shared = crate::agent::multi_realm(realm);
     let st = state();
     let mut st = st.borrow_mut();
-    if !st.observers.is_empty() {
+    // (All the moves leave one document for another.) Building a list from
+    // parsed documents in one task adopts thousands of nodes while thousands
+    // of records wait: only look through them when they can hold one.
+    let documents = moves.first().map(|(from, to)| (from.doc, to.doc));
+    if let Some((_, to)) = documents.filter(|(from, _)| !st.observers.is_empty() && (st.recorded_docs.contains(from) || st.observers.iter().any(|reg| reg.target.doc == *from))) {
+        st.recorded_docs.insert(to);
         let identities: HashMap<_, _> = moves.iter().copied().collect();
         let remap = |n: &mut NodeRef| { if let Some(&new) = identities.get(n) { *n = new; } };
         for reg in &mut st.observers {
             remap(&mut reg.target);
-            reg.transient_targets.iter_mut().for_each(&remap);
+            for (from, to) in moves {
+                if reg.transient_targets.remove(from) { reg.transient_targets.insert(*to); }
+            }
         }
         for rec in st.mutation_records.values_mut().flatten() {
             remap(&mut rec.target);
@@ -739,12 +746,15 @@ fn insert_validity(realm: &mut Realm, parent: NodeRef, node: NodeRef, child: Opt
 impl ObserverReg {
     fn covers(&self, st: &HostState, node: NodeRef) -> bool {
         if self.target == node { return true; }
-        if !self.subtree || (self.target.doc != node.doc && !self.transient_targets.iter().any(|root| root.doc == node.doc)) {
+        if !self.subtree || (self.target.doc != node.doc && self.transient_targets.is_empty()) {
             return false;
         }
         with_doc_in_state(st, node.doc, |doc| {
-            std::iter::once(&self.target).chain(&self.transient_targets)
-                .any(|root| *root == node || root.doc == node.doc && doc.is_ancestor(root.node, node.node))
+            if self.target.doc == node.doc && doc.is_ancestor(self.target.node, node.node) { return true; }
+            // (There can be thousands of these: a list built again and again
+            // in one task.)
+            !self.transient_targets.is_empty() && std::iter::successors(Some(node.node), |&n| doc.parent(n))
+                .any(|n| self.transient_targets.contains(&NodeRef { doc: node.doc, node: n }))
         })
     }
 }
@@ -771,6 +781,8 @@ impl HostState {
 
     fn queue_record(&mut self, realm: &mut Realm, observer: ObjectId, record: MutationRecord) {
         self.notify_observer(realm, observer);
+        let siblings = record.previous_sibling.iter().chain(&record.next_sibling);
+        self.recorded_docs.extend(std::iter::once(&record.target).chain(&record.added).chain(&record.removed).chain(siblings).map(|n| n.doc));
         self.mutation_records.entry(observer).or_default().push(record);
     }
 }
@@ -855,9 +867,8 @@ fn record_child_list_change(realm: &mut Realm, parent: NodeRef, added: Vec<NodeR
         if reg.child_list && !hits.contains(&observer) { hits.push(observer); }
         if reg.subtree && !removed.is_empty() {
             let transient = &mut st.observers[index].transient_targets;
-            for &child in &removed {
-                if !transient.contains(&child) { transient.push(child); }
-            }
+            transient.extend(&removed);
+            st.recorded_docs.extend(removed.iter().map(|n| n.doc));
             st.notify_observer(realm, observer);
         }
     }

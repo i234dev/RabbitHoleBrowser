@@ -851,7 +851,7 @@ fn stand_in_raster(c: &mut ChildFrame, shown: &Arc<Image>, path: &[usize], marke
     };
     let animated = inner_animated || list_animated(&child.display_list.items);
     swap(&mut child.display_list.items, &target, &stand_in);
-    let rgba = paint_frame(child, &child.display_list, (pw, ph), scale, c.clear);
+    let rgba = paint_frame(child, &child.display_list, (pw, ph), scale, c.backdrop);
     swap(&mut child.display_list.items, &stand_in, &target);
     let mut image = (**shown).clone();
     image.rgba = Arc::new(rgba);

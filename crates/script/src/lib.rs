@@ -754,6 +754,7 @@ impl ScriptHost {
             file_input_values: HashMap::default(),
             implicitly_focusable: HashSet::default(),
             mutation_records: HashMap::default(),
+            recorded_docs: HashSet::default(),
             pending_observers: Vec::new(),
             pending_selectedcontent_updates: Default::default(),
             observer_links: None,

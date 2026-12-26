@@ -59,7 +59,7 @@ fn mo_observe(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
     if !(child_list || attributes || character_data) {
         return Err(realm.throw_type_error("The options object must set at least one of 'attributes', 'characterData', or 'childList' to true."));
     }
-    let reg = ObserverReg { observer: o, target, target_object, transient_targets: Vec::new(), child_list, attributes, character_data, subtree, attribute_old_value, attribute_filter };
+    let reg = ObserverReg { observer: o, target, target_object, transient_targets: Default::default(), present_only: false, child_list, attributes, character_data, subtree, attribute_old_value, attribute_filter };
     let st = state();
     let mut st = st.borrow_mut();
     if let Some(old) = st.observers.iter_mut().find(|r| r.observer == o && r.target == target) {
@@ -67,6 +67,14 @@ fn mo_observe(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
     } else {
         st.observers.push(reg);
         update_node_links(realm, &mut st, target_object);
+    }
+    Ok(Value::Undefined)
+}
+
+/// `observePresent(observer)`: see [`ObserverReg::present_only`].
+pub(crate) fn observe_present(_: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if let V::Object(o) = arg(args, 0).v() {
+        for reg in state().borrow_mut().observers.iter_mut().filter(|r| r.observer == o) { reg.present_only = true; }
     }
     Ok(Value::Undefined)
 }
@@ -163,7 +171,16 @@ pub(crate) fn notify_mutations(realm: &mut Realm, _: Value, _: &[Value]) -> JsRe
             for reg in st.observers.iter_mut().filter(|r| r.observer == observer) {
                 reg.transient_targets.clear();
             }
-            st.mutation_records.remove(&observer).unwrap_or_default()
+            let mut list = st.mutation_records.remove(&observer).unwrap_or_default();
+            if let Some(doc) = st.observers.iter().find(|r| r.observer == observer && r.present_only).map(|r| r.target.doc) {
+                crate::host::with_doc_in_state(&st, doc, |document| {
+                    list.retain(|r| r.ty != "childList" || r.added.iter().any(|n| n.doc == doc && document.is_connected(n.node)));
+                });
+            }
+            if st.mutation_records.is_empty() && st.observers.iter().all(|r| r.transient_targets.is_empty()) {
+                st.recorded_docs.clear();
+            }
+            list
         };
         if list.is_empty() { continue; }
         let cb = get_hidden(realm, observer, "__callback");
