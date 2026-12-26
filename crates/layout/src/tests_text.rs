@@ -190,6 +190,24 @@ fn balanced_groups_between_forced_breaks() {
     assert!((w(&ls[0]) - w(&ls[1])).abs() <= 40.0, "{ls:?}");
 }
 
+fn line_texts(b: &LayoutBox) -> Vec<String> {
+    lines(b).iter().map(|l| l.iter().map(|f| f.0.as_str()).collect::<String>().trim().to_owned()).collect()
+}
+
+#[test]
+fn balancing_does_not_cut_words_to_narrow_the_lines() {
+    let fx = Fx::new("<div id=d style='width:15ch;overflow-wrap:break-word;text-wrap:balance'>CONTROLLING YOUR BU</div>");
+    let t = fx.layout();
+    assert_eq!(line_texts(fx.block(&t, "d")), ["CONTROLLING", "YOUR BU"]);
+}
+
+#[test]
+fn text_beside_a_float_is_balanced() {
+    let fx = Fx::new("<div id=d style='width:23.5ch;text-wrap:balance'><div style='float:left;width:8ch;height:40px'></div>abc de fg hij klm nop qrst uvw xyz!</div>");
+    let t = fx.layout();
+    assert_eq!(line_texts(fx.block(&t, "d")), ["abc de fg", "hij klm", "nop qrst uvw xyz!"]);
+}
+
 #[test]
 fn letter_spacing_is_not_applied_at_the_line_end() {
     let fx = Fx::new("<div id=d style='letter-spacing:10px;width:300px;text-align:right'>ab</div>");

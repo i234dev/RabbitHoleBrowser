@@ -1031,20 +1031,29 @@ impl<'a> Layouter<'a> {
         // `text-wrap: balance` (CSS Text 4 §6.1.2): per group of lines
         // between forced breaks, the narrowest wrap width that keeps its
         // line count, found by bisection over trial layouts (groups of at
-        // most 6 lines; not with floats, which trial layouts would place
-        // repeatedly).
+        // most 6 lines). The width is taken off every line's end, those
+        // beside floats too, and a width that cuts a word which the plain
+        // layout keeps whole does not fit.
         // `text-wrap: pretty` does the same for the final group only, and only
         // when its last line is a lone short word (an orphan).
         let pretty = cstyle.text_wrap_style == 3;
-        let balance = (cstyle.text_wrap_style == 1 || pretty) && cstyle.white_space.wraps() && !items.iter().any(|it| matches!(it, InlineItem::Float(_)));
+        let balance = (cstyle.text_wrap_style == 1 || pretty) && cstyle.white_space.wraps();
+        // (Trial layouts place the block's own floats again each time.)
+        let floats_before = (balance && items.iter().any(|it| matches!(it, InlineItem::Float(_)))).then(|| bfc.snapshot());
+        // Groups whose words the plain layout had to cut.
+        let mut plain_cuts = 0u64;
         let mut wrap_limits: Vec<Option<f32>> = Vec::new();
         let mut passes = if balance { 14 } else { 0 };
         // Per group: (lo, hi, wanted lines, balanced).
         let mut groups: Vec<(f32, f32, usize, bool)> = Vec::new();
         let mut first_pass = true;
         loop {
+        if let Some(floats) = floats_before.as_ref().filter(|_| !first_pass) {
+            bfc.restore(floats.clone());
+        }
         let mut lines = Vec::new();
         let group_stats;
+        let cuts;
         let clamped;
         let end_overflow;
         let reversed;
@@ -1089,10 +1098,12 @@ impl<'a> Layouter<'a> {
                 wrap_limits: wrap_limits.clone(),
                 group: 0,
                 group_stats: Vec::new(),
+                cuts: 0,
             };
             let h = il.run(pieces, inside_marker.as_ref());
             il.resolve_insets();
             group_stats = std::mem::take(&mut il.group_stats);
+            cuts = il.cuts;
             clamped = il.done;
             end_overflow = il.end_overflow;
             reversed = il.reversed;
@@ -1101,13 +1112,17 @@ impl<'a> Layouter<'a> {
         if passes > 0 {
             if first_pass {
                 first_pass = false;
+                plain_cuts = cuts;
                 let last = group_stats.len().saturating_sub(1);
                 groups = group_stats
                     .iter()
                     .enumerate()
                     .map(|(g, &(n, used, orphan))| {
                         let wanted = if pretty { g == last && orphan && (2..=12).contains(&n) } else { (2..=6).contains(&n) };
-                        (0.0, used.min(cb.width), n, wanted)
+                        // (Beside floats lines are shorter than the
+                        // widest one: start from no reduction at all.)
+                        let widest = if floats_before.is_some() { cb.width } else { used.min(cb.width) };
+                        (0.0, widest, n, wanted)
                     })
                     .collect();
                 if clamped || !groups.iter().any(|g| g.3) {
@@ -1118,7 +1133,8 @@ impl<'a> Layouter<'a> {
                 for (g, st) in groups.iter_mut().enumerate().filter(|(_, st)| st.3) {
                     let limit = wrap_limits.get(g).copied().flatten().unwrap_or(f32::MAX);
                     let (n, used, _) = group_stats.get(g).copied().unwrap_or((usize::MAX, f32::MAX, false));
-                    if !clamped && n <= st.2 && used <= limit + 0.01 {
+                    let cut = (cuts & !plain_cuts) & (1 << g.min(63)) != 0;
+                    if !clamped && !cut && n <= st.2 && used <= limit + 0.01 {
                         st.1 = limit.min(st.1);
                     } else {
                         st.0 = limit;
@@ -1491,6 +1507,8 @@ struct InlineLayout<'l, 'a> {
     /// Per group: line count and widest line content (trailing hanging
     /// spaces and justification excluded).
     group_stats: Vec<(usize, f32, bool)>,
+    /// Groups (a bit each) where a word was cut to fit a line.
+    cuts: u64,
     /// See [`open_parents`].
     parent_open: Vec<Option<usize>>,
     /// Baseline raises and groups computed once for the paragraph.
@@ -1642,7 +1660,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         self.cur.left = l;
         self.cur.align_right = r;
         self.cur.right = match self.wrap_limits.get(self.group).copied().flatten() {
-            Some(w) => r.min(l + w),
+            Some(w) => (r - (self.content_w - w).max(0.0)).max(l),
             None => r,
         };
         self.cur.x = l + if self.indented() { self.indent } else { 0.0 };
@@ -2102,6 +2120,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             if tail.is_empty() {
                 return;
             }
+            if policy == BreakPolicy::IfNeeded {
+                self.cuts |= 1 << self.group.min(63);
+            }
             self.finish_line(false);
             let style = self.style(item).clone();
             let font = self.lay.font_for(&style);
@@ -2402,7 +2423,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let shift = l - self.cur.left;
         self.cur.left = l;
         self.cur.right = match self.wrap_limits.get(self.group).copied().flatten() {
-            Some(w) => r.min(l + w),
+            Some(w) => (r - (self.content_w - w).max(0.0)).max(l),
             None => r,
         };
         self.cur.align_right = r;
