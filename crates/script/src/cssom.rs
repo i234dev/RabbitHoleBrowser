@@ -4056,7 +4056,13 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
         let l = if prop == "width" { &s.width } else { &s.height };
         return Some(computed_length_css(l));
     }
-    let r = rect.unwrap_or_default();
+    let mut r = rect.unwrap_or_default();
+    // (Classic scrollbars are no part of the content box.)
+    if needs_box && matches!(prop, "width" | "height") && s.box_sizing != rabbithole_style::BoxSizing::BorderBox {
+        let bars = with_env(|env| env.scrollbar_space(n.node));
+        r.w -= bars.0;
+        r.h -= bars.1;
+    }
     let pct_padding = padding_lengths(&s).into_iter().any(pct);
     let cb = if needs_box && prop != "transform" && (!matches!(prop, "width" | "height" | "inline-size" | "block-size") || pct_padding) {
         containing_block(n, s.position, false)

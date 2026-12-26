@@ -94,6 +94,10 @@ pub(crate) struct Layouter<'a> {
     /// before it lays out the first and the last in-flow child that is the
     /// first and the last formatted line host of a trimming ancestor.
     trim_for_child: (bool, bool),
+    /// Classic scrollbars take space (off by default).
+    classic_scrollbars: bool,
+    /// The box being laid out again with the bars its contents need.
+    fitting_scrollbars: Option<rabbithole_dom::NodeId>,
     /// The inherited trim of the box whose contents are about to be laid out.
     trim_active: (bool, bool),
     /// The trim that applies to the first and last formatted line of the
@@ -593,7 +597,9 @@ fn height_definite(b: &LayoutBox, parent_definite: bool) -> bool {
                 || s.aspect_ratio().is_some()
                 || b.wm_wrapper
         }
-        _ => parent_definite,
+        // An absolute box's percentage height is of a padding box already
+        // laid out, definite whatever its height was (CSS Position 3 §2.1).
+        _ => parent_definite || b.flow == Flow::Absolute,
     }
 }
 
@@ -651,6 +657,8 @@ impl<'a> Layouter<'a> {
         Layouter {
             ctx,
             clamped_scroll: false,
+            classic_scrollbars: crate::scrollbars::classic_scrollbars(),
+            fitting_scrollbars: None,
             measurer: Measurer::new(ctx.fonts),
             forced_content_height: None,
             stretch_ignores_margins: (false, false),
@@ -807,6 +815,11 @@ impl<'a> Layouter<'a> {
     /// Lay out the document, taking unchanged boxes from `reuse`.
     pub(crate) fn layout_document_with(&mut self, reuse: Option<&crate::incremental::Reuse>) -> LayoutTree {
         let initial = self.layout_pass(reuse);
+        if self.classic_scrollbars {
+            if let Some(tree) = self.with_viewport_scrollbars(&initial) {
+                return tree;
+            }
+        }
         if !self.ctx.styles.any_position_area { return initial; }
         let remembered = crate::anchor::remembered_choices(self.ctx);
         // (Orders other than `normal` choose anew each time.)
@@ -853,6 +866,23 @@ impl<'a> Layouter<'a> {
             }
             areas = crate::anchor::placements(self.ctx,&tree,&choices);
         }
+    }
+
+    /// Lay the document out again beside the viewport's classic
+    /// scrollbars, if it has any: they narrow the initial containing block.
+    fn with_viewport_scrollbars(&mut self, first: &LayoutTree) -> Option<LayoutTree> {
+        let vp = (self.ctx.viewport_width, self.ctx.viewport_height);
+        let body = self.ctx.doc.body().and_then(|n| self.ctx.styles.get(n));
+        let base = first.root.gutter.as_ref().map_or(&first.root.style, |g| &g.base);
+        let (space, shown) = crate::scrollbars::viewport_bars(base, body.map(|s| &**s), (first.width, first.height), vp);
+        if space == (0.0, 0.0) {
+            return None;
+        }
+        let ctx = LayoutContext { viewport_width: vp.0 - space.0, viewport_height: vp.1 - space.1, ..*self.ctx };
+        let mut tree = Layouter::new(&ctx).layout_pass(None);
+        let style = tree.root.style.clone();
+        tree.root.gutter = Some(Box::new(crate::scrollbars::Gutter { base: style, left: 0.0, right: 0.0, top: 0.0, bottom: 0.0, vbar: shown.0, hbar: shown.1, viewport: space }));
+        Some(tree)
     }
 
     fn layout_pass(&mut self, reuse: Option<&crate::incremental::Reuse>) -> LayoutTree {
@@ -1713,6 +1743,16 @@ impl<'a> Layouter<'a> {
         }
         b.fixed = style.position == Position::Fixed;
         self.finish_scroll_container(b);
+        // An `overflow: auto` box learns which bars it needs from its
+        // contents: then it is laid out once more, with their space.
+        if self.classic_scrollbars && b.clips && b.node.is_some() && self.fitting_scrollbars != b.node && crate::scrollbars::fit_auto(b) {
+            let saved = std::mem::replace(&mut self.fitting_scrollbars, b.node);
+            self.forced_content_height = forced_h;
+            self.trim_for_child = trim_in;
+            let content_h = self.layout_block_measuring_content(b, cb, top, bfc, mode);
+            self.fitting_scrollbars = saved;
+            return content_h;
+        }
         // (Reused contents carry the first line's colors already.)
         if let Some(fl) = b.node.filter(|_| self.ctx.styles.any_first_line && !b.reused_layout).and_then(|n| self.ctx.styles.pseudo(n, rabbithole_css::PseudoElement::FirstLine)) {
             crate::first_letter::apply_first_line_color(b, fl);
@@ -3617,7 +3657,21 @@ impl<'a> Layouter<'a> {
         // against the containing block.)
         let fill = (c.kind == BoxKind::Image).then(|| (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - ml - mr).max(0.0));
         let saved_fill = self.abs_fill_width.replace(fill);
+        // Percentage paddings are of the containing block, not of the
+        // space shrink-to-fit is given past an inset (CSS 2.1 §8.4).
+        let p = style.padding;
+        let unpadded = (avail != cb.w && !c.wm_wrapper && [p.top, p.right, p.bottom, p.left].iter().any(|v| v.has_percent())).then(|| {
+            let saved = c.style.clone();
+            let mut s = (*saved).clone();
+            let px = |v: Length| Length::Px(v.resolve_or_zero(cb.w));
+            (s.padding.top, s.padding.right, s.padding.bottom, s.padding.left) = (px(p.top), px(p.right), px(p.bottom), px(p.left));
+            c.style = std::rc::Rc::new(s);
+            saved
+        });
         self.layout_block(c, &inner_cb, cb.y, &mut bfc, mode);
+        if let Some(saved) = unpadded {
+            c.style = saved;
+        }
         self.abs_fill_width.set(saved_fill);
         self.stretch_ignores_margins = saved_ignore;
         self.forced_content_height = None;
@@ -4304,6 +4358,12 @@ impl ScrollBounds {
             return;
         }
         let (w, h) = self.extent(r);
+        // A box wholly before a start edge is unreachable, and adds nothing
+        // along the other axis either (CSS Overflow 3 §2.2): off-screen
+        // labels at `top: -1000px` or `left: -9999px`.
+        if self.scroll_container && (w < 0. || h < 0. || w == 0. && r.w > 0. || h == 0. && r.h > 0.) {
+            return;
+        }
         self.size.0 = self.size.0.max(w + extra.0);
         self.size.1 = self.size.1.max(h + extra.1);
     }
@@ -4496,6 +4556,15 @@ fn scroll_extent_with(b: &LayoutBox, include_abs: bool, scroll_container: bool) 
         }
         if padded {
             bounds.add(line.rect, padding);
+            // Content wider than its line keeps the inline-end padding
+            // reachable after it, as after a block child (CSS Overflow 3
+            // §2.2).
+            let right = bounds.right;
+            for rect in line.overflow_rects().filter(|r| r.w > 0.) {
+                if if right { rect.x < line.rect.x - 0.01 } else { rect.right() > line.rect.right() + 0.01 } {
+                    bounds.add(rect, (padding.0, 0.));
+                }
+            }
         }
     }
     if let Some(extra) = b.inline_overflow.as_deref().filter(|v| scroll_container && v.end > 0.0) {

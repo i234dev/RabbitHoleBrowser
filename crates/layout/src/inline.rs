@@ -1034,7 +1034,8 @@ impl<'a> Layouter<'a> {
         // visible. The other non-visible values make it scrollable.
         let clips = cstyle.overflow_x.clips() || matches!(cstyle.overflow_y,
             rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto);
-        let ellipsis = cstyle.text_overflow != TextOverflow::Clip && clips;
+        // (An anonymous block has the value only when its container clips.)
+        let ellipsis = cstyle.text_overflow != TextOverflow::Clip && (clips || b.kind == crate::tree::BoxKind::AnonymousBlock);
         // Lines left by the `line-clamp` in progress (this box's own
         // clamp is set up by the caller).
         let outer_clamp = self.clamp.as_ref().map(|c| c.remaining);
@@ -1832,7 +1833,15 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     }
                     self.children[*c].static_align = None;
                 }
-                Piece::Break => self.finish_line(true),
+                Piece::Break => {
+                    // What follows the last allowed line makes no line of its
+                    // own: nothing was cut (CSS Overflow 4 §4.4, phantom line
+                    // boxes of CSS Inline 3).
+                    if self.max_lines.is_some_and(|n| self.lines.len() + 1 >= n) && self.only_phantom(&pieces[i + 1..]) {
+                        self.final_flush = true;
+                    }
+                    self.finish_line(true)
+                }
                 Piece::ClearBreak(c) => {
                     self.finish_line(true);
                     let y = self.bfc.clear_y(*c);
@@ -1997,6 +2006,19 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         } else {
             (0., 0.)
         }
+    }
+
+    /// Would `rest` leave only a phantom line: collapsible spaces and
+    /// inline boxes without margins, borders or padding?
+    fn only_phantom(&self, rest: &[Piece]) -> bool {
+        rest.iter().all(|p| match p {
+            Piece::Space { .. } | Piece::Gap(_) | Piece::Close(_) => true,
+            Piece::Open(i) => {
+                let style = self.style(*i);
+                inline_edge(style, self.content_w, false) == (0., 0.) && inline_edge(style, self.content_w, true) == (0., 0.)
+            }
+            _ => false,
+        })
     }
 
     fn clone_end_w(&self) -> f32 {

@@ -1787,6 +1787,17 @@ impl HostEnv for EngineEnv<'_> {
         let (b, _) = self.page.layout.box_in_document(&self.page.doc, node)?;
         Some(crate::geometry::box_edges(b))
     }
+    fn scrollbar_space(&mut self, node: NodeId) -> (f32, f32) {
+        if !rabbithole_layout::classic_scrollbars() {
+            return (0.0, 0.0);
+        }
+        self.ensure_layout();
+        if node == rabbithole_dom::Document::ROOT {
+            return self.page.layout.root.scrollbar_space().1;
+        }
+        let edges = self.page.layout.box_in_document(&self.page.doc, node).map(|(b, _)| b.scrollbar_space().0);
+        edges.map_or((0.0, 0.0), |[t, r, b, l]| (l + r, t + b))
+    }
     fn element_scroll(&mut self, node: NodeId) -> Option<((f32, f32), (f32, f32))> {
         self.ensure_layout();
         self.engine.element_scroll(self.page, node)

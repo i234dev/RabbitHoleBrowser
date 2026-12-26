@@ -854,6 +854,9 @@ impl<'a> Builder<'a> {
         if contained && (style.contain_paint || style.contain_layout) {
             b.bfc_root = true;
         }
+        if b.clips && crate::scrollbars::classic_scrollbars() {
+            crate::scrollbars::reserve_static(&mut b);
+        }
         if matches!(tag, "td" | "th") {
             if let Some(cs) = doc.attr(node, "colspan").and_then(|v| v.trim().parse::<u32>().ok()) {
                 b.colspan = cs.clamp(1, 1000);
@@ -1594,6 +1597,15 @@ impl<'a> Builder<'a> {
         // element: an anonymous block after another block is not it.
         if flow && parent_style.text_indent_flags == 0 && out.iter().any(|c| c.flow.is_in_flow()) {
             anon_style.text_indent = rabbithole_style::Length::ZERO;
+        }
+        // `text-overflow` applies to the block container's lines, also to
+        // those an anonymous block holds for it (CSS Overflow 3 §6.1). The
+        // box never clips: the line layout asks this of anonymous boxes only.
+        if parent_style.text_overflow != rabbithole_style::TextOverflow::Clip
+            && (parent_style.overflow_x.clips() || parent_style.overflow_y.clips())
+            && !matches!(parent_style.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+        {
+            anon_style.text_overflow = parent_style.text_overflow.clone();
         }
         let style = Rc::new(anon_style);
         let mut anon = LayoutBox::new(BoxKind::AnonymousBlock, None, style);
