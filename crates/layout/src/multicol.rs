@@ -708,7 +708,7 @@ fn spanner_barrier(c: &LayoutBox) -> bool {
 }
 
 /// Is `c` a spanner of the multicol flow it is in (Multicol 1 §6.1)?
-fn is_spanner(c: &LayoutBox) -> bool {
+pub(crate) fn is_spanner(c: &LayoutBox) -> bool {
     c.style.column_span_all && c.flow == Flow::InFlow && !c.is_inline_level() && c.kind != BoxKind::Text
 }
 
@@ -2672,7 +2672,7 @@ fn independent_spanner_rows(b: &LayoutBox, rows: &mut Vec<(f32, f32)>) -> bool {
     rows.windows(2).all(|p| p[0].0 + p[0].1 <= p[1].0 + EPS)
 }
 
-fn has_spanner(b: &LayoutBox) -> bool {
+pub(crate) fn has_spanner(b: &LayoutBox) -> bool {
     b.formatting == Formatting::Block && b.children.iter().any(|c| c.flow == Flow::InFlow && !c.clamped && (is_spanner(c) || (fragmentable(c) && !spanner_barrier(c) && has_spanner(c))))
 }
 

@@ -2170,6 +2170,14 @@ impl<'a> Layouter<'a> {
                     };
                     // Hypothetical position of the border edge (no clearance).
                     let mut top = if at_top { content_y } else { cursor + pending.join(child_top).resolve() };
+                    // A spanner's margins do not collapse with those of
+                    // the column content around it (Multicol 1 §6.1).
+                    // (Only for the container's own children: a box around
+                    // a spanner keeps the margins it has.)
+                    let spanner = self.in_column_flow && b.style.multicol && crate::multicol::is_spanner(child);
+                    if spanner && !at_top {
+                        top = cursor + pending.resolve() + child_top.resolve();
+                    }
                     let mut clearance = false;
                     let clear = b.children[i].style.clear;
                     if clear != Clear::None {
@@ -2246,6 +2254,14 @@ impl<'a> Layouter<'a> {
                         leading = false;
                         cursor = child.rect.bottom();
                         pending = if empty { Margins::of(child.margin.bottom) } else { Margins::from_pair(child.bottom_margins) };
+                        // (Its end margin stays apart from column content
+                        // after it.)
+                        if spanner && b.children[i + 1..].iter().find(|c| c.flow == Flow::InFlow)
+                            .is_some_and(|c| !crate::multicol::is_spanner(c) && !crate::multicol::has_spanner(c))
+                        {
+                            cursor += pending.resolve();
+                            pending = Margins::default();
+                        }
                     }
                 }
             }

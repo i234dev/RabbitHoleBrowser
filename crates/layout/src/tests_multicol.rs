@@ -1639,3 +1639,14 @@ fn margins_and_gaps_between_flex_and_grid_lines_end_with_the_column() {
         assert!(close(b.x, 100.0) && close(b.y, 0.0), "{display}: {b:?}\n{}", tree.dump());
     }
 }
+
+#[test]
+fn the_margin_before_a_spanner_stays_in_the_columns_above_it() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:0; width:200px">
+        <div style="height:40px"></div><div style="height:40px; margin-bottom:10px"></div>
+        <div id=s style="column-span:all; height:10px; margin-top:12px"></div></div>"#);
+    let tree = fx.layout();
+    let s = fx.rect(&tree, "s");
+    // Columns of 45px (90px balanced), then the spanner's own margin.
+    assert!(close(s.y, 57.0), "{s:?}\n{}", tree.dump());
+}
