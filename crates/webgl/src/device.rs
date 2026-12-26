@@ -11,7 +11,7 @@
 //! A device is called with the context by reference and reads the state it
 //! needs from there. It never changes GL state the page can see. Every method
 //! is called after validation, so a device may rely on:
-//! - object ids that exist in the context, levels that are allocated;
+//! - live object ids (except at release), levels that are allocated;
 //! - a complete draw framebuffer for draws and clears, a complete read
 //!   framebuffer for copies, blits and reads;
 //! - vertex and index ranges inside their buffers.
@@ -176,6 +176,16 @@ mod storage_tests {
     }
 }
 
+/// The last context reference to a resource went away. A new link replaces
+/// a program's old executable while keeping the same WebGL name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Resource {
+    Buffer(u32),
+    Texture(u32),
+    Renderbuffer(u32),
+    Program(u32),
+}
+
 #[allow(dead_code)]
 pub(crate) trait Device: std::fmt::Debug + Send + Sync {
     /// False: uploads are not converted, and `tex_level` and `tex_region` get
@@ -226,6 +236,9 @@ pub(crate) trait Device: std::fmt::Debug + Send + Sync {
     /// Samples that passed in the draws so far, for occlusion queries
     /// (any non-zero count will do).
     fn samples_passed(&mut self) -> DeviceResult<u64>;
+    /// Release storage now, including cached references to it. An object
+    /// that never got storage has nothing to release.
+    fn release(&mut self, resource: Resource) -> DeviceResult;
     /// End of a frame: objects the context no longer has can go.
     fn sweep(&mut self, cx: &Context);
 }

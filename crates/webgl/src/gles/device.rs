@@ -12,7 +12,7 @@ use super::egl::Egl;
 use super::objects::{self, Attachments, Class, Objects};
 use super::probe::Probe;
 use super::state::{self, Raster, Target};
-use crate::device::{Device, DeviceResult, DrawCall, Image, Lost, Pixels};
+use crate::device::{Device, DeviceResult, DrawCall, Image, Lost, Pixels, Resource};
 use crate::format::Kind;
 use crate::framebuffer::Attach;
 use crate::glsl::types::{Base, Scalar};
@@ -515,9 +515,9 @@ impl GlesDevice {
 
     /// Uniform values that changed since this program's last draw, and the
     /// textures its samplers read.
-    unsafe fn uniforms(&mut self, cx: &Context, e: &std::sync::Arc<program::Executable>, memory: &program::Memory) -> DeviceResult {
+    unsafe fn uniforms(&mut self, cx: &Context, e: &program::Executable, memory: &program::Memory) -> DeviceResult {
         let g = &self.gl;
-        let p = self.objects.program(g, e, &mut self.log)?;
+        let p = self.objects.program(g, cx.current_program, e, &mut self.log)?;
         g.use_program(Some(p.program));
         p.bind_blocks(g, e);
         // Samplers: every (uniform, element) and what it reads.
@@ -1127,6 +1127,13 @@ impl Device for GlesDevice {
             d.gl.delete_query(q);
             d.check()?;
             Ok(d.samples)
+        })
+    }
+
+    fn release(&mut self, resource: Resource) -> DeviceResult {
+        self.run(|d| unsafe {
+            d.objects.release(&d.gl, resource);
+            d.check()
         })
     }
 

@@ -253,7 +253,9 @@ impl<'a> Trace<'a> {
                 }
                 Record::Present => {
                     frame(context);
-                    if !self.create.preserve {
+                    if self.create.preserve {
+                        context.sweep_device();
+                    } else {
                         context.present_drawing_buffer();
                     }
                 }

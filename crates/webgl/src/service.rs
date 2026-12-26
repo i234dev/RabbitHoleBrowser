@@ -408,10 +408,7 @@ impl Connection<'_> {
                     // a preserved drawing buffer too. (A context without a
                     // device has nothing to drop.)
                     let _job = Job::start(watchdog);
-                    let _ = live.context.device_call(|device, context| {
-                        device.sweep(context);
-                        Ok(())
-                    });
+                    live.context.sweep_device();
                 }
                 if want_picture {
                     self.question(ctx, seq, Self::picture)
@@ -616,6 +613,7 @@ fn bytes_of(context: &Context) -> usize {
         .saturating_add(context.texture_bytes)
         .saturating_add(context.buffer_bytes)
         .saturating_add(context.renderbuffer_bytes)
+        .saturating_add(context.emitted_bytes)
 }
 
 /// The vertices a draw asks for, instances included.

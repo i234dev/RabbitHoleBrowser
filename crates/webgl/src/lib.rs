@@ -264,6 +264,8 @@ pub struct Context {
     /// The client and service must agree on link status, including when
     /// the service uses a software context for replay.
     translate_shaders: bool,
+    /// Live translated shader source retained for the driver.
+    emitted_bytes: usize,
     /// Keeps the pixels and does the work instead of the software rasteriser.
     /// Behind a lock so that queries can read back; empty during a call.
     device: std::sync::Mutex<Option<Box<dyn device::Device>>>,
@@ -386,6 +388,7 @@ impl Context {
             drawing_to_texture: false,
             remote: false,
             translate_shaders: false,
+            emitted_bytes: 0,
             device: Default::default(),
             lost: Default::default(),
             gpu_written: Default::default(),
@@ -992,13 +995,25 @@ impl Context {
             .insert(name.into(), index);
         Ok(())
     }
+    /// Relinking also removes the old executable on failure.
+    fn release_executable(&mut self, id: u32) -> Result<()> {
+        let Some(e) = self.programs.get(&id).and_then(|p| p.executable.as_ref()) else { return Ok(()) };
+        if let Some(text) = &e.emitted {
+            self.emitted_bytes -= text.vertex.len() + text.fragment.len();
+        }
+        self.release(device::Resource::Program(id))
+    }
     pub fn link_program(&mut self, id: u32) -> Result<()> {
         self.alive()?;
         let p = self.programs.get(&id).ok_or(Error::InvalidValue)?.clone();
         let result = self.link(&p);
+        self.release_executable(id)?;
         let p = self.programs.get_mut(&id).unwrap();
         match result {
             Ok(e) => {
+                if let Some(text) = &e.emitted {
+                    self.emitted_bytes += text.vertex.len() + text.fragment.len();
+                }
                 p.memory = Arc::new(Memory::new(&e));
                 p.executable = Some(Arc::new(e));
                 p.log.clear();
@@ -1110,6 +1125,7 @@ impl Context {
         let old = self.current_program;
         self.current_program = id;
         if old != id && self.programs.get(&old).is_some_and(|p| p.deleted) {
+            self.release_executable(old)?;
             self.programs.remove(&old);
             self.collect_shaders();
         }
@@ -1124,6 +1140,7 @@ impl Context {
         if self.current_program == id {
             p.deleted = true;
         } else {
+            self.release_executable(id)?;
             self.programs.remove(&id);
             self.collect_shaders();
         }
@@ -1318,8 +1335,7 @@ impl Context {
                 self.other_buffers.insert(target, id);
             }
         }
-        self.collect_deleted_buffers();
-        Ok(())
+        self.collect_deleted_buffers()
     }
     fn bound_buffer(&self, target: u32) -> Result<u32> {
         let id = match target {
@@ -1726,8 +1742,7 @@ impl Context {
                 a.buffer = 0;
             }
         }
-        self.collect_deleted_buffers();
-        Ok(())
+        self.collect_deleted_buffers()
     }
     pub fn vertex_attrib_pointer(
         &mut self,
@@ -1761,8 +1776,7 @@ impl Context {
         a.stride = stride;
         a.offset = offset;
         a.integer = false;
-        self.collect_deleted_buffers();
-        Ok(())
+        self.collect_deleted_buffers()
     }
     /// vertexAttribIPointer (WebGL 2).
     pub fn vertex_attrib_i_pointer(&mut self, index: u32, size: u32, kind: u32, stride: u32, offset: usize) -> Result<()> {

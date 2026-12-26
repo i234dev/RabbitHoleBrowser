@@ -540,5 +540,9 @@ impl Device for Proxy {
         let bytes = self.stream.data(8, |ctx, seq| ToService::Samples { ctx, seq })?;
         Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| Lost::Refused)?))
     }
+    fn release(&mut self, _: crate::device::Resource) -> DeviceResult {
+        // The service sees the same command and releases its own storage.
+        Ok(())
+    }
     fn sweep(&mut self, _: &Context) {}
 }

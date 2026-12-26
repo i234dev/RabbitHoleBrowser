@@ -799,6 +799,9 @@ impl Device for Counting {
     fn samples_passed(&mut self) -> DeviceResult<u64> {
         Ok(0)
     }
+    fn release(&mut self, _: crate::device::Resource) -> DeviceResult {
+        Ok(())
+    }
     fn sweep(&mut self, _: &Context) {
         self.0.sweeps.fetch_add(1, Ordering::SeqCst);
     }

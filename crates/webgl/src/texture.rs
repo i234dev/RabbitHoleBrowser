@@ -1219,8 +1219,7 @@ impl Context {
             }
         }
         self.detach_deleted_texture(id);
-        self.collect_framebuffer_resources();
-        Ok(())
+        self.collect_framebuffer_resources()
     }
     pub fn uniform_i32(&mut self, location: i32, values: &[i32]) -> Result<()> {
         self.alive()?;

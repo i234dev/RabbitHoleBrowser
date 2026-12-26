@@ -1,11 +1,10 @@
 //! The GL objects standing for a context's objects, found by the context's ids
 //! (which are never reused), and the pure parts of making and using them.
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{hash_map::Entry, HashMap};
 
 use glow::HasContext;
 
-use crate::device::{DeviceResult, Lost};
+use crate::device::{DeviceResult, Lost, Resource};
 use crate::format::{self, Format, Kind};
 use crate::framebuffer::Attach;
 use crate::glsl::types::{Base, SamplerDim, Scalar};
@@ -134,7 +133,6 @@ pub(crate) struct Block {
 
 pub(crate) struct Program {
     pub program: glow::Program,
-    text: (String, String, Vec<String>, u32),
     /// Location and index into `Executable::uniforms`.
     pub uniforms: Vec<(glow::UniformLocation, usize)>,
     /// What GL holds, by entry of `uniforms`; `None` before the first upload.
@@ -164,10 +162,9 @@ pub(crate) struct Objects {
     pub textures: HashMap<u32, Tex>,
     pub renderbuffers: HashMap<u32, Rb>,
     framebuffers: Vec<(Attachments, glow::Framebuffer)>,
-    programs: Vec<Program>,
-    /// Which program serves an executable; holding the Arc keeps its address
-    /// from being given to another.
-    linked: Vec<(Arc<Executable>, usize)>,
+    // A relink releases the previous entry. Uniform block rebindings
+    // change the executable's Arc but keep the same program and locations.
+    programs: HashMap<u32, Program>,
     dummies: HashMap<(usize, Class), glow::Texture>,
     samplers: Vec<Option<(glow::Sampler, [u32; 10])>>,
     /// Largest anisotropy the device filters with; 1 without the extension.
@@ -238,14 +235,13 @@ impl Objects {
         if i32::try_from(bytes.len()).is_err() {
             return Err(Lost::Memory);
         }
-        if !self.buffers.contains_key(&id) {
-            if self.buffers.len() > cx.buffers.len() {
-                self.sweep_buffers(g, cx);
+        let b = match self.buffers.entry(id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let buffer = g.create_buffer().map_err(|_| Lost::Memory)?;
+                entry.insert(Buf { buffer, len: usize::MAX })
             }
-            let buffer = g.create_buffer().map_err(|_| Lost::Memory)?;
-            self.buffers.insert(id, Buf { buffer, len: usize::MAX });
-        }
-        let b = self.buffers.get_mut(&id).ok_or(Lost::Refused)?;
+        };
         // A target that is not vertex array state.
         g.bind_buffer(glow::COPY_WRITE_BUFFER, Some(b.buffer));
         if resized || b.len != bytes.len() {
@@ -261,48 +257,15 @@ impl Objects {
         Ok(b.buffer)
     }
 
-    unsafe fn sweep_buffers(&mut self, g: &glow::Context, cx: &Context) {
-        self.buffers.retain(|id, b| {
-            let keep = cx.buffers.contains_key(id);
-            if !keep {
-                g.delete_buffer(b.buffer);
-            }
-            keep
-        });
-    }
-
     /// The texture object of the context's texture, made if need be.
     pub unsafe fn texture(&mut self, g: &glow::Context, cx: &Context, id: u32) -> DeviceResult<(glow::Texture, u32)> {
         let target = cx.textures.get(&id).ok_or(Lost::Refused)?.target;
         if let Some(t) = self.textures.get(&id) {
             return Ok((t.tex, t.target));
         }
-        if self.textures.len() > cx.textures.len() {
-            self.sweep_textures(g, cx);
-        }
         let tex = g.create_texture().map_err(|_| Lost::Memory)?;
         self.textures.insert(id, Tex { tex, target, levels: (0, 1000) });
         Ok((tex, target))
-    }
-
-    unsafe fn sweep_textures(&mut self, g: &glow::Context, cx: &Context) {
-        let dead: Vec<u32> = self.textures.keys().filter(|id| !cx.textures.contains_key(id)).copied().collect();
-        for id in dead {
-            if let Some(t) = self.textures.remove(&id) {
-                self.forget(g, |a| matches!(a, Attach::Texture { id: of, .. } if of == id));
-                g.delete_texture(t.tex);
-            }
-        }
-    }
-
-    unsafe fn sweep_renderbuffers(&mut self, g: &glow::Context, cx: &Context) {
-        let dead: Vec<u32> = self.renderbuffers.keys().filter(|id| !cx.renderbuffers.contains_key(id)).copied().collect();
-        for id in dead {
-            if let Some(r) = self.renderbuffers.remove(&id) {
-                self.forget(g, |a| a == Attach::Renderbuffer(id));
-                g.delete_renderbuffer(r.rb);
-            }
-        }
     }
 
     /// Sets the levels a mipmapped lookup of the bound texture may use.
@@ -322,9 +285,6 @@ impl Objects {
         let r = cx.renderbuffers.get(&id).ok_or(Lost::Refused)?;
         if r.width > max_size || r.height > max_size {
             return Err(Lost::Refused);
-        }
-        if self.renderbuffers.len() > cx.renderbuffers.len() {
-            self.sweep_renderbuffers(g, cx);
         }
         let rb = match self.renderbuffers.get(&id) {
             Some(r) => r.rb,
@@ -433,54 +393,44 @@ impl Objects {
 
     /// The program for an executable, compiled and looked up once.
     /// `failed` receives the driver's log.
-    pub unsafe fn program(&mut self, g: &glow::Context, e: &Arc<Executable>, failed: &mut String) -> DeviceResult<&mut Program> {
-        if let Some(&(_, i)) = self.linked.iter().find(|l| Arc::ptr_eq(&l.0, e)) {
-            return self.programs.get_mut(i).ok_or(Lost::Refused);
-        }
-        let emitted = e.emitted.as_deref().ok_or(Lost::Refused)?.clone();
-        let text = (emitted.vertex, emitted.fragment, emitted.feedback, e.feedback_mode);
-        // uniformBlockBinding copies the executable: the same text is the same
-        // GL program.
-        let at = match self.programs.iter().position(|p| p.text == text) {
-            Some(i) => i,
-            None => {
-                let program = link(g, &text.0, &text.1, &text.2, text.3).map_err(|log| {
-                    *failed = log;
-                    Lost::Refused
-                })?;
-                let mut uniforms = Vec::new();
-                for (name, index) in &emitted.uniforms {
-                    if *index >= e.uniforms.len() {
-                        return Err(Lost::Refused);
-                    }
-                    // None: the driver found it unused.
-                    if let Some(location) = g.get_uniform_location(program, name) {
-                        uniforms.push((location, *index));
-                    }
-                }
-                let mut blocks = Vec::new();
-                for (name, index) in &emitted.blocks {
-                    let instances = e.blocks.get(*index).ok_or(Lost::Refused)?.instances;
-                    let mut indices = Vec::new();
-                    for i in 0..instances {
-                        let found = if instances == 1 {
-                            g.get_uniform_block_index(program, name).or_else(|| g.get_uniform_block_index(program, &format!("{name}[0]")))
-                        } else {
-                            g.get_uniform_block_index(program, &format!("{name}[{i}]"))
-                        };
-                        indices.extend(found);
-                    }
-                    if indices.len() == instances as usize {
-                        blocks.push(Block { bound: vec![u32::MAX; indices.len()], indices, index: *index });
-                    }
-                }
-                let shadow = vec![None; uniforms.len()];
-                self.programs.push(Program { program, text, uniforms, shadow, blocks });
-                self.programs.len() - 1
-            }
+    pub unsafe fn program(&mut self, g: &glow::Context, id: u32, e: &Executable, failed: &mut String) -> DeviceResult<&mut Program> {
+        let vacant = match self.programs.entry(id) {
+            Entry::Occupied(p) => return Ok(p.into_mut()),
+            Entry::Vacant(p) => p,
         };
-        self.linked.push((e.clone(), at));
-        self.programs.get_mut(at).ok_or(Lost::Refused)
+        let text = e.emitted.as_deref().ok_or(Lost::Refused)?;
+        if text.uniforms.iter().any(|(_, i)| *i >= e.uniforms.len()) || text.blocks.iter().any(|(_, i)| *i >= e.blocks.len()) {
+            return Err(Lost::Refused);
+        }
+        let program = link(g, &text.vertex, &text.fragment, &text.feedback, e.feedback_mode).map_err(|log| {
+            *failed = log;
+            Lost::Refused
+        })?;
+        let mut uniforms = Vec::new();
+        for (name, index) in &text.uniforms {
+            // None: the driver found it unused.
+            if let Some(location) = g.get_uniform_location(program, name) {
+                uniforms.push((location, *index));
+            }
+        }
+        let mut blocks = Vec::new();
+        for (name, index) in &text.blocks {
+            let instances = e.blocks[*index].instances;
+            let mut indices = Vec::new();
+            for i in 0..instances {
+                let found = if instances == 1 {
+                    g.get_uniform_block_index(program, name).or_else(|| g.get_uniform_block_index(program, &format!("{name}[0]")))
+                } else {
+                    g.get_uniform_block_index(program, &format!("{name}[{i}]"))
+                };
+                indices.extend(found);
+            }
+            if indices.len() == instances as usize {
+                blocks.push(Block { bound: vec![u32::MAX; indices.len()], indices, index: *index });
+            }
+        }
+        let shadow = vec![None; uniforms.len()];
+        Ok(vacant.insert(Program { program, uniforms, shadow, blocks }))
     }
 
     /// The black (for integers, 0 0 0 1; for shadows, never passing) texture a
@@ -555,27 +505,47 @@ impl Objects {
         Ok(())
     }
 
-    /// End of a frame: what the context no longer has goes.
-    pub unsafe fn sweep(&mut self, g: &glow::Context, cx: &Context) {
-        self.sweep_buffers(g, cx);
-        self.sweep_textures(g, cx);
-        self.sweep_renderbuffers(g, cx);
-        // Executables only this cache still holds.
-        self.linked.retain(|l| Arc::strong_count(&l.0) > 1);
-        let mut i = 0;
-        while i < self.programs.len() {
-            if self.linked.iter().any(|l| l.1 == i) {
-                i += 1;
-                continue;
-            }
-            let p = self.programs.swap_remove(i);
-            g.delete_program(p.program);
-            let moved = self.programs.len();
-            for l in &mut self.linked {
-                if l.1 == moved {
-                    l.1 = i;
+    /// Drop dependent framebuffers first. GL may keep a deleted attachment
+    /// alive for as long as an unbound framebuffer references it.
+    pub unsafe fn release(&mut self, g: &glow::Context, resource: Resource) {
+        match resource {
+            Resource::Buffer(id) => {
+                if let Some(b) = self.buffers.remove(&id) {
+                    g.delete_buffer(b.buffer);
                 }
             }
+            Resource::Texture(id) => {
+                if let Some(t) = self.textures.remove(&id) {
+                    self.forget(g, |a| matches!(a, Attach::Texture { id: of, .. } if of == id));
+                    g.delete_texture(t.tex);
+                }
+            }
+            Resource::Renderbuffer(id) => {
+                if let Some(r) = self.renderbuffers.remove(&id) {
+                    self.forget(g, |a| a == Attach::Renderbuffer(id));
+                    g.delete_renderbuffer(r.rb);
+                }
+            }
+            Resource::Program(id) => {
+                if let Some(p) = self.programs.remove(&id) {
+                    // A deleted current program lives until unbound. Every
+                    // draw binds its program before uploading uniforms.
+                    g.use_program(None);
+                    g.delete_program(p.program);
+                }
+            }
+        }
+    }
+
+    /// End-of-frame backstop, also for preserved drawing buffers.
+    pub unsafe fn sweep(&mut self, g: &glow::Context, cx: &Context) {
+        let mut dead = Vec::new();
+        dead.extend(self.buffers.keys().filter(|&id| !cx.buffers.contains_key(id)).copied().map(Resource::Buffer));
+        dead.extend(self.textures.keys().filter(|&id| !cx.textures.contains_key(id)).copied().map(Resource::Texture));
+        dead.extend(self.renderbuffers.keys().filter(|&id| !cx.renderbuffers.contains_key(id)).copied().map(Resource::Renderbuffer));
+        dead.extend(self.programs.keys().filter(|&id| cx.programs.get(id).is_none_or(|p| p.executable.is_none())).copied().map(Resource::Program));
+        for resource in dead {
+            self.release(g, resource);
         }
     }
 }

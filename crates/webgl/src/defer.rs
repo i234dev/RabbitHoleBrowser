@@ -152,8 +152,12 @@ impl Context {
     /// nothing leaves the earlier one.
     pub fn present_drawing_buffer(&mut self) {
         self.present();
+        self.sweep_device();
+    }
+
+    /// A frame boundary even if the drawing buffer is preserved.
+    pub(crate) fn sweep_device(&self) {
         if self.remote {
-            // The frame is over: the device can drop what is gone.
             let _ = self.device_call(|d, cx| {
                 d.sweep(cx);
                 Ok(())
@@ -365,6 +369,7 @@ impl Context {
             drawing_to_texture: false,
             remote: false,
             translate_shaders: false,
+            emitted_bytes: 0,
             device: Default::default(),
             lost: Default::default(),
             gpu_written: Default::default(),

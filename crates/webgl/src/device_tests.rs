@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::device::{Device, DeviceResult, DrawCall, Image, Lost, Pixels};
+use crate::device::{Device, DeviceResult, DrawCall, Image, Lost, Pixels, Resource};
 use crate::format::{self, Format, Layout};
 use crate::gl::*;
 
@@ -17,6 +17,7 @@ struct Seen {
     clears: usize,
     reads: usize,
     uploads: usize,
+    released: Vec<Resource>,
     mipmaps: usize,
     /// Draws refused by the one intended difference (`gles_feedback_draw_rule`).
     refused_in_feedback: usize,
@@ -171,6 +172,9 @@ impl Device for Fake {
     fn samples_passed(&mut self) -> DeviceResult<u64> {
         self.step(|_| {})?;
         Ok(1)
+    }
+    fn release(&mut self, resource: Resource) -> DeviceResult {
+        self.step(|s| s.released.push(resource))
     }
     fn sweep(&mut self, _: &Context) {}
 }
@@ -1003,6 +1007,115 @@ fn check_translation_refusal() {
         c.draw_arrays(POINTS, 0, 1).unwrap();
         assert_eq!(fake.seen().draws, 1);
     }
+}
+
+#[test]
+fn empty_names_cannot_delay_device_deletion_until_present() {
+    let fake = Fake::default();
+    let mut c = Context::new_remote(4, 4, true, Box::new(fake.clone())).unwrap();
+    // More live WebGL names than native objects at every step. The fake
+    // stores metadata only, even for the large allocations.
+    for _ in 0..4000 {
+        assert_ne!(c.create_texture(), 0);
+    }
+    for _ in 0..32 {
+        assert_ne!(c.create_buffer(), 0);
+        assert_ne!(c.create_renderbuffer(), 0);
+    }
+    for _ in 0..16 {
+        let t = c.create_texture();
+        c.bind_texture(TEXTURE_2D, t).unwrap();
+        c.tex_image_2d(TEXTURE_2D, 0, RGBA, 2048, 2048, 0, RGBA, UNSIGNED_BYTE, None).unwrap();
+        c.delete_texture(t).unwrap();
+        let r = c.create_renderbuffer();
+        c.bind_renderbuffer(RENDERBUFFER, r).unwrap();
+        c.renderbuffer_storage(RENDERBUFFER, RGBA8, 8, 8).unwrap();
+        c.delete_renderbuffer(r).unwrap();
+        let b = c.create_buffer();
+        c.bind_buffer(ARRAY_BUFFER, b).unwrap();
+        c.buffer_data_size(ARRAY_BUFFER, 256).unwrap();
+        c.delete_buffer(b).unwrap();
+        assert_eq!(fake.seen().released, [Resource::Texture(t), Resource::Renderbuffer(r), Resource::Buffer(b)]);
+        fake.seen().released.clear();
+        assert_eq!((c.texture_bytes, c.renderbuffer_bytes, c.buffer_bytes), (0, 0, 0));
+    }
+}
+
+#[test]
+fn unbound_framebuffers_and_arrays_keep_their_attachments_until_detach() {
+    let fake = Fake::default();
+    let mut c = Context::new_remote(4, 4, true, Box::new(fake.clone())).unwrap();
+    let fb = c.create_framebuffer();
+    c.bind_framebuffer(FRAMEBUFFER, fb).unwrap();
+    let t = c.create_texture();
+    c.bind_texture(TEXTURE_2D, t).unwrap();
+    c.tex_image_2d(TEXTURE_2D, 0, RGBA, 2, 2, 0, RGBA, UNSIGNED_BYTE, None).unwrap();
+    c.framebuffer_texture_2d(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, t, 0).unwrap();
+    let r = c.create_renderbuffer();
+    c.bind_renderbuffer(RENDERBUFFER, r).unwrap();
+    c.renderbuffer_storage(RENDERBUFFER, DEPTH_COMPONENT16, 2, 2).unwrap();
+    c.framebuffer_renderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, r).unwrap();
+    c.bind_framebuffer(FRAMEBUFFER, 0).unwrap();
+    c.delete_texture(t).unwrap();
+    c.delete_renderbuffer(r).unwrap();
+    let vao = c.create_vertex_array().unwrap();
+    c.bind_vertex_array(vao).unwrap();
+    let b = c.create_buffer();
+    c.bind_buffer(ELEMENT_ARRAY_BUFFER, b).unwrap();
+    c.buffer_data_size(ELEMENT_ARRAY_BUFFER, 16).unwrap();
+    c.bind_vertex_array(0).unwrap();
+    c.delete_buffer(b).unwrap();
+    c.sweep_device();
+    assert!(fake.seen().released.is_empty());
+    assert!(c.textures.contains_key(&t) && c.renderbuffers.contains_key(&r) && c.buffers.contains_key(&b));
+    c.bind_framebuffer(FRAMEBUFFER, fb).unwrap();
+    c.framebuffer_texture_2d(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, 0, 0).unwrap();
+    assert_eq!(fake.seen().released, [Resource::Texture(t)]);
+    c.delete_vertex_array(vao).unwrap();
+    c.delete_framebuffer(fb).unwrap();
+    assert_eq!(fake.seen().released, [Resource::Texture(t), Resource::Buffer(b), Resource::Renderbuffer(r)]);
+}
+
+#[test]
+fn relink_and_last_use_release_the_driver_program() {
+    let fake = Fake::default();
+    let mut c = Context::new_remote(4, 4, true, Box::new(fake.clone())).unwrap();
+    let p = c.create_program();
+    for (kind, source) in [
+        (VERTEX_SHADER, "void main(){ gl_Position=vec4(0.,0.,0.,1.); gl_PointSize=1.; }"),
+        (FRAGMENT_SHADER, "precision mediump float; void main(){ gl_FragColor=vec4(1.); }"),
+    ] {
+        let s = c.create_shader(kind).unwrap();
+        c.shader_source(s, source).unwrap();
+        c.compile_shader(s).unwrap();
+        c.attach_shader(p, s).unwrap();
+    }
+    c.link_program(p).unwrap();
+    c.use_program(p).unwrap();
+    c.draw_arrays(POINTS, 0, 1).unwrap();
+    let bytes = c.emitted_bytes;
+    assert!(bytes > 0);
+    c.link_program(p).unwrap();
+    assert_eq!(c.emitted_bytes, bytes);
+    assert_eq!(fake.seen().released, [Resource::Program(p)]);
+    c.delete_program(p).unwrap();
+    c.draw_arrays(POINTS, 0, 1).unwrap();
+    assert_eq!(fake.seen().released, [Resource::Program(p)]);
+    c.use_program(0).unwrap();
+    assert_eq!(c.emitted_bytes, 0);
+    assert_eq!(fake.seen().released, [Resource::Program(p); 2]);
+}
+
+#[test]
+fn a_failure_during_release_loses_the_context() {
+    let fake = Fake::default();
+    let mut c = Context::new_remote(4, 4, true, Box::new(fake.clone())).unwrap();
+    let t = c.create_texture();
+    c.bind_texture(TEXTURE_2D, t).unwrap();
+    c.tex_image_2d(TEXTURE_2D, 0, RGBA, 2, 2, 0, RGBA, UNSIGNED_BYTE, None).unwrap();
+    fake.seen().fail_after = Some(0);
+    assert_eq!(c.delete_texture(t), Err(Error::ContextLost));
+    assert!(c.is_lost());
 }
 
 #[test]

@@ -854,8 +854,7 @@ impl Context {
         if self.read_framebuffer == id {
             self.read_framebuffer = 0;
         }
-        self.collect_framebuffer_resources();
-        Ok(())
+        self.collect_framebuffer_resources()
     }
     pub fn create_renderbuffer(&mut self) -> u32 {
         if self.renderbuffers.len() >= MAX_OBJECTS {
@@ -995,8 +994,7 @@ impl Context {
                 }
             }
         }
-        self.collect_framebuffer_resources();
-        Ok(())
+        self.collect_framebuffer_resources()
     }
     /// Stores `a` at `attachment`; DEPTH_STENCIL_ATTACHMENT sets both points.
     fn attach(&mut self, fb: u32, attachment: u32, a: Attach) -> Result<()> {
@@ -1011,8 +1009,7 @@ impl Context {
             }
             _ => return Err(Error::InvalidEnum),
         }
-        self.collect_framebuffer_resources();
-        Ok(())
+        self.collect_framebuffer_resources()
     }
     fn check_attachment_point(&self, attachment: u32) -> Result<()> {
         let max_color = if self.webgl2() || self.has_ext("WEBGL_draw_buffers") { MAX_COLOR_ATTACHMENTS as u32 } else { 1 };
@@ -1441,16 +1438,19 @@ impl Context {
             }
         }
     }
-    pub(super) fn collect_framebuffer_resources(&mut self) {
+    pub(super) fn collect_framebuffer_resources(&mut self) -> Result<()> {
         let used = |c: &Context, f: &dyn Fn(Attach) -> bool| c.framebuffers.values().any(|fb| fb.colors.iter().chain([&fb.depth, &fb.stencil]).any(|a| f(*a)));
         let textures: Vec<u32> = self.textures.iter().filter(|(id, t)| t.deleted && !used(self, &|a| a.texture() == Some(**id))).map(|(&id, _)| id).collect();
         for id in textures {
             self.texture_bytes = self.texture_bytes.saturating_sub(self.textures.remove(&id).unwrap().bytes());
+            self.release(device::Resource::Texture(id))?;
         }
         let renderbuffers: Vec<u32> = self.renderbuffers.iter().filter(|(id, r)| r.deleted && !used(self, &|a| a.renderbuffer() == Some(**id))).map(|(&id, _)| id).collect();
         for id in renderbuffers {
             self.renderbuffer_bytes = self.renderbuffer_bytes.saturating_sub(self.renderbuffers.remove(&id).unwrap().bytes());
+            self.release(device::Resource::Renderbuffer(id))?;
         }
+        Ok(())
     }
 }
 

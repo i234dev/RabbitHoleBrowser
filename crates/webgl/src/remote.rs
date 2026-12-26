@@ -78,6 +78,12 @@ impl Context {
             }
         }
     }
+    pub(super) fn release(&self, resource: device::Resource) -> Result<()> {
+        if self.remote {
+            self.device_call(|d, _| d.release(resource))?;
+        }
+        Ok(())
+    }
     fn lose(&self, why: Lost) -> Error {
         let _ = self.lost.set(why);
         Error::ContextLost
