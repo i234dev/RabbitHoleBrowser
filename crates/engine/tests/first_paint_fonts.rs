@@ -183,6 +183,26 @@ fn painted_with_the_fallback_then_swapped_and_load_waits() {
     assert_eq!(server.requests("/late.ttf"), 1);
 }
 
+/// A font whose server never answers holds neither the page nor, after its
+/// block period, its own text, and the fonts that are here are used.
+#[test]
+fn a_font_that_never_answers_holds_nothing_for_long() {
+    let (server, origin) = Server::start(
+        "<!doctype html><style>@font-face { font-family: Icons; src: url(never.ttf) } @font-face { font-family: Text; src: url(here.ttf) } @font-face { font-family: Text; font-weight: 700; src: url(never-bold.ttf) }</style>\
+         <body><p>Other text</p><p style='font: 20px Icons, sans-serif'>Icon label</p><p><span id=t style='font: 20px Text, sans-serif'>Plain words</span></p><p style='font: 700 20px Text, sans-serif'>Heavy words</p></body>"
+            .into(),
+    );
+    let mut engine = engine(true);
+    let start = Instant::now();
+    let mut page = paint(&mut engine, &origin);
+    assert!(start.elapsed() < Duration::from_secs(5) && painted(&page, "Other"), "the first paint waited");
+    let fallback = width(&engine, &mut page, "t");
+    server.release("/here.ttf");
+    run_until(&engine, &mut page, |e, p| ["Icon label", "Plain words", "Heavy words"].iter().all(|t| painted(p, t)) && width(e, p, "t") != fallback);
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert!(page.resources_in_flight(), "the others never came");
+}
+
 #[test]
 fn swap_shows_the_fallback_at_once() {
     let (server, origin) = Server::start(html("late.ttf", "swap"));
