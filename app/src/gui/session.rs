@@ -1012,7 +1012,7 @@ mod process_tests {
                                 std::thread::sleep(Duration::from_millis(if path == "/slow" { 1500 } else { 4000 }));
                                 ("200 OK", String::new(), page("slow"))
                             }
-                            "/held" => {
+                            _ if path.starts_with("/held") => {
                                 let _ = held.lock().unwrap().recv();
                                 ("200 OK", String::new(), page("held"))
                             }
@@ -1380,6 +1380,62 @@ mod process_tests {
                     assert_eq!((list(&s)[at - 1..].to_vec(), s.app.tab().unwrap().index), (end.iter().map(|e| e.to_string()).collect(), at - 2 + end.len()), "{why}");
                     s.finish();
                 }
+            }
+        }
+
+        /// A document that is here when something else is asked for shows, in
+        /// its own place of the list, and the tab goes on waiting.
+        #[test]
+        fn a_late_document_does_not_end_the_load_after_it() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            for then in ["open", "back", "stop"] {
+                let (port, seen, release) = serve_holding();
+                let mut s = Session::new(None, false).unwrap();
+                release.send(()).unwrap();
+                assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/held?1\nwait-load 20\nopen http://127.0.0.1:{port}/start\nwait-load 20")), 0, "{then}");
+                assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tab().unwrap().frame.is_some()));
+                let idx = s.app.active;
+                let base = s.app.tab().unwrap().index - 1;
+                let list = |s: &Session| {
+                    let tab = s.app.tab().unwrap();
+                    (tab.history[base..].iter().map(|u| u.query.clone().unwrap_or_else(|| "start".into())).collect::<Vec<_>>().join(" "), tab.index - base)
+                };
+                let shown = |s: &Session| s.app.tab().unwrap().current_url.as_ref().and_then(|u| u.query.clone()).unwrap_or_default();
+                let asked = |n: &str| count(&seen, &format!("GET 127.0.0.1/held?{n}"));
+                // Its document comes while the browser is busy: what is asked
+                // for next is asked for before the browser hears of it.
+                let late = |s: &mut Session, n: &str, times: usize| {
+                    assert!(s.pump_until(Duration::from_secs(10), |_| asked(n) == times), "{then}: {n} not asked for");
+                    release.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(1000));
+                };
+                if then == "stop" {
+                    s.app.go_history_tab(idx, -1);
+                    late(&mut s, "1", 2);
+                    s.app.stop_loading();
+                    assert!(s.pump_until(Duration::from_secs(10), |s| shown(s) == "1"), "{then}: the late document is not tested");
+                    over(&mut s, then);
+                    assert_eq!(list(&s), ("1 start".into(), 0), "{then}");
+                    s.finish();
+                    continue;
+                }
+                s.app.navigate_tab(idx, &format!("http://127.0.0.1:{port}/held?2"), true);
+                late(&mut s, "2", 1);
+                let (next, times, end) = if then == "open" { ("3", 1, ("1 start 2 3", 3)) } else { ("1", 2, ("1 start 2", 0)) };
+                if then == "open" { s.app.navigate_tab(idx, &format!("http://127.0.0.1:{port}/held?3"), true) } else { s.app.go_history_tab(idx, -1) }
+                assert!(s.pump_until(Duration::from_secs(10), |s| shown(s) == "2"), "{then}: the late document is not tested");
+                for when in ["at once", "later"] {
+                    let tab = s.app.tab().unwrap();
+                    assert!(tab.is_loading() && tab.loading.is_some(), "{then}, {when}: the load has ended");
+                    assert!(s.app.url_field.text.ends_with(&format!("?{next}")), "{then}, {when}: {}", s.app.url_field.text);
+                    assert!(s.pump_until(Duration::from_secs(10), |_| asked(next) == times), "{then}: {next} not asked for");
+                    s.pump(Duration::from_millis(500));
+                }
+                assert_eq!(list(&s).0, "1 start 2", "{then}");
+                release.send(()).unwrap();
+                assert!(s.pump_until(Duration::from_secs(20), |s| shown(s) == next && !s.app.tab().unwrap().is_loading()), "{then}: {next} not shown");
+                assert_eq!(list(&s), (end.0.into(), end.1), "{then}");
+                s.finish();
             }
         }
 

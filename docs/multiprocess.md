@@ -140,6 +140,12 @@ In the same process the renderer keeps its page the same way. `pagehide` and
 ends with `FromContent::NoDocument`. A tab opened for a link closes if it
 gets only a download.
 
+Both ends count the messages that start or end a load. The renderer answers
+each with its number (`FromContent::LoadSeen`): what it sent before the last
+one is of an earlier load. Such a document is shown, and takes its place in
+the history, while the tab goes on waiting; such an end is not the end of
+the load the tab shows.
+
 While a load that the page started is pending, the address field keeps the
 address of the page on show. An address the user chose shows at once, and
 the page cannot replace that load without a user gesture.

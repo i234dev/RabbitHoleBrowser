@@ -442,6 +442,9 @@ pub enum FromContent {
     Committed { url: Url, title: String, push_history: bool, source: EntrySource, opaque: bool },
     /// Load progress after the commit (None = finished).
     Loading(Option<&'static str>),
+    /// The page has read the message that starts or ends a load with this
+    /// number (see [`Loads`]). What it sent before is of an earlier load.
+    LoadSeen(u32),
     Title(String),
     /// Same-document navigation (fragment links and fragment navigations
     /// by scripts, `pushState`/`replaceState`): the document stays.
@@ -578,7 +581,27 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 /// The UI side of a tab's content thread.
+/// The loads the browser told a page to start or to end, counted from 1 at
+/// both ends of its channel: until the page has seen the last one, what it
+/// says of its loading, and the document it shows, are of an earlier one.
+#[derive(Default)]
+struct Loads {
+    sent: u32,
+    seen: u32,
+    /// The history entry each load sent goes back or forward to, if it does,
+    /// from `seen` on.
+    entries: std::collections::VecDeque<Option<usize>>,
+}
+
+impl ToContent {
+    /// Does this message start or end a load?
+    pub(super) fn is_load(&self) -> bool {
+        matches!(self, ToContent::Navigate { .. } | ToContent::LoadHtml { .. } | ToContent::ShowReader { .. } | ToContent::ShowText | ToContent::Stop)
+    }
+}
+
 pub struct ContentHandle {
+    loads: std::sync::Mutex<Loads>,
     #[allow(dead_code)]
     pub tab_id: u64,
     /// Distinguishes this thread's messages from those of a replaced one.
@@ -666,7 +689,7 @@ impl ContentHandle {
             if let Some(binding) = &window_context { binding.renderer_gone(); }
             failed_sink(tab_id, epoch, FromContent::Crashed(format!("Could not start content thread: {e}")));
         }
-        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, stop, window_context, renderer_pid: None, site, admission_rejected: false }
+        ContentHandle { loads: Default::default(), tab_id, epoch, recovery_url: None, tx, busy, stop, window_context, renderer_pid: None, site, admission_rejected: false }
     }
 
     /// The tab's content runs in a renderer process.
@@ -703,7 +726,7 @@ impl ContentHandle {
                 None
             }
         };
-        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, stop: StopSignal::default(), window_context, renderer_pid: pid, site, admission_rejected }
+        ContentHandle { loads: Default::default(), tab_id, epoch, recovery_url: None, tx, busy, stop: StopSignal::default(), window_context, renderer_pid: pid, site, admission_rejected }
     }
 
     pub fn context_id(&self) -> Option<u64> { self.window_context.as_ref().map(|binding| binding.id) }
@@ -755,7 +778,45 @@ impl ContentHandle {
     pub fn process_hosts(&self, _key: &str) -> bool { false }
 
     pub fn send(&self, msg: ToContent) {
+        self.send_to(msg, None);
+    }
+
+    /// Send; a load of the history entry `entry`, if of one.
+    pub(super) fn send_to(&self, msg: ToContent, entry: Option<usize>) {
+        if msg.is_load() {
+            let mut loads = self.loads();
+            loads.sent = loads.sent.wrapping_add(1);
+            loads.entries.push_back(entry);
+        }
         let _ = self.tx.send(Inbox::Ui(msg));
+    }
+
+    fn loads(&self) -> std::sync::MutexGuard<'_, Loads> {
+        self.loads.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The page has read load `n`.
+    pub(super) fn load_seen(&self, n: u32) {
+        let mut loads = self.loads();
+        let new = n.wrapping_sub(loads.seen);
+        // (Only what was sent, and in order, whatever the page says.)
+        if new == 0 || new > loads.sent.wrapping_sub(loads.seen) { return; }
+        // (The entry of the load seen last stays in front.)
+        let gone = if loads.seen == 0 { new - 1 } else { new };
+        loads.entries.drain(..gone as usize);
+        loads.seen = n;
+    }
+
+    /// Is the page still to read the last load it was sent?
+    pub(super) fn behind(&self) -> bool {
+        let loads = self.loads();
+        loads.seen != loads.sent
+    }
+
+    /// The history entry that the load the page read last goes to.
+    pub(super) fn entry_seen(&self) -> Option<usize> {
+        let loads = self.loads();
+        if loads.seen == 0 { None } else { loads.entries.front().copied().flatten() }
     }
 
     /// How long the thread has been busy with its current task (None when
@@ -807,7 +868,7 @@ impl ContentHandle {
     /// A handle nothing serves: the test reads what was sent to it.
     pub(in crate::gui) fn detached(tab_id: u64, epoch: u64, site: Option<String>) -> (ContentHandle, impl Fn() -> Vec<ToContent>) {
         let (tx, rx) = channel();
-        let handle = ContentHandle { tab_id, epoch, recovery_url: None, tx, busy: Arc::default(), stop: StopSignal::default(), window_context: None, renderer_pid: None, site, admission_rejected: false };
+        let handle = ContentHandle { loads: Default::default(), tab_id, epoch, recovery_url: None, tx, busy: Arc::default(), stop: StopSignal::default(), window_context: None, renderer_pid: None, site, admission_rejected: false };
         (handle, move || rx.try_iter().filter_map(|m| match m { Inbox::Ui(msg) => Some(msg), _ => None }).collect())
     }
 }
@@ -892,4 +953,26 @@ pub(crate) fn style_summary(s: &rabbithole_engine::style::ComputedStyle, rect: O
     push("align-items", kw(&s.align_items));
     push("inset", edges(len(&s.inset.top), len(&s.inset.right), len(&s.inset.bottom), len(&s.inset.left)));
     out
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_is_behind_until_it_has_read_the_last_load() {
+        let (h, _) = ContentHandle::detached(1, 1, None);
+        assert!(!h.behind());
+        h.send_to(ToContent::ShowText, Some(4));
+        h.send(ToContent::TrimMemory);
+        h.send(ToContent::Stop);
+        h.send_to(ToContent::ShowText, Some(2));
+        // (A page says what it likes.)
+        for (seen, entry) in [(9, None), (1, Some(4)), (9, Some(4)), (2, None), (1, None), (3, Some(2))] {
+            assert!(h.behind());
+            h.load_seen(seen);
+            assert_eq!(h.entry_seen(), entry, "after {seen}");
+        }
+        assert!(!h.behind());
+    }
 }
