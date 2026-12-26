@@ -466,3 +466,74 @@ fn many_changes_ask_each_has_once() {
     for &r in &rows { let inner = page.doc.first_child(r).unwrap(); page.doc.set_attr(inner, "class", None); }
     check(&engine, &mut page, "all off");
 }
+
+/// A custom property set on the root restyles the elements that read it, directly, through
+/// another one or in a container query, and not the thousands that do not.
+#[test]
+fn a_custom_property_restyles_the_elements_that_read_it() {
+    verify_every_flush();
+    let rows: String = (0..3000).map(|i| format!("<div class=r{}><i>x</i></div>", i % 3)).collect();
+    let (engine, mut page) = load(&format!("<html><head><style>:root {{ --far: var(--near); --other: 1px; --near: 0px }} .r0 {{ padding: var(--other) }} #a {{ margin: var(--near) }} #b {{ margin: var(--none, var(--far)) }} #c::before {{ content: 'x'; padding: var(--far) }} #d {{ --own: 1 }} @container style(--asked: 1) {{ #e {{ color: red }} }}</style></head><body>{rows}<p id=a>a</p><p id=b>b</p><p id=c>c</p><div id=d><p id=e>e</p></div></body></html>"));
+    check(&engine, &mut page, "initial");
+    let html = page.doc.html_element().unwrap();
+    for (i, value) in ["--near: 1px", "--near: 2px", "--near: 2px; --unread: 3", "--near: 5px; --unread: 4"].iter().enumerate() {
+        let before = page.incr.stats.elements_restyled;
+        page.doc.set_attr(html, "style", Some(value));
+        check(&engine, &mut page, value);
+        let restyled = page.incr.stats.elements_restyled - before;
+        assert!(restyled < 20, "{restyled} elements restyled for {value} ({i})");
+    }
+    for value in ["--other: 7px", "--asked: 1", "--asked: 2", ""] {
+        page.doc.set_attr(html, "style", Some(value));
+        check(&engine, &mut page, value);
+    }
+}
+
+/// Custom properties that change anywhere, read in every way there is: always the styles and the
+/// custom properties a full restyle gives. (No rule for a pseudo-element is in a container query:
+/// its container can be its own element, whose custom properties a full restyle does not know yet
+/// when it matches the rule and an incremental one knows from before. Not what is tested here.)
+#[test]
+fn random_custom_property_changes_match_a_full_restyle() {
+    verify_every_flush();
+    const SELECTORS: &[&str] = &["*", ":root", "body", ".a", ".b", ".a .b", "p", "span", "div > *", ".a::before", "*::after", "p::first-letter", "p::first-line", "li::marker", "input::placeholder", "#k", "#k *"];
+    const DECLARATIONS: &[&str] = &[
+        "--v0: 4px", "--v1: var(--v0)", "--v2: var(--none, var(--v1))", "--v3: calc(var(--v2) + 1px)", "--v0: inherit", "--v1: initial", "--v2: unset", "--v0: var(--v3)", "--v3: 1em",
+        "padding: var(--v0, 1px)", "margin-left: var(--v1)", "font-size: calc(10px + var(--v2, 2px))", "border-top: var(--v3) solid", "width: var(--none, var(--v1))", "content: 'z'", "display: inline-block", "color: inherit", "padding: inherit", "all: unset",
+        "--in: var(--v0)", "--out: var(--v1)", "--out: 9px", "--in: 2em", "margin-top: var(--in)", "margin-bottom: var(--out)", "--out: inherit",
+        "padding-left: if(style(--v0: 4px): 7px; else: var(--v1, 3px))", "margin-right: --twice(var(--v0))", "text-indent: --reads()", "margin-right: attr(data-x type(<length>), var(--v2))", "--v1: attr(data-x type(<length>))",
+        "container-type: inline-size", "container-name: --box", "display: none",
+    ];
+    const WRAPS: &[&str] = &["", "", "", "", "@container style(--v0: 4px)", "@container style(--v2)", "@container style(--out: 9px)", "@container style(--v1 > 3px)", "@container not style(--in: 4px)", "@container (width > var(--v0))"];
+    const VALUES: &[&str] = &["--v0: 4px", "--v0: 5px", "--v0: 5px; --v1: 6px", "--v1: 4px", "--v2: 0px", "--v3: 2px; --v0: 4px", "--in: 4px", "--out: 9px", "--out: 3px; --in: 1em", "--unread: 1", "--v0: var(--v1)", "--v1: var(--v0); --v0: var(--v1)", "font-size: 21px", "color: red", "padding: var(--v3)", ""];
+    let mut few = 0;
+    for seed in 1..=60u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut r = move |n: usize| { state ^= state << 13; state ^= state >> 7; state ^= state << 17; (state % n as u64) as usize };
+        let mut css = String::from("@property --in { syntax: '<length>'; inherits: true; initial-value: 1px } @property --out { syntax: '<length>'; inherits: false; initial-value: 3px } @function --twice(--n <length>) returns <length> { result: calc(var(--n) * 2) } @function --reads() { result: var(--v1) }");
+        if seed % 3 == 0 { css.clear(); }
+        for _ in 0..10 {
+            let selector = SELECTORS[r(SELECTORS.len())];
+            let rule = format!("{} {{ {}; {} }}", selector, DECLARATIONS[r(DECLARATIONS.len())], DECLARATIONS[r(DECLARATIONS.len())]);
+            let wrap = if selector.contains("::") { "" } else { WRAPS[r(WRAPS.len())] };
+            css.push_str(&if wrap.is_empty() { rule } else { format!("{wrap} {{ {rule} }}") });
+        }
+        let (engine, mut page) = load(&format!("<html><head><style>{css}</style></head><body><div id=k class=a><p>1</p><p class=b>2<span>t</span></p><div class=h><template shadowrootmode=open><style>:host {{ --v2: var(--v0) }} p {{ margin: var(--v1) }} ::slotted(*) {{ padding: var(--v2) }}</style><p>s</p><slot></slot></template><span>slotted</span></div></div><div data-x=8px><p>3</p><span class=a>4</span><ul><li>5</li></ul><input placeholder=x></div><p class='a b'>6</p></body></html>"));
+        check(&engine, &mut page, &format!("seed {seed}: {css}"));
+        for step in 0..25 {
+            for _ in 0..1 + r(2) {
+                let nodes: Vec<_> = page.doc.descendants(page.doc.html_element().unwrap()).filter(|&n| page.doc.element(n).is_some() && page.doc.tag(n) != Some("style")).collect();
+                let n = if r(2) == 0 { [page.doc.html_element(), page.doc.body()][r(2)].unwrap() } else { nodes[r(nodes.len())] };
+                match r(10) {
+                    0 => page.doc.set_attr(n, "class", [None, Some("a"), Some("b"), Some("a b")][r(4)]),
+                    1 => page.doc.set_attr(n, "data-x", [None, Some("4px"), Some("5px")][r(3)]),
+                    _ => page.doc.set_attr(n, "style", Some(VALUES[r(VALUES.len())])),
+                }
+            }
+            let before = page.incr.stats.elements_restyled;
+            check(&engine, &mut page, &format!("seed {seed} step {step}: {css}"));
+            few += (page.incr.stats.elements_restyled - before < 8) as u32;
+        }
+    }
+    assert!(few > 100, "only {few} of the flushes left most elements alone");
+}

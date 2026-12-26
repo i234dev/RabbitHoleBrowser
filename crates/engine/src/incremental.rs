@@ -859,7 +859,8 @@ impl Engine {
             if verify_enabled() {
                 let mut check = StyleEngine::new(&page.sheets, &env);
                 let full = check.full(&page.doc, &page.sheets, &opts);
-                if let Err(e) = check_styles(&page.doc, &page.styles, &full, &|n| page.anim.has_effects(n)) {
+                let vars = incr.style.as_ref().map_or(Ok(()), |se| check_vars(&page.doc, &page.styles, se, &check, &|n| page.anim.has_effects(n)));
+                if let Err(e) = check_styles(&page.doc, &page.styles, &full, &|n| page.anim.has_effects(n)).and(vars) {
                     panic!("RH_VERIFY_INCREMENTAL: {e}");
                 }
             }
@@ -2125,6 +2126,15 @@ fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &
                 }
             }
         }
+    }
+}
+
+/// The same for the custom properties, which can differ where no declaration reads them.
+fn check_vars(doc: &Document, inc: &rabbithole_style::StyledTree, engine: &StyleEngine, full: &StyleEngine, animated: &dyn Fn(NodeId) -> bool) -> Result<(), String> {
+    let nodes = (Document::ROOT..doc.nodes.len()).filter(|&n| doc.is_connected(n) && doc.element(n).is_some() && doc.ancestor_or_self(n, animated).is_none());
+    match engine.custom_properties_differ(full, inc, nodes) {
+        Some(n) => Err(format!("custom properties of <{}> (node {n}) differ from a full restyle", doc.tag(n).unwrap_or("?"))),
+        None => Ok(()),
     }
 }
 

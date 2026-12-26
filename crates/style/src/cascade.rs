@@ -582,6 +582,8 @@ pub(crate) struct ScopeIndex {
     pub(crate) has_size_query_functions: bool,
     /// Some rule has an `@container` query that asks about styles.
     pub(crate) has_style_queries: bool,
+    /// The custom properties the `@container` queries name.
+    pub(crate) query_names: crate::vars::Names,
     /// Some rule has an `@container` query.
     pub(crate) has_container_queries: bool,
     /// Some rule styles a carousel pseudo-element.
@@ -646,7 +648,7 @@ impl ScopeIndex {
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
         ua_only.add_ua_rules(&ua_rules, env);
-        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, has_container_queries: false, has_carousel: false, registrations: crate::registered::build(author, env) };
+        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, query_names: Default::default(), has_container_queries: false, has_carousel: false, registrations: crate::registered::build(author, env) };
         ix.rebuild_shadow(author, env);
         ix
     }
@@ -847,6 +849,19 @@ impl ScopeIndex {
         }
         let scopes = || std::iter::once(&self.doc).chain(self.by_root.values().map(|&i| &self.shadow[i]));
         self.has_style_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.as_ref().is_some_and(|q| q.iter().any(|q| q.uses_style()))));
+        let mut query_names = crate::vars::Names::default();
+        for query in scopes().flat_map(|index| index.rules.iter()).filter_map(|r| r.container.as_ref()).flat_map(|q| q.iter()) {
+            for text in query.clauses.iter().map(|c| c.query.as_str()).filter(|t| t.contains("--")) {
+                if text.contains('\\') {
+                    query_names = crate::vars::Names::ALL;
+                }
+                for (at, _) in text.match_indices("--") {
+                    let end = text[at..].find(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '-' && c != '_').map_or(text.len(), |n| at + n);
+                    query_names.add(&text[at..end]);
+                }
+            }
+        }
+        self.query_names = query_names;
         self.has_container_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.is_some()));
         self.has_carousel = scopes().any(|index| index.rules.iter().any(|r| {
             matches!(r.selector.pseudo_element, Some(PseudoElement::Carousel(_))) || r.decls.iter().any(|d| d.name == "scroll-target-group")
@@ -931,6 +946,8 @@ pub(crate) struct ElementOut {
     /// `sibling-count()`, so it must be restyled whenever its parent's list
     /// of child elements changes.
     pub(crate) sibling_dep: bool,
+    /// The custom properties its declarations (and those of its pseudo-elements) name.
+    pub(crate) reads: crate::vars::Names,
 }
 
 /// Parsed `style` attributes and presentational hints, keyed by source
@@ -1410,8 +1427,20 @@ fn compute_element_shared<'a>(
         }
     }
     crate::values::set_container_unit_basis(cq_w, cq_h);
+    // Functions and attributes can name any.
+    let reads = if need_attrs || functions.is_some() { crate::vars::Names::ALL } else {
+        let mut reads = crate::vars::Names::default();
+        for d in matched.iter().map(|m| m.decl).chain(presentational.iter()).chain(style_attr.iter()) {
+            reads.add_written(&d.value);
+            if d.name.starts_with("--") {
+                reads.add(&d.name);
+            }
+        }
+        reads
+    };
     let mut out = cascade_matched(doc, node, matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
     // (Such a style is not shared: the scope is there only with `need_attrs`.)
+    out.reads = reads;
     out.sibling_dep = need_attrs && TREE_POS_READ.with(std::cell::Cell::get);
     if let (Some(cache), Some(k)) = (share, key) {
         if cache.map.len() > 200_000 {
@@ -1995,7 +2024,7 @@ fn cascade_matched(
     }
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
-    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep, sibling_dep: false };
+    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep, sibling_dep: false, reads: Default::default() };
     if out.style.display.is_none() || pseudo_local.is_empty() {
         return out;
     }
