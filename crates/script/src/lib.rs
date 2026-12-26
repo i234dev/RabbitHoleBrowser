@@ -636,6 +636,7 @@ impl ScriptHost {
         rabbithole_js::set_waited_clock(rabbithole_webgl::waited);
         rabbithole_js::set_helped_clock(rabbithole_webgl::vertex_time);
         rabbithole_webgl::set_cpu_clock(rabbithole_js::realm::thread_cpu_time);
+        rabbithole_webgl::set_worker_start(rabbithole_js::realm::yield_to_others);
         rabbithole_webgl::set_stop_check(rabbithole_js::StopSignal::due_here);
         let is_worker = worker.is_some();
         let (service_context, service_registry) = service_worker::new_context(env, worker.as_ref().map(|w| w.1));

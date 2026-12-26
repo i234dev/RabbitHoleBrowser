@@ -336,3 +336,22 @@ fn a_loop_of_deferred_draws_and_readbacks_is_stopped() {
     let Some(_one) = measurable() else { return };
     in_a_deferred_frame(BUDGET, "", "for (;;) { gl.drawArrays(gl.TRIANGLES, 0, 3); seen(); n++; }");
 }
+
+/// The threads that shade give way to the browser's own: with several pages
+/// drawing all the time the phone still answers.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_threads_that_shade_give_way() {
+    // (Field 19 of `stat`, after the name in parentheses, is the nice value.)
+    let nice = |stat: String| stat.rsplit(')').next().unwrap().split_whitespace().nth(16).unwrap().parse::<i32>().unwrap();
+    let own = || nice(std::fs::read_to_string("/proc/thread-self/stat").unwrap());
+    let before = own();
+    let mut page = Page::new("");
+    run(&mut page.env, &mut page.host, "paint(1); pixel()");
+    let threads: Vec<(String, i32)> = std::fs::read_dir("/proc/self/task").unwrap().flatten()
+        .filter_map(|t| Some((std::fs::read_to_string(t.path().join("comm")).ok()?.trim().to_string(), nice(std::fs::read_to_string(t.path().join("stat")).ok()?))))
+        .collect();
+    let shading: Vec<i32> = threads.iter().filter(|t| t.0 == "webgl-raster").map(|t| t.1).collect();
+    assert!(!shading.is_empty() && shading.iter().all(|&n| n >= rabbithole_js::realm::YIELDING), "{threads:?}");
+    assert_eq!(own(), before, "the page's own thread");
+}
