@@ -8076,6 +8076,22 @@ pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &Compu
     Some((apply_declarations(doc, node, &local, &vars, parent, root_font_size, cx.env, cx.opts, false, true, functions.as_ref()), names, authored))
 }
 
+/// The carousel pseudo-elements of `node` that some rule matches, in any of
+/// their states (`scratch` is a buffer kept between calls).
+pub(crate) fn carousel_parts(doc: &Document, node: NodeId, cx: &MatchCtx<'_, '_, '_>, scratch: &mut Vec<usize>) -> Vec<rabbithole_css::selector::CarouselPart> {
+    let index = cx.scopes.for_scope(doc.containing_shadow_root(node));
+    index.candidates(doc, node, scratch);
+    let mut parts = Vec::new();
+    for r in scratch.iter().map(|&i| &index.rules[i]) {
+        if let Some(PseudoElement::Carousel(p)) = r.selector.pseudo_element {
+            if !parts.contains(&p.part) && r.match_proximity(doc, node, cx).is_some() {
+                parts.push(p.part);
+            }
+        }
+    }
+    parts
+}
+
 /// Whether any rule of the index styles the pseudo-element `which`.
 pub(crate) fn index_has_pseudo(scopes: &ScopeIndex, which: PseudoElement) -> bool {
     std::iter::once(&scopes.doc).chain(scopes.shadow.iter()).any(|ix| ix.rules.iter().any(|r| r.selector.pseudo_element == Some(which)))

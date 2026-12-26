@@ -121,6 +121,8 @@ pub(crate) struct Origin<'a> {
 /// The style of the pseudo-element `part` (a button by its physical
 /// direction) in the states `states`.
 pub(crate) fn pseudo_style(origin: &Origin<'_>, cx: &MatchCtx<'_, '_, '_>, part: CarouselPart, states: u16) -> ComputedStyle {
+    #[cfg(test)]
+    tests::CASCADED.with(|c| c.set(c.get() + 1));
     let accept = |p: Option<PseudoElement>| match p {
         Some(PseudoElement::Carousel(CarouselPseudo { part: wanted, states: asked })) => {
             let same = match (wanted, part) {
@@ -136,4 +138,39 @@ pub(crate) fn pseudo_style(origin: &Origin<'_>, cx: &MatchCtx<'_, '_, '_>, part:
     let ua = ua_declarations(part, states);
     pseudo_style_by(origin.doc, origin.node, origin.style, origin.vars, origin.root_font_size, cx, &accept, &ua, true)
         .map_or_else(|| ComputedStyle::inherit_from(origin.style), |(style, _)| style)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! { pub(super) static CASCADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+    /// Rules for these pseudo-elements cost only the elements they match: a
+    /// page may carry them for a component it does not show.
+    #[test]
+    fn only_matched_elements_get_a_cascade_of_their_carousel_pseudo_elements() {
+        let css = ".list::scroll-button(*) { color: red } .list::scroll-button(inline-end) { content: 'next' } \
+                   .item::scroll-marker { content: '' } .edit .list::scroll-marker { content: 'x' }";
+        let run = |body: &str| {
+            let doc = rabbithole_html::parse(body);
+            let sheet = rabbithole_css::parse_stylesheet(css);
+            CASCADED.with(|c| c.set(0));
+            let tree = crate::style_tree(&doc, &[sheet], &crate::MediaEnv { width: 1000.0, height: 800.0, screen: true, scripting: true });
+            (doc, tree, CASCADED.with(|c| c.get()))
+        };
+        let plain = "<p><b>a</b><i>b</i></p>".repeat(50);
+        let (_, tree, cascaded) = run(&plain);
+        assert_eq!((tree.carousel.len(), cascaded), (0, 0));
+        let (doc, tree, cascaded) = run(&format!("{plain}<ul class=list><li class=item>a<li>b</ul>"));
+        let of = |class: &str| {
+            let node = (0..doc.node_count()).find(|&n| doc.element(n).is_some_and(|e| e.attr("class") == Some(class))).unwrap();
+            &tree.carousel[&node]
+        };
+        assert_eq!(tree.carousel.len(), 2);
+        assert_eq!(of("list").buttons.iter().map(|(d, _)| *d).collect::<Vec<_>>(), [ButtonDirection::Right]);
+        assert!(of("list").marker.is_none() && of("item").marker.is_some());
+        // The four buttons of the list and the marker of the item.
+        assert_eq!(cascaded, 5);
+    }
 }

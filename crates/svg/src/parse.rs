@@ -1347,17 +1347,81 @@ fn decode_data_url(href: &str) -> Option<Image> {
 }
 
 fn decode_data_image(href: &str, width: Option<f32>, height: Option<f32>) -> Option<(Image, (f32, f32))> {
-    let (meta, bytes) = data_url_bytes(href)?;
-    if meta.contains("svg") {
-        return svg_data_image(&bytes, width, height);
-    }
-    let image = Image::decode(&bytes)?;
+    let known = DATA_IMAGES.with(|c| c.borrow_mut().get(href));
+    let image = match known {
+        Some(image) => image,
+        None => {
+            let (meta, bytes) = data_url_bytes(href)?;
+            if meta.contains("svg") {
+                return svg_data_image(&bytes, width, height);
+            }
+            #[cfg(test)]
+            DATA_IMAGES_DECODED.with(|c| c.set(c.get() + 1));
+            let image = Image::decode(&bytes)?;
+            DATA_IMAGES.with(|c| c.borrow_mut().put(href, &image));
+            image
+        }
+    };
     let (iw, ih) = image.natural_size();
     let size = crate::resolved_size((Some(iw), Some(ih), None), width, height);
     Some((image, size))
 }
 
+/// The pictures of `data:` URLs decoded last. The tree of an animated
+/// inline `<svg>` is built again for every step, and its pictures are the
+/// same ones each time.
+#[derive(Default)]
+struct DataImages {
+    /// The latest used last. The pixels are shared with the trees.
+    held: Vec<(Box<str>, Image)>,
+}
+
+impl DataImages {
+    const MAX_BYTES: usize = 16 << 20;
+    const MAX_IMAGES: usize = 32;
+
+    fn cost((href, image): &(Box<str>, Image)) -> usize {
+        href.len() + image.rgba.len() + image.source.as_ref().map_or(0, |s| s.bytes.len())
+    }
+
+    fn get(&mut self, href: &str) -> Option<Image> {
+        let at = self.held.iter().rposition(|(h, _)| **h == *href)?;
+        let entry = self.held.remove(at);
+        let image = entry.1.clone();
+        self.held.push(entry);
+        Some(image)
+    }
+
+    fn put(&mut self, href: &str, image: &Image) {
+        // (An animated picture counts its time from its decoding.)
+        if image.anim.is_some() {
+            return;
+        }
+        let entry = (Box::from(href), image.clone());
+        let mut total = Self::cost(&entry);
+        if total > Self::MAX_BYTES {
+            return;
+        }
+        self.held.push(entry);
+        let mut keep = 1;
+        for e in self.held.iter().rev().skip(1).take(Self::MAX_IMAGES - 1) {
+            total += Self::cost(e);
+            if total > Self::MAX_BYTES {
+                break;
+            }
+            keep += 1;
+        }
+        self.held.drain(..self.held.len() - keep);
+    }
+}
+
+#[cfg(test)]
 rabbithole_tls::thread_local! {
+    static DATA_IMAGES_DECODED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+rabbithole_tls::thread_local! {
+    static DATA_IMAGES: std::cell::RefCell<DataImages> = std::cell::RefCell::new(DataImages::default());
     /// Nesting of SVG images decoded inside SVG images.
     static SVG_IMAGE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -1611,4 +1675,44 @@ pub(crate) fn conditions_pass(doc: &Document, n: NodeId) -> bool {
         }
     }
     attr_ci(doc, n, "requiredextensions").is_none()
+}
+
+#[cfg(test)]
+mod data_image_tests {
+    use super::*;
+
+    const PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn a_data_picture_is_decoded_once_for_the_trees_of_an_animation() {
+        DATA_IMAGES.with(|c| c.borrow_mut().held.clear());
+        DATA_IMAGES_DECODED.with(|c| c.set(0));
+        for step in 0..5 {
+            let xml = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><image x="{step}" width="{}" height="4" href="{PIXEL}"/></svg>"#, step + 1);
+            let tree = crate::SvgTree::parse(&xml).expect("tree");
+            assert_eq!(tree.rasterize(&rabbithole_gfx::FontContext::new(), 20, 20).width, 20);
+        }
+        assert_eq!(DATA_IMAGES_DECODED.with(|c| c.get()), 1);
+        // The size of the element is not part of what is kept.
+        let a = decode_data_image(PIXEL, Some(3.0), Some(4.0)).unwrap();
+        let b = decode_data_image(PIXEL, Some(7.0), None).unwrap();
+        assert_eq!((a.1, b.1), ((3.0, 4.0), (7.0, 7.0)));
+        assert!(std::sync::Arc::ptr_eq(&a.0.rgba, &b.0.rgba));
+    }
+
+    #[test]
+    fn the_kept_data_pictures_stay_within_their_limits() {
+        let mut kept = DataImages::default();
+        let image = Image::decode(&data_url_bytes(PIXEL).unwrap().1).unwrap();
+        for i in 0..DataImages::MAX_IMAGES + 5 {
+            kept.put(&format!("{i}"), &image);
+        }
+        assert_eq!(kept.held.len(), DataImages::MAX_IMAGES);
+        assert!(kept.get("4").is_none() && kept.get("5").is_some());
+        kept.put(&"x".repeat(DataImages::MAX_BYTES - 10), &image);
+        assert!(kept.held.len() < 5 && kept.get("5").is_some());
+        let before = kept.held.len();
+        kept.put(&"y".repeat(DataImages::MAX_BYTES), &image);
+        assert_eq!(kept.held.len(), before);
+    }
 }

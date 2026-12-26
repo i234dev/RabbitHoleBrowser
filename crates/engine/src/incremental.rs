@@ -145,8 +145,9 @@ pub struct IncrementalState {
     /// Styles of unrendered elements computed since the last style flush
     /// (`getComputedStyle` inside `display: none` subtrees).
     unrendered: std::cell::RefCell<HashMap<NodeId, Option<std::rc::Rc<rabbithole_style::ComputedStyle>>>>,
-    /// How many were computed over the life of the page.
-    unrendered_computed: std::cell::Cell<usize>,
+    /// Those of their unrendered ancestors, met on the way, with them: a
+    /// script that measures a closed menu asks for one after the other.
+    unrendered_chains: std::cell::RefCell<rabbithole_style::restyle::ChainStyles>,
     /// Mutation log entries scanned since the last style flush, whether
     /// one changed the style sheets, and the nodes they changed (see
     /// [`Engine::style_chain_without_flush`]).
@@ -415,10 +416,10 @@ impl IncrementalState {
         }
     }
 
-    /// How many styles of unrendered elements were computed so far (each
-    /// along its whole ancestor chain).
+    /// How many styles of unrendered elements were computed so far, those of
+    /// their unrendered ancestors included.
     pub fn unrendered_styles(&self) -> usize {
-        self.unrendered_computed.get()
+        self.unrendered_chains.borrow().computed
     }
 
     /// A new display list replaced `old`.
@@ -588,7 +589,6 @@ impl Engine {
             return s.clone();
         }
         let s = self.unrendered_style_uncached(page, node);
-        page.incr.unrendered_computed.set(page.incr.unrendered_computed.get() + 1);
         page.incr.unrendered.borrow_mut().insert(node, s.clone());
         s
     }
@@ -602,7 +602,7 @@ impl Engine {
             document_base: &base_str,
         };
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-        se.style_chain_from(&page.doc, &opts, node, Some(&page.styles))
+        se.unrendered_style(&page.doc, &opts, &page.styles, node, &mut page.incr.unrendered_chains.borrow_mut())
     }
 
     /// Bring `page.styles` up to date with the DOM, stylesheets, viewport
@@ -610,6 +610,7 @@ impl Engine {
     /// dirty (see [`Engine::flush_layout`]).
     pub fn flush_style(&self, page: &mut Page) {
         page.incr.unrendered.get_mut().clear();
+        page.incr.unrendered_chains.get_mut().clear();
         *page.incr.sheet_scan.get_mut() = Default::default();
         let fonts_now = page.fonts.selection_generation();
         if page.incr.fonts_seen != Some(fonts_now) {

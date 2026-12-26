@@ -2941,17 +2941,24 @@ impl StyleEngine {
     }
 
     pub fn style_chain_from(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>) -> Option<Rc<ComputedStyle>> {
-        self.style_chain_with_vars(doc, opts, target, tree).map(|(style, _)| style)
+        self.style_chain_with_vars(doc, opts, target, tree, &mut ChainStyles::default()).map(|(style, _)| style)
+    }
+
+    /// [`StyleEngine::style_chain_from`] of an element the tree holds no
+    /// style for. `kept` holds what was computed on the way to others of its
+    /// subtree; the caller drops it when styles are flushed again.
+    pub fn unrendered_style(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, target: NodeId, kept: &mut ChainStyles) -> Option<Rc<ComputedStyle>> {
+        self.style_chain_with_vars(doc, opts, target, Some(tree), kept).map(|(style, _)| style)
     }
 
     /// The computed value of custom property `name` of `target`, an element
     /// the tree holds no style for (inside a `display: none` subtree).
     pub fn unrendered_custom_property(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, target: NodeId, name: &str) -> Option<Option<Vec<rabbithole_css::Token>>> {
-        let (_, vars) = self.style_chain_with_vars(doc, opts, target, Some(tree))?;
+        let (_, vars) = self.style_chain_with_vars(doc, opts, target, Some(tree), &mut ChainStyles::default())?;
         Some(crate::cascade::resolve_custom_property(name, &vars))
     }
 
-    fn style_chain_with_vars(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>) -> Option<(Rc<ComputedStyle>, Rc<Vars>)> {
+    fn style_chain_with_vars(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>, kept: &mut ChainStyles) -> Option<(Rc<ComputedStyle>, Rc<Vars>)> {
         let html = doc.html_element().or_else(|| doc.svg_root())?;
         let mut chain = Vec::new();
         let mut cur = Some(target);
@@ -3000,17 +3007,40 @@ impl StyleEngine {
             style_source: so_far.as_ref().map(|s| s as &dyn rabbithole_css::container::StyleSource),
         };
         for &node in &chain {
-            let out = compute_element(doc, node, &parent, &vars, root_fs, &cx, &mut decls, None, &mut candidates, &mut matched, None);
+            // (An element is kept with all the ones above it.)
+            let (style, its_vars) = match kept.styles.get(&node) {
+                Some((style, vars)) => (style.clone(), vars.clone()),
+                None => {
+                    let out = compute_element(doc, node, &parent, &vars, root_fs, &cx, &mut decls, None, &mut candidates, &mut matched, None);
+                    kept.computed += 1;
+                    kept.styles.insert(node, (out.style.clone(), out.vars.clone()));
+                    (out.style, out.vars)
+                }
+            };
             if node == html {
-                root_fs = out.style.unzoomed_font_size();
+                root_fs = style.unzoomed_font_size();
             }
-            let style = out.style;
-            vars = out.vars;
+            vars = its_vars;
             overlay.borrow_mut().insert(node, (style.clone(), vars.clone(), hidden));
             hidden |= style.display.is_none();
             parent = style;
         }
         Some((parent, vars))
+    }
+}
+
+/// Styles of elements that are not rendered, computed along their ancestor
+/// chains (see [`StyleEngine::unrendered_style`]).
+#[derive(Default)]
+pub struct ChainStyles {
+    styles: HashMap<NodeId, (Rc<ComputedStyle>, Rc<Vars>)>,
+    /// Elements computed so far.
+    pub computed: usize,
+}
+
+impl ChainStyles {
+    pub fn clear(&mut self) {
+        self.styles.clear();
     }
 }
 
@@ -3302,21 +3332,32 @@ impl StyleEngine {
         let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        let mut scratch = Vec::new();
         for (node, style) in tree.styles.iter().enumerate() {
             let Some(style) = style.as_ref().filter(|s| !s.display.is_none()) else { continue };
             if doc.element(node).is_none() || !doc.is_connected(node) {
+                continue;
+            }
+            // Most elements of a page have no such pseudo-element: only the
+            // parts some rule styles here can generate a box.
+            let styled = crate::cascade::carousel_parts(doc, node, &cx, &mut scratch);
+            let target_group = crate::props::keyword_props::declared(style, "scroll-target-group") == Some("auto");
+            let has_group = crate::props::keyword_props::declared(style, "scroll-marker-group").is_some();
+            if styled.is_empty() && !target_group && !has_group {
                 continue;
             }
             let vars = self.vars.get(node).cloned().flatten().unwrap_or_else(Vars::empty);
             let origin = Origin { doc, node, style, vars: &vars, root_font_size: tree.root_font_size };
             let states_of = |part| states.get(&(node, part)).copied().unwrap_or(0);
             let generated = |part, states| {
+                if !styled.iter().any(|&p| p == part || matches!((p, part), (CarouselPart::Button(_), CarouselPart::Button(_)))) {
+                    return None;
+                }
                 let s = carousel::pseudo_style(&origin, &cx, part, states);
                 (matches!(s.content, Content::Items(_)) && !s.display.is_none()).then(|| Rc::new(s))
             };
-            let mut found = CarouselStyles::default();
-            found.target_group = crate::props::keyword_props::declared(style, "scroll-target-group") == Some("auto");
-            if crate::props::keyword_props::declared(style, "scroll-marker-group").is_some() {
+            let mut found = CarouselStyles { target_group, ..Default::default() };
+            if has_group {
                 let s = carousel::pseudo_style(&origin, &cx, CarouselPart::Group, states_of(CarouselPart::Group));
                 found.group = (!s.display.is_none()).then(|| Rc::new(s));
             }

@@ -1448,6 +1448,13 @@ fn element_zoom(n: NodeRef) -> f32 {
     with_env(|env| env.computed_style(n.node)).map_or(1.0, |s| if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 })
 }
 
+/// A length of the layout in the element's own pixels, whole. An element
+/// that is not rendered measures zero: its zoom, which would take the styles
+/// of all its ancestors, does not matter.
+fn unzoomed_length(n: NodeRef, value: f32) -> f64 {
+    if value == 0.0 { 0.0 } else { (value / element_zoom(n)).round() as f64 }
+}
+
 fn offset_size(n: NodeRef) -> (f32, f32) {
     let fragments = if n.doc == 0 { with_env(|env| env.node_fragments_size(n.node)) } else { None };
     fragments.unwrap_or_else(|| {
@@ -1458,12 +1465,12 @@ fn offset_size(n: NodeRef) -> (f32, f32) {
 
 fn e_offset_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetWidth")?;
-    Ok(Value::Number((offset_size(n).0 / element_zoom(n)).round() as f64))
+    Ok(Value::Number(unzoomed_length(n, offset_size(n).0)))
 }
 
 fn e_offset_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetHeight")?;
-    Ok(Value::Number((offset_size(n).1 / element_zoom(n)).round() as f64))
+    Ok(Value::Number(unzoomed_length(n, offset_size(n).1)))
 }
 
 /// Report the offset parent in a tree scope reachable from the original
@@ -1585,12 +1592,13 @@ fn offset_position(n: NodeRef) -> (f32, f32) {
     // A missing box must stay at zero even inside a scrolled or positioned
     // container. A real box with zero width and height still has a position.
     let frame = frame_id_of(n.doc);
+    let Some(mut r) = node_layout_rect(n, frame) else { return (0.0, 0.0) };
     // A sticky box is where the scroll position puts it: apply a pending
     // scroll anchoring adjustment first, as reading that position does.
     if n.doc == 0 && with_env(|env| env.computed_style(n.node)).is_some_and(|s| s.position == rabbithole_style::Position::Sticky) {
         with_env(|env| env.scroll_settled());
+        r = node_layout_rect(n, frame).unwrap_or(r);
     }
-    let Some(r) = node_layout_rect(n, frame) else { return (0.0, 0.0) };
     let parent = offset_parent_of(n);
     let (ox, oy) = offset_origin(n, parent);
     let (dx, dy) = with_env(|env| env.offset_adjustment(frame, n.node, parent));
@@ -1602,7 +1610,7 @@ fn e_offset_top(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
     if is_body(n) {
         return Ok(Value::Number(0.0));
     }
-    Ok(Value::Number((offset_position(n).1 / element_zoom(n)).round() as f64))
+    Ok(Value::Number(unzoomed_length(n, offset_position(n).1)))
 }
 
 fn e_offset_left(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1610,7 +1618,7 @@ fn e_offset_left(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
     if is_body(n) {
         return Ok(Value::Number(0.0));
     }
-    Ok(Value::Number((offset_position(n).0 / element_zoom(n)).round() as f64))
+    Ok(Value::Number(unzoomed_length(n, offset_position(n).0)))
 }
 
 fn e_offset_parent(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1625,6 +1633,9 @@ fn e_offset_parent(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
 
 fn client_size(n: NodeRef) -> (f32, f32) {
     let r = node_rect(n);
+    if r.w == 0.0 && r.h == 0.0 {
+        return (0.0, 0.0); // (Also an element without a box: no styles needed.)
+    }
     let (bw, bh) = if n.doc == 0 {
         with_env(|env| {
             env.computed_style(n.node)
@@ -1708,10 +1719,11 @@ fn e_client_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     if is_viewport_client(n) {
         return Ok(Value::Number(with_env(|env| env.viewport().0).round() as f64));
     }
-    if is_plain_inline_box(n) {
+    let size = client_size(n).0;
+    if size == 0.0 || is_plain_inline_box(n) {
         return Ok(Value::Number(0.0));
     }
-    Ok(Value::Number((client_size(n).0 / element_zoom(n)).round() as f64))
+    Ok(Value::Number(unzoomed_length(n, size)))
 }
 
 fn e_client_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1719,10 +1731,11 @@ fn e_client_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
     if is_viewport_client(n) {
         return Ok(Value::Number(with_env(|env| env.viewport().1).round() as f64));
     }
-    if is_plain_inline_box(n) {
+    let size = client_size(n).1;
+    if size == 0.0 || is_plain_inline_box(n) {
         return Ok(Value::Number(0.0));
     }
-    Ok(Value::Number((client_size(n).1 / element_zoom(n)).round() as f64))
+    Ok(Value::Number(unzoomed_length(n, size)))
 }
 
 /// `__rhNative.layoutSize(el)`: the untransformed border-box size of the
@@ -1818,12 +1831,14 @@ fn set_element_scroll(realm: &mut Realm, this: &Value, n: NodeRef, x: Option<f64
 
 fn e_scroll_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollWidth")?;
-    Ok(Value::Number((scroll_size(n).0 / if is_document_scroller(n) { 1.0 } else { element_zoom(n) }).round() as f64))
+    let size = scroll_size(n).0;
+    Ok(Value::Number(if is_document_scroller(n) { size.round() as f64 } else { unzoomed_length(n, size) }))
 }
 
 fn e_scroll_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollHeight")?;
-    Ok(Value::Number((scroll_size(n).1 / if is_document_scroller(n) { 1.0 } else { element_zoom(n) }).round() as f64))
+    let size = scroll_size(n).1;
+    Ok(Value::Number(if is_document_scroller(n) { size.round() as f64 } else { unzoomed_length(n, size) }))
 }
 
 /// A layout length as the double the author wrote (not its f32 neighbour).
