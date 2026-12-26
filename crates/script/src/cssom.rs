@@ -4141,7 +4141,7 @@ fn pseudo_value(n: NodeRef, pseudo: PseudoElement, prop: &str, s: std::rc::Rc<Co
     let value = match name.as_str() {
         size @ ("width" | "height") => {
             let (border, horizontal) = (&s.border_width, size == "width");
-            match used().filter(|_| s.display != Display::None) {
+            match used().filter(|_| !matches!(s.display, Display::None | Display::Contents)) {
                 Some(b) => {
                     let (full, edges) = if horizontal {
                         (b.rect.w, border.left + border.right + b.padding[1] + b.padding[3])
