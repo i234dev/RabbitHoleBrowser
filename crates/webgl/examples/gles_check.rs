@@ -251,7 +251,29 @@ fn large_angles(cx: &mut Context) -> Result<(), String> {
     ok("draw", cx.draw_arrays(gl::TRIANGLES, 0, 6))
 }
 
-const SCENES: [(&str, bool, Scene); 15] = [
+/// Same program, texture and unit on both draws. Level two is absent on
+/// the left and defined on the right, with a non-mipmapped min filter.
+fn texture_bounds(cx: &mut Context) -> Result<(), String> {
+    let p = program(cx,
+        "#version 300 es\nin vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }",
+        "#version 300 es\nprecision highp float; uniform highp sampler2D s; out vec4 o;
+        void main(){ o = vec4(texelFetch(s, ivec2(0), 2).x, float(textureSize(s, 2).x) / 16.0, 0.25, 1.0); }")?;
+    array(cx, p, "p", 2, &QUAD)?;
+    let t = cx.create_texture();
+    ok("bind", cx.bind_texture(gl::TEXTURE_2D, t))?;
+    let pixels = vec![255; 64 * 64 * 4];
+    ok("base", cx.tex_image_2d(gl::TEXTURE_2D, 0, gl::RGBA, 64, 64, 0, gl::RGBA, gl::UNSIGNED_BYTE, Some(&pixels)))?;
+    ok("min", cx.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST as i32))?;
+    ok("draw", cx.draw_arrays(gl::TRIANGLES, 0, 6))?;
+    ok("levels", cx.generate_mipmap(gl::TEXTURE_2D))?;
+    cx.enable_scissor(true);
+    let half = SIZE / 2;
+    ok("right", cx.scissor(half as i32, 0, half, SIZE))?;
+    ok("draw", cx.draw_arrays(gl::TRIANGLES, 0, 6))
+}
+
+const SCENES: [(&str, bool, Scene); 16] = [
+    ("texture bounds", true, texture_bounds),
     ("large angles", false, large_angles),
     ("clear", false, clear),
     ("triangle", false, triangle),

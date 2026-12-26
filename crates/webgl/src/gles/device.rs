@@ -16,6 +16,7 @@ use crate::device::{Device, DeviceResult, DrawCall, Image, Lost, Pixels, Resourc
 use crate::format::Kind;
 use crate::framebuffer::Attach;
 use crate::glsl::types::{Base, Scalar};
+use crate::texture::Sampling;
 use crate::{gl, program, Context, MAX_DRAW_VERTICES, MAX_PIXELS, MAX_VERTEX_ATTRIBS};
 
 const MAX_INSTANCES: u32 = 1 << 20;
@@ -523,8 +524,8 @@ impl GlesDevice {
         // Samplers: every (uniform, element) and what it reads.
         let mut uses = Vec::new();
         let mut spans = Vec::new();
-        for (entry, (_, index)) in p.uniforms.iter().enumerate() {
-            let slot = e.uniforms.get(*index).ok_or(Lost::Refused)?;
+        for (entry, uniform) in p.uniforms.iter().enumerate() {
+            let slot = e.uniforms.get(uniform.index).ok_or(Lost::Refused)?;
             if let Some(kind) = objects::sampler_kind(&slot.ty.base) {
                 let cells = objects::uniform_cells(slot, memory).ok_or(Lost::Refused)?;
                 spans.push((entry, uses.len(), cells.len()));
@@ -535,47 +536,60 @@ impl GlesDevice {
         if units.len() > self.probe.limit("MAX_COMBINED_TEXTURE_IMAGE_UNITS").max(0) as usize {
             return Err(Lost::Refused);
         }
-        for (entry, (location, index)) in p.uniforms.iter().enumerate() {
-            let slot = e.uniforms.get(*index).ok_or(Lost::Refused)?;
+        // Resolve once, so the bounds the shader sees describe exactly the
+        // images that will be bound, even after a rebind or sampler change.
+        let bindings: Vec<_> = units.iter().map(|&(unit, (slot, class))| {
+            cx.device_sampling(unit, slot).filter(|s| {
+                objects::class_matches(class, s.kind, s.params.compare_mode == gl::COMPARE_REF_TO_TEXTURE)
+            })
+        }).collect();
+        for (entry, uniform) in p.uniforms.iter_mut().enumerate() {
+            let slot = e.uniforms.get(uniform.index).ok_or(Lost::Refused)?;
             let sampled: Vec<u32>;
             let cells: &[u32] = match spans.iter().find(|s| s.0 == entry) {
                 Some(&(_, at, len)) => {
-                    sampled = of[at..at + len].iter().map(|&u| u as u32).collect();
+                    let mapped = of.get(at..at + len).ok_or(Lost::Refused)?;
+                    if let Some(location) = &uniform.state {
+                        let mut changed = uniform.state_shadow.len() != 4 * len;
+                        uniform.state_shadow.resize(4 * len, 0.0);
+                        for (dst, &unit) in uniform.state_shadow.chunks_exact_mut(4).zip(mapped) {
+                            let binding = bindings.get(unit as usize).ok_or(Lost::Refused)?;
+                            let state = Sampling::uniform(binding.as_ref());
+                            if dst[..] != state[..] {
+                                dst.copy_from_slice(&state);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            g.uniform_4_f32_slice(Some(location), &uniform.state_shadow);
+                        }
+                    }
+                    sampled = mapped.iter().map(|&u| u as u32).collect();
                     &sampled
                 }
                 None => objects::uniform_cells(slot, memory).ok_or(Lost::Refused)?,
             };
-            if p.shadow[entry].as_deref() == Some(cells) {
-                continue;
+            if let Some(location) = &uniform.location {
+                if uniform.shadow.as_slice() != cells {
+                    upload(g, location, &slot.ty.base, cells)?;
+                    uniform.shadow.clear();
+                    uniform.shadow.extend_from_slice(cells);
+                }
             }
-            upload(g, location, &slot.ty.base, cells)?;
-            p.shadow[entry] = Some(cells.to_vec());
         }
-        for (device_unit, &(unit, (slot, class))) in units.iter().enumerate() {
-            self.bind_unit(cx, device_unit as u32, unit, slot, class)?;
+        for (device_unit, (&(_, (slot, class)), binding)) in units.iter().zip(bindings).enumerate() {
+            self.bind_unit(device_unit as u32, slot, class, binding)?;
         }
         Ok(())
     }
 
-    unsafe fn bind_unit(&mut self, cx: &Context, device_unit: u32, unit: u32, slot: usize, class: Class) -> DeviceResult {
+    unsafe fn bind_unit(&mut self, device_unit: u32, slot: usize, class: Class, binding: Option<Sampling>) -> DeviceResult {
         self.gl.active_texture(gl::TEXTURE0 + device_unit);
-        let u = unit as usize;
-        let id = match slot {
-            0 => cx.bound_textures.get(u).copied(),
-            _ => cx.bound_other.get(u).and_then(|b| b.get(slot - 1)).copied(),
-        }
-        .unwrap_or(0);
-        if let Some(t) = cx.textures.get(&id) {
-            let p = cx.unit_params(unit, t);
-            let compare = p.compare_mode == gl::COMPARE_REF_TO_TEXTURE;
-            let usable = t.complete(&p, cx.max_glsl_version < 300)
-                && t.level(0, t.base_level).is_some_and(|l| objects::class_matches(class, l.fmt.kind, compare));
-            if let Some((base, max)) = cx.device_levels(id).filter(|_| usable && self.objects.textures.contains_key(&id)) {
-                let (tex, target) = self.objects.texture(&self.gl, cx, id)?;
-                self.gl.bind_texture(target, Some(tex));
-                self.objects.levels(&self.gl, id, base, max);
-                return self.objects.sampler(&self.gl, device_unit, &p);
-            }
+        if let Some(s) = binding {
+            let t = self.objects.textures.get(&s.texture).ok_or(Lost::Refused)?;
+            self.gl.bind_texture(t.target, Some(t.tex));
+            self.objects.levels(&self.gl, s.texture, s.base, s.max);
+            return self.objects.sampler(&self.gl, device_unit, &s.params);
         }
         self.gl.bind_sampler(device_unit, None);
         self.objects.bind_dummy(&self.gl, slot, class)

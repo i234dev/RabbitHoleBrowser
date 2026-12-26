@@ -13,11 +13,8 @@
 //! shifts by negative amounts or by 32 and more, and float operations outside
 //! their domain (pow, log, sqrt, asin, normalize of zero, ...).
 //!
-//! A texelFetch or textureSize level beyond the levels a texture holds, but
-//! inside the full mipmap chain of its size, cannot be told apart in the shader:
-//! GLSL ES 3.00 cannot ask how many there are. The device sets the texture's
-//! MAX_LEVEL to the last level held, which bounds sampling and textureLod; what
-//! a driver returns for a texelFetch past it is the driver's.
+//! GLSL ES 3.00 cannot ask how many levels a texture holds. Pass the
+//! accessible range with each sampler and check it before even textureSize.
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::ast::*;
@@ -94,6 +91,18 @@ pub(crate) fn with_loop_limit(e: &Executable, limit: u32) -> R<Emitted> {
 
 fn too_long() -> String {
     "the translated shader is too long".into()
+}
+
+/// Samplers are simple fresh names, optionally with a constant array
+/// subscript. Their private state follows the same path, including when
+/// passed to a function. It never appears in WebGL reflection.
+pub(crate) fn sampler_state(name: &str) -> String {
+    format!("m{name}")
+}
+
+fn state_declaration(t: &Type, name: &str) -> String {
+    let size = t.array.map_or(String::new(), |n| format!("[{n}]"));
+    format!("highp vec4 {}{size}", sampler_state(name))
 }
 
 /// Names shared by the two stages.
@@ -823,6 +832,20 @@ impl<'a, 'n> Stage<'a, 'n> {
         Ok(())
     }
 
+    /// One sampler argument followed by its state. Build the access only
+    /// once. Variable indices are handled by the lookup selector instead.
+    fn sampler_argument(&mut self, e: &Expr, out: &mut String) -> R {
+        if !matches!(e.kind, ExprKind::Var(_) | ExprKind::Field(..) | ExprKind::Index(..)) {
+            return Err("unsupported sampler expression".into());
+        }
+        let mut name = String::new();
+        self.expr(e, &mut name)?;
+        out.push_str(&name);
+        out.push_str(", ");
+        out.push_str(&sampler_state(&name));
+        Ok(())
+    }
+
     /// An index into something `length` long.
     fn index(&mut self, i: &Expr, length: u32, out: &mut String) -> R {
         let last = length.saturating_sub(1);
@@ -982,9 +1005,18 @@ impl<'a, 'n> Stage<'a, 'n> {
                 out.push(')');
             }
             ExprKind::Call(f, args) => {
-                out.push_str(&self.funcs[*f].clone());
+                out.push_str(&self.funcs[*f]);
                 out.push('(');
-                self.list(args, out)?;
+                for (i, a) in args.iter().enumerate() {
+                    if i != 0 {
+                        out.push_str(", ");
+                    }
+                    if a.ty.is_sampler() {
+                        self.sampler_argument(a, out)?;
+                    } else {
+                        self.expr(a, out)?;
+                    }
+                }
                 out.push(')');
             }
             ExprKind::Builtin(b, args) => return self.builtin(*b, args, out),
@@ -1239,30 +1271,27 @@ impl<'a, 'n> Stage<'a, 'n> {
                 let helper = self.names.fresh("h");
                 let flat = matches!(dim, SamplerDim::D2 | SamplerDim::Cube);
                 let n = if flat { 2 } else { 3 };
-                let largest = if dim == SamplerDim::D3 { "max(max(z.x, z.y), z.z)" } else { "max(z.x, z.y)" };
                 let ret = if size { Type::vector(Scalar::Int, n) } else { Type::vector(result, 4) };
                 let zero = self.zero(&ret)?;
                 let ret = if size { format!("highp {}", ret.name()) } else { format!("{precision}{}", ret.name()) };
                 let params = if size { String::new() } else { format!("highp ivec{n} p, ") };
-                let mut body = format!(
-                    "if (l < 0 || l > 30) {{ return {zero}; }}\nhighp ivec{n} z = textureSize(s, 0);\nif (({largest} >> l) == 0) {{ return {zero}; }}\n"
-                );
+                let mut body = format!("if (l < 0 || l > int(state.x)) {{ return {zero}; }}\n");
                 if size {
                     body.push_str("return textureSize(s, l);\n");
                 } else {
                     let c = if n == 2 { "xy" } else { "xyz" };
-                    body.push_str("z = textureSize(s, l);\n");
+                    body.push_str(&format!("highp ivec{n} z = textureSize(s, l);\n"));
                     let below: Vec<String> = c.chars().map(|c| format!("p.{c} < 0 || p.{c} >= z.{c}")).collect();
                     body.push_str(&format!("if ({}) {{ return {zero}; }}\nreturn texelFetch(s, p, l);\n", below.join(" || ")));
                 }
-                self.helpers.push_str(&format!("{ret} {helper}({precision}{kind} s, {params}highp int l) {{\n{body}}}\n"));
+                self.helpers.push_str(&format!("{ret} {helper}({precision}{kind} s, highp vec4 state, {params}highp int l) {{\n{body}}}\n"));
                 self.helper_names.insert(key, helper.clone());
                 helper
             }
         };
         out.push_str(&helper);
         out.push('(');
-        self.expr(sampler, out)?;
+        self.sampler_argument(sampler, out)?;
         out.push_str(", ");
         match b {
             Builtin::TextureSize => self.expr(&args[1], out)?,
@@ -1572,6 +1601,9 @@ impl<'a, 'n> Stage<'a, 'n> {
                     }
                 };
                 out.push_str(&format!("uniform {};\n", self.declaration(t, None, &name)?));
+                if t.is_sampler() {
+                    out.push_str(&format!("uniform {};\n", state_declaration(t, &name)));
+                }
             }
         }
         if out.len() > MAX_TEXT {
@@ -1602,6 +1634,9 @@ impl<'a, 'n> Stage<'a, 'n> {
                     }
                 };
                 out.push_str(&format!("uniform {};\n", self.declaration(&var.ty, var.precision, &name)?));
+                if var.ty.is_sampler() {
+                    out.push_str(&format!("uniform {};\n", state_declaration(&var.ty, &name)));
+                }
                 self.uniform_leaves(&var.name, &name, &var.ty)?;
                 self.vars[id] = Some(name);
             }
@@ -1789,6 +1824,9 @@ impl<'a, 'n> Stage<'a, 'n> {
                     (_, ParamDir::InOut) => "inout",
                 };
                 params.push(format!("{how} {}", self.declaration(&var.ty, var.precision, &name)?));
+                if var.ty.is_sampler() {
+                    params.push(format!("in {}", state_declaration(&var.ty, &name)));
+                }
                 if *dir == ParamDir::Out {
                     self.clear(&var.ty, &name, &mut start)?;
                 }

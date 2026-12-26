@@ -128,6 +128,34 @@ pub(super) struct Params {
     pub compare_func: u32,
     pub anisotropy: f32,
 }
+/// State shared by texture binding and the translated shader's private
+/// sampler uniform. A missing binding uses a black texture and has no levels.
+#[cfg(any(feature = "gles", test))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sampling {
+    pub texture: u32,
+    pub base: u32,
+    pub max: u32,
+    pub kind: Kind,
+    pub params: Params,
+}
+
+#[cfg(any(feature = "gles", test))]
+impl Sampling {
+    /// Last relative level, lower and upper LOD clamps, mipmap filter
+    /// (base only, nearest level or linear interpolation).
+    pub fn uniform(binding: Option<&Self>) -> [f32; 4] {
+        let Some(s) = binding else { return [-1.0, 0.0, 0.0, 0.0] };
+        let p = s.params;
+        let mode = match p.min {
+            gl::NEAREST | gl::LINEAR => 0.0,
+            gl::NEAREST_MIPMAP_NEAREST | gl::LINEAR_MIPMAP_NEAREST => 1.0,
+            _ => 2.0,
+        };
+        [(s.max - s.base) as f32, p.min_lod.max(-1000.0), p.max_lod.min(1000.0), mode]
+    }
+}
+
 impl Default for Params {
     fn default() -> Self {
         Params { min: gl::NEAREST_MIPMAP_LINEAR, mag: gl::LINEAR, wrap_s: gl::REPEAT, wrap_t: gl::REPEAT, wrap_r: gl::REPEAT, min_lod: -1000.0, max_lod: 1000.0, compare_mode: gl::NONE, compare_func: gl::LEQUAL, anisotropy: 1.0 }
@@ -459,6 +487,22 @@ impl Context {
         }
         let last = t.mipmap_range(b).0;
         held(last).then_some((base, last))
+    }
+
+    #[cfg(any(feature = "gles", test))]
+    pub(crate) fn device_sampling(&self, unit: u32, slot: usize) -> Option<Sampling> {
+        if slot > 3 {
+            return None;
+        }
+        let texture = self.unit_texture(unit as usize, slot);
+        let t = self.textures.get(&texture)?;
+        let params = self.unit_params(unit, t);
+        if !t.complete(&params, !self.webgl2()) {
+            return None;
+        }
+        let (base, max) = self.device_levels(texture)?;
+        let kind = t.level(0, base)?.fmt.kind;
+        Some(Sampling { texture, base, max, kind, params })
     }
 
     /// Texture bound to the active unit for `target` (a cube face selects the cube map).
@@ -1390,7 +1434,7 @@ fn dim_slot(dim: SamplerDim) -> usize {
         SamplerDim::D2Array => 3,
     }
 }
-fn sampler_slot(t: &crate::glsl::types::Type) -> usize {
+pub(crate) fn sampler_slot(t: &crate::glsl::types::Type) -> usize {
     match t.base {
         crate::glsl::types::Base::Sampler { dim, .. } => dim_slot(dim),
         _ => 0,

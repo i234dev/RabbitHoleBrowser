@@ -7,6 +7,7 @@ use glow::HasContext;
 use crate::device::{DeviceResult, Lost, Resource};
 use crate::format::{self, Format, Kind};
 use crate::framebuffer::Attach;
+use crate::glsl::emit::sampler_state;
 use crate::glsl::types::{Base, SamplerDim, Scalar};
 use crate::program::{Executable, Memory, UniformSlot};
 use crate::texture::Params;
@@ -131,12 +132,19 @@ pub(crate) struct Block {
     bound: Vec<u32>,
 }
 
+/// Locations and last uploads for one page uniform. Sampler state can
+/// change without the page assigning a new texture unit to the sampler.
+pub(crate) struct Uniform {
+    pub index: usize,
+    pub location: Option<glow::UniformLocation>,
+    pub shadow: Vec<u32>,
+    pub state: Option<glow::UniformLocation>,
+    pub state_shadow: Vec<f32>,
+}
+
 pub(crate) struct Program {
     pub program: glow::Program,
-    /// Location and index into `Executable::uniforms`.
-    pub uniforms: Vec<(glow::UniformLocation, usize)>,
-    /// What GL holds, by entry of `uniforms`; `None` before the first upload.
-    pub shadow: Vec<Option<Vec<u32>>>,
+    pub uniforms: Vec<Uniform>,
     pub blocks: Vec<Block>,
 }
 
@@ -408,9 +416,15 @@ impl Objects {
         })?;
         let mut uniforms = Vec::new();
         for (name, index) in &text.uniforms {
-            // None: the driver found it unused.
-            if let Some(location) = g.get_uniform_location(program, name) {
-                uniforms.push((location, *index));
+            let index = *index;
+            let location = g.get_uniform_location(program, name);
+            let state = if e.uniforms[index].ty.is_sampler() {
+                g.get_uniform_location(program, &sampler_state(name))
+            } else {
+                None
+            };
+            if location.is_some() || state.is_some() {
+                uniforms.push(Uniform { index, location, shadow: Vec::new(), state, state_shadow: Vec::new() });
             }
         }
         let mut blocks = Vec::new();
@@ -429,8 +443,7 @@ impl Objects {
                 blocks.push(Block { bound: vec![u32::MAX; indices.len()], indices, index: *index });
             }
         }
-        let shadow = vec![None; uniforms.len()];
-        Ok(vacant.insert(Program { program, uniforms, shadow, blocks }))
+        Ok(vacant.insert(Program { program, uniforms, blocks }))
     }
 
     /// The black (for integers, 0 0 0 1; for shadows, never passing) texture a

@@ -63,6 +63,7 @@ fn spread(a: usize, b: usize) -> f32 {
 
 /// How to reach one program's inputs.
 struct Inputs {
+    translated: bool,
     vs: String,
     fs: String,
     /// By index in the original's `Executable::uniforms`.
@@ -121,7 +122,7 @@ fn textures(c: &mut Context) {
     }
 }
 
-fn uniforms(c: &mut Context, p: u32, e: &Executable, names: &[String]) {
+fn uniforms(c: &mut Context, p: u32, e: &Executable, names: &[String], translated: bool) {
     for (i, slot) in e.uniforms.iter().enumerate() {
         let Some(location) = c.get_uniform_location(p, &names[i]).unwrap() else {
             // A member of a structure with samplers that no statement reads is
@@ -165,6 +166,16 @@ fn uniforms(c: &mut Context, p: u32, e: &Executable, names: &[String]) {
                     })
                     .collect();
                 c.uniform_values(location, 1, gl::INT, &values).unwrap();
+                if translated {
+                    if let Some(at) = c.get_uniform_location(p, &sampler_state(&names[i])).unwrap() {
+                        let slot = crate::texture::sampler_slot(t);
+                        let state: Vec<_> = values.iter().flat_map(|&unit| {
+                            let binding = c.device_sampling(unit as u32, slot);
+                            crate::texture::Sampling::uniform(binding.as_ref())
+                        }).collect();
+                        c.uniform_f32_components(at, 4, &state).unwrap();
+                    }
+                }
             }
             _ => panic!("uniform of type {t}"),
         }
@@ -267,7 +278,7 @@ fn run(e: &Executable, inputs: &Inputs, points: bool) -> Vec<u8> {
     assert!(c.program_link_status(p).unwrap(), "{}\n{}\n{}", c.program_info_log(p).unwrap(), inputs.vs, inputs.fs);
     c.use_program(p).unwrap();
     textures(&mut c);
-    uniforms(&mut c, p, e, &inputs.uniforms);
+    uniforms(&mut c, p, e, &inputs.uniforms, inputs.translated);
     uniform_blocks(&mut c, p, e, &inputs.blocks);
     attributes(&mut c, e);
 
@@ -340,6 +351,7 @@ fn same(vs: &str, fs: &str, feedback: &[&str], limit: u32) -> Emitted {
 fn compare(vs: &str, fs: &str, feedback: &[&str], limit: u32) -> (Emitted, u64) {
     let (e, em) = translate(vs, fs, feedback, limit).unwrap_or_else(|err| panic!("{err}\n{vs}\n{fs}"));
     let original = Inputs {
+        translated: false,
         vs: vs.into(),
         fs: fs.into(),
         uniforms: e.uniforms.iter().map(|s| s.base_name.clone()).collect(),
@@ -348,6 +360,7 @@ fn compare(vs: &str, fs: &str, feedback: &[&str], limit: u32) -> (Emitted, u64) 
     };
     assert_eq!(em.uniforms.iter().map(|u| u.1).collect::<Vec<_>>(), (0..e.uniforms.len()).collect::<Vec<_>>());
     let translated = Inputs {
+        translated: true,
         vs: em.vertex.clone(),
         fs: em.fragment.clone(),
         uniforms: em.uniforms.iter().map(|u| u.0.clone()).collect(),
@@ -516,6 +529,57 @@ fn texel_fetch_out_of_range_reads_zero() {
           int n = 0; vec4 once = texelFetch(zqt, ivec2(n++, 0), n++);
           zqout = r + once + float(n) + vec4(texelFetch(zqu, p, 0)) + vec4(vec2(textureSize(zqt, l)), 0.0, 0.0); }");
     assert!(em.fragment.contains("texelFetch(s, p, l)"));
+}
+
+/// Calling even textureSize outside the bound fails this test, regardless
+/// of what an actual driver would return for an absent image.
+struct HeldLevels(i32);
+
+impl glsl::Textures for HeldLevels {
+    fn sample(&self, _: u32, _: SamplerDim, _: [f32; 3], _: Option<f32>, _: f32, _: [i32; 3], _: Option<f32>, _: Option<([f32; 3], [f32; 3])>) -> [u32; 4] {
+        panic!("unexpected filtered lookup")
+    }
+    fn fetch(&self, _: u32, _: SamplerDim, _: [i32; 3], lod: i32, _: [i32; 3]) -> [u32; 4] {
+        assert!((0..=self.0).contains(&lod), "fetch of {lod} past {}", self.0);
+        [1.0_f32.to_bits(); 4]
+    }
+    fn size(&self, _: u32, _: SamplerDim, lod: i32) -> [i32; 3] {
+        assert!((0..=self.0).contains(&lod), "size of {lod} past {}", self.0);
+        [64 >> lod, 64 >> lod, 1]
+    }
+}
+
+#[test]
+fn the_shader_checks_the_held_levels_before_asking_for_size_or_texels() {
+    let fs = format!("{FS3}{}", "uniform highp sampler2D images[2]; uniform int level;
+        vec4 readImage(highp sampler2D s, int l) {
+            return vec4(texelFetch(s, ivec2(0), l).x, vec2(textureSize(s, l)),
+                        texelFetchOffset(s, ivec2(0), l, ivec2(1)).y);
+        }
+        void main(){ zqout = readImage(images[1], level); }");
+    let (e, em) = translate(VS3, &fs, &[], LOOP_LIMIT).unwrap();
+    let c = glsl::compile(&em.fragment, false, 300, &limits()).unwrap_or_else(|e| panic!("{e}\n{}", em.fragment));
+    let name = |page: &str| &em.uniforms[e.uniforms.iter().position(|u| u.base_name == page).unwrap()].0;
+    let state = c.find(&sampler_state(name("images"))).unwrap().addr as usize;
+    let level = c.find(name("level")).unwrap().addr as usize;
+    let color = c.find("o0").unwrap().addr as usize;
+    for last in [-1, 0, 2] {
+        for lod in [i32::MIN, -1, 0, 1, 2, 3, 6, i32::MAX] {
+            let mut mem = c.memory();
+            mem[state] = 6.0_f32.to_bits();
+            mem[state + 4] = (last as f32).to_bits();
+            mem[level] = lod as u32;
+            assert_eq!(c.run(&mut mem, &HeldLevels(last)), glsl::Outcome::Done);
+            let got: [f32; 4] = std::array::from_fn(|i| f32::from_bits(mem[color + i]));
+            let expected = if (0..=last).contains(&lod) {
+                let side = (64 >> lod) as f32;
+                [1.0, side, side, 1.0]
+            } else {
+                [0.0; 4]
+            };
+            assert_eq!(got, expected, "lod {lod}, last {last}");
+        }
+    }
 }
 
 #[test]
