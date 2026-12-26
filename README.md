@@ -126,6 +126,7 @@ A Cargo workspace; each stage is its own crate.
 | `crates/engine` | Glue: load, style, layout, paint, scripting, frames, input |
 | `crates/agent` | Agent interface: snapshots, refs, actions, read mode |
 | `crates/wpt` | Web Platform Tests runner |
+| `crates/wptserve` | Loopback Web Platform Tests server used by the test runners |
 | `app` | The `rabbithole` binary: GUI, CLI and MCP server |
 | `app-android` | Android activity and APK build |
 

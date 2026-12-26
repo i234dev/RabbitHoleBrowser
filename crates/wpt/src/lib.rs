@@ -5,11 +5,10 @@
 //! by the checkout's own Python wptserve instead ([`wptserve`]).
 
 pub mod discover;
-pub mod handlers;
 pub mod report;
 pub mod runner;
-pub mod server;
 pub mod wptserve;
+pub use rabbithole_wptserve::{handlers, server};
 
 /// Directories run by default (relative to the checkout root).
 pub const DEFAULT_DIRS: &[&str] = &[
