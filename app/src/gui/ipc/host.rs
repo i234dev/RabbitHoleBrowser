@@ -947,7 +947,6 @@ impl Host {
             || !key.as_ref().is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"))) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid embedded context"));
         }
-        let binding = config.window_context.clone();
         let entry = tab_entry(&config, sink, busy);
         let start_msg = ToRenderer::StartTab {
             tab,
