@@ -2328,6 +2328,11 @@ mod frame_link_tests {
             }
             _ => click(s, row, 0, none),
         }
+        // What opens a tab, and what asks the server for its page: until it has, on a slow machine.
+        let shut = ["/sandboxed", "/popups", "/nested"].iter().any(|p| page.ends_with(p));
+        let opens = !shut && !matches!(case, "javascript" | "file" | "enter");
+        let asks = opens && !matches!(case, "about-blank" | "about-history" | "data" | "blob");
+        s.pump_until(Duration::from_secs(20), |s| !opens || (s.app.tabs.len() > 1 && (!asks || !seen.lock().unwrap().is_empty())));
         s.run_script("wait 0.5");
         let mut requests = seen.lock().unwrap().clone();
         requests.sort();
