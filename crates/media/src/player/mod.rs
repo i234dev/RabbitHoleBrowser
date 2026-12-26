@@ -116,7 +116,15 @@ struct Control {
     wall_at: Instant,
     /// The audio sink drives the clock.
     audio_clock: bool,
+    /// The reader waits for room in the decoder's queue, and the decoder for
+    /// a packet: each tells the other when it moved one.
+    reader_waits: bool,
+    decoder_waits: bool,
 }
+
+/// How long a paused player goes on looking at short intervals: the sound
+/// still in the device moves the clock a little after a pause.
+const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 250 });
 
 struct Shared {
     status: Mutex<Status>,
@@ -129,6 +137,9 @@ struct Shared {
     seek_gen: AtomicU64,
     /// The picture to show now.
     video: Mutex<VideoOut>,
+    /// How often its threads went to sleep.
+    #[cfg(test)]
+    sleeps: AtomicU64,
 }
 
 #[derive(Default)]
@@ -215,13 +226,15 @@ impl Shared {
     fn new() -> Self {
         Self {
             status: Mutex::new(Status::default()),
-            ctl: Mutex::new(Control { file_video: FileVideo::Independent, playing: false, rate: 1.0, seek: None, wall_time: 0.0, wall_at: Instant::now(), audio_clock: false }),
+            ctl: Mutex::new(Control { file_video: FileVideo::Independent, playing: false, rate: 1.0, seek: None, wall_time: 0.0, wall_at: Instant::now(), audio_clock: false, reader_waits: false, decoder_waits: false }),
             cv: Condvar::new(),
             sink: AudioSink::new(),
             stop: AtomicBool::new(false),
             source: Mutex::new(None),
             seek_gen: AtomicU64::new(0),
             video: Mutex::new(VideoOut::default()),
+            #[cfg(test)]
+            sleeps: AtomicU64::new(0),
         }
     }
 
@@ -241,6 +254,37 @@ impl Shared {
     fn nap(&self, ms: u64) {
         let g = self.ctl();
         let _ = self.cv.wait_timeout(g, Duration::from_millis(ms));
+    }
+    /// [`Shared::nap`] for a thread that found nothing to do. After
+    /// [`SETTLE`] of them in a paused player (`quiet` adds them up) nothing
+    /// changes by itself: sleep until woken, and return true. `same` tells,
+    /// with the control locked, whether what else the thread looked at is
+    /// still as it was. Whoever changes any of it wakes the player afterwards,
+    /// having held that lock after the change.
+    fn rest(&self, ms: u64, quiet: &mut Duration, same: impl Fn(&Control) -> bool) -> bool {
+        #[cfg(test)]
+        self.sleeps.fetch_add(1, Ordering::SeqCst);
+        let c = self.ctl();
+        if !self.at_rest(&c) || !same(&c) {
+            *quiet = Duration::ZERO;
+        } else if *quiet >= SETTLE {
+            *quiet = Duration::ZERO;
+            drop(self.cv.wait(c));
+            return true;
+        } else {
+            *quiet += Duration::from_millis(ms);
+        }
+        let _ = self.cv.wait_timeout(c, Duration::from_millis(ms));
+        false
+    }
+    /// Paused, with no seek to do or to finish.
+    fn at_rest(&self, c: &Control) -> bool {
+        !c.playing && c.seek.is_none() && !self.stop.load(Ordering::SeqCst) && !self.status().seeking
+    }
+    /// Wake the player's threads after a change made without the control lock.
+    fn wake_after_change(&self) {
+        drop(self.ctl());
+        self.cv.notify_all();
     }
     fn fail(&self, code: u16, msg: String) {
         let mut st = self.status();
@@ -295,6 +339,7 @@ impl Shared {
         }
         c.wall_at = Instant::now();
         self.sink.set_playing(c.playing);
+        self.cv.notify_all();
     }
 
     /// The media clock.
@@ -749,6 +794,7 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
     let mut dirty = false;
     // End of the last audio packet read.
     let mut last_pos = 0.0f64;
+    let mut quiet = Duration::ZERO;
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             return;
@@ -816,20 +862,22 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
             }
             video_end_sent = true;
         }
+        // (Read before the status is made: the decoder can finish a seek.)
+        let settled = shared.ctl().file_video != FileVideo::Waiting && src.complete();
         update_file_status(shared, &src, duration, eof);
         if decoder.is_none() && (vtx.is_none() || eof) {
             // Video only (picture not decoded): the wall clock runs.
             if shared.ctl().playing && duration.is_finite() && shared.time() >= duration {
                 end_playback(shared, duration);
             }
-            shared.nap(50);
+            shared.rest(50, &mut quiet, |_| settled);
             continue;
         }
         if eof && held.packets.is_empty() {
             if shared.sink.drained() && shared.ctl().playing {
                 end_playback(shared, duration);
             }
-            shared.nap(30);
+            shared.rest(30, &mut quiet, |_| settled);
             continue;
         }
         let full = pushed_since_seek && shared.sink.buffered_secs() > AHEAD;
@@ -839,7 +887,7 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                 !c.playing && c.file_video == FileVideo::Waiting
             };
             if !read_for_video {
-                shared.nap(20);
+                shared.rest(20, &mut quiet, |_| settled);
                 continue;
             }
         }
@@ -1034,10 +1082,21 @@ fn run_mse(shared: &Arc<Shared>, mse: MseHandle) {
     let mut pushed_since_seek = false;
     let mut ended_reported = false;
     let mut last_wall = Instant::now();
+    let mut quiet = Duration::ZERO;
+    let waker: Arc<dyn Fn() + Send + Sync> = {
+        let shared = Arc::downgrade(shared);
+        Arc::new(move || {
+            if let Some(shared) = shared.upgrade() {
+                shared.wake_after_change();
+            }
+        })
+    };
+    mse.listen(&waker);
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             return;
         }
+        let seen = mse.changes();
         let seek = shared.ctl().seek.take();
         if let Some(t) = seek {
             cursor = t;
@@ -1050,8 +1109,7 @@ fn run_mse(shared: &Arc<Shared>, mse: MseHandle) {
         let now = shared.time();
         // Status from the MediaSource.
         let (ready, has_audio, next_frame, ended_stream, duration) = {
-            let mut m = mse.lock();
-            m.position = now;
+            let m = mse.lock_at(now);
             let buffered = m.buffered();
             let duration = m.duration;
             let ended = m.ended;
@@ -1139,12 +1197,15 @@ fn run_mse(shared: &Arc<Shared>, mse: MseHandle) {
                 ended_reported = true;
                 end_playback(shared, duration);
             }
-            shared.nap(15);
+            if shared.rest(15, &mut quiet, |_| mse.changes() == seen) {
+                // (That time did not play.)
+                last_wall = Instant::now();
+            }
             continue;
         }
         last_wall = Instant::now();
         let Some((info, frame)) = next_frame else {
-            shared.nap(20);
+            shared.rest(20, &mut quiet, |_| mse.changes() == seen);
             continue;
         };
         // (Re)create the decoder for this track's configuration.
@@ -1161,7 +1222,7 @@ fn run_mse(shared: &Arc<Shared>, mse: MseHandle) {
             shared.ctl().audio_clock = true;
         }
         if pushed_since_seek && shared.sink.buffered_secs() > AHEAD {
-            shared.nap(20);
+            shared.rest(20, &mut quiet, |_| mse.changes() == seen);
             continue;
         }
         match frame {
@@ -1192,7 +1253,7 @@ fn run_mse(shared: &Arc<Shared>, mse: MseHandle) {
                 } else {
                     shared.sink.set_eos(false);
                 }
-                shared.nap(20);
+                shared.rest(20, &mut quiet, |_| mse.changes() == seen);
             }
         }
     }
@@ -1203,19 +1264,73 @@ fn run_mse(shared: &Arc<Shared>, mse: MseHandle) {
 /// Queue a video packet for the decoder thread (blocks while its queue
 /// is full, giving up on stop / seek).
 fn send_video(shared: &Shared, tx: &std::sync::mpsc::SyncSender<VideoInput>, mut pkt: VideoInput) {
+    // The queue is looked at with the control locked, which the decoder takes
+    // after it made room: it cannot do that unseen before this sleeps.
+    let mut c = shared.ctl();
     loop {
         match tx.try_send(pkt) {
-            Ok(()) => return,
+            Ok(()) => {
+                if c.decoder_waits {
+                    shared.cv.notify_all();
+                }
+                return;
+            }
             Err(std::sync::mpsc::TrySendError::Full(p)) => {
-                if shared.stop.load(Ordering::SeqCst) || shared.ctl().seek.is_some() || p.generation() != shared.seek_gen.load(Ordering::SeqCst) {
+                if shared.stop.load(Ordering::SeqCst) || c.seek.is_some() || p.generation() != shared.seek_gen.load(Ordering::SeqCst) {
                     return;
                 }
                 pkt = p;
-                std::thread::sleep(Duration::from_millis(5));
+                c.reader_waits = true;
+                c = shared.cv.wait(c).unwrap_or_else(|e| e.into_inner());
+                c.reader_waits = false;
             }
             Err(_) => return,
         }
     }
+}
+
+/// The next packet for the decoder, or a time-out after about 10 ms, which a
+/// paused player at rest extends until it is woken.
+fn next_video(shared: &Shared, rx: &std::sync::mpsc::Receiver<VideoInput>, gen: u64, quiet: &mut Duration) -> Result<VideoInput, std::sync::mpsc::RecvTimeoutError> {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    let mut c = shared.ctl();
+    let mut slept = false;
+    loop {
+        match rx.try_recv() {
+            Ok(p) => {
+                *quiet = Duration::ZERO;
+                if c.reader_waits {
+                    shared.cv.notify_all();
+                }
+                return Ok(p);
+            }
+            Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+            Err(TryRecvError::Empty) if slept => return Err(RecvTimeoutError::Timeout),
+            Err(TryRecvError::Empty) => {}
+        }
+        slept = true;
+        #[cfg(test)]
+        shared.sleeps.fetch_add(1, Ordering::SeqCst);
+        c.decoder_waits = true;
+        let still = shared.at_rest(&c) && shared.seek_gen.load(Ordering::SeqCst) == gen;
+        c = if still && *quiet >= SETTLE {
+            *quiet = Duration::ZERO;
+            shared.cv.wait(c).unwrap_or_else(|e| e.into_inner())
+        } else {
+            let step = Duration::from_millis(10);
+            *quiet = if still { *quiet + step } else { Duration::ZERO };
+            shared.cv.wait_timeout(c, step).unwrap_or_else(|e| e.into_inner()).0
+        };
+        c.decoder_waits = false;
+    }
+}
+
+/// How long the decoder of a playing video can sleep with a full queue: until
+/// the first picture in it is due, but not long, as the clock can be changed.
+fn until_due(shared: &Shared, queue: &VecDeque<VideoFrame>) -> u64 {
+    let rate = shared.ctl().rate;
+    let left = queue.front().map_or(0.0, |f| (f.pts - DUE_SLACK - shared.time()) / rate * 1000.0);
+    if left.is_nan() { 4 } else { left.ceil().clamp(1.0, 40.0) as u64 }
 }
 
 /// Short codec name of a Symphonia video codec id.
@@ -1245,6 +1360,14 @@ fn spawn_video(shared: &Arc<Shared>, mse: Option<MseHandle>, codec: String, conf
         #[cfg(target_os = "android")]
         crate::android_avc::inherit(owner);
         let Some(dec) = crate::video::new_decoder(&codec, &config) else { return };
+        // (A reader that waits for room sees that the queue is gone.)
+        struct Gone(Arc<Shared>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                self.0.wake_after_change();
+            }
+        }
+        let _gone = Gone(s2.clone());
         let _live = crate::perf::DecoderGuard::new();
         if ready.send(()).is_ok() {
             run_video(&s2, rx, mse, dec, (codec, config));
@@ -1255,6 +1378,9 @@ fn spawn_video(shared: &Arc<Shared>, mse: Option<MseHandle>, codec: String, conf
 }
 
 mod file_av1;
+
+/// A picture is shown this many seconds before its time at most.
+const DUE_SLACK: f64 = 0.005;
 
 fn present_due(
     shared: &Shared,
@@ -1288,7 +1414,7 @@ fn present_due(
     } else if !*presented && !playing {
         0.25
     } else {
-        0.005
+        DUE_SLACK
     };
     while !waiting && queue.front().is_some_and(|f| f.pts <= t + slack) {
         if due.as_ref().is_some_and(|f| f.pts >= skip_before || !direct) {
@@ -1339,6 +1465,7 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
     let worker = std::cell::LazyCell::new(file_av1::Worker::new);
     let mut peak = Duration::ZERO;
     let mut prefill = false;
+    let mut quiet = Duration::ZERO;
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             return;
@@ -1378,13 +1505,16 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
             4
         };
         if queue.len() >= hold {
-            std::thread::sleep(Duration::from_millis(4));
+            // (What `present_due` does in a paused player it did already.)
+            let ms = if playing && presented { until_due(shared, &queue) } else { 4 };
+            shared.rest(ms, &mut quiet, |_| shared.seek_gen.load(Ordering::SeqCst) == gen);
             continue;
         }
         // Next coded frame.
+        let mut seen = 0;
         let input = match &mse {
             None if after_seek.is_some() => after_seek.take(),
-            None => match rx.recv_timeout(Duration::from_millis(10)) {
+            None => match next_video(shared, &rx, gen, &mut quiet) {
                 Ok(p) => Some(p),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     // The file reader stops at AHEAD seconds of queued audio.
@@ -1401,6 +1531,7 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
                 Err(_) => return,
             },
             Some(h) => {
+                seen = h.changes();
                 let m = h.lock();
                 m.video_track().and_then(|(i, j)| {
                     let tb = &m.buffers[i].tracks[j];
@@ -1422,8 +1553,8 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
             }
         };
         let Some(input) = input else {
-            if mse.is_some() {
-                std::thread::sleep(Duration::from_millis(10));
+            if let Some(h) = &mse {
+                shared.rest(10, &mut quiet, |_| shared.seek_gen.load(Ordering::SeqCst) == gen && h.changes() == seen);
             }
             continue;
         };

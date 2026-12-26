@@ -4,7 +4,8 @@
 //! frame processing / removal / eviction algorithms of the MSE spec.
 
 use crate::demux::{self, CodedFrame, ParseEvent, SegmentParser, TrackInfo, TrackKind};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 /// Byte budget per SourceBuffer before coded frame eviction (as Chrome:
 /// 12 MB audio, 150 MB video).
@@ -481,15 +482,87 @@ pub struct MseInner {
 
 /// Shared handle to a MediaSource's state.
 #[derive(Clone, Default)]
-pub struct MseHandle(pub Arc<Mutex<MseInner>>);
+pub struct MseHandle(Arc<MseShared>);
+
+type Listener = Weak<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct MseShared {
+    inner: Mutex<MseInner>,
+    /// Counts the changes: moves before the lock is released.
+    changes: AtomicU64,
+    /// The attached players, told after it is released.
+    listeners: Mutex<Vec<Listener>>,
+}
+
+/// The locked state. Players that wait for a change hear of one made through it.
+pub struct MseGuard<'a> {
+    shared: &'a MseShared,
+    inner: Option<MutexGuard<'a, MseInner>>,
+    changed: bool,
+}
+
+impl std::ops::Deref for MseGuard<'_> {
+    type Target = MseInner;
+    fn deref(&self) -> &MseInner {
+        self.inner.as_deref().expect("locked while this lives")
+    }
+}
+
+impl std::ops::DerefMut for MseGuard<'_> {
+    fn deref_mut(&mut self) -> &mut MseInner {
+        self.changed = true;
+        self.inner.as_deref_mut().expect("locked while this lives")
+    }
+}
+
+impl Drop for MseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.changed {
+            return;
+        }
+        self.shared.changes.fetch_add(1, Ordering::SeqCst);
+        self.inner = None;
+        let told: Vec<_> = {
+            let mut listeners = self.shared.listeners.lock().unwrap_or_else(|e| e.into_inner());
+            listeners.retain(|l| l.strong_count() != 0);
+            listeners.iter().filter_map(Weak::upgrade).collect()
+        };
+        for listener in told {
+            listener();
+        }
+    }
+}
 
 impl MseHandle {
     pub fn new() -> MseHandle {
-        MseHandle(Arc::new(Mutex::new(MseInner { duration: f64::NAN, ..Default::default() })))
+        let handle = MseHandle::default();
+        handle.lock().duration = f64::NAN;
+        handle
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, MseInner> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn lock(&self) -> MseGuard<'_> {
+        MseGuard { shared: &self.0, inner: Some(self.0.inner.lock().unwrap_or_else(|e| e.into_inner())), changed: false }
+    }
+
+    /// For the attached player: locked, with its playback position set, which
+    /// is no change to tell of.
+    pub(crate) fn lock_at(&self, position: f64) -> MseGuard<'_> {
+        let mut guard = self.lock();
+        guard.position = position;
+        guard.changed = false;
+        guard
+    }
+
+    /// How many changes there were. Read before the state, it tells later
+    /// whether that is still what was seen.
+    pub(crate) fn changes(&self) -> u64 {
+        self.0.changes.load(Ordering::SeqCst)
+    }
+
+    /// Call `listener` after each change, while it lives.
+    pub(crate) fn listen(&self, listener: &Arc<dyn Fn() + Send + Sync>) {
+        self.0.listeners.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(listener));
     }
 }
 
