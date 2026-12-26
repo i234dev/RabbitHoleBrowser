@@ -319,6 +319,10 @@ pub enum ToBrowser {
     /// the tabs of the process and takes the page's top-level site (tracker
     /// exception) and the blocked-request counter from the tab it knows.
     NetTab { id: u64, tab: u64, epoch: u64 },
+    /// A document of tab `(tab, epoch)` named a host it is about to ask
+    /// (`<link rel=preconnect>`). The browser applies the checks of a
+    /// subresource request of that document and connects; no answer.
+    Preconnect { tab: u64, epoch: u64, url: Url, initiator: Initiator },
     /// Request image capacity for frames of the tab (stream 0) or for the
     /// specified video stream. The browser enforces per-process budgets.
     AllocBuffer { id: u64, tab: u64, epoch: u64, kind: u8, stream: u32, len: u64 },
@@ -647,6 +651,7 @@ impl Encode for ToBrowser {
                 has_redirect_check.encode(w);
             }
             ToBrowser::NetTab { id, tab, epoch } => { w.tag(17); id.encode(w); tab.encode(w); epoch.encode(w); }
+            ToBrowser::Preconnect { tab, epoch, url, initiator } => { w.tag(25); tab.encode(w); epoch.encode(w); url.encode(w); initiator.encode(w); }
         }
     }
 }
@@ -710,6 +715,7 @@ impl ToBrowser {
             21 => ToBrowser::Avc(AvcRequest::decode(r)?),
             23 => ToBrowser::TileFrame { tab: u64::decode(r)?, epoch: u64::decode(r)?, meta: r.byte_vec()? },
             22 => ToBrowser::Stats { seq: u32::decode(r)?, at_ms: u64::decode(r)?, cpu_ms: u64::decode(r)?, memory_kb: Option::<u64>::decode(r)?, memory_is_rss: bool::decode(r)?, read_us: u32::decode(r)? },
+            25 => ToBrowser::Preconnect { tab: u64::decode(r)?, epoch: u64::decode(r)?, url: Url::decode(r)?, initiator: Initiator::decode(r)? },
             t => return Err(WireError::Tag("ToBrowser", t)),
         })
     }
@@ -1466,6 +1472,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToBrowser::UnderPiece { tab: 1, epoch: 2, stamp: 3, pixels: vec![0xff00_0001, 0x8040_2010].into() },
             ToBrowser::NetTab { id: 7, tab: 3, epoch: 2 },
+            ToBrowser::Preconnect { tab: 3, epoch: 2, url: url("https://b.example.test/"), initiator: Initiator::of(&url("https://a.example.test/")) },
             ToBrowser::AllocBuffer { id: 1, tab: 2, epoch: 3, kind: BUFFER_VIDEO, stream: 4, len: 4096 },
             ToBrowser::FreeBuffer { tab: 2, epoch: 3, kind: BUFFER_FRAME, stream: 0, buffer: 9 },
             ToBrowser::FontOpen { id: 8, file: 12 },

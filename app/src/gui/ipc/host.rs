@@ -334,7 +334,29 @@ impl UnderStore {
     }
 }
 
+/// Most preconnects of one tab in [`PRECONNECT_WINDOW`]: its renderer's own
+/// limit per document is not to be trusted.
+const MAX_PRECONNECTS: u32 = 24;
+const PRECONNECT_WINDOW: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct PreconnectRate {
+    since: Option<Instant>,
+    count: u32,
+}
+
+impl PreconnectRate {
+    fn allow(&mut self, now: Instant) -> bool {
+        if self.since.is_none_or(|since| now.duration_since(since) >= PRECONNECT_WINDOW) {
+            *self = PreconnectRate { since: Some(now), count: 0 };
+        }
+        self.count = self.count.saturating_add(1);
+        self.count <= MAX_PRECONNECTS
+    }
+}
+
 struct TabEntry {
+    preconnects: Mutex<PreconnectRate>,
     embedded: Option<frame_gate::EmbeddedTab>,
     sink: Sink,
     binding: Option<WindowBinding>,
@@ -943,6 +965,7 @@ impl Host {
             top: Mutex::new(None),
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
+            preconnects: Default::default(),
             last_state: Mutex::new(PageState::default()),
             policy: Mutex::default(),
         });
@@ -1881,6 +1904,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 tabs.insert(id, (tab, epoch));
             }
         }
+        ToBrowser::Preconnect { tab, epoch, url, initiator } => preconnect(process, tab, epoch, url, initiator),
         ToBrowser::NetStart { id, req, cancellable, has_redirect_check } => start_net(process, id, req, cancellable, has_redirect_check, None),
         ToBrowser::NetStartNav { id, tab, epoch, req, cancellable, has_redirect_check } => start_net(process, id, req, cancellable, has_redirect_check, Some((tab, epoch))),
         ToBrowser::NetAck { id, bytes } => {
@@ -2233,6 +2257,26 @@ fn start_download(process: &Process, entry: &TabEntry, tab: u64, epoch: u64, req
 /// Run `f` on a named thread; false when the thread could not start.
 fn spawn_stream_thread(name: String, f: impl FnOnce() + Send + 'static) -> bool {
     std::thread::Builder::new().name(name).spawn(f).is_ok()
+}
+
+/// `Preconnect`: the checks of a subresource request of that document, then
+/// the connection alone (the fetcher starts its own thread).
+fn preconnect(process: &Process, tab: u64, epoch: u64, url: Url, initiator: Initiator) {
+    let Some(entry) = process.entry(tab, epoch) else { return };
+    if !lock(&entry.preconnects).allow(Instant::now()) {
+        return;
+    }
+    let req = Request::get(url.without_fragment()).with_dest(rabbithole_engine::net::Destination::Empty).from_client(initiator);
+    let mut plan = match policy::plan_net(req, &process.scope()) {
+        Ok(plan) => plan,
+        Err(policy::Refusal(why)) => return process.refuse("network", why),
+    };
+    if frame_gate::Boundary::install(process.scope(), &mut plan, false).is_err() {
+        return process.refuse("network", "preconnect refused");
+    }
+    let tab = TabEntryRef { entry, tab, epoch };
+    let fetcher = process.fetcher_for(Some(&tab), plan.credentials);
+    (LocalNetworkBroker { fetcher }).preconnect(&plan.request.url, plan.request.client());
 }
 
 /// `NetStart`: run the request on a thread of its own and stream the answer.
@@ -4329,6 +4373,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_preconnect_needs_a_tab_of_the_process_and_an_address_a_request_could_have() {
+        let listener = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.set_nonblocking(true).unwrap();
+            let url = u(&format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port()));
+            (l, url)
+        };
+        let ((unknown, to_unknown), (named, to_named), (good, to_good)) = (listener(), listener(), listener());
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let _tab = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1/");
+        let raw = Raw::new(end);
+        let page = Initiator::of(&u("http://127.0.0.1/"));
+        let mut with_login = to_named.clone();
+        with_login.username = "a".into();
+        raw.send(&ToBrowser::Preconnect { tab: 9, epoch: 1, url: to_unknown, initiator: page.clone() });
+        raw.send(&ToBrowser::Preconnect { tab: 1, epoch: 1, url: with_login, initiator: page.clone() });
+        raw.send(&ToBrowser::Preconnect { tab: 1, epoch: 1, url: to_good, initiator: page });
+        // Messages are served in order: the good one arriving means the others
+        // were judged.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while good.accept().is_err() {
+            assert!(Instant::now() < deadline, "no connection");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(unknown.accept().is_err() && named.accept().is_err());
+        assert!(lock(&process.refused).contains("network"));
+    }
+
+    #[test]
+    fn preconnects_of_a_tab_are_limited_in_time() {
+        let mut rate = PreconnectRate::default();
+        let now = Instant::now();
+        assert!((0..MAX_PRECONNECTS).all(|_| rate.allow(now)));
+        assert!(!rate.allow(now));
+        assert!(rate.allow(now + PRECONNECT_WINDOW));
+    }
+
+    #[test]
     fn a_big_body_streams_under_a_window_and_arrives_whole() {
         const SIZE: usize = 8 * 1024 * 1024;
         let port = serve_conn(|_head, mut stream| {
@@ -5131,6 +5214,7 @@ pub(crate) mod tests {
             top: Mutex::new(None),
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
+            preconnects: Default::default(),
             last_state: Mutex::new(PageState::default()),
             policy: Mutex::default(),
         });
@@ -6682,6 +6766,7 @@ pub(crate) mod tests {
             top: Mutex::new(None),
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
+            preconnects: Default::default(),
             last_state: Mutex::new(PageState::default()),
             policy: Mutex::default(),
         });
