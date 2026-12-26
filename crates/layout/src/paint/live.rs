@@ -60,32 +60,41 @@ impl LiveBackdrop {
         // Where the seen part starts in the box, and how much of each pixel of the box shows.
         let (left, top) = ((x0 as i64 - at.0 as i64 - self.x as i64) as usize, (y0 as i64 - at.1 as i64 - self.y as i64) as usize);
         let (bw, cw) = (self.w as usize, canvas.width as usize);
-        let mut cover = vec![0u8; bw * self.h as usize];
-        let mut pos = 0;
-        for &(n, v) in &self.cover {
-            cover[pos..pos + n as usize].fill(v);
-            pos += n as usize;
-        }
         // What may be drawn: a part of the rows and of each row.
         let part = |from: f32, to: f32, first: usize, n: usize| ((from.ceil().max(first as f32) as usize - first).min(n), (to.floor().max(first as f32) as usize - first).min(n));
         let ((cx0, cx1), (cy0, cy1)) = (part(clip.x, clip.right(), x0, w), part(clip.y, clip.bottom(), y0, h));
         if cx0 >= cx1 || cy0 >= cy1 { return; }
-        let shows = |y: usize| &cover[(top + y) * bw + left + cx0..][..cx1 - cx0];
+        let mut runs = Runs { cover: &self.cover, next: 0 };
+        // The pixels of row `y` from `cx0` on.
+        let pixels = |y: usize| (y0 + y) * cw + x0 + cx0..(y0 + y) * cw + x0 + cx1;
         match self.one_blur() {
             // (Narrower ones are cheap as they are, and box sums are too coarse for them.)
             Some((sigma, before, after)) if sigma * scale >= 1.5 => {
                 let b = quick::blur(&canvas.data, cw, (x0, y0, w, h), sigma * scale, |px, blurred| tint(px, if blurred { after } else { before }));
                 let (mut line, mut colors) = (Vec::new(), vec![0u32; w]);
                 for y in cy0..cy1 {
-                    if shows(y).iter().all(|&c| c == 0) { continue; }
-                    b.row(y, &mut line, &mut colors);
-                    put(&mut canvas.data[(y0 + y) * cw + x0 + cx0..][..cx1 - cx0], shows(y), |x| colors[cx0 + x]);
+                    let start = (top + y) * bw + left + cx0;
+                    let row = &mut canvas.data[pixels(y)];
+                    let mut made = false;
+                    runs.each(start..start + cx1 - cx0, |x, c| {
+                        if c == 255 && x.len() == w {
+                            b.row(y, &mut line, row);
+                            return;
+                        }
+                        if !made { b.row(y, &mut line, &mut colors); }
+                        made = true;
+                        put(&mut row[x.clone()], &colors[cx0..][x], c);
+                    });
                 }
             }
             _ => {
                 let rgba = filtered_box(canvas, (x0, y0, w, h), &self.filters, None, scale);
+                let mut colors = vec![0u32; cx1 - cx0];
                 for y in cy0..cy1 {
-                    put(&mut canvas.data[(y0 + y) * cw + x0 + cx0..][..cx1 - cx0], shows(y), |x| { let i = (y * w + cx0 + x) * 4; (rgba[i] as u32) << 16 | (rgba[i + 1] as u32) << 8 | rgba[i + 2] as u32 });
+                    for (o, p) in colors.iter_mut().zip(rgba[(y * w + cx0) * 4..].chunks_exact(4)) { *o = (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32; }
+                    let start = (top + y) * bw + left + cx0;
+                    let row = &mut canvas.data[pixels(y)];
+                    runs.each(start..start + cx1 - cx0, |x, c| put(&mut row[x.clone()], &colors[x], c));
                 }
             }
         }
@@ -134,15 +143,32 @@ fn tint(px: &mut [u64], filters: &[FilterOp]) {
     for (d, s) in px.iter_mut().zip(&p.px) { *d = quick::word([s[0], s[1], s[2]].map(|v| (v.clamp(0.0, 1.0) * unit + 0.5) as u32)); }
 }
 
-/// Put `color(x)` on each pixel of `row`, as much as `shows` says.
-fn put(row: &mut [u32], shows: &[u8], color: impl Fn(usize) -> u32) {
-    for (x, (p, &c)) in row.iter_mut().zip(shows).enumerate() {
-        match c {
-            0 => {}
-            255 => *p = color(x),
-            c => *p = mix(*p, color(x), c as u32),
+/// The runs of a box's coverage, asked for from its first pixel to its last.
+struct Runs<'a> {
+    cover: &'a [(u32, u8)],
+    /// The pixel of the box `cover` starts at.
+    next: usize,
+}
+
+impl Runs<'_> {
+    /// Call `f` for each run with something to show in `of` (pixels of the box, none before those
+    /// of the last call), with its pixels from the start of `of`.
+    fn each(&mut self, of: Range<usize>, mut f: impl FnMut(Range<usize>, u8)) {
+        while let Some((&(n, c), rest)) = self.cover.split_first() {
+            let (from, to) = (self.next, self.next + n as usize);
+            if to > of.start && from < of.end && c > 0 {
+                f(from.max(of.start) - of.start..to.min(of.end) - of.start, c);
+            }
+            if to > of.end { return; }
+            (self.next, self.cover) = (to, rest);
         }
     }
+}
+
+/// Put `colors` on `row`, as much as `cover` says.
+fn put(row: &mut [u32], colors: &[u32], cover: u8) {
+    if cover == 255 { return row.copy_from_slice(colors); }
+    for (p, &c) in row.iter_mut().zip(colors) { *p = mix(*p, c, cover as u32); }
 }
 
 /// `over` at `cover` / 255 on `under`.
@@ -279,4 +305,74 @@ fn live_box(group: &[DisplayItem], at: usize, size: (u32, u32), scale: f32, font
     }
     if cover.iter().all(|r| r.1 == 0) { return Some(None); }
     Some(Some(LiveBackdrop { x, y, w, h, filters: filters.clone(), cover }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_the_coverage_shows_changes() {
+        let (w, h) = (90u32, 40u32);
+        // Runs that end inside a row, at its end and rows later.
+        let cover = vec![(7, 0), (3, 128), (80, 255), (90 * 5 + 11, 255), (1, 64), (78, 0), (90 * 3, 0), (90 * 30, 255)];
+        for filters in [vec![FilterOp::Blur(6.0)], vec![FilterOp::Blur(6.0), FilterOp::Blur(1.0)]] {
+            let b = LiveBackdrop { x: 5, y: 4, w, h, filters: filters.clone(), cover: cover.clone() };
+            assert!(b.valid((100, 60)));
+            let full = LiveBackdrop { cover: vec![(w * h, 255)], ..b.clone() };
+            let stripes = || {
+                let mut c = Canvas::new(100, 60);
+                for (i, p) in c.data.iter_mut().enumerate() { *p = if i % 13 < 6 { 0x102030 } else { 0xf0e0d0 }; }
+                c
+            };
+            let start = stripes();
+            let all = Rect::new(0.0, 0.0, 100.0, 60.0);
+            let (mut whole, mut each) = (stripes(), Vec::new());
+            full.paint(&mut whole, (0, 0), all, all, 1.0);
+            for &(n, c) in &cover { each.extend(std::iter::repeat_n(c, n as usize)); }
+            // (A part of the box: what is left of it does not change.)
+            for clip in [all, Rect::new(8.0, 6.0, 60.0, 21.0)] {
+                let mut got = stripes();
+                b.paint(&mut got, (0, 0), all, clip, 1.0);
+                for (i, &p) in got.data.iter().enumerate() {
+                    let (x, y) = (i as u32 % 100, i as u32 / 100);
+                    let inside = (5..5 + w).contains(&x) && (4..4 + h).contains(&y) && clip.contains(x as f32 + 0.5, y as f32 + 0.5);
+                    let c = if inside { each[((y - 4) * w + x - 5) as usize] } else { 0 };
+                    let want = match c { 0 => start.data[i], 255 => whole.data[i], c => mix(start.data[i], whole.data[i], c as u32) };
+                    assert_eq!(p, want, "{x},{y} {clip:?} {}", filters.len());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod speed {
+    use super::*;
+
+    /// `cargo test --profile ci … a_whole_box_of_a_phone_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_whole_box_of_a_phone_speed() {
+        let (w, h) = (1080u32, 263u32);
+        // Round corners.
+        let mut cover = Vec::new();
+        for y in 0..h {
+            let cut = 42u32.saturating_sub(y);
+            if cut == 0 { cover.push((w, 255)); } else { cover.extend([(cut, 0), (2, 90), (w - 2 * cut - 4, 255), (2, 90), (cut, 0)]); }
+        }
+        let b = LiveBackdrop { x: 0, y: 1731, w, h, filters: vec![FilterOp::Blur(2.0)], cover };
+        assert!(b.valid((1080, 2000)));
+        let mut canvas = Canvas::new(1080, 2000);
+        let all = Rect::new(0.0, 0.0, 1080.0, 2000.0);
+        let mut spent = 0.0f64;
+        for n in 0..60u32 {
+            // (What a compositor draws before: other pixels each time.)
+            for (i, p) in canvas.data.iter_mut().enumerate() { *p = (i as u32 ^ n).wrapping_mul(2654435761) & 0xffffff; }
+            let t = std::time::Instant::now();
+            b.paint(&mut canvas, (0, 0), all, b.rect((0, 0)), 2.625);
+            spent += t.elapsed().as_secs_f64();
+        }
+        eprintln!("sigma whole box: {:.2} ms", spent * 1000.0 / 60.0);
+    }
 }
