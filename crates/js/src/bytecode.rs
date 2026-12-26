@@ -733,6 +733,9 @@ pub const CALL_ARROW: u8 = 32;
 /// `call_flags`: plain, parameters in registers, no scope object, no self
 /// binding and no kept arguments: the frame is just registers.
 pub const CALL_SIMPLE: u8 = 64;
+/// `call_flags`: a class constructor without `arguments` object or rest
+/// parameter: `new` and `super()` push its frame directly (calls throw).
+pub const CALL_CLASS_CONSTRUCT: u8 = 128;
 
 impl FunctionCode {
     /// Whether native code was generated for this function.
@@ -847,7 +850,11 @@ impl FunctionCode {
         }
         let f = &self.flags;
         let mut out = 0;
-        let plain = !f.is_generator && !f.is_async && !f.is_class_constructor && self.arguments_loc.is_none() && self.rest_loc.is_none();
+        let frame_only = !f.is_generator && !f.is_async && self.arguments_loc.is_none() && self.rest_loc.is_none();
+        let plain = frame_only && !f.is_class_constructor;
+        if frame_only && f.is_class_constructor && !f.is_arrow {
+            out |= CALL_CLASS_CONSTRUCT;
+        }
         if plain {
             out |= CALL_PLAIN;
             if !f.is_arrow && !f.is_method && !f.is_derived {

@@ -1,6 +1,6 @@
 //! The bytecode interpreter: frames, calls, generators, async and exceptions.
 
-use crate::bytecode::{FunctionCode, Op, VarLoc, CALL_ARGS_DIRECT, CALL_ARROW, CALL_PARAMS_IN_REGS, CALL_PLAIN, CALL_PLAIN_CONSTRUCT, CALL_SIMPLE, CALL_STRICT};
+use crate::bytecode::{FunctionCode, Op, VarLoc, CALL_ARGS_DIRECT, CALL_ARROW, CALL_CLASS_CONSTRUCT, CALL_PARAMS_IN_REGS, CALL_PLAIN, CALL_PLAIN_CONSTRUCT, CALL_SIMPLE, CALL_STRICT};
 use crate::value::V;
 use crate::heap::*;
 use crate::interop::{Hint, JsResult};
@@ -1157,11 +1157,11 @@ impl Realm {
         }
     }
 
-    /// `New(argc)` of a plain (non-derived, non-class-field) function
-    /// constructor: allocates `this` from the callee's own `prototype`
-    /// data property and builds the frame from the caller's slots (callee
-    /// at `b`, arguments after it). Returns false when the general path is
-    /// needed. The caller must be synced.
+    /// `New(argc)` of a plain function or class constructor: allocates
+    /// `this` from the callee's own `prototype` data property (a derived
+    /// constructor gets it from `super()`) and builds the frame from the
+    /// caller's slots (callee at `b`, arguments after it). Returns false
+    /// when the general path is needed. The caller must be synced.
     pub(crate) fn try_fast_construct(&mut self, fi: usize, b: usize, argc: usize) -> JsResult<bool> {
         let cb = self.frames[fi].base as usize + b;
         let id = match self.vstack[cb].v() {
@@ -1171,7 +1171,7 @@ impl Realm {
         let Some(obj) = self.heap.try_get(id) else { return Ok(false) };
         let ObjectKind::Function(c) = &obj.kind else { return Ok(false) };
         let cf = c.code.call_flags;
-        if cf & CALL_PLAIN_CONSTRUCT == 0 {
+        if cf & (CALL_PLAIN_CONSTRUCT | CALL_CLASS_CONSTRUCT) == 0 {
             if c.code.lazy.is_some() {
                 self.ensure_compiled(id)?;
                 return self.try_fast_construct(fi, b, argc);
@@ -1182,20 +1182,65 @@ impl Realm {
             self.materialize_prototype(id);
             return self.try_fast_construct(fi, b, argc);
         }
-        let proto = match obj.props.get(&names::prototype()) {
-            Some(p) if p.flags & ACCESSOR == 0 => match p.value.v() {
-                V::Object(p) => p,
-                _ => self.realm_intrinsics(c.code.realm.get()).object_proto,
-            },
-            _ => return Ok(false),
+        let proto = if c.code.flags.is_derived {
+            None
+        } else {
+            match obj.props.get(&names::prototype()) {
+                Some(p) if p.flags & ACCESSOR == 0 => match p.value.v() {
+                    V::Object(p) => Some(p),
+                    _ => Some(self.realm_intrinsics(c.code.realm.get()).object_proto),
+                },
+                _ => return Ok(false),
+            }
         };
         if self.frames.len() >= self.max_frames {
             return self.range_error("Maximum call stack size exceeded");
         }
         let code = std::ptr::NonNull::from(&*c.code);
         let parent_scope = c.scope;
-        let this = Value::Object(self.alloc(Object::new(Some(proto), ObjectKind::Ordinary)));
+        let this = match proto {
+            Some(_) => Value::Object(self.alloc(Object::new(proto, ObjectKind::Ordinary))),
+            None => Value::Empty,
+        };
         self.push_closure_frame(id, code, parent_scope, ArgSrc::Stack(cb + 1), argc, this, Value::Object(id), b as u32, true, false)?;
+        Ok(true)
+    }
+
+    /// `super(...)` of a class whose parent, in slot `p` of frame `fi` with
+    /// the arguments after it, is a plain function or class constructor of
+    /// this realm: its frame is pushed in this run loop (the result goes to
+    /// slot `p`), as `new` does, with the running constructor's
+    /// `new.target`. False when the general path is needed (nothing done).
+    fn try_fast_super(&mut self, fi: usize, p: usize, argc: usize) -> JsResult<bool> {
+        let at = self.frames[fi].base as usize + p;
+        let Some(id) = self.vstack[at].as_object() else { return Ok(false) };
+        self.ensure_compiled(id)?;
+        let Some(ObjectKind::Function(c)) = self.heap.try_get(id).map(|o| &o.kind) else { return Ok(false) };
+        if c.code.call_flags & (CALL_PLAIN_CONSTRUCT | CALL_CLASS_CONSTRUCT) == 0 || c.code.realm.get() != self.current_realm {
+            return Ok(false);
+        }
+        let new_target = self.frames[fi].new_target.clone();
+        let proto = if c.code.flags.is_derived {
+            None
+        } else {
+            // The usual `new.target` is a class: its `prototype` is an own
+            // data property that is an object. Anything else in full.
+            let own = new_target.as_object().and_then(|nt| self.heap.try_get(nt)).filter(|o| matches!(o.kind, ObjectKind::Function(_)) && !o.props.is_lazy_fn());
+            match own.and_then(|o| o.props.get(&names::prototype())) {
+                Some(p) if p.flags & ACCESSOR == 0 && p.value.is_object() => p.value.as_object(),
+                _ => return Ok(false),
+            }
+        };
+        if self.frames.len() >= self.max_frames {
+            return self.range_error("Maximum call stack size exceeded");
+        }
+        let code = std::ptr::NonNull::from(&*c.code);
+        let scope = c.scope;
+        let this = match proto {
+            Some(_) => Value::Object(self.alloc(Object::new(proto, ObjectKind::Ordinary))),
+            None => Value::Empty,
+        };
+        self.push_closure_frame(id, code, scope, ArgSrc::Stack(at + 1), argc, this, new_target, p as u32, true, false)?;
         Ok(true)
     }
 
@@ -1284,7 +1329,7 @@ impl Realm {
         };
         let new_target = if flags.is_arrow { arrow_nt.unwrap_or(Value::Undefined) } else { new_target };
         let nslots = code.scope_slots as usize;
-        let mut sb = ScopeBox::new(nslots, parent_scope, None);
+        let mut sb = (nslots > 0 || parent_scope.is_none()).then(|| ScopeBox::new(nslots, parent_scope, None));
         let mut arguments_obj = None;
         let mut rest_arr = None;
         if code.rest_loc.is_some() {
@@ -1306,7 +1351,10 @@ impl Realm {
         }
         let base = self.reserve_slots(code.frame_size());
         let stack = &mut self.vstack[base..];
-        let slots: &mut [Value] = &mut sb.slots;
+        let slots: &mut [Value] = match &mut sb {
+            Some(sb) => &mut sb.slots,
+            None => &mut [],
+        };
         #[inline(always)]
         fn put(stack: &mut [Value], slots: &mut [Value], loc: VarLoc, v: Value) {
             match loc {
@@ -1327,13 +1375,10 @@ impl Realm {
         if let (Some(al), Some(ao)) = (code.arguments_loc, &arguments_obj) {
             put(stack, slots, al, ao.clone());
         }
-        let scope = if nslots > 0 {
-            self.alloc(Object::new(None, ObjectKind::Scope(sb)))
-        } else {
-            match parent_scope {
-                Some(p) => p,
-                None => self.alloc(Object::new(None, ObjectKind::Scope(sb))),
-            }
+        let scope = match (sb, parent_scope) {
+            (Some(sb), _) => self.alloc(Object::new(None, ObjectKind::Scope(sb))),
+            (None, Some(p)) => p,
+            (None, None) => unreachable!("a function without a scope to run in"),
         };
         if let (Some(map), Some(V::Object(ao)), true) = (&code.arg_map, arguments_obj.as_ref().map(Value::v), nslots > 0) {
             // Mapped arguments: index i aliases parameter i while both exist.
@@ -4126,6 +4171,9 @@ impl Realm {
                 }
                 Op::SuperCallWith(argc) => {
                     let base = sp - argc as usize;
+                    if self.try_fast_super(fi, base - 1 - fb, argc as usize)? {
+                        return Ok(Flow::Reload);
+                    }
                     let args: Vec<Value> = (base..sp).map(|i| std::mem::replace(&mut self.vstack[i], Value::Undefined)).collect();
                     sp = base;
                     let parent = pop!();

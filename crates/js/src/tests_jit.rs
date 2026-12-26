@@ -546,6 +546,46 @@ fn typed_array_elements() {
 }
 
 #[test]
+fn class_construction() {
+    check(
+        "class A { f = 'fa'; constructor(x, y = 2) { this.x = x; this.y = y; this.nt = new.target.name } }
+         class B extends A { g = this.f + 'g'; constructor(x) { super(x, 5, 6, 7); this.z = (() => this.x + this.y)() } }
+         class C extends B { constructor() { const a = () => super(9); a(); this.w = super.constructor.name } }
+         class D extends C { } class E extends D { constructor(...r) { super(...r); this.n = r.length } }
+         function P(a) { this.p = a } P.prototype.m = function () { return 'm' + this.p }; class Q extends P { constructor(a) { super(a) } }
+         function s(o) { return JSON.stringify(o) + Object.getPrototypeOf(o).constructor.name }
+         var r; for (var i = 0; i < 6; i++) r = [s(new A(1)), s(new B(3)), s(new C), s(new D), s(new E(1, 2)), s(new Q(4)), new Q(4).m()]; r.join()",
+        concat!(
+            r#"{"f":"fa","x":1,"y":2,"nt":"A"}A,{"f":"fa","x":3,"y":5,"nt":"B","g":"fag","z":8}B,"#,
+            r#"{"f":"fa","x":9,"y":5,"nt":"C","g":"fag","z":14,"w":"B"}C,{"f":"fa","x":9,"y":5,"nt":"D","g":"fag","z":14,"w":"B"}D,"#,
+            r#"{"f":"fa","x":9,"y":5,"nt":"E","g":"fag","z":14,"w":"B","n":2}E,{"p":4}Q,m4"#
+        ),
+    );
+    // Errors, returned values, built-in and unusual parents.
+    check(
+        "class A { constructor(v) { if (v === 1) return { own: 1 }; if (v === 2) return 7; if (v === 3) throw new TypeError('three') } }
+         class B extends A { constructor(v, w) { if (w === 1) return { early: 1 }; if (w === 2) return; if (w === 3) return 5; super(v); if (w === 4) super(v); if (w === 5) return 5 } }
+         function t(f) { try { return JSON.stringify(f()) } catch (e) { return e.name } }
+         class N extends null { constructor() { super() } } class Arr extends Array { constructor(n) { super(n); this.k = 1 } } class Er extends Error { constructor(m) { super(m) } }
+         var bad = class extends A { constructor() { super() } }; Object.setPrototypeOf(bad, { a: 1 }); class M extends (function* () { }).constructor { }
+         function run() { return [t(() => new A), t(() => new A(1)), t(() => new A(2)), t(() => new A(3)), t(() => A()), t(() => new B), t(() => new B(1)), t(() => new B(3)), t(() => new B(0, 1)), t(() => new B(0, 2)), t(() => new B(0, 3)), t(() => new B(0, 4)), t(() => new B(0, 5)),
+           t(() => new N), t(() => new Arr(3)), new Er('q').message, t(() => new bad), t(() => Reflect.construct(B, [], Array) instanceof Array)].join() }
+         run(); run()",
+        "{},{\"own\":1},{},TypeError,TypeError,{},{\"own\":1},TypeError,{\"early\":1},ReferenceError,TypeError,ReferenceError,TypeError,TypeError,[null,null,null],q,TypeError,true",
+    );
+    // `prototype` of new.target read once, through its getter or a proxy.
+    check(
+        "var n = 0; class A { constructor() { this.a = 1 } } class B extends A { constructor() { super(); this.b = 2 } }
+         var nt = function () { }.bind(); Object.defineProperty(nt, 'prototype', { get() { n++; return { tag: 'g' } } });
+         var px = new Proxy(B, { get(t, k) { if (k === 'prototype') n += 10; return t[k] } });
+         [Reflect.construct(B, [], nt).tag, n, new px().b, n, Reflect.construct(A, [], nt).tag, n].join()",
+        "g,1,2,11,g,12",
+    );
+    check("class A { constructor(n) { this.d = n > 0 ? new B(n - 1).d + 1 : 0 } } class B extends A { constructor(n) { super(n) } } new B(300).d", "300");
+    check("class A { constructor() { new B } } class B extends A { constructor() { super() } } try { new B; 'no' } catch (e) { e.name }", "RangeError");
+}
+
+#[test]
 fn callbacks_of_built_ins() {
     check(
         "function f() { var k = 3, o = { q: 2, m(a) { return a.map(x => x * this.q + k) } }, a = [5, 1, 4, 2, 3];
