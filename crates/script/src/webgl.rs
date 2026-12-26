@@ -429,7 +429,13 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             if !store.has_room(id, w, h) {
                 return Err(OUT_OF_MEMORY);
             }
-            let flags = if remote.is_some() { Reply::Number(1.0) } else { Reply::Void };
+            // What webgl.js is told of a context of the GPU process: 1, or 2
+            // when its device cannot filter float textures.
+            let kind = match &remote {
+                Some(_) if float_linear(&ctx) => Reply::Number(1.0),
+                Some(_) => Reply::Number(2.0),
+                None => Reply::Void,
+            };
             let context = DrawingContext {
                 ctx,
                 remote,
@@ -444,11 +450,26 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             }
             store.webgl.contexts.insert(id, context);
             store.webgl.traces.start(id, &attributes);
-            Ok(flags)
+            Ok(kind)
         })
     });
     canvas2d::account(realm, before);
     Ok(response(realm, result))
+}
+
+#[cfg(test)]
+rabbithole_tls::thread_local! {
+    /// Takes the GPU device of this thread's contexts for one that cannot
+    /// filter float textures: the software service of the tests can.
+    pub(crate) static NO_FLOAT_LINEAR: Cell<bool> = const { Cell::new(false) };
+}
+
+fn float_linear(ctx: &Context) -> bool {
+    #[cfg(test)]
+    if NO_FLOAT_LINEAR.get() {
+        return false;
+    }
+    ctx.float_linear()
 }
 
 pub(crate) fn resize_surface(id: u32, w: u32, h: u32) -> Result<(), u32> {

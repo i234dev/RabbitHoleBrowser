@@ -255,3 +255,21 @@ fn a_canvas_on_screen_gets_one_picture_a_frame() {
     page.run("gl.flush()");
     assert_eq!(crate::webgl::SYNCS.with(|n| n.get()), 1, "nothing was drawn");
 }
+
+#[test]
+fn a_gpu_that_cannot_filter_float_textures_does_not_offer_to() {
+    let (client, _) = gpu(Budgets::default());
+    let mut page = Page::new(Some(&client));
+    crate::webgl::NO_FLOAT_LINEAR.set(true);
+    let ask = "console.log(gl.getSupportedExtensions().includes('OES_texture_float_linear'), gl.getExtension('OES_texture_float_linear') === null, gl.getSupportedExtensions().includes('EXT_texture_filter_anisotropic'))";
+    for (id, version) in [("c", "webgl"), ("d", "webgl2")] {
+        let out = page.run(&format!("window.gl = scene('{id}', {{}}, '{version}'); {ask}"));
+        assert_eq!(out, ["false true true"], "{version}");
+    }
+    // The software context that takes its place does.
+    page.run("watch('d', gl, true)");
+    client.shut_down();
+    page.run("gl.clear(gl.COLOR_BUFFER_BIT)");
+    page.tick();
+    assert_eq!(page.run(ask), ["true false true"]);
+}

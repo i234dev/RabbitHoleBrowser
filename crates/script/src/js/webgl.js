@@ -280,6 +280,8 @@
   class WebGLShaderPrecisionFormat { constructor() { illegal(); } }
   function extensionNames(s) {
     const common = ['WEBGL_debug_renderer_info', 'EXT_texture_filter_anisotropic', 'OES_texture_float_linear'];
+    // Some phone GPUs cannot filter float textures.
+    if (s.noFloatLinear) common.splice(common.indexOf('OES_texture_float_linear'), 1);
     if (s.version === 2) return common.concat(['EXT_color_buffer_float']);
     return common.concat(['OES_standard_derivatives', 'EXT_shader_texture_lod', 'EXT_frag_depth', 'WEBGL_draw_buffers', 'OES_element_index_uint', 'OES_vertex_array_object', 'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'OES_texture_float', 'OES_texture_half_float', 'OES_texture_half_float_linear']);
   }
@@ -1195,8 +1197,8 @@
     const result = N.webglNew(surface.owner, w, h, attrs.alpha, attrs.premultipliedAlpha, version, attrs.depth, attrs.stencil, attrs.preserveDrawingBuffer, false);
     if (result.error) { canvas.dispatchEvent(new WebGLContextEvent('webglcontextcreationerror', { cancelable: true, statusMessage: 'Software drawing buffer creation failed' })); return null; }
     const ctx = Object.create(version === 2 ? WebGL2RenderingContext.prototype : WebGLRenderingContext.prototype);
-    freshState(ctx, canvas, surface, attrs, version, w, h);
-    if (result.value === 1) remotes.set(surface.owner, ctx);
+    const made = freshState(ctx, canvas, surface, attrs, version, w, h);
+    if (result.value) { remotes.set(surface.owner, ctx); made.noFloatLinear = result.value === 2; }
     surface.ctx = ctx; surface.mode = 'webgl';
     N.canvasMarkDirty(surface);
     return ctx;
