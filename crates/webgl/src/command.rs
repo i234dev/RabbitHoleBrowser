@@ -176,7 +176,74 @@ pub enum Command {
     TexParameterF(u32, u32, f64),
 }
 
+/// Where a command has to go when the pixels are kept elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Answered from the context's own state.
+    Query,
+    /// Answered from what drawing produced.
+    Pixels,
+    /// Changes state.
+    State,
+}
+
 impl Command {
+    /// No `_` arm: a new command has to be placed.
+    pub fn kind(&self) -> Kind {
+        use Command::*;
+        match self {
+            ShaderStatus(..) | ShaderLog(..) | IsShader(..) | GetShaderSource(..) | ProgramValidationStatus(..)
+            | ProgramStatus(..) | ProgramLog(..) | IsProgram(..) | AttribLocation(..) | UniformLocation(..)
+            | IsVertexArray(..) | ReadKind | BufferSelection(..) | DrawBufferAt(..) | Width | Height | ReadWidth
+            | ReadHeight | CheckFramebuffer(..) | FramebufferAttachment(..) | FramebufferBits(..)
+            | RenderbufferParameter(..) | ActiveAttribs(..) | ActiveUniforms(..) | GetUniform(..)
+            | GetTexParameter(..) | FeedbackVarying(..) | FeedbackVaryingCount(..) | FeedbackPrimitives
+            | IndexedParameter(..) | UniformBlockCount(..) | UniformBlockIndex(..) | UniformBlockName(..)
+            | UniformBlockParameter(..) | UniformIndices(..) | ActiveUniformsParameter(..)
+            | GetSamplerParameter(..) | FragDataLocation(..) => Kind::Query,
+
+            ReadPixels(..) | ReadPixelsWide(..) | GetBufferSubData(..) | SamplesPassed => Kind::Pixels,
+
+            CreateShader(..) | ShaderSource(..) | CompileShader(..) | DeleteShader(..) | CreateProgram
+            | AttachShader(..) | DetachShader(..) | LinkProgram(..) | ValidateProgram(..) | UseProgram(..)
+            | DeleteProgram(..) | BindAttrib(..) | Uniform(..) | Matrix(..) | UniformV(..) | MatrixV(..)
+            | CreateVertexArray | BindVertexArray(..) | DeleteVertexArray(..) | CreateBuffer | BindBuffer(..)
+            | BufferData(..) | BufferSize(..) | BufferSubData(..) | DeleteBuffer(..) | AttribPointer(..)
+            | EnableAttrib(..) | Attrib(..) | Viewport(..) | Scissor(..) | EnableScissor(..) | EnableDepth(..)
+            | EnableBlend(..) | BlendFunc(..) | BlendEquation(..) | BlendColor(..) | DepthMask(..) | DepthFunc(..)
+            | FrontFace(..) | ColorMask(..) | ClearColor(..) | ClearDepth(..) | Clear(..) | AttribDivisor(..)
+            | DrawArraysInstanced(..) | DrawElementsInstanced(..) | DrawArrays(..) | DrawElements(..)
+            | BlitFramebuffer(..) | ReadBuffer(..) | DrawBuffers(..) | FramebufferTextureLayer(..)
+            | RenderbufferMultisample(..) | CreateFramebuffer | BindFramebuffer(..) | DeleteFramebuffer(..)
+            | FramebufferTexture(..) | FramebufferRenderbuffer(..) | CreateRenderbuffer | BindRenderbuffer(..)
+            | DeleteRenderbuffer(..) | RenderbufferStorage(..) | UniformI(..) | CreateTexture | ActiveTexture(..)
+            | BindTexture(..) | DeleteTexture(..) | TexParameter(..) | TexImage(..) | TexSubImage(..) | TexImageX(..)
+            | TexSubImageX(..) | TexImageDom(..) | TexSubImageDom(..) | TexStorage(..) | CopyTexImage(..)
+            | CopyTexSubImage(..) | GenerateMipmap(..) | EnableCull(..) | CullFace(..) | EnablePolygonOffset(..)
+            | PolygonOffset(..) | DepthRange(..) | EnableStencil(..) | StencilState(..) | ClearStencil(..)
+            | FeedbackVaryings(..) | CreateFeedback | DeleteFeedback(..) | BindFeedback(..) | BeginFeedback(..)
+            | EndFeedback | PauseFeedback(..) | RasterizerDiscard(..) | BindBufferRange(..)
+            | UniformBlockBinding(..) | CreateSampler | DeleteSampler(..) | BindSampler(..) | SamplerParameter(..)
+            | EnableExtension(..) | AttribI(..) | AttribIPointer(..) | ClearBuffer(..) | CopyBufferSubData(..)
+            | TexParameterF(..) => Kind::State,
+        }
+    }
+
+    /// Answered from state alone: it never has to leave the process.
+    pub fn is_query(&self) -> bool {
+        self.kind() == Kind::Query
+    }
+
+    /// Its answer comes from whoever keeps the pixels and buffers.
+    pub fn needs_pixels(&self) -> bool {
+        self.kind() == Kind::Pixels
+    }
+
+    /// Has to reach every copy of the context, in order.
+    pub fn changes_state(&self) -> bool {
+        self.kind() == Kind::State
+    }
+
     /// Commands that draw into the draw framebuffer.
     pub fn draws(&self) -> bool {
         matches!(
@@ -720,3 +787,7 @@ impl Command {
         result.map_err(|e| e.code())
     }
 }
+
+#[cfg(test)]
+#[path = "command_tests.rs"]
+mod tests;

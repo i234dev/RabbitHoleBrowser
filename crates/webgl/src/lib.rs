@@ -15,6 +15,7 @@ mod glsl;
 mod program;
 mod texture;
 mod vertex_array;
+pub mod wire;
 use glsl::types::{Scalar, Type};
 use program::{Executable, Memory};
 use std::sync::Arc;
