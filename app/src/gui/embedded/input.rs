@@ -364,6 +364,17 @@ impl Tree {
         }
     }
 
+    /// How long the thread of the document that took the current sequence has
+    /// been in its task (`root`: the top document's handle). None when it is
+    /// idle, or the child cannot be asked: then the answer is waited for.
+    #[cfg(any(test, target_os = "android"))]
+    pub(in crate::gui) fn touch_busy(&self, root: Option<&ContentHandle>) -> Option<std::time::Duration> {
+        match self.input.touch.get() {
+            Some(Target::Child(route)) => self.document(route).and_then(|d| d.handle.busy_for()),
+            _ => root.and_then(ContentHandle::busy_for),
+        }
+    }
+
     /// May an answer from the root document count for the current sequence?
     #[cfg(any(test, target_os = "android"))]
     pub(in crate::gui) fn accepts_root_touch_ack(&self) -> bool {

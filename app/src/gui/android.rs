@@ -259,7 +259,7 @@ impl App {
                 if touching {
                     // The page sees the finger go down before anything else.
                     let mut g = Gesture::starting_at(self.touch.next_seq);
-                    let seq = g.start();
+                    let seq = g.start(now);
                     let css = self.to_css(pos).unwrap_or_default();
                     if !self.send_touch(Phase::Start, seq, touch.id, css, true) {
                         g.dropped(seq);
@@ -439,7 +439,7 @@ impl App {
     /// only reports to listeners.
     fn send_touch_move(&mut self, id: u64, pos: PhysicalPosition<f64>) {
         let (blocking, listeners) = self.touch_flags();
-        let Some((seq, cancelable)) = self.touch.gesture.as_mut().and_then(|g| g.moved(blocking, listeners)) else { return };
+        let Some((seq, cancelable)) = self.touch.gesture.as_mut().and_then(|g| g.moved(Instant::now(), blocking, listeners)) else { return };
         let css = self.to_css_clamped(pos);
         if !self.send_touch(Phase::Move, seq, id, css, cancelable) {
             if let Some(g) = self.touch.gesture.as_mut() { g.dropped(seq); }
@@ -471,7 +471,8 @@ impl App {
     fn settle_gesture(&mut self, now: Instant, force: bool) {
         let Some(mut f) = self.touch.finger.filter(|f| f.touching && f.crossed && !f.dragging && !f.page_owned) else { return };
         let (blocking, _) = self.touch_flags();
-        let Some(verdict) = self.touch.gesture.as_mut().map(|g| g.verdict(now, blocking, f.vertical, force)) else { return };
+        let busy = self.tab().and_then(|tab| tab.embeds.touch_busy(tab.content.as_ref()));
+        let Some(verdict) = self.touch.gesture.as_mut().map(|g| g.verdict(now, blocking, f.vertical, force, busy)) else { return };
         match verdict {
             Verdict::Wait(_) => {}
             Verdict::Decided(Owner::Page) => {
