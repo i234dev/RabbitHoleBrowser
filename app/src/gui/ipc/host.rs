@@ -71,6 +71,7 @@ use crate::gui::loader::{self, DownloadPrefs};
 
 mod nav;
 pub(crate) mod early;
+pub(crate) mod ahead;
 mod document;
 mod admission;
 mod frame_gate;
@@ -822,7 +823,7 @@ pub fn overlay_processes() -> Vec<OverlayProcess> {
     let procs: Vec<_> = lock(&host().procs).iter().filter(|p| !p.closing.load(Ordering::SeqCst) && !p.exited.load(Ordering::SeqCst)).cloned().collect();
     procs.iter().map(|p| {
         let s = lock(&p.overlay);
-        OverlayProcess { pid: p.pid, key: p.key.clone(), tabs: lock(&p.tabs).len(), reading: s.reading, memory: s.memory }
+        OverlayProcess { pid: p.pid, key: p.key.clone(), tabs: lock(&p.tabs).keys().filter(|(tab, _)| *tab != ahead::NO_TAB).count(), reading: s.reading, memory: s.memory }
     }).collect()
 }
 
@@ -943,32 +944,7 @@ impl Host {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid embedded context"));
         }
         let binding = config.window_context.clone();
-        let entry = Arc::new(TabEntry {
-            embedded: config.embedding.clone().map(frame_gate::EmbeddedTab::new),
-            sink,
-            host: binding.as_ref().map(|b| b.context().host),
-            binding,
-            loader: Mutex::new(config.loader.clone()),
-            session_storage: config.session_storage.clone(),
-            next_download_id: config.next_download_id.clone(),
-            settings: Mutex::new(config.settings.clone()),
-            busy,
-            buffers: Mutex::new(Vec::new()),
-            unders: Mutex::default(),
-                        tiles: Default::default(),
-            #[cfg(target_os = "macos")]
-            tile_credits: Mutex::new(Vec::new()),
-            videos: VideoStreams::default(),
-            crashed: AtomicBool::new(false),
-            nav: Mutex::default(),
-            document: Mutex::default(),
-            top: Mutex::new(None),
-            blocked: Arc::new(AtomicU64::new(0)),
-            blocked_base: AtomicU64::new(0),
-            preconnects: Default::default(),
-            last_state: Mutex::new(PageState::default()),
-            policy: Mutex::default(),
-        });
+        let entry = tab_entry(&config, sink, busy);
         let start_msg = ToRenderer::StartTab {
             tab,
             epoch,
@@ -999,6 +975,8 @@ impl Host {
                     procs.remove(i);
                     continue;
                 }
+                // (They may have changed while no tab was there to hear it.)
+                p.update_settings(&config.settings);
                 break Some(p);
             };
             let process = match joined {
@@ -1007,12 +985,7 @@ impl Host {
                     // Only low-level unit fixtures can request an unbound worker.
                     let restrict = !cfg!(test) || key.is_some() || self.model == ProcessModel::Site;
                     let p = spawn_process(&config, key.clone(), restrict, tab, epoch, entry.clone())?;
-                    #[cfg(windows)]
-                    {
-                        let mut pending = lock(&self.pending);
-                        pending.retain(|proc| proc.upgrade().is_some_and(|p| !p.exited.load(Ordering::Acquire)));
-                        pending.push(Arc::downgrade(&p));
-                    }
+                    self.started(&p);
                     if let Some(i) = replace {
                         procs[i].retiring.store(true, Ordering::SeqCst);
                     }
@@ -1039,6 +1012,17 @@ impl Host {
             return Err(e);
         }
         Ok(pid)
+    }
+
+    /// A process to wait for when the browser closes.
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn started(&self, process: &Arc<Process>) {
+        #[cfg(windows)]
+        {
+            let mut pending = lock(&self.pending);
+            pending.retain(|proc| proc.upgrade().is_some_and(|p| !p.exited.load(Ordering::Acquire)));
+            pending.push(Arc::downgrade(process));
+        }
     }
 
     /// A tab left `process`. True when it was the last one: the process is
@@ -1068,6 +1052,52 @@ impl Host {
         }
         last
     }
+}
+
+/// What the browser keeps of a tab started with `config`.
+fn tab_entry(config: &ContentConfig, sink: Sink, busy: Arc<AtomicU64>) -> Arc<TabEntry> {
+    let binding = config.window_context.clone();
+    Arc::new(TabEntry {
+        embedded: config.embedding.clone().map(frame_gate::EmbeddedTab::new),
+        sink,
+        host: binding.as_ref().map(|b| b.context().host),
+        binding,
+        loader: Mutex::new(config.loader.clone()),
+        session_storage: config.session_storage.clone(),
+        next_download_id: config.next_download_id.clone(),
+        settings: Mutex::new(config.settings.clone()),
+        busy,
+        buffers: Mutex::new(Vec::new()),
+        unders: Mutex::default(),
+        tiles: Default::default(),
+        #[cfg(target_os = "macos")]
+        tile_credits: Mutex::new(Vec::new()),
+        videos: VideoStreams::default(),
+        crashed: AtomicBool::new(false),
+        nav: Mutex::default(),
+        document: Mutex::default(),
+        top: Mutex::new(None),
+        blocked: Arc::new(AtomicU64::new(0)),
+        blocked_base: AtomicU64::new(0),
+        preconnects: Default::default(),
+        last_state: Mutex::new(PageState::default()),
+        policy: Mutex::default(),
+    })
+}
+
+/// Close a renderer that has no tab left.
+fn end(process: &Arc<Process>) {
+    process.shutting_down.store(true, Ordering::SeqCst);
+    let _ = process.out.send(None);
+    #[cfg(windows)]
+    let _ = process.monitor.send(Lifecycle::Closing);
+    #[cfg(target_os = "android")]
+    {
+        process.channel.shutdown();
+        lock(&process.child).take();
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
+    wait_for_exit(process);
 }
 
 /// Start the renderer process of a new key with its reader and writer threads
@@ -1379,17 +1409,7 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
     if !last {
         return;
     }
-    process.shutting_down.store(true, Ordering::SeqCst);
-    let _ = process.out.send(None);
-    #[cfg(windows)]
-    let _ = process.monitor.send(Lifecycle::Closing);
-    #[cfg(target_os = "android")]
-    {
-        process.channel.shutdown();
-        lock(&process.child).take();
-    }
-    #[cfg(all(unix, not(target_os = "android")))]
-    wait_for_exit(&process);
+    end(&process);
 }
 
 #[cfg(all(unix, not(target_os = "android")))]

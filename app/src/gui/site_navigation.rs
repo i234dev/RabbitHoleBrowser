@@ -281,7 +281,11 @@ impl App {
         // A load of the page's own site that has no document yet is over.
         let other = !redirect && tab.early.is_none() && tab.loading.is_some();
         let by_page = tab.by_page;
-        let Some(asked) = early::start(req.clone(), push, by_page, to) else { return false };
+        let (tab_id, view) = (tab.id, self.view_for(idx));
+        let Some(mut asked) = early::start(req.clone(), push, by_page, to) else { return false };
+        // (Before a request this one replaces gives up its process: it may be the same.)
+        asked.ahead = super::ipc::host::ahead::start(key, self.content_config(tab_id, view, None, None));
+        let Some(tab) = self.tabs.get(idx) else { return false };
         if other { tab.send(ToContent::Stop); }
         let tab = &mut self.tabs[idx];
         tab.handoffs = handoffs;
