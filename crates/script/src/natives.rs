@@ -1181,6 +1181,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setResourceTimingHook", 1, set_resource_timing_hook);
     realm.define_method(o, "setResourceTimingWanted", 1, set_resource_timing_wanted);
     realm.define_method(o, "setLongTaskHook", 1, set_long_task_hook);
+    realm.define_method(o, "observePresent", 1, crate::observers::observe_present);
     realm.define_method(o, "deferredReserve", 2, crate::deferred::deferred_reserve);
     realm.define_method(o, "deferredRelease", 3, crate::deferred::deferred_release);
     realm.define_method(o, "deferredBodyInfo", 1, crate::deferred::deferred_body_info);

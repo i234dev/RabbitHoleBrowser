@@ -88,3 +88,25 @@ fn elementtiming_attribute_alone_starts_element_tracking_for_a_late_reader() {
     let out = run_for(&mut e, &mut p, 1200);
     assert_eq!(out, vec!["hero"]);
 }
+
+/// A list replaced many times in one task from parsed documents: what is in
+/// the page at the end is what paints, also where a node left and came back,
+/// and the page's own observer still gets every record.
+#[test]
+fn a_list_rebuilt_in_one_task_reports_what_stays() {
+    let mut e = engine();
+    let html = "<!doctype html><body><ul style='margin:0;font:20px sans-serif'></ul><script>
+        const ul = document.querySelector('ul');
+        let seen = 0;
+        new MutationObserver((list) => { seen += list.length; }).observe(ul, { childList: true });
+        const kept = document.createElement('li'); kept.id = 'kept'; kept.textContent = 'the widest text of the whole list by far';
+        addEventListener('load', () => {
+            for (let i = 0; i < 30; i++) ul.replaceChildren(...new DOMParser().parseFromString('<li>one</li><li>two</li>', 'text/html').body.childNodes);
+            ul.append(kept); kept.remove(); ul.append(kept);
+            new PerformanceObserver((l) => { for (const x of l.getEntries()) console.log(seen, x.element.id); }).observe({ type: 'largest-contentful-paint', buffered: true });
+        });
+        setTimeout(() => console.log(performance.getEntriesByType('paint').map((x) => x.name).join()), 600);
+    </script>";
+    let mut p = load(&mut e, html);
+    assert_eq!(run_for(&mut e, &mut p, 1200), ["33 kept", "first-paint,first-contentful-paint"]);
+}

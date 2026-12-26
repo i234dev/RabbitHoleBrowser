@@ -91,6 +91,9 @@ pub struct ObserverReg {
     pub target_object: ObjectId,
     /// Removed subtrees still covered by this registration until notification.
     pub transient_targets: HashSet<NodeRef>,
+    /// The page's own paint tracker: it reads only what is in the page when
+    /// it is notified, so it gets no record of nodes that are gone by then.
+    pub present_only: bool,
     pub child_list: bool,
     pub attributes: bool,
     pub character_data: bool,
