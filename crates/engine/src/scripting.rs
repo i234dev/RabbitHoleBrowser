@@ -3066,7 +3066,17 @@ impl Engine {
         page.script.pending_scripts.is_some()
     }
 
-    /// Run queued load-time scripts until `slice` has passed (at least one;
+    /// A load-time script that [`Page::waits_for_script`] may be about has
+    /// its source, or failed.
+    pub fn script_arrived(&self, page: &mut Page, script: ScriptSource) {
+        let queued = page.script.pending_scripts.iter_mut().flatten().find(|s| s.node == script.node && s.is_coming());
+        if let Some(place) = queued {
+            *place = script;
+        }
+    }
+
+    /// Run queued load-time scripts until `slice` has passed or the next one
+    /// is still to come ([`Engine::script_arrived`]; at least one;
     /// `None`: all of them). The event loop can paint and handle input
     /// between slices, as a parser yielding between scripts would. Returns
     /// the outcome once the last classic or deferred script ran and
@@ -3085,6 +3095,11 @@ impl Engine {
             // do not count), so a runaway script is stopped without failing
             // the scripts after it.
             while let Some(s) = queue.pop_front() {
+                // The next in order is not here: what came after it waits.
+                if slice.is_some() && s.is_coming() {
+                    queue.push_front(s);
+                    break;
+                }
                 let blocking = s.runs_during_parse();
                 Self::run_load_time_script(&mut host, &mut env, s);
                 if blocking {
@@ -3189,7 +3204,7 @@ impl Engine {
     }
 
     fn tick_async_scripts(&self, page: &mut Page) -> ScriptOutcome {
-        if page.script.pending_scripts.is_some() || page.script.host.is_none() {
+        if (page.script.pending_scripts.is_some() && !page.waits_for_script()) || page.script.host.is_none() {
             return ScriptOutcome::default();
         }
         if page.script.async_scripts.is_none() {
@@ -4270,6 +4285,11 @@ impl Engine {
 }
 
 impl Page {
+    /// Whether the load-time scripts go on only when the next one arrives.
+    pub fn waits_for_script(&self) -> bool {
+        self.script.pending_scripts.as_ref().and_then(|queue| queue.front()).is_some_and(ScriptSource::is_coming)
+    }
+
     fn has_load_delaying_resource(&self) -> bool {
         self.script.async_scripts.is_some() || self.has_load_delaying_frame() || self.has_load_delaying_image() || !self.resources.first_paint.is_empty()
             || (self.resources.progressive && !self.script.load_complete && self.resources.in_flight())
@@ -4474,7 +4494,7 @@ impl Page {
             || ((self.resources.holds_load || self.resources.progressive) && self.script.waiting_for_load && !self.has_load_delaying_resource()) || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
             due = Some(0.0);
         }
-        if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).and_then(AsyncScriptLoads::next_due) {
+        if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none() || self.waits_for_script()).and_then(AsyncScriptLoads::next_due) {
             due = Some(due.map_or(async_due, |d| d.min(async_due)));
         }
         // Cross-frame mail is routed by the top document's tick: only that

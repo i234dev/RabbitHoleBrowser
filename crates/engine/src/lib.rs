@@ -573,6 +573,11 @@ pub struct ScriptSource {
 }
 
 impl ScriptSource {
+    /// An external script whose source is not here yet.
+    pub(crate) fn is_coming(&self) -> bool {
+        self.url.is_some() && !self.fetched && !self.failed && self.source.is_empty()
+    }
+
     fn runs_during_parse(&self) -> bool {
         !self.is_module && match &self.url {
             Some(_) => !self.defer && !self.is_async,
@@ -2644,6 +2649,46 @@ impl Loader {
     /// its script host. The engine starts async downloads separately.
     pub fn fetch_non_async_script_sources(&self, page_url: &Url, scripts: &mut [ScriptSource]) {
         self.fetch_script_sources_matching(page_url, scripts, false);
+    }
+
+    /// Like [`Loader::fetch_non_async_script_sources`], giving each script to
+    /// `arrived` as soon as it is here, in whatever order they come.
+    pub fn fetch_scripts_as_they_come(&self, page_url: &Url, scripts: &[ScriptSource], mut arrived: impl FnMut(ScriptSource)) {
+        let mut wanted: Vec<(Request, Vec<ScriptSource>)> = Vec::new();
+        let mut indices = HashMap::new();
+        // Those the parser would wait for are asked for first.
+        let (first, rest): (Vec<_>, Vec<_>) = scripts.iter().filter(|s| s.is_coming() && !s.is_async).partition(|s| s.runs_during_parse());
+        for script in first.into_iter().chain(rest) {
+            let Some(url) = &script.url else { continue };
+            let index = *indices.entry((url, script.script_encoding, script.cors)).or_insert_with(|| {
+                wanted.push((self.script_request(url.clone(), page_url, script), Vec::new()));
+                wanted.len() - 1
+            });
+            wanted[index].1.push(script.clone());
+        }
+        let mut fetcher = self.fetcher.clone();
+        fetcher.max_body = MAX_SCRIPT_BYTES;
+        let origin = self.document_origin(page_url);
+        let requests: Vec<Request> = wanted.iter().map(|(request, _)| request.clone()).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..requests.len().min(24) {
+                let (tx, requests, fetcher, next) = (tx.clone(), &requests, &fetcher, &next);
+                scope.spawn(move || loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(request) = requests.get(i) else { break };
+                    let _ = tx.send((i, fetcher.request(request)));
+                });
+            }
+            drop(tx);
+            for (i, result) in rx {
+                for mut script in wanted[i].1.drain(..) {
+                    script.finish_fetch(&result, &origin);
+                    arrived(script);
+                }
+            }
+        });
     }
 
     fn fetch_script_sources_matching(&self, page_url: &Url, scripts: &mut [ScriptSource], include_async: bool) {
