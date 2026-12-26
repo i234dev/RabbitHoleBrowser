@@ -5879,6 +5879,9 @@ pub(crate) mod tests {
                 format!("<!doctype html><body><audio id=a loop src=\"/f/tone.ogg\"></audio><script>document.getElementById('a').play();{HANG}</script></body>")
             } else if path == "/busy/graph" {
                 format!("<!doctype html><body><script>var c=new AudioContext(),o=c.createOscillator();o.connect(c.destination);o.start();{HANG}</script></body>")
+            } else if path == "/busy/slow-graph" {
+                // Seconds of work before the sound, as making it takes on a busy machine: reported as a hang too.
+                format!("<!doctype html><body><script>for(var e=performance.now()+4000;performance.now()<e;);var c=new AudioContext(),o=c.createOscillator();o.connect(c.destination);o.start();{HANG}</script></body>")
             } else if let Some(file) = path.strip_prefix("/video/") {
                 format!("<!doctype html><body style=\"margin:0;background:#fff\"><video id=v width=128 height=96 muted loop src=\"/f/{file}\"></video><script>var v=document.getElementById('v');v.muted=true;v.play();</script></body>")
             } else if let Some(file) = path.strip_prefix("/audio/") {
@@ -5966,17 +5969,25 @@ pub(crate) mod tests {
         let _one = AUDIO_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let _env = ChildEnv::set(&[("RH_AUTOPLAY", "1")]);
         let port = media_server();
-        for kind in ["element", "graph"] {
+        for kind in ["element", "graph", "slow-graph"] {
             let capture = rabbithole_engine::script::media_audio::install_capture();
             let t = TestHost::new(ProcessModel::Site, 12);
             let (handle, rx) = t.spawn(1, 1, Some(KEY_127));
             navigate(&handle, &format!("http://127.0.0.1:{port}/busy/{kind}"));
             assert!(until(&rx, 60, |m| matches!(m, FromContent::Hanging)).is_some(), "{kind}: the page hangs");
-            // (The sound has threads of its own, which a busy machine may start after the report.)
+            // (The report may have been for the script that starts the sound.)
             let hung = Instant::now();
             while capture.non_silent().0 <= 2000 {
                 assert!(hung.elapsed() < Duration::from_secs(30), "{kind}: it was heard: {:?}", capture.non_silent());
                 std::thread::sleep(Duration::from_millis(5));
+            }
+            // In the endless script now: one busy spell since the sound that is long enough to be reported.
+            let mut spell = (handle.busy_since(), Instant::now());
+            while spell.0.is_none() || spell.1.elapsed() < crate::gui::HANG_AFTER {
+                assert!(hung.elapsed() < Duration::from_secs(60), "{kind}: the page hangs once it is heard");
+                std::thread::sleep(Duration::from_millis(5));
+                let now = handle.busy_since();
+                if now != spell.0 { spell = (now, Instant::now()); }
             }
             let (opened, closed) = capture.opened_closed();
             assert!(closed < opened, "{kind}: the device is open: {opened}/{closed}");
