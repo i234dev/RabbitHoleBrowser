@@ -151,6 +151,16 @@ impl Context {
     /// deferred picture without having been rasterised; a frame that drew
     /// nothing leaves the earlier one.
     pub fn present_drawing_buffer(&mut self) {
+        self.present();
+        if self.remote {
+            // The frame is over: the device can drop what is gone.
+            let _ = self.device_call(|d, cx| {
+                d.sweep(cx);
+                Ok(())
+            });
+        }
+    }
+    fn present(&mut self) {
         if !self.deferral.pending.is_empty() {
             self.deferral.presented = self.deferral.clear_pending();
         } else if self.deferral.drawn {
@@ -210,7 +220,7 @@ impl Context {
     }
     /// Runs a draw or clear command, deferring it when asked and possible.
     pub(crate) fn deferrable(&mut self, call: Call, run: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        let mut defer = self.deferral.requested && self.draw_framebuffer == 0 && !self.deferral.drawn;
+        let mut defer = self.deferral.requested && !self.remote && self.draw_framebuffer == 0 && !self.deferral.drawn;
         if defer && (self.deferral.pending.len() >= MAX_DEFERRED_COMMANDS || self.deferral.bytes >= MAX_DEFERRED_BYTES) {
             // Too much held: this frame is rasterised after all.
             self.flush_deferred();
@@ -353,6 +363,12 @@ impl Context {
             renderbuffer_binding: 0,
             renderbuffer_bytes: 0,
             drawing_to_texture: false,
+            remote: false,
+            device: Default::default(),
+            lost: Default::default(),
+            gpu_written: Default::default(),
+            index_ranges: BTreeMap::new(),
+            buffer_version: 0,
         }
     }
 }

@@ -20,6 +20,7 @@ enum Sym {
 }
 
 /// Result of parsing a shader.
+#[derive(Clone, Debug)]
 pub(crate) struct Module {
     pub version: u32,
     pub vertex: bool,
@@ -60,6 +61,18 @@ struct Front<'a> {
 }
 
 type R<T> = Result<T, String>;
+
+/// Structures inside one another (WebGL 1.0 §6.28; ANGLE applies it to both versions).
+const MAX_STRUCT_NESTING: u32 = 4;
+
+/// The nesting of a structure with these members.
+fn nesting(fields: &[(String, Type)]) -> u32 {
+    let inner = fields.iter().map(|(_, t)| match &t.base {
+        Base::Struct(s) => s.nesting,
+        _ => 0,
+    });
+    1 + inner.max().unwrap_or(0)
+}
 
 pub(crate) fn parse(
     toks: &[Token],
@@ -267,6 +280,7 @@ impl<'a> Front<'a> {
             location: None,
             flat: false,
             invariant: false,
+            centroid: false,
             read_only,
             global: true,
             block: None,
@@ -304,6 +318,7 @@ impl<'a> Front<'a> {
             name: "gl_DepthRangeParameters".into(),
             fields: vec![("near".into(), Type::float()), ("far".into(), Type::float()), ("diff".into(), Type::float())],
             id: u32::MAX,
+            nesting: 1,
         });
         self.builtin_var("gl_DepthRange", Type { base: Base::Struct(depth), array: None }, Storage::Uniform, true, None);
         let v4 = Type::vector(Scalar::Float, 4);
@@ -418,8 +433,12 @@ impl<'a> Front<'a> {
         if fields.is_empty() {
             return err(line, "structure has no fields");
         }
+        let nesting = nesting(&fields);
+        if nesting > MAX_STRUCT_NESTING {
+            return err(line, format!("structures are nested more than {MAX_STRUCT_NESTING} deep"));
+        }
         self.structs += 1;
-        let def = Arc::new(StructDef { name: name.clone(), fields, id: self.structs });
+        let def = Arc::new(StructDef { name: name.clone(), fields, id: self.structs, nesting });
         if !name.is_empty() {
             self.declare(&name, Sym::Struct(def.clone()), line)?;
         }
@@ -566,7 +585,7 @@ impl<'a> Front<'a> {
         }
         let instance = if let Tok::Ident(_) = self.peek() { Some(self.ident()?) } else { None };
         self.structs += 1;
-        let def = Arc::new(StructDef { name: name.clone(), fields: fields.clone(), id: self.structs });
+        let def = Arc::new(StructDef { name: name.clone(), nesting: nesting(&fields), fields: fields.clone(), id: self.structs });
         let mut ty = Type { base: Base::Struct(def), array: None };
         if instance.is_some() {
             ty = self.array_suffix(ty)?;
@@ -582,6 +601,7 @@ impl<'a> Front<'a> {
             location: None,
             flat: false,
             invariant: false,
+            centroid: false,
             read_only: true,
             global: true,
             block: Some(index),
@@ -861,6 +881,7 @@ impl<'a> Front<'a> {
             location: q.layout,
             flat: q.interp == Some(true),
             invariant: q.invariant,
+            centroid: q.centroid,
             read_only: false,
             global,
             block: None,
@@ -937,6 +958,7 @@ impl<'a> Front<'a> {
                 location: None,
                 flat: false,
                 invariant: false,
+                centroid: false,
                 read_only: is_const,
                 global: false,
                 block: None,
@@ -994,7 +1016,8 @@ impl<'a> Front<'a> {
                 if let Some(Sym::Funcs(ids)) = self.scopes[1].get(&name) {
                     let _ = ids;
                 }
-                self.funcs.push(Function { name: name.clone(), ret: ret.clone(), params: params.clone(), body: None, line });
+                let precision = _precision.or_else(|| self.precision_of(&ret));
+                self.funcs.push(Function { name: name.clone(), ret: ret.clone(), precision, params: params.clone(), body: None, line });
                 self.calls.push(Vec::new());
                 let id = self.funcs.len() - 1;
                 // Declare in the global scope (scopes[1]).

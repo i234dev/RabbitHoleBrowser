@@ -26,6 +26,8 @@ pub(crate) struct StructDef {
     pub fields: Vec<(String, Type)>,
     /// Distinguishes structures with the same name declared in different scopes.
     pub id: u32,
+    /// Structures inside one another, this one included.
+    pub nesting: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]

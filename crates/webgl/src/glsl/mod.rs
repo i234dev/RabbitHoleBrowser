@@ -7,6 +7,7 @@ pub(crate) mod ast;
 pub(crate) mod builtins;
 pub(crate) mod carried;
 pub(crate) mod codegen;
+pub(crate) mod emit;
 pub(crate) mod exec;
 pub(crate) mod front;
 pub(crate) mod ir;
@@ -33,6 +34,8 @@ pub(crate) struct Limits {
     pub max_identifier: u32,
     /// Shader extensions the context has enabled with getExtension.
     pub extensions: Vec<String>,
+    /// Keep the typed tree in [`Compiled::tree`], for [`emit`].
+    pub keep_tree: bool,
 }
 
 /// Language extensions enabled by #extension directives.
@@ -57,6 +60,7 @@ impl Default for Limits {
             draw_buffers: 1,
             max_identifier: 1024,
             extensions: Vec::new(),
+            keep_tree: false,
         }
     }
 }
@@ -100,6 +104,8 @@ pub(crate) struct Compiled {
     pub blocks: Vec<BlockInfo>,
     /// Built-in variables: name, address, type and whether the code uses them.
     pub builtins: Vec<(String, u32, Type, bool)>,
+    /// The typed tree the code was generated from, when asked for.
+    pub tree: Option<std::sync::Arc<front::Module>>,
 }
 
 impl Compiled {
@@ -225,7 +231,8 @@ pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Lim
         .iter()
         .map(|b| BlockInfo { name: b.name.clone(), instance: b.instance.clone(), ty: module.vars[b.var].ty.clone(), addr: program.var_addr[b.var], row_major: b.row_major.clone(), used: used[b.var] })
         .collect();
-    Ok(Compiled { version, vertex, program, interface, blocks, builtins })
+    let tree = limits.keep_tree.then(|| std::sync::Arc::new(module));
+    Ok(Compiled { version, vertex, program, interface, blocks, builtins, tree })
 }
 
 /// Variables referenced from code reachable from main (static use, ESSL §7).

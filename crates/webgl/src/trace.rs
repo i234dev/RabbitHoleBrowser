@@ -46,10 +46,14 @@ impl Create {
             2 => Context::new_webgl2(self.width, self.height)?,
             _ => Context::new(self.width, self.height)?,
         };
+        self.set_channels(&mut context);
+        Ok(context)
+    }
+    /// The planes the traced drawing buffer had, on a new context.
+    pub fn set_channels(&self, context: &mut Context) {
         context.set_alpha_channel(self.alpha);
         context.set_depth_channel(self.depth);
         context.set_stencil_channel(self.stencil);
-        Ok(context)
     }
 }
 

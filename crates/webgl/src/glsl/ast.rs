@@ -48,6 +48,8 @@ pub(crate) struct Var {
     pub location: Option<u32>,
     pub flat: bool,
     pub invariant: bool,
+    /// Declared `centroid`; only [`super::emit`] reads it.
+    pub centroid: bool,
     /// Read-only built-ins (gl_FragCoord, gl_VertexID, …).
     pub read_only: bool,
     pub global: bool,
@@ -167,6 +169,8 @@ pub(crate) enum Stmt {
 pub(crate) struct Function {
     pub name: String,
     pub ret: Type,
+    /// Precision of the returned value; only [`super::emit`] reads it.
+    pub precision: Option<Precision>,
     pub params: Vec<(VarId, ParamDir)>,
     pub body: Option<Vec<Stmt>>,
     pub line: u32,

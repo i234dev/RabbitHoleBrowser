@@ -49,7 +49,9 @@ impl Context {
     /// Select whether the drawing buffer actually has an alpha channel.
     /// An RGB-only canvas treats destination alpha as one for blending.
     pub fn set_alpha_channel(&mut self, enabled: bool) {
-        self.alpha_channel = enabled;
+        if std::mem::replace(&mut self.alpha_channel, enabled) != enabled && self.remote {
+            self.remote_drawing_buffer();
+        }
         if !enabled {
             for pixel in self.rgba.chunks_exact_mut(4) {
                 pixel[3] = 255;
@@ -75,6 +77,7 @@ impl Context {
         self.blend.constant = color.map(clamp);
     }
     pub fn blend_func(&mut self, source: u32, destination: u32) -> Result<()> {
+        self.alive()?;
         self.blend_func_separate(source, destination, source, destination)
     }
     pub fn blend_func_separate(
@@ -84,6 +87,7 @@ impl Context {
         src_alpha: u32,
         dst_alpha: u32,
     ) -> Result<()> {
+        self.alive()?;
         if !valid_factor(src_rgb, true)
             || !valid_factor(dst_rgb, false)
             || !valid_factor(src_alpha, true)
@@ -101,9 +105,11 @@ impl Context {
         Ok(())
     }
     pub fn blend_equation(&mut self, equation: u32) -> Result<()> {
+        self.alive()?;
         self.blend_equation_separate(equation, equation)
     }
     pub fn blend_equation_separate(&mut self, rgb: u32, alpha: u32) -> Result<()> {
+        self.alive()?;
         let minmax = self.context_version == 2 || self.has_ext("EXT_blend_minmax");
         if ![rgb, alpha].iter().all(|e| {
             matches!(

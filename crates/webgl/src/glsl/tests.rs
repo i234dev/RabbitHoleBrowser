@@ -152,3 +152,20 @@ fn running_a_shader_does_not_allocate() {
     }
     assert_eq!(allocation::count() - before, 0, "glsl::exec::run allocated on the heap");
 }
+
+#[test]
+fn structures_nest_four_deep_and_no_more() {
+    let chain = |n: usize, body: &str| {
+        let mut s = String::from("struct S1 { float a; };");
+        for i in 2..=n {
+            s.push_str(&format!("struct S{i} {{ S{} a; S{} b; }};", i - 1, i - 1));
+        }
+        es3(&format!("{s} {body}"))
+    };
+    assert_eq!(run_frag(&chain(4, "void main() { S4 v; o = vec4(v.a.b.a.a + 1.0); }")), [1.0; 4]);
+    fails(&chain(5, "void main() { o = vec4(0.0); }"), 300);
+    // Forty levels used to compile, and to take 2^40 steps to translate.
+    fails(&chain(40, "void main() { S40 v; o = vec4(0.0); }"), 300);
+    let one = "precision mediump float; struct A{float x;}; struct B{A a;}; struct C{B b;}; struct D{C c;}; struct E{D d;}; void main(){ gl_FragColor = vec4(1.0); }";
+    fails(one, 100);
+}

@@ -9,10 +9,10 @@ use crate::format::{self, Format, Kind, Layout};
 use crate::glsl::types::SamplerDim;
 
 pub const MAX_TEXTURE_UNITS: u32 = 16;
-const MAX_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
 /// MAX_3D_TEXTURE_SIZE, as browsers report it; memory stays bounded by MAX_TEXTURE_BYTES.
-const MAX_3D: u32 = 2048;
-const MAX_LAYERS: u32 = 256;
+pub(crate) const MAX_3D: u32 = 2048;
+pub(crate) const MAX_LAYERS: u32 = 256;
 
 #[derive(Clone, Debug)]
 pub(super) struct Level {
@@ -141,8 +141,15 @@ impl Texture {
     pub(super) fn level(&self, face: usize, level: u32) -> Option<&Level> {
         self.faces.get(face)?.get(level as usize)?.as_ref()
     }
+    /// Bytes counted against the texture budget, from the sizes: a remote
+    /// context counts the same without holding the texels.
     pub(super) fn bytes(&self) -> usize {
-        self.faces.iter().flatten().flatten().map(|l| l.texels.len() * 16).sum::<usize>() + self.pixels.len()
+        let levels = self.faces.iter().flatten().flatten().map(|l| l.w as usize * l.h as usize * l.d as usize * 16).sum::<usize>();
+        levels + self.level(0, 0).filter(|l| self.mirrored(l)).map_or(0, |l| l.w as usize * l.h as usize * 4)
+    }
+    /// Whether level 0 has a byte mirror in `pixels`.
+    fn mirrored(&self, l: &Level) -> bool {
+        self.target == gl::TEXTURE_2D && l.fmt.kind == Kind::Float && !l.fmt.float && !l.fmt.signed && l.fmt.layout == Layout::Rgba && l.fmt.bits == [8; 4]
     }
     /// Rebuilds the byte mirror of level 0 for framebuffers.
     fn refresh_surface(&mut self) {
@@ -154,8 +161,7 @@ impl Texture {
         };
         self.width = l.w;
         self.height = l.h;
-        let rgba8 = self.target == gl::TEXTURE_2D && l.fmt.kind == Kind::Float && !l.fmt.float && !l.fmt.signed && l.fmt.layout == Layout::Rgba && l.fmt.bits == [8; 4];
-        if !rgba8 {
+        if !self.mirrored(&l) {
             self.pixels.clear();
             return;
         }
@@ -188,7 +194,7 @@ impl Texture {
         }
     }
     /// Texture completeness (GLES 3.0 §3.8.13) for the given context version.
-    fn complete(&self, p: &Params, webgl1: bool) -> bool {
+    pub(super) fn complete(&self, p: &Params, webgl1: bool) -> bool {
         #[cfg(test)]
         COMPLETE_CALLS.with(|c| c.set(c.get() + 1));
         let base = self.base_level;
@@ -250,15 +256,16 @@ fn target_slot(target: u32) -> Option<usize> {
 }
 
 /// Bytes a client image of w×h×d occupies under `unpack` (GLES 3.0 §3.7.2).
-fn image_layout(w: u32, h: u32, d: u32, format: u32, ty: u32, u: &Unpack) -> (usize, usize, usize, usize) {
+pub(crate) fn image_layout(w: u32, h: u32, d: u32, format: u32, ty: u32, u: &Unpack) -> (usize, usize, usize, usize) {
     let bpp = format::pixel_bytes(format, ty);
     let row_pixels = if u.row_length > 0 { u.row_length } else { w } as usize;
     let a = u.alignment.max(1) as usize;
     let row = (row_pixels * bpp).div_ceil(a) * a;
     let rows = if u.image_height > 0 { u.image_height } else { h } as usize;
-    let image = row * rows;
-    let start = u.skip_images as usize * image + u.skip_rows as usize * row + u.skip_pixels as usize * bpp;
-    let needed = if w == 0 || h == 0 || d == 0 { 0 } else { start + (d as usize - 1) * image + (h as usize - 1) * row + w as usize * bpp };
+    // Saturating: a size nothing can hold must stay one (no data is that long).
+    let image = row.saturating_mul(rows);
+    let start = (u.skip_images as usize).saturating_mul(image).saturating_add((u.skip_rows as usize).saturating_mul(row)).saturating_add(u.skip_pixels as usize * bpp);
+    let needed = if w == 0 || h == 0 || d == 0 { 0 } else { start.saturating_add((d as usize - 1).saturating_mul(image)).saturating_add((h as usize - 1).saturating_mul(row)).saturating_add(w as usize * bpp) };
     (bpp, row, image, needed.max(start))
 }
 
@@ -273,6 +280,46 @@ fn channels(layout: Layout) -> [bool; 4] {
         Layout::LuminanceAlpha => [true, false, false, true],
         _ => [false; 4],
     }
+}
+
+/// Texels of a DOM source, which must all be there.
+fn rgba8_texels(w: u32, h: u32, d: u32, rgba: &[u8]) -> Result<usize> {
+    let n = (w as usize).saturating_mul(h as usize).saturating_mul(d as usize);
+    if rgba.len() < n.saturating_mul(4) {
+        return Err(Error::InvalidOperation);
+    }
+    Ok(n)
+}
+
+/// ES 3.0 §3.8.5: integer copies to the same signedness, float to float, with
+/// the sizes of the source's channels.
+fn check_wide_copy(fmt: &Format, source: &Format) -> Result<()> {
+    let compatible = match source.kind {
+        Kind::Int | Kind::Uint => fmt.kind == source.kind,
+        _ => fmt.kind == Kind::Float && fmt.float,
+    };
+    let (need, have) = (channels(fmt.layout), channels(source.layout));
+    if !compatible || (0..4).any(|c| need[c] && (!have[c] || fmt.bits[c] != source.bits[c])) {
+        return Err(Error::InvalidOperation);
+    }
+    Ok(())
+}
+
+/// An integer or float read buffer's texel as one of `fmt`.
+fn wide_texel(t: [u32; 4], fmt: &Format) -> [u32; 4] {
+    if fmt.float {
+        return format::from_rgba(t.map(|c| f32::from_bits(c) as f64), fmt);
+    }
+    let signed = fmt.kind == Kind::Int;
+    let mut v: [u32; 4] = std::array::from_fn(|c| {
+        let bits = fmt.bits[c];
+        if bits == 0 || bits >= 32 { return t[c]; }
+        let mask = (1u32 << bits) - 1;
+        let x = t[c] & mask;
+        if signed && x & (1 << (bits - 1)) != 0 { x | !mask } else { x }
+    });
+    format::mask_layout(&mut v, fmt.layout, 0, 1);
+    v
 }
 
 fn err_from(code: u32) -> Error {
@@ -298,6 +345,7 @@ impl Context {
         id
     }
     pub fn active_texture(&mut self, unit: u32) -> Result<()> {
+        self.alive()?;
         if !(gl::TEXTURE0..gl::TEXTURE0 + MAX_TEXTURE_UNITS).contains(&unit) {
             return Err(Error::InvalidEnum);
         }
@@ -311,6 +359,7 @@ impl Context {
         }
     }
     pub fn bind_texture(&mut self, target: u32, id: u32) -> Result<()> {
+        self.alive()?;
         let slot = self.check_target(target)?;
         if id != 0 {
             let t = self.textures.get_mut(&id).filter(|t| !t.deleted).ok_or(Error::InvalidOperation)?;
@@ -400,6 +449,7 @@ impl Context {
     /// texImage2D/texImage3D with client data (`None` allocates zeroed storage).
     #[allow(clippy::too_many_arguments)]
     pub fn tex_image(&mut self, target: u32, level: i32, internal: u32, w: i32, h: i32, d: i32, border: i32, format: u32, ty: u32, data: Option<&[u8]>, unpack: &Unpack) -> Result<()> {
+        self.alive()?;
         let three = matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY);
         let face_target = matches!(target, gl::TEXTURE_CUBE_MAP_POSITIVE_X..=0x851A);
         if !(face_target || target == gl::TEXTURE_2D || three) {
@@ -430,14 +480,96 @@ impl Context {
         if self.textures[&id].immutable_levels > 0 {
             return Err(Error::InvalidOperation);
         }
-        let texels = self.decode(w, h, d, format, ty, &fmt, data, &unpack.for_target(three))?;
+        let unpack = unpack.for_target(three);
+        if self.remote {
+            let n = self.check_client(w, h, d, format, ty, data, &unpack)?;
+            let pixels = match data.filter(|_| n > 0) {
+                Some(data) => Some(self.client_pixels(w, h, d, format, ty, &fmt, data, &unpack)?),
+                None => None,
+            };
+            return self.store_remote_level(id, face, level as u32, Level { w, h, d, fmt, texels: Vec::new() }, pixels);
+        }
+        let texels = self.decode(w, h, d, format, ty, &fmt, data, &unpack)?;
         self.store_level(id, face, level as u32, Level { w, h, d, fmt, texels })
+    }
+    /// The checks `decode` makes, without the texels; returns their number.
+    #[allow(clippy::too_many_arguments)]
+    fn check_client(&self, w: u32, h: u32, d: u32, format: u32, ty: u32, data: Option<&[u8]>, unpack: &Unpack) -> Result<usize> {
+        let n = (w as usize).checked_mul(h as usize).and_then(|x| x.checked_mul(d as usize)).ok_or(Error::OutOfMemory)?;
+        if n.saturating_mul(16) > MAX_TEXTURE_BYTES {
+            return Err(Error::OutOfMemory);
+        }
+        if data.is_some_and(|data| data.len() < image_layout(w, h, d, format, ty, unpack).3) {
+            return Err(Error::InvalidOperation);
+        }
+        Ok(n)
+    }
+    /// `store_level`, then the device. A level past the budget is kept by the
+    /// state, so the device gets it too.
+    fn store_remote_level(&mut self, id: u32, face: usize, level: u32, l: Level, data: Option<device::Pixels>) -> Result<()> {
+        let stored = self.store_level(id, face, level, l);
+        self.device_level(device::Image { texture: id, face: face as u32, level }, data)?;
+        stored
+    }
+    /// Sends a region of an allocated level.
+    fn device_region(&mut self, id: u32, face: usize, level: u32, offset: [i32; 3], size: [u32; 3], data: impl FnOnce(&Self) -> Result<device::Pixels>) -> Result<()> {
+        let at = device::Image { texture: id, face: face as u32, level };
+        let held = self.textures[&id].level(face, level).is_some_and(|l| self.device_holds(at, l));
+        if !held || size.contains(&0) {
+            return self.alive();
+        }
+        let data = data(self)?;
+        let offset = offset.map(|v| v as u32);
+        self.device_call(|d, cx| d.tex_region(cx, at, offset, size, data))
+    }
+    /// copyTexImage into a level just stored: zeroed, then copied.
+    fn copy_remote_level(&mut self, id: u32, face: usize, level: u32, l: Level, source: [i32; 4]) -> Result<()> {
+        let (w, h) = (l.w, l.h);
+        let at = device::Image { texture: id, face: face as u32, level };
+        // An image of the read framebuffer itself: redefining it first would
+        // lose the source (and may leave the framebuffer incomplete), so it is
+        // read back and uploaded.
+        if self.read_framebuffer_holds(id, face, level) && self.device_holds(at, &l) && w != 0 && h != 0 && self.wants_data() {
+            let data = self.read_back_copy(&l, source)?;
+            return self.store_remote_level(id, face, level, l, Some(data));
+        }
+        let stored = self.store_level(id, face, level, l);
+        self.device_level(at, None)?;
+        self.device_copy(at, [0; 3], source, w, h)?;
+        stored
+    }
+    /// The upload copyTexImage would make of `source`, as the software path
+    /// converts it.
+    fn read_back_copy(&mut self, l: &Level, source: [i32; 4]) -> Result<device::Pixels> {
+        let wide = self.read_buffer_kind() != framebuffer::BufferKind::Normalized;
+        let n = l.w as usize * l.h as usize;
+        let bytes = self.device_bytes(n * if wide { 16 } else { 4 }, |d, cx| d.read(cx, source, wide))?;
+        let mut texels = filled(n, [0u32; 4])?;
+        if wide {
+            for (t, p) in texels.iter_mut().zip(bytes.chunks_exact(16)) {
+                let v: [u32; 4] = std::array::from_fn(|c| u32::from_le_bytes([p[c * 4], p[c * 4 + 1], p[c * 4 + 2], p[c * 4 + 3]]));
+                *t = wide_texel(v, &l.fmt);
+            }
+        } else {
+            for (t, p) in texels.iter_mut().zip(bytes.chunks_exact(4)) {
+                *t = format::from_framebuffer_rgba(format::rgba8_to_float(&[p[0], p[1], p[2], p[3]]), &l.fmt);
+            }
+        }
+        Ok(remote::encode(&l.fmt, &texels))
+    }
+    fn device_copy(&mut self, at: device::Image, offset: [i32; 3], source: [i32; 4], w: u32, h: u32) -> Result<()> {
+        let held = self.textures[&at.texture].level(at.face as usize, at.level).is_some_and(|l| self.device_holds(at, l));
+        if !held || w == 0 || h == 0 {
+            return self.alive();
+        }
+        let offset = offset.map(|v| v as u32);
+        self.device_call(|d, cx| d.tex_copy(cx, at, offset, source))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decode(&self, w: u32, h: u32, d: u32, format: u32, ty: u32, fmt: &Format, data: Option<&[u8]>, unpack: &Unpack) -> Result<Vec<[u32; 4]>> {
+    pub(crate) fn decode(&self, w: u32, h: u32, d: u32, format: u32, ty: u32, fmt: &Format, data: Option<&[u8]>, unpack: &Unpack) -> Result<Vec<[u32; 4]>> {
         let n = (w as usize).checked_mul(h as usize).and_then(|x| x.checked_mul(d as usize)).ok_or(Error::OutOfMemory)?;
-        if n * 16 > MAX_TEXTURE_BYTES {
+        if n.saturating_mul(16) > MAX_TEXTURE_BYTES {
             return Err(Error::OutOfMemory);
         }
         let zero = match fmt.kind {
@@ -511,6 +643,7 @@ impl Context {
     /// texImage from a DOM source already decoded to straight RGBA8, row 0 at the top.
     #[allow(clippy::too_many_arguments)]
     pub fn tex_image_rgba8(&mut self, target: u32, level: i32, internal: u32, format: u32, ty: u32, w: u32, h: u32, d: u32, rgba: &[u8], flip_y: bool, premultiply: bool) -> Result<()> {
+        self.alive()?;
         // The first source row becomes texture row 0, as with client arrays.
         let unpack = Unpack { alignment: 1, flip_y, premultiply, ..Unpack::default() };
         let fmt = self.resolve_format(internal, format, ty)?;
@@ -527,15 +660,17 @@ impl Context {
         if matches!(target, gl::TEXTURE_CUBE_MAP_POSITIVE_X..=0x851A) && w != h {
             return Err(Error::InvalidValue);
         }
+        if self.remote {
+            let n = rgba8_texels(w, h, d, rgba)?;
+            let pixels = if n > 0 { Some(self.dom_pixels(w, h, d, &fmt, rgba, &unpack)?) } else { None };
+            return self.store_remote_level(id, face, level as u32, Level { w, h, d, fmt, texels: Vec::new() }, pixels);
+        }
         let texels = self.decode_rgba8(w, h, d, &fmt, rgba, &unpack)?;
         self.store_level(id, face, level as u32, Level { w, h, d, fmt, texels })
     }
 
-    fn decode_rgba8(&self, w: u32, h: u32, d: u32, fmt: &Format, rgba: &[u8], unpack: &Unpack) -> Result<Vec<[u32; 4]>> {
-        let n = w as usize * h as usize * d as usize;
-        if rgba.len() < n * 4 {
-            return Err(Error::InvalidOperation);
-        }
+    pub(crate) fn decode_rgba8(&self, w: u32, h: u32, d: u32, fmt: &Format, rgba: &[u8], unpack: &Unpack) -> Result<Vec<[u32; 4]>> {
+        let n = rgba8_texels(w, h, d, rgba)?;
         let mut out = filled(n, [0u32; 4])?;
         for z in 0..d as usize {
             for y in 0..h as usize {
@@ -571,17 +706,25 @@ impl Context {
     /// texSubImage2D/3D with client data.
     #[allow(clippy::too_many_arguments)]
     pub fn tex_sub_image(&mut self, target: u32, level: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32, format: u32, ty: u32, data: &[u8], unpack: &Unpack) -> Result<()> {
+        self.alive()?;
         let (id, face, l) = self.sub_target(target, level, x, y, z, w, h, d)?;
         format::resolve(l.fmt.internal, format, ty, self.webgl2()).map_err(err_from)?;
         check_unpack_rect(w as u32, h as u32, matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY), unpack)?;
         let three = matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY);
-        let texels = self.decode(w as u32, h as u32, d.max(1) as u32, format, ty, &l.fmt, Some(data), &unpack.for_target(three))?;
+        let unpack = unpack.for_target(three);
+        if self.remote {
+            let size = [w as u32, h as u32, d.max(1) as u32];
+            self.check_client(size[0], size[1], size[2], format, ty, Some(data), &unpack)?;
+            return self.device_region(id, face, level as u32, [x, y, z], size, |c| c.client_pixels(size[0], size[1], size[2], format, ty, &l.fmt, data, &unpack));
+        }
+        let texels = self.decode(w as u32, h as u32, d.max(1) as u32, format, ty, &l.fmt, Some(data), &unpack)?;
         self.write_region(id, face, level as u32, [x, y, z], [w as u32, h as u32, d.max(1) as u32], &texels);
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn tex_sub_image_rgba8(&mut self, target: u32, level: i32, x: i32, y: i32, z: i32, w: u32, h: u32, d: u32, format: u32, ty: u32, rgba: &[u8], flip_y: bool, premultiply: bool) -> Result<()> {
+        self.alive()?;
         let d = d.max(1);
         let (id, face, l) = self.sub_target(target, level, x, y, z, w as i32, h as i32, d as i32)?;
         format::resolve(l.fmt.internal, format, ty, self.webgl2()).map_err(err_from)?;
@@ -589,6 +732,10 @@ impl Context {
             return Err(Error::InvalidOperation);
         }
         let unpack = Unpack { alignment: 1, flip_y, premultiply, ..Unpack::default() };
+        if self.remote {
+            rgba8_texels(w, h, d, rgba)?;
+            return self.device_region(id, face, level as u32, [x, y, z], [w, h, d], |c| c.dom_pixels(w, h, d, &l.fmt, rgba, &unpack));
+        }
         let texels = self.decode_rgba8(w, h, d, &l.fmt, rgba, &unpack)?;
         self.write_region(id, face, level as u32, [x, y, z], [w, h, d], &texels);
         Ok(())
@@ -623,6 +770,7 @@ impl Context {
 
     /// texStorage2D/3D (WebGL 2): immutable storage for `levels` levels.
     pub fn tex_storage(&mut self, target: u32, levels: i32, internal: u32, w: i32, h: i32, d: i32) -> Result<()> {
+        self.alive()?;
         if !self.webgl2() || !matches!(target, gl::TEXTURE_2D | gl::TEXTURE_CUBE_MAP | gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY) {
             return Err(Error::InvalidEnum);
         }
@@ -647,10 +795,23 @@ impl Context {
             return Err(Error::InvalidOperation);
         }
         let faces = if target == gl::TEXTURE_CUBE_MAP { 6 } else { 1 };
+        // Levels stored, for the device if the storage fails half way.
+        let mut stored = Vec::new();
         for level in 0..levels as u32 {
             for face in 0..faces {
-                let texels = self.decode(w, h, d, 0, 0, &fmt, None, &Unpack::default())?;
-                self.store_level(id, face, level, Level { w, h, d, fmt, texels })?;
+                let texels = if self.remote { self.check_client(w, h, d, 0, 0, None, &Unpack::default()).map(|_| Vec::new()) } else { self.decode(w, h, d, 0, 0, &fmt, None, &Unpack::default()) };
+                let result = texels.and_then(|texels| {
+                    stored.push(device::Image { texture: id, face: face as u32, level });
+                    self.store_level(id, face, level, Level { w, h, d, fmt, texels })
+                });
+                if let Err(error) = result {
+                    if self.remote {
+                        for at in stored {
+                            self.device_level(at, None)?;
+                        }
+                    }
+                    return Err(error);
+                }
             }
             w = (w / 2).max(1);
             h = (h / 2).max(1);
@@ -659,6 +820,12 @@ impl Context {
             }
         }
         Arc::make_mut(self.textures.get_mut(&id).unwrap()).immutable_levels = levels as u32;
+        if self.remote {
+            // (Levels only shrink: the first of each face tells.)
+            if stored.first().and_then(|at| Some((*at, self.textures[&id].level(at.face as usize, at.level)?))).is_some_and(|(at, l)| self.device_holds(at, l)) {
+                self.device_call(|d, cx| d.tex_storage(cx, id))?;
+            }
+        }
         Ok(())
     }
 
@@ -674,10 +841,11 @@ impl Context {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn copy_tex_image_2d(&mut self, target: u32, level: i32, internal: u32, x: i32, y: i32, w: i32, h: i32, border: i32) -> Result<()> {
+        self.alive()?;
         if self.read_framebuffer == 0 {
             self.flush_deferred();
         }
-        self.read_buffer()?;
+        self.check_read_buffer()?;
         if level < 0 || w < 0 || h < 0 || border != 0 {
             return Err(Error::InvalidValue);
         }
@@ -697,6 +865,15 @@ impl Context {
             return Err(Error::InvalidValue);
         }
         if self.read_buffer_kind() != framebuffer::BufferKind::Normalized {
+            if self.remote {
+                let (_, _, sfmt) = self.read_wide_info().ok_or(Error::InvalidOperation)?;
+                check_wide_copy(&fmt, &sfmt)?;
+                // Far past the budget the software path cannot allocate either.
+                if (w as usize).saturating_mul(h as usize).saturating_mul(16) > MAX_TEXTURE_BYTES * 4 {
+                    return Err(Error::OutOfMemory);
+                }
+                return self.copy_remote_level(id, face, level as u32, Level { w: w as u32, h: h as u32, d: 1, fmt, texels: Vec::new() }, [x, y, w, h]);
+            }
             // Integer and float read buffers copy texels into a matching format.
             let texels = self.copy_wide_texels(&fmt, x, y, w as u32, h as u32, None)?;
             return self.store_level(id, face, level as u32, Level { w: w as u32, h: h as u32, d: 1, fmt, texels });
@@ -715,6 +892,12 @@ impl Context {
             if self.webgl2() && !base_format && (fmt.srgb != src.srgb || (0..4).any(|i| need[i] && fmt.bits[i] != src.bits[i])) {
                 return Err(Error::InvalidOperation);
             }
+        }
+        if self.remote {
+            if (w as usize).saturating_mul(h as usize).saturating_mul(16) > MAX_TEXTURE_BYTES * 4 {
+                return Err(Error::OutOfMemory);
+            }
+            return self.copy_remote_level(id, face, level as u32, Level { w: w as u32, h: h as u32, d: 1, fmt, texels: Vec::new() }, [x, y, w, h]);
         }
         let (w, h) = (w as u32, h as u32);
         let (fw, fh, img) = self.read_framebuffer_image()?;
@@ -735,12 +918,19 @@ impl Context {
 
     #[allow(clippy::too_many_arguments)]
     pub fn copy_tex_sub_image(&mut self, target: u32, level: i32, xoff: i32, yoff: i32, zoff: i32, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
+        self.alive()?;
         if self.read_framebuffer == 0 {
             self.flush_deferred();
         }
-        self.read_buffer()?;
+        self.check_read_buffer()?;
         let (id, face, l) = self.sub_target(target, level, xoff, yoff, zoff, w, h, 1)?;
+        let at = device::Image { texture: id, face: face as u32, level: level as u32 };
         if self.read_buffer_kind() != framebuffer::BufferKind::Normalized {
+            if self.remote {
+                let (_, _, sfmt) = self.read_wide_info().ok_or(Error::InvalidOperation)?;
+                check_wide_copy(&l.fmt, &sfmt)?;
+                return self.device_copy(at, [xoff, yoff, zoff], [x, y, w, h], w as u32, h as u32);
+            }
             let at = |i: u32, j: u32| ((zoff as usize * l.h as usize + yoff as usize + j as usize) * l.w as usize) + xoff as usize + i as usize;
             let texels = self.copy_wide_texels(&l.fmt, x, y, w as u32, h as u32, Some(&|i, j| l.texels[at(i, j)]))?;
             self.write_region(id, face, level as u32, [xoff, yoff, zoff], [w as u32, h as u32, 1], &texels);
@@ -754,6 +944,9 @@ impl Context {
             if (0..4).any(|i| need[i] && !have[i]) {
                 return Err(Error::InvalidOperation);
             }
+        }
+        if self.remote {
+            return self.device_copy(at, [xoff, yoff, zoff], [x, y, w, h], w as u32, h as u32);
         }
         let (w, h) = (w as u32, h as u32);
         let (fw, fh, img) = self.read_framebuffer_image()?;
@@ -784,14 +977,7 @@ impl Context {
     /// Texels outside the read buffer keep `keep` (sub-image copies) or are zero.
     fn copy_wide_texels(&self, fmt: &Format, x: i32, y: i32, w: u32, h: u32, keep: Option<&dyn Fn(u32, u32) -> [u32; 4]>) -> Result<Vec<[u32; 4]>> {
         let (sw, sh, sfmt, src) = self.read_wide_image().ok_or(Error::InvalidOperation)?;
-        let compatible = match sfmt.kind {
-            Kind::Int | Kind::Uint => fmt.kind == sfmt.kind,
-            _ => fmt.kind == Kind::Float && fmt.float,
-        };
-        let (need, have) = (channels(fmt.layout), channels(sfmt.layout));
-        if !compatible || (0..4).any(|c| need[c] && (!have[c] || fmt.bits[c] != sfmt.bits[c])) {
-            return Err(Error::InvalidOperation);
-        }
+        check_wide_copy(fmt, &sfmt)?;
         let mut out = filled(w as usize * h as usize, [0u32; 4])?;
         for j in 0..h {
             for i in 0..w {
@@ -804,27 +990,24 @@ impl Context {
                     continue;
                 }
                 let t = src[(py * sw as i64 + px) as usize];
-                *dst = if fmt.float {
-                    format::from_rgba(t.map(|c| f32::from_bits(c) as f64), fmt)
-                } else {
-                    let signed = fmt.kind == Kind::Int;
-                    let mut v: [u32; 4] = std::array::from_fn(|c| {
-                        let bits = fmt.bits[c];
-                        if bits == 0 || bits >= 32 { return t[c]; }
-                        let mask = (1u32 << bits) - 1;
-                        let x = t[c] & mask;
-                        if signed && x & (1 << (bits - 1)) != 0 { x | !mask } else { x }
-                    });
-                    format::mask_layout(&mut v, fmt.layout, 0, 1);
-                    v
-                };
+                *dst = wide_texel(t, fmt);
             }
         }
         let _ = sh;
         Ok(out)
     }
 
+    /// The checks `read_buffer` makes; a remote context reads nothing for them.
+    fn check_read_buffer(&self) -> Result<()> {
+        if self.remote {
+            self.read_source_size().map(|_| ())
+        } else {
+            self.read_buffer().map(|_| ())
+        }
+    }
+
     pub fn generate_mipmap(&mut self, target: u32) -> Result<()> {
+        self.alive()?;
         if !matches!(target, gl::TEXTURE_2D | gl::TEXTURE_CUBE_MAP | gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY) {
             return Err(Error::InvalidEnum);
         }
@@ -850,8 +1033,15 @@ impl Context {
             let mut level = base;
             while (cur.w > 1 || cur.h > 1 || (three && cur.d > 1)) && level < last {
                 let (w, h, d) = ((cur.w / 2).max(1), (cur.h / 2).max(1), if three { (cur.d / 2).max(1) } else { cur.d });
-                let mut texels = Vec::with_capacity((w * h * d) as usize);
-                for z in 0..d {
+                // (The device makes the texels of a remote context.)
+                // A side of zero has nothing to average (3D with no depth would
+                // still make a level of depth one).
+                if (cur.w == 0 || cur.h == 0 || cur.d == 0) && (three || cur.d > 0) {
+                    break;
+                }
+                let made = if self.remote { 0 } else { d };
+                let mut texels = Vec::with_capacity((w * h * made) as usize);
+                for z in 0..made {
                     for y in 0..h {
                         for x in 0..w {
                             let mut sum = [0f32; 4];
@@ -877,17 +1067,35 @@ impl Context {
                 }
                 level += 1;
                 let next = Level { w, h, d, fmt: cur.fmt, texels };
-                self.store_level(id, face, level, next.clone())?;
+                if let Err(error) = self.store_level(id, face, level, next.clone()) {
+                    // The levels already listed need storage in the device too.
+                    if self.remote {
+                        self.device_mipmap(id, base, &b)?;
+                    }
+                    return Err(error);
+                }
                 cur = next;
             }
         }
+        if self.remote {
+            self.device_mipmap(id, base, &b)?;
+        }
         Ok(())
+    }
+    fn device_mipmap(&mut self, id: u32, base: u32, b: &Level) -> Result<()> {
+        let at = device::Image { texture: id, face: 0, level: base };
+        if !self.device_holds(at, b) {
+            return self.alive();
+        }
+        self.device_call(|d, cx| d.mipmap(cx, id))
     }
 
     pub fn tex_parameter_i(&mut self, target: u32, pname: u32, value: i32) -> Result<()> {
+        self.alive()?;
         self.tex_parameter(target, pname, value as f32, value)
     }
     pub fn tex_parameter(&mut self, target: u32, pname: u32, fvalue: f32, ivalue: i32) -> Result<()> {
+        self.alive()?;
         if !matches!(target, gl::TEXTURE_2D | gl::TEXTURE_CUBE_MAP | gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY) {
             return Err(Error::InvalidEnum);
         }
@@ -996,6 +1204,7 @@ impl Context {
         Ok((t.width, t.height))
     }
     pub fn delete_texture(&mut self, id: u32) -> Result<()> {
+        self.alive()?;
         if id == 0 {
             return Ok(());
         }
@@ -1014,6 +1223,7 @@ impl Context {
         Ok(())
     }
     pub fn uniform_i32(&mut self, location: i32, values: &[i32]) -> Result<()> {
+        self.alive()?;
         let v: Vec<f64> = values.iter().map(|x| *x as f64).collect();
         self.uniform_values(location, 1, gl::INT, &v)
     }
@@ -1080,7 +1290,10 @@ impl Context {
             }
             _ => 0.0,
         };
-        let lambda = (lod.unwrap_or(implicit) + bias).clamp(p.min_lod, p.max_lod);
+        let lambda = lod.unwrap_or(implicit) + bias;
+        // A page may set a minimum above the maximum (or NaN), which `clamp`
+        // does not take.
+        let lambda = if p.min_lod <= p.max_lod { lambda.clamp(p.min_lod, p.max_lod) } else { lambda.max(p.min_lod).min(p.max_lod) };
         let base = t.base_level;
         let max = t.effective_max_level();
         let mipmapped = !matches!(p.min, gl::NEAREST | gl::LINEAR);
@@ -1121,10 +1334,12 @@ impl Context {
     /// Legacy WebGL 1 typed-array upload.
     #[allow(clippy::too_many_arguments)]
     pub fn tex_image_2d(&mut self, target: u32, level: i32, internal_format: u32, width: u32, height: u32, border: i32, format: u32, kind: u32, pixels: Option<&[u8]>) -> Result<()> {
+        self.alive()?;
         self.tex_image(target, level, internal_format, width as i32, height as i32, 1, border, format, kind, pixels, &Unpack { alignment: 1, ..Unpack::default() })
     }
     #[allow(clippy::too_many_arguments)]
     pub fn tex_sub_image_2d(&mut self, target: u32, level: i32, x: i32, y: i32, width: u32, height: u32, format: u32, kind: u32, pixels: &[u8]) -> Result<()> {
+        self.alive()?;
         self.tex_sub_image(target, level, x, y, 0, width as i32, height as i32, 1, format, kind, pixels, &Unpack { alignment: 1, ..Unpack::default() })
     }
     /// Rebuilds the texels of a texture that was rendered into.
@@ -1271,6 +1486,7 @@ impl Context {
         self.samplers.contains_key(&id)
     }
     pub fn bind_sampler(&mut self, unit: u32, id: u32) -> Result<()> {
+        self.alive()?;
         if unit >= MAX_TEXTURE_UNITS {
             return Err(Error::InvalidValue);
         }
@@ -1281,6 +1497,7 @@ impl Context {
         Ok(())
     }
     pub fn sampler_parameter(&mut self, id: u32, pname: u32, fvalue: f32, ivalue: i32) -> Result<()> {
+        self.alive()?;
         let anisotropic = self.has_ext("EXT_texture_filter_anisotropic");
         let p = self.samplers.get_mut(&id).ok_or(Error::InvalidOperation)?;
         let value = ivalue as u32;

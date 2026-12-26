@@ -2665,6 +2665,7 @@ dependencies = [
 name = "rabbithole-webgl"
 version = "0.2.83"
 dependencies = [
+ "glow",
  "rabbithole-tls",
 ]
 

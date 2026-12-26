@@ -3,16 +3,32 @@
 #[cfg(test)]
 mod alloc_count;
 mod blend;
+pub mod client;
 pub mod command;
 mod defer;
+#[cfg(test)]
+mod device_tests;
+#[cfg(test)]
+mod rule_tests;
+pub mod device;
 mod format;
 mod framebuffer;
 pub mod gl;
+pub mod loopback;
+pub mod messages;
+// Exercise the device's pure unit tests without requiring EGL or making a
+// GPU context. In the application the backend is strictly opt-in.
+#[cfg(any(feature = "gles", all(test, not(target_arch = "wasm32"))))]
+pub mod gles;
 mod pool;
 mod preprocessor;
 mod raster;
 mod glsl;
 mod program;
+mod remote;
+pub mod service;
+#[cfg(unix)]
+pub mod service_replay;
 mod texture;
 pub mod trace;
 mod vertex_array;
@@ -46,6 +62,8 @@ pub enum Error {
     InvalidOperation,
     InvalidFramebufferOperation,
     OutOfMemory,
+    /// The device of a remote context gave up (CONTEXT_LOST_WEBGL).
+    ContextLost,
 }
 impl Error {
     pub fn code(self) -> u32 {
@@ -55,6 +73,7 @@ impl Error {
             Self::InvalidOperation => gl::INVALID_OPERATION,
             Self::InvalidFramebufferOperation => gl::INVALID_FRAMEBUFFER_OPERATION,
             Self::OutOfMemory => gl::OUT_OF_MEMORY,
+            Self::ContextLost => gl::CONTEXT_LOST_WEBGL,
         }
     }
 }
@@ -104,6 +123,8 @@ struct Buffer {
     target: Option<u32>,
     deleted: bool,
     bytes: Vec<u8>,
+    /// Changes with the contents (the highest-index cache of remote draws).
+    version: u64,
 }
 #[derive(Clone, Copy, Debug)]
 struct Attribute {
@@ -238,6 +259,17 @@ pub struct Context {
     renderbuffer_binding: u32,
     renderbuffer_bytes: usize,
     drawing_to_texture: bool,
+    /// The device keeps the pixels: nothing here holds texels.
+    remote: bool,
+    /// Keeps the pixels and does the work instead of the software rasteriser.
+    /// Behind a lock so that queries can read back; empty during a call.
+    device: std::sync::Mutex<Option<Box<dyn device::Device>>>,
+    /// Why the device gave up.
+    lost: std::sync::OnceLock<device::Lost>,
+    /// Buffers transform feedback wrote in the device: our bytes are stale.
+    gpu_written: std::collections::BTreeSet<u32>,
+    index_ranges: BTreeMap<remote::IndexKey, remote::IndexRange>,
+    buffer_version: u64,
 }
 fn filled<T: Clone>(n: usize, v: T) -> Result<Vec<T>> {
     let mut out = Vec::new();
@@ -267,15 +299,22 @@ fn byte(v: f32) -> u8 {
 impl Context {
     pub fn new(width: u32, height: u32) -> Result<Self> {
         let n = dimensions(width, height)?;
-        Ok(Self {
+        let mut context = Self::blank(width, height);
+        context.rgba = filled(n * 4, 0)?;
+        context.depth = filled(n, 1.)?;
+        Ok(context)
+    }
+    /// The state of a new context, without planes.
+    fn blank(width: u32, height: u32) -> Self {
+        Self {
             complete_cache: Vec::new(),
             vertex_runs: 0,
             #[cfg(test)]
             serial_vertices: false,
             width,
             height,
-            rgba: filled(n * 4, 0)?,
-            depth: filled(n, 1.)?,
+            rgba: Vec::new(),
+            depth: Vec::new(),
             stencil: Vec::new(),
             extra_colors: vec![None, None, None],
             wide_colors: Default::default(),
@@ -342,7 +381,13 @@ impl Context {
             renderbuffer_binding: 0,
             renderbuffer_bytes: 0,
             drawing_to_texture: false,
-        })
+            remote: false,
+            device: Default::default(),
+            lost: Default::default(),
+            gpu_written: Default::default(),
+            index_ranges: BTreeMap::new(),
+            buffer_version: 0,
+        }
     }
     /// Backend-only shader language ceiling, not a WebGL version or context.
     /// 300 admits both GLSL ES 1.00 and 3.00 sources; new() admits only 1.00.
@@ -363,6 +408,10 @@ impl Context {
         self.extensions.contains(name)
     }
     pub fn samples_passed(&self) -> u64 {
+        if self.remote {
+            // A lost context has no count.
+            return self.device_call(|d, _| d.samples_passed()).unwrap_or(0);
+        }
         self.samples_passed
     }
     pub fn dimensions(&self) -> (u32, u32) {
@@ -371,9 +420,27 @@ impl Context {
     pub fn framebuffer_rgba(&self) -> &[u8] {
         &self.rgba
     }
+    /// The drawing buffer as RGBA8, top row first, deferred draws included.
+    pub fn picture(&mut self) -> Result<Vec<u8>> {
+        self.alive()?;
+        if self.remote {
+            let len = self.width as usize * self.height as usize * 4;
+            return self.device_bytes(len, |d, cx| d.picture(cx));
+        }
+        self.flush_deferred();
+        let mut out = filled(self.rgba.len(), 0)?;
+        out.copy_from_slice(&self.rgba);
+        Ok(out)
+    }
     /// Clear the replacement drawing buffer, preserving GL state and resources.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        self.alive()?;
         let n = dimensions(width, height)?;
+        if self.remote {
+            (self.width, self.height) = (width, height);
+            self.deferral.forget();
+            return self.device_call(|d, cx| d.drawing_buffer(cx));
+        }
         let rgba = filled(n * 4, 0)?;
         let depth = filled(n, 1.)?;
         self.rgba = rgba;
@@ -393,6 +460,9 @@ impl Context {
     /// color (opaque alpha without an alpha channel), depth 1 and stencil 0. The buffers are
     /// reused, so presenting a frame does not reallocate them.
     pub fn reset_drawing_buffer(&mut self) {
+        if self.remote {
+            self.remote_drawing_buffer();
+        }
         self.rgba.fill(0);
         if !self.alpha_channel {
             for pixel in self.rgba.chunks_exact_mut(4) {
@@ -404,6 +474,7 @@ impl Context {
         self.deferral.drawn = false;
     }
     pub fn viewport(&mut self, x: i32, y: i32, w: u32, h: u32) -> Result<()> {
+        self.alive()?;
         if w > i32::MAX as u32 || h > i32::MAX as u32 {
             return Err(Error::InvalidValue);
         }
@@ -416,6 +487,7 @@ impl Context {
         Ok(())
     }
     pub fn scissor(&mut self, x: i32, y: i32, w: u32, h: u32) -> Result<()> {
+        self.alive()?;
         if w > i32::MAX as u32 || h > i32::MAX as u32 {
             return Err(Error::InvalidValue);
         }
@@ -446,6 +518,12 @@ impl Context {
         self.depth_mask = on;
     }
     pub fn set_stencil_channel(&mut self, on: bool) {
+        if self.remote {
+            if std::mem::replace(&mut self.stencil_channel, on) != on {
+                self.remote_drawing_buffer();
+            }
+            return;
+        }
         self.stencil_channel = on;
         let n = self.width as usize * self.height as usize;
         self.stencil = if on { vec![0; n] } else { Vec::new() };
@@ -510,6 +588,7 @@ impl Context {
         self.cull = on;
     }
     pub fn cull_face(&mut self, mode: u32) -> Result<()> {
+        self.alive()?;
         if !matches!(mode, gl::FRONT | gl::BACK | gl::FRONT_AND_BACK) {
             return Err(Error::InvalidEnum);
         }
@@ -523,6 +602,7 @@ impl Context {
         self.polygon_offset_values = (factor, units);
     }
     pub fn depth_range(&mut self, near: f32, far: f32) -> Result<()> {
+        self.alive()?;
         if near > far && self.max_glsl_version < 300 {
             return Err(Error::InvalidOperation);
         }
@@ -533,6 +613,7 @@ impl Context {
         self.depth_test = on;
     }
     pub fn depth_func(&mut self, func: u32) -> Result<()> {
+        self.alive()?;
         if !(gl::NEVER..=gl::ALWAYS).contains(&func) {
             return Err(Error::InvalidEnum);
         }
@@ -540,11 +621,13 @@ impl Context {
         Ok(())
     }
     pub fn front_face(&mut self, winding: u32) -> Result<()> {
+        self.alive()?;
         if !matches!(winding, gl::CW | gl::CCW) { return Err(Error::InvalidEnum); }
         self.front_face = winding;
         Ok(())
     }
     pub fn clear(&mut self, mask: u32) -> Result<()> {
+        self.alive()?;
         if mask & !(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT | gl::STENCIL_BUFFER_BIT) != 0 {
             return Err(Error::InvalidValue);
         }
@@ -569,6 +652,12 @@ impl Context {
     fn clear_color_buffer(&mut self, index: usize, values: [f64; 4], kind: u8) -> Result<()> {
         let r = self.clip_rect(false);
         let mask = self.color_mask;
+        if self.remote {
+            if r[0] >= r[2] || r[1] >= r[3] {
+                return Ok(());
+            }
+            return self.device_call(|d, cx| d.clear_color(cx, index, values, kind));
+        }
         if let Some(img) = self.wide_colors.get_mut(index).and_then(|w| w.as_mut()) {
             let fmt = img.fmt;
             let mut texel = if kind == 0 {
@@ -611,6 +700,13 @@ impl Context {
         Ok(())
     }
     fn clear_current(&mut self, mask: u32) -> Result<()> {
+        if self.remote {
+            let r = self.clip_rect(false);
+            if mask == 0 || r[0] >= r[2] || r[1] >= r[3] {
+                return Ok(());
+            }
+            return self.device_call(|d, cx| d.clear(cx, mask));
+        }
         let mut col = self.clear_color.map(byte);
         let depth = self.stored_depth(self.clear_depth);
         if !self.alpha_channel {
@@ -669,6 +765,11 @@ impl Context {
             return Err(Error::InvalidFramebufferOperation);
         }
         let n = dimensions(w, h)?;
+        if self.remote {
+            self.read_wide_info().ok_or(Error::InvalidOperation)?;
+            let rect = [x, y, w as i32, h as i32];
+            return self.device_bytes(n * 16, |d, cx| d.read(cx, rect, true));
+        }
         let (width, height, _, texels) = self.read_wide_image().ok_or(Error::InvalidOperation)?;
         let mut out = filled(n * 16, 0)?;
         for j in 0..h as i64 {
@@ -687,6 +788,16 @@ impl Context {
     }
     pub fn read_pixels(&self, x: i32, y: i32, w: u32, h: u32) -> Result<Vec<u8>> {
         let n = dimensions(w, h)?;
+        if self.remote {
+            self.read_source_size()?;
+            // An integer buffer has no RGBA8 form (GL refuses the read).
+            if matches!(self.read_buffer_kind(), framebuffer::BufferKind::Int | framebuffer::BufferKind::Uint) {
+                self.alive()?;
+                return filled(n * 4, 0);
+            }
+            let rect = [x, y, w as i32, h as i32];
+            return self.device_bytes(n * 4, |d, cx| d.read(cx, rect, false));
+        }
         let (width, height, pixels, bottom_up) = self.read_buffer()?;
         let mut out = filled(n * 4, 0)?;
         for j in 0..h as i64 {
@@ -707,7 +818,9 @@ impl Context {
         Ok(out)
     }
     fn clip_rect(&self, viewport: bool) -> [i64; 4] {
-        let mut r = [0, 0, self.width as i64, self.height as i64];
+        // (A remote context keeps its own size while drawing to a framebuffer.)
+        let (w, h) = if self.remote { self.draw_size() } else { (self.width, self.height) };
+        let mut r = [0, 0, w as i64, h as i64];
         if viewport {
             let v = self.viewport;
             r = [
@@ -743,6 +856,7 @@ impl Context {
         i
     }
     pub fn create_shader(&mut self, kind: u32) -> Result<u32> {
+        self.alive()?;
         if !matches!(kind, gl::VERTEX_SHADER | gl::FRAGMENT_SHADER) {
             return Err(Error::InvalidEnum);
         }
@@ -766,6 +880,7 @@ impl Context {
         Ok(id)
     }
     pub fn shader_source(&mut self, id: u32, source: &str) -> Result<()> {
+        self.alive()?;
         // Real engines (three.js physical materials) send fragment shaders
         // well above 64 KiB, mostly in disabled `#ifdef` branches.
         if source.len() > MAX_SHADER_SOURCE {
@@ -776,7 +891,8 @@ impl Context {
         Ok(())
     }
     pub fn compile_shader(&mut self, id: u32) -> Result<()> {
-        let limits = glsl::Limits { max_identifier: if self.max_glsl_version >= 300 { 1024 } else { 256 }, draw_buffers: if self.max_glsl_version >= 300 || self.has_ext("WEBGL_draw_buffers") { framebuffer::MAX_COLOR_ATTACHMENTS as u32 } else { 1 }, varying_vectors: if self.max_glsl_version >= 300 { 15 } else { 8 }, extensions: [("OES_standard_derivatives", "GL_OES_standard_derivatives"), ("EXT_shader_texture_lod", "GL_EXT_shader_texture_lod"), ("EXT_frag_depth", "GL_EXT_frag_depth"), ("WEBGL_draw_buffers", "GL_EXT_draw_buffers")].iter().filter(|(e, _)| self.has_ext(e)).map(|(_, g)| g.to_string()).collect(), ..glsl::Limits::default() };
+        self.alive()?;
+        let limits = glsl::Limits { max_identifier: if self.max_glsl_version >= 300 { 1024 } else { 256 }, keep_tree: self.remote, draw_buffers: if self.max_glsl_version >= 300 || self.has_ext("WEBGL_draw_buffers") { framebuffer::MAX_COLOR_ATTACHMENTS as u32 } else { 1 }, varying_vectors: if self.max_glsl_version >= 300 { 15 } else { 8 }, extensions: [("OES_standard_derivatives", "GL_OES_standard_derivatives"), ("EXT_shader_texture_lod", "GL_EXT_shader_texture_lod"), ("EXT_frag_depth", "GL_EXT_frag_depth"), ("WEBGL_draw_buffers", "GL_EXT_draw_buffers")].iter().filter(|(e, _)| self.has_ext(e)).map(|(_, g)| g.to_string()).collect(), ..glsl::Limits::default() };
         let s = self.shaders.get_mut(&id).ok_or(Error::InvalidValue)?;
                 match glsl::compile(&s.source, s.kind == gl::VERTEX_SHADER, self.max_glsl_version, &limits) {
             Ok(c) => {
@@ -805,6 +921,7 @@ impl Context {
         Ok(&self.shaders.get(&id).ok_or(Error::InvalidValue)?.source)
     }
     pub fn delete_shader(&mut self, id: u32) -> Result<()> {
+        self.alive()?;
         if id == 0 {
             return Ok(());
         }
@@ -830,6 +947,7 @@ impl Context {
         id
     }
     pub fn attach_shader(&mut self, program: u32, shader: u32) -> Result<()> {
+        self.alive()?;
         if !self.shaders.contains_key(&shader) {
             return Err(Error::InvalidValue);
         }
@@ -843,6 +961,7 @@ impl Context {
         Ok(())
     }
     pub fn detach_shader(&mut self, program: u32, shader: u32) -> Result<()> {
+        self.alive()?;
         if !self.shaders.contains_key(&shader) {
             return Err(Error::InvalidValue);
         }
@@ -855,6 +974,7 @@ impl Context {
         Ok(())
     }
     pub fn bind_attrib_location(&mut self, program: u32, index: u32, name: &str) -> Result<()> {
+        self.alive()?;
         if index >= MAX_VERTEX_ATTRIBS {
             return Err(Error::InvalidValue);
         }
@@ -869,6 +989,7 @@ impl Context {
         Ok(())
     }
     pub fn link_program(&mut self, id: u32) -> Result<()> {
+        self.alive()?;
         let p = self.programs.get(&id).ok_or(Error::InvalidValue)?.clone();
         let result = self.link(&p);
         let p = self.programs.get_mut(&id).unwrap();
@@ -935,6 +1056,7 @@ impl Context {
     /// Framebuffer completeness/feedback and texture completeness are draw-time
     /// checks, not reasons to report every linked program as invalid here.
     pub fn validate_program(&mut self, id: u32) -> Result<()> {
+        self.alive()?;
         let p = self.programs.get_mut(&id).ok_or(Error::InvalidValue)?;
         let problem = match p.executable.as_ref() {
             None => Some("program has no successfully linked executable"),
@@ -961,6 +1083,7 @@ impl Context {
         Ok(self.programs.get(&id).ok_or(Error::InvalidValue)?.validated)
     }
     pub fn use_program(&mut self, id: u32) -> Result<()> {
+        self.alive()?;
         if id != 0
             && self
                 .programs
@@ -979,6 +1102,7 @@ impl Context {
         Ok(())
     }
     pub fn delete_program(&mut self, id: u32) -> Result<()> {
+        self.alive()?;
         if id == 0 {
             return Ok(());
         }
@@ -1033,6 +1157,7 @@ impl Context {
     /// glUniform{1234}{f,i,ui}v: `kind` is FLOAT, INT or UNSIGNED_INT; `values`
     /// holds the numbers as given (count × components).
     pub fn uniform_values(&mut self, location: i32, components: u32, kind: u32, values: &[f64]) -> Result<()> {
+        self.alive()?;
         if location < 0 {
             return Ok(());
         }
@@ -1082,10 +1207,12 @@ impl Context {
         Ok(())
     }
     pub fn uniform_f32_components(&mut self, location: i32, components: u32, values: &[f32]) -> Result<()> {
+        self.alive()?;
         let v: Vec<f64> = values.iter().map(|x| *x as f64).collect();
         self.uniform_values(location, components, gl::FLOAT, &v)
     }
     pub fn uniform_f32(&mut self, location: i32, values: &[f32]) -> Result<()> {
+        self.alive()?;
         if values.is_empty() && location >= 0 {
             return Err(Error::InvalidOperation);
         }
@@ -1093,16 +1220,20 @@ impl Context {
         self.uniform_f32_components(location, n, values)
     }
     pub fn uniform_matrix2fv(&mut self, location: i32, transpose: bool, values: &[f32]) -> Result<()> {
+        self.alive()?;
         self.uniform_matrix(location, 2, 2, transpose, values)
     }
     pub fn uniform_matrix3fv(&mut self, location: i32, transpose: bool, values: &[f32]) -> Result<()> {
+        self.alive()?;
         self.uniform_matrix(location, 3, 3, transpose, values)
     }
     pub fn uniform_matrix4fv(&mut self, location: i32, transpose: bool, values: &[f32]) -> Result<()> {
+        self.alive()?;
         self.uniform_matrix(location, 4, 4, transpose, values)
     }
     /// glUniformMatrix{C}x{R}fv.
     pub fn uniform_matrix(&mut self, location: i32, cols: u8, rows: u8, transpose: bool, values: &[f32]) -> Result<()> {
+        self.alive()?;
         if location < 0 {
             return Ok(());
         }
@@ -1110,7 +1241,8 @@ impl Context {
         if transpose && self.max_glsl_version < 300 {
             return Err(Error::InvalidValue);
         }
-        if values.is_empty() || values.len() % n != 0 {
+        // (No columns or rows only comes from another process.)
+        if n == 0 || values.is_empty() || values.len() % n != 0 {
             return Err(Error::InvalidValue);
         }
         let current = self.current_program;
@@ -1146,6 +1278,7 @@ impl Context {
         self.max_glsl_version >= 300 && matches!(target, 0x8F36 | 0x8F37 | 0x8A11 | 0x8C8E | 0x88EB | 0x88EC)
     }
     pub fn bind_buffer(&mut self, target: u32, id: u32) -> Result<()> {
+        self.alive()?;
         if !matches!(target, gl::ARRAY_BUFFER | gl::ELEMENT_ARRAY_BUFFER) && !self.generic_target(target) {
             return Err(Error::InvalidEnum);
         }
@@ -1188,6 +1321,7 @@ impl Context {
     }
     /// bindBufferBase / bindBufferRange (WebGL 2); `size` 0 binds the whole buffer.
     pub fn bind_buffer_range(&mut self, target: u32, index: u32, id: u32, offset: i64, size: i64) -> Result<()> {
+        self.alive()?;
         if self.max_glsl_version < 300 || !matches!(target, 0x8A11 | 0x8C8E) {
             return Err(Error::InvalidEnum);
         }
@@ -1217,6 +1351,7 @@ impl Context {
         Ok(())
     }
     pub fn transform_feedback_varyings(&mut self, program: u32, names: Vec<String>, mode: u32) -> Result<()> {
+        self.alive()?;
         if !matches!(mode, 0x8C8C | 0x8C8D) {
             return Err(Error::InvalidEnum);
         }
@@ -1243,6 +1378,11 @@ impl Context {
         id
     }
     pub fn delete_transform_feedback(&mut self, id: u32) -> Result<()> {
+        self.alive()?;
+        // The default object stays: draws look it up while nothing else is bound.
+        if id == 0 {
+            return Ok(());
+        }
         if self.feedbacks.get(&id).is_some_and(|f| f.active) {
             return Err(Error::InvalidOperation);
         }
@@ -1256,6 +1396,7 @@ impl Context {
         id != 0 && self.feedbacks.contains_key(&id)
     }
     pub fn bind_transform_feedback(&mut self, id: u32) -> Result<()> {
+        self.alive()?;
         let cur = &self.feedbacks[&self.current_feedback];
         if cur.active && !cur.paused {
             return Err(Error::InvalidOperation);
@@ -1267,6 +1408,7 @@ impl Context {
         Ok(())
     }
     pub fn begin_transform_feedback(&mut self, mode: u32) -> Result<()> {
+        self.alive()?;
         if !matches!(mode, gl::POINTS | gl::LINES | gl::TRIANGLES) {
             return Err(Error::InvalidEnum);
         }
@@ -1287,6 +1429,7 @@ impl Context {
         Ok(())
     }
     pub fn end_transform_feedback(&mut self) -> Result<()> {
+        self.alive()?;
         let f = self.feedbacks.get_mut(&self.current_feedback).unwrap();
         if !f.active {
             return Err(Error::InvalidOperation);
@@ -1296,6 +1439,7 @@ impl Context {
         Ok(())
     }
     pub fn pause_transform_feedback(&mut self, pause: bool) -> Result<()> {
+        self.alive()?;
         let f = self.feedbacks.get_mut(&self.current_feedback).unwrap();
         if !f.active || f.paused == pause {
             return Err(Error::InvalidOperation);
@@ -1326,10 +1470,13 @@ impl Context {
     }
     /// Bytes visible through uniform buffer binding `index`.
     pub(crate) fn uniform_range(&self, index: u32) -> Option<Vec<u8>> {
+        self.uniform_slice(index).map(<[u8]>::to_vec)
+    }
+    fn uniform_slice(&self, index: u32) -> Option<&[u8]> {
         let &(id, offset, size) = self.uniform_bindings.get(index as usize)?;
         let bytes = &self.buffers.get(&id)?.bytes;
         let end = if size == 0 { bytes.len() } else { (offset + size).min(bytes.len()) };
-        bytes.get(offset..end).map(|b| b.to_vec())
+        bytes.get(offset..end)
     }
     pub fn uniform_block_index(&self, program: u32, name: &str) -> Result<u32> {
         Ok(self.executable(program)?.blocks.iter().position(|b| b.name == name).map_or(u32::MAX, |i| i as u32))
@@ -1355,6 +1502,7 @@ impl Context {
         })
     }
     pub fn uniform_block_binding(&mut self, program: u32, index: u32, binding: u32) -> Result<()> {
+        self.alive()?;
         if binding >= 24 {
             return Err(Error::InvalidValue);
         }
@@ -1412,6 +1560,7 @@ impl Context {
     }
     /// copyBufferSubData (WebGL 2).
     pub fn copy_buffer_sub_data(&mut self, read: u32, write: u32, from: i64, to: i64, size: i64) -> Result<()> {
+        self.alive()?;
         let (r, w) = (self.bound_buffer(read)?, self.bound_buffer(write)?);
         if from < 0 || to < 0 || size < 0 {
             return Err(Error::InvalidValue);
@@ -1425,8 +1574,12 @@ impl Context {
         if r == w && from < to + size && to < from + size {
             return Err(Error::InvalidValue);
         }
-        let chunk = self.buffers[&r].bytes[from..from + size].to_vec();
+        let chunk = self.buffer_bytes_of(r, from..from + size)?.into_owned();
         Arc::make_mut(self.buffers.get_mut(&w).unwrap()).bytes[to..to + size].copy_from_slice(&chunk);
+        self.buffer_changed(w);
+        if self.remote && size > 0 {
+            self.device_call(|d, cx| d.buffer(cx, w, to..to + size, false))?;
+        }
         Ok(())
     }
     /// getBufferSubData (WebGL 2).
@@ -1435,12 +1588,9 @@ impl Context {
         if offset < 0 {
             return Err(Error::InvalidValue);
         }
-        let b = &self.buffers[&id].bytes;
         let off = offset as usize;
-        if off + len > b.len() {
-            return Err(Error::InvalidValue);
-        }
-        Ok(b[off..off + len].to_vec())
+        let end = off.checked_add(len).filter(|end| *end <= self.buffers[&id].bytes.len()).ok_or(Error::InvalidValue)?;
+        Ok(self.buffer_bytes_of(id, off..end)?.into_owned())
     }
     /// getFragDataLocation (WebGL 2).
     pub fn frag_data_location(&self, id: u32, name: &str) -> Result<i32> {
@@ -1453,6 +1603,7 @@ impl Context {
     /// clearBuffer{fv,iv,uiv,fi} for draw buffer 0 and the depth buffer.
     /// clearBuffer{fv,iv,uiv,fi}; `kind` is the value type: 0 float, 1 int, 2 uint.
     pub fn clear_buffer(&mut self, buffer: u32, drawbuffer: i32, values: &[f64], depth: f32, kind: u8) -> Result<()> {
+        self.alive()?;
         let v = [values[0], values[1], values[2], values[3]];
         match buffer {
             gl::COLOR => {
@@ -1494,9 +1645,11 @@ impl Context {
         }
     }
     pub fn buffer_data(&mut self, target: u32, bytes: &[u8]) -> Result<()> {
+        self.alive()?;
         self.set_buffer_data(target, bytes.len(), Some(bytes))
     }
     pub fn buffer_data_size(&mut self, target: u32, len: usize) -> Result<()> {
+        self.alive()?;
         self.set_buffer_data(target, len, None)
     }
     fn set_buffer_data(&mut self, target: u32, len: usize, bytes: Option<&[u8]>) -> Result<()> {
@@ -1513,12 +1666,18 @@ impl Context {
         match Arc::get_mut(b) {
             Some(b) => b.bytes = data,
             // A recorded draw keeps the old bytes; they need no copy.
-            None => *b = Arc::new(Buffer { target: b.target, deleted: b.deleted, bytes: data }),
+            None => *b = Arc::new(Buffer { target: b.target, deleted: b.deleted, bytes: data, version: b.version }),
         }
         self.buffer_bytes = self.buffer_bytes - old + len;
+        self.gpu_written.remove(&id);
+        self.buffer_changed(id);
+        if self.remote {
+            self.device_call(|d, cx| d.buffer(cx, id, 0..len, true))?;
+        }
         Ok(())
     }
     pub fn buffer_sub_data(&mut self, target: u32, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.alive()?;
         let id = self.bound_buffer(target)?;
         let b = self.buffers.get_mut(&id).unwrap();
         let end = offset.checked_add(bytes.len()).ok_or(Error::InvalidValue)?;
@@ -1526,9 +1685,14 @@ impl Context {
             return Err(Error::InvalidValue);
         }
         Arc::make_mut(b).bytes[offset..end].copy_from_slice(bytes);
+        self.buffer_changed(id);
+        if self.remote && offset < end {
+            self.device_call(|d, cx| d.buffer(cx, id, offset..end, false))?;
+        }
         Ok(())
     }
     pub fn delete_buffer(&mut self, id: u32) -> Result<()> {
+        self.alive()?;
         if id == 0 {
             return Ok(());
         }
@@ -1560,6 +1724,7 @@ impl Context {
         stride: u32,
         offset: usize,
     ) -> Result<()> {
+        self.alive()?;
         let bytes = scalar_size(kind)?;
         if self.max_glsl_version < 300 && (matches!(kind, gl::INT | gl::UNSIGNED_INT | gl::HALF_FLOAT) || packed_kind(kind)) {
             return Err(Error::InvalidEnum);
@@ -1587,6 +1752,7 @@ impl Context {
     }
     /// vertexAttribIPointer (WebGL 2).
     pub fn vertex_attrib_i_pointer(&mut self, index: u32, size: u32, kind: u32, stride: u32, offset: usize) -> Result<()> {
+        self.alive()?;
         if self.max_glsl_version < 300 {
             return Err(Error::InvalidOperation);
         }
@@ -1606,6 +1772,7 @@ impl Context {
         Ok(())
     }
     pub fn enable_vertex_attrib_array(&mut self, index: u32, enabled: bool) -> Result<()> {
+        self.alive()?;
         self.attributes
             .get_mut(index as usize)
             .ok_or(Error::InvalidValue)?
@@ -1621,6 +1788,7 @@ impl Context {
         Ok(())
     }
     pub fn vertex_attrib_divisor(&mut self, index: u32, divisor: u32) -> Result<()> {
+        self.alive()?;
         if self.context_version != 2 && !self.has_ext("ANGLE_instanced_arrays") {
             return Err(Error::InvalidOperation);
         }
@@ -1647,6 +1815,7 @@ impl Context {
         count: u32,
         instances: u32,
     ) -> Result<()> {
+        self.alive()?;
         if self.context_version != 2 && !self.has_ext("ANGLE_instanced_arrays") {
             return Err(Error::InvalidOperation);
         }
@@ -1655,6 +1824,9 @@ impl Context {
             return Err(Error::OutOfMemory);
         }
         let end = first.checked_add(count).ok_or(Error::InvalidValue)?;
+        if self.remote {
+            return self.draw_remote_arrays(mode, first, end, instances);
+        }
         let indices: Vec<u32> = (first..end).collect();
         let call = defer::Call::ArraysInstanced { mode, first, count, instances };
         self.deferrable(call, |ctx| ctx.draw_instances(mode, &indices, instances))
@@ -1667,6 +1839,7 @@ impl Context {
         offset: usize,
         instances: u32,
     ) -> Result<()> {
+        self.alive()?;
         if self.context_version != 2 && !self.has_ext("ANGLE_instanced_arrays") {
             return Err(Error::InvalidOperation);
         }
@@ -1674,18 +1847,37 @@ impl Context {
         self.deferrable(call, |ctx| ctx.draw_elements_instances(mode, count, kind, offset, instances))
     }
     pub fn draw_arrays(&mut self, mode: u32, first: u32, count: u32) -> Result<()> {
+        self.alive()?;
         validate_mode(mode)?;
         if count > MAX_DRAW_VERTICES {
             return Err(Error::OutOfMemory);
         }
         let end = first.checked_add(count).ok_or(Error::InvalidValue)?;
+        if self.remote {
+            return self.draw_remote_arrays(mode, first, end, 1);
+        }
         let indices: Vec<u32> = (first..end).collect();
         let call = defer::Call::Arrays { mode, first, count };
         self.deferrable(call, |ctx| ctx.draw(mode, &indices))
     }
     pub fn draw_elements(&mut self, mode: u32, count: u32, kind: u32, offset: usize) -> Result<()> {
+        self.alive()?;
         let call = defer::Call::Elements { mode, count, kind, offset };
         self.deferrable(call, |ctx| ctx.draw_elements_instances(mode, count, kind, offset, 1))
+    }
+    /// A draw of a remote context: `max` is the highest vertex it reads and
+    /// `len` the vertices the software path would be handed.
+    fn draw_remote(&mut self, mode: u32, max: Option<u32>, len: usize, call: device::DrawCall) -> Result<()> {
+        self.with_draw_framebuffer(|ctx| {
+            ctx.validate_stencil_faces()?;
+            ctx.validate_output_types()?;
+            ctx.draw_remote_current(mode, max, len, call)
+        })
+    }
+    fn draw_remote_arrays(&mut self, mode: u32, first: u32, end: u32, instances: u32) -> Result<()> {
+        let count = end - first;
+        let call = device::DrawCall { mode, first, count, index: None, instances };
+        self.draw_remote(mode, (count > 0).then(|| end - 1), count as usize, call)
     }
     fn draw_elements_instances(
         &mut self,
@@ -1714,6 +1906,16 @@ impl Context {
             .checked_add(count as usize * size)
             .ok_or(Error::InvalidOperation)?;
         let src = b.get(offset..end).ok_or(Error::InvalidOperation)?;
+        if self.remote {
+            let found = self.index_range(mode, count, kind, offset)?;
+            let call = device::DrawCall { mode, first: 0, count, index: Some((kind, offset)), instances };
+            let mut base = mode;
+            if self.context_version == 2 {
+                self.validate_arrays_for_instances(found.max, instances)?;
+                base = independent_mode(mode);
+            }
+            return self.draw_remote(base, found.max, found.vertices, call);
+        }
         let indices: Vec<u32> = if size == 1 {
             src.iter().map(|v| *v as u32).collect()
         } else if size == 2 {
@@ -1733,11 +1935,7 @@ impl Context {
             };
             // Primitive restart (always on in WebGL 2, ES 3.0 §2.8.1): each
             // segment becomes independent primitives of the base mode.
-            let base = match mode {
-                gl::TRIANGLES | gl::TRIANGLE_FAN | gl::TRIANGLE_STRIP => gl::TRIANGLES,
-                gl::LINES | gl::LINE_STRIP | gl::LINE_LOOP => gl::LINES,
-                _ => gl::POINTS,
-            };
+            let base = independent_mode(mode);
             let mut triangles = Vec::new();
             for segment in indices.split(|index| *index == restart) {
                 match mode {
@@ -2008,6 +2206,14 @@ fn scalar_size(kind: u32) -> Result<usize> {
         _ => Err(Error::InvalidEnum),
     }
 }
+/// The mode of the independent primitives primitive restart cuts `mode` into.
+fn independent_mode(mode: u32) -> u32 {
+    match mode {
+        gl::TRIANGLES | gl::TRIANGLE_FAN | gl::TRIANGLE_STRIP => gl::TRIANGLES,
+        gl::LINES | gl::LINE_STRIP | gl::LINE_LOOP => gl::LINES,
+        _ => gl::POINTS,
+    }
+}
 fn validate_mode(mode: u32) -> Result<()> {
     if matches!(mode, gl::POINTS | gl::LINES | gl::LINE_LOOP | gl::LINE_STRIP | gl::TRIANGLES | gl::TRIANGLE_STRIP | gl::TRIANGLE_FAN) {
         Ok(())
@@ -2028,3 +2234,5 @@ mod packed_attribute_tests {
         assert_eq!(unpack_2_10_10_10(1023, false, true)[0], 1.);
     }
 }
+#[cfg(test)]
+mod link_tests;

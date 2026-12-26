@@ -34,6 +34,7 @@ impl Context {
         }
     }
     pub fn create_vertex_array(&mut self) -> Result<u32> {
+        self.alive()?;
         self.require_webgl2()?;
         if self.vertex_arrays.len() >= 4097 {
             return Err(Error::OutOfMemory);
@@ -46,6 +47,7 @@ impl Context {
         Ok(id)
     }
     pub fn bind_vertex_array(&mut self, id: u32) -> Result<()> {
+        self.alive()?;
         self.require_webgl2()?;
         let mut next = *self.vertex_arrays.get(&id).ok_or(Error::InvalidOperation)?;
         self.vertex_arrays.insert(
@@ -74,6 +76,7 @@ impl Context {
         self.context_version == 2 && id != 0 && self.vertex_arrays.get(&id).is_some_and(|v| v.bound)
     }
     pub fn delete_vertex_array(&mut self, id: u32) -> Result<()> {
+        self.alive()?;
         self.require_webgl2()?;
         if id == 0 {
             return Ok(());
@@ -106,6 +109,7 @@ impl Context {
             .collect();
         for id in dead {
             self.buffer_bytes -= self.buffers.remove(&id).unwrap().bytes.len();
+            self.gpu_written.remove(&id);
         }
     }
 }
