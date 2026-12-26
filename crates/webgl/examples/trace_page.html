@@ -18,6 +18,8 @@ async function main() {
   document.body.append(canvas);
   const gl = canvas.getContext(calls.version === 2 ? 'webgl2' : 'webgl', calls.attributes);
   if (!gl) { say('no context'); return send({ error: 'no context' }); }
+  // A recording does not say that the page asked for these.
+  for (const name of gl.getSupportedExtensions()) if (!query.has('plain')) gl.getExtension(name);
   let lost = 0;
   canvas.addEventListener('webglcontextlost', () => { lost++; });
   // Objects by kind and by the number they had in the recording; 0 is none.
