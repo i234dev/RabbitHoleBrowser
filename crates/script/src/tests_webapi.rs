@@ -3555,6 +3555,35 @@ fn canvas_paths_go_on_from_the_last_point_recorded() {
     assert_eq!(out, ["true", "true", "true", "true", "true", "true", "true true", "true"]);
 }
 
+/// A subpath that is a single point has nothing to stroke, whatever the caps.
+#[test]
+fn canvas_strokes_leave_out_subpaths_without_a_line() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=60 height=60></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        const shapes = {
+            point: (p) => p.moveTo(30, 30), closed: (p) => { p.moveTo(30, 30); p.closePath(); }, line: (p) => { p.moveTo(30, 30); p.lineTo(30, 30); },
+            rect: (p) => p.rect(30, 30, 0, 0), arc: (p) => p.arc(30, 30, 0, 0, 7), after: (p) => { p.moveTo(30, 30); p.closePath(); p.lineTo(40, 30); },
+            both: (p) => { p.moveTo(30, 30); p.lineTo(30, 30); p.moveTo(5, 55); p.lineTo(55, 55); p.moveTo(30, 30); },
+        };
+        ctx.lineWidth = 12;
+        for (const [name, shape] of Object.entries(shapes)) {
+            const seen = [];
+            for (const cap of ['butt', 'round', 'square']) {
+                ctx.clearRect(0, 0, 60, 60); ctx.lineCap = cap; ctx.beginPath(); shape(ctx); ctx.stroke();
+                seen.push(ctx.getImageData(27, 30, 1, 1).data[3], ctx.isPointInStroke(28, 30), ctx.getImageData(30, 55, 1, 1).data[3]);
+            }
+            console.log(name, seen.join());
+        }
+        "#,
+    );
+    let none = "0,false,0,0,false,0,0,false,0";
+    let mut want: Vec<String> = ["point", "closed", "line", "rect", "arc"].iter().map(|n| format!("{n} {none}")).collect();
+    want.extend(["after 0,true,0,255,true,0,255,true,0".to_string(), "both 0,false,255,0,false,255,0,false,255".to_string()]);
+    assert_eq!(out, want);
+}
+
 /// Every part of the state comes back as it was saved, whatever changed since,
 /// through any number of saves.
 #[test]

@@ -674,6 +674,23 @@ fn decode_path(f: &[f64]) -> Vec<PathSeg> {
     out
 }
 
+/// Drop the subpath at `from` if it never leaves its first point: it has no line
+/// to stroke, so no caps either (HTML "trace a path").
+fn drop_point(segs: &mut Vec<PathSeg>, from: usize) {
+    let Some(PathSeg::MoveTo(first)) = segs.get(from) else { return };
+    let here = |p: &Point| (p.x, p.y) == (first.x, first.y);
+    let point = segs[from..].iter().all(|sg| match sg {
+        PathSeg::MoveTo(a) | PathSeg::LineTo(a) => here(a),
+        PathSeg::QuadTo(a, b) => here(a) && here(b),
+        PathSeg::CubicTo(a, b, c) => here(a) && here(b) && here(c),
+        PathSeg::Close => true,
+        PathSeg::ArcTo { .. } => false,
+    });
+    if point {
+        segs.truncate(from);
+    }
+}
+
 fn fill_polys(segs: &[PathSeg]) -> Polylines {
     let mut poly = flatten(segs, &rabbithole_gfx::IDENTITY, 0.2);
     // Fills close every subpath.
@@ -1135,7 +1152,13 @@ fn draw(s: &mut Surface, op: Op) {
                 let (x, y) = apply(mm, pt.x as f64, pt.y as f64);
                 Point { x: x as f32, y: y as f32 }
             };
+            // Where the last subpath begins.
+            let mut from = 0;
             for sg in &segs {
+                if let PathSeg::MoveTo(_) = sg {
+                    drop_point(&mut user, from);
+                    from = user.len();
+                }
                 user.push(match sg {
                     PathSeg::MoveTo(a) => PathSeg::MoveTo(map(a, &inv)),
                     PathSeg::LineTo(a) => PathSeg::LineTo(map(a, &inv)),
@@ -1144,6 +1167,7 @@ fn draw(s: &mut Surface, op: Op) {
                     other => other.clone(),
                 });
             }
+            drop_point(&mut user, from);
             let outline = rabbithole_gfx::canvas_ext::stroke_outline(&user, &style);
             let mut dev = Polylines::default();
             for c in outline.contours {

@@ -367,7 +367,9 @@
     for (const pts of polys) for (let i = 0; i < pts.length - 1; i++) {
       const [ax, ay] = pts[i], [bx, by] = pts[i + 1];
       const dx = bx - ax, dy = by - ay, len = dx * dx + dy * dy;
-      const t = len ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / len)) : 0;
+      // (Not a line: the points of a flattened curve can differ by a rounding.)
+      if (!(len > 1e-12)) continue;
+      const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / len));
       if (Math.hypot(x - (ax + t * dx), y - (ay + t * dy)) <= hw) return true;
     }
     return false;
