@@ -535,6 +535,12 @@ impl Tab {
         }
     }
 
+    /// `url` is asked for in this tab. On the way to another history entry
+    /// that ends the way there, unless `url` is what that entry shows.
+    pub fn asked_for(&mut self, url: &Url, push_history: bool) {
+        if push_history || self.history.get(self.index) != Some(url) { self.forget_traversal(); }
+    }
+
     /// The page on show changes its own history (`change`) while another entry
     /// may be loading. True when that one is gone from the list.
     pub fn own_history(&mut self, change: impl FnOnce(&mut Tab)) -> bool {

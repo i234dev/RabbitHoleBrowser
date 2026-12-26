@@ -1932,7 +1932,7 @@ impl App {
         if req.navigation_redirect.is_none() {
             let tab = &mut self.tabs[idx];
             tab.by_page = std::mem::take(&mut tab.page_asks);
-            if push_history { tab.forget_traversal(); }
+            tab.asked_for(&url, push_history);
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if sites::active() && self.ask_early(idx, &req, push_history) {
@@ -1985,6 +1985,7 @@ impl App {
         let parsed = Url::parse(url).unwrap_or_else(about_url);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { tab.early = None; }
+        tab.asked_for(&parsed, push_history);
         tab.by_page = false;
         tab.loading = tab.current_url.is_none().then(|| parsed.clone());
         tab.generated_docs = tab.generated_docs.saturating_add(1);
@@ -2040,6 +2041,7 @@ impl App {
         // (An answer still on its way is not wanted any more.)
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { self.tabs[idx].early = None; }
+        self.tabs[idx].asked_for(about, push_history);
         self.tabs[idx].send(ToContent::ShowReader { source, push_history, client });
     }
 
@@ -2059,6 +2061,7 @@ impl App {
             if let Some(t) = self.tabs.get_mut(idx) {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 { t.early = None; }
+                t.asked_for(url, push_history);
                 t.send(ToContent::ShowText);
             }
             return;
