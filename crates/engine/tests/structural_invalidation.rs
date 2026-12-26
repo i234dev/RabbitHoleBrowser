@@ -581,3 +581,16 @@ fn generated_content_follows_the_attribute_it_shows() {
     restyled(&engine, &mut page, "data-n", |page| page.doc.set_attr(a, "data-n", Some("234")));
     restyled(&engine, &mut page, "class", |page| page.doc.set_attr(b, "class", Some("longer")));
 }
+
+/// A size query for a pseudo-element of an inline element with
+/// `container-type` answers the same when the element styles again.
+#[test]
+fn a_size_query_of_a_pseudo_element_answers_the_same_after_a_restyle() {
+    let (engine, mut page) = load(
+        "<!doctype html><html><head><style>#c, #i { container-type: inline-size } @container (min-width: 120px) { #i::before { content: 'b' } } .r { color: red }</style></head>\
+         <body><div id=c><span id=i>x</span></div></body></html>",
+    );
+    let i = page.doc.element_by_id("i").unwrap();
+    restyled(&engine, &mut page, "class", |page| page.doc.set_attr(i, "class", Some("r")));
+    restyled(&engine, &mut page, "no class", |page| page.doc.set_attr(i, "class", None));
+}
