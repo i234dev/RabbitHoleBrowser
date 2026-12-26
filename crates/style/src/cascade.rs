@@ -5668,7 +5668,8 @@ fn parse_font_families(components: &[&[Token]]) -> Option<Vec<FontFamilyName>> {
                 let generic = |name: &str| matches!(name,
                     "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" |
                     "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "emoji" | "math" | "fangsong");
-                if words.len() > 1 && words.iter().any(|word| generic(&word.to_ascii_lowercase())) {
+                // (`serif extra` is refused; `Segoe UI Emoji` is a name.)
+                if words.len() > 1 && generic(&words[0].to_ascii_lowercase()) {
                     return None;
                 }
                 if generic(&name.to_ascii_lowercase()) { FontFamilyName::Generic(name) }

@@ -1610,9 +1610,11 @@ fn serialize_family(name: &str) -> String {
         };
         first_ok && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii())
     };
-    let generic = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "emoji", "math", "fangsong", "inherit", "initial", "unset", "default"];
+    let generic = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "emoji", "math", "fangsong"];
+    let reserved = ["inherit", "initial", "unset", "revert", "revert-layer", "default"];
+    let any = |list: &[&str], w: &str| list.iter().any(|k| k.eq_ignore_ascii_case(w));
     let words: Vec<&str> = name.split(' ').collect();
-    if !name.is_empty() && words.iter().all(|w| ident(w)) && !generic.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+    if !name.is_empty() && words.iter().all(|w| ident(w) && !any(&reserved, w)) && !any(&generic, words[0]) {
         return name.to_string();
     }
     let mut out = String::from("\"");
