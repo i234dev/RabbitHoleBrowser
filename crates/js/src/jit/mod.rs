@@ -399,9 +399,6 @@ fn exclusion(code: &FunctionCode) -> Option<String> {
     if code.lazy.is_some() {
         return Some("lazy".into());
     }
-    if code.flags.is_generator || code.flags.is_async {
-        return Some("generator/async".into());
-    }
     if code.ops.len() > MAX_OPS {
         return Some(format!("{} ops", code.ops.len()));
     }

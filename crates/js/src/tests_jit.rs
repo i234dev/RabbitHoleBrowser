@@ -502,6 +502,71 @@ fn recursion_limit_is_the_interpreters() {
 }
 
 #[test]
+
+/// Entries into native code of `src` with everything compiled at once.
+fn native_entries(src: &str) -> u64 {
+    let mut realm = Realm::new();
+    realm.set_jit(true, 0);
+    let before = realm.jit_entries();
+    realm.eval(src, "entries.js").unwrap();
+    realm.run_jobs();
+    realm.jit_entries() - before
+}
+
+#[test]
+fn array_patterns_run_in_native_code() {
+    check("function f(p) { const [a, , b = 7, ...r] = p; return a + ':' + b + ':' + r } String([f([1, 2, 3, 4, 5]), f('xyz'), f([1])])", "1:3:4,5,x:z:,1:7:");
+    check("function f(n) { let a = 1, b = 2; for (let i = 0; i < n; i++) [a, b] = [b, a + i]; return a + ',' + b } f(40)", "381,402");
+    check("function f([a, [b, c]], {d: [e]}) { return a + b + c + e } f([1, [2, 3]], {d: [4]})", "10");
+    // The iterator is closed when a target throws, and only then or when
+    // elements are left; a failing step does not close it.
+    check(
+        "var log = [];
+         function it(n, bad) { var i = 0; return { [Symbol.iterator]() { return this },
+           next() { if (i == bad) throw new Error('step'); return { value: i, done: i++ >= n } },
+           return() { log.push('ret' + i); return {} } } }
+         function f(o) { const [a, b] = o; return a + b }
+         function g(o) { var t = { set x(v) { throw new Error('set') } }; [t.x] = o }
+         function h(o) { try { g(o) } catch (e) { log.push(e.message) } }
+         for (var k = 0; k < 6; k++) { log.push(f(it(5, -1))); log.push(f(it(1, -1))); h(it(3, -1)); h(it(3, 0)); try { f(it(3, 1)) } catch (e) { log.push(e.message) } }
+         log.slice(-7).join()",
+        "ret2,1,NaN,ret1,set,step,step",
+    );
+    if rabbithole_jit::supported() {
+        let with = native_entries("function f(p) { let s = 0; for (let i = 0; i < 50; i++) { const [a, b] = p; s += a + b } return s } for (var i = 0; i < 9; i++) f([1, 2])");
+        assert!(with > 0, "a function with an array pattern runs natively");
+    }
+}
+
+#[test]
+fn generators_and_async_functions_run_in_native_code() {
+    check("function* g(n) { for (let i = 0; i < n; i++) { const r = yield i * 2; if (r) i += r } return 'end' } function f() { var s = '', it = g(9), x = it.next(); while (!x.done) { s += x.value + ','; x = it.next(x.value == 4 ? 3 : 0) } return s + x.value } f()", "0,2,4,12,14,16,end");
+    check("function* a() { try { yield 1; yield 2 } finally { yield 'f' } } function f() { var it = a(); return [it.next().value, it.return(5).value, JSON.stringify(it.next())].join() } f()", "1,f,{\"value\":5,\"done\":true}");
+    check("function* a() { try { yield 1 } catch (e) { yield 'c' + e } } function f() { var it = a(); it.next(); return it.throw(3).value } f()", "c3");
+    check("function* a() { yield* [1, 2]; return 3 } function* b() { const x = yield* a(); yield x; yield* 'hi' } [...b()].join()", "1,2,3,h,i");
+    check("function* a() { yield* { [Symbol.iterator]() { return { next(v) { return { value: v, done: v == 2 } }, return(v) { return { value: 'r' + v, done: true } } } } } } function f() { var it = a(); it.next(); return [it.next(1).value, it.return(9).value].join() } f()", "1,r9");
+    // Strings, objects and closures live across suspensions, with other
+    // frames of the same functions suspended at other places.
+    check(
+        "function* g(s, k) { let o = { s }; for (let i = 0; i < k; i++) { const c = () => o.s + i; o = { s: c() }; yield o.s } }
+         function f() { var a = [], out = []; for (let i = 0; i < 8; i++) a.push(g('p' + i, i)); for (let r = 0; r < 8; r++) for (const x of a) { const n = x.next(); if (!n.done) out.push(n.value) } return out.length + out[out.length - 1] } f()",
+        "28p70123456",
+    );
+    let r = same(
+        "async function f(n) { let s = 0; for (let i = 0; i < n; i++) { s += await i; if (i % 3 == 0) s += await new Promise(r => r(1)); } return s }
+         async function t() { try { await Promise.reject('no') } catch (e) { return 'caught ' + e } finally { console.log('fin') } }
+         async function* ag() { for (let i = 0; i < 4; i++) yield await i }
+         async function m() { let s = ''; for await (const x of ag()) s += x; const [a, b] = await Promise.all([f(10), t()]); console.log(s, a, b) }
+         m(); 'started'",
+    );
+    assert_eq!(r, "ok started\nfin\n0123 49 caught no\n");
+    if rabbithole_jit::supported() {
+        assert!(native_entries("function* g() { let i = 0; for (;;) yield i++ } var it = g(); for (var i = 0; i < 200; i++) it.next()") >= 200);
+        assert!(native_entries("async function f() { let s = 0; for (let i = 0; i < 200; i++) s += await i; return s } f()") >= 200);
+    }
+}
+
+#[test]
 fn hot_loop_enters_native_code() {
     // A loop that runs once (script body) gets compiled while it runs.
     let src = "var s = 0; for (var i = 0; i < 300000; i++) { s = (s + i * 3) % 1000003 } s";
