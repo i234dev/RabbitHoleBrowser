@@ -2001,7 +2001,7 @@ fn flex_fraction_size(items: &[FlexFraction], use_max: bool) -> f32 {
 
 /// Is `c` an item in an orthogonal writing mode, whose lines run along the
 /// cross axis of a row?
-fn lines_run_across_row(c: &LayoutBox) -> bool {
+pub(crate) fn lines_run_across_row(c: &LayoutBox) -> bool {
     c.wm_wrapper && c.wm_kind != crate::tree::WmKind::Flip && c.children.first().is_some_and(|r| r.kind != BoxKind::Image)
 }
 
