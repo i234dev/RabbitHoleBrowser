@@ -1179,11 +1179,12 @@ impl Realm {
         // One string for the function and its `name` property, the instance
         // that equal property keys use too.
         let name = JsStr::intern(name);
-        let id = self.alloc(Object::new(Some(proto), ObjectKind::Native(Box::new(NativeFunction { func, name: name.clone(), data, captures, is_constructor, intrinsic: 0, gc_safe: false, realm: self.current_realm }))));
-        let o = self.heap.get_mut(id);
-        o.props.insert(names::length(), Property::data(Value::Number(arity as f64), CONFIGURABLE));
-        o.props.insert(names::name(), Property::data(Value::String(name), CONFIGURABLE));
-        id
+        let length = Property::data(Value::Number(arity as f64), CONFIGURABLE);
+        let prop = Property::data(Value::String(name.clone()), CONFIGURABLE);
+        let shape = self.closure_shapes().ln.clone();
+        let mut obj = Object::new(Some(proto), ObjectKind::Native(Box::new(NativeFunction { func, name, data, captures, is_constructor, intrinsic: 0, gc_safe: false, realm: self.current_realm })));
+        obj.props.replace_keeping_flags(crate::shape::PropertyMap::with_shape_exact(shape, &[length, prop], 0));
+        self.alloc(obj)
     }
 
     /// Native constructor: creates the `prototype` object (with `constructor`

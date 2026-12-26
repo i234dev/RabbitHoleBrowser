@@ -101,3 +101,15 @@ fn mem_realm_functions_share_the_names_they_repeat() {
     r.eval("var memRealmFns = [function () { var memRealmLocal = 1; return memRealmLocal; }, function () { var memRealmLocal = 2; return memRealmLocal; }]; memRealmFns[0](); memRealmFns[1]();", "t").expect("eval");
     assert!(r.heap_census().dup_strings <= before);
 }
+
+#[test]
+fn mem_realm_a_native_function_has_room_for_its_two_properties_only() {
+    let mut r = Realm::new();
+    let before = r.heap_census();
+    for _ in 0..64 {
+        let f = r.new_native_function("memRealmExact", 0, |_, _, _| Ok(Value::Undefined));
+        r.extra_roots.push(Value::Object(f));
+    }
+    let after = r.heap_census();
+    assert!(after.shaped_values_cap - after.shaped_values_len <= before.shaped_values_cap - before.shaped_values_len);
+}
