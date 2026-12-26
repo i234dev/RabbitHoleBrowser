@@ -176,10 +176,10 @@ pub(crate) struct Layouter<'a> {
     inline_cbs_needed: Option<bool>,
     /// Whether `FontContext::select_family` & co. are implemented.
     pub font_ext: bool,
-    /// Cache of family-list lookups: (families joined, weight, italic) → font.
-    font_cache: HashMap<(String, u16, bool, u16), FontId>,
-    /// The last `font_cache` lookup: (families, weight, italic, stretch) → font.
-    last_font: Option<(Vec<String>, u16, bool, u16, FontId)>,
+    /// Cache of family-list lookups: (families joined, generic, weight, italic, stretch) → font.
+    font_cache: HashMap<(String, rabbithole_gfx::Family, u16, bool, u16), FontId>,
+    /// The last `font_cache` lookup: (families, generic, weight, italic, stretch) → font.
+    last_font: Option<(Vec<String>, rabbithole_gfx::Family, u16, bool, u16, FontId)>,
     /// (face, feature props by address, inter-character) → feature variant
     /// (the computed styles outlive a layout pass).
     feature_cache: HashMap<(usize, usize, bool, bool), FontId>,
@@ -799,12 +799,12 @@ impl<'a> Layouter<'a> {
         if self.font_ext && !style.font_family_list.is_empty() {
             // Consecutive text mostly shares its font: compare with the
             // last lookup before building the cache key.
-            if let Some((families, weight, italic, stretch, f)) = &self.last_font {
-                if *weight == style.font_weight && *italic == style.is_italic() && *stretch == style.font_stretch_percent() && *families == style.font_family_list {
+            if let Some((families, generic, weight, italic, stretch, f)) = &self.last_font {
+                if *generic == style.font_family && *weight == style.font_weight && *italic == style.is_italic() && *stretch == style.font_stretch_percent() && *families == style.font_family_list {
                     return *f;
                 }
             }
-            let key = (style.font_family_list.join(","), style.font_weight, style.is_italic(), style.font_stretch_percent());
+            let key = (style.font_family_list.join(","), style.font_family, style.font_weight, style.is_italic(), style.font_stretch_percent());
             let f = match self.font_cache.get(&key) {
                 Some(f) => *f,
                 None => {
@@ -813,7 +813,7 @@ impl<'a> Layouter<'a> {
                     f
                 }
             };
-            self.last_font = Some((style.font_family_list.clone(), style.font_weight, style.is_italic(), style.font_stretch_percent(), f));
+            self.last_font = Some((style.font_family_list.clone(), style.font_family, style.font_weight, style.is_italic(), style.font_stretch_percent(), f));
             return f;
         }
         self.ctx.fonts.select(style.font_family, style.font_weight, style.is_italic())

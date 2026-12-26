@@ -4465,7 +4465,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 all.iter().map(|f| if fonts::is_generic(f) { f.clone() } else { fonts::family_name_css(f) }).collect::<Vec<_>>().join(", ")
             } else if s.font_family_list.is_empty() {
                 match s.font_family {
-                    rabbithole_gfx::Family::Sans => "sans-serif".into(),
+                    rabbithole_gfx::Family::Sans | rabbithole_gfx::Family::System | rabbithole_gfx::Family::Default => "sans-serif".into(),
                     rabbithole_gfx::Family::Serif => "serif".into(),
                     rabbithole_gfx::Family::Mono => "monospace".into(),
                 }

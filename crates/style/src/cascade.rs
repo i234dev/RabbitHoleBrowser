@@ -5549,6 +5549,14 @@ pub(crate) fn display_spec(comps: &[&[Token]]) -> Option<DisplaySpec> {
 
 pub(crate) fn family_of(comps: &[&[Token]]) -> Option<Family> {
     let lists = values::split_commas(comps);
+    // The generic family the list names; without one, what its names are like.
+    let generic = lists.iter().find_map(|fam| match fam.as_slice() {
+        [[Token::Ident(word)]] => crate::props::text::selected_generic(&word.to_ascii_lowercase()),
+        _ => None,
+    });
+    if generic.is_some() {
+        return generic;
+    }
     for fam in lists {
         let mut name = String::new();
         for c in fam {
@@ -5589,9 +5597,9 @@ pub(crate) fn family_of(comps: &[&[Token]]) -> Option<Family> {
         {
             return Some(Family::Sans);
         }
-        // Unknown family: keep scanning for a generic one.
+        // Unknown family: keep scanning.
     }
-    Some(Family::Sans)
+    Some(Family::Default)
 }
 
 fn weight_of(c: &[Token], parent: &ComputedStyle) -> Option<f32> {

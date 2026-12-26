@@ -16,6 +16,10 @@ pub enum Family {
     Sans,
     Serif,
     Mono,
+    /// The interface font of the system: `system-ui`, `ui-sans-serif`.
+    System,
+    /// No family was asked for, or none of the ones asked for exists.
+    Default,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -386,8 +390,8 @@ pub struct FontContext {
     pub(crate) store: Arc<crate::glyph_store::GlyphStore>,
     /// (primary face, char) → face that has the char (None = nowhere)
     fallback_cache: RefCell<HashMap<(usize, char), Option<usize>>>,
-    /// Android: (base generation, (generic, weight, italic) → the host's
-    /// face for the generic keyword).
+    /// (base generation, (generic, weight, italic) → the host's face for the
+    /// generic keyword).
     #[allow(clippy::type_complexity)]
     pub(crate) host_generic: RefCell<(u64, HashMap<(Family, u16, bool), FontId>)>,
     /// Font → (font selection generation, its first available face, that
@@ -399,6 +403,9 @@ pub struct FontContext {
     /// printable ASCII it renders itself as its first available face).
     cover_last: Cell<Option<(usize, (u64, u64), u128)>>,
     pub(crate) system_loaded: Rc<Cell<bool>>,
+    /// This view takes generic families from the host (see
+    /// [`FontContext::use_system_generics`]).
+    system_generics: Cell<bool>,
     /// OpenType shaping state (face data, shaped-run cache).
     pub(crate) shaping: Rc<crate::shaping::ShapingState>,
     /// Face → outline data for grid-fitted rasterization (None: rasterize
@@ -714,6 +721,7 @@ impl FontContext {
             line_last: Cell::new(None),
             cover_last: Cell::new(None),
             system_loaded: Rc::new(Cell::new(false)),
+            system_generics: Cell::new(false),
             shaping: Default::default(),
             hint_faces: Rc::new(RefCell::new(HashMap::new())),
             blocked: RefCell::new(Vec::new()),
@@ -776,6 +784,7 @@ impl FontContext {
             line_last: Cell::new(None),
             cover_last: Cell::new(None),
             system_loaded: self.system_loaded.clone(),
+            system_generics: Cell::new(false),
             shaping: self.shaping.clone(),
             hint_faces: self.hint_faces.clone(),
             blocked: RefCell::new(Vec::new()),
@@ -880,10 +889,24 @@ impl FontContext {
     /// On Android the system's generic family (Roboto, Noto Serif, Droid
     /// Sans Mono) comes first; elsewhere this is [`FontContext::select_bundled`].
     pub fn select(&self, family: Family, weight: u16, italic: bool) -> FontId {
-        if cfg!(target_os = "android") {
+        if cfg!(target_os = "android") || self.system_generics.get() {
             return self.select_host_generic(family, weight, italic);
         }
         self.select_bundled(family, weight, italic)
+    }
+
+    /// Give the pages of this document view the host's fonts for generic
+    /// families, as other browsers do; the bundled ones stay for the
+    /// browser's own pages and as the last resort. Nothing changes in a
+    /// context without system fonts, which test runners use, or with
+    /// `RH_BUNDLED_GENERICS` set. (Android always takes the host's.)
+    pub fn use_system_generics(&self) {
+        static BUNDLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.system_loaded.get() && !*BUNDLED.get_or_init(|| std::env::var_os("RH_BUNDLED_GENERICS").is_some()) {
+            self.system_generics.set(true);
+            // (Caches keyed by revision may serve views of both kinds.)
+            self.local_generation.set(self.local_generation.get() | 1 << 63);
+        }
     }
 
     /// The brand interface face (Inter) for the browser chrome and about:
@@ -903,7 +926,7 @@ impl FontContext {
     pub fn select_bundled(&self, family: Family, weight: u16, italic: bool) -> FontId {
         let bold = weight >= 600;
         let idx = match family {
-            Family::Sans => match (bold, italic) {
+            Family::Sans | Family::System | Family::Default => match (bold, italic) {
                 (false, false) => SANS,
                 (true, false) => SANS_BOLD,
                 (false, true) => SANS_ITALIC,
@@ -1233,7 +1256,7 @@ impl FontContext {
         let bundled_pref: Vec<usize> = match generic {
             Family::Serif => vec![SERIF, SERIF_BOLD],
             Family::Mono => vec![MONO],
-            Family::Sans => vec![SANS, SANS_BOLD, SANS_ITALIC, SANS_BOLD_ITALIC],
+            Family::Sans | Family::System | Family::Default => vec![SANS, SANS_BOLD, SANS_ITALIC, SANS_BOLD_ITALIC],
         };
         for idx in bundled_pref.into_iter().chain(FALLBACK_ORDER) {
             if idx != primary && has(idx) {

@@ -2930,6 +2930,10 @@ pub struct Engine {
     /// they are: for embedders that read the whole page rather than show a
     /// viewport of it (agents, text and capture commands).
     pub render_skipped_contents: bool,
+    /// Web pages take `sans-serif`, `serif`, `monospace` and `system-ui` from
+    /// the system's fonts (see `FontContext::use_system_generics`). Off by
+    /// default: test runners compare with the bundled fonts.
+    pub system_generics: bool,
     pub indexed_db: rabbithole_script::IndexedDbRegistry,
     /// Registrations survive document navigation within this Engine; no disk persistence yet.
     pub service_workers: rabbithole_script::ServiceWorkerRegistry,
@@ -3258,6 +3262,7 @@ impl Engine {
         let fonts = Rc::new(fonts);
         Engine {
             render_skipped_contents: false,
+            system_generics: false,
             service_workers: Default::default(),
             fonts,
             loader: Loader::new(),
@@ -3290,6 +3295,7 @@ impl Engine {
         let fonts = Rc::new(FontContext::new());
         Engine {
             render_skipped_contents: false,
+            system_generics: false,
             service_workers: Default::default(),
             fonts,
             loader: Loader::new(),
@@ -3595,6 +3601,10 @@ impl Engine {
         }
         self.visited.borrow_mut().insert(loaded.url.without_fragment().to_string());
         let fonts = Rc::new(self.fonts.document_scope());
+        // (The browser's own pages keep the bundled fonts.)
+        if self.system_generics && (loaded.url.scheme != "about" || matches!(loaded.url.path.as_str(), "blank" | "srcdoc")) {
+            fonts.use_system_generics();
+        }
         let mut registered = HashSet::new();
         let mut initial_web_fonts = Vec::new();
         for f in &loaded.fonts {

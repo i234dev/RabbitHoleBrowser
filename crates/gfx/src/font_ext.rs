@@ -64,6 +64,11 @@ fn generic_candidates(name: &str) -> Option<&'static [&'static str]> {
     generic_candidates_for(name, platform)
 }
 
+#[cfg(test)]
+pub(crate) fn first_generic_candidate(name: &str) -> Option<&'static str> {
+    generic_candidates(name)?.first().copied()
+}
+
 /// The platform whose generic family mapping applies.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Platform {
@@ -81,13 +86,15 @@ fn generic_candidates_for(name: &str, platform: Platform) -> Option<&'static [&'
     match (platform, name) {
         (Platform::Windows, "sans-serif") => return Some(&["Arial", "Liberation Sans", "Noto Sans", "Segoe UI", "DejaVu Sans", "Helvetica"]),
         (Platform::Mac, "sans-serif") => return Some(&["Helvetica", "Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans"]),
-        (Platform::Linux, "sans-serif") => return Some(&["Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans", "Helvetica", "Cantarell", "Ubuntu", "Roboto"]),
+        // (First what fontconfig answers, see `sysfonts::generic_alias`.)
+        (Platform::Linux, "sans-serif") => return Some(&[".generic sans-serif", "Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans", "Helvetica", "Cantarell", "Ubuntu", "Roboto"]),
         (Platform::Windows, "serif") => return Some(&["Times New Roman", "Liberation Serif", "Noto Serif", "Georgia", "DejaVu Serif"]),
         (Platform::Mac, "serif") => return Some(&["Times", "Times New Roman", "Liberation Serif", "Noto Serif", "DejaVu Serif"]),
-        (Platform::Linux, "serif") => return Some(&["Times New Roman", "Liberation Serif", "Noto Serif", "DejaVu Serif", "Georgia", "Times"]),
+        (Platform::Linux, "serif") => return Some(&[".generic serif", "Times New Roman", "Liberation Serif", "Noto Serif", "DejaVu Serif", "Georgia", "Times"]),
         (Platform::Windows, "monospace") => return Some(&["Consolas", "Courier New", "Liberation Mono", "Noto Sans Mono", "DejaVu Sans Mono"]),
         (Platform::Mac, "monospace") => return Some(&["Menlo", "Courier", "Courier New", "Liberation Mono", "Noto Sans Mono", "DejaVu Sans Mono"]),
-        (Platform::Linux, "monospace") => return Some(&["Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono", "Courier New", "Consolas", "Menlo"]),
+        (Platform::Linux, "monospace") => return Some(&[".generic monospace", "Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono", "Courier New", "Consolas", "Menlo"]),
+        (Platform::Linux, "system-ui" | "ui-sans-serif") => return Some(&[".generic system-ui", "Cantarell", "Ubuntu", "Noto Sans", "Liberation Sans", "DejaVu Sans"]),
         _ => {}
     }
     if platform == Platform::Android {
@@ -372,7 +379,7 @@ impl FontContext {
         self.select(generic, weight, italic)
     }
 
-    /// Android: the host's face for the generic keyword of `generic`
+    /// The host's face for the generic keyword of `generic`
     /// (page `@font-face` rules never take over a generic), cached per
     /// host font generation; the bundled face when no system font matches.
     pub(crate) fn select_host_generic(&self, generic: Family, weight: u16, italic: bool) -> FontId {
@@ -390,6 +397,10 @@ impl FontContext {
             Family::Sans => "sans-serif",
             Family::Serif => "serif",
             Family::Mono => "monospace",
+            Family::System => "system-ui",
+            // (The standard font of other desktop browsers has serifs.)
+            Family::Default if cfg!(target_os = "android") => "sans-serif",
+            Family::Default => "serif",
         };
         let host = self.host_scope();
         let id = generic_candidates(keyword)
@@ -541,13 +552,21 @@ mod generic_candidate_tests {
         let ui: &[&str] = &["Segoe UI", "Helvetica Neue", "Helvetica", "Arial", "Noto Sans", "Liberation Sans", "DejaVu Sans", "Cantarell", "Ubuntu", "Roboto"];
         for p in [Platform::Windows, Platform::Mac, Platform::Linux] {
             for n in ["system-ui", "ui-sans-serif", "-apple-system", "cursive", "fantasy"] {
+                if p == Platform::Linux && n.contains("ui") {
+                    assert_eq!(generic_candidates_for(n, p).unwrap()[0], ".generic system-ui");
+                    continue;
+                }
                 assert_eq!(generic_candidates_for(n, p), Some(ui), "{n} {p:?}");
             }
         }
         let first = |n: &str, p| generic_candidates_for(n, p).unwrap()[0];
         assert_eq!(first("sans-serif", Platform::Windows), "Arial");
         assert_eq!(first("sans-serif", Platform::Mac), "Helvetica");
-        assert_eq!(first("sans-serif", Platform::Linux), "Arial");
+        // (Fontconfig's answer, then the usual fonts where it gives none.)
+        for n in ["sans-serif", "serif", "monospace"] {
+            assert_eq!(first(n, Platform::Linux), format!(".generic {n}"));
+        }
+        assert_eq!(generic_candidates_for("sans-serif", Platform::Linux).unwrap()[1], "Arial");
         assert!(generic_candidates_for("sans-serif", Platform::Linux).unwrap().contains(&"DejaVu Sans"));
         assert_eq!(first("serif", Platform::Windows), "Times New Roman");
         assert_eq!(first("serif", Platform::Mac), "Times");

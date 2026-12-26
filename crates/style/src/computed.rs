@@ -3484,7 +3484,7 @@ impl ComputedStyle {
             background_color_components: None,
             background_image: None,
             opacity: 1.0,
-            font_family: Family::Sans,
+            font_family: Family::Default,
             font_size: 16.0,
             font_weight: 400,
             font_stretch: 100.0,

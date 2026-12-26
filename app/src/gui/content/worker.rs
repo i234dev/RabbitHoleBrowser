@@ -749,6 +749,7 @@ impl Worker {
         // The tiles switches below are read once per tab: give them this tab's setting first.
         rabbithole_engine::tiles::set_setting(config.settings.tiles);
         let mut engine = if config.system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
+        engine.system_generics = config.system_fonts;
         engine.window_context = config.window_context.as_ref().map(|binding| binding.context());
         engine.loader = config.loader.clone();
         let downloads = tx.clone();
