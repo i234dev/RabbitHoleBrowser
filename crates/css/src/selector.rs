@@ -2190,8 +2190,9 @@ pub struct MatchState {
     /// The element being activated (mouse button down); matches it and its
     /// ancestors.
     pub active: Option<NodeId>,
-    /// The id named by the URL fragment, for `:target`.
-    pub target_id: Option<String>,
+    /// The id named by the URL fragment, for `:target`. (Shared: every query
+    /// of a script copies this state.)
+    pub target_id: Option<std::sync::Arc<str>>,
     /// The links of `scroll-target-group` containers that are current,
     /// before or after the current one (`carousel_state` bits).
     pub scroll_markers: std::sync::Arc<std::collections::HashMap<NodeId, u16>>,
@@ -2982,7 +2983,7 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::FocusVisible => state.focus_visible && state.focused == Some(node),
             Pseudo::FocusWithin => MatchState::is_or_contains(doc, state.focused, node),
             Pseudo::Target => match (&state.target_id, el.id()) {
-                (Some(t), Some(id)) => t == id,
+                (Some(t), Some(id)) => **t == *id,
                 _ => false,
             },
             Pseudo::Visited => !matcher.unvisited.get() && matches!(el.tag.as_str(), "a" | "area") && el.attr("href").is_some() && state.visited.contains(&node),
