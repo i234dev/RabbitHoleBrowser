@@ -1073,7 +1073,7 @@ fn matte_page(view: Viewport, body: &str) -> (Engine, Page, RemoteFrame) {
 fn composed(page: &Page, scale: f32, scroll: (f32, f32), w: u32, h: u32) -> Canvas {
     let mut cv = Canvas::new(w, h);
     cv.clear(Color::WHITE);
-    if page.background.a > 0 { cv.fill_rect(Rect::new(0., 0., w as f32, h as f32), page.background); }
+    if page.background.a == 255 { cv.fill_rect(Rect::new(0., 0., w as f32, h as f32), page.background); }
     cv.push_transform([scale, 0., 0., scale, 0., 0.]);
     rabbithole_engine::layout::paint::paint_items_region(&page.display_list.items, &mut cv, &page.fonts, scroll.0, scroll.1,
         Rect::new(0., 0., w as f32 / scale, h as f32 / scale), (0., 0.));
@@ -1171,6 +1171,23 @@ fn a_frame_in_an_opacity_group_is_reported_and_composed_with_that_opacity() {
     assert!(t.iter().all(|&v| near(v, 128, 2)) && k.iter().all(|&v| near(v, 127, 2)), "{k:?} {t:?}");
     assert_eq!(found[0].id, frame.id);
     assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+}
+
+/// A translucent canvas background is one of the items: painted under them as
+/// well, the matte would not be of the page the browser shows, which then puts
+/// nothing of the frame in its place.
+#[test]
+fn a_frame_in_an_opacity_group_over_a_translucent_canvas_background_is_composed() {
+    for on in ["html", "body"] {
+        let (engine, mut page, _) = matte_page(VIEW, &format!(r#"<style>{on}{{background:rgba(255,0,0,.5)}}</style><div style="opacity:.5"><iframe src="https://child.test/a"></iframe></div>"#));
+        assert_eq!(page.background.a, 128, "{on}");
+        let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+        assert_eq!(found.len(), 1, "{on}");
+        assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+        let (shown, compared) = (composed(&page, 1., (0., 0.), 420, 260), &mut Canvas::new(420, 260));
+        engine.render(&page, compared, 0., 0.);
+        assert!(shown.data == compared.data, "{on}: the page is painted otherwise");
+    }
 }
 
 #[test]
