@@ -536,15 +536,19 @@ pub(crate) struct Matched<'a> {
 }
 
 impl Matched<'_> {
-    fn cascade_order(&self) -> (Rank, u8, Specificity, std::cmp::Reverse<u32>, u32) {
+    fn cascade_order(&self, other: &Matched) -> std::cmp::Ordering {
         // (`::part()` rules of several trees: the outer one is the context
         // that wins, before specificity.)
-        let context = match self.tree {
-            DeclarationTree::Part(depth) if self.rank == Rank::PartImportant => u8::MAX - depth,
+        let context = |m: &Matched| match m.tree {
+            DeclarationTree::Part(depth) if m.rank == Rank::PartImportant => u8::MAX - depth,
             DeclarationTree::Part(depth) => depth,
             _ => 0,
         };
-        (self.rank, context, self.specificity, std::cmp::Reverse(self.proximity), self.order)
+        self.rank.cmp(&other.rank)
+            .then_with(|| if matches!(self.rank, Rank::PartNormal | Rank::PartImportant) { context(self).cmp(&context(other)) } else { std::cmp::Ordering::Equal })
+            .then_with(|| self.specificity.cmp(&other.specificity))
+            .then_with(|| other.proximity.cmp(&self.proximity))
+            .then_with(|| self.order.cmp(&other.order))
     }
 }
 
@@ -1970,7 +1974,7 @@ fn cascade_matched(
             tree: DeclarationTree::Element,
         });
     }
-    local.sort_by_key(Matched::cascade_order);
+    local.sort_by(Matched::cascade_order);
     if rollback {
         roll_back(&mut local);
     }
@@ -2009,7 +2013,7 @@ fn cascade_matched(
     if out.style.display.is_none() || pseudo_local.is_empty() {
         return out;
     }
-    pseudo_local.sort_by_key(Matched::cascade_order);
+    pseudo_local.sort_by(Matched::cascade_order);
     if rollback {
         roll_back(&mut pseudo_local);
     }
@@ -2318,10 +2322,11 @@ fn apply_declarations(
     }
     // (`line-height: normal` comes from font metrics: the line heights
     // are only computed for declarations with `lh` units.)
-    let uses_lh = resolved.iter().any(|(_, value)| value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
+    let height_units = rabbithole_css::tokenizer::font_height_units_seen();
+    let uses_lh = height_units && resolved.iter().any(|(_, value)| value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
     // (Custom properties too: a registered one computes its `cap`.)
-    let uses_cap = resolved.iter().any(|(_, value)| crate::values::uses_cap_unit(value))
-        || local.iter().any(|m| crate::values::uses_cap_unit(&m.decl.value));
+    let uses_cap = height_units && (resolved.iter().any(|(_, value)| crate::values::uses_cap_unit(value))
+        || local.iter().any(|m| crate::values::uses_cap_unit(&m.decl.value)));
     if uses_cap {
         crate::values::set_element_cap(parent);
     }
@@ -2366,39 +2371,43 @@ fn apply_declarations(
     }
     // The element's font (for `ch` / `ex`): family, weight and style
     // applied ahead of the other declarations (applied again in order).
-    let mut font_probe = style.clone();
-    for (matched, value) in &resolved {
-        let name = matched.decl.name.as_str();
-        if matches!(name, "font" | "font-family" | "font-weight" | "font-style" | "font-stretch" | "font-width") {
-            let ctx = ApplyCtx { len: parent_ctx, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
-            apply_property(name, value, &mut font_probe, parent, &ctx);
+    // (Most elements declare none of them and keep the parent's font.)
+    let names_font = |name: &str| matches!(name, "font" | "font-family" | "font-weight" | "font-style" | "font-stretch" | "font-width");
+    let mut font_probe = (uses_lh || resolved.iter().any(|(m, _)| names_font(&m.decl.name))).then(|| style.clone());
+    if let Some(probe) = &mut font_probe {
+        for (matched, value) in &resolved {
+            let name = matched.decl.name.as_str();
+            if names_font(name) {
+                let ctx = ApplyCtx { len: parent_ctx, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+                apply_property(name, value, probe, parent, &ctx);
+            }
         }
     }
     // The generic `monospace` alone has a 13px `medium` (as in browsers):
     // keyword sizes use it, and an inherited size scales when the family
     // switches to or from it.
-    let mono = font_probe.font_monospace_only;
+    let mono = font_probe.as_ref().unwrap_or(&style).font_monospace_only;
     if size_declared {
         style.font_size_keyword = size_keyword.is_some();
     }
     if let Some(px) = size_keyword {
         if mono {
             style.font_size = px * MONO_SCALE;
-            font_probe.font_size = style.font_size;
         }
     } else if !size_declared && style.font_size_keyword && mono != parent.font_monospace_only {
         style.font_size = if mono { parent.computed_font_size() * MONO_SCALE } else { parent.computed_font_size() / MONO_SCALE };
-        font_probe.font_size = style.font_size;
     }
-    let (ch, ex, ic) = crate::values::font_units(&font_probe);
+    let (ch, ex, ic) = match &font_probe {
+        Some(probe) => crate::values::font_units(probe),
+        None => (pch, pex, pic),
+    };
     if uses_cap {
-        crate::values::set_element_cap(&font_probe);
+        crate::values::set_element_cap(font_probe.as_ref().unwrap_or(&style));
     }
     // The element's line height (for `lh`): its own `line-height`, whose
     // `lh` units refer to the parent's.
-    let lh = if !uses_lh {
-        0.0
-    } else {
+    let lh = if let Some(mut font_probe) = font_probe.filter(|_| uses_lh) {
+        font_probe.font_size = style.font_size;
         let probe_ctx = LengthContext { font_size: style.font_size, ch, ex, ic, ..parent_ctx };
         for (matched, value) in &resolved {
             if matched.decl.name == "line-height" {
@@ -2410,8 +2419,9 @@ fn apply_declarations(
             Some(n) => n * style.font_size,
             None => font_probe.line_height_px(),
         }
+    } else {
+        0.0
     };
-    drop(font_probe);
 
     // Pass 2: everything else.
     let len = LengthContext {
@@ -2663,8 +2673,8 @@ fn apply_declarations(
     style.box_parent_display = if parent.display == Display::Contents { parent.box_parent_display } else { parent.display };
     let in_flex_or_grid = !is_root && matches!(style.box_parent_display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
     // (A `<legend>` is always block-level, as Chrome computes it.)
-    let legend = !pseudo && doc.tag(node) == Some("legend");
-    if is_root || in_flex_or_grid || legend || style.position == Position::Absolute || style.position == Position::Fixed || style.float != Float::None {
+    let legend = || !pseudo && (style.display != Display::Block || computed_display != Display::Block) && doc.tag(node) == Some("legend");
+    if is_root || in_flex_or_grid || style.position == Position::Absolute || style.position == Position::Fixed || style.float != Float::None || legend() {
         let blockify = |display| match display {
             Display::Inline | Display::InlineBlock | Display::TableCell | Display::TableRow | Display::TableRowGroup
             | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableCaption | Display::TableColumn
@@ -3362,7 +3372,7 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
         AttrKind::Unit(unit) => match rabbithole_css::Tokenizer::tokenize(raw.trim()).as_slice() {
             [number @ Token::Number(..)] if unit == "number" => Some(vec![number.clone()]),
             // (An unknown unit is invalid at computed-value time: the fallback applies.)
-            [Token::Number(n, _)] if unit == "%" || attr_unit_known(&unit) => Some(vec![if unit == "%" { Token::Percentage(*n as f32) } else { Token::Dimension(*n as f32, unit) }]),
+            [Token::Number(n, _)] if unit == "%" || attr_unit_known(&unit) => Some(vec![if unit == "%" { Token::Percentage(*n as f32) } else { rabbithole_css::tokenizer::note_unit(&unit); Token::Dimension(*n as f32, unit) }]),
             _ => use_fallback(fallback),
         },
     }
@@ -8117,7 +8127,7 @@ pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &Compu
     if local.is_empty() {
         return None;
     }
-    local.sort_by_key(Matched::cascade_order);
+    local.sort_by(Matched::cascade_order);
     // (The element itself is the container its pseudo-elements query.)
     if !cx.opts.state.containers.is_empty() {
         let (w, h) = rabbithole_css::container::pseudo_unit_basis(doc, node, cx.opts.state, cx.env);

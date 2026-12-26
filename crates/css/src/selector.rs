@@ -2610,6 +2610,11 @@ pub fn is_part_selector(sel: &Selector) -> bool {
     sel.compounds.last().is_some_and(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Part(_))))
 }
 
+#[cold]
+fn matches_modal(doc: &Document, node: NodeId) -> bool {
+    doc.is_modal(node) || doc.is_fullscreen(node)
+}
+
 /// The names under which `host` exports the parts its shadow tree knows as
 /// `names` (the `exportparts` attribute, CSS Shadow Parts §3.2).
 pub fn exported_parts<'a>(exportparts: &'a str, names: &[&str]) -> Vec<&'a str> {
@@ -2951,7 +2956,7 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             },
             Pseudo::Open => matches!(el.tag.as_str(), "details" | "dialog") && el.attr("open").is_some(),
             // (A fullscreen element matches too: HTML §4.16.3.)
-            Pseudo::Modal => doc.is_modal(node) || doc.is_fullscreen(node),
+            Pseudo::Modal => !doc.top_layer.is_empty() && matches_modal(doc, node),
             Pseudo::PopoverOpen => doc.popover_open(node),
             Pseudo::Fullscreen => doc.is_fullscreen(node),
             Pseudo::NeverState => false,
