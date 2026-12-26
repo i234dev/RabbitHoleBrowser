@@ -1269,3 +1269,41 @@ fn calc_size_auto_minimum_of_an_aspect_ratio_box_is_its_content_minimum() {
     let t = fx.layout();
     assert!(close(fx.rect(&t, "a").w, 100.0), "{}", t.dump());
 }
+
+/// An automatic `calc-size()` stretches where an automatic size does: grid
+/// and flex items, and boxes between two insets (what browsers show for the
+/// usual `width: calc-size(auto, size)` of an animated panel).
+#[test]
+fn automatic_calc_sizes_stretch_like_automatic_sizes() {
+    let css = "body { margin: 0; width: 400px } section { height: 60px; width: 400px; position: relative } .g { display: grid } .f { display: flex }
+        .c { display: flex; flex-direction: column } i { display: block; font-style: normal } b { display: block; width: 19px; height: 20px } .a { position: absolute; inset: 0 }";
+    let cases = [
+        ("g", "", "width: calc-size(auto, size)", [0.0, 0.0, 400.0, 60.0]),
+        ("g", "", "width: calc-size(auto, size - 10px)", [0.0, 0.0, 390.0, 60.0]),
+        ("g", "", "width: calc-size(auto, size - 10px); padding: 0 5px", [0.0, 0.0, 390.0, 60.0]),
+        ("g", "", "width: calc-size(auto, size); max-width: 50px", [0.0, 0.0, 50.0, 60.0]),
+        ("g", "", "width: calc-size(max-content, size)", [0.0, 0.0, 19.0, 60.0]),
+        ("g", "", "width: calc-size(stretch, size); justify-self: end", [0.0, 0.0, 400.0, 60.0]),
+        ("g", "", "width: calc-size(fit-content, size + 5px)", [0.0, 0.0, 24.0, 60.0]),
+        ("g", "", "height: calc-size(auto, size)", [0.0, 0.0, 400.0, 60.0]),
+        ("g", "", "height: calc-size(auto, size / 2)", [0.0, 0.0, 400.0, 30.0]),
+        ("g", "", "width: calc-size(auto, size); justify-self: end; align-self: end", [381.0, 40.0, 19.0, 20.0]),
+        ("f", "", "width: calc-size(auto, size)", [0.0, 0.0, 19.0, 60.0]),
+        ("f", "", "height: calc-size(auto, size)", [0.0, 0.0, 19.0, 60.0]),
+        ("f", "", "height: calc-size(auto, size - 10px)", [0.0, 0.0, 19.0, 50.0]),
+        ("c", "", "width: calc-size(auto, size)", [0.0, 0.0, 400.0, 20.0]),
+        ("c", "", "width: calc-size(auto, size - 10px)", [0.0, 0.0, 390.0, 20.0]),
+        ("c", "", "width: calc-size(auto, size); align-self: center", [190.5, 0.0, 19.0, 20.0]),
+        ("c", "", "height: calc-size(auto, size)", [0.0, 0.0, 400.0, 20.0]),
+        ("", "a", "width: calc-size(auto, size)", [0.0, 0.0, 400.0, 60.0]),
+        ("", "a", "height: calc-size(auto, size)", [0.0, 0.0, 400.0, 60.0]),
+        ("", "a", "width: calc-size(auto, size - 10px); height: calc-size(auto, size / 2)", [0.0, 0.0, 390.0, 30.0]),
+    ];
+    for (outer, inner, style, want) in cases {
+        let extra = if style.contains("padding") { "; box-sizing: border-box" } else { "" };
+        let html = format!("<!DOCTYPE html><section class='{outer}'><i id=t class='{inner}' style='{style}{extra}'><b></b></i></section>");
+        let fx = Fx::new(&html, &format!("{RESET} {css}"));
+        let r = fx.rect(&fx.layout(), "t");
+        assert!(close(r.x, want[0]) && close(r.y, want[1]) && close(r.w, want[2]) && close(r.h, want[3]), ".{outer} {style}: {r:?}, not {want:?}");
+    }
+}
