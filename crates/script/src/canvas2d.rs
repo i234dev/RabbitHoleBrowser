@@ -984,6 +984,42 @@ fn read_params(realm: &mut Realm, args: &[Value], at: usize) -> JsResult<Params>
     Ok(Params { alpha, op, clip, shadow })
 }
 
+/// Each byte of `out` is the largest of `data` (rows of `w`) up to `r` away on
+/// both axes: by rows and then by columns, in a time that does not depend on
+/// `r`.
+fn dilate(data: &[u8], out: &mut [u8], w: usize, r: usize) {
+    let h = data.len() / w;
+    // The places of values that may still be the largest, falling.
+    let mut falling = std::collections::VecDeque::new();
+    let mut line = |from: &[u8], put: &mut dyn FnMut(usize, u8)| {
+        falling.clear();
+        let mut next = 0;
+        for i in 0..from.len() {
+            while next < from.len() && next <= i.saturating_add(r) {
+                while falling.back().is_some_and(|&b: &usize| from[b] <= from[next]) {
+                    falling.pop_back();
+                }
+                falling.push_back(next);
+                next += 1;
+            }
+            while falling.front().is_some_and(|&f| f.saturating_add(r) < i) {
+                falling.pop_front();
+            }
+            put(i, from[falling[0]]);
+        }
+    };
+    for (from, to) in data.chunks_exact(w).zip(out.chunks_exact_mut(w)) {
+        line(from, &mut |x, v| to[x] = v);
+    }
+    let mut column = vec![0; h];
+    for x in 0..w {
+        for (y, v) in column.iter_mut().enumerate() {
+            *v = out[y * w + x];
+        }
+        line(&column, &mut |y, v| out[y * w + x] = v);
+    }
+}
+
 /// Paint `src` through a coverage mask onto the surface.
 fn paint_mask(s: &mut Surface, mask: &Mask, src: &Src, p: &DrawParams) {
     let w = s.width as i32;
@@ -1276,20 +1312,9 @@ fn draw(s: &mut Surface, op: Op) {
             if let Some(r) = stroke {
                 // strokeText: outline = dilated coverage minus the glyph interior.
                 let Some(mut out) = scratch(data.len()) else { return };
-                for yy in 0..mh as i32 {
-                    for xx in 0..mw as i32 {
-                        let mut mx = 0u8;
-                        for ddy in -r..=r {
-                            for ddx in -r..=r {
-                                let (sx, sy) = (xx + ddx, yy + ddy);
-                                if sx >= 0 && sy >= 0 && sx < mw as i32 && sy < mh as i32 {
-                                    mx = mx.max(data[(sy as u32 * mw + sx as u32) as usize]);
-                                }
-                            }
-                        }
-                        let inner = data[(yy as u32 * mw + xx as u32) as usize];
-                        out[(yy as u32 * mw + xx as u32) as usize] = mx.saturating_sub(inner / 2);
-                    }
+                dilate(&data, &mut out, mw as usize, r as usize);
+                for (out, inner) in out.iter_mut().zip(&data) {
+                    *out = out.saturating_sub(inner / 2);
                 }
                 data = out;
             }
@@ -1774,6 +1799,31 @@ pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     realm.define_method(o, "canvasAddFont", 4, canvas_add_font);
     realm.define_method(o, "canvasFillText", 15, canvas_fill_text);
     realm.define_method(o, "decodeImage", 1, decode_image);
+}
+
+#[cfg(test)]
+mod dilate_tests {
+    #[test]
+    fn the_largest_value_around_each_is_found_for_any_distance() {
+        let mut seed = 1u32;
+        for (w, h) in [(1, 1), (1, 9), (9, 1), (13, 7)] {
+            let data: Vec<u8> = (0..w * h)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    if seed >> 30 == 0 { (seed >> 16) as u8 } else { 0 }
+                })
+                .collect();
+            for r in [0, 1, 2, 5, 12, 13, 1000, i32::MAX as usize] {
+                let mut out = vec![0; data.len()];
+                super::dilate(&data, &mut out, w, r);
+                for (i, &got) in out.iter().enumerate() {
+                    let near = |a: usize, b: usize| a.abs_diff(b) <= r;
+                    let want = data.iter().enumerate().filter(|(j, _)| near(j % w, i % w) && near(j / w, i / w)).map(|(_, &v)| v).max();
+                    assert_eq!(Some(got), want, "{w}x{h}, {r}, {i}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

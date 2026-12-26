@@ -3459,6 +3459,25 @@ fn canvas_shadows_of_any_size_leave_the_shape() {
     assert_eq!(out, ["255 255 0"]);
 }
 
+/// Text drawn with a line of any width takes no longer than the canvas is big.
+#[test]
+fn canvas_text_is_stroked_with_a_line_of_any_width() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=200 height=60></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        ctx.font = '40px serif';
+        for (const [width, scale] of [[400, 1], [1e6, 1], [1e300, 1], [1, 1000]]) {
+            ctx.clearRect(0, 0, 200, 60); ctx.save();
+            ctx.lineWidth = width; ctx.scale(scale, scale); ctx.strokeText('Hello', 10 / scale, 50 / scale);
+            ctx.restore();
+            console.log(scale > 1 || ctx.getImageData(0, 0, 200, 60).data.some((v) => v));
+        }
+        "#,
+    );
+    assert_eq!(out, ["true", "true", "true", "true"]);
+}
+
 /// Every part of the state comes back as it was saved, whatever changed since,
 /// through any number of saves.
 #[test]
