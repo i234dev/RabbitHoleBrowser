@@ -2614,3 +2614,24 @@ fn an_object_is_given_a_slot_only_once() {
     assert_eq!(realm.slot(obj), Some(holder));
     assert_eq!(realm.host_data::<u32>(holder), Some(&1));
 }
+
+/// Two processes that first asked in the same microsecond had one sequence.
+#[test]
+fn pages_that_start_together_have_random_numbers_of_their_own() {
+    let start = std::sync::Arc::new(std::sync::Barrier::new(16));
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..50 {
+        let threads: Vec<_> = (0..16).map(|_| {
+            let start = start.clone();
+            std::thread::spawn(move || {
+                let mut realm = Realm::new();
+                start.wait();
+                let Ok(Ok(number)) = realm.eval("Math.random()", "test.js").map(|first| realm.to_number(first)) else { panic!("no number") };
+                number.to_bits()
+            })
+        }).collect();
+        for thread in threads {
+            assert!(seen.insert(thread.join().unwrap()), "a number twice");
+        }
+    }
+}
