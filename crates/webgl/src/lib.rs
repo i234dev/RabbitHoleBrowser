@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod alloc_count;
 mod blend;
+pub mod command;
 mod defer;
 mod format;
 mod framebuffer;
@@ -13,7 +14,9 @@ mod raster;
 mod glsl;
 mod program;
 mod texture;
+pub mod trace;
 mod vertex_array;
+pub mod wire;
 use glsl::types::{Scalar, Type};
 use program::{Executable, Memory};
 use std::sync::Arc;
