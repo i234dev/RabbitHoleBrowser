@@ -1421,7 +1421,16 @@
         if (!this.isConnected) return false;
         const checkOpacity = !!(o.checkOpacity || o.opacityProperty);
         const checkVis = !!(o.checkVisibilityCSS || o.visibilityProperty);
+        // (Skipped contents of `content-visibility: auto` off screen.)
+        if (o.contentVisibilityAuto && N.inSkippedContents(this)) return false;
         for (let n = this, self = true; n; n = flatParent(n), self = false) {
+          // Not in the flat tree: a child of a shadow host no slot takes, or
+          // what a closed <details> hides.
+          const p = n.parentNode;
+          if (p && p.nodeType === 1) {
+            if (p.shadowRoot && !n.assignedSlot) return false;
+            if (p.localName === 'details' && !p.open && n !== p.querySelector(':scope > summary')) return false;
+          }
           const s = g.getComputedStyle(n);
           if (s.display === 'none' || (self && s.display === 'contents')) return false;
           if (!self && s.getPropertyValue('content-visibility') === 'hidden') return false;

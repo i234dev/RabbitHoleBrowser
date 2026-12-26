@@ -3905,3 +3905,12 @@ fn disabled_and_alternate_style_sheet_links_do_not_apply() {
     eval(&e, &mut page, enable);
     assert_eq!(eval(&e, &mut page, read), "rgb(255, 0, 0)|rgb(255, 0, 0)|false");
 }
+
+#[test]
+fn check_visibility_follows_boxes_and_the_flat_tree() {
+    let (e, mut page) = load(
+        "<!doctype html><div style='display:none'><p id=a></p></div><details><summary id=s>s</summary><p id=b></p></details><div id=h><p id=c></p></div><p id=d></p>",
+    );
+    let js = "h.attachShadow({mode:'open'}); [a, b, s, c, d].map(n => n.checkVisibility()).join()";
+    assert_eq!(eval(&e, &mut page, js), "false,false,true,false,true");
+}
