@@ -7284,3 +7284,20 @@ fn typed_om_untyped_values_and_color_interfaces() {
     "#);
     assert_eq!(out, ["CSSStyleValue CSSKeywordValue CSSStyleValue CSSStyleValue CSSStyleValue CSSUnitValue CSSKeywordValue", "0 3 2 get h function"]);
 }
+
+/// Zone libraries replace `Promise` and sandboxes delete `ReadableStream`:
+/// the streams of bodies keep the ones they were built with.
+#[test]
+fn bodies_stream_after_the_page_replaces_their_globals() {
+    let logs = logs_of("<body></body>", r#"
+        const Native = Promise;
+        globalThis.Promise = class Zone { constructor(f) { this.p = new Native(f); } then(a, b) { return this.p.then(a, b); }
+            static resolve(v) { return new Zone((r) => r(v)); } static reject(e) { return new Zone((_, r) => r(e)); } };
+        delete globalThis.ReadableStream;
+        (async () => {
+            const read = async (stream) => { let n = 0; const r = stream.getReader(); for (;;) { const { done, value } = await r.read(); if (done) return n; n += value.length; } };
+            console.log(typeof ReadableStream, await read(new Blob(['abc']).stream()), await read(new Response('hello').body));
+        })().catch((e) => console.log(String(e)));
+    "#);
+    assert_eq!(logs, ["undefined 3 5"]);
+}
