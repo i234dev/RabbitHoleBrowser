@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod alloc_count;
 mod blend;
+pub mod command;
 mod defer;
 mod format;
 mod framebuffer;
