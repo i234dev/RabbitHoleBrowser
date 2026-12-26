@@ -206,7 +206,11 @@ fn sticky_backdrop_over_content_and_a_fixed_background() {
 
 #[test]
 fn fixed_backdrop_filter() {
-    // The bar shows the page below it, so it is painted again as the page scrolls.
+    // The bar shows what is below it at the scroll shown. Its text is in a transparent layer of
+    // its own; without tiles it is painted on the filtered pixels at once, which rounds one level
+    // away. Tests that switch the tiles off for the whole process must not run beside this one:
+    // one of its two tabs would have them and the other not.
+    let _turn = super::tiled_base::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     run(703, "backdrop", STEPS, false);
 }
 
