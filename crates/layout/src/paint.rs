@@ -258,10 +258,9 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                 // Include ink conservatively if a simple translated bounding
                 // box is unavailable (glyph overhang, a rotated control).
                 if let Some(a) = origin {
-                    if !matches!(item, D::Text { .. }) {
-                        if let Some(bounds) = crate::damage::item_bounds(item) {
-                            if map_rect(a, bounds).intersect(&clip).intersect(&v.clip).is_empty() { continue; }
-                        }
+                    // (The bounds of a text are generous: they hold its overhanging ink.)
+                    if let Some(bounds) = crate::damage::item_bounds(item) {
+                        if map_rect(a, bounds).intersect(&clip).intersect(&v.clip).is_empty() { continue; }
                     }
                 }
                 if let D::BackdropFilter { rect, radii, filters, svg } = item {
@@ -377,6 +376,12 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
     Ok(plane)
 }
 
+/// The items that can reach the part `clip` of the page, drawn with that part at the origin (the
+/// margin of a tile: glyph ink overhangs its layout bounds).
+fn near(clip: Rect) -> Rect {
+    Rect::new(-tile::CULL_MARGIN, -tile::CULL_MARGIN, clip.w + 2.0 * tile::CULL_MARGIN, clip.h + 2.0 * tile::CULL_MARGIN)
+}
+
 /// Blend `video` over `page` with `coverage` 0..=254 (premultiplied-free RGB).
 fn blend_clipped(page: u32, video: u32, coverage: u8) -> u32 {
     let c = coverage as u32;
@@ -398,7 +403,7 @@ impl VideoPlane {
         let (w, h) = (clip.w as u32, clip.h as u32);
         if w == 0 || h == 0 { return; }
         let fixed = (viewport.x - self.clip.x, viewport.y - self.clip.y);
-        let view = Rect::new(-1e7, -1e7, 2e7, 2e7);
+        let view = near(self.clip);
         let setup = |canvas: &mut Canvas| {
             canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
             State::nested(-self.clip.x, -self.clip.y, fixed, gfx_ext_available())
@@ -532,7 +537,7 @@ impl VideoPlane {
         canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
         let fixed = (viewport.x - self.clip.x, viewport.y - self.clip.y);
         let mut state = State::nested(-self.clip.x, -self.clip.y, fixed, gfx_ext_available());
-        let view = Rect::new(-1e7, -1e7, 2e7, 2e7);
+        let view = near(self.clip);
         for item in list[..target].iter().copied() { paint_item(item, &mut canvas, fonts, &mut state, view); }
         self.edges = coords.into_iter().map(|(x, y)| (x, y, canvas.data[(y * w + x) as usize])).collect();
     }
@@ -651,9 +656,7 @@ impl RasterForeground {
             canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
             let fixed = (viewport.x - clip.x, viewport.y - clip.y);
             let mut state = State::nested(-clip.x, -clip.y, fixed, gfx_ext_available());
-            // Use a conservative culling region. The device canvas itself
-            // clips pixels; glyph ink may overhang its layout bounds.
-            let view = Rect::new(-1e7, -1e7, 2e7, 2e7);
+            let view = near(clip);
             let mut draws = foreground.iter().copied().peekable();
             for (i, &item) in list.iter().enumerate() {
                 let geometry = matches!(item, D::PushClip(_) | D::PushClipRounded(..) |

@@ -176,7 +176,7 @@ fn movable(frame: &Frame) -> bool {
     if frame.hold_scroll { return false; }
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     if !frame.mattes.is_empty() { return false; }
-    frame.tiles.is_some() && frame.video.is_empty() && frame.layers.iter().all(|l| l.motion == LayerMotion::Fixed)
+    frame.tiles.is_some() && frame.layers.iter().all(|l| l.motion == LayerMotion::Fixed)
 }
 
 impl Far {

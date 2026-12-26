@@ -793,10 +793,15 @@ impl Frame {
 /// (document rect, fixed, can scroll x, can scroll y).
 pub type ScrollContainer = (Rect, bool, bool, bool);
 
+/// Is the viewport point `css` over the container when the page is at `scroll`?
+pub fn container_covers((r, fixed, ..): &ScrollContainer, css: (f32, f32), scroll: (f32, f32)) -> bool {
+    if *fixed { r.contains(css.0, css.1) } else { r.contains(css.0 + scroll.0, css.1 + scroll.1) }
+}
+
 fn container_at(list: &[ScrollContainer], css: (f32, f32), scroll: (f32, f32), axis: Option<bool>) -> bool {
-    list.iter().any(|(r, fixed, can_x, can_y)| {
-        let inside = if *fixed { r.contains(css.0, css.1) } else { r.contains(css.0 + scroll.0, css.1 + scroll.1) };
-        inside && match axis {
+    list.iter().any(|c| {
+        let (_, _, can_x, can_y) = c;
+        container_covers(c, css, scroll) && match axis {
             None => true,
             Some(true) => *can_y,
             Some(false) => *can_x,

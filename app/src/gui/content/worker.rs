@@ -3751,6 +3751,7 @@ impl Worker {
         let tail_t = scrollstats::start();
         let raster_end = video_paint.map(|_| Instant::now());
         self.engine.mark_painted(page, damage_origin);
+        if let Some(ms) = tail_t.map(|t| t.elapsed().as_secs_f64() * 1000.0).filter(|&ms| ms > 4.0) { scrollstats::trace(&format!("mark painted ms={ms:.1}")); }
         page.incr.video_frame_pending = false;
         // UI highlights and carets go above the page's own layers. A frame with
         // any of them, or with layers merged or flattened into its pixels, is
@@ -3910,7 +3911,11 @@ impl Worker {
         // when it overlaps a video (a tapped control often keeps focus).
         let video: Vec<VideoLayer> = if self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty() {
             let ring = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page).and_then(|n| page.rect_of(n)).map(|r| Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0));
+            let planes_t = scrollstats::start();
             let planes = page.video_planes_in_raster(viewport, s, origin.1);
+            if let Some(ms) = planes_t.map(|t| t.elapsed().as_secs_f64() * 1000.0).filter(|&ms| ms > 4.0) {
+                scrollstats::trace(&format!("video planes={} ms={ms:.1} clips={:?}", planes.len(), planes.iter().map(|p| p.0.device_clip()).collect::<Vec<_>>()));
+            }
             // A fixed element reports page coordinates of the scrolled view.
             let covered_by_ring = ring.is_some_and(|r| planes.iter().any(|(p, _, _)|
                 !r.intersect(&p.clip).is_empty() || !r.translate(sx, sy).intersect(&p.clip).is_empty()));
@@ -6140,13 +6145,13 @@ fn collect_scroll_containers(b: &LayoutBox, fixed: bool, out: &mut Vec<super::fr
     if out.len() >= 256 {
         return;
     }
-    b.visit_user_scroll_containers(|info, in_fixed| {
+    b.visit_user_scroll_containers(|info, in_fixed, seen| {
         let (x, y) = info.user_axes;
         let pr = info.viewport;
         let can_x = x && overflows(info.content_width, pr.w);
         let can_y = y && overflows(info.content_height, pr.h);
         if can_x || can_y {
-            out.push((pr, fixed || in_fixed, can_x, can_y));
+            out.push((seen, fixed || in_fixed, can_x, can_y));
         }
         out.len() < 256
     });
