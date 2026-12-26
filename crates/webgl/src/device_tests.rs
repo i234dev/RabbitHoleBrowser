@@ -1135,6 +1135,113 @@ fn block_limits_use_padded_sizes_and_all_active_instances() {
 }
 
 #[test]
+fn linking_consumes_the_tree_but_keeps_the_compilation_inputs() {
+    let c = &mut Context::new_remote(4, 4, false, Box::new(Fake::default())).unwrap();
+    let p = c.create_program();
+    let q = c.create_program();
+    let v = attach_source(c, p, VERTEX_SHADER, "void main(){gl_Position = vec4(0.0);}");
+    let f = attach_source(c, p, FRAGMENT_SHADER, "#ifdef GL_OES_standard_derivatives\n#error changed\n#endif\n\
+        precision mediump float; void main(){gl_FragColor = vec4(1.0);}");
+    for s in [v, f] {
+        c.attach_shader(q, s).unwrap();
+    }
+    let cached = |c: &Context, s| c.shaders[&s].compiled.as_ref().unwrap().cached.is_some();
+    let balanced = |c: &Context| {
+        let objects = c.shaders.values().map(ShaderObject::storage_bytes).sum::<usize>();
+        let programs = c.programs.values().map(|p| p.executable_bytes + p.memory.bytes()).sum::<usize>();
+        assert_eq!(c.shader_bytes, objects + programs);
+    };
+    assert!(cached(c, v) && cached(c, f));
+    c.delete_shader(v).unwrap();
+    assert!(!cached(c, v));
+    balanced(c);
+    c.link_program(p).unwrap();
+    assert!(!cached(c, f));
+    let e = c.executable(p).unwrap();
+    assert!(e.vertex.tree.is_none() && e.fragment.tree.is_none());
+    let original = e.emitted.as_ref().unwrap().fragment.clone();
+    c.enable_extension("OES_standard_derivatives");
+    c.shader_source(f, "void main(").unwrap();
+    let before = c.shader_bytes;
+    c.link_program(p).unwrap();
+    assert_eq!(c.shader_bytes, before);
+    c.link_program(q).unwrap();
+    for program in [p, q] {
+        let e = c.executable(program).unwrap();
+        assert_eq!(e.emitted.as_ref().unwrap().fragment, original);
+    }
+    assert_eq!(c.shader_source_text(f).unwrap(), "void main(");
+    balanced(c);
+    c.compile_shader(f).unwrap();
+    assert!(!c.shader_compile_status(f).unwrap());
+    c.link_program(p).unwrap();
+    assert!(!c.program_link_status(p).unwrap());
+    assert!(c.program_link_status(q).unwrap());
+    c.delete_shader(f).unwrap();
+    c.detach_shader(p, f).unwrap();
+    c.delete_program(p).unwrap();
+    balanced(c);
+    c.use_program(q).unwrap();
+    c.delete_program(q).unwrap();
+    balanced(c);
+    c.use_program(0).unwrap();
+    assert_eq!(c.shader_bytes, 0);
+    assert_eq!(c.emitted_bytes, 0);
+}
+
+#[test]
+fn shader_storage_is_reserved_equally_with_or_without_a_driver_copy() {
+    let usage = |no_data| {
+        let fake = Fake::default();
+        fake.seen().no_data = no_data;
+        let c = &mut Context::new_remote(4, 4, true, Box::new(fake)).unwrap();
+        let p = c.create_program();
+        let vs = "void main(){gl_Position = vec4(0.0);}";
+        let v = attach_source(c, p, VERTEX_SHADER, vs);
+        let f = attach_source(c, p, FRAGMENT_SHADER, "precision mediump float; void main(){gl_FragColor = vec4(1.0);}");
+        let before = c.shader_bytes;
+        c.compile_shader(v).unwrap();
+        assert_eq!(before, c.shader_bytes);
+        c.link_program(p).unwrap();
+        assert!(c.program_link_status(p).unwrap());
+        assert_eq!(c.emitted_bytes == 0, no_data);
+        let after = c.shader_bytes;
+        c.delete_program(p).unwrap();
+        let q = c.create_program();
+        c.attach_shader(q, v).unwrap();
+        c.attach_shader(q, f).unwrap();
+        let sources = c.shader_bytes;
+        c.shader_bytes = MAX_SHADER_BYTES;
+        c.link_program(q).unwrap();
+        assert!(!c.program_link_status(q).unwrap());
+        assert!(c.program_info_log(q).unwrap().contains("storage limit"));
+        assert_eq!(c.shader_bytes, MAX_SHADER_BYTES);
+        c.shader_bytes = sources;
+        c.link_program(q).unwrap();
+        assert!(c.program_link_status(q).unwrap());
+        assert_eq!(c.shader_bytes, after);
+        c.delete_program(q).unwrap();
+        c.delete_shader(f).unwrap();
+        assert_eq!(c.shader_bytes, vs.len());
+        // Model the rest of the context as occupied, without allocating it.
+        c.shader_bytes = MAX_SHADER_BYTES;
+        assert_eq!(c.shader_source(v, "void main(){}"), Err(Error::OutOfMemory));
+        assert_eq!(c.shader_source_text(v).unwrap(), vs);
+        c.compile_shader(v).unwrap();
+        assert!(!c.shader_compile_status(v).unwrap());
+        assert!(c.shader_info_log(v).unwrap().contains("storage limit"));
+        assert!(!c.is_lost());
+        c.shader_bytes = vs.len();
+        c.compile_shader(v).unwrap();
+        assert!(c.shader_compile_status(v).unwrap());
+        c.delete_shader(v).unwrap();
+        assert_eq!(c.shader_bytes, 0);
+        (before, after)
+    };
+    assert_eq!(usage(false), usage(true));
+}
+
+#[test]
 fn relink_and_last_use_release_the_driver_program() {
     let fake = Fake::default();
     let mut c = Context::new_remote(4, 4, true, Box::new(fake.clone())).unwrap();

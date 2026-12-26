@@ -39,9 +39,8 @@ use std::time::{Duration, Instant};
 const SEND_LIMIT: Duration = Duration::from_secs(10);
 /// Contexts a connection may have open or lost and not yet closed.
 const MAX_ENTRIES: usize = 64;
-/// A context keeps what a page names and writes outside its byte budgets, and
-/// only the page's own process would pay for it there. Here the objects of one
-/// context are counted, and all the text it ever sent (sources and names).
+/// In addition to live storage, limit the object count and the cumulative
+/// text sent to one context (sources and names).
 const MAX_OBJECTS: usize = 1 << 16;
 const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
 /// Every extension name there is is far shorter, and so is their list.
@@ -726,7 +725,7 @@ fn bytes_of(context: &Context) -> usize {
         // Our own copy, for the checks, and the driver's.
         .saturating_add(context.buffer_bytes.saturating_mul(2))
         .saturating_add(context.renderbuffer_bytes)
-        .saturating_add(context.emitted_bytes)
+        .saturating_add(context.shader_bytes)
 }
 
 /// What a command asks of the GPU beside vertices.

@@ -52,6 +52,8 @@ const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 /// silently vanish. This bounds memory like the texture and renderbuffer totals.
 const MAX_TOTAL_BUFFER_BYTES: usize = 512 * 1024 * 1024;
 const MAX_SHADER_SOURCE: usize = 4 * 1024 * 1024;
+/// Live source, compiled stages and linked programs of one context.
+const MAX_SHADER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UNIFORM_BUFFER_BINDINGS: u32 = 24;
 /// Index and vertex counts a single draw may process (memory stays bounded by the work guard).
 const MAX_DRAW_VERTICES: u32 = 4_194_304;
@@ -88,15 +90,43 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Debug)]
 struct ShaderObject {
     kind: u32,
-    source: String,
-    compiled: Option<glsl::Compiled>,
+    source: Arc<str>,
+    compiled: Option<ShaderBuild>,
     log: String,
     deleted: bool,
 }
+
+/// A successful compilation outlives changes to shaderSource and extensions.
+/// The first link can move the compiled stage straight into its executable.
+/// A later link rebuilds it with exactly the original inputs.
+#[derive(Clone, Debug)]
+struct ShaderBuild {
+    source: Arc<str>,
+    limits: glsl::Limits,
+    bytes: usize,
+    cached: Option<glsl::Compiled>,
+}
+
+impl ShaderBuild {
+    fn storage_bytes(&self) -> usize {
+        self.source.len() + if self.cached.is_some() { self.bytes } else { 0 }
+    }
+}
+
+impl ShaderObject {
+    fn storage_bytes(&self) -> usize {
+        let Some(build) = &self.compiled else { return self.source.len() };
+        let other = if Arc::ptr_eq(&self.source, &build.source) { 0 } else { self.source.len() };
+        build.storage_bytes() + other
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Program {
     attached: Vec<u32>,
     executable: Option<Arc<Executable>>,
+    /// Includes the generated source reservation, excludes uniform values.
+    executable_bytes: usize,
     /// Uniform values of `executable`.
     memory: Arc<Memory>,
     log: String,
@@ -265,7 +295,9 @@ pub struct Context {
     /// The client and service must agree on link status, including when
     /// the service uses a software context for replay.
     translate_shaders: bool,
-    /// Live translated shader source retained for the driver.
+    /// Includes the generated source reservation even on a validation proxy.
+    shader_bytes: usize,
+    /// Of that, live translated source actually retained for the driver.
     emitted_bytes: usize,
     /// Keeps the pixels and does the work instead of the software rasteriser.
     /// Behind a lock so that queries can read back; empty during a call.
@@ -389,6 +421,7 @@ impl Context {
             drawing_to_texture: false,
             remote: false,
             translate_shaders: false,
+            shader_bytes: 0,
             emitted_bytes: 0,
             device: Default::default(),
             lost: Default::default(),
@@ -882,7 +915,7 @@ impl Context {
             id,
             ShaderObject {
                 kind,
-                source: String::new(),
+                source: Arc::from(""),
                 compiled: None,
                 log: String::new(),
                 deleted: false,
@@ -898,7 +931,18 @@ impl Context {
             return Err(Error::OutOfMemory);
         }
         let s = self.shaders.get_mut(&id).ok_or(Error::InvalidValue)?;
-        s.source = source.into();
+        if s.source.as_ref() == source {
+            return Ok(());
+        }
+        let other = self.shader_bytes - s.storage_bytes();
+        // A new source does not replace the last successful compilation.
+        let kept = s.compiled.as_ref().map_or(0, ShaderBuild::storage_bytes);
+        s.source = match &s.compiled {
+            Some(b) if b.source.as_ref() == source => b.source.clone(),
+            _ if other + kept + source.len() > MAX_SHADER_BYTES => return Err(Error::OutOfMemory),
+            _ => Arc::from(source),
+        };
+        self.shader_bytes = other + s.storage_bytes();
         Ok(())
     }
     pub fn compile_shader(&mut self, id: u32) -> Result<()> {
@@ -919,15 +963,22 @@ impl Context {
             ..glsl::Limits::default()
         };
         let s = self.shaders.get_mut(&id).ok_or(Error::InvalidValue)?;
+        // Release the previous compilation even when the new one fails.
+        self.shader_bytes -= s.storage_bytes() - s.source.len();
+        s.compiled = None;
         match glsl::compile(&s.source, s.kind == gl::VERTEX_SHADER, self.max_glsl_version, &limits) {
             Ok(c) => {
-                s.compiled = Some(c);
-                s.log.clear();
+                let bytes = c.storage_bytes();
+                if bytes > MAX_SHADER_BYTES - self.shader_bytes {
+                    s.log = "shader storage limit exceeded".into();
+                    return Ok(());
+                }
+                let cached = (!s.deleted).then_some(c);
+                s.compiled = Some(ShaderBuild { source: s.source.clone(), limits, bytes, cached });
+                self.shader_bytes += s.storage_bytes() - s.source.len();
+                s.log = String::new();
             }
-            Err(e) => {
-                s.compiled = None;
-                s.log = e;
-            }
+            Err(e) => s.log = e,
         }
         Ok(())
     }
@@ -950,16 +1001,24 @@ impl Context {
         if id == 0 {
             return Ok(());
         }
-        self.shaders
-            .get_mut(&id)
-            .ok_or(Error::InvalidValue)?
-            .deleted = true;
+        let s = self.shaders.get_mut(&id).ok_or(Error::InvalidValue)?;
+        s.deleted = true;
+        if let Some(b) = &mut s.compiled {
+            if b.cached.take().is_some() {
+                self.shader_bytes -= b.bytes;
+            }
+        }
         self.collect_shaders();
         Ok(())
     }
     fn collect_shaders(&mut self) {
-        self.shaders
-            .retain(|id, s| !s.deleted || self.programs.values().any(|p| p.attached.contains(id)));
+        self.shaders.retain(|id, s| {
+            let keep = !s.deleted || self.programs.values().any(|p| p.attached.contains(id));
+            if !keep {
+                self.shader_bytes -= s.storage_bytes();
+            }
+            keep
+        });
     }
     pub fn create_program(&mut self) -> u32 {
         if self.programs.len() >= 1024 {
@@ -1015,48 +1074,63 @@ impl Context {
     }
     /// Relinking also removes the old executable on failure.
     fn release_executable(&mut self, id: u32) -> Result<()> {
-        let Some(e) = self.programs.get(&id).and_then(|p| p.executable.as_ref()) else { return Ok(()) };
+        let p = self.programs.get(&id).ok_or(Error::InvalidValue)?;
+        let Some(e) = &p.executable else { return Ok(()) };
+        self.release(device::Resource::Program(id))?;
+        self.shader_bytes -= p.executable_bytes + p.memory.bytes();
         if let Some(text) = &e.emitted {
             self.emitted_bytes -= text.vertex.len() + text.fragment.len();
         }
-        self.release(device::Resource::Program(id))
+        let p = self.programs.get_mut(&id).unwrap();
+        p.executable = None;
+        p.executable_bytes = 0;
+        p.memory = Arc::default();
+        Ok(())
     }
     pub fn link_program(&mut self, id: u32) -> Result<()> {
         self.alive()?;
-        let p = self.programs.get(&id).ok_or(Error::InvalidValue)?.clone();
-        let result = self.link(&p);
         self.release_executable(id)?;
+        let result = self.link(id);
         let p = self.programs.get_mut(&id).unwrap();
         match result {
-            Ok(e) => {
+            Ok((e, bytes)) => {
                 if let Some(text) = &e.emitted {
                     self.emitted_bytes += text.vertex.len() + text.fragment.len();
                 }
                 p.memory = Arc::new(Memory::new(&e));
+                self.shader_bytes += bytes + p.memory.bytes();
+                p.executable_bytes = bytes;
                 p.executable = Some(Arc::new(e));
-                p.log.clear();
+                p.log = String::new();
             }
-            Err(e) => {
-                p.executable = None;
-                p.memory = Arc::default();
-                p.log = e;
-            }
+            Err(e) => p.log = e,
         }
         Ok(())
     }
-    fn link(&mut self, p: &Program) -> std::result::Result<Executable, String> {
+    fn link(&mut self, id: u32) -> std::result::Result<(Executable, usize), String> {
+        let p = &self.programs[&id];
+        // Rebuilds need headroom for both trees until translation is done.
+        let mut available = MAX_SHADER_BYTES - self.shader_bytes;
+        for id in &p.attached {
+            let b = self.shaders.get(id).and_then(|s| s.compiled.as_ref()).ok_or("attached shader did not compile")?;
+            if b.cached.is_none() {
+                available = available.checked_sub(b.bytes).ok_or("shader storage limit exceeded")?;
+            }
+        }
         let mut vertex = None;
         let mut fragment = None;
         for id in &p.attached {
-            let s = self
-                .shaders
-                .get(id)
-                .ok_or("attached shader no longer exists")?;
-            let c = s
-                .compiled
-                .clone()
-                .ok_or("attached shader did not compile")?;
-            if s.kind == gl::VERTEX_SHADER {
+            let s = self.shaders.get_mut(id).ok_or("attached shader no longer exists")?;
+            let b = s.compiled.as_mut().ok_or("attached shader did not compile")?;
+            let is_vertex = s.kind == gl::VERTEX_SHADER;
+            let c = match b.cached.take() {
+                Some(c) => {
+                    self.shader_bytes -= b.bytes;
+                    c
+                }
+                None => glsl::compile(&b.source, is_vertex, self.max_glsl_version, &b.limits)?,
+            };
+            if is_vertex {
                 if vertex.replace(c).is_some() {
                     return Err("one vertex shader is required".into());
                 }
@@ -1074,17 +1148,25 @@ impl Context {
         if e.feedback_mode == 0x8C8D && e.feedback.len() > 4 {
             return Err("too many separate transform feedback varyings".into());
         }
+        let mut text_bytes = 0;
         if self.translate_shaders {
             // A translation limit is a link error, before any driver work.
-            // Only a drawing device needs the generated text afterwards.
+            // Reserve the same space on both ends, even when only a drawing
+            // device needs the generated text afterwards.
             let emitted = glsl::emit::program(&e)?;
+            text_bytes = emitted.storage_bytes();
             if self.remote && self.wants_data() {
                 e.emitted = Some(Arc::new(emitted));
             }
             e.vertex.tree = None;
             e.fragment.tree = None;
         }
-        Ok(e)
+        let bytes = e.storage_bytes().saturating_add(text_bytes);
+        let memory = (e.vertex.program.init.len() + e.fragment.program.init.len()) * 4;
+        if bytes.saturating_add(memory) > MAX_SHADER_BYTES - self.shader_bytes {
+            return Err("linked program storage limit exceeded".into());
+        }
+        Ok((e, bytes))
     }
     pub fn program_link_status(&self, id: u32) -> Result<bool> {
         Ok(self

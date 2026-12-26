@@ -932,6 +932,20 @@ fn every_present_lets_the_device_drop_what_is_gone() {
 }
 
 #[test]
+fn compiled_stages_are_in_the_service_byte_budget() {
+    let budgets = Arc::new(Budgets::new(4, 8, 4096));
+    let (client, _service) = connect(&budgets);
+    let (mut context, line) = client.create(&attributes(1, 1, 1)).unwrap();
+    let Ok(Reply::Number(id)) = line.execute(&mut context, Command::CreateShader(gl::VERTEX_SHADER)) else { panic!() };
+    let source = "void main(){float a[2048]; gl_Position = vec4(a[0]);}";
+    line.execute(&mut context, Command::ShaderSource(id as u32, source.into())).unwrap();
+    assert!(context.picture().is_ok());
+    line.execute(&mut context, Command::CompileShader(id as u32)).unwrap();
+    assert_eq!(context.picture().err(), Some(crate::Error::ContextLost));
+    assert_eq!(line.lost(), Some(Lost::Memory));
+}
+
+#[test]
 fn renderbuffers_and_drawing_buffers_are_in_the_byte_budget() {
     let budgets = Arc::new(Budgets::new(4, 8, 1 << 20));
     let (client, _service) = connect(&budgets);

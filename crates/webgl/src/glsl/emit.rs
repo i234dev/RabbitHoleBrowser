@@ -259,7 +259,7 @@ fn root(e: &Expr) -> Option<VarId> {
     }
 }
 
-enum Node<'a> {
+pub(super) enum Node<'a> {
     S(&'a Stmt),
     E(&'a Expr),
 }
@@ -358,7 +358,7 @@ fn children<'a>(n: &Node<'a>, out: &mut Vec<(Node<'a>, bool)>) {
 }
 
 /// Visits a tree without recursion.
-fn walk<'a>(start: Node<'a>, mut visit: impl FnMut(&Node<'a>, u32)) {
+pub(super) fn walk<'a>(start: Node<'a>, mut visit: impl FnMut(&Node<'a>, u32)) {
     let mut stack = vec![(start, 0u32, 0u32)];
     let mut parts = Vec::new();
     while let Some((node, statements, expressions)) = stack.pop() {

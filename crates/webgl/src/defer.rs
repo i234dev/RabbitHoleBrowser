@@ -274,6 +274,14 @@ impl Context {
         let mut cost = std::mem::size_of::<Deferred>();
         for (&id, p) in &state.programs {
             cost += d.version_cost((0, id), Arc::as_ptr(&p.memory) as usize, p.memory.bytes());
+            if let Some(e) = &p.executable {
+                // A program may be deleted as soon as its draw is recorded.
+                // Include even the first version retained by this frame.
+                let at = Arc::as_ptr(e) as usize;
+                if d.versions.insert((3, id), at) != Some(at) {
+                    cost += p.executable_bytes;
+                }
+            }
         }
         for (&id, b) in &state.buffers {
             cost += d.version_cost((1, id), Arc::as_ptr(b) as usize, b.bytes.len());
@@ -355,7 +363,12 @@ impl Context {
             next_location: 0,
             shaders: BTreeMap::new(),
             programs: self.programs.get(&self.current_program).map(|p| {
-                let used = Program { executable: p.executable.clone(), memory: p.memory.clone(), ..Program::default() };
+                let used = Program {
+                    executable: p.executable.clone(),
+                    executable_bytes: p.executable_bytes,
+                    memory: p.memory.clone(),
+                    ..Program::default()
+                };
                 (self.current_program, used)
             }).into_iter().collect(),
             buffers,
@@ -382,6 +395,7 @@ impl Context {
             drawing_to_texture: false,
             remote: false,
             translate_shaders: false,
+            shader_bytes: 0,
             emitted_bytes: 0,
             device: Default::default(),
             lost: Default::default(),

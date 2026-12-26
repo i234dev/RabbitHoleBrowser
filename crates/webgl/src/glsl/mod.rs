@@ -13,6 +13,7 @@ pub(crate) mod front;
 pub(crate) mod ir;
 pub(crate) mod lex;
 pub(crate) mod opt;
+mod storage;
 pub(crate) mod types;
 
 use ast::{Storage, Var};
