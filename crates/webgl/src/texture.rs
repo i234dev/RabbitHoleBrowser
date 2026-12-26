@@ -1145,8 +1145,23 @@ impl Context {
                 level += 1;
                 let next = Level { w, h, d, fmt: cur.fmt, texels };
                 if let Err(error) = self.store_level(id, face, level, next.clone()) {
-                    // The levels already listed need storage in the device too.
                     if self.remote {
+                        // GL generates all six faces together. The context
+                        // records images one face at a time, including the
+                        // image that exhausted its budget. Clear any new
+                        // images outside the common chain before an upload
+                        // to another face can make them accessible.
+                        let t = &self.textures[&id];
+                        if target == gl::TEXTURE_CUBE_MAP && t.immutable_levels == 0 {
+                            let common = t.mipmap_range(&b).0;
+                            let end = last.min(base + b.w.max(b.h).max(1).ilog2());
+                            for f in 0..=face {
+                                let through = if f == face { level } else { end };
+                                for l in common + 1..=through {
+                                    self.device_level(device::Image { texture: id, face: f as u32, level: l }, None)?;
+                                }
+                            }
+                        }
                         self.device_mipmap(id, base, &b)?;
                     }
                     return Err(error);

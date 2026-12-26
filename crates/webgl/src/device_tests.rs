@@ -1179,6 +1179,35 @@ fn driver_levels_respect_all_faces_volume_depth_and_immutable_storage() {
 }
 
 #[test]
+fn a_partial_cube_mipmap_allocates_every_image_it_records() {
+    // Metadata only: 154 MiB of RGB and six 16 MiB faces leave 6 MiB.
+    // The first face's chain fits, the next face's first level does not.
+    let fake = Fake::default();
+    let mut c = Context::new_remote(4, 4, true, Box::new(fake.clone())).unwrap();
+    let filler = c.create_texture();
+    c.bind_texture(TEXTURE_2D, filler).unwrap();
+    c.tex_image_2d(TEXTURE_2D, 0, RGB, 4096, 2464, 0, RGB, UNSIGNED_BYTE, None).unwrap();
+    let cube = c.create_texture();
+    c.bind_texture(TEXTURE_CUBE_MAP, cube).unwrap();
+    for f in 0..6 {
+        c.tex_image_2d(TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, RGBA, 1024, 1024, 0, RGBA, UNSIGNED_BYTE, None).unwrap();
+    }
+    let before = fake.seen().uploads;
+    assert_eq!(c.generate_mipmap(TEXTURE_CUBE_MAP), Err(Error::OutOfMemory));
+    assert_eq!(c.device_levels(cube), Some((0, 0)));
+    assert_eq!(fake.seen().uploads - before, 10 + 1);
+    assert!(c.textures[&cube].level(0, 10).is_some());
+    assert!(c.textures[&cube].level(1, 1).is_some());
+    assert!(c.textures[&cube].level(1, 2).is_none());
+    c.delete_texture(filler).unwrap();
+    for f in 2..6 {
+        c.tex_image_2d(TEXTURE_CUBE_MAP_POSITIVE_X + f, 1, RGBA, 512, 512, 0, RGBA, UNSIGNED_BYTE, None).unwrap();
+    }
+    assert_eq!(c.device_levels(cube), Some((0, 1)));
+    assert!(!c.is_lost());
+}
+
+#[test]
 fn sampler_state_changes_without_a_program_or_unit_change() {
     let mut c = Context::new_remote(4, 4, true, Box::new(Fake::default())).unwrap();
     let state = |c: &Context| texture::Sampling::uniform(c.device_sampling(0, 0).as_ref());
