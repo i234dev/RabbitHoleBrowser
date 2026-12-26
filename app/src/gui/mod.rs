@@ -2037,6 +2037,9 @@ impl App {
             self.set_status(site_navigation::Notice::Full.hint());
             return;
         }
+        // (An answer still on its way is not wanted any more.)
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        { self.tabs[idx].early = None; }
         self.tabs[idx].send(ToContent::ShowReader { source, push_history, client });
     }
 
@@ -2053,7 +2056,9 @@ impl App {
         }
         if url.path == "text" {
             // Built from the page on its content thread.
-            if let Some(t) = self.tabs.get(idx) {
+            if let Some(t) = self.tabs.get_mut(idx) {
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                { t.early = None; }
                 t.send(ToContent::ShowText);
             }
             return;

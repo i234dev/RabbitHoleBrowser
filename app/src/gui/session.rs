@@ -1321,6 +1321,29 @@ mod process_tests {
             s.finish();
         }
 
+        /// The reader and text views are made from the page on show: the page
+        /// asked for before does not take their place when its answer comes.
+        #[test]
+        fn a_view_of_the_page_ends_the_load_of_the_next_one() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            for view in ["reader", "text"] {
+                let (port, seen, release) = serve_holding();
+                let mut s = begin(port);
+                let idx = s.app.active;
+                s.app.navigate_tab(idx, &format!("http://localhost:{port}/held"), true);
+                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 1));
+                if view == "reader" { s.app.open_reader(idx) } else { s.app.navigate_tab(idx, "about:text", true) }
+                let shown = |s: &Session| s.app.tab().unwrap().current_url.as_ref().is_some_and(|u| u.scheme == "about" && u.path == view);
+                assert!(s.pump_until(Duration::from_secs(20), |s| shown(s)), "{view}: not shown");
+                over(&mut s, view);
+                release.send(()).unwrap();
+                s.pump(Duration::from_millis(1500));
+                assert!(shown(&s) && !s.app.tab().unwrap().is_loading(), "{view}: {:?}", s.app.tab().unwrap().current_url);
+                assert_eq!(count(&seen, "GET localhost/held"), 1, "{view}");
+                s.finish();
+            }
+        }
+
         #[test]
         fn the_page_on_show_cannot_hold_up_the_next_one() {
             let _host = TestHost::new(ProcessModel::Site, 12);
