@@ -233,8 +233,9 @@ pub(crate) trait Device: std::fmt::Debug + Send + Sync {
     fn picture(&mut self, cx: &Context) -> DeviceResult<Vec<u8>>;
     /// Transform feedback wrote into a buffer: its bytes, for the context's copy.
     fn feedback(&mut self, cx: &Context, buffer: u32, range: std::ops::Range<usize>) -> DeviceResult<Vec<u8>>;
-    /// Samples that passed in the draws so far, for occlusion queries
-    /// (any non-zero count will do).
+    /// Occlusion query boundary. The first call sets a baseline. Each
+    /// subsequent call must advance the count iff any samples passed
+    /// since the previous call.
     fn samples_passed(&mut self) -> DeviceResult<u64>;
     /// Release storage now, including cached references to it. An object
     /// that never got storage has nothing to release.

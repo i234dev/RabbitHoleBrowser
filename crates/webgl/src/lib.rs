@@ -414,6 +414,9 @@ impl Context {
     pub(crate) fn has_ext(&self, name: &str) -> bool {
         self.extensions.contains(name)
     }
+    /// Compare before and after a draw interval to implement an occlusion
+    /// query. A remote device may return only the number of nonempty
+    /// intervals since the first query.
     pub fn samples_passed(&self) -> u64 {
         if self.remote {
             // A lost context has no count.

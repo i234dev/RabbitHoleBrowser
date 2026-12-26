@@ -75,7 +75,9 @@ pub(crate) struct GlesDevice {
     drawing: Option<Drawing>,
     raster: Option<Raster>,
     query: Option<glow::Query>,
-    samples: u64,
+    /// The first query starts an interval. Keep ordinary draws free of
+    /// occlusion queries on tile-based GPUs until a page asks for them.
+    samples: Option<u64>,
     in_flight: VecDeque<InFlight>,
     /// The driver's log of the last shader or program it refused.
     pub log: String,
@@ -187,7 +189,7 @@ impl GlesDevice {
                 drawing: None,
                 raster: None,
                 query: None,
-                samples: 0,
+                samples: None,
                 in_flight: VecDeque::new(),
                 log: String::new(),
             })
@@ -713,7 +715,7 @@ impl GlesDevice {
         };
         let capture = self.capture(cx, &e, call)?;
         let g = &self.gl;
-        if self.query.is_none() {
+        if self.samples.is_some() && self.query.is_none() {
             let q = g.create_query().map_err(|_| Lost::Memory)?;
             g.begin_query(glow::ANY_SAMPLES_PASSED, q);
             self.query = Some(q);
@@ -1134,7 +1136,8 @@ impl Device for GlesDevice {
 
     fn samples_passed(&mut self) -> DeviceResult<u64> {
         self.run(|d| unsafe {
-            let Some(q) = d.query.take() else { return Ok(d.samples) };
+            let previous = *d.samples.get_or_insert(0);
+            let Some(q) = d.query.take() else { return Ok(previous) };
             d.gl.end_query(glow::ANY_SAMPLES_PASSED);
             d.wait()?;
             let start = Instant::now();
@@ -1144,10 +1147,12 @@ impl Device for GlesDevice {
                 }
                 std::thread::yield_now();
             }
-            d.samples += (d.gl.get_query_parameter_u32(q, glow::QUERY_RESULT) != 0) as u64;
+            let passed = d.gl.get_query_parameter_u32(q, glow::QUERY_RESULT) != 0;
+            let total = previous.saturating_add(u64::from(passed));
+            d.samples = Some(total);
             d.gl.delete_query(q);
             d.check()?;
-            Ok(d.samples)
+            Ok(total)
         })
     }
 

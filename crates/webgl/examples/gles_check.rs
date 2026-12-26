@@ -303,7 +303,31 @@ fn mipmap_choice(cx: &mut Context) -> Result<(), String> {
     ok("draw", cx.draw_arrays(gl::TRIANGLES, 0, 6))
 }
 
-const SCENES: [(&str, bool, Scene); 17] = [
+/// Page queries compare successive readings. Earlier draws are outside
+/// the first interval, and an empty interval must never advance the count.
+fn occlusion(cx: &mut Context) -> Result<(), String> {
+    let p = flat(cx, &QUAD)?;
+    color(cx, p, [0.25, 0.5, 0.75, 1.0])?;
+    ok("before query", cx.draw_arrays(gl::TRIANGLES, 0, 6))?;
+    let before = cx.samples_passed();
+    cx.enable_scissor(true);
+    ok("empty", cx.scissor(0, 0, 0, 0))?;
+    ok("hidden", cx.draw_arrays(gl::TRIANGLES, 0, 6))?;
+    if cx.samples_passed() != before {
+        return Err("samples passed through an empty scissor".into());
+    }
+    cx.enable_scissor(false);
+    color(cx, p, [0.75, 0.5, 0.25, 1.0])?;
+    ok("visible", cx.draw_arrays(gl::TRIANGLES, 0, 6))?;
+    let after = cx.samples_passed();
+    if after <= before || cx.samples_passed() != after {
+        return Err("wrong occlusion query interval".into());
+    }
+    Ok(())
+}
+
+const SCENES: [(&str, bool, Scene); 18] = [
+    ("occlusion", true, occlusion),
     ("mipmap choice", true, mipmap_choice),
     ("texture bounds", true, texture_bounds),
     ("large angles", false, large_angles),
