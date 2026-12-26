@@ -16,7 +16,9 @@ use std::rc::Rc;
 pub(crate) fn box_edges(b: &LayoutBox) -> ([f32; 4], [f32; 4]) {
     let (r, c, bw) = (b.rect, b.content_rect, b.style.border_width);
     let m = b.margin;
-    let padding = [c.y - r.y - bw.top, r.x + r.w - (c.x + c.w) - bw.right, r.y + r.h - (c.y + c.h) - bw.bottom, c.x - r.x - bw.left];
+    // (Classic scrollbars sit between the border and the padding.)
+    let [st, sr, sb, sl] = b.scrollbar_space().0;
+    let padding = [c.y - r.y - bw.top - st, r.x + r.w - (c.x + c.w) - bw.right - sr, r.y + r.h - (c.y + c.h) - bw.bottom - sb, c.x - r.x - bw.left - sl];
     let (margin, padding) = ([m.top, m.right, m.bottom, m.left], padding.map(|v| v.max(0.0)));
     // A box of a vertical subtree is laid out in its logical space:
     // its edges map back to their physical sides (the inverse of the

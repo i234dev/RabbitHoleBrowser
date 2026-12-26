@@ -94,6 +94,10 @@ pub(crate) struct Layouter<'a> {
     /// before it lays out the first and the last in-flow child that is the
     /// first and the last formatted line host of a trimming ancestor.
     trim_for_child: (bool, bool),
+    /// Classic scrollbars take space (off by default).
+    classic_scrollbars: bool,
+    /// The box being laid out again with the bars its contents need.
+    fitting_scrollbars: Option<rabbithole_dom::NodeId>,
     /// The inherited trim of the box whose contents are about to be laid out.
     trim_active: (bool, bool),
     /// The trim that applies to the first and last formatted line of the
@@ -651,6 +655,8 @@ impl<'a> Layouter<'a> {
         Layouter {
             ctx,
             clamped_scroll: false,
+            classic_scrollbars: crate::scrollbars::classic_scrollbars(),
+            fitting_scrollbars: None,
             measurer: Measurer::new(ctx.fonts),
             forced_content_height: None,
             stretch_ignores_margins: (false, false),
@@ -807,6 +813,11 @@ impl<'a> Layouter<'a> {
     /// Lay out the document, taking unchanged boxes from `reuse`.
     pub(crate) fn layout_document_with(&mut self, reuse: Option<&crate::incremental::Reuse>) -> LayoutTree {
         let initial = self.layout_pass(reuse);
+        if self.classic_scrollbars {
+            if let Some(tree) = self.with_viewport_scrollbars(&initial) {
+                return tree;
+            }
+        }
         if !self.ctx.styles.any_position_area { return initial; }
         let remembered = crate::anchor::remembered_choices(self.ctx);
         // (Orders other than `normal` choose anew each time.)
@@ -853,6 +864,23 @@ impl<'a> Layouter<'a> {
             }
             areas = crate::anchor::placements(self.ctx,&tree,&choices);
         }
+    }
+
+    /// Lay the document out again beside the viewport's classic
+    /// scrollbars, if it has any: they narrow the initial containing block.
+    fn with_viewport_scrollbars(&mut self, first: &LayoutTree) -> Option<LayoutTree> {
+        let vp = (self.ctx.viewport_width, self.ctx.viewport_height);
+        let body = self.ctx.doc.body().and_then(|n| self.ctx.styles.get(n));
+        let base = first.root.gutter.as_ref().map_or(&first.root.style, |g| &g.base);
+        let (space, shown) = crate::scrollbars::viewport_bars(base, body.map(|s| &**s), (first.width, first.height), vp);
+        if space == (0.0, 0.0) {
+            return None;
+        }
+        let ctx = LayoutContext { viewport_width: vp.0 - space.0, viewport_height: vp.1 - space.1, ..*self.ctx };
+        let mut tree = Layouter::new(&ctx).layout_pass(None);
+        let style = tree.root.style.clone();
+        tree.root.gutter = Some(Box::new(crate::scrollbars::Gutter { base: style, left: 0.0, right: 0.0, top: 0.0, bottom: 0.0, vbar: shown.0, hbar: shown.1, viewport: space }));
+        Some(tree)
     }
 
     fn layout_pass(&mut self, reuse: Option<&crate::incremental::Reuse>) -> LayoutTree {
@@ -1713,6 +1741,16 @@ impl<'a> Layouter<'a> {
         }
         b.fixed = style.position == Position::Fixed;
         self.finish_scroll_container(b);
+        // An `overflow: auto` box learns which bars it needs from its
+        // contents: then it is laid out once more, with their space.
+        if self.classic_scrollbars && b.clips && b.node.is_some() && self.fitting_scrollbars != b.node && crate::scrollbars::fit_auto(b) {
+            let saved = std::mem::replace(&mut self.fitting_scrollbars, b.node);
+            self.forced_content_height = forced_h;
+            self.trim_for_child = trim_in;
+            let content_h = self.layout_block_measuring_content(b, cb, top, bfc, mode);
+            self.fitting_scrollbars = saved;
+            return content_h;
+        }
         // (Reused contents carry the first line's colors already.)
         if let Some(fl) = b.node.filter(|_| self.ctx.styles.any_first_line && !b.reused_layout).and_then(|n| self.ctx.styles.pseudo(n, rabbithole_css::PseudoElement::FirstLine)) {
             crate::first_letter::apply_first_line_color(b, fl);

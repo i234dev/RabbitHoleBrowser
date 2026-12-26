@@ -36,6 +36,7 @@ mod inline;
 mod intrinsic;
 mod table;
 mod scroll_anchor;
+mod scrollbars;
 mod spacing;
 mod text;
 mod linebreak;
@@ -65,6 +66,7 @@ pub use damage::{item_bounds as display_item_bounds, anim_key, AnimSpace, AnimTa
 pub use incremental::{layout_incremental, take_cache_stats, LayoutDamage};
 pub use anchor::AnchorKey;
 pub use scroll_anchor::ScrollAnchor;
+pub use scrollbars::{classic_scrollbars, set_classic_scrollbars};
 pub use item_index::{IndexStats, ItemIndex};
 pub use display_list::{AnimatedRun, DisplayItem, DisplayList, Group3d, LayerKind, LayerPlan, ScrollerSpan, StickyPatch, HitEntry, HitList, HitScope, HitScopeNode};
 pub use tree::{

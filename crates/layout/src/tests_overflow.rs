@@ -104,3 +104,50 @@ fn an_empty_inline_after_the_last_clamped_line_cuts_nothing() {
     let text = fx.painted();
     assert!(text.contains('\u{2026}') && !text.contains("three"), "{text}");
 }
+
+/// Runs `f` with classic scrollbars, restoring the setting.
+fn classic<R>(f: impl FnOnce() -> R) -> R {
+    crate::set_classic_scrollbars(Some(true));
+    let r = f();
+    crate::set_classic_scrollbars(None);
+    r
+}
+
+#[test]
+fn classic_scrollbars_take_space_only_when_the_setting_is_on() {
+    let fx = Fx::new("<div id=s style='width:200px;height:100px;overflow:scroll'><div id=c style='height:10px'></div></div>");
+    let tree = fx.layout();
+    assert_eq!(fx.block(&tree, "c").rect.w, 200.0);
+    assert_eq!(fx.block(&tree, "s").padding_rect().h, 100.0);
+    classic(|| {
+        let tree = fx.layout();
+        let s = fx.block(&tree, "s");
+        assert_eq!((s.rect.w, s.rect.h), (200.0, 100.0));
+        assert_eq!((s.padding_rect().w, s.padding_rect().h), (185.0, 85.0));
+        assert_eq!(fx.block(&tree, "c").rect.w, 185.0);
+    });
+}
+
+#[test]
+fn classic_scrollbars_of_auto_boxes_appear_with_overflow() {
+    let fx = Fx::new("<div id=a style='width:200px;height:100px;overflow:auto'><div id=c style='height:500px'></div></div>\
+        <div id=b style='width:200px;height:100px;overflow:auto'><div id=d style='height:50px'></div></div>\
+        <div id=g style='width:200px;overflow:auto;scrollbar-gutter:stable;scrollbar-width:thin'><div id=e style='height:5px'></div></div>\
+        <div id=n style='width:200px;height:100px;overflow:scroll;scrollbar-width:none'><div id=f style='height:5px'></div></div>");
+    classic(|| {
+        let tree = fx.layout();
+        assert_eq!(fx.block(&tree, "c").rect.w, 185.0);
+        assert_eq!(fx.block(&tree, "d").rect.w, 200.0);
+        assert_eq!(fx.block(&tree, "e").rect.w, 189.0);
+        assert_eq!(fx.block(&tree, "f").rect.w, 200.0);
+    });
+}
+
+#[test]
+fn the_viewport_scrollbar_narrows_the_initial_containing_block() {
+    let fx = Fx::new("<div id=c style='height:2000px'></div>");
+    classic(|| {
+        let tree = fx.layout();
+        assert_eq!(fx.block(&tree, "c").rect.w, 785.0);
+    });
+}

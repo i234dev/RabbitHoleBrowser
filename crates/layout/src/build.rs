@@ -854,6 +854,9 @@ impl<'a> Builder<'a> {
         if contained && (style.contain_paint || style.contain_layout) {
             b.bfc_root = true;
         }
+        if b.clips && crate::scrollbars::classic_scrollbars() {
+            crate::scrollbars::reserve_static(&mut b);
+        }
         if matches!(tag, "td" | "th") {
             if let Some(cs) = doc.attr(node, "colspan").and_then(|v| v.trim().parse::<u32>().ok()) {
                 b.colspan = cs.clamp(1, 1000);

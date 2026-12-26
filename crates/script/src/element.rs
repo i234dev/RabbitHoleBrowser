@@ -1627,10 +1627,11 @@ fn client_size(n: NodeRef) -> (f32, f32) {
     let r = node_rect(n);
     let (bw, bh) = if n.doc == 0 {
         with_env(|env| {
+            let bars = env.scrollbar_space(n.node);
             env.computed_style(n.node)
                 // A table's box is its wrapper: it has no border of its own.
                 .filter(|s| !matches!(s.display, rabbithole_style::Display::Table | rabbithole_style::Display::InlineTable))
-                .map(|s| (s.border_width.left + s.border_width.right, s.border_width.top + s.border_width.bottom))
+                .map(|s| (s.border_width.left + s.border_width.right + bars.0, s.border_width.top + s.border_width.bottom + bars.1))
                 .unwrap_or((0.0, 0.0))
         })
     } else {
@@ -1706,7 +1707,7 @@ fn is_plain_inline_box(n: NodeRef) -> bool {
 fn e_client_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "clientWidth")?;
     if is_viewport_client(n) {
-        return Ok(Value::Number(with_env(|env| env.viewport().0).round() as f64));
+        return Ok(Value::Number(with_env(|env| env.viewport().0 - env.scrollbar_space(Document::ROOT).0).round() as f64));
     }
     if is_plain_inline_box(n) {
         return Ok(Value::Number(0.0));
@@ -1717,7 +1718,7 @@ fn e_client_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
 fn e_client_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "clientHeight")?;
     if is_viewport_client(n) {
-        return Ok(Value::Number(with_env(|env| env.viewport().1).round() as f64));
+        return Ok(Value::Number(with_env(|env| env.viewport().1 - env.scrollbar_space(Document::ROOT).1).round() as f64));
     }
     if is_plain_inline_box(n) {
         return Ok(Value::Number(0.0));
