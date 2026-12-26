@@ -91,3 +91,42 @@ fn a_fast_script_is_not_held_by_a_slow_one() {
     });
     assert_eq!(order, ["/fast.js", "/fast.js", "/slow.js"]);
 }
+
+/// A frame is asked for early, but its document runs only once the scripts
+/// before its element have: what it tells this page would be lost.
+#[test]
+fn a_frame_runs_after_the_scripts_before_it() {
+    let html = r#"<iframe srcdoc="<script>parent.before = 1</script>"></iframe><script src=a.js></script>
+        <script>addEventListener('message', e => ran.push(e.data))</script>
+        <iframe srcdoc="<script>parent.after = 1; parent.postMessage('ready', '*')</script>"></iframe><script src=b.js></script>"#;
+    let loaded = loader().load_html(html, Url::parse_absolute("http://a.test/").unwrap(), VIEW);
+    let planned = loaded.scripts.clone();
+    assert_eq!(planned.len(), 3);
+    let engine = Engine::new_bundled_fonts_only();
+    let mut page = engine.build_page_unscripted(loaded, VIEW);
+    engine.start_page_load_scripts(&mut page);
+    let until = |page: &mut rabbithole_engine::Page, js: &str| {
+        let start = std::time::Instant::now();
+        while engine.eval_in_page(page, js) != "true" {
+            assert!(start.elapsed() < Duration::from_secs(10), "{js}: {}", engine.eval_in_page(page, "JSON.stringify([window.before, window.after, window.ran])"));
+            if !page.waits_for_script() {
+                engine.continue_page_load(page, SLICE);
+            }
+            engine.tick(page);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    until(&mut page, "window.before === 1");
+    for _ in 0..50 {
+        engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(engine.eval_in_page(&mut page, "typeof window.after"), "'undefined'");
+    assert!(page.next_script_due().is_none(), "the page is busy while it waits");
+    // The script after the frame is still to come.
+    engine.script_arrived(&mut page, here(&planned[0], "window.ran = ['a']"));
+    until(&mut page, "ran.join() === 'a,ready'");
+    assert!(page.waits_for_script());
+    engine.script_arrived(&mut page, here(&planned[2], "ran.push('b')"));
+    until(&mut page, "ran.join() === 'a,ready,b' && document.readyState === 'complete'");
+}

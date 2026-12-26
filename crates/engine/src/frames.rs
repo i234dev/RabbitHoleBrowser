@@ -1616,11 +1616,23 @@ impl Page {
         self.frames.children.iter().any(|c| c.pending.is_some() || c.remote_loading() || c.page.as_ref().map(|p| p.script.waiting_for_load || p.script.frame_load_pending || p.script.frame_initial_load_pending || p.frames_loading()).unwrap_or(false))
     }
 
+    /// Whether the document of `frame` has to wait. It is requested as soon as
+    /// the text of this one is there, but a parser creates the element only
+    /// after the blocking scripts before it have run: until then nobody
+    /// listens to what its scripts say. (A service worker's answer is still
+    /// gone after.)
+    fn holds_frame(&self, frame: &ChildFrame) -> bool {
+        !frame.popup && self.parser_not_at(frame.node)
+            && matches!(&frame.pending, Some(PendingFrameDocument::Fetching { response, .. }) if !matches!(response, FrameFetch::ServiceWorker { .. }))
+    }
+
     pub(crate) fn frames_next_due(&self) -> Option<f64> {
         let mut due: Option<f64> = None;
         let ms = |at: std::time::Instant| self.image_state.clock.map(|origin| at.saturating_duration_since(origin).as_secs_f64() * 1000.0).unwrap_or(0.0);
         for c in &self.frames.children {
             let d = match &c.pending {
+                // (The scripts it waits for wake the page.)
+                Some(_) if self.holds_frame(c) => None,
                 Some(PendingFrameDocument::Fetching { response: FrameFetch::ServiceWorker { navigation, .. }, next, .. }) => Some(navigation.next_due(ms(std::time::Instant::now())).max(ms(*next))),
                 Some(PendingFrameDocument::Fetching { next, look, .. }) => look.stale().then(|| ms(*next)),
                 Some(_) => Some(0.0),
@@ -2752,6 +2764,9 @@ impl Engine {
     }
 
     fn advance_frame_navigation(&self, page: &mut Page, i: usize, out: &mut ScriptOutcome) -> bool {
+        if page.holds_frame(&page.frames.children[i]) {
+            return false;
+        }
         let page_client = page.client();
         let frame = &mut page.frames.children[i];
         match frame.pending.as_mut() {
