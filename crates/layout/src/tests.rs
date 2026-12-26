@@ -5449,3 +5449,17 @@ fn inline_rects_are_those_of_a_walk_over_every_box() {
     }
     assert!(checked > 300 && several > 60, "inlines {checked}, on several lines {several}");
 }
+
+#[test]
+fn a_thick_overline_grows_upwards() {
+    let top_and_bottom = |thickness: &str| {
+        let fx = Fixture::new("<div>x</div>", &format!("body {{ margin: 0 }} div {{ margin-top: 100px; font: 20px monospace; text-decoration: overline; text-decoration-thickness: {thickness} }}"));
+        let list = fx.display_list();
+        list.items.iter().find_map(|i| match i {
+            DisplayItem::Line { y0, width, .. } => Some((y0 - width / 2.0, y0 + width / 2.0)),
+            _ => None,
+        }).expect("overline")
+    };
+    let (thin, thick) = (top_and_bottom("auto"), top_and_bottom("40px"));
+    assert!(thick.1 <= thin.1 + 1.0 && thick.0 < thin.0 - 30.0, "{thin:?} {thick:?}");
+}
