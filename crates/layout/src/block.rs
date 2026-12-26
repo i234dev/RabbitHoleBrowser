@@ -2056,7 +2056,12 @@ impl<'a> Layouter<'a> {
         let (trim_first, trim_last) = if self.trim_eff == (false, false) {
             (usize::MAX, usize::MAX)
         } else {
-            let in_flow = |c: &LayoutBox| c.flow == Flow::InFlow;
+            // (The anonymous boxes around the empty halves of an inline
+            // split by a block are not block-level content of their own:
+            // the block inside the inline holds the formatted line. Those
+            // around white space beside an ordinary block are.)
+            let split = b.children.iter().any(|c| c.never_reuse && matches!(c.kind, BoxKind::Block | BoxKind::Table));
+            let in_flow = |c: &LayoutBox| c.flow == Flow::InFlow && !(split && c.node.is_none() && c.formatting == Formatting::Inline && inline_content_is_empty(c));
             (b.children.iter().position(in_flow).unwrap_or(usize::MAX), b.children.iter().rposition(in_flow).unwrap_or(usize::MAX))
         };
         let trim_eff = self.trim_eff;
