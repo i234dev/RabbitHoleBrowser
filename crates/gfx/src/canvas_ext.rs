@@ -18,9 +18,10 @@ pub use crate::path::{ellipse_path, parse_svg_path, rounded_rect_path};
 /// Flattening tolerance in device pixels.
 const TOLERANCE: f32 = 0.2;
 
-/// Blurred outset box-shadow masks of this thread, by exact geometry.
+/// Blurred outset box-shadow masks of this thread, by exact geometry: each
+/// with the part of the canvas it was made for.
 struct ShadowMasks {
-    map: std::collections::HashMap<Vec<u32>, std::rc::Rc<Mask>>,
+    map: std::collections::HashMap<Vec<u32>, Vec<(Bounds, std::rc::Rc<Mask>)>>,
     bytes: usize,
 }
 
@@ -49,8 +50,12 @@ rabbithole_tls::thread_local! {
     static SHADOW_MASKS: std::cell::RefCell<ShadowMasks> = std::cell::RefCell::new(ShadowMasks { map: Default::default(), bytes: 0 });
 }
 
-fn shadow_mask_cached(key: Vec<u32>, make: impl FnOnce() -> Mask) -> std::rc::Rc<Mask> {
-    if let Some(m) = SHADOW_MASKS.with(|c| c.borrow().map.get(&key).cloned()) {
+/// The mask of the shadow `key` for the pixels in `clip`. A mask made for a
+/// larger part holds the same values there (every part is blurred with
+/// enough around it), so painting a piece of a box again reuses it.
+fn shadow_mask_cached(key: Vec<u32>, clip: Bounds, make: impl FnOnce() -> Mask) -> std::rc::Rc<Mask> {
+    let holds = |b: &Bounds| b.x0 <= clip.x0 && b.y0 <= clip.y0 && b.x1 >= clip.x1 && b.y1 >= clip.y1;
+    if let Some(m) = SHADOW_MASKS.with(|c| c.borrow().map.get(&key)?.iter().find(|(b, _)| holds(b)).map(|(_, m)| m.clone())) {
         return m;
     }
     let m = std::rc::Rc::new(make());
@@ -66,7 +71,7 @@ fn shadow_mask_cached(key: Vec<u32>, make: impl FnOnce() -> Mask) -> std::rc::Rc
             c.bytes = 0;
         }
         c.bytes += size;
-        c.map.insert(key, m.clone());
+        c.map.entry(key).or_default().push((clip, m.clone()));
     });
     m
 }
@@ -590,10 +595,11 @@ impl Canvas {
             if region.is_empty() {
                 return;
             }
-            // The blurred mask depends only on this geometry (exact bits):
-            // a box repainted in place reuses it instead of blurring again.
-            let mut key: Vec<u32> = Vec::with_capacity(29);
-            for v in [region.x, region.y, region.w, region.h, srect.x, srect.y, srect.w, srect.h, dr.x, dr.y, dr.w, dr.h] {
+            // The blurred mask depends only on this geometry (exact bits) and
+            // the part it covers: a box repainted in place reuses it instead
+            // of blurring again.
+            let mut key: Vec<u32> = Vec::with_capacity(25);
+            for v in [srect.x, srect.y, srect.w, srect.h, dr.x, dr.y, dr.w, dr.h] {
                 key.push(v.to_bits());
             }
             for (h, v) in sradii.iter().chain(radii.iter()) {
@@ -601,7 +607,7 @@ impl Canvas {
                 key.push(v.to_bits());
             }
             key.push(blur_r as u32);
-            let mask = shadow_mask_cached(key, || {
+            let mask = shadow_mask_cached(key, clipb, || {
                 let mut mask = shape_mask(&shadow_shape, region);
                 box_blur(&mut mask.data, mask.width as usize, mask.height as usize, blur_r, 3);
                 // Knock out the element's own border box.
@@ -2191,6 +2197,47 @@ fn shadow_rows_match_individual_coverage_and_knockout() {
                 assert_eq!(b, (179.0 * (1.0 - c) + 0.5) as u8, "knockout ({px},{py})");
                 assert_eq!(actual.get(px, py), a, "mask ({px},{py})");
             }
+        }
+    }
+}
+
+/// A piece of a box painted after the whole of it takes the blurred mask made
+/// for the whole, and shows what a mask of its own would show.
+#[test]
+fn a_clipped_shadow_reuses_the_mask_of_a_larger_part() {
+    type Shadow = (Rect, crate::Radii, (f32, f32), f32, f32);
+    fn draw(clip: Option<Rect>, s: &Shadow) -> Vec<u32> {
+        let mut c = Canvas::new(160, 120);
+        c.clear(Color::WHITE);
+        if let Some(clip) = clip { c.push_clip(clip); }
+        c.draw_box_shadow(s.0, s.1, s.2, s.3, s.4, Color::rgba(20, 60, 200, 180), false);
+        if clip.is_some() { c.pop_clip(); }
+        c.data
+    }
+    let masks = || SHADOW_MASKS.with(|c| c.borrow().map.values().map(|v| v.len()).sum::<usize>());
+    let forget = || SHADOW_MASKS.with(|c| { let mut c = c.borrow_mut(); c.map.clear(); c.bytes = 0; });
+    let shadows: [Shadow; 5] = [
+        (Rect::new(20.0, -50.0, 110.0, 6110.0), [(0.0, 0.0); 4], (0.0, 2.0), 4.0, 0.0),
+        (Rect::new(20.0, 30.0, 110.0, 50.0), [(9.0, 14.0); 4], (3.0, 5.0), 21.0, 4.0),
+        (Rect::new(20.25, 30.5, 90.5, 50.75), [(6.0, 6.0); 4], (-4.5, 2.25), 9.5, -3.0),
+        (Rect::new(-300.0, 10.0, 900.0, 40.0), [(20.0, 20.0); 4], (0.0, 25.0), 50.0, 0.0),
+        (Rect::new(60.0, 40.0, 3.0, 2.0), [(1.0, 1.0); 4], (0.0, 0.0), 60.0, 1.0),
+    ];
+    let clips = [Rect::new(15.0, 20.0, 80.0, 99.0), Rect::new(40.5, 0.0, 60.25, 57.5), Rect::new(0.0, 70.0, 160.0, 3.0), Rect::new(125.0, 25.0, 30.0, 60.0)];
+    for s in &shadows {
+        for clip in clips {
+            forget();
+            let own = draw(Some(clip), s);
+            forget();
+            draw(None, s);
+            assert_eq!(masks(), 1);
+            assert_eq!(draw(Some(clip), s), own, "{s:?} in {clip:?}");
+            assert_eq!(masks(), 1, "{s:?} in {clip:?} was blurred again");
+            // A piece does not stand for a larger one.
+            forget();
+            draw(Some(clip), s);
+            draw(None, s);
+            assert_eq!(masks(), 2);
         }
     }
 }
