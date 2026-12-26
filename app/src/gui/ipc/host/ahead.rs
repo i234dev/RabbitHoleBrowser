@@ -11,11 +11,41 @@ use super::*;
 /// The tab id of the entries that hold a process for a navigation.
 pub(super) const NO_TAB: u64 = u64::MAX;
 
+/// How many there may be at once that no tab has joined. One that is not
+/// wanted any more counts until it has ended, so that no page can have the
+/// browser start them faster than they go.
+const MOST: usize = 2;
+
 pub(crate) struct Ahead {
     host: Arc<Host>,
     process: Arc<Process>,
     id: u64,
+    place: Option<Place>,
 }
+
+/// One of the [`MOST`].
+struct Place(Arc<AtomicUsize>);
+
+impl Place {
+    fn take(of: &Arc<AtomicUsize>) -> Option<Place> {
+        of.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MOST).then_some(n + 1)).ok()?;
+        Some(Place(of.clone()))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+}
+
+/// Is `url` worth a process before its answer? Most plain `http` addresses
+/// answer with their `https` one, another site.
+pub(crate) fn worth(url: &Url) -> bool {
+    rabbithole_engine::net::cookies::is_secure_url(url)
+}
+
+/// How many there are now, those on their way out included.
+#[cfg(test)]
+pub(crate) fn alive() -> usize { host().ahead.load(Ordering::SeqCst) }
 
 /// Start a process for the site `key`, or hold the one there is. None: there
 /// is no room to spare, or tabs do not share processes by site.
@@ -29,6 +59,7 @@ pub(crate) fn start(key: String, mut config: ContentConfig) -> Option<Ahead> {
     let mut procs = lock(&host.procs);
     procs.retain(|p| !p.closing.load(Ordering::SeqCst));
     let slots: Vec<_> = procs.iter().map(|p| p.slot()).collect();
+    let mut place = None;
     let process = match admission::choose(&slots, Some(&key), None, host.limit, NO_TAB, id) {
         Choice::Reuse(i) => {
             let process = procs[i].clone();
@@ -38,6 +69,7 @@ pub(crate) fn start(key: String, mut config: ContentConfig) -> Option<Ahead> {
         // (Not the last place: another tab may need it before this one does,
         // and would have background tabs put away for it.)
         Choice::New if admission::choose(&slots, Some(&key), None, host.limit.saturating_sub(1), NO_TAB, id) == Choice::New => {
+            place = Some(Place::take(&host.ahead)?);
             let process = spawn_process(&config, Some(key), true, NO_TAB, id, entry).ok()?;
             host.started(&process);
             procs.push(process.clone());
@@ -46,14 +78,23 @@ pub(crate) fn start(key: String, mut config: ContentConfig) -> Option<Ahead> {
         _ => return None,
     };
     drop(procs);
-    Some(Ahead { host, process, id })
+    Some(Ahead { host, process, id, place })
 }
 
 impl Drop for Ahead {
     fn drop(&mut self) {
         if !self.host.finish_tab(&self.process, NO_TAB, self.id) { return; }
-        // (It may take its time to end.)
-        let process = self.process.clone();
-        if !spawn_stream_thread("rabbithole-ahead-end".into(), move || end(&process)) { close_now(&self.process); }
+        // (It may take its time to end, and has its place until then.)
+        let (process, place) = (self.process.clone(), self.place.take());
+        let wait = move || {
+            end(&process);
+            #[cfg(not(target_os = "android"))]
+            {
+                let deadline = Instant::now() + EXIT_GRACE + Duration::from_secs(1);
+                while !process.exited.load(Ordering::SeqCst) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+            }
+            drop(place);
+        };
+        if !spawn_stream_thread("rabbithole-ahead-end".into(), wait) { close_now(&self.process); }
     }
 }

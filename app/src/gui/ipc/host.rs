@@ -741,7 +741,7 @@ impl Process {
         Slot {
             site: self.key.as_deref(),
             partition: self.partition,
-            sole: if tabs.len() == 1 { tabs.keys().next().copied() } else { None },
+            sole: { let mut own = tabs.keys().filter(|(tab, _)| *tab != ahead::NO_TAB); own.next().copied().filter(|_| own.next().is_none()) },
             retiring: self.retiring.load(Ordering::SeqCst),
         }
     }
@@ -759,6 +759,9 @@ impl Process {
 pub(crate) struct Host {
     model: ProcessModel,
     limit: usize,
+    /// Processes started ahead of an answer that no tab has joined, those that
+    /// are on their way out included.
+    ahead: Arc<AtomicUsize>,
     procs: Mutex<Vec<Arc<Process>>>,
     /// Includes renderers removed from `procs` when their last tab closed.
     #[cfg(windows)]
@@ -919,6 +922,7 @@ impl Host {
         Host {
             model,
             limit,
+            ahead: Arc::default(),
             procs: Mutex::new(Vec::new()),
             #[cfg(windows)]
             pending: Mutex::new(Vec::new()),

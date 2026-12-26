@@ -1697,6 +1697,30 @@ mod process_tests {
             }
         }
 
+        /// A page that goes elsewhere all the time, unasked, starts nothing;
+        /// nor do requests that replace each other start more than a few.
+        #[test]
+        fn processes_ahead_of_an_answer_are_few() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let started = || crate::gui::ipc::host::overlay_processes().iter().filter(|p| p.tabs == 0).count();
+            let (port, seen, _release) = serve_holding();
+            let mut s = begin(port);
+            s.command(&format!("eval location.href = 'http://localhost:{port}/held'")).unwrap();
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 1));
+            assert_eq!(started(), 0, "for a page nobody touched");
+            let idx = s.app.active;
+            let mut most = 0;
+            for n in 0..12 {
+                s.app.navigate_tab(idx, &format!("http://127.0.0.{}:{port}/held", n + 2), true);
+                assert!(started() <= 1, "{} wait for one tab", started());
+                most = most.max(crate::gui::ipc::host::ahead::alive());
+            }
+            assert!((1..=2).contains(&most), "{most} at once");
+            s.app.stop_loading();
+            assert!(s.pump_until(Duration::from_secs(20), |_| crate::gui::ipc::host::ahead::alive() == 0), "{} are left", crate::gui::ipc::host::ahead::alive());
+            s.finish();
+        }
+
         #[test]
         fn a_tab_opened_for_a_download_closes() {
             let _host = TestHost::new(ProcessModel::Site, 12);
