@@ -2343,6 +2343,8 @@ fn apply_declarations(
             "all" => {
                 if let Some(keyword) = wide_keyword(value) {
                     style.color_scheme_dark = keyword != Wide::Initial && parent.color_scheme_dark;
+                    size_keyword = apply_font_size(value, &mut style, parent, &parent_ctx);
+                    size_declared = size_keyword.is_some();
                 }
             }
             _ => {}
@@ -2352,7 +2354,7 @@ fn apply_declarations(
     // applied ahead of the other declarations (applied again in order).
     let mut font_probe = style.clone();
     for (matched, value) in &resolved {
-        let name = matched.decl.name.as_str();
+        let name = match matched.decl.name.as_str() { "all" => "font", name => name };
         if matches!(name, "font" | "font-family" | "font-weight" | "font-style" | "font-stretch" | "font-width") {
             let ctx = ApplyCtx { len: parent_ctx, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
             apply_property(name, value, &mut font_probe, parent, &ctx);
@@ -2410,6 +2412,7 @@ fn apply_declarations(
     // backgrounds, shadows...) is the element's final color, whatever the
     // declaration order. (In `color` itself it is the parent's.)
     let scheme_dark = style.color_scheme_dark;
+    let settled_size = (style.font_size, style.font_size_keyword);
     let previous_scheme = crate::values::set_scheme_dark(scheme_dark);
     crate::values::set_current_color(Some(parent.color));
     crate::color_model::set_current(parent.color_components.as_ref().map(|c| c.0));
@@ -2429,6 +2432,10 @@ fn apply_declarations(
         if matches!(name, "color" | "writing-mode" | "-webkit-writing-mode" | "direction") {
             let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
             apply_property(name, value, &mut style, parent, &ctx);
+        } else if name == "all" {
+            let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+            apply_property("color", value, &mut style, parent, &ctx);
+            apply_property("writing-mode", value, &mut style, parent, &ctx);
         }
     }
     crate::values::set_current_color(Some(style.color));
@@ -2487,11 +2494,13 @@ fn apply_declarations(
             track_current_color(&mut style, parent, "background-image", &image_current_color(value));
         }
         if name == "all" {
+            // (What was settled before this pass, in cascade order.)
             style.color_scheme_dark = scheme_dark;
+            (style.font_size, style.font_size_keyword) = settled_size;
             for (other, value) in &resolved[i + 1..] {
-                if other.decl.name == "color" {
+                if matches!(other.decl.name.as_str(), "color" | "writing-mode" | "-webkit-writing-mode") {
                     let ctx = ApplyCtx { len, pseudo, base: other.base, document_base: opts.document_base, resolve: opts.resolve_url };
-                    apply_property("color", value, &mut style, parent, &ctx);
+                    apply_property(&other.decl.name, value, &mut style, parent, &ctx);
                 }
             }
         }
@@ -6337,6 +6346,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             // keep font-size from pass 1 semantics simple: take from `from`
             fresh.font_size = from.font_size;
             (fresh.zoom, fresh.effective_zoom) = own_zoom;
+            // `all` is every property but these two (CSS Cascade 4 §3.2).
+            (fresh.direction, fresh.unicode_bidi) = (style.direction, style.unicode_bidi);
             fresh.display = fresh.computed_display();
             fresh.computed_display = None;
             fresh.display_before_blockification = fresh.display;

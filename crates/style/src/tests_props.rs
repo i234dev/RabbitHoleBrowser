@@ -1377,6 +1377,26 @@ fn registered_properties_follow_layer_precedence() {
 }
 
 #[test]
+fn declarations_after_all_hold_and_those_before_it_do_not() {
+    let html = "<body><h1 dir=rtl>x</h1><code>x</code>";
+    let of = |css: &str, tag: &str| {
+        let (doc, t) = styled(html, css);
+        style_of(&doc, &t, tag).clone()
+    };
+    let h1 = of("h1 { all: unset; font-size: 30px; width: 2em; writing-mode: vertical-rl }", "h1");
+    assert_eq!((h1.font_size, h1.width), (30.0, Length::Px(60.0)));
+    assert_eq!(h1.writing_mode, of("h1 { writing-mode: vertical-rl }", "h1").writing_mode);
+    assert_eq!(h1.direction, crate::Direction::Rtl);
+    let h1 = of("body { font-size: 20px } h1 { font-size: 30px; writing-mode: vertical-rl; all: unset; width: 2em }", "h1");
+    assert_eq!((h1.font_size, h1.width), (20.0, Length::Px(40.0)));
+    assert!(!h1.writing_mode.is_vertical());
+    assert_eq!(of("body { font-size: 20px } h1 { all: initial }", "h1").font_size, 16.0);
+    // A monospace family that `all` took away does not scale the size.
+    assert_eq!(of("code { all: unset }", "code").font_size, 16.0);
+    assert_eq!(of("code { all: unset; font-family: monospace }", "code").font_size, 13.0);
+}
+
+#[test]
 fn revert_and_revert_layer_roll_back_the_cascade() {
     let green = rabbithole_gfx::Color::rgb(0, 128, 0);
     let bg = |css: &str, html: &str| {
