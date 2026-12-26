@@ -1793,6 +1793,7 @@ impl Encode for FromContent {
             FromContent::OpenTab(request) => { w.tag(14); request.encode(w); }
             FromContent::Redirected { url, referrer_policy } => { w.tag(41); url.encode(w); referrer_policy.encode(w); }
             FromContent::NoDocument => w.tag(42),
+            FromContent::LoadSeen(n) => { w.tag(47); n.encode(w); }
             FromContent::OpenContext(id) => { w.tag(15); id.encode(w); }
             FromContent::FocusContext(id) => { w.tag(16); id.encode(w); }
             FromContent::CloseContext(id) => { w.tag(17); id.encode(w); }
@@ -1900,6 +1901,7 @@ impl FromContent {
             40 => FromContent::ReloadEntry(Url::decode(r)?),
             41 => FromContent::Redirected { url: Url::decode(r)?, referrer_policy: ReferrerPolicy::decode(r)? },
             42 => FromContent::NoDocument,
+            47 => FromContent::LoadSeen(u32::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1991,6 +1993,7 @@ mod tests {
             F::FindResult { .. } => 26, F::Download(_) => 27, F::Network(_) => 28, F::DomTree(_) => 29,
             F::ElementsHtml(_) => 30, F::NodeDetails(_) => 31, F::Consent(_) => 32, F::Crashed(_) => 33,
             F::ShortcutLinks(_) => 34, F::ReloadEntry(_) => 40, F::Redirected { .. } => 41, F::NoDocument => 42,
+            F::LoadSeen(_) => LOAD_SEEN,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
@@ -2000,6 +2003,8 @@ mod tests {
         }
     }
     const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 43 } else { 41 };
+    /// (Its tag; those before it from `FROM_COUNT` on are not taken yet.)
+    const LOAD_SEEN: usize = 47;
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message() -> rabbithole_engine::RemoteMessage {
@@ -2197,7 +2202,7 @@ mod tests {
             F::LayerProps { seq: 9, props: vec![(1, LayerProps { transform: [1.0, 0.5, -0.5, 1.0, 3.0, 4.0], opacity: 0.25 }), (3, LayerProps::IDENTITY)] },
             F::ReloadEntry(url("https://a.test/entry")),
             F::Redirected { url: url("https://other.test/back?code=1#top"), referrer_policy: ReferrerPolicy::Origin },
-            F::NoDocument,
+            F::NoDocument, F::LoadSeen(3),
         ]
     }
 
@@ -2413,7 +2418,7 @@ mod tests {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
         assert_eq!(to, (0..TO_COUNT).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
-        assert_eq!(from, (0..FROM_COUNT).collect::<Vec<_>>());
+        assert_eq!(from, (0..FROM_COUNT).chain([LOAD_SEEN]).collect::<Vec<_>>());
     }
 
     #[test]

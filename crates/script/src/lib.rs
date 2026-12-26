@@ -660,6 +660,7 @@ impl ScriptHost {
         rabbithole_js::set_waited_clock(rabbithole_webgl::waited);
         rabbithole_js::set_helped_clock(rabbithole_webgl::vertex_time);
         rabbithole_webgl::set_cpu_clock(rabbithole_js::realm::thread_cpu_time);
+        rabbithole_webgl::set_worker_start(rabbithole_js::realm::yield_to_others);
         rabbithole_webgl::set_stop_check(rabbithole_js::StopSignal::due_here);
         let is_worker = worker.is_some();
         let (service_context, service_registry) = service_worker::new_context(env, worker.as_ref().map(|w| w.1));
@@ -721,6 +722,7 @@ impl ScriptHost {
             parsed_selectors: HashMap::default(),
             url_links,
             document_lists,
+            name_lists: realm.new_private_symbol(rabbithole_js::JsStr::new("Document.byName")),
             fetch_slots: fetch::FETCH_SLOTS.iter().map(|name| agent::shared_private_symbol(realm, &format!("fetch.slot.{name}"))).collect(),
             pair_iterator_owner: realm.new_private_symbol(rabbithole_js::JsStr::new("iterator.owner")),
             form_data_files: realm.new_private_symbol(rabbithole_js::JsStr::new("FormData.files")),

@@ -153,6 +153,11 @@ const IDLE_LIMIT: Duration = Duration::from_secs(60);
 /// animations never end is never idle: pass `timers` false to wait for the
 /// rest only, between two of their steps.
 fn frames_until(h: &ContentHandle, rx: &Received, tab: u64, timers: bool) -> Vec<Frame> {
+    frames_until_only(h, rx, tab, timers, "")
+}
+
+/// [`frames_until`], or until `fine` is all that is left to be done.
+fn frames_until_only(h: &ContentHandle, rx: &Received, tab: u64, timers: bool, fine: &str) -> Vec<Frame> {
     let (reply, idle) = std::sync::mpsc::channel();
     h.send(ToContent::TestIdle { reply, timers });
     let deadline = Instant::now() + IDLE_LIMIT;
@@ -163,7 +168,7 @@ fn frames_until(h: &ContentHandle, rx: &Received, tab: u64, timers: bool) -> Vec
             Ok(Ok(())) => true,
             Ok(Err(what)) => {
                 left = what;
-                false
+                what == fine
             }
             Err(RecvTimeoutError::Timeout) => false,
             Err(RecvTimeoutError::Disconnected) => panic!("tab {tab}: the content thread ended while a test waited for it ({left})"),

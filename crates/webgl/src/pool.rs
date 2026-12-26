@@ -74,6 +74,14 @@ pub fn set_cpu_clock(clock: fn() -> Option<Duration>) {
     let _ = CPU_CLOCK.set(clock);
 }
 
+static WORKER_START: OnceLock<fn()> = OnceLock::new();
+
+/// Set what a worker does before its first job (its priority, which this crate
+/// knows nothing of). The first one set stays.
+pub fn set_worker_start(start: fn()) {
+    let _ = WORKER_START.set(start);
+}
+
 fn cpu_time() -> Duration {
     CPU_CLOCK.get().and_then(|clock| clock()).unwrap_or_default()
 }
@@ -91,6 +99,7 @@ pub(crate) fn worker_count() -> usize {
 }
 
 fn worker() {
+    if let Some(start) = WORKER_START.get() { start(); }
     let pool = pool();
     loop {
         let scope = {

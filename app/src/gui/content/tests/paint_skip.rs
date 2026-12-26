@@ -193,10 +193,14 @@ fn a_fixed_bar_that_changes_while_scrolled_is_sent() {
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);
     let change = "document.getElementById('bar').textContent='changed bar text';document.getElementById('bar').style.background='#a33'";
-    load(&h, &page(&format!("setTimeout(function(){{{change}}},1500)")));
+    // (The change starts when the test says so, once the page has scrolled.)
+    load(&h, &page(&format!("function go(){{setTimeout(function(){{{change};window.at=scrollY}},0)}}")));
     let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
     h.send(ToContent::Scroll { x: 0.0, y: 900.0 });
-    let last = settle(&h, &rx, tab).unwrap_or(first);
+    let mut last = settle(&h, &rx, tab).unwrap_or(first);
+    eval(&h, &rx, tab, "go()");
+    if let Some(f) = settle(&h, &rx, tab) { last = f; }
+    assert_eq!(eval(&h, &rx, tab, "window.at").trim_matches(|c| c == '\'' || c == '"'), "900", "the change did not come once the page had scrolled");
     let (sink2, rx2) = self::sink();
     let r = spawn(tab + 1000, &sink2);
     load(&r, &page(change));
@@ -221,8 +225,17 @@ fn shown_scrolled(f: &Frame, y: f32) -> Vec<u32> {
     dst.data
 }
 
-/// Scroll `html` to 1800 (the canvas no longer reaches the rows a fixed box has in the display list), let its
-/// timer change the page, then scroll on to 1900: what is shown at both places.
+/// Runs the `go()` of the page (its change, from a timer) and waits for it: the change has been made, with the
+/// page scrolled to `at`.
+fn change_at(h: &ContentHandle, rx: &Received, tab: u64, at: &str, last: &mut Frame) {
+    eval(h, rx, tab, "go()");
+    if let Some(f) = settle(h, rx, tab) { *last = f; }
+    let got = eval(h, rx, tab, "window.at");
+    assert_eq!(got.trim_matches(|c| c == '\'' || c == '"'), at, "the change did not come with the page scrolled to {at}");
+}
+
+/// Scroll `html` to 1800 (the canvas no longer reaches the rows a fixed box has in the display list), change
+/// the page, then scroll on to 1900: what is shown at both places.
 fn changed_while_scrolled(tab: u64, html: &str) -> [Vec<u32>; 2] {
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);
@@ -231,6 +244,7 @@ fn changed_while_scrolled(tab: u64, html: &str) -> [Vec<u32>; 2] {
     [1800.0, 1900.0].map(|y| {
         h.send(ToContent::Scroll { x: 0.0, y });
         if let Some(f) = settle(&h, &rx, tab) { last = f; }
+        if y == 1800.0 { change_at(&h, &rx, tab, "1800", &mut last); }
         shown_scrolled(&last, y)
     })
 }
@@ -272,17 +286,19 @@ fn a_bar_that_changes_while_scrolled_is_shown_in_every_mode() {
     let mut bad = Vec::new();
     for (name, bar, change) in BARS {
         // (A frame's document is there once the page has loaded.)
-        let at = |ms: u32| html(bar, &format!("addEventListener('load',function(){{setTimeout(function(){{{change}}},{ms})}})"));
+        // (A timer, started once the page is where the test wants it.)
+        let page = html(bar, &format!("function go(){{setTimeout(function(){{{change};window.at=scrollY}},0)}}"));
         for (mode, tiles, layers, wire, limit) in modes {
             set(tiles, layers, wire, limit);
-            let got = changed_while_scrolled(unique_tab(), &at(300));
+            let got = changed_while_scrolled(unique_tab(), &page);
             // The reference: the same change before the page is scrolled.
             let want = {
                 let (tab, (sink, rx)) = (unique_tab(), sink());
                 let h = spawn(tab, &sink);
-                load(&h, &at(0));
+                load(&h, &page);
                 let Some((_, FromContent::Frame(mut last))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("reference frame") };
                 if let Some(f) = settle(&h, &rx, tab) { last = f; }
+                change_at(&h, &rx, tab, "0", &mut last);
                 [1800.0, 1900.0].map(|y| {
                     h.send(ToContent::Scroll { x: 0.0, y });
                     if let Some(f) = settle(&h, &rx, tab) { last = f; }

@@ -529,6 +529,8 @@ struct Worker {
     tick_deferred: bool,
     /// Load phase after the commit (None: finished).
     load_phase: Option<&'static str>,
+    /// Messages read that start or end a load (see `ContentHandle`).
+    loads: u32,
     view: ViewSize,
     active: bool,
     /// Offscreen embedded document (see `ToContent::Throttle`).
@@ -725,6 +727,7 @@ impl Worker {
             running_scripts: None,
             tick_deferred: false,
             load_phase: None,
+            loads: 0,
             view,
             active: false,
             throttled: false,
@@ -1429,6 +1432,10 @@ impl Worker {
     // ------------------------------------------------------------ messages
 
     fn handle(&mut self, msg: ToContent) {
+        if msg.is_load() {
+            self.loads = self.loads.wrapping_add(1);
+            self.send(FromContent::LoadSeen(self.loads));
+        }
         // Whatever the UI asked, it gets a fresh frame for the next paint.
         self.last_sent = None;
         // (A pointer that moves without changing the page leaves its animated layers to the compositor.)

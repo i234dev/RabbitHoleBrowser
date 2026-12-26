@@ -437,9 +437,10 @@ impl LocalSelection {
     }
 }
 
-/// Questions for `document.cookie` answered in this process.
+/// Questions for `document.cookie` answered in this process: who asked, each
+/// time (tests run side by side and each counts its own documents).
 #[cfg(test)]
-static COOKIE_READS: AtomicUsize = AtomicUsize::new(0);
+static COOKIE_READS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The renderer's right to use an answer to `document.cookie` again. The
 /// jar's change ends it: the message goes into the same queue as the
@@ -2737,7 +2738,7 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
                 return RpcReply::Cookies { text: String::new(), lasts: Some(0) };
             }
             #[cfg(test)]
-            COOKIE_READS.fetch_add(1, Ordering::SeqCst);
+            lock(&COOKIE_READS).push(url.to_string());
             // Held from before the read: a change after it is told.
             if let Some(lease) = &process.cookie_lease {
                 lease.held.store(true, Ordering::SeqCst);
@@ -3454,7 +3455,8 @@ pub(crate) mod tests {
             }
             let closed = Instant::now();
             drop(h1);
-            assert!(eval(&h2, &rx2, "{ const t = Date.now(); let n = 0; while (Date.now() - t < 7000) n++; 'went on ' + (n > 0) }").contains("went on true"), "{endless}");
+            let went_on = eval(&h2, &rx2, "{ const t = Date.now(); let n = 0; while (Date.now() - t < 7000) n++; 'went on ' + (n > 0) }");
+            assert!(went_on.contains("went on true"), "{endless}: {went_on}");
             while page_threads(pid) != 1 {
                 assert!(closed.elapsed() < Duration::from_secs(20), "the thread of the closed tab goes on: {endless}");
                 std::thread::sleep(Duration::from_millis(20));
@@ -3462,7 +3464,8 @@ pub(crate) mod tests {
             assert!(eval(&h2, &rx2, "'left ' + localStorage.getItem('left')").contains("left yes"), "{endless}");
             // Nothing the tabs share is left locked or missing.
             assert!(eval(&h2, &rx2, "localStorage.setItem('k', 'mine'); 'k ' + localStorage.getItem('k')").contains("k mine"), "{endless}");
-            assert!(eval(&h2, &rx2, &draws("3")).contains("red 255"), "{endless}");
+            let drawn = eval(&h2, &rx2, &draws("3"));
+            assert!(drawn.contains("red 255"), "{endless}: {drawn}");
             assert!(!gone(pid, 1), "the process survives");
         }
     }
@@ -4747,12 +4750,13 @@ pub(crate) mod tests {
         navigate(&handle, &home);
         eval_until(&handle, &rx, "document.readyState", "complete");
         eval(&handle, &rx, "document.cookie='a=0; path=/'; window.has = (c) => document.cookie.split('; ').includes(c); 1");
-        let before = COOKIE_READS.load(Ordering::SeqCst);
+        // (The other tests of this process read cookies too: only this server's documents count.)
+        let reads = || lock(&COOKIE_READS).iter().filter(|url| url.starts_with(&home)).count();
+        let before = reads();
         let same = eval(&handle, &rx, "(() => { const s = new Set(); let i = 0; for (; i < 2000; i++) s.add(document.cookie); return [...s].join('|') + ' of ' + i })()");
         assert!(same.contains("a=0 of 2000"), "{same}");
-        // (Other tests of this process may read as well: a few times.)
-        let asked = COOKIE_READS.load(Ordering::SeqCst) - before;
-        assert!(asked < 50, "2000 reads asked the browser {asked} times");
+        let asked = reads() - before;
+        assert!((1..50).contains(&asked), "2000 reads asked the browser {asked} times");
 
         let own = eval(&handle, &rx, "(() => { let bad = 0; for (let i = 0; i < 300; i++) { document.cookie = 'a=' + i + '; path=/'; if (!has('a=' + i)) bad++; if (!has('a=' + i)) bad++; } return 'behind ' + bad })()");
         assert!(own.contains("behind 0"), "own writes: {own}");
@@ -4798,11 +4802,12 @@ pub(crate) mod tests {
         assert!(cleared.contains("left:;"), "{cleared}");
 
         // A cookie that runs out goes without a word, and not before its time.
-        eval(&handle, &rx, "window.has = (c) => document.cookie.split('; ').includes(c); document.cookie='short=1; max-age=2; path=/'; window.__s = 'waits'; window.t0 = performance.now(); (function look() { if (!has('short=1')) window.__s = 'gone after ' + Math.floor((performance.now() - t0) / 100) / 10; else setTimeout(look, 5) })(); 1");
+        eval(&handle, &rx, "window.has = (c) => document.cookie.split('; ').includes(c); window.__s = 'waits'; window.t0 = performance.now(); document.cookie='short=1; max-age=2; path=/'; window.t1 = performance.now(); (function look() { const at = performance.now(); if (!has('short=1')) window.__s = 'gone after ' + Math.floor((performance.now() - t0) / 100) / 10; else if (at - t1 > 3500) window.__s = 'there ' + Math.floor((at - t1) / 100) / 10 + ' s after it was set'; else setTimeout(look, 5) })(); 1");
         eval_until(&handle, &rx, "window.__s == 'waits' ? '' : 'over'", "over");
         let gone = eval(&handle, &rx, "window.__s");
         let secs: f64 = gone.trim_matches(|c: char| c == '\'' || c == '"').trim_start_matches("gone after ").parse().unwrap_or(-1.0);
-        assert!((0.9..3.5).contains(&secs), "{gone}");
+        // (No read that began 3.5 s after the cookie was set found it, however rarely this machine read.)
+        assert!(secs >= 0.9, "{gone}");
     }
 
     /// A cookie that changed before a WebSocket or a service worker sent word
@@ -5877,17 +5882,28 @@ pub(crate) mod tests {
             let (handle, rx) = t.spawn(1, 1, Some(KEY_127));
             navigate(&handle, &format!("http://127.0.0.1:{port}/busy/{kind}"));
             assert!(until(&rx, 60, |m| matches!(m, FromContent::Hanging)).is_some(), "{kind}: the page hangs");
-            assert!(capture.non_silent().0 > 2000, "{kind}: it was heard: {:?}", capture.non_silent());
+            // (The sound has threads of its own, which a busy machine may start after the report.)
+            let hung = Instant::now();
+            while capture.non_silent().0 <= 2000 {
+                assert!(hung.elapsed() < Duration::from_secs(30), "{kind}: it was heard: {:?}", capture.non_silent());
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let (opened, closed) = capture.opened_closed();
             assert!(closed < opened, "{kind}: the device is open: {opened}/{closed}");
+            let pid = pid_of(&handle);
+            let process = lock(&t.host.procs).iter().find(|p| p.pid == pid).cloned().expect("the renderer");
+            // Stopped, the renderer can neither end its script nor say a word: what silences it is the browser
+            // as the tab leaves, and that comes before the browser gives the process up.
+            // SAFETY: SIGSTOP to the renderer child this test started.
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGSTOP) }, 0);
             let left = Instant::now();
             drop(handle);
             while { let (opened, closed) = capture.opened_closed(); closed < opened } {
                 assert!(left.elapsed() < Duration::from_secs(30), "{kind}: the device stays open");
                 std::thread::sleep(Duration::from_millis(5));
             }
+            assert!(!process.shutting_down.load(Ordering::SeqCst), "{kind}: heard until the renderer was given up, {:?}", left.elapsed());
             eprintln!("{kind}: silent after {:?}", left.elapsed());
-            assert!(left.elapsed() < Duration::from_secs(2), "{kind}: heard for {:?} more", left.elapsed());
         }
     }
 

@@ -2080,6 +2080,8 @@ impl StyleEngine {
         let mut hosts_light: Vec<NodeId> = Vec::new();
         let mut hosts_slots: Vec<NodeId> = Vec::new();
         let mut reassigned: Vec<NodeId> = Vec::new();
+        // Parents where a subtree with a slot came or went.
+        let mut slot_places: Vec<NodeId> = Vec::new();
         // Children logged more than once (moved): their old position is
         // unknown.
         let mut moved: HashMap<NodeId, u32> = HashMap::new();
@@ -2161,16 +2163,14 @@ impl StyleEngine {
             if shadow {
                 match mu {
                     Mutation::Children { parent, child } => {
-                        if let Some(host) = doc.shadow_host(*parent) {
-                            if has_slot(*child) {
-                                hosts_slots.push(host);
-                            }
-                        } else if doc.shadow_root(*parent).is_some() {
+                        let light = doc.shadow_root(*parent).is_some();
+                        if light {
                             hosts_light.push(*parent);
-                        } else if has_slot(*child) {
-                            if let Some(h) = host_of_tree(*parent) {
-                                hosts_slots.push(h);
-                            }
+                        }
+                        // (A host inside a shadow tree can have slots as its
+                        // children, forwarding to its own.)
+                        if (!light || doc.containing_shadow_root(*parent).is_some()) && has_slot(*child) {
+                            slot_places.push(*parent);
                         }
                     }
                     Mutation::Attr { node, .. } | Mutation::Node { node } => {
@@ -2478,6 +2478,33 @@ impl StyleEngine {
             for root in self.pending_roots.drain(..) {
                 if let Some(h) = doc.shadow_host(root).filter(|&h| doc.is_connected(h)) {
                     m.mark(h, N_SUBTREE);
+                }
+            }
+            // The trees the slots came to or left. The same changes may have
+            // taken the place itself out of its tree (a wrapper emptied and
+            // then removed): follow where each ancestor was.
+            if !slot_places.is_empty() {
+                let mut former: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+                for mu in &log.entries {
+                    if let Mutation::Children { parent, child } = mu {
+                        if doc.parent(*child) != Some(*parent) {
+                            former.entry(*child).or_default().push(*parent);
+                        }
+                    }
+                }
+                let mut seen: HashSet<NodeId> = HashSet::new();
+                while let Some(mut n) = slot_places.pop() {
+                    while seen.insert(n) {
+                        if let Some(parents) = former.get(&n) {
+                            slot_places.extend_from_slice(parents);
+                        }
+                        if let Some(h) = doc.shadow_host(n) {
+                            hosts_slots.push(h);
+                            break;
+                        }
+                        let Some(p) = doc.parent(n) else { break };
+                        n = p;
+                    }
                 }
             }
             // Slots added, removed or renamed: every light child may have
@@ -2808,7 +2835,7 @@ impl StyleEngine {
                 if !all && (!old_hidden || flags & N_DESC != 0) {
                     // Descendants are not rendered (it just got hidden, or
                     // elements were inserted below a hidden one).
-                    let below: Vec<NodeId> = if doc.shadow_roots.is_empty() { doc.descendants(node).skip(1).collect() } else { doc.shadow_including_descendants(node).into_iter().skip(1).collect() };
+                    let below: Vec<NodeId> = if doc.shadow_roots.is_empty() { doc.descendants(node).skip(1).collect() } else { rendered_in(doc, node).into_iter().skip(1).collect() };
                     for d in below {
                         if d < tree.styles.len() && tree.styles[d].is_some() {
                             tree.styles[d] = None;
@@ -3007,10 +3034,33 @@ fn has_more_content_children(doc: &Document, p: NodeId, k: u32) -> bool {
     false
 }
 
-/// Drop the styles of `node` and everything below it, shadow trees
-/// included (it left the flat tree).
+/// `node` and everything rendered only if it is: its descendants, those in
+/// shadow trees, and what is assigned to the slots among them all, which is
+/// somewhere else in the document.
+fn rendered_in(doc: &Document, node: NodeId) -> Vec<NodeId> {
+    let mut out = doc.shadow_including_descendants(node);
+    if doc.shadow_roots.is_empty() {
+        return out;
+    }
+    let mut assigned: HashSet<NodeId> = HashSet::new();
+    let mut i = 0;
+    while i < out.len() {
+        if doc.is_element(out[i], "slot") {
+            for n in doc.assigned_nodes(out[i]) {
+                if assigned.insert(n) {
+                    out.extend(doc.shadow_including_descendants(n));
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Drop the styles of `node` and everything rendered in it (it left the flat
+/// tree).
 fn clear_styles(doc: &Document, tree: &mut StyledTree, node: NodeId) {
-    for d in doc.shadow_including_descendants(node) {
+    for d in rendered_in(doc, node) {
         if d < tree.styles.len() {
             tree.styles[d] = None;
             tree.before[d] = None;

@@ -8,7 +8,7 @@ use crate::values::{self, ColorValue, LengthContext};
 use crate::{FontFace, FontSource, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use rabbithole_css::selector::{Compound, MatchState, Pseudo, Selector, SelectorMatcher, Specificity};
 use rabbithole_css::selector::{is_host_selector, is_part_selector, is_slotted_selector, matches_part, matches_slotted};
-use rabbithole_css::{declaration_uses_attr as uses_attr, parse_declaration_list, parse_stylesheet, rollback_keyword, value_uses_custom_function as has_call, Declaration, FunctionRule, PseudoElement, Rollback, Rule, StyleRule, Token};
+use rabbithole_css::{declaration_uses_attr as uses_attr, parse_declaration_list, parse_declaration_list_in, parse_stylesheet, rollback_keyword, value_uses_custom_function as has_call, Declaration, FunctionRule, PseudoElement, Rollback, Rule, StyleRule, Token};
 use rabbithole_dom::{Document, NodeId};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -877,6 +877,9 @@ pub(crate) struct DeclCache {
     /// Sampled custom properties whose underlying value came from attr().
     pub(crate) samples_attr: std::collections::HashSet<String>,
     map: HashMap<String, Rc<Vec<Declaration>>>,
+    /// `style` attributes read in quirks mode: the same text can mean
+    /// something else than in `map`.
+    quirks_map: HashMap<String, Rc<Vec<Declaration>>>,
     empty: Option<Rc<Vec<Declaration>>>,
 }
 
@@ -894,6 +897,23 @@ impl DeclCache {
         }
         let d = Rc::new(parse_declaration_list(src));
         self.map.insert(src.to_string(), d.clone());
+        d
+    }
+
+    /// A `style` attribute; unlike presentational hints, it takes the
+    /// quirks of its document.
+    fn parse_attribute(&mut self, src: &str, quirks: bool) -> Rc<Vec<Declaration>> {
+        if !quirks {
+            return self.parse(src);
+        }
+        if let Some(d) = self.quirks_map.get(src) {
+            return d.clone();
+        }
+        if self.quirks_map.len() > 50_000 {
+            self.quirks_map.clear();
+        }
+        let d = Rc::new(parse_declaration_list_in(src, true));
+        self.quirks_map.insert(src.to_string(), d.clone());
         d
     }
 }
@@ -1272,7 +1292,7 @@ fn compute_element_shared<'a>(
     // Style attribute: beats every selector.
     let mut style_attr = match doc.attr(node, "style") {
         Some(_) if !doc.csp_blocked_style_attrs.is_empty() && doc.csp_blocked_style_attrs.contains(&node) => decls.none(),
-        Some(v) => decls.parse(v),
+        Some(v) => decls.parse_attribute(v, doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks),
         None => decls.none(),
     };
     let _sampled = attr_origin::SampledScope::enter(&decls.samples_attr);

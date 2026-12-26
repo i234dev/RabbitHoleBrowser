@@ -824,6 +824,25 @@ pub(crate) fn take_post_native() -> bool {
     POST_NATIVE.with(|p| p.replace(false))
 }
 
+/// How much the calling thread gives way to others, for work that takes every
+/// core it can get and nobody presses a button on: 3D pixels. Alone it is as
+/// fast; beside the browser's own drawing it has a third of a core each.
+pub const YIELDING: i32 = 5;
+
+/// Make the calling thread give way ([`YIELDING`]). There is no way back.
+/// Only Linux and Android: on macOS a lower class keeps a thread off the fast
+/// cores for good.
+pub fn yield_to_others() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        // SAFETY: plain libc call; 0, 0 is PRIO_PROCESS of the calling thread.
+        unsafe { setpriority(0, 0, YIELDING) };
+    }
+}
+
 /// CPU time used by the calling thread.
 pub fn thread_cpu_time() -> Option<std::time::Duration> {
     #[cfg(any(target_os = "linux", all(target_os = "android", target_arch = "aarch64")))]

@@ -1230,6 +1230,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "cssomCorner", 1, crate::cssom::corners::rule_value);
     realm.define_method(o, "cssomExpandPlace", 2, crate::cssom::cssom_expand_place);
     realm.define_method(o, "cssomSpecifiedValue", 2, crate::cssom::cssom_specified_value);
+    realm.define_method(o, "cssomQuirks", 1, crate::cssom::cssom_quirks);
+    realm.define_method(o, "cssomQuirkyValue", 2, crate::cssom::cssom_quirky_value);
     realm.define_method(o, "cssomFontFamilies", 1, crate::cssom::cssom_font_families);
     realm.define_method(o, "cssomFontFaceDescriptor", 2, crate::cssom::cssom_font_face_descriptor);
     realm.define_method(o, "cssomPageSelector", 1, crate::cssom::page::page_selector);

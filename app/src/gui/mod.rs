@@ -1147,6 +1147,8 @@ impl App {
         let html = pages::error_page(&url.to_string(), reason);
         tab.generated_docs = 1;
         tab.redirect_swapped = false;
+        // (The entry it was going to is not where the error is shown.)
+        tab.forget_traversal();
         tab.keep_source = tab.history.get(tab.index) == Some(&url);
         tab.send(ToContent::LoadHtml { html, url, push_history: false });
         if active {
@@ -1932,7 +1934,7 @@ impl App {
         if req.navigation_redirect.is_none() {
             let tab = &mut self.tabs[idx];
             tab.by_page = std::mem::take(&mut tab.page_asks);
-            if push_history { tab.forget_traversal(); }
+            tab.asked_for(&url, push_history);
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if sites::active() && self.ask_early(idx, &req, push_history) {
@@ -1985,6 +1987,7 @@ impl App {
         let parsed = Url::parse(url).unwrap_or_else(about_url);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { tab.early = None; }
+        tab.asked_for(&parsed, push_history);
         tab.by_page = false;
         tab.loading = tab.current_url.is_none().then(|| parsed.clone());
         tab.generated_docs = tab.generated_docs.saturating_add(1);
@@ -2040,6 +2043,7 @@ impl App {
         // (An answer still on its way is not wanted any more.)
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { self.tabs[idx].early = None; }
+        self.tabs[idx].asked_for(about, push_history);
         self.tabs[idx].send(ToContent::ShowReader { source, push_history, client });
     }
 
@@ -2059,6 +2063,7 @@ impl App {
             if let Some(t) = self.tabs.get_mut(idx) {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 { t.early = None; }
+                t.asked_for(url, push_history);
                 t.send(ToContent::ShowText);
             }
             return;
@@ -2842,6 +2847,10 @@ impl App {
         if self.tabs[idx].content.as_ref().map(|c| c.epoch) != Some(epoch) {
             return; // from a replaced content thread
         }
+        if let FromContent::LoadSeen(n) = msg {
+            if let Some(content) = &self.tabs[idx].content { content.load_seen(n); }
+            return;
+        }
         // The page on show goes on while the browser asks for the next one, but
         // the load the tab shows is not that page's.
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -2852,20 +2861,39 @@ impl App {
                 FromContent::Navigate { request, .. } if !early.by_page && !request.user_activation => return,
                 FromContent::HistoryGo(_) | FromContent::ReloadEntry(_) if !early.by_page => return,
                 // A document or a crash of the page's own changes the page only.
-                FromContent::Committed { .. } | FromContent::Crashed(_) => {
-                    let tab = &mut self.tabs[idx];
-                    let kept = (tab.early.take(), tab.loading.take(), tab.load_started, tab.by_page, tab.nav_not_replayable, tab.initial_get.take(), tab.retry_push);
-                    self.on_content(event_loop, tab_id, epoch, msg);
-                    if let Some(idx) = self.tab_index(tab_id) {
-                        let tab = &mut self.tabs[idx];
-                        (tab.early, tab.loading, tab.load_started, tab.by_page, tab.nav_not_replayable, tab.initial_get, tab.retry_push) = kept;
-                        if idx == self.active { self.sync_url_field(); }
-                    }
-                    return;
-                }
+                FromContent::Committed { .. } | FromContent::Crashed(_) => return self.on_own_document(idx, tab_id, epoch, msg),
                 _ => {}
             }
         }
+        // Nor is what the page said before it heard of that load.
+        if self.tabs[idx].content.as_ref().is_some_and(ContentHandle::behind) {
+            match &msg {
+                FromContent::Loading(_) | FromContent::NoDocument => return,
+                FromContent::Committed { .. } => return self.on_own_document(idx, tab_id, epoch, msg),
+                _ => {}
+            }
+        }
+        self.on_page_message(idx, tab_id, epoch, msg);
+    }
+
+    /// The page of tab `idx` gives way to a document that is not the one the
+    /// tab waits for (`msg`, or an error after it): the tab goes on waiting.
+    fn on_own_document(&mut self, idx: usize, tab_id: u64, epoch: u64, msg: FromContent) {
+        let entry = match &msg {
+            FromContent::Committed { push_history: false, .. } => self.tabs[idx].content.as_ref().and_then(ContentHandle::entry_seen),
+            _ => None,
+        };
+        let waiting = self.tabs[idx].begin_own_document(entry);
+        self.on_page_message(idx, tab_id, epoch, msg);
+        let Some(idx) = self.tab_index(tab_id) else { return };
+        let gone = self.tabs[idx].end_own_document(waiting);
+        if idx == self.active {
+            self.sync_url_field();
+            if gone { self.stop_loading(); }
+        }
+    }
+
+    fn on_page_message(&mut self, idx: usize, tab_id: u64, epoch: u64, msg: FromContent) {
         if let FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } = &msg {
             if !sites::same_document_url(self.tabs[idx].current_url.as_ref(), url) { return; }
         }
@@ -3131,6 +3159,7 @@ impl App {
             // (The browser's end of the channel makes a `Navigate` of it.)
             FromContent::Redirected { .. } => {}
             FromContent::NoDocument => self.no_document(idx),
+            FromContent::LoadSeen(_) => {}
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::Arrived(_) => {}
             FromContent::PopupBlocked(_) => {
@@ -4053,7 +4082,7 @@ fn keeps_toolbar(event: &UserEvent) -> bool {
     if matches!(msg, FromContent::RemoteFrames(_) | FromContent::RemoteMessage(_)) {
         return true;
     }
-    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hanging | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
+    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hanging | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_) | FromContent::LoadSeen(_))
 }
 
 impl ApplicationHandler<UserEvent> for App {
