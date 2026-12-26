@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::value::V;
+use crate::vm::Callback;
 use crate::realm::{SYM_IS_CONCAT_SPREADABLE, SYM_ITERATOR, SYM_SPECIES, SYM_UNSCOPABLES};
 
 pub fn register(realm: &mut Realm) {
@@ -768,12 +769,12 @@ fn every(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     // GC-safe: the object is rooted.
     let (id, len) = this_arr(realm, &this)?;
     realm.native_root(Value::Object(id));
-    let f = callback(realm, args, "every")?;
+    let mut f = Callback::new(callback(realm, args, "every")?);
     let t = arg(args, 1);
     for i in 0..len {
         if has_i(realm, id, i)? {
             let v = get_i(realm, id, i)?;
-            if !realm.call(f.clone(), t.clone(), &[v, Value::Number(i as f64), Value::Object(id)])?.truthy() {
+            if !realm.call_back(&mut f, &t, &[v, Value::Number(i as f64), Value::Object(id)])?.truthy() {
                 return Ok(Value::Bool(false));
             }
         }
@@ -785,12 +786,12 @@ fn some(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     // GC-safe: the object is rooted.
     let (id, len) = this_arr(realm, &this)?;
     realm.native_root(Value::Object(id));
-    let f = callback(realm, args, "some")?;
+    let mut f = Callback::new(callback(realm, args, "some")?);
     let t = arg(args, 1);
     for i in 0..len {
         if has_i(realm, id, i)? {
             let v = get_i(realm, id, i)?;
-            if realm.call(f.clone(), t.clone(), &[v, Value::Number(i as f64), Value::Object(id)])?.truthy() {
+            if realm.call_back(&mut f, &t, &[v, Value::Number(i as f64), Value::Object(id)])?.truthy() {
                 return Ok(Value::Bool(true));
             }
         }
@@ -821,7 +822,7 @@ fn filter(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     // GC-safe: the object, the result and the element are rooted.
     let (id, len) = this_arr(realm, &this)?;
     realm.native_root(Value::Object(id));
-    let f = callback(realm, args, "filter")?;
+    let mut f = Callback::new(callback(realm, args, "filter")?);
     let t = arg(args, 1);
     let out = species_create(realm, id, 0)?;
     realm.native_root(Value::Object(out));
@@ -831,7 +832,7 @@ fn filter(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         if has_i(realm, id, i)? {
             let v = get_i(realm, id, i)?;
             realm.set_native_root(held, v.clone());
-            if realm.call(f.clone(), t.clone(), &[v.clone(), Value::Number(i as f64), Value::Object(id)])?.truthy() {
+            if realm.call_back(&mut f, &t, &[v.clone(), Value::Number(i as f64), Value::Object(id)])?.truthy() {
                 push_result(realm, out, n, v)?;
                 n += 1;
             }
@@ -844,14 +845,14 @@ fn find_impl(realm: &mut Realm, this: Value, args: &[Value], from_end: bool, wan
     // GC-safe: the object and the element are rooted.
     let (id, len) = this_arr(realm, &this)?;
     realm.native_root(Value::Object(id));
-    let f = callback(realm, args, "find")?;
+    let mut f = Callback::new(callback(realm, args, "find")?);
     let t = arg(args, 1);
     let held = realm.native_root(Value::Undefined);
     let mut i: isize = if from_end { len as isize - 1 } else { 0 };
     while i >= 0 && (i as usize) < len {
         let v = get_i(realm, id, i as usize)?;
         realm.set_native_root(held, v.clone());
-        if realm.call(f.clone(), t.clone(), &[v.clone(), Value::Number(i as f64), Value::Object(id)])?.truthy() {
+        if realm.call_back(&mut f, &t, &[v.clone(), Value::Number(i as f64), Value::Object(id)])?.truthy() {
             return Ok(if want_index { Value::Number(i as f64) } else { v });
         }
         i += if from_end { -1 } else { 1 };
@@ -921,12 +922,12 @@ fn for_each(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     // GC-safe (see `NativeFunction::gc_safe`): the object is rooted.
     let (id, len) = this_arr(realm, &this)?;
     realm.native_root(Value::Object(id));
-    let f = callback(realm, args, "forEach")?;
+    let mut f = Callback::new(callback(realm, args, "forEach")?);
     let t = arg(args, 1);
     for i in 0..len {
         if has_i(realm, id, i)? {
             let v = get_i(realm, id, i)?;
-            realm.call(f.clone(), t.clone(), &[v, Value::Number(i as f64), Value::Object(id)])?;
+            realm.call_back(&mut f, &t, &[v, Value::Number(i as f64), Value::Object(id)])?;
         }
     }
     Ok(Value::Undefined)
@@ -1146,14 +1147,14 @@ fn map(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     // GC-safe: the object and the result are rooted.
     let (id, len) = this_arr(realm, &this)?;
     realm.native_root(Value::Object(id));
-    let f = callback(realm, args, "map")?;
+    let mut f = Callback::new(callback(realm, args, "map")?);
     let t = arg(args, 1);
     let out = species_create(realm, id, len)?;
     realm.native_root(Value::Object(out));
     for i in 0..len {
         if has_i(realm, id, i)? {
             let v = get_i(realm, id, i)?;
-            let r = realm.call(f.clone(), t.clone(), &[v, Value::Number(i as f64), Value::Object(id)])?;
+            let r = realm.call_back(&mut f, &t, &[v, Value::Number(i as f64), Value::Object(id)])?;
             push_result(realm, out, i, r)?;
         }
     }
@@ -1355,7 +1356,7 @@ fn reduce_impl(realm: &mut Realm, this: Value, args: &[Value], right: bool) -> J
     // GC-safe: the object and the accumulator are rooted.
     let (id, len) = this_arr(realm, &this)?;
     realm.native_root(Value::Object(id));
-    let f = callback(realm, args, if right { "reduceRight" } else { "reduce" })?;
+    let mut f = Callback::new(callback(realm, args, if right { "reduceRight" } else { "reduce" })?);
     let mut it: Box<dyn Iterator<Item = usize>> = if right { Box::new((0..len).rev()) } else { Box::new(0..len) };
     let mut acc = if args.len() >= 2 {
         args[1].clone()
@@ -1376,7 +1377,7 @@ fn reduce_impl(realm: &mut Realm, this: Value, args: &[Value], right: bool) -> J
     for i in it {
         if has_i(realm, id, i)? {
             let v = get_i(realm, id, i)?;
-            acc = realm.call(f.clone(), Value::Undefined, &[acc, v, Value::Number(i as f64), Value::Object(id)])?;
+            acc = realm.call_back(&mut f, &Value::Undefined, &[acc, v, Value::Number(i as f64), Value::Object(id)])?;
             realm.set_native_root(held, acc.clone());
         }
     }
@@ -1392,7 +1393,7 @@ fn reduce_right(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
 
 /// Stable merge sort with a fallible comparator.
 fn sort_values(realm: &mut Realm, items: Vec<Value>, cmp: &Value) -> JsResult<Vec<Value>> {
-    fn compare(realm: &mut Realm, a: &Value, b: &Value, cmp: &Value) -> JsResult<std::cmp::Ordering> {
+    fn compare(realm: &mut Realm, a: &Value, b: &Value, cmp: &mut Option<Callback>) -> JsResult<std::cmp::Ordering> {
         use std::cmp::Ordering;
         if a.is_undefined() && b.is_undefined() {
             return Ok(Ordering::Equal);
@@ -1403,8 +1404,8 @@ fn sort_values(realm: &mut Realm, items: Vec<Value>, cmp: &Value) -> JsResult<Ve
         if b.is_undefined() {
             return Ok(Ordering::Less);
         }
-        if !cmp.is_undefined() {
-            let r = realm.call(cmp.clone(), Value::Undefined, &[a.clone(), b.clone()])?;
+        if let Some(cmp) = cmp {
+            let r = realm.call_back(cmp, &Value::Undefined, &[a.clone(), b.clone()])?;
             let n = realm.to_number(r)?;
             return Ok(if n < 0.0 {
                 Ordering::Less
@@ -1418,7 +1419,7 @@ fn sort_values(realm: &mut Realm, items: Vec<Value>, cmp: &Value) -> JsResult<Ve
         let sb = realm.to_string(b.clone())?;
         Ok(sa.cmp_units(&sb))
     }
-    fn merge_sort(realm: &mut Realm, v: Vec<Value>, cmp: &Value) -> JsResult<Vec<Value>> {
+    fn merge_sort(realm: &mut Realm, v: Vec<Value>, cmp: &mut Option<Callback>) -> JsResult<Vec<Value>> {
         if v.len() <= 1 {
             return Ok(v);
         }
@@ -1454,7 +1455,8 @@ fn sort_values(realm: &mut Realm, items: Vec<Value>, cmp: &Value) -> JsResult<Ve
         out.extend_from_slice(&right[j..]);
         Ok(out)
     }
-    merge_sort(realm, items, cmp)
+    let mut cmp = (!cmp.is_undefined()).then(|| Callback::new(cmp.clone()));
+    merge_sort(realm, items, &mut cmp)
 }
 
 fn sort(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {

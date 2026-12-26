@@ -502,6 +502,199 @@ fn recursion_limit_is_the_interpreters() {
 }
 
 #[test]
+fn typed_array_elements() {
+    // Every element kind: values that wrap, clamp, round, and are not
+    // numbers of the element type; reads and writes at and past the ends.
+    check(
+        "var kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, Float16Array];
+         var vals = [0, -0, 1, -1, 0.5, 1.5, 2.5, -0.5, 127, 128, 255, 255.5, 256, -129, 32768, 65536.7, 2147483648, 4294967295, -4294967297, 1e10, 1e20, 1e300, 0.1, NaN, Infinity, -Infinity, '7', null, undefined, true];
+         function put(a, i, v) { a[i] = v }
+         function get(a, i) { return a[i] }
+         var h = 0, n = 0; function mix(s) { for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; n++ }
+         for (const K of kinds) { const a = new K(new ArrayBuffer(64), 16, 4);
+           for (const v of vals) for (const i of [0, 3, 4, -1, 1.5, '2']) { put(a, i, v); const r = get(a, i); mix(Object.is(r, -0) ? '-0' : String(r)); mix(String(Array.from(a))) } }
+         var c = new Uint8ClampedArray(3); put(c, 0, 254.5); put(c, 1, 300); put(c, 2, -5);
+         var i = new Int8Array(2); put(i, 0, 200); put(i, 1, -129); var u = new Uint32Array(1); put(u, 0, -1); var f = new Float32Array(1); put(f, 0, 0.1);
+         [n, get(c, 0), get(c, 1), get(c, 2), get(i, 0), get(i, 1), get(u, 0), get(f, 0), get(f, 1), get(f, -1)].join()",
+        "3600,254,255,0,-56,127,4294967295,0.10000000149011612,,",
+    );
+    // NaN payloads read from bytes never look like another value.
+    check(
+        "var b = new ArrayBuffer(8), u = new Uint32Array(b), d = new Float64Array(b), f = new Float32Array(b);
+         function get(a, i) { return a[i] } function set(a, i, v) { a[i] = v }
+         set(u, 0, 5); set(u, 1, 0xFFFB0000); var x = get(d, 0); set(u, 1, 0xFFFFFFFF); [typeof x, x !== x, typeof get(f, 1), get(f, 1) !== get(f, 1)].join()",
+        "number,true,number,true",
+    );
+    // Views whose buffer shrinks, grows, or is detached between accesses of
+    // one loop; length-tracking views; shared and immutable buffers.
+    check(
+        "function sum(a, n, at, hit) { var s = 0; for (var i = 0; i < n; i++) { if (i == at) hit(); var v = a[i]; s += v === undefined ? 1000 : v } return s }
+         function fill(a, n, at, hit) { for (var i = 0; i < n; i++) { if (i == at) hit(); a[i] = i + 1 } }
+         var out = [];
+         { let b = new ArrayBuffer(8, { maxByteLength: 16 }), a = new Uint8Array(b, 2, 4), t = new Uint8Array(b, 2); fill(a, 4, -1); out.push(sum(a, 4, 2, () => b.resize(5)), sum(t, 4, 3, () => b.resize(16)), sum(a, 4, -1), t.length); b.resize(0); out.push(sum(a, 2, -1), sum(t, 2, -1)) }
+         { let a = new Float64Array(4); fill(a, 4, -1); out.push(sum(a, 4, 2, () => a.buffer.transfer())); fill(a, 4, -1); out.push(sum(a, 1, -1), a.length) }
+         { let a = new Int32Array(new SharedArrayBuffer(16)); fill(a, 5, -1); out.push(sum(a, 5, -1)) }
+         { let b = new ArrayBuffer(4); fill(new Uint8Array(b), 4, -1); if (b.transferToImmutable) { b = b.transferToImmutable(); let a = new Uint8Array(b); (function (a) { try { a[0] = 9 } catch (e) { } })(a); out.push(sum(a, 4, -1)) } else out.push(10) }
+         out.join()",
+        "2003,6,6,14,2000,2000,2003,1000,0,1010,10",
+    );
+    // A receiver that changes kind at one site.
+    check("function get(o, i) { return o[i] } function set(o, i, v) { o[i] = v } var a = [1, 2], t = new Uint8Array(2), s = 'xy', o = { 0: 'p' }, d = new DataView(new ArrayBuffer(4)), r = []; for (var i = 0; i < 40; i++) { const x = [a, t, o, d][i % 4]; set(x, i & 1, i); r.push(get(x, i & 1), get(s, i & 1)) } r.slice(-8).join()", "36,x,37,y,38,x,39,y");
+    if rabbithole_jit::supported() {
+        assert!(crate::jit::typed_layout_ok(), "typed array layout");
+    }
+}
+
+#[test]
+fn class_construction() {
+    check(
+        "class A { f = 'fa'; constructor(x, y = 2) { this.x = x; this.y = y; this.nt = new.target.name } }
+         class B extends A { g = this.f + 'g'; constructor(x) { super(x, 5, 6, 7); this.z = (() => this.x + this.y)() } }
+         class C extends B { constructor() { const a = () => super(9); a(); this.w = super.constructor.name } }
+         class D extends C { } class E extends D { constructor(...r) { super(...r); this.n = r.length } }
+         function P(a) { this.p = a } P.prototype.m = function () { return 'm' + this.p }; class Q extends P { constructor(a) { super(a) } }
+         function s(o) { return JSON.stringify(o) + Object.getPrototypeOf(o).constructor.name }
+         var r; for (var i = 0; i < 6; i++) r = [s(new A(1)), s(new B(3)), s(new C), s(new D), s(new E(1, 2)), s(new Q(4)), new Q(4).m()]; r.join()",
+        concat!(
+            r#"{"f":"fa","x":1,"y":2,"nt":"A"}A,{"f":"fa","x":3,"y":5,"nt":"B","g":"fag","z":8}B,"#,
+            r#"{"f":"fa","x":9,"y":5,"nt":"C","g":"fag","z":14,"w":"B"}C,{"f":"fa","x":9,"y":5,"nt":"D","g":"fag","z":14,"w":"B"}D,"#,
+            r#"{"f":"fa","x":9,"y":5,"nt":"E","g":"fag","z":14,"w":"B","n":2}E,{"p":4}Q,m4"#
+        ),
+    );
+    // Errors, returned values, built-in and unusual parents.
+    check(
+        "class A { constructor(v) { if (v === 1) return { own: 1 }; if (v === 2) return 7; if (v === 3) throw new TypeError('three') } }
+         class B extends A { constructor(v, w) { if (w === 1) return { early: 1 }; if (w === 2) return; if (w === 3) return 5; super(v); if (w === 4) super(v); if (w === 5) return 5 } }
+         function t(f) { try { return JSON.stringify(f()) } catch (e) { return e.name } }
+         class N extends null { constructor() { super() } } class Arr extends Array { constructor(n) { super(n); this.k = 1 } } class Er extends Error { constructor(m) { super(m) } }
+         var bad = class extends A { constructor() { super() } }; Object.setPrototypeOf(bad, { a: 1 }); class M extends (function* () { }).constructor { }
+         function run() { return [t(() => new A), t(() => new A(1)), t(() => new A(2)), t(() => new A(3)), t(() => A()), t(() => new B), t(() => new B(1)), t(() => new B(3)), t(() => new B(0, 1)), t(() => new B(0, 2)), t(() => new B(0, 3)), t(() => new B(0, 4)), t(() => new B(0, 5)),
+           t(() => new N), t(() => new Arr(3)), new Er('q').message, t(() => new bad), t(() => Reflect.construct(B, [], Array) instanceof Array)].join() }
+         run(); run()",
+        "{},{\"own\":1},{},TypeError,TypeError,{},{\"own\":1},TypeError,{\"early\":1},ReferenceError,TypeError,ReferenceError,TypeError,TypeError,[null,null,null],q,TypeError,true",
+    );
+    // `prototype` of new.target read once, through its getter or a proxy.
+    check(
+        "var n = 0; class A { constructor() { this.a = 1 } } class B extends A { constructor() { super(); this.b = 2 } }
+         var nt = function () { }.bind(); Object.defineProperty(nt, 'prototype', { get() { n++; return { tag: 'g' } } });
+         var px = new Proxy(B, { get(t, k) { if (k === 'prototype') n += 10; return t[k] } });
+         [Reflect.construct(B, [], nt).tag, n, new px().b, n, Reflect.construct(A, [], nt).tag, n].join()",
+        "g,1,2,11,g,12",
+    );
+    check("class A { constructor(n) { this.d = n > 0 ? new B(n - 1).d + 1 : 0 } } class B extends A { constructor(n) { super(n) } } new B(300).d", "300");
+    check("class A { constructor() { new B } } class B extends A { constructor() { super() } } try { new B; 'no' } catch (e) { e.name }", "RangeError");
+}
+
+#[test]
+fn callbacks_of_built_ins() {
+    check(
+        "function f() { var k = 3, o = { q: 2, m(a) { return a.map(x => x * this.q + k) } }, a = [5, 1, 4, 2, 3];
+           return [o.m(a), a.filter(function (x) { return x > this.lim }, { lim: 2 }), a.reduce((s, x, i) => s + x * i, 0), a.reduceRight((s, x) => s + x, ''), a.some(x => x == 4), a.every(x => x < 5), a.find(x => x > 3 && x < 5), a.findLastIndex(x => x < 3), a.slice().sort((x, y) => x - y), a.map(String), a.map(Math.sqrt).length].join('|') } f(); f()",
+        "13,5,11,7,9|5,4,3|27|32415|true|false|4|3|1,2,3,4,5|5,1,4,2,3|5",
+    );
+    check("var g = this; function f() { return [1, 2, 3].map(function () { return this === g }) + ':' + [1, 2, 3].map(function () { 'use strict'; return this }) + ':' + [1, 2, 3].map(function () { return typeof this }, 5) + ':' + [1, 2, 3].map(function () { 'use strict'; return typeof this }, 5) } f()", "true,true,true:,,:object,object,object:number,number,number");
+    check("function f(a) { try { return a.map((x, i) => { if (i == 2) throw 'at' + i; try { if (i == 1) null.x } catch (e) { return 'c' } return x }) } catch (e) { return e } } [f([1, 2, 3]), f([1, 2])].join()", "at2,1,c");
+    check("function f(a) { var s = 0; a.forEach((x, i, all) => { s += x; if (i < 3) all.push(x + 10); a.forEach(y => { s += y }) }); return s } f([1, 2, 3])", "94");
+    check("class K { constructor(x) { this.x = x } } function f() { try { return [1, 2].map(K) } catch (e) { return e.name } } f() + [1, 2, 3].map(function () { return arguments.length }) + [1, 2, 3].map((...r) => r[1]) + [1, 2].map(async x => x).length + [1, 2].map(function* () { }).length", "TypeError3,3,30,1,222");
+    check("var m = new Map([[1, 'a'], [2, 'b'], [3, 'c']]), o = []; m.forEach((v, k, t) => { o.push(k + v); if (k == 1) { t.delete(2); t.set(4, 'd') } }); new Set(o).forEach(function (v) { this.push(v) }, o); o.join()", "1a,3c,4d,1a,3c,4d");
+}
+
+/// Entries into native code of `src` with everything compiled at once.
+fn native_entries(src: &str) -> u64 {
+    let mut realm = Realm::new();
+    realm.set_jit(true, 0);
+    let before = realm.jit_entries();
+    realm.eval(src, "entries.js").unwrap();
+    realm.run_jobs();
+    realm.jit_entries() - before
+}
+
+#[test]
+fn array_patterns_run_in_native_code() {
+    check("function f(p) { const [a, , b = 7, ...r] = p; return a + ':' + b + ':' + r } String([f([1, 2, 3, 4, 5]), f('xyz'), f([1])])", "1:3:4,5,x:z:,1:7:");
+    check("function f(n) { let a = 1, b = 2; for (let i = 0; i < n; i++) [a, b] = [b, a + i]; return a + ',' + b } f(40)", "381,402");
+    check("function f([a, [b, c]], {d: [e]}) { return a + b + c + e } f([1, [2, 3]], {d: [4]})", "10");
+    // The iterator is closed when a target throws, and only then or when
+    // elements are left; a failing step does not close it.
+    check(
+        "var log = [];
+         function it(n, bad) { var i = 0; return { [Symbol.iterator]() { return this },
+           next() { if (i == bad) throw new Error('step'); return { value: i, done: i++ >= n } },
+           return() { log.push('ret' + i); return {} } } }
+         function f(o) { const [a, b] = o; return a + b }
+         function g(o) { var t = { set x(v) { throw new Error('set') } }; [t.x] = o }
+         function h(o) { try { g(o) } catch (e) { log.push(e.message) } }
+         for (var k = 0; k < 6; k++) { log.push(f(it(5, -1))); log.push(f(it(1, -1))); h(it(3, -1)); h(it(3, 0)); try { f(it(3, 1)) } catch (e) { log.push(e.message) } }
+         log.slice(-7).join()",
+        "ret2,1,NaN,ret1,set,step,step",
+    );
+    if rabbithole_jit::supported() {
+        let with = native_entries("function f(p) { let s = 0; for (let i = 0; i < 50; i++) { const [a, b] = p; s += a + b } return s } for (var i = 0; i < 9; i++) f([1, 2])");
+        assert!(with > 0, "a function with an array pattern runs natively");
+    }
+}
+
+#[test]
+fn arrays_iterate_by_index_only_when_nobody_can_tell() {
+    // Changes of the array while it is iterated; holes; `for-of` in every
+    // way out of the loop.
+    check(
+        "function f(a, g) { var o = []; for (const x of a) { o.push(x); g && g(a, x) } return o.join('|') }
+         [f([1, 2, 3]), f([1, , 3]), f([1, 2, 3], (a, x) => x < 3 && a.push(x + 9)), f([1, 2, 3], a => { a.length = 1 }), f([1, 2, 3, 4], (a, x) => { if (x == 1) a.shift() })].join()",
+        "1|2|3,1||3,1|2|3|10|11,1,1|3|4",
+    );
+    check("Array.prototype[1] = 'p'; function f(a) { var o = []; for (const x of a) o.push(x); const [, b] = a; return o + ':' + b } f([1, , 3])", "1,p,3:p");
+    check("function f(a) { for (const x of a) { if (x == 2) return 'r' + x } } function g(a) { l: for (const y of a) { for (const x of a) { if (x == 2) continue l; if (y == 3) break l } } return y0 = a.length } var y0; [f([1, 2]), g([1, 2, 3])].join()", "r2,3");
+    // An array's own iterator, a subclass, changed prototypes, before and
+    // during the iteration.
+    check("function f(a) { var o = []; for (const x of a) o.push(x); const [p, q] = a; return o + ':' + p + q } var a = [1, 2]; a[Symbol.iterator] = function* () { yield 7; yield 8 }; class B extends Array { *[Symbol.iterator]() { yield 5; yield 6 } } [f(a), f(new B(3)), f([3, 4])].join(';')", "7,8:78;5,6:56;3,4:34");
+    check(
+        "var log = [], AI = Object.getPrototypeOf([][Symbol.iterator]()), next = AI.next;
+         function f(a, h) { for (const x of a) { log.push(x); if (h) h() } } function d(a) { const [x] = a; log.push('d' + x) }
+         f([1, 2], () => { AI.next = function () { log.push('n'); return next.call(this) } });
+         f([3]); d([4, 5]); AI.next = next; f([6]);
+         AI.return = function () { log.push('ret' + (Object.prototype.toString.call(this)) + next.call(this).value); return {} };
+         d([7, 8]); (function (a) { for (const x of a) { log.push(x); break } })([9, 10]); (function (a) { try { for (const x of a) throw 'T' } catch (e) { log.push(e) } })([11, 12]); d([13]); const [z] = [];
+         delete AI.return; d([14, 15]);
+         var v = Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator] = function* () { yield 'g' }; f([1]); d([2]); Array.prototype[Symbol.iterator] = v; d([16]);
+         log.join()",
+        "1,2,n,3,n,n,d4,6,ret[object Array Iterator]8,d7,9,ret[object Array Iterator]10,ret[object Array Iterator]12,T,ret[object Array Iterator]undefined,d13,d14,g,dg,d16",
+    );
+    // A `next` that is a number is no index.
+    check("var o = { [Symbol.iterator]() { return { next: 0, return() { throw 'no' } } } }, a = []; a.next = 1; function f(x) { try { for (const y of x) return 'in'; return 'end' } catch (e) { return e.name } } function g(x) { try { const [y] = x; return 'got' } catch (e) { return e.name } } [f(o), g(o), f({ [Symbol.iterator]: () => a }), g({ [Symbol.iterator]: () => a })].join()", "TypeError,TypeError,TypeError,TypeError");
+    // Suspended in the middle.
+    check("function* f(a) { for (const x of a) { const [p, q] = [yield x, yield x * 2]; yield p + q } } var it = f([1, 2]), o = [], r = it.next(); while (!r.done) { o.push(r.value); r = it.next(o.length) } o.join()", "1,2,3,2,4,9");
+}
+
+#[test]
+fn generators_and_async_functions_run_in_native_code() {
+    check("function* g(n) { for (let i = 0; i < n; i++) { const r = yield i * 2; if (r) i += r } return 'end' } function f() { var s = '', it = g(9), x = it.next(); while (!x.done) { s += x.value + ','; x = it.next(x.value == 4 ? 3 : 0) } return s + x.value } f()", "0,2,4,12,14,16,end");
+    check("function* a() { try { yield 1; yield 2 } finally { yield 'f' } } function f() { var it = a(); return [it.next().value, it.return(5).value, JSON.stringify(it.next())].join() } f()", "1,f,{\"value\":5,\"done\":true}");
+    check("function* a() { try { yield 1 } catch (e) { yield 'c' + e } } function f() { var it = a(); it.next(); return it.throw(3).value } f()", "c3");
+    check("function* a() { yield* [1, 2]; return 3 } function* b() { const x = yield* a(); yield x; yield* 'hi' } [...b()].join()", "1,2,3,h,i");
+    check("function* a() { yield* { [Symbol.iterator]() { return { next(v) { return { value: v, done: v == 2 } }, return(v) { return { value: 'r' + v, done: true } } } } } } function f() { var it = a(); it.next(); return [it.next(1).value, it.return(9).value].join() } f()", "1,r9");
+    // Strings, objects and closures live across suspensions, with other
+    // frames of the same functions suspended at other places.
+    check(
+        "function* g(s, k) { let o = { s }; for (let i = 0; i < k; i++) { const c = () => o.s + i; o = { s: c() }; yield o.s } }
+         function f() { var a = [], out = []; for (let i = 0; i < 8; i++) a.push(g('p' + i, i)); for (let r = 0; r < 8; r++) for (const x of a) { const n = x.next(); if (!n.done) out.push(n.value) } return out.length + out[out.length - 1] } f()",
+        "28p70123456",
+    );
+    let r = same(
+        "async function f(n) { let s = 0; for (let i = 0; i < n; i++) { s += await i; if (i % 3 == 0) s += await new Promise(r => r(1)); } return s }
+         async function t() { try { await Promise.reject('no') } catch (e) { return 'caught ' + e } finally { console.log('fin') } }
+         async function* ag() { for (let i = 0; i < 4; i++) yield await i }
+         async function m() { let s = ''; for await (const x of ag()) s += x; const [a, b] = await Promise.all([f(10), t()]); console.log(s, a, b) }
+         m(); 'started'",
+    );
+    assert_eq!(r, "ok started\nfin\n0123 49 caught no\n");
+    if rabbithole_jit::supported() {
+        assert!(native_entries("function* g() { let i = 0; for (;;) yield i++ } var it = g(); for (var i = 0; i < 200; i++) it.next()") >= 200);
+        assert!(native_entries("async function f() { let s = 0; for (let i = 0; i < 200; i++) s += await i; return s } f()") >= 200);
+    }
+}
+
+#[test]
 fn hot_loop_enters_native_code() {
     // A loop that runs once (script body) gets compiled while it runs.
     let src = "var s = 0; for (var i = 0; i < 300000; i++) { s = (s + i * 3) % 1000003 } s";
@@ -1055,4 +1248,24 @@ fn soft_watchdog_error_is_catchable_in_native_code() {
         assert!(!realm.to_rust_string(v).unwrap().contains("finally"));
         realm.set_deadline(None);
     }
+}
+
+/// The order of promise jobs around `await`: thenables, rejections, nested
+/// async functions and an async generator (expected order from another engine).
+#[test]
+fn await_order() {
+    let r = same(
+        r#"var log = [];
+var thenable = { get then() { log.push('get'); return (r) => { log.push('then'); r({ then: undefined, v: 7 }) } } };
+var bad = { get then() { throw 'no then' } };
+async function leaf(x) { await null; return x }
+async function f(n) { let s = ''; for (let i = 0; i < 3; i++) s += await leaf(n + i); log.push(s); return s }
+async function g() { const o = await thenable; log.push('v' + o.v); try { await bad } catch (e) { log.push(e) } try { await Promise.reject('r') } catch (e) { log.push(e) }
+  const all = await Promise.all([f('a'), f('b'), 3, leaf({ deep: [1] })]); log.push(all[0] + all[1] + all[2] + all[3].deep[0]); return 'end' }
+async function* ag() { for (let i = 0; i < 3; i++) yield await leaf(i) }
+(async () => { for await (const x of ag()) log.push('ag' + x) })();
+g().then(x => log.push(x)); Promise.resolve().then(() => log.push('p1')).then(() => log.push('p2'));
+var turns = 0; (function wait() { if (++turns < 60) Promise.resolve().then(wait); else console.log(log.join()) })();"#,
+    );
+    assert!(r.contains("get,then,p1,v7,p2,no then,ag0,r,ag1,a0a1a2,b0b1b2,ag2,a0a1a2b0b1b231,end"), "{r}");
 }

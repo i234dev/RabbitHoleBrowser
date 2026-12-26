@@ -329,6 +329,31 @@ impl Asm {
         self.op_mem(None, false, &[0x0f, 0xb7], r, m);
         self.note(at, || format!("movzx {}, word {}", r32(r), mem_str(m)));
     }
+    /// `movsx r32, byte [m]`
+    pub fn movsx8(&mut self, r: u8, m: Mem) {
+        let at = self.pos();
+        self.op_mem(None, false, &[0x0f, 0xbe], r, m);
+        self.note(at, || format!("movsx {}, byte {}", r32(r), mem_str(m)));
+    }
+    /// `movsx r32, word [m]`
+    pub fn movsx16(&mut self, r: u8, m: Mem) {
+        let at = self.pos();
+        self.op_mem(None, false, &[0x0f, 0xbf], r, m);
+        self.note(at, || format!("movsx {}, word {}", r32(r), mem_str(m)));
+    }
+    /// `mov byte [m], r8` (rax..rbx only: no REX prefix is forced).
+    pub fn store8(&mut self, m: Mem, r: u8) {
+        debug_assert!(r < 4);
+        let at = self.pos();
+        self.op_mem(None, false, &[0x88], r, m);
+        self.note(at, || format!("mov byte {}, {}", mem_str(m), r32(r)));
+    }
+    /// `mov word [m], r16`
+    pub fn store16(&mut self, m: Mem, r: u8) {
+        let at = self.pos();
+        self.op_mem(Some(0x66), false, &[0x89], r, m);
+        self.note(at, || format!("mov word {}, {}", mem_str(m), r32(r)));
+    }
     pub fn mov_rr64(&mut self, dst: u8, src: u8) {
         let at = self.pos();
         self.op_rr(None, true, &[0x89], src, dst);
@@ -487,6 +512,12 @@ impl Asm {
         self.op_rr(None, false, &[0xd3], op as u8, r);
         self.note(at, || format!("{} {}, cl", ["", "", "", "", "shl", "shr", "", "sar"][op as usize], r32(r)));
     }
+    /// `shl r64, cl`
+    pub fn shl_cl64(&mut self, r: u8) {
+        let at = self.pos();
+        self.op_rr(None, true, &[0xd3], 4, r);
+        self.note(at, || format!("shl {}, cl", r64(r)));
+    }
     /// `shr r64, imm8`
     pub fn shr_ri64(&mut self, r: u8, n: u8) {
         let at = self.pos();
@@ -588,6 +619,37 @@ impl Asm {
         let at = self.pos();
         self.op_rr(Some(0xf2), true, &[0x0f, 0x2c], r, x);
         self.note(at, || format!("cvttsd2si {}, xmm{x}", r64(r)));
+    }
+    /// `cvtsd2si r64, xmm` (rounds to nearest, ties to even;
+    /// 0x8000_0000_0000_0000 when out of range or NaN)
+    pub fn cvtsd2si64(&mut self, r: u8, x: u8) {
+        let at = self.pos();
+        self.op_rr(Some(0xf2), true, &[0x0f, 0x2d], r, x);
+        self.note(at, || format!("cvtsd2si {}, xmm{x}", r64(r)));
+    }
+    /// `movd xmm, r32`
+    pub fn movd_x_r(&mut self, x: u8, r: u8) {
+        let at = self.pos();
+        self.op_rr(Some(0x66), false, &[0x0f, 0x6e], x, r);
+        self.note(at, || format!("movd xmm{x}, {}", r32(r)));
+    }
+    /// `movd r32, xmm`
+    pub fn movd_r_x(&mut self, r: u8, x: u8) {
+        let at = self.pos();
+        self.op_rr(Some(0x66), false, &[0x0f, 0x7e], x, r);
+        self.note(at, || format!("movd {}, xmm{x}", r32(r)));
+    }
+    /// `cvtss2sd dst, src`
+    pub fn cvtss2sd(&mut self, dst: u8, src: u8) {
+        let at = self.pos();
+        self.op_rr(Some(0xf3), false, &[0x0f, 0x5a], dst, src);
+        self.note(at, || format!("cvtss2sd xmm{dst}, xmm{src}"));
+    }
+    /// `cvtsd2ss dst, src`
+    pub fn cvtsd2ss(&mut self, dst: u8, src: u8) {
+        let at = self.pos();
+        self.op_rr(Some(0xf2), false, &[0x0f, 0x5a], dst, src);
+        self.note(at, || format!("cvtsd2ss xmm{dst}, xmm{src}"));
     }
     /// `cvtsi2sd xmm, r32` (signed)
     pub fn cvtsi2sd32(&mut self, x: u8, r: u8) {
@@ -721,5 +783,20 @@ mod tests {
         // mov qword [rdx+8], 0 ; movzx ecx, word [r10+0x20]
         assert_eq!(enc(|a| a.store64_imm(Mem::base(RDX, 8), 0)), [0x48, 0xc7, 0x42, 0x08, 0, 0, 0, 0]);
         assert_eq!(enc(|a| a.movzx16(RCX, Mem::base(R10, 0x20))), [0x41, 0x0f, 0xb7, 0x4a, 0x20]);
+        // movsx eax, byte [r9] ; movsx eax, word [r9]
+        assert_eq!(enc(|a| a.movsx8(RAX, Mem::base(R9, 0))), [0x41, 0x0f, 0xbe, 0x01]);
+        assert_eq!(enc(|a| a.movsx16(RAX, Mem::base(R9, 0))), [0x41, 0x0f, 0xbf, 0x01]);
+        // mov byte [r9], al ; mov word [r9], ax
+        assert_eq!(enc(|a| a.store8(Mem::base(R9, 0), RAX)), [0x41, 0x88, 0x01]);
+        assert_eq!(enc(|a| a.store16(Mem::base(R9, 0), RAX)), [0x66, 0x41, 0x89, 0x01]);
+        // shl rdx, cl ; shl r9, cl
+        assert_eq!(enc(|a| a.shl_cl64(RDX)), [0x48, 0xd3, 0xe2]);
+        assert_eq!(enc(|a| a.shl_cl64(R9)), [0x49, 0xd3, 0xe1]);
+        // movd xmm0, eax ; movd eax, xmm0 ; cvtss2sd ; cvtsd2ss ; cvtsd2si rax, xmm0
+        assert_eq!(enc(|a| a.movd_x_r(XMM0, RAX)), [0x66, 0x0f, 0x6e, 0xc0]);
+        assert_eq!(enc(|a| a.movd_r_x(RAX, XMM0)), [0x66, 0x0f, 0x7e, 0xc0]);
+        assert_eq!(enc(|a| a.cvtss2sd(XMM0, XMM0)), [0xf3, 0x0f, 0x5a, 0xc0]);
+        assert_eq!(enc(|a| a.cvtsd2ss(XMM0, XMM0)), [0xf2, 0x0f, 0x5a, 0xc0]);
+        assert_eq!(enc(|a| a.cvtsd2si64(RAX, XMM0)), [0xf2, 0x48, 0x0f, 0x2d, 0xc0]);
     }
 }

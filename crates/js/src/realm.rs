@@ -419,6 +419,14 @@ pub struct Realm {
     /// Prototype epoch at which `Array.prototype` and `Object.prototype`
     /// were last seen without indexed properties (0: not known).
     pub(crate) array_protos_index_free: u32,
+    /// How arrays iterate (see `Realm::array_iteration`).
+    pub(crate) array_iteration: crate::interop::ArrayIteration,
+    /// The function the last `await` was continued through, for the next one
+    /// (see `Realm::run_reaction`); reachable from here only.
+    pub(crate) await_native: Option<ObjectId>,
+    /// The allocation of the last frame resumed, for the next one that
+    /// suspends (see `Realm::park_frame`).
+    pub(crate) parked_box: Option<Box<std::mem::MaybeUninit<crate::vm::Frame>>>,
     pub(crate) closure_shapes: Option<crate::vm::ClosureShapes>,
     /// `new.target` for the innermost native constructor call.
     pub new_target_stack: Vec<Value>,
@@ -923,6 +931,9 @@ impl Realm {
             gc_block: 0,
             native_roots: Vec::new(),
             array_protos_index_free: 0,
+            array_iteration: Default::default(),
+            parked_box: None,
+            await_native: None,
             closure_shapes: None,
             new_target_stack: Vec::new(),
             gc_threshold: 200_000,
@@ -1162,6 +1173,14 @@ impl Realm {
         match &self.obj(func).kind {
             ObjectKind::Native(n) => n.captures.clone(),
             _ => Vec::new(),
+        }
+    }
+
+    /// The first captured value of `func`.
+    pub(crate) fn native_capture(&self, func: ObjectId) -> Option<Value> {
+        match &self.obj(func).kind {
+            ObjectKind::Native(n) => n.captures.first().cloned(),
+            _ => None,
         }
     }
 
@@ -1529,9 +1548,8 @@ impl Realm {
         let weak = |r: u16| self.weak_realms.get(r as usize).is_some_and(Option::is_some) && r != self.current_realm;
         roots.extend(self.template_cache.values().filter(|(_, r, w)| !weak(*r) && w.alive()).map(|(o, _, _)| *o));
         self.modules.trace(&mut tmp, |r| !weak(r));
-        if let Some(c) = self.current_callee {
-            roots.push(c);
-        }
+        roots.extend(self.current_callee);
+        roots.extend(self.await_native);
         roots.extend(tmp.iter().filter_map(|v| v.as_object()));
         roots
     }

@@ -3061,13 +3061,13 @@ impl Compiler {
         let iter = self.hidden_slot("iter");
         let next = self.hidden_slot("next");
         self.compile_for_head_expr(left, right)?;
-        self.emit(if is_await { Op::GetAsyncIterator } else { Op::GetIterator });
+        self.emit(if is_await { Op::GetAsyncIterator } else { Op::GetIteratorReg });
         self.emit(Op::SetReg(next));
         self.emit(Op::SetReg(iter));
         let start = self.here();
-        self.emit(Op::GetReg(iter));
-        self.emit(Op::GetReg(next));
         if is_await {
+            self.emit(Op::GetReg(iter));
+            self.emit(Op::GetReg(next));
             self.emit(Op::IteratorNextResult);
             self.emit(Op::Await);
             // result -> value done
@@ -3079,7 +3079,7 @@ impl Compiler {
             self.emit_ic(|ic| Op::GetProp(v, ic));
             self.compile_for_of_body(left, body, label, start, iter, next, is_await, exit)
         } else {
-            self.emit(Op::IteratorNext);
+            self.emit(Op::IteratorNextReg(iter, next));
             let exit = self.emit(Op::JumpIfTrue(0));
             self.compile_for_of_body(left, body, label, start, iter, next, is_await, exit)
         }
@@ -3458,7 +3458,7 @@ impl Compiler {
             Pattern::Array { elements, rest } => {
                 // The iterator lives in registers; an abrupt completion
                 // while destructuring closes it (unless it is done).
-                self.emit(Op::GetIterator);
+                self.emit(Op::GetIteratorReg);
                 let iter = self.hidden_slot("diter");
                 let next = self.hidden_slot("dnext");
                 self.emit(Op::SetReg(next));
