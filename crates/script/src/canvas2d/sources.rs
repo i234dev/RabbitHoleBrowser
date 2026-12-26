@@ -290,8 +290,10 @@ fn canvas_of(realm: &mut Realm, v: &Value) -> Option<u32> {
     Some(id)
 }
 
-/// A `width` or `height` attribute changed: a `<canvas>` drops the bitmap of
-/// its old size at once, not at its next use.
+/// A `width` or `height` attribute was set or removed. A `<canvas>` drops its
+/// bitmap at once, not at its next use, and so does its 2D context with its
+/// drawing state and path, even if the size stays the same (HTML 4.12.5: what
+/// the page sets next is for the new bitmap).
 pub(crate) fn attribute_changed(realm: &mut Realm, n: NodeRef, name: &str) {
     if !matches!(name, "width" | "height") || !is_element(n, "canvas", Namespace::Html) {
         return;
@@ -300,16 +302,25 @@ pub(crate) fn attribute_changed(realm: &mut Realm, n: NodeRef, name: &str) {
     let Some(holder) = realm.slot(wrapper) else { return };
     let Some(&Held::Canvas { id, .. }) = realm.host_data::<Held>(holder) else { return };
     let (w, h) = attribute_size(n);
-    let webgl = store(|st| {
-        let webgl = st.webgl.contexts.contains_key(&id);
-        if !webgl && st.surfaces.get(&id).is_some_and(|s| s.attr != (w, h)) {
-            st.reset_surface(id, w, h);
+    let generation = store(|st| {
+        if st.webgl.contexts.contains_key(&id) {
+            return Err(st.surfaces.get(&id).is_some_and(|s| s.attr != (w, h)));
         }
-        webgl && st.surfaces.get(&id).is_some_and(|s| s.attr != (w, h))
+        st.reset_surface(id, w, h);
+        Ok(st.surfaces.get(&id).map_or(0, |s| s.generation))
     });
-    if webgl {
+    match generation {
         // (A size the context refuses leaves its buffer as it was.)
-        let _ = crate::webgl::resize_surface(id, w, h);
+        Err(true) => drop(crate::webgl::resize_surface(id, w, h)),
+        Err(false) => {}
+        Ok(generation) => {
+            // (Registered by canvas.js: without it there is no context.)
+            let resized = state().borrow().protos.get("__canvas_resized").copied();
+            if let Some(f) = resized {
+                let args = [Value::Object(wrapper), Value::Number(w as f64), Value::Number(h as f64), Value::Number(generation as f64)];
+                let _ = realm.call(Value::Object(f), Value::Undefined, &args);
+            }
+        }
     }
 }
 

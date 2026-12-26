@@ -3337,6 +3337,50 @@ fn canvas_present_job_survives_an_owner_that_is_not_a_node() {
     assert_eq!(out, ["done 255"]);
 }
 
+/// Setting a dimension of a canvas, however it is done and whether or not it
+/// changes the size, resets its context there and then: what the page sets
+/// afterwards is for every following drawing.
+#[test]
+fn canvas_state_set_after_a_resize_is_kept() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r##"
+        const resizes = {
+            width: (c) => { c.width = 30; },
+            same: (c) => { c.width = 20; },
+            height: (c) => { c.height = 30; },
+            both: (c) => { c.width = 40; c.height = 40; },
+            attribute: (c) => c.setAttribute('width', '30'),
+            'same attribute': (c) => c.setAttribute('height', '20'),
+            namespace: (c) => c.setAttributeNS(null, 'height', '30'),
+            removed: (c) => c.removeAttribute('width'),
+        };
+        for (const [name, resize] of Object.entries(resizes)) for (const early of [false, true]) {
+            const c = document.createElement('canvas'); c.width = c.height = 20;
+            if (early) document.body.appendChild(c);
+            const ctx = c.getContext('2d');
+            const at = (x, y) => '#' + Array.from(ctx.getImageData(x, y, 1, 1).data, (v) => (v >> 4).toString(16)).join('');
+            ctx.fillStyle = 'blue'; ctx.translate(3, 3); ctx.lineWidth = 9; ctx.save(); ctx.rect(0, 0, 20, 20); ctx.fill();
+            resize(c);
+            const cleared = [at(10, 10), ctx.fillStyle, ctx.lineWidth, ctx.getTransform().isIdentity, ctx.isPointInPath(5, 5)].join();
+            ctx.fillStyle = '#f00'; ctx.strokeStyle = '#0f0'; ctx.lineWidth = 2; ctx.translate(1, 0);
+            ctx.beginPath(); ctx.rect(0, 0, 4, 4);
+            ctx.fill();
+            ctx.fillRect(6, 0, 4, 4);
+            ctx.beginPath(); ctx.moveTo(0, 10); ctx.lineTo(18, 10); ctx.stroke();
+            ctx.strokeRect(2, 14, 4, 4);
+            // (The state saved before the resize is gone.)
+            ctx.restore();
+            ctx.fillRect(12, 0, 4, 4);
+            const drawn = [at(2, 2), at(8, 2), at(14, 2), at(5, 10), at(3, 16), at(0, 2)].join();
+            if (cleared !== '#0000,#000000,1,true,false' || drawn !== '#f00f,#f00f,#f00f,#0f0f,#0f0f,#0000') console.log(name, early, cleared, drawn);
+        }
+        console.log('done');
+        "##,
+    );
+    assert_eq!(out, ["done"]);
+}
+
 #[test]
 fn canvas_2d_rasterizes_and_encodes() {
     let out = logs_of(
