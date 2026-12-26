@@ -379,6 +379,14 @@ fn random_child_changes_match_a_full_restyle_with_controls() {
     sequences_with(5000..5500, "<!doctype html>", false, true, form_sheet);
 }
 
+/// Found by longer runs: a child of a host whose slot went, and a legend's box
+/// kept from the last layout that was not the rendered legend any more.
+#[test]
+fn sequences_that_once_differed_from_a_full_restyle() {
+    sequences(73814..73815, "<!doctype html>", true);
+    sequences_with(247371..247372, "<!doctype html>", false, true, form_sheet);
+}
+
 #[test]
 fn random_child_changes_in_a_shadow_tree_match_a_full_restyle_with_values_that_depend_on_siblings() {
     sequences_with(4000..4300, "<!doctype html>", true, false, value_sheet);
@@ -474,6 +482,60 @@ fn a_node_moved_into_unused_fallback_content_loses_its_style() {
     assert!(page.styles.get(a).is_none());
     restyled(&engine, &mut page, "the slot is free", |page| page.doc.detach(used));
     assert!(page.styles.get(a).is_some());
+}
+
+/// A child of a host whose slot goes has left the flat tree: it keeps no style,
+/// also when the same changes took the slot's place out of the shadow tree.
+#[test]
+fn a_child_whose_slot_is_gone_loses_its_style() {
+    let page = "<!doctype html><html><head><style>span { color: red }</style></head><body><div id=host><template shadowrootmode=open><div><div><slot></slot></div></div></template><span id=c><b>1</b></span></div></body></html>";
+    // (The wrapper of the slot's wrapper, the wrapper and the slot.)
+    let parts = |page: &Page| {
+        let root = page.doc.shadow_root(page.doc.element_by_id("host").unwrap()).unwrap();
+        let outer = page.doc.child_elements(root).next().unwrap();
+        let inner = page.doc.child_elements(outer).next().unwrap();
+        (outer, inner, page.doc.child_elements(inner).next().unwrap())
+    };
+    let changes: [(&str, fn(&mut Page, NodeId, NodeId, NodeId)); 4] = [
+        ("the slot removed", |page, _, _, slot| page.doc.detach(slot)),
+        ("the slot, then its wrapper", |page, _, inner, slot| {
+            page.doc.detach(slot);
+            page.doc.detach(inner);
+        }),
+        ("the slot, then the wrapper of its wrapper", |page, outer, _, slot| {
+            page.doc.detach(slot);
+            page.doc.detach(outer);
+        }),
+        ("the slot taken to the body, then its wrapper removed", |page, _, inner, slot| {
+            let body = page.doc.body().unwrap();
+            page.doc.detach(slot);
+            page.doc.append_child(body, slot);
+            page.doc.detach(inner);
+        }),
+    ];
+    for (what, change) in changes {
+        let (engine, mut page) = load(page);
+        let c = page.doc.element_by_id("c").unwrap();
+        let (outer, inner, slot) = parts(&page);
+        assert!(page.styles.get(c).is_some());
+        restyled(&engine, &mut page, what, |page| change(page, outer, inner, slot));
+        assert!(page.styles.get(c).is_none(), "{what}");
+    }
+}
+
+/// The same for a slot that is a child of an inner host, forwarding to its slot.
+#[test]
+fn a_child_whose_forwarding_slot_is_gone_loses_its_style() {
+    let (engine, mut page) = load(
+        "<!doctype html><html><head><style>span { color: red }</style></head><body><div id=host><template shadowrootmode=open><div><template shadowrootmode=open><slot></slot></template><slot></slot></div></template><span id=c>1</span></div></body></html>",
+    );
+    let c = page.doc.element_by_id("c").unwrap();
+    let root = page.doc.shadow_root(page.doc.element_by_id("host").unwrap()).unwrap();
+    let inner = page.doc.child_elements(root).next().unwrap();
+    let slot = page.doc.child_elements(inner).next().unwrap();
+    assert!(page.styles.get(c).is_some());
+    restyled(&engine, &mut page, "the forwarding slot removed", |page| page.doc.detach(slot));
+    assert!(page.styles.get(c).is_none());
 }
 
 /// `sibling-index()` and `sibling-count()` in each kind of value, on a page

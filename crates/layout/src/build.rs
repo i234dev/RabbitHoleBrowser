@@ -658,7 +658,10 @@ impl<'a> Builder<'a> {
         let doc = self.doc();
         let has_run_in = !self.run_ins.borrow().is_empty() && self.run_ins.borrow().contains_key(&node);
         if let Some(r) = self.reuse.filter(|_| !has_run_in && !matches!(doc.tag(node),Some("frame"|"frameset"))) {
-            if let Some(b) = r.take(node, style).and_then(|b| if b.run_in_host || b.never_reuse { r.give_back(b); None } else { Some(b) }) {
+            if let Some(mut b) = r.take(node, style).and_then(|b| if b.run_in_host || b.never_reuse { r.give_back(b); None } else { Some(b) }) {
+                // Set by the fieldset it was in, which may not hold it first
+                // (or at all) now: one that does sets it again.
+                b.rendered_legend = false;
                 if !b.counter_touch {
                     out.push(b);
                     return true;
