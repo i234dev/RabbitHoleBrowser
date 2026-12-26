@@ -33,7 +33,8 @@ const LIMIT: Duration = Duration::from_secs(60);
 const SEND_SLICE: Duration = Duration::from_millis(100);
 /// A batch is sent when it reaches either size.
 const FLUSH_BYTES: usize = 1024 * 1024;
-const FLUSH_COMMANDS: u32 = 4096;
+/// Few: the service draws them while the page makes the next ones.
+const FLUSH_COMMANDS: u32 = 64;
 /// Unasked messages taken before a send.
 const MAX_PENDING: usize = 64;
 

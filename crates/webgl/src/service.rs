@@ -500,6 +500,10 @@ impl Connection<'_> {
                     // device has nothing to drop.)
                     let _job = Job::start(watchdog);
                     live.context.sweep_device();
+                    // Not after every batch: a flush ends the render pass, which
+                    // a tile GPU then has to load again. (What fails here, the
+                    // next call tells.)
+                    let _ = live.context.flush_device();
                 }
                 if want_picture {
                     self.question(ctx, seq, Self::picture)
@@ -653,10 +657,6 @@ impl Connection<'_> {
                     Err(error) => return Err(End::Transport(error)),
                 }
             }
-        }
-        // A hang is better found by the context that made it than by the next.
-        if live.context.flush_device().is_err() {
-            return Ok(Some(Lost::Refused));
         }
         Ok((outcome.value() != expected).then_some(Lost::Refused))
     }
