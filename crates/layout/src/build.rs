@@ -958,7 +958,21 @@ impl<'a> Builder<'a> {
                     t = LayoutBox::new(BoxKind::Text, None, self.placeholder_style(node, style));
                     t.text = Some(Rc::from(if ph.is_empty() { "\u{200B}" } else { ph }));
                 } else {
-                    t = LayoutBox::new(BoxKind::Text, None, style.clone());
+                    // A text area shows the spaces and line breaks of its
+                    // value whatever `white-space` says (HTML §15.5.14,
+                    // as browsers do): only wrapping follows it.
+                    use rabbithole_style::WhiteSpace;
+                    let preserving = match style.white_space {
+                        WhiteSpace::Normal | WhiteSpace::PreLine => Some(WhiteSpace::PreWrap),
+                        WhiteSpace::Nowrap => Some(WhiteSpace::Pre),
+                        _ => None,
+                    };
+                    let style = preserving.map_or_else(|| style.clone(), |ws| {
+                        let mut s = (**style).clone();
+                        s.white_space = ws;
+                        Rc::new(s)
+                    });
+                    t = LayoutBox::new(BoxKind::Text, None, style);
                     t.text = Some(Rc::from(value.as_str()));
                 }
                 vec![t]

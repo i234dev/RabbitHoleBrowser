@@ -276,6 +276,13 @@ fn a_forced_break_ends_the_bidi_paragraph() {
 }
 
 #[test]
+fn a_text_area_keeps_the_spaces_of_its_value() {
+    let fx = Fx::new("<textarea id=d style='white-space:normal;width:300px'>a\nb</textarea>");
+    let t = fx.layout();
+    assert_eq!(fx.block(&t, "d").children.first().map_or(0, |c| c.lines.len()).max(fx.block(&t, "d").lines.len()), 2);
+}
+
+#[test]
 fn letter_spacing_is_not_applied_at_the_line_end() {
     let fx = Fx::new("<div id=d style='letter-spacing:10px;width:300px;text-align:right'>ab</div>");
     let t = fx.layout();
