@@ -465,7 +465,9 @@ mod image_preload {
         engine.eval_in_page(&mut page, "add(12); document.body.style.color = 'red'; history.pushState(null, '', '/later')");
         engine.tick(&mut page);
         assert_eq!(page.images_in_flight(), 18);
-        for _ in 0..6 {
+        // A loaded page asks one host for 16 at a time (six while scripts of
+        // the load are to come): HTTP/2 carries them on one connection.
+        for _ in 0..16 {
             requests.recv_timeout(Duration::from_secs(5)).unwrap();
         }
         assert!(matches!(requests.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)));
