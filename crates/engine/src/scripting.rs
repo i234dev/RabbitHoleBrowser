@@ -2884,14 +2884,16 @@ impl HostEnv for EngineEnv<'_> {
             registry.update_focus(self.page.frame_id, node, update);
             if registry.document_has_focus(self.page.frame_id) { node } else { None }
         };
+        let visible = node.map(|n| self.page.focus_should_be_visible(n)).unwrap_or(false);
         if self.page.state.focused != node {
             self.page.doc.break_edit_group();
             self.page.pointer.sequential_focus_start = None;
-            self.page.script.dom_dirty |= self.page.has_dynamic_rules;
+            // (A focus ring comes from the user agent's own rules.)
+            self.page.script.dom_dirty |= self.page.has_dynamic_rules || visible || self.page.state.focus_visible;
         }
         self.page.doc.focus_editing_host(node);
         self.page.state.focused = node;
-        self.page.state.focus_visible = node.map(|n| self.page.focus_should_be_visible(n)).unwrap_or(false);
+        self.page.state.focus_visible = visible;
     }
 }
 

@@ -826,3 +826,18 @@ fn text_size_adjust_interpolates_and_color_scheme_flips() {
     );
     assert_eq!(logs(&mut p), vec!["57% auto dark auto"]);
 }
+
+#[test]
+fn a_backdrop_animates_again_each_time_its_dialog_is_shown() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>dialog[open]::backdrop { animation: fade 100s } @keyframes fade { from { opacity: 0 } }</style><dialog id=d>x</dialog><script>
+        const d = document.getElementById('d');
+        const count = () => d.getAnimations({ subtree: true }).length;
+        d.showModal(); const first = count(); d.close(); const closed = count();
+        setTimeout(() => { d.showModal(); console.log(first, closed, count()); }, 20);</script>",
+    );
+    e.settle_for_snapshot(&mut p, std::time::Duration::from_millis(200));
+    assert_eq!(logs(&mut p), vec!["1 0 1"]);
+}

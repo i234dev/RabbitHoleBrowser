@@ -3879,3 +3879,54 @@ fn background_blend_mode_and_square_insets_animate() {
     assert!(eval(&e, &mut page, js).ends_with("|true:hue-rotate(calc(90deg))"), "{}", eval(&e, &mut page, js));
     assert_eq!(eval(&e, &mut page, "d.style.filter = ''; d.style.filter = 'hue-rotate(calc(sign(50%) * 1deg))'; d.style.filter"), "");
 }
+
+#[test]
+fn computed_shorthands_of_pseudo_elements_combine_their_longhands() {
+    let (e, mut page) = load(
+        "<!doctype html><style>#t::before { content: 'x'; background: url(\"data:,\") no-repeat blue; margin: 4px; padding: 2px 3px; border-style: solid; }</style><div id=t>a</div>",
+    );
+    let js = "const t = document.getElementById('t'); const c = getComputedStyle(t, '::before'); [c.background, c.margin, c.padding, c.borderStyle, c.marginBlockStart, c.paddingInline, c.borderBlockWidth, c.fill].join('|')";
+    assert_eq!(eval(&e, &mut page, js),
+        "rgb(0, 0, 255) url(\"data:,\") no-repeat scroll 0% 0% / auto padding-box border-box|4px|2px 3px|solid|4px|3px|3px|rgb(0, 0, 0)");
+    let js = "const d = document.getElementById('t'); [getComputedStyle(d).background, getComputedStyle(d, '::backdrop').background, getComputedStyle(d, '::backdrop').inset].join('|')";
+    let empty = "rgba(0, 0, 0, 0) none repeat scroll 0% 0% / auto padding-box border-box";
+    assert_eq!(eval(&e, &mut page, js), format!("{empty}|{empty}|0px"));
+}
+
+#[test]
+fn disabled_and_alternate_style_sheet_links_do_not_apply() {
+    let (e, mut page) = load(
+        "<!doctype html><link id=a rel=stylesheet disabled href='data:text/css,%23t{color:red}'><link id=b rel='alternate stylesheet' href='data:text/css,%23t{background-color:red}'><div id=t>x</div>",
+    );
+    let read = "[getComputedStyle(t).color, getComputedStyle(t).backgroundColor, document.getElementById('a').sheet === null].join('|')";
+    assert_eq!(eval(&e, &mut page, read), "rgb(0, 0, 0)|rgba(0, 0, 0, 0)|true");
+    // Removing `disabled` enables the sheet, the alternate one too.
+    let enable = "a.disabled = false; b.disabled = true; b.disabled = false; 1";
+    eval(&e, &mut page, enable);
+    assert_eq!(eval(&e, &mut page, read), "rgb(255, 0, 0)|rgb(255, 0, 0)|false");
+}
+
+#[test]
+fn check_visibility_follows_boxes_and_the_flat_tree() {
+    let (e, mut page) = load(
+        "<!doctype html><div style='display:none'><p id=a></p></div><details><summary id=s>s</summary><p id=b></p></details><div id=h><p id=c></p></div><p id=d></p>",
+    );
+    let js = "h.attachShadow({mode:'open'}); [a, b, s, c, d].map(n => n.checkVisibility()).join()";
+    assert_eq!(eval(&e, &mut page, js), "false,false,true,false,true");
+}
+
+#[test]
+fn setting_a_style_property_to_its_value_records_no_mutation() {
+    let (e, mut page) = load("<!doctype html><div id=t style='height:100px'></div>");
+    let js = "const o = new MutationObserver(() => {}); o.observe(t, {attributes: true}); t.style.height = '100px'; t.style.setProperty('height', '100px'); const same = o.takeRecords().length; t.style.height = '101px'; [same, o.takeRecords().length].join()";
+    assert_eq!(eval(&e, &mut page, js), "0,1");
+}
+
+#[test]
+fn transition_all_allow_discrete_keeps_a_box_while_it_leaves() {
+    // CSS Display 4: `display` to `none` flips at the end of the transition,
+    // also when `all` names it.
+    let (e, mut page) = load("<!doctype html><style>#t { transition: all 100s allow-discrete } #t.gone { display: none; opacity: 0 }</style><div id=t>x</div>");
+    let js = "getComputedStyle(t).display; t.className = 'gone'; getComputedStyle(t).display";
+    assert_eq!(eval(&e, &mut page, js), "block");
+}
