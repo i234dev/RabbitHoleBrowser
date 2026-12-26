@@ -6,6 +6,8 @@ use super::placeholder::{Key, PLACEHOLDERS};
 use super::view::Placement;
 use super::{App, ContentHandle, Document, Frame, PageState, Route, ToContent, Tree};
 use crate::gui::content::{KeyInput, TouchPhase};
+#[cfg(any(test, target_os = "android"))]
+use crate::gui::touch::TouchPoint;
 use rabbithole_engine::dom::NodeId;
 use rabbithole_engine::gfx::Rect;
 use rabbithole_engine::Modifiers;
@@ -375,16 +377,22 @@ impl Tree {
         }
     }
 
-    /// May a finger that went down at `css` need the answer of the document
-    /// that took it: is it in a touch area of its frame? Without a frame
-    /// (`root`: the top document's and its scroll offset) it may.
+    /// What the frame of the document that took the finger says of the point
+    /// `css` where it went down: whether it may be asked there, the pans its
+    /// `touch-action` allows and whether that is all of it. Without a frame
+    /// (`root`: the top document's and its scroll offset) nothing is known.
     #[cfg(any(test, target_os = "android"))]
-    pub(in crate::gui) fn touch_asks(&self, root: Option<&Frame>, css: Point, scroll: Point) -> bool {
+    pub(in crate::gui) fn touch_point(&self, root: Option<&Frame>, css: Point, scroll: Point) -> TouchPoint {
+        let read = |f: &Frame, css: Point, scroll: Point| {
+            let t = &f.touch_areas;
+            let action = t.action_at(css, scroll);
+            TouchPoint { asks: t.action_unknown || action != crate::gui::touch::TOUCH_ACTION_AUTO || t.listens_at(css, scroll), action, unknown: t.action_unknown }
+        };
         match self.input.touch.get() {
             Some(Target::Child(route)) => self.at(route, css.0, css.1)
-                .is_none_or(|(doc, x, y)| doc.frame.as_ref().is_none_or(|f| f.touch_areas.contains((x, y), doc.scroll))),
-            _ => root.is_none_or(|f| f.touch_areas.contains(css, scroll)),
-        }
+                .and_then(|(doc, x, y)| doc.frame.as_ref().map(|f| read(f, (x, y), doc.scroll))),
+            _ => root.map(|f| read(f, css, scroll)),
+        }.unwrap_or_default()
     }
 
     /// May an answer from the root document count for the current sequence?

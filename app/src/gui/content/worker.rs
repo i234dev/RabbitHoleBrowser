@@ -4383,11 +4383,11 @@ impl Worker {
         let result = self.page_op(|engine, page| {
             let mut r = engine.touch(page, engine_phase, id, x, y, mods, cancelable);
             let out = std::mem::take(&mut r.outcome);
-            ((r.prevented, crate::gui::touch::action_bits(r.touch_action)), out)
+            ((r.prevented, crate::gui::touch::action_bits(r.touch_action), answer && engine.touch_listening(page)), out)
         });
         if answer {
-            let (prevented, touch_action) = result.unwrap_or((false, crate::gui::touch::TOUCH_ACTION_AUTO));
-            self.send(FromContent::TouchAck { seq, prevented, touch_action });
+            let (prevented, touch_action, listening) = result.unwrap_or((false, crate::gui::touch::TOUCH_ACTION_AUTO, false));
+            self.send(FromContent::TouchAck { seq, prevented, touch_action, listening });
         }
     }
 

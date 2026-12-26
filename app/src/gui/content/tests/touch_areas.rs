@@ -1,7 +1,8 @@
-//! The areas of a frame where a finger's pan may need the page's answer
-//! (`Frame::touch_areas`): outside them the UI does not wait.
+//! The areas of a frame where a finger's pan may need the page's answer or
+//! `touch-action` forbids it (`Frame::touch_areas`).
 use super::*;
 use rabbithole_engine::gfx::Color;
+use crate::gui::touch::{TOUCH_ACTION_AUTO, TOUCH_ACTION_PAN_X, TOUCH_ACTION_PAN_Y};
 use rabbithole_engine::TouchAreas;
 
 /// A page with a box `#a` of 100x100 at the top left, and `script`.
@@ -39,7 +40,12 @@ fn areas(body: &str, script: &str) -> Arc<TouchAreas> {
 }
 
 fn at(a: &TouchAreas, x: f32, y: f32) -> bool {
-    a.contains((x, y), (0.0, 0.0))
+    a.listens_at((x, y), (0.0, 0.0))
+}
+
+/// The pans the frame says `touch-action` allows at a point.
+fn pans(a: &TouchAreas, x: f32, y: f32) -> u8 {
+    a.action_at((x, y), (0.0, 0.0))
 }
 
 /// The box `#a` asks, the rest of the page does not.
@@ -87,18 +93,44 @@ fn the_text_of_an_inline_element_is_an_area() {
 }
 
 #[test]
-fn touch_action_makes_an_area() {
-    only_the_box(&areas("<div id=a style='touch-action:none'></div>", ""));
-    only_the_box(&areas("<div id=a style='touch-action:pan-y'></div>", ""));
+fn a_listener_on_a_shadow_root_covers_its_host() {
+    let a = areas(BOX, "var r = a.attachShadow({mode: 'open'}); r.innerHTML = '<slot></slot><p>text</p>'; r.addEventListener('touchstart', f, no)");
+    assert!(!a.everywhere && at(&a, 50.0, 50.0), "{a:?}");
+}
+
+#[test]
+fn touch_action_makes_an_area_with_its_axes() {
+    for (value, bits) in [("none", 0), ("pan-x", TOUCH_ACTION_PAN_X), ("pan-y", TOUCH_ACTION_PAN_Y)] {
+        let a = areas(&format!("<div id=a style='touch-action:{value}'></div>"), "");
+        assert!(!a.everywhere && !a.action_unknown, "{a:?}");
+        assert_eq!((pans(&a, 50.0, 50.0), pans(&a, 50.0, 300.0)), (bits, TOUCH_ACTION_AUTO), "{value}");
+        assert!(!at(&a, 50.0, 50.0), "no listener there: {a:?}");
+    }
     nowhere(&areas("<div id=a style='touch-action:auto'></div>", ""));
+}
+
+#[test]
+fn touch_action_is_kept_where_listeners_are_everywhere() {
+    let a = areas("<div id=a style='touch-action:none'></div>", "window.addEventListener('touchmove', f, no)");
+    assert!(a.everywhere && !a.action_unknown, "{a:?}");
+    assert_eq!(pans(&a, 50.0, 50.0), 0);
+    let a = areas(BOX, "document.body.style.touchAction = 'pan-y'");
+    assert_eq!(pans(&a, 500.0, 500.0), TOUCH_ACTION_PAN_Y, "{a:?}");
+    assert!(!a.everywhere && !a.action_unknown, "{a:?}");
+}
+
+#[test]
+fn a_touch_action_that_cannot_be_placed_is_said_to_be_unknown() {
+    let a = areas("<div style='transform:translateX(5px)'><div id=a style='touch-action:none'></div></div>", "");
+    assert!(a.action_unknown && !a.everywhere, "{a:?}");
 }
 
 #[test]
 fn a_fixed_element_is_an_area_of_the_viewport() {
     let a = areas("<div id=a style='position:fixed; top:0; left:0'></div><div style='height:3000px'></div>", "a.addEventListener('touchstart', f, no)");
     assert!(!a.everywhere, "{a:?}");
-    assert!(a.contains((50.0, 50.0), (0.0, 1000.0)), "{a:?}");
-    assert!(!a.contains((50.0, 300.0), (0.0, 0.0)), "{a:?}");
+    assert!(a.listens_at((50.0, 50.0), (0.0, 1000.0)), "{a:?}");
+    assert!(!a.listens_at((50.0, 300.0), (0.0, 0.0)), "{a:?}");
 }
 
 #[test]
@@ -112,7 +144,6 @@ fn a_listener_above_the_boxes_is_everywhere() {
     ] {
         assert!(areas(BOX, script).everywhere, "{script}");
     }
-    assert!(areas(BOX, "document.body.style.touchAction = 'pan-y'").everywhere);
 }
 
 #[test]

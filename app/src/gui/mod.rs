@@ -3075,14 +3075,14 @@ impl App {
                 let s = self.tabs[idx].embeds.root_state(s);
                 self.tabs[idx].state = s;
             }
-            FromContent::TouchAck { seq, prevented, touch_action } => {
+            FromContent::TouchAck { seq, prevented, touch_action, listening } => {
                 // Only the document that took the finger can answer for it.
                 #[cfg(target_os = "android")]
                 if active && self.tabs[idx].embeds.accepts_root_touch_ack() {
-                    self.touch_ack(seq, prevented, touch_action);
+                    self.touch_ack(seq, prevented, touch_action, listening);
                 }
                 #[cfg(not(target_os = "android"))]
-                let _ = (seq, prevented, touch_action);
+                let _ = (seq, prevented, touch_action, listening);
             }
             FromContent::ShortcutLinks(links) => {
                 if let Some(links) = self.asked_shortcut(idx, links) {

@@ -436,8 +436,10 @@ pub enum FromContent {
     PressRejected,
     /// The page's answer to a cancelable `Touch` `Start` or `Move`:
     /// whether a listener cancelled it, and the effective `touch-action`
-    /// bits at the touch point (see `touch::TOUCH_ACTION_*`).
-    TouchAck { seq: u32, prevented: bool, touch_action: u8 },
+    /// bits at the touch point (see `touch::TOUCH_ACTION_*`). `listening`:
+    /// a listener that may cancel hears this finger, also one added by the
+    /// page while it handled this message.
+    TouchAck { seq: u32, prevented: bool, touch_action: u8, listening: bool },
     /// A new document replaced the old one (first paint follows). `opaque`:
     /// its origin is, whatever its address (a sandboxed response).
     Committed { url: Url, title: String, push_history: bool, source: EntrySource, opaque: bool },

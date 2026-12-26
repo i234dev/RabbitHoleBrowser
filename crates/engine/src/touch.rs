@@ -8,7 +8,7 @@
 //! [`Engine::touch_pointer_cancel`] when the browser takes it (pan/scroll),
 //! after which touch events continue but pointer events stop.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rabbithole_dom::{Document, DocumentWeak, NodeId};
@@ -92,57 +92,112 @@ impl std::ops::BitOr for TouchAction {
     }
 }
 
-/// The most areas a frame carries: a page with more asks everywhere.
+/// The most areas a frame carries (see [`TouchAreas::add`]).
 pub const MAX_TOUCH_AREAS: usize = 64;
 
-/// Where a touch can be cancelled, or a `touch-action` other than `auto`
-/// applies: outside these areas a pan need not wait for the page.
+/// `TouchArea::action`: the pans `touch-action` allows.
+const PANS: u8 = TouchAction::PAN_X.0 | TouchAction::PAN_Y.0;
+
+/// A box where a finger needs more than the browser's own answer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TouchArea {
+    /// Document CSS px, or viewport CSS px when `fixed`.
+    pub rect: Rect,
+    pub fixed: bool,
+    /// A listener that may cancel the touch hears a finger here.
+    pub listener: bool,
+    /// The pans `touch-action` allows here (`TouchAction` bits).
+    pub action: u8,
+}
+
+/// Where a touch can be cancelled, and where `touch-action` forbids a pan:
+/// elsewhere a pan need not wait for the page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TouchAreas {
+    /// A listener that may cancel can be anywhere.
     pub everywhere: bool,
-    /// Boxes in document CSS px, or in viewport CSS px when `true` (fixed).
-    pub areas: Vec<(Rect, bool)>,
+    /// The pans `touch-action` allows everywhere (that of the root or body).
+    pub action: u8,
+    /// Some `touch-action` could not be placed: only the page knows it.
+    pub action_unknown: bool,
+    pub areas: Vec<TouchArea>,
 }
 
 /// Nothing known: ask.
 impl Default for TouchAreas {
     fn default() -> TouchAreas {
-        TouchAreas::everywhere()
+        TouchAreas { everywhere: true, action_unknown: true, ..TouchAreas::nowhere() }
     }
 }
 
 impl TouchAreas {
-    pub fn everywhere() -> TouchAreas {
-        TouchAreas { everywhere: true, areas: Vec::new() }
-    }
-
     pub fn nowhere() -> TouchAreas {
-        TouchAreas { everywhere: false, areas: Vec::new() }
+        TouchAreas { everywhere: false, action: PANS, action_unknown: false, areas: Vec::new() }
     }
 
-    /// Can a finger at viewport point `css` of a page scrolled to `scroll`
-    /// need the page's answer?
-    pub fn contains(&self, css: (f32, f32), scroll: (f32, f32)) -> bool {
-        self.everywhere || self.areas.iter().any(|(r, fixed)| {
-            if *fixed { r.contains(css.0, css.1) } else { r.contains(css.0 + scroll.0, css.1 + scroll.1) }
+    fn at(&self, css: (f32, f32), scroll: (f32, f32)) -> impl Iterator<Item = &TouchArea> {
+        self.areas.iter().filter(move |a| {
+            if a.fixed { a.rect.contains(css.0, css.1) } else { a.rect.contains(css.0 + scroll.0, css.1 + scroll.1) }
         })
     }
 
-    /// Add an area. More than `MAX_TOUCH_AREAS`, or one that is not a
-    /// number, is everywhere.
-    fn add(&mut self, r: Rect, fixed: bool) {
-        if self.everywhere || r.w <= 0.0 || r.h <= 0.0 {
+    /// Can a listener cancel a finger that goes down at viewport point `css`
+    /// of a page scrolled to `scroll`?
+    pub fn listens_at(&self, css: (f32, f32), scroll: (f32, f32)) -> bool {
+        self.everywhere || self.at(css, scroll).any(|a| a.listener)
+    }
+
+    /// The pans the placed `touch-action` allows there.
+    pub fn action_at(&self, css: (f32, f32), scroll: (f32, f32)) -> u8 {
+        self.at(css, scroll).fold(self.action, |bits, a| bits & a.action)
+    }
+
+    /// Listeners can no longer be placed.
+    fn listen_everywhere(&mut self) {
+        self.everywhere = true;
+        self.areas.retain(|a| a.action != PANS);
+        self.areas.iter_mut().for_each(|a| a.listener = false);
+    }
+
+    /// Add an area. Past `MAX_TOUCH_AREAS`, or for one that is not a number,
+    /// what it says is said of the whole page.
+    fn add(&mut self, mut area: TouchArea) {
+        area.listener &= !self.everywhere;
+        let r = area.rect;
+        if (!area.listener && area.action == PANS) || r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
-        let covered = |(a, f): &(Rect, bool)| *f == fixed && a.x <= r.x && a.y <= r.y && a.right() >= r.right() && a.bottom() >= r.bottom();
+        if ![r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) {
+            self.lose(area);
+            return;
+        }
+        let covered = |a: &TouchArea| a.fixed == area.fixed && (a.listener || !area.listener) && a.action & area.action == a.action
+            && a.rect.x <= r.x && a.rect.y <= r.y && a.rect.right() >= r.right() && a.rect.bottom() >= r.bottom();
         if self.areas.iter().any(covered) {
             return;
         }
-        if self.areas.len() >= MAX_TOUCH_AREAS || ![r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) {
-            *self = TouchAreas::everywhere();
-            return;
+        if self.areas.len() >= MAX_TOUCH_AREAS {
+            if area.listener {
+                self.listen_everywhere();
+                area.listener = false;
+            }
+            if area.action == PANS {
+                return;
+            }
+            if self.areas.len() >= MAX_TOUCH_AREAS {
+                self.action_unknown = true;
+                return;
+            }
         }
-        self.areas.push((r, fixed));
+        self.areas.push(area);
+    }
+
+    /// An area that cannot be placed.
+    fn lose(&mut self, area: TouchArea) {
+        if area.listener {
+            self.listen_everywhere();
+        }
+        self.action_unknown |= area.action != PANS;
     }
 }
 
@@ -151,13 +206,21 @@ impl TouchAreas {
 pub(crate) type TouchAreasCache = std::cell::RefCell<Option<((u64, (u64, u64)), Arc<TouchAreas>)>>;
 
 /// What a node's place in the tree says about its boxes.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Reach {
-    /// It or an ancestor has a listener or a `touch-action`.
-    wanted: bool,
+    /// It or an ancestor has a listener.
+    listener: bool,
+    /// The pans `touch-action` allows on it and its ancestors.
+    action: u8,
     /// It or an ancestor can be painted away from its layout box
     /// (transformed, sticky, animated).
     unplaceable: bool,
+}
+
+impl Default for Reach {
+    fn default() -> Reach {
+        Reach { listener: false, action: PANS, unplaceable: false }
+    }
 }
 
 /// Is a box with this style painted somewhere else than it was laid out, or
@@ -166,16 +229,19 @@ fn moves(s: &ComputedStyle) -> bool {
     s.has_transform() || s.position == Position::Sticky || s.animations.iter().any(|a| a.name != "none")
 }
 
-fn declares_touch_action(page: &Page, node: NodeId) -> bool {
+/// The pans `node`'s own `touch-action` allows.
+fn declared_pans(page: &Page, node: NodeId) -> u8 {
     page.styles.get(node)
         .and_then(|s| rabbithole_style::props::keyword_props::declared(s, "touch-action"))
-        .is_some_and(|v| TouchAction::parse(v) != TouchAction::AUTO)
+        .map_or(PANS, |v| TouchAction::parse(v).0 & PANS)
 }
 
 struct AreaWalk<'a> {
     page: &'a Page,
-    listeners: std::collections::HashSet<NodeId>,
+    listeners: HashSet<NodeId>,
     reach: HashMap<NodeId, Reach>,
+    /// Some element forbids a pan.
+    forbids: bool,
     out: TouchAreas,
 }
 
@@ -192,6 +258,11 @@ struct Place {
 }
 
 impl AreaWalk<'_> {
+    /// Has `node`, or its shadow tree, a listener?
+    fn listens(&self, node: NodeId) -> bool {
+        self.listeners.contains(&node) || self.page.doc.shadow_root(node).is_some_and(|r| self.listeners.contains(&r))
+    }
+
     fn reach(&mut self, node: NodeId) -> Reach {
         let mut chain = Vec::new();
         let mut cur = Some(node);
@@ -205,27 +276,39 @@ impl AreaWalk<'_> {
             cur = self.page.doc.flat_parent(n);
         }
         for n in chain.into_iter().rev() {
-            reach.wanted |= self.listeners.contains(&n) || declares_touch_action(self.page, n);
+            reach.listener |= self.listens(n);
+            reach.action &= declared_pans(self.page, n);
             reach.unplaceable |= self.page.styles.get(n).is_some_and(|s| moves(s));
             self.reach.insert(n, reach);
         }
         reach
     }
 
-    fn add(&mut self, r: Rect, place: Place) {
+    /// Does a box of a node that reaches `reach` need an area?
+    fn wanted(&self, reach: &Reach) -> bool {
+        reach.listener || reach.action != self.out.action
+    }
+
+    fn add(&mut self, rect: Rect, reach: Reach, place: Place) {
+        let area = |rect| TouchArea { rect, fixed: place.fixed, listener: reach.listener, action: reach.action };
         match place.scroller {
-            None => self.out.add(r, place.fixed),
+            None => self.out.add(area(rect)),
             Some(clip) => {
-                self.out.add(clip, place.fixed);
+                self.out.add(area(clip));
                 if place.escapes {
-                    self.out.add(r, place.fixed);
+                    self.out.add(area(rect));
                 }
             }
         }
     }
 
+    /// Nothing more to learn.
+    fn done(&self) -> bool {
+        self.out.everywhere && (!self.forbids || self.out.action_unknown)
+    }
+
     fn walk(&mut self, b: &LayoutBox, mut place: Place) {
-        if self.out.everywhere {
+        if self.done() {
             return;
         }
         if b.fixed {
@@ -233,27 +316,27 @@ impl AreaWalk<'_> {
         }
         place.escapes |= place.scroller.is_some() && matches!(b.style.position, Position::Absolute | Position::Fixed);
         let inherited = b.node.map(|n| self.reach(n));
-        if let Some(reach) = inherited.filter(|r| r.wanted) {
-            if reach.unplaceable || moves(&b.style) || b.moves_contents() || b.is_fragmented() {
-                self.out = TouchAreas::everywhere();
-                return;
-            }
+        if let Some(reach) = inherited.filter(|r| self.wanted(r)) {
             let mut r = b.rect;
             if b.marker.is_some() {
                 // The marker is outside the box.
                 let w = 3.0 * b.style.font_size;
                 r = Rect::new(r.x - w, r.y, r.w + 2.0 * w, r.h);
             }
-            self.add(r, place);
+            if reach.unplaceable || moves(&b.style) || b.moves_contents() || b.is_fragmented() {
+                self.out.lose(TouchArea { rect: r, fixed: place.fixed, listener: reach.listener, action: reach.action });
+            } else {
+                self.add(r, reach, place);
+            }
         }
         for line in &b.lines {
             for f in &line.fragments {
-                let Some(reach) = f.node.map(|n| self.reach(n)).or(inherited).filter(|r| r.wanted) else { continue };
+                let Some(reach) = f.node.map(|n| self.reach(n)).or(inherited).filter(|r| self.wanted(r)) else { continue };
                 if reach.unplaceable || b.moves_contents() {
-                    self.out = TouchAreas::everywhere();
-                    return;
+                    self.out.lose(TouchArea { rect: f.rect, fixed: place.fixed, listener: reach.listener, action: reach.action });
+                } else {
+                    self.add(f.rect, reach, place);
                 }
-                self.add(f.rect, place);
             }
         }
         if b.scroll_container && place.scroller.is_none() {
@@ -265,43 +348,46 @@ impl AreaWalk<'_> {
     }
 }
 
-/// `nodes` have listeners that may cancel a touch.
-fn areas_of(page: &Page, nodes: Vec<NodeId>) -> TouchAreas {
+/// `nodes` have listeners that may cancel a touch; `anywhere`: so has the
+/// window or another document.
+fn areas_of(page: &Page, anywhere: bool, nodes: Vec<NodeId>) -> TouchAreas {
     let doc = &page.doc;
     let root = [Some(Document::ROOT), doc.html_element(), doc.body()];
     let declared: Vec<NodeId> = if uses_touch_action_in(page) {
         page.styles.styles.iter().enumerate()
-            .filter(|(_, s)| s.as_ref().and_then(|s| rabbithole_style::props::keyword_props::declared(s, "touch-action")).is_some_and(|v| TouchAction::parse(v) != TouchAction::AUTO))
+            .filter(|(_, s)| s.as_ref().and_then(|s| rabbithole_style::props::keyword_props::declared(s, "touch-action")).is_some_and(|v| TouchAction::parse(v).0 & PANS != PANS))
             .map(|(n, _)| n).collect()
     } else {
         Vec::new()
     };
-    for &n in nodes.iter().chain(&declared) {
-        if root.contains(&Some(n)) {
-            return TouchAreas::everywhere();
-        }
+    let mut out = TouchAreas::nowhere();
+    if anywhere || nodes.iter().any(|&n| root.contains(&Some(n))) {
+        out.listen_everywhere();
+    }
+    for &n in declared.iter().filter(|&&n| root.contains(&Some(n))) {
+        out.action &= declared_pans(page, n);
+    }
+    let mut walk = AreaWalk { page, listeners: nodes.iter().copied().collect(), reach: HashMap::new(), forbids: !declared.is_empty(), out };
+    for (&n, listener) in nodes.iter().map(|n| (n, true)).chain(declared.iter().map(|n| (n, false))) {
         if n >= doc.nodes.len() || !doc.is_connected(n) {
             continue;
         }
         // An image map's area and the shapes inside an `<svg>` are hit
         // where no box of the layout tree says.
         let tag = |n: NodeId| doc.element(n).map(|e| e.tag.as_str());
+        let mut hidden = tag(n) == Some("area");
         let mut cur = doc.flat_parent(n);
-        if tag(n) == Some("area") {
-            return TouchAreas::everywhere();
-        }
         while let Some(p) = cur {
-            if tag(p) == Some("svg") {
-                return TouchAreas::everywhere();
-            }
+            hidden |= tag(p) == Some("svg");
             cur = doc.flat_parent(p);
         }
+        if hidden {
+            walk.out.lose(TouchArea { rect: Rect::new(0.0, 0.0, 0.0, 0.0), fixed: false, listener, action: if listener { PANS } else { declared_pans(page, n) } });
+        }
     }
-    if nodes.is_empty() && declared.is_empty() {
-        return TouchAreas::nowhere();
+    if !nodes.is_empty() || !declared.is_empty() {
+        walk.walk(&page.layout.root, Place::default());
     }
-    let mut walk = AreaWalk { page, listeners: nodes.into_iter().collect(), reach: HashMap::new(), out: TouchAreas::nowhere() };
-    walk.walk(&page.layout.root, Place::default());
     walk.out
 }
 
@@ -495,23 +581,55 @@ impl Engine {
     /// pan (see [`TouchAreas`]). Computed again only when styles, the layout
     /// or the listeners changed.
     pub fn touch_areas(&self, page: &Page) -> Arc<TouchAreas> {
-        // A child document's listeners and `touch-action` are not placed.
-        let framed = page.frames.children.iter().filter_map(|c| c.page.as_deref())
-            .any(|c| touch_listeners_in(c).0 || uses_touch_action_in(c));
-        if framed {
-            return Arc::new(TouchAreas::everywhere());
-        }
         let host = page.script.host.as_ref();
         let key = (page.incr.tree_generation(), host.map_or((0, 0), |h| h.listener_revision()));
-        if let Some((k, areas)) = page.pointer.touch_areas_cache.borrow().as_ref() {
-            if *k == key {
-                return areas.clone();
+        let kept = page.pointer.touch_areas_cache.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, a)| a.clone());
+        let mut areas = kept.unwrap_or_else(|| {
+            let (anywhere, nodes) = host.map_or((false, Vec::new()), |h| h.touch_targets());
+            let areas = Arc::new(areas_of(page, anywhere, nodes));
+            *page.pointer.touch_areas_cache.borrow_mut() = Some((key, areas.clone()));
+            areas
+        });
+        // A child document's listeners and `touch-action` are not placed.
+        for child in page.frames.children.iter().filter_map(|c| c.page.as_deref()) {
+            if !areas.everywhere && touch_listeners_in(child).0 {
+                Arc::make_mut(&mut areas).listen_everywhere();
+            }
+            if !areas.action_unknown && uses_touch_action_in(child) {
+                Arc::make_mut(&mut areas).action_unknown = true;
             }
         }
-        let (anywhere, nodes) = host.map_or((false, Vec::new()), |h| h.touch_targets());
-        let areas = Arc::new(if anywhere { TouchAreas::everywhere() } else { areas_of(page, nodes) });
-        *page.pointer.touch_areas_cache.borrow_mut() = Some((key, areas.clone()));
         areas
+    }
+
+    /// Does a listener that may cancel hear the events of the finger that is
+    /// down? Asked after a step of its sequence, so that one the page added
+    /// in that step counts.
+    pub fn touch_listening(&self, page: &Page) -> bool {
+        let Some(seq) = page.pointer.touch.seq.as_ref() else { return false };
+        if let Some(node) = seq.frame {
+            let child = page.frames.get(node).and_then(|c| c.page.as_deref());
+            return child.is_none_or(|child| self.touch_listening(child));
+        }
+        let Some(host) = page.script.host.as_ref() else { return false };
+        let (anywhere, nodes) = host.touch_targets();
+        if anywhere {
+            return true;
+        }
+        // Every node the events can pass: through slots and shadow roots.
+        let nodes: HashSet<NodeId> = nodes.into_iter().collect();
+        let doc = &page.doc;
+        let (mut seen, mut left) = (HashSet::new(), vec![seq.target, Document::ROOT]);
+        while let Some(n) = left.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            if nodes.contains(&n) {
+                return true;
+            }
+            left.extend([doc.parent(n), doc.flat_parent(n), doc.shadow_host(n)].into_iter().flatten());
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
