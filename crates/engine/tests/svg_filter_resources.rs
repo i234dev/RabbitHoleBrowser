@@ -32,7 +32,10 @@ fn serve(handler: impl Fn(&str) -> (String, Vec<u8>) + Send + 'static) -> (Strin
                 }
             }
             let Some(path) = first.split_whitespace().nth(1) else { continue };
-            seen.lock().unwrap().push(path.to_string());
+            // (The page's icon is asked for whenever it suits the engine.)
+            if path != "/favicon.ico" {
+                seen.lock().unwrap().push(path.to_string());
+            }
             let (head, body) = handler(path);
             let _ = write!(stream, "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             let _ = stream.write_all(&body);
@@ -122,4 +125,55 @@ fn external_filter_rejects_cross_origin_urls_and_redirects() {
     assert_eq!(pixel(&engine, &page, 10, 10), RED);
     assert_eq!(pixel(&engine, &page, 40, 10), RED);
     assert!(seen.lock().unwrap().is_empty());
+}
+
+const SPRITE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" style="display:none"><defs><linearGradient id="g"><stop stop-color="#00f"/></linearGradient></defs>
+    <symbol id="icon" viewBox="0 0 10 10"><path d="M0 0h10v10H0z" fill="currentColor"/></symbol>
+    <symbol id="filled" viewBox="0 0 10 10"><rect width="10" height="10" fill="url(#g)"/></symbol>
+    <rect id="plain" width="10" height="10"/></svg>"##;
+
+#[test]
+fn use_elements_take_symbols_of_another_document() {
+    let (origin, seen) = serve(|path| match path {
+        "/icons/sprite.svg?v=1" => ok("image/svg+xml", SPRITE),
+        _ => missing(),
+    });
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = open(&mut engine, &origin, r##"<!doctype html><style>body { margin: 0; display: flex; color: rgb(0,255,0) } svg { width: 20px; height: 20px }</style>
+        <svg id=a><use href="/icons/sprite.svg?v=1#icon"></use></svg>
+        <svg style="color: rgb(0,0,255)"><use xlink:href="../icons/sprite.svg?v=1#icon"></use></svg>
+        <svg><use href="/icons/sprite.svg?v=1#filled"></use><linearGradient id=g><stop stop-color=red /></linearGradient></svg>
+        <svg fill="rgb(255,0,0)" viewBox="0 0 10 10"><use href="/icons/sprite.svg?v=1#plain"></use></svg>
+        <svg><use href="/icons/sprite.svg?v=1#absent"></use></svg>"##);
+    // The colour is the referencing element's; ids are the other document's.
+    assert_eq!([10, 30, 50, 70, 90].map(|x| pixel(&engine, &page, x, 10)), [GREEN, BLUE, BLUE, RED, [255, 255, 255]]);
+    assert_eq!(seen.lock().unwrap().as_slice(), ["/icons/sprite.svg?v=1"], "one request for all of them");
+    // A script names another symbol of a document already here.
+    engine.eval_in_page(&mut page, "document.querySelector('#a use').setAttribute('href', '/icons/sprite.svg?v=1#filled'); 1");
+    engine.settle_for_snapshot(&mut page, Duration::from_millis(100));
+    assert_eq!(pixel(&engine, &page, 10, 10), BLUE);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn use_elements_ask_only_for_allowed_documents_of_their_origin() {
+    let (other, other_seen) = serve(|_| ok("image/svg+xml", SPRITE));
+    let (origin, seen) = serve(|path| match path {
+        "/text.svg" => ok("text/plain", SPRITE),
+        _ => ok("image/svg+xml", SPRITE),
+    });
+    let body = |href: &str| format!("<!doctype html><style>body {{ margin: 0; color: rgb(0,255,0) }} svg {{ width: 20px; height: 20px }}</style><svg><use href='{href}'></use></svg>");
+    let mut engine = Engine::new_bundled_fonts_only();
+    for href in [format!("{other}/sprite.svg#icon"), "/text.svg#icon".into(), "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>#icon".replace('\'', "%27")] {
+        let page = open(&mut engine, &origin, &body(&href));
+        assert_eq!(pixel(&engine, &page, 10, 10), [255; 3], "{href}");
+    }
+    assert!(other_seen.lock().unwrap().is_empty(), "no request to another origin");
+    let before = seen.lock().unwrap().len();
+    let csp = "<meta http-equiv=Content-Security-Policy content=\"img-src 'none'\">";
+    let page = open(&mut engine, &origin, &body("/refused.svg#icon").replace("<style>", &format!("{csp}<style>")));
+    assert_eq!(pixel(&engine, &page, 10, 10), [255; 3]);
+    assert_eq!(seen.lock().unwrap().len(), before, "img-src refuses it before the request");
+    let page = open(&mut engine, &origin, &body("/fine.svg#icon"));
+    assert_eq!(pixel(&engine, &page, 10, 10), GREEN);
 }

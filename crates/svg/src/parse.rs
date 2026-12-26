@@ -91,6 +91,8 @@ pub enum Kind {
         y: f32,
         width: Option<f32>,
         height: Option<f32>,
+        /// The document `href` is an id of, when it is not this one.
+        sheet: Option<std::sync::Arc<crate::SvgTree>>,
     },
     Shape { path: Vec<PathSeg>, markable: bool },
     Marker(Box<crate::marker::Marker>),
@@ -753,9 +755,21 @@ impl<'a> Builder<'a> {
                 mk(Kind::Symbol { viewbox, par, width, height, overflow_visible }, children)
             }
             "use" => {
-                let href = self.reference_id(n)?;
+                let mut href = self.reference_id(n)?;
                 if href.is_empty() {
                     return None;
+                }
+                // `file.svg#id`: an element of another document (a sprite
+                // of icons), unless the address is this document's own.
+                let mut sheet = None;
+                if let Some((url, resources)) = self.href(n).filter(|h| !h.starts_with('#') && h.contains('#')).zip(self.resources) {
+                    match resources.local_filter_id(&url) {
+                        Some(id) => href = crate::percent_decode(&id).into_owned(),
+                        None => {
+                            sheet = Some(resources.used_document(&url)?);
+                            href = crate::percent_decode(url.split_once('#').map_or("", |(_, id)| id)).into_owned();
+                        }
+                    }
                 }
                 let x = self.geo(n, "x", vw).unwrap_or(0.0);
                 let y = self.geo(n, "y", vh).unwrap_or(0.0);
@@ -763,14 +777,14 @@ impl<'a> Builder<'a> {
                 let height = self.attr(n, "height").and_then(parse_length).map(|l| l.resolve(vh));
                 // Make sure the referenced element exists in the tree even
                 // when it lives outside this <svg> (sprite sheets).
-                if !self.ids.contains_key(&href) {
+                if sheet.is_none() && !self.ids.contains_key(&href) {
                     if let Some(target) = self.doc.element_by_id(&href) {
                         if !self.doc.descendants(target).any(|d| d == n) {
                             let _ = self.build_node(target, depth + 1, false, flow);
                         }
                     }
                 }
-                mk(Kind::Use { href, x, y, width, height }, Vec::new())
+                mk(Kind::Use { href, x, y, width, height, sheet }, Vec::new())
             }
             "path" => {
                 // Standalone SVG has no page cascade to resolve explicit
@@ -1576,11 +1590,13 @@ fn compute_bboxes(b: &mut Built) {
             Kind::Text(t) => t.approx_bbox(),
             Kind::Image { rect, .. } => Some(*rect),
             Kind::Svg { rect, .. } => Some(*rect),
-            Kind::Use { href, x, y, width, height } => {
-                let target = b.ids.get(href).copied();
+            Kind::Use { href, x, y, width, height, sheet } => {
+                let from = sheet.as_ref().map_or(b, |s| s.built());
+                let target = from.ids.get(href).copied();
                 let inner = match target {
-                    Some(t) => match &b.nodes[t].kind {
+                    Some(t) => match &from.nodes[t].kind {
                         Kind::Symbol { .. } | Kind::Svg { .. } => Some(Rect::new(0.0, 0.0, width.unwrap_or(100.0), height.unwrap_or(100.0))),
+                        _ if sheet.is_some() => from.nodes[t].bbox.map(|r| transform_rect_bounds(&from.nodes[t].transform, r)),
                         _ => bbox_of(b, t, depth + 1, memo).map(|r| transform_rect_bounds(&b.nodes[t].transform, r)),
                     },
                     None => None,
