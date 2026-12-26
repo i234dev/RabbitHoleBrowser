@@ -85,8 +85,14 @@ impl StreamedResponse {
     }
 
     /// Read the whole body (up to `limit` bytes) into a `Response`.
-    pub fn into_response(mut self, limit: usize) -> Result<Response, FetchError> {
-        let body = read_limited(&mut self.reader, limit)?;
+    pub fn into_response(self, limit: usize) -> Result<Response, FetchError> {
+        self.into_response_seen(limit, |_| {})
+    }
+
+    /// [`StreamedResponse::into_response`]; `seen` is given each piece of the
+    /// body as it arrives.
+    pub fn into_response_seen(mut self, limit: usize, seen: impl FnMut(&[u8])) -> Result<Response, FetchError> {
+        let body = read_limited_seen(&mut self.reader, limit, seen)?;
         Ok(Response { url: self.url, opaque: false, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers, status_text: self.status_text })
     }
 
@@ -1576,7 +1582,11 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn read_limited<R: Read>(mut reader: R, max: usize) -> Result<Vec<u8>, FetchError> {
+fn read_limited<R: Read>(reader: R, max: usize) -> Result<Vec<u8>, FetchError> {
+    read_limited_seen(reader, max, |_| {})
+}
+
+fn read_limited_seen<R: Read>(mut reader: R, max: usize, mut seen: impl FnMut(&[u8])) -> Result<Vec<u8>, FetchError> {
     let mut body = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
@@ -1594,6 +1604,7 @@ fn read_limited<R: Read>(mut reader: R, max: usize) -> Result<Vec<u8>, FetchErro
         if body.len() > max {
             return Err(FetchError::TooLarge);
         }
+        seen(&buf[..n]);
     }
     Ok(body)
 }

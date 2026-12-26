@@ -262,7 +262,7 @@ impl ScriptState {
 
 struct AsyncScriptFetch {
     scripts: Vec<ScriptSource>,
-    response: Receiver<Result<Response, FetchError>>,
+    response: Receiver<crate::early::Answer>,
 }
 
 /// Async scripts share a fetch per URL and fallback encoding.
@@ -312,6 +312,8 @@ impl AsyncScriptLoads {
             // Grouped by what the request depends on: any of them will do.
             let response = self.loader.fetch_async_script(url, &self.initiator, &scripts[0]);
             self.in_flight.push(AsyncScriptFetch { scripts, response });
+            // (An early request may have its answer already.)
+            self.look.again();
         }
     }
 
@@ -329,6 +331,7 @@ impl AsyncScriptLoads {
                 Err(TryRecvError::Disconnected) => Err(FetchError::Other("async script download interrupted".to_owned())),
             };
             let origin = self.loader.document_origin(&self.initiator);
+            let result = result.map(|(response, _)| response);
             for mut script in fetch.scripts.drain(..) {
                 script.finish_fetch(&result, &origin);
                 ready.push_back(script);
@@ -3300,6 +3303,9 @@ impl Engine {
     fn finish_window_load(&self, page: &mut Page) -> ScriptOutcome {
         page.script.load_complete = true;
         page.cosmetic_rescan = true;
+        if let Some(early) = page.early.take() {
+            early.clear();
+        }
         let Some(mut host) = page.script.host.take() else {
             page.resources.background = true;
             return ScriptOutcome::default();
@@ -4487,7 +4493,6 @@ impl Page {
             due = Some(0.0);
         }
         if self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
-            || self.script.load_held || self.script.focus_fixup_pending.is_some()
             || self.script.load_held || self.script.focus_fixup_pending.is_some()
             // (A script asking `document.fonts` may have taken in the last
             // font `load` waited for.)

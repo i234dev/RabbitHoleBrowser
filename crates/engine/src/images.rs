@@ -432,7 +432,7 @@ pub(crate) fn is_image_preload(doc: &Document, n: NodeId) -> bool {
         && !rel.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("stylesheet"))
 }
 
-fn preload_choice(doc: &Document, n: NodeId, vp: Viewport, dpr: f32, scripting: bool) -> Option<ImageChoice> {
+pub(crate) fn preload_choice(doc: &Document, n: NodeId, vp: Viewport, dpr: f32, scripting: bool) -> Option<ImageChoice> {
     // This queue makes ordinary image requests. Do not silently downgrade
     // CORS or integrity requirements, or fetch a responsive fallback URL.
     if doc.attr(n, "crossorigin").is_some() || non_empty(doc, n, "integrity").is_some()
