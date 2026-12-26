@@ -20,6 +20,7 @@ use rabbithole_engine::layout::paint::pool::{Priority, RasterPool};
 use rabbithole_engine::layout::paint::{raster_tile_indexed, TileRect, TileView, TILE_SIZE};
 use rabbithole_engine::layout::{hold_groups_moved, items_damage, DisplayItem, DisplayList, ItemIndex};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const TS: i32 = TILE_SIZE as i32;
@@ -28,10 +29,6 @@ const TS: i32 = TILE_SIZE as i32;
 const RING: i32 = 192;
 /// Device px added around damage (antialiasing, glyph overhang).
 const DAMAGE_MARGIN: f32 = 2.0;
-/// Generations of these tiles start here: a layer's number in the tree
-/// changes with the layers below it, and a tile must never be taken for one
-/// of another layer that had the number before.
-const FIRST_GEN: u64 = 1 << 40;
 /// Grid coordinates stay below what a frame may name: the grid starts over
 /// every this many tiles down the page.
 const SPAN: i32 = 2048;
@@ -86,7 +83,8 @@ pub(super) struct Detail {
     scroll: (f32, f32),
     pinned: Vec<Rect>,
     marks: (u64, Vec<Rect>),
-    gen: u64,
+    /// Numbers the tiles: the counter of all the layers of the tab.
+    gen: Arc<AtomicU64>,
     ringed: bool,
     /// The base layer of frames that come as one canvas, cut into tiles.
     cut: HashMap<(i32, i32), (u64, Arc<Vec<u32>>)>,
@@ -119,19 +117,21 @@ fn overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
 }
 
 impl Detail {
+    pub fn new(gen: Arc<AtomicU64>) -> Detail {
+        Detail { gen, ..Detail::default() }
+    }
+
+    fn next_gen(&self) -> u64 {
+        self.gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     /// Forget the picture (the page is not zoomed, or its raster memory goes).
     pub fn clear(&mut self) {
-        // The generations go on: the receiver may still hold the old tiles.
-        *self = Detail { gen: self.gen, rastered: self.rastered, ..Detail::default() };
+        *self = Detail { rastered: self.rastered, ..Detail::new(self.gen.clone()) };
     }
 
     pub fn is_empty(&self) -> bool {
         self.tiles.is_empty()
-    }
-
-    /// Counts up whenever a tile changes.
-    pub fn generation(&self) -> u64 {
-        self.gen
     }
 
     pub fn bytes(&self) -> usize {
@@ -261,7 +261,6 @@ impl Detail {
                 (input.marks.paint)(&mut canvas, scale, origin, (origin.0 - input.scroll.0, origin.1 - input.scroll.1));
                 px = Arc::new(std::mem::take(&mut canvas.data));
             }
-            self.gen += 1;
             self.rastered += 1;
             let first = px.first().map_or(0, |p| p & 0xff_ffff);
             let data = if px.iter().all(|p| p & 0xff_ffff == first) {
@@ -272,7 +271,8 @@ impl Detail {
                     None => continue,
                 }
             };
-            self.tiles.insert(key, Tile { gen: FIRST_GEN + self.gen, data });
+            let gen = self.next_gen();
+            self.tiles.insert(key, Tile { gen, data });
         }
     }
 
@@ -341,10 +341,7 @@ impl Detail {
                 // Equal pixels are the same tile: most of them, from one key press to the next.
                 let (gen, px) = match old.remove(&(col, row)) {
                     Some((gen, kept)) if *kept == px => (gen, kept),
-                    _ => {
-                        self.gen += 1;
-                        (FIRST_GEN + self.gen, Arc::new(px))
-                    }
+                    _ => (self.next_gen(), Arc::new(px)),
                 };
                 self.cut.insert((col, row), (gen, px.clone()));
                 let Some(buf) = TileBuf::owned(px) else { continue };

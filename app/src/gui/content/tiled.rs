@@ -227,13 +227,14 @@ pub(super) struct TiledBase {
     /// Composite the tiles into the canvas `update` is given. Off when the
     /// tiles themselves are sent (`export`): the canvas is not touched.
     compose: bool,
-    gen: u64,
+    /// The last generation given to a tile (shared with everything else that numbers tiles of the tab's frames).
+    gen: Arc<AtomicU64>,
     pub totals: TileTotals,
 }
 
 impl TiledBase {
     pub fn new() -> TiledBase {
-        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, snapshot: None, batches: Vec::new(), in_flight: HashSet::new(), prepaint: rabbithole_engine::tiles::feature("PREPAINT"), quiet: QUIET, last_change: Instant::now(), quiet_at: None, deferred: false, hot: Vec::new(), woken: Arc::new(AtomicBool::new(false)), waker: None, last_wake: Arc::new(AtomicU64::new(0)), ahead: rabbithole_engine::tiles::feature("AHEAD"), budget: BUDGET_BYTES, protect: None, use_pool: rabbithole_engine::tiles::feature("POOL"), compose: true, gen: 0, totals: TileTotals::default() }
+        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, snapshot: None, batches: Vec::new(), in_flight: HashSet::new(), prepaint: rabbithole_engine::tiles::feature("PREPAINT"), quiet: QUIET, last_change: Instant::now(), quiet_at: None, deferred: false, hot: Vec::new(), woken: Arc::new(AtomicBool::new(false)), waker: None, last_wake: Arc::new(AtomicU64::new(0)), ahead: rabbithole_engine::tiles::feature("AHEAD"), budget: BUDGET_BYTES, protect: None, use_pool: rabbithole_engine::tiles::feature("POOL"), compose: true, gen: Arc::new(AtomicU64::new(0)), totals: TileTotals::default() }
     }
 
     /// Ask `wake` to be called (from a pool thread) when a background batch is done.
@@ -310,7 +311,16 @@ impl TiledBase {
     /// The counter `gen` has reached: it differs between two calls when a
     /// tile was rastered in between.
     pub fn generation(&self) -> u64 {
-        self.gen
+        self.gen.load(Ordering::SeqCst)
+    }
+
+    /// The counter behind [`TiledBase::generation`].
+    pub fn generations(&self) -> Arc<AtomicU64> {
+        self.gen.clone()
+    }
+
+    fn next_gen(&self) -> u64 {
+        self.gen.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// Every tile under the `size` window at device `origin`, in the form a
@@ -652,8 +662,8 @@ impl TiledBase {
                         Some(&p) if data.iter().all(|&q| q == p) => Content::Solid(p),
                         _ => Content::Pixels(data),
                     };
-                    self.gen += 1;
-                    self.tiles.insert(key, Tile { gen: self.gen, content, dirty: None, patches: Vec::new() });
+                    let gen = self.next_gen();
+                    self.tiles.insert(key, Tile { gen, content, dirty: None, patches: Vec::new() });
                     work.rastered += 1;
                     rastered = true;
                 }
@@ -663,8 +673,7 @@ impl TiledBase {
                 if !rastered {
                     if let Some((px0, py0, px1, py1)) = self.tiles.get_mut(&key).filter(|_| patch.contains_key(&key)).and_then(|t| t.dirty.take()) {
                         let part = patch.remove(&key).expect("patched");
-                        self.gen += 1;
-                        let gen = self.gen;
+                        let gen = self.next_gen();
                         let tile = self.tiles.get_mut(&key).expect("tile");
                         let mut pixels = match std::mem::replace(&mut tile.content, Content::Dropped) {
                             Content::Pixels(a) => Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()),
@@ -730,8 +739,8 @@ impl TiledBase {
                             Some(&p) if data.iter().all(|&q| q == p) => Content::Solid(p),
                             _ => Content::Pixels(data),
                         };
-                        self.gen += 1;
-                        self.tiles.insert(key, Tile { gen: self.gen, content, dirty: None, patches: Vec::new() });
+                        let gen = self.next_gen();
+                        self.tiles.insert(key, Tile { gen, content, dirty: None, patches: Vec::new() });
                         work.rastered += 1;
                     } else if !patched {
                         work.reused += 1;

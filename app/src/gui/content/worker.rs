@@ -444,7 +444,7 @@ struct LastSent {
     containers: Arc<Vec<super::frame::ScrollContainer>>,
     /// The tiles of the frame: the store's generation counter, the window's
     /// device origin and size.
-    tiles: Option<(u64, u64, (i32, i32), (u32, u32), Vec<((i32, i32), (u32, u32), Option<super::tiles::LayerProps>)>)>,
+    tiles: Option<(u64, (i32, i32), (u32, u32), Vec<((i32, i32), (u32, u32), Option<super::tiles::LayerProps>)>)>,
 }
 
 /// What the last frame covered.
@@ -609,6 +609,8 @@ struct Worker {
     /// The fixed, sticky and scrolling layers made from tiles (`RH_TILES_NO_LAYERS=1` off). Read once.
     tiled_layers_on: bool,
     layer_tiles: tiled_layers::TiledLayers,
+    /// Keeps the numbers of the tiles in the frames sent in order.
+    numbers: super::numbers::Numbers,
     /// The UI shows pages through a compositor that moves and fades animated layers itself
     /// (`ToContent::Compositor`; tests and benchmarks may force it with `RH_GPU_FAKE_COMPOSITOR=1`).
     compositor: bool,
@@ -686,6 +688,7 @@ impl Worker {
         tiles.set_waker(move || {
             let _ = wake_tx.lock().unwrap_or_else(|e| e.into_inner()).send(Inbox::TilesReady);
         });
+        let generations = tiles.generations();
         let mut w = Worker {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote: remote::State::configure(&mut engine, &config),
@@ -757,7 +760,8 @@ impl Worker {
             tiled_base: tiled::base_on(),
             tile_transport: tiled::transport_on(),
             tiled_layers_on: tiled_layers::layers_on(),
-            layer_tiles: tiled_layers::TiledLayers::new(),
+            layer_tiles: tiled_layers::TiledLayers::new(generations.clone()),
+            numbers: super::numbers::Numbers::new(generations.clone()),
             compositor: fake_compositor(),
             anim_follow: None,
             layer_cache: Vec::new(),
@@ -769,7 +773,7 @@ impl Worker {
             inspect: None,
             sent_hover: ("default", None),
             sent_state: PageState::default(),
-            zoom: Default::default(),
+            zoom: zoomed::Zoom::new(generations.clone()),
             inner_scroll_target: false,
             inner_scroll_key: None,
             sent_title: String::new(),
@@ -3800,6 +3804,9 @@ impl Worker {
             blocked_buttons: Arc::new(blocked_buttons),
         };
         self.paint_detail(&mut frame);
+        if let Some(t) = frame.tiles.as_mut() {
+            self.numbers.settle(t);
+        }
         let page = self.page.as_mut().expect("page");
         self.paint_stats.nanos += paint_start.elapsed().as_nanos() as u64;
         #[cfg(test)]
@@ -3818,7 +3825,7 @@ impl Worker {
             layers: frame.layers.clone(),
             origin: frame.origin, scale: frame.scale, scroll: frame.scroll, content: frame.content, background: frame.background,
             remote_revision: frame_remote_revision(&frame), mattes: frame_mattes(&frame), containers: frame.scroll_containers.clone(),
-            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation() + self.zoom.detail.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev, l.props)).collect())),
+            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev, l.props)).collect())),
         };
         let same_as_sent = pure_frame && no_pixel_damage && partial_paint && (plan_is_some || defer_copy || transport) && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
             && !skip_send_off()

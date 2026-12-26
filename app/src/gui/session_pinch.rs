@@ -162,6 +162,11 @@ mod tests {
         c.data[(area.y + y) as usize * c.width as usize + (area.x + x) as usize] & 0xff_ffff
     }
 
+    /// That point shows `color`, at once or when the sharp picture has come.
+    fn shows(s: &mut Session, x: f32, y: f32, color: u32) -> bool {
+        s.pump_until(Duration::from_secs(10), |s| pixel(s, x, y) == color)
+    }
+
     const TALL: &str = "<style>body{margin:0;height:5000px}#bar{position:fixed;left:0;top:0;width:100%;height:20px;background:#00f}
         #lines{position:absolute;left:0;top:100px;width:600px;height:300px;background:repeating-linear-gradient(90deg,#f00 0 1px,#0f0 1px 2px)}</style>
         <div id=lines></div><div id=bar></div>";
@@ -201,11 +206,15 @@ mod tests {
         let mut s = open(&format!("{TALL}<script>hit='';addEventListener('click',e=>hit=e.clientX+' '+e.clientY)</script>"));
         s.pinch("300 200 3").unwrap();
         // Lines of one CSS px, three px wide now, without a blurred edge.
-        let _ = s.app.paint(1200, 800);
         let area = s.app.chrome().page_area();
-        let from = (area.y as usize + 200) * 1200;
-        let row: Vec<u32> = s.app.canvas.data[from + 100..from + 700].iter().map(|p| p & 0xff_ffff).collect();
-        assert!(row.iter().all(|&p| p == 0xff0000 || p == 0x00ff00), "{:x?}", &row[..20]);
+        let mut row: Vec<u32> = Vec::new();
+        let sharp = s.pump_until(Duration::from_secs(10), |s| {
+            let _ = s.app.paint(1200, 800);
+            let from = (area.y as usize + 200) * 1200;
+            row = s.app.canvas.data[from + 100..from + 700].iter().map(|p| p & 0xff_ffff).collect();
+            row.iter().all(|&p| p == 0xff0000 || p == 0x00ff00)
+        });
+        assert!(sharp, "{:x?}", &row[..20]);
         let changes = row.windows(2).filter(|w| w[0] != w[1]).count();
         assert!((196..=203).contains(&changes), "{changes} edges in 200 CSS px");
         let (x, y) = s.app.to_css(PhysicalPosition::new((area.x + 330.0) as f64, (area.y + 260.0) as f64)).unwrap();
@@ -233,8 +242,8 @@ mod tests {
         near(ask(&mut s, "scrollY").parse().unwrap(), 150.0);
         s.pan("0 -10000").unwrap();
         assert_eq!((s.app.visual().y, s.app.tab().unwrap().scroll.1), (0.0, 0.0));
-        assert_eq!(pixel(&mut s, 400.0, 5.0), 0x0000ff);
-        assert_eq!(pixel(&mut s, 400.0, 39.0), 0x0000ff, "twice as tall");
+        assert!(shows(&mut s, 400.0, 5.0, 0x0000ff));
+        assert!(shows(&mut s, 400.0, 39.0, 0x0000ff), "twice as tall");
         assert_ne!(pixel(&mut s, 400.0, 41.0), 0x0000ff);
         s.finish();
     }
@@ -451,7 +460,7 @@ mod tests {
         s.pump(Duration::from_millis(500));
         assert_eq!(s.app.visual(), Default::default());
         assert_eq!(ask(&mut s, "[innerWidth,document.documentElement.clientWidth,visualViewport.width,visualViewport.scale,devicePixelRatio,matchMedia('(width: 600px)').matches].join(' ')"), "600 600 600 2 1 true");
-        assert_eq!(pixel(&mut s, 400.0, 39.0), 0x0000ff, "twice as tall");
+        assert!(shows(&mut s, 400.0, 39.0, 0x0000ff), "twice as tall");
         assert_ne!(pixel(&mut s, 400.0, 41.0), 0x0000ff);
         s.command("click 100 60").unwrap();
         assert_eq!(ask(&mut s, "hit"), "100 60");

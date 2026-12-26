@@ -9,6 +9,8 @@ use crate::gui::visual::Visual;
 use rabbithole_engine::dom::NodeId;
 use rabbithole_engine::gfx::{Canvas, Rect};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// After this long without a move the ring around the screen is painted, and
@@ -34,6 +36,11 @@ pub(super) struct Zoom {
 }
 
 impl Zoom {
+    /// `generations`: the counter that numbers the tiles of the tab.
+    pub fn new(generations: Arc<AtomicU64>) -> Zoom {
+        Zoom { detail: Detail::new(generations), ..Zoom::default() }
+    }
+
     /// A new document: unzoomed.
     pub fn reset(&mut self) {
         self.detail.clear();

@@ -16,6 +16,7 @@
 mod detail;
 mod frame;
 pub(in crate::gui) mod hang;
+mod numbers;
 mod tile_store;
 mod tiled;
 mod tiled_layers;

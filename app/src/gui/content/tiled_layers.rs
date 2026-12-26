@@ -39,6 +39,7 @@ use rabbithole_engine::layout::DisplayList;
 use rabbithole_engine::layout::{items_damage, AnimatedRun, DisplayItem, ItemIndex, LayerKind, ScrollerSpan, StickyPatch};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -163,10 +164,10 @@ pub(super) struct Window {
 
 pub(super) struct TiledLayers {
     runs: Vec<Run>,
-    /// Counts the tiles ever rastered here: never repeats for a layer id,
-    /// so a receiver that keeps tiles by key and generation is never fooled
-    /// by a layer that changed kind.
-    gen: u64,
+    /// Numbers the tiles, with one counter for all the layers of the tab's
+    /// frames: no number is ever used twice, so a receiver that keeps tiles by
+    /// key and generation is never fooled by a layer that changed kind.
+    gen: Arc<AtomicU64>,
     pub totals: LayerWork,
     /// Are the scrollers layers of their own? Read once, as the worker starts: a plan whose
     /// pieces change under the tiles starts them over.
@@ -236,8 +237,8 @@ pub(super) enum Decline {
 }
 
 impl TiledLayers {
-    pub fn new() -> TiledLayers {
-        TiledLayers { runs: Vec::new(), gen: 1 << 40, totals: LayerWork::default(), scrollers: scrollers_on(), limit: pixel_limit(), over: false, declined: Default::default() }
+    pub fn new(gen: Arc<AtomicU64>) -> TiledLayers {
+        TiledLayers { runs: Vec::new(), gen, totals: LayerWork::default(), scrollers: scrollers_on(), limit: pixel_limit(), over: false, declined: Default::default() }
     }
 
     pub fn reset(&mut self) {
@@ -267,7 +268,7 @@ impl TiledLayers {
     /// Counts the tiles rastered: it differs between two calls when a tile
     /// of any run changed.
     pub fn generation(&self) -> u64 {
-        self.gen
+        self.gen.load(Ordering::SeqCst)
     }
 
     /// Can the plan's runs be tiled? (Backdrop runs, 3D planes and anchors
@@ -491,8 +492,8 @@ impl TiledLayers {
                     LayerTile::Solid(p) => { work.rastered += 1; any = true; Content::Solid(p) }
                     LayerTile::Pixels(v) => { work.rastered += 1; any = true; Content::Pixels(Arc::new(v)) }
                 };
-                self.gen += 1;
-                run.tiles.insert((col, row), Tile { gen: self.gen, content, valid: [col * TS, row * TS, col * TS + TS, row * TS + TS] });
+                let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
+                run.tiles.insert((col, row), Tile { gen, content, valid: [col * TS, row * TS, col * TS + TS, row * TS + TS] });
             }
             // (Empty tiles count as new generations too: a frame lists only tiles with ink, so an
             // emptied tile changes what is listed.)
@@ -643,8 +644,8 @@ impl TiledLayers {
                     LayerTile::Solid(p) => { work.rastered += 1; any = true; Content::Solid(p) }
                     LayerTile::Pixels(v) => { work.rastered += 1; any = true; Content::Pixels(Arc::new(v)) }
                 };
-                self.gen += 1;
-                run.tiles.insert((col, row), Tile { gen: self.gen, content, valid });
+                let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
+                run.tiles.insert((col, row), Tile { gen, content, valid });
             }
             run.version += 1;
             if any {
