@@ -3006,7 +3006,7 @@ impl App {
                 self.tabs[idx].leaving = None;
                 (self.tabs[idx].kept, self.tabs[idx].outlived, self.tabs[idx].packed) = (false, false, None);
                 self.tabs[idx].stale = self.in_background || !active;
-                if !active { self.rest_tab(idx); }
+                if active { self.tabs[idx].note_painted(); } else { self.rest_tab(idx); }
                 // Painted before the page heard that the app is hidden: only
                 // what is kept of a picture stays in memory.
                 if self.in_background { self.drop_ui_buffers(true); }

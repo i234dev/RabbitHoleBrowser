@@ -152,6 +152,8 @@ pub struct Tab {
     pub(super) packed: Option<super::resting::Packed>,
     /// When a tab out of view is packed.
     pub(super) rest_at: Option<std::time::Instant>,
+    /// When the tab was last brought to the front, until its page paints.
+    pub(super) shown_at: Option<std::time::Instant>,
     /// `frame` is of a document that has gone: the one in its place has not
     /// painted yet. Such a picture is never kept.
     pub outlived: bool,
@@ -283,6 +285,7 @@ impl Tab {
             kept: false,
             packed: None,
             rest_at: None,
+            shown_at: None,
             outlived: false,
             stale: false,
             tile_store: Default::default(),

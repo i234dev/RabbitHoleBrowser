@@ -116,8 +116,18 @@ impl Tab {
     /// The tab is about to show: its picture as it was left.
     pub(crate) fn unpack_picture(&mut self) {
         self.rest_at = None;
+        let start = Instant::now();
+        self.shown_at = Some(start);
         let Some(packed) = self.packed.take().filter(|_| self.kept) else { return };
         if let Some(f) = &mut self.frame { f.canvas = Arc::new(packed.unpack()); }
+        super::memlog::log_line(&format!("tab={} unpacked {} in {:?}", self.id, super::memlog::fmt_mb(packed.bytes()), start.elapsed()));
+    }
+
+    /// The page of the tab on show has painted.
+    pub(crate) fn note_painted(&mut self) {
+        if let Some(at) = self.shown_at.take() {
+            super::memlog::log_line(&format!("tab={} painted {:?} after it was shown", self.id, at.elapsed()));
+        }
     }
 }
 
