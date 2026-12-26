@@ -1671,7 +1671,9 @@ impl ScriptHost {
                 chained_ran |= chain >= INTENSIVE_CHAIN;
                 state().borrow_mut().cur_chain = if host_task { 0 } else { chain.saturating_add(1) };
                 realm.begin_task();
-                host::call_logged(realm, &cb, Value::Undefined, &args, "timer");
+                // (HTML's timer initialization steps: `this` is the global object.)
+                let this = if host_task { Value::Undefined } else { Value::Object(realm.global()) };
+                host::call_logged(realm, &cb, this, &args, "timer");
                 state().borrow_mut().cur_chain = 0;
                 realm.begin_task();
                 shadow::flush(realm);

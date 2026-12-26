@@ -7301,3 +7301,16 @@ fn bodies_stream_after_the_page_replaces_their_globals() {
     "#);
     assert_eq!(logs, ["undefined 3 5"]);
 }
+
+/// HTML's timer initialization steps call the handler with the global object
+/// as `this`, which a strict function sees.
+#[test]
+fn timer_callbacks_have_the_window_as_this() {
+    let logs = logs_of("<body></body>", r#"'use strict';
+        class Banner { static adjust(v) { this.bannerHeight = v; console.log(this === window, bannerHeight); } }
+        setTimeout(Banner.adjust, 0, 40);
+        const id = setInterval(function () { clearInterval(id); console.log(this === window); }, 1);
+        queueMicrotask(function () { console.log(this); });
+    "#);
+    assert_eq!(logs, ["undefined", "true 40", "true"]);
+}
