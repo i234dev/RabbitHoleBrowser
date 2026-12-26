@@ -697,6 +697,7 @@ impl ScriptHost {
             parsed_selectors: HashMap::default(),
             url_links,
             document_lists,
+            name_lists: realm.new_private_symbol(rabbithole_js::JsStr::new("Document.byName")),
             fetch_slots: fetch::FETCH_SLOTS.iter().map(|name| agent::shared_private_symbol(realm, &format!("fetch.slot.{name}"))).collect(),
             pair_iterator_owner: realm.new_private_symbol(rabbithole_js::JsStr::new("iterator.owner")),
             form_data_files: realm.new_private_symbol(rabbithole_js::JsStr::new("FormData.files")),

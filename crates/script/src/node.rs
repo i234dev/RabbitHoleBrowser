@@ -97,6 +97,8 @@ pub(crate) enum CollectionQuery {
     Children,
     /// `document.forms`, `.links` and the like.
     Document(DocumentList),
+    /// `document.getElementsByName()`: a NodeList, without named properties.
+    Name(String),
 }
 
 /// The collections a document keeps, each always the same object.
@@ -135,7 +137,7 @@ struct LiveCollection {
     names: RefCell<Vec<String>>,
 }
 
-/// Host data of an HTMLCollection object.
+/// Host data of an HTMLCollection object, and of a live NodeList.
 struct HtmlCollectionState {
     len: Cell<usize>,
     live: Option<LiveCollection>,
@@ -176,6 +178,19 @@ fn collection_nodes(live: &LiveCollection) -> Vec<NodeRef> {
                     .collect()
             })
         }
+        CollectionQuery::Name(name) => with_doc(root.doc, |doc| {
+            // HTML elements only; through the attribute index when it can tell.
+            let named = |doc: &Document, n: NodeId| doc.element(n).is_some_and(|e| e.ns == Namespace::Html && e.attr("name") == Some(name.as_str()));
+            let nodes: Vec<NodeId> = match doc.attr_candidates("name", name).map(<[NodeId]>::to_vec) {
+                Some(mut nodes) => {
+                    nodes.retain(|&n| named(doc, n));
+                    doc.retain_descendants_in_order(Document::ROOT, &mut nodes);
+                    nodes
+                }
+                None => doc.descendants(Document::ROOT).filter(|&n| named(doc, n)).collect(),
+            };
+            nodes.into_iter().map(|n| NodeRef { doc: root.doc, node: n }).collect::<Vec<_>>()
+        }),
         CollectionQuery::ClassNames(classes) => with_doc(root.doc, |doc| {
             // Document-wide lookups of a rare class go through the class index.
             if root.node == Document::ROOT && !classes.is_empty() {
@@ -252,7 +267,8 @@ fn collection_stamp(live: &LiveCollection) -> (u64, Option<NodeId>) {
 
 /// Write `nodes` into `collection` as indexed and named own properties,
 /// replacing the `old_len` indices and `old_names` of the previous state.
-fn fill_collection(realm: &mut Realm, collection: ObjectId, nodes: &[NodeRef], old_len: usize, old_names: &[String]) -> Vec<String> {
+/// `by_name`: also as named properties (HTMLCollection, not NodeList).
+fn fill_collection(realm: &mut Realm, collection: ObjectId, nodes: &[NodeRef], old_len: usize, old_names: &[String], by_name: bool) -> Vec<String> {
     for name in old_names {
         let _ = realm.delete_property(collection, &rabbithole_js::PropertyKey::str(name));
     }
@@ -265,6 +281,9 @@ fn fill_collection(realm: &mut Realm, collection: ObjectId, nodes: &[NodeRef], o
         let v = wrap(realm, *n);
         let key = rabbithole_js::PropertyKey::index(index as u32);
         realm.define_property(collection, key, v.clone(), rabbithole_js::ALL);
+        if !by_name {
+            continue;
+        }
         let names = with_doc(n.doc, |doc| {
             let mut out = Vec::new();
             if let Some(id) = doc.attr(n.node, "id") {
@@ -302,9 +321,10 @@ pub(crate) fn refresh_collection(realm: &mut Realm, collection: ObjectId) {
         return;
     }
     let nodes = collection_nodes(live);
+    let by_name = !matches!(live.query, CollectionQuery::Name(_));
     let old_len = state.len.get();
     let old_names = live.names.replace(Vec::new());
-    let named = fill_collection(realm, collection, &nodes, old_len, &old_names);
+    let named = fill_collection(realm, collection, &nodes, old_len, &old_names, by_name);
     let state = realm.host_data::<HtmlCollectionState>(collection).expect("collection state");
     let live = state.live.as_ref().expect("live collection");
     state.len.set(nodes.len());
@@ -325,12 +345,13 @@ pub(crate) fn live_html_collection(realm: &mut Realm, root: NodeRef, query: Coll
 }
 
 fn new_collection(realm: &mut Realm, nodes: &[NodeRef], live: Option<LiveCollection>) -> Value {
-    let p = proto("HTMLCollection");
+    let is_node_list = matches!(live.as_ref().map(|l| &l.query), Some(CollectionQuery::Name(_)));
+    let p = proto(if is_node_list { "NodeList" } else { "HTMLCollection" });
     // An HTMLCollection is a platform object with a prototype accessor,
     // so its length is not subject to Array's non-configurable own slot.
     let collection = realm.new_object_with_proto(Some(p));
     realm.set_host_data(collection, Box::new(HtmlCollectionState { len: Cell::new(nodes.len()), live }));
-    let named = fill_collection(realm, collection, nodes, 0, &[]);
+    let named = fill_collection(realm, collection, nodes, 0, &[], !is_node_list);
     if let Some(live) = realm.host_data::<HtmlCollectionState>(collection).and_then(|s| s.live.as_ref()) {
         *live.names.borrow_mut() = named;
     }
