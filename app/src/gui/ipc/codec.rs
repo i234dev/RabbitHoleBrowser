@@ -1163,6 +1163,12 @@ fn encode_touch_areas(t: &rabbithole_engine::TouchAreas, w: &mut Writer) {
         a.listener.encode(w);
         a.action.encode(w);
     }
+    t.start_everywhere.encode(w);
+    w.len(t.starts.len());
+    for (rect, fixed) in &t.starts {
+        rect.encode(w);
+        fixed.encode(w);
+    }
 }
 
 fn decode_touch_areas(r: &mut Reader) -> Result<rabbithole_engine::TouchAreas, WireError> {
@@ -1184,7 +1190,16 @@ fn decode_touch_areas(r: &mut Reader) -> Result<rabbithole_engine::TouchAreas, W
         let (fixed, listener) = (bool::decode(r)?, bool::decode(r)?);
         areas.push(rabbithole_engine::TouchArea { rect, fixed, listener, action: pans(r)? });
     }
-    Ok(rabbithole_engine::TouchAreas { everywhere, action, action_unknown, areas })
+    let start_everywhere = bool::decode(r)?;
+    let n = r.len(17)?;
+    if n > rabbithole_engine::MAX_TOUCH_AREAS { return Err(WireError::Invalid("touch areas")); }
+    let mut starts = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (rect, fixed) = <(Rect, bool)>::decode(r)?;
+        if ![rect.x, rect.y, rect.w, rect.h].iter().all(|v| v.is_finite()) { return Err(WireError::Invalid("touch area")); }
+        starts.push((rect, fixed));
+    }
+    Ok(rabbithole_engine::TouchAreas { everywhere, action, action_unknown, areas, starts, start_everywhere })
 }
 
 // ------------------------------------------------------------------- tiles
@@ -2220,6 +2235,7 @@ mod tests {
                     rabbithole_engine::TouchArea { rect: Rect::new(1.0, 2.0, 3.0, 4.0), fixed: false, listener: true, action: 3 },
                     rabbithole_engine::TouchArea { rect: Rect::new(0.0, 5.0, 9.0, 9.0), fixed: true, listener: false, action: 0 },
                 ],
+                starts: vec![(Rect::new(4.0, 3.0, 2.0, 1.0), true)], start_everywhere: true,
             }),
         }
     }
@@ -2813,6 +2829,17 @@ mod tests {
         assert_eq!(decode(3, vec![one; MAX_TOUCH_AREAS]).unwrap().areas.len(), MAX_TOUCH_AREAS);
         assert!(decode(3, vec![one; MAX_TOUCH_AREAS + 1]).is_err());
         assert!(decode(4, Vec::new()).is_err());
+        let starts = |starts: Vec<(Rect, bool)>| {
+            let mut f = frame();
+            f.touch_areas = Arc::new(TouchAreas { starts, ..TouchAreas::nowhere() });
+            let mut w = Writer::new();
+            encode_frame(&f, &mut w, true);
+            decode_frame(&mut Reader::new(&w.buf), None).map(|f| f.touch_areas)
+        };
+        let box_ = (Rect::new(0.0, 0.0, 5.0, 5.0), false);
+        assert_eq!(starts(vec![box_; MAX_TOUCH_AREAS]).unwrap().starts.len(), MAX_TOUCH_AREAS);
+        assert!(starts(vec![box_; MAX_TOUCH_AREAS + 1]).is_err());
+        assert!(starts(vec![(Rect { x: f32::NAN, y: 0.0, w: 1.0, h: 1.0 }, false)]).is_err());
         assert!(decode(3, vec![TouchArea { action: 4, ..one }]).is_err());
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             for rect in [Rect { x: bad, y: 0.0, w: 1.0, h: 1.0 }, Rect { x: 0.0, y: bad, w: 1.0, h: 1.0 }, Rect { x: 0.0, y: 0.0, w: bad, h: 1.0 }, Rect { x: 0.0, y: 0.0, w: 1.0, h: bad }] {

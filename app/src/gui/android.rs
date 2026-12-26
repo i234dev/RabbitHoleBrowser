@@ -434,13 +434,21 @@ impl App {
     /// The page's touch state for the finger that is down: (a listener may
     /// cancel, any listener).
     fn touch_flags(&self) -> (bool, bool) {
-        let at = self.touch.finger.and_then(|f| self.to_css(f.start));
+        let asks = self.touch_point().asks;
         self.tab().map_or((false, false), |tab| {
             let (blocking, listeners) = tab.embeds.touch_flags(tab.state);
-            // Asked again each time: a frame with new areas may have come.
-            let covered = at.is_none_or(|at| tab.embeds.touch_point(tab.frame.as_ref(), at, tab.scroll).asks);
-            (blocking && covered, listeners)
+            (blocking && asks, listeners)
         })
+    }
+
+    /// What the frame says now of where the finger went down (asked again
+    /// each time: a frame with new areas may have come).
+    fn touch_point(&self) -> touch::TouchPoint {
+        let at = self.touch.finger.and_then(|f| self.to_css(f.start));
+        match (at, self.tab()) {
+            (Some(at), Some(tab)) => tab.embeds.touch_point(tab.frame.as_ref(), at, tab.scroll),
+            _ => Default::default(),
+        }
     }
 
     /// A move of the finger. Before the gesture is decided it is cancelable
@@ -479,7 +487,8 @@ impl App {
     /// browser pans from where the finger went down.
     fn settle_gesture(&mut self, now: Instant, force: bool) {
         let Some(mut f) = self.touch.finger.filter(|f| f.touching && f.crossed && !f.dragging && !f.page_owned) else { return };
-        let flags = self.touch_flags();
+        let (blocking, listeners) = self.touch_flags();
+        let flags = (blocking, listeners && self.touch_point().adds);
         let busy = self.tab().and_then(|tab| tab.embeds.touch_busy(tab.content.as_ref()));
         let Some(verdict) = self.touch.gesture.as_mut().map(|g| g.verdict(now, flags, f.vertical, force, busy)) else { return };
         match verdict {

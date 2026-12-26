@@ -1935,11 +1935,12 @@ impl ScriptHost {
     }
 
     /// Where the listeners that make `touch_listeners` answer "blocking"
-    /// are: whether one is on the window or in another document, and the
-    /// nodes of this document that have one.
-    pub fn touch_targets(&self) -> (bool, Vec<NodeId>) {
+    /// are: whether one is on the window or in another document, the nodes
+    /// of this document that have one, and those with a `touchstart` or
+    /// `pointerdown` listener of any kind.
+    pub fn touch_targets(&self) -> (bool, Vec<NodeId>, Vec<NodeId>) {
         let l = self.state.borrow().listened();
-        (l.touch_anywhere, l.touch_nodes.iter().copied().collect())
+        (l.touch_anywhere, l.touch_nodes.iter().copied().collect(), l.touch_start_nodes.iter().copied().collect())
     }
 
     /// Changes whenever a listener or handler was added or removed.

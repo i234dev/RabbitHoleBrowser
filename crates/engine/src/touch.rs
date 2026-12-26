@@ -121,18 +121,25 @@ pub struct TouchAreas {
     /// Some `touch-action` could not be placed: only the page knows it.
     pub action_unknown: bool,
     pub areas: Vec<TouchArea>,
+    /// Boxes (`true`: fixed) of the elements whose `touchstart` or
+    /// `pointerdown` listeners may add a blocking one as the finger goes
+    /// down. Those of the window, the document and the body are left out:
+    /// every finger would wait for them.
+    pub starts: Vec<(Rect, bool)>,
+    /// Such an element can be anywhere.
+    pub start_everywhere: bool,
 }
 
 /// Nothing known: ask.
 impl Default for TouchAreas {
     fn default() -> TouchAreas {
-        TouchAreas { everywhere: true, action_unknown: true, ..TouchAreas::nowhere() }
+        TouchAreas { everywhere: true, action_unknown: true, start_everywhere: true, ..TouchAreas::nowhere() }
     }
 }
 
 impl TouchAreas {
     pub fn nowhere() -> TouchAreas {
-        TouchAreas { everywhere: false, action: PANS, action_unknown: false, areas: Vec::new() }
+        TouchAreas { everywhere: false, action: PANS, action_unknown: false, areas: Vec::new(), starts: Vec::new(), start_everywhere: false }
     }
 
     fn at(&self, css: (f32, f32), scroll: (f32, f32)) -> impl Iterator<Item = &TouchArea> {
@@ -150,6 +157,33 @@ impl TouchAreas {
     /// The pans the placed `touch-action` allows there.
     pub fn action_at(&self, css: (f32, f32), scroll: (f32, f32)) -> u8 {
         self.at(css, scroll).fold(self.action, |bits, a| bits & a.action)
+    }
+
+    /// May the page add a listener that cancels as a finger goes down there?
+    pub fn may_add_at(&self, css: (f32, f32), scroll: (f32, f32)) -> bool {
+        self.start_everywhere || self.starts.iter().any(|(r, fixed)| {
+            if *fixed { r.contains(css.0, css.1) } else { r.contains(css.0 + scroll.0, css.1 + scroll.1) }
+        })
+    }
+
+    fn start_anywhere(&mut self) {
+        self.start_everywhere = true;
+        self.starts.clear();
+    }
+
+    fn add_start(&mut self, r: Rect, fixed: bool) {
+        if self.start_everywhere || r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let covered = |(a, f): &(Rect, bool)| *f == fixed && a.x <= r.x && a.y <= r.y && a.right() >= r.right() && a.bottom() >= r.bottom();
+        if self.starts.iter().any(covered) {
+            return;
+        }
+        if self.starts.len() >= MAX_TOUCH_AREAS || ![r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) {
+            self.start_anywhere();
+            return;
+        }
+        self.starts.push((r, fixed));
     }
 
     /// Listeners can no longer be placed.
@@ -210,6 +244,8 @@ pub(crate) type TouchAreasCache = std::cell::RefCell<Option<((u64, (u64, u64)), 
 struct Reach {
     /// It or an ancestor has a listener.
     listener: bool,
+    /// It or an ancestor below the body hears a finger go down.
+    starts: bool,
     /// The pans `touch-action` allows on it and its ancestors.
     action: u8,
     /// It or an ancestor can be painted away from its layout box
@@ -219,7 +255,7 @@ struct Reach {
 
 impl Default for Reach {
     fn default() -> Reach {
-        Reach { listener: false, action: PANS, unplaceable: false }
+        Reach { listener: false, starts: false, action: PANS, unplaceable: false }
     }
 }
 
@@ -239,6 +275,7 @@ fn declared_pans(page: &Page, node: NodeId) -> u8 {
 struct AreaWalk<'a> {
     page: &'a Page,
     listeners: HashSet<NodeId>,
+    starts: HashSet<NodeId>,
     reach: HashMap<NodeId, Reach>,
     /// Some element forbids a pan.
     forbids: bool,
@@ -259,8 +296,8 @@ struct Place {
 
 impl AreaWalk<'_> {
     /// Has `node`, or its shadow tree, a listener?
-    fn listens(&self, node: NodeId) -> bool {
-        self.listeners.contains(&node) || self.page.doc.shadow_root(node).is_some_and(|r| self.listeners.contains(&r))
+    fn listens(&self, set: &HashSet<NodeId>, node: NodeId) -> bool {
+        set.contains(&node) || self.page.doc.shadow_root(node).is_some_and(|r| set.contains(&r))
     }
 
     fn reach(&mut self, node: NodeId) -> Reach {
@@ -276,7 +313,8 @@ impl AreaWalk<'_> {
             cur = self.page.doc.flat_parent(n);
         }
         for n in chain.into_iter().rev() {
-            reach.listener |= self.listens(n);
+            reach.listener |= self.listens(&self.listeners, n);
+            reach.starts |= self.listens(&self.starts, n);
             reach.action &= declared_pans(self.page, n);
             reach.unplaceable |= self.page.styles.get(n).is_some_and(|s| moves(s));
             self.reach.insert(n, reach);
@@ -286,10 +324,16 @@ impl AreaWalk<'_> {
 
     /// Does a box of a node that reaches `reach` need an area?
     fn wanted(&self, reach: &Reach) -> bool {
-        reach.listener || reach.action != self.out.action
+        reach.listener || reach.starts || reach.action != self.out.action
     }
 
     fn add(&mut self, rect: Rect, reach: Reach, place: Place) {
+        if reach.starts {
+            self.out.add_start(place.scroller.unwrap_or(rect), place.fixed);
+            if place.escapes {
+                self.out.add_start(rect, place.fixed);
+            }
+        }
         let area = |rect| TouchArea { rect, fixed: place.fixed, listener: reach.listener, action: reach.action };
         match place.scroller {
             None => self.out.add(area(rect)),
@@ -302,9 +346,17 @@ impl AreaWalk<'_> {
         }
     }
 
+    /// A box that cannot be placed.
+    fn lose(&mut self, rect: Rect, reach: Reach, place: Place) {
+        if reach.starts {
+            self.out.start_anywhere();
+        }
+        self.out.lose(TouchArea { rect, fixed: place.fixed, listener: reach.listener, action: reach.action });
+    }
+
     /// Nothing more to learn.
     fn done(&self) -> bool {
-        self.out.everywhere && (!self.forbids || self.out.action_unknown)
+        self.out.everywhere && (!self.forbids || self.out.action_unknown) && (self.starts.is_empty() || self.out.start_everywhere)
     }
 
     fn walk(&mut self, b: &LayoutBox, mut place: Place) {
@@ -324,7 +376,7 @@ impl AreaWalk<'_> {
                 r = Rect::new(r.x - w, r.y, r.w + 2.0 * w, r.h);
             }
             if reach.unplaceable || moves(&b.style) || b.moves_contents() || b.is_fragmented() {
-                self.out.lose(TouchArea { rect: r, fixed: place.fixed, listener: reach.listener, action: reach.action });
+                self.lose(r, reach, place);
             } else {
                 self.add(r, reach, place);
             }
@@ -333,7 +385,7 @@ impl AreaWalk<'_> {
             for f in &line.fragments {
                 let Some(reach) = f.node.map(|n| self.reach(n)).or(inherited).filter(|r| self.wanted(r)) else { continue };
                 if reach.unplaceable || b.moves_contents() {
-                    self.out.lose(TouchArea { rect: f.rect, fixed: place.fixed, listener: reach.listener, action: reach.action });
+                    self.lose(f.rect, reach, place);
                 } else {
                     self.add(f.rect, reach, place);
                 }
@@ -349,8 +401,8 @@ impl AreaWalk<'_> {
 }
 
 /// `nodes` have listeners that may cancel a touch; `anywhere`: so has the
-/// window or another document.
-fn areas_of(page: &Page, anywhere: bool, nodes: Vec<NodeId>) -> TouchAreas {
+/// window or another document. `starts` hear a finger go down.
+fn areas_of(page: &Page, anywhere: bool, nodes: Vec<NodeId>, mut starts: Vec<NodeId>) -> TouchAreas {
     let doc = &page.doc;
     let root = [Some(Document::ROOT), doc.html_element(), doc.body()];
     let declared: Vec<NodeId> = if uses_touch_action_in(page) {
@@ -367,8 +419,12 @@ fn areas_of(page: &Page, anywhere: bool, nodes: Vec<NodeId>) -> TouchAreas {
     for &n in declared.iter().filter(|&&n| root.contains(&Some(n))) {
         out.action &= declared_pans(page, n);
     }
-    let mut walk = AreaWalk { page, listeners: nodes.iter().copied().collect(), reach: HashMap::new(), forbids: !declared.is_empty(), out };
-    for (&n, listener) in nodes.iter().map(|n| (n, true)).chain(declared.iter().map(|n| (n, false))) {
+    starts.retain(|n| !root.contains(&Some(*n)));
+    let starts: HashSet<NodeId> = starts.into_iter().collect();
+    let mut walk = AreaWalk { page, listeners: nodes.iter().copied().collect(), starts: starts.clone(), reach: HashMap::new(), forbids: !declared.is_empty(), out };
+    // (node, listener, hears the start)
+    let seeds = nodes.iter().map(|&n| (n, true, false)).chain(declared.iter().map(|&n| (n, false, false))).chain(starts.iter().map(|&n| (n, false, true)));
+    for (n, listener, start) in seeds {
         if n >= doc.nodes.len() || !doc.is_connected(n) {
             continue;
         }
@@ -381,11 +437,13 @@ fn areas_of(page: &Page, anywhere: bool, nodes: Vec<NodeId>) -> TouchAreas {
             hidden |= tag(p) == Some("svg");
             cur = doc.flat_parent(p);
         }
-        if hidden {
+        if hidden && start {
+            walk.out.start_anywhere();
+        } else if hidden {
             walk.out.lose(TouchArea { rect: Rect::new(0.0, 0.0, 0.0, 0.0), fixed: false, listener, action: if listener { PANS } else { declared_pans(page, n) } });
         }
     }
-    if !nodes.is_empty() || !declared.is_empty() {
+    if !nodes.is_empty() || !declared.is_empty() || !walk.starts.is_empty() {
         walk.walk(&page.layout.root, Place::default());
     }
     walk.out
@@ -585,8 +643,8 @@ impl Engine {
         let key = (page.incr.tree_generation(), host.map_or((0, 0), |h| h.listener_revision()));
         let kept = page.pointer.touch_areas_cache.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, a)| a.clone());
         let mut areas = kept.unwrap_or_else(|| {
-            let (anywhere, nodes) = host.map_or((false, Vec::new()), |h| h.touch_targets());
-            let areas = Arc::new(areas_of(page, anywhere, nodes));
+            let (anywhere, nodes, starts) = host.map_or_else(Default::default, |h| h.touch_targets());
+            let areas = Arc::new(areas_of(page, anywhere, nodes, starts));
             *page.pointer.touch_areas_cache.borrow_mut() = Some((key, areas.clone()));
             areas
         });
@@ -594,6 +652,9 @@ impl Engine {
         for child in page.frames.children.iter().filter_map(|c| c.page.as_deref()) {
             if !areas.everywhere && touch_listeners_in(child).0 {
                 Arc::make_mut(&mut areas).listen_everywhere();
+            }
+            if !areas.start_everywhere && child.script.host.as_ref().is_some_and(|h| !h.touch_targets().2.is_empty()) {
+                Arc::make_mut(&mut areas).start_anywhere();
             }
             if !areas.action_unknown && uses_touch_action_in(child) {
                 Arc::make_mut(&mut areas).action_unknown = true;
@@ -612,7 +673,7 @@ impl Engine {
             return child.is_none_or(|child| self.touch_listening(child));
         }
         let Some(host) = page.script.host.as_ref() else { return false };
-        let (anywhere, nodes) = host.touch_targets();
+        let (anywhere, nodes, _) = host.touch_targets();
         if anywhere {
             return true;
         }

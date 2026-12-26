@@ -71,10 +71,34 @@ fn a_listener_on_an_element_makes_its_box_an_area() {
     only_the_box(&areas(BOX, "a.ontouchstart = f"));
 }
 
+fn adds(a: &TouchAreas, x: f32, y: f32) -> bool {
+    a.may_add_at((x, y), (0.0, 0.0))
+}
+
 #[test]
-fn passive_listeners_make_no_area() {
-    nowhere(&areas(BOX, "a.addEventListener('touchstart', f, {passive: true}); a.addEventListener('touchend', f);\
-        document.addEventListener('touchmove', f); document.body.addEventListener('touchstart', f); window.addEventListener('touchstart', f)"));
+fn passive_listeners_of_the_document_make_no_area() {
+    nowhere(&areas(BOX, "a.addEventListener('touchend', f);\
+        document.addEventListener('touchstart', f, {passive: true}); document.addEventListener('pointerdown', f);\
+        document.body.addEventListener('touchstart', f); window.addEventListener('touchstart', f)"));
+}
+
+#[test]
+fn an_element_that_hears_the_finger_go_down_may_add_a_listener() {
+    for script in ["a.addEventListener('touchstart', f, {passive: true})", "a.addEventListener('pointerdown', f)", "a.onpointerdown = f"] {
+        let a = areas(BOX, script);
+        assert!(!a.everywhere && !at(&a, 50.0, 50.0), "{a:?}");
+        assert!(adds(&a, 50.0, 50.0) && !adds(&a, 50.0, 300.0), "{script}: {a:?}");
+    }
+}
+
+/// A passive listener on the document and blocking ones on some elements:
+/// a finger elsewhere has nothing to wait for.
+#[test]
+fn outside_the_blocking_elements_of_a_page_nothing_is_asked() {
+    let a = areas(BOX, "document.addEventListener('touchstart', f, {passive: true}); a.addEventListener('touchmove', f, no)");
+    only_the_box(&a);
+    assert!(!adds(&a, 50.0, 300.0) && !a.action_unknown, "{a:?}");
+    assert_eq!(pans(&a, 50.0, 300.0), TOUCH_ACTION_AUTO);
 }
 
 #[test]

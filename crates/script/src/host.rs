@@ -147,6 +147,9 @@ pub(crate) struct Listened {
     /// See `ScriptHost::touch_targets`.
     pub touch_nodes: std::collections::HashSet<NodeId>,
     pub touch_anywhere: bool,
+    /// Nodes of this document with a listener, passive or not, that hears a
+    /// finger go down.
+    pub touch_start_nodes: std::collections::HashSet<NodeId>,
 }
 
 /// Debug builds, and runs with `RH_VERIFY_LISTENERS=1`, read the listener
@@ -188,6 +191,11 @@ impl HostState {
             if *count == 0 { continue; }
             if !out.types.contains(ty) { out.types.insert(ty.clone()); }
             if ty.starts_with("touch") || ty.starts_with("pointer") || ty.ends_with("pointercapture") { any = true; }
+            if ty == "touchstart" || ty == "pointerdown" {
+                if let TargetKey::Node(n) = key {
+                    if n.doc == 0 { out.touch_start_nodes.insert(n.node); }
+                }
+            }
             if ty != "touchstart" && ty != "touchmove" { continue; }
             let (mut registered, mut cancels) = (0, false);
             for l in self.listeners.get(key).into_iter().flatten().filter(|l| l.ty == *ty && !l.removed.get()) {

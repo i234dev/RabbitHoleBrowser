@@ -105,13 +105,16 @@ pub struct TouchPoint {
     pub action: u8,
     /// The frame could not say all of it.
     pub unknown: bool,
+    /// A listener there hears the finger go down and may add one that
+    /// cancels.
+    pub adds: bool,
 }
 
 /// Without a frame: ask.
 #[cfg(any(test, target_os = "android"))]
 impl Default for TouchPoint {
     fn default() -> TouchPoint {
-        TouchPoint { asks: true, action: TOUCH_ACTION_AUTO, unknown: true }
+        TouchPoint { asks: true, action: TOUCH_ACTION_AUTO, unknown: true, adds: true }
     }
 }
 
@@ -266,12 +269,11 @@ impl Gesture {
     /// the finger crosses the slop (`vertical`: the dominant axis of the
     /// movement so far), when an answer arrives and when the deadline
     /// passes. `blocking`: a listener or `touch-action` of the page covers
-    /// the finger, by what is known now. `listeners`: the page has touch or
-    /// pointer listeners, which may add a blocking one when they hear the
-    /// finger go down. `force`: decide with what there is (the finger
+    /// the finger, by what is known now. `may_add`: listeners where the
+    /// finger is may add a blocking one as they hear it go down. `force`: decide with what there is (the finger
     /// lifted). `busy`: how long the thread of the page that got the finger
     /// has been in its current task, if it is known to be in one.
-    pub fn verdict(&mut self, now: std::time::Instant, (blocking, listeners): (bool, bool), vertical: bool, force: bool, busy: Option<std::time::Duration>) -> Verdict {
+    pub fn verdict(&mut self, now: std::time::Instant, (blocking, may_add): (bool, bool), vertical: bool, force: bool, busy: Option<std::time::Duration>) -> Verdict {
         if self.owner != Owner::Undecided {
             return Verdict::Decided(self.owner);
         }
@@ -300,7 +302,7 @@ impl Gesture {
             } else {
                 // Only what the page does when the finger goes down can
                 // still matter.
-                !listeners || self.start_seq.is_none_or(|s| !required.contains(&s))
+                !may_add || self.start_seq.is_none_or(|s| !required.contains(&s))
             }
         });
         if answered || force || now.saturating_duration_since(since) >= TOUCH_ACK_TIMEOUT {
@@ -604,7 +606,7 @@ mod tests {
 
     /// A point where the frame on screen allows `action`.
     fn point(action: u8, unknown: bool) -> TouchPoint {
-        TouchPoint { asks: true, action, unknown }
+        TouchPoint { asks: true, action, unknown, adds: false }
     }
 
     #[test]
@@ -632,6 +634,19 @@ mod tests {
         g.ack(start, false, AUTO, false);
         assert_eq!(g.verdict(ms(t, 2), (false, true), true, false, None), Verdict::Decided(Owner::Browser));
         assert!(g.pointer_cancel_due());
+    }
+
+    #[test]
+    fn a_finger_outside_every_area_waits_for_nothing_busy_or_not() {
+        let t = Instant::now();
+        for busy in [None, Some(Duration::from_millis(50)), Some(Duration::from_secs(3))] {
+            // The page has listeners (a passive one on the document, others
+            // that block elsewhere) and has not answered yet.
+            let mut g = Gesture::default();
+            g.start(t);
+            assert!(g.moved(t, false, true).is_some());
+            assert_eq!(g.verdict(t, (false, false), true, false, busy), Verdict::Decided(Owner::Browser));
+        }
     }
 
     #[test]
