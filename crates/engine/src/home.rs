@@ -80,7 +80,7 @@ pub const HOME_HTML: &str = concat!(
     r#"
   <p class="measurement-note">The JavaScript JIT is on by default in the Windows and Linux x86-64, macOS Apple silicon, and Android arm64 builds. Experimental WebGL and Service Worker features have focused tests.</p>
   <h2>Speedometer 3.1</h2>
-  <p class="measurement-note">Each row compares this release with the previous one on the same machine, in alternating pairs of runs. The ratio is the median of the per-pair score ratios, newer over older: above 1 means faster. Ratios are not comparable between platforms or with other browsers.</p>
+  <p class="measurement-note">Each row compares two releases, named below the ratio, on the same machine, in alternating pairs of runs. The older one is 0.2.78, the last release measured before 0.2.83; the releases in between were not measured. The ratio is the median of the per-pair score ratios, newer over older: above 1 means faster. Ratios are not comparable between platforms or with other browsers.</p>
 "#,
     include_str!(concat!(env!("OUT_DIR"), "/home-speedometer.html")),
     r#"

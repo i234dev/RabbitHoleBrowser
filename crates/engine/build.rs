@@ -180,8 +180,8 @@ fn main() {
     fs::write(Path::new(&output).join("home-metrics.html"), html)
         .expect("cannot write home metrics");
 
-    // Speedometer: one paired comparison with the previous release per
-    // desktop platform, each measured on one machine.
+    // Speedometer: one paired comparison of two releases per desktop
+    // platform, each measured on one machine.
     let speedometer = read(&root, "tools/metrics/speedometer.tsv");
     let mut html = String::from("<table class=\"measurements speedometer\"><thead><tr><th>Platform</th><th>Median ratio</th><th>Pairs</th><th>Measured</th><th>Machine and conditions</th></tr></thead><tbody>\n");
     for fields in records(&speedometer, 8) {

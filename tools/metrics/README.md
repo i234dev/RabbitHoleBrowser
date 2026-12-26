@@ -22,8 +22,10 @@ an old measurement just because a new browser version is built.
 ## Speedometer 3.1
 
 `tools/metrics/speedometer.tsv` holds one row per desktop platform (macOS,
-Linux, Windows). Each row compares a release with the previous one on one
-machine: Speedometer 3.1 in alternating pairs of runs of the two release
+Linux, Windows). Each row compares a release with an earlier one, normally the
+previous release, on one machine; the row names both. (0.2.83 is compared with
+0.2.78, the last one measured before it.) The method is Speedometer 3.1 in
+alternating pairs of runs of the two release
 builds, reported as the median of the per-pair score ratios (newer over
 older). Replace all three rows when a new release is measured; the page test
 requires exactly one row per platform.

@@ -262,8 +262,8 @@ every visible difference, is in [docs/compare.md](docs/compare.md).
   loads. When it is exceeded the task receives an ordinary, catchable
   `Error("Script execution timed out")`; if it is still running 5 s later (or
   its budget, if shorter) it is stopped without running `catch` or `finally`.
-  `RH_TASK_BUDGET_MS` and `RH_TASK_GRACE_MS` change both values. There is no
-  "page unresponsive" prompt yet.
+  `RH_TASK_BUDGET_MS` and `RH_TASK_GRACE_MS` change both values. A page that
+  hangs brings up a bar that offers to stop it.
 - Memory use on heavy pages is high; reducing it is part of the current phase,
   especially on Android. On a 4 GB phone with more than a hundred tabs, a
   heavy page can stay blank for minutes while the app is short of memory.
