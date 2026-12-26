@@ -1293,9 +1293,17 @@ fn partial_fixed_backdrop_stays_in_place_and_lets_the_page_scroll_around_it() {
     let page = BACKDROP_PAGE.replace("#cmp{position:fixed;inset:0;", "#cmp{position:fixed;left:200px;top:150px;width:400px;height:300px;");
     load(&h, &page);
     let (_, FromContent::Frame(first)) = wait_for(&rx, 1, Duration::from_secs(10), is_frame).unwrap() else { unreachable!() };
-    assert_eq!(motions(&first), ["fixed"]);
+    // (A flattened frame: the header, a still of what the overlay blurs, and the overlay over it.)
+    assert!(!motions(&first).is_empty() && motions(&first).iter().all(|m| *m == "fixed"));
     let rows = 560 * 800;
-    assert_eq!(mismatches(&shown(&first, 0.0, 800, 600, 1.0)[..rows], &reference_paint(&page, &first)[..rows]), 0);
+    let (got, want) = (shown(&first, 0.0, 800, 600, 1.0), reference_paint(&page, &first));
+    let far = |a: u32, b: u32| [0, 8, 16].map(|s| (a >> s & 255).abs_diff(b >> s & 255)).into_iter().max().unwrap();
+    for (i, (&a, &b)) in got[..rows].iter().zip(&want).enumerate() {
+        let (x, y) = (i % 800, i / 800);
+        // (The overlay's color is blended by itself: rounded once more.)
+        let inside = (200..600).contains(&x) && (150..450).contains(&y);
+        assert!(far(a, b) <= if inside { 1 } else { 0 }, "at {x},{y}: {a:x} for {b:x}");
+    }
     let overlay = |px: &[u32]| -> Vec<u32> { (150..450).flat_map(|y| px[y * 800 + 200..y * 800 + 600].to_vec()).collect() };
     let speculative = shown(&first, 33.0, 800, 600, 1.0);
     // The overlay keeps its snapshot while the page beside it scrolls.

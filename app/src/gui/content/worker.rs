@@ -458,7 +458,7 @@ struct LastSent {
     containers: Arc<Vec<super::frame::ScrollContainer>>,
     /// The tiles of the frame: the store's generation counter, the window's
     /// device origin and size.
-    tiles: Option<(u64, u64, (i32, i32), (u32, u32), Vec<((i32, i32), (u32, u32), Option<super::tiles::LayerProps>)>)>,
+    tiles: Option<(u64, u64, (i32, i32), (u32, u32), Vec<((i32, i32), (u32, u32), Option<super::tiles::LayerProps>, Option<Arc<rabbithole_engine::layout::paint::LiveBackdrop>>)>)>,
 }
 
 /// What the last frame covered.
@@ -4001,7 +4001,7 @@ impl Worker {
             seq: self.frame_seq,
             canvas,
             tiles: exported.take().map(|(mut updates, dev_origin)| {
-                let mut infos = vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None }];
+                let mut infos = vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }];
                 for (i, f) in tile_layers.iter().flatten().enumerate() {
                     infos.push(self.layer_tiles.info(f, i as u16 + 1));
                     updates.extend(self.layer_tiles.updates(f, i as u16 + 1));
@@ -4057,7 +4057,7 @@ impl Worker {
             backdrop: frame.backdrop,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             unders: frame.unders.clone(),
-            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev, l.props)).collect())),
+            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev, l.props, l.backdrop.clone())).collect())),
         };
         let same_as_sent = pure_frame && no_pixel_damage && partial_paint && (plan_is_some || defer_copy || transport) && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
             && !skip_send_off()
@@ -5174,7 +5174,7 @@ fn over_white(c: Color) -> Color {
 
 fn tile_tree(dev_origin: (i32, i32), size: (u32, u32), scale: f32, background: Color) -> Arc<super::tiles::LayerTree> {
     Arc::new(super::tiles::LayerTree {
-        layers: vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None, props: None }],
+        layers: vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }],
         scale,
         background,
     })

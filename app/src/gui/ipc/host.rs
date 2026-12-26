@@ -5254,7 +5254,7 @@ pub(crate) mod tests {
             scroll_containers: Arc::new(Vec::new()),
             blocked_buttons: Arc::new(Vec::new()),
         };
-        let tree = LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (512, 256), offset_dev: (0, 0), opaque: true, sticky: None, props: None }], scale: 1.0, background: Color::WHITE };
+        let tree = LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (512, 256), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }], scale: 1.0, background: Color::WHITE };
         let mut w = super::super::wire::Writer::new();
         super::super::codec::encode_frame(&frame, &mut w, false);
         w.u8(0);

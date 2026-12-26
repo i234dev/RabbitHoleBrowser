@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use rabbithole_engine::consent::{Choice, ConsentOutcome};
 use rabbithole_engine::gfx::{Color, Image, Rect};
-use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoGroupFilter, VideoPlane, MAX_GROUP_FILTERS, MAX_VIDEO_BACKDROPS};
+use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoGroupFilter, VideoPlane, LiveBackdrop, MAX_COVER_RUNS, MAX_LIVE_FILTERS, MAX_GROUP_FILTERS, MAX_VIDEO_BACKDROPS};
 use rabbithole_engine::layout::{display_list::StickyAnchor, StickyPatch};
 use rabbithole_engine::net::{Initiator,
     Body, CacheMode, CredentialsMode, Destination, NavigationRedirectContext, NetEvent, Priority, RedirectMode, ReferrerPolicy,
@@ -1182,7 +1182,7 @@ pub struct WireTile {
 /// Bytes a tile takes at least on the wire (layer, column, row, generation, tag).
 const WIRE_TILE_MIN: usize = 2 + 4 + 4 + 8 + 1 + 1;
 /// Bytes a layer takes on the wire.
-const WIRE_LAYER_BYTES: usize = 2 + 1 + 8 + 8 + 8 + 1 + 1 + 1;
+const WIRE_LAYER_BYTES: usize = 2 + 1 + 8 + 8 + 8 + 1 + 1 + 1 + 1;
 
 /// Write the tile part of a tile frame: the layer tree and one entry per tile.
 pub fn encode_tiles(tree: &LayerTree, tiles: &[WireTile], w: &mut Writer) {
@@ -1202,6 +1202,17 @@ pub fn encode_tiles(tree: &LayerTree, tiles: &[WireTile], w: &mut Writer) {
                 w.u8(1);
                 for v in p.transform { v.encode(w); }
                 p.opacity.encode(w);
+            }
+        }
+        match &l.backdrop {
+            None => w.u8(0),
+            Some(b) => {
+                w.u8(1);
+                for v in [b.x, b.y, b.w, b.h] { w.u32(v); }
+                w.len(b.filters.len());
+                for f in &b.filters { encode_plain_filter(f, w); }
+                w.len(b.cover.len());
+                for &(n, v) in &b.cover { w.u32(n); w.u8(v); }
             }
         }
         match &l.sticky {
@@ -1269,6 +1280,21 @@ pub fn decode_tiles(r: &mut Reader) -> Result<(LayerTree, Vec<WireTile>), WireEr
             }
             t => return Err(WireError::Tag("LayerProps", t as u32)),
         };
+        let backdrop = match r.u8()? {
+            0 => None,
+            1 => {
+                let (x, y, w, h) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                let n = r.len(5)?;
+                if n > MAX_LIVE_FILTERS { return Err(WireError::Length(n as u64)); }
+                let filters = (0..n).map(|_| decode_plain_filter(r)).collect::<Result<Vec<_>, _>>()?;
+                let n = r.len(5)?;
+                if n > MAX_COVER_RUNS { return Err(WireError::Length(n as u64)); }
+                let mut cover = Vec::with_capacity(n);
+                for _ in 0..n { cover.push((r.u32()?, r.u8()?)); }
+                Some(Arc::new(LiveBackdrop { x, y, w, h, filters, cover }))
+            }
+            t => return Err(WireError::Tag("LiveBackdrop", t as u32)),
+        };
         let sticky = match r.u8()? {
             0 => None,
             1 => {
@@ -1278,7 +1304,7 @@ pub fn decode_tiles(r: &mut Reader) -> Result<(LayerTree, Vec<WireTile>), WireEr
             }
             t => return Err(WireError::Tag("StickyAnchor", t as u32)),
         };
-        layers.push(LayerInfo { id, kind, origin_dev, size_dev, offset_dev, opaque, sticky, props });
+        layers.push(LayerInfo { id, kind, origin_dev, size_dev, offset_dev, opaque, sticky, props, backdrop });
     }
     let tree = LayerTree { layers, scale, background };
     if !tree_valid(&tree) { return Err(WireError::Invalid("tile layer tree")); }
@@ -1416,6 +1442,30 @@ impl Encode for VideoInfo {
     }
 }
 
+/// A filter function of one number.
+fn decode_plain_filter(r: &mut Reader) -> Result<FilterOp, WireError> {
+    let tag = r.u8()?;
+    let v = f32::decode(r)?;
+    if !v.is_finite() || v.abs() > 1e4 { return Err(WireError::Invalid("backdrop filter")); }
+    Ok(match tag {
+        0 => FilterOp::Blur(v), 1 => FilterOp::Brightness(v), 2 => FilterOp::Contrast(v), 3 => FilterOp::Grayscale(v),
+        4 => FilterOp::Sepia(v), 5 => FilterOp::Saturate(v), 6 => FilterOp::HueRotate(v), 7 => FilterOp::Invert(v),
+        8 => FilterOp::Opacity(v), _ => return Err(WireError::Invalid("backdrop filter tag")),
+    })
+}
+
+fn encode_plain_filter(f: &FilterOp, w: &mut Writer) {
+    let (tag, v) = match f {
+        FilterOp::Blur(v) => (0u8, *v), FilterOp::Brightness(v) => (1, *v), FilterOp::Contrast(v) => (2, *v), FilterOp::Grayscale(v) => (3, *v),
+        FilterOp::Sepia(v) => (4, *v), FilterOp::Saturate(v) => (5, *v), FilterOp::HueRotate(v) => (6, *v), FilterOp::Invert(v) => (7, *v),
+        FilterOp::Opacity(v) => (8, *v),
+        // (Never carried: the receiver refuses the tag.)
+        FilterOp::DropShadow { .. } | FilterOp::Url(_) => (255, 0.0),
+    };
+    w.u8(tag);
+    v.encode(w);
+}
+
 fn decode_backdrop(r: &mut Reader) -> Result<VideoBackdrop, WireError> {
     let rect = sane_rect(Rect::decode(r)?)?;
     let mut radii = [(0.0f32, 0.0f32); 4];
@@ -1428,14 +1478,7 @@ fn decode_backdrop(r: &mut Reader) -> Result<VideoBackdrop, WireError> {
     if n > 16 { return Err(WireError::Length(n as u64)); }
     let mut filters = Vec::with_capacity(n);
     for _ in 0..n {
-        let tag = r.u8()?;
-        let v = f32::decode(r)?;
-        if !v.is_finite() || v.abs() > 1e4 { return Err(WireError::Invalid("backdrop filter")); }
-        filters.push(match tag {
-            0 => FilterOp::Blur(v), 1 => FilterOp::Brightness(v), 2 => FilterOp::Contrast(v), 3 => FilterOp::Grayscale(v),
-            4 => FilterOp::Sepia(v), 5 => FilterOp::Saturate(v), 6 => FilterOp::HueRotate(v), 7 => FilterOp::Invert(v),
-            8 => FilterOp::Opacity(v), _ => return Err(WireError::Invalid("backdrop filter tag")),
-        });
+        filters.push(decode_plain_filter(r)?);
     }
     Ok(VideoBackdrop { rect, radii, filters })
 }
@@ -2845,8 +2888,8 @@ mod tests {
     #[test]
     fn animated_layers_carry_their_properties_and_hostile_ones_are_refused() {
         use crate::gui::content::tiles::{LayerInfo, LayerProps, LayerTree, TileLayerKind};
-        let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: true, sticky: None, props: None };
-        let anim = |id: u16, props: Option<LayerProps>| LayerInfo { id, kind: TileLayerKind::Animated, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: false, sticky: None, props };
+        let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None };
+        let anim = |id: u16, props: Option<LayerProps>| LayerInfo { id, kind: TileLayerKind::Animated, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: false, sticky: None, props, backdrop: None };
         let p = LayerProps { transform: [0.5, 0.25, -0.25, 0.5, 31.5, -8.0], opacity: 0.4 };
         let tree = LayerTree { layers: vec![base.clone(), anim(1, Some(p)), anim(2, Some(LayerProps::IDENTITY))], scale: 2.0, background: Color::WHITE };
         let mut w = Writer::new();
@@ -2872,6 +2915,42 @@ mod tests {
         assert!(FromContent::decode(&mut Reader::new(&msg(vec![(1, LayerProps { transform: LayerProps::IDENTITY.transform, opacity: -0.1 })]))).is_err());
     }
 
+    #[test]
+    fn boxes_the_compositor_filters_round_trip_and_hostile_ones_are_refused() {
+        use crate::gui::content::tiles::{LayerInfo, LayerTree, TileLayerKind};
+        let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None };
+        let good = LiveBackdrop { x: 10, y: 200, w: 100, h: 50, filters: vec![FilterOp::Blur(2.0), FilterOp::Saturate(1.5)], cover: vec![(100, 0), (4800, 255), (100, 7)] };
+        let layer = |b: LiveBackdrop| LayerInfo { id: 1, kind: TileLayerKind::Fixed, origin_dev: (0, 0), size_dev: (300, 300), offset_dev: (0, 0), opaque: false, sticky: None, props: None, backdrop: Some(Arc::new(b)) };
+        let read = |l: LayerInfo| {
+            let tree = LayerTree { layers: vec![base.clone(), l], scale: 2.0, background: Color::WHITE };
+            let mut w = Writer::new();
+            encode_tiles(&tree, &[], &mut w);
+            (decode_tiles(&mut Reader::new(&w.buf)).map(|t| t.0), tree)
+        };
+        let (got, tree) = read(layer(good.clone()));
+        assert_eq!(got.unwrap(), tree);
+        let refused: [(&str, LiveBackdrop); 9] = [
+            ("wider than the layer", LiveBackdrop { x: 250, ..good.clone() }),
+            ("a corner that overflows", LiveBackdrop { y: u32::MAX, ..good.clone() }),
+            ("no width", LiveBackdrop { w: 0, cover: Vec::new(), ..good.clone() }),
+            ("too little coverage", LiveBackdrop { cover: vec![(4999, 255)], ..good.clone() }),
+            ("too much coverage", LiveBackdrop { cover: vec![(u32::MAX, 255), (5000, 255)], ..good.clone() }),
+            ("an empty run", LiveBackdrop { cover: vec![(5000, 255), (0, 1)], ..good.clone() }),
+            ("a number that is not one", LiveBackdrop { filters: vec![FilterOp::Blur(f32::NAN)], ..good.clone() }),
+            ("a filter of another kind", LiveBackdrop { filters: vec![FilterOp::DropShadow { x: 0.0, y: 0.0, blur: 1.0, color: Color::BLACK, current: false }], ..good.clone() }),
+            ("too many filters", LiveBackdrop { filters: vec![FilterOp::Invert(1.0); MAX_LIVE_FILTERS + 1], ..good.clone() }),
+        ];
+        for (what, b) in refused { assert!(read(layer(b)).0.is_err(), "{what}"); }
+        assert!(read(LayerInfo { kind: TileLayerKind::Scroller, ..layer(good.clone()) }).0.is_err(), "on a layer that moves");
+        // Painted at the edge of a window, or wholly out of it, nothing goes wrong.
+        let mut dst = rabbithole_engine::gfx::Canvas::new(64, 48);
+        for at in [(0, 0), (-60, -210), (40, -180), (1000, 1000), (-1000, -1000)] {
+            let all = Rect::new(0.0, 0.0, 64.0, 48.0);
+            good.paint(&mut dst, at, all, all, 2.0);
+            good.paint(&mut dst, at, all, Rect::new(-5.0, 20.5, 9000.0, 3.0), 2.0);
+        }
+    }
+
     fn enc_tiles(tree: &crate::gui::content::tiles::LayerTree, tiles: &[WireTile]) -> Vec<u8> {
         let mut w = Writer::new();
         encode_tiles(tree, tiles, &mut w);
@@ -2882,7 +2961,7 @@ mod tests {
     fn tile_sections_round_trip_and_hostile_ones_are_refused() {
         use crate::gui::content::tiles::{LayerInfo, LayerTree, TileKey, TileLayerKind};
         let tree = LayerTree {
-            layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (-5, 300), size_dev: (700, 600), offset_dev: (0, 0), opaque: true, sticky: None, props: None }],
+            layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (-5, 300), size_dev: (700, 600), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }],
             scale: 2.625,
             background: Color::rgb(1, 2, 3),
         };

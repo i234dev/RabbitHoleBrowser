@@ -17,6 +17,8 @@ pub use prepass::prepare_raster_fonts;
 pub use solid::{SolidBand, SolidBudget};
 mod tile;
 mod reach;
+mod live;
+pub use live::{filters_live, live_parts, LiveBackdrop, MAX_COVER_RUNS, MAX_LIVE_FILTERS};
 pub use reach::{census, has_reach, needs_whole_paint_base, reaches, Reach, ReachKind, MAX_REACH_AREA};
 pub mod pool;
 pub mod parallel;
@@ -1158,6 +1160,31 @@ impl PageLayer {
             Some(fills) => render(&fills).into_iter().map(|p| p | 0xff00_0000).collect(),
             None => RasterForeground::from_backdrops(w, render(&[Color::BLACK]), render(&[Color::WHITE])).0.pixels,
         }
+    }
+
+    /// What the effects of a [`PageLayer::fixed_backdrop`] run give over `below`: the part of the
+    /// viewport painted (whole device px) and its pixels. Only what lies in `regions` (the
+    /// [`PageLayer::fixed_backdrop_regions`]) belongs to the layer, opaque; the rest of the
+    /// layer does not depend on what is below. `None`: the effects cover the viewport.
+    pub fn fixed_backdrop_effects(items: &[DisplayItem], regions: &[Rect], scale: f32, fonts: &dyn TextRaster, below: &Canvas) -> Option<(Rect, Vec<u32>)> {
+        let full = Rect::new(0.0, 0.0, below.width as f32, below.height as f32);
+        if regions.is_empty() || regions.iter().any(|r| r.x <= 0.0 && r.y <= 0.0 && r.right() >= full.w && r.bottom() >= full.h) {
+            return None;
+        }
+        let drawn = regions.iter().skip(1).fold(regions[0], |a, r| a.union(r));
+        // (Two pixels more: the effects snap their boxes to device pixels.)
+        let area = Rect::new(drawn.x.floor() - 2.0, drawn.y.floor() - 2.0, drawn.w.ceil() + 5.0, drawn.h.ceil() + 5.0).intersect(&full);
+        let (x0, y0, w, h) = (area.x as usize, area.y as usize, area.w as usize, area.h as usize);
+        let mut page = Canvas::new(w as u32, h as u32);
+        for y in 0..h {
+            let from = (y0 + y) * below.width as usize + x0;
+            page.data[y * w..(y + 1) * w].copy_from_slice(&below.data[from..from + w]);
+        }
+        page.origin = (x0 as i32, y0 as i32);
+        page.push_surface_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        paint_items(items, &mut page, fonts, 0.0, 0.0, full, (0.0, 0.0));
+        page.pop_transform();
+        Some((area, page.data))
     }
 
     /// Viewport-fixed items that read the pixels below them, painted over
@@ -2565,11 +2592,23 @@ fn backdrop_filter(rect: Rect, radii: Radii, filters: &[rabbithole_style::Filter
         return;
     }
     let Some((x0, y0, w, h)) = device_bounds(canvas, local) else { return };
+    let scale = device_scale(&canvas.transform());
+    let urls = svg.map(|(u, fonts)| (u, fonts, rabbithole_style::multiply_matrix(canvas.transform(), [1.0, 0.0, 0.0, 1.0, dx, dy])));
+    let rgba = filtered_box(canvas, (x0 as usize, y0 as usize, w, h), filters, urls, scale);
+    canvas.push_clip_rounded(local, radii);
+    draw_device_pixels(canvas, rgba, x0, y0, w, h);
+    canvas.pop_clip();
+}
+
+/// What `filters` give for the box (`x0`, `y0`, `w`, `h`, device px) of `canvas`, over what it
+/// holds there: opaque RGBA. `svg`: the `url()` filters, the fonts their text needs and the
+/// map from layout coordinates to `canvas`; without it `url()` entries are skipped.
+fn filtered_box(canvas: &Canvas, (x0, y0, w, h): (usize, usize, usize, usize), filters: &[rabbithole_style::FilterOp], svg: Option<(&crate::filter::UrlFilters, &dyn TextRaster, Matrix)>, scale: f32) -> Vec<u8> {
     // The filter input is the backdrop within the border box; blurs see
     // it extended by mirroring at the box edges (no bleeding in from
     // outside).
     // Mirroring repeats the box beyond its size: no need for more margin.
-    let e = (crate::filter::spread(filters) * device_scale(&canvas.transform())).ceil().min(w.max(h) as f32) as i32;
+    let e = (crate::filter::spread(filters) * scale).ceil().min(w.max(h) as f32) as i32;
     let (pw, ph) = (w + 2 * e as usize, h + 2 * e as usize);
     let mirror = |i: i32, n: usize| -> usize {
         let n = n as i32;
@@ -2579,26 +2618,25 @@ fn backdrop_filter(rect: Rect, radii: Radii, filters: &[rabbithole_style::Filter
     let cw = canvas.width as usize;
     let mut data = Vec::with_capacity(pw * ph);
     for py in 0..ph {
-        let y = y0 as usize + mirror(py as i32 - e, h);
-        let start = y * cw + x0 as usize;
+        let y = y0 + mirror(py as i32 - e, h);
+        let start = y * cw + x0;
         let row = &canvas.data[start..start + w];
         data.extend((-e..0).map(|x| row[mirror(x, w)]));
         data.extend_from_slice(row);
         data.extend((0..e).map(|x| row[mirror(x + w as i32, w)]));
     }
-    let scale = device_scale(&canvas.transform());
     // A wide single blur: the reduced copy, enlarged and composited over the backdrop in one pass.
     let fast = match filters {
         [rabbithole_style::FilterOp::Blur(sigma)] => rabbithole_svg::filter::css::reduced_backdrop_over(&data, pw, ph, e as usize, sigma * scale),
         _ => None,
     };
-    let rgba = if let Some(rgba) = fast { rgba } else {
+    if let Some(rgba) = fast { return rgba; }
+    {
         let mut px = crate::filter::from_opaque(&data, pw, ph);
         match svg {
-            Some((u, fonts)) => {
+            Some((u, fonts, lm)) => {
                 // Layout coordinates → buffer pixels.
-                let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -((x0 - e) as f32), -((y0 - e) as f32)], canvas.transform());
-                let lm = rabbithole_style::multiply_matrix(m, [1.0, 0.0, 0.0, 1.0, dx, dy]);
+                let lm = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32 - e as f32), -(y0 as f32 - e as f32)], lm);
                 px = u.apply(filters, px, &lm, scale, fonts);
             }
             None => crate::filter::apply(&mut px, filters, scale),
@@ -2620,10 +2658,7 @@ fn backdrop_filter(rect: Rect, radii: Radii, filters: &[rabbithole_style::Filter
             }
         }
         rgba
-    };
-    canvas.push_clip_rounded(local, radii);
-    draw_device_pixels(canvas, rgba, x0, y0, w, h);
-    canvas.pop_clip();
+    }
 }
 
 pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn TextRaster, st: &mut State, device_view: Rect) {
@@ -4035,6 +4070,20 @@ mod item_profile_tests {
                 };
                 let again = shown(PageLayer::fixed_backdrop(items, w, h, scale, &fonts, &three, Some(&old)));
                 let new = shown(PageLayer::fixed_backdrop(items, w, h, scale, &fonts, &three, None));
+                // And only what the effects draw, on a surface of its size.
+                let regions = PageLayer::fixed_backdrop_regions(items, w, h, scale);
+                let effects = PageLayer::fixed_backdrop_effects(items, &regions, scale, &fonts, &three);
+                assert_eq!(effects.is_some(), *bounded, "{name} at {scale}: effects alone");
+                if let Some((area, px)) = effects {
+                    for r in &regions {
+                        for y in r.y.floor() as u32..(r.bottom().ceil() as u32).min(h) {
+                            for x in r.x.floor() as u32..(r.right().ceil() as u32).min(w) {
+                                let got = px[((y - area.y as u32) * area.w as u32 + x - area.x as u32) as usize];
+                                assert_eq!(got & 0xff_ffff, new[(y * w + x) as usize] & 0xff_ffff, "{name} at {scale}: the effects alone at {x},{y}");
+                            }
+                        }
+                    }
+                }
                 three.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
                 paint_items(items, &mut three, &fonts, 0.0, 0.0, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
                 three.pop_transform();
@@ -4042,7 +4091,6 @@ mod item_profile_tests {
                 assert_eq!(differ(&again, &new), 0, "{name} at {scale}: painted over an earlier layer");
                 // The same where the effects draw; elsewhere translucent boxes merged in the layer
                 // are rounded once more than on the page.
-                let regions = PageLayer::fixed_backdrop_regions(items, w, h, scale);
                 for (i, (a, b)) in new.iter().zip(&three.data).enumerate() {
                     let (x, y) = ((i as u32 % w) as f32, (i as u32 / w) as f32);
                     let inside = regions.iter().any(|r| x >= r.x.floor() && x < r.right().ceil() && y >= r.y.floor() && y < r.bottom().ceil());

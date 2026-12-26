@@ -406,14 +406,19 @@ impl Frame {
             }
             f.canvas = Arc::new(base);
             // The layers above the page become bands, under the UI's own.
-            let numbered = t.numbered_page_layers(self.scroll);
+            let numbered = t.numbered_page_layers(self.scroll, |i| {
+                let info = &t.tree.layers[i];
+                let b = info.backdrop.as_ref()?;
+                let below = self.compose_below(i, info.size_dev, &[b.rect((0, 0))]);
+                Some(b.still(&below, self.scale))
+            });
             // What lies under the frames names its layer by number.
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             if !f.unders.is_empty() {
                 let tiled = t.tree.layers.len();
                 let number = |old: usize| match old {
                     0 => Some(0),
-                    n if n < tiled => numbered.iter().position(|(i, _)| *i == n).map(|at| at + 1),
+                    n if n < tiled => numbered.iter().rposition(|(i, _)| *i == n).map(|at| at + 1),
                     n => Some(n - tiled + 1 + numbered.len()),
                 };
                 f.unders = Arc::new(f.unders.iter().filter_map(|u| {
@@ -548,6 +553,22 @@ impl Frame {
         self.present_video(dst, area, scroll, scale)
     }
 
+    /// The device rectangles (inside `area`) of the boxes that filter what is shown below them.
+    pub fn backdrop_rects(&self, area: Rect) -> Vec<Rect> {
+        self.tiles.iter().flat_map(|t| &t.tree.layers).filter_map(|l| l.backdrop.as_ref())
+            .map(|b| b.rect((area.x as i32, area.y as i32)).intersect(&area)).filter(|r| !r.is_empty()).collect()
+    }
+
+    /// `clip` with all of each such box it touches: a box is filtered whole, from what is drawn
+    /// below it.
+    fn with_backdrops(&self, area: Rect, mut clip: Rect) -> Rect {
+        let mut boxes = self.backdrop_rects(area);
+        while let Some(i) = boxes.iter().position(|b| !b.intersect(&clip).is_empty()) {
+            clip = clip.union(&boxes.swap_remove(i));
+        }
+        clip
+    }
+
     /// The device rectangles (inside `area`) the video layers of the frame
     /// composite into when it is shown at `scroll` and `scale`: empty at
     /// any other scroll or zoom, as `present` composites no video then.
@@ -573,9 +594,10 @@ impl Frame {
         for r in rects {
             // (Effects snap their boxes to device pixels.)
             let clip = Rect::new(r.x.floor() - 3.0, r.y.floor() - 3.0, r.w.ceil() + 7.0, r.h.ceil() + 7.0).intersect(&area);
+            let clip = self.with_backdrops(area, clip);
             dst.fill_rect(clip, Color { a: 255, ..self.background });
             blit_tiled(&mut dst, &under, x as i32, y as i32, clip);
-            self.blend_tile_layers(&mut dst, &under, area, (x as i32, y as i32), clip, self.scroll, s);
+            self.blend_tile_layers(&mut dst, &under, area, (x as i32, y as i32), clip, (0, 0), self.scroll, s, usize::MAX);
         }
         dst
     }
@@ -619,6 +641,8 @@ impl Frame {
         let (x, y) = (x as i32, y as i32);
         let (cx, cy) = (x - corner.0, y - corner.1);
         let clip = if corner == (0, 0) { clip.intersect(&area) } else { clip };
+        // (Boxes filtered whole; over other pixels only what was asked for is drawn.)
+        let clip = if base { self.with_backdrops(area.translate(-corner.0 as f32, -corner.1 as f32), clip) } else { clip };
         let below = under.map(|u| u.layer as usize);
         if base {
             // (Pieces of what lies under a frame may be missing.)
@@ -716,6 +740,13 @@ impl Frame {
             }
             let (x, y) = self.tile_layer_origin(info, area, base, painted, scroll, s);
             let (x, y) = (x - corner.0, y - corner.1);
+            if let Some(b) = info.backdrop.as_ref().filter(|b| !b.rect((x, y)).intersect(&clip).is_empty()) {
+                let timer = crate::gui::scrollstats::start();
+                b.paint(dst, (x, y), area.translate(-corner.0 as f32, -corner.1 as f32), clip, s);
+                if let Some(t) = timer {
+                    crate::gui::scrollstats::trace(&format!("live blur box={}x{} ms={:.1}", b.w, b.h, t.elapsed().as_secs_f64() * 1000.0));
+                }
+            }
             t.blend(i, dst, x, y, (cx0 - x, cy0 - y, cx1 - x, cy1 - y));
         }
     }
