@@ -502,6 +502,48 @@ fn recursion_limit_is_the_interpreters() {
 }
 
 #[test]
+fn typed_array_elements() {
+    // Every element kind: values that wrap, clamp, round, and are not
+    // numbers of the element type; reads and writes at and past the ends.
+    check(
+        "var kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, Float16Array];
+         var vals = [0, -0, 1, -1, 0.5, 1.5, 2.5, -0.5, 127, 128, 255, 255.5, 256, -129, 32768, 65536.7, 2147483648, 4294967295, -4294967297, 1e10, 1e20, 1e300, 0.1, NaN, Infinity, -Infinity, '7', null, undefined, true];
+         function put(a, i, v) { a[i] = v }
+         function get(a, i) { return a[i] }
+         var h = 0, n = 0; function mix(s) { for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; n++ }
+         for (const K of kinds) { const a = new K(new ArrayBuffer(64), 16, 4);
+           for (const v of vals) for (const i of [0, 3, 4, -1, 1.5, '2']) { put(a, i, v); const r = get(a, i); mix(Object.is(r, -0) ? '-0' : String(r)); mix(String(Array.from(a))) } }
+         var c = new Uint8ClampedArray(3); put(c, 0, 254.5); put(c, 1, 300); put(c, 2, -5);
+         var i = new Int8Array(2); put(i, 0, 200); put(i, 1, -129); var u = new Uint32Array(1); put(u, 0, -1); var f = new Float32Array(1); put(f, 0, 0.1);
+         [n, get(c, 0), get(c, 1), get(c, 2), get(i, 0), get(i, 1), get(u, 0), get(f, 0), get(f, 1), get(f, -1)].join()",
+        "3600,254,255,0,-56,127,4294967295,0.10000000149011612,,",
+    );
+    // NaN payloads read from bytes never look like another value.
+    check(
+        "var b = new ArrayBuffer(8), u = new Uint32Array(b), d = new Float64Array(b), f = new Float32Array(b);
+         function get(a, i) { return a[i] } function set(a, i, v) { a[i] = v }
+         set(u, 0, 5); set(u, 1, 0xFFFB0000); var x = get(d, 0); set(u, 1, 0xFFFFFFFF); [typeof x, x !== x, typeof get(f, 1), get(f, 1) !== get(f, 1)].join()",
+        "number,true,number,true",
+    );
+    // Views whose buffer shrinks, grows, or is detached between accesses of
+    // one loop; length-tracking views; shared and immutable buffers.
+    check(
+        "function sum(a, n, at, hit) { var s = 0; for (var i = 0; i < n; i++) { if (i == at) hit(); var v = a[i]; s += v === undefined ? 1000 : v } return s }
+         function fill(a, n, at, hit) { for (var i = 0; i < n; i++) { if (i == at) hit(); a[i] = i + 1 } }
+         var out = [];
+         { let b = new ArrayBuffer(8, { maxByteLength: 16 }), a = new Uint8Array(b, 2, 4), t = new Uint8Array(b, 2); fill(a, 4, -1); out.push(sum(a, 4, 2, () => b.resize(5)), sum(t, 4, 3, () => b.resize(16)), sum(a, 4, -1), t.length); b.resize(0); out.push(sum(a, 2, -1), sum(t, 2, -1)) }
+         { let a = new Float64Array(4); fill(a, 4, -1); out.push(sum(a, 4, 2, () => a.buffer.transfer())); fill(a, 4, -1); out.push(sum(a, 1, -1), a.length) }
+         { let a = new Int32Array(new SharedArrayBuffer(16)); fill(a, 5, -1); out.push(sum(a, 5, -1)) }
+         { let b = new ArrayBuffer(4); fill(new Uint8Array(b), 4, -1); if (b.transferToImmutable) { b = b.transferToImmutable(); let a = new Uint8Array(b); (function (a) { try { a[0] = 9 } catch (e) { } })(a); out.push(sum(a, 4, -1)) } else out.push(10) }
+         out.join()",
+        "2003,6,6,14,2000,2000,2003,1000,0,1010,10",
+    );
+    // A receiver that changes kind at one site.
+    check("function get(o, i) { return o[i] } function set(o, i, v) { o[i] = v } var a = [1, 2], t = new Uint8Array(2), s = 'xy', o = { 0: 'p' }, d = new DataView(new ArrayBuffer(4)), r = []; for (var i = 0; i < 40; i++) { const x = [a, t, o, d][i % 4]; set(x, i & 1, i); r.push(get(x, i & 1), get(s, i & 1)) } r.slice(-8).join()", "36,x,37,y,38,x,39,y");
+    if rabbithole_jit::supported() {
+        assert!(crate::jit::typed_layout_ok(), "typed array layout");
+    }
+}
 
 /// Entries into native code of `src` with everything compiled at once.
 fn native_entries(src: &str) -> u64 {

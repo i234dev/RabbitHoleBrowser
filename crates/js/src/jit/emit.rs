@@ -76,6 +76,10 @@ enum Stub {
     /// cache's entry for (shape, `key`), when it holds an own or prototype
     /// record, becomes the record (`rcx`, kind in `r9`) at `checked`.
     MegaGet { from: Label, checked: Label, absent: Label, miss: Label, l: super::layout::Layout, key: u64 },
+    /// `GetElemR` / `SetElemR` whose receiver (`rax` = its entry, `r8` =
+    /// realm) is not an array: a typed array element through the function's
+    /// shared access code, or `slow`.
+    Typed { from: Label, k: u16, dst: Result<u16, u16>, slow: Label, resume: Label },
     /// `CallR` through `h_call` (packed static operands in `args`).
     Call { from: Label, pc: usize, args: u64 },
     /// `ReturnR` through `h_return` (never continues in line).
@@ -95,6 +99,11 @@ struct Gen<'a> {
     lay: Option<super::layout::Layout>,
     /// Frame and closure layout for native calls and returns.
     cl: Option<super::layout::CallLayout>,
+    /// Typed array layout, and the function's shared code that loads and
+    /// stores their elements (bound when some instruction uses it).
+    ty: Option<super::layout::TypedLayout>,
+    typed_load: Option<Label>,
+    typed_store: Option<Label>,
 }
 
 /// Calls with more arguments than this take `h_call`.
@@ -789,9 +798,9 @@ impl Gen<'_> {
     }
 
     /// `GetElemR` (`Ok(dst)`) / `SetElemR` (`Err(src)`) of an array
-    /// element in range that is not a hole, with an integer index, inline;
-    /// anything else (typed arrays, strings, appends, holes) through the
-    /// helpers.
+    /// element in range that is not a hole, with an integer index, inline,
+    /// and of a typed array out of line ([`Gen::typed_access`]); anything
+    /// else (strings, appends, holes) through the helpers.
     fn elem(&mut self, pc: usize, o: u16, k: u16, dst: Result<u16, u16>) {
         let next = self.lbl(pc + 1);
         let (h, name) = match dst {
@@ -810,7 +819,14 @@ impl Gen<'_> {
             self.barrier_check(R8, RDX, R9, slow);
         }
         self.is_kind(&l, false);
-        self.a.jcc(CC_NE, slow);
+        let other = if self.ty.is_some() {
+            let from = self.a.label();
+            self.stubs.push(Stub::Typed { from, k, dst, slow, resume: next });
+            from
+        } else {
+            slow
+        };
+        self.a.jcc(CC_NE, other);
         // r9 = the index: a number with an exact 64-bit integer value
         // (negative ones fail the unsigned bounds check).
         self.a.load64(RCX, slot(k));
@@ -847,6 +863,139 @@ impl Gen<'_> {
                 self.release_if_counted(R8);
             }
         }
+    }
+
+    /// Flags for `jne` = the variant tag of the entry at `rax` is not `tag`
+    /// (`rcx` clobbered).
+    fn has_tag(&mut self, l: &super::layout::Layout, tag: u64) {
+        if l.tag_niche {
+            self.a.mov_imm64(RCX, tag);
+            self.a.alu_rm64(Alu::Cmp, RCX, Mem::base(RAX, l.scope_tag));
+        } else {
+            self.a.movzx8(RCX, Mem::base(RAX, l.scope_tag));
+            self.a.alu_ri32(Alu::Cmp, RCX, tag as i32);
+        }
+    }
+
+    /// The function's shared code for a typed array element: `rax` = the
+    /// receiver's entry, `r8` = realm, `r9` = the index (any 64-bit value),
+    /// `r11` = where to return, `xmm0` = the element (a load's result, any
+    /// NaN; a store's value). Returns `r10` = 0, or 1 when nothing was done
+    /// and the helper must decide: not a typed array of numbers with a
+    /// fixed length, out of range, an immutable buffer or an unusual value
+    /// on a store. View and buffer are read and checked at every access (a
+    /// buffer can be detached or resized by any call in between). Clobbers
+    /// every other caller-saved register.
+    fn typed_access(&mut self, load: bool) {
+        use crate::heap::TypedArrayKind as K;
+        let (Some(l), Some(t)) = (self.lay, self.ty) else { unreachable!("typed access without a layout") };
+        let (fail, done) = (self.a.label(), self.a.label());
+        self.has_tag(&l, t.ta_tag);
+        self.a.jcc(CC_NE, fail);
+        self.a.load64(RCX, Mem::base(RAX, t.ta_box));
+        // rdx = the length in elements; the index is below it
+        self.a.alu_mi32(Alu::Cmp, Mem::base(RCX, t.t_len_tag), t.t_len_some as i32);
+        self.a.jcc(CC_NE, fail);
+        self.a.load64(RDX, Mem::base(RCX, t.t_len));
+        self.a.cmp_rr64(R9, RDX);
+        self.a.jcc(CC_AE, fail);
+        // r10 = kind, rdi = byte offset, rax = the buffer's entry
+        self.a.movzx8(R10, Mem::base(RCX, t.t_kind));
+        self.a.load64(RDI, Mem::base(RCX, t.t_offset));
+        self.a.load32(RSI, Mem::base(RCX, t.t_buffer));
+        self.object_at(&l, RAX, RSI, fail);
+        self.has_tag(&l, t.ab_tag);
+        self.a.jcc(CC_NE, fail);
+        self.a.load64(RSI, Mem::base(RAX, t.ab_box));
+        if !load {
+            self.a.test_mi8(Mem::base(RSI, t.b_immutable), 1);
+            self.a.jcc(CC_NE, fail);
+        }
+        self.a.load64(RSI, Mem::base(RSI, t.b_bytes));
+        // cl = log2 of the element size
+        self.a.lea(RCX, Mem::index(R10, R10, 1, 0));
+        self.a.mov_imm32(RAX, super::layout::TYPED_SHIFTS);
+        self.a.shift_cl32(Shift::Shr, RAX);
+        self.a.alu_ri32(Alu::And, RAX, 3);
+        self.a.mov_rr64(RCX, RAX);
+        // the whole view lies within the buffer's current bytes
+        self.a.shl_cl64(RDX);
+        self.a.add_rr64(RDX, RDI);
+        self.a.alu_rm64(Alu::Cmp, RDX, Mem::base(RSI, t.v_len));
+        self.a.jcc(CC_A, fail);
+        // r9 = the element's address
+        self.a.shl_cl64(R9);
+        self.a.add_rr64(R9, RDI);
+        self.a.alu_rm64(Alu::Add, R9, Mem::base(RSI, t.v_ptr));
+        let at = Mem::base(R9, 0);
+        for k in [K::Float32, K::Float64, K::Uint8, K::Uint8Clamped, K::Uint16, K::Int32, K::Uint32, K::Int16, K::Int8] {
+            let next = self.a.label();
+            self.a.alu_ri32(Alu::Cmp, R10, k as i32);
+            self.a.jcc(CC_NE, next);
+            match (k, load) {
+                (K::Float32, true) => {
+                    self.a.load32(RAX, at);
+                    self.a.movd_x_r(XMM0, RAX);
+                    self.a.cvtss2sd(XMM0, XMM0);
+                }
+                (K::Float64, true) => self.a.movsd_load(XMM0, at),
+                (_, true) => {
+                    match k {
+                        K::Uint8 | K::Uint8Clamped => self.a.movzx8(RAX, at),
+                        K::Uint16 => self.a.movzx16(RAX, at),
+                        K::Int16 => self.a.movsx16(RAX, at),
+                        K::Int8 => self.a.movsx8(RAX, at),
+                        // (unsigned: converted from the zero-extended word)
+                        K::Uint32 => self.a.load32(RAX, at),
+                        _ => self.a.movsxd(RAX, at),
+                    }
+                    self.a.xorpd(XMM0, XMM0);
+                    if matches!(k, K::Uint32 | K::Int32) {
+                        self.a.cvtsi2sd64(XMM0, RAX);
+                    } else {
+                        self.a.cvtsi2sd32(XMM0, RAX);
+                    }
+                }
+                (K::Float32, false) => {
+                    self.a.cvtsd2ss(XMM0, XMM0);
+                    self.a.movd_r_x(RAX, XMM0);
+                    self.a.store32(at, RAX);
+                }
+                (K::Float64, false) => {
+                    self.a.movq_r_x(RAX, XMM0);
+                    self.a.store64(at, RAX);
+                }
+                (K::Uint8Clamped, false) => {
+                    // Values that round outside 0..=255, and NaN: the helper.
+                    self.a.cvtsd2si64(RAX, XMM0);
+                    self.a.alu_ri64(Alu::Cmp, RAX, 255);
+                    self.a.jcc(CC_A, fail);
+                    self.a.store8(at, RAX);
+                }
+                (_, false) => {
+                    self.to_int32(RAX, XMM0, fail);
+                    match k {
+                        K::Uint8 | K::Int8 => self.a.store8(at, RAX),
+                        K::Uint16 | K::Int16 => self.a.store16(at, RAX),
+                        _ => self.a.store32(at, RAX),
+                    }
+                }
+            }
+            self.a.jmp(done);
+            self.a.bind(next);
+        }
+        // BigInt and half-precision elements.
+        let out = self.a.label();
+        self.a.bind(fail);
+        self.a.mov_imm32(R10, 1);
+        self.a.jmp(out);
+        self.a.bind(done);
+        self.a.mov_imm32(R10, 0);
+        self.a.bind(out);
+        // (through rax: `jmp` with a REX prefix reads as an epilogue to the
+        // Windows unwinder)
+        self.a.mov_rr64(RAX, R11);
+        self.a.jmp_r(RAX);
     }
 
     /// `GetPropR` through the site's cache: own data properties and data
@@ -1811,7 +1960,7 @@ pub(super) fn compile(code: &FunctionCode, dump: bool) -> Result<(super::CodeMem
     let rc = super::rc_inline();
     let lay = if rc { super::layout::get() } else { None };
     let cl = if lay.is_some() { super::layout::call_layout() } else { None };
-    let mut g = Gen { a, code, labels, stubs: Vec::new(), status, rc, lay, cl };
+    let mut g = Gen { a, code, labels, stubs: Vec::new(), status, rc, lay, cl, ty: if lay.is_some() { super::layout::typed_layout() } else { None }, typed_load: None, typed_store: None };
     for (pc, op) in code.ops.iter().enumerate() {
         g.a.bind(g.labels[pc]);
         if g.a.listing_enabled() {
@@ -1821,15 +1970,19 @@ pub(super) fn compile(code: &FunctionCode, dump: bool) -> Result<(super::CodeMem
     }
     // Defensive: execution never reaches here (validated).
     g.a.int3();
-    // Out-of-line paths.
-    let stubs = std::mem::take(&mut g.stubs);
-    for s in stubs {
+    // Out-of-line paths (which may add more).
+    let mut stubs = std::collections::VecDeque::new();
+    while let Some(s) = {
+        stubs.extend(g.stubs.drain(..));
+        stubs.pop_front()
+    } {
         if g.a.listing_enabled() {
             let what = match &s {
                 Stub::Helper { name, arg, .. } => format!("stub {name} {arg}"),
                 Stub::Release { .. } => "stub release".to_string(),
                 Stub::ProtoGet { .. } => "stub proto-get".to_string(),
                 Stub::MegaGet { .. } => "stub mega-get".to_string(),
+                Stub::Typed { .. } => "stub typed array".to_string(),
                 Stub::Call { pc, .. } => format!("stub h_call {pc}"),
                 Stub::Return { .. } => "stub h_return".to_string(),
             };
@@ -1947,6 +2100,40 @@ pub(super) fn compile(code: &FunctionCode, dump: bool) -> Result<(super::CodeMem
                 g.a.jcc(CC_NE, miss);
                 g.a.jmp(absent);
             }
+            Stub::Typed { from, k, dst, slow, resume } => {
+                g.a.bind(from);
+                g.a.load64(RCX, slot(k));
+                g.a.cmp_rr64(RCX, TAGMIN);
+                g.a.jcc(CC_AE, slow);
+                g.a.movq_x_r(XMM0, RCX);
+                g.a.cvttsd2si64(R9, XMM0);
+                g.a.cvtsi2sd64(XMM1, R9);
+                g.a.ucomisd(XMM0, XMM1);
+                g.a.jcc(CC_NE, slow);
+                g.a.jcc(CC_P, slow);
+                let known = if dst.is_ok() { g.typed_load } else { g.typed_store };
+                let sub = known.unwrap_or_else(|| g.a.label());
+                match dst {
+                    Ok(_) => g.typed_load = Some(sub),
+                    Err(v) => {
+                        g.typed_store = Some(sub);
+                        g.a.load64(RCX, slot(v));
+                        g.a.cmp_rr64(RCX, TAGMIN);
+                        g.a.jcc(CC_AE, slow);
+                        g.a.movq_x_r(XMM0, RCX);
+                    }
+                }
+                let back = g.a.label();
+                g.a.lea_label(R11, back);
+                g.a.jmp(sub);
+                g.a.bind(back);
+                g.a.test_rr32(R10, R10);
+                g.a.jcc(CC_NE, slow);
+                if let Ok(d) = dst {
+                    g.store_xmm0(d, slow);
+                }
+                g.a.jmp(resume);
+            }
             Stub::Call { from, pc, args } => {
                 g.a.bind(from);
                 g.a.mov_imm64(RDX, args);
@@ -1974,6 +2161,13 @@ pub(super) fn compile(code: &FunctionCode, dump: bool) -> Result<(super::CodeMem
                 g.a.call_abs(h_drop as *const () as usize, "h_drop");
                 g.a.jmp(resume);
             }
+        }
+    }
+    for (sub, load) in [(g.typed_load, true), (g.typed_store, false)] {
+        if let Some(sub) = sub {
+            g.a.comment(|| if load { "typed array load".into() } else { "typed array store".into() });
+            g.a.bind(sub);
+            g.typed_access(load);
         }
     }
     let mut a = g.a;

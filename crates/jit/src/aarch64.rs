@@ -878,6 +878,26 @@ impl Asm {
     pub fn fcvtzs_w(&mut self, wd: u8, dn: u8) {
         self.put(0x1E78_0000 | (dn as u32) << 5 | wd as u32, || format!("fcvtzs {}, d{dn}", wn(wd)));
     }
+    /// `fcvtnu wd, dn`: to nearest, ties to even (saturating; NaN gives 0).
+    pub fn fcvtnu_w(&mut self, wd: u8, dn: u8) {
+        self.put(0x1E61_0000 | (dn as u32) << 5 | wd as u32, || format!("fcvtnu {}, d{dn}", wn(wd)));
+    }
+    /// `fmov sd, wn`
+    pub fn fmov_sw(&mut self, sd: u8, wn_: u8) {
+        self.put(0x1E27_0000 | (wn_ as u32) << 5 | sd as u32, || format!("fmov s{sd}, {}", wn(wn_)));
+    }
+    /// `fmov wd, sn`
+    pub fn fmov_ws(&mut self, wd: u8, sn: u8) {
+        self.put(0x1E26_0000 | (sn as u32) << 5 | wd as u32, || format!("fmov {}, s{sn}", wn(wd)));
+    }
+    /// `fcvt dd, sn`
+    pub fn fcvt_ds(&mut self, dd: u8, sn: u8) {
+        self.put(0x1E22_C000 | (sn as u32) << 5 | dd as u32, || format!("fcvt d{dd}, s{sn}"));
+    }
+    /// `fcvt sd, dn`
+    pub fn fcvt_sd(&mut self, sd: u8, dn: u8) {
+        self.put(0x1E62_4000 | (dn as u32) << 5 | sd as u32, || format!("fcvt s{sd}, d{dn}"));
+    }
     /// `scvtf dd, xn`
     pub fn scvtf(&mut self, dd: u8, xn_: u8) {
         self.put(0x9E62_0000 | (xn_ as u32) << 5 | dd as u32, || format!("scvtf d{dd}, {}", xn(xn_)));
