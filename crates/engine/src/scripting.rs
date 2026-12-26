@@ -1890,6 +1890,9 @@ impl HostEnv for EngineEnv<'_> {
     fn scroll_settled(&mut self) -> (f32, f32) {
         self.ensure_layout();
         self.engine.settle_scroll_anchoring(self.page);
+        if crate::snap::root_snap_type(self.page) != self.page.snap_root {
+            self.engine.resnap_after_layout(self.page);
+        }
         self.page.page_scroll
     }
     fn set_scroll(&mut self, x: f32, y: f32) {
@@ -2097,6 +2100,13 @@ impl HostEnv for EngineEnv<'_> {
         self.navigate(url, true);
         if let Some(nav) = self.page.script.pending_navigation.as_mut() {
             nav.reload_srcdoc = self.page.srcdoc.is_some();
+        }
+    }
+    fn set_target_fragment(&mut self, fragment: &str) {
+        let target = crate::target_id(Some(fragment));
+        if self.page.state.target_id != target {
+            self.page.state.target_id = target;
+            self.page.script.dom_dirty |= self.page.has_dynamic_rules;
         }
     }
     fn history_url_changed(&mut self, url: &str) {
@@ -3725,7 +3735,10 @@ impl Engine {
         if first {
             return ScriptOutcome::default();
         }
-        self.dispatch_window_event(page, "resize")
+        let mut out = self.dispatch_window_event(page, "resize");
+        // Media queries are evaluated after the resize steps (HTML §8.1.7.3).
+        out.merge(self.dispatch_window_event(page, "rh-mediachange"));
+        out
     }
 
     fn fire_scroll_events(&self, page: &mut Page) -> ScriptOutcome {
@@ -3959,6 +3972,10 @@ impl Engine {
             self.ensure_script_host(page);
             if page.script.host.is_none() { return None; }
         }
+        // (Before the events, whose listeners may read `:target` styles.)
+        let target = crate::target_id(url.fragment.as_deref());
+        let retargeted = page.state.target_id != target;
+        page.state.target_id = target;
         // The loaded resource keeps its URL (base URL, reloads) unless only
         // the fragment changed.
         if page.url.without_fragment() == url.without_fragment() {
@@ -3976,6 +3993,9 @@ impl Engine {
             }
         }
         self.sync_frames(page);
+        if retargeted && page.has_dynamic_rules {
+            self.restyle(page);
+        }
         if let Some(y) = self.fragment_scroll(page, url.fragment.as_deref().unwrap_or("")) {
             self.set_instant_page_scroll(page, 0.0, y);
         }

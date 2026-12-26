@@ -231,6 +231,17 @@ impl ContainerQuery {
         self.clauses.iter().any(|c| c.condition.as_ref().is_some_and(|c| c.uses().1))
     }
 
+    /// The attributes its `style()` queries read with `attr()`.
+    pub fn attributes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for c in &self.clauses {
+            if let Some(c) = &c.condition {
+                c.attributes(&mut out);
+            }
+        }
+        out
+    }
+
     /// The canonical `conditionText`.
     pub fn text(&self) -> String {
         self.clauses.iter().map(Clause::text).collect::<Vec<_>>().join(", ")
@@ -604,6 +615,9 @@ fn value(f: Feature, toks: &[&Token]) -> Option<Value> {
 
 /// Any known length unit resolves (the value is only checked for type).
 fn unit_for_validation(v: f64, unit: &str) -> Option<f64> {
+    if crate::tree_counting::is_function(unit) {
+        return Some(1.0);
+    }
     let probe = ContainerInfo { font_size: 16.0, ..Default::default() };
     let env = crate::MediaEnv { width: 800.0, height: 600.0, screen: true, scripting: true };
     length_px(v as f32, &unit.to_ascii_lowercase(), &probe, &env, (800.0, 600.0)).map(f64::from)
@@ -663,6 +677,10 @@ fn math_unit(t: &[&Token], pos: &mut usize, r: &dyn Fn(f64, &str) -> Option<f64>
             let q = math_sum(t, pos, r)?;
             matches!(t.get(*pos), Some(Token::CloseParen)).then(|| *pos += 1)?;
             Some(q)
+        }
+        Token::Function(f) if crate::tree_counting::is_function(f) && matches!(t.get(*pos + 1), Some(Token::CloseParen)) => {
+            *pos += 2;
+            r(0.0, &f.to_ascii_lowercase()).map(|n| (n, Kind::Num))
         }
         Token::Function(f) => {
             let f = f.to_ascii_lowercase();
@@ -1023,6 +1041,19 @@ struct Ev<'a> {
     basis: (f32, f32),
     /// The flat-tree parent element of the container (`inherit`).
     parent: Option<NodeId>,
+    /// The container and the element being matched, for `sibling-index()`
+    /// and `sibling-count()`, which count the container's siblings.
+    tree: Option<(&'a Document, NodeId, NodeId)>,
+}
+
+impl Ev<'_> {
+    fn position(&self) -> Option<(u32, u32)> {
+        let (doc, container, reader) = self.tree?;
+        if let Some(parent) = doc.parent(container) {
+            crate::tree_counting::note_read(parent, reader);
+        }
+        Some(crate::tree_counting::position(doc, container))
+    }
 }
 
 impl Condition {
@@ -1098,6 +1129,28 @@ impl Condition {
             Condition::Size(..) | Condition::Scroll(..) | Condition::Anchored(..) => (true, false),
             Condition::Style(..) | Condition::StyleRange(..) => (false, true),
             Condition::Unknown(_) => (false, false),
+        }
+    }
+
+    /// The attributes `attr()` reads in the values of `style()` queries.
+    fn attributes(&self, out: &mut Vec<String>) {
+        match self {
+            Condition::Not(c) | Condition::Wrapped(_, c) | Condition::Group(c) => c.attributes(out),
+            Condition::And(l) | Condition::Or(l) => l.iter().for_each(|c| c.attributes(out)),
+            Condition::Style(_, Some(value)) => {
+                let mut tokens = value.iter();
+                while let Some(t) = tokens.next() {
+                    if matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("attr")) {
+                        if let Some(Token::Ident(name)) = tokens.clone().find(|t| !matches!(t, Token::Whitespace)) {
+                            out.push(name.clone());
+                            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                                out.push(name.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1184,8 +1237,13 @@ impl Condition {
                 // `var()` in the query reads the container's own custom
                 // properties; an unresolvable reference makes the value
                 // guaranteed-invalid.
-                let mut w = if w.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
-                    match src.substitute(n, w) {
+                let attr = w.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("attr")));
+                let mut w = if attr || w.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
+                    let substituted = match ev.tree {
+                        Some((doc, ..)) => src.substitute_on(doc, n, w),
+                        None => src.substitute(n, w),
+                    };
+                    match substituted {
                         Some(v) => v,
                         None => return Some(have.is_none()),
                     }
@@ -1193,6 +1251,9 @@ impl Condition {
                     w.clone()
                 };
                 let Some(h) = have else { return Some(false) };
+                if crate::tree_counting::used_in(&w) {
+                    w = crate::tree_counting::resolve(&w, ev.position()?);
+                }
                 // A registered property compares by computed value.
                 if w.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq"))) {
                     let probe = ContainerInfo::default();
@@ -1276,7 +1337,13 @@ impl Condition {
                         (_, Value::Math(toks)) => {
                             let refs: Vec<&Token> = toks.iter().collect();
                             let mut pos = 0;
-                            let resolve = |v: f64, u: &str| length_px(v as f32, &u.to_ascii_lowercase(), c, ev.env, ev.basis).map(f64::from);
+                            let resolve = |v: f64, u: &str| {
+                                if crate::tree_counting::is_function(u) {
+                                    let (index, count) = ev.position()?;
+                                    return Some(f64::from(if u == "sibling-index" { index } else { count }));
+                                }
+                                length_px(v as f32, &u.to_ascii_lowercase(), c, ev.env, ev.basis).map(f64::from)
+                            };
                             let (v, k) = math_unit(&refs, &mut pos, &resolve)?;
                             if pos != refs.len() || k != Kind::Len {
                                 return None;
@@ -1405,6 +1472,11 @@ pub trait StyleSource {
     fn substitute(&self, _n: NodeId, _value: &[Token]) -> Option<Vec<Token>> {
         None
     }
+    /// Like [`Self::substitute`], with `attr()` reading the attributes of
+    /// `n` too.
+    fn substitute_on(&self, _doc: &Document, n: NodeId, value: &[Token]) -> Option<Vec<Token>> {
+        self.substitute(n, value)
+    }
     /// The value a CSS-wide keyword (`initial`, `inherit`, `unset`) gives
     /// custom property `name` on `n`: `Some(None)` is the guaranteed-invalid
     /// value; `None` when this source cannot tell.
@@ -1485,7 +1557,7 @@ fn clause_matches(cl: &Clause, doc: &Document, node: NodeId, pseudo: bool, state
         if candidate {
             let Some(condition) = &cl.condition else { return true };
             let basis = if cl.cq_units { unit_basis(doc, n, state, env) } else { (env.width, env.height) };
-            let ev = Ev { size, style: style.map(|s| (s, n)), env, basis, parent: parent_element(doc, n) };
+            let ev = Ev { size, style: style.map(|s| (s, n)), env, basis, parent: parent_element(doc, n), tree: Some((doc, n, node)) };
             return condition.eval(&ev) == Some(true);
         }
         // (The nearest size container has no box: size queries fail.)
@@ -1498,7 +1570,7 @@ fn clause_matches(cl: &Clause, doc: &Document, node: NodeId, pseudo: bool, state
                     // Size features are unknown there; a style feature can still hold.
                     let Some(condition) = &cl.condition else { return false };
                     let basis = if cl.cq_units { unit_basis(doc, n, state, env) } else { (env.width, env.height) };
-                    let ev = Ev { size: None, style: style.map(|s| (s, n)), env, basis, parent: parent_element(doc, n) };
+                    let ev = Ev { size: None, style: style.map(|s| (s, n)), env, basis, parent: parent_element(doc, n), tree: Some((doc, n, node)) };
                     return condition.eval(&ev) == Some(true);
                 }
             }
@@ -1550,7 +1622,7 @@ mod tests {
     fn eval(prelude: &str, c: &ContainerInfo) -> Option<bool> {
         let q = parse(&Tokenizer::tokenize(prelude)).expect(prelude);
         let env = crate::MediaEnv { width: 800.0, height: 600.0, screen: true, scripting: true };
-        let ev = Ev { size: Some(c), style: None, env: &env, basis: (800.0, 600.0), parent: None };
+        let ev = Ev { size: Some(c), style: None, env: &env, basis: (800.0, 600.0), parent: None, tree: None };
         q.clauses[0].condition.as_ref().unwrap().eval(&ev)
     }
 
@@ -1713,7 +1785,7 @@ mod tests {
         let q = parse(&Tokenizer::tokenize(prelude)).expect(prelude);
         let env = crate::MediaEnv { width: 800.0, height: 600.0, screen: true, scripting: true };
         let src = Props(props);
-        let ev = Ev { size: None, style: Some((&src, 0)), env: &env, basis: (800.0, 600.0), parent: None };
+        let ev = Ev { size: None, style: Some((&src, 0)), env: &env, basis: (800.0, 600.0), parent: None, tree: None };
         q.clauses[0].condition.as_ref().unwrap().eval(&ev)
     }
 

@@ -2903,6 +2903,8 @@ pub struct Page {
     pub scroll_anchored: bool,
     /// Layout count and snap signatures at the last re-snap check.
     pub(crate) snap_layouts: u64,
+    /// The root's `scroll-snap-type` at the last check.
+    pub(crate) snap_root: Option<(bool, bool, bool)>,
     pub(crate) initial_scroll: snap::InitialScroll,
     pub(crate) scroll_snapshots: std::collections::HashMap<NodeId, snap::ScrollSnapshot>,
     /// A re-snap is running (its own scrolls lay out again).
@@ -3419,6 +3421,7 @@ impl Engine {
             }
         }
         let has_dynamic_rules = loaded.sheets.iter().any(sheet_has_dynamic_rules);
+        let target = target_id(loaded.url.fragment.as_deref());
         let loaded_sandbox = loaded.sandbox;
         let mut frame = self.frame_context.borrow_mut().take();
         let inherited_policy = frame.as_mut().and_then(|f| f.inherited_policy.take());
@@ -3465,12 +3468,13 @@ impl Engine {
             background: Color::TRANSPARENT,
             page_scroll: (0.0, 0.0),
             scroll_offsets: HashMap::new(),
-            state: MatchState::default(),
+            state: MatchState { target_id: target, ..Default::default() },
             has_dynamic_rules,
             script: ScriptState::default(),
             requested_scroll: None,
             scroll_anchored: false,
             snap_layouts: 0,
+            snap_root: None,
             initial_scroll: Default::default(),
             scroll_snapshots: Default::default(),
             snapping: false,
@@ -4981,6 +4985,11 @@ fn stylesheet_signature(doc: &Document) -> u64 {
     }
     }
     h.finish()
+}
+
+/// The id `:target` matches for a URL with this fragment.
+pub(crate) fn target_id(fragment: Option<&str>) -> Option<String> {
+    fragment.filter(|f| !f.is_empty()).map(rabbithole_net::percent_decode)
 }
 
 fn sheet_has_dynamic_rules(sheet: &Stylesheet) -> bool {

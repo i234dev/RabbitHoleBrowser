@@ -5921,6 +5921,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
         "::backdrop" => Some(PseudoElement::Backdrop),
         "::marker" => Some(PseudoElement::Marker),
         "::placeholder" => Some(PseudoElement::Placeholder),
+        "::file-selector-button" => Some(PseudoElement::FileSelectorButton),
         "::selection" => Some(PseudoElement::Selection),
         "::target-text" => Some(PseudoElement::TargetText),
         "::search-text" => Some(PseudoElement::SearchText),

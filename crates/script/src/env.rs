@@ -419,6 +419,9 @@ pub trait HostEnv {
     fn navigate_link(&mut self, url: Url, replace: bool, _policy: Option<rabbithole_net::ReferrerPolicy>) { self.navigate(url, replace) }
     fn reload_document(&mut self, url: Url) { self.navigate(url, true); }
     fn history_url_changed(&mut self, _url: &str) {}
+    /// A fragment navigation within the document chose what `:target`
+    /// matches (the fragment as it is in the URL; empty: nothing).
+    fn set_target_fragment(&mut self, _fragment: &str) {}
     /// Update the fully active document's URL after a cross-document
     /// `document.open()`, without requesting a navigation.
     fn document_open_url_changed(&mut self, frame: Option<u64>, url: &Url) -> bool {

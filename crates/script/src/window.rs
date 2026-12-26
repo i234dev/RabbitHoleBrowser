@@ -167,6 +167,7 @@ fn loc_set(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 fn scroll_to_fragment(frag: &str) {
+    with_env(|env| env.set_target_fragment(frag));
     let Some(target) = with_env(|env| env.doc().element_by_id(frag)) else { return };
     if crate::element::hidden_contents(target) {
         return;
