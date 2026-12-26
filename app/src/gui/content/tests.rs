@@ -18,6 +18,7 @@ mod clear;
 mod consent;
 mod vertical_scroll;
 mod editing;
+mod far;
 mod feeds;
 mod fixed_reuse;
 mod focus;

@@ -71,6 +71,10 @@ const REST_KEEP: f32 = 0.9;
 const VEL_MIN_DT: Duration = Duration::from_millis(4);
 const VEL_MAX_DT: Duration = SCROLL_DIR_TTL;
 const VEL_ALPHA: f32 = 0.4;
+/// Viewports each way that [`super::far`] can paint without this thread.
+const FAR_REACH: f32 = 20.0;
+/// Preparing that costs at most one part in this many of the thread's time.
+const FAR_REST: u32 = 25;
 
 /// Largest margin ahead, in viewport heights. A tile row of the A50 (1080 px
 /// wide: five 256 px tiles) is 1.3 MB, a viewport 2100 px = 9 rows: with
@@ -500,6 +504,13 @@ struct Worker {
     remote: remote::State,
     tab_id: u64,
     epoch: u64,
+    /// Paints rows the UI scrolls to while this thread is busy.
+    far: Option<super::far::Handle>,
+    /// The rows `far` can paint, and when it may be given another state of the page.
+    far_rows: Option<(i32, i32)>,
+    far_due: Instant,
+    /// `far` paints from an older state of the page.
+    far_stale: bool,
     sink: Sink,
     tx: Sender<Inbox>,
     busy: Arc<AtomicU64>,
@@ -701,7 +712,12 @@ impl Worker {
         tiles.set_waker(move || {
             let _ = wake_tx.lock().unwrap_or_else(|e| e.into_inner()).send(Inbox::TilesReady);
         });
+        let far = super::far::start(tab_id, epoch, busy.clone(), sink.clone(), tiles.generations());
         let mut w = Worker {
+            far,
+            far_rows: None,
+            far_due: Instant::now(),
+            far_stale: false,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote: remote::State::configure(&mut engine, &config),
             tab_id,
@@ -2183,6 +2199,7 @@ impl Worker {
     }
 
     fn drop_paint_cache(&mut self) {
+        self.forget_far();
         self.anim_follow = None;
         self.reset_scale_tracking();
         self.cache = None;
@@ -2190,6 +2207,12 @@ impl Worker {
         self.backdrop_cache.clear();
         self.painted = None;
         self.dirty = true;
+    }
+
+    fn forget_far(&mut self) {
+        self.far_rows = None;
+        self.far_due = Instant::now();
+        if let Some(far) = &self.far { far.clear(); }
     }
 
     /// Free what can be rebuilt: paint caches, shared images no page holds,
@@ -2276,6 +2299,8 @@ impl Worker {
         self.scroll = (0.0, 0.0);
         self.scrolled_containers.clear();
         self.asked_scrolls.clear();
+        self.forget_far();
+        if let Some(far) = &self.far { far.moved((0.0, 0.0)); }
         self.painted = None;
         self.reset_scale_tracking();
         self.cache = None;
@@ -2517,6 +2542,8 @@ impl Worker {
                 return;
             }
         }
+        // The browser shows another window of the page than this thread sent.
+        if self.far.as_ref().is_some_and(|f| f.sent()) { self.dirty = true; }
         if (x, y) == self.scroll {
             return;
         }
@@ -2574,6 +2601,7 @@ impl Worker {
             self.asked_scrolls.pop_front();
         }
         self.asked_scrolls.push_back((x, y));
+        if let Some(far) = &self.far { far.moved((x, y)); }
         self.send(FromContent::ScrollTo { x, y });
     }
 
@@ -3062,6 +3090,10 @@ impl Worker {
         // With fixed/sticky items only reuse pixels for an unmoved viewport.
         // `partial`: the cached pixels brought up to date; `spare`: a
         // canvas of the right size to repaint fully.
+        if let Some(far) = &self.far {
+            if far.sent() { self.last_sent = None; }
+            far.begin_paint();
+        }
         let base_t = scrollstats::start();
         let pp_base_t = Instant::now();
         if pp_items { rabbithole_engine::layout::paint::start_item_profile(); }
@@ -3096,7 +3128,11 @@ impl Worker {
             // The base must come as tiles too, or the frame cannot carry layers a compositor moves.
             let animated = (want_layers && !tiled::needs_whole_paint_base(&page.display_list.items[..base_end])).then_some(&page.display_list.animated[..]);
             let input = tiled_layer_input(page, &p.layers, s, (w, self.view.height), (w, h), origin, animated);
-            if self.layer_tiles.check(&input).is_ok() {
+            let fits = self.layer_tiles.check(&input);
+            if let (Err(why), true) = (&fits, scrollstats::on()) {
+                scrollstats::trace(&format!("layer tiles declined: {why:?}; {}", rabbithole_engine::layout::paint::census(&page.display_list.items[base_end..])));
+            }
+            if fits.is_ok() {
                 let mut work = tiled_layers::LayerWork::default();
                 let frames = self.layer_tiles.update(&input, &mut work);
                 self.paint_stats.layer_tiles_rastered += work.rastered as u64;
@@ -3139,7 +3175,7 @@ impl Worker {
         // and the layer travels beside them.)
         let transport = tiled_ok && self.tile_transport && (backdrop_tiles() || !backdrop) && (plan.is_some() || overlays_idle) && !merges_into_base;
         if scrollstats::on() && !transport {
-            scrollstats::trace(&format!("notransport reusable={reusable} tiled_base={} base_end={} tl={} whole_origin={} whole_paint={} tt={} bd={backdrop} plan={} idle={overlays_idle} merges={merges_into_base} legacy={} over={}", self.tiled_base, base_end, tile_layers.is_some(), whole_origin, tiled::needs_whole_paint(&page.display_list.items[..base_end]), self.tile_transport, plan.is_some(), self.legacy_scroll, self.layer_tiles.over_budget()));
+            scrollstats::trace(&format!("notransport nested_sticky={nested_sticky} want_tiles={} reusable={reusable} tiled_base={} base_end={} tl={} whole_origin={} whole_paint={} tt={} bd={backdrop} plan={} idle={overlays_idle} merges={merges_into_base} legacy={} over={}", self.tiled_layers_on, self.tiled_base, base_end, tile_layers.is_some(), whole_origin, tiled::needs_whole_paint(&page.display_list.items[..base_end]), self.tile_transport, plan.is_some(), self.legacy_scroll, self.layer_tiles.over_budget()));
         }
         // (tiles, device origin of the window): what the frame carries.
         let mut exported: Option<(Vec<super::tiles::TileUpdate>, (i32, i32))> = None;
@@ -3212,9 +3248,27 @@ impl Worker {
                 self.tiles.set_limits(tiled::budget_for((w, h)), Some(protect));
             }
             let canvas = if transport { Canvas::new(1, 1) } else { canvas.filter(|c| c.width == w && c.height == h).unwrap_or_else(|| Canvas::new(w, h)) };
+            let list_changed_now = input.damage.is_none() || (input.list_changed && input.damage.as_ref().is_some_and(|d| !d.is_empty()));
             let out = self.tiles.update(canvas, reuse, &input);
             if transport {
                 exported = Some((self.tiles.export(dev_origin, (w, h)), dev_origin));
+                if let Some(far) = self.far.as_ref().filter(|_| content_h > vp.height) {
+                    // The rows a long fling can reach, prepared again when the page changed or the scroll nears their end.
+                    let reach = (vp.height * s * FAR_REACH) as i32;
+                    let page_rows = (content_h * s).ceil() as i32 + tiled::TILE as i32;
+                    let rows = ((input.view_rows.0 - reach).max(0).div_euclid(tiled::TILE as i32) * tiled::TILE as i32, (input.view_rows.1 + reach).min(page_rows));
+                    let near = self.far_rows.is_none_or(|(a, b)| rows.0 < a - reach / 2 || rows.1 > b + reach / 2);
+                    let now = Instant::now();
+                    if (near || self.far_stale || list_changed_now) && now >= self.far_due {
+                        far.publish(self.tiles.far_source(&input, rows));
+                        self.far_rows = Some(rows);
+                        self.far_stale = false;
+                        // A page that changes all the time gives this a small part of its time.
+                        self.far_due = Instant::now() + now.elapsed() * FAR_REST;
+                    } else if list_changed_now {
+                        self.far_stale = true;
+                    }
+                }
             }
             scrollstats::add(Stat::TilesRastered, out.work.rastered as u64);
             scrollstats::add(Stat::TilesReused, out.work.reused as u64);
@@ -3934,6 +3988,7 @@ impl Worker {
                 all.push((self.tab_id, self.paint_stats));
             }
             pp.skipped = true;
+            if let Some(far) = &self.far { far.end_paint(&frame, self.view.height as i32, None); }
             pp.total_us = paint_start.elapsed().as_micros() as u64;
             if pp_on { pp.emit(); }
             return;
@@ -3967,7 +4022,13 @@ impl Worker {
             }
         }
         let pp_send_t = Instant::now();
-        self.send(FromContent::Frame(frame));
+        match &self.far {
+            Some(far) => {
+                let (sink, tab, epoch, out) = (&self.sink, self.tab_id, self.epoch, frame.clone());
+                far.end_paint(&frame, self.view.height as i32, Some(Box::new(move || sink(tab, epoch, FromContent::Frame(out)))));
+            }
+            None => self.send(FromContent::Frame(frame)),
+        }
         pp.send_us = pp_send_t.elapsed().as_micros() as u64;
         pp.total_us = paint_start.elapsed().as_micros() as u64;
         if pp_on { pp.emit(); }

@@ -13,6 +13,7 @@
 //! and below), so the UI can scroll the last frame immediately while the
 //! content thread is busy and catch up later.
 
+pub(in crate::gui) mod far;
 mod frame;
 pub(in crate::gui) mod hang;
 mod tile_store;
@@ -757,6 +758,7 @@ impl ContentHandle {
     pub fn process_hosts(&self, _key: &str) -> bool { false }
 
     pub fn send(&self, msg: ToContent) {
+        far::note(self.tab_id, self.epoch, &msg);
         let _ = self.tx.send(Inbox::Ui(msg));
     }
 
