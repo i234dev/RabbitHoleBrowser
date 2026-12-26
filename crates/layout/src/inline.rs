@@ -2709,7 +2709,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // not modelled in right-to-left lines: they drop what hangs at a
         // soft wrap, and one space elsewhere.
         let rtl = self.cstyle.direction == Direction::Rtl;
-        while let Some(PF { kind: PFKind::Text { text, item }, w, .. }) = self.cur.frags.last_mut() {
+        loop {
+            let pieces = self.cur.frags.len();
+            let Some(PF { kind: PFKind::Text { text, item }, w, .. }) = self.cur.frags.last_mut() else { return };
             let ws = item_style(self.items, self.cstyle, *item).white_space;
             let preserved = matches!(ws, rabbithole_style::WhiteSpace::Pre | rabbithole_style::WhiteSpace::PreWrap) || ws.is_break_spaces();
             if !text.ends_with(' ') || (preserved && !rtl) {
@@ -2720,7 +2722,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             if spaces == text.len() {
                 // Nothing but spaces: they go with the fragment, unless the
                 // line has no other.
-                if hangs && self.cur.frags.len() > 1 {
+                if hangs && pieces > 1 {
                     self.cur.x -= *w;
                     self.cur.frags.pop();
                     continue;
