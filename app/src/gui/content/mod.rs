@@ -13,6 +13,7 @@
 //! and below), so the UI can scroll the last frame immediately while the
 //! content thread is busy and catch up later.
 
+pub(in crate::gui) mod far;
 mod frame;
 pub(in crate::gui) mod hang;
 mod tile_store;
@@ -37,7 +38,7 @@ pub(crate) fn disable_tile_transport() {
 pub use tile_store::{Delta as TileDelta, TileDamage, TileStore};
 pub use tiles::{LayerInfo, LayerTree, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
 pub(crate) use frame::clip_ints;
-pub use frame::{Backdrop, Frame, PictureSource, PixelData, PixelSource, Pixels, RemoteVideo, VideoLayer};
+pub use frame::{container_covers, Backdrop, Frame, PictureSource, PixelData, PixelSource, Pixels, RemoteVideo, VideoLayer};
 
 #[cfg(any(test, target_os = "android"))]
 pub(super) use frame::MobileLayerBudget;
@@ -435,8 +436,10 @@ pub enum FromContent {
     PressRejected,
     /// The page's answer to a cancelable `Touch` `Start` or `Move`:
     /// whether a listener cancelled it, and the effective `touch-action`
-    /// bits at the touch point (see `touch::TOUCH_ACTION_*`).
-    TouchAck { seq: u32, prevented: bool, touch_action: u8 },
+    /// bits at the touch point (see `touch::TOUCH_ACTION_*`). `listening`:
+    /// a listener that may cancel hears this finger, also one added by the
+    /// page while it handled this message.
+    TouchAck { seq: u32, prevented: bool, touch_action: u8, listening: bool },
     /// A new document replaced the old one (first paint follows). `opaque`:
     /// its origin is, whatever its address (a sandboxed response).
     Committed { url: Url, title: String, push_history: bool, source: EntrySource, opaque: bool },
@@ -790,6 +793,7 @@ impl ContentHandle {
             loads.sent = loads.sent.wrapping_add(1);
             loads.entries.push_back(entry);
         }
+        far::note(self.tab_id, self.epoch, &msg);
         let _ = self.tx.send(Inbox::Ui(msg));
     }
 

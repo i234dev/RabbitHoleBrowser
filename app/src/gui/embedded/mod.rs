@@ -1048,14 +1048,14 @@ impl Tree {
                 doc.state = state;
                 self.sync_fullscreen(app, idx, pos);
             }
-            FromContent::TouchAck { seq, prevented, touch_action } => {
+            FromContent::TouchAck { seq, prevented, touch_action, listening } => {
                 // Only the document that took the finger can answer for it.
                 #[cfg(target_os = "android")]
                 if active && self.accepts_touch_ack(Some(sender)) {
-                    app.touch_ack(seq, prevented, touch_action);
+                    app.touch_ack(seq, prevented, touch_action, listening);
                 }
                 #[cfg(not(target_os = "android"))]
-                let _ = (seq, prevented, touch_action);
+                let _ = (seq, prevented, touch_action, listening);
                 return;
             }
             FromContent::SelectDropdown { node, options, rect } if active => {

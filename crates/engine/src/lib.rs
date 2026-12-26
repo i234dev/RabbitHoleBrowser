@@ -54,7 +54,7 @@ pub use select::{SelectStart, TextRun};
 
 pub use forms::{ChosenFile, ControlKind};
 pub use pointer::{ClickAction, Modifiers};
-pub use touch::{TouchAction, TouchPhase, TouchResult};
+pub use touch::{TouchAction, TouchArea, TouchAreas, TouchPhase, TouchResult, MAX_TOUCH_AREAS};
 pub use rabbithole_net::{Body, Request, StreamedResponse};
 
 use rabbithole_css::{parse_media_query, MatchState, MediaQuery, PseudoElement, Rule};

@@ -120,13 +120,14 @@ fn page_and_bar_change_together(tiles: bool, tab: u64) {
     eprintln!("page and bar changing: full {} partial {}", after.full - before.full, after.partial - before.partial);
     assert!(after.partial + after.full >= before.partial + before.full + 6, "the page changed several times");
     assert!(after.full - before.full <= 1, "{} full paints while only a box and the bar changed", after.full - before.full);
-    rabbithole_engine::tiles::set_test_override(None);
+    // (Painted the same way: a compositor's own blur is not the paint's to the last level.)
     let (h2, rx2) = spawn_with(tab + 1000, &html);
     h2.send(ToContent::Scroll { x: 0.0, y: 300.0 });
     settle(&h2, &rx2, tab + 1000);
     h2.send(ToContent::Eval("go(11)".into()));
     let want = settle(&h2, &rx2, tab + 1000).expect("fresh frame");
     let bad = mismatches(&present(&frame, (0.0, 300.0), DEV1), &present(&want, (0.0, 300.0), DEV1));
+    rabbithole_engine::tiles::set_test_override(None);
     assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint");
 }
 

@@ -259,10 +259,13 @@ impl App {
                 if touching {
                     // The page sees the finger go down before anything else.
                     let mut g = Gesture::starting_at(self.touch.next_seq);
-                    let seq = g.start();
+                    let seq = g.start(now);
                     let css = self.to_css(pos).unwrap_or_default();
                     if !self.send_touch(Phase::Start, seq, touch.id, css, true) {
                         g.dropped(seq);
+                    }
+                    if let Some(tab) = self.tab() {
+                        g.declare(tab.embeds.touch_point(tab.frame.as_ref(), css, tab.scroll));
                     }
                     self.touch.next_seq = g.next_seq();
                     self.touch.gesture = Some(g);
@@ -431,7 +434,21 @@ impl App {
     /// The page's touch state for the finger that is down: (a listener may
     /// cancel, any listener).
     fn touch_flags(&self) -> (bool, bool) {
-        self.tab().map_or((false, false), |tab| tab.embeds.touch_flags(tab.state))
+        let asks = self.touch_point().asks;
+        self.tab().map_or((false, false), |tab| {
+            let (blocking, listeners) = tab.embeds.touch_flags(tab.state);
+            (blocking && asks, listeners)
+        })
+    }
+
+    /// What the frame says now of where the finger went down (asked again
+    /// each time: a frame with new areas may have come).
+    fn touch_point(&self) -> touch::TouchPoint {
+        let at = self.touch.finger.and_then(|f| self.to_css(f.start));
+        match (at, self.tab()) {
+            (Some(at), Some(tab)) => tab.embeds.touch_point(tab.frame.as_ref(), at, tab.scroll),
+            _ => Default::default(),
+        }
     }
 
     /// A move of the finger. Before the gesture is decided it is cancelable
@@ -439,7 +456,7 @@ impl App {
     /// only reports to listeners.
     fn send_touch_move(&mut self, id: u64, pos: PhysicalPosition<f64>) {
         let (blocking, listeners) = self.touch_flags();
-        let Some((seq, cancelable)) = self.touch.gesture.as_mut().and_then(|g| g.moved(blocking, listeners)) else { return };
+        let Some((seq, cancelable)) = self.touch.gesture.as_mut().and_then(|g| g.moved(Instant::now(), blocking, listeners)) else { return };
         let css = self.to_css_clamped(pos);
         if !self.send_touch(Phase::Move, seq, id, css, cancelable) {
             if let Some(g) = self.touch.gesture.as_mut() { g.dropped(seq); }
@@ -459,9 +476,9 @@ impl App {
     }
 
     /// The page answered a cancelable touch message of this finger.
-    pub(crate) fn touch_ack(&mut self, seq: u32, prevented: bool, touch_action: u8) {
+    pub(crate) fn touch_ack(&mut self, seq: u32, prevented: bool, touch_action: u8, listening: bool) {
         let Some(g) = self.touch.gesture.as_mut() else { return };
-        g.ack(seq, prevented, touch_action);
+        g.ack(seq, prevented, touch_action, listening);
         self.settle_gesture(Instant::now(), false);
     }
 
@@ -470,8 +487,10 @@ impl App {
     /// browser pans from where the finger went down.
     fn settle_gesture(&mut self, now: Instant, force: bool) {
         let Some(mut f) = self.touch.finger.filter(|f| f.touching && f.crossed && !f.dragging && !f.page_owned) else { return };
-        let (blocking, _) = self.touch_flags();
-        let Some(verdict) = self.touch.gesture.as_mut().map(|g| g.verdict(now, blocking, f.vertical, force)) else { return };
+        let (blocking, listeners) = self.touch_flags();
+        let flags = (blocking, listeners && self.touch_point().adds);
+        let busy = self.tab().and_then(|tab| tab.embeds.touch_busy(tab.content.as_ref()));
+        let Some(verdict) = self.touch.gesture.as_mut().map(|g| g.verdict(now, flags, f.vertical, force, busy)) else { return };
         match verdict {
             Verdict::Wait(_) => {}
             Verdict::Decided(Owner::Page) => {
@@ -520,7 +539,7 @@ impl App {
         let route = touch_route(popup, over_container);
         self.touch.route = route;
         self.touch.page_pos = (route == TouchRoute::Page && css.is_some()).then_some(scroll);
-        log::info!("touch drag route={} vertical={vertical} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name());
+        log::info!("touch drag route={} vertical={vertical} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page} containers={:?}", route.name(), css.zip(self.tab()).and_then(|(css, tab)| tab.frame.as_ref().map(|f| f.scroll_containers.iter().filter(|c| crate::gui::content::container_covers(c, css, tab.scroll)).copied().collect::<Vec<_>>())));
         crash::event(format_args!("drag start route={} vertical={vertical} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name()));
     }
 

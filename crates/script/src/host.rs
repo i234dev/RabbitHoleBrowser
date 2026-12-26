@@ -145,6 +145,12 @@ pub(crate) struct Listened {
     pub blocking: std::collections::HashSet<String>,
     /// See `ScriptHost::touch_listeners`.
     pub touch: (bool, bool),
+    /// See `ScriptHost::touch_targets`.
+    pub touch_nodes: std::collections::HashSet<NodeId>,
+    pub touch_anywhere: bool,
+    /// Nodes of this document with a listener, passive or not, that hears a
+    /// finger go down.
+    pub touch_start_nodes: std::collections::HashSet<NodeId>,
 }
 
 /// Debug builds, and runs with `RH_VERIFY_LISTENERS=1`, read the listener
@@ -156,8 +162,13 @@ fn verify_listeners() -> bool {
 
 impl HostState {
     /// [`Listened`] of the listeners there are now.
+    /// Changes whenever the listener tables were touched.
+    pub(crate) fn listener_revision(&self) -> (u64, u64) {
+        (self.listeners.revision, self.listener_counts.revision)
+    }
+
     pub(crate) fn listened(&self) -> Rc<Listened> {
-        let at = (self.listeners.revision, self.listener_counts.revision);
+        let at = self.listener_revision();
         let mut kept = self.listened.borrow_mut();
         if let Some((seen, l)) = kept.as_ref() {
             if *seen == at {
@@ -181,13 +192,25 @@ impl HostState {
             if *count == 0 { continue; }
             if !out.types.contains(ty) { out.types.insert(ty.clone()); }
             if ty.starts_with("touch") || ty.starts_with("pointer") || ty.ends_with("pointercapture") { any = true; }
+            if ty == "touchstart" || ty == "pointerdown" {
+                if let TargetKey::Node(n) = key {
+                    if n.doc == 0 { out.touch_start_nodes.insert(n.node); }
+                }
+            }
             if ty != "touchstart" && ty != "touchmove" { continue; }
             let (mut registered, mut cancels) = (0, false);
             for l in self.listeners.get(key).into_iter().flatten().filter(|l| l.ty == *ty && !l.removed.get()) {
                 registered += 1;
                 cancels |= !l.passive;
             }
-            blocking |= cancels || *count > registered && !matches!(key, TargetKey::Window);
+            if cancels || *count > registered && !matches!(key, TargetKey::Window) {
+                blocking = true;
+                match key {
+                    TargetKey::Node(n) if n.doc == 0 => { out.touch_nodes.insert(n.node); }
+                    TargetKey::Node(_) | TargetKey::Window => out.touch_anywhere = true,
+                    TargetKey::Object(_) => {}
+                }
+            }
         }
         out.touch = (blocking, any);
         out

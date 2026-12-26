@@ -3010,6 +3010,11 @@ impl App {
                 }
             }
             FromContent::Committed { url, title, push_history, source, opaque } => {
+                // The old picture may stay up: its touch areas are not the
+                // new document's.
+                if let Some(frame) = self.tabs[idx].frame.as_mut() {
+                    frame.touch_areas = Default::default();
+                }
                 if self.button_press.as_ref().is_some_and(|p| p.tab_id == tab_id) {
                     self.clear_button_press();
                 }
@@ -3098,14 +3103,14 @@ impl App {
                 let s = self.tabs[idx].embeds.root_state(s);
                 self.tabs[idx].state = s;
             }
-            FromContent::TouchAck { seq, prevented, touch_action } => {
+            FromContent::TouchAck { seq, prevented, touch_action, listening } => {
                 // Only the document that took the finger can answer for it.
                 #[cfg(target_os = "android")]
                 if active && self.tabs[idx].embeds.accepts_root_touch_ack() {
-                    self.touch_ack(seq, prevented, touch_action);
+                    self.touch_ack(seq, prevented, touch_action, listening);
                 }
                 #[cfg(not(target_os = "android"))]
-                let _ = (seq, prevented, touch_action);
+                let _ = (seq, prevented, touch_action, listening);
             }
             FromContent::ShortcutLinks(links) => {
                 if let Some(links) = self.asked_shortcut(idx, links) {

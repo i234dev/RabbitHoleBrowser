@@ -3848,7 +3848,7 @@ pub(crate) mod tests {
             hold_scroll: false,
             #[cfg(target_os = "android")]
             remote_revision: 0,
-            scroll_containers: Arc::new(Vec::new()),
+            scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(),
             blocked_buttons: Arc::new(Vec::new()),
         };
         assert!(sane(&frame));
@@ -5340,10 +5340,10 @@ pub(crate) mod tests {
             scroll: (0.0, 0.0),
             content: (512.0, 256.0), min_scroll_x: 0.0,
             background: Color::WHITE,
-            scroll_containers: Arc::new(Vec::new()),
+            scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(),
             blocked_buttons: Arc::new(Vec::new()),
         };
-        let tree = LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (512, 256), offset_dev: (0, 0), opaque: true, sticky: None, props: None }], scale: 1.0, background: Color::WHITE };
+        let tree = LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (512, 256), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }], scale: 1.0, background: Color::WHITE };
         let mut w = super::super::wire::Writer::new();
         super::super::codec::encode_frame(&frame, &mut w, false);
         w.u8(0);

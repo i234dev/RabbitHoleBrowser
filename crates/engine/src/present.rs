@@ -222,6 +222,8 @@ pub(crate) struct VideoSource {
     node: NodeId,
     reader: rabbithole_script::VideoReader,
     geometry: Option<VideoGeometry>,
+    /// What was painted around the video for its last plane.
+    rasters: Option<rabbithole_layout::paint::PlaneRasters>,
     timing: Option<rabbithole_script::FrameTiming>,
     /// The last frame handed to the embedder carries a layer for this video,
     /// so it shows new pictures without a page repaint.
@@ -277,7 +279,7 @@ impl Page {
             }
             source.reader = reader;
         } else {
-            self.video_sources.push(VideoSource { node, reader, geometry: None, timing: None, layered: None, resync: false });
+            self.video_sources.push(VideoSource { node, reader, geometry: None, rasters: None, timing: None, layered: None, resync: false });
         }
     }
 
@@ -449,7 +451,7 @@ impl Page {
                 Some(g) if g.generation == generation && g.viewport == viewport && g.canvas_y == canvas_y && g.scale == scale && g.size == size => (g.plane.clone(), g.reject),
                 _ => {
                     let (plane, reject) = if allow {
-                        match rabbithole_layout::paint::video_plane_checked(&self.display_list, image, viewport, scale, &self.fonts, self.background, canvas_y) {
+                        match rabbithole_layout::paint::video_plane_kept(&self.display_list, image, viewport, scale, &self.fonts, self.background, canvas_y, self.fonts.selection_generation(), &mut source.rasters) {
                             Ok(plane) => (Some(plane), None),
                             Err(reason) => (None, Some(reason)),
                         }

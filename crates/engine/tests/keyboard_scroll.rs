@@ -218,7 +218,7 @@ fn input_routes_match_wheel_hit_testing_across_writing_mode_wrappers() {
           </div>
         </div>"#);
     let mut routes = vec![];
-    page.layout.root.visit_user_scroll_containers(|info, fixed| {
+    page.layout.root.visit_user_scroll_containers(|info, fixed, _| {
         routes.push((info, fixed));
         true
     });
@@ -231,7 +231,7 @@ fn input_routes_match_wheel_hit_testing_across_writing_mode_wrappers() {
     assert!(route((180., 100.), (false, true)).is_none());
     assert!(route((40., 160.), (true, true)).is_none());
     let mut seen = 0;
-    page.layout.root.visit_user_scroll_containers(|_, _| { seen += 1; false });
+    page.layout.root.visit_user_scroll_containers(|_, _, _| { seen += 1; false });
     assert_eq!(seen, 1);
 }
 
@@ -254,7 +254,7 @@ fn a_visible_axis_paired_with_scrolling_or_hidden_computes_to_auto_for_input() {
             let hit = page.layout.scroll_container_under_axes(&page.doc, (20.,20.), (20.,20.), (true,true));
             assert_eq!(hit.map_or((false,false), |s| s.user_axes), axes, "{mode}/{pair}");
             let mut routes = vec![];
-            page.layout.root.visit_user_scroll_containers(|info, _| {
+            page.layout.root.visit_user_scroll_containers(|info, _, _| {
                 routes.push(info);
                 true
             });
@@ -568,4 +568,21 @@ fn skipped_contents_keep_the_saved_offset_until_they_are_shown_again() {
     e.tick(&mut page);
     e.tick(&mut page);
     assert_eq!(e.eval_in_page(&mut page, "a.scrollTop"), "100");
+}
+
+#[test]
+fn containers_no_input_reaches_are_not_routes() {
+    let (_, page) = load(false, r#"<!doctype html>
+        <style>body{margin:0} .c{overflow-y:auto;width:100px;height:50px} .c div{height:200px} .out{position:absolute;top:0;width:100px;height:60px}</style>
+        <div class="c" id=seen><div></div></div>
+        <div class="c" style="visibility:hidden"><div></div></div>
+        <div class="c" style="visibility:hidden" id=inside><div style="visibility:visible"></div></div>
+        <div class="c" style="pointer-events:none"><div></div></div>
+        <div style="position:relative;overflow:hidden;width:100px;height:60px">
+          <div class="out" style="left:100px"><div class="c"><div></div></div></div>
+          <div class="out" style="left:70px" id=part><div class="c"><div></div></div></div>
+        </div>"#);
+    let mut seen = vec![];
+    page.layout.root.visit_user_scroll_containers(|_, _, r| { seen.push((r.x, r.y, r.w, r.h)); true });
+    assert_eq!(seen, [(0., 0., 100., 50.), (0., 100., 100., 50.), (70., 200., 30., 50.)]);
 }

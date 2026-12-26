@@ -1806,6 +1806,7 @@ impl Proc {
             if matches!(msg, ToContent::Shutdown) {
                 ctx.stop.stop_after(crate::gui::content::CLOSE_GRACE);
             }
+            crate::gui::content::far::note(tab, epoch, &msg);
             let _ = ctx.inbox.send(Inbox::Ui(msg));
         } else if matches!(msg, ToContent::Shutdown) {
             // Its thread ended before: nothing is left to wait for.

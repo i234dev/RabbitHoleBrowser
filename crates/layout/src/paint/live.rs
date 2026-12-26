@@ -1,0 +1,282 @@
+//! `backdrop-filter` boxes a compositor paints itself: the box, its filters and how much of
+//! them shows at each device pixel, apart from the items over it. The compositor filters what
+//! it shows below the box at that moment, so the effect follows a scroll the page's thread
+//! has not painted yet, and nothing outside the box's own shape changes.
+
+use super::*;
+use rabbithole_style::FilterOp;
+use std::ops::Range;
+
+mod quick;
+
+/// Most runs the coverage of a box may have.
+pub const MAX_COVER_RUNS: usize = 1 << 15;
+/// Most filter functions a box may have.
+pub const MAX_LIVE_FILTERS: usize = 16;
+
+/// A `backdrop-filter` box of a viewport-fixed layer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveBackdrop {
+    /// Device pixels from the layer's corner, inside its window.
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    /// Filter functions (no `url()`, no `drop-shadow()`), lengths in CSS px.
+    pub filters: Vec<FilterOp>,
+    /// How much of the filtered pixels shows, 0 to 255, row by row: (pixels, value).
+    pub cover: Vec<(u32, u8)>,
+}
+
+/// Can a compositor apply these filters by itself?
+pub fn filters_live(filters: &[FilterOp]) -> bool {
+    filters.len() <= MAX_LIVE_FILTERS && filters.iter().all(|f| !matches!(f, FilterOp::DropShadow { .. } | FilterOp::Url(_)))
+}
+
+impl LiveBackdrop {
+    /// Is this one a compositor may paint over a window of `size` device px?
+    pub fn valid(&self, size: (u32, u32)) -> bool {
+        let inside = |at: u32, len: u32, all: u32| len > 0 && at.checked_add(len).is_some_and(|e| e <= all);
+        inside(self.x, self.w, size.0) && inside(self.y, self.h, size.1)
+            && filters_live(&self.filters)
+            && self.cover.len() <= MAX_COVER_RUNS
+            && self.cover.iter().try_fold(0u64, |n, r| (r.0 > 0).then_some(n + r.0 as u64)) == Some(self.w as u64 * self.h as u64)
+    }
+
+    /// The box where the layer's corner lies at `at`.
+    pub fn rect(&self, at: (i32, i32)) -> Rect {
+        Rect::new((at.0 as i64 + self.x as i64) as f32, (at.1 as i64 + self.y as i64) as f32, self.w as f32, self.h as f32)
+    }
+
+    /// Filter what `canvas` shows below the box, for a layer whose corner lies at `at`: only
+    /// inside `clip`. The filter reads the box inside `area` (the page's).
+    pub fn paint(&self, canvas: &mut Canvas, at: (i32, i32), area: Rect, clip: Rect, scale: f32) {
+        let seen = self.rect(at).intersect(&area).intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32));
+        if seen.is_empty() || !gfx_ext_available() { return; }
+        let (x0, y0) = (seen.x.ceil() as usize, seen.y.ceil() as usize);
+        let (x1, y1) = (seen.right().floor() as usize, seen.bottom().floor() as usize);
+        if x1 <= x0 || y1 <= y0 { return; }
+        let (w, h) = (x1 - x0, y1 - y0);
+        // Where the seen part starts in the box, and how much of each pixel of the box shows.
+        let (left, top) = ((x0 as i64 - at.0 as i64 - self.x as i64) as usize, (y0 as i64 - at.1 as i64 - self.y as i64) as usize);
+        let (bw, cw) = (self.w as usize, canvas.width as usize);
+        let mut cover = vec![0u8; bw * self.h as usize];
+        let mut pos = 0;
+        for &(n, v) in &self.cover {
+            cover[pos..pos + n as usize].fill(v);
+            pos += n as usize;
+        }
+        // What may be drawn: a part of the rows and of each row.
+        let part = |from: f32, to: f32, first: usize, n: usize| ((from.ceil().max(first as f32) as usize - first).min(n), (to.floor().max(first as f32) as usize - first).min(n));
+        let ((cx0, cx1), (cy0, cy1)) = (part(clip.x, clip.right(), x0, w), part(clip.y, clip.bottom(), y0, h));
+        if cx0 >= cx1 || cy0 >= cy1 { return; }
+        let shows = |y: usize| &cover[(top + y) * bw + left + cx0..][..cx1 - cx0];
+        match self.one_blur() {
+            // (Narrower ones are cheap as they are, and box sums are too coarse for them.)
+            Some((sigma, before, after)) if sigma * scale >= 1.5 => {
+                let b = quick::blur(&canvas.data, cw, (x0, y0, w, h), sigma * scale, |px, blurred| tint(px, if blurred { after } else { before }));
+                let (mut line, mut colors) = (Vec::new(), vec![0u32; w]);
+                for y in cy0..cy1 {
+                    if shows(y).iter().all(|&c| c == 0) { continue; }
+                    b.row(y, &mut line, &mut colors);
+                    put(&mut canvas.data[(y0 + y) * cw + x0 + cx0..][..cx1 - cx0], shows(y), |x| colors[cx0 + x]);
+                }
+            }
+            _ => {
+                let rgba = filtered_box(canvas, (x0, y0, w, h), &self.filters, None, scale);
+                for y in cy0..cy1 {
+                    put(&mut canvas.data[(y0 + y) * cw + x0 + cx0..][..cx1 - cx0], shows(y), |x| { let i = (y * w + cx0 + x) * 4; (rgba[i] as u32) << 16 | (rgba[i + 1] as u32) << 8 | rgba[i + 2] as u32 });
+                }
+            }
+        }
+    }
+
+    /// The box as a picture of `below` (the viewport under it) filtered, for a compositor that
+    /// has no live ones: transparent wherever the filter does not show.
+    pub fn still(&self, below: &Canvas, scale: f32) -> PageLayer {
+        let width = below.width as usize;
+        let (x, y, w, h) = (self.x as usize, self.y as usize, self.w as usize, self.h as usize);
+        if !self.valid((below.width, below.height)) { return PageLayer { bands: Vec::new(), solids: Vec::new(), motion: LayerMotion::Fixed }; }
+        let rgba = filtered_box(below, (x, y, w, h), &self.filters, None, scale);
+        let mut px = vec![0u32; width * h];
+        let mut at = 0;
+        for &(n, cover) in &self.cover {
+            for i in at..at + n as usize {
+                let c = |k: usize| (rgba[i * 4 + k] as u32 * cover as u32 + 127) / 255;
+                px[i / w * width + x + i % w] = (cover as u32) << 24 | c(0) << 16 | c(1) << 8 | c(2);
+            }
+            at += n as usize;
+        }
+        PageLayer { bands: PageLayer::bands(width, self.y, &px), solids: Vec::new(), motion: LayerMotion::Fixed }
+    }
+
+    /// The width of the only blur among the filters and what comes before and after it, when
+    /// the rest changes colors alone (and could as well be done on a reduced copy).
+    fn one_blur(&self) -> Option<(f32, &[FilterOp], &[FilterOp])> {
+        let at = self.filters.iter().position(|f| matches!(f, FilterOp::Blur(_)))?;
+        let (before, after) = (&self.filters[..at], &self.filters[at + 1..]);
+        let FilterOp::Blur(sigma) = self.filters[at] else { return None };
+        let plain = |f: &FilterOp| !matches!(f, FilterOp::Blur(_) | FilterOp::Opacity(_));
+        (sigma > 0.0 && before.iter().chain(after).all(plain)).then_some((sigma, before, after))
+    }
+}
+
+/// Color filters over the reduced copy.
+fn tint(px: &mut [u64], filters: &[FilterOp]) {
+    if filters.is_empty() { return; }
+    let unit = 255.0 * quick::UNIT as f32;
+    let mut p = crate::filter::Pixels::new(px.len(), 1);
+    for (d, s) in p.px.iter_mut().zip(px.iter()) {
+        let [r, g, b] = quick::fields(*s).map(|v| v as f32 / unit);
+        *d = [r, g, b, 1.0];
+    }
+    crate::filter::apply(&mut p, filters, 1.0);
+    for (d, s) in px.iter_mut().zip(&p.px) { *d = quick::word([s[0], s[1], s[2]].map(|v| (v.clamp(0.0, 1.0) * unit + 0.5) as u32)); }
+}
+
+/// Put `color(x)` on each pixel of `row`, as much as `shows` says.
+fn put(row: &mut [u32], shows: &[u8], color: impl Fn(usize) -> u32) {
+    for (x, (p, &c)) in row.iter_mut().zip(shows).enumerate() {
+        match c {
+            0 => {}
+            255 => *p = color(x),
+            c => *p = mix(*p, color(x), c as u32),
+        }
+    }
+}
+
+/// `over` at `cover` / 255 on `under`.
+fn mix(under: u32, over: u32, cover: u32) -> u32 {
+    let c = cover + (cover >> 7);
+    let two = |u: u32, o: u32| (u * (256 - c) + o * c + 0x80_0080) >> 8 & 0xff_00ff;
+    two(under & 0xff_00ff, over & 0xff_00ff) | two(under >> 8 & 0xff, over >> 8 & 0xff) << 8
+}
+
+/// Cut a viewport-fixed run whose effects read what is below into parts to paint in order, each
+/// a transparent layer of its own over the ones before: `items` and the box filtered below
+/// them. `None`: an effect of the run is not a plain `backdrop-filter` below all of its group.
+/// `size`: the viewport in device px.
+pub fn live_parts(items: &[DisplayItem], size: (u32, u32), scale: f32, fonts: &dyn TextRaster) -> Option<Vec<(Vec<DisplayItem>, Option<LiveBackdrop>)>> {
+    use DisplayItem as D;
+    let mut parts: Vec<(Vec<D>, Option<LiveBackdrop>)> = Vec::new();
+    for group in fixed_groups(items)? {
+        let group = &items[group];
+        let mut effect = None;
+        for (i, item) in group.iter().enumerate() {
+            match item {
+                D::BackdropFilter { .. } if effect.is_none() => effect = Some(i),
+                D::BackdropFilter { .. } | D::LayerBlend(_) | D::Blended { .. } => return None,
+                D::Transform3d(g) if g.blend != 0 => return None,
+                _ => {}
+            }
+        }
+        let Some(at) = effect else {
+            match parts.last_mut() {
+                Some(last) => last.0.extend_from_slice(group),
+                None => parts.push((group.to_vec(), None)),
+            }
+            continue;
+        };
+        if !group[..at].iter().all(is_scope) { return None; }
+        let backdrop = live_box(group, at, size, scale, fonts)?;
+        let mut over = group.to_vec();
+        over.remove(at);
+        match (parts.last_mut(), backdrop) {
+            (Some(last), None) => last.0.extend(over),
+            (_, backdrop) => parts.push((over, backdrop)),
+        }
+    }
+    Some(parts)
+}
+
+/// Opens or closes a scope, painting nothing.
+fn is_scope(item: &DisplayItem) -> bool {
+    use DisplayItem as D;
+    matches!(item, D::PushFixed | D::PopFixed | D::PushClip(_) | D::PushClipRounded(..) | D::PushClipPath { .. } | D::PopClip | D::PushTransform(_) | D::PopTransform | D::PushLayer(_) | D::PopLayer(_))
+}
+
+/// The top-level fixed groups that make up `items`.
+fn fixed_groups(items: &[DisplayItem]) -> Option<Vec<Range<usize>>> {
+    use DisplayItem as D;
+    let (mut out, mut start, mut depth) = (Vec::new(), 0, 0usize);
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            D::PushFixed => depth += 1,
+            D::PopFixed => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    out.push(start..i + 1);
+                    start = i + 1;
+                }
+            }
+            _ if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(out)
+}
+
+/// The box of the filter `group[at]`: `Some(None)` when nothing of it shows.
+#[allow(clippy::option_option)]
+fn live_box(group: &[DisplayItem], at: usize, size: (u32, u32), scale: f32, fonts: &dyn TextRaster) -> Option<Option<LiveBackdrop>> {
+    use DisplayItem as D;
+    let D::BackdropFilter { rect, radii, filters, svg: None } = &group[at] else { return None };
+    if !filters_live(filters) || !(scale.is_finite() && scale > 0.0) { return None; }
+    // Only moved, so that the box stays one of whole device pixels.
+    let (mut moves, mut fixed) = (vec![(0.0f32, 0.0f32)], 0);
+    for item in &group[..at] {
+        match item {
+            D::PushTransform(m) => {
+                if (m[0] - 1.0).abs() > 1e-6 || m[1].abs() > 1e-6 || m[2].abs() > 1e-6 || (m[3] - 1.0).abs() > 1e-6 { return None; }
+                let last = moves[moves.len() - 1];
+                moves.push((last.0 + m[4], last.1 + m[5]));
+            }
+            D::PopTransform => { moves.pop(); }
+            D::PushFixed => fixed += 1,
+            D::PopFixed => fixed -= 1,
+            _ => {}
+        }
+    }
+    let shift = *moves.last()?;
+    if fixed != 1 { return None; }
+    // (Like `backdrop_filter`: whole device pixels at scale 1, partly covered edges at others.)
+    let rect = if scale == 1.0 { snap_edges(rect.translate(shift.0, shift.1)).translate(-shift.0, -shift.1) } else { *rect };
+    let d = Rect::new((rect.x + shift.0) * scale, (rect.y + shift.1) * scale, rect.w * scale, rect.h * scale);
+    let d = Rect::new(d.x.floor(), d.y.floor(), d.right().ceil() - d.x.floor(), d.bottom().ceil() - d.y.floor()).intersect(&Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32));
+    if !(d.x.is_finite() && d.y.is_finite() && d.w.is_finite() && d.h.is_finite()) { return None; }
+    if d.is_empty() { return Some(None); }
+    let (x, y, w, h) = (d.x as u32, d.y as u32, d.w as u32, d.h as u32);
+    // How much shows: the box in white on black, under its group's scopes and mask alone.
+    let mut only: Vec<D> = Vec::new();
+    for (i, item) in group.iter().enumerate() {
+        match item {
+            _ if i == at => {
+                only.push(D::PushClipRounded(rect, *radii));
+                only.push(D::Rect { rect: Rect::new(rect.x - 2.0, rect.y - 2.0, rect.w + 4.0, rect.h + 4.0), color: Color::WHITE, radius: 0.0 });
+                only.push(D::PopClip);
+            }
+            D::LayerMask(_) => only.push(item.clone()),
+            item if is_scope(item) => only.push(item.clone()),
+            _ => {}
+        }
+    }
+    let mut c = Canvas::new(w, h);
+    c.data.fill(0);
+    c.origin = (x as i32, y as i32);
+    c.push_surface_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+    paint_items(&only, &mut c, fonts, 0.0, 0.0, Rect::new(-1e7, -1e7, 2e7, 2e7), (0.0, 0.0));
+    c.pop_transform();
+    let mut cover: Vec<(u32, u8)> = Vec::new();
+    for p in &c.data {
+        let v = (p & 0xff) as u8;
+        match cover.last_mut() {
+            Some(last) if last.1 == v => last.0 += 1,
+            _ => {
+                if cover.len() == MAX_COVER_RUNS { return None; }
+                cover.push((1, v));
+            }
+        }
+    }
+    if cover.iter().all(|r| r.1 == 0) { return Some(None); }
+    Some(Some(LiveBackdrop { x, y, w, h, filters: filters.clone(), cover }))
+}

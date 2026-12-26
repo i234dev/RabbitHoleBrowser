@@ -943,6 +943,11 @@ impl LayoutBox {
         self.wm_transform.is_some() || self.style.has_transform()
     }
 
+    /// Is the box broken across columns?
+    pub fn is_fragmented(&self) -> bool {
+        self.col_pieces.is_some()
+    }
+
     /// CSS overflow permissions for wheel, keyboard and touch input.
     /// The caller still needs to check how much the content overflows.
     pub fn user_scroll_axes(&self) -> (bool, bool) {
@@ -961,20 +966,38 @@ impl LayoutBox {
 
     /// Visit the routes used by wheel and touch input in document
     /// coordinates. A false result stops the walk, e.g. at the UI's cap.
-    pub fn visit_user_scroll_containers(&self, mut visit: impl FnMut(ScrollInfo, bool) -> bool) {
-        fn walk(b: &LayoutBox, parent_fixed: bool, coordinates: Option<Matrix>, visit: &mut impl FnMut(ScrollInfo, bool) -> bool) -> bool {
+    /// Containers no input can reach are left out: hidden ones, those that let
+    /// the pointer through, and those their ancestors clip away. The last
+    /// argument of `visit` is the part of the container its ancestors show.
+    pub fn visit_user_scroll_containers(&self, mut visit: impl FnMut(ScrollInfo, bool, Rect) -> bool) {
+        // Does the box, or anything in it, take the pointer?
+        fn reachable(b: &LayoutBox) -> bool {
+            (b.style.pointer_events != PointerEvents::None && b.style.visibility != rabbithole_style::Visibility::Hidden)
+                || b.children.iter().any(reachable)
+        }
+        fn walk(b: &LayoutBox, parent_fixed: bool, clip: Option<Rect>, coordinates: Option<Matrix>, visit: &mut impl FnMut(ScrollInfo, bool, Rect) -> bool) -> bool {
             let fixed = parent_fixed || b.fixed;
+            // (A fixed box is laid out in the viewport: the clips of the page do not reach it.)
+            let clip = if b.fixed && !parent_fixed { None } else { clip };
             if b.scroll_container {
                 if let Some(info) = b.node.and_then(|n| b.user_scroll_info(n, (true, true), coordinates)) {
-                    if !visit(info, fixed) {
+                    let seen = clip.map_or(info.viewport, |c| info.viewport.intersect(&c));
+                    if !seen.is_empty() && reachable(b) && !visit(info, fixed, seen) {
                         return false;
                     }
                 }
             }
+            let clip = match b.overflow_clip_axes() {
+                (true, true) => {
+                    let edge = physical_rect(coordinates, crate::background::overflow_clip_edge(b).0);
+                    Some(clip.map_or(edge, |c| c.intersect(&edge)))
+                }
+                _ => clip,
+            };
             let child = b.child_coordinates(coordinates);
-            b.children.iter().all(|c| walk(c, fixed, child, visit))
+            b.children.iter().all(|c| walk(c, fixed, clip, child, visit))
         }
-        walk(self, false, None, &mut visit);
+        walk(self, false, None, None, &mut visit);
     }
 
     fn user_scroll_info(&self, node: NodeId, axes: (bool, bool), coordinates: Option<Matrix>) -> Option<ScrollInfo> {

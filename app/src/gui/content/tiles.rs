@@ -15,7 +15,7 @@
 use super::frame::{Pixels, PixelSource};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::display_list::StickyAnchor;
-use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, TileRef, TILE_SIZE};
+use rabbithole_engine::layout::paint::{LayerMotion, LiveBackdrop, PageLayer, TileRef, TILE_SIZE};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -28,6 +28,8 @@ const TS: i32 = TILE_SIZE as i32;
 /// Most layers a tree may list, and the largest grid coordinate and tile
 /// count a frame may name (the renderer is not trusted).
 pub const MAX_LAYERS: usize = 64;
+/// Most device pixels the boxes that filter what is below them may cover together.
+const MAX_FILTERED_PIXELS: u64 = 8 << 20;
 pub const MAX_COORD: i32 = 4096;
 pub const MAX_TILES: usize = 4096;
 
@@ -258,6 +260,9 @@ pub struct LayerInfo {
     /// kinds). These change without any tile changing: a frame's tiles and
     /// a later `FromContent::LayerProps` carry them apart.
     pub props: Option<LayerProps>,
+    /// A `Fixed` layer: a box of what is shown below the layer that is filtered before the
+    /// layer is painted over it.
+    pub backdrop: Option<Arc<LiveBackdrop>>,
 }
 
 impl LayerInfo {
@@ -603,17 +608,21 @@ impl TiledFrame {
     /// tiles hold, moved by `offset_dev`, for the page scroll `scroll` the
     /// frame was painted at.
     pub fn page_layers(&self, scroll: (f32, f32)) -> Vec<Arc<PageLayer>> {
-        self.numbered_page_layers(scroll).into_iter().map(|(_, layer)| layer).collect()
+        self.numbered_page_layers(scroll, |_| None).into_iter().map(|(_, layer)| layer).collect()
     }
 
     /// [`Self::page_layers`], each with the number of its layer in the tree.
-    pub fn numbered_page_layers(&self, scroll: (f32, f32)) -> Vec<(usize, Arc<PageLayer>)> {
+    /// `still(i)` gives a picture of the box filtered below layer `i`.
+    pub fn numbered_page_layers(&self, scroll: (f32, f32), still: impl Fn(usize) -> Option<PageLayer>) -> Vec<(usize, Arc<PageLayer>)> {
         use rabbithole_engine::layout::StickyPatch;
         use rabbithole_engine::style::{Edges, Length};
         let mut out = Vec::new();
         for (i, info) in self.tree.layers.iter().enumerate().skip(1) {
             if info.kind == TileLayerKind::Animated {
                 continue;
+            }
+            if info.backdrop.is_some() {
+                out.extend(still(i).filter(|l| !l.is_empty()).map(|l| (i, Arc::new(l))));
             }
             let motion = match (info.kind, &info.sticky) {
                 (TileLayerKind::Fixed, _) => LayerMotion::Fixed,
@@ -724,7 +733,8 @@ pub fn tree_valid(tree: &LayerTree) -> bool {
     if tree.layers.is_empty() || tree.layers.len() > MAX_LAYERS || !(tree.scale.is_finite() && tree.scale > 0.0) {
         return false;
     }
-    tree.layers.iter().enumerate().all(|(i, l)| {
+    let filtered: u64 = tree.layers.iter().filter_map(|l| l.backdrop.as_ref()).map(|b| b.w as u64 * b.h as u64).sum();
+    filtered <= MAX_FILTERED_PIXELS && tree.layers.iter().enumerate().all(|(i, l)| {
         l.id as usize == i
             && (1..=16384).contains(&l.size_dev.0)
             && (1..=16384).contains(&l.size_dev.1)
@@ -737,6 +747,7 @@ pub fn tree_valid(tree: &LayerTree) -> bool {
             && (i == 0) == (l.kind == TileLayerKind::Base)
             && (l.kind == TileLayerKind::Animated) == l.props.is_some()
             && l.props.as_ref().map_or(true, LayerProps::valid)
+            && l.backdrop.as_ref().map_or(true, |b| l.kind == TileLayerKind::Fixed && l.origin_dev == (0, 0) && b.valid(l.size_dev))
     })
 }
 
@@ -771,7 +782,7 @@ mod tests {
     }
 
     fn tree(origin: (i32, i32), size: (u32, u32)) -> Arc<LayerTree> {
-        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None, props: None }], scale: 1.0, background: Color::WHITE })
+        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }], scale: 1.0, background: Color::WHITE })
     }
 
     fn full(tree: &Arc<LayerTree>, f: impl Fn(i32, i32) -> TileData) -> TiledFrame {

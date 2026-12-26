@@ -171,6 +171,28 @@ fn only_cancelable_starts_and_moves_are_answered() {
     assert_eq!(acks, vec![1, 3]);
 }
 
+/// A listener the page adds as it hears the finger is told of in the answer,
+/// so that the UI waits for what it says.
+#[test]
+fn the_answer_tells_of_a_listener_added_as_the_finger_went_down() {
+    let (h, rx) = ready(r#"<!doctype html><body style='margin:0'>
+<div id=a style='width:100px;height:100px'></div><div id=b style='width:100px;height:100px'></div><script>
+var a = document.getElementById('a'), b = document.getElementById('b');
+a.addEventListener('pointerdown', () => document.addEventListener('touchmove', e => e.preventDefault(), {passive: false}));
+b.addEventListener('pointerdown', () => {});
+</script>"#);
+    let listening = |seq: u32, phase: TouchPhase, y: f32| {
+        touch(&h, seq, phase, 10.0, y, true);
+        let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::TouchAck { seq: s, .. } if *s == seq)).expect("touch ack");
+        let FromContent::TouchAck { listening, prevented, .. } = m else { unreachable!() };
+        (listening, prevented)
+    };
+    assert_eq!(listening(1, TouchPhase::Start, 150.0), (false, false));
+    touch(&h, 2, TouchPhase::End, 10.0, 150.0, false);
+    assert_eq!(listening(3, TouchPhase::Start, 50.0), (true, false));
+    assert_eq!(listening(4, TouchPhase::Move, 80.0), (true, true));
+}
+
 #[test]
 fn a_page_that_is_gone_still_answers() {
     let (sink, rx) = sink();
