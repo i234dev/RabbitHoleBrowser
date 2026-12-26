@@ -1326,10 +1326,16 @@ fn run_fetch_read_jobs(realm: &mut Realm, started: std::time::Instant) -> bool {
     // about one time slice since `started` the rest wait for the next tick.
     let mut any = false;
     let mut patience = std::time::Duration::ZERO;
-    while run_fetch_read_jobs_once(realm, patience) {
+    let signal = with_env(|env| env.network_signal());
+    loop {
+        state().borrow_mut().looks.reads.take(signal.as_ref());
+        if !run_fetch_read_jobs_once(realm, patience) {
+            break;
+        }
         any = true;
         patience = std::time::Duration::from_millis(1);
         if started.elapsed() >= crate::TICK_SLICE {
+            state().borrow_mut().looks.reads.again();
             break;
         }
     }
@@ -2335,6 +2341,20 @@ fn build_request(url: &str, method: &str, headers: Vec<(String, RequestHeaderVal
     Ok(crate::window::with_client_origin(request.with_referer(referer).with_referrer_policy(policy).with_dest(rabbithole_net::Destination::Empty).with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin)))
 }
 
+/// When the first of `pending` reaches the `timeout` of its XMLHttpRequest.
+pub(crate) fn first_xhr_deadline(realm: &Realm, pending: &[PendingFetch]) -> Option<std::time::Instant> {
+    pending.iter().filter_map(|p| xhr_deadline(realm, &p.sink)).min()
+}
+
+fn xhr_deadline(realm: &Realm, sink: &FetchSink) -> Option<std::time::Instant> {
+    match sink {
+        FetchSink::Xhr(o, generation) => realm.host_data::<XhrData>(*o)
+            .filter(|xhr| xhr.generation == *generation && xhr.timeout != 0)
+            .map(|xhr| xhr.sent_at + std::time::Duration::from_millis(u64::from(xhr.timeout))),
+        _ => None,
+    }
+}
+
 /// `RH_DEBUG_FETCH`: log script `fetch()` requests and their outcome.
 fn debug_fetch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2344,6 +2364,8 @@ fn debug_fetch() -> bool {
 /// Deliver finished background requests (called from the timer loop).
 /// Returns whether any completed.
 pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
+    let signal = with_env(|env| env.network_signal());
+    state().borrow_mut().looks.fetches.take(signal.as_ref());
     // The next completed fetch (in the order they were started), taken from
     // the queue only when it is about to be delivered: each completion is a
     // task of its own, and after about one time slice the rest wait for the
@@ -2353,12 +2375,7 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
         let mut st = st.borrow_mut();
         let mut i = 0;
         while i < st.pending_fetches.len() {
-            let deadline = match &st.pending_fetches[i].sink {
-                FetchSink::Xhr(o, generation) => realm.host_data::<XhrData>(*o)
-                    .filter(|xhr| xhr.generation == *generation && xhr.timeout != 0)
-                    .map(|xhr| xhr.sent_at + std::time::Duration::from_millis(u64::from(xhr.timeout))),
-                _ => None,
-            };
+            let deadline = xhr_deadline(realm, &st.pending_fetches[i].sink);
             let (result, timed_out) = match st.pending_fetches[i].rx.try_recv() {
                 Ok((time, _)) if time.zip(deadline).is_some_and(|(time, deadline)| time >= deadline) =>
                     (Err("request timed out".into()), true),
@@ -2420,6 +2437,7 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
         }
         realm.run_jobs();
         if started.elapsed() >= crate::TICK_SLICE {
+            state().borrow_mut().looks.fetches.again();
             break;
         }
     }

@@ -85,6 +85,29 @@ fn subresources_follow_the_document_and_element_policies() {
     assert_eq!(seen, vec![("/a.js".into(), o.clone()), ("/b.js".into(), o), ("/c.js".into(), Some(format!("{origin}/page")))]);
 }
 
+/// The app fetches the scripts after the document was handed over.
+#[test]
+fn deferred_script_requests_follow_the_document_and_element_policies() {
+    let deferred = |page: &str, headers| {
+        let (origin, rx) = serve(page.to_string(), headers);
+        let mut loader = rabbithole_engine::Loader::new();
+        loader.defer_scripts = true;
+        let url = Url::parse(&format!("{origin}/page")).unwrap();
+        let Ok(rabbithole_engine::Loaded::Page(loaded)) = loader.load_request(&rabbithole_engine::Request::get(url.clone()), VIEW) else { panic!("page load failed") };
+        let mut scripts = loaded.scripts.clone();
+        loaded.bind_loader(&loader).fetch_non_async_script_sources(&url, &mut scripts);
+        let mut seen: Vec<_> = rx.try_iter().collect();
+        seen.sort();
+        (origin, seen)
+    };
+    let page = "<script src=/a.js></script><script defer src=/b.js referrerpolicy=unsafe-url></script>";
+    let (origin, seen) = deferred(page, "Referrer-Policy: no-referrer\r\n");
+    let whole = |origin: &str| Some(format!("{origin}/page"));
+    assert_eq!(seen, vec![("/a.js".into(), None), ("/b.js".into(), whole(&origin))]);
+    let (origin, seen) = deferred(&format!("<meta name=referrer content=origin>{page}"), "");
+    assert_eq!(seen, vec![("/a.js".into(), Some(format!("{origin}/"))), ("/b.js".into(), whole(&origin))]);
+}
+
 #[test]
 fn script_requests_use_the_url_set_by_replace_state() {
     let page = "<script>history.replaceState(null, '', '/moved?q=1');var s=document.createElement('script');s.src='/d.js';document.documentElement.appendChild(s);</script>";

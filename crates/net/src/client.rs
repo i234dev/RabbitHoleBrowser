@@ -141,13 +141,13 @@ impl CancelToken {
     }
 }
 
-/// Waits for the first byte of a cancellable request's response in short
-/// slices, checking `token` between them: shutting the socket down from
-/// another thread does not wake a blocked read on every platform (Windows).
+/// Waits for the first byte of a cancellable request's response. Cancelling
+/// shuts the socket down, which ends the wait. That does not wake a blocked
+/// read on Windows, where the wait is cut in short slices to check `token`.
 /// Returns at once when the response already started (buffered bytes) and
 /// leaves the socket's read timeout at `limit`.
 fn await_response_start(io: &mut io::BufReader<Stream>, token: &CancelToken, limit: Duration) -> io::Result<()> {
-    const SLICE: Duration = Duration::from_millis(50);
+    let slice = if cfg!(windows) { Duration::from_millis(50) } else { limit };
     if !io.buffer().is_empty() {
         return Ok(());
     }
@@ -168,7 +168,7 @@ fn await_response_start(io: &mut io::BufReader<Stream>, token: &CancelToken, lim
         if left.is_zero() {
             break Err(io::Error::new(io::ErrorKind::TimedOut, "no response"));
         }
-        let _ = tcp.set_read_timeout(Some(left.min(SLICE)));
+        let _ = tcp.set_read_timeout(Some(left.min(slice)));
         match tcp.peek(&mut probe) {
             // Data or end of stream: the head read takes it from here.
             Ok(_) => break Ok(()),

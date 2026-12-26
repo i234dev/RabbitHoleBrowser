@@ -274,6 +274,7 @@ struct AsyncScriptLoads {
     in_flight: Vec<AsyncScriptFetch>,
     ready: VecDeque<ScriptSource>,
     next_poll: f64,
+    look: rabbithole_net::wake::Look,
 }
 
 impl AsyncScriptLoads {
@@ -285,6 +286,7 @@ impl AsyncScriptLoads {
             in_flight: Vec::new(),
             ready: VecDeque::new(),
             next_poll: 0.0,
+            look: Default::default(),
         };
         let mut indices = HashMap::new();
         for script in scripts {
@@ -314,9 +316,10 @@ impl AsyncScriptLoads {
     }
 
     fn poll(&mut self, now: f64) {
-        if self.in_flight.is_empty() || now < self.next_poll {
+        if self.in_flight.is_empty() || now < self.next_poll || !self.look.stale() {
             return;
         }
+        self.look.take(self.loader.fetcher.signal.as_ref());
         self.next_poll = now + 5.0;
         let ready = &mut self.ready;
         self.in_flight.retain_mut(|fetch| {
@@ -339,8 +342,11 @@ impl AsyncScriptLoads {
         self.queued.is_empty() && self.in_flight.is_empty() && self.ready.is_empty()
     }
 
-    fn next_due(&self) -> f64 {
-        if self.ready.is_empty() { self.next_poll } else { 0.0 }
+    fn next_due(&self) -> Option<f64> {
+        if !self.ready.is_empty() {
+            return Some(0.0);
+        }
+        self.look.stale().then_some(self.next_poll)
     }
 }
 
@@ -1955,7 +1961,7 @@ impl HostEnv for EngineEnv<'_> {
             return None;
         }
         let fetcher = self.page_fetcher();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = rabbithole_net::wake::wake_channel(fetcher.signal.as_ref());
         std::thread::spawn(move || {
             let _ = tx.send(fetcher.request(&req).map_err(|e| e.to_string()));
         });
@@ -1967,7 +1973,7 @@ impl HostEnv for EngineEnv<'_> {
             return None;
         }
         let fetcher = self.page_fetcher();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = rabbithole_net::wake::wake_channel(fetcher.signal.as_ref());
         std::thread::spawn(move || {
             let result = fetcher.request(&req).map_err(|error| error.to_string());
             let _ = tx.send((std::time::Instant::now(), result));
@@ -1980,6 +1986,9 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         Some(self.page_fetcher())
+    }
+    fn network_signal(&self) -> Option<rabbithole_net::wake::NetworkSignal> {
+        self.engine.loader.fetcher.signal.clone()
     }
     fn client(&mut self) -> Initiator {
         self.page.client()
@@ -3414,7 +3423,7 @@ impl Engine {
         // A script's load/error handler can read its timing. Poll responses
         // first so none arriving after the timing drain can run this tick.
         if let Some(host) = page.script.host.as_mut() {
-            host.poll_script_fetches();
+            host.poll_script_fetches(self.loader.fetcher.signal.as_ref());
         }
         TICK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         page.styles.position_memory.get_mut().record();
@@ -4293,9 +4302,6 @@ impl Engine {
     }
 }
 
-/// How often (ms) a page whose link events wait for its scripts is ticked.
-const HELD_LINK_EVENTS_POLL_MS: f64 = 10.0;
-
 impl Page {
     fn has_load_delaying_resource(&self) -> bool {
         self.script.async_scripts.is_some() || self.has_load_delaying_frame() || self.has_load_delaying_image()
@@ -4476,27 +4482,27 @@ impl Page {
         if let Some(r) = self.resources.due() {
             due = Some(due.map(|d| d.min(r)).unwrap_or(r));
         }
+        // A tick gives scripts the timing of what has been loaded.
+        if let Some(host) = self.script.host.as_ref().filter(|_| !self.resource_timings.lock().unwrap().is_empty()) {
+            let at = host.last_tick() + 10.0;
+            due = Some(due.map_or(at, |d| d.min(at)));
+        }
         if !self.scroll_animations.is_empty() {
             due = Some(due.map_or(self.scroll_animation_due, |d| d.min(self.scroll_animation_due)));
         }
         if let Some(at) = self.user_scrolls.due() {
             due = Some(due.map_or(at, |d| d.min(at)));
         }
-        if !self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some()) {
-            // While they are held there is nothing to do for them until the
-            // scripts start, which wakes the page: it looks now and then
-            // instead of at once, again and again.
-            let at = match self.image_state.clock.filter(|_| self.holds_link_events()) {
-                Some(origin) => origin.elapsed().as_secs_f64() * 1000.0 + HELD_LINK_EVENTS_POLL_MS,
-                None => 0.0,
-            };
-            due = Some(due.map_or(at, |d| d.min(at)));
+        // (While they are held there is nothing to do for them until the
+        // scripts start, which wakes the page.)
+        if (!self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some())) && !self.holds_link_events() {
+            due = Some(0.0);
         }
         if self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
             || self.script.load_held || self.script.focus_fixup_pending.is_some() || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
             due = Some(0.0);
         }
-        if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).map(AsyncScriptLoads::next_due) {
+        if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).and_then(AsyncScriptLoads::next_due) {
             due = Some(due.map_or(async_due, |d| d.min(async_due)));
         }
         // Cross-frame mail is routed by the top document's tick: only that
@@ -4507,6 +4513,16 @@ impl Page {
             due = Some(due.map(|d| d.min(f)).unwrap_or(f));
         }
         due
+    }
+
+    /// Whether this page, or a document in it, waits for something of the
+    /// network. (With a [`rabbithole_net::wake::NetworkSignal`] in the
+    /// fetcher, `next_script_due` says nothing of it until it arrives.)
+    pub fn waits_for_network(&self) -> bool {
+        self.images_in_flight() > 0 || self.resources_in_flight() || self.script.async_scripts.is_some()
+            || self.script.host.as_ref().is_some_and(|h| h.waits_for_network())
+            || self.frames_loading()
+            || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.waits_for_network()))
     }
 
     /// Does the page have any script listeners at all (hover/click

@@ -565,6 +565,8 @@ pub(crate) enum Inbox {
     Download(Request),
     /// A batch of tiles rastered in the background is done (see `tiled`).
     TilesReady,
+    /// A result of the network is there for the page (see `rabbithole_net::wake`).
+    Network,
 }
 
 /// Monotonic clock shared by the busy indicators.

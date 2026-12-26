@@ -727,6 +727,7 @@ impl ImageQueue {
         if self.workers == 0 {
             for (url, cors, batch) in self.waiting.drain(..) {
                 let _ = tx.send((batch.loader.image_key(&url.to_string(), cors), None));
+                batch.loader.notify_arrival();
             }
         }
     }
@@ -789,6 +790,7 @@ pub struct ImageState {
     /// While fetches are in flight, the poll deadline stays fixed until
     /// the next poll. A parent frame compares it with the current time.
     next_poll: Option<Instant>,
+    look: rabbithole_net::wake::Look,
     pub(crate) next_frame: Option<Instant>,
     /// An animated picture was left out of the last `advance_animations`
     /// because it is far outside the viewport: scrolling must wake the clock.
@@ -863,6 +865,7 @@ impl Default for ImageState {
             csp_violations: Vec::new(),
             initial_loads: Vec::new(),
             next_poll: None,
+            look: Default::default(),
             next_frame: None,
             animation_parked: false,
             clock: None,
@@ -912,6 +915,7 @@ impl ImageState {
                     if tx.send(ready).is_err() {
                         break;
                     }
+                    batch.loader.notify_arrival();
                 }
             });
             if worker.is_err() {
@@ -1191,7 +1195,7 @@ impl Page {
         if state.events.iter().any(|(node, _, _)| !self.holds_image_event(*node)) {
             return Some(0.0);
         }
-        let at = state.next_poll.into_iter().chain(state.next_frame).min()?;
+        let at = state.next_poll.filter(|_| state.look.stale()).into_iter().chain(state.next_frame).min()?;
         let origin = state.clock?;
         Some(at.saturating_duration_since(origin).as_secs_f64() * 1000.0)
     }
@@ -1671,6 +1675,7 @@ impl Engine {
     /// Install finished background fetches. Returns true when the page's
     /// images changed.
     pub(crate) fn poll_images(&self, page: &mut Page) -> bool {
+        page.image_state.look.take(self.loader.fetcher.signal.as_ref());
         let variants = self.apply_image_variants(page);
         let state = &mut page.image_state;
         if state.next_poll.is_none() {
@@ -1991,11 +1996,15 @@ impl Engine {
         }
         page.image_state.next_poll.get_or_insert_with(|| Instant::now() + IMAGE_POLL_INTERVAL);
         let tx = page.image_state.vtx.clone();
+        let signal = self.loader.fetcher.signal.clone();
         std::thread::spawn(move || {
             for (_, old, tw, th) in jobs {
                 let new = old.make_variant(tw, th).map(Arc::new);
                 if tx.send(VariantDone { old, new }).is_err() {
                     break;
+                }
+                if let Some(signal) = &signal {
+                    signal.notify();
                 }
             }
         });

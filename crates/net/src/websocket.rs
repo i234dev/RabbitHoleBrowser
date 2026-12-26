@@ -227,8 +227,9 @@ fn parse_extensions(v: &str) -> Result<Option<Deflate>, String> {
 impl WebSocket {
     /// Start connecting to a `ws://` / `wss://` URL. Returns immediately;
     /// `Open` (or `Error` + `Close`) arrives through `poll`. `initiator`
-    /// is the document URL (Origin, cookies). `waker` is called whenever
-    /// an event is queued (to wake the embedder's event loop).
+    /// is the document URL (Origin, cookies). `waker` (else the
+    /// fetcher's signal) is called whenever an event is queued (to wake the
+    /// embedder's event loop).
     pub fn connect(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator, waker: Option<Waker>) -> Result<WebSocket, String> {
         let mut url = url.clone();
         url.scheme = match url.scheme.as_str() {
@@ -244,6 +245,7 @@ impl WebSocket {
                 return Err(format!("SyntaxError: invalid subprotocol '{p}'"));
             }
         }
+        let waker = waker.or_else(|| fetcher.signal.clone().map(|signal| Arc::new(move || signal.notify()) as Waker));
         let shared = Arc::new(Shared {
             state: AtomicU8::new(CONNECTING),
             buffered: AtomicU64::new(0),
