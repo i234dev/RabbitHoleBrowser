@@ -94,3 +94,13 @@ fn inline_content_wider_than_the_scroller_keeps_the_end_padding() {
     let tree = fx.layout();
     assert_eq!(fx.block(&tree, "s").scroll_width, 120.0);
 }
+
+#[test]
+fn an_empty_inline_after_the_last_clamped_line_cuts_nothing() {
+    let fx = Fx::new("<div style='line-clamp:2'>one<br>two<br>\n  <span></span>\n</div>");
+    let text = fx.painted();
+    assert!(text.contains("two") && !text.contains('\u{2026}'), "{text}");
+    let fx = Fx::new("<div style='line-clamp:2'>one<br>two<br><span>three</span></div>");
+    let text = fx.painted();
+    assert!(text.contains('\u{2026}') && !text.contains("three"), "{text}");
+}
