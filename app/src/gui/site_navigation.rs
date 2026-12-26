@@ -414,6 +414,8 @@ impl App {
             return false;
         }
         let tab = &mut self.tabs[idx];
+        // (Of an earlier load than the one the tab waits for.)
+        let late = tab.content.as_ref().is_some_and(ContentHandle::behind);
         let generated = tab.generated_docs > 0;
         tab.generated_docs = tab.generated_docs.saturating_sub(1);
         // Never turn a claimed local commit into a browser-initiated retry
@@ -421,7 +423,8 @@ impl App {
         if url.scheme == "file" && (tab.content.as_ref().and_then(ContentHandle::site) != Some(sites::FILE)
             || !tab.loading.as_ref().or(tab.current_url.as_ref()).is_some_and(|requested| {
                 requested.without_fragment() == url.without_fragment()
-            })) {
+            }) && !(late && tab.content.as_ref().is_some_and(|c| c.permits_file(url)))) {
+            if late { return true; }
             self.stop_site_navigation(idx, Notice::WrongSite, None, false);
             return true;
         }
@@ -430,6 +433,8 @@ impl App {
             tab.redirect_swapped = false;
             return false;
         };
+        // (To load it again would end the load the tab waits for.)
+        if late { return true; }
         if tab.nav_not_replayable || tab.redirect_swapped {
             self.stop_site_navigation(idx, Notice::WrongSite, None, false);
             return true;
