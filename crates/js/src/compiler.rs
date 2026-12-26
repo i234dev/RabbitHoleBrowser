@@ -587,7 +587,7 @@ pub fn compile_program(program: &Program, filename: &str, source: &str) -> CResu
 /// Compile a script; without `completion` its completion value (the
 /// result of `eval`) is not tracked and the script evaluates to undefined.
 pub fn compile_program_with(program: &Program, filename: &str, source: &str, completion: bool) -> CResult<Rc<FunctionCode>> {
-    compile_program_as(program, filename, source, completion, false)
+    compile_program_as(program, filename, crate::srcshare::share(source), completion, false)
 }
 
 /// Compile a script built into the program. Such a script is one function
@@ -595,16 +595,16 @@ pub fn compile_program_with(program: &Program, filename: &str, source: &str, com
 /// from the tree at hand instead of being deferred, which would drop that
 /// tree and parse the file a second time.
 pub(crate) fn compile_builtin_program(program: &Program, filename: &str, source: &str) -> CResult<Rc<FunctionCode>> {
-    compile_program_as(program, filename, source, true, true)
+    compile_program_as(program, filename, crate::srcshare::share_builtin(source), true, true)
 }
 
-fn compile_program_as(program: &Program, filename: &str, source: &str, completion: bool, eager_top: bool) -> CResult<Rc<FunctionCode>> {
+fn compile_program_as(program: &Program, filename: &str, source: std::sync::Arc<str>, completion: bool, eager_top: bool) -> CResult<Rc<FunctionCode>> {
     let mut c = Compiler {
         empty_tables: Default::default(),
         completion,
         fns: Vec::new(),
         filename: Rc::from(filename),
-        source: crate::srcshare::share(source),
+        source,
         pending_tweak: None,
         chain_stack: Vec::new(),
         loose_chain_exits: Vec::new(),
