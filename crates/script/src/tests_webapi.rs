@@ -3435,6 +3435,30 @@ fn canvas_coordinates_are_converted_like_any_number() {
     );
 }
 
+/// A shadow of any blur and offset is drawn or left out; the shape is there.
+#[test]
+fn canvas_shadows_of_any_size_leave_the_shape() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=20 height=20></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        ctx.shadowColor = 'red';
+        const px = (x, y) => ctx.getImageData(x, y, 1, 1).data[3];
+        const seen = new Set();
+        for (const blur of [0, 1000, 1.43e9, 1.44e9, 2e9, 1e300]) for (const offset of [0, 3e9, -3e9, 1e300, -1e300]) for (const width of [4, 5]) {
+            ctx.clearRect(0, 0, 20, 20);
+            ctx.shadowBlur = blur; ctx.shadowOffsetX = ctx.shadowOffsetY = offset;
+            ctx.fillRect(1, 1, width, 4); ctx.font = '10px serif'; ctx.fillText('x', 12, 12);
+            seen.add(px(2, 2));
+        }
+        ctx.clearRect(0, 0, 20, 20); ctx.shadowBlur = 0; ctx.shadowOffsetX = 10; ctx.shadowOffsetY = 0;
+        ctx.fillRect(1, 1, 4, 4);
+        console.log([...seen].join(), px(12, 2), px(8, 2));
+        "#,
+    );
+    assert_eq!(out, ["255 255 0"]);
+}
+
 /// Every part of the state comes back as it was saved, whatever changed since,
 /// through any number of saves.
 #[test]

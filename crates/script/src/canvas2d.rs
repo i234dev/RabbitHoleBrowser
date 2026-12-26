@@ -990,10 +990,11 @@ fn paint_mask(s: &mut Surface, mask: &Mask, src: &Src, p: &DrawParams) {
     let h = s.height as i32;
     if let Some((color, blur, ox, oy)) = p.shadow {
         // Shadow: the mask offset and blurred, in the shadow colour.
-        let pad = (blur * 1.5).ceil() as i32 + 2;
-        let mw = mask.width as i32 + 2 * pad;
-        let mh = mask.height as i32 + 2 * pad;
-        if mw > 0 && mh > 0 && (mw as i64) * (mh as i64) < 64_000_000 {
+        // (One that would take too large a mask is not drawn.)
+        let pad = (blur * 1.5).ceil().min(1e9) as i64 + 2;
+        let (mw, mh) = (mask.width as i64 + 2 * pad, mask.height as i64 + 2 * pad);
+        if mw * mh < 64_000_000 {
+            let (pad, mw, mh) = (pad as i32, mw as i32, mh as i32);
             let Some(mut data) = scratch((mw * mh) as usize) else { return };
             // The shadow's opacity is the coverage times the source's alpha
             // (transparent gradients and patterns cast no shadow).
@@ -1010,7 +1011,8 @@ fn paint_mask(s: &mut Surface, mask: &Mask, src: &Src, p: &DrawParams) {
             }
             let r = rabbithole_gfx::raster::blur_radius_for_sigma((blur / 2.0) as f32);
             box_blur(&mut data, mw as usize, mh as usize, r, 3);
-            let sh = Mask { x0: mask.x0 - pad + ox.round() as i32, y0: mask.y0 - pad + oy.round() as i32, width: mw as u32, height: mh as u32, data };
+            let at = |from: i32, by: f64| (from as i64 - pad as i64 + (by.round() as i64).clamp(-(1 << 30), 1 << 30)).clamp(-(1 << 30), 1 << 30) as i32;
+            let sh = Mask { x0: at(mask.x0, ox), y0: at(mask.y0, oy), width: mw as u32, height: mh as u32, data };
             let sp = DrawParams { alpha: p.alpha, op: p.op, clip: p.clip.clone(), shadow: None };
             paint_mask(s, &sh, &Src::Solid(color), &sp);
         }
