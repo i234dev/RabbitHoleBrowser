@@ -1647,6 +1647,7 @@ impl Engine {
                 }
             }
         }
+        let mut icon = None;
         if page.image_state.favicon_url.is_none() && self.loader.load_images {
             if let Some(u) = favicon_url(&page.doc, &page.base_url, &page.url).filter(|u| may_use(u)) {
                 let key = cors_loader.image_key(&u.to_string(), None);
@@ -1655,6 +1656,7 @@ impl Engine {
                     Some(r) => page.image_state.favicon = r,
                     None => {
                         if !page.image_state.in_flight.contains(&key) && !to_fetch.iter().any(|(x, c)| *x == u && c.is_none()) {
+                            icon = Some(u.clone());
                             to_fetch.push((u, None));
                         }
                     }
@@ -1689,7 +1691,8 @@ impl Engine {
                     }
                 }
             }
-            let loader = self.loader.bound_to(page);
+            let mut loader = self.loader.bound_to(page);
+            loader.icon = icon;
             page.image_state.set_loaded(!page.has_scripts_to_come());
             page.image_state.enqueue(to_fetch, ImageBatch { loader, hints });
         }

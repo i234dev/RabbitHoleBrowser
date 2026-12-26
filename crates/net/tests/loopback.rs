@@ -143,7 +143,9 @@ fn a_basic_challenge_is_answered_with_the_credentials_of_the_url() {
     // base64("user:p@ss")
     assert_eq!(String::from_utf8_lossy(&response.body), "Basic dXNlcjpwQHNz");
     assert_eq!(server.requests().len(), 2);
-    // Without credentials in the URL the 401 stays.
+    // Remembered for what is beside it; to who was given none the 401 stays.
+    assert_eq!(fetcher.fetch(&server.url("/y")).unwrap().status, 200);
+    fetcher.auth.clear();
     let plain = fetcher.fetch(&server.url("/y")).unwrap();
     assert_eq!(plain.status, 401);
 }

@@ -85,6 +85,8 @@ impl Resources {
         fetcher.log = None;
         fetcher.timing = None;
         fetcher.observer = None;
+        // As its cookies: what the user gave on the page around it is not its.
+        fetcher.auth = Arc::default();
         ContentConfig {
             window_context: None,
             loader,
@@ -1310,6 +1312,20 @@ fn token_like(url: &Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_of_another_site_has_no_store_of_the_pages() {
+        let mut app = crate::gui::snapshots::headless_app("frame-stores");
+        let idx = crate::gui::snapshots::tab(&mut app, "A", "https://a.test/");
+        let embedding = Embedding {
+            name: String::new(), partition: 9, ancestors: vec!["https://a.test".into()], scripts_disabled: false, forms_disabled: false,
+            popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+        };
+        let config = Resources::new(false).config(&app, "https://b.test".into(), embedding, app.view_for(idx));
+        let (page, frame) = (&app.engine.loader.fetcher, &config.loader.fetcher);
+        assert!(!Arc::ptr_eq(&page.auth, &frame.auth));
+        assert!(!Arc::ptr_eq(page.cookies.as_ref().unwrap(), frame.cookies.as_ref().unwrap()));
+    }
 
     #[test]
     fn fullscreen_follows_the_document_up_and_the_owner_down() {

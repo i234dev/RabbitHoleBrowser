@@ -2062,6 +2062,7 @@ impl Worker {
     fn set_blocking_for(&mut self, url: &Url) {
         let s = &self.config.settings;
         let blocking = crate::profile::blocking_for(s.block_trackers, &s.adblock_allowed, url);
+        self.engine.loader.fetcher.top_page = Some(url.clone());
         // Images fetched under other rules (the other blocking state, or the
         // start-up fallback list) must not be reused by this page.
         let ready = blocking && rabbithole_engine::net::blocker::engine_ready();

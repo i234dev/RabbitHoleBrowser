@@ -505,6 +505,8 @@ pub struct Loader {
     pub max_images: usize,
     pub max_background_images: usize,
     pub max_fonts: usize,
+    /// The address of the page's icon, in the batch that loads it.
+    pub(crate) icon: Option<Url>,
     /// Device pixels per CSS pixel (picks `srcset` candidates).
     pub device_pixel_ratio: f32,
     /// Page whose subresources are being fetched (referer / Sec-Fetch-Site).
@@ -1231,6 +1233,7 @@ impl Default for Loader {
             max_images: 120,
             max_background_images: 40,
             max_fonts: 24,
+            icon: None,
             device_pixel_ratio: 1.0,
             initiator: None,
             timings: None,
@@ -2261,6 +2264,8 @@ impl Loader {
             request = request.with_referer(referrer);
         }
         request = self.claim(request);
+        // Nobody is asked for a password because of an icon.
+        request.user_activation = self.icon.as_ref() != Some(url);
         let cors = cors.map(|credentials| (self.cors_origin(), credentials));
         if let Some((_, credentials)) = &cors {
             if self.client_origin().is_none() {

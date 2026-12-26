@@ -484,6 +484,8 @@ pub enum FromContent {
     /// a renderer).
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     Arrived(crate::gui::ipc::host::early::Arrived),
+    /// A server asks who the user is (never sent by a renderer).
+    SignIn(crate::gui::auth::SignIn),
     /// The browser blocked a window (never sent by a renderer): the request of
     /// a frame, or none when the context registry has the details.
     PopupBlocked(Option<Request>),

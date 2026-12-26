@@ -17,6 +17,8 @@ pub mod coding;
 pub mod charset;
 pub mod encoding;
 pub mod cookies;
+pub mod hsts;
+pub mod auth;
 pub mod cache;
 pub mod storage_io;
 pub mod client;
@@ -42,6 +44,8 @@ mod rec;
 
 mod initiator;
 pub use initiator::Initiator;
+pub use auth::{AuthPrompt, AuthQuestion, AuthStore, Credentials};
+pub use hsts::HstsStore;
 pub use access::{is_public_ip, local_refusal, may_load_file, AccessPolicy, LocalFiles};
 pub use url::{percent_decode, percent_encode_component, site_of, site_key, Url};
 pub use broker::{AbortHandle, BrokeredResponse, BrokeredSocket, LocalNetworkBroker, NetworkBroker, SocketWriter};
