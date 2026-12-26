@@ -1581,6 +1581,15 @@ impl<'a> Builder<'a> {
         if flow && parent_style.text_indent_flags == 0 && out.iter().any(|c| c.flow.is_in_flow()) {
             anon_style.text_indent = rabbithole_style::Length::ZERO;
         }
+        // `text-overflow` applies to the block container's lines, also to
+        // those an anonymous block holds for it (CSS Overflow 3 §6.1). The
+        // box never clips: the line layout asks this of anonymous boxes only.
+        if parent_style.text_overflow != rabbithole_style::TextOverflow::Clip
+            && (parent_style.overflow_x.clips() || parent_style.overflow_y.clips())
+            && !matches!(parent_style.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+        {
+            anon_style.text_overflow = parent_style.text_overflow.clone();
+        }
         let style = Rc::new(anon_style);
         let mut anon = LayoutBox::new(BoxKind::AnonymousBlock, None, style);
         anon.formatting = Formatting::Inline;

@@ -58,6 +58,8 @@ mod tests_text;
 mod tests_wm;
 #[cfg(test)]
 mod tests_multicol;
+#[cfg(test)]
+mod tests_overflow;
 
 pub use damage::{item_bounds as display_item_bounds, anim_key, AnimSpace, AnimTable, AnimUse, diagnose as display_list_damage_diag, damage as display_list_damage, items_damage, hold_groups_moved, run_bounds as items_bounds, picture_damage as picture_display_list_damage, video_damage as video_display_list_damage, merge_rects as merge_damage, with_damage_window};
 pub use incremental::{layout_incremental, take_cache_stats, LayoutDamage};

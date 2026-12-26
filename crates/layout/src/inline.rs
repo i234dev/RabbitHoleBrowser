@@ -1002,7 +1002,8 @@ impl<'a> Layouter<'a> {
         // visible. The other non-visible values make it scrollable.
         let clips = cstyle.overflow_x.clips() || matches!(cstyle.overflow_y,
             rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto);
-        let ellipsis = cstyle.text_overflow != TextOverflow::Clip && clips;
+        // (An anonymous block has the value only when its container clips.)
+        let ellipsis = cstyle.text_overflow != TextOverflow::Clip && (clips || b.kind == crate::tree::BoxKind::AnonymousBlock);
         // Lines left by the `line-clamp` in progress (this box's own
         // clamp is set up by the caller).
         let outer_clamp = self.clamp.as_ref().map(|c| c.remaining);
