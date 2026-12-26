@@ -40,21 +40,23 @@ const SHEET: &[(&str, &str)] = &[
     ("a", "padding-left"), ("a", "border-top-width"), ("a", "border-left-width"), ("a", "text-indent"),
     ("a", "top"), ("a", "left"), ("a", "font-size"), ("l", "width"),
     ("t", "width"), ("t", "margin-top"), ("t", "height"),
+    // (`@supports (width: 10)` holds in a quirks sheet.)
+    ("s", "height"),
 ];
 
 const REFUSED: &[(&str, &str)] = &[
     ("b", "width"), ("b", "height"), ("b", "margin-left"), ("b", "padding-left"),
     ("c", "border-top-left-radius"), ("c", "flex-basis"), ("c", "margin-left"), ("c", "border-top-style"),
-    ("c", "opacity"), ("c", "z-index"), ("s", "height"),
+    ("c", "opacity"), ("c", "z-index"),
 ];
 
 #[test]
 fn a_quirks_document_reads_unitless_lengths_in_sheets_and_attributes() {
     let (e, mut page) = load(BODY);
     assert_eq!(eval(&e, &mut page, "document.compatMode"), "BackCompat");
-    assert_eq!(computed(&e, &mut page, SHEET), "10px|1px|2px|3px|4px|5px|6px|7px|-4px|0px|1.5px|20px|11px|15px|-5px|0px");
-    // calc(), negative sizes, var() of a number, unlisted properties and
-    // @supports conditions take no quirk: all read as in standards mode.
+    assert_eq!(computed(&e, &mut page, SHEET), "10px|1px|2px|3px|4px|5px|6px|7px|-4px|0px|1.5px|20px|11px|15px|-5px|0px|9px");
+    // calc(), negative sizes, var() of a number and unlisted properties
+    // take no quirk: all read as in standards mode.
     let (se, mut standards) = load(&format!("<!DOCTYPE html>{BODY}"));
     assert_eq!(computed(&e, &mut page, REFUSED), computed(&se, &mut standards, REFUSED));
     assert_ne!(computed(&e, &mut page, &[("b", "width")]), "10px");
@@ -68,7 +70,7 @@ fn a_quirks_document_reads_unitless_lengths_in_sheets_and_attributes() {
 #[test]
 fn a_standards_document_refuses_unitless_lengths() {
     let (e, mut page) = load(&format!("<!DOCTYPE html>{BODY}"));
-    assert_eq!(computed(&e, &mut page, SHEET), "auto|0px|0px|0px|0px|0px|3px|3px|0px|0px|auto|16px|auto|auto|0px|0px");
+    assert_eq!(computed(&e, &mut page, SHEET), "auto|0px|0px|0px|0px|0px|3px|3px|0px|0px|auto|16px|auto|auto|0px|0px|auto");
     let r = eval(&e, &mut page, "const s = document.getElementById('e').style; \
         s.left = '10'; s.setProperty('width', '10'); \
         [getComputedStyle(document.getElementById('e')).left, getComputedStyle(document.getElementById('e')).width].join('|')");
@@ -97,10 +99,10 @@ fn a_quirks_document_reads_unitless_lengths_set_by_script() {
 #[test]
 fn constructed_sheets_and_css_supports_take_no_quirk() {
     let (e, mut page) = load("<div id=y style='display: none'></div>");
-    let r = eval(&e, &mut page, "const c = new CSSStyleSheet(); c.replaceSync('#y { width: 14 }'); \
+    let r = eval(&e, &mut page, "const c = new CSSStyleSheet(); c.replaceSync('#y { width: 14 } @supports (width: 10) { #y { max-width: 9px } }'); \
         document.adoptedStyleSheets = [c]; \
         const parsed = getComputedStyle(document.getElementById('y')).width; \
         c.cssRules[0].style.height = '15'; \
-        [parsed, getComputedStyle(document.getElementById('y')).height, CSS.supports('width', '10'), CSS.supports('(width: 10)')].join('|')");
-    assert_eq!(r, "auto|auto|false|false");
+        [parsed, getComputedStyle(document.getElementById('y')).maxWidth, getComputedStyle(document.getElementById('y')).height, CSS.supports('width', '10'), CSS.supports('(width: 10)')].join('|')");
+    assert_eq!(r, "auto|none|auto|false|false");
 }

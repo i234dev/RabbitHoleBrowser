@@ -955,7 +955,7 @@ impl<'a> Parser<'a> {
                                 "supports" => {
                                     let mut sub = self.subparser(inner);
                                     rules.push(Rule::Supports {
-                                        matches: supports::evaluate(prelude),
+                                        matches: supports::evaluate_in(prelude, self.quirks),
                                         rules: if let Some(p) = &parent { sub.parse_style_body(p.clone(), depth + 1) } else { sub.parse_rule_context(false, None, depth + 1) },
                                     });
                                 }
@@ -1341,7 +1341,7 @@ impl<'a> Parser<'a> {
                         let mut child = self.subparser(block);
                         let statement = match name.to_ascii_lowercase().as_str() {
                             "media" => Some(FunctionStatement::Media(parse_media_tokens(prelude), child.parse_function_body(depth + 1))),
-                            "supports" if supports::evaluate(prelude) => Some(FunctionStatement::Supports(child.parse_function_body(depth + 1))),
+                            "supports" if supports::evaluate_in(prelude, self.quirks) => Some(FunctionStatement::Supports(child.parse_function_body(depth + 1))),
                             "container" => container::parse(prelude).map(|query| FunctionStatement::Container(query, child.parse_function_body(depth + 1))),
                             _ => None,
                         };
