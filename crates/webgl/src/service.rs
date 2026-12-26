@@ -465,6 +465,7 @@ impl Connection<'_> {
         let Some(seat) = Seat::take(self.budgets) else { return OVER_BUDGET };
         let _job = Job::start(self.watchdog);
         let Some(mut context) = (self.factory)(&create) else { return FAILED };
+        context.translate_shaders = true;
         create.set_channels(&mut context);
         if context.is_lost() {
             return FAILED;

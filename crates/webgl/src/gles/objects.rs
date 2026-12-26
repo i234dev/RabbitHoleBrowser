@@ -8,7 +8,6 @@ use glow::HasContext;
 use crate::device::{DeviceResult, Lost};
 use crate::format::{self, Format, Kind};
 use crate::framebuffer::Attach;
-use crate::glsl::emit::Emitted;
 use crate::glsl::types::{Base, SamplerDim, Scalar};
 use crate::program::{Executable, Memory, UniformSlot};
 use crate::texture::Params;
@@ -432,16 +431,13 @@ impl Objects {
         result
     }
 
-    /// The program for an executable, translated, compiled and looked up once.
+    /// The program for an executable, compiled and looked up once.
     /// `failed` receives the driver's log.
-    pub unsafe fn program(&mut self, g: &glow::Context, e: &Arc<Executable>, emit: impl FnOnce(&Executable) -> Result<Emitted, String>, failed: &mut String) -> DeviceResult<&mut Program> {
+    pub unsafe fn program(&mut self, g: &glow::Context, e: &Arc<Executable>, failed: &mut String) -> DeviceResult<&mut Program> {
         if let Some(&(_, i)) = self.linked.iter().find(|l| Arc::ptr_eq(&l.0, e)) {
             return self.programs.get_mut(i).ok_or(Lost::Refused);
         }
-        let emitted = emit(e).map_err(|log| {
-            *failed = log;
-            Lost::Refused
-        })?;
+        let emitted = e.emitted.as_deref().ok_or(Lost::Refused)?.clone();
         let text = (emitted.vertex, emitted.fragment, emitted.feedback, e.feedback_mode);
         // uniformBlockBinding copies the executable: the same text is the same
         // GL program.

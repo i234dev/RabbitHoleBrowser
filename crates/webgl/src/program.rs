@@ -115,6 +115,8 @@ impl Memory {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Executable {
+    /// Driver source accepted at link, shared across uniform block rebindings.
+    pub emitted: Option<std::sync::Arc<glsl::emit::Emitted>>,
     pub vertex: Compiled,
     pub fragment: Compiled,
     pub attributes: Vec<Attribute>,
@@ -521,6 +523,7 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
     let position = b(&vertex, "gl_Position").unwrap_or(0);
     let point_size = bu(&vertex, "gl_PointSize");
     let mut executable = Executable {
+        emitted: None,
         independent_vertices: false,
         position,
         point_size,

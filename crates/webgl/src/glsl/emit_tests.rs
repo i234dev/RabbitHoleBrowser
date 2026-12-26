@@ -663,8 +663,12 @@ fn everything_starts_at_zero() {
 
 #[test]
 fn limits_are_refused() {
+    glsl::on_service_stack(check_limits);
+}
+
+fn check_limits() {
     let vs = "attribute vec4 p; void main(){ gl_Position = p; }";
-    let deep = |n: usize| format!("precision mediump float; uniform float u; void main(){{ gl_FragColor = vec4(u{}); }}", " + u".repeat(n));
+    let deep = |n: usize| format!("precision mediump float; uniform float u; void main(){{ gl_FragColor = vec4({}u{}); }}", "abs(".repeat(n), ")".repeat(n));
     assert!(translate(vs, &deep(190), &[], LOOP_LIMIT).is_ok());
     assert!(translate(vs, &deep(250), &[], LOOP_LIMIT).unwrap_err().contains("deeply"));
     let chain = |n: usize| format!("precision mediump float; uniform float u; void main(){{ {} {{ gl_FragColor = vec4(1.0); }} }}", "if (u > 1.0) { } else ".repeat(n));
@@ -798,4 +802,69 @@ fn shaders_of_the_test_suites() {
     println!("{found} programs from the suites, {drawn} compared ({covered} with fragments), {} refused", refused.len());
     assert!(refused.is_empty(), "{}", refused.join("\n---\n"));
     assert!(drawn > 40 && covered > 30, "{covered} of {drawn} of {found}");
+}
+
+#[test]
+fn loops_are_judged_short_only_in_exact_arithmetic() {
+    let vs = "attribute vec4 p; void main(){ gl_Position = p; }";
+    let text = |head: &str| {
+        let fs = format!("precision mediump float; precision mediump int; void main(){{ float a = 0.0; for ({head}) {{ a += 1.0; }} gl_FragColor = vec4(a); }}");
+        translate(vs, &fs, &[], LOOP_LIMIT).unwrap().fragment
+    };
+    // Sixteen bits never get from 256 to 256.1.
+    for head in ["float i = 0.0; i < 400.0; i += 0.1", "float i = 0.0; i < 1.0; i += 0.25", "float i = 0.5; i < 4.0; i++"] {
+        assert!(text(head).contains("lc += 1;"), "{head}");
+    }
+    // Counted here in 32 bits, so declared with 32.
+    for head in ["int i = 0; i < 40000; i += 1000", "float i = 0.0; i < 4.0; i++"] {
+        let t = text(head);
+        assert!(!t.contains("lc += 1;"), "{head}\n{t}");
+        assert!(t.contains("for (highp "), "{head}\n{t}");
+    }
+}
+
+#[test]
+fn calls_that_expand_without_bound_are_refused() {
+    let vs = "attribute vec4 p; void main(){ gl_Position = p; }";
+    let tower = |n: usize| {
+        let mut s = String::from("precision mediump float; uniform float u; float f0(){ return u; }");
+        for i in 1..=n {
+            s.push_str(&format!("float f{i}(){{ return f{}() + f{}(); }}", i - 1, i - 1));
+        }
+        format!("{s} void main(){{ gl_FragColor = vec4(f{n}()); }}")
+    };
+    assert!(translate(vs, &tower(8), &[], LOOP_LIMIT).is_ok());
+    for n in [30, 90] {
+        assert!(translate(vs, &tower(n), &[], LOOP_LIMIT).unwrap_err().contains("expand"));
+    }
+    let vs = "#version 300 es\nvoid main(){ gl_Position = vec4(1.0); }";
+    let global = |n| {
+        let source = tower(n);
+        let (functions, _) = source.split_once(" void main").unwrap();
+        format!("#version 300 es\n{functions} float v = f{n}(); out vec4 o; void main(){{ o = vec4(v); }}")
+    };
+    assert!(translate(vs, &global(8), &[], LOOP_LIMIT).is_ok());
+    assert!(translate(vs, &global(30), &[], LOOP_LIMIT).unwrap_err().contains("expand"));
+}
+
+#[test]
+fn long_chains_are_one_level() {
+    glsl::on_service_stack(check_long_chains);
+}
+
+fn check_long_chains() {
+    let vs = "attribute vec4 zqpos; void main(){ gl_Position = zqpos; }";
+    for (op, start) in [("+ u * 0.5", "u"), ("- u + u", "u"), ("* 1.01 / 1.01", "u"), (", u", "u")] {
+        let fs = format!("precision mediump float; uniform float u; void main(){{ float a = ({start}{}); gl_FragColor = vec4(a * 0.001); }}", format!(" {op}").repeat(240));
+        same(vs, &fs, &[], LOOP_LIMIT);
+    }
+    for op in ["&&", "||"] {
+        let fs = format!("precision mediump float; uniform float u; void main(){{ gl_FragColor = vec4(u > 0.0{} ? 1.0 : 0.5); }}", format!(" {op} u < 9.0").repeat(400));
+        same(vs, &fs, &[], LOOP_LIMIT);
+    }
+    let fs = format!("precision mediump float; uniform float u; void main(){{ gl_FragColor = vec4({}u{}); }}", "abs(".repeat(250), ")".repeat(250));
+    let v = glsl::compile(vs, true, 100, &limits()).unwrap();
+    let f = glsl::compile(&fs, false, 100, &limits()).unwrap();
+    let e = program::link(v, f, &BTreeMap::new(), &mut 1, 8).unwrap();
+    assert!(program(&e).unwrap_err().contains("deeply"));
 }

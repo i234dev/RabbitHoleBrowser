@@ -963,6 +963,49 @@ fn hostile_state_does_not_panic_the_software_path() {
 }
 
 #[test]
+fn translation_refusal_is_a_recoverable_link_failure() {
+    glsl::on_service_stack(check_translation_refusal);
+}
+
+fn check_translation_refusal() {
+    let deep = format!("precision highp float; uniform float u; void main(){{ gl_FragColor = vec4({}u{}); }}", "abs(".repeat(250), ")".repeat(250));
+    let mut calls = String::from("precision highp float; uniform float u; float f0(){return u;}");
+    for i in 1..=30 {
+        calls.push_str(&format!("float f{i}(){{return f{}()+f{}();}}", i - 1, i - 1));
+    }
+    calls.push_str("void main(){ gl_FragColor = vec4(f30()); }");
+    let sum = format!("precision highp float; uniform float u; void main(){{ gl_FragColor = vec4(u{}); }}", "+u".repeat(250));
+    for proxy in [false, true] {
+        let fake = Fake::default();
+        fake.seen().no_data = proxy;
+        let mut c = Context::new_remote(4, 4, false, Box::new(fake.clone())).unwrap();
+        let p = c.create_program();
+        let v = c.create_shader(VERTEX_SHADER).unwrap();
+        let f = c.create_shader(FRAGMENT_SHADER).unwrap();
+        c.shader_source(v, "void main(){ gl_Position=vec4(0.,0.,0.,1.); gl_PointSize=1.; }").unwrap();
+        c.compile_shader(v).unwrap();
+        c.attach_shader(p, v).unwrap();
+        c.attach_shader(p, f).unwrap();
+        for (fs, reason) in [(&deep, "deeply"), (&calls, "expand"), (&sum, "")] {
+            c.shader_source(f, fs).unwrap();
+            c.compile_shader(f).unwrap();
+            assert_eq!(c.shader_compile_status(f), Ok(true), "{:?}", c.shader_info_log(f));
+            c.link_program(p).unwrap();
+            assert_eq!(c.program_link_status(p), Ok(reason.is_empty()), "{:?}", c.program_info_log(p));
+            assert!(c.program_info_log(p).unwrap().contains(reason));
+            assert!(!c.is_lost());
+        }
+        assert_eq!(fake.seen().draws, 0);
+        let e = c.executable(p).unwrap();
+        assert_eq!(e.emitted.is_some(), !proxy);
+        assert!(e.vertex.tree.is_none() && e.fragment.tree.is_none());
+        c.use_program(p).unwrap();
+        c.draw_arrays(POINTS, 0, 1).unwrap();
+        assert_eq!(fake.seen().draws, 1);
+    }
+}
+
+#[test]
 fn a_minimum_lod_above_the_maximum_still_samples() {
     let mut c = Context::new_webgl2(4, 4).unwrap();
     let p = c.create_program();

@@ -15,7 +15,6 @@ use super::state::{self, Raster, Target};
 use crate::device::{Device, DeviceResult, DrawCall, Image, Lost, Pixels};
 use crate::format::Kind;
 use crate::framebuffer::Attach;
-use crate::glsl::emit;
 use crate::glsl::types::{Base, Scalar};
 use crate::{gl, program, Context, MAX_DRAW_VERTICES, MAX_PIXELS, MAX_VERTEX_ATTRIBS};
 
@@ -518,7 +517,7 @@ impl GlesDevice {
     /// textures its samplers read.
     unsafe fn uniforms(&mut self, cx: &Context, e: &std::sync::Arc<program::Executable>, memory: &program::Memory) -> DeviceResult {
         let g = &self.gl;
-        let p = self.objects.program(g, e, emit::program, &mut self.log)?;
+        let p = self.objects.program(g, e, &mut self.log)?;
         g.use_program(Some(p.program));
         p.bind_blocks(g, e);
         // Samplers: every (uniform, element) and what it reads.

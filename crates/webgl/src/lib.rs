@@ -261,6 +261,9 @@ pub struct Context {
     drawing_to_texture: bool,
     /// The device keeps the pixels: nothing here holds texels.
     remote: bool,
+    /// The client and service must agree on link status, including when
+    /// the service uses a software context for replay.
+    translate_shaders: bool,
     /// Keeps the pixels and does the work instead of the software rasteriser.
     /// Behind a lock so that queries can read back; empty during a call.
     device: std::sync::Mutex<Option<Box<dyn device::Device>>>,
@@ -382,6 +385,7 @@ impl Context {
             renderbuffer_bytes: 0,
             drawing_to_texture: false,
             remote: false,
+            translate_shaders: false,
             device: Default::default(),
             lost: Default::default(),
             gpu_written: Default::default(),
@@ -892,7 +896,7 @@ impl Context {
     }
     pub fn compile_shader(&mut self, id: u32) -> Result<()> {
         self.alive()?;
-        let limits = glsl::Limits { max_identifier: if self.max_glsl_version >= 300 { 1024 } else { 256 }, keep_tree: self.remote, draw_buffers: if self.max_glsl_version >= 300 || self.has_ext("WEBGL_draw_buffers") { framebuffer::MAX_COLOR_ATTACHMENTS as u32 } else { 1 }, varying_vectors: if self.max_glsl_version >= 300 { 15 } else { 8 }, extensions: [("OES_standard_derivatives", "GL_OES_standard_derivatives"), ("EXT_shader_texture_lod", "GL_EXT_shader_texture_lod"), ("EXT_frag_depth", "GL_EXT_frag_depth"), ("WEBGL_draw_buffers", "GL_EXT_draw_buffers")].iter().filter(|(e, _)| self.has_ext(e)).map(|(_, g)| g.to_string()).collect(), ..glsl::Limits::default() };
+        let limits = glsl::Limits { max_identifier: if self.max_glsl_version >= 300 { 1024 } else { 256 }, keep_tree: self.translate_shaders, draw_buffers: if self.max_glsl_version >= 300 || self.has_ext("WEBGL_draw_buffers") { framebuffer::MAX_COLOR_ATTACHMENTS as u32 } else { 1 }, varying_vectors: if self.max_glsl_version >= 300 { 15 } else { 8 }, extensions: [("OES_standard_derivatives", "GL_OES_standard_derivatives"), ("EXT_shader_texture_lod", "GL_EXT_shader_texture_lod"), ("EXT_frag_depth", "GL_EXT_frag_depth"), ("WEBGL_draw_buffers", "GL_EXT_draw_buffers")].iter().filter(|(e, _)| self.has_ext(e)).map(|(_, g)| g.to_string()).collect(), ..glsl::Limits::default() };
         let s = self.shaders.get_mut(&id).ok_or(Error::InvalidValue)?;
                 match glsl::compile(&s.source, s.kind == gl::VERTEX_SHADER, self.max_glsl_version, &limits) {
             Ok(c) => {
@@ -1036,6 +1040,16 @@ impl Context {
         e.independent_vertices = e.computes_independent_vertices();
         if e.feedback_mode == 0x8C8D && e.feedback.len() > 4 {
             return Err("too many separate transform feedback varyings".into());
+        }
+        if self.translate_shaders {
+            // A translation limit is a link error, before any driver work.
+            // Only a drawing device needs the generated text afterwards.
+            let emitted = glsl::emit::program(&e)?;
+            if self.remote && self.wants_data() {
+                e.emitted = Some(Arc::new(emitted));
+            }
+            e.vertex.tree = None;
+            e.fragment.tree = None;
         }
         Ok(e)
     }

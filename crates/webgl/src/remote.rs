@@ -46,6 +46,7 @@ impl Context {
             context.context_version = 2;
         }
         context.remote = true;
+        context.translate_shaders = true;
         context.device = std::sync::Mutex::new(Some(device));
         context.device_call(|d, cx| d.drawing_buffer(cx))?;
         Ok(context)

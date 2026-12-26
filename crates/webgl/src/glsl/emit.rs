@@ -13,8 +13,11 @@
 //! shifts by negative amounts or by 32 and more, and float operations outside
 //! their domain (pow, log, sqrt, asin, normalize of zero, ...).
 //!
-//! A texelFetch or textureSize level beyond the levels a texture really has, but
-//! inside its full mipmap chain, cannot be told apart in the shader.
+//! A texelFetch or textureSize level beyond the levels a texture holds, but
+//! inside the full mipmap chain of its size, cannot be told apart in the shader:
+//! GLSL ES 3.00 cannot ask how many there are. The device sets the texture's
+//! MAX_LEVEL to the last level held, which bounds sampling and textureLod; what
+//! a driver returns for a texelFetch past it is the driver's.
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::ast::*;
@@ -32,6 +35,10 @@ const MAX_TEXT: usize = 1 << 20;
 const MAX_DEPTH: u32 = 200;
 /// Largest nest of loops, by total iterations, that needs no counter.
 const PLAIN_TRIPS: u64 = 4096;
+/// Most statements and expressions a program may come to with every call
+/// written out in place, as a driver does. Large real shaders are some tens of
+/// thousands.
+const MAX_EXPANDED: u64 = 300_000;
 /// Arrays longer than this are zeroed by a loop, not a constructor.
 const LOOP_ZERO: u32 = 16;
 
@@ -52,7 +59,6 @@ pub(crate) struct Emitted {
 
 /// Fails for a program whose trees were not kept or that cannot be expressed
 /// within the output limits.
-#[allow(dead_code)]
 pub(crate) fn program(e: &Executable) -> Result<Emitted, String> {
     with_loop_limit(e, LOOP_LIMIT)
 }
@@ -205,6 +211,48 @@ enum Node<'a> {
     E(&'a Expr),
 }
 
+/// Operators of one kind are of one precedence and associate to the left, so a
+/// chain of them is written, and counted, as one level however long.
+fn chain_kind(e: &Expr) -> Option<u8> {
+    use BinOp::*;
+    match &e.kind {
+        ExprKind::Binary(op, ..) => match op {
+            Add | Sub => Some(0),
+            Mul | Div => Some(1),
+            And => Some(2),
+            Or => Some(3),
+            Xor => Some(4),
+            _ => None,
+        },
+        ExprKind::Logical(and, ..) => Some(5 + *and as u8),
+        ExprKind::Comma(..) => Some(7),
+        _ => None,
+    }
+}
+
+fn infix(op: BinOp) -> &'static str {
+    use BinOp::*;
+    match op {
+        Add => "+",
+        Sub => "-",
+        Mul => "*",
+        Div => "/",
+        Mod => "%",
+        Shl => "<<",
+        Shr => ">>",
+        And => "&",
+        Or => "|",
+        Xor => "^",
+        Lt => "<",
+        Le => "<=",
+        Gt => ">",
+        Ge => ">=",
+        Eq => "==",
+        Ne => "!=",
+        LogicalXor => "^^",
+    }
+}
+
 /// The parts of a node, with whether each nests deeper.
 fn children<'a>(n: &Node<'a>, out: &mut Vec<(Node<'a>, bool)>) {
     use Node::{E, S};
@@ -241,8 +289,12 @@ fn children<'a>(n: &Node<'a>, out: &mut Vec<(Node<'a>, bool)>) {
         },
         E(e) => match &e.kind {
             ExprKind::Var(_) | ExprKind::Lit(_) => {}
-            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Logical(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
+            ExprKind::Index(a, b) | ExprKind::Assign(_, a, b) => {
                 out.push((E(a), true));
+                out.push((E(b), true));
+            }
+            ExprKind::Binary(_, a, b) | ExprKind::Logical(_, a, b) | ExprKind::Comma(a, b) => {
+                out.push((E(a), chain_kind(e).is_none() || chain_kind(a) != chain_kind(e)));
                 out.push((E(b), true));
             }
             ExprKind::Field(a, _) | ExprKind::Swizzle(a, _) | ExprKind::Unary(_, a) | ExprKind::IncDec(_, _, a) => out.push((E(a), true)),
@@ -325,11 +377,11 @@ impl<'a, 'n> Stage<'a, 'n> {
     }
 
     // ------------------------------------------------------------- functions
-    /// Functions reachable from main, callers before callees.
+    /// Functions reachable from main or global initializers, callers first.
     fn reachable(&self) -> Vec<FnId> {
-        let calls = |f: FnId| {
+        let calls = |body: &[Stmt]| {
             let mut out = Vec::new();
-            for s in self.m.funcs[f].body.iter().flatten() {
+            for s in body {
                 walk(Node::S(s), |n, _| {
                     if let Node::E(Expr { kind: ExprKind::Call(g, _), .. }) = n {
                         out.push(*g);
@@ -341,19 +393,50 @@ impl<'a, 'n> Stage<'a, 'n> {
         let mut seen = vec![false; self.m.funcs.len()];
         let mut post = Vec::new();
         let mut stack = vec![(self.m.main, false)];
+        stack.extend(calls(&self.m.globals).into_iter().map(|g| (g, false)));
         while let Some((f, done)) = stack.pop() {
             if done {
                 post.push(f);
             } else if !std::mem::replace(&mut seen[f], true) {
                 stack.push((f, true));
-                stack.extend(calls(f).into_iter().filter(|g| !seen[*g]).map(|g| (g, false)));
+                if let Some(body) = &self.m.funcs[f].body {
+                    stack.extend(calls(body).into_iter().filter(|g| !seen[*g]).map(|g| (g, false)));
+                }
             }
         }
         post.reverse();
         post
     }
 
-    /// Iterations of a `for` that is plainly short, else `None`.
+    /// Count each call site, even when two sites have the same callee. Global
+    /// initializers run in the prologue of main and need the same check.
+    fn check_expansion(&self, order: &[FnId]) -> R {
+        let size = |body: &[Stmt], costs: &[u64]| {
+            let mut total = 0u64;
+            for s in body {
+                walk(Node::S(s), |n, _| {
+                    total = total.saturating_add(1);
+                    if let Node::E(Expr { kind: ExprKind::Call(g, _), .. }) = n {
+                        total = total.saturating_add(costs[*g]);
+                    }
+                });
+            }
+            total
+        };
+        let mut costs = vec![0; self.m.funcs.len()];
+        for &f in order.iter().rev() {
+            let body = self.m.funcs[f].body.as_deref().ok_or("missing function body")?;
+            costs[f] = size(body, &costs);
+        }
+        if costs[self.m.main].saturating_add(size(&self.m.globals, &costs)) > MAX_EXPANDED {
+            return Err("the shader's function calls expand to too much code".into());
+        }
+        Ok(())
+    }
+
+    /// Omit the counter only if the induction variable and every update are
+    /// exact in the highp arithmetic we emit. A mediump value can stop moving
+    /// even with a nonzero step, or wrap before it reaches the bound.
     fn trip_count(&self, init: &Option<Box<Stmt>>, cond: &Option<Box<Stmt>>, step: &Option<Expr>, body: &Stmt) -> Option<u64> {
         let Some(Stmt::Decl(i, Some(start))) = init.as_deref() else { return None };
         let i = *i;
@@ -361,7 +444,12 @@ impl<'a, 'n> Stage<'a, 'n> {
         if !self.m.vars[i].ty.is_scalar() || kind == Scalar::Bool {
             return None;
         }
-        let value = |e: &Expr| if e.constant { super::fold(&self.m.vars, e).map(|v| v[0]) } else { None };
+        // Only literals are guaranteed to be the values the driver sees.
+        // Constant variables have already been replaced with their values.
+        let value = |e: &Expr| match &e.kind {
+            ExprKind::Lit(bits) => bits.first().copied(),
+            _ => None,
+        };
         let number = |c: u32| match kind {
             Scalar::Float => f32::from_bits(c) as f64,
             Scalar::Int => c as i32 as f64,
@@ -385,6 +473,21 @@ impl<'a, 'n> Stage<'a, 'n> {
             return None;
         }
         let mut x = number(value(start)?);
+        let exact = |v: f64| match kind {
+            Scalar::Float => {
+                // In addition to whole numbers, admit small binary fractions
+                // for highp loops, checking the result of each addition below.
+                let allowed = v.fract() == 0.0
+                    || (self.m.vars[i].precision == Some(Precision::High) && (256.0 * v).fract() == 0.0);
+                allowed && v.abs() <= 16_777_216.0 && (v as f32) as f64 == v
+            }
+            Scalar::Int => (i32::MIN as f64..=i32::MAX as f64).contains(&v),
+            Scalar::Uint => (0.0..=u32::MAX as f64).contains(&v),
+            Scalar::Bool => false,
+        };
+        if !exact(x) || !exact(bound) || !exact(delta.abs()) || delta == 0.0 {
+            return None;
+        }
         for n in 0..=PLAIN_TRIPS {
             let go = match op {
                 BinOp::Lt => x < bound,
@@ -398,12 +501,10 @@ impl<'a, 'n> Stage<'a, 'n> {
             if !go {
                 return Some(n);
             }
-            // Arithmetic as the shader does it, wrapping included.
-            x = match kind {
-                Scalar::Float => (x as f32 + delta as f32) as f64,
-                Scalar::Int => (x as i64 as i32).wrapping_add(delta as i64 as i32) as f64,
-                _ => (x as i64 as u32).wrapping_add(delta as i64 as u32) as f64,
-            };
+            x += delta;
+            if !exact(x) {
+                return None;
+            }
         }
         None
     }
@@ -686,11 +787,38 @@ impl<'a, 'n> Stage<'a, 'n> {
         Ok(())
     }
 
-    fn binary(&mut self, a: &Expr, op: &str, b: &Expr, out: &mut String) -> R {
+    /// A binary operation and those of its kind down its left side, without
+    /// recursion over them.
+    fn binary(&mut self, e: &Expr, out: &mut String) -> R {
+        let kind = chain_kind(e);
+        let mut rights = Vec::new();
+        let mut first = e;
+        loop {
+            let (op, a, b) = match &first.kind {
+                ExprKind::Binary(op, a, b) => (infix(*op), a, b),
+                ExprKind::Logical(and, a, b) => (if *and { "&&" } else { "||" }, a, b),
+                ExprKind::Comma(a, b) => {
+                    if a.ty.contains_array() || b.ty.contains_array() {
+                        return Err("the comma operator is applied to arrays".into());
+                    }
+                    (",", a, b)
+                }
+                _ => break,
+            };
+            rights.push((op, b));
+            first = a;
+            if kind.is_none() || chain_kind(first) != kind {
+                break;
+            }
+        }
         out.push('(');
-        self.expr(a, out)?;
-        out.push_str(&format!(" {op} "));
-        self.expr(b, out)?;
+        self.expr(first, out)?;
+        for (op, b) in rights.into_iter().rev() {
+            out.push_str(if op == "," { "" } else { " " });
+            out.push_str(op);
+            out.push(' ');
+            self.expr(b, out)?;
+        }
         out.push(')');
         Ok(())
     }
@@ -800,30 +928,7 @@ impl<'a, 'n> Stage<'a, 'n> {
                 self.expr(a, out)?;
                 out.push(')');
             }
-            ExprKind::Binary(op, a, b) => {
-                use BinOp::*;
-                let op = match op {
-                    Add => "+",
-                    Sub => "-",
-                    Mul => "*",
-                    Div => "/",
-                    Mod => "%",
-                    Shl => "<<",
-                    Shr => ">>",
-                    And => "&",
-                    Or => "|",
-                    Xor => "^",
-                    Lt => "<",
-                    Le => "<=",
-                    Gt => ">",
-                    Ge => ">=",
-                    Eq => "==",
-                    Ne => "!=",
-                    LogicalXor => "^^",
-                };
-                return self.binary(a, op, b, out);
-            }
-            ExprKind::Logical(and, a, b) => return self.binary(a, if *and { "&&" } else { "||" }, b, out),
+            ExprKind::Binary(..) | ExprKind::Logical(..) | ExprKind::Comma(..) => return self.binary(e, out),
             ExprKind::Ternary(c, a, b) => {
                 if e.ty.contains_array() {
                     return Err("the ternary operator is applied to arrays".into());
@@ -851,7 +956,11 @@ impl<'a, 'n> Stage<'a, 'n> {
                     Some(BinOp::Xor) => "^=",
                     _ => return Err("no such assignment".into()),
                 };
-                return self.binary(a, op, b, out);
+                out.push('(');
+                self.expr(a, out)?;
+                out.push_str(&format!(" {op} "));
+                self.expr(b, out)?;
+                out.push(')');
             }
             ExprKind::IncDec(before, up, t) => {
                 let op = if *up { "++" } else { "--" };
@@ -879,16 +988,6 @@ impl<'a, 'n> Stage<'a, 'n> {
                 out.push(')');
             }
             ExprKind::Builtin(b, args) => return self.builtin(*b, args, out),
-            ExprKind::Comma(a, b) => {
-                if a.ty.contains_array() || b.ty.contains_array() {
-                    return Err("the comma operator is applied to arrays".into());
-                }
-                out.push('(');
-                self.expr(a, out)?;
-                out.push_str(", ");
-                self.expr(b, out)?;
-                out.push(')');
-            }
         }
         Ok(())
     }
@@ -1134,10 +1233,11 @@ impl<'a, 'n> Stage<'a, 'n> {
     }
 
     /// `T name = value` for a local declaration, without the semicolon.
-    fn local(&mut self, v: VarId, init: &Option<Expr>, out: &mut String) -> R {
+    fn local(&mut self, v: VarId, init: &Option<Expr>, high: bool, out: &mut String) -> R {
         let var = &self.m.vars[v];
         let name = self.var_name(v)?;
-        out.push_str(&self.declaration(&var.ty, var.precision, &name)?);
+        let precision = if high { Some(Precision::High) } else { var.precision };
+        out.push_str(&self.declaration(&var.ty, precision, &name)?);
         out.push_str(" = ");
         match init {
             Some(e) => self.expr(e, out)?,
@@ -1205,7 +1305,7 @@ impl<'a, 'n> Stage<'a, 'n> {
                 self.clear(&var.ty, &name, out)?;
             }
             Stmt::Decl(v, init) => {
-                self.local(*v, init, out)?;
+                self.local(*v, init, false, out)?;
                 out.push_str(";\n");
             }
             // Several declarators of one declaration are a block that opens no
@@ -1240,7 +1340,8 @@ impl<'a, 'n> Stage<'a, 'n> {
             }
             Stmt::For(init, cond, step, body) => {
                 let outer = self.trips;
-                let inner = self.nest(outer, self.trip_count(init, cond, step, body));
+                let count = self.trip_count(init, cond, step, body);
+                let inner = self.nest(outer, count);
                 // A declaration of several variables cannot stay in the header.
                 let mut open = 0;
                 if let Some(Stmt::Block(b)) = init.as_deref() {
@@ -1253,7 +1354,7 @@ impl<'a, 'n> Stage<'a, 'n> {
                 }
                 out.push_str("for (");
                 match init.as_deref() {
-                    Some(Stmt::Decl(v, i)) if !self.folded_away(*v) => self.local(*v, i, out)?,
+                    Some(Stmt::Decl(v, i)) if !self.folded_away(*v) => self.local(*v, i, inner.is_some(), out)?,
                     Some(Stmt::Expr(e)) => self.expr(e, out)?,
                     _ => {}
                 }
@@ -1589,10 +1690,14 @@ impl<'a, 'n> Stage<'a, 'n> {
 
         // Functions.
         let order = self.reachable();
+        self.check_expansion(&order)?;
         for &f in &order {
             self.funcs[f] = self.names.fresh("f");
         }
         self.around[m.main] = 1;
+        for s in &m.globals {
+            self.measure(s, 1);
+        }
         for &f in &order {
             let outer = self.around[f];
             for s in m.funcs[f].body.iter().flatten() {

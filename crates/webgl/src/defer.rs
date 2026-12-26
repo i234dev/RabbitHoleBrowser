@@ -364,6 +364,7 @@ impl Context {
             renderbuffer_bytes: 0,
             drawing_to_texture: false,
             remote: false,
+            translate_shaders: false,
             device: Default::default(),
             lost: Default::default(),
             gpu_written: Default::default(),
