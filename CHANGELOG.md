@@ -6,6 +6,107 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.83
+
+Navigation: a link to a file, or to an address that answers 204 or 205, no
+longer takes away the page you are on. A page of another site replaces the
+current one only when it arrives; until then the tab keeps its page and input.
+A tab opened for a link closes when only a download comes of it.
+
+Android: on returning to the app the page in front shows its last picture at
+once, even while it is busy. On a Galaxy S8, returning to a busy test page
+showed an empty page for 9.0 to 9.4 s without this change and the page from
+the first frame with it (three runs each). Keeping the picture costs about
+8 MB while the app is hidden. When another page has taken its place meanwhile,
+the picture of the last one no longer stays on show under the new address.
+The loading line costs less: on a Galaxy S8 with
+a page that takes 15 s to come, the UI process needs 13.2 % of a core instead
+of 18.8 %. A swipe that the system reports only when it ends is no longer
+taken for a tap, and a download no longer redraws the screen while its
+progress shows no change.
+
+WebGL: canvases out of sight are drawn only when they are read or come into
+view, only the changed parts are painted, and large draws use several cores.
+On a Galaxy S8, against 0.2.82, a heavy WebGL page showed 89 picture changes
+in 45 s of dragging instead of 56, with 19 % more processor time, and its
+visible load took 14 s instead of 17 to 19 s (three runs each). On local test
+pages the renderer's processor time in 60 s fell from 47.5 to 14.6 s with the
+canvas out of view; with it in view it rose from 152.7 to 160.8 s, with about
+16 % more pictures. A fast gesture over a scrolling box with a slow frame no
+longer freezes the tab.
+
+Performance: a change to the children of an element restyles only the siblings
+that a rule can match, `document.cookie` is answered without asking the browser
+each time, style sheets are split in native code for `cssRules`, and element
+rectangles, `document.forms` and similar lists do less work. On a Galaxy A50,
+a heavy shop page showed the "not responding" bar in one of five loads, against
+five of five with 0.2.82, and its cookie window came after 17.0 s instead of
+21.3 s (medians; live page, a build made before the release was complete).
+Swipes on that page did not answer sooner. A script that rebuilds a long list
+many times while the page loads no longer stalls in our own paint timing.
+
+Styles after a change to the page: a random comparison of partial restyles with
+full ones found and repaired cases that 0.2.82 also got wrong: `:default`,
+`:valid`, `:invalid` and `:indeterminate` when another control comes or goes,
+`:has()` with a subtree emptied before it was moved, `content: attr()` after the
+attribute changes, and letters taken twice by `::first-letter`.
+
+CSS: custom properties that are not registered can be animated; `text-size-adjust`,
+`color-scheme` and `forced-color-adjust` can be read and animated; widths,
+margins and insets of pseudo-elements are reported in pixels; and values and
+selectors that Chrome rejects are rejected here too. Script changes that needed
+a reload to show are drawn at once. An SVG image with zero width or height
+keeps the ratio of its `viewBox` again (0.2.82 had lost it).
+
+Scroll snap: after a scroll with the wheel, a
+finger or the scrollbar, a snap container settles on its nearest snap position
+and the page gets one `scrollend`. A smooth scroll by a script glides to its
+snap position, and a layout change does not snap while the user scrolls.
+
+Layout: the document scrolls to where
+transforms put its boxes. A box moved back onto the page no longer leaves empty
+room to scroll, and one moved below the end can be reached.
+
+Frames: a frame of the same site that has no background shows the page under
+it, instead of a white box. On a Galaxy S8 a chat button or a still frame costs
+the same as before, a small animated one 8 % more processor time per picture,
+and a large one full of moving translucent boxes takes 1.55 to 1.75 times as
+long per picture. Such a frame is painted twice, except on a screen at scale 1
+when its element has a plain background color of its own. Frames of other sites
+are still opaque.
+
+Fixes: closing or stopping a page silences it at once when its process has no
+other tab; going to a fragment respects `scroll-margin-top` and
+`scroll-padding-top`; a page opened far down shows the icons of its sticky bar;
+and `Sec-Fetch-User` is sent only for frame navigations the user asked for.
+
+Speed: Speedometer 3.1 against 0.2.78, the last release measured before this
+one, is 1.2 % faster on macOS, 1.2 % slower on Linux and
+1.7 % slower on Windows (medians of 20 pairs). Against 0.2.82 this release is level on
+Linux and slightly faster on macOS; Windows was not compared with it. The [record](docs/benchmarks/speedometer-2026-12-26-v0.2.83.md) has the
+conditions, the causes known and what one stalling workload adds on macOS.
+
+### Changes to be aware of
+
+- `pagehide` and `unload` run when the next document is there, not when the
+  navigation starts. A navigation that brings no document leaves the page as it
+  was.
+- While a load that the page started is pending, the address field keeps the
+  address of the page on show.
+- The `load` event can come in a turn of its own after a long task.
+- Several queued scroll steps over a scrolling box give one `scroll` event.
+- `document.forms`, `images`, `links`, `anchors`, `scripts` and `embeds` are
+  each one live object.
+- A script that sets a CSS value that Chrome rejects, such as a margin of `10`
+  without a unit, now leaves the old value.
+- A second keyword of the same kind in the `animation` shorthand is taken as
+  the name of the `@keyframes`, and a string names them too, even `"none"`.
+- A page with an endless loop of large WebGL draws is still stopped, but it
+  uses much more processor time until then. On a phone of 2017 with eight
+  cores it was stopped after 27 s with 120 s of processor time, and after 54 s
+  with 142 s when the phone was hot (0.2.82: 35 to 41 s, and 30 to 36 s of
+  processor time).
+
 ## 0.2.82
 
 Sign-in: a sign-in that goes through a site with a service worker and then

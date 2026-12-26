@@ -1,29 +1,29 @@
 # WPT reftest baseline: per-directory pass/total, then failing tests.
-dir css/CSS2 6034 6232
-dir css/compositing 45 60
-dir css/css-align 47 64
-dir css/css-backgrounds 657 718
-dir css/css-borders 43 123
+dir css/CSS2 6048 6232
+dir css/compositing 46 60
+dir css/css-align 48 64
+dir css/css-backgrounds 677 718
+dir css/css-borders 59 123
 dir css/css-box 42 42
-dir css/css-cascade 43 51
+dir css/css-cascade 44 51
 dir css/css-color 311 311
-dir css/css-conditional 160 172
-dir css/css-contain 375 435
+dir css/css-conditional 162 172
+dir css/css-contain 384 435
 dir css/css-display 196 223
-dir css/css-flexbox 951 1027
+dir css/css-flexbox 959 1027
 dir css/css-fonts 270 387
-dir css/css-grid 1569 1763
+dir css/css-grid 1584 1763
 dir css/css-images 464 482
-dir css/css-masking 299 384
+dir css/css-masking 303 384
 dir css/css-nesting 17 17
-dir css/css-overflow 500 719
-dir css/css-position 197 251
-dir css/css-sizing 513 568
-dir css/css-text 1263 1550
+dir css/css-overflow 576 719
+dir css/css-position 200 251
+dir css/css-sizing 522 568
+dir css/css-text 1264 1550
 dir css/css-text-decor 289 339
-dir css/css-transforms 760 794
+dir css/css-transforms 772 794
 dir css/css-ui 931 962
-dir css/css-values 125 192
+dir css/css-values 142 192
 dir css/css-writing-modes 1063 1162
 dir css/filter-effects 320 370
 dir css/selectors 229 229
@@ -34,7 +34,6 @@ fail css/CSS2/abspos/abspos-containing-block-initial-004d.xht
 fail css/CSS2/abspos/abspos-containing-block-initial-009b.xht
 fail css/CSS2/abspos/static-inside-float-inside-inline.html
 fail css/CSS2/abspos/static-inside-inline-002.html
-fail css/CSS2/backgrounds/background-003.xht
 fail css/CSS2/backgrounds/background-intrinsic-006.xht
 fail css/CSS2/bidi-005.xht
 fail css/CSS2/bidi-006.xht
@@ -90,7 +89,6 @@ fail css/CSS2/css21-errata/s-11-1-1b-004.html
 fail css/CSS2/floats-clear/adjoining-float-nested-forced-clearance-002.html
 fail css/CSS2/floats-clear/clear-on-child-with-margins-2.html
 fail css/CSS2/floats-clear/clear-on-child-with-margins.html
-fail css/CSS2/floats-clear/float-replaced-height-006.xht
 fail css/CSS2/floats-clear/floats-124.xht
 fail css/CSS2/floats-clear/floats-143.xht
 fail css/CSS2/floats-clear/floats-147.xht
@@ -99,7 +97,6 @@ fail css/CSS2/floats-clear/margin-collapse-033.xht
 fail css/CSS2/floats-clear/margin-collapse-034.xht
 fail css/CSS2/floats-clear/margin-collapse-035.xht
 fail css/CSS2/floats-clear/margin-collapse-125.xht
-fail css/CSS2/floats-clear/margin-collapse-134.xht
 fail css/CSS2/floats-clear/margin-collapse-clear-012.xht
 fail css/CSS2/floats-clear/margin-collapse-clear-013.xht
 fail css/CSS2/floats-clear/negative-clearance-after-bottom-margin.html
@@ -162,24 +159,15 @@ fail css/CSS2/margin-padding-clear/padding-applies-to-017.xht
 fail css/CSS2/margin-padding-clear/padding-em-inherit-001.xht
 fail css/CSS2/margin-padding-clear/padding-left-applies-to-010.xht
 fail css/CSS2/normal-flow/block-in-inline-float-in-layer-001.html
-fail css/CSS2/normal-flow/block-replaced-height-006.xht
-fail css/CSS2/normal-flow/inline-block-replaced-height-006.xht
-fail css/CSS2/normal-flow/inline-replaced-height-006.xht
 fail css/CSS2/normal-flow/margin-collapsing-dynamic.html
 fail css/CSS2/normal-flow/margin-collapsing-in-table-caption-001.html
 fail css/CSS2/normal-flow/margin-collapsing-in-table-caption-002.html
 fail css/CSS2/normal-flow/min-height-applies-to-013.xht
 fail css/CSS2/normal-flow/min-height-applies-to-014.xht
-fail css/CSS2/normal-flow/width-applies-to-006.xht
 fail css/CSS2/pagination/float-page-break-inside-avoid-2-print.html
 fail css/CSS2/pagination/float-page-break-inside-avoid-8-print.html
 fail css/CSS2/positioning/absolute-non-replaced-max-height-011.xht
 fail css/CSS2/positioning/absolute-non-replaced-width-027.xht
-fail css/CSS2/positioning/absolute-replaced-height-006.xht
-fail css/CSS2/positioning/absolute-replaced-height-013.xht
-fail css/CSS2/positioning/absolute-replaced-height-020.xht
-fail css/CSS2/positioning/absolute-replaced-height-027.xht
-fail css/CSS2/positioning/absolute-replaced-height-034.xht
 fail css/CSS2/positioning/abspos-inline-007.xht
 fail css/CSS2/positioning/abspos-overflow-010.xht
 fail css/CSS2/positioning/position-relative-035.xht
@@ -191,7 +179,6 @@ fail css/CSS2/selectors/first-line-pseudo-015.xht
 fail css/CSS2/selectors/first-line-pseudo-016.xht
 fail css/CSS2/selectors/lang-selector-005.xht
 fail css/CSS2/selectors/pseudo-007.xht
-fail css/CSS2/selectors/selectors-parsing-001.xht
 fail css/CSS2/stacking-context/opacity-affects-block-in-inline.html
 fail css/CSS2/stacking-context/zindex-affects-block-in-inline.html
 fail css/CSS2/syntax/at-charset-010.xht
@@ -213,7 +200,6 @@ fail css/CSS2/text/bidi-span-002.html
 fail css/CSS2/text/letter-spacing-080.xht
 fail css/CSS2/text/text-transform-bicameral-007.xht
 fail css/CSS2/text/white-space-bidirectionality-001.xht
-fail css/CSS2/text/white-space-collapsing-bidi-001.xht
 fail css/CSS2/text/word-spacing-remove-space-005.xht
 fail css/CSS2/ui/overflow-applies-to-001.xht
 fail css/CSS2/ui/overflow-applies-to-002.xht
@@ -225,7 +211,6 @@ fail css/CSS2/visudet/inline-block-baseline-005.xht
 fail css/CSS2/visudet/inline-block-baseline-006.xht
 fail css/CSS2/zindex/stack-floats-003.xht
 fail css/CSS2/zorder/z-index-020.xht
-fail css/compositing/background-blending/background-blend-mode-gradient-image.html
 fail css/compositing/background-blending/background-blend-mode-plus-lighter.html
 fail css/compositing/mix-blend-mode/mix-blend-mode-blended-with-3D-transform.html
 fail css/compositing/mix-blend-mode/mix-blend-mode-both-parent-and-blended-with-3D-transform.html
@@ -248,7 +233,6 @@ fail css/css-align/abspos/align-self-static-position-007.html
 fail css/css-align/baseline-of-scrollable-1b.html
 fail css/css-align/baseline-rules/inline-table-inline-block-baseline-vert-rl-export.tentative.html
 fail css/css-align/baseline-rules/inline-table-inline-block-baseline-vert-rl-synthesis.tentative.html
-fail css/css-align/baseline-rules/overflow-hidden-block-in-inline-baseline.html
 fail css/css-align/baseline-rules/synthesized-baseline-table-cell-001.html
 fail css/css-align/blocks/align-content-block-break-content-010.html
 fail css/css-align/blocks/align-content-block-break-content-020.html
@@ -257,20 +241,13 @@ fail css/css-align/blocks/align-content-block-break-overflow-020.html
 fail css/css-align/blocks/align-content-table-cell-004.html
 fail css/css-align/blocks/justify-self-widgets.html
 fail css/css-align/self-alignment/block-justify-self.html
-fail css/css-backgrounds/animations/background-color-animation-custom-property.html
-fail css/css-backgrounds/animations/background-color-animation-custom-timing-function-reverse.html
-fail css/css-backgrounds/animations/background-color-animation-pseudo-element.html
 fail css/css-backgrounds/background-attachment-fixed-inside-transform-1.html
-fail css/css-backgrounds/background-attachment-local-hidden.html
 fail css/css-backgrounds/background-attachment-local/attachment-local-clipping-color-6.html
 fail css/css-backgrounds/background-attachment-local/attachment-local-clipping-image-6.html
-fail css/css-backgrounds/background-attachment-local/attachment-local-positioning-3.html
-fail css/css-backgrounds/background-attachment-local/attachment-local-positioning-4.html
 fail css/css-backgrounds/background-clip-border-area-and-blend-mode.html
 fail css/css-backgrounds/background-clip-text-and-blend-mode.html
 fail css/css-backgrounds/background-clip/clip-border-area-background-geometry.html
 fail css/css-backgrounds/background-clip/clip-border-area-border-image.html
-fail css/css-backgrounds/background-clip/clip-border-area-border-shape-background-position.html
 fail css/css-backgrounds/background-clip/clip-border-area-box-decoration-break.html
 fail css/css-backgrounds/background-clip/clip-border-area-complex-color.html
 fail css/css-backgrounds/background-clip/clip-border-area-complex.html
@@ -289,65 +266,36 @@ fail css/css-backgrounds/background-clip/clip-text-multiline-background-image.ht
 fail css/css-backgrounds/background-clip/clip-text-multiline-linebreak.html
 fail css/css-backgrounds/background-clip/clip-text-text-decorations.html
 fail css/css-backgrounds/background-clip/clip-text-text-emphasis.html
-fail css/css-backgrounds/background-color-clip.html
 fail css/css-backgrounds/background-image-centered-with-border-radius.html
 fail css/css-backgrounds/background-origin/origin-padding-box_with_radius.html
-fail css/css-backgrounds/border-image-repeat-round-003.html
-fail css/css-backgrounds/border-image-repeat-round-stretch-001.html
-fail css/css-backgrounds/border-image-repeat-stretch-round-001.html
 fail css/css-backgrounds/border-image-width-007.xht
 fail css/css-backgrounds/border-radius-012.html
 fail css/css-backgrounds/border-radius-clip-002.htm
-fail css/css-backgrounds/box-shadow-029.html
 fail css/css-backgrounds/box-shadow-039.html
 fail css/css-backgrounds/box-shadow-040.html
 fail css/css-backgrounds/box-shadow-041.html
 fail css/css-backgrounds/box-shadow-042.html
 fail css/css-backgrounds/box-shadow-multiple-001.html
 fail css/css-backgrounds/box-shadow-overlapping-001.html
-fail css/css-backgrounds/box-shadow-radius-001.html
-fail css/css-backgrounds/box-shadow/slice-block-fragmentation-001.html
-fail css/css-backgrounds/box-shadow/slice-block-fragmentation-002.html
-fail css/css-backgrounds/box-shadow/slice-block-fragmentation-003.html
 fail css/css-backgrounds/box-shadow/slice-inline-fragmentation-001.html
 fail css/css-backgrounds/box-shadow/slice-inline-fragmentation-002.html
 fail css/css-backgrounds/box-shadow/slice-inline-fragmentation-003.html
-fail css/css-backgrounds/local-attachment-content-box-scroll.html
-fail css/css-backgrounds/local-attachment-flex-column-reverse-scroll.html
-fail css/css-backgrounds/local-attachment-flex-row-reverse-scroll.html
-fail css/css-backgrounds/local-attachment-rtl-scroll.html
 fail css/css-backgrounds/subpixel-repeat-no-repeat-mix.html
 fail css/css-backgrounds/ttwf-reftest-borderRadius.html
 fail css/css-borders/border-image-color-scheme.html
 fail css/css-borders/border-radius-greater-than-width.html
 fail css/css-borders/border-shape-absolute-coords-shape.tentative.html
-fail css/css-borders/border-shape/border-shape-background-origin-border-box.html
 fail css/css-borders/border-shape/border-shape-clips-background.html
-fail css/css-borders/border-shape/border-shape-collapsed-shape-clips-background.html
-fail css/css-borders/border-shape/border-shape-combined-shadow.html
-fail css/css-borders/border-shape/border-shape-geometry-box.html
 fail css/css-borders/border-shape/border-shape-ignore-radius.html
 fail css/css-borders/border-shape/border-shape-inner-outer.html
 fail css/css-borders/border-shape/border-shape-inset-shadow.html
 fail css/css-borders/border-shape/border-shape-outline-auto-forms.html
 fail css/css-borders/border-shape/border-shape-outline-auto-with-border.html
 fail css/css-borders/border-shape/border-shape-outline-auto.html
-fail css/css-borders/border-shape/border-shape-outline-double-path.html
-fail css/css-borders/border-shape/border-shape-outline-double-shape.html
-fail css/css-borders/border-shape/border-shape-outline-double.html
-fail css/css-borders/border-shape/border-shape-outline-offset.html
-fail css/css-borders/border-shape/border-shape-outline-with-border-double-ellipse.html
-fail css/css-borders/border-shape/border-shape-outline-with-border-ellipse.html
-fail css/css-borders/border-shape/border-shape-outline-with-border.html
 fail css/css-borders/border-shape/border-shape-outline.html
 fail css/css-borders/border-shape/border-shape-overflow.html
 fail css/css-borders/border-shape/border-shape-polygon-miter-limit.html
-fail css/css-borders/border-shape/border-shape-shadow-blur.html
-fail css/css-borders/border-shape/border-shape-shadow-circle.html
-fail css/css-borders/border-shape/border-shape-shadow-ellipse.html
 fail css/css-borders/border-shape/border-shape-shadow-inset-blur.html
-fail css/css-borders/border-shape/border-shape-shadow-semitransparent.html
-fail css/css-borders/border-shape/border-shape-shadow-transparent.html
 fail css/css-borders/border-shape/border-shape-shadow.html
 fail css/css-borders/border-shape/border-shape-shape-arc-miter-limit.html
 fail css/css-borders/border-shape/border-shape-stroke-from-border.html
@@ -401,13 +349,10 @@ fail css/css-borders/tentative/border-radius-side-shorthands/border-radius-side-
 fail css/css-cascade/all-prop-001.html
 fail css/css-cascade/all-prop-unset-visited.html
 fail css/css-cascade/important-prop.html
-fail css/css-cascade/revert-layer-010.html
 fail css/css-cascade/revert-layer-011.html
 fail css/css-cascade/scope-part.html
 fail css/css-cascade/scope-shadow-sharing.html
 fail css/css-cascade/scope-visited.html
-fail css/css-conditional/at-media-content-003.html
-fail css/css-conditional/at-supports-content-003.html
 fail css/css-conditional/at-supports-namespace-001.html
 fail css/css-conditional/at-supports-namespace-002.html
 fail css/css-conditional/at-supports-selector-details-content-before.html
@@ -424,7 +369,6 @@ fail css/css-contain/contain-layout-017.html
 fail css/css-contain/contain-layout-018.html
 fail css/css-contain/contain-layout-021.html
 fail css/css-contain/contain-layout-breaks-002.html
-fail css/css-contain/contain-layout-button-001.tentative.html
 fail css/css-contain/contain-layout-cell-001.html
 fail css/css-contain/contain-layout-cell-002.html
 fail css/css-contain/contain-layout-containing-block-absolute-002.html
@@ -445,13 +389,7 @@ fail css/css-contain/contain-paint-clip-005.html
 fail css/css-contain/contain-paint-independent-formatting-context-002.html
 fail css/css-contain/contain-paint-table-002.html
 fail css/css-contain/contain-size-breaks-001.html
-fail css/css-contain/contain-size-button-001.html
 fail css/css-contain/contain-size-flexbox-002.html
-fail css/css-contain/contain-size-grid-002.html
-fail css/css-contain/contain-size-replaced-001.html
-fail css/css-contain/contain-size-replaced-003a.html
-fail css/css-contain/contain-size-replaced-003b.html
-fail css/css-contain/contain-size-replaced-003c.html
 fail css/css-contain/contain-size-select-001.html
 fail css/css-contain/contain-size-select-002.html
 fail css/css-contain/contain-size-select-elem-001.html
@@ -463,7 +401,9 @@ fail css/css-contain/content-visibility/content-visibility-020.html
 fail css/css-contain/content-visibility/content-visibility-021.html
 fail css/css-contain/content-visibility/content-visibility-022.html
 fail css/css-contain/content-visibility/content-visibility-032.html
-fail css/css-contain/content-visibility/content-visibility-058.html
+fail css/css-contain/content-visibility/content-visibility-046.html
+fail css/css-contain/content-visibility/content-visibility-055.html
+fail css/css-contain/content-visibility/content-visibility-057.html
 fail css/css-contain/content-visibility/content-visibility-073.html
 fail css/css-contain/content-visibility/content-visibility-094.html
 fail css/css-contain/content-visibility/content-visibility-095.html
@@ -473,11 +413,7 @@ fail css/css-contain/content-visibility/content-visibility-on-ruby.html
 fail css/css-contain/content-visibility/content-visibility-svg-gradient-unlock.html
 fail css/css-contain/content-visibility/content-visibility-svg-resources.html
 fail css/css-contain/content-visibility/content-visibility-video.html
-fail css/css-contain/quote-scoping-001.html
-fail css/css-contain/quote-scoping-003.html
-fail css/css-contain/quote-scoping-invalidation-001.html
-fail css/css-contain/quote-scoping-invalidation-003.html
-fail css/css-contain/quote-scoping-invalidation-004.html
+fail css/css-contain/content-visibility/content-visibility-with-top-layer-in-auto-subtree-removal.html
 fail css/css-display/display-change-object-iframe.html
 fail css/css-display/display-contents-before-after-002.html
 fail css/css-display/display-contents-before-after-003.html
@@ -507,7 +443,6 @@ fail css/css-display/select-4-option-optgroup-display-none.html
 fail css/css-display/table-display-on-fieldset.html
 fail css/css-flexbox/abspos/flex-abspos-align-self-safe-outer-cb-001.tentative.html
 fail css/css-flexbox/abspos/flex-abspos-align-self-safe-outer-cb-002.tentative.html
-fail css/css-flexbox/align-baseline.html
 fail css/css-flexbox/align-self-016.html
 fail css/css-flexbox/aspect-ratio-intrinsic-size-009.html
 fail css/css-flexbox/balance/balance-005.html
@@ -530,22 +465,16 @@ fail css/css-flexbox/baseline-synthesis-003.html
 fail css/css-flexbox/baseline-synthesis-vert-lr-line-under.html
 fail css/css-flexbox/content-height-with-scrollbars.html
 fail css/css-flexbox/dynamic-orthogonal-flex-item.html
-fail css/css-flexbox/fieldset-baseline-alignment.html
 fail css/css-flexbox/fixed-table-layout-with-percentage-width-in-flex-item.html
 fail css/css-flexbox/flex-aspect-ratio-img-column-008.html
 fail css/css-flexbox/flex-aspect-ratio-img-column-012.html
 fail css/css-flexbox/flex-container-line-if-empty-vertical-writing-mode.html
 fail css/css-flexbox/flex-container-max-content-001.html
 fail css/css-flexbox/flex-container-min-content-001.html
-fail css/css-flexbox/flex-item-content-is-min-width-max-content.html
 fail css/css-flexbox/flex-lines/multi-line-wrap-reverse-column-reverse.html
 fail css/css-flexbox/flexbox-align-self-baseline-horiz-008.xhtml
 fail css/css-flexbox/flexbox-align-self-horiz-002.xhtml
-fail css/css-flexbox/flexbox-align-self-vert-rtl-001.xhtml
-fail css/css-flexbox/flexbox-align-self-vert-rtl-002.xhtml
-fail css/css-flexbox/flexbox-align-self-vert-rtl-003.xhtml
 fail css/css-flexbox/flexbox-align-self-vert-rtl-004.xhtml
-fail css/css-flexbox/flexbox-align-self-vert-rtl-005.xhtml
 fail css/css-flexbox/flexbox-basic-block-horiz-001v.xhtml
 fail css/css-flexbox/flexbox-basic-block-vert-001v.xhtml
 fail css/css-flexbox/flexbox-basic-textarea-vert-001.xhtml
@@ -573,7 +502,6 @@ fail css/css-flexbox/percentage-size-subitems-001.html
 fail css/css-flexbox/select-element-multiple.html
 fail css/css-flexbox/select-element-zero-height-001.html
 fail css/css-flexbox/select-element-zero-height-002.html
-fail css/css-flexbox/svg-root-as-flex-item-003.html
 fail css/css-flexbox/svg-root-as-flex-item-005.html
 fail css/css-flexbox/table-as-item-fixed-min-width-3.html
 fail css/css-flexbox/table-as-item-inflexible-in-column-2.html
@@ -705,15 +633,12 @@ fail css/css-grid/abspos/grid-abspos-staticpos-align-self-safe-outer-cb-001.tent
 fail css/css-grid/abspos/grid-abspos-staticpos-align-self-safe-outer-cb-003.tentative.html
 fail css/css-grid/abspos/grid-abspos-staticpos-align-self-vertWM-002.html
 fail css/css-grid/abspos/grid-abspos-staticpos-align-self-vertWM-004.html
-fail css/css-grid/abspos/orthogonal-positioned-grid-items-014.html
-fail css/css-grid/abspos/orthogonal-positioned-grid-items-015.html
 fail css/css-grid/alignment/grid-align-baseline-005.html
 fail css/css-grid/alignment/grid-baseline-001.html
 fail css/css-grid/alignment/grid-baseline-align-001.html
 fail css/css-grid/alignment/grid-baseline-align-cycles-001.html
 fail css/css-grid/alignment/grid-baseline-justify-001.html
 fail css/css-grid/alignment/grid-content-distribution-029.html
-fail css/css-grid/alignment/grid-item-aspect-ratio-stretch-3.html
 fail css/css-grid/alignment/grid-item-content-baseline-001.html
 fail css/css-grid/alignment/grid-item-content-baseline-002.html
 fail css/css-grid/alignment/grid-item-content-baseline-003.html
@@ -722,25 +647,18 @@ fail css/css-grid/alignment/grid-item-mixed-baseline-001.html
 fail css/css-grid/alignment/grid-item-mixed-baseline-002.html
 fail css/css-grid/alignment/grid-item-mixed-baseline-003.html
 fail css/css-grid/alignment/grid-item-mixed-baseline-004.html
-fail css/css-grid/alignment/grid-item-no-aspect-ratio-stretch-1.html
-fail css/css-grid/alignment/grid-item-no-aspect-ratio-stretch-4.html
-fail css/css-grid/alignment/grid-item-no-aspect-ratio-stretch-5.html
-fail css/css-grid/alignment/grid-item-no-aspect-ratio-stretch-6.html
 fail css/css-grid/alignment/grid-item-self-baseline-001.html
 fail css/css-grid/alignment/grid-justify-baseline-001.html
 fail css/css-grid/alignment/self-baseline/grid-self-baseline-002-b.html
 fail css/css-grid/alignment/self-baseline/grid-self-baseline-horiz-004.html
 fail css/css-grid/alignment/self-baseline/grid-self-baseline-horiz-007.html
 fail css/css-grid/alignment/self-baseline/grid-self-baseline-vertical-lr-007.html
-fail css/css-grid/grid-definition/grid-auto-repeat-dynamic-002.html
 fail css/css-grid/grid-definition/grid-template-rows-fit-content-001.html
 fail css/css-grid/grid-item-percentage-quirk-001.html
 fail css/css-grid/grid-item-percentage-quirk-002.html
 fail css/css-grid/grid-items/aspect-ratio-004.html
-fail css/css-grid/grid-items/grid-intrinsic-maximums.html
 fail css/css-grid/grid-items/grid-item-inline-contribution-003.html
 fail css/css-grid/grid-items/grid-item-inline-contribution-005.html
-fail css/css-grid/grid-items/grid-item-min-size-auto-overflow-001.html
 fail css/css-grid/grid-items/grid-item-percentage-sizes-001.html
 fail css/css-grid/grid-items/grid-item-percentage-sizes-002.html
 fail css/css-grid/grid-items/grid-item-percentage-sizes-003.html
@@ -766,7 +684,6 @@ fail css/css-grid/grid-lanes/alignment/column-justify-items-end-justify-self-sta
 fail css/css-grid/grid-lanes/alignment/column-track-reverse-justify-content-001.html
 fail css/css-grid/grid-lanes/alignment/column-track-reverse-justify-items-001.html
 fail css/css-grid/grid-lanes/alignment/column-track-reverse-justify-items-002.html
-fail css/css-grid/grid-lanes/alignment/grid-lanes-align-content-001.html
 fail css/css-grid/grid-lanes/alignment/grid-lanes-content-distribution-001.html
 fail css/css-grid/grid-lanes/alignment/row-fill-reverse-justify-content-safe-001.html
 fail css/css-grid/grid-lanes/alignment/row-grid-lanes-alignment-positioned-items-003.html
@@ -775,11 +692,8 @@ fail css/css-grid/grid-lanes/alignment/row-justify-items-016.html
 fail css/css-grid/grid-lanes/alignment/row-track-reverse-align-content-001.html
 fail css/css-grid/grid-lanes/alignment/row-track-reverse-align-items-001.html
 fail css/css-grid/grid-lanes/baseline/column-grid-lanes-container-baseline-001a.html
-fail css/css-grid/grid-lanes/baseline/column-grid-lanes-container-baseline-002a.html
 fail css/css-grid/grid-lanes/baseline/column-grid-lanes-container-baseline-002b.html
-fail css/css-grid/grid-lanes/baseline/column-grid-lanes-container-baseline-003a.html
 fail css/css-grid/grid-lanes/baseline/column-grid-lanes-container-baseline-003b.html
-fail css/css-grid/grid-lanes/baseline/column-grid-lanes-container-baseline-003c.html
 fail css/css-grid/grid-lanes/baseline/column-grid-lanes-container-baseline-006a.html
 fail css/css-grid/grid-lanes/baseline/column-grid-lanes-container-baseline-006b.html
 fail css/css-grid/grid-lanes/baseline/column-grid-lanes-item-baseline-synthesized-001.html
@@ -817,7 +731,6 @@ fail css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/column/
 fail css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/column/independent-formatting-context.html
 fail css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/row/grid-lanes-subgrid-002a.html
 fail css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/row/independent-formatting-context.html
-fail css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/track-sizing/column-auto-placed-subgrid-standalone-rows-005.html
 fail css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/track-sizing/grid-lanes-subgrid-flex.html
 fail css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/track-sizing/grid-lanes-subgrid-intrinsic-sizing.html
 fail css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/track-sizing/row-auto-placed-subgrid-standalone-columns-001.html
@@ -910,8 +823,6 @@ fail css/css-images/object-fit-embedded-svg-root-will-change-dynamic-change.html
 fail css/css-images/object-fit-stale-image-while-revalidating.html
 fail css/css-images/object-view-box-embedded-svg-dynamic-change.html
 fail css/css-images/object-view-box-svg-img-no-size.html
-fail css/css-masking/clip-path/animations/clip-path-animation-custom-property.html
-fail css/css-masking/clip-path/animations/clip-path-animation-custom-timing-function-reverse.html
 fail css/css-masking/clip-path/animations/clip-path-animation-font-size-mixed-change.html
 fail css/css-masking/clip-path/animations/clip-path-animation-mixed-calc.html
 fail css/css-masking/clip-path/animations/clip-path-animation-neutral-keyframe-svg-smil.html
@@ -959,12 +870,10 @@ fail css/css-masking/mask-image/backdrop-filter-mask-image-while-loading.html
 fail css/css-masking/mask-image/bad-mask-image-svg.html
 fail css/css-masking/mask-image/mask-clip-1.html
 fail css/css-masking/mask-image/mask-clip-2.html
-fail css/css-masking/mask-image/mask-clip-3.html
 fail css/css-masking/mask-image/mask-clip-4.html
 fail css/css-masking/mask-image/mask-clip-5.html
 fail css/css-masking/mask-image/mask-clip-6.html
 fail css/css-masking/mask-image/mask-clip-7.html
-fail css/css-masking/mask-image/mask-clip-8.html
 fail css/css-masking/mask-image/mask-composite-2d.html
 fail css/css-masking/mask-image/mask-image-1c.html
 fail css/css-masking/mask-image/mask-image-3a.html
@@ -997,7 +906,6 @@ fail css/css-masking/mask-image/mask-repeat-2-svg.html
 fail css/css-masking/mask-image/mask-repeat-3-svg.html
 fail css/css-overflow/before-after-pseudo-element-scrolling.html
 fail css/css-overflow/column-style-change-triggers-relayout.html
-fail css/css-overflow/line-clamp/block-ellipsis-004.html
 fail css/css-overflow/line-clamp/block-ellipsis-005.html
 fail css/css-overflow/line-clamp/block-ellipsis-006.html
 fail css/css-overflow/line-clamp/block-ellipsis-007.html
@@ -1010,7 +918,6 @@ fail css/css-overflow/line-clamp/block-ellipsis-027.html
 fail css/css-overflow/line-clamp/block-ellipsis-028.html
 fail css/css-overflow/line-clamp/block-ellipsis-030.html
 fail css/css-overflow/line-clamp/block-ellipsis-032.html
-fail css/css-overflow/line-clamp/block-ellipsis-033.html
 fail css/css-overflow/line-clamp/block-ellipsis-035.html
 fail css/css-overflow/line-clamp/block-ellipsis-042.html
 fail css/css-overflow/line-clamp/block-ellipsis-bidi-003.html
@@ -1023,9 +930,6 @@ fail css/css-overflow/line-clamp/discard/discard-multicol-004.html
 fail css/css-overflow/line-clamp/line-clamp-037.html
 fail css/css-overflow/line-clamp/line-clamp-041.html
 fail css/css-overflow/line-clamp/line-clamp-auto-015.html
-fail css/css-overflow/line-clamp/line-clamp-auto-027.html
-fail css/css-overflow/line-clamp/line-clamp-auto-028.html
-fail css/css-overflow/line-clamp/line-clamp-auto-030.html
 fail css/css-overflow/line-clamp/line-clamp-auto-032.html
 fail css/css-overflow/line-clamp/line-clamp-auto-035.html
 fail css/css-overflow/line-clamp/line-clamp-auto-039.html
@@ -1040,8 +944,6 @@ fail css/css-overflow/line-clamp/line-clamp-auto-047.html
 fail css/css-overflow/line-clamp/line-clamp-auto-063.html
 fail css/css-overflow/line-clamp/line-clamp-auto-064.html
 fail css/css-overflow/line-clamp/line-clamp-auto-065.html
-fail css/css-overflow/line-clamp/line-clamp-auto-067.html
-fail css/css-overflow/line-clamp/line-clamp-auto-068.html
 fail css/css-overflow/line-clamp/line-clamp-auto-069.html
 fail css/css-overflow/line-clamp/line-clamp-auto-with-ruby-005.tentative.html
 fail css/css-overflow/line-clamp/line-clamp-balance-003.html
@@ -1056,7 +958,6 @@ fail css/css-overflow/line-clamp/line-clamp-form-select-001.tentative.html
 fail css/css-overflow/line-clamp/line-clamp-form-textarea-001.tentative.html
 fail css/css-overflow/line-clamp/line-clamp-form-textarea-003.tentative.html
 fail css/css-overflow/line-clamp/line-clamp-text-overflow-001.html
-fail css/css-overflow/line-clamp/line-clamp-with-abspos-015.html
 fail css/css-overflow/line-clamp/line-clamp-with-abspos-017.html
 fail css/css-overflow/line-clamp/line-clamp-with-abspos-019.html
 fail css/css-overflow/line-clamp/line-clamp-with-abspos-023.html
@@ -1078,9 +979,6 @@ fail css/css-overflow/line-clamp/line-clamp-with-text-overflow-hanging-punctuati
 fail css/css-overflow/line-clamp/line-clamp-with-text-overflow-string-007.html
 fail css/css-overflow/overflow-auto-scrollbar-gutter-intrinsic-003.html
 fail css/css-overflow/overflow-body-propagation-015.html
-fail css/css-overflow/overflow-clip-margin-018.html
-fail css/css-overflow/overflow-clip-margin-019.html
-fail css/css-overflow/overflow-clip-margin-020.html
 fail css/css-overflow/overflow-clip-margin-border-radius-002.html
 fail css/css-overflow/overflow-clip-margin-svg.html
 fail css/css-overflow/overflow-clip-margin-visual-box-and-value-with-border-radius.html
@@ -1092,97 +990,33 @@ fail css/css-overflow/overflow-video.html
 fail css/css-overflow/paint-containment-svg.html
 fail css/css-overflow/rounded-overflow-clip-visible.html
 fail css/css-overflow/rounded-overflow-visible-clip.html
-fail css/css-overflow/scroll-markers/column-scroll-marker-001.html
 fail css/css-overflow/scroll-markers/column-scroll-marker-002.html
 fail css/css-overflow/scroll-markers/column-scroll-marker-004.html
 fail css/css-overflow/scroll-markers/column-scroll-marker-006.html
 fail css/css-overflow/scroll-markers/column-scroll-marker-007.html
-fail css/css-overflow/scroll-markers/column-scroll-marker-008.html
-fail css/css-overflow/scroll-markers/column-scroll-marker-011.html
-fail css/css-overflow/scroll-markers/column-scroll-marker-012.html
-fail css/css-overflow/scroll-markers/column-scroll-marker-013.html
-fail css/css-overflow/scroll-markers/column-scroll-marker-014.html
 fail css/css-overflow/scroll-markers/column-scroll-marker-activation-target-current.html
-fail css/css-overflow/scroll-markers/column-scroll-marker-counters.html
-fail css/css-overflow/scroll-markers/column-scroll-marker-dynamic-style-update.html
-fail css/css-overflow/scroll-markers/column-scroll-marker-reattach-target-current.html
 fail css/css-overflow/scroll-markers/root-scroll-button.html
 fail css/css-overflow/scroll-markers/root-scroll-marker.html
-fail css/css-overflow/scroll-markers/scroll-button-reattachment-position.html
-fail css/css-overflow/scroll-markers/scroll-buttons-001.html
-fail css/css-overflow/scroll-markers/scroll-buttons-002.html
-fail css/css-overflow/scroll-markers/scroll-buttons-003.html
-fail css/css-overflow/scroll-markers/scroll-buttons-004.html
-fail css/css-overflow/scroll-markers/scroll-buttons-appearance.html
 fail css/css-overflow/scroll-markers/scroll-buttons-contents-appearance.html
 fail css/css-overflow/scroll-markers/scroll-buttons-counter-appearance.html
-fail css/css-overflow/scroll-markers/scroll-buttons-disabled-rtl.html
 fail css/css-overflow/scroll-markers/scroll-buttons-disabled-snapping.html
-fail css/css-overflow/scroll-markers/scroll-buttons-disabled-vertical-ltr.html
-fail css/css-overflow/scroll-markers/scroll-buttons-disabled.html
 fail css/css-overflow/scroll-markers/scroll-buttons-enabled-rtl.html
-fail css/css-overflow/scroll-markers/scroll-buttons-enabled-vertical-ltr.html
-fail css/css-overflow/scroll-markers/scroll-buttons-enabled.html
 fail css/css-overflow/scroll-markers/scroll-buttons-layout-parent.html
 fail css/css-overflow/scroll-markers/scroll-marker-001.html
-fail css/css-overflow/scroll-markers/scroll-marker-002.html
 fail css/css-overflow/scroll-markers/scroll-marker-003.html
-fail css/css-overflow/scroll-markers/scroll-marker-004.html
 fail css/css-overflow/scroll-markers/scroll-marker-005.html
-fail css/css-overflow/scroll-markers/scroll-marker-006.html
 fail css/css-overflow/scroll-markers/scroll-marker-007.html
 fail css/css-overflow/scroll-markers/scroll-marker-008.html
 fail css/css-overflow/scroll-markers/scroll-marker-009.html
 fail css/css-overflow/scroll-markers/scroll-marker-010.html
-fail css/css-overflow/scroll-markers/scroll-marker-011.html
 fail css/css-overflow/scroll-markers/scroll-marker-012.html
-fail css/css-overflow/scroll-markers/scroll-marker-counters.html
-fail css/css-overflow/scroll-markers/scroll-marker-dynamic.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-001.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-002.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-005.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-007.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-008.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-009.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-011.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-013.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-015.html
 fail css/css-overflow/scroll-markers/scroll-marker-group-016.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-017.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-018.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-019.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-020.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-add-dynamic-001.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-add-dynamic-002.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-add-dynamic-003.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-add-dynamic-004.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-body-overflow-propagation-001.html
 fail css/css-overflow/scroll-markers/scroll-marker-group-body-overflow-propagation-002.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-body-overflow-propagation-003.html
 fail css/css-overflow/scroll-markers/scroll-marker-group-body-overflow-propagation-004.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-body-overflow-propagation-005.html
 fail css/css-overflow/scroll-markers/scroll-marker-group-body-overflow-propagation-006.html
 fail css/css-overflow/scroll-markers/scroll-marker-group-keeps-active-in-view.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-layout-parent.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-position-change-001.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-position-change-002.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-position-change-003.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-scroll-container-change-001.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-scroll-container-change-003.html
-fail css/css-overflow/scroll-markers/scroll-marker-group-scroll-container-change-004.html
 fail css/css-overflow/scroll-markers/scroll-marker-group-snap-aligns-to-active.tentative.html
 fail css/css-overflow/scroll-markers/scroll-marker-selection-in-2d.html
-fail css/css-overflow/scroll-markers/scroll-target-group-001.html
-fail css/css-overflow/scroll-markers/scroll-target-group-002.html
-fail css/css-overflow/scroll-markers/scroll-target-group-003.html
-fail css/css-overflow/scroll-markers/scroll-target-group-004.html
-fail css/css-overflow/scroll-markers/scroll-target-group-005.html
-fail css/css-overflow/scroll-markers/scroll-target-group-006.html
-fail css/css-overflow/scroll-markers/scroll-target-group-007.html
-fail css/css-overflow/scroll-markers/scroll-target-group-009.html
-fail css/css-overflow/scroll-markers/scroll-target-group-010.html
-fail css/css-overflow/scroll-markers/scroll-target-group-011.html
-fail css/css-overflow/scroll-markers/scroll-target-group-012.html
 fail css/css-overflow/scroll-markers/scroll-target-group-inline-targets.html
 fail css/css-overflow/scroll-markers/targeted-column-scroll-marker-selection-002.html
 fail css/css-overflow/scroll-markers/targeted-column-scroll-marker-selection-003.html
@@ -1195,7 +1029,6 @@ fail css/css-overflow/scrollbar-gutter-fullscreen-002.html
 fail css/css-overflow/scrollbar-gutter-fullscreen-003.html
 fail css/css-overflow/scrollbar-gutter-fullscreen-004.html
 fail css/css-overflow/scrollbar-gutter-root-both-edges.html
-fail css/css-overflow/scrollbar-gutter-scroll-into-view.html
 fail css/css-overflow/text-overflow-013.html
 fail css/css-overflow/text-overflow-025.html
 fail css/css-overflow/text-overflow-028.html
@@ -1233,8 +1066,6 @@ fail css/css-position/overlay/overlay-transition-in-rendering.html
 fail css/css-position/overlay/overlay-transition-out-rendering.html
 fail css/css-position/position-absolute-center-001.html
 fail css/css-position/position-absolute-center-002.html
-fail css/css-position/position-absolute-center-006.html
-fail css/css-position/position-absolute-center-007.html
 fail css/css-position/position-absolute-fit-content.html
 fail css/css-position/position-absolute-in-inline-007a.html
 fail css/css-position/position-absolute-in-inline-007b.html
@@ -1267,21 +1098,15 @@ fail css/css-position/sticky/position-sticky-escape-scroller-004.html
 fail css/css-position/sticky/position-sticky-inline.html
 fail css/css-position/sticky/position-sticky-nested-inline.html
 fail css/css-position/sticky/position-sticky-table-pixel-rounding.html
-fail css/css-position/sticky/position-sticky-writing-modes.html
 fail css/css-sizing/aspect-ratio/block-aspect-ratio-017.html
-fail css/css-sizing/aspect-ratio/block-aspect-ratio-021.html
 fail css/css-sizing/aspect-ratio/block-aspect-ratio-with-margin-collapsing-001.html
 fail css/css-sizing/aspect-ratio/flex-aspect-ratio-038.html
 fail css/css-sizing/aspect-ratio/flex-aspect-ratio-042.html
-fail css/css-sizing/aspect-ratio/grid-aspect-ratio-011.html
-fail css/css-sizing/aspect-ratio/grid-aspect-ratio-012.html
 fail css/css-sizing/aspect-ratio/grid-aspect-ratio-017.html
 fail css/css-sizing/aspect-ratio/grid-aspect-ratio-025.html
 fail css/css-sizing/aspect-ratio/grid-aspect-ratio-041.html
 fail css/css-sizing/aspect-ratio/intrinsic-size-010.html
-fail css/css-sizing/aspect-ratio/replaced-element-002.html
 fail css/css-sizing/aspect-ratio/replaced-element-003.html
-fail css/css-sizing/aspect-ratio/replaced-element-016.html
 fail css/css-sizing/aspect-ratio/select-element-001.html
 fail css/css-sizing/aspect-ratio/table-element-001.html
 fail css/css-sizing/clone-intrinsic-size.html
@@ -1316,12 +1141,8 @@ fail css/css-sizing/responsive-iframe/responsive-iframe-request-resize.html
 fail css/css-sizing/responsive-iframe/responsive-iframe.html
 fail css/css-sizing/slice-intrinsic-size.html
 fail css/css-sizing/slice-nowrap-intrinsic-size.html
-fail css/css-sizing/stretch/bfc-next-to-float-2.html
-fail css/css-sizing/stretch/replaced-next-to-float-2.html
 fail css/css-sizing/svg-intrinsic-size-006.html
 fail css/css-sizing/svg-intrinsic-size-007.tentative.html
-fail css/css-sizing/svg-no-ar-max-height-min-content.html
-fail css/css-sizing/svg-no-ar-min-height-min-content.html
 fail css/css-sizing/table-child-percentage-height-with-border-box.html
 fail css/css-text-decor/invalidation/selection-pseudo-with-decoration-invalidation-001.html
 fail css/css-text-decor/invalidation/selection-pseudo-with-decoration-invalidation-002.html
@@ -1533,7 +1354,6 @@ fail css/css-text/text-transform/text-transform-upperlower-016.html
 fail css/css-text/text-transform/text-transform-upperlower-041.html
 fail css/css-text/text-transform/text-transform-upperlower-043.html
 fail css/css-text/white-space/control-chars-008.html
-fail css/css-text/white-space/control-chars-00B.html
 fail css/css-text/white-space/control-chars-00C.html
 fail css/css-text/white-space/control-chars-00D.html
 fail css/css-text/white-space/control-chars-01D.html
@@ -1662,15 +1482,11 @@ fail css/css-text/writing-system/writing-system-line-break-002.html
 fail css/css-text/writing-system/writing-system-segment-break-001.html
 fail css/css-transforms/animation/rotate-explicit-and-implicit-keyframes.html
 fail css/css-transforms/animation/scale-explicit-and-implicit-keyframes.html
-fail css/css-transforms/animation/transform-percent-with-width-and-height-separate.html
 fail css/css-transforms/animation/translate-animation-on-svg.html
-fail css/css-transforms/animation/translate-percent-with-width-and-height-separate.html
 fail css/css-transforms/backface-visibility-hidden-003.html
 fail css/css-transforms/css-transform-inherit-rotate.html
-fail css/css-transforms/individual-transform/animation/individual-transform-ordering.html
 fail css/css-transforms/perspective-svg-child-001.html
 fail css/css-transforms/perspective-svg-child-002.html
-fail css/css-transforms/scale-animation-with-var-001.html
 fail css/css-transforms/transform-3d-rotateY-stair-below-001.xht
 fail css/css-transforms/transform-box/fill-box-mutation-002.html
 fail css/css-transforms/transform-box/stroke-box-mutation-003.html
@@ -1682,14 +1498,6 @@ fail css/css-transforms/transform-fixed-bg-005.html
 fail css/css-transforms/transform-fixed-bg-006.html
 fail css/css-transforms/transform-fixed-bg-007.html
 fail css/css-transforms/transform-fixed-bg-008.tentative.html
-fail css/css-transforms/transform-origin/svg-origin-relative-length-invalid-001.html
-fail css/css-transforms/transform-origin/svg-origin-relative-length-invalid-002.html
-fail css/css-transforms/transform-origin/svg-origin-relative-length-invalid-006.html
-fail css/css-transforms/transform-origin/svg-origin-relative-length-invalid-007.html
-fail css/css-transforms/transform-origin/svg-origin-relative-length-invalid-008.html
-fail css/css-transforms/transform-origin/svg-origin-relative-length-invalid-010.html
-fail css/css-transforms/transform-origin/svg-origin-relative-length-invalid-011.html
-fail css/css-transforms/transform-origin/svg-origin-relative-length-invalid-012.html
 fail css/css-transforms/transform-table-007.html
 fail css/css-transforms/transform-table-008.html
 fail css/css-transforms/transforms-skewX.html
@@ -1734,25 +1542,8 @@ fail css/css-values/calc-max-width-block-intrinsic-1.html
 fail css/css-values/calc-min-height-block-1.html
 fail css/css-values/calc-offsets-relative-bottom-1.html
 fail css/css-values/calc-offsets-relative-top-1.html
-fail css/css-values/calc-size/calc-size-aspect-ratio-001.html
-fail css/css-values/calc-size/calc-size-aspect-ratio-002.html
-fail css/css-values/calc-size/calc-size-aspect-ratio-003.html
-fail css/css-values/calc-size/calc-size-aspect-ratio-004.html
 fail css/css-values/calc-size/calc-size-aspect-ratio-005.html
-fail css/css-values/calc-size/calc-size-flex-001.html
-fail css/css-values/calc-size/calc-size-flex-002.html
-fail css/css-values/calc-size/calc-size-flex-003.html
-fail css/css-values/calc-size/calc-size-flex-004.html
-fail css/css-values/calc-size/calc-size-flex-005.html
-fail css/css-values/calc-size/calc-size-flex-006.html
 fail css/css-values/calc-size/calc-size-flex-008.html
-fail css/css-values/calc-size/calc-size-flex-009.html
-fail css/css-values/calc-size/calc-size-min-max-sizes-001.html
-fail css/css-values/calc-size/calc-size-min-max-sizes-002.html
-fail css/css-values/calc-size/calc-size-min-max-sizes-003.html
-fail css/css-values/calc-size/calc-size-min-max-sizes-004.html
-fail css/css-values/calc-size/calc-size-min-max-sizes-005.html
-fail css/css-values/calc-size/calc-size-min-max-sizes-006.html
 fail css/css-values/calc-width-block-intrinsic-1.html
 fail css/css-values/cap-unit-001.html
 fail css/css-values/ch-unit-002.html

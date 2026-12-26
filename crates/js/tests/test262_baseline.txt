@@ -1,8 +1,9 @@
 # RabbitHole test262 baseline (serialized from measured runner results)
-# Source: d3292a8e (JavaScript code of branch conformance-100); date: 2026-11-29; TZ: Europe/Madrid; JIT: on (default); GC: normal; workers: 8.
-# The four failures are explained in crates/js/tests/test262_support/mod.rs (time zone, Annex B text).
+# Source: aad94685 (JavaScript code of 0.2.83); date: 2026-12-26; Rust: 1.101.0; TZ: Europe/Madrid; JIT: off and on (same outcomes); GC: normal; workers: 8.
+# Four failures are explained in crates/js/tests/test262_support/mod.rs (time zone, Annex B text). The fifth: Unicode 18 in the Rust library
+# gives U+0277 an upper case that this corpus does not know yet; built with Rust 1.99.1 the test passes.
 commit 2e58f87d8350ad51224617a041c6e041d52f8444
-total 46060 4 7614 99.99
+total 46405 5 7268 99.99
 dir annexB/built-ins 241 0 0
 dir annexB/language 844 1 0
 dir built-ins/AbstractModuleSource 0 0 8
@@ -28,7 +29,7 @@ dir built-ins/Function 509 0 0
 dir built-ins/GeneratorFunction 23 0 0
 dir built-ins/GeneratorPrototype 61 0 0
 dir built-ins/Infinity 6 0 0
-dir built-ins/Iterator 666 0 18
+dir built-ins/Iterator 684 0 0
 dir built-ins/JSON 166 0 0
 dir built-ins/Map 204 0 0
 dir built-ins/MapIteratorPrototype 11 0 0
@@ -80,7 +81,7 @@ dir intl402/DurationFormat 104 0 6
 dir intl402/FallbackSymbol 2 0 0
 dir intl402/Intl 65 0 1
 dir intl402/ListFormat 81 0 0
-dir intl402/Locale 113 0 77
+dir intl402/Locale 190 0 0
 dir intl402/Number 7 0 0
 dir intl402/NumberFormat 251 0 0
 dir intl402/PluralRules 53 0 0
@@ -98,13 +99,13 @@ dir language/destructuring 19 0 0
 dir language/directive-prologue 62 0 0
 dir language/eval-code 347 0 0
 dir language/export 3 0 0
-dir language/expressions 10741 0 415
+dir language/expressions 10890 0 266
 dir language/function-code 217 0 0
 dir language/future-reserved-words 55 0 0
 dir language/global-code 42 0 0
 dir language/identifier-resolution 14 0 0
 dir language/identifiers 268 0 0
-dir language/import 16 0 113
+dir language/import 118 0 11
 dir language/keywords 25 0 0
 dir language/line-terminators 41 0 0
 dir language/literals 536 0 0
@@ -124,10 +125,11 @@ dir staging/built-ins 8 0 0
 dir staging/decorators 0 0 7
 dir staging/explicit-resource-management 53 0 0
 dir staging/set-methods 3 0 0
-dir staging/sm 1404 0 2
+dir staging/sm 1403 1 2
 dir staging/source-phase-imports 0 0 2
 dir staging/top-level-await 1 0 0
 fail annexB/language/function-code/block-decl-func-skip-arguments.js
 fail built-ins/Date/prototype/toISOString/15.9.5.43-0-10.js
 fail built-ins/Date/prototype/toISOString/15.9.5.43-0-8.js
 fail built-ins/Date/prototype/toISOString/15.9.5.43-0-9.js
+fail staging/sm/String/string-upper-lower-mapping.js
