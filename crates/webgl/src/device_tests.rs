@@ -1179,6 +1179,29 @@ fn driver_levels_respect_all_faces_volume_depth_and_immutable_storage() {
 }
 
 #[test]
+fn sampler_state_changes_without_a_program_or_unit_change() {
+    let mut c = Context::new_remote(4, 4, true, Box::new(Fake::default())).unwrap();
+    let state = |c: &Context| texture::Sampling::uniform(c.device_sampling(0, 0).as_ref());
+    let t = c.create_texture();
+    c.bind_texture(TEXTURE_2D, t).unwrap();
+    c.tex_storage(TEXTURE_2D, 4, RGBA8, 8, 8, 1).unwrap();
+    c.tex_parameter_i(TEXTURE_2D, TEXTURE_BASE_LEVEL, 1).unwrap();
+    c.tex_parameter_i(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST as i32).unwrap();
+    assert_eq!(state(&c), [2.0, -1000.0, 1000.0, 0.0]);
+    let s = c.create_sampler();
+    c.sampler_parameter(s, TEXTURE_MIN_FILTER, 0.0, LINEAR_MIPMAP_NEAREST as i32).unwrap();
+    c.sampler_parameter(s, TEXTURE_MIN_LOD, 0.75, 0).unwrap();
+    c.sampler_parameter(s, TEXTURE_MAX_LOD, 1.5, 0).unwrap();
+    c.bind_sampler(0, s).unwrap();
+    assert_eq!(state(&c), [2.0, 0.75, 1.5, 1.0]);
+    c.sampler_parameter(s, TEXTURE_MIN_FILTER, 0.0, NEAREST_MIPMAP_LINEAR as i32).unwrap();
+    c.tex_parameter_i(TEXTURE_2D, TEXTURE_MAX_LEVEL, 2).unwrap();
+    assert_eq!(state(&c), [1.0, 0.75, 1.5, 2.0]);
+    c.bind_texture(TEXTURE_2D, 0).unwrap();
+    assert_eq!(state(&c), [-1.0, 0.0, 0.0, 0.0]);
+}
+
+#[test]
 fn a_minimum_lod_above_the_maximum_still_samples() {
     let mut c = Context::new_webgl2(4, 4).unwrap();
     let p = c.create_program();

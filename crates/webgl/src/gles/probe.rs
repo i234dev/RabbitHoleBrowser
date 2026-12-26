@@ -1,7 +1,10 @@
 //! What the driver is and can do, as plain data, and whether that is enough to
 //! serve the limits the pages are told.
 
-/// What we advertise: a device below any of these cannot be used.
+// One private vector per active sampler in addition to the page's limit.
+const SAMPLER_VECTORS: i32 = crate::MAX_TEXTURE_UNITS as i32;
+
+/// Limits the device must meet to support what we advertise.
 const NEEDED: [(&str, u32, i32); 18] = [
     ("MAX_TEXTURE_SIZE", 0x0D33, 4096),
     ("MAX_CUBE_MAP_TEXTURE_SIZE", 0x851C, 4096),
@@ -12,8 +15,8 @@ const NEEDED: [(&str, u32, i32); 18] = [
     ("MAX_VERTEX_TEXTURE_IMAGE_UNITS", 0x8B4C, 16),
     ("MAX_COMBINED_TEXTURE_IMAGE_UNITS", 0x8B4D, 32),
     ("MAX_VERTEX_ATTRIBS", 0x8869, 16),
-    ("MAX_VERTEX_UNIFORM_VECTORS", 0x8DFB, 256),
-    ("MAX_FRAGMENT_UNIFORM_VECTORS", 0x8DFD, 224),
+    ("MAX_VERTEX_UNIFORM_VECTORS", 0x8DFB, 256 + SAMPLER_VECTORS),
+    ("MAX_FRAGMENT_UNIFORM_VECTORS", 0x8DFD, 224 + SAMPLER_VECTORS),
     ("MAX_VARYING_VECTORS", 0x8DFC, 15),
     ("MAX_DRAW_BUFFERS", 0x8824, 4),
     ("MAX_COLOR_ATTACHMENTS", 0x8CDF, 4),

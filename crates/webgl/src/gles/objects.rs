@@ -103,8 +103,8 @@ pub(crate) fn uniform_cells<'a>(slot: &UniformSlot, memory: &'a Memory) -> Optio
 }
 
 /// Sampling parameters as words, to tell whether a sampler object needs setting.
-pub(crate) fn params_key(p: &Params) -> [u32; 10] {
-    [p.min, p.mag, p.wrap_s, p.wrap_t, p.wrap_r, p.min_lod.to_bits(), p.max_lod.to_bits(), p.compare_mode, p.compare_func, p.anisotropy.to_bits()]
+pub(crate) fn params_key(p: &Params) -> [u32; 8] {
+    [p.min, p.mag, p.wrap_s, p.wrap_t, p.wrap_r, p.compare_mode, p.compare_func, p.anisotropy.to_bits()]
 }
 
 pub(crate) struct Tex {
@@ -174,7 +174,7 @@ pub(crate) struct Objects {
     // change the executable's Arc but keep the same program and locations.
     programs: HashMap<u32, Program>,
     dummies: HashMap<(usize, Class), glow::Texture>,
-    samplers: Vec<Option<(glow::Sampler, [u32; 10])>>,
+    samplers: Vec<Option<(glow::Sampler, [u32; 8])>>,
     /// Largest anisotropy the device filters with; 1 without the extension.
     pub anisotropy: f32,
 }
@@ -507,8 +507,8 @@ impl Objects {
             ] {
                 g.sampler_parameter_i32(sampler, name, value as i32);
             }
-            g.sampler_parameter_f32(sampler, gl::TEXTURE_MIN_LOD, p.min_lod);
-            g.sampler_parameter_f32(sampler, gl::TEXTURE_MAX_LOD, p.max_lod);
+            // The shader clamps before choosing a level. Leave GL's wide
+            // default LOD range intact so it cannot clamp a second time.
             if self.anisotropy > 1.0 {
                 g.sampler_parameter_f32(sampler, TEXTURE_MAX_ANISOTROPY, p.anisotropy.clamp(1.0, self.anisotropy));
             }

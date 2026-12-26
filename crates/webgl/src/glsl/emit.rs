@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::ast::*;
-use super::builtins::Builtin;
+use super::builtins::{Builtin, Tex};
 use super::front::Module;
 use super::types::{Base, SamplerDim, Scalar, StructDef, Type};
 use super::Compiled;
@@ -351,6 +351,15 @@ fn writes(m: &Module, body: &Stmt, v: VarId) -> bool {
 
 impl<'a, 'n> Stage<'a, 'n> {
     fn new(e: &'a Executable, c: &'a Compiled, m: &'a Module, names: &'n mut Names, limit: u32) -> R<Self> {
+        // Each active sampler element needs a hardware sampler and one
+        // private vector. The device probe reserves this space per stage.
+        let samplers = e.uniforms.iter()
+            .filter(|s| s.ty.is_sampler() && if c.vertex { s.vs.is_some() } else { s.fs.is_some() })
+            .map(|s| u64::from(s.size))
+            .sum::<u64>();
+        if samplers > u64::from(crate::MAX_TEXTURE_UNITS) {
+            return Err("too many texture samplers in a shader stage".into());
+        }
         let mut st = Stage {
             e,
             c,
@@ -1084,22 +1093,7 @@ impl<'a, 'n> Stage<'a, 'n> {
     fn builtin(&mut self, b: Builtin, args: &[Expr], out: &mut String) -> R {
         use Builtin as B;
         let name = match b {
-            B::Texture(t) => {
-                let mut name = String::from("texture");
-                if t.proj {
-                    name.push_str("Proj");
-                }
-                if t.lod {
-                    name.push_str("Lod");
-                }
-                if t.grad {
-                    name.push_str("Grad");
-                }
-                if t.offset {
-                    name.push_str("Offset");
-                }
-                return self.texture(&name, args, t.offset.then(|| 2 + t.lod as usize + 2 * t.grad as usize), out);
-            }
+            B::Texture(t) => return self.texture(t, args, out),
             B::TextureSize | B::TexelFetch | B::TexelFetchOffset => return self.fetch(b, args, out),
             B::Radians => "radians",
             B::Degrees => "degrees",
@@ -1191,30 +1185,140 @@ impl<'a, 'n> Stage<'a, 'n> {
         Ok(())
     }
 
-    /// A filtered lookup. `offset` is the position of the constant offset.
-    fn texture(&mut self, name: &str, args: &[Expr], offset: Option<usize>, out: &mut String) -> R {
-        // A sampler array indexed by a loop variable (ESSL 1.00 only): the
-        // lookup moves into a function that picks the element.
-        if let ExprKind::Index(array, i) = &args[0].kind {
+    /// Relative level, as in Context::sample. The driver receives a level
+    /// after bias, clamps and rounding. Positive values that select level
+    /// zero must still use the minification filter, hence 0.25 for a nearest
+    /// level and 1.0 when the base is the only level that can be used.
+    fn lod_helper(&mut self) -> String {
+        if let Some(h) = self.helper_names.get("mipmap level") {
+            return h.clone();
+        }
+        let name = self.names.fresh("h");
+        self.helpers.push_str(&format!(r#"highp float {name}(highp float lod, highp vec4 state) {{
+    highp float l = min(max(lod, state.y), state.z);
+    if (l <= 0.0) {{ return 0.0; }}
+    if (state.w == 0.0 || state.x == 0.0) {{ return 1.0; }}
+    if (state.w == 1.0) {{ l = max(0.25, ceil(l + 0.5) - 1.0); }}
+    return min(l, state.x);
+}}
+"#));
+        self.helper_names.insert("mipmap level".into(), name.clone());
+        name
+    }
+
+    /// Keep a separate derivative site for each implicit lookup. The sampler
+    /// is opaque but its other arguments are values and evaluated once.
+    fn texture(&mut self, t: Tex, args: &[Expr], out: &mut String) -> R {
+        let [sampler, coord, ..] = args else { return Err("missing texture arguments".into()) };
+        let offset = t.offset.then_some(2 + t.lod as usize + 2 * t.grad as usize);
+        let mut literal = String::new();
+        if let Some(index) = offset {
+            let a = args.get(index).ok_or("missing texture offset")?;
+            let v = super::fold(&self.m.vars, a).ok_or("a texture offset is not constant")?;
+            self.value(&a.ty, &v, &mut literal)?;
+        }
+        let implicit = !self.c.vertex && !t.lod && !t.grad;
+        let key = format!("sample {t:?} {:?} {} {} {literal}", self.sampler_precision(sampler), sampler.ty, coord.ty);
+        let helper = match self.helper_names.get(&key) {
+            Some(h) if !implicit => h.clone(),
+            _ => {
+                let name = self.lookup_helper(t, sampler, coord, &literal)?;
+                if !implicit {
+                    self.helper_names.insert(key, name.clone());
+                }
+                name
+            }
+        };
+        // A sampler array indexed by a loop variable (ESSL 1.00 only).
+        if let ExprKind::Index(array, i) = &sampler.kind {
             if !i.constant {
-                return self.picked(name, array, i, &args[1..], out);
+                return self.picked(&helper, array, i, &args[1..], out);
             }
         }
-        out.push_str(name);
+        out.push_str(&helper);
         out.push('(');
-        for (k, a) in args.iter().enumerate() {
-            if k > 0 {
+        self.sampler_argument(sampler, out)?;
+        for (k, a) in args.iter().enumerate().skip(1) {
+            if Some(k) != offset {
                 out.push_str(", ");
-            }
-            if offset == Some(k) {
-                let v = super::fold(&self.m.vars, a).ok_or("a texture offset is not constant")?;
-                self.value(&a.ty, &v, out)?;
-            } else {
                 self.expr(a, out)?;
             }
         }
         out.push(')');
         Ok(())
+    }
+
+    fn lookup_helper(&mut self, t: Tex, sampler: &Expr, coord: &Expr, offset: &str) -> R<String> {
+        let Base::Sampler { dim, result, shadow } = sampler.ty.base else { return Err("not a sampler".into()) };
+        let precision = prefix(self.sampler_precision(sampler));
+        let ty = sampler.ty.name();
+        let ret = if shadow { Type::float() } else { Type::vector(result, 4) }.name();
+        let name = self.names.fresh("h");
+        let select = self.lod_helper();
+        let mut params = format!("{precision}{ty} s, highp vec4 state, highp {} p", coord.ty);
+        if t.lod {
+            params.push_str(", highp float requested");
+        }
+        if t.grad {
+            let n = if matches!(dim, SamplerDim::Cube | SamplerDim::D3) { 3 } else { 2 };
+            params.push_str(&format!(", highp vec{n} dx, highp vec{n} dy"));
+        }
+        if t.bias {
+            params.push_str(", highp float bias");
+        }
+
+        let black = if shadow { "0.0".to_string() } else { format!("{ret}(0, 0, 0, 1)") };
+        let mut body = format!("if (state.x < 0.0) {{ return {black}; }}\n");
+        let coord = if t.proj {
+            let (n, components) = if shadow || dim == SamplerDim::D3 { (3, "xyz") } else { (2, "xy") };
+            let divisor = if coord.ty.rows() == 3 { "z" } else { "w" };
+            body.push_str(&format!("highp vec{n} q = p.{components} / p.{divisor};\n"));
+            "q"
+        } else {
+            "p"
+        };
+
+        // Array layers, shadow references and the third direction component
+        // of a cube do not enter the software rasteriser's footprint.
+        let level = if t.lod {
+            "requested"
+        } else if !t.grad && self.c.vertex {
+            "0.0"
+        } else {
+            let (n, fields) = if dim == SamplerDim::D3 { (3, "xyz") } else { (2, "xy") };
+            if !t.grad {
+                body.push_str(&format!("highp vec{n} dx = dFdx({coord}.{fields});\nhighp vec{n} dy = dFdy({coord}.{fields});\n"));
+            }
+            body.push_str(&format!("highp vec{n} extent = vec{n}(textureSize(s, 0).{fields});\n"));
+            body.push_str(&format!("highp float rho = max(length(dx.{fields} * extent), length(dy.{fields} * extent));\n"));
+            body.push_str("highp float level = rho > 0.0 && !isinf(rho) ? log2(rho) : 0.0;\n");
+            if t.bias { "level + bias" } else { "level" }
+        };
+        body.push_str(&format!("highp float l = {select}({level}, state);\n"));
+        let suffix = if t.offset { "Offset" } else { "" };
+        let offset = if t.offset { format!(", {offset}") } else { String::new() };
+        if shadow && matches!(dim, SamplerDim::Cube | SamplerDim::D2Array) {
+            // ES 3.00 has no textureLod for these two shadow types. Give
+            // textureGrad a footprint of exactly 2^l texels. For the cube,
+            // normalise the major axis to 1/2 and differentiate a minor axis
+            // to cancel the face projection's 1/(2 * major) scale.
+            body.push_str("highp float stepSize = exp2(l) / float(textureSize(s, 0).x);\n");
+            if dim == SamplerDim::Cube {
+                body.push_str("highp vec3 a = abs(p.xyz);\nhighp float major = max(max(a.x, a.y), a.z);\n");
+                body.push_str("highp vec4 v = vec4(major > 0.0 ? (p.xyz / major) * 0.5 : p.xyz, p.w);\n");
+                body.push_str("highp vec3 g = a.x == major ? vec3(0.0, stepSize, 0.0) : vec3(stepSize, 0.0, 0.0);\n");
+                body.push_str("return textureGrad(s, v, g, vec3(0.0));\n");
+            } else {
+                body.push_str(&format!("return textureGrad{suffix}(s, p, vec2(stepSize, 0.0), vec2(0.0){offset});\n"));
+            }
+        } else {
+            body.push_str(&format!("return textureLod{suffix}(s, {coord}, l{offset});\n"));
+        }
+        self.helpers.push_str(&format!("{precision}{ret} {name}({params}) {{\n{body}}}\n"));
+        if self.helpers.len() > MAX_TEXT {
+            return Err(too_long());
+        }
+        Ok(name)
     }
 
     fn picked(&mut self, name: &str, array: &Expr, i: &Expr, rest: &[Expr], out: &mut String) -> R {
@@ -1232,11 +1336,12 @@ impl<'a, 'n> Stage<'a, 'n> {
                 let helper = self.names.fresh("h");
                 let params: String = types.iter().enumerate().map(|(k, t)| format!(", highp {t} q{k}")).collect();
                 let passed: String = (0..rest.len()).map(|k| format!(", q{k}")).collect();
+                let state = sampler_state(&text);
                 let mut body = String::new();
                 for k in 1..length {
-                    body.push_str(&format!("if (q == {k}) {{ return {name}({text}[{k}]{passed}); }}\n"));
+                    body.push_str(&format!("if (q == {k}) {{ return {name}({text}[{k}], {state}[{k}]{passed}); }}\n"));
                 }
-                body.push_str(&format!("return {name}({text}[0]{passed});\n"));
+                body.push_str(&format!("return {name}({text}[0], {state}[0]{passed});\n"));
                 let p = prefix(self.sampler_precision(array));
                 self.helpers.push_str(&format!("{p}vec4 {helper}(highp int q{params}) {{\n{body}}}\n"));
                 if self.helpers.len() > MAX_TEXT {

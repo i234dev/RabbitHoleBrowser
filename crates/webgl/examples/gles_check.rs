@@ -272,7 +272,39 @@ fn texture_bounds(cx: &mut Context) -> Result<(), String> {
     ok("draw", cx.draw_arrays(gl::TRIANGLES, 0, 6))
 }
 
-const SCENES: [(&str, bool, Scene); 16] = [
+/// Four solid levels, so the colour identifies the selected image. The
+/// right half changes only the bound sampler's filter and clamps.
+fn mipmap_choice(cx: &mut Context) -> Result<(), String> {
+    let p = program(cx,
+        "#version 300 es\nin vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }",
+        "#version 300 es\nprecision highp float; uniform highp sampler2D s; out vec4 o;
+        void main(){
+            vec2 uv = vec2(0.5);
+            o = vec4(textureLod(s, uv, 1.5).x,
+                     textureGrad(s, uv, vec2(0.0), vec2(0.5, 0.0)).x,
+                     textureProjLod(s, vec3(uv, 1.0), 0.25).x, 1.0);
+        }")?;
+    array(cx, p, "p", 2, &QUAD)?;
+    let t = cx.create_texture();
+    ok("bind", cx.bind_texture(gl::TEXTURE_2D, t))?;
+    for level in 0..4 {
+        let side = 8u32 >> level;
+        let pixels = [level as u8 * 80, 0, 0, 255].repeat((side * side) as usize);
+        ok("image", cx.tex_image_2d(gl::TEXTURE_2D, level, gl::RGBA, side, side, 0, gl::RGBA, gl::UNSIGNED_BYTE, Some(&pixels)))?;
+    }
+    let s = cx.create_sampler();
+    ok("sampler", cx.bind_sampler(0, s))?;
+    ok("nearest", cx.sampler_parameter(s, gl::TEXTURE_MIN_FILTER, 0.0, gl::NEAREST_MIPMAP_NEAREST as i32))?;
+    ok("draw", cx.draw_arrays(gl::TRIANGLES, 0, 6))?;
+    ok("linear", cx.sampler_parameter(s, gl::TEXTURE_MIN_FILTER, 0.0, gl::LINEAR_MIPMAP_LINEAR as i32))?;
+    ok("clamp", cx.sampler_parameter(s, gl::TEXTURE_MIN_LOD, 0.75, 0))?;
+    cx.enable_scissor(true);
+    ok("right", cx.scissor((SIZE / 2) as i32, 0, SIZE / 2, SIZE))?;
+    ok("draw", cx.draw_arrays(gl::TRIANGLES, 0, 6))
+}
+
+const SCENES: [(&str, bool, Scene); 17] = [
+    ("mipmap choice", true, mipmap_choice),
     ("texture bounds", true, texture_bounds),
     ("large angles", false, large_angles),
     ("clear", false, clear),

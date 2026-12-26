@@ -582,6 +582,81 @@ fn the_shader_checks_the_held_levels_before_asking_for_size_or_texels() {
     }
 }
 
+/// Return the requested LOD and coordinates instead of a colour, so a
+/// wrong level cannot hide behind equal texels on adjacent levels.
+struct Footprint;
+
+impl glsl::Textures for Footprint {
+    fn sample(&self, _: u32, _: SamplerDim, p: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], _: Option<f32>, _: Option<([f32; 3], [f32; 3])>) -> [u32; 4] {
+        assert_eq!(bias, 0.0);
+        [lod.expect("explicit LOD"), p[0], p[1], offset[0] as f32].map(f32::to_bits)
+    }
+    fn derivative(&self, _: u32, p: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+        assert_eq!(&p[..2], &[0.25, 0.5], "differentiate after projection");
+        // Footprints of 2 and 4 texels in xy. The third component
+        // contributes a footprint of 8 only for a volume texture.
+        ([0.03125, 0.0, 1.0, 0.0], [0.0, 0.125, 0.0, 0.0])
+    }
+    fn fetch(&self, _: u32, _: SamplerDim, _: [i32; 3], _: i32, _: [i32; 3]) -> [u32; 4] {
+        panic!("unexpected fetch")
+    }
+    fn size(&self, _: u32, _: SamplerDim, lod: i32) -> [i32; 3] {
+        assert_eq!(lod, 0);
+        [64, 32, 8]
+    }
+}
+
+fn lookup(kind: &str, expression: &str, state: [f32; 4]) -> [f32; 4] {
+    let source = format!("{FS3}uniform highp {kind} s; void main(){{ zqout = {expression}; }}");
+    let (_, em) = translate(VS3, &source, &[], LOOP_LIMIT).unwrap();
+    let c = glsl::compile(&em.fragment, false, 300, &limits()).unwrap_or_else(|e| panic!("{e}\n{}", em.fragment));
+    let mut mem = c.memory();
+    let start = c.find(&sampler_state(&em.uniforms[0].0)).unwrap().addr as usize;
+    mem[start..start + 4].copy_from_slice(&state.map(f32::to_bits));
+    assert_eq!(c.run(&mut mem, &Footprint), glsl::Outcome::Done);
+    let at = c.find("o0").unwrap().addr as usize;
+    std::array::from_fn(|i| f32::from_bits(mem[at + i]))
+}
+
+#[test]
+fn explicit_levels_follow_software_rounding_bias_and_gradients() {
+    let nearest = [5.0, -1000.0, 1000.0, 1.0];
+    let linear = [5.0, -1000.0, 1000.0, 2.0];
+    let lod = |f: &str, state| lookup("sampler2D", f, state)[0];
+    assert_eq!(lod("textureLod(s, vec2(0.0), 1.5)", nearest), 1.0);
+    assert_eq!(lod("textureLod(s, vec2(0.0), 1.501)", nearest), 2.0);
+    assert_eq!(lod("textureLod(s, vec2(0.0), 1.5)", linear), 1.5);
+    assert_eq!(lod("textureLod(s, vec2(0.0), 1.5)", [5.0, 3.0, 2.0, 1.0]), 2.0);
+    assert_eq!(lod("textureLod(s, vec2(0.0), 9.0)", linear), 5.0);
+    assert_eq!(lod("textureLod(s, vec2(0.0), -3.0)", linear), 0.0);
+    assert_eq!(lod("textureGrad(s, vec2(0.0), vec2(0.0), vec2(0.0))", linear), 0.0);
+    assert_eq!(lod("textureGrad(s, vec2(0.0), vec2(0.0), vec2(0.125, 0.0))", linear), 3.0);
+    assert_eq!(lookup("sampler2D", "textureProjOffset(s, vec4(0.5, 1.0, 0.0, 2.0), ivec2(-1, 0), 0.25)", linear),
+               [2.25, 0.25, 0.5, -1.0]);
+    for kind in ["samplerCube", "sampler2DArray", "sampler3D"] {
+        let v = lookup(kind, "texture(s, vec3(0.25, 0.5, 0.75))", nearest);
+        assert_eq!(v[0], if kind == "sampler3D" { 3.0 } else { 2.0 });
+    }
+    // A black fallback has no image whose size the shader may query.
+    assert_eq!(lookup("sampler2D", "texture(s, vec2(0.0))", [-1.0, 0.0, 0.0, 0.0]), [0.0, 0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn independent_lookups_and_side_effects_keep_their_pixels() {
+    three("uniform highp sampler2D s;
+        vec2 tap(inout int n){ n++; return zquv; }
+        void main(){ int n = 0;
+            vec4 a = texture(s, tap(n)) + texture(s, zquv * 8.0);
+            vec4 b = textureProj(s, vec3(tap(n), 0.5)) + textureLod(s, zquv, 1.5);
+            zqout = a + b + float(n);
+        }");
+    let shadow = format!("{FS3}{}", "uniform highp samplerCubeShadow a; uniform highp sampler2DArrayShadow b;
+        void main(){ zqout = vec4(texture(a, vec4(zquv, 1.0, 0.5)) + texture(b, vec4(zquv, 0.0, 0.5))); }");
+    let (_, em) = translate(VS3, &shadow, &[], LOOP_LIMIT).unwrap();
+    assert!(em.fragment.contains("textureGrad(s,"));
+    link(&em.vertex, &em.fragment, &[]).unwrap();
+}
+
 #[test]
 fn sampler_arrays_and_structures() {
     let em = one("uniform sampler2D zqt[3]; struct Zql { sampler2D zqmap; float zqgain; vec2 zqoff[2]; }; uniform Zql zql; uniform Zql zqls[2];
