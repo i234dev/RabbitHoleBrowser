@@ -809,6 +809,11 @@ impl Asm {
         let imm = ((off / 8) as u32) & 0x7f;
         self.put(0xA940_0000 | imm << 15 | (b as u32) << 10 | (base as u32) << 5 | a as u32, || format!("ldp {}, {}, [{}, #{off}]", xn(a), xn(b), xsp(base)));
     }
+    /// `stp xa, xb, [base], #off` (post-index).
+    pub fn stp_post(&mut self, a: u8, b: u8, base: u8, off: i32) {
+        let imm = ((off / 8) as u32) & 0x7f;
+        self.put(0xA880_0000 | imm << 15 | (b as u32) << 10 | (base as u32) << 5 | a as u32, || format!("stp {}, {}, [{}], #{off}", xn(a), xn(b), xsp(base)));
+    }
     /// `ldp xa, xb, [base], #off` (post-index).
     pub fn ldp_post(&mut self, a: u8, b: u8, base: u8, off: i32) {
         let imm = ((off / 8) as u32) & 0x7f;
@@ -1027,6 +1032,13 @@ mod tests {
     fn encodings() {
         assert_eq!(enc(|a| a.mov(X19, X0)), [0xaa0003f3]); // mov x19, x0
         assert_eq!(enc(|a| a.mov_w(X1, X2)), [0x2a0203e1]); // mov w1, w2
+        // (These six from the architecture manual, by hand.)
+        assert_eq!(enc(|a| a.stp_post(X21, X21, X9, 16)), [0xa8815535]); // stp x21, x21, [x9], #16
+        assert_eq!(enc(|a| a.fcvtnu_w(X1, D0)), [0x1e610001]); // fcvtnu w1, d0
+        assert_eq!(enc(|a| a.fmov_sw(D0, X1)), [0x1e270020]); // fmov s0, w1
+        assert_eq!(enc(|a| a.fmov_ws(X1, D0)), [0x1e260001]); // fmov w1, s0
+        assert_eq!(enc(|a| a.fcvt_ds(D0, D0)), [0x1e22c000]); // fcvt d0, s0
+        assert_eq!(enc(|a| a.fcvt_sd(D0, D0)), [0x1e624000]); // fcvt s0, d0
         assert_eq!(enc(|a| a.mov_sp(FP, SP)), [0x910003fd]); // mov x29, sp
         assert_eq!(enc(|a| a.mov_imm(X21, 0xFFF9_0000_0000_0000)), [0xd2ffff35]); // movz x21, #0xfff9, lsl #48
         assert_eq!(enc(|a| a.mov_imm(X0, 0x1234_5678)), [0xd28acf00, 0xf2a24680]); // movz x0,#0x5678; movk x0,#0x1234,lsl #16

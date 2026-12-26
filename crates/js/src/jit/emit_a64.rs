@@ -1553,7 +1553,9 @@ impl Gen<'_> {
         self.a.alu(W::W32, A::Adds, X3, X3, T, Shift::Lsl, 0);
         self.a.b_cond(HS, slow);
         self.a.ldx(X4, X8, c.vs_len);
+        // (two slots to spare: clearing writes in pairs)
         self.a.rrr(A::Add, X2, X4, X3);
+        self.a.add_imm(X2, X2, 2);
         self.cmp_x_mem(X2, X8, c.vs_cap);
         self.a.b_cond(HI, slow);
         self.a.mov_imm(T, u32::MAX as u64);
@@ -1578,17 +1580,16 @@ impl Gen<'_> {
         }
         self.a.bind(moved);
         // x1 = min(parameters, argc): the remaining slots are undefined
-        let (fill, filled) = (self.a.label(), self.a.label());
+        let fill = self.a.label();
         self.a.mov_imm32(T, argc as u32);
         self.a.cmp(X1, T);
         self.a.csel(W::X64, X1, X1, T, LS);
+        self.a.alu(W::X64, A::Add, X9, X0, X1, Shift::Lsl, 3);
+        self.a.alu(W::X64, A::Add, X12, X0, X3, Shift::Lsl, 3);
         self.a.bind(fill);
-        self.a.cmp(X1, X3);
-        self.a.b_cond(HS, filled);
-        self.a.ls_idx(false, Sz::X, TAGMIN, X0, X1, true);
-        self.a.add_imm(X1, X1, 1);
-        self.a.b(fill);
-        self.a.bind(filled);
+        self.a.stp_post(TAGMIN, TAGMIN, X9, 16);
+        self.a.cmp(X9, X12);
+        self.a.b_cond(LO, fill);
         self.a.rrr(A::Add, X1, X4, X3);
         self.a.stx(X1, X8, c.vs_len);
         // the frame
@@ -1612,13 +1613,12 @@ impl Gen<'_> {
         self.count_switch(&c);
         // the callee's context; enter its code at instruction 0
         self.a.stx(X0, CTX, CTX_SLOTS);
-        self.a.ldx(X1, X10, c.fc_consts);
-        self.a.stx(X1, CTX, CTX_CONSTS);
+        self.a.mov(SLOTS, X0);
+        self.a.ldx(CONSTS, X10, c.fc_consts);
+        self.a.stx(CONSTS, CTX, CTX_CONSTS);
         self.a.stx(X10, CTX, CTX_CODE);
-        self.a.stw(XZR, CTX, CTX_PC);
         self.a.ldx(X0, X10, c.fc_entry);
-        self.a.add_imm(X0, X0, INNER_ENTRY as i64);
-        self.a.mov_imm32(X1, 0);
+        self.a.add_imm(X0, X0, START_ENTRY as i64);
         self.a.br(X0);
     }
 
@@ -1687,10 +1687,22 @@ impl Gen<'_> {
         self.a.ldx(X0, X8, c.vs_ptr);
         self.a.alu(W::X64, A::Add, X4, X0, X4, Shift::Lsl, 3);
         self.a.alu(W::X64, A::Add, X3, X0, X3, Shift::Lsl, 3);
-        let (top, done, last) = (self.a.label(), self.a.label(), self.a.label());
+        // (in pairs while neither is counted, after an odd first one)
+        let (top, one, pair, done, last) = (self.a.label(), self.a.label(), self.a.label(), self.a.label(), self.a.label());
         self.a.bind(top);
+        self.a.rrr(A::Sub, X0, X3, X4);
+        self.a.tbz(true, X0, 3, one);
+        self.a.bind(pair);
         self.a.cmp(X4, X3);
         self.a.b_cond(HS, done);
+        self.a.ldp(X0, X1, X4, 0);
+        self.a.cmp(X0, RCMIN);
+        self.a.b_cond(HS, one);
+        self.a.cmp(X1, RCMIN);
+        self.a.b_cond(HS, one);
+        self.a.add_imm(X4, X4, 16);
+        self.a.b(pair);
+        self.a.bind(one);
         self.a.ldx(X0, X4, 0);
         self.a.add_imm(X4, X4, 8);
         self.a.cmp(X0, RCMIN);
@@ -2371,6 +2383,11 @@ fn jscvt() -> bool {
 /// function's code.
 pub(super) const INNER_ENTRY: usize = 48;
 
+/// Offset of the entry at instruction 0 for a native caller that has set
+/// `ctx`, `x20` and `x23` for the function (the other fixed registers hold
+/// in all native code).
+const START_ENTRY: usize = 112;
+
 /// Frame of every compiled function: `fp`/`lr` and the callee-saved
 /// registers it uses (16-byte aligned).
 const FRAME: i32 = 128;
@@ -2452,6 +2469,11 @@ fn assemble(code: &FunctionCode, dump: bool, far: bool) -> Result<(Vec<u8>, Opti
     a.ldrsw_idx(X17, X16, X1);
     a.rrr(rabbithole_jit::aarch64::Op::Add, X16, X16, X17);
     a.br(X16);
+    assert!(a.pos() <= START_ENTRY, "dispatch size");
+    while a.pos() < START_ENTRY {
+        a.nop();
+    }
+    a.b(labels[0]);
     // Entry table (data in the code, never executed): offset of each
     // instruction from the table.
     a.bind(table);

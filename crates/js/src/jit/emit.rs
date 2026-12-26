@@ -1315,7 +1315,8 @@ impl Gen<'_> {
         a.alu_rm32(Alu::Add, RSI, Mem::base(R10, c.fc_max_depth));
         a.jcc(CC_B, slow);
         a.load64(RDI, Mem::base(R8, c.vs_len));
-        a.lea(RDX, Mem::index(RDI, RSI, 1, 0));
+        // (two slots to spare: clearing writes in pairs)
+        a.lea(RDX, Mem::index(RDI, RSI, 1, 2));
         a.alu_rm64(Alu::Cmp, RDX, Mem::base(R8, c.vs_cap));
         a.jcc(CC_A, slow);
         a.mov_imm64(RAX, u32::MAX as u64);
@@ -1340,18 +1341,19 @@ impl Gen<'_> {
         }
         a.bind(moved);
         // rcx = min(parameters, argc): the remaining slots are undefined
-        let (low, fill, filled) = (a.label(), a.label(), a.label());
+        let (low, fill) = (a.label(), a.label());
         a.alu_ri64(Alu::Cmp, RCX, argc as i32);
         a.jcc(CC_BE, low);
         a.mov_imm32(RCX, argc as u32);
         a.bind(low);
+        a.lea(R9, Mem::index(RAX, RCX, 8, 0));
+        a.lea(RCX, Mem::index(RAX, RSI, 8, 0));
         a.bind(fill);
-        a.cmp_rr64(RCX, RSI);
-        a.jcc(CC_AE, filled);
-        a.store64(Mem::index(RAX, RCX, 8, 0), TAGMIN);
-        a.alu_ri64(Alu::Add, RCX, 1);
-        a.jmp(fill);
-        a.bind(filled);
+        a.store64(Mem::base(R9, 0), TAGMIN);
+        a.store64(Mem::base(R9, 8), TAGMIN);
+        a.alu_ri64(Alu::Add, R9, 16);
+        a.cmp_rr64(R9, RCX);
+        a.jcc(CC_B, fill);
         a.lea(RCX, Mem::index(RDI, RSI, 1, 0));
         a.store64(Mem::base(R8, c.vs_len), RCX);
         // the frame
@@ -1377,13 +1379,12 @@ impl Gen<'_> {
         let a = &mut self.a;
         // the callee's context; enter its code at instruction 0
         a.store64(Mem::base(CTX, CTX_SLOTS), RAX);
-        a.load64(RCX, Mem::base(R10, c.fc_consts));
-        a.store64(Mem::base(CTX, CTX_CONSTS), RCX);
+        a.mov_rr64(SLOTS, RAX);
+        a.load64(CONSTS, Mem::base(R10, c.fc_consts));
+        a.store64(Mem::base(CTX, CTX_CONSTS), CONSTS);
         a.store64(Mem::base(CTX, CTX_CODE), R10);
-        a.store32_imm(Mem::base(CTX, CTX_PC), 0);
         a.load64(RAX, Mem::base(R10, c.fc_entry));
-        a.alu_ri64(Alu::Add, RAX, INNER_ENTRY as i32);
-        a.mov_imm32(RSI, 0);
+        a.alu_ri64(Alu::Add, RAX, START_ENTRY as i32);
         a.jmp_r(RAX);
     }
 
@@ -1458,10 +1459,23 @@ impl Gen<'_> {
         a.load64(RAX, Mem::base(R8, c.vs_ptr));
         a.lea(RDI, Mem::index(RAX, RDI, 8, 0));
         a.lea(RSI, Mem::index(RAX, RSI, 8, 0));
-        let (top, done) = (a.label(), a.label());
+        // (in pairs while neither is counted, after an odd first one)
+        let (top, one, pair, done) = (a.label(), a.label(), a.label(), a.label());
         a.bind(top);
+        a.mov_rr64(RAX, RSI);
+        a.alu_rr64(Alu::Sub, RAX, RDI);
+        a.alu_ri32(Alu::And, RAX, 8);
+        a.jcc(CC_NE, one);
+        a.bind(pair);
         a.cmp_rr64(RDI, RSI);
         a.jcc(CC_AE, done);
+        a.alu_rm64(Alu::Cmp, RCMIN, Mem::base(RDI, 0));
+        a.jcc(CC_BE, one);
+        a.alu_rm64(Alu::Cmp, RCMIN, Mem::base(RDI, 8));
+        a.jcc(CC_BE, one);
+        a.alu_ri64(Alu::Add, RDI, 16);
+        a.jmp(pair);
+        a.bind(one);
         a.load64(RAX, Mem::base(RDI, 0));
         a.alu_ri64(Alu::Add, RDI, 8);
         a.cmp_rr64(RAX, RCMIN);
@@ -1898,6 +1912,11 @@ impl Gen<'_> {
 /// function's code.
 pub(super) const INNER_ENTRY: usize = 40;
 
+/// Offset of the entry at instruction 0 for a native caller that has set
+/// `ctx`, `r12` and `r15` for the function (the other fixed registers hold
+/// in all native code).
+const START_ENTRY: usize = 96;
+
 // Shared with the pure unwind descriptor tests: these helpers emit exactly the
 // same instructions used by the compiler, without allocating executable memory.
 pub(super) fn emit_prologue(a: &mut Asm) {
@@ -1956,6 +1975,11 @@ pub(super) fn compile(code: &FunctionCode, dump: bool) -> Result<(super::CodeMem
     #[cfg(windows)]
     let dispatch_jump = a.pos();
     a.jmp_r(RAX);
+    assert!(a.pos() <= START_ENTRY, "dispatch size");
+    while a.pos() < START_ENTRY {
+        a.int3();
+    }
+    a.jmp(labels[0]);
 
     let rc = super::rc_inline();
     let lay = if rc { super::layout::get() } else { None };
