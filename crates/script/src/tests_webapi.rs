@@ -3526,6 +3526,35 @@ fn canvas_paths_that_are_garbage_leave_room_for_others() {
     assert_eq!(out, ["RangeError", "loop", "sort", "RangeError true", "again"]);
 }
 
+/// The last point of a path stays where it was drawn when the transform
+/// changes, and is that of the path added last.
+#[test]
+fn canvas_paths_go_on_from_the_last_point_recorded() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=200 height=100></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        const drawn = (f) => { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, 200, 100); ctx.beginPath(); f(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.stroke(); return ctx.getImageData(0, 0, 200, 100).data.join(); };
+        const plain = drawn(() => { ctx.moveTo(0, 50); ctx.arcTo(100, 0, 150, 0, 20); });
+        console.log(drawn(() => { ctx.moveTo(0, 50); ctx.translate(100, 0); ctx.arcTo(0, 0, 50, 0, 20); }) === plain);
+        console.log(drawn(() => { ctx.scale(2, 2); ctx.moveTo(0, 25); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.arcTo(100, 0, 150, 0, 20); }) === plain);
+        // (No way back through this one.)
+        console.log(drawn(() => { ctx.moveTo(40, 50); ctx.scale(0, 1); ctx.arcTo(100, 0, 150, 0, 20); }) === drawn(() => { ctx.moveTo(40, 50); ctx.lineTo(0, 0); }));
+        const make = (closed) => { const p = new Path2D(); p.moveTo(10, 10); p.lineTo(60, 10); p.quadraticCurveTo(70, 10, 70, 30); if (closed) p.closePath(); return p; };
+        let q = make(false);
+        const added = (m, f) => drawn(() => { const p = new Path2D(); p.addPath(q, m); f(p); ctx.stroke(p); });
+        const parts = (f, closed = false) => drawn(() => { const p = make(closed); f(p); ctx.stroke(p); });
+        console.log(added(undefined, (p) => p.lineTo(20, 80)) === parts((p) => { p.moveTo(70, 30); p.lineTo(20, 80); }));
+        console.log(added(undefined, (p) => p.closePath()) === parts(() => {}));
+        q = make(true);
+        console.log(added(undefined, (p) => p.lineTo(20, 80)) === parts((p) => { p.moveTo(10, 10); p.lineTo(20, 80); }, true));
+        console.log(added({ e: 30 }, (p) => p.lineTo(20, 80)) !== parts((p) => { p.moveTo(10, 10); p.lineTo(20, 80); }, true), added({ e: 30 }, (p) => p.lineTo(20, 80)) !== added({ e: 30 }, () => {}));
+        console.log(added(undefined, (p) => p.addPath(new Path2D())) === parts(() => {}, true));
+        "#,
+    );
+    assert_eq!(out, ["true", "true", "true", "true", "true", "true", "true true", "true"]);
+}
+
 /// Every part of the state comes back as it was saved, whatever changed since,
 /// through any number of saves.
 #[test]
