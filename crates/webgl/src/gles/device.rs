@@ -165,11 +165,6 @@ impl GlesDevice {
             g.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             g.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
             state::fixed(&g);
-            let mut objects = Objects::default();
-            objects.anisotropy = 1.0;
-            if probe.has_extension("GL_EXT_texture_filter_anisotropic") {
-                objects.anisotropy = g.get_parameter_f32(0x84FF).max(1.0);
-            }
             // Asking for limits a driver does not know is not an error of ours.
             for _ in 0..16 {
                 if g.get_error() == gl::NO_ERROR {
@@ -185,7 +180,7 @@ impl GlesDevice {
                 probe,
                 reset_status,
                 vertex_array,
-                objects,
+                objects: Objects::default(),
                 drawing: None,
                 raster: None,
                 query: None,

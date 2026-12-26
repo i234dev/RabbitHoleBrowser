@@ -272,6 +272,44 @@ fn texture_bounds(cx: &mut Context) -> Result<(), String> {
     ok("draw", cx.draw_arrays(gl::TRIANGLES, 0, 6))
 }
 
+/// Four solid levels. Each step adds 80 to the red component.
+fn level_colors(cx: &mut Context) -> Result<u32, String> {
+    let t = cx.create_texture();
+    ok("bind", cx.bind_texture(gl::TEXTURE_2D, t))?;
+    for level in 0..4 {
+        let side = 8u32 >> level;
+        let pixels = [level as u8 * 80, 0, 0, 255].repeat((side * side) as usize);
+        ok("image", cx.tex_image_2d(gl::TEXTURE_2D, level, gl::RGBA, side, side, 0, gl::RGBA, gl::UNSIGNED_BYTE, Some(&pixels)))?;
+    }
+    let s = cx.create_sampler();
+    ok("sampler", cx.bind_sampler(0, s))?;
+    ok("nearest", cx.sampler_parameter(s, gl::TEXTURE_MIN_FILTER, 0.0, gl::NEAREST_MIPMAP_NEAREST as i32))?;
+    Ok(s)
+}
+
+/// The footprint covers 4 texels in x but only 1/8 in y. Software uses
+/// the larger distance. Bias and projection move one level in either direction.
+fn implicit_mipmaps(cx: &mut Context) -> Result<(), String> {
+    let p = program(cx,
+        "#version 300 es\nin vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }",
+        "#version 300 es\nprecision highp float; uniform highp sampler2D s; out vec4 o;
+        void main(){
+            vec2 uv = gl_FragCoord.xy * vec2(0.5, 0.015625);
+            o = vec4(texture(s, uv).x, texture(s, uv, 1.0).x,
+                     textureProj(s, vec3(uv, 2.0)).x, 1.0);
+        }")?;
+    array(cx, p, "p", 2, &QUAD)?;
+    let s = level_colors(cx)?;
+    cx.enable_extension("EXT_texture_filter_anisotropic");
+    ok("anisotropy", cx.sampler_parameter(s, 0x84FE, 4.0, 4))?;
+    ok("draw", cx.draw_arrays(gl::TRIANGLES, 0, 6))?;
+    let pixel = ok("implicit levels", cx.read_pixels(32, 32, 1, 1))?;
+    if pixel != [160, 240, 80, 255] {
+        return Err(format!("expected levels 2, 3 and 1, got {pixel:?}"));
+    }
+    Ok(())
+}
+
 /// Four solid levels, so the colour identifies the selected image. The
 /// right half changes only the bound sampler's filter and clamps.
 fn mipmap_choice(cx: &mut Context) -> Result<(), String> {
@@ -285,16 +323,7 @@ fn mipmap_choice(cx: &mut Context) -> Result<(), String> {
                      textureProjLod(s, vec3(uv, 1.0), 0.25).x, 1.0);
         }")?;
     array(cx, p, "p", 2, &QUAD)?;
-    let t = cx.create_texture();
-    ok("bind", cx.bind_texture(gl::TEXTURE_2D, t))?;
-    for level in 0..4 {
-        let side = 8u32 >> level;
-        let pixels = [level as u8 * 80, 0, 0, 255].repeat((side * side) as usize);
-        ok("image", cx.tex_image_2d(gl::TEXTURE_2D, level, gl::RGBA, side, side, 0, gl::RGBA, gl::UNSIGNED_BYTE, Some(&pixels)))?;
-    }
-    let s = cx.create_sampler();
-    ok("sampler", cx.bind_sampler(0, s))?;
-    ok("nearest", cx.sampler_parameter(s, gl::TEXTURE_MIN_FILTER, 0.0, gl::NEAREST_MIPMAP_NEAREST as i32))?;
+    let s = level_colors(cx)?;
     ok("draw", cx.draw_arrays(gl::TRIANGLES, 0, 6))?;
     ok("linear", cx.sampler_parameter(s, gl::TEXTURE_MIN_FILTER, 0.0, gl::LINEAR_MIPMAP_LINEAR as i32))?;
     ok("clamp", cx.sampler_parameter(s, gl::TEXTURE_MIN_LOD, 0.75, 0))?;
@@ -326,7 +355,8 @@ fn occlusion(cx: &mut Context) -> Result<(), String> {
     Ok(())
 }
 
-const SCENES: [(&str, bool, Scene); 18] = [
+const SCENES: [(&str, bool, Scene); 19] = [
+    ("implicit mipmaps", true, implicit_mipmaps),
     ("occlusion", true, occlusion),
     ("mipmap choice", true, mipmap_choice),
     ("texture bounds", true, texture_bounds),

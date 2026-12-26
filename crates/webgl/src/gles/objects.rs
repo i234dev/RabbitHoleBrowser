@@ -13,7 +13,6 @@ use crate::program::{Executable, Memory, UniformSlot};
 use crate::texture::Params;
 use crate::{gl, Context};
 
-const TEXTURE_MAX_ANISOTROPY: u32 = 0x84FE;
 const DEPTH_STENCIL_RENDERBUFFER: u32 = gl::DEPTH24_STENCIL8;
 const COLOR: u32 = 0x1800;
 /// Cached framebuffer objects; the oldest goes first.
@@ -103,8 +102,8 @@ pub(crate) fn uniform_cells<'a>(slot: &UniformSlot, memory: &'a Memory) -> Optio
 }
 
 /// Sampling parameters as words, to tell whether a sampler object needs setting.
-pub(crate) fn params_key(p: &Params) -> [u32; 8] {
-    [p.min, p.mag, p.wrap_s, p.wrap_t, p.wrap_r, p.compare_mode, p.compare_func, p.anisotropy.to_bits()]
+pub(crate) fn params_key(p: &Params) -> [u32; 7] {
+    [p.min, p.mag, p.wrap_s, p.wrap_t, p.wrap_r, p.compare_mode, p.compare_func]
 }
 
 pub(crate) struct Tex {
@@ -174,9 +173,7 @@ pub(crate) struct Objects {
     // change the executable's Arc but keep the same program and locations.
     programs: HashMap<u32, Program>,
     dummies: HashMap<(usize, Class), glow::Texture>,
-    samplers: Vec<Option<(glow::Sampler, [u32; 8])>>,
-    /// Largest anisotropy the device filters with; 1 without the extension.
-    pub anisotropy: f32,
+    samplers: Vec<Option<(glow::Sampler, [u32; 7])>>,
 }
 
 pub(crate) unsafe fn compile(g: &glow::Context, kind: u32, source: &str) -> Result<glow::Shader, String> {
@@ -507,11 +504,9 @@ impl Objects {
             ] {
                 g.sampler_parameter_i32(sampler, name, value as i32);
             }
-            // The shader clamps before choosing a level. Leave GL's wide
-            // default LOD range intact so it cannot clamp a second time.
-            if self.anisotropy > 1.0 {
-                g.sampler_parameter_f32(sampler, TEXTURE_MAX_ANISOTROPY, p.anisotropy.clamp(1.0, self.anisotropy));
-            }
+            // The shader has already clamped the level. Keep GL's wide
+            // default LOD range and isotropic filter: Context::sample uses
+            // the longer of the two gradients even with anisotropy enabled.
             self.samplers[i] = Some((sampler, key));
         }
         g.bind_sampler(unit, Some(sampler));
@@ -579,6 +574,14 @@ mod tests {
         for (format, ty) in [(gl::RGB, gl::UNSIGNED_SHORT_5_6_5), (gl::RGBA, gl::UNSIGNED_SHORT_4_4_4_4), (gl::ALPHA, gl::UNSIGNED_BYTE)] {
             assert_eq!(storage(&format::resolve(format, format, ty, false).unwrap()), (format, format, ty));
         }
+    }
+
+    #[test]
+    fn native_sampling_leaves_level_selection_to_the_shader() {
+        let p = Params::default();
+        let other = Params { min_lod: 2.0, max_lod: 3.0, anisotropy: 8.0, ..p };
+        assert_eq!(params_key(&p), params_key(&other));
+        assert_ne!(params_key(&p), params_key(&Params { min: gl::NEAREST, ..p }));
     }
 
     #[test]
