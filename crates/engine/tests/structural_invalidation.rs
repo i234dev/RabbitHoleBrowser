@@ -499,7 +499,7 @@ const COUNTING: [(&str, &str); 13] = [
 fn values_that_count_siblings_follow_the_child_list() {
     for (css, target) in COUNTING {
         let (engine, mut page) = load(&format!(
-            "<!doctype html><html><head><style>i, b {{ display: block }} {css}</style></head><body><div id=p><i id=a>a</i><i id=b>b</i>{target}<i id=z>z</i></div></body></html>"
+            "<!doctype html><html><head><style>i, b {{ display: block }} .r {{ color: red }} .s {{ --other: 1; color: blue }} {css}</style></head><body><div id=p><i id=a>a</i><i id=b>b</i>{target}<i id=z>z</i></div></body></html>"
         ));
         let id = |page: &Page, id: &str| page.doc.element_by_id(id).unwrap();
         let (p, a, b, z) = (id(&page, "p"), id(&page, "a"), id(&page, "b"), id(&page, "z"));
@@ -508,6 +508,14 @@ fn values_that_count_siblings_follow_the_child_list() {
         restyled(&engine, &mut page, &format!("{css}: a sibling put first"), |page| page.doc.insert_before(p, a, Some(b)));
         restyled(&engine, &mut page, &format!("{css}: a sibling put last"), |page| page.doc.append_child(p, z));
         restyled(&engine, &mut page, &format!("{css}: a sibling moved from before to after it"), |page| page.doc.insert_before(p, b, None));
+        // Something else restyles the element, and what it reads is still known.
+        let t = id(&page, "t");
+        for class in ["r", "s"] {
+            restyled(&engine, &mut page, &format!("{css}: another style of its own"), |page| page.doc.set_attr(t, "class", Some(class)));
+            restyled(&engine, &mut page, &format!("{css}: a sibling removed after that"), |page| page.doc.detach(a));
+            restyled(&engine, &mut page, &format!("{css}: another style of its parent"), |page| page.doc.set_attr(p, "class", Some(class)));
+            restyled(&engine, &mut page, &format!("{css}: a sibling added after that"), |page| page.doc.insert_before(p, a, Some(t)));
+        }
         restyled(&engine, &mut page, &format!("{css}: many changes"), |page| {
             for _ in 0..6 {
                 let e = page.doc.create_element("i", vec![]);
