@@ -1218,6 +1218,15 @@ impl<'a> Layouter<'a> {
             && (size != Length::Auto || (min != Length::Auto && min != Length::Px(0.0)) || max != Length::Auto);
         // Measured with its stretched height when that can matter.
         let forced_h = if axis == Axis::Row && child.kind != BoxKind::Image { stretched_cross.filter(|_| may_use_definite_height(child)) } else { None };
+        // The width of an orthogonal item is its block size: its lines wrap at
+        // the stretched height of a single line, or else in the container's
+        // definite height (CSS Writing Modes 4 §7.3.1).
+        let orthogonal_height = if axis == Axis::Row && lines_run_across_row(child) {
+            let margins = child.style.margin.top.resolve_or_zero(cbw) + child.style.margin.bottom.resolve_or_zero(cbw);
+            stretched_cross.map(|h| h + margins).or(cbh.filter(|_| !multi_line))
+        } else {
+            None
+        };
         // The unconstrained row measurement is remembered like the
         // ordinary intrinsic sizes (when those could be cached).
         if unconstrain && axis == Axis::Row && forced_h.is_none() {
@@ -1278,6 +1287,8 @@ impl<'a> Layouter<'a> {
                     // The content size ignores the item's own min/max-width.
                     let (w, _) = self.replaced_size_with(child, Some(fill), cbh, pb, false);
                     (w, w)
+                } else if let Some(line) = orthogonal_height {
+                    self.wm_wrapper_intrinsic_in(child, Some(line))
                 } else {
                     self.intrinsic_forced_h = forced_h;
                     let r = self.intrinsic_in(child, cbh);
@@ -1691,7 +1702,14 @@ impl<'a> Layouter<'a> {
                         (content_min.max(preferred.unwrap_or(0.0)), content_max.max(preferred.unwrap_or(0.0)))
                     }
                 }
-                None => self.intrinsic(c),
+                None => match self.intrinsic_cb_h.filter(|_| row && !wraps && lines_run_across_row(c)) {
+                    // (As in `flex_content_sizes`; not cached.)
+                    Some(h) => {
+                        self.intrinsic_cb_used = true;
+                        self.wm_wrapper_intrinsic_in(c, Some(h))
+                    }
+                    None => self.intrinsic(c),
+                },
             };
             self.intrinsic_forced_h = None;
             let mut lo_hi = (0.0f32, f32::INFINITY);
@@ -1978,6 +1996,12 @@ fn flex_fraction_size(items: &[FlexFraction], use_max: bool) -> f32 {
             (r.base + flex).clamp(f.lo, f.hi).max(0.0) + f.extras
         })
         .sum()
+}
+
+/// Is `c` an item in an orthogonal writing mode, whose lines run along the
+/// cross axis of a row?
+fn lines_run_across_row(c: &LayoutBox) -> bool {
+    c.wm_wrapper && c.wm_kind != crate::tree::WmKind::Flip && c.children.first().is_some_and(|r| r.kind != BoxKind::Image)
 }
 
 /// Whether a flex container is multi-line (`-webkit-box` does not
