@@ -7,7 +7,10 @@ use super::*;
 use rabbithole_style::FilterOp;
 use std::ops::Range;
 
+mod gpu;
 mod quick;
+
+pub use gpu::{ColorChange, LiveBlur, MAX_BLUR_COLORS, MAX_BLUR_WEIGHTS};
 
 /// Most runs the coverage of a box may have.
 pub const MAX_COVER_RUNS: usize = 1 << 15;

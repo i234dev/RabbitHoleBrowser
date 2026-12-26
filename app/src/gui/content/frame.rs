@@ -561,6 +561,16 @@ impl Frame {
             .map(|b| b.rect((area.x as i32, area.y as i32)).intersect(&area)).filter(|r| !r.is_empty()).collect()
     }
 
+    /// Those of them the CPU has to filter when the GPU draws the page.
+    pub fn cpu_backdrop_rects(&self, area: Rect, scale: f32) -> Vec<Rect> {
+        let (s, ..) = self.placement(area, self.scroll, scale);
+        self.tiles.iter().flat_map(|t| &t.tree.layers).filter_map(|l| l.backdrop.as_ref()).filter_map(|b| {
+            let r = b.rect((area.x as i32, area.y as i32));
+            let seen = r.intersect(&area);
+            (!seen.is_empty() && crate::gui::gpu::scene::gpu_blur(b, r, area, s).is_none()).then_some(seen)
+        }).collect()
+    }
+
     /// `clip` with all of each such box it touches: a box is filtered whole, from what is drawn
     /// below it.
     fn with_backdrops(&self, area: Rect, mut clip: Rect) -> Rect {

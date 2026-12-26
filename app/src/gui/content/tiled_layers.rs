@@ -209,6 +209,15 @@ struct LiveRun {
     parts: Option<LiveParts>,
 }
 
+/// Device pixels the browser filters for `boxes` in one picture: all, and those the GPU leaves to the CPU.
+fn taken<'a>(boxes: impl Iterator<Item = &'a LiveBackdrop>, scale: f32) -> (u64, u64) {
+    boxes.fold((0, 0), |(all, cpu), b| {
+        let n = b.pixels(scale);
+        let gpu = cfg!(target_os = "android") && b.gpu_blur(b.w.min(b.h), scale).is_some();
+        (all + n, if gpu { cpu } else { cpu + n })
+    })
+}
+
 /// The items of each part, and the box filtered below it.
 type LiveParts = Vec<(Vec<DisplayItem>, Option<Arc<LiveBackdrop>>)>;
 
@@ -405,7 +414,8 @@ impl TiledLayers {
         let mut pieces: Vec<Piece> = Vec::with_capacity(input.runs.len());
         let mut live = Vec::new();
         // What the browser may filter for one picture of the page: below what it refuses.
-        let mut room = (input.viewport_dev.0 as u64 * input.viewport_dev.1 as u64 * MAX_LIVE_PERCENT / 100).min(MAX_LIVE_PIXELS);
+        // (On a phone the GPU blurs what it can, at any size up to that.)
+        let mut room = (MAX_LIVE_PIXELS, input.viewport_dev.0 as u64 * input.viewport_dev.1 as u64 * MAX_LIVE_PERCENT / 100);
         for (n, (kind, range)) in input.runs.iter().enumerate() {
             let items = &input.items[range.clone()];
             if let (LayerKind::Animated(k), Some(runs)) = (kind, input.animated) {
@@ -417,9 +427,8 @@ impl TiledLayers {
             }
             if *kind == LayerKind::FixedBackdrop {
                 let left = MAX_PIECES.saturating_sub(pieces.len() + (input.runs.len() - n - 1));
-                let taken = |parts: &LiveParts| parts.iter().filter_map(|p| p.1.as_ref()).map(|b| b.pixels(input.scale)).sum::<u64>();
-                if let Some(parts) = self.live_run(items, input, &mut live).filter(|p| p.len() <= left && taken(p) <= room) {
-                    room -= taken(parts);
+                if let Some((parts, taken)) = self.live_run(items, input, &mut live).filter(|p| p.len() <= left).map(|p| (p, taken(p.iter().filter_map(|p| p.1.as_deref()), input.scale))).filter(|(_, t)| t.0 <= room.0 && t.1 <= room.1) {
+                    room = (room.0 - taken.0, room.1 - taken.1);
                     pieces.extend(parts.iter().map(|(items, live)| Piece { kind: LayerKind::Fixed, items: std::borrow::Cow::Owned(items.clone()), scroller: None, live: live.clone() }));
                     continue;
                 }
