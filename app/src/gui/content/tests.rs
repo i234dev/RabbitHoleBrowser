@@ -523,12 +523,14 @@ const FRAME_PAGE: &str = "<html><body style='margin:0'>\
      <iframe id=f srcdoc=\"<body style='margin:0'><div style='height:1000px'>tall</div></body>\" style='display:block;width:300px;height:100px;border:0'></iframe>\
      <div style='height:3000px'>tall</div></body></html>";
 
+/// (Blocks: under an inline video there is room for the descenders of the
+/// text, by which the frame would scroll.)
 const VIDEO_FRAME_PAGE: &str = "<html><body style='margin:0'>\
-     <iframe id=f srcdoc=\"<body style='margin:0'><video controls width=300 height=100></video></body>\" style='display:block;width:300px;height:100px;border:0'></iframe>\
+     <iframe id=f srcdoc=\"<body style='margin:0'><video controls width=300 height=100 style='display:block'></video></body>\" style='display:block;width:300px;height:100px;border:0'></iframe>\
      <div style='height:3000px'>tall</div></body></html>";
 
 const FULL_FRAME_PAGE: &str = "<html><body style='margin:0'>\
-     <iframe id=f srcdoc=\"<body style='margin:0'><video controls style='width:100%;height:100%'></video></body>\" style='display:block;width:800px;height:600px;border:0'></iframe>\
+     <iframe id=f srcdoc=\"<body style='margin:0'><video controls style='display:block;width:100%;height:100%'></video></body>\" style='display:block;width:800px;height:600px;border:0'></iframe>\
      <div style='height:3000px'>tall</div></body></html>";
 
 fn frame_with(rx: &Received, pred: impl Fn(&Frame) -> bool) -> bool {
@@ -651,6 +653,10 @@ fn touch_scroll_over_a_video_frame_scrolls_the_page() {
         let h = spawn(1, &sink);
         load(&h, page);
         wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while eval_number(&h, &rx, "document.getElementById('f').contentDocument.getElementsByTagName('video').length") != 1.0 {
+            assert!(Instant::now() < deadline, "the frame's document");
+        }
         while rx.try_recv().is_ok() {}
         h.send(ToContent::TouchScroll { x: 20.0, y: 50.0, dx: 0.0, dy: 40.0 });
         let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::ScrollBy { .. })).expect("page scrolls");
