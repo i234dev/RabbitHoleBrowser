@@ -224,6 +224,14 @@ impl<'a> Trace<'a> {
         Ok(Self { create, rest: bytes })
     }
 
+    /// The next record; None at the end.
+    pub fn next_record(&mut self) -> std::result::Result<Option<Record<'a>>, TraceError> {
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        self.record().map(Some)
+    }
+
     fn record(&mut self) -> std::result::Result<Record<'a>, TraceError> {
         let bytes = &mut self.rest;
         Ok(match take(bytes, 1)?[0] {
