@@ -99,3 +99,176 @@ fn a_clear_frame_takes_the_pointer_in_its_whole_box() {
     let frame = page.doc.element_by_id("f").unwrap();
     assert_eq!(page.node_at_viewport(120.0, 60.0), Some(frame));
 }
+
+/// The whole page at `scale`, painted by damage over `kept`.
+fn painted(engine: &Engine, page: &mut Page, kept: &mut Canvas, scale: f32) -> Vec<u32> {
+    engine.render_damage_scaled(page, kept, scale);
+    kept.data.iter().map(|p| p & 0xff_ffff).collect()
+}
+
+/// A frame on a plain background color of its own element is painted once,
+/// over that color. It looks as painted the general way, whatever is on, around
+/// or between the two, and after each change.
+#[test]
+fn a_frame_on_its_own_background_color_looks_the_same_painted_once() {
+    let inner = "<body style='margin:0;font:16px sans-serif'><div id=box style='width:40px;height:40px;background:#00f'></div><div id=t style='background:rgba(255,0,0,.4);width:120px'>text</div>";
+    let plain = "document.getElementById('f').contentDocument.getElementById('box').style.background = '#083'";
+    let translucent = "document.getElementById('f').contentDocument.getElementById('t').style.cssText = 'opacity:.6;margin-left:30px'";
+    let (mut once, mut wrong) = (0, Vec::new());
+    // (style of the frame, markup before and after it, whether one pass is expected at scale 1)
+    for (style, before, after, one_pass) in [
+        ("", "", "", true),
+        ("border:3px solid #123;padding:4px 2px", "", "", true),
+        ("border:3px solid #123;border-radius:20px", "", "", false),
+        ("border-radius:30px", "", "", false),
+        ("opacity:.5", "", "", true),
+        ("transform:rotate(10deg)", "", "", false),
+        ("transform:translate(3.5px,2px)", "", "", false),
+        ("transform:translate(3px,2px)", "", "", true),
+        ("border:3px solid #123;transform:translate(3.5px,2px)", "", "", false),
+        ("border:3px solid #123;margin:2.5px 0 0 1.25px;width:150.5px;height:70.75px", "", "", true),
+        ("position:absolute;left:50%;top:50%;width:150px;height:81px;transform:translate(-50%,-50%)", "", "", false),
+        ("position:absolute;left:50%;top:50%;width:150px;height:80px;transform:translate(-50%,-50%)", "", "", true),
+        ("transform:scale(1.5)", "", "", false),
+        ("filter:invert(1)", "", "", false),
+        ("mix-blend-mode:multiply", "", "", false),
+        ("margin:2.5px 0 0 1.25px;width:150.5px;height:70.75px", "", "", true),
+        ("box-shadow:inset 0 0 9px 5px #f0f", "", "", false),
+        ("position:absolute;left:20px;top:10px", "<div style='height:30px;background:#777'></div>", "<div style='position:absolute;left:60px;top:0;width:30px;height:90px;background:rgba(0,255,0,.5)'></div>", true),
+        // Painted between the background and the document: a later block's
+        // background, for a frame that is no stacking context.
+        ("", "", "<div style='margin-top:-60px;height:40px;background:#f80'></div>", false),
+        ("position:fixed;left:5px;top:5px", "", "<div style='height:500px'></div>", true),
+        ("background-clip:content-box;padding:10px", "", "", true),
+        ("clip-path:circle(40px)", "", "", false),
+        // Clips of an ancestor cut the background and the document.
+        ("", "<div style='overflow:hidden;width:150px;height:80px;border-radius:30px'>", "</div>", false),
+        ("", "<div style='overflow:hidden;width:150.3px;height:60.7px;margin:3.4px'>", "</div>", true),
+        ("", "<div style='overflow:hidden;width:150px;height:60px;clip-path:polygon(0 0,100% 0,0 100%)'>", "</div>", false),
+        ("", "<div style='opacity:.5;overflow:hidden;width:150px;height:60px'>", "</div>", true),
+        // An ancestor that clips but does not contain the frame.
+        ("position:absolute;left:0;top:0", "<div style='overflow:hidden;width:150px;height:60px'>", "</div>", true),
+        ("transform:translate(5px,5px)", "<div style='overflow:hidden;width:150.3px;height:60.7px;transform:translate(-3px,4px)'>", "</div>", false),
+        ("", "<div style='overflow:hidden;width:150px;height:60px;transform:translate(.5px,.5px)'>", "</div>", false),
+    ] {
+        for scale in [1.0f32, 1.5, 2.0] {
+            let scene = |clear_only: bool| {
+                let html = framed(inner).replace("<iframe", &format!("<iframe style='background:#7ac;{style}'"));
+                let mut engine = Engine::new_bundled_fonts_only();
+                engine.scripting = true;
+                engine.loader.load_scripts = true;
+                engine.device_pixel_ratio = scale;
+                let html = format!("<!doctype html><style>html{{background:#fe0}}body{{margin:0}}iframe{{display:block;border:0;width:200px;height:100px}}</style>{before}{html}{after}");
+                let mut page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 220.0, height: 120.0 });
+                page.incr.clear_frames_only = clear_only;
+                settle(&engine, &mut page);
+                (engine, page, Canvas::new((220.0 * scale) as u32, (120.0 * scale) as u32))
+            };
+            let (e1, mut p1, mut c1) = scene(false);
+            let (e2, mut p2, mut c2) = scene(true);
+            painted(&e1, &mut p1, &mut c1, scale);
+            let start = p1.incr.clear_frame_rasters;
+            for step in ["0", plain, translucent, "document.getElementById('f').style.marginLeft = '7px'", plain] {
+                for (e, p) in [(&e1, &mut p1), (&e2, &mut p2)] {
+                    e.eval_in_page(p, step);
+                    settle(e, p);
+                }
+                let (a, b) = (painted(&e1, &mut p1, &mut c1, scale), painted(&e2, &mut p2, &mut c2, scale));
+                let far = a.iter().zip(&b).filter(|(a, b)| (0..24).step_by(8).any(|s| ((*a >> s & 255) as i32 - (*b >> s & 255) as i32).abs() > 1)).count();
+                if far != 0 { wrong.push(format!("{style:?} {before:?} {after:?} at {scale} after {step}: {far} pixels differ")); }
+                // By damage or whole, the same.
+                let whole = |e: &Engine, p: &Page| {
+                    let mut fresh = Canvas::new(c1.width, c1.height);
+                    e.render_scaled(p, &mut fresh, p.page_scroll.0, p.page_scroll.1, scale);
+                    fresh.data.iter().map(|p| p & 0xff_ffff).collect::<Vec<_>>()
+                };
+                let off = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+                let (once, twice) = (off(&whole(&e1, &p1), &a), off(&whole(&e2, &p2), &b));
+                // (Soft edges between pixels were never the same by damage.)
+                if once > twice { wrong.push(format!("{style:?} {before:?} at {scale} after {step}: {once} pixels off by damage, {twice} the general way")); }
+            }
+            if scale == 1.0 {
+                if (p1.incr.clear_frame_rasters == start) != one_pass { wrong.push(format!("{style:?} {before:?}: one pass expected: {one_pass}")); }
+                once += one_pass as u32;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(once >= 6);
+}
+
+/// The color under a frame changes and nothing in the frame does.
+#[test]
+fn a_new_color_under_a_frame_shows_at_once() {
+    let (engine, mut page) = load(&framed(BLUE_BOX).replace("<iframe", "<iframe style='background:#7ac'"));
+    let at = [(20, 20), (120, 60)];
+    assert_eq!(colors(&engine, &mut page, &at), ["#0000ff", "#77aacc"]);
+    assert_eq!(colors(&engine, &mut page, &at), ["#0000ff", "#77aacc"]);
+    for (background, expected) in [("#123456", "#123456"), ("transparent", "#ffee00"), ("#abcdef", "#abcdef"), ("rgba(0,0,0,.5)", "#7f7700"), ("#7ac", "#77aacc")] {
+        engine.eval_in_page(&mut page, &format!("document.getElementById('f').style.background = '{background}'"));
+        settle(&engine, &mut page);
+        // Also for a paint that only borrows the page.
+        let mut canvas = Canvas::new(200, 100);
+        engine.render(&page, &mut canvas, 0.0, 0.0);
+        let near = |got: u32| (0..24).step_by(8).all(|s| ((got >> s & 255) as i32 - (u32::from_str_radix(&expected[1..], 16).unwrap() >> s & 255) as i32).abs() <= 1);
+        assert!(near(canvas.data[60 * 200 + 120]), "{background}: {:06x} before the page is presented", canvas.data[60 * 200 + 120]);
+        for _ in 0..2 {
+            let got = colors(&engine, &mut page, &at);
+            assert_eq!(got[0], "#0000ff");
+            assert!(near(u32::from_str_radix(&got[1][1..], 16).unwrap()), "{background}: {got:?}");
+        }
+    }
+}
+
+/// What takes its colors from below it keeps to the general way.
+#[test]
+fn blending_in_a_frame_does_not_use_the_color_under_it() {
+    for inner in ["<body style='margin:0'><div style='width:40px;height:40px;background:#f80;mix-blend-mode:multiply'></div>", "<body style='margin:0'><div style='width:40px;height:40px;backdrop-filter:invert(1)'></div>"] {
+        let (engine, mut page) = load(&framed(inner).replace("<iframe", "<iframe style='background:#7ac'"));
+        let (e2, mut p2) = load(&framed(inner).replace("<iframe", "<iframe style='background:linear-gradient(#7ac,#7ac)'"));
+        let points: Vec<_> = (0..100).step_by(9).flat_map(|y| (0..200).step_by(9).map(move |x| (x, y))).collect();
+        for _ in 0..3 {
+            assert_eq!(colors(&engine, &mut page, &points), colors(&e2, &mut p2, &points), "{inner}");
+        }
+    }
+}
+
+/// A blurred backdrop is an average of what is below it: the same over the
+/// color at once. It is what a document with that background of its own shows,
+/// to the pixel. (Two passes round it twice.)
+#[test]
+fn a_blurred_backdrop_in_a_frame_is_the_same_painted_once() {
+    let inner = "<body style='margin:0;font:16px sans-serif'><div style='width:40px;height:40px;background:#083'></div>some text<div style='position:absolute;left:10px;top:20px;width:90px;height:40px;border-radius:8px;background:rgba(255,255,255,.6);backdrop-filter:blur(5px)'></div>";
+    let points: Vec<_> = (0..100).flat_map(|y| (0..200).map(move |x| (x, y))).collect();
+    let run = |inner: &str, clear_only: bool| {
+        let (engine, mut page) = load(&framed(inner).replace("<iframe", "<iframe style='background:#7ac'"));
+        page.incr.clear_frames_only = clear_only;
+        for _ in 0..2 { colors(&engine, &mut page, &points); }
+        let start = page.incr.clear_frame_rasters;
+        engine.eval_in_page(&mut page, "document.getElementById('f').contentDocument.body.firstChild.style.background = '#e24'");
+        settle(&engine, &mut page);
+        (colors(&engine, &mut page, &points), page.incr.clear_frame_rasters - start)
+    };
+    let own = format!("<style>html{{background:#7ac}}</style>{inner}");
+    let ((once, none), (_, some), (own, _)) = (run(inner, false), run(inner, true), run(&own, false));
+    assert_eq!((none, some), (0, 1));
+    assert_eq!(once, own);
+}
+
+/// A document that starts to blend with what is below it is painted the
+/// general way in that very paint.
+#[test]
+fn a_frame_that_starts_blending_is_right_at_once() {
+    let points: Vec<_> = (0..100).step_by(9).flat_map(|y| (0..200).step_by(9).map(move |x| (x, y))).collect();
+    let run = |clear_only: bool| {
+        let (engine, mut page) = load(&framed(BLUE_BOX).replace("<iframe", "<iframe style='background:#7ac'"));
+        page.incr.clear_frames_only = clear_only;
+        for _ in 0..2 { colors(&engine, &mut page, &points); }
+        ["mix-blend-mode:difference;background:#f80", "background:#f80", "backdrop-filter:invert(1)"].map(|style| {
+            engine.eval_in_page(&mut page, &format!("document.getElementById('f').contentDocument.getElementById('box').style.cssText = 'width:40px;height:40px;{style}'"));
+            settle(&engine, &mut page);
+            colors(&engine, &mut page, &points)
+        })
+    };
+    assert_eq!(run(false), run(true));
+}

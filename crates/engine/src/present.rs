@@ -573,6 +573,7 @@ impl Engine {
         if !page.incr.pending_canvases.is_empty() {
             self.take_canvases(page, all_canvases);
         }
+        self.check_backdrops(page);
         if crate::frames::frames_unpainted(page) {
             self.raster_frames(page, false);
         }
@@ -1120,7 +1121,7 @@ mod video_tests {
                 let c = &page.frames.children[0];
                 let image = c.image.clone().expect("frame raster");
                 let child = c.page.as_deref().unwrap();
-                let full = engine.render_frame(child, &child.display_list, c.size, false);
+                let full = engine.render_frame(child, &child.display_list, c.size, c.backdrop);
                 assert_eq!((image.width, image.height), (full.width, full.height), "scale {scale}");
                 assert!(image.rgba == full.rgba, "damage raster differs from a full repaint at scale {scale}, phase {phase}");
             }
