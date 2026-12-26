@@ -658,6 +658,8 @@ struct Worker {
     /// Was the full filter engine ready at the last top-level navigation?
     blocker_ready: bool,
     sent_favicon: usize,
+    /// The touch areas of the last frame painted (see `Frame::touch_areas`).
+    sent_touch_areas: Arc<rabbithole_engine::TouchAreas>,
     /// Handles the cookie-consent dialog of the current page.
     consent: Option<ConsentDriver>,
     /// Recent successful consent clicks per host (reload-loop guard).
@@ -829,6 +831,7 @@ impl Worker {
             blocked_base: 0,
             blocker_ready: false,
             sent_favicon: 0,
+            sent_touch_areas: Default::default(),
             consent: None,
             consent_recent: Vec::new(),
             quit: false,
@@ -1466,6 +1469,13 @@ impl Worker {
             self.sync_remote_frames();
         }
         self.settle_scroll();
+        // A listener added or removed changes no pixel: the frame with the
+        // new touch areas still has to go out.
+        if !self.dirty && self.active && self.painted.is_some()
+            && self.page.as_ref().is_some_and(|p| self.engine.touch_areas(p) != self.sent_touch_areas)
+        {
+            (self.dirty, self.last_sent, self.anim_follow) = (true, None, None);
+        }
         if self.dirty && self.active && self.page.is_some() {
             self.tiles_wake = false;
             self.paint();
@@ -3903,6 +3913,8 @@ impl Worker {
         let mut containers = Vec::new();
         collect_scroll_containers(&page.layout.root, false, &mut containers);
         collect_frame_containers(page, (0.0, 0.0), None, &mut containers);
+        let touch_areas = self.engine.touch_areas(page);
+        self.sent_touch_areas = touch_areas.clone();
         let covered = Rect::new(origin.0, origin.1, w as f32 / s, h as f32 / s);
         self.frame_seq += 1;
         let viewport = Rect::new(sx, sy, vp.width, vp.height);
@@ -4019,6 +4031,7 @@ impl Worker {
             min_scroll_x: page.viewport_scroll_end().0.min(0.0),
             background: if background.a > 0 { background } else { Color::WHITE },
             scroll_containers: Arc::new(containers),
+            touch_areas,
             blocked_buttons: Arc::new(blocked_buttons),
         };
         // Layers that read what is below them, from the frame's own tiles.

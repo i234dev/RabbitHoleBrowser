@@ -2982,6 +2982,11 @@ impl App {
                 }
             }
             FromContent::Committed { url, title, push_history, source, opaque } => {
+                // The old picture may stay up: its touch areas are not the
+                // new document's.
+                if let Some(frame) = self.tabs[idx].frame.as_mut() {
+                    frame.touch_areas = Default::default();
+                }
                 if self.button_press.as_ref().is_some_and(|p| p.tab_id == tab_id) {
                     self.clear_button_press();
                 }

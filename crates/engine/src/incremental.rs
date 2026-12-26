@@ -268,6 +268,13 @@ impl IncrementalState {
         s.style_full + s.style_incremental + s.layout_full + s.layout_incremental + s.display_lists
     }
 
+    /// Like [`Incremental::generation`], without the display lists: changes
+    /// whenever styles or boxes may have.
+    pub(crate) fn tree_generation(&self) -> u64 {
+        let s = &self.stats;
+        s.style_full + s.style_incremental + s.layout_full + s.layout_incremental
+    }
+
     /// Did the device pixel ratio change since the last call (image
     /// candidates must be selected again)?
     pub(crate) fn take_dpr_change(&mut self, dpr: f32) -> bool {

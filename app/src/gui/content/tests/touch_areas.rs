@@ -1,0 +1,183 @@
+//! The areas of a frame where a finger's pan may need the page's answer
+//! (`Frame::touch_areas`): outside them the UI does not wait.
+use super::*;
+use rabbithole_engine::gfx::Color;
+use rabbithole_engine::TouchAreas;
+
+/// A page with a box `#a` of 100x100 at the top left, and `script`.
+fn page(body: &str, script: &str) -> String {
+    format!(
+        "<!doctype html><body style='margin:0'><style>div {{ width: 100px; height: 100px }}</style>{body}\
+         <script>var a = document.getElementById('a'); function f() {{}} var no = {{passive: false}};\n{script}</script>"
+    )
+}
+
+const BOX: &str = "<div id=a></div>";
+
+/// Load `html` and wait for its thread.
+fn open(html: &str) -> (ContentHandle, Received) {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, html);
+    wait_for(&rx, 1, Duration::from_secs(20), is_frame).expect("first frame");
+    (h, rx)
+}
+
+/// The areas of a frame painted after `script` ran: the frame is told apart
+/// by a new background colour `tag`.
+fn after(h: &ContentHandle, rx: &Received, tag: u8, script: &str) -> Arc<TouchAreas> {
+    h.send(ToContent::Eval(format!("{script};\ndocument.documentElement.style.background = 'rgb({tag}, 0, 0)'")));
+    let (_, m) = wait_for(rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::Frame(f) if f.background == Color::rgba(tag, 0, 0, 255)))
+        .expect("a frame after the script");
+    let FromContent::Frame(f) = m else { unreachable!() };
+    f.touch_areas
+}
+
+fn areas(body: &str, script: &str) -> Arc<TouchAreas> {
+    let (h, rx) = open(&page(body, script));
+    after(&h, &rx, 1, "")
+}
+
+fn at(a: &TouchAreas, x: f32, y: f32) -> bool {
+    a.contains((x, y), (0.0, 0.0))
+}
+
+/// The box `#a` asks, the rest of the page does not.
+fn only_the_box(a: &TouchAreas) {
+    assert!(!a.everywhere, "{a:?}");
+    assert!(at(a, 50.0, 50.0), "{a:?}");
+    assert!(!at(a, 50.0, 300.0) && !at(a, 300.0, 50.0), "{a:?}");
+}
+
+fn nowhere(a: &TouchAreas) {
+    assert_eq!(*a, TouchAreas::nowhere());
+}
+
+#[test]
+fn a_page_without_touch_listeners_has_no_area() {
+    nowhere(&areas(BOX, ""));
+}
+
+#[test]
+fn a_listener_on_an_element_makes_its_box_an_area() {
+    only_the_box(&areas(BOX, "a.addEventListener('touchstart', f, no)"));
+    only_the_box(&areas(BOX, "a.addEventListener('touchmove', f)"));
+    only_the_box(&areas(BOX, "a.ontouchstart = f"));
+}
+
+#[test]
+fn passive_listeners_make_no_area() {
+    nowhere(&areas(BOX, "a.addEventListener('touchstart', f, {passive: true}); a.addEventListener('touchend', f);\
+        document.addEventListener('touchmove', f); document.body.addEventListener('touchstart', f); window.addEventListener('touchstart', f)"));
+}
+
+#[test]
+fn a_descendant_outside_its_ancestor_is_an_area() {
+    let a = areas("<div id=a><div style='position:absolute; top:300px; left:0; width:50px; height:50px'></div></div>",
+        "a.addEventListener('touchstart', f, no)");
+    assert!(!a.everywhere && at(&a, 10.0, 310.0), "{a:?}");
+    assert!(!at(&a, 200.0, 310.0) && !at(&a, 10.0, 200.0), "{a:?}");
+}
+
+#[test]
+fn the_text_of_an_inline_element_is_an_area() {
+    let a = areas("<div style='height:200px'></div><span id=a style='font-size:20px'>press here</span>", "a.addEventListener('touchstart', f, no)");
+    assert!(!a.everywhere && at(&a, 10.0, 210.0), "{a:?}");
+    assert!(!at(&a, 10.0, 100.0), "{a:?}");
+}
+
+#[test]
+fn touch_action_makes_an_area() {
+    only_the_box(&areas("<div id=a style='touch-action:none'></div>", ""));
+    only_the_box(&areas("<div id=a style='touch-action:pan-y'></div>", ""));
+    nowhere(&areas("<div id=a style='touch-action:auto'></div>", ""));
+}
+
+#[test]
+fn a_fixed_element_is_an_area_of_the_viewport() {
+    let a = areas("<div id=a style='position:fixed; top:0; left:0'></div><div style='height:3000px'></div>", "a.addEventListener('touchstart', f, no)");
+    assert!(!a.everywhere, "{a:?}");
+    assert!(a.contains((50.0, 50.0), (0.0, 1000.0)), "{a:?}");
+    assert!(!a.contains((50.0, 300.0), (0.0, 0.0)), "{a:?}");
+}
+
+#[test]
+fn a_listener_above_the_boxes_is_everywhere() {
+    for script in [
+        "document.addEventListener('touchmove', f, no)",
+        "window.addEventListener('touchstart', f, no)",
+        "document.documentElement.addEventListener('touchstart', f, no)",
+        "document.body.addEventListener('touchstart', f, no)",
+        "document.body.ontouchstart = f",
+    ] {
+        assert!(areas(BOX, script).everywhere, "{script}");
+    }
+    assert!(areas(BOX, "document.body.style.touchAction = 'pan-y'").everywhere);
+}
+
+#[test]
+fn what_cannot_be_placed_is_everywhere() {
+    let listen = "a.addEventListener('touchstart', f, no)";
+    for body in [
+        "<div style='transform:translateX(5px)'><div id=a></div></div>",
+        "<div style='position:sticky; top:0'><div id=a></div></div>",
+        "<div id=a><div style='transform:rotate(3deg)'></div></div>",
+        "<div id=a><div style='position:sticky; top:0'></div></div>",
+        "<svg width=100 height=100><rect id=a width=50 height=50></rect></svg>",
+    ] {
+        assert!(areas(body, listen).everywhere, "{body}");
+    }
+    // A transform that has nothing to do with the listener changes nothing.
+    only_the_box(&areas("<div id=a></div><div style='transform:translateX(5px)'></div>", listen));
+}
+
+#[test]
+fn too_many_areas_are_everywhere() {
+    let boxes: String = (0..80).map(|i| format!("<b style='position:absolute; left:{}px; top:{}px; width:5px; height:5px'></b>", i % 10 * 20, i / 10 * 20)).collect();
+    let script = "for (const b of document.querySelectorAll('b')) b.addEventListener('touchstart', f, no)";
+    assert!(areas(&boxes, script).everywhere);
+}
+
+#[test]
+fn what_a_scroll_container_holds_is_placed_at_its_box() {
+    let a = areas("<div style='overflow:auto'><div style='height:500px'></div><div id=a></div></div>",
+        "a.addEventListener('touchstart', f, no); a.parentNode.scrollTop = 500");
+    only_the_box(&a);
+}
+
+#[test]
+fn a_child_document_with_a_listener_is_everywhere() {
+    let child = "<div ontouchstart='1' id=b>x</div><script>document.getElementById('b').addEventListener('touchstart', function(){}, {passive: false})</script>";
+    let (h, rx) = open(&page(&format!("<iframe srcdoc=\"{child}\"></iframe>"), ""));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut tag = 1;
+    while !after(&h, &rx, tag, "").everywhere {
+        assert!(Instant::now() < deadline, "the frame's listener is not seen");
+        tag = tag % 200 + 1;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_listener_added_and_removed_later_changes_the_areas() {
+    // No pixel changes: the frame has to go out for the areas alone.
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, &page(BOX, "setTimeout(function () { a.addEventListener('touchstart', f, no);\
+        setTimeout(function () { a.removeEventListener('touchstart', f) }, 1500) }, 500)"));
+    let want = |pred: fn(&TouchAreas) -> bool| {
+        let (_, m) = wait_for(&rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::Frame(f) if pred(&f.touch_areas))).expect("a frame with the new areas");
+        let FromContent::Frame(f) = m else { unreachable!() };
+        f.touch_areas
+    };
+    only_the_box(&want(|a| !a.areas.is_empty()));
+    nowhere(&want(|a| a.areas.is_empty()));
+}
+
+#[test]
+fn an_area_follows_an_element_moved_by_a_style_change() {
+    let (h, rx) = open(&page(BOX, "a.addEventListener('touchstart', f, no)"));
+    only_the_box(&after(&h, &rx, 1, ""));
+    let a = after(&h, &rx, 2, "a.style.marginTop = '300px'");
+    assert!(!a.everywhere && at(&a, 50.0, 350.0) && !at(&a, 50.0, 50.0), "{a:?}");
+}

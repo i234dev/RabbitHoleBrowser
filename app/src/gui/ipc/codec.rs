@@ -1056,6 +1056,8 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
     frame.min_scroll_x.encode(w);
     frame.background.encode(w);
     frame.scroll_containers.as_slice().encode(w);
+    frame.touch_areas.everywhere.encode(w);
+    frame.touch_areas.areas.as_slice().encode(w);
     frame.blocked_buttons.as_slice().encode(w);
     #[cfg(target_os = "android")]
     mode.write_layers(&frame.layers, w);
@@ -1105,6 +1107,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     let min_scroll_x = Frame::sanitize_min_scroll_x(f32::decode(r)?);
     let background = Color::decode(r)?;
     let scroll_containers = Vec::<(Rect, bool, bool, bool)>::decode(r)?;
+    let touch_areas = decode_touch_areas(r)?;
     let blocked_buttons = Vec::<(Rect, bool)>::decode(r)?;
     #[cfg(target_os = "android")]
     let layers = mode.read_layers(r)?;
@@ -1144,8 +1147,24 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         backdrop,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         unders: Arc::new(unders),
-        seq, video: Vec::new(), layers, raster_timing: None, canvas, tiles: None, origin, scale, scroll, content, min_scroll_x, background, scroll_containers: Arc::new(scroll_containers), blocked_buttons: Arc::new(blocked_buttons),
+        seq, video: Vec::new(), layers, raster_timing: None, canvas, tiles: None, origin, scale, scroll, content, min_scroll_x, background, scroll_containers: Arc::new(scroll_containers), touch_areas: Arc::new(touch_areas), blocked_buttons: Arc::new(blocked_buttons),
     })
+}
+
+/// The areas a touch can be cancelled in: at most `MAX_TOUCH_AREAS`, all of
+/// them numbers.
+fn decode_touch_areas(r: &mut Reader) -> Result<rabbithole_engine::TouchAreas, WireError> {
+    let everywhere = bool::decode(r)?;
+    // Each area takes four floats and a flag.
+    let n = r.len(17)?;
+    if n > rabbithole_engine::MAX_TOUCH_AREAS { return Err(WireError::Invalid("touch areas")); }
+    let mut areas = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (rect, fixed) = <(Rect, bool)>::decode(r)?;
+        if ![rect.x, rect.y, rect.w, rect.h].iter().all(|v| v.is_finite()) { return Err(WireError::Invalid("touch area")); }
+        areas.push((rect, fixed));
+    }
+    Ok(rabbithole_engine::TouchAreas { everywhere, areas })
 }
 
 // ------------------------------------------------------------------- tiles
@@ -2175,6 +2194,7 @@ mod tests {
             remote_revision: 0,
             scroll_containers: Arc::new(vec![(Rect::new(1.0, 2.0, 3.0, 4.0), true, false, true), (Rect::new(0.0, 0.0, 9.0, 9.0), false, true, false)]),
             blocked_buttons: Arc::new(vec![(Rect::new(10.0, 20.0, 48.0, 48.0), false), (Rect::new(5.0, 6.0, 30.0, 30.0), true)]),
+            touch_areas: Arc::new(rabbithole_engine::TouchAreas { everywhere: false, areas: vec![(Rect::new(1.0, 2.0, 3.0, 4.0), false), (Rect::new(0.0, 5.0, 9.0, 9.0), true)] }),
         }
     }
 
@@ -2258,6 +2278,7 @@ mod tests {
         assert_eq!((a.origin, a.scale, a.scroll, a.content, a.min_scroll_x, a.background), (b.origin, b.scale, b.scroll, b.content, b.min_scroll_x, b.background));
         assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data[..]), (b.canvas.width, b.canvas.height, &b.canvas.data[..]));
         assert_eq!(*a.scroll_containers, *b.scroll_containers);
+        assert_eq!(*a.touch_areas, *b.touch_areas);
         assert_eq!(*a.blocked_buttons, *b.blocked_buttons);
         assert_eq!(a.layers.len(), b.layers.len());
         for (x, y) in a.layers.iter().zip(&b.layers) {
@@ -2749,6 +2770,27 @@ mod tests {
         }
         assert!(err > 0);
         eprintln!("mutations: {ok} decoded, {err} rejected");
+    }
+
+    /// The renderer is not trusted with the touch areas of a frame.
+    #[test]
+    fn hostile_touch_areas_are_rejected() {
+        use rabbithole_engine::{TouchAreas, MAX_TOUCH_AREAS};
+        let decode = |areas: Vec<(Rect, bool)>| {
+            let mut f = frame();
+            f.touch_areas = Arc::new(TouchAreas { everywhere: false, areas });
+            let mut w = Writer::new();
+            encode_frame(&f, &mut w, true);
+            decode_frame(&mut Reader::new(&w.buf), None).map(|f| f.touch_areas)
+        };
+        let one = (Rect::new(0.0, 0.0, 5.0, 5.0), false);
+        assert_eq!(decode(vec![one; MAX_TOUCH_AREAS]).unwrap().areas.len(), MAX_TOUCH_AREAS);
+        assert!(decode(vec![one; MAX_TOUCH_AREAS + 1]).is_err());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for rect in [Rect { x: bad, y: 0.0, w: 1.0, h: 1.0 }, Rect { x: 0.0, y: bad, w: 1.0, h: 1.0 }, Rect { x: 0.0, y: 0.0, w: bad, h: 1.0 }, Rect { x: 0.0, y: 0.0, w: 1.0, h: bad }] {
+                assert!(decode(vec![(rect, false)]).is_err(), "{rect:?}");
+            }
+        }
     }
 
     #[test]

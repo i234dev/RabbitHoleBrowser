@@ -26,7 +26,7 @@ fn frame(w: u32, h: u32, base: impl Fn(u32, u32) -> u32, layers: Vec<PageLayer>)
         hold_scroll: false,
         seq: 1, canvas: Arc::new(Pixels::from_slice(w, h, &pixels)), tiles: None, origin: (0.0, 0.0), scale: 1.0,
         scroll: (0.0, 0.0), content: (w as f32, 1000.0), min_scroll_x: 0.0, background: Color::WHITE, layers: layers.into_iter().map(Arc::new).collect(),
-        video: Vec::new(), raster_timing: None, scroll_containers: Arc::default(), blocked_buttons: Arc::default(),
+        video: Vec::new(), raster_timing: None, scroll_containers: Arc::default(), touch_areas: Default::default(), blocked_buttons: Arc::default(),
     }
 }
 

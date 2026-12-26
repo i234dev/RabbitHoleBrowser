@@ -943,6 +943,11 @@ impl LayoutBox {
         self.wm_transform.is_some() || self.style.has_transform()
     }
 
+    /// Is the box broken across columns?
+    pub fn is_fragmented(&self) -> bool {
+        self.col_pieces.is_some()
+    }
+
     /// CSS overflow permissions for wheel, keyboard and touch input.
     /// The caller still needs to check how much the content overflows.
     pub fn user_scroll_axes(&self) -> (bool, bool) {

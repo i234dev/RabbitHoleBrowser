@@ -169,7 +169,7 @@ mod tests {
             layers: Vec::new(),
             video: Vec::new(),
             raster_timing: None,
-            scroll_containers: Arc::new(Vec::new()),
+            scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(),
             blocked_buttons: Arc::new(buttons),
         }
     }

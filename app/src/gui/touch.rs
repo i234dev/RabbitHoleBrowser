@@ -142,6 +142,8 @@ pub struct Gesture {
     /// `touch-action` bits from the answer to `touchstart`.
     action: Option<u8>,
     pointer_cancelled: bool,
+    /// The finger went down where nothing can cancel it or forbid the pan.
+    free: bool,
 }
 
 #[cfg(any(test, target_os = "android"))]
@@ -149,6 +151,13 @@ impl Gesture {
     /// A gesture whose first message is numbered `seq`.
     pub fn starting_at(seq: u32) -> Self {
         Gesture { next_seq: seq, ..Default::default() }
+    }
+
+    /// The finger went down outside the page's touch areas
+    /// (`Frame::touch_areas`): no answer is waited for. The page gets its
+    /// events all the same.
+    pub fn outside_touch_areas(&mut self) {
+        self.free = true;
     }
 
     /// The number the next message would get.
@@ -182,6 +191,7 @@ impl Gesture {
     /// Whether a move is sent and, if so, its sequence number and whether it
     /// is cancelable. `blocking` / `listeners`: the page's touch state.
     pub fn moved(&mut self, now: std::time::Instant, blocking: bool, listeners: bool) -> Option<(u32, bool)> {
+        let blocking = blocking && !self.free;
         match self.owner {
             Owner::Undecided if blocking || listeners => {
                 let seq = self.take_seq();
@@ -241,6 +251,7 @@ impl Gesture {
         }
         let since = match &self.waiting {
             Some((since, _)) => *since,
+            None if self.free => now,
             None => {
                 // The finger leaves the slop: is an answer to be expected?
                 let stuck = busy.is_some_and(|b| b > TOUCH_BUSY)
@@ -253,7 +264,7 @@ impl Gesture {
                 now
             }
         };
-        let answered = !blocking || self.waiting.as_ref().is_none_or(|(_, required)| required.is_empty());
+        let answered = !blocking || self.free || self.waiting.as_ref().is_none_or(|(_, required)| required.is_empty());
         if answered || force || now.saturating_duration_since(since) >= TOUCH_ACK_TIMEOUT {
             self.owner = Owner::Browser;
             return Verdict::Decided(Owner::Browser);
@@ -544,6 +555,20 @@ mod tests {
         let start = g.start(t);
         g.ack(start, false, TOUCH_ACTION_PAN_Y);
         assert_eq!(g.verdict(t, true, false, false, busy), Verdict::Decided(Owner::Page));
+    }
+
+    #[test]
+    fn a_finger_outside_the_touch_areas_waits_for_nothing() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        g.start(t);
+        g.outside_touch_areas();
+        // The page's listeners still hear the move.
+        assert!(g.moved(t, true, true).is_some());
+        assert_eq!(g.moved(t, true, false), None);
+        assert_eq!(g.verdict(t, true, true, false, None), Verdict::Decided(Owner::Browser));
+        assert!(g.pointer_cancel_due());
+        assert!(matches!(g.moved(t, true, true), Some((_, false))));
     }
 
     #[test]

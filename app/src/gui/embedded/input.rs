@@ -4,7 +4,7 @@
 
 use super::placeholder::{Key, PLACEHOLDERS};
 use super::view::Placement;
-use super::{App, ContentHandle, Document, PageState, Route, ToContent, Tree};
+use super::{App, ContentHandle, Document, Frame, PageState, Route, ToContent, Tree};
 use crate::gui::content::{KeyInput, TouchPhase};
 use rabbithole_engine::dom::NodeId;
 use rabbithole_engine::gfx::Rect;
@@ -372,6 +372,18 @@ impl Tree {
         match self.input.touch.get() {
             Some(Target::Child(route)) => self.document(route).and_then(|d| d.handle.busy_for()),
             _ => root.and_then(ContentHandle::busy_for),
+        }
+    }
+
+    /// May a finger that went down at `css` need the answer of the document
+    /// that took it: is it in a touch area of its frame? Without a frame
+    /// (`root`: the top document's and its scroll offset) it may.
+    #[cfg(any(test, target_os = "android"))]
+    pub(in crate::gui) fn touch_asks(&self, root: Option<&Frame>, css: Point, scroll: Point) -> bool {
+        match self.input.touch.get() {
+            Some(Target::Child(route)) => self.at(route, css.0, css.1)
+                .is_none_or(|(doc, x, y)| doc.frame.as_ref().is_none_or(|f| f.touch_areas.contains((x, y), doc.scroll))),
+            _ => root.is_none_or(|f| f.touch_areas.contains(css, scroll)),
         }
     }
 
@@ -1045,7 +1057,7 @@ mod tests {
             remote_revision: 0,
             seq: 1, canvas: Arc::new(Pixels::from_slice(1, 1, &[0])), tiles: None, origin: (0.0, 0.0), scale: 1.0,
             scroll: (0.0, 0.0), content, min_scroll_x: 0.0, background: Color::WHITE, layers: Vec::new(), video: Vec::new(),
-            raster_timing: None, scroll_containers: Arc::new(containers), blocked_buttons: Arc::default(),
+            raster_timing: None, scroll_containers: Arc::new(containers), touch_areas: Default::default(), blocked_buttons: Arc::default(),
         }
     }
 

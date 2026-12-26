@@ -144,6 +144,9 @@ pub(crate) struct Listened {
     pub blocking: std::collections::HashSet<String>,
     /// See `ScriptHost::touch_listeners`.
     pub touch: (bool, bool),
+    /// See `ScriptHost::touch_targets`.
+    pub touch_nodes: std::collections::HashSet<NodeId>,
+    pub touch_anywhere: bool,
 }
 
 /// Debug builds, and runs with `RH_VERIFY_LISTENERS=1`, read the listener
@@ -155,8 +158,13 @@ fn verify_listeners() -> bool {
 
 impl HostState {
     /// [`Listened`] of the listeners there are now.
+    /// Changes whenever the listener tables were touched.
+    pub(crate) fn listener_revision(&self) -> (u64, u64) {
+        (self.listeners.revision, self.listener_counts.revision)
+    }
+
     pub(crate) fn listened(&self) -> Rc<Listened> {
-        let at = (self.listeners.revision, self.listener_counts.revision);
+        let at = self.listener_revision();
         let mut kept = self.listened.borrow_mut();
         if let Some((seen, l)) = kept.as_ref() {
             if *seen == at {
@@ -186,7 +194,14 @@ impl HostState {
                 registered += 1;
                 cancels |= !l.passive;
             }
-            blocking |= cancels || *count > registered && !matches!(key, TargetKey::Window);
+            if cancels || *count > registered && !matches!(key, TargetKey::Window) {
+                blocking = true;
+                match key {
+                    TargetKey::Node(n) if n.doc == 0 => { out.touch_nodes.insert(n.node); }
+                    TargetKey::Node(_) | TargetKey::Window => out.touch_anywhere = true,
+                    TargetKey::Object(_) => {}
+                }
+            }
         }
         out.touch = (blocking, any);
         out

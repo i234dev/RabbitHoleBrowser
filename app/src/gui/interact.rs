@@ -1795,7 +1795,7 @@ mod scrollbar_tests {
                 hold_scroll: false,
                 #[cfg(target_os = "android")]
                 remote_revision: 0,
-                background: Color::WHITE, layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), blocked_buttons: Arc::new(Vec::new()),
+                background: Color::WHITE, layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(), blocked_buttons: Arc::new(Vec::new()),
             });
             app.tabs.push(tab);
         }

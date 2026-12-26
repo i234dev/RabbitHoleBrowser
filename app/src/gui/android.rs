@@ -264,6 +264,9 @@ impl App {
                     if !self.send_touch(Phase::Start, seq, touch.id, css, true) {
                         g.dropped(seq);
                     }
+                    if self.tab().is_some_and(|tab| !tab.embeds.touch_asks(tab.frame.as_ref(), css, tab.scroll)) {
+                        g.outside_touch_areas();
+                    }
                     self.touch.next_seq = g.next_seq();
                     self.touch.gesture = Some(g);
                 }
