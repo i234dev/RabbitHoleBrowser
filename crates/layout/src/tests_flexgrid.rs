@@ -1550,3 +1550,239 @@ fn column_flex_container_intrinsic_width_counts_the_baseline_alignment_of_its_it
     assert_near!(fx.by_id(&t, "a3").rect.x, 50.0);
     assert_near!(fx.by_id(&t, "d").rect.w, 50.0);
 }
+
+fn boxes(html: &str, css: &str) -> (Fx, LayoutTree) {
+    let fx = Fx::new(html, &format!("body {{ margin: 0 }} {css}"));
+    let tree = fx.layout();
+    (fx, tree)
+}
+
+#[test]
+fn absolute_vertical_table_with_auto_margins_is_as_wide_as_its_content() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=t><div style='width: 30px; height: 20px'></div></div></div>",
+        "#c { position: relative; width: 200px; height: 100px } #t { display: table; position: absolute; left: 0; right: 0; margin: auto; writing-mode: vertical-rl }",
+    );
+    // (The vertical box's physical geometry is its wrapper's.)
+    let wrapper = &fx.by_id(&t, "c").children[0];
+    assert_near!(wrapper.rect.w, 30.0);
+    assert_near!(wrapper.rect.x, 85.0);
+}
+
+#[test]
+fn absolute_tables_shrink_to_fit_unless_justify_self_stretches_them() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=t><div style='width: 30px; height: 20px'></div></div></div>",
+        "#c { position: relative; width: 200px; height: 100px } #t { display: table; position: absolute; left: 0; right: 0 }",
+    );
+    assert_near!(fx.by_id(&t, "t").rect.w, 30.0);
+    let (fx, t) = boxes(
+        "<div id=c><div id=t><div style='width: 30px; height: 20px'></div></div></div>",
+        "#c { position: relative; width: 200px; height: 100px } #t { display: table; position: absolute; left: 0; right: 0; justify-self: stretch }",
+    );
+    assert_near!(fx.by_id(&t, "t").rect.w, 200.0);
+}
+
+#[test]
+fn absolute_aspect_ratio_boxes_stretch_only_where_alignment_says() {
+    let css = "#c { position: relative; width: 60px; height: 60px } #c > div { position: absolute; inset: 5px 10px; aspect-ratio: 1; min-width: 20px; min-height: 20px }";
+    for (align, w, h) in [
+        ("justify-self: start; align-self: start", 20.0, 20.0),
+        ("justify-self: stretch; align-self: start", 40.0, 40.0),
+        ("justify-self: start; align-self: stretch", 50.0, 50.0),
+        ("justify-self: stretch; align-self: stretch", 40.0, 50.0),
+    ] {
+        let (fx, t) = boxes(&format!("<div id=c><div id=a style='{align}'></div></div>"), css);
+        assert_near!(fx.by_id(&t, "a").rect.w, w);
+        assert_near!(fx.by_id(&t, "a").rect.h, h);
+    }
+}
+
+#[test]
+fn percentage_height_items_stay_out_of_row_baselines_of_intrinsic_rows() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=a></div><div id=b></div></div>",
+        "#c { display: grid; grid-template-columns: 50px 50px; align-items: baseline } #a { height: 50px } #b { height: 200% }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.y, 0.0);
+    assert_near!(fx.by_id(&t, "b").rect.y, 0.0);
+    // A baseline of its own contents does not depend on the height.
+    let (fx, t) = boxes(
+        "<div id=c><div id=a style='padding-top: 20px'>x</div><div id=b>x</div></div>",
+        "#c { display: grid; grid-template-columns: 50px 50px; align-items: baseline; line-height: 10px } #b { height: 50% }",
+    );
+    assert_near!(fx.by_id(&t, "b").rect.y, 20.0);
+}
+
+#[test]
+fn absolute_flex_children_of_another_writing_mode_take_their_own_start() {
+    // `vertical-lr` with `rtl`: the child's inline start is the bottom.
+    let (fx, t) = boxes(
+        "<div id=c><div id=a></div></div>",
+        "#c { display: flex; flex-flow: column; writing-mode: vertical-rl; width: 100px; height: 100px; position: relative }
+         #a { position: absolute; width: 20px; height: 20px; writing-mode: vertical-lr; direction: rtl; align-self: self-start }",
+    );
+    // (Logical space: x is the page's vertical axis.)
+    assert_near!(fx.by_id(&t, "c").children[0].rect.x, 80.0);
+}
+
+#[test]
+fn absolute_grid_children_self_end_follows_their_own_direction() {
+    // `vertical-lr` with `rtl`: the item's inline end is the top.
+    let (fx, t) = boxes(
+        "<div id=c><div id=a></div></div>",
+        "#c { display: grid; position: relative; width: 100px; height: 100px }
+         #a { position: absolute; width: 20px; height: 20px; writing-mode: vertical-lr; direction: rtl; align-self: self-end }",
+    );
+    // (The vertical box's physical geometry is its wrapper's.)
+    assert_near!(fx.by_id(&t, "c").children[0].rect.y, 0.0);
+}
+
+#[test]
+fn an_orthogonal_items_min_content_row_contribution_is_its_min_content_height() {
+    // The row of a 50px grid takes the two 25px inline blocks on two
+    // vertical lines' height, not their max-content 50px sum.
+    let (fx, t) = boxes(
+        "<div id=c><div id=a><span></span> <span></span></div></div>",
+        "#c { display: grid; width: 100px; height: 30px; font-size: 0 } #a { writing-mode: vertical-lr } span { display: inline-block; width: 25px; height: 25px }",
+    );
+    let wrapper = &fx.by_id(&t, "c").children[0];
+    assert_near!(wrapper.rect.h, 30.0);
+}
+
+#[test]
+fn an_orthogonal_item_of_row_lanes_is_as_wide_as_its_lines_in_the_row() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=a><span></span> <span></span></div></div>",
+        "#c { display: grid-lanes; grid-lanes-direction: row; width: 100px; height: 30px; font-size: 0 } #a { writing-mode: vertical-lr } span { display: inline-block; width: 25px; height: 25px }",
+    );
+    let wrapper = &fx.by_id(&t, "c").children[0];
+    assert_near!(wrapper.rect.h, 30.0);
+    assert_near!(wrapper.rect.w, 50.0);
+}
+
+#[test]
+fn auto_repeat_in_a_border_box_counts_percentage_padding_of_the_containing_block() {
+    let (fx, t) = boxes(
+        "<div id=p><div id=c></div></div>",
+        "#p { width: 300px } #c { display: grid; box-sizing: border-box; padding: 10%; width: 200px; max-height: 200px; grid-template-rows: repeat(auto-fill, 50px) }",
+    );
+    assert_near!(fx.by_id(&t, "c").rect.h, 160.0);
+}
+
+#[test]
+fn intrinsic_cross_limits_of_replaced_flex_items_are_their_natural_size() {
+    let (fx, t) = boxes(
+        "<div id=c><canvas id=a width=50 height=50 style='height: 0; min-height: max-content'></canvas></div>",
+        "#c { display: flex; width: 300px } canvas { display: block }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.w, 50.0);
+    assert_near!(fx.by_id(&t, "a").rect.h, 50.0);
+}
+
+#[test]
+fn nested_stretched_flex_containers_keep_definite_percentage_heights() {
+    let (fx, t) = boxes(
+        "<div id=c><div><div><div id=a><div style='height: 50px'></div></div></div></div></div>",
+        "#c { display: flex; width: 100px; height: 50px } #c > div { display: flex } #c div { min-width: 0; min-height: 0 } #a { height: 50%; overflow: hidden }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.h, 25.0);
+}
+
+#[test]
+fn a_contained_drop_down_takes_its_contain_intrinsic_size() {
+    let (fx, t) = boxes(
+        "<select id=a><option>a rather long option label</option></select>",
+        "select { contain: size; contain-intrinsic-size: 40px 0px; padding: 0; border: 0 }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.h, 0.0);
+    assert!(fx.by_id(&t, "a").rect.w < 70.0);
+}
+
+#[test]
+fn auto_layout_merges_columns_that_no_cell_starts_in() {
+    let (fx, t) = boxes(
+        "<table id=t><tr><td id=a colspan=10></td></tr></table>",
+        "table { border-spacing: 10px } td { width: 50px; padding: 0; height: 10px }",
+    );
+    assert_near!(fx.by_id(&t, "t").rect.w, 70.0);
+    // Two `col` elements keep the columns their cell spans.
+    let (fx, t) = boxes(
+        "<table id=t><col><col><tr><td id=a colspan=2 style='width: auto'></td></tr></table>",
+        "table { border-spacing: 10px } td { padding: 0; height: 10px }",
+    );
+    assert_near!(fx.by_id(&t, "t").rect.w, 30.0);
+}
+
+#[test]
+fn stretch_aligned_absolute_replaced_boxes_fill_the_inset_space() {
+    let (fx, t) = boxes(
+        "<div id=c><canvas id=a width=10 height=10></canvas></div>",
+        "#c { position: relative; width: 60px; height: 60px } #a { position: absolute; inset: 5px 10px; justify-self: stretch; align-self: start }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.w, 40.0);
+    assert_near!(fx.by_id(&t, "a").rect.h, 40.0);
+}
+
+#[test]
+fn justify_content_right_is_line_right_along_a_vertical_main_axis() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=a></div></div>",
+        "#c { display: flex; writing-mode: vertical-rl; justify-content: right; width: 20px; height: 100px } #a { width: 20px; height: 10px }",
+    );
+    // (Logical space: x is the inline axis, the page's vertical one.)
+    assert_near!(fx.by_id(&t, "a").rect.x, 90.0);
+}
+
+#[test]
+fn baseline_of_a_block_flipped_item_is_measured_from_its_own_side() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=a><span></span></div><div id=b><span></span><br><span></span></div></div>",
+        "#c { display: flex; writing-mode: vertical-lr; align-items: baseline; width: 200px; height: 200px; font-size: 0; line-height: 40px }
+         #b { writing-mode: vertical-rl } span { display: inline-block; width: 10px; height: 10px }",
+    );
+    // It aligns with the last-baseline group, at the far side of the line
+    // (logical y is the page's x here).
+    let c = fx.by_id(&t, "c");
+    assert_near!(c.children[0].rect.y, 0.0);
+    assert_near!(c.children[1].rect.y, 120.0);
+}
+
+#[test]
+fn fixed_layout_columns_share_a_spanned_width_without_the_spacing() {
+    let (fx, t) = boxes(
+        "<table><tr><td colspan=2 style='width: 110px'></td><td></td></tr><tr><td id=c></td><td></td><td></td></tr></table>",
+        "table { table-layout: fixed; width: 300px; border-spacing: 10px } td { padding: 0; height: 10px }",
+    );
+    assert_near!(fx.by_id(&t, "c").rect.w, 50.0);
+}
+
+#[test]
+fn a_spanning_percentage_is_shared_by_the_columns_it_spans() {
+    let (fx, t) = boxes(
+        "<table><tr><td colspan=2 style='width: 40%'></td><td></td></tr><tr><td id=a><div style='width: 10px'></div></td><td id=b><div style='width: 30px'></div></td><td></td></tr></table>",
+        "table { width: 400px; border-spacing: 0 } td { padding: 0; height: 10px }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.w, 40.0);
+    assert_near!(fx.by_id(&t, "b").rect.w, 120.0);
+}
+
+#[test]
+fn a_spanning_cells_width_does_not_constrain_its_merged_column() {
+    let (fx, t) = boxes(
+        "<table><tr><td id=a colspan=10></td><td id=b></td></tr></table>",
+        "table { width: 400px; border-spacing: 20px } td { width: 50px; padding: 0; height: 10px }",
+    );
+    assert_near!(fx.by_id(&t, "a").rect.w, 290.0);
+    assert_near!(fx.by_id(&t, "b").rect.w, 50.0);
+}
+
+#[test]
+fn a_first_row_without_cells_gives_the_table_the_baseline_of_its_top() {
+    let (fx, t) = boxes(
+        "<table id=t><tr></tr><tr><td><div style='height: 20px'></div></td></tr></table>",
+        "table { border-spacing: 10px } td { padding: 0 }",
+    );
+    let table = fx.by_id(&t, "t");
+    assert_near!(table.first_baseline().expect("a table has a baseline") - table.rect.y, 10.0);
+}
