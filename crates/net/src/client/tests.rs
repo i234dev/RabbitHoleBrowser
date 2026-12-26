@@ -180,3 +180,74 @@ fn stale_h2_miss_reuses_published_connection_and_preserves_its_stream() {
     assert_eq!(first_body, b"GET /hold conn0");
     assert_eq!(connections, 1, "a stale miss must not open a second connection");
 }
+
+/// Over HTTP/1.1 a request that starts while another is at work takes that
+/// one's connection when it is free before a new one is made, which goes to
+/// the pool.
+#[test]
+fn a_request_takes_a_connection_that_is_free_before_its_own_is_made() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (held_tx, held_rx) = mpsc::channel::<()>();
+    let held = Arc::new(Mutex::new(held_rx));
+    thread::spawn(move || {
+        for (number, socket) in listener.incoming().enumerate() {
+            let Ok(mut socket) = socket else { break };
+            let held = held.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                loop {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        if reader.read_exact(&mut byte).is_err() {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    if head.starts_with(b"GET /held") {
+                        let _ = held.lock().unwrap().recv_timeout(WAIT);
+                    }
+                    let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nconn{number}");
+                }
+            });
+        }
+    });
+    let client = Arc::new(Client::new(6));
+    let fetch = |path: &str| {
+        let (client, url) = (client.clone(), Url::parse_absolute(&format!("http://{addr}{path}")).unwrap());
+        thread::spawn(move || {
+            let mut body = String::new();
+            get(&client, &url).unwrap().body.read_to_string(&mut body).unwrap();
+            body
+        })
+    };
+    let first = fetch("/held");
+    let key = origin_key(&Url::parse_absolute(&format!("http://{addr}/")).unwrap());
+    let start = Instant::now();
+    while client.stats.connections.load(Ordering::SeqCst) == 0 || !client.has_connection_h1(&key) {
+        assert!(start.elapsed() < WAIT);
+        thread::sleep(Duration::from_millis(2));
+    }
+    let (dialing_tx, dialing_rx) = mpsc::channel();
+    let (dial_tx, dial_rx) = mpsc::channel::<()>();
+    *client.before_dial.lock().unwrap() = Some(Box::new(move || {
+        dialing_tx.send(()).unwrap();
+        dial_rx.recv_timeout(WAIT).expect("release the connection");
+    }));
+    let second = fetch("/next");
+    dialing_rx.recv_timeout(WAIT).expect("the second request connects");
+    held_tx.send(()).unwrap();
+    assert_eq!(first.join().unwrap(), "conn0");
+    assert_eq!(second.join().unwrap(), "conn0", "it waited for its own connection");
+    dial_tx.send(()).unwrap();
+    while client.idle.lock().unwrap().get(&key).map_or(0, Vec::len) != 2 {
+        assert!(start.elapsed() < WAIT, "the connection made did not reach the pool");
+        thread::sleep(Duration::from_millis(2));
+    }
+    // (The slot it held is given back just after.)
+    while client.limiter.st.lock().unwrap().0.contains_key(&key) {
+        assert!(start.elapsed() < WAIT, "a slot was kept");
+        thread::sleep(Duration::from_millis(2));
+    }
+}

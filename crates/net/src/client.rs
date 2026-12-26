@@ -262,6 +262,17 @@ impl Drop for Preconnecting {
     }
 }
 
+/// A connection being made for a request that also takes one that another
+/// request is done with, whichever is there first. Guarded by `Client::idle`,
+/// whose condition variable tells of either.
+#[derive(Default)]
+struct Dial {
+    made: Option<std::io::Result<transport::Connected>>,
+    /// The request went on without it: the connection is for the pool. Until
+    /// then it counts as one of the host's.
+    left: Option<SlotGuard>,
+}
+
 // -------------------------------------------------------------- limiter
 
 #[derive(Default)]
@@ -303,6 +314,7 @@ impl Drop for SlotGuard {
 pub struct Client {
     h2: Mutex<HashMap<String, H2Conn>>,
     idle: Mutex<HashMap<String, Vec<H1Conn>>>,
+    idle_cv: Condvar,
     origins: Mutex<HashMap<String, OriginInfo>>,
     origins_cv: Condvar,
     limiter: Limiter,
@@ -320,6 +332,9 @@ pub struct Client {
     before_preconnect: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     on_preconnect_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run by a [`Dial`] before it connects.
+    #[cfg(test)]
+    before_dial: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -340,6 +355,7 @@ impl Client {
         Client {
             h2: Mutex::new(HashMap::new()),
             idle: Mutex::new(HashMap::new()),
+            idle_cv: Condvar::new(),
             origins: Mutex::new(HashMap::new()),
             origins_cv: Condvar::new(),
             limiter: Limiter { st: Mutex::new((HashMap::new(), 0)), cv: Condvar::new(), per_host: per_host.max(1) },
@@ -352,6 +368,8 @@ impl Client {
             before_preconnect: Mutex::new(None),
             #[cfg(test)]
             on_preconnect_wait: Mutex::new(None),
+            #[cfg(test)]
+            before_dial: Mutex::new(None),
         }
     }
 
@@ -404,7 +422,10 @@ impl Client {
     }
 
     fn take_idle(&self, key: &str) -> Option<H1Conn> {
-        let mut idle = self.idle.lock().unwrap();
+        Self::pop_idle(&mut self.idle.lock().unwrap(), key)
+    }
+
+    fn pop_idle(idle: &mut HashMap<String, Vec<H1Conn>>, key: &str) -> Option<H1Conn> {
         let list = idle.get_mut(key)?;
         while let Some(c) = list.pop() {
             if c.idle_since.elapsed() < IDLE_LIMIT {
@@ -420,6 +441,73 @@ impl Client {
         list.retain(|c| c.idle_since.elapsed() < IDLE_LIMIT);
         if list.len() < MAX_IDLE_PER_HOST {
             list.push(conn);
+            self.idle_cv.notify_all();
+        }
+    }
+
+    /// Whether a request other than the one asking is at work on an HTTP/1.1
+    /// connection to this origin, which it may be done with soon.
+    fn others_at_work(&self, key: &str) -> bool {
+        self.limiter.st.lock().unwrap().0.get(key).is_some_and(|h| h.active > 1)
+    }
+
+    /// Connect for `req`, or take the connection that another request is done
+    /// with before that: over HTTP/1.1 a new one costs its round trips first.
+    /// The connection being made then goes to the pool.
+    fn connect_or_reuse(self: &Arc<Self>, url: &Url, key: &str, alpn: Alpn, timeout: Duration, cancel: Option<&CancelToken>) -> Result<Result<H1Conn, transport::Connected>, ClientError> {
+        let port = url.port.or(url.default_port()).unwrap_or(80);
+        // (A thread that may not connect fails here as it would there.)
+        transport::check_direct_network()?;
+        let dial = Arc::new(Mutex::new(Dial::default()));
+        let (client, ours, scheme, host, name) = (self.clone(), dial.clone(), url.scheme.clone(), url.host.clone(), key.to_string());
+        let started = std::thread::Builder::new().name("rabbithole-dial".into()).spawn(move || {
+            // The request was allowed to connect (above).
+            let _browser = transport::browser_side();
+            #[cfg(test)]
+            {
+                let hook = client.before_dial.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            let made = transport::connect_with(&scheme, &host, port, alpn, timeout, client.access.as_deref());
+            let idle = client.idle.lock().unwrap();
+            let mut dial = ours.lock().unwrap();
+            let Some(slot) = dial.left.take() else {
+                dial.made = Some(made);
+                client.idle_cv.notify_all();
+                return;
+            };
+            drop((dial, idle));
+            if let Some(connected) = made.ok().filter(|c| !c.h2) {
+                client.stats.connections.fetch_add(1, Ordering::Relaxed);
+                let mut conn = H1Conn::new(connected.stream, connected.via_proxy);
+                // (As one made ahead: the server may drop it unused.)
+                conn.reused = true;
+                client.put_idle(&name, conn);
+            }
+            drop(slot);
+        });
+        if started.is_err() {
+            return Ok(Err(transport::connect_with(&url.scheme, &url.host, port, alpn, timeout, self.access.as_deref())?));
+        }
+        let deadline = Instant::now() + timeout;
+        let mut idle = self.idle.lock().unwrap();
+        loop {
+            let leave = || dial.lock().unwrap().left = Some(SlotGuard { limiter: self.clone(), key: key.to_string() }.claim());
+            if let Some(made) = dial.lock().unwrap().made.take() {
+                return Ok(Err(made?));
+            }
+            if let Some(conn) = Self::pop_idle(&mut idle, key) {
+                leave();
+                return Ok(Ok(conn));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || cancel.is_some_and(CancelToken::is_cancelled) {
+                leave();
+                return Err(if left.is_zero() { ClientError::Timeout } else { ClientError::Io("request cancelled".into()) });
+            }
+            idle = self.idle_cv.wait_timeout(idle, left.min(Duration::from_millis(50))).unwrap().0;
         }
     }
 
@@ -689,13 +777,24 @@ impl Client {
             Some(self.acquire_slot(key, req.priority, timeout)?)
         };
         let reused = if discovering { None } else { self.take_idle(key) };
+        let no_h2 = self.origins.lock().unwrap().get(key).map(|o| o.no_h2).unwrap_or(false);
+        let alpn = if no_h2 { Alpn::Http1 } else { Alpn::H2OrHttp1 };
+        let (reused, connected) = if reused.is_none() && !discovering && self.others_at_work(key) {
+            match self.connect_or_reuse(req.url, key, alpn, timeout, req.cancel)? {
+                Ok(conn) => (Some(conn), None),
+                Err(connected) => (None, Some(connected)),
+            }
+        } else {
+            (reused, None)
+        };
         let mut conn = match reused {
             Some(c) => c,
             None => {
-                let no_h2 = self.origins.lock().unwrap().get(key).map(|o| o.no_h2).unwrap_or(false);
                 let port = req.url.port.or(req.url.default_port()).unwrap_or(80);
-                let alpn = if no_h2 { Alpn::Http1 } else { Alpn::H2OrHttp1 };
-                let connected = transport::connect_with(&req.url.scheme, &req.url.host, port, alpn, timeout, self.access.as_deref());
+                let connected = match connected {
+                    Some(connected) => Ok(connected),
+                    None => transport::connect_with(&req.url.scheme, &req.url.host, port, alpn, timeout, self.access.as_deref()),
+                };
                 let connected = match connected {
                     Ok(c) => c,
                     Err(e) => {
