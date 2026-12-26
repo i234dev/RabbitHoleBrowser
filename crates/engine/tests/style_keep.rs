@@ -434,3 +434,35 @@ fn has_answers_survive_a_sheet_that_changes() {
     page.doc.set_attr(w, "class", None);
     check(&engine, &mut page, "neither");
 }
+
+/// Thousands of changes in one flush below a `body` with a `:has()`: it is asked once, and the
+/// page is not restyled whole because of the many questions.
+#[test]
+fn many_changes_ask_each_has_once() {
+    verify_every_flush();
+    let rows: String = (0..3000).map(|i| format!("<div class=r{}><i></i></div>", i % 3)).collect();
+    let (engine, mut page) = load(&format!("<html><head><style>body:has(.open) p {{ color: green }} html:has(.mark) p {{ margin: 0 }} main:has(+ .mark) p {{ padding: 1px }} .r1:has(.on) i {{ color: red }}</style></head><body><main id=m><p id=p>text</p>{rows}</main><aside id=s></aside></body></html>"));
+    check(&engine, &mut page, "initial");
+    let m = page.doc.element_by_id("m").unwrap();
+    let (p, s) = (page.doc.element_by_id("p").unwrap(), page.doc.element_by_id("s").unwrap());
+    let rows: Vec<_> = page.doc.children(m).skip(1).collect();
+    page.doc.set_attr(p, "class", Some("on"));
+    check(&engine, &mut page, "first change");
+    let full = page.incr.stats.style_full;
+    for &r in &rows {
+        let inner = page.doc.first_child(r).unwrap();
+        page.doc.set_attr(inner, "class", Some("on"));
+    }
+    check(&engine, &mut page, "every row");
+    assert_eq!(page.incr.stats.style_full, full, "{:?}", page.incr.stats);
+    // Flips of the ancestors and of a preceding sibling among many other changes.
+    for (i, &r) in rows.iter().enumerate() {
+        let inner = page.doc.first_child(r).unwrap();
+        page.doc.set_attr(inner, "class", Some(if i == 1500 { "open" } else if i % 5 == 0 { "on" } else { "off" }));
+    }
+    page.doc.set_attr(s, "class", Some("mark"));
+    check(&engine, &mut page, "opened and marked");
+    page.doc.set_attr(s, "class", None);
+    for &r in &rows { let inner = page.doc.first_child(r).unwrap(); page.doc.set_attr(inner, "class", None); }
+    check(&engine, &mut page, "all off");
+}
