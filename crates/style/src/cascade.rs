@@ -851,6 +851,10 @@ pub(crate) struct ElementOut {
     /// The element uses `inherit` for a non-inherited property, so it must
     /// be restyled whenever its parent's style changes at all.
     pub(crate) inherit_dep: bool,
+    /// Some value was computed from the element's `sibling-index()` or
+    /// `sibling-count()`, so it must be restyled whenever its parent's list
+    /// of child elements changes.
+    pub(crate) sibling_dep: bool,
 }
 
 /// Parsed `style` attributes and presentational hints, keyed by source
@@ -1310,7 +1314,9 @@ fn compute_element_shared<'a>(
         }
     }
     crate::values::set_container_unit_basis(cq_w, cq_h);
-    let out = cascade_matched(doc, node, matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
+    let mut out = cascade_matched(doc, node, matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
+    // (Such a style is not shared: the scope is there only with `need_attrs`.)
+    out.sibling_dep = need_attrs && TREE_POS_READ.with(std::cell::Cell::get);
     if let (Some(cache), Some(k)) = (share, key) {
         if cache.map.len() > 200_000 {
             cache.map.clear();
@@ -1893,7 +1899,7 @@ fn cascade_matched(
     }
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
-    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep };
+    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep, sibling_dep: false };
     if out.style.display.is_none() || pseudo_local.is_empty() {
         return out;
     }
@@ -2653,7 +2659,7 @@ pub fn apply_decorations(style: &mut ComputedStyle, parent: &ComputedStyle) {
 
 /// `sibling-index()` or `sibling-count()`, which a keyframe computes
 /// against the animated element like a custom function.
-pub(crate) fn uses_tree_counting(value: &[Token]) -> bool {
+pub fn uses_tree_counting(value: &[Token]) -> bool {
     value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")))
 }
 
@@ -3012,6 +3018,8 @@ rabbithole_tls::thread_local! {
     /// The element's `sibling-index()` and `sibling-count()` in the same
     /// scope.
     static TREE_POS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((1, 1)) };
+    /// A value was computed from `TREE_POS` since the scope was entered.
+    static TREE_POS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Makes an element's attributes available to `attr()` for a scope.
@@ -3021,12 +3029,13 @@ impl AttrScope {
     fn enter(attrs: Vec<(String, String)>, tree_pos: (u32, u32)) -> AttrScope {
         ELEMENT_ATTRS.with(|a| *a.borrow_mut() = Some(attrs));
         TREE_POS.with(|p| p.set(tree_pos));
+        TREE_POS_READ.with(|r| r.set(false));
         AttrScope
     }
 }
 
 /// An element's 1-based index among its element siblings and their count.
-fn tree_position(doc: &Document, node: NodeId) -> (u32, u32) {
+pub fn tree_position(doc: &Document, node: NodeId) -> (u32, u32) {
     let Some(parent) = doc.parent(node) else { return (1, 1) };
     let mut index = 0;
     let mut count = 0;
@@ -3346,6 +3355,7 @@ fn substitute_impl<'a>(
                 let rest = value[i + 1..].iter().position(|t| *t != Token::Whitespace).map(|p| i + 1 + p);
                 let close = rest.filter(|&p| value[p] == Token::CloseParen)?;
                 let (index, count) = TREE_POS.with(|p| p.get());
+                TREE_POS_READ.with(|r| r.set(true));
                 out.push(Token::computed_number(if f.eq_ignore_ascii_case("sibling-index") { index } else { count } as f64));
                 i = close + 1;
             }

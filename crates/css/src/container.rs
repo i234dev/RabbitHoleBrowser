@@ -1457,10 +1457,13 @@ fn clause_matches(cl: &Clause, doc: &Document, node: NodeId, pseudo: bool, state
         }
     }
     let needs_size = axes.size();
+    // The rules of a pseudo-element are matched before its element has a style:
+    // what the tree holds then is nothing or, on a restyle, the old one.
+    let size_container = |n: NodeId| style.filter(|_| n != node).and_then(|s| s.size_container(n));
     let mut cur = if pseudo { Some(node) } else { parent_element(doc, node) };
     while let Some(n) = cur {
         // (A container the styles now give no box has a stale measurement.)
-        let size = state.containers.get(&n).filter(|_| !style.and_then(|s| s.size_container(n)).is_some_and(|(is_container, no_box)| is_container && no_box));
+        let size = state.containers.get(&n).filter(|_| !size_container(n).is_some_and(|(is_container, no_box)| is_container && no_box));
         let name_ok = |names: &[String]| cl.name.as_ref().is_none_or(|name| names.iter().any(|x| x == name));
         let candidate = if needs_size || axes.scroll || axes.anchored {
             size.is_some_and(|c| {
@@ -1487,7 +1490,7 @@ fn clause_matches(cl: &Clause, doc: &Document, node: NodeId, pseudo: bool, state
         }
         // (The nearest size container has no box: size queries fail.)
         if needs_size && size.is_none() {
-            if let Some((true, inline)) = style.and_then(|s| s.size_container(n)) {
+            if let Some((true, inline)) = size_container(n) {
                 let named = cl.name.as_ref().is_none_or(|name| style.and_then(|s| s.container_names(n)).is_some_and(|names| names.iter().any(|x| x == name)));
                 let svg_content = doc.element(n).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg)
                     && parent_element(doc, n).and_then(|p| doc.element(p)).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg);

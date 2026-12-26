@@ -542,6 +542,10 @@ pub struct LayoutBox {
     pub(crate) no_abs_below: bool,
     /// Building the box's subtree used CSS counters / quotes.
     pub(crate) counter_touch: bool,
+    /// The box holds content of others (the letter an ancestor's
+    /// `::first-letter` took) or is one of several boxes of its element: it is
+    /// built again each time, whatever the counters say.
+    pub(crate) never_reuse: bool,
     /// A run-in became this box's first inline box (the box is rebuilt
     /// rather than reused: the run-in depends on its siblings).
     pub(crate) run_in_host: bool,
@@ -681,6 +685,7 @@ impl LayoutBox {
             reused_layout: false,
             no_abs_below: false,
             counter_touch: false,
+            never_reuse: false,
             run_in_host: false,
             built_from: None,
             counter_io: None,

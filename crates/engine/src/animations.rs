@@ -3544,13 +3544,22 @@ struct VarDeps {
     vars: rabbithole_style::ElementVars,
     names: Vec<Rc<str>>,
     values: Vec<Option<Vec<rabbithole_css::Token>>>,
+    /// The target's place among its siblings, when a value may have been
+    /// computed from it.
+    position: Option<(u32, u32)>,
 }
 
 impl VarDeps {
-    /// `None` when no declaration has a `var()`.
-    fn of<'d>(vars: &rabbithole_style::ElementVars, decls: impl Iterator<Item = &'d rabbithole_css::Declaration>) -> Option<Box<VarDeps>> {
+    /// `None` when no declaration has a `var()` or counts siblings
+    /// (`position`: the target's place among them now).
+    fn of<'d>(vars: &rabbithole_style::ElementVars, decls: impl Iterator<Item = &'d rabbithole_css::Declaration>, position: impl FnOnce() -> (u32, u32)) -> Option<Box<VarDeps>> {
         let mut names: Vec<Rc<str>> = Vec::new();
-        for d in decls.filter(|d| has_var(&d.value)) {
+        let mut counts = false;
+        for d in decls {
+            counts |= may_count_siblings(&d.value);
+            if !has_var(&d.value) {
+                continue;
+            }
             for t in &d.value {
                 if let rabbithole_css::Token::Ident(name) = t {
                     if name.starts_with("--") && !names.iter().any(|n| **n == **name) {
@@ -3559,11 +3568,18 @@ impl VarDeps {
                 }
             }
         }
-        (!names.is_empty()).then(|| Box::new(VarDeps { vars: vars.clone(), values: vars.values(&names), names }))
+        let values = vars.values(&names);
+        // (An unregistered property keeps the function for who refers to it.)
+        counts |= values.iter().flatten().any(|v| may_count_siblings(v));
+        (counts || !names.is_empty()).then(|| Box::new(VarDeps { vars: vars.clone(), values, names, position: counts.then(position) }))
     }
 
-    /// Do the properties still have the values the keyframes have?
-    fn current(&mut self, now: &rabbithole_style::ElementVars) -> bool {
+    /// Do the properties still have the values the keyframes have, and is the
+    /// target `node` where it was among its siblings?
+    fn current(&mut self, now: &rabbithole_style::ElementVars, doc: &rabbithole_dom::Document, node: NodeId) -> bool {
+        if self.position.is_some_and(|p| p != rabbithole_style::cascade::tree_position(doc, node)) {
+            return false;
+        }
         if self.vars == *now {
             return true;
         }
@@ -3573,6 +3589,12 @@ impl VarDeps {
         }
         same
     }
+}
+
+/// `sibling-index()`, `sibling-count()`, or a custom function, whose body may
+/// have them.
+fn may_count_siblings(value: &[rabbithole_css::Token]) -> bool {
+    rabbithole_style::cascade::uses_tree_counting(value) || rabbithole_css::value_uses_custom_function(value)
 }
 
 fn has_var(value: &[rabbithole_css::Token]) -> bool {
@@ -4426,7 +4448,7 @@ impl Engine {
         let (definition_scope, raw) = page.styles.keyframes_for(&page.doc, name_scope, name)?;
         let viewport = (page.viewport.width, page.viewport.height);
         let root_fs = page.styles.root_font_size;
-        let vars = raw.iter().any(|(_, decls)| decls.iter().any(|d| has_var(&d.value))).then(|| vars_of(page, node)).flatten();
+        let vars = raw.iter().any(|(_, decls)| decls.iter().any(|d| has_var(&d.value) || may_count_siblings(&d.value))).then(|| vars_of(page, node)).flatten();
         let mut frames: Vec<Keyframe> = Vec::new();
         let mut animates_transform = false;
         let dependent = raw.iter().any(|(_, decls)| decls.iter().any(context_dependent));
@@ -4469,7 +4491,7 @@ impl Engine {
             }
         }
         frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
-        let vars = vars.and_then(|v| VarDeps::of(&v, raw.iter().flat_map(|(_, decls)| decls.iter())));
+        let vars = vars.and_then(|v| VarDeps::of(&v, raw.iter().flat_map(|(_, decls)| decls.iter()), || rabbithole_style::cascade::tree_position(&page.doc, key_node(node))));
         Some(CssFrames { frames, animates_transform, cq, dependent, vars })
     }
 
@@ -4482,7 +4504,7 @@ impl Engine {
         let Some(now) = vars_of(page, node) else { return };
         for i in 0..page.anim.animations.len() {
             let a = &mut page.anim.animations[i];
-            if a.node != node || a.vars.as_mut().is_none_or(|v| v.current(&now)) {
+            if a.node != node || a.vars.as_mut().is_none_or(|v| v.current(&now, &page.doc, key_node(node))) {
                 continue;
             }
             let (name, scope) = (a.name.clone(), a.name_scope);
@@ -4498,16 +4520,16 @@ impl Engine {
     /// Targets of effects whose keyframes refer to a custom property that
     /// has another value now.
     pub(crate) fn var_targets(&self, page: &mut Page) -> Vec<NodeId> {
-        let Page { anim, incr, .. } = page;
+        let Page { anim, incr, doc, .. } = page;
         let Some(engine) = incr.style_engine() else { return Vec::new() };
         let vars = |key: NodeId| engine.element_vars(key_node(key), key_pseudo(key));
         let mut out: Vec<NodeId> = anim.animations.iter_mut()
-            .filter_map(|a| (!a.vars.as_mut()?.current(&vars(a.node))).then_some(a.node))
+            .filter_map(|a| (!a.vars.as_mut()?.current(&vars(a.node), doc, key_node(a.node))).then_some(a.node))
             .collect();
         if anim.script_frames.values().any(|f| f.vars.is_some()) {
             if let Some(reg) = &anim.script {
                 for e in reg.borrow().effects.iter() {
-                    if anim.script_frames.get_mut(&e.id).and_then(|f| f.vars.as_mut()).is_some_and(|v| !v.current(&vars(e.node))) {
+                    if anim.script_frames.get_mut(&e.id).and_then(|f| f.vars.as_mut()).is_some_and(|v| !v.current(&vars(e.node), doc, key_node(e.node))) {
                         out.push(e.node);
                     }
                 }
@@ -4950,7 +4972,7 @@ impl Engine {
             let needs_vars = page.anim.script_frames.get(&e.id).is_some_and(|f| f.vars.is_some());
             let vars = if needs_vars { vars_of(page, node) } else { None };
             let fresh = page.anim.script_frames.get_mut(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key && f.registry == registry_key
-                && f.vars.as_mut().is_none_or(|v| vars.as_ref().is_some_and(|now| v.current(now))));
+                && f.vars.as_mut().is_none_or(|v| vars.as_ref().is_some_and(|now| v.current(now, &page.doc, key_node(node)))));
             if !fresh {
                 let (frames, vars) = self.resolve_script_frames(page, node, base, &e.frames);
                 page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, registry: registry_key, vars, frames, _held: (base.clone(), parent_rc.clone(), page.incr.style_engine().map(|s| s.registrations().clone())) });
@@ -5004,11 +5026,13 @@ impl Engine {
         let root_fs = page.styles.root_font_size;
         let vars = vars_of(page, node);
         let mut var_decls: Vec<rabbithole_css::Declaration> = Vec::new();
+        let mut counting: Vec<rabbithole_css::Declaration> = Vec::new();
         let resolved = frames
             .iter()
             .map(|f| {
                 let text: String = f.decls.iter().filter(|(p, _)| key_allows(node, p)).map(|(p, v)| format!("{p}: {v};")).collect();
                 let decls = rabbithole_css::parse_declaration_list(&text);
+                counting.extend(decls.iter().filter(|d| may_count_siblings(&d.value)).cloned());
                 // Script keyframes have no originating stylesheet. Resolve
                 // element-dependent functions in the target's tree scope.
                 let decls = page.incr.style_engine().map_or_else(
@@ -5041,7 +5065,7 @@ impl Engine {
                 ScriptKeyframe { offset: f.offset as f32, easing: parse_easing(&f.easing), composite: Composite::parse(&f.composite), values }
             })
             .collect();
-        (resolved, vars.and_then(|v| VarDeps::of(&v, var_decls.iter())))
+        (resolved, vars.and_then(|v| VarDeps::of(&v, var_decls.iter().chain(&counting), || rabbithole_style::cascade::tree_position(&page.doc, key_node(node)))))
     }
 
     /// Apply changes of the script animations' effects (Web Animations) to

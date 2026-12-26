@@ -1894,6 +1894,18 @@ fn in_svg(doc: &Document, n: NodeId) -> bool {
     doc.element(n).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg)
 }
 
+/// Is the text of attribute `name` in the generated content of `node`
+/// (`content: attr(name)`)? Its computed style is the same whatever the text.
+fn shows_attr(styles: &rabbithole_style::StyledTree, node: NodeId, name: &str) -> bool {
+    use rabbithole_css::PseudoElement;
+    let shows = |s: &rabbithole_style::ComputedStyle| match &s.content {
+        rabbithole_style::Content::Items(items) => items.iter().any(|i| matches!(i, rabbithole_style::ContentItem::Attr(a) if a.eq_ignore_ascii_case(name))),
+        _ => false,
+    };
+    styles.get(node).is_some_and(|s| shows(s))
+        || [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker].into_iter().any(|p| styles.pseudo(node, p).is_some_and(|s| shows(s)))
+}
+
 fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &MutationLog, dirty: &mut HashSet<NodeId>, full: &mut bool) {
     if log.overflow {
         *full = true;
@@ -1955,7 +1967,7 @@ fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &
                 let style_only = matches!(name.as_str(), "class" | "id" | "style" | "title" | "role" | "tabindex")
                     || (name.starts_with("data-") && !name.starts_with("data-rh-"))
                     || name.starts_with("aria-");
-                if style_only && style_quiet && doc.element(*node).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Html) {
+                if style_only && style_quiet && doc.element(*node).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Html) && !shows_attr(styles, *node, name) {
                     continue;
                 }
                 add_with_children(*node, dirty);
