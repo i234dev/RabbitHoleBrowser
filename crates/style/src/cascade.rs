@@ -2098,8 +2098,9 @@ fn rollback_removes(winner: &Matched, other: &Matched, kind: Rollback) -> bool {
 
 /// Resolve winning rollback declarations in a sorted declaration list.
 /// `revert-rule` drops the declarations of the winning rule, including
-/// one ordered run of declarations in a nested style block.
-fn rollback_mask(local: &[Matched], keyword: impl Fn(usize) -> Option<Rollback>) -> Vec<bool> {
+/// one ordered run of declarations in a nested style block. Gives the
+/// declarations left, in the order they apply.
+fn rolled_back(local: &[Matched], keyword: impl Fn(usize) -> Option<Rollback>) -> Vec<usize> {
     let mut removed = vec![false; local.len()];
     // `all: revert[-layer]` rolls back every property it wins for: the
     // declarations before it from the same origin (and later layers).
@@ -2111,7 +2112,7 @@ fn rollback_mask(local: &[Matched], keyword: impl Fn(usize) -> Option<Rollback>)
         removed[i] = true;
         for j in 0..i {
             let n = local[j].decl.name.as_str();
-            if n.starts_with("--") || n == "direction" || n == "unicode-bidi" {
+            if outside_all(n) {
                 continue;
             }
             if rollback_removes(&local[i], &local[j], kind) {
@@ -2119,6 +2120,8 @@ fn rollback_mask(local: &[Matched], keyword: impl Fn(usize) -> Option<Rollback>)
             }
         }
     }
+    // Declarations that apply after a later `all`: (declaration, `all`).
+    let mut moved: Vec<(usize, usize)> = Vec::new();
     let mut done: Vec<&str> = Vec::new();
     for i in (0..local.len()).rev() {
         let name = local[i].decl.name.as_str();
@@ -2137,16 +2140,49 @@ fn rollback_mask(local: &[Matched], keyword: impl Fn(usize) -> Option<Rollback>)
                     removed[j] = true;
                 }
             }
+            // `all: unset; display: revert`: the property is rolled back
+            // past the `all` too, which stays for the other ones.
+            let is_all = |j: &usize| !removed[*j] && local[*j].decl.name == "all";
+            let rolled = |j: &usize| rollback_removes(&local[w], &local[*j], kind);
+            if outside_all(name) || name == "all" {
+                continue;
+            }
+            let Some(last) = (0..w).rev().filter(is_all).find(rolled) else { continue };
+            let from = (0..last).rev().filter(is_all).find(|j| !rolled(j)).map_or(0, |j| j + 1);
+            moved.retain(|(j, _)| local[*j].decl.name != name);
+            let before = moved.len();
+            moved.extend((from..last).filter(|&j| !removed[j] && local[j].decl.name == name).map(|j| (j, last)));
+            if moved.len() == before && !(last..local.len()).any(|j| !removed[j] && local[j].decl.name == name) {
+                // Nothing below declares it: the keyword itself applies, as `unset`.
+                removed[w] = false;
+                break;
+            }
         }
         done.push(name);
     }
-    removed
+    if moved.is_empty() {
+        return (0..local.len()).filter(|&i| !removed[i]).collect();
+    }
+    let mut order = Vec::with_capacity(local.len());
+    for i in 0..local.len() {
+        if !removed[i] && !moved.iter().any(|(j, _)| *j == i) {
+            order.push(i);
+        }
+        if local[i].decl.name == "all" {
+            order.extend(moved.iter().filter(|(j, all)| *all == i && !removed[*j]).map(|(j, _)| *j));
+        }
+    }
+    order
+}
+
+/// A property that `all` does not set.
+fn outside_all(name: &str) -> bool {
+    name.starts_with("--") || name == "direction" || name == "unicode-bidi"
 }
 
 fn roll_back(local: &mut Vec<Matched>) {
-    let removed = rollback_mask(local, |i| rollback_keyword(local[i].decl));
-    let mut decisions = removed.into_iter();
-    local.retain(|_| !decisions.next().unwrap());
+    let order = rolled_back(local, |i| rollback_keyword(local[i].decl));
+    *local = order.into_iter().map(|i| local[i]).collect();
 }
 
 /// Apply sorted declarations on top of a style inherited from `parent`.
@@ -2212,8 +2248,8 @@ fn apply_declarations(
     // same origin, layer and rule boundaries as for literal keywords.
     if substituted_rollback {
         let matches: Vec<_> = resolved.iter().map(|(m, _)| **m).collect();
-        let mut removed = rollback_mask(&matches, |i| rabbithole_css::value_rollback_keyword(&resolved[i].1)).into_iter();
-        resolved.retain(|_| !removed.next().unwrap());
+        let order = rolled_back(&matches, |i| rabbithole_css::value_rollback_keyword(&resolved[i].1));
+        resolved = order.into_iter().map(|i| resolved[i].clone()).collect();
     }
 
     // `zoom`: an element that changes the effective zoom inherits the
