@@ -38,6 +38,9 @@ pub const MAX_TO_CLIENT: usize = crate::MAX_PIXELS * 16 + 64;
 pub const MAX_UPLOAD_BYTES: usize = 48 * 1024 * 1024;
 /// Picture slots per context.
 pub const SLOTS: usize = 2;
+/// How long a message may be under way. A service that hangs ends sooner, by
+/// its watchdog, and its end closes the connection.
+pub const HALF_SENT: std::time::Duration = std::time::Duration::from_secs(60);
 /// The time, which tests can set.
 pub(crate) type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 /// `CONTEXT_LOST_WEBGL`.
@@ -76,7 +79,10 @@ pub struct Received {
 /// One end of a connection.
 pub trait Transport: Send {
     /// Sends one message, with a block's descriptor if given: whole, or with
-    /// `Timeout` not at all. A transport that sent part of it closes itself.
+    /// `Timeout` not at all. `deadline` is for its first byte. A message that
+    /// has begun has [`HALF_SENT`] to end: a service busy with long commands
+    /// reads nothing meanwhile, and a large message does not fit in a socket's
+    /// buffer. A transport that sent part of it and no more closes itself.
     fn send(&mut self, message: &[u8], block: Option<&Arc<dyn Block>>, deadline: Instant) -> Result<(), TransportError>;
     /// The next message, of at most `limit` bytes (checked before memory is
     /// had for it). `None` waits for ever; a deadline that has passed only

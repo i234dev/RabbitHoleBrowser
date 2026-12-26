@@ -45,7 +45,7 @@ pub(crate) fn memory(len: usize) -> Option<Arc<dyn Block>> {
 #[cfg(unix)]
 mod socket {
     use super::{lock, memory};
-    use crate::messages::{Block, Received, Transport, TransportError};
+    use crate::messages::{Block, Received, Transport, TransportError, HALF_SENT};
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::sync::{Arc, Mutex};
@@ -94,10 +94,16 @@ mod socket {
             data.extend_from_slice(message);
             self.stream.set_nonblocking(false).map_err(error)?;
             let mut sent = 0;
+            let mut deadline = deadline;
             while sent < data.len() {
                 self.stream.set_write_timeout(Some(left(deadline))).map_err(error)?;
                 match self.stream.write(&data[sent..]) {
-                    Ok(n) if n > 0 => sent += n,
+                    Ok(n) if n > 0 => {
+                        if sent == 0 {
+                            deadline = Instant::now() + HALF_SENT;
+                        }
+                        sent += n;
+                    }
                     other => {
                         let failure = other.err().map_or(TransportError::Closed, error);
                         // Nothing gone: the message can be sent again.

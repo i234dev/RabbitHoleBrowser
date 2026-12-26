@@ -1129,10 +1129,11 @@ fn deeply_nested_shaders_do_not_overflow_the_thread() {
 // ------------------------------------------------------- a driver that is slow
 
 /// `draws` draws in one batch and then the picture, each draw taking `slow`,
-/// with the watchdog and the client's limit given. Returns how often the
+/// and `uploads` messages of 2 MiB sent while it draws, with the watchdog and
+/// the client's limit given. Returns how often the
 /// watchdog fired and whether the frame arrived.
 #[cfg(unix)]
-fn slow_frame(draws: usize, slow: Duration, watchdog: Duration, deadline: Duration) -> (usize, bool) {
+fn slow_frame(draws: usize, uploads: usize, slow: Duration, watchdog: Duration, deadline: Duration) -> (usize, bool) {
     let calls = Arc::new(Calls { slow, ..Calls::default() });
     let fired = Arc::new(AtomicUsize::new(0));
     let count = fired.clone();
@@ -1151,6 +1152,12 @@ fn slow_frame(draws: usize, slow: Duration, watchdog: Duration, deadline: Durati
     for _ in 0..draws {
         line.execute(&mut context, Command::DrawArrays(gl::TRIANGLES, 0, 3)).unwrap();
     }
+    let Ok(Reply::Number(buffer)) = line.execute(&mut context, Command::CreateBuffer) else { panic!() };
+    line.execute(&mut context, Command::BindBuffer(gl::ARRAY_BUFFER, buffer as u32)).unwrap();
+    let bytes = vec![7; 2 << 20];
+    for _ in 0..uploads {
+        line.execute(&mut context, Command::BufferData(gl::ARRAY_BUFFER, bytes.as_slice().into())).unwrap();
+    }
     let arrived = matches!(line.present(&mut context, true), Ok(Some(_))) && line.lost().is_none();
     drop((context, line));
     client.shut_down();
@@ -1163,14 +1170,23 @@ fn slow_frame(draws: usize, slow: Duration, watchdog: Duration, deadline: Durati
 #[cfg(unix)]
 #[test]
 fn a_slow_batch_passes_both_limits() {
-    let (fired, arrived) = slow_frame(8, Duration::from_millis(400), Duration::from_millis(1500), Duration::from_secs(2));
+    let (fired, arrived) = slow_frame(8, 0, Duration::from_millis(400), Duration::from_millis(1500), Duration::from_secs(2));
+    assert_eq!((fired, arrived), (0, true));
+}
+
+/// A message larger than the socket's buffer stays half sent while the service
+/// is busy: that is waiting, not a broken connection.
+#[cfg(unix)]
+#[test]
+fn large_messages_wait_for_a_busy_service() {
+    let (fired, arrived) = slow_frame(3, 3, Duration::from_millis(400), Duration::from_secs(3), Duration::from_secs(5));
     assert_eq!((fired, arrived), (0, true));
 }
 
 #[cfg(unix)]
 #[test]
 fn one_command_over_the_limit_is_caught() {
-    let (fired, _) = slow_frame(1, Duration::from_millis(900), Duration::from_millis(300), Duration::from_secs(5));
+    let (fired, _) = slow_frame(1, 0, Duration::from_millis(900), Duration::from_millis(300), Duration::from_secs(5));
     assert_eq!(fired, 1);
 }
 
