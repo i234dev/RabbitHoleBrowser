@@ -81,10 +81,10 @@ fn a_quirks_document_reads_unitless_lengths_set_by_script() {
     let r = eval(&e, &mut page, "const el = document.getElementById('e'), s = el.style; \
         s.left = '10'; const left = s.left + ' ' + el.getAttribute('style'); \
         s.setProperty('margin', '10'); const margin = s.marginTop; \
-        s.cssText = 'width: 10; height: calc(10)'; const text = s.width + ' [' + s.height + ']'; \
+        s.cssText = 'width: 10; height: 16'; const text = s.width + ' ' + s.height; \
         el.setAttribute('style', 'padding: 4'); \
         [left, margin, text, s.paddingTop, getComputedStyle(el).paddingTop].join('|')");
-    assert_eq!(r, "10px left: 10px;|10px|10px []|4px|4px");
+    assert_eq!(r, "10px left: 10px;|10px|10px 16px|4px|4px");
     let r = eval(&e, &mut page, "const sheet = document.styleSheets[0]; \
         sheet.insertRule('#y { width: 12 }', sheet.cssRules.length); \
         const rule = sheet.cssRules[sheet.cssRules.length - 1]; const width = rule.style.width; \

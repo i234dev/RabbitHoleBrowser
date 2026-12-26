@@ -1488,7 +1488,9 @@ impl Loader {
         }
         #[derive(Clone, PartialEq, Eq, Hash)]
         enum Src {
-            Inline(String, Option<String>),
+            /// Text, media and whether it parses in quirks mode (a sheet of
+            /// a quirks document; never a constructed one).
+            Inline(String, Option<String>, bool),
             Link(Url, Option<String>, Option<bool>),
             /// The `@font-face` rules of `document.fonts`.
             ScriptFaces(String),
@@ -1497,6 +1499,7 @@ impl Loader {
         let mut sources: Vec<(Src, Option<NodeId>, Option<NodeId>)> = Vec::new();
         // `<link>` elements with integrity metadata.
         let mut link_integrity: HashMap<NodeId, String> = HashMap::new();
+        let quirks = doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks;
         let scan = |root: NodeId, scope: Option<NodeId>, sources: &mut Vec<(Src, Option<NodeId>, Option<NodeId>)>, link_integrity: &mut HashMap<NodeId, String>| {
             for n in doc.descendants(root) {
                 let Some(el) = doc.element(n) else { continue };
@@ -1510,7 +1513,7 @@ impl Loader {
                     // Sheet modified through the CSSOM (insertRule, ...).
                     if el.tag == "link" || *source == doc.text_content(n) {
                         let media = el.attr("media").map(|m| m.to_string());
-                        sources.push((Src::Inline(text.clone(), media), scope, None));
+                        sources.push((Src::Inline(text.clone(), media, quirks), scope, None));
                         continue;
                     }
                 }
@@ -1520,7 +1523,7 @@ impl Loader {
                     "style" if el.attr("type").is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("text/css")) => {}
                     "style" => {
                         let media = el.attr("media").map(|m| m.to_string());
-                        sources.push((Src::Inline(doc.text_content(n), media), scope, Some(n)));
+                        sources.push((Src::Inline(doc.text_content(n), media, quirks), scope, Some(n)));
                     }
                     "link" => {
                         let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
@@ -1544,7 +1547,7 @@ impl Loader {
             // come after its own sheets.
             if let Some(list) = doc.adopted_styles.get(&root) {
                 for text in list {
-                    sources.push((Src::Inline(text.clone(), None), scope, None));
+                    sources.push((Src::Inline(text.clone(), None, false), scope, None));
                 }
             }
         };
@@ -1557,7 +1560,7 @@ impl Loader {
         // (Last: script registrations take precedence over `@property`.)
         if let Some(list) = doc.adopted_styles.get(&Document::SCRIPT_PROPERTIES) {
             for text in list {
-                sources.push((Src::Inline(text.clone(), None), None, None));
+                sources.push((Src::Inline(text.clone(), None, false), None, None));
             }
         }
         for root in doc.connected_shadow_roots() {
@@ -1573,7 +1576,7 @@ impl Loader {
                 let Some(n) = *elem else { return true };
                 let nonce = doc.attr(n, "nonce");
                 let (violations, url, text) = match src {
-                    Src::Inline(text, _) => {
+                    Src::Inline(text, ..) => {
                         let hash = |alg: &str| rabbithole_script::digest_base64(alg, text.as_bytes());
                         (rabbithole_net::csp::check_inline(csp, "style-src-elem", nonce, &hash), None, text.clone())
                     }
@@ -1634,10 +1637,12 @@ impl Loader {
         self.fetch_css_into_cache(&to_fetch);
 
         let mut sheets: Vec<Stylesheet> = Vec::new();
-        let quirks = doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks;
         // What decides which `@import`ed sheets apply.
         let import_key = format!("{}{} {css_origin} ", self.load_stylesheets as u8, quirks as u8);
         let inline_key = format!("{import_key}{base}");
+        // A constructed sheet of a quirks document must not share the parse
+        // of a `<style>` with the same text.
+        let constructed_key = quirks.then(|| format!("constructed {inline_key}"));
         let base_str = base.to_string();
         // Shadow trees of the same component share their sheets: parse each
         // (source) once and list every shadow root it is scoped to.
@@ -1652,13 +1657,13 @@ impl Loader {
                     continue;
                 }
             }
-            if let Src::Inline(text, _) = &s {
+            if let Src::Inline(text, ..) = &s {
                 self.note_inline_imports(text, base);
             }
             let parsed = match &s {
                 Src::ScriptFaces(text) => Some(parsed_sheet_cached(text, None, &inline_key, || rabbithole_css::parse_stylesheet(text))),
-                Src::Inline(text, media) => Some(parsed_sheet_cached(text, media.as_deref(), &inline_key, || {
-                    let mut sheet = rabbithole_css::parse_stylesheet(text);
+                Src::Inline(text, media, quirk) => Some(parsed_sheet_cached(text, media.as_deref(), constructed_key.as_deref().filter(|_| !*quirk).unwrap_or(&inline_key), || {
+                    let mut sheet = rabbithole_css::parse_stylesheet_in(text, *quirk);
                     sheet.base_url = Some(base.to_string());
                     self.resolve_imports(&mut sheet, base, 0, env, blocking(elem), quirks);
                     wrap_media(sheet, media.as_deref())
@@ -1683,7 +1688,7 @@ impl Loader {
                     }
                     text.map(|text| {
                         parsed_sheet_cached(&text, media.as_deref(), &format!("{import_key}{url}"), || {
-                            let mut sheet = rabbithole_css::parse_stylesheet(&text);
+                            let mut sheet = rabbithole_css::parse_stylesheet_in(&text, quirks);
                             sheet.base_url = Some(url.to_string());
                             self.resolve_imports(&mut sheet, url, 0, env, blocking(elem), quirks);
                             wrap_media(sheet, media.as_deref())
@@ -1872,7 +1877,7 @@ impl Loader {
                     let entry = if supported { self.caches.lock().unwrap().css.get(&css_key(&url, None, &self.css_origin())).cloned() } else { None };
                     let text = entry.and_then(|sheet| sheet.applicable(quirks, &self.css_origin()));
                     if let Some(text) = text {
-                        let mut imported = rabbithole_css::parse_stylesheet(&text);
+                        let mut imported = rabbithole_css::parse_stylesheet_in(&text, quirks);
                         imported.base_url = Some(url.to_string());
                         let child_blocking = blocking && query.evaluate_dpr(&env, self.device_pixel_ratio);
                         self.resolve_imports(&mut imported, &url, depth + 1, env, child_blocking, quirks);
