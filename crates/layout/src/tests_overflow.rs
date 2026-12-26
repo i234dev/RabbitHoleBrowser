@@ -151,3 +151,11 @@ fn the_viewport_scrollbar_narrows_the_initial_containing_block() {
         assert_eq!(fx.block(&tree, "c").rect.w, 785.0);
     });
 }
+
+#[test]
+fn relative_percentages_resolve_in_an_absolute_box_of_percentage_height() {
+    let fx = Fx::new("<div style='position:relative'>x<div style='position:absolute;top:0;height:100%'>\
+        <div id=t style='position:relative;top:50%;height:4px;width:4px'></div></div></div>");
+    let tree = fx.layout();
+    assert_eq!(fx.block(&tree, "t").rect.y, 10.0);
+}

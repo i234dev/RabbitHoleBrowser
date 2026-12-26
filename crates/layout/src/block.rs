@@ -597,7 +597,9 @@ fn height_definite(b: &LayoutBox, parent_definite: bool) -> bool {
                 || s.aspect_ratio().is_some()
                 || b.wm_wrapper
         }
-        _ => parent_definite,
+        // An absolute box's percentage height is of a padding box already
+        // laid out, definite whatever its height was (CSS Position 3 §2.1).
+        _ => parent_definite || b.flow == Flow::Absolute,
     }
 }
 
