@@ -151,7 +151,7 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.82)
+## Status (v0.2.83)
 
 This release repairs sign-ins that end with a redirect to another site and
 files that a page stores for its next visit. Pages can no longer open tabs
