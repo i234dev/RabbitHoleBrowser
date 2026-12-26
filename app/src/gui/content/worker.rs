@@ -161,6 +161,10 @@ fn settle_step(since: Duration, quiet: Duration, gc_more: bool, busy: bool) -> S
     SettleStep::Run { forced: false }
 }
 
+/// A page hidden for this long rests. Less, and a user going from one tab to
+/// another and back would see its images come sharp again.
+const REST_AFTER: Duration = Duration::from_secs(20);
+
 /// A post-load memory settle waiting for its idle collection to finish and
 /// for the user to stop interacting.
 struct SettlePending {
@@ -615,6 +619,8 @@ struct Worker {
     /// Positions sent to the UI that it has not repeated yet.
     asked_scrolls: std::collections::VecDeque<(f32, f32)>,
     settle_pending: Option<SettlePending>,
+    /// When a page that was hidden goes to rest (see `rest`).
+    rest_due: Option<Instant>,
     /// When the last document was committed, until its first frame is sent
     /// (Android memory diagnostics).
     #[cfg(target_os = "android")]
@@ -837,6 +843,7 @@ impl Worker {
             last_scroll_dispatch: Instant::now(),
             asked_scrolls: Default::default(),
             settle_pending: None,
+            rest_due: None,
             #[cfg(target_os = "android")]
             commit_at: None,
             last_input: Instant::now(),
@@ -924,7 +931,8 @@ impl Worker {
             if self.far.as_ref().is_some_and(|f| f.sent()) { self.dirty = true; }
             self.publish_far();
             self.pool_return();
-            let wake = self.sleep_time();
+            self.rest_if_due();
+            let wait = self.sleep_time();
             // Idle: garbage collector work in short steps, messages first.
             // A settle past its deadline runs before further idle collection.
             let overdue = matches!(self.settle_step(), SettleStep::Run { forced: true });
@@ -1340,6 +1348,10 @@ impl Worker {
             let left = next.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
         }
+        if let Some(at) = self.rest_due {
+            let ms = at.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0 + 1.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
         if let Some(p) = &self.settle_pending {
             // Come back when the quiet period ends, and at the deadline
             // (even while collector work remains).
@@ -1667,17 +1679,7 @@ impl Worker {
                 }
             }
             ToContent::TrimMemory => self.trim_memory(),
-            ToContent::Settle => {
-                // The collection runs in idle steps of the main loop and the
-                // allocator reclaim follows once it is done and the user has
-                // been quiet (see `finish_settle`).
-                let t = Instant::now();
-                if let Some(page) = self.page.as_mut() {
-                    self.engine.request_idle_gc(page);
-                }
-                self.gc_more = true;
-                self.settle_pending = Some(SettlePending { since: t, request: t.elapsed() });
-            }
+            ToContent::Settle => self.request_settle(),
             ToContent::MemReport(label) => self.mem_report(label),
             ToContent::ForgetStorage => {
                 for store in [&self.engine.local_storage, &self.engine.session_storage] {
@@ -1700,6 +1702,8 @@ impl Worker {
                 if active {
                     self.dirty = true;
                 }
+                self.rest_due = (!active && release_hidden_raster_on(self.tab_id)).then(|| Instant::now() + REST_AFTER);
+                if let Some(page) = self.page.as_mut().filter(|_| active) { self.engine.rest_images(page, false); }
                 // The Android browser already owns a snapshot of the last
                 // frame. Keep the document alive, but not a second raster
                 // cache (paint canvas, tile pool, layer tiles) in each hidden
@@ -2360,6 +2364,33 @@ impl Worker {
         self.far_layers = next.layers;
         // A page that changes all the time gives this a small part of its time.
         self.far_due = Instant::now() + t.elapsed() * FAR_REST;
+    }
+
+    /// The page has been hidden for a while: the pixels of images away from the
+    /// screen go (the encoded bytes stay), and what scripts left since the
+    /// load is collected in idle steps and handed back.
+    fn rest_if_due(&mut self) {
+        if self.active || !self.rest_due.is_some_and(|at| at <= Instant::now()) { return; }
+        if self.load_phase.is_some() || self.awaiting_scripts || self.running_scripts.is_some() {
+            self.rest_due = Some(Instant::now() + REST_AFTER);
+            return;
+        }
+        self.rest_due = None;
+        let Some(page) = self.page.as_mut() else { return };
+        self.engine.rest_images(page, true);
+        self.request_settle();
+    }
+
+    /// The collection runs in idle steps of the main loop and the allocator
+    /// reclaim follows once it is done and the user has been quiet (see
+    /// `finish_settle`).
+    fn request_settle(&mut self) {
+        let t = Instant::now();
+        if let Some(page) = self.page.as_mut() {
+            self.engine.request_idle_gc(page);
+        }
+        self.gc_more = true;
+        self.settle_pending = Some(SettlePending { since: t, request: t.elapsed() });
     }
 
     /// Free what can be rebuilt: paint caches, shared images no page holds,
