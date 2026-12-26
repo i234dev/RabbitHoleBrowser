@@ -1344,6 +1344,45 @@ mod process_tests {
             }
         }
 
+        /// What the user asks for on the way back to a page that has not
+        /// answered comes after the page on show, or takes its place.
+        #[test]
+        fn a_view_asked_for_on_the_way_back_comes_after_the_page_on_show() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            for host in ["localhost", "127.0.0.1"] {
+                for view in ["reader", "text", "version", "reload"] {
+                    let why = format!("{view}, back to {host}");
+                    let (port, seen, release) = serve_holding();
+                    let mut s = Session::new(None, false).unwrap();
+                    // (The first visit is answered at once; the way back waits.)
+                    release.send(()).unwrap();
+                    assert_eq!(s.run_script(&format!("open http://{host}:{port}/held\nwait-load 20\nopen http://127.0.0.1:{port}/start\nwait-load 20")), 0, "{why}");
+                    assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tab().unwrap().frame.is_some()));
+                    let idx = s.app.active;
+                    let list = |s: &Session| s.app.tab().unwrap().history.iter().map(|u| u.path.rsplit('/').next().unwrap_or_default().to_string()).collect::<Vec<_>>();
+                    let at = s.app.tab().unwrap().index;
+                    assert_eq!(list(&s)[at - 1..], ["held", "start"], "{why}");
+                    s.app.go_history_tab(idx, -1);
+                    assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, &format!("GET {host}/held")) == 2), "{why}: not asked for");
+                    match view {
+                        "reader" => s.app.open_reader(idx),
+                        "reload" => s.app.reload_tab(idx),
+                        _ => s.app.navigate_tab(idx, &format!("about:{view}"), true),
+                    }
+                    let last = if view == "reload" { "start" } else { view };
+                    let shown = |s: &Session| s.app.tab().unwrap().current_url.as_ref().is_some_and(|u| u.path.ends_with(last));
+                    if view == "reload" { assert!(s.pump_until(Duration::from_secs(20), |_| count(&seen, "GET 127.0.0.1/start") == 2), "{why}: not loaded again"); }
+                    assert!(s.pump_until(Duration::from_secs(20), |s| shown(s) && !s.app.tab().unwrap().is_loading()), "{why}: not shown");
+                    release.send(()).unwrap();
+                    s.pump(Duration::from_millis(500));
+                    assert!(shown(&s), "{why}: {:?}", s.app.tab().unwrap().current_url);
+                    let end = if view == "reload" { vec!["held", "start"] } else { vec!["held", "start", view] };
+                    assert_eq!((list(&s)[at - 1..].to_vec(), s.app.tab().unwrap().index), (end.iter().map(|e| e.to_string()).collect(), at - 2 + end.len()), "{why}");
+                    s.finish();
+                }
+            }
+        }
+
         #[test]
         fn the_page_on_show_cannot_hold_up_the_next_one() {
             let _host = TestHost::new(ProcessModel::Site, 12);
