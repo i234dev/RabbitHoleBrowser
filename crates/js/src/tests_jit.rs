@@ -1269,3 +1269,18 @@ var turns = 0; (function wait() { if (++turns < 60) Promise.resolve().then(wait)
     );
     assert!(r.contains("get,then,p1,v7,p2,no then,ag0,r,ag1,a0a1a2,b0b1b2,ag2,a0a1a2b0b1b231,end"), "{r}");
 }
+
+/// A `return()` that fails for lack of stack leaves nothing behind for the
+/// next generator that is resumed.
+#[test]
+fn a_failed_return_does_not_end_another_generator() {
+    check(
+        "function* g() { try { yield 1; yield 2; yield 3 } finally { closed++ } } var closed = 0, failed = 0;
+         function* outer() { yield* g() }
+         function run(a, b) { a.next(); b.next();
+           function r() { try { r() } catch (e) { try { a.return(0) } catch (e2) { failed++ } } } r();
+           const x = b.next(); return JSON.stringify(x) }
+         [run(g(), g()), run(outer(), g()), run(g(), outer()), failed > 0].join()",
+        r#"{"value":2,"done":false},{"value":2,"done":false},{"value":2,"done":false},true"#,
+    );
+}
