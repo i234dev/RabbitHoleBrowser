@@ -26,14 +26,15 @@ const SCISSOR_TEST: u32 = 0x0C11;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
-    /// Longest wait for the GPU before the context counts as hung.
+    /// Longest wait for the GPU before the context counts as hung. Well under
+    /// the service's watchdog: this loses one context, that every one.
     pub fence_timeout: Duration,
     /// Use a device that cannot serve every advertised limit (tools only).
     pub allow_shortfalls: bool,
 }
 impl Default for Options {
     fn default() -> Self {
-        Options { fence_timeout: Duration::from_secs(4), allow_shortfalls: false }
+        Options { fence_timeout: Duration::from_secs(2), allow_shortfalls: false }
     }
 }
 
@@ -1163,6 +1164,20 @@ impl Device for GlesDevice {
         self.run(|d| unsafe {
             d.objects.release(&d.gl, resource);
             d.check()
+        })
+    }
+
+    fn finish(&mut self) -> DeviceResult {
+        self.run(|d| unsafe {
+            d.wait()?;
+            d.check()
+        })
+    }
+
+    fn flush(&mut self) -> DeviceResult {
+        self.run(|d| unsafe {
+            d.gl.flush();
+            Ok(())
         })
     }
 

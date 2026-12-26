@@ -686,6 +686,30 @@ fn every_job_is_watched() {
 }
 
 #[test]
+fn a_shared_watchdog_sees_the_one_that_hangs() {
+    let fired = Arc::new(AtomicUsize::new(0));
+    let count = fired.clone();
+    let watchdog = TimerWatchdog::new(Duration::from_millis(200), move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    let watchdog = Arc::new(watchdog.unwrap());
+    // One hangs while another begins, moves on and ends all the time.
+    watchdog.begin();
+    let other = watchdog.clone();
+    std::thread::spawn(move || {
+        for _ in 0..60 {
+            other.begin();
+            std::thread::sleep(Duration::from_millis(10));
+            other.progress();
+            other.end();
+        }
+    })
+    .join()
+    .unwrap();
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn the_watchdog_fires_only_without_progress() {
     let fired = Arc::new(AtomicUsize::new(0));
     let count = fired.clone();
@@ -715,6 +739,7 @@ struct Calls {
     slow: Duration,
     sweeps: AtomicUsize,
     pictures: AtomicUsize,
+    finishes: AtomicUsize,
     /// Jobs open now.
     jobs: AtomicUsize,
     dropped: AtomicUsize,
@@ -800,6 +825,10 @@ impl Device for Counting {
         Ok(0)
     }
     fn release(&mut self, _: crate::device::Resource) -> DeviceResult {
+        Ok(())
+    }
+    fn finish(&mut self) -> DeviceResult {
+        self.0.finishes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     fn sweep(&mut self, _: &Context) {
@@ -939,7 +968,8 @@ fn a_batch_and_a_frame_have_their_limits() {
         }
         let calls = Arc::new(Calls::default());
         let (end, heard) = counted(&calls, &Arc::new(Budgets::default()), messages, Duration::ZERO);
-        (end, losses(&heard), calls.pictures.load(Ordering::SeqCst))
+        assert_eq!(calls.pictures.load(Ordering::SeqCst), 0);
+        (end, losses(&heard), calls.finishes.load(Ordering::SeqCst))
     };
     let (end, _, _) = run(&[(vec![Command::Clear(0); 4097], false)]);
     assert!(matches!(end, End::Violation(_)), "{end:?}");
@@ -956,6 +986,92 @@ fn a_batch_and_a_frame_have_their_limits() {
     // And the GPU is waited for on the way.
     let (_, lost, waits) = run(&many[..2]);
     assert_eq!((lost, waits), (vec![], 8));
+}
+
+#[test]
+fn storage_and_pixels_waiting_for_the_gpu_are_waited_for() {
+    // How often the GPU is waited for in `commands`, after a program, a buffer
+    // (4), a texture (5, 512 by 512) and a renderbuffer (6) are made and bound.
+    let waits = |size: u32, commands: Vec<Command>, resizes: u32| {
+        let create = attributes(size, size, 2);
+        let mut model = Context::new_remote(size, size, true, Box::new(Counting(Arc::default()))).unwrap();
+        let mut first = program();
+        first.extend([
+            Command::CreateBuffer,
+            Command::BindBuffer(gl::ARRAY_BUFFER, 4),
+            Command::CreateTexture,
+            Command::BindTexture(gl::TEXTURE_2D, 5),
+            Command::TexImage(gl::TEXTURE_2D, 0, gl::RGBA, 512, 512, 0, gl::RGBA, gl::UNSIGNED_BYTE, None),
+            Command::CreateRenderbuffer,
+            Command::BindRenderbuffer(gl::RENDERBUFFER, 6),
+        ]);
+        let mut messages = vec![create_message(create), batch_message(&mut model, &first), batch_message(&mut model, &commands)];
+        for i in 0..resizes {
+            messages.push(ToService::Resize { ctx: 1, width: 1024 + i % 2, height: 1024 }.encode());
+        }
+        let calls = Arc::new(Calls::default());
+        let (end, heard) = counted(&calls, &Arc::new(Budgets::default()), messages, Duration::ZERO);
+        assert_eq!((end, losses(&heard)), (End::Closed, vec![]));
+        calls.finishes.load(Ordering::SeqCst)
+    };
+    assert_eq!(waits(4, vec![], 0), 0);
+    // A buffer replaced while a draw uses it, again and again: 2.5 GB in all.
+    let replaced: Vec<_> = (0..80).flat_map(|_| [Command::BufferSize(gl::ARRAY_BUFFER, 32 << 20), Command::DrawArrays(gl::TRIANGLES, 0, 3)]).collect();
+    assert_eq!(waits(4, replaced, 0), 20);
+    let image = Command::TexImage(gl::TEXTURE_2D, 0, gl::RGBA, 1024, 1024, 0, gl::RGBA, gl::UNSIGNED_BYTE, None);
+    assert_eq!(waits(4, vec![image; 40], 0), 5);
+    assert_eq!(waits(4, vec![Command::RenderbufferStorage(gl::RENDERBUFFER, gl::RGBA4, 1024, 1024); 40], 0), 5);
+    assert!(waits(4, vec![Command::GenerateMipmap(gl::TEXTURE_2D); 100], 0) >= 4);
+    assert_eq!(waits(4, vec![], 64), 4);
+    // Pixels: 64 of the largest pictures between waits, however they are asked for.
+    for command in [
+        Command::Clear(gl::COLOR_BUFFER_BIT),
+        Command::ClearBuffer(0x1800, 0, 0.0, [0.0; 4], 0),
+        Command::DrawArrays(gl::TRIANGLES, 0, 3),
+    ] {
+        assert_eq!(waits(2048, vec![command.clone(); 200], 0), 3, "{command:?}");
+    }
+    // A small canvas is not slowed.
+    assert_eq!(waits(256, vec![Command::Clear(gl::COLOR_BUFFER_BIT); 2000], 0), 0);
+}
+
+#[test]
+fn all_connections_share_one_limit_of_bytes_and_of_number() {
+    let mut budgets = Budgets::new(4, 8, 2 << 20);
+    budgets.bytes = 3 << 20;
+    let budgets = Arc::new(budgets);
+    let (first, a) = connect(&budgets);
+    let (second, b) = connect(&budgets);
+    let fill = |client: &Arc<Client>, len: usize| {
+        let (mut context, line) = client.create(&attributes(8, 8, 1)).unwrap();
+        let Ok(Reply::Number(buffer)) = line.execute(&mut context, Command::CreateBuffer) else { panic!() };
+        line.execute(&mut context, Command::BindBuffer(gl::ARRAY_BUFFER, buffer as u32)).unwrap();
+        line.execute(&mut context, Command::BufferSize(gl::ARRAY_BUFFER, len)).unwrap();
+        let alive = context.picture().is_ok();
+        (context, line, alive)
+    };
+    // A buffer is held twice. Each connection is under its own limit.
+    let one = fill(&first, 900 << 10);
+    assert!(one.2 && budgets.used() > 1800 << 10);
+    let two = fill(&second, 900 << 10);
+    assert!(!two.2);
+    assert_eq!(two.1.lost(), Some(Lost::Memory));
+    // What the first gives back, the second can have.
+    drop(one);
+    drop(first);
+    a.join().unwrap();
+    assert!(fill(&second, 900 << 10).2);
+    drop(two);
+    drop(second);
+    b.join().unwrap();
+    assert_eq!(budgets.used(), 0);
+
+    let mut places: Vec<_> = (0..16).map(|_| budgets.connect().unwrap()).collect();
+    assert!(budgets.connect().is_none());
+    let (_client, service) = queues();
+    assert!(spawn(Box::new(service), Box::new(software), budgets.clone(), Arc::new(())).is_err());
+    places.pop();
+    assert!(budgets.connect().is_some());
 }
 
 /// Creates shaders 1 and 2 and program 3, linked and in use.

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 /// How long the service may give no sign of life while we wait to send or for
 /// an answer: it sends `Progress` while it works through what is queued.
-const DEADLINE: Duration = Duration::from_secs(5);
+const DEADLINE: Duration = Duration::from_secs(7);
 /// And how long one wait may last with them.
 const LIMIT: Duration = Duration::from_secs(60);
 /// A send that finds no room looks for signs of life this often.

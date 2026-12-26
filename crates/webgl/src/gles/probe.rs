@@ -70,6 +70,10 @@ impl Probe {
         if !(1..=256).contains(&self.uniform_offset_alignment) || 256 % self.uniform_offset_alignment != 0 {
             out.push(format!("UNIFORM_BUFFER_OFFSET_ALIGNMENT is {}", self.uniform_offset_alignment));
         }
+        // Ours are the first checks on every range; these are the last.
+        if !self.robust_context || !self.reset_status {
+            out.push("no robust access, or no word of a reset".into());
+        }
         for name in NEEDED_EXTENSIONS {
             if !self.has_extension(name) {
                 out.push(format!("lacks {name}"));
@@ -99,6 +103,8 @@ mod tests {
         let mut p = Probe {
             limits: NEEDED.iter().map(|&(n, _, v)| (n, v)).collect(),
             uniform_offset_alignment: 256,
+            robust_context: true,
+            reset_status: true,
             extensions: NEEDED_EXTENSIONS.iter().map(|e| e.to_string()).collect(),
             ..Probe::default()
         };
@@ -106,6 +112,7 @@ mod tests {
         p.limits[0].1 = 2048;
         p.extensions.pop();
         p.uniform_offset_alignment = 512;
-        assert_eq!(p.shortfalls().len(), 3);
+        p.reset_status = false;
+        assert_eq!(p.shortfalls().len(), 4);
     }
 }

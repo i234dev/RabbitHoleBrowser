@@ -524,6 +524,10 @@ impl Context {
     }
 
     /// Texture bound to the active unit for `target` (a cube face selects the cube map).
+    /// What the texture bound to `target` holds, as budgets count it.
+    pub(crate) fn bound_texture_bytes(&self, target: u32) -> usize {
+        self.bound_texture(target).ok().and_then(|(id, _)| self.textures.get(&id)).map_or(0, |t| t.bytes())
+    }
     fn bound_texture(&self, target: u32) -> Result<(u32, usize)> {
         let (bind, face) = match target {
             gl::TEXTURE_CUBE_MAP_POSITIVE_X..=0x851A => (gl::TEXTURE_CUBE_MAP, (target - gl::TEXTURE_CUBE_MAP_POSITIVE_X) as usize),

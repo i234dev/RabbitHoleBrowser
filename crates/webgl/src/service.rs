@@ -14,12 +14,12 @@
 //! Work is bounded in three ways. A frame (from `Present` to `Present`) may ask
 //! for [`MAX_FRAME_VERTICES`] and [`MAX_FRAME_DRAWS`]. A job may not go long
 //! without progress (the [`Watchdog`]). And since a driver takes commands long
-//! before it has run them, a context that has issued a fence's worth of work is
-//! made to wait for it, by reading its picture back, before the next batch is
-//! taken: what is then queued on the GPU for one connection is that much and no
-//! more, and a wait too long ends the process like any other stuck job. Draws
-//! whose cost is all in their fragments are only counted as draws; a fence in
-//! the device would be better than a read.
+//! before it has run them, and keeps the storage they use until then, a context
+//! that has issued a fence's worth of draws, pixels or bytes is made to wait for
+//! the GPU before it goes on: what is then queued for it is that much and no
+//! more. A draw whose cost is all in its fragments is counted by the size of
+//! what it draws into; one that takes too long by itself loses its context when
+//! the device's wait runs out, before the watchdog ends the process.
 //!
 //! Presenting clears a drawing buffer that is not preserved only when the next
 //! command draws into it or reads it: until then the picture can still be asked
@@ -55,6 +55,14 @@ pub const MAX_FRAME_DRAWS: u32 = 100_000;
 /// Work after which a context waits for the GPU.
 const FENCE_VERTICES: u64 = 8_000_000;
 const FENCE_DRAWS: u32 = 1_000;
+/// Pixels cleared, copied and (at most) covered by draws: 64 of the largest
+/// pictures.
+const FENCE_PIXELS: u64 = 64 * crate::MAX_PIXELS as u64;
+/// Bytes of storage made or filled. A driver keeps what a page has replaced or
+/// deleted until the draws that use it have run.
+const FENCE_BYTES: u64 = 128 << 20;
+/// Connections of a process: each reserves [`STACK_BYTES`] of addresses.
+const MAX_CONNECTIONS: usize = 16;
 /// Stack of a connection's thread. Only what is used is ever touched.
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
 /// Bytes of a pixel of the drawing buffer: colour, depth and stencil.
@@ -74,7 +82,11 @@ pub struct Budgets {
     /// Live bytes of one connection: textures, buffers, renderbuffers and an
     /// estimate of the drawing buffers.
     pub bytes_per_connection: usize,
+    /// The same for all connections together.
+    pub bytes: usize,
     live: AtomicUsize,
+    used: AtomicUsize,
+    connections: AtomicUsize,
 }
 
 impl Default for Budgets {
@@ -85,11 +97,65 @@ impl Default for Budgets {
 
 impl Budgets {
     pub fn new(contexts_per_connection: usize, contexts: usize, bytes_per_connection: usize) -> Self {
-        Self { contexts_per_connection, contexts, bytes_per_connection, live: AtomicUsize::new(0) }
+        Self {
+            contexts_per_connection,
+            contexts,
+            bytes_per_connection,
+            bytes: 768 * 1024 * 1024,
+            live: AtomicUsize::new(0),
+            used: AtomicUsize::new(0),
+            connections: AtomicUsize::new(0),
+        }
+    }
+    /// The place of one more connection, for as long as it is kept; None when
+    /// there are too many. To be asked for before anything is made for it.
+    pub fn connect(self: &Arc<Self>) -> Option<Place> {
+        if self.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            self.connections.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Place(self.clone()))
+    }
+    /// Bytes all contexts hold now.
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::SeqCst)
     }
     /// Contexts live now.
     pub fn live(&self) -> usize {
         self.live.load(Ordering::SeqCst)
+    }
+}
+
+/// A connection's place among those of the process.
+#[derive(Debug)]
+pub struct Place(Arc<Budgets>);
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One context's part of [`Budgets::bytes`].
+#[derive(Debug)]
+struct Part {
+    budgets: Arc<Budgets>,
+    held: usize,
+}
+impl Part {
+    /// Holds `bytes` from now on; false when that is too much for the process.
+    fn hold(&mut self, bytes: usize) -> bool {
+        let used = &self.budgets.used;
+        let before = std::mem::replace(&mut self.held, bytes);
+        if bytes <= before {
+            used.fetch_sub(before - bytes, Ordering::SeqCst);
+            return true;
+        }
+        used.fetch_add(bytes - before, Ordering::SeqCst).saturating_add(bytes - before) <= self.budgets.bytes
+    }
+}
+impl Drop for Part {
+    fn drop(&mut self) {
+        self.hold(0);
     }
 }
 
@@ -127,40 +193,50 @@ impl Watchdog for () {
     fn end(&self) {}
 }
 
+/// The job of each thread, and when it last moved on.
+type Jobs = Mutex<HashMap<std::thread::ThreadId, Instant>>;
+
 /// Calls `stuck` when a job goes `limit` without progress. The application
 /// ends the process there: a driver that does not come back cannot be stopped.
+/// Connections may share one: each thread's job is watched by itself.
 #[derive(Debug)]
 pub struct TimerWatchdog {
-    last: Arc<Mutex<Option<Instant>>>,
+    jobs: Arc<Jobs>,
 }
 
 impl TimerWatchdog {
     /// `None` if the thread cannot be started.
     pub fn new(limit: Duration, stuck: impl Fn() + Send + 'static) -> Option<Self> {
-        let last = Arc::new(Mutex::new(None::<Instant>));
-        let seen: Weak<Mutex<Option<Instant>>> = Arc::downgrade(&last);
+        let jobs = Arc::new(Jobs::default());
+        let seen: Weak<Jobs> = Arc::downgrade(&jobs);
         let step = (limit / 8).max(Duration::from_millis(1));
         std::thread::Builder::new()
             .name("webgl-watchdog".into())
             .spawn(move || {
-                while let Some(last) = seen.upgrade() {
-                    let mut at = last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if at.is_some_and(|at| at.elapsed() >= limit) {
-                        *at = None;
-                        drop(at);
+                while let Some(jobs) = seen.upgrade() {
+                    let over = {
+                        let mut jobs = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let before = jobs.len();
+                        jobs.retain(|_, at| at.elapsed() < limit);
+                        before - jobs.len()
+                    };
+                    for _ in 0..over {
                         stuck();
-                    } else {
-                        drop(at);
                     }
-                    drop(last);
+                    drop(jobs);
                     std::thread::sleep(step);
                 }
             })
             .ok()?;
-        Some(Self { last })
+        Some(Self { jobs })
     }
     fn set(&self, at: Option<Instant>) {
-        *self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = at;
+        let mut jobs = self.jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let thread = std::thread::current().id();
+        match at {
+            Some(at) => jobs.insert(thread, at),
+            None => jobs.remove(&thread),
+        };
     }
 }
 impl Watchdog for TimerWatchdog {
@@ -196,6 +272,8 @@ struct Work {
     draws: u32,
     unfenced_vertices: u64,
     unfenced_draws: u32,
+    unfenced_pixels: u64,
+    unfenced_bytes: u64,
 }
 
 impl Work {
@@ -213,11 +291,19 @@ impl Work {
         self.unfenced_vertices = self.unfenced_vertices.saturating_add(vertices);
         self.vertices <= MAX_FRAME_VERTICES
     }
+    fn add(&mut self, cost: Cost) {
+        self.unfenced_pixels = self.unfenced_pixels.saturating_add(cost.pixels);
+        self.unfenced_bytes = self.unfenced_bytes.saturating_add(cost.bytes);
+    }
     fn needs_fence(&self) -> bool {
-        self.unfenced_vertices >= FENCE_VERTICES || self.unfenced_draws >= FENCE_DRAWS
+        self.unfenced_vertices >= FENCE_VERTICES
+            || self.unfenced_draws >= FENCE_DRAWS
+            || self.unfenced_pixels >= FENCE_PIXELS
+            || self.unfenced_bytes >= FENCE_BYTES
     }
     fn fenced(&mut self) {
         (self.unfenced_vertices, self.unfenced_draws) = (0, 0);
+        (self.unfenced_pixels, self.unfenced_bytes) = (0, 0);
     }
 }
 
@@ -231,6 +317,7 @@ struct Live {
     text_bytes: usize,
     work: Work,
     slots: [Slot; SLOTS],
+    part: Part,
     _seat: Seat,
 }
 
@@ -275,10 +362,11 @@ pub fn spawn(
     budgets: Arc<Budgets>,
     watchdog: Arc<dyn Watchdog>,
 ) -> std::io::Result<std::thread::JoinHandle<End>> {
-    std::thread::Builder::new()
-        .name("webgl-service".into())
-        .stack_size(STACK_BYTES)
-        .spawn(move || run(&mut *transport, &mut *factory, &budgets, &*watchdog))
+    let place = budgets.connect().ok_or_else(|| std::io::Error::other("too many connections"))?;
+    std::thread::Builder::new().name("webgl-service".into()).stack_size(STACK_BYTES).spawn(move || {
+        let _place = place;
+        run(&mut *transport, &mut *factory, &budgets, &*watchdog)
+    })
 }
 
 /// Serves one connection until it closes or breaks the rules. `factory` makes
@@ -393,7 +481,9 @@ impl Connection<'_> {
                 let failed = {
                     let _job = Job::start(watchdog);
                     live.presented = false;
-                    live.context.resize(width, height).is_err()
+                    let refused = live.context.resize(width, height).is_err();
+                    live.work.add(Cost { pixels: 0, bytes: u64::from(width) * u64::from(height) * PIXEL_BYTES as u64 });
+                    refused || !live.part.hold(bytes_of(&live.context)) || !wait_if_due(live)
                 };
                 if failed || self.live_bytes() > self.budgets.bytes_per_connection {
                     self.lose(ctx);
@@ -472,8 +562,12 @@ impl Connection<'_> {
         if self.live_bytes().saturating_add(bytes_of(&context)) > self.budgets.bytes_per_connection {
             return OVER_BUDGET;
         }
+        let mut part = Part { budgets: self.budgets.clone(), held: 0 };
+        if !part.hold(bytes_of(&context)) {
+            return OVER_BUDGET;
+        }
         let slots = std::array::from_fn(|_| Slot { block: None, busy: false });
-        self.contexts.insert(id, Some(Box::new(Live { context, create, presented: false, text_bytes: 0, work: Work::default(), slots, _seat: seat })));
+        self.contexts.insert(id, Some(Box::new(Live { context, create, presented: false, text_bytes: 0, work: Work::default(), slots, part, _seat: seat })));
         0
     }
 
@@ -517,6 +611,12 @@ impl Connection<'_> {
             // those a context keeps does not grow without end.
             let idle = matches!(&command, Command::EnableExtension(name)
                 if name.len() > MAX_EXTENSION_NAME || live.context.extensions.len() >= MAX_EXTENSIONS);
+            let asked = cost(&command, &live.context);
+            // Known only once it is there.
+            let whole = match command {
+                Command::TexStorage(target, ..) | Command::GenerateMipmap(target) => Some(target),
+                _ => None,
+            };
             let result = if idle { Ok(Reply::Void) } else { command.execute(&mut live.context, live.create.alpha) };
             if matches!(result, Err(CONTEXT_LOST)) {
                 return Ok(Some(Lost::Refused));
@@ -527,17 +627,23 @@ impl Connection<'_> {
                     return Ok(Some(Lost::Refused));
                 }
             }
-            if others.saturating_add(bytes_of(&live.context)) > limit {
+            let bytes = bytes_of(&live.context);
+            if others.saturating_add(bytes) > limit || !live.part.hold(bytes) {
                 return Ok(Some(Lost::Memory));
+            }
+            if result.is_ok() {
+                live.work.add(asked);
+                if let Some(target) = whole {
+                    let bytes = live.context.bound_texture_bytes(target) as u64;
+                    live.work.add(Cost { pixels: bytes / 16, bytes });
+                }
             }
             if live.work.needs_fence() {
                 // The wait has a limit of its own, apart from the command's.
                 watchdog.progress();
-                // Waits for all that was issued; the pixels are not wanted.
-                if live.context.picture().is_err() {
+                if !wait_if_due(live) {
                     return Ok(Some(Lost::Refused));
                 }
-                live.work.fenced();
             }
             watchdog.progress();
             let now = (self.now)();
@@ -548,6 +654,10 @@ impl Connection<'_> {
                     Err(error) => return Err(End::Transport(error)),
                 }
             }
+        }
+        // A hang is better found by the context that made it than by the next.
+        if live.context.flush_device().is_err() {
+            return Ok(Some(Lost::Refused));
         }
         Ok((outcome.value() != expected).then_some(Lost::Refused))
     }
@@ -613,9 +723,62 @@ fn bytes_of(context: &Context) -> usize {
     let (width, height) = context.dimensions();
     (width as usize * height as usize * PIXEL_BYTES)
         .saturating_add(context.texture_bytes)
-        .saturating_add(context.buffer_bytes)
+        // Our own copy, for the checks, and the driver's.
+        .saturating_add(context.buffer_bytes.saturating_mul(2))
         .saturating_add(context.renderbuffer_bytes)
         .saturating_add(context.emitted_bytes)
+}
+
+/// What a command asks of the GPU beside vertices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Cost {
+    pixels: u64,
+    bytes: u64,
+}
+
+/// The cost of a command about to run, at most: what a driver may have to keep
+/// and do until the GPU gets there. A texel is 16 bytes, as in budgets. Whole
+/// textures (storage and mipmaps) are counted after it.
+fn cost(command: &Command, context: &Context) -> Cost {
+    use Command::*;
+    let area = |w: i64, h: i64| w.unsigned_abs().saturating_mul(h.unsigned_abs());
+    let image = |texels: u64| Cost { pixels: texels, bytes: texels.saturating_mul(16) };
+    let target = || {
+        let (w, h) = context.draw_size();
+        Cost { pixels: area(w.into(), h.into()), bytes: 0 }
+    };
+    let bytes = |bytes: usize| Cost { pixels: 0, bytes: bytes as u64 };
+    match *command {
+        BufferData(_, ref data) | BufferSubData(_, _, ref data) => bytes(data.len()),
+        BufferSize(_, len) => bytes(len),
+        CopyBufferSubData(_, _, _, _, len) => bytes(len as usize),
+        TexImage(_, _, _, w, h, ..) | TexSubImage(_, _, _, _, w, h, ..) => image(area(w.into(), h.into())),
+        TexImageX(_, _, _, w, h, d, ..) | TexSubImageX(_, _, _, _, _, w, h, d, ..) => {
+            image(area(w.into(), h.into()).saturating_mul(d.unsigned_abs().into()))
+        }
+        TexImageDom(_, _, _, _, _, w, h, d, ..) => image(area(w.into(), h.into()).saturating_mul(d.into())),
+        TexSubImageDom(_, _, _, _, _, w, h, d, ..) => image(area(w.into(), h.into()).saturating_mul(d.into())),
+        CopyTexImage(_, _, _, _, _, w, h, _) | CopyTexSubImage(_, _, _, _, _, _, _, w, h) => image(area(w.into(), h.into())),
+        RenderbufferStorage(_, _, w, h) | RenderbufferMultisample(_, _, _, w, h) => image(area(w.into(), h.into())),
+        BlitFramebuffer(_, [x0, y0, x1, y1], ..) => {
+            let (w, h) = context.draw_size();
+            let side = |a: i32, b: i32, most: u32| (i64::from(b) - i64::from(a)).unsigned_abs().min(most.into()) as i64;
+            Cost { pixels: area(side(x0, x1, w), side(y0, y1, h)), bytes: 0 }
+        }
+        Clear(..) | ClearBuffer(..) | DrawArrays(..) | DrawElements(..) | DrawArraysInstanced(..) | DrawElementsInstanced(..) => target(),
+        _ => Cost::default(),
+    }
+}
+
+/// Waits for the GPU if the context has asked enough of it; false: it is lost.
+fn wait_if_due(live: &mut Live) -> bool {
+    if live.work.needs_fence() {
+        if live.context.finish_device().is_err() {
+            return false;
+        }
+        live.work.fenced();
+    }
+    true
 }
 
 /// The vertices a draw asks for, instances included.

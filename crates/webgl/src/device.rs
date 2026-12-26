@@ -245,6 +245,14 @@ pub(crate) trait Device: std::fmt::Debug + Send + Sync {
     /// Release storage now, including cached references to it. An object
     /// that never got storage has nothing to release.
     fn release(&mut self, resource: Resource) -> DeviceResult;
+    /// Waits until the GPU has done all it was given.
+    fn finish(&mut self) -> DeviceResult {
+        Ok(())
+    }
+    /// Has the GPU start on what it was given.
+    fn flush(&mut self) -> DeviceResult {
+        Ok(())
+    }
     /// End of a frame: objects the context no longer has can go.
     fn sweep(&mut self, cx: &Context);
 }

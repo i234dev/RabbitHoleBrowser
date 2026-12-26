@@ -164,6 +164,19 @@ impl Context {
             });
         }
     }
+    /// Waits for the GPU, if there is one.
+    pub(crate) fn finish_device(&self) -> crate::Result<()> {
+        if self.remote {
+            self.device_call(|d, _| d.finish())?;
+        }
+        Ok(())
+    }
+    pub(crate) fn flush_device(&self) -> crate::Result<()> {
+        if self.remote {
+            self.device_call(|d, _| d.flush())?;
+        }
+        Ok(())
+    }
     fn present(&mut self) {
         if !self.deferral.pending.is_empty() {
             self.deferral.presented = self.deferral.clear_pending();
