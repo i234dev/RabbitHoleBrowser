@@ -76,6 +76,8 @@ mod webcrypto;
 pub use webcrypto::{integrity_has_hash, integrity_matches};
 pub use csp::digest_base64;
 mod webgl;
+mod webgl_trace;
+pub use webgl_trace::set_webgl_trace_dir;
 mod natives;
 pub use natives::cssom_counts;
 mod webanim;
@@ -154,6 +156,8 @@ mod tests_webgl_precision;
 mod tests_webgl_facing;
 #[cfg(test)]
 mod tests_webgl_color_types;
+#[cfg(test)]
+mod tests_webgl_trace;
 
 pub use env::{LinkedSheet, AuxWindowOpen, ScrollBehavior, FormSubmissionValue, HostEnv, PseudoBox, SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION, SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED};
 pub use windows::PopupGeometry;
