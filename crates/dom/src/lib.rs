@@ -18,6 +18,7 @@ mod selection;
 mod serialization;
 mod stable_node;
 mod templates;
+mod user_entry;
 mod xmlser;
 pub use adoption::{AdoptedTree, AdoptionSnapshot};
 pub use details::DetailsToggle;
@@ -481,6 +482,8 @@ pub struct Document {
     /// script (HTML "dirty checkedness"); the `checked` attribute stays the
     /// default.
     pub checkedness: HashMap<NodeId, bool>,
+    /// Controls and editing hosts the user entered something into (`user_entry`).
+    user_entries: Vec<NodeId>,
     /// Live option selectedness and dirtiness, independent of default attributes.
     option_states: HashMap<NodeId, select::OptionState>,
     /// Playback state of `<audio>` / `<video>` elements for their native
@@ -644,6 +647,7 @@ impl Document {
             image_submit_coordinates: HashMap::new(),
             control_selections: HashMap::new(),
             checkedness: HashMap::new(),
+            user_entries: Vec::new(),
             option_states: HashMap::new(),
             media_ui: HashMap::new(),
             character_set: "UTF-8".to_string(),

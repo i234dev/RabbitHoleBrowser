@@ -34,6 +34,7 @@ pub mod input;
 pub mod ipc;
 mod interact;
 mod adblock_ui;
+mod discard;
 pub mod shortcut;
 pub mod loader;
 pub mod omnibox;
@@ -1394,17 +1395,6 @@ impl App {
         }
     }
 
-    /// Background tabs are discarded (they reload when shown); the active
-    /// tab is never touched.
-    pub(crate) fn discard_background_tabs(&mut self) {
-        for i in 0..self.tabs.len() {
-            if i != self.active {
-                self.discard_tab(i);
-            }
-        }
-        memlog::purge_later();
-    }
-
     /// Give memory back under real pressure: background tabs are discarded,
     /// the active tab drops its caches. With `no_surface` (app in the
     /// background) the UI's own large buffers go too.
@@ -1412,7 +1402,7 @@ impl App {
         // Real pressure only: frames far from the viewport go, reload on return.
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.evict_far_frames();
-        self.discard_background_tabs();
+        self.discard_for(TrimResponse::DiscardBackground);
         self.trim_live_tabs();
         if no_surface {
             self.drop_ui_buffers(false);
@@ -1445,13 +1435,10 @@ impl App {
         if r != TrimResponse::Caches {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             self.evict_far_frames();
-            self.discard_background_tabs();
-        }
-        // TRIM_MEMORY_COMPLETE (80) while hidden: the process is next to be
-        // killed; drop the page so it may survive. Lower levels (screen off,
-        // moved to the background) keep the active tab.
-        if r == TrimResponse::DiscardAll {
-            self.discard_active_in_background("trim level");
+            // TRIM_MEMORY_COMPLETE (80) while hidden: the process is next to
+            // be killed, so the active tab goes too. Lower levels (screen
+            // off, moved to the background) keep it.
+            self.discard_for(r);
         }
     }
 
@@ -1570,7 +1557,7 @@ impl App {
     /// and scrolls back when the app returns).
     pub(crate) fn discard_active_in_background(&mut self, why: &str) {
         let a = self.active;
-        if !self.is_backgrounded() || self.tabs.get(a).is_none_or(|t| t.discarded) {
+        if !self.is_backgrounded() || self.tabs.get(a).is_none_or(|t| t.discarded || t.holds_user_work()) {
             return;
         }
         crash::event(format_args!("discard active tab: {why}"));
@@ -4645,6 +4632,8 @@ fn nav_event(args: std::fmt::Arguments<'_>) {
 pub(crate) enum TrimResponse {
     /// Trim caches; UI buffers go too when hidden. No tab is discarded.
     Caches,
+    /// Also discard the least recently used background tabs.
+    DiscardOldest,
     /// Also discard the background tabs.
     DiscardBackground,
     /// Also discard the active tab (hidden only).
@@ -4660,7 +4649,8 @@ pub(crate) enum TrimResponse {
 pub(crate) fn trim_response(level: i32, hidden: bool) -> TrimResponse {
     match level {
         ..10 | 20..40 => TrimResponse::Caches,
-        10..20 | 40..80 => TrimResponse::DiscardBackground,
+        10..15 => TrimResponse::DiscardOldest,
+        15..20 | 40..80 => TrimResponse::DiscardBackground,
         _ if hidden => TrimResponse::DiscardAll,
         _ => TrimResponse::DiscardBackground,
     }
@@ -4700,7 +4690,7 @@ mod trim_tests {
         // (level, visible, hidden)
         let table = [
             (5, Caches, Caches),                              // RUNNING_MODERATE
-            (10, DiscardBackground, DiscardBackground),       // RUNNING_LOW
+            (10, DiscardOldest, DiscardOldest),               // RUNNING_LOW
             (15, DiscardBackground, DiscardBackground),       // RUNNING_CRITICAL
             (20, Caches, Caches),                             // UI_HIDDEN
             (40, DiscardBackground, DiscardBackground),       // BACKGROUND
@@ -4718,6 +4708,7 @@ mod trim_tests {
         for hidden in [false, true] {
             assert_eq!(trim_response(0, hidden), Caches);
             assert_eq!(trim_response(9, hidden), Caches);
+            assert_eq!(trim_response(14, hidden), DiscardOldest);
             assert_eq!(trim_response(19, hidden), DiscardBackground);
             assert_eq!(trim_response(25, hidden), Caches);
             assert_eq!(trim_response(39, hidden), Caches);

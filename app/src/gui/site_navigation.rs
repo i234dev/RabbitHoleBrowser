@@ -124,12 +124,13 @@ impl App {
         let mut tried: Vec<u64> = Vec::new();
         loop {
             let requester = self.tab_index(tab_id);
+            let protected: Vec<usize> = self.tabs.iter().enumerate()
+                .filter(|(i, t)| *i == self.active || Some(*i) == requester || t.holds_user_work())
+                .map(|(i, _)| i).collect();
             let cands: Vec<Option<Candidate<'_>>> = self.tabs.iter().enumerate().map(|(i, t)| {
                 let content = t.content.as_ref().filter(|_| !t.discarded);
-                let protected = i == self.active || Some(i) == requester;
-                content.filter(|_| protected || !tried.contains(&t.id)).map(|c| Candidate { key: c.site(), stamp: t.last_used })
+                content.filter(|_| protected.contains(&i) || !tried.contains(&t.id)).map(|c| Candidate { key: c.site(), stamp: t.last_used })
             }).collect();
-            let protected: Vec<usize> = std::iter::once(self.active).chain(requester).collect();
             let unit = eviction_unit(&cands, &protected);
             if unit.is_empty() {
                 return false;
@@ -159,7 +160,7 @@ impl App {
         }
         loop {
             let victim = self.tabs.iter().enumerate()
-                .filter(|(i, t)| *i != self.active && !t.discarded && t.embeds.live_frames().next().is_some())
+                .filter(|(i, t)| *i != self.active && !t.discarded && !t.holds_user_work() && t.embeds.live_frames().next().is_some())
                 .min_by_key(|(_, t)| t.last_used)
                 .map(|(i, _)| i);
             let Some(idx) = victim else { return false };

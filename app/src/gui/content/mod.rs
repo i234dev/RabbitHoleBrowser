@@ -376,6 +376,18 @@ pub struct PageState {
     /// The fullscreen page asked for the keyboard (`keyboardLock`): Escape
     /// goes to it, holding it leaves fullscreen.
     pub keyboard_lock: bool,
+    /// A control or editable element of the document (or of a frame in it)
+    /// holds what the user entered and has not submitted.
+    pub typed: bool,
+    /// Sound may be coming out of the document or a frame in it.
+    pub audible: bool,
+}
+
+impl PageState {
+    /// Discarding the page would lose what the user typed or stop its sound.
+    pub fn holds_user_work(&self) -> bool {
+        self.typed || self.audible
+    }
 }
 
 /// `screen.orientation.lock()` keywords.

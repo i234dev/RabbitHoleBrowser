@@ -946,6 +946,11 @@ impl Tree {
         self.nodes[pos].evicted = Some(request);
     }
 
+    /// A document of another process holds the user's input or is playing.
+    pub(super) fn holds_user_work(&self) -> bool {
+        self.nodes.iter().filter_map(|n| n.document.as_ref()).any(|d| d.state.holds_user_work())
+    }
+
     /// Memory pressure: release every candidate.
     fn evict_far(&mut self, app: &App, idx: usize) -> usize {
         let candidates = self.release_candidates(None);
@@ -1393,6 +1398,16 @@ mod tests {
         covering.tree.nodes[2].fullscreen = Fullscreen::Shown;
         assert!(covering.tree.fits(1, ViewSize::new(2048, 1537, 1.0)));
         assert!(!covering.tree.fits(2, ViewSize::new(2048, 1537, 1.0)), "one frame at a time");
+    }
+
+    #[test]
+    fn what_the_user_typed_in_a_frame_of_another_process_counts_for_the_tab() {
+        let _renderers = crate::gui::content::StandInRenderers::new();
+        let mut covering = Covering::new("frame-typed");
+        assert!(!covering.tree.holds_user_work());
+        let (idx, route) = (covering.app.active, covering.route);
+        covering.tree.event(&mut covering.app, idx, route, FromContent::State(PageState { typed: true, ..PageState::default() }));
+        assert!(covering.tree.holds_user_work());
     }
 
     #[test]

@@ -593,6 +593,8 @@ impl Encode for PageState {
         self.media.encode(w);
         self.orientation.code().encode(w);
         self.keyboard_lock.encode(w);
+        self.typed.encode(w);
+        self.audible.encode(w);
     }
 }
 impl Decode for PageState {
@@ -616,6 +618,8 @@ impl Decode for PageState {
             media: bool::decode(r)?,
             orientation: crate::gui::content::OrientationLock::from_code(u8::decode(r)?),
             keyboard_lock: bool::decode(r)?,
+            typed: bool::decode(r)?,
+            audible: bool::decode(r)?,
         })
     }
 }
@@ -2255,6 +2259,8 @@ mod tests {
                 has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true, media: true,
                 orientation: crate::gui::content::OrientationLock::Landscape,
                 keyboard_lock: true,
+                typed: true,
+                audible: true,
             }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
             F::EvalResult("42".into()),

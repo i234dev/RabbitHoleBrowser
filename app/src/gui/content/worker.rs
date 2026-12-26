@@ -1494,6 +1494,7 @@ impl Worker {
         // The orientation lock lives while the page is fullscreen.
         let fullscreen = page.fullscreen_active();
         let media = page.media_active();
+        let (typed, audible) = (page.holds_user_entry(), page.media_audible());
         if !fullscreen {
             rabbithole_engine::script::clear_orientation_lock();
             rabbithole_engine::script::clear_keyboard_lock();
@@ -1507,6 +1508,7 @@ impl Worker {
             has_selection: self.has_selection(), wheel_listeners, wheel_blocking, touch_blocking, touch_listeners, scroll_lock_x, scroll_lock_y,
             inner_scroll_target, blocked: self.blocked_here(), fullscreen, media, orientation,
             keyboard_lock: fullscreen && rabbithole_engine::script::keyboard_lock(),
+            typed, audible,
         };
         if !console_lines.is_empty() {
             self.send(FromContent::Console(console_lines));
@@ -4488,6 +4490,10 @@ impl Worker {
     /// (default prevented, navigated).
     fn dispatch_to(&mut self, node: NodeId, event_type: &str, init: EventInit) -> (bool, bool) {
         let Some(page) = self.page.as_mut() else { return (false, false) };
+        // (Without scripts no event reaches the engine, which notes the others.)
+        if event_type == "input" {
+            page.doc.note_user_entry(node);
+        }
         if !page.has_scripts() {
             return (false, false);
         }

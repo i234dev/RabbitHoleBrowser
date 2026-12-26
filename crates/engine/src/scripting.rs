@@ -1040,6 +1040,8 @@ impl EngineEnv<'_> {
         if self.page.refuses_local(&request.url) {
             return;
         }
+        // The data is on its way: the document holds it no longer.
+        self.page.doc.forget_user_entries(form);
         let doc = &self.page.doc;
         let target = submitter.and_then(|node| doc.attr(node, "formtarget")).or_else(|| doc.attr(form, "target")).filter(|name| !name.is_empty()).map(str::to_owned);
         let rel = doc.attr(form, "rel").unwrap_or("").to_owned();
@@ -4020,7 +4022,16 @@ impl Engine {
                 _ => {}
             }
         }
-        self.dispatch_dom_event(page, target, event_type, init)
+        // (The engine's `input` events are the user's own edits.)
+        if event_type == "input" && page.doc.is_connected(target) {
+            page.doc.note_user_entry(target);
+        }
+        let out = self.dispatch_dom_event(page, target, event_type, init);
+        // A page that cancels `beforeinput` writes what the user typed itself.
+        if event_type == "beforeinput" && out.default_prevented && page.doc.is_connected(target) {
+            page.doc.note_user_entry(target);
+        }
+        out
     }
 
     /// The queued `scrollsnapchanging` and `scrollsnapchange` events. At the
@@ -4574,6 +4585,19 @@ impl Page {
     pub fn media_active(&self) -> bool {
         self.script.host.as_ref().is_some_and(|h| h.media_active())
             || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.media_active()))
+    }
+
+    /// Sound may be coming out of this document or a frame in it.
+    pub fn media_audible(&self) -> bool {
+        self.script.host.as_ref().is_some_and(|h| h.media_audible())
+            || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.media_audible()))
+    }
+
+    /// This document or a frame in it holds what the user entered and has
+    /// not submitted.
+    pub fn holds_user_entry(&self) -> bool {
+        self.doc.holds_user_entry()
+            || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.holds_user_entry()))
     }
 
     pub fn set_offscreen(&mut self, on: bool) {

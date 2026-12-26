@@ -1809,6 +1809,35 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert_eq!(s.stats.crashes, 0);
     }
 
+    #[test]
+    fn a_tab_with_typed_text_survives_a_full_pool_and_critical_memory() {
+        let _host = TestHost::new(ProcessModel::Site, 3);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false).unwrap();
+        s.app.evict_on_full = true;
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a
+wait-load 20
+eval document.querySelector('input').focus()
+type typed")), 0);
+        assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tabs[0].state.typed), "the page reports the text");
+        // The oldest tab has the typed text; the next one only a script's value.
+        assert_eq!(s.run_script(&format!("newtab http://localhost:{p}/a
+wait-load 20
+eval document.querySelector('input').value='script'
+newtab data:text/html,<title>C</title>
+wait-load 20
+newtab data:text/html,<title>D</title>
+wait-load 20
+expect-eval document.title D")), 0);
+        assert!(!s.app.tabs[0].discarded && s.app.tabs[1].discarded, "the pool takes the untouched tab");
+        s.app.apply_trim_to(15, false);
+        assert!(!s.app.tabs[0].discarded && s.app.tabs[2].discarded && !s.app.tabs[3].discarded);
+        assert_eq!(s.run_script("tab 0
+expect-eval document.querySelector('input').value.includes('typed') true"), 0);
+        assert_eq!(s.stats.crashes, 0);
+    }
+
     /// `about:` with no path loads as a blank document. A web page that
     /// opens one and fills it from outside is still the one asking.
     #[test]

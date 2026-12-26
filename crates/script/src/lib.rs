@@ -1953,6 +1953,11 @@ impl ScriptHost {
     }
 
     /// Is a media player or voice live in this document?
+    /// Sound may be coming out (a playing, unmuted player or a Web Audio voice).
+    pub fn media_audible(&self) -> bool {
+        self.state.borrow().media_audible()
+    }
+
     pub fn media_active(&self) -> bool {
         self.state.borrow().media_active()
     }
