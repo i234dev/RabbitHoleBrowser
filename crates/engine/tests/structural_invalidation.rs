@@ -476,6 +476,80 @@ fn a_node_moved_into_unused_fallback_content_loses_its_style() {
     assert!(page.styles.get(a).is_some());
 }
 
+/// A child of a host whose slot goes has left the flat tree: it keeps no style,
+/// also when the same changes took the slot's place out of the shadow tree.
+#[test]
+fn a_child_whose_slot_is_gone_loses_its_style() {
+    let page = "<!doctype html><html><head><style>span { color: red }</style></head><body><div id=host><template shadowrootmode=open><div><div><slot></slot></div></div></template><span id=c><b>1</b></span></div></body></html>";
+    // (The wrapper of the slot's wrapper, the wrapper and the slot.)
+    let parts = |page: &Page| {
+        let root = page.doc.shadow_root(page.doc.element_by_id("host").unwrap()).unwrap();
+        let outer = page.doc.child_elements(root).next().unwrap();
+        let inner = page.doc.child_elements(outer).next().unwrap();
+        (outer, inner, page.doc.child_elements(inner).next().unwrap())
+    };
+    let changes: [(&str, fn(&mut Page, NodeId, NodeId, NodeId)); 4] = [
+        ("the slot removed", |page, _, _, slot| page.doc.detach(slot)),
+        ("the slot, then its wrapper", |page, _, inner, slot| {
+            page.doc.detach(slot);
+            page.doc.detach(inner);
+        }),
+        ("the slot, then the wrapper of its wrapper", |page, outer, _, slot| {
+            page.doc.detach(slot);
+            page.doc.detach(outer);
+        }),
+        ("the slot taken to the body, then its wrapper removed", |page, _, inner, slot| {
+            let body = page.doc.body().unwrap();
+            page.doc.detach(slot);
+            page.doc.append_child(body, slot);
+            page.doc.detach(inner);
+        }),
+    ];
+    for (what, change) in changes {
+        let (engine, mut page) = load(page);
+        let c = page.doc.element_by_id("c").unwrap();
+        let (outer, inner, slot) = parts(&page);
+        assert!(page.styles.get(c).is_some());
+        restyled(&engine, &mut page, what, |page| change(page, outer, inner, slot));
+        assert!(page.styles.get(c).is_none(), "{what}");
+    }
+}
+
+/// The same for a slot that is a child of an inner host, forwarding to its slot.
+#[test]
+fn a_child_whose_forwarding_slot_is_gone_loses_its_style() {
+    let (engine, mut page) = load(
+        "<!doctype html><html><head><style>span { color: red }</style></head><body><div id=host><template shadowrootmode=open><div><template shadowrootmode=open><slot></slot></template><slot></slot></div></template><span id=c>1</span></div></body></html>",
+    );
+    let c = page.doc.element_by_id("c").unwrap();
+    let root = page.doc.shadow_root(page.doc.element_by_id("host").unwrap()).unwrap();
+    let inner = page.doc.child_elements(root).next().unwrap();
+    let slot = page.doc.child_elements(inner).next().unwrap();
+    assert!(page.styles.get(c).is_some());
+    restyled(&engine, &mut page, "the forwarding slot removed", |page| page.doc.detach(slot));
+    assert!(page.styles.get(c).is_none());
+}
+
+/// Which box is a fieldset's rendered legend (no part of its baselines) follows
+/// its children, also for a legend box kept from the last layout.
+#[test]
+fn a_kept_legend_box_is_the_rendered_legend_only_while_it_comes_first() {
+    let html = "<!doctype html><html><body><div><span style='display: inline-block'><fieldset id=f><legend id=l>legend</legend><p>text</p></fieldset></span> after</div>\
+         <div><span style='display: inline-block'><div id=d></div></span> after</div></body></html>";
+    let (engine, mut page) = load(html);
+    let (f, l) = (page.doc.element_by_id("f").unwrap(), page.doc.element_by_id("l").unwrap());
+    let new = page.doc.create_element("p", vec![]);
+    let text = page.doc.create_text("first");
+    page.doc.append_child(new, text);
+    restyled(&engine, &mut page, "an element before the legend", |page| page.doc.insert_before(f, new, Some(l)));
+    restyled(&engine, &mut page, "the legend first again", |page| page.doc.detach(new));
+    let d = page.doc.element_by_id("d").unwrap();
+    restyled(&engine, &mut page, "the legend taken elsewhere", |page| {
+        page.doc.detach(l);
+        page.doc.append_child(d, l);
+    });
+}
+
 /// `sibling-index()` and `sibling-count()` in each kind of value, on a page
 /// without a rule that matches by the siblings: `(css, markup)`, where `#t` has
 /// two element siblings before it and one after.
