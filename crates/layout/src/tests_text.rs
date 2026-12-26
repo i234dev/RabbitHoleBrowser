@@ -225,6 +225,24 @@ fn hyphenation_honours_the_character_limits() {
 }
 
 #[test]
+fn a_hyphenation_point_whose_hyphen_does_not_fit_is_not_used() {
+    let fx = Fx::new("<div id=d style='width:5.5ch'>im&shy;ple&shy;men</div>");
+    let t = fx.layout();
+    assert_eq!(line_texts(fx.block(&t, "d")), ["im\u{2010}", "ple\u{2010}", "men"]);
+}
+
+#[test]
+fn word_spacing_widens_no_break_spaces_when_painted() {
+    let fx = Fx::new("<div id=d style='word-spacing:10px'>a&nbsp;b</div>");
+    let t = fx.layout();
+    let spacing: Vec<f32> = fx.block(&t, "d").lines[0].fragments.iter().filter_map(|f| match &f.kind {
+        FragmentKind::Text { word_spacing, .. } => Some(*word_spacing),
+        _ => None,
+    }).collect();
+    assert_eq!(spacing, [10.0]);
+}
+
+#[test]
 fn letter_spacing_is_not_applied_at_the_line_end() {
     let fx = Fx::new("<div id=d style='letter-spacing:10px;width:300px;text-align:right'>ab</div>");
     let t = fx.layout();

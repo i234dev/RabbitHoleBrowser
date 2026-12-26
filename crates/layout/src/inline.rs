@@ -533,6 +533,10 @@ fn justify_between(p: char, c: char, mode: u8) -> bool {
     fn ideo(c: char) -> bool {
         matches!(c as u32, 0x2E80..=0x2FFF | 0x3001..=0x303F | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFF01..=0xFF60 | 0x20000..=0x3FFFD)
     }
+    // (Adjacent atomic inlines stay together, as in Chrome.)
+    if p == '\u{FFFC}' && c == '\u{FFFC}' && mode == 3 {
+        return false;
+    }
     match mode {
         1 => false,
         2 => is_word_separator(p),
@@ -2089,6 +2093,13 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
             if self.cur.has_content && policy != BreakPolicy::Anywhere {
                 if break_before {
+                    // A soft hyphen whose hyphenation character would
+                    // overflow the line is not an opportunity (CSS Text 3
+                    // §5.4): the line ends at the one before it.
+                    if let Some(idx) = self.cur.break_at.filter(|i| *i > 0 && self.hyphen_overflows()) {
+                        self.carry_over(idx);
+                        continue;
+                    }
                     self.break_before_open_boxes();
                     break_before = false;
                     continue;
@@ -2610,23 +2621,41 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
     }
 
-    /// A line broken at a soft hyphen ends with the hyphenation character
-    /// (`hyphenate-character`; U+2010, or `-` when the font lacks it).
-    fn show_hyphen(&mut self) {
-        let Some(PF { kind: PFKind::Text { text, item }, w, .. }) = self.cur.frags.last_mut() else { return };
-        if !text.ends_with('\u{ad}') {
-            return;
-        }
-        let style = item_style(self.items, self.cstyle, *item).clone();
+    /// The hyphenation character of `item` (`hyphenate-character`; U+2010,
+    /// or `-` when the font lacks it) and its advance.
+    fn hyphen(&mut self, item: usize) -> (Rc<str>, f32) {
+        let style = item_style(self.items, self.cstyle, item).clone();
         let font = self.lay.font_for(&style);
         let hyphen: Rc<str> = match &style.hyphenate_character {
             Some(h) => h.clone(),
             None if self.lay.ctx.fonts.has_glyph(font, '\u{2010}') => Rc::from("\u{2010}"),
             None => Rc::from("-"),
         };
+        let width = if hyphen.is_empty() { 0.0 } else { self.lay.measurer.width(font, style.font_size, &hyphen) + style.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&hyphen) as f32 };
+        (hyphen, width)
+    }
+
+    /// Would ending the line at its last fragment's soft hyphen push the
+    /// hyphenation character past the line's end?
+    fn hyphen_overflows(&mut self) -> bool {
+        let Some(PF { kind: PFKind::Text { text, item }, .. }) = self.cur.frags.last() else { return false };
+        if !text.ends_with('\u{ad}') {
+            return false;
+        }
+        let item = *item;
+        self.cur.x + self.hyphen(item).1 > self.cur.right + 0.01
+    }
+
+    /// A line broken at a soft hyphen ends with the hyphenation character.
+    fn show_hyphen(&mut self) {
+        let Some(PF { kind: PFKind::Text { text, item }, .. }) = self.cur.frags.last() else { return };
+        if !text.ends_with('\u{ad}') {
+            return;
+        }
+        let (hyphen, hw) = self.hyphen(*item);
+        let Some(PF { kind: PFKind::Text { text, .. }, w, .. }) = self.cur.frags.last_mut() else { return };
         text.pop();
         text.push_str(&hyphen);
-        let hw = if hyphen.is_empty() { 0.0 } else { self.lay.measurer.width(font, style.font_size, &hyphen) + style.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&hyphen) as f32 };
         *w += hw;
         self.cur.x += hw;
     }
@@ -3986,7 +4015,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                             size: tm.size,
                             color: style.text_fill_color.unwrap_or(style.color),
                             letter_spacing: style.letter_spacing,
-                            word_spacing: self.cur.frag_ws.get(fi).copied().unwrap_or(0.0),
+                            // (A fragment's inner word separators are
+                            // no-break spaces: `word-spacing` widens them
+                            // too, as its measured width already does.)
+                            word_spacing: self.cur.frag_ws.get(fi).copied().unwrap_or(0.0) + style.word_spacing,
                             hidden: style.visibility == Visibility::Hidden,
                             decoration_info: decorated.then(|| {
                                 let spaces = skip_spaces.get(fi).copied().unwrap_or((0.0, 0.0));
