@@ -6588,7 +6588,7 @@ pub fn js_pow(x: f64, y: f64) -> f64 {
 
 /// Promise reaction used by `await`: resume the generator with the value.
 fn on_await_fulfilled(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let gen = realm.current_native().and_then(|f| realm.native_captures(f).first().cloned());
+    let gen = realm.current_native().and_then(|f| realm.native_capture(f));
     if let Some(V::Object(g)) = gen.as_ref().map(Value::v) {
         let v = args.first().cloned().unwrap_or(Value::Undefined);
         realm.async_step_dispatch(g, ResumeMode::Next, v);
@@ -6597,7 +6597,7 @@ fn on_await_fulfilled(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
 }
 
 fn on_await_rejected(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let gen = realm.current_native().and_then(|f| realm.native_captures(f).first().cloned());
+    let gen = realm.current_native().and_then(|f| realm.native_capture(f));
     if let Some(V::Object(g)) = gen.as_ref().map(Value::v) {
         let v = args.first().cloned().unwrap_or(Value::Undefined);
         realm.async_step_dispatch(g, ResumeMode::Throw, v);

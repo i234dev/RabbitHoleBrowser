@@ -1249,3 +1249,23 @@ fn soft_watchdog_error_is_catchable_in_native_code() {
         realm.set_deadline(None);
     }
 }
+
+/// The order of promise jobs around `await`: thenables, rejections, nested
+/// async functions and an async generator (expected order from another engine).
+#[test]
+fn await_order() {
+    let r = same(
+        r#"var log = [];
+var thenable = { get then() { log.push('get'); return (r) => { log.push('then'); r({ then: undefined, v: 7 }) } } };
+var bad = { get then() { throw 'no then' } };
+async function leaf(x) { await null; return x }
+async function f(n) { let s = ''; for (let i = 0; i < 3; i++) s += await leaf(n + i); log.push(s); return s }
+async function g() { const o = await thenable; log.push('v' + o.v); try { await bad } catch (e) { log.push(e) } try { await Promise.reject('r') } catch (e) { log.push(e) }
+  const all = await Promise.all([f('a'), f('b'), 3, leaf({ deep: [1] })]); log.push(all[0] + all[1] + all[2] + all[3].deep[0]); return 'end' }
+async function* ag() { for (let i = 0; i < 3; i++) yield await leaf(i) }
+(async () => { for await (const x of ag()) log.push('ag' + x) })();
+g().then(x => log.push(x)); Promise.resolve().then(() => log.push('p1')).then(() => log.push('p2'));
+var turns = 0; (function wait() { if (++turns < 60) Promise.resolve().then(wait); else console.log(log.join()) })();"#,
+    );
+    assert!(r.contains("get,then,p1,v7,p2,no then,ag0,r,ag1,a0a1a2,b0b1b2,ag2,a0a1a2b0b1b231,end"), "{r}");
+}
