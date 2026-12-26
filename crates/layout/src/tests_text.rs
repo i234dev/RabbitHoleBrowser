@@ -267,6 +267,15 @@ fn a_mixed_run_of_preserved_and_ideographic_spaces_hangs() {
 }
 
 #[test]
+fn a_forced_break_ends_the_bidi_paragraph() {
+    let fx = Fx::new("<div id=d style='direction:rtl;width:300px'>abc.<br>x</div>");
+    let t = fx.layout();
+    let mut first = lines(fx.block(&t, "d")).remove(0);
+    first.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    assert_eq!(first.iter().map(|f| f.0.as_str()).collect::<String>(), ".abc");
+}
+
+#[test]
 fn letter_spacing_is_not_applied_at_the_line_end() {
     let fx = Fx::new("<div id=d style='letter-spacing:10px;width:300px;text-align:right'>ab</div>");
     let t = fx.layout();

@@ -2872,7 +2872,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
     /// characters and the `unicode-bidi` / `direction` of inline elements;
     /// then runs of increasing level are reversed (L2) by mirroring their
     /// positions within the span they occupy.
-    fn bidi_line(&mut self) {
+    /// `forced`: the line ends in a forced break, which ends its bidi
+    /// paragraph.
+    fn bidi_line(&mut self, forced: bool) {
         use crate::bidi::*;
         let base_rtl = self.cstyle.direction == Direction::Rtl;
         let container_bidi = self.cstyle.unicode_bidi;
@@ -2901,7 +2903,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 // the end of the paragraph: those go right to left ("abc."
                 // reads ".abc"). (Levels are resolved per line: elsewhere the
                 // paragraph's letters after the line would hold them.)
-                || (has_l && self.final_flush && self.cur.frags.iter().any(|f| matches!(&f.kind, PFKind::Text { text, .. } if ltr_text_outer_neutrals(text).1)))
+                || (has_l && (self.final_flush || forced) && self.cur.frags.iter().any(|f| matches!(&f.kind, PFKind::Text { text, .. } if ltr_text_outer_neutrals(text).1)))
                 || (!has_l
                     && self.cur.frags.iter().any(|f| classes(f, &|c| matches!(c, BidiClass::EN | BidiClass::AN)))
                     && self.cur.frags.iter().any(|f| classes(f, &|c| !matches!(c, BidiClass::EN | BidiClass::AN))))
@@ -3669,7 +3671,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         if inner_shift < 0.0 && overflows {
             self.end_overflow = self.end_overflow.max(self.cur.x - self.content_x - self.content_w);
         }
-        self.bidi_line();
+        self.bidi_line(forced);
         self.cur.bg.retain(|b| !b.spacing_only);
 
         // Vertical metrics.
