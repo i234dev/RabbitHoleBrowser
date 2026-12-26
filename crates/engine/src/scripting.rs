@@ -4403,7 +4403,8 @@ impl Engine {
         }
         // A canvas drew something to show, or one drawn out of sight can now
         // be seen.
-        if page.parked_canvas_shown() | std::mem::take(&mut page.incr.canvas_drawn) {
+        // (Or a script scrolled an element and changed nothing else.)
+        if page.parked_canvas_shown() | std::mem::take(&mut page.incr.canvas_drawn) | std::mem::take(&mut page.incr.element_moved) {
             out.relayout = true;
         }
         if self.sync_selection(page) {

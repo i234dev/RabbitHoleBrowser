@@ -129,6 +129,9 @@ pub struct IncrementalState {
     pub(crate) parked_canvases: HashSet<NodeId>,
     /// A canvas drew since the last script task ended.
     pub(crate) canvas_drawn: bool,
+    /// An element was scrolled since the last [`Engine::settle`]: the display list was brought up
+    /// to date at once, and nothing else asks for the paint.
+    pub(crate) element_moved: bool,
     /// Inputs of the last layout, to detect changes made behind our back.
     images_seen: HashMap<NodeId, usize>,
     bg_seen: Vec<(String, usize)>,

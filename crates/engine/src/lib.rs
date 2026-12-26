@@ -4184,6 +4184,7 @@ impl Engine {
     /// displacement, expressed in the physical axes of scroll-state().
     fn apply_scroll_motion(&self, page: &mut Page, node: NodeId, offset: (f32, f32), delta: Option<(f32, f32)>) {
         page.scroll_offsets.insert(node, offset);
+        page.incr.element_moved = true;
         page.pointer.scroll_gen = page.pointer.scroll_gen.wrapping_add(1);
         page.anim.tl_pending |= page.anim.has_timelines();
         // Anchored boxes follow their anchors through scrolling, which only a

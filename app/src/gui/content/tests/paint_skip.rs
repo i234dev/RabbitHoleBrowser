@@ -522,6 +522,21 @@ fn a_restyle_that_paints_the_same_ends_before_the_raster() {
     assert!(seen.last().is_some_and(|f| mismatches(&shown(f), &shown(last)) > 0), "the element made visible was not shown");
 }
 
+/// A timer that scrolls an element and does nothing else has its paint.
+#[test]
+fn an_element_scrolled_by_a_timer_is_painted() {
+    let html = |script: &str| page(script).replace("<div id=far", "<div id=box style='position:absolute;top:150px;left:300px;width:120px;height:100px;overflow:auto;scrollbar-width:none'><div style='height:400px;background:linear-gradient(#fff,#000)'></div></div><div id=far");
+    for (steps, name) in [("box.scrollTop=65", "once"), ("box.scrollTop=20;setTimeout(function(){box.scrollTop=65},100)", "twice")] {
+        let tab = unique_tab();
+        let (sink, rx) = sink();
+        let h = spawn(tab, &sink);
+        load(&h, &html(&format!("var box;setTimeout(function(){{box=document.getElementById('box')}},300);setTimeout(function(){{{steps}}},900)")));
+        wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+        let last = frames_for(&rx, tab, Duration::from_millis(1800)).pop().expect("a frame for the scroll");
+        assert_eq!(mismatches(&shown(&last), &shown(&fresh(unique_tab(), &html("document.getElementById('box').scrollTop=65")))), 0, "{name}");
+    }
+}
+
 /// Changes of every kind, seen and unseen, one after the other: the last frame is what a page
 /// that made them all before its first paint shows. (Laid out after each: a scroller is clamped
 /// to the content it has then.)
