@@ -902,9 +902,23 @@ impl Context {
     }
     pub fn compile_shader(&mut self, id: u32) -> Result<()> {
         self.alive()?;
-        let limits = glsl::Limits { max_identifier: if self.max_glsl_version >= 300 { 1024 } else { 256 }, keep_tree: self.translate_shaders, draw_buffers: if self.max_glsl_version >= 300 || self.has_ext("WEBGL_draw_buffers") { framebuffer::MAX_COLOR_ATTACHMENTS as u32 } else { 1 }, varying_vectors: if self.max_glsl_version >= 300 { 15 } else { 8 }, extensions: [("OES_standard_derivatives", "GL_OES_standard_derivatives"), ("EXT_shader_texture_lod", "GL_EXT_shader_texture_lod"), ("EXT_frag_depth", "GL_EXT_frag_depth"), ("WEBGL_draw_buffers", "GL_EXT_draw_buffers")].iter().filter(|(e, _)| self.has_ext(e)).map(|(_, g)| g.to_string()).collect(), ..glsl::Limits::default() };
+        let webgl2 = self.max_glsl_version >= 300;
+        let extensions = [
+            ("OES_standard_derivatives", "GL_OES_standard_derivatives"),
+            ("EXT_shader_texture_lod", "GL_EXT_shader_texture_lod"),
+            ("EXT_frag_depth", "GL_EXT_frag_depth"),
+            ("WEBGL_draw_buffers", "GL_EXT_draw_buffers"),
+        ];
+        let limits = glsl::Limits {
+            max_identifier: if webgl2 { 1024 } else { 256 },
+            for_translation: self.translate_shaders,
+            draw_buffers: if webgl2 || self.has_ext("WEBGL_draw_buffers") { framebuffer::MAX_COLOR_ATTACHMENTS as u32 } else { 1 },
+            varying_vectors: if webgl2 { 15 } else { 8 },
+            extensions: extensions.iter().filter(|(e, _)| self.has_ext(e)).map(|(_, g)| g.to_string()).collect(),
+            ..glsl::Limits::default()
+        };
         let s = self.shaders.get_mut(&id).ok_or(Error::InvalidValue)?;
-                match glsl::compile(&s.source, s.kind == gl::VERTEX_SHADER, self.max_glsl_version, &limits) {
+        match glsl::compile(&s.source, s.kind == gl::VERTEX_SHADER, self.max_glsl_version, &limits) {
             Ok(c) => {
                 s.compiled = Some(c);
                 s.log.clear();

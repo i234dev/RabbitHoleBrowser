@@ -34,8 +34,9 @@ pub(crate) struct Limits {
     pub max_identifier: u32,
     /// Shader extensions the context has enabled with getExtension.
     pub extensions: Vec<String>,
-    /// Keep the typed tree in [`Compiled::tree`], for [`emit`].
-    pub keep_tree: bool,
+    /// Apply the driver's input checks and keep the typed tree for emission.
+    /// Both ends of a service connection set this, even for software replay.
+    pub for_translation: bool,
 }
 
 /// Language extensions enabled by #extension directives.
@@ -60,7 +61,7 @@ impl Default for Limits {
             draw_buffers: 1,
             max_identifier: 1024,
             extensions: Vec::new(),
-            keep_tree: false,
+            for_translation: false,
         }
     }
 }
@@ -231,7 +232,7 @@ pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Lim
         .iter()
         .map(|b| BlockInfo { name: b.name.clone(), instance: b.instance.clone(), ty: module.vars[b.var].ty.clone(), addr: program.var_addr[b.var], row_major: b.row_major.clone(), used: used[b.var] })
         .collect();
-    let tree = limits.keep_tree.then(|| std::sync::Arc::new(module));
+    let tree = limits.for_translation.then(|| std::sync::Arc::new(module));
     Ok(Compiled { version, vertex, program, interface, blocks, builtins, tree })
 }
 

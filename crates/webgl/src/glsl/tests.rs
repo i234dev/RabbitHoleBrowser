@@ -176,9 +176,10 @@ fn a_texture_offset_must_be_constant_even_when_followed_by_bias() {
         "uniform sampler2D s; uniform ivec2 delta; uniform float b;
          void main() {{ o = textureOffset(s, vec2(0.0), {offset}, {bias}); }}"
     ));
-    compile(&shader("ivec2(-8, 7)", "b"), false, 300, &Limits::default()).unwrap();
+    let limits = Limits { for_translation: true, ..Limits::default() };
+    compile(&shader("ivec2(-8, 7)", "b"), false, 300, &limits).unwrap();
     for offset in ["delta", "ivec2(-9, 0)", "ivec2(0, 8)"] {
-        let e = compile(&shader(offset, "0.0"), false, 300, &Limits::default()).unwrap_err();
+        let e = compile(&shader(offset, "0.0"), false, 300, &limits).unwrap_err();
         assert!(e.contains("texel offset"), "{e}");
     }
 }

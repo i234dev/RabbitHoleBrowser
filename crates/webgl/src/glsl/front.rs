@@ -2149,12 +2149,15 @@ impl<'a> Front<'a> {
                     let constant = args.iter().all(|a| a.constant)
                         && !matches!(b, Builtin::Texture(_) | Builtin::TextureSize | Builtin::TexelFetch | Builtin::TexelFetchOffset | Builtin::Dfdx | Builtin::Dfdy | Builtin::Fwidth | Builtin::Modf);
                     let offset = match b {
-                        Builtin::Texture(t) => t.offset_argument(),
-                        Builtin::TexelFetchOffset => Some(3),
+                        // Keep the existing software compiler's verdict for
+                        // biased lookups. The driver needs the literal offset
+                        // itself checked, including when a bias follows it.
+                        Builtin::Texture(t) if t.offset && t.bias && !self.limits.for_translation => args.last(),
+                        Builtin::Texture(t) => t.offset_argument().and_then(|i| args.get(i)),
+                        Builtin::TexelFetchOffset => args.get(3),
                         _ => None,
                     };
-                    if let Some(i) = offset {
-                        let off = &args[i];
+                    if let Some(off) = offset {
                         if !off.constant {
                             return err(line, "texel offset must be a constant expression");
                         }

@@ -17,7 +17,7 @@ const SIDE: u32 = 6;
 fn limits() -> glsl::Limits {
     glsl::Limits {
         draw_buffers: 4,
-        keep_tree: true,
+        for_translation: true,
         extensions: EXTENSIONS.iter().map(|(_, g)| g.to_string()).collect(),
         ..glsl::Limits::default()
     }
