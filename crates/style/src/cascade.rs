@@ -209,7 +209,8 @@ pub(crate) struct RuleIndex {
     /// for the root element. (Every page has the user-agent ones.)
     root: Vec<usize>,
     /// Otherwise universal rules whose subject needs a top-layer state
-    /// (`:fullscreen`, `:popover-open`, `:modal`): only candidates while the
+    /// (`:fullscreen`, `:popover-open`, `:modal`) or is a `::backdrop`, which
+    /// only elements of the top layer have: only candidates while the
     /// document's top layer is not empty.
     top_layer: Vec<usize>,
     /// Rules whose subject is `:host...` (applied to the shadow host).
@@ -431,7 +432,7 @@ impl RuleIndex {
                     }
                 } else if last.pseudos.iter().any(|p| matches!(p, Pseudo::Root)) {
                     self.root.push(idx);
-                } else if last.pseudos.iter().any(|p| matches!(p, Pseudo::Fullscreen | Pseudo::PopoverOpen | Pseudo::Modal)) {
+                } else if sel.pseudo_element == Some(PseudoElement::Backdrop) || last.pseudos.iter().any(|p| matches!(p, Pseudo::Fullscreen | Pseudo::PopoverOpen | Pseudo::Modal)) {
                     self.top_layer.push(idx);
                 } else { self.universal.push(idx); }
             }
@@ -7931,12 +7932,31 @@ mod subject_cover_tests {
         for node in doc.descendants(0).filter(|&n| doc.element(n).is_some()) {
             index.doc.candidates(&doc, node, &mut candidates);
             let found: Vec<_> = candidates.iter().copied().filter(|&i| rabbithole_css::matches_with(&index.doc.rules[i].selector, &doc, node, &state)).collect();
-            let expected: Vec<_> = (0..index.doc.rules.len()).filter(|&i| rabbithole_css::matches_with(&index.doc.rules[i].selector, &doc, node, &state)).collect();
+            let backdrop = |i: usize| index.doc.rules[i].selector.pseudo_element == Some(PseudoElement::Backdrop);
+            let expected: Vec<_> = (0..index.doc.rules.len()).filter(|&i| !backdrop(i) && rabbithole_css::matches_with(&index.doc.rules[i].selector, &doc, node, &state)).collect();
             assert_eq!(found, expected, "node={node}");
             let root = doc.html_element() == Some(node);
             let direct = |i: &&usize| index.doc.rules[**i].selector.compounds.last().is_some_and(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Root)));
             assert_eq!(candidates.iter().filter(direct).count() > 0, root, "node={node}");
         }
+    }
+
+    /// A `::backdrop` exists only in the top layer: its rules, a page's
+    /// `*, ::backdrop {...}` too, are not tried on elements before that.
+    #[test]
+    fn backdrop_rules_wait_for_a_top_layer() {
+        let mut doc = rabbithole_html::parse("<div class=a></div><dialog></dialog>");
+        let sheets = vec![parse_stylesheet("*, ::backdrop {--a:1} dialog::backdrop {--b:1} :not(.b)::backdrop {--c:1}")];
+        let env = MediaEnv { width: 100., height: 100., screen: true, scripting: true };
+        let index = ScopeIndex::build(&sheets, &env);
+        let count = |doc: &Document, tag: &str| {
+            let mut candidates = Vec::new();
+            index.doc.candidates(doc, doc.find_element(tag).unwrap(), &mut candidates);
+            candidates.iter().filter(|&&i| !index.doc.rules[i].is_ua && index.doc.rules[i].selector.pseudo_element == Some(PseudoElement::Backdrop)).count()
+        };
+        assert_eq!((count(&doc, "div"), count(&doc, "dialog")), (0, 1));
+        doc.top_layer.push(doc.find_element("dialog").unwrap());
+        assert_eq!((count(&doc, "div"), count(&doc, "dialog")), (2, 3));
     }
 }
 
@@ -7964,6 +7984,11 @@ pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &Compu
     let index = cx.scopes.for_scope(doc.containing_shadow_root(node));
     let mut candidates = Vec::new();
     index.candidates(doc, node, &mut candidates);
+    if doc.top_layer.is_empty() && accept(Some(PseudoElement::Backdrop)) {
+        // (Asked for by script: the rules apply though there is no box.)
+        candidates.extend_from_slice(&index.top_layer);
+        candidates.sort_unstable();
+    }
     let mut local: Vec<Matched> = Vec::new();
     for &ci in candidates.iter() {
         let r = &index.rules[ci];
