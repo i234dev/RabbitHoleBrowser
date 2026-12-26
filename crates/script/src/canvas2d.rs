@@ -27,7 +27,7 @@ mod path;
 mod sources;
 
 use path::matrix;
-pub(crate) use sources::{account, attribute_changed, charged, make_room};
+pub(crate) use sources::{account, attribute_changed, canvas_inserted, charged, make_room};
 pub(crate) use sources::surface_id;
 
 pub struct Surface {
@@ -45,6 +45,8 @@ pub struct Surface {
     space: sources::Space,
     /// Changes with every reset, which the context state follows.
     generation: u32,
+    /// The realm (serial) and the node of its document that show it.
+    shown: Option<(u64, rabbithole_dom::NodeId)>,
     pub width: u32,
     pub height: u32,
     /// The pixels once the recorded drawing is done (see [`Surface::flush`]).
@@ -234,7 +236,7 @@ impl Surface {
             Some(rgba) => (width, height, rgba),
             None => (0, 0, Vec::new()),
         };
-        Surface { owner: 0, charge: None, attr, tainted: false, space: Default::default(), generation: 0, width, height, rgba, clips: HashMap::new(), next_clip: 0, queue: Vec::new(), queued_bytes: 0, full_clear: None }
+        Surface { owner: 0, charge: None, attr, tainted: false, space: Default::default(), generation: 0, shown: None, width, height, rgba, clips: HashMap::new(), next_clip: 0, queue: Vec::new(), queued_bytes: 0, full_clear: None }
     }
 
     /// A new, transparent, origin-clean bitmap; recorded drawing is gone.

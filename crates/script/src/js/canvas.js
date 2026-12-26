@@ -558,9 +558,11 @@
   define('canvasMarkDirty', markDirty);
   define('canvasRefresh', (canvas) => { surfaceOf(canvas); });
   // The DOM calls this for each <canvas> it inserts into the document.
-  N.registerProto('__canvas_inserted', function inserted(canvas) {
+  // `moved`: it is shown as another node than it was. (What a WebGL buffer
+  // held may be discarded since.)
+  N.registerProto('__canvas_inserted', function inserted(canvas, moved) {
     const s = surfaces.get(canvas);
-    if (s && s.unshown) markDirty(s);
+    if (s && (s.unshown || (moved && s.mode !== 'webgl'))) markDirty(s);
   });
 
   // ------------------------------------------------ CanvasRenderingContext2D
