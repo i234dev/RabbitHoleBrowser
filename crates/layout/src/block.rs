@@ -4497,6 +4497,15 @@ fn scroll_extent_with(b: &LayoutBox, include_abs: bool, scroll_container: bool) 
         }
         if padded {
             bounds.add(line.rect, padding);
+            // Content wider than its line keeps the inline-end padding
+            // reachable after it, as after a block child (CSS Overflow 3
+            // §2.2).
+            let right = bounds.right;
+            for rect in line.overflow_rects().filter(|r| r.w > 0.) {
+                if if right { rect.x < line.rect.x - 0.01 } else { rect.right() > line.rect.right() + 0.01 } {
+                    bounds.add(rect, (padding.0, 0.));
+                }
+            }
         }
     }
     if let Some(extra) = b.inline_overflow.as_deref().filter(|v| scroll_container && v.end > 0.0) {

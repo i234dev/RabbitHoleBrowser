@@ -86,3 +86,11 @@ fn boxes_before_the_scroll_origin_add_no_scrollable_overflow() {
     let s = fx.block(&tree, "s");
     assert_eq!((s.scroll_width, s.scroll_height), (200.0, 200.0));
 }
+
+#[test]
+fn inline_content_wider_than_the_scroller_keeps_the_end_padding() {
+    let fx = Fx::new("<div id=s style='box-sizing:border-box;width:100px;padding-right:30px;overflow:auto;white-space:nowrap'>\
+        <span style='display:inline-block;width:90px;height:10px'></span></div>");
+    let tree = fx.layout();
+    assert_eq!(fx.block(&tree, "s").scroll_width, 120.0);
+}
