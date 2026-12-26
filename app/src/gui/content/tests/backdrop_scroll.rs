@@ -237,8 +237,9 @@ fn a_blurred_bar_follows_a_moving_picture_under_it() {
         let h = spawn(tab, &sink);
         load(&h, &html);
         wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
-        // Between two steps of the picture, once it is loaded and every tile is in: what comes after is finished.
-        frames_until(&h, &rx, tab, false);
+        // Between two steps of the picture, once it is loaded and every tile in view is in: what comes after is
+        // finished. (The tiles of the margins wait for a pause that this page need not have.)
+        frames_until_only(&h, &rx, tab, false, "margin tiles not started");
         let mut seen: Vec<(Vec<u32>, usize)> = Vec::new();
         // For a while, and on a slow machine until each picture has come round again.
         let (least, end) = (Instant::now() + Duration::from_millis(1500), Instant::now() + Duration::from_secs(30));

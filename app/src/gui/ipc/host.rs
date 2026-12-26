@@ -3394,7 +3394,8 @@ pub(crate) mod tests {
             }
             let closed = Instant::now();
             drop(h1);
-            assert!(eval(&h2, &rx2, "{ const t = Date.now(); let n = 0; while (Date.now() - t < 7000) n++; 'went on ' + (n > 0) }").contains("went on true"), "{endless}");
+            let went_on = eval(&h2, &rx2, "{ const t = Date.now(); let n = 0; while (Date.now() - t < 7000) n++; 'went on ' + (n > 0) }");
+            assert!(went_on.contains("went on true"), "{endless}: {went_on}");
             while page_threads(pid) != 1 {
                 assert!(closed.elapsed() < Duration::from_secs(20), "the thread of the closed tab goes on: {endless}");
                 std::thread::sleep(Duration::from_millis(20));
@@ -3402,7 +3403,8 @@ pub(crate) mod tests {
             assert!(eval(&h2, &rx2, "'left ' + localStorage.getItem('left')").contains("left yes"), "{endless}");
             // Nothing the tabs share is left locked or missing.
             assert!(eval(&h2, &rx2, "localStorage.setItem('k', 'mine'); 'k ' + localStorage.getItem('k')").contains("k mine"), "{endless}");
-            assert!(eval(&h2, &rx2, &draws("3")).contains("red 255"), "{endless}");
+            let drawn = eval(&h2, &rx2, &draws("3"));
+            assert!(drawn.contains("red 255"), "{endless}: {drawn}");
             assert!(!gone(pid, 1), "the process survives");
         }
     }
@@ -5777,7 +5779,12 @@ pub(crate) mod tests {
             let (handle, rx) = t.spawn(1, 1, Some(KEY_127));
             navigate(&handle, &format!("http://127.0.0.1:{port}/busy/{kind}"));
             assert!(until(&rx, 60, |m| matches!(m, FromContent::Hanging)).is_some(), "{kind}: the page hangs");
-            assert!(capture.non_silent().0 > 2000, "{kind}: it was heard: {:?}", capture.non_silent());
+            // (The sound has threads of its own, which a busy machine may start after the report.)
+            let hung = Instant::now();
+            while capture.non_silent().0 <= 2000 {
+                assert!(hung.elapsed() < Duration::from_secs(30), "{kind}: it was heard: {:?}", capture.non_silent());
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let (opened, closed) = capture.opened_closed();
             assert!(closed < opened, "{kind}: the device is open: {opened}/{closed}");
             let pid = pid_of(&handle);
