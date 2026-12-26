@@ -156,6 +156,12 @@ impl Sampling {
     }
 }
 
+impl Params {
+    fn mipmapped(&self) -> bool {
+        !matches!(self.min, gl::NEAREST | gl::LINEAR)
+    }
+}
+
 impl Default for Params {
     fn default() -> Self {
         Params { min: gl::NEAREST_MIPMAP_LINEAR, mag: gl::LINEAR, wrap_s: gl::REPEAT, wrap_t: gl::REPEAT, wrap_r: gl::REPEAT, min_lod: -1000.0, max_lod: 1000.0, compare_mode: gl::NONE, compare_func: gl::LEQUAL, anisotropy: 1.0 }
@@ -225,32 +231,42 @@ impl Texture {
     pub(super) fn complete(&self, p: &Params, webgl1: bool) -> bool {
         #[cfg(test)]
         COMPLETE_CALLS.with(|c| c.set(c.get() + 1));
-        let base = self.base_level;
-        let Some(b) = self.level(0, base) else { return false };
+        let Some(b) = self.sampled_base(p, webgl1) else { return false };
+        !p.mipmapped() || self.mipmap_range(b).1
+    }
+
+    /// The nonempty base image shared by generation and sampling.
+    fn base_image(&self) -> Option<&Level> {
+        let b = self.level(0, self.base_level)?;
         if b.w == 0 || b.h == 0 || b.d == 0 {
-            return false;
+            return None;
         }
         if self.target == gl::TEXTURE_CUBE_MAP {
             for f in 0..6 {
-                match self.level(f, base) {
-                    Some(l) if l.w == b.w && l.h == b.h && l.w == l.h && l.fmt == b.fmt => {}
-                    _ => return false,
+                let l = self.level(f, self.base_level)?;
+                if l.w != b.w || l.h != b.h || l.w != l.h || l.fmt != b.fmt {
+                    return None;
                 }
             }
         }
-        let mipmapped = !matches!(p.min, gl::NEAREST | gl::LINEAR);
+        Some(b)
+    }
+
+    /// Completeness apart from the mipmap chain.
+    fn sampled_base(&self, p: &Params, webgl1: bool) -> Option<&Level> {
+        let b = self.base_image()?;
         let filtered = p.mag == gl::LINEAR || matches!(p.min, gl::LINEAR | gl::LINEAR_MIPMAP_LINEAR | gl::LINEAR_MIPMAP_NEAREST | gl::NEAREST_MIPMAP_LINEAR);
         let compare = p.compare_mode == gl::COMPARE_REF_TO_TEXTURE && b.fmt.kind == Kind::Depth;
         if filtered && !b.fmt.filterable && !compare {
-            return false;
+            return None;
         }
         if webgl1 {
             let npot = !b.w.is_power_of_two() || !b.h.is_power_of_two();
-            if npot && (mipmapped || p.wrap_s != gl::CLAMP_TO_EDGE || p.wrap_t != gl::CLAMP_TO_EDGE) {
-                return false;
+            if npot && (p.mipmapped() || p.wrap_s != gl::CLAMP_TO_EDGE || p.wrap_t != gl::CLAMP_TO_EDGE) {
+                return None;
             }
         }
-        !mipmapped || self.mipmap_range(b).1
+        Some(b)
     }
 
     /// Last contiguous, correctly sized image and whether the chain reaches
@@ -461,32 +477,34 @@ impl Context {
             None => t.params(),
         }
     }
-    /// Driver bounds, even for a non-mipmapped minification filter. Such a
-    /// texture can pass completeness with only the base image defined.
+    /// The driver needs the last defined image even when a non-mipmapped
+    /// filter lets the texture pass completeness with only a base image.
+    /// Get that limit and the completeness verdict in one walk.
     #[cfg(any(feature = "gles", test))]
-    pub(crate) fn device_levels(&self, id: u32) -> Option<(u32, u32)> {
-        let t = self.textures.get(&id)?;
+    fn held_mipmaps(&self, id: u32, t: &Texture, b: &Level) -> Option<(u32, bool)> {
         let base = t.base_level;
-        let b = t.level(0, base)?;
-        if base > t.effective_max_level() || b.w == 0 || b.h == 0 || b.d == 0 {
+        if base > t.effective_max_level() {
             return None;
         }
         // Immutable allocation is sent as a whole based on level zero.
-        let held = |level| {
-            let at = device::Image { texture: id, face: 0, level };
-            t.level(0, level).is_some_and(|l| self.device_holds(at, l))
+        let held = |level, image: &Level| {
+            self.device_holds(device::Image { texture: id, face: 0, level }, image)
         };
-        if !held(base) || (t.immutable_levels != 0 && !held(0)) {
+        if !held(base, b) || (base != 0 && t.immutable_levels != 0 && !held(0, t.level(0, 0)?)) {
             return None;
         }
-        // Both sampling and generation require a complete cube base.
-        if t.target == gl::TEXTURE_CUBE_MAP && !(0..6).all(|f| {
-            t.level(f, base).is_some_and(|l| l.w == b.w && l.h == b.w && l.fmt == b.fmt)
-        }) {
+        let (last, complete) = t.mipmap_range(b);
+        if last != base && !held(last, t.level(0, last)?) {
             return None;
         }
-        let last = t.mipmap_range(b).0;
-        held(last).then_some((base, last))
+        Some((last, complete))
+    }
+
+    #[cfg(any(feature = "gles", test))]
+    pub(crate) fn device_levels(&self, id: u32) -> Option<(u32, u32)> {
+        let t = self.textures.get(&id)?;
+        let (last, _) = self.held_mipmaps(id, t, t.base_image()?)?;
+        Some((t.base_level, last))
     }
 
     #[cfg(any(feature = "gles", test))]
@@ -497,12 +515,12 @@ impl Context {
         let texture = self.unit_texture(unit as usize, slot);
         let t = self.textures.get(&texture)?;
         let params = self.unit_params(unit, t);
-        if !t.complete(&params, !self.webgl2()) {
+        let b = t.sampled_base(&params, !self.webgl2())?;
+        let (max, complete) = self.held_mipmaps(texture, t, b)?;
+        if params.mipmapped() && !complete {
             return None;
         }
-        let (base, max) = self.device_levels(texture)?;
-        let kind = t.level(0, base)?.fmt.kind;
-        Some(Sampling { texture, base, max, kind, params })
+        Some(Sampling { texture, base: t.base_level, max, kind: b.fmt.kind, params })
     }
 
     /// Texture bound to the active unit for `target` (a cube face selects the cube map).
@@ -1387,7 +1405,7 @@ impl Context {
         let lambda = if p.min_lod <= p.max_lod { lambda.clamp(p.min_lod, p.max_lod) } else { lambda.max(p.min_lod).min(p.max_lod) };
         let base = t.base_level;
         let max = t.effective_max_level();
-        let mipmapped = !matches!(p.min, gl::NEAREST | gl::LINEAR);
+        let mipmapped = p.mipmapped();
         let (filter, levels): (u32, [(u32, f32); 2]) = if lambda <= 0.0 || !mipmapped {
             (if lambda <= 0.0 { p.mag } else { Texture::min_base_filter(&p) }, [(base, 1.0), (base, 0.0)])
         } else {

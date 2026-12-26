@@ -1133,6 +1133,15 @@ fn driver_levels_stop_at_the_first_missing_or_wrong_image() {
     assert_eq!(c.device_levels(t), Some((0, 0)));
     image(&mut c, 2, 16, RGBA);
     assert_eq!(c.device_levels(t), Some((0, 0)));
+    assert_eq!(c.device_sampling(0, 0).unwrap().max, 0);
+    // A sampler can require the missing level even on this same unit.
+    let s = c.create_sampler();
+    c.bind_sampler(0, s).unwrap();
+    assert!(c.device_sampling(0, 0).is_none());
+    c.tex_parameter_i(TEXTURE_2D, TEXTURE_MAX_LEVEL, 0).unwrap();
+    assert_eq!(c.device_sampling(0, 0).unwrap().max, 0);
+    c.tex_parameter_i(TEXTURE_2D, TEXTURE_MAX_LEVEL, 1000).unwrap();
+    c.bind_sampler(0, 0).unwrap();
     image(&mut c, 1, 16, RGBA);
     assert_eq!(c.device_levels(t), Some((0, 0)));
     image(&mut c, 1, 32, RGB);
