@@ -171,6 +171,10 @@ impl Out {
                 }
             }
             Clear(mask) => call!("clear", mask),
+            ClearBuffer(0x84F9, i, depth, v, _) => call!("clearBufferfi", 0x84F9, i, depth, v[0]),
+            ClearBuffer(buffer, i, _, v, kind) => {
+                call!(["clearBufferfv", "clearBufferiv", "clearBufferuiv"][usize::from(*kind).min(2)], buffer, i, v)
+            }
             DrawArrays(mode, first, n) => call!("drawArrays", mode, first, n),
             DrawElements(mode, n, ty, at) => call!("drawElements", mode, n, ty, at),
             DrawArraysInstanced(mode, first, n, times) => call!("drawArraysInstanced", mode, first, n, times),
