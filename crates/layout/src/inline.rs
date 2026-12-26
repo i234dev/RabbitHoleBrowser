@@ -2689,15 +2689,21 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }) = self.cur.frags.last_mut()
         {
             // Preserved spaces stay (they hang or overflow instead; right-
-            // to-left lines still drop one, their hanging is not modelled).
+            // to-left lines still drop them where they would hang, their
+            // hanging is not modelled, and one of `pre`).
             let preserved_ws = item_style(self.items, self.cstyle, *item).white_space;
             let preserved = (matches!(preserved_ws, rabbithole_style::WhiteSpace::Pre | rabbithole_style::WhiteSpace::PreWrap) || preserved_ws.is_break_spaces())
                 && self.cstyle.direction != Direction::Rtl;
             if text.ends_with(' ') && text.len() > 1 && !preserved {
-                text.pop();
+                let hanging = if preserved_ws == rabbithole_style::WhiteSpace::PreWrap {
+                    (text.len() - text.trim_end_matches(' ').len()).min(text.len() - 1)
+                } else {
+                    1
+                };
+                text.truncate(text.len() - hanging);
                 let style = item_style(self.items, self.cstyle, *item).clone();
                 let font = self.lay.font_for(&style);
-                let sw = self.lay.measurer.space_width(font, style.font_size);
+                let sw = self.lay.measurer.space_width(font, style.font_size) * hanging as f32;
                 *w -= sw;
                 self.cur.x -= sw;
             }

@@ -283,6 +283,15 @@ fn a_text_area_keeps_the_spaces_of_its_value() {
 }
 
 #[test]
+fn preserved_spaces_hang_at_the_end_of_right_to_left_lines() {
+    let fx = Fx::new("<div id=d style='direction:rtl;width:3ch;white-space:pre-wrap'>XXX   X</div>");
+    let t = fx.layout();
+    let ls = lines(fx.block(&t, "d"));
+    let right = |l: &[(String, Rect)]| l.iter().map(|f| f.1.right()).fold(0.0, f32::max);
+    assert!((right(&ls[0]) - right(&ls[1])).abs() < 0.5, "{ls:?}");
+}
+
+#[test]
 fn letter_spacing_is_not_applied_at_the_line_end() {
     let fx = Fx::new("<div id=d style='letter-spacing:10px;width:300px;text-align:right'>ab</div>");
     let t = fx.layout();
