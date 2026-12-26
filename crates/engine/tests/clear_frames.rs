@@ -115,43 +115,45 @@ fn a_frame_on_its_own_background_color_looks_the_same_painted_once() {
     let plain = "document.getElementById('f').contentDocument.getElementById('box').style.background = '#083'";
     let translucent = "document.getElementById('f').contentDocument.getElementById('t').style.cssText = 'opacity:.6;margin-left:30px'";
     let (mut once, mut wrong) = (0, Vec::new());
-    // (style of the frame, markup before and after it, whether one pass is expected at scale 1)
+    // (style of the frame, markup before and after it, whether one pass is expected
+    // at scale 1 and at others)
     for (style, before, after, one_pass) in [
-        ("", "", "", true),
-        ("border:3px solid #123;padding:4px 2px", "", "", true),
-        ("border:3px solid #123;border-radius:20px", "", "", false),
-        ("border-radius:30px", "", "", false),
-        ("opacity:.5", "", "", true),
-        ("transform:rotate(10deg)", "", "", false),
-        ("transform:translate(3.5px,2px)", "", "", false),
-        ("transform:translate(3px,2px)", "", "", true),
-        ("border:3px solid #123;transform:translate(3.5px,2px)", "", "", false),
-        ("border:3px solid #123;margin:2.5px 0 0 1.25px;width:150.5px;height:70.75px", "", "", true),
-        ("position:absolute;left:50%;top:50%;width:150px;height:81px;transform:translate(-50%,-50%)", "", "", false),
-        ("position:absolute;left:50%;top:50%;width:150px;height:80px;transform:translate(-50%,-50%)", "", "", true),
-        ("transform:scale(1.5)", "", "", false),
-        ("filter:invert(1)", "", "", false),
-        ("mix-blend-mode:multiply", "", "", false),
-        ("margin:2.5px 0 0 1.25px;width:150.5px;height:70.75px", "", "", true),
-        ("box-shadow:inset 0 0 9px 5px #f0f", "", "", false),
-        ("position:absolute;left:20px;top:10px", "<div style='height:30px;background:#777'></div>", "<div style='position:absolute;left:60px;top:0;width:30px;height:90px;background:rgba(0,255,0,.5)'></div>", true),
+        ("", "", "", [true, true]),
+        ("border:3px solid #123;padding:4px 2px", "", "", [true, true]),
+        ("border:3px solid #123;border-radius:20px", "", "", [false, false]),
+        ("border-radius:30px", "", "", [false, false]),
+        ("opacity:.5", "", "", [true, true]),
+        ("transform:rotate(10deg)", "", "", [false, false]),
+        ("transform:translate(3.5px,2px)", "", "", [true, true]),
+        ("transform:translate(3px,2px)", "", "", [true, true]),
+        ("border:3px solid #123;transform:translate(3.5px,2px)", "", "", [true, true]),
+        ("border:3px solid #123;margin:2.5px 0 0 1.25px;width:150.5px;height:70.75px", "", "", [true, true]),
+        ("position:absolute;left:50%;top:50%;width:150px;height:81px;transform:translate(-50%,-50%)", "", "", [true, true]),
+        ("position:absolute;left:50%;top:50%;width:150px;height:80px;transform:translate(-50%,-50%)", "", "", [true, true]),
+        ("transform:scale(1.5)", "", "", [false, false]),
+        ("filter:invert(1)", "", "", [false, false]),
+        ("mix-blend-mode:multiply", "", "", [false, false]),
+        ("margin:2.5px 0 0 1.25px;width:150.5px;height:70.75px", "", "", [true, true]),
+        ("box-shadow:inset 0 0 9px 5px #f0f", "", "", [false, false]),
+        ("position:absolute;left:20px;top:10px", "<div style='height:30px;background:#777'></div>", "<div style='position:absolute;left:60px;top:0;width:30px;height:90px;background:rgba(0,255,0,.5)'></div>", [true, true]),
         // Painted between the background and the document: a later block's
         // background, for a frame that is no stacking context.
-        ("", "", "<div style='margin-top:-60px;height:40px;background:#f80'></div>", false),
-        ("position:fixed;left:5px;top:5px", "", "<div style='height:500px'></div>", true),
-        ("background-clip:content-box;padding:10px", "", "", true),
-        ("clip-path:circle(40px)", "", "", false),
+        ("", "", "<div style='margin-top:-60px;height:40px;background:#f80'></div>", [false, false]),
+        ("position:fixed;left:5px;top:5px", "", "<div style='height:500px'></div>", [true, true]),
+        ("background-clip:content-box;padding:10px", "", "", [true, true]),
+        ("clip-path:circle(40px)", "", "", [false, false]),
         // Clips of an ancestor cut the background and the document.
-        ("", "<div style='overflow:hidden;width:150px;height:80px;border-radius:30px'>", "</div>", false),
-        ("", "<div style='overflow:hidden;width:150.3px;height:60.7px;margin:3.4px'>", "</div>", true),
-        ("", "<div style='overflow:hidden;width:150px;height:60px;clip-path:polygon(0 0,100% 0,0 100%)'>", "</div>", false),
-        ("", "<div style='opacity:.5;overflow:hidden;width:150px;height:60px'>", "</div>", true),
+        ("", "<div style='overflow:hidden;width:150px;height:80px;border-radius:30px'>", "</div>", [false, false]),
+        ("", "<div style='overflow:hidden;width:150.3px;height:60.7px;margin:3.4px'>", "</div>", [true, false]),
+        ("", "<div style='overflow:hidden;width:150px;height:60px;clip-path:polygon(0 0,100% 0,0 100%)'>", "</div>", [false, false]),
+        ("", "<div style='opacity:.5;overflow:hidden;width:150px;height:60px'>", "</div>", [true, false]),
         // An ancestor that clips but does not contain the frame.
-        ("position:absolute;left:0;top:0", "<div style='overflow:hidden;width:150px;height:60px'>", "</div>", true),
-        ("transform:translate(5px,5px)", "<div style='overflow:hidden;width:150.3px;height:60.7px;transform:translate(-3px,4px)'>", "</div>", false),
-        ("", "<div style='overflow:hidden;width:150px;height:60px;transform:translate(.5px,.5px)'>", "</div>", false),
+        ("position:absolute;left:0;top:0", "<div style='overflow:hidden;width:150px;height:60px'>", "</div>", [true, true]),
+        ("transform:translate(5px,5px)", "<div style='overflow:hidden;width:150.3px;height:60.7px;transform:translate(-3px,4px)'>", "</div>", [false, false]),
+        ("", "<div style='overflow:hidden;width:150px;height:60px;transform:translate(.5px,.5px)'>", "</div>", [false, false]),
     ] {
-        for scale in [1.0f32, 1.5, 2.0] {
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let one_pass = one_pass[(scale != 1.0) as usize];
             let scene = |clear_only: bool| {
                 let html = framed(inner).replace("<iframe", &format!("<iframe style='background:#7ac;{style}'"));
                 let mut engine = Engine::new_bundled_fonts_only();
@@ -175,7 +177,10 @@ fn a_frame_on_its_own_background_color_looks_the_same_painted_once() {
                 }
                 let (a, b) = (painted(&e1, &mut p1, &mut c1, scale), painted(&e2, &mut p2, &mut c2, scale));
                 let far = a.iter().zip(&b).filter(|(a, b)| (0..24).step_by(8).any(|s| ((*a >> s & 255) as i32 - (*b >> s & 255) as i32).abs() > 1)).count();
-                if far != 0 { wrong.push(format!("{style:?} {before:?} {after:?} at {scale} after {step}: {far} pixels differ")); }
+                if far != 0 {
+                    let most = a.iter().zip(&b).enumerate().map(|(i, (a, b))| ((0..24).step_by(8).map(|s| ((*a >> s & 255) as i32 - (*b >> s & 255) as i32).abs()).max().unwrap(), i as u32 % c1.width, i as u32 / c1.width, *a, *b)).filter(|d| d.0 > 1).take(6).map(|(d, x, y, a, b)| format!("{d} at {x},{y} ({a:06x} for {b:06x})")).collect::<Vec<_>>();
+                    wrong.push(format!("{style:?} {before:?} {after:?} at {scale} after {step}: {far} pixels differ: {most:?}"));
+                }
                 // By damage or whole, the same.
                 let whole = |e: &Engine, p: &Page| {
                     let mut fresh = Canvas::new(c1.width, c1.height);
@@ -187,14 +192,13 @@ fn a_frame_on_its_own_background_color_looks_the_same_painted_once() {
                 // (Soft edges between pixels were never the same by damage.)
                 if once > twice { wrong.push(format!("{style:?} {before:?} at {scale} after {step}: {once} pixels off by damage, {twice} the general way")); }
             }
-            if scale == 1.0 {
-                if (p1.incr.clear_frame_rasters == start) != one_pass { wrong.push(format!("{style:?} {before:?}: one pass expected: {one_pass}")); }
-                once += one_pass as u32;
-            }
+            // (Between device pixels too: then the edges alone are painted twice.)
+            if (p1.incr.clear_frame_rasters == start) != one_pass { wrong.push(format!("{style:?} {before:?} at {scale}: one pass expected: {one_pass}")); }
+            once += one_pass as u32;
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert!(once >= 6);
+    assert!(once >= 18);
 }
 
 /// The color under a frame changes and nothing in the frame does.

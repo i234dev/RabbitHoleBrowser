@@ -207,9 +207,7 @@ fn rasterize_parts<'a>(
     let Some(mut data) = try_zeroed(width * height) else { return Mask::empty() };
     edges.sort_by(|a, b| a.y0.partial_cmp(&b.y0).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Per-row accumulation: `acc` holds coverage deltas (difference array)
-    // with fractional contributions on the span ends.
-    let mut acc = vec![0.0f64; width + 2];
+    let mut row_deltas = Deltas::new(width);
     let mut active: Vec<usize> = Vec::new();
     let mut next_edge = 0;
     let mut crossings: Vec<Crossing> = Vec::new();
@@ -217,7 +215,6 @@ fn rasterize_parts<'a>(
 
     for row in 0..height {
         let py = (y0 + row as i32) as f64;
-        acc.iter_mut().for_each(|v| *v = 0.0);
         let mut touched = false;
         for s in 0..SUBSAMPLES {
             let sy = py + (s as f64 + 0.5) * inc;
@@ -253,54 +250,95 @@ fn rasterize_parts<'a>(
                     continue;
                 }
                 touched = true;
-                add_span(&mut acc, xa - x0 as f64, xb - x0 as f64, inc, width);
+                row_deltas.add_span(xa - x0 as f64, xb - x0 as f64, inc);
             }
         }
         if !touched {
             continue;
         }
-        // Resolve the difference array into coverage.
-        let rowdata = &mut data[row * width..(row + 1) * width];
-        let mut running = 0.0f64;
-        for (x, px) in rowdata.iter_mut().enumerate() {
-            running += acc[x];
-            let c = running.clamp(0.0, 1.0);
-            *px = (c * 255.0 + 0.5) as u8;
-        }
+        row_deltas.resolve(&mut data[row * width..(row + 1) * width]);
     }
     Mask { x0, y0, width: width as u32, height: height as u32, data }
 }
 
-/// Add `weight` coverage over the horizontal interval [xa, xb) (local
-/// coordinates) into the difference array `acc` with fractional ends.
-#[inline]
-fn add_span(acc: &mut [f64], xa: f64, xb: f64, weight: f64, width: usize) {
-    let ia = xa.floor() as usize;
-    let ib = xb.floor() as usize;
-    if ia >= width {
-        return;
+/// The coverage of one row of pixels as it is added up: the difference
+/// between each pixel and the one before it. Most rows change in a few places
+/// only (the edges of a stroke), so those are marked and the rest is skipped.
+struct Deltas {
+    /// (Two more than the pixels, for spans that end at the right edge.)
+    acc: Vec<f64>,
+    /// One bit per entry of `acc` that was added to.
+    marked: Vec<u64>,
+    width: usize,
+}
+
+impl Deltas {
+    fn new(width: usize) -> Deltas {
+        Deltas { acc: vec![0.0; width + 2], marked: vec![0; (width + 2).div_ceil(64)], width }
     }
-    if ia == ib {
-        // Within a single pixel
-        let c = (xb - xa) * weight;
-        acc[ia] += c;
-        acc[ia + 1] -= c;
-        return;
+
+    #[inline]
+    fn add(&mut self, x: usize, delta: f64) {
+        self.acc[x] += delta;
+        self.marked[x / 64] |= 1 << (x % 64);
     }
-    // First partial pixel
-    let ca = (ia as f64 + 1.0 - xa) * weight;
-    acc[ia] += ca;
-    acc[ia + 1] -= ca;
-    // Full pixels ia+1 .. ib-1
-    if ib > ia + 1 {
-        acc[ia + 1] += weight;
-        acc[ib.min(width)] -= weight;
+
+    /// Add `weight` coverage over the horizontal interval [xa, xb) (local
+    /// coordinates), with fractional ends.
+    #[inline]
+    fn add_span(&mut self, xa: f64, xb: f64, weight: f64) {
+        let ia = xa.floor() as usize;
+        let ib = xb.floor() as usize;
+        if ia >= self.width {
+            return;
+        }
+        if ia == ib {
+            // Within a single pixel
+            let c = (xb - xa) * weight;
+            self.add(ia, c);
+            self.add(ia + 1, -c);
+            return;
+        }
+        // First partial pixel
+        let ca = (ia as f64 + 1.0 - xa) * weight;
+        self.add(ia, ca);
+        self.add(ia + 1, -ca);
+        // Full pixels ia+1 .. ib-1
+        if ib > ia + 1 {
+            self.add(ia + 1, weight);
+            self.add(ib.min(self.width), -weight);
+        }
+        // Last partial pixel
+        if ib < self.width {
+            let cb = (xb - ib as f64) * weight;
+            self.add(ib, cb);
+            self.add(ib + 1, -cb);
+        }
     }
-    // Last partial pixel
-    if ib < width {
-        let cb = (xb - ib as f64) * weight;
-        acc[ib] += cb;
-        acc[ib + 1] -= cb;
+
+    /// Write the coverage into the zeroed `row` and start another one.
+    fn resolve(&mut self, row: &mut [u8]) {
+        let (mut running, mut from, mut coverage) = (0.0f64, 0, 0u8);
+        for (word, bits) in self.marked.iter_mut().enumerate() {
+            let mut left = std::mem::take(bits);
+            while left != 0 {
+                let x = word * 64 + left.trailing_zeros() as usize;
+                left &= left - 1;
+                let delta = std::mem::take(&mut self.acc[x]);
+                if x >= row.len() {
+                    continue;
+                }
+                if coverage != 0 {
+                    row[from..x].fill(coverage);
+                }
+                running += delta;
+                coverage = (running.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                from = x;
+            }
+        }
+        if coverage != 0 {
+            row[from..].fill(coverage);
+        }
     }
 }
 
@@ -838,4 +876,70 @@ fn compound_clips_combine_coverage_before_antialiasing() {
     let cropped = ClipShape::Intersect(Box::new((touching, rect(0.5, 2.0))));
     let mask = rasterize_clip(&cropped, &IDENTITY, 0.1, (0, 0, 3, 2));
     assert_eq!(mask.data, [128, 255, 128, 128, 255, 128]);
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+    use crate::canvas::Point;
+
+    /// The same rasterizer with a plain sum over every pixel of a row.
+    fn plain(poly: &Polylines, rule: FillRule, limit: (i32, i32, i32, i32)) -> Vec<(i32, i32, u8)> {
+        let mut edges = Vec::new();
+        for c in &poly.contours {
+            add_contour_edges(c, 0, &mut edges);
+        }
+        let mut out = Vec::new();
+        let width = (limit.2 - limit.0) as usize;
+        for y in limit.1..limit.3 {
+            let mut acc = vec![0.0f64; width + 2];
+            for s in 0..SUBSAMPLES {
+                let inc = 1.0 / SUBSAMPLES as f64;
+                let sy = y as f64 + (s as f64 + 0.5) * inc;
+                let mut at: Vec<(f64, i32)> = edges.iter().filter(|e| e.y0 <= sy && sy < e.y1).map(|e| (e.x0 + (sy - e.y0) * e.slope, e.dir)).collect();
+                at.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                let mut winding = 0;
+                for w in at.windows(2) {
+                    winding += w[0].1;
+                    let (xa, xb) = (w[0].0.max(limit.0 as f64) - limit.0 as f64, w[1].0.min(limit.2 as f64) - limit.0 as f64);
+                    if xb <= xa || if rule == FillRule::EvenOdd { winding % 2 == 0 } else { winding == 0 } {
+                        continue;
+                    }
+                    let cover = |x: usize| ((x as f64 + 1.0).min(xb) - (x as f64).max(xa)).max(0.0) * inc;
+                    for x in 0..width {
+                        acc[x] += cover(x);
+                    }
+                }
+            }
+            out.extend((0..width).map(|x| (limit.0 + x as i32, y, (acc[x].clamp(0.0, 1.0) * 255.0 + 0.5) as u8)));
+        }
+        out
+    }
+
+    #[test]
+    fn skipping_unchanged_pixels_changes_no_coverage() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = |to: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 * to
+        };
+        for round in 0..150 {
+            let contours = (0..1 + round % 3)
+                .map(|_| {
+                    let whole = next(1.0) < 0.3;
+                    let points = (0..3 + next(6.0) as usize).map(|_| (next(220.0) - 30.0, next(60.0) - 10.0)).map(|(x, y)| if whole { Point { x: x.floor(), y: y.floor() } } else { Point { x, y } }).collect();
+                    Contour { points, closed: true }
+                })
+                .collect();
+            let poly = Polylines { contours };
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let limit = (0, 0, [150, 64, 63, 62][round % 4], 40);
+                let mask = rasterize(&poly, rule, limit);
+                for (x, y, expected) in plain(&poly, rule, limit) {
+                    // (The two add the same numbers in another order.)
+                    assert!(mask.get(x, y).abs_diff(expected) <= 1, "round {round} at {x},{y}: {} for {expected}", mask.get(x, y));
+                }
+            }
+        }
+    }
 }
