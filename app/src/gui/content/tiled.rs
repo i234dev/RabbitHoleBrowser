@@ -132,7 +132,10 @@ pub(super) struct Input<'a> {
     /// Device position of the canvas' top-left corner on the page.
     pub origin: (i32, i32),
     pub size: (u32, u32),
+    /// As it shows on white.
     pub background: Color,
+    /// The list paints it (it is translucent): not under the list as well.
+    pub list_paints_it: bool,
     /// Damage in document CSS px; `None`: everything may have changed.
     pub damage: Option<Vec<Rect>>,
     /// Device row of the viewport's middle on the page (what the budget
@@ -187,6 +190,7 @@ pub(super) struct TiledBase {
     tiles: HashMap<(i32, i32), Tile>,
     scale: f32,
     background: Color,
+    list_paints_it: bool,
     /// Where the canvas of the last paint lay on the page.
     canvas_origin: Option<(i32, i32)>,
     index: Option<Arc<ItemIndex>>,
@@ -233,7 +237,7 @@ pub(super) struct TiledBase {
 
 impl TiledBase {
     pub fn new() -> TiledBase {
-        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, snapshot: None, batches: Vec::new(), in_flight: HashSet::new(), prepaint: rabbithole_engine::tiles::feature("PREPAINT"), quiet: QUIET, last_change: Instant::now(), quiet_at: None, deferred: false, hot: Vec::new(), woken: Arc::new(AtomicBool::new(false)), waker: None, last_wake: Arc::new(AtomicU64::new(0)), ahead: rabbithole_engine::tiles::feature("AHEAD"), budget: BUDGET_BYTES, protect: None, use_pool: rabbithole_engine::tiles::feature("POOL"), compose: true, gen: 0, totals: TileTotals::default() }
+        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, list_paints_it: false, canvas_origin: None, index: None, snapshot: None, batches: Vec::new(), in_flight: HashSet::new(), prepaint: rabbithole_engine::tiles::feature("PREPAINT"), quiet: QUIET, last_change: Instant::now(), quiet_at: None, deferred: false, hot: Vec::new(), woken: Arc::new(AtomicBool::new(false)), waker: None, last_wake: Arc::new(AtomicU64::new(0)), ahead: rabbithole_engine::tiles::feature("AHEAD"), budget: BUDGET_BYTES, protect: None, use_pool: rabbithole_engine::tiles::feature("POOL"), compose: true, gen: 0, totals: TileTotals::default() }
     }
 
     /// Ask `wake` to be called (from a pool thread) when a background batch is done.
@@ -357,12 +361,13 @@ impl TiledBase {
         let (w, h) = input.size;
         let (x0, y0) = input.origin;
         let mut reuse = reuse.filter(|_| self.canvas_origin.is_some());
-        if self.scale != input.scale || self.background != input.background {
+        if self.scale != input.scale || self.background != input.background || self.list_paints_it != input.list_paints_it {
             self.reset();
             reuse = None;
         }
         self.scale = input.scale;
         self.background = input.background;
+        self.list_paints_it = input.list_paints_it;
         if reuse.is_none() || !self.compose {
             // Dropped tiles have no pixels to put on a canvas built anew (or to send).
             self.tiles.retain(|_, t| !matches!(t.content, Content::Dropped));
@@ -478,7 +483,7 @@ impl TiledBase {
             Some(_) => Vec::new(),
         };
         let mut regions: Vec<Rect> = exposed.iter().map(|&(a, b)| Rect::new(0.0, a as f32, w as f32, (b - a) as f32)).collect();
-        let view = TileView { scale: input.scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: input.background, layer_shift: None };
+        let view = TileView { scale: input.scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: if input.list_paints_it { Color::TRANSPARENT } else { input.background }, layer_shift: None };
         let mut work = TileWork::default();
         // The tiles this paint rasters, all at once: whole tiles (missing, or
         // let go of and wanted again) and the stale parts of tiles. Nearest the
@@ -952,7 +957,7 @@ mod tests {
         let view = TileView::new(scale);
         let whole = raster_whole(&items0, 300, tall, &view, &fonts);
         let mut store = TiledBase::new();
-        let input = |origin: (i32, i32), damage: Option<Vec<Rect>>, list: &'static [DisplayItem]| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale, origin, size, background: Color::WHITE, damage, focus_row: origin.1 + 350, view_rows: (origin.1, origin.1 + size.1 as i32), scroll_dir: 0, list_changed: true };
+        let input = |origin: (i32, i32), damage: Option<Vec<Rect>>, list: &'static [DisplayItem]| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale, origin, size, background: Color::WHITE, list_paints_it: false, damage, focus_row: origin.1 + 350, view_rows: (origin.1, origin.1 + size.1 as i32), scroll_dir: 0, list_changed: true };
         let list0: &'static [DisplayItem] = Box::leak(items0.clone().into_boxed_slice());
         // First paint: every tile under the canvas is rastered.
         let o0 = (0, 0);
@@ -1008,7 +1013,7 @@ mod tests {
         let whole1 = raster_whole(&items1, 300, tall, &view, &fonts);
         let origin = (0, (rect.y * scale) as i32 - 200);
         let mut store = TiledBase::new();
-        let mk = |list: &'static [DisplayItem], damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale, origin, size, background: Color::WHITE, damage, focus_row: origin.1 + 350, view_rows: (origin.1, origin.1 + size.1 as i32), scroll_dir: 0, list_changed: true };
+        let mk = |list: &'static [DisplayItem], damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale, origin, size, background: Color::WHITE, list_paints_it: false, damage, focus_row: origin.1 + 350, view_rows: (origin.1, origin.1 + size.1 as i32), scroll_dir: 0, list_changed: true };
         let first = store.update(Canvas::new(size.0, size.1), None, &mk(list0, None));
         let total = first.work.rastered;
         assert!(total >= 6);
@@ -1077,7 +1082,7 @@ mod tests {
         store.use_pool = true;
         let origin = (0, 0);
         // The viewport is the rows 300 - 600 of a canvas of 900.
-        let input = |origin: (i32, i32), dir: i32| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin, size, background: Color::WHITE, damage: Some(Vec::new()), focus_row: origin.1 + 450, view_rows: (origin.1 + 300, origin.1 + 600), scroll_dir: dir, list_changed: false };
+        let input = |origin: (i32, i32), dir: i32| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin, size, background: Color::WHITE, list_paints_it: false, damage: Some(Vec::new()), focus_row: origin.1 + 450, view_rows: (origin.1 + 300, origin.1 + 600), scroll_dir: dir, list_changed: false };
         let mut first = input(origin, 1);
         first.damage = None;
         let out = store.update(Canvas::new(size.0, size.1), None, &first);
@@ -1124,7 +1129,7 @@ mod tests {
         let mut store = TiledBase::new();
         store.set_prepaint(true);
         store.use_pool = true;
-        let mk = |list: &'static [DisplayItem], damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, damage, focus_row: 450, view_rows: (300, 600), scroll_dir: 1, list_changed: true };
+        let mk = |list: &'static [DisplayItem], damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, list_paints_it: false, damage, focus_row: 450, view_rows: (300, 600), scroll_dir: 1, list_changed: true };
         let out = store.update(Canvas::new(size.0, size.1), None, &mk(list0, None));
         assert!(out.work.pending > 0);
         // The whole page changes while the margin of the old list is rastering.
@@ -1140,7 +1145,7 @@ mod tests {
         let size = (300u32, 700u32);
         let list: &'static [DisplayItem] = Box::leak(items(90).into_boxed_slice());
         let mut store = TiledBase::new();
-        let mk = |damage: Option<Vec<Rect>>, list_changed: bool| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, damage, focus_row: 350, view_rows: (0, 700), scroll_dir: 0, list_changed };
+        let mk = |damage: Option<Vec<Rect>>, list_changed: bool| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, list_paints_it: false, damage, focus_row: 350, view_rows: (0, 700), scroll_dir: 0, list_changed };
         let out = store.update(Canvas::new(size.0, size.1), None, &mk(None, true));
         assert_eq!(store.totals.index_builds, 1);
         let r = Rect::new(20.0, 40.0, 60.0, 40.0);
@@ -1175,7 +1180,7 @@ mod tests {
             v.push(DisplayItem::Rect { rect: Rect::new(x, 300.0, 60.0, 60.0), color: Color::rgb(230, 50, 50), radius: 0.0 });
             Box::leak(v.into_boxed_slice())
         };
-        let input = |list: &'static [DisplayItem], damage: Option<Vec<Rect>>, changed: bool| Input { items: list, sticky: Vec::new(), fonts, scale, origin: (0, 0), size, background: Color::WHITE, damage, focus_row: 900, view_rows: (0, 1800), scroll_dir: 0, list_changed: changed };
+        let input = |list: &'static [DisplayItem], damage: Option<Vec<Rect>>, changed: bool| Input { items: list, sticky: Vec::new(), fonts, scale, origin: (0, 0), size, background: Color::WHITE, list_paints_it: false, damage, focus_row: 900, view_rows: (0, 1800), scroll_dir: 0, list_changed: changed };
         let mut list = mk(100.0);
         let out = store.update(Canvas::new(size.0, size.1), None, &input(list, None, true));
         let mut canvas = out.canvas;
@@ -1206,7 +1211,7 @@ mod tests {
         let fonts: &'static FontContext = Box::leak(Box::new(FontContext::new()));
         let scale = 2.625f32;
         let size = (1080u32, 2400u32);
-        let (canvas, _) = settle_margin(&mut store, canvas, &|| Input { items: list, sticky: Vec::new(), fonts, scale, origin: (0, 0), size, background: Color::WHITE, damage: Some(Vec::new()), focus_row: 900, view_rows: (0, 1800), scroll_dir: 0, list_changed: false });
+        let (canvas, _) = settle_margin(&mut store, canvas, &|| Input { items: list, sticky: Vec::new(), fonts, scale, origin: (0, 0), size, background: Color::WHITE, list_paints_it: false, damage: Some(Vec::new()), focus_row: 900, view_rows: (0, 1800), scroll_dir: 0, list_changed: false });
         let whole = raster_whole(list, 1080, (2100.0 * scale) as u32, &TileView::new(scale), fonts);
         assert_eq!(canvas.data, window(&whole, (0, 0), size));
     }
@@ -1224,7 +1229,7 @@ mod tests {
         let fonts: &'static FontContext = Box::leak(Box::new(FontContext::new()));
         let scale = 2.625f32;
         let size = (1080u32, 2400u32);
-        let (canvas, _) = settle_margin(&mut store, canvas, &|| Input { items: list, sticky: Vec::new(), fonts, scale, origin: (0, 0), size, background: Color::WHITE, damage: Some(Vec::new()), focus_row: 900, view_rows: (0, 1800), scroll_dir: 0, list_changed: false });
+        let (canvas, _) = settle_margin(&mut store, canvas, &|| Input { items: list, sticky: Vec::new(), fonts, scale, origin: (0, 0), size, background: Color::WHITE, list_paints_it: false, damage: Some(Vec::new()), focus_row: 900, view_rows: (0, 1800), scroll_dir: 0, list_changed: false });
         // Whatever came from batches of older lists, the canvas is the last list's whole paint.
         let whole = raster_whole(list, 1080, (2100.0 * scale) as u32, &TileView::new(scale), fonts);
         assert_eq!(canvas.data, window(&whole, (0, 0), size));
@@ -1242,7 +1247,7 @@ mod tests {
         store.set_prepaint(true);
         store.use_pool = true;
         store.ahead = true;
-        let input = |damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, top), size, background: Color::WHITE, damage, focus_row: top + 450, view_rows: (top + 300, top + 600), scroll_dir: 1, list_changed: true };
+        let input = |damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, top), size, background: Color::WHITE, list_paints_it: false, damage, focus_row: top + 450, view_rows: (top + 300, top + 600), scroll_dir: 1, list_changed: true };
         let mut canvas = store.update(Canvas::new(size.0, size.1), None, &input(None)).canvas;
         let mut busy_paints = 0;
         std::thread::sleep(QUIET);
@@ -1280,7 +1285,7 @@ mod tests {
         store.set_prepaint(true);
         store.use_pool = true;
         store.ahead = true;
-        let input = |damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, damage, focus_row: 450, view_rows: (300, 600), scroll_dir: 0, list_changed: true };
+        let input = |damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, list_paints_it: false, damage, focus_row: 450, view_rows: (300, 600), scroll_dir: 0, list_changed: true };
         let canvas = store.update(Canvas::new(size.0, size.1), None, &input(None)).canvas;
         std::thread::sleep(QUIET);
         let (mut canvas, _) = settle_margin(&mut store, canvas, &|| input(Some(Vec::new())));
@@ -1326,7 +1331,7 @@ mod tests {
             store.ahead = true;
             store.set_quiet(std::time::Duration::ZERO);
             let view = (900, 1200);
-            let input = Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, damage: None, focus_row: 1050, view_rows: view, scroll_dir: dir, list_changed: true };
+            let input = Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, list_paints_it: false, damage: None, focus_row: 1050, view_rows: view, scroll_dir: dir, list_changed: true };
             std::thread::sleep(std::time::Duration::from_millis(2));
             store.update(Canvas::new(size.0, size.1), None, &input);
             let dist = |t: &((i32, i32), bool)| {
@@ -1351,7 +1356,7 @@ mod tests {
         let mut store = TiledBase::new();
         store.set_prepaint(false);
         let view = (900, 1200);
-        let input = Input { items: list, sticky: Vec::new(), fonts: &fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, damage: None, focus_row: 1050, view_rows: view, scroll_dir: 1, list_changed: true };
+        let input = Input { items: list, sticky: Vec::new(), fonts: &fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, list_paints_it: false, damage: None, focus_row: 1050, view_rows: view, scroll_dir: 1, list_changed: true };
         store.update(Canvas::new(size.0, size.1), None, &input);
         let pixels = |s: &TiledBase| s.tiles.iter().filter(|(_, t)| matches!(t.content, Content::Pixels(_))).count();
         let before = pixels(&store);
@@ -1379,7 +1384,7 @@ mod tests {
         let fonts = FontContext::new();
         let size = (300u32, 700u32);
         let list: &'static [DisplayItem] = Box::leak(items(90).into_boxed_slice());
-        let input = |origin: (i32, i32), damage| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale: 1.0, origin, size, background: Color::WHITE, damage, focus_row: origin.1, view_rows: (origin.1, origin.1 + size.1 as i32), scroll_dir: 0, list_changed: true };
+        let input = |origin: (i32, i32), damage| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale: 1.0, origin, size, background: Color::WHITE, list_paints_it: false, damage, focus_row: origin.1, view_rows: (origin.1, origin.1 + size.1 as i32), scroll_dir: 0, list_changed: true };
         let whole = raster_whole(list, 300, 2100, &TileView::new(1.0), &fonts);
         let mut store = TiledBase::new();
         let out = store.update(Canvas::new(size.0, size.1), None, &input((0, 0), None));
