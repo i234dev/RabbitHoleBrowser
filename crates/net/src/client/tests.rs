@@ -109,6 +109,38 @@ fn get(client: &Arc<Client>, url: &Url) -> Result<WireResponse, ClientError> {
 }
 
 #[test]
+fn a_request_during_a_preconnect_waits_for_its_connection() {
+    let peer = Peer::start();
+    let client = Arc::new(Client::new(6));
+    let url = Url::parse_absolute(&format!("http://{}/after", peer.addr)).unwrap();
+    client.h2c.lock().unwrap().insert(origin_key(&url));
+    let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+    let (waiting_tx, waiting_rx) = mpsc::sync_channel(1);
+    *client.before_preconnect.lock().unwrap() = Some(Box::new(move || {
+        resume_rx.recv_timeout(WAIT).expect("release the preconnect");
+    }));
+    *client.on_preconnect_wait.lock().unwrap() = Some(Box::new(move || waiting_tx.send(()).unwrap()));
+    assert!(client.preconnect(&url, WAIT));
+    assert!(!client.preconnect(&url, WAIT), "one is being made");
+    let (asker, asked) = (client.clone(), url.clone());
+    let worker = thread::spawn(move || {
+        let mut body = Vec::new();
+        get(&asker, &asked).unwrap().body.read_to_end(&mut body).unwrap();
+        body
+    });
+    // Only a request that found the preconnect under way sends this.
+    waiting_rx.recv_timeout(WAIT).expect("the request waits");
+    resume_tx.send(()).unwrap();
+    let body = worker.join().unwrap();
+    assert!(!client.preconnect(&url, WAIT), "a usable connection exists");
+    client.clear();
+    let connections = peer.accepted.load(Ordering::SeqCst);
+    drop(peer);
+    assert_eq!(body, b"GET /after conn0");
+    assert_eq!(connections, 1);
+}
+
+#[test]
 fn stale_h2_miss_reuses_published_connection_and_preserves_its_stream() {
     let peer = Peer::start();
     let client = Arc::new(Client::new(6));

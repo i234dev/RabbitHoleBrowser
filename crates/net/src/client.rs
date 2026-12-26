@@ -240,6 +240,26 @@ struct OriginInfo {
     is_h1: bool,
     /// A connection whose protocol is not yet known is being set up.
     connecting: bool,
+    /// A connection is being made ahead of its first request: requests wait
+    /// for it instead of opening their own.
+    preconnecting: bool,
+}
+
+/// Held by the thread of a preconnect: ends the wait however it ends.
+struct Preconnecting {
+    client: Arc<Client>,
+    key: String,
+}
+
+impl Drop for Preconnecting {
+    fn drop(&mut self) {
+        let mut o = self.client.origins.lock().unwrap();
+        let info = o.entry(self.key.clone()).or_default();
+        info.preconnecting = false;
+        info.connecting = false;
+        drop(o);
+        self.client.origins_cv.notify_all();
+    }
 }
 
 // -------------------------------------------------------------- limiter
@@ -294,6 +314,12 @@ pub struct Client {
     /// One-shot scheduling control; absent from production builds.
     #[cfg(test)]
     after_h2_miss: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The same, run by a preconnect before it connects and by the first
+    /// request that waits for one.
+    #[cfg(test)]
+    before_preconnect: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    on_preconnect_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -322,6 +348,10 @@ impl Client {
             access: None,
             #[cfg(test)]
             after_h2_miss: Mutex::new(None),
+            #[cfg(test)]
+            before_preconnect: Mutex::new(None),
+            #[cfg(test)]
+            on_preconnect_wait: Mutex::new(None),
         }
     }
 
@@ -429,6 +459,107 @@ impl Client {
         self.origins_cv.notify_all();
     }
 
+    /// Make, on a thread of its own, the connection the first request to
+    /// `url`'s origin will take from the pool: TCP and TLS, nothing of any
+    /// request. `false` when there is nothing to do: one can be used or is
+    /// being made, or a proxy stands in between. The caller has made every
+    /// other check a request would pass.
+    pub(crate) fn preconnect(self: &Arc<Self>, url: &Url, timeout: Duration) -> bool {
+        if transport::proxy_for(&url.scheme, &url.host).is_some() {
+            return false;
+        }
+        let key = origin_key(url);
+        {
+            // Claimed here, before returning: a request made next must wait.
+            let mut o = self.origins.lock().unwrap();
+            let info = o.entry(key.clone()).or_default();
+            if info.connecting || info.preconnecting || self.live_h2(&key).is_some() || self.has_connection_h1(&key) {
+                return false;
+            }
+            info.preconnecting = true;
+            info.connecting = true;
+        }
+        let claim = Preconnecting { client: self.clone(), key };
+        let url = url.clone();
+        // A thread that cannot start drops the closure, and the claim with it.
+        std::thread::Builder::new()
+            .name("rabbithole-preconnect".into())
+            .spawn(move || {
+                // The caller was allowed to connect; the exemption of a
+                // browser-side thread is not inherited.
+                let _browser = transport::browser_side();
+                // Whole, so that it is dropped here and not before.
+                let claim = claim;
+                claim.client.connect_ahead(&url, &claim.key, timeout);
+            })
+            .is_ok()
+    }
+
+    /// An HTTP/1.1 connection waiting in the pool or busy with a request.
+    fn has_connection_h1(&self, key: &str) -> bool {
+        let idle = self.idle.lock().unwrap().get(key).is_some_and(|list| list.iter().any(|c| c.idle_since.elapsed() < IDLE_LIMIT));
+        idle || self.limiter.st.lock().unwrap().0.get(key).is_some_and(|h| h.active > 0)
+    }
+
+    /// The work of [`Client::preconnect`]. A failure is left for the request
+    /// to meet and report.
+    fn connect_ahead(&self, url: &Url, key: &str, timeout: Duration) {
+        #[cfg(test)]
+        {
+            let hook = self.before_preconnect.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let no_h2 = self.origins.lock().unwrap().get(key).is_some_and(|o| o.no_h2);
+        let h2c = url.scheme == "http" && self.h2c.lock().unwrap().contains(key);
+        let port = url.port.or(url.default_port()).unwrap_or(80);
+        let alpn = if no_h2 { Alpn::Http1 } else { Alpn::H2OrHttp1 };
+        let Ok(connected) = transport::connect_with(&url.scheme, &url.host, port, alpn, timeout, self.access.as_deref()) else { return };
+        self.stats.connections.fetch_add(1, Ordering::Relaxed);
+        if (connected.h2 || (h2c && !no_h2)) && !connected.via_proxy {
+            if let Ok(h2) = H2Conn::handshake(connected.stream, timeout.max(Duration::from_secs(1))) {
+                self.stats.h2_connections.fetch_add(1, Ordering::Relaxed);
+                let old = self.h2.lock().unwrap().insert(key.to_string(), h2);
+                if let Some(old) = old {
+                    old.close();
+                }
+            }
+            return;
+        }
+        let mut conn = H1Conn::new(connected.stream, connected.via_proxy);
+        // A server may drop a connection nobody used: the request that finds
+        // it closed retries on a new one, as with any pooled connection.
+        conn.reused = true;
+        self.put_idle(key, conn);
+        if url.scheme == "https" {
+            self.origins.lock().unwrap().entry(key.to_string()).or_default().is_h1 = true;
+        }
+    }
+
+    /// Wait while a preconnect to this origin is on its way.
+    fn await_preconnect(&self, key: &str, deadline: Instant, cancel: Option<&CancelToken>) -> Result<(), ClientError> {
+        let mut o = self.origins.lock().unwrap();
+        while o.get(key).is_some_and(|info| info.preconnecting) {
+            #[cfg(test)]
+            {
+                let hook = self.on_preconnect_wait.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(ClientError::Io("request cancelled".into()));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ClientError::Timeout);
+            }
+            o = self.origins_cv.wait_timeout(o, left.min(Duration::from_millis(50))).unwrap().0;
+        }
+        Ok(())
+    }
+
     /// Send a request, choosing HTTP/2 or HTTP/1.1, with retries on
     /// stale connections and fallback after HTTP/2 failures.
     pub fn send(self: &Arc<Self>, req: &WireRequest, timeout: Duration) -> Result<WireResponse, ClientError> {
@@ -452,6 +583,7 @@ impl Client {
             if Instant::now() >= deadline {
                 return Err(ClientError::Timeout);
             }
+            self.await_preconnect(&key, deadline, req.cancel)?;
             let mut discovering = false;
             if h2_possible {
                 if let Some(conn) = self.live_h2(&key) {
