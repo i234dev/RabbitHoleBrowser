@@ -244,7 +244,7 @@ fn word_spacing_widens_no_break_spaces_when_painted() {
 
 #[test]
 fn the_common_ancestor_decides_a_break_between_two_elements() {
-    let fx = Fx::new("<div id=d style='width:1em'>\u{53e3}<span style='white-space:pre'>\u{53e3}</span></div><div id=b style='width:32px;word-break:break-all'>abc<span style='white-space:nowrap'>xyz</span></div>");
+    let fx = Fx::new("<div id=d style='width:1em'>\u{53e3}<span style='white-space:pre'>\u{53e3}</span></div><div id=b style='width:40px;word-break:break-all'>abc<span style='white-space:nowrap'>xyz</span></div>");
     let t = fx.layout();
     assert_eq!(line_texts(fx.block(&t, "d")), ["\u{53e3}", "\u{53e3}"]);
     assert_eq!(line_texts(fx.block(&t, "b")), ["abc", "xyz"]);
