@@ -846,6 +846,22 @@ fn sri_allows(metadata: &str, readable: bool, body: &[u8]) -> bool {
     !rabbithole_script::integrity_has_hash(metadata) || readable && rabbithole_script::integrity_matches(metadata, body)
 }
 
+/// Which of the sheets still to fetch a collection waits for. The others are
+/// left to the caller, which has them fetched and collects again.
+pub(crate) enum Wait<'a> {
+    All,
+    /// Those that apply as things are: not one for print.
+    InUse(&'a mut Vec<CssRequest>),
+    None(&'a mut Vec<CssRequest>),
+}
+
+/// Whether the sheet of the `<link>` or `<style>` element `n` is in use.
+pub(crate) fn sheet_applies(doc: &Document, n: NodeId, env: &MediaEnv, dpr: f32) -> bool {
+    doc.attr(n, "disabled").is_none()
+        && !doc.attr(n, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("alternate")))
+        && doc.attr(n, "media").is_none_or(|m| m.trim().is_empty() || parse_media_query(m).evaluate_dpr(env, dpr))
+}
+
 #[derive(Clone)]
 pub(crate) struct CssRequest {
     url: Url,
@@ -1050,6 +1066,8 @@ pub struct LoadedPage {
     /// What its scripts' requests say of where they come from: the policy the
     /// document was loaded under and those of its elements.
     request_policy: (Option<rabbithole_net::ReferrerPolicy>, Arc<HashMap<String, rabbithole_net::ReferrerPolicy>>),
+    /// Style sheets not in use, which the first paint did not wait for.
+    late_sheets: Vec<CssRequest>,
 }
 
 impl LoadedPage {
@@ -1371,7 +1389,9 @@ impl Loader {
         let mut style_refusals = Vec::new();
         rabbithole_css::media::set_device_pixel_ratio(self.device_pixel_ratio);
         let env = media_env(viewport, self.load_scripts);
-        let sheets = self.collect_stylesheets(&doc, &base_url, env, None, &[], &mut style_refusals);
+        let mut late_sheets = Vec::new();
+        let wait = if self.defer_scripts { Wait::InUse(&mut late_sheets) } else { Wait::All };
+        let sheets = self.collect_stylesheets_with(&doc, &base_url, env, wait, None, &[], &mut style_refusals);
         if debug {
             eprintln!("[load] stylesheets {:?}", t.elapsed());
         }
@@ -1447,6 +1467,7 @@ impl Loader {
 
         LoadedPage {
             sandbox: self.sandbox,
+            late_sheets,
             url,
             base_url,
             srcdoc: None,
@@ -1475,26 +1496,26 @@ impl Loader {
     // ------------------------------------------------------------ styles
 
     pub(crate) fn collect_stylesheets(&self, doc: &Document, base: &Url, env: MediaEnv, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
-        self.collect_stylesheets_with(doc, base, env, None, origin, csp, refused)
+        self.collect_stylesheets_with(doc, base, env, Wait::All, origin, csp, refused)
     }
 
     /// [`Loader::collect_stylesheets`] without waiting for the network:
     /// linked HTTP(S) sheets not fetched yet are left out and listed in
     /// `deferred` (to fetch in the background; see `resources`).
     pub(crate) fn collect_stylesheets_deferred(&self, doc: &Document, base: &Url, env: MediaEnv, deferred: &mut Vec<CssRequest>, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
-        self.collect_stylesheets_with(doc, base, env, Some(deferred), origin, csp, refused)
+        self.collect_stylesheets_with(doc, base, env, Wait::None(deferred), origin, csp, refused)
     }
 
     /// `origin`: the document's URL (default: the loader's initiator), for
     /// the same-origin test of Subresource Integrity. With `csp`, `<style>`
     /// and `<link>` elements it refuses are left out (links are not even
     /// fetched) and listed in `refused`, as are sheets failing integrity.
-    fn collect_stylesheets_with(&self, doc: &Document, base: &Url, env: MediaEnv, mut deferred: Option<&mut Vec<CssRequest>>, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
+    fn collect_stylesheets_with(&self, doc: &Document, base: &Url, env: MediaEnv, wait: Wait, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
         // A restricted context loads a document's sheets in its name, so that
         // a web page's requests never pass for the operator's.
         if let Some(document) = origin.filter(|o| self.fetcher.net.access().is_some() && self.initiator.as_ref() != Some(*o)) {
             let bound = Loader { initiator: Some(document.clone()), ..self.clone() };
-            return bound.collect_stylesheets_with(doc, base, env, deferred, origin, csp, refused);
+            return bound.collect_stylesheets_with(doc, base, env, wait, origin, csp, refused);
         }
         #[derive(Clone, PartialEq, Eq, Hash)]
         enum Src {
@@ -1611,12 +1632,13 @@ impl Loader {
         // a DOM mutation needs an explicit blocking token in the head.
         let blocking = |elem: Option<NodeId>| elem.is_some_and(|n| {
             rabbithole_script::element_render_blocking(doc, n, origin.is_none())
-                && doc.attr(n, "disabled").is_none()
-                && !doc.attr(n, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("alternate")))
-                && doc.attr(n, "media").is_none_or(|m| m.trim().is_empty() || parse_media_query(m).evaluate_dpr(&env, self.device_pixel_ratio))
+                && sheet_applies(doc, n, &env, self.device_pixel_ratio)
         });
+        // A sheet for print or another screen, or an alternate one.
+        let idle = |elem: Option<NodeId>| elem.is_some_and(|n| !sheet_applies(doc, n, &env, self.device_pixel_ratio));
         let css_origin = self.css_origin();
         let mut to_fetch: Vec<CssRequest> = Vec::new();
+        let mut in_use: HashSet<String> = HashSet::new();
         {
             let mut caches = self.caches.lock().unwrap();
             for (s, _, elem) in &sources {
@@ -1629,19 +1651,27 @@ impl Loader {
                         caches.css_want_integrity.insert(key.clone());
                         missing |= caches.css.get(&key).is_some_and(|sheet| !sheet.failed && sheet.raw.is_none());
                     }
+                    if missing && !idle(*elem) {
+                        in_use.insert(key.clone());
+                    }
                     if missing && !to_fetch.iter().any(|x| css_key(&x.url, x.cors, &css_origin) == key) {
                         to_fetch.push(CssRequest { url: u.clone(), render_blocking: blocking(*elem), cors: *cors });
                     }
                 }
             }
         }
-        if let Some(deferred) = deferred.as_deref_mut() {
+        let (deferred, all) = match wait {
+            Wait::All => (None, false),
+            Wait::InUse(deferred) => (Some(deferred), false),
+            Wait::None(deferred) => (Some(deferred), true),
+        };
+        if let Some(deferred) = deferred {
             to_fetch.retain(|u| {
-                let net = u.url.is_http();
-                if net {
+                let later = u.url.is_http() && (all || !in_use.contains(&css_key(&u.url, u.cors, &css_origin)));
+                if later {
                     deferred.push(u.clone());
                 }
-                !net
+                !later
             });
         }
         self.fetch_css_into_cache(&to_fetch);
@@ -2646,7 +2676,8 @@ impl Loader {
         let policy = self.subresource_policy(&url);
         let request = self.claim(Request::get(url).with_dest(Destination::Script).with_script_encoding(script.script_encoding)
             .with_render_blocking(script.render_blocking).with_referer(initiator.clone()).with_referrer_policy(policy));
-        let mut request = request;
+        // Nothing on the page waits for it (Chrome's order, too).
+        let mut request = if script.defer || script.is_async { request.with_priority(rabbithole_net::Priority::Medium) } else { request };
         if let Some(use_credentials) = script.cors {
             request.cors_from(use_credentials);
         }
@@ -3332,7 +3363,7 @@ impl Engine {
         page.incr.set_known_families(current);
         let loaded = if first {
             Vec::new()
-        } else if !page.resources.background {
+        } else if !page.resources.in_background() {
             // Still loading: fetched at once (they delay `load`).
             let bound = self.loader.bound_to(page);
             let also: HashSet<String> = fresh_families.into_iter().chain(page.resources.waiting_families().cloned()).chain(page.resources.requested.iter().cloned()).collect();
@@ -3595,7 +3626,12 @@ impl Engine {
         }
         page.script.dialog_policy = self.dialog_policy.clone();
         page.sheet_signature = stylesheet_signature(&page.doc);
-        self.apply_load_time_style_policy(&mut page, style_refusals);
+        page.resources.progressive = self.loader.defer_scripts && page.frame_depth == 0;
+        let mut late_sheets = std::mem::take(&mut loaded.late_sheets);
+        self.apply_load_time_style_policy(&mut page, style_refusals, &mut late_sheets);
+        if !late_sheets.is_empty() {
+            self.start_css_loads(&mut page, late_sheets);
+        }
         if self.scripting && !page.frame_scripts_disabled {
             if let Some(script) = page.scripts.iter().find(|script| script.runs_during_parse()) {
                 page.frames.begin_parser_lazy_frames(&page.doc, script.node);
@@ -3617,7 +3653,7 @@ impl Engine {
     /// page just built: sheets are collected again under the policy, and
     /// `style` attributes are checked against `style-src-attr`. Nothing
     /// happens for a page without policy or refusals.
-    fn apply_load_time_style_policy(&self, page: &mut Page, mut refusals: Vec<StyleRefusal>) {
+    fn apply_load_time_style_policy(&self, page: &mut Page, mut refusals: Vec<StyleRefusal>, late: &mut Vec<CssRequest>) {
         let (csp, header_len, first_meta) = page_csp_ordered(page);
         // A sandboxed document's CORS sheets are asked for again under its
         // own origin, which the load could not always know.
@@ -3625,7 +3661,9 @@ impl Engine {
         if !csp.is_empty() || opaque_cors {
             let origin = page.srcdoc.as_ref().map_or_else(|| page.url.clone(), |s| s.fallback_base.clone());
             refusals.clear();
-            page.sheets = self.loader.for_files_of(page).collect_stylesheets(&page.doc, &page.base_url, page_media_env(page, self.scripting, self.device_pixel_ratio), Some(&origin), &csp, &mut refusals);
+            late.clear();
+            let wait = if page.resources.progressive { Wait::InUse(late) } else { Wait::All };
+            page.sheets = self.loader.for_files_of(page).collect_stylesheets_with(&page.doc, &page.base_url, page_media_env(page, self.scripting, self.device_pixel_ratio), wait, Some(&origin), &csp, &mut refusals);
             page.has_dynamic_rules = page.sheets.iter().any(sheet_has_dynamic_rules);
             let mut found = Vec::new();
             for n in page.doc.descendants(Document::ROOT) {

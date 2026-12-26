@@ -68,6 +68,9 @@ pub struct ResourceLoads {
     /// at once: resources requested during loading delay `load`, which
     /// scripts and tests wait for to measure.)
     pub(crate) background: bool,
+    /// The page of a progressive loader: they do before that too, and delay
+    /// `load`. (Its thread answers the user meanwhile.)
+    pub(crate) progressive: bool,
     /// Families `document.fonts.load()` asked for: their faces load even
     /// when no text uses them.
     pub(crate) requested: HashSet<String>,
@@ -90,6 +93,7 @@ impl Default for ResourceLoads {
             polled: 0.0,
             look: Default::default(),
             background: false,
+            progressive: false,
             requested: HashSet::new(),
         }
     }
@@ -99,6 +103,10 @@ impl ResourceLoads {
     /// Stylesheets or fonts are being fetched.
     pub fn in_flight(&self) -> bool {
         !self.css_in_flight.is_empty() || !self.fonts_fetching.is_empty()
+    }
+
+    pub(crate) fn in_background(&self) -> bool {
+        self.background || self.progressive
     }
 
     /// Families waiting for their fonts (to keep picking their faces).
