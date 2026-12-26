@@ -156,7 +156,7 @@ fn fold_within(vars: &[Var], e: &ast::Expr, work: &std::cell::Cell<usize>) -> Op
     let vars = if names_variable(e) { vars } else { &[] };
     let before = vars.iter().fold(0usize, |sum, v| sum.saturating_add(v.ty.cells()));
     work.set(work.get().checked_sub(before)?);
-    let (prog, at) = codegen::generate_expr(vars, e);
+    let (prog, at) = codegen::generate_expr(vars, e).ok()?;
     work.set(work.get().checked_sub(prog.init.len() + prog.code.len())?);
     let mut mem = prog.init.clone();
     match exec::run(&prog, &mut mem, &exec::NoTextures, 1_000_000) {
@@ -207,8 +207,8 @@ pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Lim
         let outs: Vec<_> = module.interface.iter().filter(|v| module.vars[**v].storage == Storage::FragOut).collect();
         for v in &outs {
             let var = &module.vars[**v];
-            let last = var.location.unwrap_or(0) + var.ty.array.unwrap_or(1) - 1;
-            if last >= limits.draw_buffers {
+            let end = var.location.unwrap_or(0).checked_add(var.ty.array.unwrap_or(1));
+            if end.is_none_or(|end| end > limits.draw_buffers) {
                 return Err(format!("ERROR: 0:1: fragment output '{}' location exceeds MAX_DRAW_BUFFERS", var.name));
             }
         }
@@ -226,7 +226,7 @@ pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Lim
             return Err("ERROR: 0:1: multiple fragment outputs require explicit locations".into());
         }
     }
-    let program = codegen::generate(&module);
+    let program = codegen::generate(&module)?;
     let used = used_vars(&module);
     let interface = module
         .interface

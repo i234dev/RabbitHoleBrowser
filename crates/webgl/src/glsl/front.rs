@@ -49,6 +49,7 @@ struct Front<'a> {
     interface: Vec<VarId>,
     blocks: Vec<Block>,
     structs: u32,
+    declared_cells: usize,
     ret: Option<Type>,
     loops: u32,
     switches: u32,
@@ -76,6 +77,21 @@ const MAX_NESTING: u32 = 512;
 
 /// Structures inside one another (WebGL 1.0 §6.28; ANGLE applies it to both versions).
 const MAX_STRUCT_NESTING: u32 = 4;
+
+/// These limits apply before folding or lowering, on both execution paths.
+/// The stage image includes built-ins, parameters, return slots and temporaries.
+const MAX_VALUE_CELLS: usize = 16_384;
+pub(super) const MAX_STAGE_CELLS: usize = 65_536;
+
+fn value_cells(ty: &Type, line: u32) -> R<usize> {
+    if ty.array == Some(0) || (ty.is_array() && matches!(ty.base, Base::Void)) {
+        return err(line, "expected a sized array of a non-void type");
+    }
+    match ty.checked_cells() {
+        Some(n) if n <= MAX_VALUE_CELLS => Ok(n),
+        _ => err(line, "shader value exceeds the cell limit"),
+    }
+}
 
 /// The nesting of a structure with these members.
 fn nesting(fields: &[(String, Type)]) -> u32 {
@@ -109,6 +125,7 @@ pub(crate) fn parse(
         interface: Vec::new(),
         blocks: Vec::new(),
         structs: 0,
+        declared_cells: 0,
         ret: None,
         loops: 0,
         switches: 0,
@@ -120,7 +137,7 @@ pub(crate) fn parse(
         statements: 0,
         tall: 0,
     };
-    f.builtins();
+    f.builtins()?;
     f.default_precisions();
     while !f.at_end() {
         f.external()?;
@@ -280,12 +297,22 @@ impl<'a> Front<'a> {
         self.scopes.pop();
         self.precisions.pop();
     }
-    fn add_var(&mut self, v: Var) -> VarId {
-        self.vars.push(v);
-        self.vars.len() - 1
+    fn reserve_slot(&mut self, ty: &Type, line: u32) -> R<()> {
+        let cells = value_cells(ty, line)?.max(1);
+        if cells > MAX_STAGE_CELLS - self.declared_cells {
+            return err(line, "shader stage exceeds the cell limit");
+        }
+        self.declared_cells += cells;
+        Ok(())
     }
 
-    fn builtin_var(&mut self, name: &str, ty: Type, storage: Storage, read_only: bool, constant: Option<Vec<u32>>) {
+    fn add_var(&mut self, v: Var, line: u32) -> R<VarId> {
+        self.reserve_slot(&v.ty, line)?;
+        self.vars.push(v);
+        Ok(self.vars.len() - 1)
+    }
+
+    fn builtin_var(&mut self, name: &str, ty: Type, storage: Storage, read_only: bool, constant: Option<Vec<u32>>) -> R<()> {
         let id = self.add_var(Var {
             name: name.into(),
             ty,
@@ -299,11 +326,12 @@ impl<'a> Front<'a> {
             read_only,
             global: true,
             block: None,
-        });
+        }, 1)?;
         self.scopes[0].insert(name.into(), Sym::Var(id));
+        Ok(())
     }
 
-    fn builtins(&mut self) {
+    fn builtins(&mut self) -> R<()> {
         let l = self.limits;
         let c = |v: i32| Some(vec![v as u32]);
         let consts: Vec<(&str, i32)> = {
@@ -327,7 +355,7 @@ impl<'a> Front<'a> {
             v
         };
         for (name, value) in consts {
-            self.builtin_var(name, Type::int(), Storage::Const, true, c(value));
+            self.builtin_var(name, Type::int(), Storage::Const, true, c(value))?;
         }
         let depth = Arc::new(StructDef {
             name: "gl_DepthRangeParameters".into(),
@@ -335,29 +363,30 @@ impl<'a> Front<'a> {
             id: u32::MAX,
             nesting: 1,
         });
-        self.builtin_var("gl_DepthRange", Type { base: Base::Struct(depth), array: None }, Storage::Uniform, true, None);
+        self.builtin_var("gl_DepthRange", Type { base: Base::Struct(depth), array: None }, Storage::Uniform, true, None)?;
         let v4 = Type::vector(Scalar::Float, 4);
         if self.vertex {
-            self.builtin_var("gl_Position", v4, Storage::Builtin, false, None);
-            self.builtin_var("gl_PointSize", Type::float(), Storage::Builtin, false, None);
+            self.builtin_var("gl_Position", v4, Storage::Builtin, false, None)?;
+            self.builtin_var("gl_PointSize", Type::float(), Storage::Builtin, false, None)?;
             if self.version >= 300 {
-                self.builtin_var("gl_VertexID", Type::int(), Storage::Builtin, true, None);
-                self.builtin_var("gl_InstanceID", Type::int(), Storage::Builtin, true, None);
+                self.builtin_var("gl_VertexID", Type::int(), Storage::Builtin, true, None)?;
+                self.builtin_var("gl_InstanceID", Type::int(), Storage::Builtin, true, None)?;
             }
         } else {
-            self.builtin_var("gl_FragCoord", v4.clone(), Storage::Builtin, true, None);
-            self.builtin_var("gl_FrontFacing", Type::boolean(), Storage::Builtin, true, None);
-            self.builtin_var("gl_PointCoord", Type::vector(Scalar::Float, 2), Storage::Builtin, true, None);
+            self.builtin_var("gl_FragCoord", v4.clone(), Storage::Builtin, true, None)?;
+            self.builtin_var("gl_FrontFacing", Type::boolean(), Storage::Builtin, true, None)?;
+            self.builtin_var("gl_PointCoord", Type::vector(Scalar::Float, 2), Storage::Builtin, true, None)?;
             if self.version >= 300 {
-                self.builtin_var("gl_FragDepth", Type::float(), Storage::Builtin, false, None);
+                self.builtin_var("gl_FragDepth", Type::float(), Storage::Builtin, false, None)?;
             } else {
-                self.builtin_var("gl_FragColor", v4.clone(), Storage::Builtin, false, None);
+                self.builtin_var("gl_FragColor", v4.clone(), Storage::Builtin, false, None)?;
                 if self.ext.frag_depth {
-                    self.builtin_var("gl_FragDepthEXT", Type::float(), Storage::Builtin, false, None);
+                    self.builtin_var("gl_FragDepthEXT", Type::float(), Storage::Builtin, false, None)?;
                 }
-                self.builtin_var("gl_FragData", v4.with_array(l.draw_buffers), Storage::Builtin, false, None);
+                self.builtin_var("gl_FragData", v4.with_array(l.draw_buffers), Storage::Builtin, false, None)?;
             }
         }
+        Ok(())
     }
 
     fn default_precisions(&mut self) {
@@ -466,6 +495,9 @@ impl<'a> Front<'a> {
             loop {
                 let fname = self.ident()?;
                 let ty = self.array_suffix(base.clone())?;
+                if ty.array == Some(0) {
+                    return err(fl, "structure members need an explicit array size");
+                }
                 if fields.iter().any(|(n, _)| *n == fname) {
                     return err(fl, format!("duplicate field '{fname}'"));
                 }
@@ -485,10 +517,12 @@ impl<'a> Front<'a> {
         }
         self.structs += 1;
         let def = Arc::new(StructDef { name: name.clone(), fields, id: self.structs, nesting });
+        let ty = Type { base: Base::Struct(def.clone()), array: None };
+        value_cells(&ty, line)?;
         if !name.is_empty() {
-            self.declare(&name, Sym::Struct(def.clone()), line)?;
+            self.declare(&name, Sym::Struct(def), line)?;
         }
-        Ok(Type { base: Base::Struct(def), array: None })
+        Ok(ty)
     }
 
     fn skip_precision_qualifier(&mut self) -> Option<Precision> {
@@ -527,7 +561,9 @@ impl<'a> Front<'a> {
         if self.is("[") {
             return err(line, "arrays of arrays are not allowed");
         }
-        Ok(ty.with_array(n as u32))
+        let ty = ty.with_array(n as u32);
+        value_cells(&ty, line)?;
+        Ok(ty)
     }
 
     fn const_int(&mut self, e: &Expr, line: u32) -> R<i64> {
@@ -651,7 +687,7 @@ impl<'a> Front<'a> {
             read_only: true,
             global: true,
             block: Some(index),
-        });
+        }, line)?;
         if self.blocks.iter().any(|b| b.name == name) {
             return err(line, format!("uniform block '{name}' redefinition"));
         }
@@ -931,7 +967,7 @@ impl<'a> Front<'a> {
             read_only: false,
             global,
             block: None,
-        });
+        }, line)?;
         self.declare(name, Sym::Var(id), line)?;
         if matches!(storage, Storage::Uniform | Storage::VertexIn | Storage::Varying | Storage::FragOut) {
             self.interface.push(id);
@@ -1008,7 +1044,7 @@ impl<'a> Front<'a> {
                 read_only: is_const,
                 global: false,
                 block: None,
-            });
+            }, pl)?;
             if !pname.is_empty() {
                 self.declare(&pname, Sym::Var(id), pl)?;
             }
@@ -1063,6 +1099,7 @@ impl<'a> Front<'a> {
                     let _ = ids;
                 }
                 let precision = _precision.or_else(|| self.precision_of(&ret));
+                self.reserve_slot(&ret, line)?;
                 self.funcs.push(Function { name: name.clone(), ret: ret.clone(), precision, params: params.clone(), body: None, line });
                 self.calls.push(Vec::new());
                 let id = self.funcs.len() - 1;
@@ -2013,17 +2050,7 @@ impl<'a> Front<'a> {
             if self.version < 300 {
                 return err(line, "array constructors are not available in ESSL 1.00");
             }
-            self.next();
-            if self.eat("]") {
-                return Ok(Some(base.with_array(0)));
-            }
-            let e = self.expr(ExprCtx::Plain)?;
-            self.expect("]")?;
-            let n = self.const_int(&e, line)?;
-            if n <= 0 {
-                return err(line, "array size must be greater than zero");
-            }
-            return Ok(Some(base.with_array(n as u32)));
+            return self.array_suffix(base).map(Some);
         }
         if !self.is("(") {
             return err(line, format!("'{w}' type used as an expression"));
@@ -2069,6 +2096,7 @@ impl<'a> Front<'a> {
             }
             if n == 0 {
                 ty = ty.with_array(args.len() as u32);
+                value_cells(&ty, line)?;
             } else if args.len() != n as usize {
                 return err(line, "array constructor needs one argument per element");
             }

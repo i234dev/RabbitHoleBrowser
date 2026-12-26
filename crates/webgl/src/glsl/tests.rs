@@ -18,6 +18,38 @@ fn fails(src: &str, version: u32) {
 }
 
 #[test]
+fn storage_limits_apply_before_lowering_on_both_paths() {
+    for for_translation in [false, true] {
+        let limits = Limits { for_translation, ..Limits::default() };
+        let build = |body: &str| compile(&es3(body), false, 300, &limits);
+        let c = build("void main(){ mat4 a[1024]; o = a[0][0]; }").unwrap();
+        assert!(c.program.init.len() <= front::MAX_STAGE_CELLS);
+        for body in [
+            "void main(){ mat4 a[1025]; }",
+            "struct A { float a[8192]; }; struct B { A b[2]; float c; }; void main(){}",
+            "uniform U { vec4 x[1024]; } u[5]; void main(){}",
+            "void f(vec4 a[4097]); void main(){}",
+            "float[16385] f(); void main(){}",
+            "struct A { float f[8193]; }; void main(){ A x; A a[] = A[](x,x); }",
+            "void main(){ float a[16384], b[16384], c[16384], d[16384]; }",
+            // The declarations fit, but the array-valued temporaries do not.
+            "void main(){ float a[16384], b[16384]; bool k; k ? a : b; k ? b : a; }",
+        ] {
+            let error = build(body).unwrap_err();
+            assert!(error.contains("cell limit"), "{body} -> {error}");
+        }
+        for body in [
+            "struct S { float x[]; }; void main(){}",
+            "uniform U { float x; } u[]; void main(){}",
+            "float[] f(); void main(){}",
+            "void f(float x[]); void main(){}",
+        ] {
+            assert!(build(body).is_err(), "{body}");
+        }
+    }
+}
+
+#[test]
 fn loops_ints_and_arrays() {
     let v = run_frag(&es3(
         "void main() { int s = 0; float a[4]; for (int i = 0; i < 4; ++i) { a[i] = float(i * i); s += i; }

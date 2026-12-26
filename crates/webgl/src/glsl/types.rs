@@ -124,17 +124,21 @@ impl Type {
             _ => 0,
         }
     }
-    /// Size in cells, including arrays and structure members.
-    #[inline]
-    pub fn cells(&self) -> usize {
+    /// Check the full layout before the front end admits a type.
+    pub fn checked_cells(&self) -> Option<usize> {
         let one = match &self.base {
             Base::Void => 0,
             Base::Vector(_, n) => *n as usize,
             Base::Matrix(c, r) => *c as usize * *r as usize,
             Base::Sampler { .. } => 1,
-            Base::Struct(s) => s.fields.iter().map(|(_, t)| t.cells()).sum(),
+            Base::Struct(s) => s.fields.iter().try_fold(0usize, |n, (_, t)| n.checked_add(t.checked_cells()?))?,
         };
-        one * self.array.unwrap_or(1) as usize
+        one.checked_mul(self.array.unwrap_or(1) as usize)
+    }
+    /// Size of a validated type. Overflow can never make a type look small.
+    #[inline]
+    pub fn cells(&self) -> usize {
+        self.checked_cells().unwrap_or(usize::MAX)
     }
     /// Whether this type (or any member) is a sampler, which restricts its use.
     pub fn contains_sampler(&self) -> bool {

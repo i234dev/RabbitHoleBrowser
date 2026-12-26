@@ -840,10 +840,15 @@ fn check_limits() {
     assert!(translate(vs, &deep(250), &[], LOOP_LIMIT).unwrap_err().contains("deeply"));
     let chain = |n: usize| format!("precision mediump float; uniform float u; void main(){{ {} {{ gl_FragColor = vec4(1.0); }} }}", "if (u > 1.0) { } else ".repeat(n));
     assert!(translate(vs, &chain(400), &[], LOOP_LIMIT).is_ok());
-    // Short source, long text: each of these starts at zero element by element.
+    // Short source, long text. Keep the two limits independent: a stage
+    // can run out of storage, or fit in storage but need too much text.
     let declarations: String = (0..1200).map(|i| format!("mat4 m{i}[16];")).collect();
     let long = format!("precision mediump float; void main(){{ {declarations} gl_FragColor = vec4(1.0); }}");
-    let err = translate(vs, &long, &[], LOOP_LIMIT).unwrap_err();
+    assert!(link(vs, &long, &[]).unwrap_err().contains("cell limit"));
+    let types = "struct A { float x; }; struct B { A a; }; struct C { B b; }; struct D { C c; };";
+    let declarations: String = (0..3400).map(|i| format!("D v{i}[16];")).collect();
+    let long = format!("precision mediump float; {types} void main(){{ {declarations} gl_FragColor = vec4(1.0); }}");
+    let err = program(&link(vs, &long, &[]).unwrap()).unwrap_err();
     assert!(err.contains("too long"), "{}", &err[..err.len().min(300)]);
     // No tree, no text.
     let v = glsl::compile(vs, true, 100, &glsl::Limits::default()).unwrap();
