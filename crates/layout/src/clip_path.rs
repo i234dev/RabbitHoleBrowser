@@ -165,6 +165,19 @@ pub fn geometry(b: &LayoutBox, cp: &ClipPath) -> Option<ClipGeometry> {
     }
 }
 
+/// The geometry of a `shape-outside`: as `clip-path`, but the edges from the
+/// border box outwards have corners of their own radii.
+pub(crate) fn float_geometry(b: &LayoutBox, cp: &ClipPath) -> Option<ClipGeometry> {
+    if let ClipPath::Box(which @ (ShapeBox::Margin | ShapeBox::Border)) = cp {
+        if crate::background::shaped_corners(&b.style, box_radii(b)) {
+            let (r, radii) = reference_box(b, *which);
+            let path = rabbithole_style::shapes::superellipse_path(r, radii, b.style.corner_shape);
+            return Some(ClipGeometry { path, rule: FillRule::NonZero, rounded: None });
+        }
+    }
+    geometry(b, cp)
+}
+
 /// Whether the point lies inside the flattened clip (hit testing).
 pub fn contains(poly: &rabbithole_gfx::path::Polylines, rule: FillRule, x: f32, y: f32) -> bool {
     let mut winding = 0i32;

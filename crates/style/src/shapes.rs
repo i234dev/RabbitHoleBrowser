@@ -377,6 +377,12 @@ pub fn corner_shaped_path(rect: Rect, radii: Radii, shapes: [crate::computed::Co
     if shapes.iter().any(|c| c.parameter() > -1.0 && c.parameter() < 0.0) {
         return inset_corner_path(rect, radii, rect, shapes);
     }
+    superellipse_path(rect, radii, shapes)
+}
+
+/// The box with a superellipse at each corner. A float's shape uses it as
+/// it is, also at the margin box, whose radii have grown already.
+pub fn superellipse_path(rect: Rect, radii: Radii, shapes: [crate::computed::CornerShape; 4]) -> Vec<PathSeg> {
     let r = clamp_radii(rect, radii);
     let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
     // (start, corner, end) of each corner, clockwise.

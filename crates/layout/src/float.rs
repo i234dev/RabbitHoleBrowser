@@ -200,7 +200,7 @@ impl Bfc {
             let Some(contours) = crate::background::shape_image_contours(image, images, &b.style, local, threshold) else { return };
             contours
         } else {
-            let Some(geometry) = crate::clip_path::geometry(b, shape) else { return };
+            let Some(geometry) = crate::clip_path::float_geometry(b, shape) else { return };
             let matrix = [1.0, 0.0, 0.0, 1.0, -float.rect.x, -float.rect.y];
             let poly = rabbithole_gfx::path::flatten(&geometry.path, &matrix, 0.1);
             poly.contours.into_iter().filter(|c| c.points.len() >= 3).map(|c| c.points).collect::<Vec<_>>()
