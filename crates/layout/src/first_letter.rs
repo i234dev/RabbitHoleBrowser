@@ -128,7 +128,7 @@ fn scan(b: &mut LayoutBox, fl: &Rc<ComputedStyle>, origin: &Rc<ComputedStyle>, i
                         if r == Scan::Done {
                             // The box now holds content of an ancestor's
                             // pseudo-element: never reuse it on its own.
-                            c.counter_touch = true;
+                            c.never_reuse = true;
                             // Nor what an earlier layout made of its items.
                             c.pieces = None;
                             c.intrinsic_cache = None;

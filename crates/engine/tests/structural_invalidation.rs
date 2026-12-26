@@ -552,3 +552,32 @@ fn values_that_count_siblings_restyle_only_the_elements_with_them() {
     });
     assert_eq!(with, plain + 1, "{plain} elements without one");
 }
+
+/// A letter an ancestor's `::first-letter` took stays in the block that holds
+/// it, which is not used again even where the counters are the same.
+#[test]
+fn a_letter_taken_by_an_ancestor_is_taken_once_on_a_page_with_counters() {
+    let (engine, mut page) = load(
+        "<!doctype html><html><head><style>div::first-letter { margin-left: 3px } b::before { content: counter(c) }</style></head><body>\
+         <div id=a><div><div><p>1</p></div></div></div><b>x</b></body></html>",
+    );
+    let a = page.doc.element_by_id("a").unwrap();
+    for i in 0..3 {
+        restyled(&engine, &mut page, &format!("change {i}"), |page| {
+            let e = page.doc.create_element("b", vec![]);
+            page.doc.append_child(a, e);
+        });
+    }
+}
+
+/// `content: attr()` shows the attribute: another value is another text with
+/// the same computed style.
+#[test]
+fn generated_content_follows_the_attribute_it_shows() {
+    let (engine, mut page) = load(
+        "<!doctype html><html><head><style>#a::after { content: attr(data-n) } #b::before { content: 'c ' attr(class) }</style></head><body><p id=a data-n=1>x</p><p id=b class=k>y</p></body></html>",
+    );
+    let (a, b) = (page.doc.element_by_id("a").unwrap(), page.doc.element_by_id("b").unwrap());
+    restyled(&engine, &mut page, "data-n", |page| page.doc.set_attr(a, "data-n", Some("234")));
+    restyled(&engine, &mut page, "class", |page| page.doc.set_attr(b, "class", Some("longer")));
+}

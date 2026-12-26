@@ -658,7 +658,7 @@ impl<'a> Builder<'a> {
         let doc = self.doc();
         let has_run_in = !self.run_ins.borrow().is_empty() && self.run_ins.borrow().contains_key(&node);
         if let Some(r) = self.reuse.filter(|_| !has_run_in && !matches!(doc.tag(node),Some("frame"|"frameset"))) {
-            if let Some(b) = r.take(node, style).and_then(|b| if b.run_in_host { r.give_back(b); None } else { Some(b) }) {
+            if let Some(b) = r.take(node, style).and_then(|b| if b.run_in_host || b.never_reuse { r.give_back(b); None } else { Some(b) }) {
                 if !b.counter_touch {
                     out.push(b);
                     return true;
@@ -1038,7 +1038,7 @@ impl<'a> Builder<'a> {
                 part.children = kids;
                 part.formatting = Formatting::Inline;
                 // Several boxes for one element: never reused as one.
-                part.counter_touch = true;
+                part.never_reuse = true;
                 part
             };
             for c in children {
@@ -1047,7 +1047,7 @@ impl<'a> Builder<'a> {
                         parts.push(make_inline(std::mem::take(&mut run)));
                     }
                     let mut c = c;
-                    c.counter_touch = true;
+                    c.never_reuse = true;
                     if style.position == Position::Relative {
                         // A block inside a relatively positioned inline
                         // moves with it: an anonymous block carries the
@@ -1056,7 +1056,7 @@ impl<'a> Builder<'a> {
                         s.position = Position::Relative;
                         s.inset = style.inset;
                         let mut w = LayoutBox::new(BoxKind::AnonymousBlock, None, Rc::new(s));
-                        w.counter_touch = true;
+                        w.never_reuse = true;
                         w.children = vec![c];
                         w.formatting = Formatting::Block;
                         c = w;
@@ -1429,6 +1429,7 @@ impl<'a> Builder<'a> {
                         let mut blk = LayoutBox::new(BoxKind::Block, c.node, c.style.clone());
                         blk.bfc_root = true;
                         blk.counter_touch = c.counter_touch;
+                        blk.never_reuse = c.never_reuse;
                         blk.built_from = c.built_from.take();
                         blk.counter_io = c.counter_io.take();
                         let kids = std::mem::take(&mut c.children);
