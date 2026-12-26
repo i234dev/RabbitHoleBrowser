@@ -90,6 +90,34 @@ impl Frame {
     }
 }
 
+/// A function that a built-in calls many times (the callback of `map`,
+/// `forEach`, a sort's comparator): what a call of a plain closure needs is
+/// looked up at the second call and kept. The caller keeps the function
+/// itself alive and reachable for the collector, as for [`Realm::call`].
+pub(crate) struct Callback {
+    f: Value,
+    /// `None`: not looked at yet. `Some(None)`: no plain closure.
+    plain: Option<Option<PlainCallback>>,
+    /// Called before (the first call compiles a lazy function).
+    called: bool,
+}
+
+struct PlainCallback {
+    id: ObjectId,
+    /// Kept here: the closure may get other code meanwhile (cold code is
+    /// dropped and compiled again).
+    code: Rc<FunctionCode>,
+    scope: Option<ObjectId>,
+    /// An arrow's own `this` and `new.target`.
+    lexical: Option<(Value, Value)>,
+}
+
+impl Callback {
+    pub(crate) fn new(f: Value) -> Callback {
+        Callback { f, plain: None, called: false }
+    }
+}
+
 /// Where [`Realm::push_closure_frame`] takes the arguments from.
 pub(crate) enum ArgSrc<'a> {
     /// `vstack` slots from this index on (moved out, left undefined).
@@ -849,6 +877,84 @@ impl Realm {
         let parent_scope = c.scope;
         self.push_closure_frame(id, code, parent_scope, ArgSrc::Slice(args), args.len(), this, new_target, ret_slot, false, entry)?;
         Ok(true)
+    }
+
+    /// [`Realm::call`] of a function called again and again by one built-in.
+    pub(crate) fn call_back(&mut self, cb: &mut Callback, this: &Value, args: &[Value]) -> JsResult<Value> {
+        if !cb.called {
+            cb.called = true;
+            return self.call(cb.f.clone(), this.clone(), args);
+        }
+        if cb.plain.is_none() {
+            cb.plain = Some(self.plain_callback(&cb.f));
+        }
+        let Some(Some(p)) = &cb.plain else { return self.call(cb.f.clone(), this.clone(), args) };
+        let (this, new_target) = match &p.lexical {
+            Some((t, nt)) => (t.clone(), nt.clone()),
+            None if p.code.call_flags & CALL_STRICT != 0 => (this.undef_if_empty(), Value::Undefined),
+            None => match this.v() {
+                V::Undefined | V::Null | V::Empty => (Value::Object(self.realm_global(p.code.realm.get())), Value::Undefined),
+                V::Object(o) => (Value::Object(o), Value::Undefined),
+                _ => return self.call(cb.f.clone(), this.clone(), args),
+            },
+        };
+        self.push_closure_frame(p.id, std::ptr::NonNull::from(&*p.code), p.scope, ArgSrc::Slice(args), args.len(), this, new_target, 0, false, true)?;
+        self.entry_tick();
+        match self.run_pushed(&p.code)? {
+            Exit::Return(v) => Ok(v),
+            _ => unreachable!("non-generator frame suspended"),
+        }
+    }
+
+    #[inline(never)]
+    fn plain_callback(&self, f: &Value) -> Option<PlainCallback> {
+        let id = f.as_object()?;
+        let ObjectKind::Function(c) = &self.heap.try_get(id)?.kind else { return None };
+        let cf = c.code.call_flags;
+        if cf & CALL_PLAIN == 0 || (cf & CALL_ARROW != 0 && c.has_arguments()) {
+            return None;
+        }
+        let lexical = (cf & CALL_ARROW != 0).then(|| (c.this_value(), c.new_target()));
+        Some(PlainCallback { id, code: c.code.clone(), scope: c.scope, lexical })
+    }
+
+    /// [`Realm::run`] of the entry frame just pushed for `code`: straight
+    /// into its native code when it has some.
+    #[inline(always)]
+    fn run_pushed(&mut self, code: &FunctionCode) -> JsResult<Exit> {
+        #[cfg(feature = "jit")]
+        {
+            let entry = code.jit.s.entry.get();
+            if entry != 0 && self.jit.on && code.realm.get() == self.current_realm && !crate::stack::exhausted() {
+                return self.run_native(code, entry);
+            }
+        }
+        let _ = code;
+        self.run()
+    }
+
+    #[cfg(feature = "jit")]
+    fn run_native(&mut self, code: &FunctionCode, entry: usize) -> JsResult<Exit> {
+        // As `run` does around its loops.
+        let caller_realm = self.current_realm;
+        let several = !self.realms.is_empty();
+        let outer_entry_realm = if several { std::mem::replace(&mut self.entry_realm, caller_realm) } else { self.entry_realm };
+        let first = match self.jit_run(code, entry, 0) {
+            // SAFETY: `Done` is only returned after setting `loop_end`.
+            Ctl::Done => unsafe { self.loop_end.take().unwrap_unchecked() },
+            Ctl::Next | Ctl::Reload => self.run_inner(),
+        };
+        let r = match first {
+            Ok(exit) => Ok(exit),
+            Err(e) => self.unwind(e).and_then(|()| self.run_loops()),
+        };
+        if several {
+            self.entry_realm = outer_entry_realm;
+        }
+        if self.current_realm != caller_realm {
+            self.switch_realm(caller_realm);
+        }
+        r
     }
 
     /// Compile closure `id`'s function if it is still lazy (once per

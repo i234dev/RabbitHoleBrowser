@@ -545,6 +545,20 @@ fn typed_array_elements() {
     }
 }
 
+#[test]
+fn callbacks_of_built_ins() {
+    check(
+        "function f() { var k = 3, o = { q: 2, m(a) { return a.map(x => x * this.q + k) } }, a = [5, 1, 4, 2, 3];
+           return [o.m(a), a.filter(function (x) { return x > this.lim }, { lim: 2 }), a.reduce((s, x, i) => s + x * i, 0), a.reduceRight((s, x) => s + x, ''), a.some(x => x == 4), a.every(x => x < 5), a.find(x => x > 3 && x < 5), a.findLastIndex(x => x < 3), a.slice().sort((x, y) => x - y), a.map(String), a.map(Math.sqrt).length].join('|') } f(); f()",
+        "13,5,11,7,9|5,4,3|27|32415|true|false|4|3|1,2,3,4,5|5,1,4,2,3|5",
+    );
+    check("var g = this; function f() { return [1, 2, 3].map(function () { return this === g }) + ':' + [1, 2, 3].map(function () { 'use strict'; return this }) + ':' + [1, 2, 3].map(function () { return typeof this }, 5) + ':' + [1, 2, 3].map(function () { 'use strict'; return typeof this }, 5) } f()", "true,true,true:,,:object,object,object:number,number,number");
+    check("function f(a) { try { return a.map((x, i) => { if (i == 2) throw 'at' + i; try { if (i == 1) null.x } catch (e) { return 'c' } return x }) } catch (e) { return e } } [f([1, 2, 3]), f([1, 2])].join()", "at2,1,c");
+    check("function f(a) { var s = 0; a.forEach((x, i, all) => { s += x; if (i < 3) all.push(x + 10); a.forEach(y => { s += y }) }); return s } f([1, 2, 3])", "94");
+    check("class K { constructor(x) { this.x = x } } function f() { try { return [1, 2].map(K) } catch (e) { return e.name } } f() + [1, 2, 3].map(function () { return arguments.length }) + [1, 2, 3].map((...r) => r[1]) + [1, 2].map(async x => x).length + [1, 2].map(function* () { }).length", "TypeError3,3,30,1,222");
+    check("var m = new Map([[1, 'a'], [2, 'b'], [3, 'c']]), o = []; m.forEach((v, k, t) => { o.push(k + v); if (k == 1) { t.delete(2); t.set(4, 'd') } }); new Set(o).forEach(function (v) { this.push(v) }, o); o.join()", "1a,3c,4d,1a,3c,4d");
+}
+
 /// Entries into native code of `src` with everything compiled at once.
 fn native_entries(src: &str) -> u64 {
     let mut realm = Realm::new();
