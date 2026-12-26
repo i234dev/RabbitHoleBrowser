@@ -1909,6 +1909,12 @@
     if (isLink) {
       const rel = (el.getAttribute('rel') || '').toLowerCase().split(/\s+/);
       if (!rel.includes('stylesheet') || !el.getAttribute('href')) return null;
+      // A disabled link has no sheet; one it had is no longer its sheet.
+      if (el.hasAttribute('disabled')) {
+        const old = ownerSheets.get(el);
+        if (old) { pendingSheets.delete(old.sheet); old.sheet[S].owner = null; ownerSheets.delete(el); }
+        return null;
+      }
     }
     if (!el.isConnected || N.sheetRefused(el)) return null;
     if (!isLink && el.hasAttribute('type')) {

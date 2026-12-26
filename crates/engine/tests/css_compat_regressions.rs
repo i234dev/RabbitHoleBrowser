@@ -3892,3 +3892,16 @@ fn computed_shorthands_of_pseudo_elements_combine_their_longhands() {
     let empty = "rgba(0, 0, 0, 0) none repeat scroll 0% 0% / auto padding-box border-box";
     assert_eq!(eval(&e, &mut page, js), format!("{empty}|{empty}|0px"));
 }
+
+#[test]
+fn disabled_and_alternate_style_sheet_links_do_not_apply() {
+    let (e, mut page) = load(
+        "<!doctype html><link id=a rel=stylesheet disabled href='data:text/css,%23t{color:red}'><link id=b rel='alternate stylesheet' href='data:text/css,%23t{background-color:red}'><div id=t>x</div>",
+    );
+    let read = "[getComputedStyle(t).color, getComputedStyle(t).backgroundColor, document.getElementById('a').sheet === null].join('|')";
+    assert_eq!(eval(&e, &mut page, read), "rgb(0, 0, 0)|rgba(0, 0, 0, 0)|true");
+    // Removing `disabled` enables the sheet, the alternate one too.
+    let enable = "a.disabled = false; b.disabled = true; b.disabled = false; 1";
+    eval(&e, &mut page, enable);
+    assert_eq!(eval(&e, &mut page, read), "rgb(255, 0, 0)|rgb(255, 0, 0)|false");
+}

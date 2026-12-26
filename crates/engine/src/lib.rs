@@ -1497,7 +1497,9 @@ impl Loader {
         let mut sources: Vec<(Src, Option<NodeId>, Option<NodeId>)> = Vec::new();
         // `<link>` elements with integrity metadata.
         let mut link_integrity: HashMap<NodeId, String> = HashMap::new();
-        let scan = |root: NodeId, scope: Option<NodeId>, sources: &mut Vec<(Src, Option<NodeId>, Option<NodeId>)>, link_integrity: &mut HashMap<NodeId, String>| {
+        // Alternate style sheets nobody enabled: fetched, not applied.
+        let mut unapplied: std::collections::HashSet<NodeId> = Default::default();
+        let mut scan = |root: NodeId, scope: Option<NodeId>, sources: &mut Vec<(Src, Option<NodeId>, Option<NodeId>)>, link_integrity: &mut HashMap<NodeId, String>| {
             for n in doc.descendants(root) {
                 let Some(el) = doc.element(n) else { continue };
                 // With scripting enabled `<noscript>` content is inert raw text
@@ -1506,7 +1508,18 @@ impl Loader {
                 if matches!(el.tag.as_str(), "style" | "link") && self.load_scripts && in_noscript(doc, n) {
                     continue;
                 }
-                if let Some((source, text)) = doc.sheet_overrides.get(&n) {
+                // A disabled link has no style sheet and requests none.
+                if el.tag == "link" {
+                    if el.attr("disabled").is_some() {
+                        continue;
+                    }
+                    if el.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("alternate")))
+                        && !doc.enabled_sheet_links.contains(&n)
+                    {
+                        unapplied.insert(n);
+                    }
+                }
+                if let Some((source, text)) = doc.sheet_overrides.get(&n).filter(|_| !unapplied.contains(&n)) {
                     // Sheet modified through the CSSOM (insertRule, ...).
                     if el.tag == "link" || *source == doc.text_content(n) {
                         let media = el.attr("media").map(|m| m.to_string());
@@ -1646,6 +1659,9 @@ impl Loader {
         // ids: the style engine tells sheets apart by id.
         let mut occurrences: HashMap<Src, u32> = HashMap::new();
         for (s, scope, elem) in sources {
+            if elem.is_some_and(|n| unapplied.contains(&n)) {
+                continue;
+            }
             if let Some(root) = scope {
                 if let Some(&i) = shadow_sheet_of.get(&s) {
                     sheets[i].shadow_scopes.push(root);
