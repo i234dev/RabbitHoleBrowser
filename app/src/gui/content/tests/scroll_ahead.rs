@@ -112,9 +112,11 @@ fn a_fast_scroll_paints_more_ahead_than_a_slow_one_and_a_page_at_rest_gets_margi
     if !rabbithole_engine::tiles::feature("AHEAD") {
         return; // run with the kill switch: the fixed margins are tested below
     }
-    let (slow_ahead, _) = run(31_001, false, 375.0, 40);
+    // (Slow enough for the base margin: from about 260 px/s on, a viewport of 600 px gets more.)
+    let (slow_ahead, _) = run(31_001, false, 150.0, 120);
     let (fast_ahead, behind) = run(31_002, false, 3000.0, 40);
     // 3000 px/s: the cap (2 viewports of 600 px, 1.5 on a small device), against 0.75 for a crawl.
+    assert!(slow_ahead > 0.0, "no frame of the slow scroll");
     assert!(slow_ahead <= 600.0 * 0.75 + 260.0, "slow scroll painted {slow_ahead} ahead");
     assert!(fast_ahead >= 600.0 * 1.25, "fast scroll painted only {fast_ahead} ahead");
     // At rest the margin behind is the base margin again (0.75 viewports), not the 0.25 of a scroll.
