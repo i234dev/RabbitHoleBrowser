@@ -1864,9 +1864,15 @@ fn e_scroll_top_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
     Ok(if v.is_undefined() { Value::Number(0.0) } else { v })
 }
 
+/// A scroll position from script: NaN and the infinities are 0 (CSSOM View
+/// §3.1, "normalize non-finite values").
+fn finite_scroll(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 fn e_scroll_top_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollTop")?;
-    let v = realm.to_number(arg(args, 0))?;
+    let v = finite_scroll(realm.to_number(arg(args, 0))?);
     with_scroll_behavior(ScrollBehavior::Auto, || {
         if is_document_scroller(n) {
             with_env(|env| {
@@ -1895,7 +1901,7 @@ fn e_scroll_left_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
 
 fn e_scroll_left_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollLeft")?;
-    let v = realm.to_number(arg(args, 0))?;
+    let v = finite_scroll(realm.to_number(arg(args, 0))?);
     with_scroll_behavior(ScrollBehavior::Auto, || {
         if is_document_scroller(n) {
             with_env(|env| {
@@ -2124,14 +2130,14 @@ pub(crate) fn scroll_to_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Opt
             let behavior = scroll_behavior_member(realm, v)?;
             let x = realm.get_str(v.clone(), "left")?;
             let y = realm.get_str(v.clone(), "top")?;
-            let x = if x.is_undefined() { None } else { Some(realm.to_number(x)?) };
-            let y = if y.is_undefined() { None } else { Some(realm.to_number(y)?) };
+            let x = if x.is_undefined() { None } else { Some(finite_scroll(realm.to_number(x)?)) };
+            let y = if y.is_undefined() { None } else { Some(finite_scroll(realm.to_number(y)?)) };
             Ok((x, y, behavior))
         }
         _ => {
             let x = realm.to_number(arg(args, 0))?;
             let y = realm.to_number(arg(args, 1))?;
-            Ok((Some(x), Some(y), ScrollBehavior::Auto))
+            Ok((Some(finite_scroll(x)), Some(finite_scroll(y)), ScrollBehavior::Auto))
         }
     }
 }
