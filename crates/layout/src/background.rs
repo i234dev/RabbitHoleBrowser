@@ -3,9 +3,10 @@
 //! corner radii and box shadows, emitted as display items.
 
 use std::sync::Arc;
+use crate::clip_path::PaintClip;
 use crate::display_list::{DisplayItem, DisplayList};
 use crate::tree::LayoutBox;
-use rabbithole_gfx::{Color, ColorStop, Image, Paint, Point, Radii, Rect};
+use rabbithole_gfx::{Color, ColorStop, Image, Paint, PathSeg, Point, Radii, Rect};
 use rabbithole_style::{
     BackgroundImage, ColorInterp, BackgroundLayer, BackgroundRepeat, BackgroundSize, BoxArea, ComputedStyle, Edges, GradientDirection,
     GradientStop, Length, RadialShape, RadialSize, Shadow,
@@ -118,6 +119,84 @@ pub(crate) fn round_corners(style: &ComputedStyle, mut radii: Radii) -> Radii {
         }
     }
     radii
+}
+
+/// A border box with shaped corners (`corner-shape`), whose other edges
+/// follow from it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ShapedBox {
+    pub border: Rect,
+    pub radii: Radii,
+    pub shapes: [rabbithole_style::CornerShape; 4],
+}
+
+impl ShapedBox {
+    pub(crate) fn new(style: &ComputedStyle, border: Rect, radii: Radii) -> Option<ShapedBox> {
+        shaped_corners(style, radii).then_some(ShapedBox { border, radii, shapes: style.corner_shape })
+    }
+
+    /// The contour of the edge at `rect`.
+    pub(crate) fn edge(&self, rect: Rect) -> Vec<PathSeg> {
+        if rect == self.border {
+            rabbithole_style::shapes::corner_shaped_path(rect, self.radii, self.shapes)
+        } else {
+            rabbithole_style::shapes::inset_corner_path(self.border, self.radii, rect, self.shapes)
+        }
+    }
+
+    /// Items inside a clip to `path` (within `bounds`).
+    pub(crate) fn clipped(&self, list: &mut DisplayList, bounds: Rect, path: Vec<PathSeg>, rule: rabbithole_gfx::FillRule, f: impl FnOnce(&mut DisplayList)) {
+        list.items.push(DisplayItem::PushClipPath { bounds, clip: PaintClip::path(path, rule, None), anchor: Point::new(self.border.x, self.border.y) });
+        f(list);
+        list.items.push(DisplayItem::PopClip);
+    }
+
+    /// The box shadows, like [`paint_box_shadows`].
+    pub(crate) fn paint_shadows(&self, list: &mut DisplayList, padding: Rect, shadows: &[Shadow], inset: bool) {
+        use rabbithole_gfx::FillRule::{EvenOdd, NonZero};
+        let grow = |r: Rect, by: f32| Rect::new(r.x - by, r.y - by, (r.w + 2.0 * by).max(0.0), (r.h + 2.0 * by).max(0.0));
+        let start = list.items.len();
+        for sh in shadows.iter().rev().filter(|s| s.inset == inset && !s.color.is_transparent()) {
+            let blur = sh.blur.max(0.0);
+            // The edge that casts the shadow, where the shadow falls.
+            let cast = grow(if inset { padding } else { self.border }, if inset { -sh.spread } else { sh.spread });
+            let cast = cast.translate(sh.x, sh.y);
+            let mut path = ShapedBox { border: self.border.translate(sh.x, sh.y), ..*self }.edge(cast);
+            let mut bounds = grow(cast, 1.0);
+            let mut rule = NonZero;
+            if inset {
+                // (Everything around the edge, seen through the padding box.)
+                bounds = grow(bounds.union(&padding), 2.0 * blur + 1.0);
+                path.extend(rabbithole_gfx::path::rect_path(bounds));
+                rule = EvenOdd;
+            }
+            if path.is_empty() {
+                continue;
+            }
+            let mut fill = DisplayList::default();
+            self.clipped(&mut fill, bounds, path, rule, |l| l.items.push(DisplayItem::Rect { rect: bounds, color: sh.color, radius: 0.0 }));
+            if blur > 0.0 {
+                list.items.push(DisplayItem::Filtered { bounds, filters: vec![rabbithole_style::FilterOp::Blur(blur / 2.0)], items: fill.items, svg: None });
+            } else {
+                list.items.append(&mut fill.items);
+            }
+        }
+        if list.items.len() == start {
+            return;
+        }
+        // Outer shadows only show outside the border box, inner ones inside
+        // the padding box.
+        let items = list.items.split_off(start);
+        if inset {
+            self.clipped(list, padding, self.edge(padding), NonZero, |l| l.items.extend(items));
+        } else {
+            let reach = shadows.iter().map(|s| s.x.abs().max(s.y.abs()) + s.spread.abs() + 2.0 * s.blur.max(0.0)).fold(1.0, f32::max) + 1.0;
+            let around = grow(self.border, reach);
+            let mut path = self.edge(self.border);
+            path.extend(rabbithole_gfx::path::rect_path(around));
+            self.clipped(list, around, path, EvenOdd, |l| l.items.extend(items));
+        }
+    }
 }
 
 /// The rounded-box fast path also covers a shape on a square (zero-radius)

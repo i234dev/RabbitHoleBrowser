@@ -146,14 +146,8 @@ pub fn geometry(b: &LayoutBox, cp: &ClipPath) -> Option<ClipGeometry> {
         ClipPath::Box(which) => {
             let (r, radii) = reference_box(b, *which);
             // Shaped corners (`corner-shape`) shape the box edges too.
-            let outer = box_radii(b);
-            if crate::background::shaped_corners(&b.style, outer) {
-                let path = if r != b.rect && matches!(which, ShapeBox::Padding | ShapeBox::HalfBorder | ShapeBox::Content | ShapeBox::Fill) {
-                    rabbithole_style::shapes::inset_corner_path(b.rect, outer, r, b.style.corner_shape)
-                } else {
-                    rabbithole_style::shapes::corner_shaped_path(r, radii, b.style.corner_shape)
-                };
-                return Some(ClipGeometry { path, rule: FillRule::NonZero, rounded: None });
+            if let Some(shaped) = crate::background::ShapedBox::new(&b.style, b.rect, box_radii(b)) {
+                return Some(ClipGeometry { path: shaped.edge(r), rule: FillRule::NonZero, rounded: None });
             }
             Some(ClipGeometry { path: rounded_rect_path(r, radii), rule: FillRule::NonZero, rounded: Some((r, radii)) })
         }

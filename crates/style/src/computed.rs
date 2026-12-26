@@ -3980,6 +3980,9 @@ impl ComputedStyle {
         if height > 0.0 {
             f = f.min(height / (r[0].1 + r[3].1).max(f32::EPSILON)).min(height / (r[1].1 + r[2].1).max(f32::EPSILON));
         }
+        if self.corner_shape != [CornerShape::Round; 4] {
+            f = f.min(crate::shapes::opposite_corner_scale(width, height, r, self.corner_shape));
+        }
         if f < 1.0 {
             for c in &mut r {
                 c.0 *= f;
