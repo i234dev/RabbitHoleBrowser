@@ -243,6 +243,23 @@ fn word_spacing_widens_no_break_spaces_when_painted() {
 }
 
 #[test]
+fn the_common_ancestor_decides_a_break_between_two_elements() {
+    let fx = Fx::new("<div id=d style='width:1em'>\u{53e3}<span style='white-space:pre'>\u{53e3}</span></div><div id=b style='width:3ch;word-break:break-all'>abc<span style='white-space:nowrap'>xyz</span></div>");
+    let t = fx.layout();
+    assert_eq!(line_texts(fx.block(&t, "d")), ["\u{53e3}", "\u{53e3}"]);
+    assert_eq!(line_texts(fx.block(&t, "b")), ["abc", "xyz"]);
+}
+
+#[test]
+fn a_right_to_left_plaintext_line_aligns_by_its_own_direction() {
+    let fx = Fx::new("<div id=d style='width:200px;unicode-bidi:plaintext;text-align:end'>ab<br>\u{5d0}\u{5d1}</div>");
+    let t = fx.layout();
+    let ls = lines(fx.block(&t, "d"));
+    assert!((ls[0].last().unwrap().1.right() - 200.0).abs() < 0.5, "{ls:?}");
+    assert!(ls[1].iter().map(|f| f.1.x).fold(f32::MAX, f32::min).abs() < 0.5, "{ls:?}");
+}
+
+#[test]
 fn letter_spacing_is_not_applied_at_the_line_end() {
     let fx = Fx::new("<div id=d style='letter-spacing:10px;width:300px;text-align:right'>ab</div>");
     let t = fx.layout();

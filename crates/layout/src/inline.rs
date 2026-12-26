@@ -718,6 +718,9 @@ impl<'a> Layouter<'a> {
         };
         // Does the text so far end inside a word (for `capitalize`)?
         let mut mid_word = false;
+        // The fewest inline boxes open since the last word: the common
+        // ancestor of it and the next one.
+        let mut shallowest = 0;
         for (i, item) in items.iter().enumerate() {
             if !matches!(item, InlineItem::Text { .. } | InlineItem::Open { .. } | InlineItem::Close | InlineItem::Float(_) | InlineItem::Absolute(_)) {
                 mid_word = false;
@@ -757,8 +760,16 @@ impl<'a> Layouter<'a> {
 
                                 // A break between the previous word and this
                                 // one when no space separates them
-                                // (ideographs, punctuation)...
-                                if wraps && !prev_break_opp {
+                                // (ideographs, punctuation), if the nearest
+                                // common ancestor of the two wraps (CSS
+                                // Text 3 §5.1)...
+                                let wraps_between = if shallowest < stack.len() {
+                                    shallowest.checked_sub(1).map_or(container_wraps, |d| item_style(items, container, stack[d]).white_space.wraps())
+                                } else {
+                                    wraps
+                                };
+                                shallowest = stack.len();
+                                if wraps_between && !prev_break_opp {
                                     if let (Some(p), Some(c)) = (prev_char, w.chars().next()) {
                                         let something = Some(lb::Unit { c: 'a', cls: lb::Lb::AL });
                                         // `anywhere` breaks around preserved spaces too.
@@ -918,6 +929,7 @@ impl<'a> Layouter<'a> {
                 }
                 InlineItem::Close => {
                     if let Some(o) = stack.pop() {
+                        shallowest = shallowest.min(stack.len());
                         pieces.push(Piece::Close(o));
                     }
                 }
@@ -1439,6 +1451,8 @@ struct BgFrag {
 
 #[derive(Debug, Default)]
 struct Line {
+    /// The paragraph direction bidi reordering used, when it ran.
+    rtl: Option<bool>,
     y: f32,
     left: f32,
     right: f32,
@@ -1676,6 +1690,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
 
     fn start_line(&mut self, y: f32) {
         let (l, r) = self.bfc.inline_available(y, self.strut_h().max(1.0), self.content_x, self.content_w);
+        self.cur.rtl = None;
         self.cur.y = y;
         self.cur.left = l;
         self.cur.align_right = r;
@@ -2091,7 +2106,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     continue;
                 }
             }
-            if self.cur.has_content && policy != BreakPolicy::Anywhere {
+            // (A word that does not wrap moves whole to the next line,
+            // however the words around it may be cut.)
+            if self.cur.has_content && (policy != BreakPolicy::Anywhere || !wraps) {
                 if break_before {
                     // A soft hyphen whose hyphenation character would
                     // overflow the line is not an opportunity (CSS Text 3
@@ -2940,6 +2957,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         if base_rtl != (self.cstyle.direction == Direction::Rtl) && self.cstyle.text_overflow != TextOverflow::Clip {
             self.reversed.get_or_insert_with(Default::default).push(self.lines.len());
         }
+        self.cur.rtl = Some(base_rtl);
         let base = base_rtl as u8;
         let mut levels = resolve_levels(&chars, base);
         reset_line_end(&chars, &mut levels, base);
@@ -3288,7 +3306,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
 
     /// How far a line's content moves for `align` with `free` space left.
     fn align_shift(&self, align: TextAlign, free: f32) -> f32 {
-        if self.cstyle.direction == Direction::Rtl {
+        // (A `plaintext` line has a direction of its own: its content is
+        // already at that start edge, CSS Text 3 §7.1.)
+        if self.cur.rtl.unwrap_or(self.cstyle.direction == Direction::Rtl) {
             // Content was mirrored to the right edge (start); `right` means
             // the end (left) edge.
             match align {
