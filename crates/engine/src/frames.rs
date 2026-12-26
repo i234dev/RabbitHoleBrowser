@@ -237,7 +237,8 @@ enum PendingFrameDocument {
     BeforeUnload(FrameLoad),
     /// Retained while the callback can start a different navigation.
     DispatchingBeforeUnload,
-    Fetching { response: FrameFetch, since: std::time::Instant },
+    /// `next`: when to look for the response.
+    Fetching { response: FrameFetch, since: std::time::Instant, next: std::time::Instant, look: rabbithole_net::wake::Look },
 }
 
 /// Whether the page shows where its frame's document `child` paints nothing.
@@ -449,12 +450,20 @@ fn paint_frame(child: &Page, list: &rabbithole_layout::DisplayList, (pw, ph): (u
 
 impl PendingFrameDocument {
     fn fetching(response: FrameFetch) -> Self {
-        Self::Fetching { response, since: std::time::Instant::now() }
+        let since = std::time::Instant::now();
+        Self::Fetching { response, since, next: since + FRAME_POLL_YOUNG, look: Default::default() }
     }
 }
 
-fn fetch_frame_document(load: impl FnOnce() -> FrameResponse + Send + 'static) -> Receiver<FrameResponse> {
-    let (tx, rx) = std::sync::mpsc::channel();
+/// How soon after a look for a frame's response the next one is, in the first
+/// second (a nearby or cached document arrives within a few milliseconds;
+/// waiting for a slow poll would dominate) and later. With a signal of its
+/// arrival it only spaces out the looks at what else arrives.
+const FRAME_POLL_YOUNG: std::time::Duration = std::time::Duration::from_millis(4);
+const FRAME_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+fn fetch_frame_document(signal: Option<&rabbithole_net::wake::NetworkSignal>, load: impl FnOnce() -> FrameResponse + Send + 'static) -> Receiver<FrameResponse> {
+    let (tx, rx) = rabbithole_net::wake::wake_channel(signal);
     std::thread::spawn(move || {
         let _ = tx.send(load());
     });
@@ -1601,18 +1610,11 @@ impl Page {
 
     pub(crate) fn frames_next_due(&self) -> Option<f64> {
         let mut due: Option<f64> = None;
-        // Poll background loads every 25 ms (engine clock), every 4 ms in
-        // their first second (a nearby or cached document arrives within a
-        // few milliseconds; waiting for a slow poll would dominate).
-        let now = std::time::Instant::now();
-        let poll = |since| {
-            let young = now.saturating_duration_since(since) < std::time::Duration::from_secs(1);
-            let interval = std::time::Duration::from_millis(if young { 4 } else { 25 });
-            self.image_state.clock.map(|origin| (now + interval).saturating_duration_since(origin).as_secs_f64() * 1000.0).unwrap_or(0.0)
-        };
+        let ms = |at: std::time::Instant| self.image_state.clock.map(|origin| at.saturating_duration_since(origin).as_secs_f64() * 1000.0).unwrap_or(0.0);
         for c in &self.frames.children {
             let d = match &c.pending {
-                Some(PendingFrameDocument::Fetching { since, .. }) => Some(poll(*since)),
+                Some(PendingFrameDocument::Fetching { response: FrameFetch::ServiceWorker { navigation, .. }, next, .. }) => Some(navigation.next_due(ms(std::time::Instant::now())).max(ms(*next))),
+                Some(PendingFrameDocument::Fetching { next, look, .. }) => look.stale().then(|| ms(*next)),
                 Some(_) => Some(0.0),
                 None => c.page.as_ref().and_then(|p| if p.script.frame_load_pending || p.script.frame_initial_load_pending { Some(0.0) } else { p.next_script_due() }),
             };
@@ -2069,8 +2071,8 @@ impl Engine {
                         refuse_files_if_opaque(&mut loader);
                         let url = Url::parse("about:srcdoc").unwrap_or_else(|| page.url.clone());
                         let base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
-                        c.start_load(self, move |_| {
-                            FrameFetch::document(fetch_frame_document(move || Ok(Loaded::Page(loader.load_srcdoc(&html, url, base, vp)))))
+                        c.start_load(self, move |engine| {
+                            FrameFetch::document(fetch_frame_document(engine.loader.fetcher.signal.as_ref(), move || Ok(Loaded::Page(loader.load_srcdoc(&html, url, base, vp)))))
                         });
                     }
                     FrameSource::Url(url) if url.scheme == "blob" => {
@@ -2770,7 +2772,10 @@ impl Engine {
                 }
                 true
             }
-            Some(PendingFrameDocument::Fetching { response, .. }) => {
+            Some(PendingFrameDocument::Fetching { response, since, next, look }) => {
+                let now = std::time::Instant::now();
+                *next = now + if now.saturating_duration_since(*since) < std::time::Duration::from_secs(1) { FRAME_POLL_YOUNG } else { FRAME_POLL };
+                look.take(self.loader.fetcher.signal.as_ref());
                 if matches!(response, FrameFetch::Remote(_)) {
                     let Some(PendingFrameDocument::Fetching { response: FrameFetch::Remote(request), .. }) = frame.pending.take() else { unreachable!() };
                     self.install_remote_frame(page, i, *request, false, out);
@@ -2785,11 +2790,14 @@ impl Engine {
                                 page.script.console.extend(navigation.take_console());
                                 // As when the browser stops at the redirect.
                                 *response = FrameFetch::document(loaded_frame_document(Err(format!("{REMOTE_FRAME_REDIRECT}{url}"))));
+                                look.again();
                             }
                             return false;
                         }
                     };
                     page.script.console.extend(navigation.take_console());
+                    // (What comes next may be here already.)
+                    look.again();
                     *response = match result {
                         Ok(controlled) => {
                             let rabbithole_script::ServiceWorkerNavigation { response, client } = controlled;
@@ -2803,7 +2811,7 @@ impl Engine {
                             } else {
                                 let loader = loader.clone();
                                 let viewport = *viewport;
-                                let response = fetch_frame_document(move || {
+                                let response = fetch_frame_document(self.loader.fetcher.signal.as_ref(), move || {
                                     let attachment = response.header("content-disposition").is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with("attachment"));
                                     if attachment || !crate::is_displayable(&response.content_type) {
                                         return Err("Service worker response cannot be displayed in a frame".into());
@@ -3130,8 +3138,8 @@ impl Engine {
         frame.stale = false;
         // Parse the committed inline resource again. The owner could have
         // since changed its base or started a different attribute navigation.
-        frame.start_load(self, move |_| {
-            FrameFetch::document(fetch_frame_document(move || {
+        frame.start_load(self, move |engine| {
+            FrameFetch::document(fetch_frame_document(engine.loader.fetcher.signal.as_ref(), move || {
                 Ok(Loaded::Page(loader.load_srcdoc(&srcdoc.html, url, srcdoc.fallback_base.clone(), viewport)))
             }))
         });
@@ -3462,7 +3470,7 @@ impl Engine {
             }
         }
         let site = self.frame_isolation.as_ref().map(|state| state.site.clone());
-        FrameFetch::document(fetch_frame_document(move || loader.load_request_in_site(&request, viewport, site.as_deref()).map_err(|error| error.to_string())))
+        FrameFetch::document(fetch_frame_document(self.loader.fetcher.signal.as_ref(), move || loader.load_request_in_site(&request, viewport, site.as_deref()).map_err(|error| error.to_string())))
     }
 
     /// Wheel scrolling over a frame (document point of the owner):

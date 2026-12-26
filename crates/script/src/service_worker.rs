@@ -94,6 +94,8 @@ struct Store {
     next: u64,
     /// Polling deadlines follow actual worker polls, not arbitrary Window ticks.
     last_poll: f64,
+    /// What the workers' own requests were last seen to have brought.
+    look: rabbithole_net::wake::Look,
     clients: BTreeMap<u64, Client>,
     registrations: BTreeMap<u64, Registration>,
     workers: BTreeMap<u64, Worker>,
@@ -120,7 +122,7 @@ struct FetchTask {
     navigation: bool,
     worker: u64,
     request: Request,
-    sender: Option<std::sync::mpsc::Sender<Result<crate::fetch::FetchReply, String>>>,
+    sender: Option<rabbithole_net::wake::WakeSender<Result<crate::fetch::FetchReply, String>>>,
     cancelled: Rc<FetchCancellation>,
     dispatched: bool,
     abort_notified: bool,
@@ -625,7 +627,7 @@ pub(crate) fn intercept_fetch(request: &Request) -> Option<(std::sync::mpsc::Rec
         s.clients.get(&client)?.controller?
     };
     if !matches!(s.workers.get(&worker)?.state, "activating" | "activated") { return None; }
-    let id = s.id(); let (tx, rx) = std::sync::mpsc::channel();
+    let id = s.id(); let (tx, rx) = rabbithole_net::wake::wake_channel(with_env(|env| env.network_signal()).as_ref());
     let token = Rc::new(FetchCancellation::default());
     // Fetch adds a default Accept header before a service worker sees the request.
     if !request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept")) { request.headers.push(("accept".into(), "*/*".into())); }
@@ -638,7 +640,9 @@ pub(crate) fn intercept_blocking(request: &Request) -> Option<Result<crate::fetc
     let (rx, token) = intercept_fetch(request)?;
     let registry = ServiceWorkerRegistry(context().registry.upgrade()?);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let signal = with_env(|env| env.network_signal());
     loop {
+        let seen = signal.as_ref().map(|s| s.arrivals());
         match rx.try_recv() {
             Ok(result) => return Some(result),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => return Some(Err("Service worker response disconnected".into())),
@@ -648,8 +652,8 @@ pub(crate) fn intercept_blocking(request: &Request) -> Option<Result<crate::fetc
             token.cancel(Some("Service worker did not respond".into()));
             return Some(Err("Service worker did not respond".into()));
         }
-        with_env(|env| { let now = env.now_ms(); pump_runtimes(&registry, env, now); });
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        let now = with_env(|env| { let now = env.now_ms(); pump_runtimes(&registry, env, now); env.now_ms() });
+        registry.rest(signal.as_ref().zip(seen), now, deadline, std::time::Duration::from_millis(1));
     }
 }
 fn fetch_identity(realm: &mut Realm, args: &[Value]) -> JsResult<(Rc<RefCell<Store>>, u64)> {
@@ -832,7 +836,7 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
             // The request stays its document's, whichever one is running.
             let own = task.fetcher.take().or_else(|| if task.navigation { env.detached_fetcher() } else { None });
             if let Some(fetcher) = own {
-                let (tx, rx) = std::sync::mpsc::channel();
+                let (tx, rx) = rabbithole_net::wake::wake_channel(fetcher.signal.as_ref());
                 let request = task.request.clone();
                 std::thread::spawn(move || { let _ = tx.send(fetcher.request(&request).map_err(|e| e.to_string())); });
                 task.network = Some(rx);
@@ -1195,7 +1199,11 @@ fn advance(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, id: u64, run
 
 fn pump_runtimes(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, now: f64) -> bool {
     let mut ran = false;
-    registry.0.borrow_mut().prune_fetches();
+    {
+        let mut s = registry.0.borrow_mut();
+        s.prune_fetches();
+        s.look.take(env.network_signal().as_ref());
+    }
         let ids: Vec<u64> = registry.0.borrow().runtimes.keys().copied().collect();
         for id in ids {
             let runtime = registry.0.borrow_mut().runtimes.remove(&id);
@@ -1229,18 +1237,42 @@ impl ServiceWorkerRegistry {
             s.clients.insert(id, Client { execution_ready: false, url: request.url.clone(), kind: "window", frame, controller: None, events: Vec::new() });
             ServiceWorkerClient(Rc::new(ReservedClient { registry: Rc::downgrade(&self.0), id }))
         };
-        Ok(Some(ServiceWorkerNavigationHandle { registry: self.clone(), client: Some(client), target: request.url.clone(), request, deadline, pending: None, redirects: 0, complete: false }))
+        Ok(Some(ServiceWorkerNavigationHandle { registry: self.clone(), client: Some(client), target: request.url.clone(), request, deadline, pending: None, redirects: 0, complete: false, look: Default::default() }))
     }
 
     /// Synchronous embedding convenience using the same incremental runner.
     pub fn navigate(&self, env: &mut dyn HostEnv, url: Url, timeout: std::time::Duration) -> Result<Option<ServiceWorkerNavigation>, String> {
         let Some(mut navigation) = self.begin_navigation(Request::get(url).from_client(rabbithole_net::Initiator::Browser), timeout)? else { return Ok(None) };
+        let signal = env.network_signal();
         loop {
+            let seen = signal.as_ref().map(|s| s.arrivals());
             match navigation.poll(env) {
                 std::task::Poll::Ready(result) => return result.map(Some),
-                std::task::Poll::Pending => std::thread::sleep(std::time::Duration::from_millis(2)),
+                // (A redirect was taken: the next request is not made yet.)
+                std::task::Poll::Pending if navigation.pending.is_none() => {}
+                std::task::Poll::Pending => self.rest(signal.as_ref().zip(seen), env.now_ms(), navigation.deadline, std::time::Duration::from_millis(2)),
             }
         }
+    }
+
+    /// Between two looks of a caller that blocks: sleep until a result
+    /// arrives, a worker has something to do or `deadline`. `step` without
+    /// a signal.
+    fn rest(&self, signal: Option<(&rabbithole_net::wake::NetworkSignal, u64)>, now: f64, deadline: std::time::Instant, step: std::time::Duration) {
+        let Some((signal, seen)) = signal else { return std::thread::sleep(step) };
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let limit = match self.0.borrow().due() {
+            // (Never at once: a worker in a phase of its life is due all the time.)
+            Some(due) => std::time::Duration::from_secs_f64((due - now).max(0.0) / 1000.0).clamp(step, left.max(step)),
+            None => left,
+        };
+        signal.wait(seen, Some(limit));
+    }
+
+    /// Whether a worker waits for an answer or an event that is still handled.
+    pub(crate) fn waits_for_network(&self) -> bool {
+        let s = self.0.borrow();
+        !s.fetches.is_empty() || s.runtimes.values().any(|r| r.host.waits_for_network())
     }
 
 }
@@ -1256,6 +1288,7 @@ pub struct ServiceWorkerNavigationHandle {
     pending: Option<NavigationPending>,
     redirects: u8,
     complete: bool,
+    look: rabbithole_net::wake::Look,
 }
 enum NavigationPending {
     Worker(std::sync::mpsc::Receiver<Result<crate::fetch::FetchReply, String>>, Rc<FetchCancellation>),
@@ -1280,8 +1313,20 @@ impl ServiceWorkerNavigationHandle {
     pub fn redirected(&self) -> Option<(&Url, rabbithole_net::ReferrerPolicy)> {
         (self.redirects > 0 && self.pending.is_none() && !self.complete).then_some((&self.target, self.request.referrer_policy))
     }
+    /// When `poll` should be called next, on the clock `now` (ms) is read from.
+    pub fn next_due(&self, now: f64) -> f64 {
+        let s = self.registry.0.borrow();
+        let limit = now + self.deadline.saturating_duration_since(std::time::Instant::now()).as_secs_f64() * 1000.0;
+        if self.pending.is_none() || self.complete { return 0.0; }
+        // Its answer may be there; answers that come in bursts wait 10 ms.
+        let answer = self.look.stale().then_some(s.last_poll + 10.0);
+        // (A worker in a phase of its life is due all the time.)
+        let worker = s.due().map(|due| due.max(s.last_poll + 10.0));
+        answer.into_iter().chain(worker).fold(limit, f64::min)
+    }
     /// Poll on the thread that owns the Engine and service-worker realms.
     pub fn poll(&mut self, env: &mut dyn HostEnv) -> std::task::Poll<Result<ServiceWorkerNavigation, String>> {
+        self.look.take(env.network_signal().as_ref());
         if self.complete { return std::task::Poll::Ready(Err("Navigation already completed".into())); }
         if std::time::Instant::now() >= self.deadline {
             let result = self.finish(Err("Service worker navigation timed out".into()));
@@ -1319,7 +1364,7 @@ impl ServiceWorkerNavigationHandle {
                     preload.headers.push(("Service-Worker-Navigation-Preload".into(), value.into()));
                     start_preload(env, preload)
                 });
-                let (tx, rx) = std::sync::mpsc::channel(); let token = Rc::new(FetchCancellation::default());
+                let (tx, rx) = rabbithole_net::wake::wake_channel(env.network_signal().as_ref()); let token = Rc::new(FetchCancellation::default());
                 let mut s = self.registry.0.borrow_mut(); let id = s.id();
                 // The worker sees the navigation URL with its fragment, as the request URL keeps it.
                 let mut request = request; request.url = self.target.clone();
@@ -1376,7 +1421,7 @@ impl ServiceWorkerNavigationHandle {
 /// chunked encoding) keeps what was received.
 fn start_preload(env: &mut dyn HostEnv, request: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>> {
     let Some(fetcher) = env.media_fetcher() else { return env.fetch_background(request) };
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = rabbithole_net::wake::wake_channel(fetcher.signal.as_ref());
     std::thread::spawn(move || {
         let result = fetcher.request_stream(&request).map_err(|e| e.to_string()).map(|mut s| {
             let mut body = Vec::new();
@@ -1408,9 +1453,16 @@ impl ScriptHost {
         let s = registry.0.borrow();
         let c = context_of(self);
         if !s.jobs.is_empty() || c.client.is_some_and(|id| s.clients.get(&id).is_some_and(|c| !c.events.is_empty())) { return Some(0.0); }
+        s.due()
+    }
+}
+impl Store {
+    /// When a worker or one of its fetch events has something to do.
+    fn due(&self) -> Option<f64> {
+        let s = self;
         if s.fetches.values().any(|f| (f.cancelled.get() && !f.abort_notified) || (!f.dispatched && matches!(s.workers[&f.worker].state, "activated" | "redundant")) || f.result.is_some() || f.fallback) { return Some(0.0); }
         if s.runtimes.keys().any(|id| !s.workers[id].inbox.is_empty()) { return Some(0.0); }
-        let mut due: Option<f64> = if s.fetches.values().any(|f| f.network.is_some()) { Some(s.last_poll + 10.0) } else { None };
+        let mut due: Option<f64> = if s.look.stale() && s.fetches.values().any(|f| f.network.is_some() || (f.dispatched && f.preload.is_some())) { Some(s.last_poll + 10.0) } else { None };
         for (&id, r) in &s.runtimes {
             let immediate = match r.phase {
                 Phase::Install | Phase::Activate => true,

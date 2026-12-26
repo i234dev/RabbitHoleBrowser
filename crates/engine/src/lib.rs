@@ -909,6 +909,7 @@ impl TimingQueue {
 /// Make `fetcher` report its requests to the document owning `queue`.
 pub(crate) fn report_timings_to(fetcher: &mut Fetcher, queue: &ResourceTimings) {
     let queue = queue.clone();
+    let signal = fetcher.signal.clone();
     // One append per subresource fetch; fetch()/XHR (reported by
     // script) and navigations are skipped.
     fetcher.timing = Some(rabbithole_net::TimingObserver(Arc::new(move |event: rabbithole_net::TimingEvent| {
@@ -929,6 +930,10 @@ pub(crate) fn report_timings_to(fetcher: &mut Fetcher, queue: &ResourceTimings) 
             queue.remove(0);
         }
         queue.push(event);
+        drop(queue);
+        if let Some(signal) = &signal {
+            signal.notify();
+        }
     })));
 }
 
@@ -2609,6 +2614,13 @@ impl Loader {
         let origin = self.document_origin(page_url);
         for (idx, index) in external {
             scripts[idx].finish_fetch(&results[index], &origin);
+        }
+    }
+
+    /// Something the page's event loop waits for is there.
+    pub(crate) fn notify_arrival(&self) {
+        if let Some(signal) = &self.fetcher.signal {
+            signal.notify();
         }
     }
 

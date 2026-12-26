@@ -94,6 +94,7 @@ impl Session {
         let cookies = profile.load_cookies();
         let mut engine = if system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
         engine.loader.fetcher.cookies = Some(cookies.clone());
+        engine.loader.fetcher.signal = Some(rabbithole_engine::net::wake::NetworkSignal::for_waiting());
         // Text and capture commands read the whole page.
         engine.render_skipped_contents = true;
         let block_trackers = Settings::load(&profile.settings_path()).block_trackers;
@@ -192,8 +193,15 @@ pub fn capture(session: &mut Session, url: &str, opts: &CaptureOptions) -> Resul
         session.engine.load_images_for_capture(&mut page, None);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while page.images_in_flight() > 0 && std::time::Instant::now() < deadline {
+            // (Pictures that arrive together are taken in together.)
             std::thread::sleep(std::time::Duration::from_millis(25));
+            let seen = session.engine.loader.fetcher.signal.as_ref().map(|s| s.arrivals());
             let _ = session.engine.tick(&mut page);
+            if let (Some(signal), Some(seen)) = (&session.engine.loader.fetcher.signal, seen) {
+                if page.images_in_flight() > 0 {
+                    signal.wait(seen, Some(deadline.saturating_duration_since(std::time::Instant::now())));
+                }
+            }
         }
     }
     let css_height = if opts.full_page { (page.content_height().ceil() as u32).clamp(1, MAX_FULL_HEIGHT) } else { viewport_h };
