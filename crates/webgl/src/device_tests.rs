@@ -1425,6 +1425,47 @@ fn a_minimum_lod_above_the_maximum_still_samples() {
 }
 
 #[test]
+fn mipmaps_check_the_base_format_before_defining_levels() {
+    for webgl2 in [false, true] {
+        let fake = Fake::default();
+        let mut soft = if webgl2 { Context::new_webgl2(4, 4) } else { Context::new(4, 4) }.unwrap();
+        let mut remote = Context::new_remote(4, 4, webgl2, Box::new(fake.clone())).unwrap();
+        for c in [&mut soft, &mut remote] {
+            let check = |c: &mut Context, internal, format, ty, allowed| {
+                let t = c.create_texture();
+                c.bind_texture(TEXTURE_2D, t).unwrap();
+                c.tex_image_2d(TEXTURE_2D, 0, internal, 4, 4, 0, format, ty, None).unwrap();
+                let before = fake.seen().mipmaps;
+                let expected = if allowed { Ok(()) } else { Err(Error::InvalidOperation) };
+                assert_eq!(c.generate_mipmap(TEXTURE_2D), expected, "{internal:#x}");
+                assert_eq!(c.textures[&t].level(0, 1).is_some(), allowed);
+                assert_eq!(fake.seen().mipmaps, before + usize::from(c.remote && allowed));
+                assert!(!c.is_lost());
+            };
+            check(c, RGBA, RGBA, UNSIGNED_BYTE, true);
+            check(c, LUMINANCE_ALPHA, LUMINANCE_ALPHA, UNSIGNED_BYTE, true);
+            if webgl2 {
+                check(c, SRGB8, RGB, UNSIGNED_BYTE, false);
+                check(c, SRGB8_ALPHA8, RGBA, UNSIGNED_BYTE, true);
+                check(c, R8_SNORM, RED, BYTE, false);
+                check(c, RGBA16F, RGBA, HALF_FLOAT, false);
+                c.enable_extension("EXT_color_buffer_float");
+                check(c, RGB9_E5, RGB, FLOAT, false);
+                check(c, RGB16F, RGB, HALF_FLOAT, false);
+                check(c, RGBA16F, RGBA, HALF_FLOAT, true);
+                check(c, RGBA32F, RGBA, FLOAT, false);
+                c.enable_extension("OES_texture_float_linear");
+                check(c, RGBA32F, RGBA, FLOAT, true);
+            } else {
+                c.enable_extension("OES_texture_half_float");
+                c.enable_extension("OES_texture_half_float_linear");
+                check(c, RGB, RGB, HALF_FLOAT_OES, false);
+            }
+        }
+    }
+}
+
+#[test]
 fn mipmaps_of_an_empty_side_make_nothing() {
     let mut c = Context::new_webgl2(4, 4).unwrap();
     for (target, w, h, d) in [(TEXTURE_2D, 4, 0, 1), (TEXTURE_3D, 4, 4, 0), (TEXTURE_2D_ARRAY, 0, 4, 2)] {

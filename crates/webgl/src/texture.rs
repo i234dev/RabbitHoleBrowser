@@ -1114,8 +1114,11 @@ impl Context {
         let webgl1 = !self.webgl2();
         let t = &self.textures[&id];
         let base = t.base_level;
-        let b = t.level(0, base).cloned().ok_or(Error::InvalidOperation)?;
-        if b.fmt.kind != Kind::Float || !b.fmt.filterable {
+        let b = t.level(0, base).ok_or(Error::InvalidOperation)?;
+        // GLES also requires a color-renderable base for sized storage.
+        // Legacy byte luminance and alpha still use unsized ES 2 images.
+        let legacy = !b.fmt.float && matches!(b.fmt.layout, Layout::Luminance | Layout::LuminanceAlpha | Layout::Alpha);
+        if b.fmt.kind != Kind::Float || !b.fmt.filterable || !(legacy || self.texture_color_renderable(&b.fmt)) {
             return Err(Error::InvalidOperation);
         }
         if webgl1 && (!b.w.is_power_of_two() || !b.h.is_power_of_two()) {
@@ -1124,6 +1127,7 @@ impl Context {
         if target == gl::TEXTURE_CUBE_MAP && !(0..6).all(|f| t.level(f, base).is_some_and(|l| l.w == b.w && l.h == b.h && l.fmt == b.fmt)) {
             return Err(Error::InvalidOperation);
         }
+        let b = b.clone();
         let faces = t.faces.len();
         let last = t.effective_max_level();
         let three = target == gl::TEXTURE_3D;

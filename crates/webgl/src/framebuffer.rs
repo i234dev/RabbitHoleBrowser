@@ -233,15 +233,16 @@ impl Context {
             Attach::None => None,
         }
     }
+    pub(super) fn texture_color_renderable(&self, f: &format::Format) -> bool {
+        f.kind == Kind::Float && !f.float && !f.signed && matches!(f.layout, Layout::Rgba | Layout::Rgb | Layout::Rg | Layout::Red) && f.renderable
+            || (!self.webgl2() && f.kind == Kind::Float && !f.float && matches!(f.layout, Layout::Rgba | Layout::Rgb))
+            || (self.webgl2() && matches!(f.kind, Kind::Int | Kind::Uint) && f.renderable)
+            || (self.webgl2() && self.has_ext("EXT_color_buffer_float") && float_renderable(f.internal))
+    }
     fn color_renderable(&self, a: Attach) -> bool {
         match a {
             Attach::Renderbuffer(id) => self.renderbuffers.get(&id).is_some_and(|r| r.has_color() || r.width == 0),
-            Attach::Texture { .. } => self.attach_format(a).is_some_and(|f| {
-                f.kind == Kind::Float && !f.float && !f.signed && matches!(f.layout, Layout::Rgba | Layout::Rgb | Layout::Rg | Layout::Red) && f.renderable
-                    || (!self.webgl2() && f.kind == Kind::Float && !f.float && matches!(f.layout, Layout::Rgba | Layout::Rgb))
-                    || (self.webgl2() && matches!(f.kind, Kind::Int | Kind::Uint) && f.renderable)
-                    || (self.webgl2() && self.has_ext("EXT_color_buffer_float") && float_renderable(f.internal))
-            }),
+            Attach::Texture { .. } => self.attach_format(a).is_some_and(|f| self.texture_color_renderable(&f)),
             Attach::None => false,
         }
     }
