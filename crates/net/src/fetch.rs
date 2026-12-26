@@ -2463,13 +2463,16 @@ impl Fetcher {
 
     /// The secure address for `url` when its host asked for no other (RFC 6797).
     fn strict_transport(&self, req: &Request, url: &Url) -> Option<Url> {
+        if let Some(secure) = crate::hsts::upgrade_by_domain(url) {
+            return Some(secure);
+        }
         let secure = self.hsts.upgrade(url)?;
         (self.is_page(req) || self.same_party(req.client(), url)).then_some(secure)
     }
 
     /// The same for a WebSocket, or a connection made ahead of requests.
     pub(crate) fn strict_socket(&self, url: &Url, client: &Initiator) -> Option<Url> {
-        self.hsts.upgrade(url).filter(|_| self.same_party(client, url))
+        crate::hsts::upgrade_by_domain(url).or_else(|| self.hsts.upgrade(url).filter(|_| self.same_party(client, url)))
     }
 
     /// The site (with its scheme) whose passwords a request may use and ask

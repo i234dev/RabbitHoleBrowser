@@ -19,6 +19,31 @@ const MAX_PER_SITE: usize = 100;
 /// A larger file is not one of ours.
 const MAX_FILE: u64 = 8 << 20;
 
+/// Top-level domains whose registries want HTTPS for every name below them:
+/// the entries without a dot of Chromium's `transport_security_state_static.json`
+/// at commit 1fad90b6937e (14 December 2026; see THIRD_PARTY_NOTICES). Sorted.
+/// The other entries of that file, single sites, are not here.
+const SECURE_DOMAINS: &[&str] = &[
+    "amazon", "android", "app", "audible", "azure", "bank", "bing", "boo", "channel", "chrome", "dad", "day", "dev",
+    "eat", "esq", "fire", "fly", "foo", "fujitsu", "gle", "gmail", "google", "hangout", "here", "hotmail", "imdb",
+    "ing", "insurance", "kindle", "meet", "meme", "microsoft", "mov", "new", "nexus", "office", "page", "phd", "play",
+    "prime", "prof", "rsvp", "search", "silk", "skype", "web", "windows", "xbox", "xn--cckwcxetd", "xn--jlq480n2rg",
+    "youtube", "zappos", "zip",
+];
+
+/// Whether the domain of `url` is one of [`SECURE_DOMAINS`]. The same for
+/// everybody, it says nothing about the user: it holds for any request. A name
+/// without a dot is a machine of the local network, not such a domain.
+fn in_secure_domain(host: &str) -> bool {
+    host.rsplit_once('.').is_some_and(|(_, last)| SECURE_DOMAINS.binary_search(&last).is_ok())
+}
+
+/// The secure address for `url` if its top-level domain has no other.
+pub(crate) fn upgrade_by_domain(url: &Url) -> Option<Url> {
+    matches!(url.scheme.as_str(), "http" | "ws").then(|| host_name(&url.host)).flatten().filter(|host| in_secure_domain(host))?;
+    Some(secure(url))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Policy {
     /// Unix seconds.
@@ -51,6 +76,15 @@ fn host_name(host: &str) -> Option<String> {
         && host.parse::<std::net::IpAddr>().is_err()
         && host != "localhost" && !host.ends_with(".localhost");
     usable.then_some(host)
+}
+
+/// `url` (`http:` or `ws:`) with its secure scheme.
+fn secure(url: &Url) -> Url {
+    let mut url = url.clone();
+    url.scheme = if url.scheme == "ws" { "wss".into() } else { "https".into() };
+    // Port 80 (never written in a parsed URL) becomes 443, others stay.
+    url.port = url.port.filter(|p| *p != 80 && *p != 443);
+    url
 }
 
 /// A `Strict-Transport-Security` value: (max-age, includeSubDomains). None
@@ -198,20 +232,12 @@ impl HstsStore {
     /// The secure address to use instead of `url` (`http:` or `ws:`), when its
     /// host is a known one.
     pub fn upgrade(&self, url: &Url) -> Option<Url> {
-        let secure = match url.scheme.as_str() {
-            "http" => "https",
-            "ws" => "wss",
-            _ => return None,
-        };
-        let host = host_name(&url.host)?;
-        if !self.state().known(&host, now()) {
+        if !matches!(url.scheme.as_str(), "http" | "ws") {
             return None;
         }
-        let mut url = url.clone();
-        url.scheme = secure.into();
-        // Port 80 (never written in a parsed URL) becomes 443, others stay.
-        url.port = url.port.filter(|p| *p != 80 && *p != 443);
-        Some(url)
+        let host = host_name(&url.host)?;
+        let known = in_secure_domain(&host) || self.state().known(&host, now());
+        known.then(|| secure(url))
     }
 
     pub fn len(&self) -> usize {
@@ -360,6 +386,20 @@ mod tests {
         assert_eq!(store.len(), 1, "a bad header changes nothing");
         store.note(&u("https://a.test/"), "max-age=0");
         assert_eq!(upgraded(&store, "http://a.test/"), None);
+    }
+
+    #[test]
+    fn domains_that_are_secure_as_a_whole_need_no_visit() {
+        assert!(SECURE_DOMAINS.windows(2).all(|pair| pair[0] < pair[1]), "sorted, for the search");
+        let store = HstsStore::new();
+        assert_eq!(upgraded(&store, "http://x.example.dev:8080/").as_deref(), Some("https://x.example.dev:8080/"));
+        assert_eq!(upgraded(&store, "ws://example.APP./s").as_deref(), Some("wss://example.app./s"));
+        for other in ["http://office/", "http://example.dev.test/", "http://exampledev/", "http://127.0.0.1/", "https://example.dev/"] {
+            assert_eq!(upgraded(&store, other), None, "{other}");
+            assert_eq!(upgrade_by_domain(&u(other)), None, "{other}");
+        }
+        store.note(&u("https://example.dev/"), "max-age=0");
+        assert!(upgraded(&store, "http://example.dev/").is_some() && upgrade_by_domain(&u("http://example.dev/")).is_some());
     }
 
     #[test]
