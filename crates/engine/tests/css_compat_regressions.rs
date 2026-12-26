@@ -3921,3 +3921,12 @@ fn setting_a_style_property_to_its_value_records_no_mutation() {
     let js = "const o = new MutationObserver(() => {}); o.observe(t, {attributes: true}); t.style.height = '100px'; t.style.setProperty('height', '100px'); const same = o.takeRecords().length; t.style.height = '101px'; [same, o.takeRecords().length].join()";
     assert_eq!(eval(&e, &mut page, js), "0,1");
 }
+
+#[test]
+fn transition_all_allow_discrete_keeps_a_box_while_it_leaves() {
+    // CSS Display 4: `display` to `none` flips at the end of the transition,
+    // also when `all` names it.
+    let (e, mut page) = load("<!doctype html><style>#t { transition: all 100s allow-discrete } #t.gone { display: none; opacity: 0 }</style><div id=t>x</div>");
+    let js = "getComputedStyle(t).display; t.className = 'gone'; getComputedStyle(t).display";
+    assert_eq!(eval(&e, &mut page, js), "block");
+}

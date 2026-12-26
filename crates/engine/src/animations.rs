@@ -4221,7 +4221,10 @@ impl Engine {
             // `display: none` (or no box) cancels transitions and animations.
             let new = match new {
                 // (Unless `display` itself transitions: allow-discrete.)
-                Some(s) if !s.display.is_none() || s.transitions.iter().any(|t| t.property.trim().eq_ignore_ascii_case("display")) => s,
+                Some(s) if !s.display.is_none() || s.transitions.iter().any(|t| {
+                    let property = t.property.trim();
+                    property.eq_ignore_ascii_case("display") || t.allow_discrete && property.eq_ignore_ascii_case("all")
+                }) => s,
                 _ => {
                     if page.anim.has_effects(node) {
                         self.cancel_effects(page, node, true);
