@@ -415,6 +415,34 @@ pub(crate) static PARTIAL_PAINTS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static TEST_LOOP_TURNS: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
+/// The sleeps a tab's loop asked for, as (from, to) in ms since 1970, of the tabs a test lists here (tests: how
+/// long the browser waited by its own choice, whatever the machine added).
+#[cfg(test)]
+pub(crate) static TEST_SLEEPS: std::sync::Mutex<Vec<(u64, Vec<(f64, f64)>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes one sleep for [`TEST_SLEEPS`] when it ends.
+#[cfg(test)]
+struct Asleep { tab: u64, asked: Option<Duration>, from: f64, at: Instant }
+
+#[cfg(test)]
+impl Asleep {
+    fn new(tab: u64, asked: Option<Duration>) -> Asleep {
+        let from = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
+        Asleep { tab, asked, from, at: Instant::now() }
+    }
+}
+
+#[cfg(test)]
+impl Drop for Asleep {
+    fn drop(&mut self) {
+        let slept = self.at.elapsed();
+        // (Woken late, the rest was not asked for.)
+        let ms = self.asked.map_or(slept, |d| d.min(slept)).as_secs_f64() * 1000.0;
+        let mut all = TEST_SLEEPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = all.iter_mut().find(|e| e.0 == self.tab) { e.1.push((self.from, self.from + ms)); }
+    }
+}
+
 /// Whether a tab that is hidden releases its raster memory: on the isolated
 /// Android browser (it keeps a snapshot of the last frame and copies every
 /// tile it takes). Elsewhere the browser may still show the renderer's shared
@@ -915,6 +943,8 @@ impl Worker {
                     Err(TryRecvError::Disconnected) => return,
                 }
             } else {
+                #[cfg(test)]
+                let _asleep = Asleep::new(self.tab_id, wake);
                 match wake {
                 Some(d) => match rx.recv_timeout(d) {
                     // (What arrived is due now, or a little later when more came just before it.)

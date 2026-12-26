@@ -390,30 +390,48 @@ fn eval(h: &ContentHandle, rx: &Received, tab: u64, js: &str) -> String {
 }
 
 /// While nothing visible changes the animation steps are throttled, but events, `finished`,
-/// `getAnimations()` and `currentTime` stay correct and on time.
+/// `getAnimations()` and `currentTime` stay correct and on time. Late is what the browser slept, by its own
+/// choice, past the time: what a busy machine or a busy script adds is not its doing.
 #[test]
 fn throttled_animations_keep_events_promises_and_times() {
-    let tab = 843;
+    throttled_animation(843, 0);
+    // A script that is busy when the animation is due to start delays it, and nothing else.
+    throttled_animation(848, 300);
+}
+
+fn throttled_animation(tab: u64, busy: u32) {
+    super::super::worker::TEST_SLEEPS.lock().unwrap().push((tab, Vec::new()));
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);
-    let html = "<!doctype html><html><head><style>@keyframes slide{from{transform:translateX(0)}to{transform:translateX(200px)}}\
+    let html = &"<!doctype html><html><head><style>@keyframes slide{from{transform:translateX(0)}to{transform:translateX(200px)}}\
         .go{animation:slide 600ms linear 2}</style></head><body style='margin:0'>\
         <div id=m style='visibility:hidden;position:absolute;top:100px;left:0;width:60px;height:40px;background:#c33'></div>\
         <div style='height:3000px'></div><script>var log=[],m=document.getElementById('m'),t0=0;\
         function stamp(t,x){log.push(t+':'+Math.round(performance.now()-t0)+(x===undefined?'':':'+x))}\
         ['animationstart','animationiteration','animationend'].forEach(function(n){m.addEventListener(n,function(e){stamp(n,e.elapsedTime)})});\
-        setTimeout(function(){t0=performance.now();m.classList.add('go');var a=m.getAnimations();stamp('count',a.length);\
+        setTimeout(function(){t0=performance.now();log.push('epoch:'+Date.now());m.classList.add('go');var a=m.getAnimations();stamp('count',a.length);\
           a[0].finished.then(function(){stamp('finished')});\
           setTimeout(function(){var b=m.getAnimations();stamp('mid',b.length+'/'+Math.round(b[0].currentTime));\
-            stamp('startTime',Math.round(b[0].startTime-t0))},400);\
-          setTimeout(function(){stamp('after',m.getAnimations().length)},1700)},1500);</script></body></html>";
+            stamp('startTime',Math.round(b[0].startTime-t0))},BUSY+400);\
+          setTimeout(function(){stamp('after',m.getAnimations().length)},BUSY+1700);\
+          while(performance.now()<t0+BUSY);},1500);</script></body></html>".replace("BUSY", &busy.to_string());
     load(&h, html);
     wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
     frames_for(&rx, tab, Duration::from_millis(1500));
     let before = paints(tab);
     frames_for(&rx, tab, Duration::from_millis(2400));
     let during = paints(tab) - before;
-    let log = eval(&h, &rx, tab, "log.join(',')");
+    let read = Instant::now();
+    let log = loop {
+        let log = eval(&h, &rx, tab, "log.join(',')");
+        if log.contains("after:") || read.elapsed() > Duration::from_secs(30) { break log; }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let sleeps = {
+        let mut all = super::super::worker::TEST_SLEEPS.lock().unwrap();
+        let at = all.iter().position(|e| e.0 == tab).unwrap();
+        all.swap_remove(at).1
+    };
     eprintln!("throttled animation log: {log} ({during} paints in 2.4 s)");
     let field = |name: &str| -> Vec<(i64, String)> {
         log.trim_matches(|c| c == '\'' || c == '"').split(',').filter_map(|e| {
@@ -421,32 +439,40 @@ fn throttled_animations_keep_events_promises_and_times() {
             (p.next()? == name).then(|| (p.next().and_then(|v| v.parse().ok()).unwrap_or(-1), p.next().unwrap_or("").to_string()))
         }).collect()
     };
+    // Of the time between two moments of the log, what the content thread slept because it asked to.
+    let epoch = field("epoch").first().map_or(0, |e| e.0) as f64;
+    let slept = |from: i64, to: i64| -> i64 {
+        let (from, to) = (epoch + from as f64, epoch + to as f64);
+        sleeps.iter().map(|s| (s.1.min(to) - s.0.max(from)).max(0.0)).sum::<f64>() as i64
+    };
+    assert!(epoch > 0.0 && slept(0, 2000) > 0, "the sleeps were noted: {log}");
     assert_eq!(field("count").first().map(|c| c.1.clone()), Some("1".into()), "getAnimations() right after starting: {log}");
     let (start, iter, end) = (field("animationstart"), field("animationiteration"), field("animationend"));
     assert_eq!((start.len(), iter.len(), end.len()), (1, 1, 1), "events: {log}");
     let secs = |v: &str| v.parse::<f64>().unwrap_or(-1.0);
     assert!(secs(&start[0].1).abs() < 1e-3 && (secs(&iter[0].1) - 0.6).abs() < 1e-3 && (secs(&end[0].1) - 1.2).abs() < 1e-3, "elapsedTime of the events: {log}");
-    assert!((0..=250).contains(&start[0].0), "animationstart at {} ms: {log}", start[0].0);
+    let waited = slept(0, start[0].0);
+    assert!(start[0].0 >= 0 && waited <= 250, "animationstart at {} ms, {waited} of them asleep: {log}", start[0].0);
     // Adding the class requests a pending animation. Its clock starts on
     // the first animation frame, which can run late on a busy machine.
     // Keep the startup deadline separate from the animation deadlines.
     let start_offset = field("startTime").first().and_then(|v| v.1.parse::<i64>().ok()).unwrap_or(-1);
     assert!((0..=start[0].0).contains(&start_offset), "animation startTime: {log}");
-    assert!((500..=800).contains(&(iter[0].0 - start_offset)), "animationiteration at {} ms: {log}", iter[0].0 - start_offset);
-    assert!((1150..=1500).contains(&(end[0].0 - start_offset)), "animationend at {} ms: {log}", end[0].0 - start_offset);
+    // Each comes at its time and, once it is due, after no more than this much sleep.
+    let on_time = |at: i64, due: i64, early: i64, late: i64| at - start_offset >= due - early && slept(start_offset + due, at) <= late;
+    assert!(on_time(iter[0].0, 600, 100, 200), "animationiteration at {} ms: {log}", iter[0].0 - start_offset);
+    assert!(on_time(end[0].0, 1200, 50, 300), "animationend at {} ms: {log}", end[0].0 - start_offset);
     let fin = field("finished");
-    assert!(fin.len() == 1 && (1150..=1500).contains(&(fin[0].0 - start_offset)), "finished: {log}");
+    assert!(fin.len() == 1 && on_time(fin[0].0, 1200, 50, 300), "finished: {log}");
     let mid = field("mid");
     let mid_time: i64 = mid.first().and_then(|m| m.1.split('/').nth(1)).and_then(|v| v.parse().ok()).unwrap_or(-1);
     // The timeline moves at animation steps, so `currentTime` trails the clock by up to one
-    // throttle interval, plus whatever the machine delayed the step by. A script timer that
-    // ran late measures that delay (the tests of a run share its cores). Stuck or much slower
-    // stepping would trail by the whole 400 ms.
+    // throttle interval, plus whatever the machine delayed the step by. Stuck or much slower
+    // stepping would sleep through the whole 400 ms.
     let mid_at = mid.first().map_or(-1, |m| m.0 - start_offset);
-    let ran_late = (mid_at - 400).max(0);
     let lag = mid_at - mid_time;
-    let allowed = 100 + ran_late + 150;
-    assert!(mid.first().is_some_and(|m| m.1.starts_with("1/")) && mid_time > 0 && (-5..=allowed).contains(&lag), "getAnimations()/currentTime {mid_time} at {mid_at} ms trails by {lag} ms (allowed {allowed}): {log}");
+    let waited = slept(start_offset + mid_time, start_offset + mid_at);
+    assert!(mid.first().is_some_and(|m| m.1.starts_with("1/")) && mid_time >= 0 && lag >= -5 && waited <= 250, "getAnimations()/currentTime {mid_time} at {mid_at} ms trails by {lag} ms, {waited} of them asleep: {log}");
     assert_eq!(field("after").first().map(|c| c.1.clone()), Some("0".into()), "getAnimations() after the end: {log}");
     assert!(during <= 40, "{during} paints in 2.4 s: the throttle was not engaged");
 }
