@@ -1199,7 +1199,8 @@ impl Worker {
     fn sleep_time(&self) -> Option<Duration> {
         let wait = self.next_wakeup();
         let rest = if self.network.arrivals() != self.network_seen { NETWORK_BATCH } else { NETWORK_REST };
-        if wait.is_some_and(|d| d <= rest) {
+        // (A script of the load that waits for its modules goes on at once.)
+        if wait.is_some_and(|d| d <= rest) && !self.page.as_ref().is_some_and(Page::waits_for_script) {
             return wait;
         }
         // From here on a result sends a message. One that came before it is
@@ -1534,7 +1535,8 @@ impl Worker {
                 if navigating || self.awaiting_scripts || self.load_phase.is_some() {
                     self.generation += 1;
                     // (What a navigation held back is stopped with it.)
-                    if navigating { self.running_scripts = None; }
+                    // (So are the scripts still to come.)
+                    if navigating || self.page.as_ref().is_some_and(Page::waits_for_script) { self.running_scripts = None; }
                     self.awaiting_scripts = false;
                     self.load_phase = None;
                     self.send(FromContent::Loading(None));
@@ -2001,7 +2003,7 @@ impl Worker {
     }
 
     fn on_load(&mut self, generation: u64, result: LoadResult) {
-        let current = if matches!(result, LoadResult::Scripts(_)) { self.document_generation } else { self.generation };
+        let current = if matches!(result, LoadResult::Scripts(_) | LoadResult::Script(_)) { self.document_generation } else { self.generation };
         if generation != current {
             return; // stale (stopped or superseded)
         }
@@ -2082,6 +2084,13 @@ impl Worker {
                 self.running_scripts = Some(Instant::now());
                 self.continue_scripts();
             }
+            LoadResult::Script(script) => {
+                // (None: the load was stopped.)
+                if self.running_scripts.is_none() { return; }
+                let Some(page) = self.page.as_mut() else { return };
+                self.engine.script_arrived(page, *script);
+                // The loop runs it, if its turn has come.
+            }
         }
     }
 
@@ -2091,9 +2100,9 @@ impl Worker {
     }
 
     /// Load-time scripts are to run now: not those of a page that is about to
-    /// be left, unless it stays after all.
+    /// be left, unless it stays after all, and not while the next is to come.
     fn load_scripts_due(&self) -> bool {
-        self.running_scripts.is_some() && !self.navigating()
+        self.running_scripts.is_some() && !self.navigating() && !self.page.as_ref().is_some_and(Page::waits_for_script)
     }
 
     /// Another document takes the place of this one.

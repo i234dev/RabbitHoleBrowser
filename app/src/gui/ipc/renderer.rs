@@ -835,6 +835,14 @@ impl NetworkBroker for RemoteNetworkBroker {
         }
     }
 
+    fn preconnect(&self, url: &Url, client: &rabbithole_engine::net::Initiator) {
+        // The browser attributes it to a tab; without one there is no page to
+        // be exempt from anything, and nothing is asked.
+        if let Some((tab, epoch)) = self.tab {
+            self.net.out.send(&ToBrowser::Preconnect { tab, epoch, url: url.clone(), initiator: client.clone() });
+        }
+    }
+
     fn websocket_connect(&self, url: &Url, protocols: &[String], client: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
         let id = self.net.next_id();
         let socket = Arc::new(Socket { state: Mutex::new(SocketState::default()), cv: Condvar::new() });

@@ -65,6 +65,127 @@ pub fn decode_text_with_encoding(body: &[u8], hint: Option<&str>) -> (String, &'
     }
 }
 
+/// [`decode_text_with_encoding`] for a document that arrives in pieces: the
+/// pieces' texts together are the text the whole body gives.
+pub struct TextStream {
+    hint: Option<String>,
+    /// Bytes not decoded yet: the start, until the encoding is known, and the
+    /// first bytes of a UTF-8 character.
+    held: Vec<u8>,
+    state: StreamState,
+}
+
+enum StreamState {
+    /// Waiting for a byte order mark or a `<meta charset>`.
+    Start,
+    /// UTF-8. `guessed`: nothing said so, it only looked like it so far.
+    Utf8 { guessed: bool },
+    Other(crate::encoding::Decoder),
+}
+
+/// The text was taken for UTF-8 and is not: decode the whole body instead.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotUtf8;
+
+impl TextStream {
+    /// `hint` is the charset of the HTTP header.
+    pub fn new(hint: Option<&str>) -> TextStream {
+        TextStream { hint: hint.map(str::to_owned), held: Vec::new(), state: StreamState::Start }
+    }
+
+    /// Append the text of `bytes` to `out`, as far as it is certain. After an
+    /// error the stream is of no more use.
+    pub fn push(&mut self, bytes: &[u8], out: &mut String) -> Result<(), NotUtf8> {
+        self.held.extend_from_slice(bytes);
+        self.decode(false, out)
+    }
+
+    /// The end of the body: append the rest and name the encoding.
+    pub fn finish(mut self, out: &mut String) -> Result<&'static str, NotUtf8> {
+        self.decode(true, out)?;
+        Ok(match &self.state {
+            StreamState::Other(decoder) => decoder.encoding().name(),
+            _ => Encoding::UTF_8.name(),
+        })
+    }
+
+    fn decode(&mut self, last: bool, out: &mut String) -> Result<(), NotUtf8> {
+        if matches!(self.state, StreamState::Start) && !self.start(last) {
+            return Ok(());
+        }
+        match &mut self.state {
+            StreamState::Start => {}
+            StreamState::Other(decoder) => {
+                let _ = decoder.decode(&self.held, last, false, out);
+                self.held.clear();
+            }
+            StreamState::Utf8 { guessed } => {
+                let mut from = 0;
+                loop {
+                    let error = match std::str::from_utf8(&self.held[from..]) {
+                        Ok(text) => {
+                            out.push_str(text);
+                            from = self.held.len();
+                            break;
+                        }
+                        Err(error) => error,
+                    };
+                    let good = from + error.valid_up_to();
+                    out.push_str(std::str::from_utf8(&self.held[from..good]).unwrap_or_default());
+                    from = good;
+                    let bad = match error.error_len() {
+                        Some(n) => n,
+                        // The rest of the character may still come.
+                        None if !last => break,
+                        None => self.held.len() - good,
+                    };
+                    if *guessed {
+                        return Err(NotUtf8);
+                    }
+                    out.push('\u{fffd}');
+                    from += bad;
+                }
+                self.held.drain(..from);
+            }
+        }
+        Ok(())
+    }
+
+    /// Settle the encoding, by the rules of [`decode_text_with_encoding`].
+    /// False: more bytes are needed.
+    fn start(&mut self, last: bool) -> bool {
+        if self.held.len() < 3 && !last {
+            return false;
+        }
+        let (enc, guessed) = if let Some((enc, n)) = bom_sniff(&self.held) {
+            self.held.drain(..n);
+            (enc, false)
+        } else {
+            let label = match &self.hint {
+                Some(hint) => Some(hint.trim().trim_matches(|c| c == '"' || c == '\'').to_string()),
+                None => {
+                    // Whole tags only: half a label names another encoding.
+                    let head = &self.held[..self.held.len().min(2048)];
+                    let whole = if last || self.held.len() >= 2048 { head.len() } else { head.iter().rposition(|&b| b == b'>').map_or(0, |at| at + 1) };
+                    let found = sniff_meta_charset(&head[..whole]);
+                    if found.is_none() && !last && self.held.len() < 2048 {
+                        return false;
+                    }
+                    found
+                }
+            };
+            match label.as_deref().and_then(Encoding::for_label) {
+                Some(enc) if self.hint.is_none() && (enc == Encoding::UTF_16BE || enc == Encoding::UTF_16LE) => (Encoding::UTF_8, false),
+                Some(enc) if self.hint.is_none() && enc.name() == "x-user-defined" => (Encoding::WINDOWS_1252, false),
+                Some(enc) => (enc, false),
+                None => (Encoding::UTF_8, true),
+            }
+        };
+        self.state = if enc == Encoding::UTF_8 { StreamState::Utf8 { guessed } } else { StreamState::Other(enc.new_decoder()) };
+        true
+    }
+}
+
 /// Whether `body` decodes without errors in the encoding named `name` (as
 /// chosen by [`decode_text_with_encoding`]; a byte order mark is skipped).
 /// XML treats malformed input as a fatal well-formedness error (XML 1.0
@@ -261,5 +382,58 @@ mod tests {
         assert_eq!(sniff_meta_charset(b"<p>no meta</p>"), None);
         let doc = b"<meta charset=iso-8859-1><p>caf\xe9</p>";
         assert_eq!(decode_text(doc, None), "<meta charset=iso-8859-1><p>café</p>");
+    }
+
+    /// Whatever the pieces, the stream gives what the whole body gives, or
+    /// says that it cannot.
+    #[test]
+    fn a_stream_of_pieces_reads_like_the_whole_body() {
+        let filler = "<p>x</p>".repeat(300);
+        let cases: Vec<(Vec<u8>, Option<&str>, bool)> = vec![
+            (Vec::new(), None, true),
+            (b"x".to_vec(), None, true),
+            ("caf\u{e9} \u{20ac} \u{1f600}".into(), None, true),
+            ("caf\u{e9} \u{20ac} \u{1f600}".into(), Some("utf-8"), true),
+            // Errors and a character cut short, in declared UTF-8.
+            (b"a\xe2\x28b\xff\xf0\x9f\x98 c\xe2\x82".to_vec(), Some("utf-8"), true),
+            (b"\xef\xbb\xbfcaf\xc3\xa9".to_vec(), Some("iso-8859-1"), true),
+            (b"\xff\xfeh\0i\0".to_vec(), None, true),
+            (b"<meta charset=iso-8859-1><p>caf\xe9</p>".to_vec(), None, true),
+            (b"<meta charset='shift_jis'><p>\x82\xa0</p>".to_vec(), None, true),
+            (b"<meta charset=utf-16><p>caf\xc3\xa9</p>".to_vec(), None, true),
+            (b"<meta charset=nonsense><p>caf\xc3\xa9</p>".to_vec(), None, true),
+            (format!("{filler}<meta charset=iso-8859-1>caf\u{e9}").into(), None, true),
+            // Nobody said UTF-8, and it is not.
+            ([filler.as_bytes(), b"caf\xe9"].concat(), None, false),
+        ];
+        for (body, hint, streams) in cases {
+            let whole = decode_text_with_encoding(&body, hint);
+            for size in [1, 2, 3, 7, 1000, body.len().max(1)] {
+                let mut text = String::new();
+                let mut stream = TextStream::new(hint);
+                let pushed = body.chunks(size).try_for_each(|piece| stream.push(piece, &mut text));
+                let end = pushed.and_then(|()| stream.finish(&mut text));
+                let at = format!("{:?} in pieces of {size}", String::from_utf8_lossy(&body[..body.len().min(40)]));
+                assert_eq!(end.is_ok(), streams, "{at}");
+                if let Ok(encoding) = end {
+                    assert_eq!((text, encoding), whole, "{at}");
+                }
+            }
+        }
+    }
+
+    /// What was certain is given at once: a request can follow from it.
+    #[test]
+    fn a_stream_does_not_hold_certain_text_back() {
+        let mut text = String::new();
+        let mut stream = TextStream::new(Some("utf-8"));
+        stream.push(b"<link href=a.css>\xc3", &mut text).unwrap();
+        assert_eq!(text, "<link href=a.css>");
+        let mut stream = TextStream::new(None);
+        text.clear();
+        stream.push(b"<title>a</title><meta char", &mut text).unwrap();
+        assert_eq!(text, "");
+        stream.push(b"set=utf-8><link href=a.css>", &mut text).unwrap();
+        assert!(text.ends_with("<link href=a.css>"));
     }
 }

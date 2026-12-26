@@ -1012,7 +1012,32 @@ impl ScriptHost {
     /// policy. Imports in this realm share the entry's record.
     pub fn run_external_module(&mut self, env: &mut dyn HostEnv, source: &str, url: &str) -> Result<(), String> {
         self.own_realm().begin_task_with(script_budget(source.len()));
-        self.enter(env, |realm| modules::run_module_script(realm, source, url, true))
+        self.enter(env, |realm| modules::run_module_script(realm, None, source, url, true))
+    }
+
+    /// Whether a module that script element `node` needs is still on its way.
+    /// The first call compiles the script and requests what it imports, in the
+    /// background and in parallel; the caller has checked the script's policy.
+    /// Modules that arrive are taken in here and by [`Self::run_timers`].
+    pub fn module_graph_coming(&mut self, env: &mut dyn HostEnv, node: NodeId, source: &str, url: &str, external: bool) -> bool {
+        self.own_realm().begin_task_with(script_budget(source.len()));
+        self.enter(env, |realm| modules::script_graph_coming(realm, node, source, url, external))
+    }
+
+    /// Evaluate the module script of element `node`, external or inline.
+    pub fn run_module_element(&mut self, env: &mut dyn HostEnv, node: NodeId, source: &str, url: &str, external: bool) -> Result<(), String> {
+        self.own_realm().begin_task_with(script_budget(source.len()));
+        self.enter(env, |realm| modules::run_module_script(realm, Some(node), source, url, external))
+    }
+
+    /// Whether modules requested in the background are still to be taken in.
+    pub fn modules_coming(&self) -> bool {
+        self.state.borrow().modules.waiting()
+    }
+
+    /// Whether module scripts that scripts inserted wait for what they import.
+    pub fn inserted_modules_wait(&self) -> bool {
+        self.state.borrow().pending_script_fetches.iter().any(|f| f.entry.is_some())
     }
 
     /// Evaluate a classic script or inline module. Errors are logged and returned.
@@ -1024,7 +1049,7 @@ impl ScriptHost {
     pub fn run_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, is_module: bool) -> Result<(), String> {
         if is_module {
             self.own_realm().begin_task_with(script_budget(source.len()));
-            return self.enter(env, |realm| modules::run_module_script(realm, source, url, false));
+            return self.enter(env, |realm| modules::run_module_script(realm, None, source, url, false));
         }
         self.run_classic_script(env, source, url, false)
     }
@@ -1580,6 +1605,7 @@ impl ScriptHost {
             }
             let mut ran = visibility_changed;
             ran |= node::run_ready_script_fetches(realm);
+            ran |= modules::run_ready_imports(realm);
             ran |= fetch::run_ready_fetches(realm);
             ran |= run_network_waiters(realm);
             ran |= indexed_db::deliver_notices(realm);
@@ -1849,6 +1875,10 @@ impl ScriptHost {
             let soon = st.last_tick + if st.hidden && st.throttled { 250.0 } else { 10.0 };
             due = Some(due.map(|d| d.min(soon)).unwrap_or(soon));
         }
+        if let Some(wait) = st.modules.due_in(&st.looks.modules) {
+            let soon = st.last_tick + if st.hidden && st.throttled { 250.0 } else { wait };
+            due = Some(due.map(|d| d.min(soon)).unwrap_or(soon));
+        }
         drop(st);
         if let Some(limit) = self.xhr_timeout_due() {
             due = Some(due.map(|d| d.min(limit)).unwrap_or(limit));
@@ -1889,7 +1919,7 @@ impl ScriptHost {
     pub fn waits_for_network(&self) -> bool {
         let own = {
             let st = self.state.borrow();
-            !st.pending_script_fetches.is_empty() || !st.pending_fetches.is_empty() || !st.pending_fetch_reads.is_empty() || !st.network_waiters.is_empty() || !st.sockets_idle()
+            !st.pending_script_fetches.is_empty() || st.modules.waiting() || !st.pending_fetches.is_empty() || !st.pending_fetch_reads.is_empty() || !st.network_waiters.is_empty() || !st.sockets_idle()
         };
         own || self.workers_wait_for_network()
             || self.service_workers.as_ref().is_some_and(ServiceWorkerRegistry::waits_for_network)
