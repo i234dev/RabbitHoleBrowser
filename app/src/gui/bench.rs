@@ -196,7 +196,8 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
         embedding: None,
         window_context: None,
         loader: rabbithole_engine::Loader::new(),
-        settings: ContentSettings::new(true, true, true),
+        // As a new profile: no ad blocker. RH_BENCH_BLOCKER turns it on.
+        settings: ContentSettings::new(true, true, std::env::var_os("RH_BENCH_BLOCKER").is_some()),
         local_storage: Arc::new(Mutex::new(LocalStorage::default())),
         session_storage: Default::default(),
         indexed_db: Default::default(),
