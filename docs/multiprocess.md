@@ -129,7 +129,9 @@ planned under the policy of its own site. When the response head is there, a
 download goes to the download manager and a 204 or 205 ends the load. Either
 way the tab is as it was. For a document `App::on_arrived` swaps the renderer
 and offers it the open response, so the server is asked once. The offer
-belongs to one tab and epoch and is dropped with them. The body is not read
+belongs to one tab and epoch and is dropped with them. The process for
+the site asked for starts with the request (`ipc::host::ahead`), not with the
+answer, unless it would take the last free place; it ends if no document comes. The body is not read
 in between, and the last picture of the old page stays until the new page has
 one. If the pool has no free place, or the tab shows nothing, the swap comes
 first as described above. A navigation another window starts in this one
