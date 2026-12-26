@@ -996,6 +996,86 @@ fn loops_are_judged_short_only_in_exact_arithmetic() {
     }
 }
 
+/// Count the calls independently by parsing small pieces of the emitted
+/// text again. This deliberately does not go through the driver dump.
+fn calls_in_text(text: &str) -> u64 {
+    let c = glsl::compile(text, false, 300, &limits()).unwrap();
+    let m = c.tree.as_ref().unwrap();
+    let mut calls = 0u64;
+    let mut stack = vec![m.main];
+    while let Some(f) = stack.pop() {
+        for s in m.funcs[f].body.iter().flatten() {
+            walk(Node::S(s), |n, _| {
+                if let Node::E(Expr { kind: ExprKind::Call(g, _), .. }) = n {
+                    stack.push(*g);
+                    calls += 1;
+                }
+            });
+        }
+    }
+    calls
+}
+
+fn fragment_cost(vs: &str, fs: &str) -> R<(String, Expansion)> {
+    let e = link(vs, fs, &[])?;
+    let mut names = Names::default();
+    let tree = e.fragment.tree.as_ref().unwrap();
+    Stage::new(&e, &e.fragment, tree, &mut names, LOOP_LIMIT)?.write()
+}
+
+#[test]
+fn inline_cost_matches_calls_in_the_generated_text() {
+    let vs = "attribute vec4 p; void main(){ gl_Position = p; }";
+    let fs = "precision highp float; uniform float x; float y = cos(x);
+        vec4 wave(vec4 p){return sin(p) + tan(p.x);}
+        void main(){gl_FragColor = wave(vec4(x)) + wave(vec4(y));}";
+    let (text, cost) = fragment_cost(vs, fs).unwrap();
+    assert_eq!(calls_in_text(&text), 1 + 1 + 2 * (1 + 5 + 1));
+    assert_eq!(cost.calls, calls_in_text(&text));
+
+    let fs = format!("{FS3}{}", "uniform highp sampler2D s;
+        void main(){zqout = texture(s, zquv) + textureLod(s, zquv, 1.0) + textureLod(s, zquv, 2.0)
+            + texelFetch(s, ivec2(0), 0) + vec4(vec2(textureSize(s, 0)), 0.0, 0.0);}");
+    let (text, cost) = fragment_cost(VS3, &fs).unwrap();
+    assert_eq!(calls_in_text(&text), 1 + 1 + 2 * 2 + 1 + 1);
+    assert_eq!(cost.calls, calls_in_text(&text));
+
+    let fs = "precision highp float; uniform sampler2D images[3];
+        void main(){for (int i = 0; i < 3; i++) gl_FragColor += texture2D(images[i], vec2(0.0));}";
+    let (text, cost) = fragment_cost(vs, fs).unwrap();
+    // The static text has one selector with three arms. It can be unrolled.
+    assert_eq!(calls_in_text(&text), 1 + (1 + 3));
+    assert_eq!(cost.calls, 1 + 3 * (1 + 3));
+
+    let fs = format!("{FS3}{}", "void wave(){for (int j = 0; j < 4; ++j) zqout += cos(zqout);}
+        void main(){for (int i = 0; i < 3; ++i) wave(); wave();}");
+    let (text, cost) = fragment_cost(VS3, &fs).unwrap();
+    assert_eq!(calls_in_text(&text), 1 + 2 * (1 + 5));
+    assert_eq!(cost.calls, 1 + (3 + 1) * (1 + 4 * 5));
+}
+
+#[test]
+fn plain_loops_use_the_expanded_call_and_scalar_budgets() {
+    let shader = |trips: u32, body: &str| fragment_cost(VS3, &format!(
+        "{FS3}uniform mat4 m; void main(){{for(int i = 0; i < {trips}; ++i){{ {body} }} }}"
+    ));
+    let wave = "zqout += sin(zqout);";
+    assert_eq!(shader(819, wave).unwrap().1.calls, MAX_CALLS);
+    assert!(shader(820, wave).unwrap_err().contains("expand"));
+    // A counter prevents the same expansion for a non-plain loop.
+    let (text, cost) = shader(5000, wave).unwrap();
+    assert!(text.contains("lc += 1;"));
+    assert_eq!(cost.calls, 1 + 5);
+    for body in [
+        "zqout += vec4(determinant(m));",
+        "zqout += inverse(m)[0];",
+        "vec4 values[256]; zqout += values[0];",
+    ] {
+        assert!(shader(2, body).is_ok(), "{body}");
+        assert!(shader(400, body).unwrap_err().contains("expand"), "{body}");
+    }
+}
+
 #[test]
 fn calls_that_expand_without_bound_are_refused() {
     let vs = "attribute vec4 p; void main(){ gl_Position = p; }";
@@ -1015,7 +1095,10 @@ fn calls_that_expand_without_bound_are_refused() {
     let source = tower(30);
     let (functions, _) = source.split_once(" void main").unwrap();
     let main = |body: &str| format!("{functions} void main(){{ {body} }}");
-    assert!(translate(vs, &main("gl_FragColor = vec4(f11());"), &[], LOOP_LIMIT).is_ok());
+    let once = main("gl_FragColor = vec4(f11());");
+    assert!(program(&link(vs, &once, &[]).unwrap()).is_ok());
+    let (_, cost) = fragment_cost(vs, &once).unwrap();
+    assert_eq!(cost.calls, MAX_CALLS);
     let twice = main("float a = f11(); gl_FragColor = vec4(a + f11());");
     assert!(translate(vs, &twice, &[], LOOP_LIMIT).unwrap_err().contains("expand"));
 

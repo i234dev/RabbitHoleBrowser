@@ -32,9 +32,7 @@ const MAX_TEXT: usize = 1 << 20;
 const MAX_DEPTH: u32 = 200;
 /// Largest nest of loops, by total iterations, that needs no counter.
 const PLAIN_TRIPS: u64 = 4096;
-/// Most statements and expressions a program may come to with every call
-/// written out in place, as a driver does. Large real shaders are some tens of
-/// thousands.
+/// Estimated scalar work after inlining and unrolling plain loops.
 const MAX_EXPANDED: u64 = 300_000;
 /// Most function calls among them. A phone driver's memory grows with their
 /// square: 95 MB for 4,095, 1.2 GB for 16,383, and four times as many took all
@@ -74,8 +72,8 @@ pub(crate) fn with_loop_limit(e: &Executable, limit: u32) -> R<Emitted> {
     };
     let mut names = Names::default();
     // The fragment stage first: it decides which vertex outputs are varyings.
-    let fragment = Stage::new(e, &e.fragment, fm, &mut names, limit)?.write()?;
-    let vertex = Stage::new(e, &e.vertex, vm, &mut names, limit)?.write()?;
+    let (fragment, _) = Stage::new(e, &e.fragment, fm, &mut names, limit)?.write()?;
+    let (vertex, _) = Stage::new(e, &e.vertex, vm, &mut names, limit)?.write()?;
     if vertex.len() + fragment.len() > MAX_TEXT {
         return Err(too_long());
     }
@@ -108,6 +106,44 @@ pub(crate) fn sampler_state(name: &str) -> String {
 fn state_declaration(t: &Type, name: &str) -> String {
     let size = t.array.map_or(String::new(), |n| format!("[{n}]"));
     format!("highp vec4 {}{size}", sampler_state(name))
+}
+
+/// Cost of the emitted code at one site, including nested calls. Count a
+/// helper on every use, even when its definition is shared. An intrinsic is
+/// scalar work, only calls with a body in the output count as inlining sites.
+#[derive(Clone, Copy, Debug, Default)]
+struct Expansion {
+    calls: u64,
+    work: u64,
+}
+
+impl Expansion {
+    fn call(work: u64) -> Self {
+        Self { calls: 1, work }
+    }
+
+    fn repeated(self, times: u64) -> Self {
+        Self { calls: self.calls.saturating_mul(times), work: self.work.saturating_mul(times) }
+    }
+
+    fn add(&mut self, other: Self) -> R {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.work = self.work.saturating_add(other.work);
+        if self.work > MAX_EXPANDED || self.calls > MAX_CALLS {
+            return Err("the shader's function calls expand to too much code".into());
+        }
+        Ok(())
+    }
+
+    fn cells(&mut self, ty: &Type) -> R {
+        self.add(Self { calls: 0, work: ty.cells().max(1) as u64 })
+    }
+}
+
+#[derive(Clone)]
+struct Helper {
+    name: String,
+    cost: Expansion,
 }
 
 /// Names shared by the two stages.
@@ -158,7 +194,10 @@ struct Stage<'a, 'n> {
     constants: String,
     constant_names: HashMap<(String, Vec<u32>), String>,
     helpers: String,
-    helper_names: HashMap<String, String>,
+    helper_names: HashMap<String, Helper>,
+    /// Functions are written callees first. Each cost includes the call.
+    costs: Vec<Expansion>,
+    cost: Expansion,
     counted: bool,
 }
 
@@ -384,6 +423,8 @@ impl<'a, 'n> Stage<'a, 'n> {
             constant_names: HashMap::new(),
             helpers: String::new(),
             helper_names: HashMap::new(),
+            costs: vec![Expansion::default(); m.funcs.len()],
+            cost: Expansion::default(),
             counted: false,
         };
         // Depth is checked before anything recurses over the trees.
@@ -429,35 +470,6 @@ impl<'a, 'n> Stage<'a, 'n> {
         }
         post.reverse();
         post
-    }
-
-    /// Count each call site, even when two sites have the same callee. Global
-    /// initializers run in the prologue of main and need the same check.
-    fn check_expansion(&self, order: &[FnId]) -> R {
-        // (statements and expressions, calls)
-        let size = |body: &[Stmt], costs: &[(u64, u64)]| {
-            let (mut total, mut calls) = (0u64, 0u64);
-            for s in body {
-                walk(Node::S(s), |n, _| {
-                    total = total.saturating_add(1);
-                    if let Node::E(Expr { kind: ExprKind::Call(g, _), .. }) = n {
-                        total = total.saturating_add(costs[*g].0);
-                        calls = calls.saturating_add(costs[*g].1).saturating_add(1);
-                    }
-                });
-            }
-            (total, calls)
-        };
-        let mut costs = vec![(0, 0); self.m.funcs.len()];
-        for &f in order.iter().rev() {
-            let body = self.m.funcs[f].body.as_deref().ok_or("missing function body")?;
-            costs[f] = size(body, &costs);
-        }
-        let (main, globals) = (costs[self.m.main], size(&self.m.globals, &costs));
-        if main.0.saturating_add(globals.0) > MAX_EXPANDED || main.1.saturating_add(globals.1) > MAX_CALLS {
-            return Err("the shader's function calls expand to too much code".into());
-        }
-        Ok(())
     }
 
     /// Omit the counter only if the induction variable and every update are
@@ -735,6 +747,8 @@ impl<'a, 'n> Stage<'a, 'n> {
 
     /// Statements that set `name` to zero.
     fn clear(&mut self, t: &Type, name: &str, out: &mut String) -> R {
+        // A looped clear writes the whole array just like a constructor.
+        self.cost.cells(t)?;
         match t.array {
             Some(n) if Self::long_array(t) => {
                 let i = self.names.fresh("i");
@@ -836,6 +850,8 @@ impl<'a, 'n> Stage<'a, 'n> {
             if kind.is_none() || chain_kind(first) != kind {
                 break;
             }
+            // This left operand is flattened without a recursive expr call.
+            self.charge_expr(first)?;
         }
         out.push('(');
         self.expr(first, out)?;
@@ -886,7 +902,24 @@ impl<'a, 'n> Stage<'a, 'n> {
         Ok(())
     }
 
+    fn charge_expr(&mut self, e: &Expr) -> R {
+        use Builtin::*;
+        let cells = e.ty.cells().max(1) as u64;
+        let work = match &e.kind {
+            ExprKind::Builtin(MatrixCompMult | OuterProduct | Transpose | Determinant | Inverse, args) => {
+                // In particular, determinant returns a scalar for a whole matrix.
+                let width = args.iter().map(|a| a.ty.cells() as u64).max().unwrap_or(1);
+                cells.max(width).saturating_mul(50)
+            }
+            ExprKind::Binary(BinOp::Mul, a, b) | ExprKind::Assign(Some(BinOp::Mul), a, b)
+                if a.ty.is_matrix() || b.ty.is_matrix() => cells.saturating_mul(8),
+            _ => cells,
+        };
+        self.cost.add(Expansion { calls: 0, work })
+    }
+
     fn expr(&mut self, e: &Expr, out: &mut String) -> R {
+        self.charge_expr(e)?;
         if out.len() > MAX_TEXT {
             return Err(too_long());
         }
@@ -1022,6 +1055,7 @@ impl<'a, 'n> Stage<'a, 'n> {
                 out.push(')');
             }
             ExprKind::Call(f, args) => {
+                self.cost.add(self.costs[*f])?;
                 out.push_str(&self.funcs[*f]);
                 out.push('(');
                 for (i, a) in args.iter().enumerate() {
@@ -1048,12 +1082,15 @@ impl<'a, 'n> Stage<'a, 'n> {
 
     /// Keep a clock-sized argument out of the driver's trigonometric
     /// range reduction. Passing it by value also evaluates it exactly once.
-    fn angle_helper(&mut self, width: u8) -> String {
+    fn angle_helper(&mut self, width: u8) -> R<Helper> {
         let key = format!("angle {width}");
         if let Some(h) = self.helper_names.get(&key) {
-            return h.clone();
+            return Ok(h.clone());
         }
         let name = self.names.fresh("h");
+        // Allow for the scalar arithmetic below and one call per lane in
+        // a vector wrapper. These are counts per use of the helper.
+        let mut cost = Expansion::call(if width == 1 { 32 } else { 3 * u64::from(width) });
         if width == 1 {
             // 2 pi in three parts. The first two (201/32 and 127/65536) times
             // the turn count are exact in float up to 2^19 radians, where the
@@ -1067,12 +1104,15 @@ impl<'a, 'n> Stage<'a, 'n> {
 }}
 "#));
         } else {
-            let one = self.angle_helper(1);
+            let one = self.angle_helper(1)?;
+            cost.add(one.cost.repeated(u64::from(width)))?;
+            let one = one.name;
             let lanes = "xyzw".chars().take(width as usize).map(|c| format!("{one}(x.{c})")).collect::<Vec<_>>();
             self.helpers.push_str(&format!("highp vec{width} {name}(highp vec{width} x) {{ return vec{width}({}); }}\n", lanes.join(", ")));
         }
-        self.helper_names.insert(key, name.clone());
-        name
+        let helper = Helper { name, cost };
+        self.helper_names.insert(key, helper.clone());
+        Ok(helper)
     }
 
     fn builtin(&mut self, b: Builtin, args: &[Expr], out: &mut String) -> R {
@@ -1159,7 +1199,9 @@ impl<'a, 'n> Stage<'a, 'n> {
         out.push('(');
         if matches!(b, B::Sin | B::Cos | B::Tan) {
             let arg = args.first().ok_or("missing angle")?;
-            out.push_str(&self.angle_helper(arg.ty.rows()));
+            let helper = self.angle_helper(arg.ty.rows())?;
+            self.cost.add(helper.cost)?;
+            out.push_str(&helper.name);
             out.push('(');
             self.expr(arg, out)?;
             out.push(')');
@@ -1174,7 +1216,7 @@ impl<'a, 'n> Stage<'a, 'n> {
     /// after bias, clamps and rounding. Positive values that select level
     /// zero must still use the minification filter, hence 0.25 for a nearest
     /// level and 1.0 when the base is the only level that can be used.
-    fn lod_helper(&mut self) -> String {
+    fn lod_helper(&mut self) -> Helper {
         if let Some(h) = self.helper_names.get("mipmap level") {
             return h.clone();
         }
@@ -1187,8 +1229,9 @@ impl<'a, 'n> Stage<'a, 'n> {
     return min(l, state.x);
 }}
 "#));
-        self.helper_names.insert("mipmap level".into(), name.clone());
-        name
+        let helper = Helper { name, cost: Expansion::call(40) };
+        self.helper_names.insert("mipmap level".into(), helper.clone());
+        helper
     }
 
     /// The sampler is opaque but its other arguments are values and evaluated
@@ -1221,7 +1264,8 @@ impl<'a, 'n> Stage<'a, 'n> {
                 return self.picked(&helper, array, i, &args[1..], out);
             }
         }
-        out.push_str(&helper);
+        self.cost.add(helper.cost)?;
+        out.push_str(&helper.name);
         out.push('(');
         self.sampler_argument(sampler, out)?;
         for (k, a) in args.iter().enumerate().skip(1) {
@@ -1234,13 +1278,12 @@ impl<'a, 'n> Stage<'a, 'n> {
         Ok(())
     }
 
-    fn lookup_helper(&mut self, t: Tex, sampler: &Expr, coord: &Expr, offset: &str) -> R<String> {
+    fn lookup_helper(&mut self, t: Tex, sampler: &Expr, coord: &Expr, offset: &str) -> R<Helper> {
         let Base::Sampler { dim, result, shadow } = sampler.ty.base else { return Err("not a sampler".into()) };
         let precision = prefix(self.sampler_precision(sampler));
         let ty = sampler.ty.name();
         let ret = if shadow { Type::float() } else { Type::vector(result, 4) }.name();
         let name = self.names.fresh("h");
-        let select = self.lod_helper();
         let mut params = format!("{precision}{ty} s, highp vec4 state, highp {} p", coord.ty);
         if t.lod {
             params.push_str(", highp float requested");
@@ -1264,9 +1307,13 @@ impl<'a, 'n> Stage<'a, 'n> {
             if self.helpers.len() > MAX_TEXT {
                 return Err(too_long());
             }
-            return Ok(name);
+            return Ok(Helper { name, cost: Expansion::call(16) });
         }
 
+        let select = self.lod_helper();
+        let mut cost = Expansion::call(32);
+        cost.add(select.cost)?;
+        let select = select.name;
         let black = if shadow { "0.0".to_string() } else { format!("{ret}(0, 0, 0, 1)") };
         let mut body = format!("if (state.x < 0.0) {{ return {black}; }}\n");
         let coord = if t.proj {
@@ -1285,6 +1332,7 @@ impl<'a, 'n> Stage<'a, 'n> {
         } else if !t.grad {
             "0.0"
         } else {
+            cost.add(Expansion { calls: 0, work: 48 })?;
             let (n, fields) = if dim == SamplerDim::D3 { (3, "xyz") } else { (2, "xy") };
             body.push_str(&format!("highp vec{n} extent = vec{n}(textureSize(s, 0).{fields});\n"));
             body.push_str(&format!("highp float rho = max(length(dx.{fields} * extent), length(dy.{fields} * extent));\n"));
@@ -1295,6 +1343,7 @@ impl<'a, 'n> Stage<'a, 'n> {
         let suffix = if t.offset { "Offset" } else { "" };
         let offset = if t.offset { format!(", {offset}") } else { String::new() };
         if shadow && matches!(dim, SamplerDim::Cube | SamplerDim::D2Array) {
+            cost.add(Expansion { calls: 0, work: 64 })?;
             // ES 3.00 has no textureLod for these two shadow types. Give
             // textureGrad a footprint of exactly 2^l texels. For the cube,
             // normalise the major axis to 1/2 and differentiate a minor axis
@@ -1315,21 +1364,25 @@ impl<'a, 'n> Stage<'a, 'n> {
         if self.helpers.len() > MAX_TEXT {
             return Err(too_long());
         }
-        Ok(name)
+        Ok(Helper { name, cost })
     }
 
-    fn picked(&mut self, name: &str, array: &Expr, i: &Expr, rest: &[Expr], out: &mut String) -> R {
+    fn picked(&mut self, lookup: &Helper, array: &Expr, i: &Expr, rest: &[Expr], out: &mut String) -> R {
         if !matches!(root(array), Some(v) if self.m.vars[v].storage == Storage::Uniform) {
             return Err("a sampler array parameter is indexed by a loop variable".into());
         }
         let mut text = String::new();
         self.expr(array, &mut text)?;
         let length = array.ty.array.unwrap_or(1);
+        let name = &lookup.name;
         let types: Vec<String> = rest.iter().map(|a| a.ty.name()).collect();
         let key = format!("{name} {text} {}", types.join(" "));
         let helper = match self.helper_names.get(&key) {
             Some(h) => h.clone(),
             None => {
+                // All branches may be inlined even though only one runs.
+                let mut cost = Expansion::call(8 * u64::from(length));
+                cost.add(lookup.cost.repeated(u64::from(length)))?;
                 let helper = self.names.fresh("h");
                 let params: String = types.iter().enumerate().map(|(k, t)| format!(", highp {t} q{k}")).collect();
                 let passed: String = (0..rest.len()).map(|k| format!(", q{k}")).collect();
@@ -1344,11 +1397,13 @@ impl<'a, 'n> Stage<'a, 'n> {
                 if self.helpers.len() > MAX_TEXT {
                     return Err(too_long());
                 }
+                let helper = Helper { name: helper, cost };
                 self.helper_names.insert(key, helper.clone());
                 helper
             }
         };
-        out.push_str(&helper);
+        self.cost.add(helper.cost)?;
+        out.push_str(&helper.name);
         out.push('(');
         self.index(i, length, out)?;
         for a in rest {
@@ -1387,11 +1442,13 @@ impl<'a, 'n> Stage<'a, 'n> {
                     body.push_str(&format!("if ({}) {{ return {zero}; }}\nreturn texelFetch(s, p, l);\n", below.join(" || ")));
                 }
                 self.helpers.push_str(&format!("{ret} {helper}({precision}{kind} s, highp vec4 state, {params}highp int l) {{\n{body}}}\n"));
+                let helper = Helper { name: helper, cost: Expansion::call(if size { 16 } else { 48 }) };
                 self.helper_names.insert(key, helper.clone());
                 helper
             }
         };
-        out.push_str(&helper);
+        self.cost.add(helper.cost)?;
+        out.push_str(&helper.name);
         out.push('(');
         self.sampler_argument(sampler, out)?;
         out.push_str(", ");
@@ -1426,6 +1483,7 @@ impl<'a, 'n> Stage<'a, 'n> {
     /// `T name = value` for a local declaration, without the semicolon.
     fn local(&mut self, v: VarId, init: &Option<Expr>, high: bool, out: &mut String) -> R {
         let var = &self.m.vars[v];
+        self.cost.cells(&var.ty)?;
         let name = self.var_name(v)?;
         let precision = if high { Some(Precision::High) } else { var.precision };
         out.push_str(&self.declaration(&var.ty, precision, &name)?);
@@ -1479,6 +1537,7 @@ impl<'a, 'n> Stage<'a, 'n> {
     }
 
     fn stmt(&mut self, s: &Stmt, out: &mut String) -> R {
+        self.cost.add(Expansion { calls: 0, work: 1 })?;
         if out.len() > MAX_TEXT {
             return Err(too_long());
         }
@@ -1551,15 +1610,24 @@ impl<'a, 'n> Stage<'a, 'n> {
                 }
                 out.push_str("; ");
                 self.trips = inner.unwrap_or(u64::MAX);
+                // Plain loops can be unrolled. The initializer runs once and
+                // the test runs once more than the step and body. A guarded
+                // loop still contributes one copy of all its code.
+                let times = if inner.is_some() { count.unwrap_or(1).max(1) } else { 1 };
+                let mut outside = std::mem::take(&mut self.cost);
                 if let Some(c) = cond {
                     self.condition(c, out)?;
                 }
+                let tests = times + u64::from(inner.is_some());
+                outside.add(std::mem::take(&mut self.cost).repeated(tests))?;
                 out.push_str("; ");
                 if let Some(e) = step {
                     self.expr(e, out)?;
                 }
                 out.push_str(") ");
                 self.braced(body, inner.is_none(), out)?;
+                outside.add(self.cost.repeated(times))?;
+                self.cost = outside;
                 self.trips = outer;
                 (0..open).for_each(|_| out.push_str("}\n"));
             }
@@ -1773,7 +1841,7 @@ impl<'a, 'n> Stage<'a, 'n> {
         Ok(())
     }
 
-    fn write(mut self) -> R<String> {
+    fn write(mut self) -> R<(String, Expansion)> {
         let (e, m, c) = (self.e, self.m, self.c);
         let vertex = c.vertex;
         let mut decls = String::new();
@@ -1846,6 +1914,7 @@ impl<'a, 'n> Stage<'a, 'n> {
                 globals.push_str(";\n");
                 self.clear(&var.ty, &name, &mut before)?;
             } else {
+                self.cost.cells(&var.ty)?;
                 globals.push_str(&format!(" = {};\n", self.zero(&var.ty)?));
             }
             if globals.len() > MAX_TEXT {
@@ -1887,7 +1956,6 @@ impl<'a, 'n> Stage<'a, 'n> {
 
         // Functions.
         let order = self.reachable();
-        self.check_expansion(&order)?;
         for &f in &order {
             self.funcs[f] = self.names.fresh("f");
         }
@@ -1901,23 +1969,16 @@ impl<'a, 'n> Stage<'a, 'n> {
                 self.measure(s, outer);
             }
         }
-        for s in &m.globals {
-            if let Stmt::Decl(v, Some(init)) = s {
-                if m.vars[*v].storage == Storage::Plain && m.vars[*v].global {
-                    let name = self.var_name(*v)?;
-                    before.push_str(&format!("{name} = "));
-                    self.expr(init, &mut before)?;
-                    before.push_str(";\n");
-                }
-            }
-        }
+        let prologue = std::mem::take(&mut self.cost);
         let (mut prototypes, mut bodies) = (String::new(), String::new());
         for &f in order.iter().rev() {
             let func = &m.funcs[f];
+            self.cost = Expansion::call(func.ret.cells().max(1) as u64);
             let mut params = Vec::new();
             let mut start = String::new();
             for (v, dir) in &func.params {
                 let var = &m.vars[*v];
+                self.cost.cells(&var.ty)?;
                 let name = self.var_name(*v)?;
                 let how = match (var.storage, dir) {
                     (Storage::Const, _) => "const in",
@@ -1945,11 +2006,25 @@ impl<'a, 'n> Stage<'a, 'n> {
                 bodies.push_str(&format!("return {zero};\n"));
             }
             bodies.push_str("}\n");
+            self.costs[f] = self.cost;
             if prototypes.len() + bodies.len() > MAX_TEXT {
                 return Err(too_long());
             }
         }
 
+        // The wrapper calls the page main once, after global initialization.
+        self.cost = prologue;
+        self.cost.add(self.costs[m.main])?;
+        for s in &m.globals {
+            if let Stmt::Decl(v, Some(init)) = s {
+                if m.vars[*v].storage == Storage::Plain && m.vars[*v].global {
+                    let name = self.var_name(*v)?;
+                    before.push_str(&format!("{name} = "));
+                    self.expr(init, &mut before)?;
+                    before.push_str(";\n");
+                }
+            }
+        }
         let counter = if self.counted { "highp int lc = 0;\n" } else { "" };
         let text = format!(
             "#version 300 es\nprecision highp float;\nprecision highp int;\n{}{decls}{}{globals}{counter}{prototypes}{}{bodies}void main() {{\n{before}{}();\n{after}}}\n",
@@ -1958,7 +2033,7 @@ impl<'a, 'n> Stage<'a, 'n> {
         if text.len() > MAX_TEXT {
             return Err(too_long());
         }
-        Ok(text)
+        Ok((text, self.cost))
     }
 
     /// Fragment outputs: the page writes globals, main copies them out, to the
