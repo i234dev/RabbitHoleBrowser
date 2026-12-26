@@ -43,7 +43,7 @@ use rabbithole_engine::{Modifiers, Viewport};
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
 use crate::autocookies::{ConsentMode, ConsentPolicy, ConsentEvent, SiteRule};
 use crate::gui::browsing_context::BlankOrigin;
-use crate::gui::content::{ContentSettings, DomRow, Frame, FromContent, KeyInput, NodeDetails, PageState, Pixels, ToContent, TouchPhase, ViewSize};
+use crate::gui::content::{Backdrop, ContentSettings, DomRow, Frame, FromContent, KeyInput, NodeDetails, PageState, Pixels, ToContent, TouchPhase, ViewSize};
 use crate::gui::shortcut::{IconCandidate, PageLinks};
 
 #[cfg(any(test, target_os = "android"))]
@@ -936,6 +936,103 @@ fn decode_mattes(r: &mut Reader) -> Result<Vec<rabbithole_engine::RemoteMatte>, 
     Ok(out)
 }
 
+fn encode_backdrop(b: Backdrop, w: &mut Writer) {
+    w.u8(match b {
+        Backdrop::Opaque => 0,
+        Backdrop::Clear { dark: false } => 1,
+        Backdrop::Clear { dark: true } => 2,
+    });
+}
+
+fn decode_frame_backdrop(r: &mut Reader) -> Result<Backdrop, WireError> {
+    match r.u8()? {
+        0 => Ok(Backdrop::Opaque),
+        1 => Ok(Backdrop::Clear { dark: false }),
+        2 => Ok(Backdrop::Clear { dark: true }),
+        _ => Err(WireError::Invalid("frame backdrop")),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn encode_unders(unders: &[rabbithole_engine::RemoteUnder], w: &mut Writer) {
+    w.len(unders.len());
+    for u in unders {
+        u.id.encode(w);
+        w.u32(u32::from(u.layer));
+        w.len(u.pieces.len());
+        for p in &u.pieces {
+            p.stamp.encode(w);
+            w.u32(p.offset.0 as u32);
+            w.u32(p.offset.1 as u32);
+            w.u32(p.width);
+            w.u32(p.height);
+        }
+    }
+}
+
+/// What lies under the frames, in pieces named by their stamps: the pixels of
+/// each came before in a message of its own ([`encode_under_pixels`]) and are
+/// left empty here. The limits are those the page's side keeps to.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn decode_unders(r: &mut Reader) -> Result<Vec<rabbithole_engine::RemoteUnder>, WireError> {
+    use rabbithole_engine::{RemoteUnder, UnderPiece, MAX_UNDER_FRAMES, MAX_UNDER_PIECES, UNDER_PIECE};
+    let n = r.len(8 + 4 + 8)?;
+    if n > MAX_UNDER_FRAMES { return Err(WireError::Length(n as u64)); }
+    let mut left = MAX_UNDER_PIECES;
+    let mut out = Vec::with_capacity(n);
+    let mut seen = std::collections::HashSet::with_capacity(n);
+    for _ in 0..n {
+        let id = u64::decode(r)?;
+        if !seen.insert(id) { return Err(WireError::Invalid("duplicate under")); }
+        let layer = u16::try_from(r.u32()?).map_err(|_| WireError::Invalid("under layer"))?;
+        let count = r.len(8 + 8 + 8)?;
+        if count > left { return Err(WireError::Length(count as u64)); }
+        left -= count;
+        let mut pieces = Vec::with_capacity(count);
+        for _ in 0..count {
+            let stamp = u64::decode(r)?;
+            let offset = (r.u32()? as i32, r.u32()? as i32);
+            let (width, height) = (r.u32()?, r.u32()?);
+            // (A piece may stand out of its window on each side.)
+            let near = |v: i32| (-(UNDER_PIECE as i32)..=MAX_DIMENSION as i32).contains(&v);
+            if !(1..=UNDER_PIECE).contains(&width) || !(1..=UNDER_PIECE).contains(&height) || !near(offset.0) || !near(offset.1) {
+                return Err(WireError::Invalid("under placement"));
+            }
+            pieces.push(UnderPiece { stamp, offset, width, height, pixels: Default::default() });
+        }
+        out.push(RemoteUnder { id, layer, pieces });
+    }
+    Ok(out)
+}
+
+/// A patch names a layer the frame can have: a tile frame has more layers than
+/// bands (its tile layers).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn check_unders(unders: &[rabbithole_engine::RemoteUnder], layers: usize, (width, height): (u32, u32)) -> Result<(), WireError> {
+    let layers = layers + if width == 0 || height == 0 { MAX_LAYERS } else { 0 };
+    if unders.iter().any(|u| usize::from(u.layer) > layers) { return Err(WireError::Invalid("under layer")); }
+    Ok(())
+}
+
+/// The pixels of one piece of what lies under a frame.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+pub(super) fn encode_under_pixels(pixels: &rabbithole_engine::MattePixels, w: &mut Writer) {
+    w.u32(pixels.len() as u32);
+    encode_runs(pixels, w);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+pub(super) fn decode_under_pixels(r: &mut Reader) -> Result<rabbithole_engine::MattePixels, WireError> {
+    let area = r.u32()?;
+    let most = rabbithole_engine::UNDER_PIECE * rabbithole_engine::UNDER_PIECE;
+    if area == 0 || area > most { return Err(WireError::Invalid("under size")); }
+    let pixels = decode_runs(r, u64::from(area), &mut (most as usize * 8), "under pixels")?;
+    // Premultiplied.
+    let sound = |p: u32| { let a = p >> 24; (p >> 16 & 0xff) <= a && (p >> 8 & 0xff) <= a && (p & 0xff) <= a };
+    if !pixels.runs().iter().all(|&(_, p)| sound(p)) { return Err(WireError::Invalid("under alpha")); }
+    Ok(pixels)
+}
+
 /// Encode a frame. With `pixels == false` the canvas pixels are left out
 /// (only its size is written): the transport delivers them through shared
 /// memory and hands them to [`decode_frame`]. `video` and `raster_timing`
@@ -954,6 +1051,7 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
         frame.remote_revision.encode(w);
         encode_mattes(&frame.mattes, w);
     }
+    encode_backdrop(frame.backdrop, w);
     frame.content.encode(w);
     frame.min_scroll_x.encode(w);
     frame.background.encode(w);
@@ -966,6 +1064,8 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
         w.len(frame.layers.len());
         for layer in &frame.layers { layer.encode(w); }
     }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    encode_unders(&frame.unders, w);
     w.u32(frame.canvas.width);
     w.u32(frame.canvas.height);
     pixels.encode(w);
@@ -1000,6 +1100,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     let mode = mobile::Mode::decode(r)?;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     let (remote_revision, mattes) = (u64::decode(r)?, decode_mattes(r)?);
+    let backdrop = decode_frame_backdrop(r)?;
     let content = <(f32, f32)>::decode(r)?;
     let min_scroll_x = Frame::sanitize_min_scroll_x(f32::decode(r)?);
     let background = Color::decode(r)?;
@@ -1015,8 +1116,12 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         for _ in 0..n { layers.push(Arc::new(PageLayer::decode(r)?)); }
         layers
     };
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    let unders = decode_unders(r)?;
     let (width, height) = (r.u32()?, r.u32()?);
     if width > MAX_DIMENSION || height > MAX_DIMENSION { return Err(WireError::Invalid("frame size")); }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    check_unders(&unders, layers.len(), (width, height))?;
     let canvas = if bool::decode(r)? {
         if !inline { return Err(WireError::Invalid("inline pixels in credited frame")); }
         let data = r.u32_vec()?;
@@ -1036,6 +1141,9 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         remote_revision,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         mattes: Arc::new(mattes),
+        backdrop,
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        unders: Arc::new(unders),
         seq, video: Vec::new(), layers, raster_timing: None, canvas, tiles: None, origin, scale, scroll, content, min_scroll_x, background, scroll_containers: Arc::new(scroll_containers), blocked_buttons: Arc::new(blocked_buttons),
     })
 }
@@ -1412,6 +1520,7 @@ impl Decode for VideoInfo {
 }
 
 // --------------------------------------------------------------- messages
+
 
 impl Encode for ToContent {
     fn encode(&self, w: &mut Writer) {
@@ -2003,6 +2112,9 @@ mod tests {
             remote_revision: 17,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             mattes: Arc::new(vec![matte(5), matte(9)]),
+            backdrop: Backdrop::Clear { dark: true },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            unders: Arc::new(vec![under(5, 0), under(9, 2)]),
             video: Vec::new(),
             layers: vec![
                 Arc::new(layer(LayerMotion::Fixed)),
@@ -2097,6 +2209,9 @@ mod tests {
         assert_eq!(a.remote_revision, b.remote_revision);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         assert_eq!(*a.mattes, *b.mattes);
+        assert_eq!(a.backdrop, b.backdrop);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        assert_eq!(*a.unders, *b.unders);
         assert_eq!((a.origin, a.scale, a.scroll, a.content, a.min_scroll_x, a.background), (b.origin, b.scale, b.scroll, b.content, b.min_scroll_x, b.background));
         assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data[..]), (b.canvas.width, b.canvas.height, &b.canvas.data[..]));
         assert_eq!(*a.scroll_containers, *b.scroll_containers);
@@ -2218,6 +2333,79 @@ mod tests {
         assert!(decode(&[4, 7, 5, 8], 6).is_err(), "too few pixels");
         assert!(decode(&[4, 7, 9, 8], 6).is_err(), "too many pixels");
         assert!(decode(&[7, 7], 6).is_err(), "one run past the end");
+    }
+
+    /// Fits the 3 x 2 canvas of [`frame`].
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn under(id: u64, layer: u16) -> rabbithole_engine::RemoteUnder {
+        let piece = |stamp, x| rabbithole_engine::UnderPiece { stamp, offset: (x, -1), width: 2, height: 2, pixels: Default::default() };
+        rabbithole_engine::RemoteUnder { id, layer, pieces: vec![piece(7, 1), piece(8, 3)] }
+    }
+
+    /// A frame message carrying `unders` (three layers, a 3 x 2 canvas).
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn under_frame(unders: Vec<rabbithole_engine::RemoteUnder>) -> Result<Frame, WireError> {
+        let mut f = frame();
+        f.unders = Arc::new(unders);
+        let mut w = Writer::new();
+        encode_frame(&f, &mut w, true);
+        decode_frame(&mut Reader::new(&w.buf), None)
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn frame_backdrop_and_unders_round_trip_and_are_validated() {
+        for backdrop in [Backdrop::Opaque, Backdrop::Clear { dark: false }, Backdrop::Clear { dark: true }] {
+            let mut f = frame();
+            f.backdrop = backdrop;
+            let mut w = Writer::new();
+            encode_frame(&f, &mut w, true);
+            assert_eq!(decode_frame(&mut Reader::new(&w.buf), None).unwrap().backdrop, backdrop);
+        }
+        let mut w = Writer::new();
+        w.u8(3);
+        assert!(decode_frame_backdrop(&mut Reader::new(&w.buf)).is_err());
+        let ok = under_frame(vec![under(5, 0), under(9, 3)]).unwrap();
+        assert_eq!(*ok.unders, vec![under(5, 0), under(9, 3)]);
+        assert!(under_frame(Vec::new()).unwrap().unders.is_empty());
+        use rabbithole_engine::{RemoteUnder, UnderPiece, MAX_UNDER_FRAMES, MAX_UNDER_PIECES, UNDER_PIECE};
+        let of = |u: &RemoteUnder| u.pieces[0].clone();
+        let reject = |u: RemoteUnder| assert!(under_frame(vec![u.clone()]).is_err(), "{u:?}");
+        for offset in [(-(UNDER_PIECE as i32) - 1, 0), (0, MAX_DIMENSION as i32 + 1), (i32::MIN, 0), (0, i32::MAX)] {
+            reject(RemoteUnder { pieces: vec![UnderPiece { offset, ..of(&under(5, 0)) }], ..under(5, 0) });
+        }
+        for (width, height) in [(0, 1), (1, 0), (UNDER_PIECE + 1, 1), (1, UNDER_PIECE + 1), (u32::MAX, u32::MAX)] {
+            reject(RemoteUnder { pieces: vec![UnderPiece { width, height, ..of(&under(5, 0)) }], ..under(5, 0) });
+        }
+        // A layer the frame does not have.
+        reject(under(5, 4));
+        // Duplicate ids, and more frames or pieces than the page's side sends.
+        assert!(under_frame(vec![under(5, 0), under(5, 1)]).is_err());
+        let few = |i| RemoteUnder { id: i, layer: 0, pieces: Vec::new() };
+        assert!(under_frame((0..MAX_UNDER_FRAMES as u64).map(few).collect()).is_ok());
+        assert!(under_frame((0..=MAX_UNDER_FRAMES as u64).map(few).collect()).is_err());
+        let many = |n| vec![RemoteUnder { pieces: vec![of(&under(5, 0)); n], ..under(5, 0) }];
+        assert!(under_frame(many(MAX_UNDER_PIECES)).is_ok());
+        assert!(under_frame(many(MAX_UNDER_PIECES + 1)).is_err());
+        // The pixels: their number, and no colour above its alpha.
+        let pixels = |p: Vec<u32>| {
+            let mut w = Writer::new();
+            encode_under_pixels(&p.into(), &mut w);
+            for cut in 0..w.buf.len().min(64) { assert!(decode_under_pixels(&mut Reader::new(&w.buf[..cut])).is_err()); }
+            decode_under_pixels(&mut Reader::new(&w.buf))
+        };
+        assert_eq!(pixels(vec![0xff00_0001, 0x8040_2010, 0]).unwrap(), vec![0xff00_0001, 0x8040_2010, 0].into());
+        let side = UNDER_PIECE as usize;
+        assert!(pixels((0..side * side).map(|i| 0xff00_0000 | i as u32).collect()).is_ok(), "no two pixels alike");
+        assert!(pixels(vec![0; side * side + 1]).is_err());
+        assert!(pixels(Vec::new()).is_err());
+        for p in [0x1020_0000, 0x1000_2000, 0x1000_0020] { assert!(pixels(vec![p; 4]).is_err()); }
+        // Truncated input never panics.
+        let mut f = frame();
+        f.unders = Arc::new(vec![under(5, 0)]);
+        let mut w = Writer::new();
+        encode_frame(&f, &mut w, true);
+        for cut in 0..w.buf.len() { assert!(decode_frame(&mut Reader::new(&w.buf[..cut]), None).is_err()); }
     }
 
     #[test]

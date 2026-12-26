@@ -14,6 +14,7 @@ use rabbithole_engine::net::{Request, Url};
 
 mod animated_idle;
 mod backdrop_scroll;
+mod clear;
 mod consent;
 mod vertical_scroll;
 mod editing;

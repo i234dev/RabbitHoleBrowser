@@ -1041,6 +1041,31 @@ impl PageLayer {
         out
     }
 
+    /// The pixels (premultiplied ARGB, row-major) that `items` paint in the
+    /// `w`x`h` device px from (`x`, `y`) of the canvas a layer with `motion`
+    /// is painted on: that of the page at `origin`, or the viewport for a
+    /// fixed layer. `below` is the opaque colour under them, if there is one.
+    /// The same pixels as in the whole layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn region(items: &[DisplayItem], (x, y): (i32, i32), (w, h): (u32, u32), scale: f32, fonts: &dyn TextRaster, origin: (f32, f32), fixed_origin: (f32, f32), motion: LayerMotion, below: Option<[Color; 2]>) -> Vec<u32> {
+        let (origin, fixed_origin) = if motion == LayerMotion::Fixed { ((0.0, 0.0), (0.0, 0.0)) } else { (origin, fixed_origin) };
+        let shift = sticky_shift(motion, origin, scale);
+        let view = Rect::new((x as f32 - shift.0) / scale - 2.0, (y as f32 - shift.1) / scale - 2.0, w as f32 / scale + 4.0, h as f32 / scale + 4.0);
+        let render = |fills: &[Color]| {
+            let mut canvas = Canvas::new(w, h);
+            for &fill in fills { canvas.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), fill); }
+            canvas.origin = (x, y);
+            canvas.push_surface_transform([scale, 0.0, 0.0, scale, shift.0, shift.1]);
+            paint_items(items, &mut canvas, fonts, origin.0, origin.1, view, fixed_origin);
+            canvas.pop_transform();
+            canvas.data
+        };
+        match below {
+            Some(fills) => render(&fills).into_iter().map(|p| p | 0xff00_0000).collect(),
+            None => RasterForeground::from_backdrops(w, render(&[Color::BLACK]), render(&[Color::WHITE])).0.pixels,
+        }
+    }
+
     /// Viewport-fixed items that read the pixels below them, painted over
     /// `below` (the page as shown at the frame's scroll, `w`×`h`). Where
     /// such an effect draws, the layer is opaque: a snapshot of its result

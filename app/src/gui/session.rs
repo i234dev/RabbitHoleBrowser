@@ -23,6 +23,7 @@
 //! expect-frames N [SECONDS] (N live, committed, painted frames in separate processes)
 //! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
 //! shot NAME | tabs
+//! page-shot NAME           (the page area alone, frames of other processes composed)
 //! ```
 //!
 //! The summary at the end counts commands, renderer processes, swaps,
@@ -530,7 +531,11 @@ impl Session {
             }
             "shot" => {
                 need("a name")?;
-                self.shot(arg)
+                self.shot(arg, false)
+            }
+            "page-shot" => {
+                need("a name")?;
+                self.shot(arg, true)
             }
             "tabs" => {
                 self.print_tabs();
@@ -594,13 +599,18 @@ impl Session {
         }
     }
 
-    fn shot(&mut self, name: &str) -> Result<String, String> {
+    fn shot(&mut self, name: &str, page: bool) -> Result<String, String> {
         let dir = self.shots.clone().ok_or("shot needs --shots DIR")?;
         let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
         let _ = self.app.paint(1200, 800);
         let c = &self.app.canvas;
         let path = dir.join(format!("{name}.png"));
-        image::save_buffer(&path, &c.to_rgba8(), c.width, c.height, image::ExtendedColorType::Rgba8).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        let area = if page { self.app.chrome().page_area() } else { rabbithole_engine::gfx::Rect::new(0.0, 0.0, c.width as f32, c.height as f32) };
+        let (x, y) = ((area.x.max(0.0) as u32).min(c.width), (area.y.max(0.0) as u32).min(c.height));
+        let (w, h) = ((area.w as u32).min(c.width - x), (area.h as u32).min(c.height - y));
+        let all = c.to_rgba8();
+        let rgba: Vec<u8> = (y..y + h).flat_map(|row| all[((row * c.width + x) * 4) as usize..((row * c.width + x + w) * 4) as usize].iter().copied()).collect();
+        image::save_buffer(&path, &rgba, w, h, image::ExtendedColorType::Rgba8).map_err(|e| format!("could not write {}: {e}", path.display()))?;
         Ok(path.display().to_string())
     }
 
@@ -949,6 +959,153 @@ mod process_tests {
         assert!(s.pump_until(Duration::from_secs(20), |_| seen.lock().unwrap().iter().any(|r| r.0 == "/typed")));
         let cookie = seen.lock().unwrap().iter().find(|r| r.0 == "/typed").unwrap().1.clone();
         assert_eq!(cookie, "s=1");
+    }
+
+    /// Frames of another site, in a process of their own, that have no
+    /// background: the page shows through them.
+    mod clear_frames {
+        use super::*;
+
+        const PAGE: u32 = 0xff_ee00;
+        const WHITE: u32 = 0xff_ffff;
+
+        /// Pages of one server on two sites. `/held` waits for the sender.
+        fn serve() -> (u16, std::sync::mpsc::Sender<()>) {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Arc::new(Mutex::new(held));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let held = held.clone();
+                    std::thread::spawn(move || {
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 { head.push(byte[0]); }
+                        let path = String::from_utf8_lossy(&head).split_whitespace().nth(1).unwrap_or_default().to_string();
+                        // The box at the left is blue, the rest is nothing.
+                        let frame = |style: &str| format!("<!doctype html><title>frame</title><style>{style}</style><body style='margin:0'><div style='width:50px;height:100px;background:#00f'></div>");
+                        let page = |frames: &str| format!("<!doctype html><title>owner</title><style>body{{margin:0;background:#fe0;height:3000px}}iframe{{position:absolute;left:0;width:100px;height:100px;border:0}}</style><div style='position:absolute;left:0;top:700px;width:300px;height:2000px;background:#0a0'></div>{frames}");
+                        let at = |top: u32, path: &str, style: &str| format!("<iframe style='top:{top}px;{style}' src='http://localhost:{port}{path}'></iframe>");
+                        let body = match path.as_str() {
+                            "/clear" => frame(""),
+                            "/solid" => frame("html{background:#fff}"),
+                            "/dark" => frame(":root{color-scheme:dark}"),
+                            "/held" => { let _ = held.lock().unwrap().recv(); frame("") }
+                            "/outer" => format!("<!doctype html><body style='margin:0'><iframe style='position:absolute;left:0;top:0;width:100px;height:100px;border:0' src='http://127.0.0.1:{port}/clear'></iframe>"),
+                            "/one" => page(&at(0, "/held", "")),
+                            // Half red over white, once: also beside the frames, and under one that is itself half there.
+                            "/tinted" => format!("<!doctype html><style>html{{background:rgba(255,0,0,.5)}}body{{margin:0;height:3000px}}iframe{{position:absolute;left:0;width:100px;height:100px;border:0}}</style>{}{}", at(0, "/clear", ""), at(110, "/solid", "opacity:.5")),
+                            "/inside" => format!("<!doctype html><body style='margin:0'>{}", at(0, "/clear", "position:absolute;left:0;width:100px;height:100px;border:0")),
+                            // One that sticks, one in a frame of the page's own site, one under a bar.
+                            "/more" => page(&format!("<div style='position:sticky;top:20px;height:100px;width:100px;z-index:1'>{}</div><iframe style='top:300px' src='/inside'></iframe>{}<div style='position:absolute;left:60px;top:450px;width:40px;height:100px;background:rgba(0,0,0,.5)'></div>",
+                                at(0, "/clear", ""), at(450, "/clear", ""))),
+                            _ => page(&(at(0, "/clear", "") + &at(110, "/solid", "") + &at(220, "/dark", "") + &at(330, "/dark", "color-scheme:dark") + &at(440, "/outer", "")
+                                + &at(550, "/clear", "position:fixed"))),
+                        };
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    });
+                }
+            });
+            (port, release)
+        }
+
+        /// What the window shows at (x, y) of the page area.
+        fn pixel(s: &mut Session, x: u32, y: u32) -> u32 {
+            let _ = s.app.paint(1200, 800);
+            let area = s.app.chrome().page_area();
+            let c = &s.app.canvas;
+            c.data[((area.y as u32 + y) * c.width + area.x as u32 + x) as usize] & 0xff_ffff
+        }
+
+        /// How the documents are spread over processes; without renderer
+        /// processes all of them are in one.
+        type Model = Option<ProcessModel>;
+
+        #[test]
+        fn the_page_shows_through_frames_of_another_site() { shows_through(Some(ProcessModel::Site)); }
+        #[test]
+        fn the_page_shows_through_frames_with_a_process_per_tab() { shows_through(Some(ProcessModel::PerTab)); }
+        #[test]
+        fn the_page_shows_through_frames_in_one_process() { shows_through(None); }
+
+        fn shows_through(model: Model) {
+            let apart = matches!(model, Some(ProcessModel::Site));
+            let _host = model.map(|model| TestHost::new(model, 12));
+            let (port, _release) = serve();
+            let mut s = Session::new(None, false).unwrap();
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/all\nwait-load 20{}", if apart { "\nexpect-frames 7 30" } else { "" })), 0);
+            for (top, want) in [(0, PAGE), (110, WHITE), (220, 0x12_1212), (330, PAGE), (440, PAGE), (550, PAGE)] {
+                assert!(s.pump_until(Duration::from_secs(10), |s| pixel(s, 25, top + 50) == 0xff && pixel(s, 75, top + 50) == want),
+                    "frame at {top}: {:06x} {:06x} for {want:06x}", pixel(&mut s, 25, top + 50), pixel(&mut s, 75, top + 50));
+            }
+            // The page moves under the fixed one.
+            assert_eq!(s.run_script("eval scrollTo(0, 400)\nwait 1"), 0);
+            assert!(s.pump_until(Duration::from_secs(10), |s| pixel(s, 25, 600) == 0xff && pixel(s, 75, 600) == 0x00_aa00), "scrolled: {:06x}", pixel(&mut s, 75, 600));
+            s.finish();
+        }
+
+        fn near(a: u32, b: u32) -> bool { [16, 8, 0].iter().all(|s| ((a >> s) & 255).abs_diff((b >> s) & 255) <= 3) }
+
+        #[track_caller]
+        fn settles(s: &mut Session, at: (u32, u32), want: u32) {
+            assert!(s.pump_until(Duration::from_secs(10), |s| near(pixel(s, at.0, at.1), want)), "({}, {}): {:06x} for {want:06x}", at.0, at.1, pixel(s, at.0, at.1));
+        }
+
+        #[test]
+        fn a_translucent_page_is_painted_once_under_its_frames() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, _release) = serve();
+            let mut s = Session::new(None, false).unwrap();
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/tinted\nwait-load 20\nexpect-frames 2 30")), 0);
+            for (at, want) in [((300, 50), 0xff_7f7f), ((25, 50), 0xff), ((75, 50), 0xff_7f7f), ((25, 160), 0x7f_3fbf), ((75, 160), 0xff_bfbf)] { settles(&mut s, at, want); }
+            s.finish();
+        }
+
+        #[test]
+        fn the_page_shows_through_a_sticky_a_nested_and_a_covered_frame() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, _release) = serve();
+            let mut s = Session::new(None, false).unwrap();
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/more\nwait-load 20\nexpect-frames 3 30")), 0);
+            for (at, want) in [((25, 50), 0xff), ((75, 50), PAGE), ((25, 350), 0xff), ((75, 350), PAGE), ((25, 500), 0xff), ((75, 500), 0x7f_7700)] { settles(&mut s, at, want); }
+            // What sticks shows what passes under it.
+            assert_eq!(s.run_script("eval scrollTo(0, 800)\nwait 1"), 0);
+            for (at, want) in [((25, 70), 0xff), ((75, 70), 0x00_aa00)] { settles(&mut s, at, want); }
+            s.finish();
+        }
+
+        /// Until it has a picture the page shows in its place, and no other color.
+        #[test]
+        fn a_frame_that_loads_never_flashes() { loads_quietly(Some(ProcessModel::Site)); }
+        #[test]
+        fn a_frame_that_loads_never_flashes_with_a_process_per_tab() { loads_quietly(Some(ProcessModel::PerTab)); }
+        #[test]
+        fn a_frame_that_loads_never_flashes_in_one_process() { loads_quietly(None); }
+
+        fn loads_quietly(model: Model) {
+            let _host = model.map(|model| TestHost::new(model, 12));
+            let (port, release) = serve();
+            let mut s = Session::new(None, false).unwrap();
+            s.app.navigate_tab(s.app.active, &format!("http://127.0.0.1:{port}/one"), true);
+            // (The page itself is on show.)
+            assert!(s.pump_until(Duration::from_secs(20), |s| pixel(s, 200, 50) == PAGE));
+            let mut seen = Vec::new();
+            let mut look = |s: &mut Session| {
+                for x in [25, 75] {
+                    let got = (x, pixel(s, x, 50));
+                    if !seen.contains(&got) { seen.push(got); }
+                }
+                pixel(s, 25, 50) == 0xff
+            };
+            assert!(!s.pump_until(Duration::from_secs(3), &mut look), "it has a picture already");
+            release.send(()).unwrap();
+            assert!(s.pump_until(Duration::from_secs(20), &mut look), "no picture");
+            s.pump_until(Duration::from_secs(4), |s| { look(s); false });
+            assert_eq!(seen, [(25, PAGE), (75, PAGE), (25, 0xff)], "{seen:06x?}");
+            s.finish();
+        }
     }
 
     /// Leaving a page: what answers a navigation decides what the tab shows.

@@ -603,6 +603,11 @@ impl TiledFrame {
     /// tiles hold, moved by `offset_dev`, for the page scroll `scroll` the
     /// frame was painted at.
     pub fn page_layers(&self, scroll: (f32, f32)) -> Vec<Arc<PageLayer>> {
+        self.numbered_page_layers(scroll).into_iter().map(|(_, layer)| layer).collect()
+    }
+
+    /// [`Self::page_layers`], each with the number of its layer in the tree.
+    pub fn numbered_page_layers(&self, scroll: (f32, f32)) -> Vec<(usize, Arc<PageLayer>)> {
         use rabbithole_engine::layout::StickyPatch;
         use rabbithole_engine::style::{Edges, Length};
         let mut out = Vec::new();
@@ -628,7 +633,7 @@ impl TiledFrame {
             });
             let layer = if info.offset_dev == (0, 0) { layer } else { layer.offset_by(info.offset_dev.0 as f32, info.offset_dev.1 as f32) };
             if !layer.is_empty() {
-                out.push(Arc::new(layer));
+                out.push((i, Arc::new(layer)));
             }
         }
         out

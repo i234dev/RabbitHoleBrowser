@@ -1024,6 +1024,10 @@ mod tests {
             remote_revision: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             mattes: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            backdrop: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            unders: Default::default(),
             #[cfg(target_os = "android")]
             hold_scroll: false,
             #[cfg(target_os = "android")]
@@ -1052,7 +1056,7 @@ mod tests {
                 name: String::new(), id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: true,
                 anchor: RemoteAnchor::Document, rect: area, clip: area, interactive: true, warped: false, ancestors: Vec::new(),
                 frame_policy: Vec::new(), scripts_disabled: false, forms_disabled: false, origin_sandboxed: false,
-                popups_disabled: false, containers: Vec::new(), fullscreen: false,
+                popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
             };
             let document = Document {
                 handle, url: Some(url), view: ViewSize::new(300, 300, 1.0), scroll: (0.0, 0.0), frame: Some(frame(content, Vec::new())),

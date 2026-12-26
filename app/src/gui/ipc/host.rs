@@ -298,6 +298,42 @@ impl Drop for Lease {
     }
 }
 
+/// The pixels of what lies under the tab's frames of other processes, by
+/// stamp: those its last frame named, and those that came since.
+#[derive(Default)]
+struct UnderStore {
+    pieces: HashMap<u64, rabbithole_engine::MattePixels>,
+    bytes: usize,
+}
+
+impl UnderStore {
+    /// A renderer that keeps to the limits has two frames' worth here at most:
+    /// what goes past that is not kept.
+    fn put(&mut self, stamp: u64, pixels: rabbithole_engine::MattePixels) {
+        let more = pixels.wire_bytes();
+        if self.bytes + more > 2 * rabbithole_engine::MAX_UNDER_BYTES || self.pieces.len() >= 2 * rabbithole_engine::MAX_UNDER_PIECES { return; }
+        self.bytes += more;
+        if let Some(old) = self.pieces.insert(stamp, pixels) { self.bytes -= old.wire_bytes(); }
+    }
+
+    /// Give the pieces a frame names their pixels and forget the others. One
+    /// that is not here, or of another size, is left out.
+    fn fill(&mut self, unders: &mut Arc<Vec<rabbithole_engine::RemoteUnder>>) {
+        if unders.is_empty() && self.pieces.is_empty() { return; }
+        let mut named = HashMap::new();
+        for under in Arc::make_mut(unders) {
+            under.pieces.retain_mut(|piece| {
+                let Some(pixels) = self.pieces.get(&piece.stamp).filter(|p| p.len() == piece.width as usize * piece.height as usize) else { return false };
+                piece.pixels = pixels.clone();
+                named.insert(piece.stamp, pixels.clone());
+                true
+            });
+        }
+        self.bytes = named.values().map(|p| p.wire_bytes()).sum();
+        self.pieces = named;
+    }
+}
+
 struct TabEntry {
     embedded: Option<frame_gate::EmbeddedTab>,
     sink: Sink,
@@ -309,6 +345,7 @@ struct TabEntry {
     next_download_id: Arc<AtomicU64>,
     settings: Mutex<ContentSettings>,
     busy: Arc<AtomicU64>,
+    unders: Mutex<UnderStore>,
     /// Frame buffers the browser created for this tab (read-only mappings),
     /// by id, until the renderer frees them.
     #[cfg(any(target_os = "linux", target_os = "android", windows))]
@@ -894,6 +931,7 @@ impl Host {
             settings: Mutex::new(config.settings.clone()),
             busy,
             buffers: Mutex::new(Vec::new()),
+            unders: Mutex::default(),
                         tiles: Default::default(),
             #[cfg(target_os = "macos")]
             tile_credits: Mutex::new(Vec::new()),
@@ -1589,8 +1627,9 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                     };
                     (entry.sink)(tab, epoch, FromContent::RemoteFrames(snapshot));
                 }
-                FromContent::Frame(frame) => {
+                FromContent::Frame(mut frame) => {
                     if sane(&frame) {
+                        lock(&entry.unders).fill(&mut frame.unders);
                         #[cfg(target_os = "android")]
                         if !process.first_frame.swap(true, Ordering::Relaxed) {
                             log::info!("isolation id={} tab={tab} epoch={epoch} first inline frame", process.pid);
@@ -1682,10 +1721,15 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                     if !process.first_frame.swap(true, Ordering::Relaxed) {
                         log::info!("isolation id={} tab={tab} epoch={epoch} first shared frame grant={buffer} bytes={len}", process.pid);
                     }
+                    lock(&entry.unders).fill(&mut frame.unders);
                     frame.video = video.into_iter().map(|info| VideoLayer::remote(info.plane, info.size, entry.videos.get_or_create(info.stream).remote.clone())).collect();
                     (entry.sink)(tab, epoch, FromContent::Frame(frame));
                 }
             }
+        }
+        ToBrowser::UnderPiece { tab, epoch, stamp, pixels } => {
+            if !fds.is_empty() { return false; }
+            if let Some(entry) = process.entry(tab, epoch) { lock(&entry.unders).put(stamp, pixels); }
         }
         ToBrowser::TileFrame { tab, epoch, meta } => {
             if !fds.is_empty() {
@@ -2125,6 +2169,7 @@ fn on_tile_frame(process: &Arc<Process>, entry: &Arc<TabEntry>, tab: u64, epoch:
         let _ = process.out.send(Some(to_bytes(&ToRenderer::ResyncTiles { tab, epoch })));
     }
     frame.tiles = Some(tiles);
+    lock(&entry.unders).fill(&mut frame.unders);
     frame.video = video.into_iter().map(|info| VideoLayer::remote(info.plane, info.size, entry.videos.get_or_create(info.stream).remote.clone())).collect();
     (entry.sink)(tab, epoch, FromContent::Frame(frame));
     true
@@ -3739,6 +3784,8 @@ pub(crate) mod tests {
         let mut frame = Frame {
             remote_revision: 0,
             mattes: Default::default(),
+            backdrop: Default::default(),
+            unders: Default::default(),
             seq: 1,
             video: Vec::new(),
             layers: Vec::new(),
@@ -4324,6 +4371,43 @@ pub(crate) mod tests {
         }
         assert_eq!(data.len(), SIZE);
         assert!(data.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8), "the body arrived intact and in order");
+    }
+
+    /// A renderer that sends pieces without end, or a frame that names others
+    /// than it sent, costs the browser no more than two frames' worth.
+    #[test]
+    fn hostile_under_pieces_are_bounded_and_wrong_ones_left_out() {
+        use rabbithole_engine::{MatteBuilder, MattePixels, RemoteUnder, UnderPiece, MAX_UNDER_BYTES, MAX_UNDER_PIECES, UNDER_PIECE};
+        let area = UNDER_PIECE * UNDER_PIECE;
+        let pixels = |area: u32, runs: u32| -> MattePixels {
+            let mut b = MatteBuilder::default();
+            for i in 0..runs { b.push(0xff00_0000 | i, if i + 1 == runs { area - i } else { 1 }); }
+            b.finish()
+        };
+        // No two pixels alike: the byte limit is reached first.
+        let noise = pixels(area, area);
+        let mut store = UnderStore::default();
+        for stamp in 0..2000 { store.put(stamp, noise.clone()); }
+        assert_eq!(store.pieces.len(), 2 * MAX_UNDER_BYTES / noise.wire_bytes());
+        assert_eq!(store.bytes, store.pieces.len() * noise.wire_bytes());
+        // Flat ones: the count.
+        let mut store = UnderStore::default();
+        for stamp in 0..20_000 { store.put(stamp, pixels(area, 1)); }
+        assert_eq!(store.pieces.len(), 2 * MAX_UNDER_PIECES);
+        // The same stamp again does not count twice.
+        let mut store = UnderStore::default();
+        for _ in 0..3 { store.put(7, noise.clone()); }
+        store.put(8, pixels(12, 3));
+        assert_eq!(store.bytes, noise.wire_bytes() + 3 * 8);
+        // One never sent, one of another size, and two good ones.
+        let piece = |stamp, width, height| UnderPiece { stamp, offset: (0, 0), width, height, pixels: MattePixels::default() };
+        let mut unders = Arc::new(vec![RemoteUnder { id: 1, layer: 0, pieces: vec![piece(99, 4, 3), piece(7, 4, 3), piece(8, 4, 3), piece(8, 6, 2)] }]);
+        store.fill(&mut unders);
+        assert_eq!(unders[0].pieces.iter().map(|p| (p.stamp, p.width, p.pixels.len())).collect::<Vec<_>>(), [(8, 4, 12), (8, 6, 12)]);
+        // What the frame did not name is gone, and its bytes with it.
+        assert_eq!((store.pieces.len(), store.bytes), (1, 3 * 8));
+        store.fill(&mut Arc::default());
+        assert_eq!((store.pieces.len(), store.bytes), (0, 0));
     }
 
     #[test]
@@ -5031,6 +5115,7 @@ pub(crate) mod tests {
             settings: Mutex::new(ContentSettings::new(true, true, false)),
             busy: Arc::new(AtomicU64::new(0)),
             buffers: Mutex::new(Vec::new()),
+            unders: Mutex::default(),
                         tiles: Default::default(),
             #[cfg(target_os = "macos")]
             tile_credits: Mutex::new(Vec::new()),
@@ -5153,6 +5238,8 @@ pub(crate) mod tests {
         let frame = Frame {
             remote_revision: 0,
             mattes: Default::default(),
+            backdrop: Default::default(),
+            unders: Default::default(),
             seq: 1,
             video: Vec::new(),
             layers: Vec::new(),
@@ -6568,6 +6655,7 @@ pub(crate) mod tests {
             settings: Mutex::new(cfg.settings.clone()),
             busy: Arc::new(AtomicU64::new(0)),
             buffers: Mutex::new(Vec::new()),
+            unders: Mutex::default(),
                         tiles: Default::default(),
             #[cfg(target_os = "macos")]
             tile_credits: Mutex::new(Vec::new()),

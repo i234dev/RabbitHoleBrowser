@@ -164,6 +164,9 @@ fn frame(tiles: Option<TiledFrame>, layers: Vec<Arc<PageLayer>>, origin: (f32, f
         remote_revision: 0,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         mattes: Default::default(),
+        backdrop: Default::default(),
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        unders: Default::default(),
         content: (700.0, 5000.0), min_scroll_x: 0.0,
         background: Color::rgb(0xf4, 0xe9, 0xd8),
         scroll_containers: Arc::new(Vec::new()),
