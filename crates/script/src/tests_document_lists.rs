@@ -76,18 +76,17 @@ fn document_lists_are_one_live_object_each_after_every_change() {
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
 
+/// 500 steps, 50 to a script: the time a script may take is for each of them,
+/// and all in one were too much for a slow machine.
 #[test]
 fn random_changes_keep_the_document_lists_right() {
     let (mut env, mut host) = setup(PAGE);
-    let out = run(
-        &mut env,
-        &mut host,
-        &(CHECK.to_string()
-            + r#"
-        let seed = 7; const rnd = (n) => (seed = (seed * 48271) % 2147483647) % n;
-        const names = ['one', 'two', 'three', ''], tags = ['form', 'a', 'img', 'embed', 'area', 'div', 'input'];
-        const out = [];
-        for (let i = 0; i < 500; i++) {
+    let start = CHECK.to_string()
+        + r#"
+        globalThis.seed = 7; globalThis.rnd = (n) => (seed = (seed * 48271) % 2147483647) % n;
+        globalThis.names = ['one', 'two', 'three', '']; globalThis.tags = ['form', 'a', 'img', 'embed', 'area', 'div', 'input'];
+        globalThis.out = [];
+        globalThis.steps = (from, to) => { for (let i = from; i < to; i++) {
             const all = [...document.body.querySelectorAll('*')], e = all.length ? all[rnd(all.length)] : null;
             const place = e && rnd(3) ? e : document.body;
             const k = rnd(8);
@@ -98,11 +97,15 @@ fn random_changes_keep_the_document_lists_right() {
             else if (k === 6 && e && !e.contains(place)) place.append(e);
             else if (k === 7 && e) rnd(2) ? e.id = names[rnd(3)] : e.toggleAttribute('href');
             check('step ' + i);
-        }
-        console.log('end');
-    "#),
-    );
-    assert_eq!(out, ["end"]);
+        } };
+        console.log('ready');
+    "#;
+    assert_eq!(run(&mut env, &mut host, &start), ["ready"]);
+    for from in (0..500).step_by(50) {
+        let to = from + 50;
+        let out = run(&mut env, &mut host, &format!("steps({from}, {to}); console.log('done ' + {to});"));
+        assert_eq!(out, [format!("done {to}")]);
+    }
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
 
