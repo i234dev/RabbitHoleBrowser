@@ -98,4 +98,19 @@ fn full() {
     println!("{} newly passing, {} regressions", fixes.len(), regressions.len());
     let lines: Vec<String> = regressions.iter().map(|r| format!("{} {} {}", r.status.as_str(), r.path, r.message)).collect();
     assert!(regressions.is_empty(), "test262 regressions:\n{}", lines.join("\n"));
+    let counts = count_differences(&results, &base);
+    assert!(counts.is_empty(), "another number of tests than the baseline:\n{}", counts.join("\n"));
+}
+
+/// Tests that are not there count as a difference, whatever their outcome.
+#[test]
+fn missing_tests_are_seen() {
+    let base = read_baseline("commit x\ntotal 3 1 1 75.00\ndir language/types 2 0 1\ndir staging 1 1 0\nfail staging/b.js\n");
+    let run = |paths: &[(&str, Status)]| -> Vec<Outcome> { paths.iter().map(|(p, s)| Outcome { path: p.to_string(), status: *s, message: String::new() }).collect() };
+    let mut all = vec![("language/types/a.js", Status::Pass), ("language/types/b.js", Status::Pass), ("language/types/c.js", Status::Skip), ("staging/a.js", Status::Pass), ("staging/b.js", Status::Fail)];
+    assert!(count_differences(&run(&all), &base).is_empty());
+    all.truncate(3);
+    assert_eq!(count_differences(&run(&all), &base), ["all: 3 tests, baseline 5", "staging: 0 tests, baseline 2"]);
+    all.push(("new/a.js", Status::Pass));
+    assert_eq!(count_differences(&run(&all), &base).len(), 3);
 }

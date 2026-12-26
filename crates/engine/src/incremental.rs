@@ -1667,7 +1667,8 @@ impl Engine {
             if page.background.a == 255 {
                 canvas.fill_rect(r, page.background);
             }
-            canvas.pop_clip();
+            // (The clip stays: scaled back, `css` can reach a hair further, and
+            // what is translucent there would be painted twice.)
             if scaled {
                 canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
                 let css = Rect::new(r.x / scale, r.y / scale, r.w / scale, r.h / scale);
@@ -1676,6 +1677,7 @@ impl Engine {
             } else {
                 rabbithole_layout::paint_region(&page.display_list, canvas, &page.fonts, scroll.0, scroll.1, r);
             }
+            canvas.pop_clip();
         }
     }
 }
