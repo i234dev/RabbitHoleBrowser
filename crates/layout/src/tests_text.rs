@@ -260,6 +260,13 @@ fn a_right_to_left_plaintext_line_aligns_by_its_own_direction() {
 }
 
 #[test]
+fn a_mixed_run_of_preserved_and_ideographic_spaces_hangs() {
+    let fx = Fx::new("<div id=d style='width:2.5em;white-space:pre-wrap'>\u{3042}\u{3042}<span>\u{3000}\u{3000} \u{3000} \u{3000}</span>\u{3042}\u{3042}</div>");
+    let t = fx.layout();
+    assert_eq!(fx.block(&t, "d").lines.len(), 2);
+}
+
+#[test]
 fn letter_spacing_is_not_applied_at_the_line_end() {
     let fx = Fx::new("<div id=d style='letter-spacing:10px;width:300px;text-align:right'>ab</div>");
     let t = fx.layout();

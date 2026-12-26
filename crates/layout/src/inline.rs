@@ -2088,7 +2088,11 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             let fits = self.cur.x + self.pending_w() + width - trailing_ls - sep_hang + end <= self.cur.right + 0.01;
             // Preserved spaces at the end of a `pre-wrap` line hang: they
             // never move to the next line (CSS Text 3 §4.1.3).
-            let hangs = wraps &&  !self.style(item).white_space.is_break_spaces() && self.cur.has_content && !text.is_empty() && text.chars().all(|c| c == ' ' || c == '\t');
+            // (Other space separators hang the same way when they follow
+            // preserved spaces or text, but after a collapsible space they
+            // start the next line, as in browsers.)
+            let hangs = wraps && !self.style(item).white_space.is_break_spaces() && self.cur.has_content && !text.is_empty()
+                && text.chars().all(|c| c == ' ' || c == '\t' || (self.cur.pending_space.is_none() && lb::is_space_separator(c)));
             if fits || hangs || guard > 10_000 {
                 self.push_text(text, width, item, break_before);
                 return;
