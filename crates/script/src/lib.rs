@@ -108,6 +108,8 @@ pub use service_worker::{ServiceWorkerRegistry, ServiceWorkerScope, ServiceWorke
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_heap_cost;
+#[cfg(test)]
 mod tests_webapi;
 #[cfg(test)]
 mod tests_view_transitions;
@@ -614,6 +616,21 @@ fn run_network_waiters(realm: &mut Realm) -> bool {
     true
 }
 
+/// Heap bytes after each built-in file, when a test asks for them.
+#[cfg(test)]
+mod builtin_cost {
+    type Log = Vec<(&'static str, usize)>;
+    thread_local!(pub static LOG: std::cell::RefCell<Option<Log>> = const { std::cell::RefCell::new(None) });
+
+    pub fn note(name: &'static str, realm: &rabbithole_js::Realm) {
+        LOG.with(|l| {
+            if let Some(log) = l.borrow_mut().as_mut() {
+                log.push((name, realm.heap_census().accounted()));
+            }
+        })
+    }
+}
+
 /// Worker realms: the worker global scope (after the window APIs).
 const WORKER_JS: &str = include_str!("js/worker.js");
 
@@ -909,6 +926,8 @@ impl ScriptHost {
                     let msg = realm.error_to_string(&e);
                     eprintln!("[rabbithole] {name} failed: {msg}");
                 }
+                #[cfg(test)]
+                builtin_cost::note(name, realm);
             }
             if worker.is_some() {
                 if let Err(e) = realm.eval_builtin(WORKER_JS, "rabbithole:worker.js") {
