@@ -97,7 +97,105 @@ fn sheet(r: &mut Rng) -> String {
     css
 }
 
+/// A sheet about controls, whose state other controls of the form decide.
+fn form_sheet(r: &mut Rng) -> String {
+    let states = [":default", ":indeterminate", ":valid", ":invalid", ":checked", ":disabled", ":enabled", ":required", ":placeholder-shown"];
+    let mut css = String::new();
+    for i in 0..4 + r.below(5) {
+        let state = r.pick(&states).to_string();
+        let tag = r.pick(&["", "input", "button", "form", "fieldset", "select", "option", ".a", ".b"]).to_string();
+        let selector = match r.below(6) {
+            0 => format!("{tag}{state} + {}", simple(r)),
+            1 => format!("{tag}{state} {}", simple(r)),
+            2 => format!("{}:has({tag}{state})", simple(r)),
+            3 => format!("{tag}:not({state})"),
+            4 => format!("{tag}{state} ~ {}{}", simple(r), structural(r)),
+            _ => format!("{tag}{state}"),
+        };
+        css.push_str(&format!("{selector} {{ {} }}\n", r.pick(&["color: rgb(1, 2, 3)", "margin-left: 7px", "padding-top: 3px", "text-indent: 4px"]).replace("3", &(3 + i).to_string())));
+    }
+    css
+}
+
+/// `random_element`, sometimes a control.
+fn random_control(r: &mut Rng, page: &mut Page) -> NodeId {
+    let radio = |checked: bool| {
+        let mut a = vec![("type".to_string(), "radio".to_string()), ("name".to_string(), "g".to_string()), ("required".to_string(), String::new())];
+        if checked { a.push(("checked".into(), String::new())); }
+        ("input", a)
+    };
+    let (tag, attrs) = match r.below(9) {
+        0 => ("button", vec![]),
+        1 => ("input", vec![("type".to_string(), "submit".to_string())]),
+        2 => radio(false),
+        3 => radio(true),
+        4 => ("input", vec![("required".to_string(), String::new())]),
+        5 => ("fieldset", vec![("disabled".to_string(), String::new())]),
+        6 => ("fieldset", vec![]),
+        7 => ("form", vec![]),
+        _ => ("legend", vec![]),
+    };
+    let e = page.doc.create_element(tag, attrs);
+    if matches!(tag, "fieldset" | "form" | "legend") {
+        for _ in 0..1 + r.below(3) {
+            let k = random_control(r, page);
+            page.doc.append_child(e, k);
+        }
+    }
+    e
+}
+
+/// A sheet where values, too, depend on the siblings, the parent or the place
+/// in the document: what must not have relied on restyling every sibling.
+fn value_sheet(r: &mut Rng) -> String {
+    let props = [
+        "width: calc(10px * sibling-index())", "height: calc(3px * sibling-count())", "--n: sibling-index()", "--n: sibling-count()", "--len: calc(5px * sibling-index())",
+        "--own: calc(5px * sibling-count())", "margin-left: calc(1px * var(--n, 3))", "text-indent: var(--len, 2px)", "padding-top: var(--own, 1px)", "font-size: calc(10px + 1px * sibling-index())",
+        "width: --twice(sibling-count())", "margin-top: --place()", "color: if(style(--n: 2): red; else: green)", "text-indent: inherit", "margin-left: inherit", "width: calc(1em * sibling-index())",
+        "display: flex", "display: grid", "display: inline-block", "display: list-item; list-style-position: inside", "display: contents", "float: left", "order: sibling-index()", "display: none",
+        "counter-increment: c", "counter-reset: c sibling-index()", "counter-set: c 7", "counter-reset: c",
+        "container-type: inline-size; container-name: box", "container-name: other", "width: 50cqw",
+        "position: relative; anchor-name: --a", "position: absolute; left: anchor(--a right, 3px)", "z-index: sibling-index(); position: relative", "color: rgb(calc(20 * sibling-index()) 0 0)",
+        "quotes: '<' '>'", "text-indent: attr(data-x px, 4px)",
+    ];
+    let contents = ["counter(c)", "counters(c, '.')", "open-quote 'x'", "'x' close-quote", "counter(list-item)", "attr(class)", "'y'"];
+    let mut css = String::from(
+        "@property --len { syntax: '<length>'; inherits: true; initial-value: 1px } @property --own { syntax: '<length>'; inherits: false; initial-value: 2px }\n\
+         @function --twice(--k) { result: calc(2px * var(--k)) } @function --place() { result: calc(1px * sibling-index()) }\n",
+    );
+    for _ in 0..4 + r.below(6) {
+        // (Half of them match by nothing that a child list change flips: what the
+        // value reads is then the only reason to restyle.)
+        let mut selector = if r.below(2) == 0 { simple(r) } else { complex(r, 0) };
+        let prop = match r.below(6) {
+            0 => {
+                selector.push_str(*r.pick(&["::before", "::after"]));
+                format!("content: {}; {}", r.pick(&contents), r.pick(&props[..16]))
+            }
+            1 => {
+                selector.push_str(*r.pick(&["::first-letter", "::first-line", "::marker"]));
+                r.pick(&props[..12]).to_string()
+            }
+            _ => r.pick(&props).to_string(),
+        };
+        let rule = format!("{selector} {{ {prop} }}");
+        css.push_str(&match r.below(10) {
+            0 => format!("@container (min-width: 120px) {{ {rule} }}\n"),
+            1 => format!("@container style(--n: 2) {{ {rule} }}\n"),
+            2 => format!("@scope ({}) to ({}) {{ {rule} }}\n", complex(r, 1), complex(r, 1)),
+            3 => format!("{} {{ &{} {{ {prop} }} }}\n", complex(r, 1), structural(r)),
+            4 => format!(":nth-child({} of {}) {{ {prop} }}\n", r.pick(&["odd", "2", "n + 2"]), complex(r, 1)),
+            _ => format!("{rule}\n"),
+        });
+    }
+    css
+}
+
 fn random_element(r: &mut Rng, page: &mut Page, deep: usize) -> NodeId {
+    // (Only the pages with controls have a form at the start.)
+    if page.doc.element_by_id("controls").is_some() && r.below(2) == 0 {
+        return random_control(r, page);
+    }
     let mut attrs = Vec::new();
     if r.below(3) > 0 {
         let mut c = r.pick(&CLASSES).to_string();
@@ -212,6 +310,10 @@ fn change(r: &mut Rng, page: &mut Page, out: &mut Vec<NodeId>) -> String {
 }
 
 fn sequences(seeds: std::ops::Range<u64>, doctype: &str, shadow: bool) {
+    sequences_with(seeds, doctype, shadow, false, sheet);
+}
+
+fn sequences_with(seeds: std::ops::Range<u64>, doctype: &str, shadow: bool, controls: bool, sheet: fn(&mut Rng) -> String) {
     let mut failed = Vec::new();
     for seed in seeds.clone() {
         let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ (seed + 1).wrapping_mul(0x1234_5678_9ABC_DEF1));
@@ -225,6 +327,11 @@ fn sequences(seeds: std::ops::Range<u64>, doctype: &str, shadow: bool) {
             "{doctype}<html><head><style>{css}</style></head><body><div id=root><p class=a>1</p><div class=b><span>2</span><span class=c>3</span></div>\
              <div id=host class=c>{template}<span class=a slot=s>7</span><p>8</p></div><section class=d><p>9</p></section></div><p class=b>10</p></body></html>"
         );
+        let html = if controls {
+            html.replace("</section></div>", "</section><form id=controls><button>1</button><input type=radio name=g required><fieldset><legend><input required></legend><input type=radio name=g></fieldset></form></div>")
+        } else {
+            html
+        };
         let (engine, mut page) = load(&html);
         assert_eq!(page.doc.shadow_root(page.doc.element_by_id("host").unwrap()).is_some(), shadow, "the shadow tree");
         let mut out = Vec::new();
@@ -260,6 +367,21 @@ fn random_child_changes_match_a_full_restyle_in_quirks_mode() {
 #[test]
 fn random_child_changes_in_a_shadow_tree_match_a_full_restyle() {
     sequences(2000..2300, "<!doctype html>", true);
+}
+
+#[test]
+fn random_child_changes_match_a_full_restyle_with_values_that_depend_on_siblings() {
+    sequences_with(3000..3600, "<!doctype html>", false, false, value_sheet);
+}
+
+#[test]
+fn random_child_changes_match_a_full_restyle_with_controls() {
+    sequences_with(5000..5500, "<!doctype html>", false, true, form_sheet);
+}
+
+#[test]
+fn random_child_changes_in_a_shadow_tree_match_a_full_restyle_with_values_that_depend_on_siblings() {
+    sequences_with(4000..4300, "<!doctype html>", true, false, value_sheet);
 }
 
 /// A page of 40 sections with 20 paragraphs each.
@@ -352,4 +474,81 @@ fn a_node_moved_into_unused_fallback_content_loses_its_style() {
     assert!(page.styles.get(a).is_none());
     restyled(&engine, &mut page, "the slot is free", |page| page.doc.detach(used));
     assert!(page.styles.get(a).is_some());
+}
+
+/// `sibling-index()` and `sibling-count()` in each kind of value, on a page
+/// without a rule that matches by the siblings: `(css, markup)`, where `#t` has
+/// two element siblings before it and one after.
+const COUNTING: [(&str, &str); 13] = [
+    ("#t { width: calc(10px * sibling-index()); height: calc(10px * sibling-count()) }", "<i id=t>t</i>"),
+    ("#t { --n: sibling-count(); width: calc(10px * var(--n)) }", "<i id=t>t</i>"),
+    ("#t { --n: sibling-index() } #t b { width: calc(10px * var(--n)) }", "<i id=t><b>t</b></i>"),
+    ("@property --l { syntax: '<length>'; inherits: true; initial-value: 0px } #t { --l: calc(10px * sibling-count()) } #t b { width: var(--l) }", "<i id=t><b>t</b></i>"),
+    ("@function --f() { result: calc(10px * sibling-count()) } #t { width: --f() }", "<i id=t>t</i>"),
+    ("#t { font-size: calc(10px * sibling-index()) }", "<i id=t><b>t</b></i>"),
+    ("#t::before { content: 'x'; margin-left: calc(10px * sibling-count()) }", "<i id=t>t</i>"),
+    ("#t::first-line { font-size: calc(10px * sibling-index()) }", "<p id=t>t</p>"),
+    ("#t::first-letter { font-size: calc(10px * sibling-count()) }", "<p id=t>t</p>"),
+    ("", "<i id=t style='width: calc(10px * sibling-count())'>t</i>"),
+    ("", "<div id=t><template shadowrootmode=open><style>:host { width: calc(10px * sibling-count()); height: calc(10px * sibling-index()) }</style>x</template></div>"),
+    ("i { width: calc(10px * sibling-index()) }", "<i id=t>t</i>"),
+    ("@container style(--n: 3) { b { color: red } } @property --n { syntax: '<integer>'; inherits: true; initial-value: 0 } #t { --n: sibling-index() }", "<i id=t><b>t</b></i>"),
+];
+
+#[test]
+fn values_that_count_siblings_follow_the_child_list() {
+    for (css, target) in COUNTING {
+        let (engine, mut page) = load(&format!(
+            "<!doctype html><html><head><style>i, b {{ display: block }} {css}</style></head><body><div id=p><i id=a>a</i><i id=b>b</i>{target}<i id=z>z</i></div></body></html>"
+        ));
+        let id = |page: &Page, id: &str| page.doc.element_by_id(id).unwrap();
+        let (p, a, b, z) = (id(&page, "p"), id(&page, "a"), id(&page, "b"), id(&page, "z"));
+        restyled(&engine, &mut page, &format!("{css}: a sibling before it removed"), |page| page.doc.detach(a));
+        restyled(&engine, &mut page, &format!("{css}: the sibling after it removed"), |page| page.doc.detach(z));
+        restyled(&engine, &mut page, &format!("{css}: a sibling put first"), |page| page.doc.insert_before(p, a, Some(b)));
+        restyled(&engine, &mut page, &format!("{css}: a sibling put last"), |page| page.doc.append_child(p, z));
+        restyled(&engine, &mut page, &format!("{css}: a sibling moved from before to after it"), |page| page.doc.insert_before(p, b, None));
+        restyled(&engine, &mut page, &format!("{css}: many changes"), |page| {
+            for _ in 0..6 {
+                let e = page.doc.create_element("i", vec![]);
+                page.doc.append_child(p, e);
+            }
+        });
+    }
+}
+
+/// The same for what is slotted or exposed as a part.
+#[test]
+fn values_that_count_siblings_follow_the_child_list_across_shadow_trees() {
+    let (engine, mut page) = load(
+        "<!doctype html><html><head><style>#host::part(x) { width: calc(10px * sibling-count()) }</style></head><body><div id=host><template shadowrootmode=open>\
+         <style>::slotted(p) { width: calc(10px * sibling-index()); height: calc(10px * sibling-count()) }</style><section><u id=u></u><b part=x>x</b></section><slot></slot></template>\
+         <p id=a>1</p><p>2</p></div></body></html>",
+    );
+    let (host, a) = (page.doc.element_by_id("host").unwrap(), page.doc.element_by_id("a").unwrap());
+    let root = page.doc.shadow_root(host).unwrap();
+    let section = page.doc.descendants(root).find(|&n| page.doc.tag(n) == Some("section")).unwrap();
+    restyled(&engine, &mut page, "a slotted sibling removed", |page| page.doc.detach(a));
+    restyled(&engine, &mut page, "a slotted sibling added", |page| page.doc.append_child(host, a));
+    let u = page.doc.create_element("u", vec![]);
+    restyled(&engine, &mut page, "a sibling of the part added", |page| page.doc.append_child(section, u));
+    restyled(&engine, &mut page, "a sibling of the part removed", |page| page.doc.detach(u));
+}
+
+/// Only the elements with such values restyle, not their siblings.
+#[test]
+fn values_that_count_siblings_restyle_only_the_elements_with_them() {
+    let (engine, mut page) = long_page("#one { width: calc(10px * sibling-count()) }");
+    let body = page.doc.body().unwrap();
+    let plain = restyled(&engine, &mut page, "without one", |page| {
+        let s = page.doc.create_element("div", vec![]);
+        page.doc.append_child(body, s);
+    });
+    let first = page.doc.child_elements(body).next().unwrap();
+    restyled(&engine, &mut page, "an element gets one", |page| page.doc.set_attr(first, "id", Some("one")));
+    let with = restyled(&engine, &mut page, "with one", |page| {
+        let s = page.doc.create_element("div", vec![]);
+        page.doc.append_child(body, s);
+    });
+    assert_eq!(with, plain + 1, "{plain} elements without one");
 }

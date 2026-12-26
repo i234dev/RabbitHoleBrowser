@@ -178,6 +178,9 @@ struct InvalidationMap {
     scroll_marker: u8,
     /// Compounds whose match depends on the element's siblings.
     structural: StructuralDeps,
+    /// Compounds with a state that other controls of the form decide:
+    /// `:default`, `:indeterminate`, `:valid`, `:invalid`.
+    form_state: CompoundDeps,
     empty: u8,
     /// Subject features of the `:empty` relations.
     empty_dep: Dep,
@@ -352,11 +355,12 @@ impl InvalidationMap {
 
     /// Can inserting or removing the subtree at `root` change what some
     /// `:has()` matches?
-    fn may_affect_has(&self, doc: &Document, root: NodeId) -> bool {
+    /// (`left`: see [`any_in_subtree`].)
+    fn may_affect_has(&self, doc: &Document, root: NodeId, left: &HashMap<NodeId, Vec<NodeId>>) -> bool {
         if self.has_any {
             return true;
         }
-        doc.descendants(root).any(|n| {
+        any_in_subtree(doc, root, left, &mut |n| {
             let Some(el) = doc.element(n) else { return false };
             let [tags, ids, classes, attrs] = &self.has_features;
             tags.contains(el.tag.as_str())
@@ -480,6 +484,9 @@ impl InvalidationMap {
             }
         }
         for p in &c.pseudos {
+            if matches!(p, Pseudo::Default | Pseudo::Indeterminate | Pseudo::Valid | Pseudo::Invalid | Pseudo::UserValid | Pseudo::UserInvalid) {
+                self.form_state.add(c, rel, subject);
+            }
             match p {
                 Pseudo::Hover => self.hover.add(c, rel, self.subject.as_ref()),
                 Pseudo::Active => self.active.add(c, rel, self.subject.as_ref()),
@@ -536,6 +543,9 @@ impl InvalidationMap {
                 | Pseudo::Open => {
                     let rel = if matches!(p, Pseudo::Valid | Pseudo::Invalid | Pseudo::Indeterminate | Pseudo::Default) { rel | R_HAS } else { rel };
                     for a in ["value", "checked", "placeholder", "required", "readonly", "disabled", "type", "min", "max", "selected", "data-rh-indeterminate", "data-rh-custom-validity", "data-rh-user-validity", "open", "contenteditable"] {
+                        // (A disabled fieldset bars the controls in it from
+                        // validation and makes them read-only.)
+                        let rel = if a == "disabled" { rel | R_DESC } else { rel };
                         add_attr_dep(&mut self.attrs, a, rel, subject);
                     }
                 }
@@ -1446,6 +1456,11 @@ pub struct StyleEngine {
     vars_memo: Vec<Option<crate::cascade::VarsMemo>>,
     /// Element uses `inherit` on a non-inherited property.
     inherit_dep: Vec<bool>,
+    /// Some value of the element (or of its pseudo-elements) was computed
+    /// from its `sibling-index()` or `sibling-count()`.
+    sibling_dep: Vec<bool>,
+    /// Some element has `sibling_dep` (or had it once).
+    any_sibling_dep: bool,
     need: Vec<u8>,
     decls: DeclCache,
     /// Dynamic state the current styles were computed with.
@@ -1494,6 +1509,92 @@ fn state_chain(doc: &Document, node: Option<NodeId>) -> Vec<NodeId> {
         current = doc.parent(node).map(|p| if doc.shadow_roots.is_empty() { p } else { doc.shadow_host(p).unwrap_or(p) });
     }
     chain
+}
+
+/// Does `f` hold for a node in the subtree at `root`, or for one that was in it
+/// and was taken out since the last restyle (`left`: the children taken out, by
+/// their former parent)?
+fn any_in_subtree(doc: &Document, root: NodeId, left: &HashMap<NodeId, Vec<NodeId>>, f: &mut dyn FnMut(NodeId) -> bool) -> bool {
+    if left.is_empty() {
+        return doc.descendants(root).any(f);
+    }
+    let mut roots = vec![root];
+    let mut seen = HashSet::from([root]);
+    while let Some(root) = roots.pop() {
+        for n in doc.descendants(root) {
+            if f(n) {
+                return true;
+            }
+            roots.extend(left.get(&n).into_iter().flatten().copied().filter(|&c| seen.insert(c)));
+        }
+    }
+    false
+}
+
+/// The elements whose `:default`, `:indeterminate`, `:valid` or `:invalid` can
+/// flip because a control was inserted or removed: the submit buttons of its
+/// form, the radio buttons of its group, and the forms, fieldsets and select
+/// these controls are (or were) in.
+fn form_state_flips(doc: &Document, log: &MutationLog, left: &HashMap<NodeId, Vec<NodeId>>) -> HashSet<NodeId> {
+    let is_type = |e: &rabbithole_dom::ElementData, types: &[&str]| e.attr("type").is_some_and(|t| types.iter().any(|k| t.trim().eq_ignore_ascii_case(k)));
+    let submits = |e: &rabbithole_dom::ElementData| e.tag == "button" && !is_type(e, &["button", "reset"]) || e.tag == "input" && is_type(e, &["submit", "image"]);
+    let mut out = HashSet::new();
+    let mut looked: HashSet<(NodeId, NodeId)> = HashSet::new();
+    // Whole trees with radio groups that changed, by their names, and forms
+    // whose first submit button may be another. (Forms can nest through
+    // scripts: the outermost one.)
+    let mut groups: HashMap<NodeId, HashSet<&str>> = HashMap::new();
+    let mut forms: HashSet<NodeId> = HashSet::new();
+    let owners = |from: NodeId, out: &mut HashSet<NodeId>| {
+        let (mut root, mut form, mut cur) = (from, None, Some(from));
+        while let Some(p) = cur {
+            if matches!(doc.tag(p), Some("form" | "fieldset" | "select")) {
+                out.insert(p);
+                form = Some(p).filter(|&p| doc.is_element(p, "form")).or(form);
+            }
+            root = p;
+            cur = doc.parent(p);
+        }
+        (root, form)
+    };
+    for mu in &log.entries {
+        let Mutation::Children { parent, child } = mu else { continue };
+        if doc.element(*child).is_none() || !doc.is_connected(*parent) || !looked.insert((*parent, *child)) {
+            continue;
+        }
+        let (mut any, mut submit, mut names) = (false, false, HashSet::new());
+        any_in_subtree(doc, *child, left, &mut |d| {
+            let Some(e) = doc.element(d) else { return false };
+            any |= matches!(e.tag.as_str(), "input" | "button" | "select" | "textarea" | "option");
+            submit |= submits(e);
+            if e.tag == "input" && is_type(e, &["radio"]) {
+                names.extend(e.attr("name").filter(|n| !n.is_empty()));
+            }
+            false
+        });
+        if !any {
+            continue;
+        }
+        let (root, form) = owners(*parent, &mut out);
+        if !names.is_empty() {
+            groups.entry(root).or_default().extend(names);
+        }
+        forms.extend(form.filter(|_| submit));
+    }
+    for form in forms {
+        out.extend(doc.descendants(form).filter(|&d| doc.element(d).is_some_and(submits)));
+    }
+    for (root, names) in groups {
+        let radios = doc.descendants(root).filter(|&d| {
+            doc.element(d).is_some_and(|e| e.tag == "input" && is_type(e, &["radio"]) && e.attr("name").is_some_and(|n| names.contains(n)))
+        });
+        for radio in radios {
+            owners(radio, &mut out);
+            out.insert(radio);
+        }
+    }
+    out.retain(|&e| doc.is_connected(e));
+    out
 }
 
 fn state_chains(doc: &Document, state: &MatchState) -> [Vec<NodeId>; 3] {
@@ -1613,6 +1714,8 @@ impl StyleEngine {
             pseudo_vars: HashMap::new(),
             vars_memo: Vec::new(),
             inherit_dep: Vec::new(),
+            sibling_dep: Vec::new(),
+            any_sibling_dep: false,
             need: Vec::new(),
             decls: DeclCache::default(),
             state: MatchState::default(),
@@ -1711,6 +1814,8 @@ impl StyleEngine {
         self.pseudo_vars.clear();
         self.vars_memo = (0..n).map(|_| None).collect();
         self.inherit_dep = vec![false; n];
+        self.sibling_dep = vec![false; n];
+        self.any_sibling_dep = false;
         self.need = vec![0; n];
         self.state = opts.state.clone();
         self.state_chains = state_chains(doc, opts.state);
@@ -1921,6 +2026,7 @@ impl StyleEngine {
             self.vars.resize(n, None);
             self.vars_memo.resize_with(n, || None);
             self.inherit_dep.resize(n, false);
+            self.sibling_dep.resize(n, false);
         }
         self.need.clear();
         self.need.resize(n, 0);
@@ -2011,7 +2117,20 @@ impl StyleEngine {
         let passing = |parent: NodeId, child: NodeId, times: u32| times % 2 == 0 && doc.parent(child) != Some(parent);
         let mut toggles: HashMap<(NodeId, NodeId), u32> = HashMap::new();
         let mut came_or_went: HashMap<NodeId, Vec<&str>> = HashMap::new();
-        if sd.rel() != 0 {
+        // Children taken out, by their former parent: a subtree that was moved
+        // or removed may have held them.
+        let mut left: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        if inval.has_has || inval.form_state.rel != 0 {
+            for mu in &log.entries {
+                if let Mutation::Children { parent, child } = mu {
+                    if doc.element(*child).is_some() && doc.parent(*child) != Some(*parent) {
+                        left.entry(*parent).or_default().push(*child);
+                    }
+                }
+            }
+        }
+        let sibling_dep = self.any_sibling_dep.then_some(&self.sibling_dep[..]);
+        if sd.rel() != 0 || sibling_dep.is_some() {
             for mu in &log.entries {
                 if let Mutation::Children { parent, child } = mu {
                     *moved.entry(*child).or_default() += 1;
@@ -2035,6 +2154,7 @@ impl StyleEngine {
         let mut swept: HashSet<NodeId> = HashSet::new();
         let mut has_done: HashSet<NodeId> = HashSet::new();
         let mut parent_done: HashSet<NodeId> = HashSet::new();
+        let mut counted: HashSet<NodeId> = HashSet::new();
         let has_slot = |n: NodeId| doc.element(n).is_some() && doc.descendants(n).any(|d| doc.is_element(d, "slot"));
         let host_of_tree = |n: NodeId| doc.containing_shadow_root(n).and_then(|r| doc.shadow_host(r));
         for mu in &log.entries {
@@ -2138,7 +2258,7 @@ impl StyleEngine {
                         continue;
                     }
                     if inval.has_has && !has_done.contains(&parent)
-                        && ((inval.has_adjacent && doc.element(child).is_some()) || inval.may_affect_has(doc, child))
+                        && ((inval.has_adjacent && doc.element(child).is_some()) || inval.may_affect_has(doc, child, &left))
                     {
                         // A new or removed child can match an argument itself,
                         // or change which existing elements are adjacent.
@@ -2156,11 +2276,24 @@ impl StyleEngine {
                             }
                         }
                     }
+                    // Values with `sibling-index()` or `sibling-count()`: the
+                    // count is another for every sibling, on both sides.
+                    if let Some(dep) = sibling_dep {
+                        if doc.element(child).is_some() && came_or_went.contains_key(&parent) && counted.insert(parent) {
+                            for k in doc.child_elements(parent) {
+                                if dep.get(k).copied().unwrap_or(false) {
+                                    m.mark(k, N_SELF);
+                                }
+                            }
+                        }
+                    }
                     // The controls in the first legend of a disabled fieldset
                     // are not disabled: another legend may be the first now.
                     if doc.is_element(child, "legend") && doc.is_element(parent, "fieldset") && doc.attr(parent, "disabled").is_some() {
                         if let Some(dep) = inval.attrs.get("disabled") {
                             m.apply_state(parent, dep, &mut scoped);
+                            // (An argument of `:has()` may match below.)
+                            m.structural_has(parent, if dep.has_rel != 0 { R_HAS | R_DESC } else { 0 });
                         }
                     }
                     if doc.element(child).is_some() && sd.rel() != 0 && !swept.contains(&parent)
@@ -2219,6 +2352,16 @@ impl StyleEngine {
                             m.apply_state(p, &inval.empty_dep, &mut scoped);
                         }
                     }
+                }
+            }
+        }
+        if inval.form_state.rel != 0 {
+            for e in form_state_flips(doc, log, &left) {
+                let Some(el) = doc.element(e) else { continue };
+                let mut dep = Dep::default();
+                inval.form_state.collect(el, &mut dep);
+                if dep.rel | dep.has_rel != 0 {
+                    m.apply_state(e, &dep, &mut scoped);
                 }
             }
         }
@@ -2548,6 +2691,8 @@ impl StyleEngine {
                 let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: (!sampling).then_some(&bloom), style_source: Some(&so_far) };
                 let out: ElementOut = compute_element(doc, node, &parent, &pvars, root_fs, &cx, &mut decls, Some(&mut share), &mut candidates, &mut matched, Some(&mut self.vars_memo[node]));
                 self.inherit_dep[node] = out.inherit_dep;
+                self.sibling_dep[node] = out.sibling_dep;
+                self.any_sibling_dep |= out.sibling_dep;
                 if node == html {
                     if old.as_ref().map(|o| o.font_size != out.style.font_size).unwrap_or(false) {
                         // rem units everywhere depend on it.
