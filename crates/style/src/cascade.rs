@@ -205,6 +205,9 @@ pub(crate) struct RuleIndex {
     /// Rightmost compound keyed only by an attribute selector.
     by_attr: FxMap<String, Vec<usize>>,
     universal: Vec<usize>,
+    /// Otherwise universal rules whose subject has `:root`: only candidates
+    /// for the root element. (Every page has the user-agent ones.)
+    root: Vec<usize>,
     /// Otherwise universal rules whose subject needs a top-layer state
     /// (`:fullscreen`, `:popover-open`, `:modal`): only candidates while the
     /// document's top layer is not empty.
@@ -230,7 +233,7 @@ impl RuleIndex {
         };
         self.rules.capacity() * size_of::<IndexedRule>()
             + table(&self.by_id) + table(&self.by_class) + table(&self.by_tag) + table(&self.by_attr)
-            + (self.universal.capacity() + self.top_layer.capacity() + self.host.capacity() + self.slotted.capacity() + self.part.capacity()) * size_of::<usize>()
+            + (self.universal.capacity() + self.root.capacity() + self.top_layer.capacity() + self.host.capacity() + self.slotted.capacity() + self.part.capacity()) * size_of::<usize>()
             + self.functions.capacity() * size_of::<(String, (u32, std::sync::Arc<FunctionRule>))>()
     }
 }
@@ -426,6 +429,8 @@ impl RuleIndex {
                             SubjectKey::Attr(attr) => self.by_attr.entry(attr).or_default().push(idx),
                         }
                     }
+                } else if last.pseudos.iter().any(|p| matches!(p, Pseudo::Root)) {
+                    self.root.push(idx);
                 } else if last.pseudos.iter().any(|p| matches!(p, Pseudo::Fullscreen | Pseudo::PopoverOpen | Pseudo::Modal)) {
                     self.top_layer.push(idx);
                 } else { self.universal.push(idx); }
@@ -441,6 +446,10 @@ impl RuleIndex {
             None => return,
         };
         out.extend_from_slice(&self.universal);
+        // (What `:root` matches.)
+        if !self.root.is_empty() && doc.parent(node).is_some_and(|p| matches!(doc.node(p).data, rabbithole_dom::NodeData::Document)) {
+            out.extend_from_slice(&self.root);
+        }
         if !doc.top_layer.is_empty() { out.extend_from_slice(&self.top_layer); }
         // The selector matcher compares SVG/XML local names without ASCII
         // case; parent-derived tag covers must use the same lookup semantics.
@@ -7907,6 +7916,27 @@ mod subject_cover_tests {
         let node = doc.find_element("div").unwrap();
         let mut candidates = Vec::new(); index.doc.candidates(&doc, node, &mut candidates);
         assert_eq!(candidates.iter().filter(|&&i| !index.doc.rules[i].is_ua).count(), 1);
+    }
+
+    /// `:root` rules, the user-agent sheet's too, are not tried on every
+    /// element, and still found for the root.
+    #[test]
+    fn root_rules_are_candidates_of_the_root_element_only() {
+        let doc = rabbithole_html::parse("<html class=dark><body><div class=a></div></body></html>");
+        let sheets = vec![parse_stylesheet(":root {--a:1} :root:not(.light) {--b:1} :is(:root, .a) {--c:1} :root .a {--d:1} :not(:root) {--e:1} :root { & {--f:1} }")];
+        let env = MediaEnv { width: 100., height: 100., screen: true, scripting: true };
+        let index = ScopeIndex::build(&sheets, &env);
+        let state = Default::default();
+        let mut candidates = Vec::new();
+        for node in doc.descendants(0).filter(|&n| doc.element(n).is_some()) {
+            index.doc.candidates(&doc, node, &mut candidates);
+            let found: Vec<_> = candidates.iter().copied().filter(|&i| rabbithole_css::matches_with(&index.doc.rules[i].selector, &doc, node, &state)).collect();
+            let expected: Vec<_> = (0..index.doc.rules.len()).filter(|&i| rabbithole_css::matches_with(&index.doc.rules[i].selector, &doc, node, &state)).collect();
+            assert_eq!(found, expected, "node={node}");
+            let root = doc.html_element() == Some(node);
+            let direct = |i: &&usize| index.doc.rules[**i].selector.compounds.last().is_some_and(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Root)));
+            assert_eq!(candidates.iter().filter(direct).count() > 0, root, "node={node}");
+        }
     }
 }
 
