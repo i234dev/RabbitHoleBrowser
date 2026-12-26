@@ -374,6 +374,14 @@ pub(crate) fn paint_box_shadows(list: &mut DisplayList, geom: &BoxGeometry, shad
     }
 }
 
+/// The area that the background color covers: the clip of the last layer.
+pub(crate) fn color_area(style: &ComputedStyle) -> BoxArea {
+    let last = style.background_layers.len().max(1) - 1;
+    style.background_spec.as_deref().and_then(|s| s.clip.as_ref()).map(|v| v[last % v.len()].0)
+        .or_else(|| style.background_layers.last().map(|l| l.clip))
+        .unwrap_or(BoxArea::BorderBox)
+}
+
 /// Paint `background-color` and all `background-image` layers.
 pub(crate) fn paint_backgrounds(
     list: &mut DisplayList,
@@ -399,9 +407,7 @@ pub(crate) fn paint_backgrounds(
     // has no layer but keeps them).
     let spec = style.background_spec.as_deref();
     let last = layers.len().max(1) - 1;
-    let color_clip = spec.and_then(|s| s.clip.as_ref()).map(|v| v[last % v.len()].0)
-        .or_else(|| layers.last().map(|l| l.clip))
-        .unwrap_or(BoxArea::BorderBox);
+    let color_clip = color_area(style);
     let color_local = spec.and_then(|s| s.attachment.as_ref()).map(|v| v[last % v.len()])
         .map(|(fixed, local)| local && !fixed)
         .or_else(|| layers.last().map(|l| l.local && !l.fixed))

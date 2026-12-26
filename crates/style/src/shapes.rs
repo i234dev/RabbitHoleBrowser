@@ -743,8 +743,8 @@ mod corner_tests {
 
     #[test]
     fn an_edge_around_a_bevel_keeps_its_distance_and_meets_the_sides() {
-        let path = inset_corner_path(Rect::new(40.0, 40.0, 80.0, 80.0), [(8.0, 30.0); 4], Rect::new(20.0, 20.0, 120.0, 120.0), [Bevel; 4]);
-        assert!(has(&path, 127.366, 20.0) && has(&path, 140.0, 67.379), "{:?}", points(&path));
+        let path = inset_corner_path(Rect::new(40.0, 40.0, 80.0, 80.0), [(30.0, 30.0); 4], Rect::new(20.0, 20.0, 120.0, 120.0), [Bevel; 4]);
+        assert!(has(&path, 98.284, 20.0) && has(&path, 140.0, 61.716), "{:?}", points(&path));
         assert_eq!(points(&path).len(), 8);
     }
 

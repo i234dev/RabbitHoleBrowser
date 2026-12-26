@@ -2961,7 +2961,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         // the whole shape, with the backgrounds over it inside its inner
         // edge (no background shows through the antialiased edges).
         let shaped_border = if shaped && style.has_visible_border() && style.border_image.is_none() { self.shaped_border(b, shaped_radii) } else { None };
-        let border_first = shaped_border.as_ref().is_some_and(|sb| sb.2.a == 255) && widget.is_none() && !skip_bg;
+        // (Only under a background that covers it: a color inside the
+        // padding box at least.)
+        let covered = || style.background_color.a == 255 && background::color_area(style) != rabbithole_style::BoxArea::ContentBox
+            && !style.background_layers.iter().any(|l| l.clip_text || l.clip_border_area);
+        let border_first = shaped_border.as_ref().is_some_and(|sb| sb.2.a == 255) && widget.is_none() && !skip_bg && covered();
         if let Some((_, inner, color)) = shaped_border.as_ref().filter(|_| border_first) {
             self.list.push(DisplayItem::Rect { rect, color: *color, radius: 0.0 });
             self.list.push(DisplayItem::PushClipPath { bounds: rect, clip: PaintClip::path(inner.clone(), FillRule::NonZero, None), anchor: Point::new(rect.x, rect.y) });
@@ -4849,6 +4853,9 @@ fn split_masked_backgrounds(style: &rabbithole_style::ComputedStyle) -> (rabbith
     let text_color = style.background_layers.last().is_some_and(|l| masked(l));
     boxed.background_layers.retain(|l| !masked(l));
     texty.background_layers.retain(|l| masked(l));
+    // (The image of a box without layers: here either half may have none.)
+    boxed.background_image = None;
+    texty.background_image = None;
     for l in &mut texty.background_layers {
         l.clip = rabbithole_style::BoxArea::BorderBox;
     }
