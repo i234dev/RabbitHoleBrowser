@@ -4691,8 +4691,14 @@ fn highlight_styles(doc: &Document, styles: &rabbithole_style::StyledTree, incr:
 
 fn resolve_url(base: &str, raw: &str) -> Option<String> {
     let raw = raw.trim();
-    if raw.is_empty() || raw.starts_with("data:") {
-        return if raw.is_empty() { None } else { Some(raw.to_string()) };
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with("data:") {
+        // (Images are kept under the parsed URL, which drops tabs and
+        // newlines and encodes what is not ASCII.)
+        let clean = raw.bytes().fold(true, |ok, b| ok & (0x20..0x7f).contains(&b));
+        return if clean { Some(raw.to_string()) } else { Url::parse_absolute(raw).map(|u| u.to_string()) };
     }
     // (Subresources of dangling markup are not fetched.)
     if Url::potentially_dangling_markup(raw) {
