@@ -90,7 +90,7 @@ pub struct ObserverReg {
     pub target: NodeRef,
     pub target_object: ObjectId,
     /// Removed subtrees still covered by this registration until notification.
-    pub transient_targets: Vec<NodeRef>,
+    pub transient_targets: HashSet<NodeRef>,
     pub child_list: bool,
     pub attributes: bool,
     pub character_data: bool,
@@ -311,6 +311,10 @@ pub struct HostState {
     /// Elements focusable through a platform-provided behavior.
     pub implicitly_focusable: HashSet<NodeRef>,
     pub mutation_records: HashMap<ObjectId, Vec<MutationRecord>>,
+    /// Documents that nodes of the queued records and of the transient
+    /// targets belong to (or did): an adoption out of any other document
+    /// has no node to look for in them.
+    pub recorded_docs: HashSet<u32>,
     pub pending_observers: Vec<ObjectId>,
     /// Select wrappers with a queued selectedcontent update.
     pub pending_selectedcontent_updates: HashSet<ObjectId>,

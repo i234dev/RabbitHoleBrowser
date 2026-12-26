@@ -59,7 +59,7 @@ fn mo_observe(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
     if !(child_list || attributes || character_data) {
         return Err(realm.throw_type_error("The options object must set at least one of 'attributes', 'characterData', or 'childList' to true."));
     }
-    let reg = ObserverReg { observer: o, target, target_object, transient_targets: Vec::new(), child_list, attributes, character_data, subtree, attribute_old_value, attribute_filter };
+    let reg = ObserverReg { observer: o, target, target_object, transient_targets: Default::default(), child_list, attributes, character_data, subtree, attribute_old_value, attribute_filter };
     let st = state();
     let mut st = st.borrow_mut();
     if let Some(old) = st.observers.iter_mut().find(|r| r.observer == o && r.target == target) {
@@ -163,7 +163,11 @@ pub(crate) fn notify_mutations(realm: &mut Realm, _: Value, _: &[Value]) -> JsRe
             for reg in st.observers.iter_mut().filter(|r| r.observer == observer) {
                 reg.transient_targets.clear();
             }
-            st.mutation_records.remove(&observer).unwrap_or_default()
+            let list = st.mutation_records.remove(&observer).unwrap_or_default();
+            if st.mutation_records.is_empty() && st.observers.iter().all(|r| r.transient_targets.is_empty()) {
+                st.recorded_docs.clear();
+            }
+            list
         };
         if list.is_empty() { continue; }
         let cb = get_hidden(realm, observer, "__callback");
