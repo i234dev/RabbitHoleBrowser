@@ -4209,6 +4209,14 @@ impl Engine {
                 self.cancel_effects(page, node, true);
             }
         }
+        // A `::backdrop` whose element left the top layer is gone: showing
+        // the element again starts its animations anew.
+        let closed: Vec<NodeId> = page.anim.animations.iter().map(|a| a.node)
+            .filter(|&n| matches!(key_pseudo(n), Some(rabbithole_css::PseudoElement::Backdrop)) && !page.doc.top_layer.contains(&key_node(n)))
+            .collect();
+        for node in closed {
+            self.cancel_effects(page, node, true);
+        }
         for (node, old, new) in changes {
             match &new {
                 Some(s) if !s.transitions.is_empty() => {
