@@ -37,6 +37,7 @@ pub mod netlog;
 pub mod robots;
 pub mod blocker;
 pub mod orb;
+pub mod wake;
 mod rec;
 
 mod initiator;

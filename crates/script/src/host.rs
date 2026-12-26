@@ -26,6 +26,17 @@ impl NodeRef {
     }
 }
 
+/// One [`Look`](rabbithole_net::wake::Look) for each thing a document waits for.
+#[derive(Default)]
+pub struct NetworkLooks {
+    pub scripts: rabbithole_net::wake::Look,
+    pub fetches: rabbithole_net::wake::Look,
+    pub reads: rabbithole_net::wake::Look,
+    pub sockets: rabbithole_net::wake::Look,
+    pub workers: rabbithole_net::wake::Look,
+    pub waiters: rabbithole_net::wake::Look,
+}
+
 /// Event target identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetKey {
@@ -270,6 +281,8 @@ pub struct HostState {
     pub grace_until: f64,
     /// Time (ms) of the last `run_timers` call.
     pub last_tick: f64,
+    /// The same moment on the system's clock.
+    pub last_tick_at: Option<std::time::Instant>,
     /// The page visibility `visibilitychange` was last fired for.
     pub last_hidden: bool,
     /// `pagehide` ran: the document is unloading and no longer visible.
@@ -354,6 +367,10 @@ pub struct HostState {
     pub console_marks: HashMap<String, f64>,
     pub console_counts: HashMap<String, u32>,
     pub pending_script_events: Vec<(NodeRef, &'static str)>,
+    /// What was last seen of the results of the network, by what waits for them.
+    pub looks: NetworkLooks,
+    /// Functions that wait for a stylesheet or font: called when a result arrives.
+    pub network_waiters: Vec<Value>,
     /// Dynamically inserted external scripts being downloaded in the background.
     pub pending_script_fetches: Vec<crate::node::PendingScriptFetch>,
     /// `fetch()` / async XHR requests running in the background.

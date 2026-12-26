@@ -41,13 +41,14 @@ impl HostEnv for NavigationEnv<'_> {
     fn fetch_background(&mut self, request: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
         if !request.url.is_http() { return None; }
         let fetcher = self.web_fetcher();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = rabbithole_net::wake::wake_channel(fetcher.signal.as_ref());
         std::thread::spawn(move || { let _ = tx.send(fetcher.request(&request).map_err(|e| e.to_string())); });
         Some(rx)
     }
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         Some(self.web_fetcher())
     }
+    fn network_signal(&self) -> Option<rabbithole_net::wake::NetworkSignal> { self.engine.loader.fetcher.signal.clone() }
     fn font_context(&mut self) -> Option<Rc<rabbithole_gfx::FontContext>> { Some(self.engine.fonts.clone()) }
     fn navigate(&mut self, _: Url, _: bool) {}
     fn cookies(&mut self, _url: &Url) -> String { String::new() }
@@ -106,6 +107,9 @@ pub struct PendingServiceWorkerNavigation {
 impl PendingServiceWorkerNavigation {
     /// See [`rabbithole_script::ServiceWorkerNavigationHandle::redirected`].
     pub fn redirected(&self) -> Option<(&Url, rabbithole_net::ReferrerPolicy)> { self.inner.redirected() }
+
+    /// When to poll it next (engine clock, ms).
+    pub fn next_due(&self, now: f64) -> f64 { self.inner.next_due(now) }
 
     pub fn take_console(&mut self) -> Vec<(String,String)> { std::mem::take(&mut self.console) }
 

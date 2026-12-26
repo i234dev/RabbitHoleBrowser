@@ -328,7 +328,7 @@
       const check = () => {
         if (N.flushStyles) N.flushStyles();
         if (!N.fontLoadsPending || !N.fontLoadsPending()) res();
-        else setTimeout(check, 10);
+        else N.afterNetwork(check);
       };
       check();
     });

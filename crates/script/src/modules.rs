@@ -719,11 +719,16 @@ fn wait_prefetched(realm: &mut Realm, key: &str) -> Option<ImportResponse> {
     }
     let PendingImport { rx, guard } = state().borrow_mut().modules.prefetch.in_flight.remove(key)?;
     let t = std::time::Instant::now();
+    let signal = with_env(|env| env.network_signal());
     let result = loop {
-        match rx.recv_timeout(std::time::Duration::from_millis(2)) {
+        let seen = signal.as_ref().map(|s| s.arrivals());
+        match rx.recv_timeout(std::time::Duration::from_millis(if signal.is_some() { 0 } else { 2 })) {
             Ok(r) => break r,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => pump_prefetches(realm),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Err("module request dropped".to_string()),
+        }
+        if let (Some(signal), Some(seen)) = (&signal, seen) {
+            signal.wait(seen, None);
         }
     };
     rabbithole_js::exclude_from_watchdog(t.elapsed());

@@ -1040,3 +1040,17 @@ fn an_element_in_fullscreen_matches_modal() {
     page.doc.set_fullscreen(d, true);
     assert_eq!(eval(&e, &mut page, "document.getElementById('d').matches(':modal')"), "true");
 }
+
+/// What script reads of a `::backdrop` does not depend on the top layer: the
+/// rules that match every element apply too, though none is tried for the
+/// elements of the page.
+#[test]
+fn the_computed_style_of_a_backdrop_needs_no_top_layer() {
+    let mut e = engine();
+    let html = "<!doctype html><style>::backdrop { color: rgb(255, 0, 0) } dialog::backdrop { top: 5px } *, ::backdrop { --x: 1 }</style><dialog id=d></dialog><dialog id=o></dialog><div id=v></div>";
+    let mut page = e.load_html(html, Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
+    let ask = "[d, v].map(n => { const s = getComputedStyle(n, '::backdrop'); return [s.color, s.position, s.top, s.getPropertyValue('--x')].join('/') }).join(' ')";
+    let closed = eval(&e, &mut page, ask);
+    assert_eq!(closed, "rgb(255, 0, 0)/fixed/5px/1 rgb(255, 0, 0)/fixed/0px/1");
+    assert_eq!(eval(&e, &mut page, &format!("o.showModal(); {ask}")), closed);
+}

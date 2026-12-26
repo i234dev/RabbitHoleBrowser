@@ -163,6 +163,8 @@ fn set_hook(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
 /// Poll every connection and dispatch its events (event loop turn).
 /// Returns whether anything was delivered.
 pub(crate) fn poll(realm: &mut Realm) -> bool {
+    let signal = with_env(|env| env.network_signal());
+    state().borrow_mut().looks.sockets.take(signal.as_ref());
     let (hook, batch): (Option<Value>, Vec<(u32, Value, Vec<Event>)>) = with_sockets(|s| {
         let batch = s
             .conns
