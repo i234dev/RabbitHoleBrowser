@@ -3304,6 +3304,15 @@ fn set_typed_value(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Valu
 
 fn replace_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, important: bool, typed: bool) {
     let mut list = parse_style(n);
+    // Setting what the declaration already says changes no attribute, so it
+    // makes no mutation record (CSSOM `setProperty`: only when updated).
+    // Observers that write styles back would otherwise never stop.
+    // (A shorthand set again also resets the longhands declared after it.)
+    if !typed && list.typed & typed_bit(prop) == 0 && list.items.iter().any(|(k, v, i)| k == prop && v == value && *i == important)
+        && COMPUTED_LONGHANDS.contains(&prop)
+    {
+        return;
+    }
     // Updating a declaration that is already present keeps its index, so a
     // script that walks `style[i]` while re-setting each property (consent
     // dialogs make every declaration important this way) visits them all.

@@ -3914,3 +3914,10 @@ fn check_visibility_follows_boxes_and_the_flat_tree() {
     let js = "h.attachShadow({mode:'open'}); [a, b, s, c, d].map(n => n.checkVisibility()).join()";
     assert_eq!(eval(&e, &mut page, js), "false,false,true,false,true");
 }
+
+#[test]
+fn setting_a_style_property_to_its_value_records_no_mutation() {
+    let (e, mut page) = load("<!doctype html><div id=t style='height:100px'></div>");
+    let js = "const o = new MutationObserver(() => {}); o.observe(t, {attributes: true}); t.style.height = '100px'; t.style.setProperty('height', '100px'); const same = o.takeRecords().length; t.style.height = '101px'; [same, o.takeRecords().length].join()";
+    assert_eq!(eval(&e, &mut page, js), "0,1");
+}
