@@ -1105,12 +1105,10 @@ pub(crate) fn add_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: Valu
     {
         let st = state();
         let mut st = st.borrow_mut();
-        let list = st.listeners.entry(key).or_default();
-        if list.iter().any(|l| l.ty == ty && l.capture == capture && realm.strict_equals(&l.callback, &cb)) {
+        if st.listeners.get(&key).is_some_and(|list| list.iter().any(|l| l.ty == ty && l.capture == capture && realm.strict_equals(&l.callback, &cb))) {
             return;
         }
-        list.push(Listener { ty: ty.to_string(), callback: cb.clone(), capture, once, passive, signal, removed: Rc::new(std::cell::Cell::new(false)), is_handler: false, builtin: false });
-        *st.listener_counts.entry((key, ty.to_string())).or_insert(0) += 1;
+        st.push_listener(key, Listener { ty: ty.to_string(), callback: cb.clone(), capture, once, passive, signal, removed: Rc::new(std::cell::Cell::new(false)), is_handler: false, builtin: false });
     }
     root_listener(realm, key, &cb);
     if let Some(sig) = signal {
@@ -1190,20 +1188,11 @@ pub(crate) fn remove_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: &
     let removed_cb = {
         let st = state();
         let mut st = st.borrow_mut();
-        let Some(list) = st.listeners.get_mut(&key) else { return };
+        let Some(list) = st.listeners.get(&key) else { return };
         let pos = list.iter().position(|l| l.ty == ty && l.capture == capture && realm.strict_equals(&l.callback, cb));
         match pos {
             Some(p) => {
-                let l = list.remove(p);
-                l.removed.set(true);
-                if let std::collections::hash_map::Entry::Occupied(mut count) = st.listener_counts.entry((key, ty.to_string())) {
-                    if *count.get() <= 1 {
-                        count.remove();
-                    } else {
-                        *count.get_mut() -= 1;
-                    }
-                }
-                Some(l.callback)
+                Some(st.take_listener(key, p).callback)
             }
             None => None,
         }
@@ -2204,10 +2193,8 @@ fn handler_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
         if let Some(key) = target_key(realm, &this) {
             let st = state();
             let mut st = st.borrow_mut();
-            let list = st.listeners.entry(key).or_default();
-            if !list.iter().any(|l| l.is_handler && l.ty == spec.ty) {
-                list.push(Listener { ty: spec.ty.to_string(), callback: Value::Null, capture: false, once: false, passive: false, signal: None, removed: Rc::new(std::cell::Cell::new(false)), is_handler: true, builtin: false });
-                *st.listener_counts.entry((key, spec.ty.to_string())).or_insert(0) += 1;
+            if !st.listeners.get(&key).is_some_and(|list| list.iter().any(|l| l.is_handler && l.ty == spec.ty)) {
+                st.push_listener(key, Listener { ty: spec.ty.to_string(), callback: Value::Null, capture: false, once: false, passive: false, signal: None, removed: Rc::new(std::cell::Cell::new(false)), is_handler: true, builtin: false });
             }
         }
     }

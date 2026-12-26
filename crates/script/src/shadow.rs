@@ -1568,10 +1568,11 @@ fn ce_define(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> 
     for document in documents {
         let candidates: Vec<NodeRef> = with_doc(document.doc, |doc| {
             doc.shadow_including_descendants(Document::ROOT).into_iter()
-                .filter(|&n| doc.custom_element_registry(n) == binding && match &extends {
+                // (The name first: few elements have it, and the registry is a table to look in.)
+                .filter(|&n| match &extends {
                     None => doc.tag(n) == Some(name.as_str()),
                     Some(ext) => doc.tag(n) == Some(ext.as_str()) && doc.custom_element_is(n) == Some(name.as_str()),
-                })
+                } && doc.custom_element_registry(n) == binding)
                 .map(|node| NodeRef { doc: document.doc, node }).collect()
         });
         let upgrades: Vec<_> = candidates.into_iter().filter_map(|candidate| {

@@ -241,8 +241,10 @@ impl RuleIndex {
 
 /// What [`ScopeIndex::insert_doc_sheets`] changed.
 pub(crate) struct InsertedSheets {
-    /// The subject of every new rule has one of these.
-    pub(crate) features: DocRuleFeatures,
+    /// The subject of every rule that went has one of these.
+    pub(crate) removed: DocRuleFeatures,
+    /// The rules that came.
+    pub(crate) added: AddedRules,
     /// The new rules are `doc.rules[n..]` and the old ones kept their
     /// indices (`None`: the document index was built again).
     pub(crate) appended_from: Option<usize>,
@@ -250,17 +252,64 @@ pub(crate) struct InsertedSheets {
     pub(crate) keyframes: Vec<String>,
 }
 
-/// Add the features the subject of `style` must have (one of them) to
-/// `out`; false when the rule styles something other than its subject
-/// element or has no such feature.
-fn style_rule_features(style: &StyleRule, out: &mut DocRuleFeatures) -> bool {
-    if style.layer.is_some() || style.scopes.is_some() {
-        return false;
+/// Rules a document got since its last restyle: only the elements their selectors match now get
+/// another style from them. (One they match later, after a change of the document or of the
+/// state, is found like for any other rule.)
+#[derive(Default)]
+pub(crate) struct AddedRules {
+    /// The declarations of each rule, which tell it in the index.
+    decls: Vec<std::sync::Arc<[Declaration]>>,
+    /// The subject of every one has one of these, unless `any`.
+    features: DocRuleFeatures,
+    any: bool,
+}
+
+impl AddedRules {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.decls.is_empty()
     }
-    for sel in style.selectors.iter() {
-        if is_slotted_selector(sel) || is_part_selector(sel) || is_host_selector(sel) || rabbithole_css::selector::may_match_host(sel) {
-            return false;
+
+    pub(crate) fn extend(&mut self, other: AddedRules) {
+        self.decls.extend(other.decls);
+        self.any |= other.any;
+        self.features.extend(other.features);
+    }
+
+    fn add(&mut self, style: &StyleRule) {
+        self.decls.push(style.declarations.clone());
+        self.any |= !style_rule_features(style, &mut self.features);
+    }
+
+    /// The elements of the document's tree some of the rules match.
+    pub(crate) fn matched(&self, index: &RuleIndex, doc: &Document, state: &MatchState, out: &mut Vec<NodeId>) {
+        let ptr = |d: &std::sync::Arc<[Declaration]>| std::sync::Arc::as_ptr(d) as *const Declaration as usize;
+        let mine: HashSet<(usize, usize)> = self.decls.iter().map(|d| (ptr(d), d.len())).collect();
+        let is_new: Vec<bool> = index.rules.iter().map(|r| !r.is_ua && mine.contains(&(ptr(&r.decls), r.decls.len()))).collect();
+        let mut candidates = Vec::new();
+        for n in doc.descendants(Document::ROOT) {
+            let Some(el) = doc.element(n) else { continue };
+            if !self.any && !self.features.may_match(el) {
+                continue;
+            }
+            index.candidates(doc, n, &mut candidates);
+            if candidates.iter().any(|&i| is_new[i] && rabbithole_css::matches_with(&index.rules[i].selector, doc, n, state)) {
+                out.push(n);
+            }
         }
+    }
+}
+
+/// Does the rule style nothing but the elements of the document its selectors match (and their
+/// pseudo-elements), wherever it stands among the layers?
+fn plain_style_rule(style: &StyleRule) -> bool {
+    style.layer.is_none() && style.scopes.is_none() && !style.selectors.iter().any(|sel|
+        is_slotted_selector(sel) || is_part_selector(sel) || is_host_selector(sel) || rabbithole_css::selector::may_match_host(sel))
+}
+
+/// Add the features the subject of a [`plain_style_rule`] must have (one of them) to
+/// `out`; false when it has no such feature.
+fn style_rule_features(style: &StyleRule, out: &mut DocRuleFeatures) -> bool {
+    for sel in style.selectors.iter() {
         let Some(keys) = sel.compounds.last().and_then(|compound| subject_cover(compound, 0)) else {
             return false;
         };
@@ -286,6 +335,13 @@ pub(crate) struct DocRuleFeatures {
 }
 
 impl DocRuleFeatures {
+    fn extend(&mut self, other: DocRuleFeatures) {
+        self.ids.extend(other.ids);
+        self.classes.extend(other.classes);
+        self.tags.extend(other.tags);
+        self.attrs.extend(other.attrs);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.ids.is_empty() && self.classes.is_empty() && self.tags.is_empty() && self.attrs.is_empty()
     }
@@ -652,7 +708,8 @@ impl ScopeIndex {
 
         // The rules that differ between the old and new sheets of each gap
         // between sheets both lists hold.
-        let mut features = DocRuleFeatures::default();
+        let mut removed = DocRuleFeatures::default();
+        let mut added = AddedRules::default();
         let mut keyframes: Vec<String> = Vec::new();
         let (mut oi, mut ni) = (0, 0);
         for boundary in old_common.iter().map(Some).chain(std::iter::once(None)) {
@@ -689,14 +746,23 @@ impl ScopeIndex {
             let suffix = old_gap[prefix..].iter().rev().zip(new_gap[prefix..].iter().rev()).take_while(|(a, b)| same_rule(a, b)).count();
             let old_mid = &old_gap[prefix..old_gap.len() - suffix];
             let new_mid = &new_gap[prefix..new_gap.len() - suffix];
-            for (rule, _) in old_mid.iter().chain(new_mid) {
+            for (rule, new) in old_mid.iter().map(|r| (r.0, false)).chain(new_mid.iter().map(|r| (r.0, true))) {
                 match rule {
-                    Rule::Style(style) if style_rule_features(style, &mut features) => {}
+                    Rule::Style(style) if new && plain_style_rule(style) => added.add(style),
+                    // (What a rule that went used to match is not known: its subjects' features are.)
+                    Rule::Style(style) if !new && plain_style_rule(style) && style_rule_features(style, &mut removed) => {}
                     // Read again with the other auxiliary data of the sheets.
                     Rule::FontFace(_) | Rule::ColorProfile { .. } => {}
                     // (Their names are found below, inactive groups included.)
                     Rule::Keyframes { .. } => {}
-                    _ => return None,
+                    // (Read into the sheet, or refused, before: nothing here looks at it.)
+                    Rule::Import { layer: None, .. } => {}
+                    rule => {
+                        if crate::restyle::debug_enabled() {
+                            eprintln!("[incr] sheets changed by a rule that restyles everything (new: {new}): {:.200}", format!("{rule:?}"));
+                        }
+                        return None;
+                    }
                 }
             }
         }
@@ -709,13 +775,13 @@ impl ScopeIndex {
                 self.doc_rules.push((sheet.rules.clone(), sheet.base_url.clone()));
             }
             self.doc_sources = new_sources;
-            return Some(InsertedSheets { features, appended_from: Some(first_new), keyframes });
+            return Some(InsertedSheets { removed, added, appended_from: Some(first_new), keyframes });
         }
 
         let mut ua_rules = Vec::new();
         ua_sheet().active_rules(env, &mut ua_rules);
         (self.doc, self.doc_sources, self.doc_rules) = Self::build_doc(author, env, &ua_rules);
-        Some(InsertedSheets { features, appended_from: None, keyframes })
+        Some(InsertedSheets { removed, added, appended_from: None, keyframes })
     }
 
     /// Re-index the shadow-root scoped sheets of `author` (the
@@ -2182,7 +2248,7 @@ fn apply_declarations(
                     // An identifier assembled at computed-value time may
                     // still be invalid for the receiving property.
                     !m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("ident")))
-                        || supports_declaration(&m.decl.name, rabbithole_css::function::trim(value)) != Some(false)
+                        || substituted_value_valid(&m.decl.name, rabbithole_css::function::trim(value)) != Some(false)
                 })
                 .unwrap_or_else(|| vec![Token::Ident("unset".into())]);
             substituted_rollback |= rabbithole_css::value_rollback_keyword(&value).is_some();
@@ -2196,7 +2262,7 @@ fn apply_declarations(
             // (`env()` fails the same way: CSS Environment Variables 1 §3.)
             let uses_var = m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env")));
             let value = match substitute_property(&m.decl.value, vars, None) {
-                Some(v) if uses_var && wide_keyword(rabbithole_css::function::trim(&v)).is_none() && supports_declaration(&m.decl.name, rabbithole_css::function::trim(&v)) == Some(false) => unset(),
+                Some(v) if uses_var && wide_keyword(rabbithole_css::function::trim(&v)).is_none() && substituted_value_valid(&m.decl.name, rabbithole_css::function::trim(&v)) == Some(false) => unset(),
                 Some(v) => v,
                 None if uses_var => unset(),
                 None => continue,
@@ -7116,6 +7182,78 @@ pub fn integer_validator(name: &str) -> Option<fn(&[&[Token]]) -> bool> {
 
 /// Validate and serialize numeric random functions in a declaration.
 pub use custom_functions::random_values::specified as specified_random;
+
+/// [`supports_declaration`] for a value that substitution made: the same few values come again
+/// for every element a rule with `var()` matches, and validating one applies it to a whole style.
+/// (The answer depends on the name and the value alone, except for `random()`, which is asked anew.)
+fn substituted_value_valid(name: &str, value: &[Token]) -> Option<bool> {
+    const MAX: usize = 2048;
+    type Kept = HashMap<u64, Vec<(Box<str>, Box<[Token]>, Option<bool>)>, std::hash::BuildHasherDefault<FxHasher>>;
+    rabbithole_tls::thread_local! {
+        static KEPT: std::cell::RefCell<(usize, Kept)> = Default::default();
+    }
+    if value.len() > 64 || value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random"))) {
+        return supports_declaration(name, value);
+    }
+    let mut h = FxHasher::default();
+    std::hash::Hash::hash(name, &mut h);
+    for t in value {
+        hash_token(t, &mut h);
+    }
+    let key = std::hash::Hasher::finish(&h);
+    let known = KEPT.with(|k| k.borrow().1.get(&key).and_then(|l| l.iter().find(|(n, v, _)| **n == *name && **v == *value).map(|e| e.2)));
+    if let Some(answer) = known {
+        #[cfg(debug_assertions)]
+        assert_eq!(answer, supports_declaration(name, value), "{name}: {value:?}");
+        return answer;
+    }
+    let answer = supports_declaration(name, value);
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.0 >= MAX {
+            *k = Default::default();
+        }
+        k.0 += 1;
+        k.1.entry(key).or_default().push((name.into(), value.into(), answer));
+    });
+    answer
+}
+
+#[cfg(test)]
+mod substituted_value_tests {
+    use super::*;
+
+    /// What is kept answers for its own name and value only (every token kind that differs).
+    #[test]
+    fn kept_answers_are_those_of_the_validation() {
+        let values = ["red", "RED", "4px", "4em", "4", "4%", "-4px", "none", "auto", "'red'", "#fff", "#ff", "url(a)", "calc(1px + 2px)", "calc(1px * 2px)", "rgb(1 2 3)", "rgb(1 2)", "a b", "a,b", "", "inherit", "random(1px, 2px)"];
+        for _ in 0..3 {
+            for name in ["color", "width", "Width", "margin", "font-family", "--x", "nonsense", "z-index"] {
+                for v in values {
+                    let tokens = rabbithole_css::Tokenizer::tokenize(v);
+                    let value = rabbithole_css::function::trim(&tokens);
+                    assert_eq!(substituted_value_valid(name, value), supports_declaration(name, value), "{name}: {v}");
+                }
+            }
+        }
+    }
+}
+
+fn hash_token(t: &Token, h: &mut FxHasher) {
+    use std::hash::Hash;
+    std::mem::discriminant(t).hash(h);
+    match t {
+        Token::Ident(s) | Token::Function(s) | Token::AtKeyword(s) | Token::Hash(s) | Token::HashUnrestricted(s) | Token::String(s) | Token::Url(s) => s.hash(h),
+        Token::Number(n, _) => n.to_bits().hash(h),
+        Token::Percentage(n) => n.to_bits().hash(h),
+        Token::Dimension(n, unit) => {
+            n.to_bits().hash(h);
+            unit.hash(h);
+        }
+        Token::Delim(c) => c.hash(h),
+        _ => {}
+    }
+}
 
 /// The `@supports` validator: `Some(false)` for an unknown property or a
 /// value a checked property rejects; `None` when it cannot tell.

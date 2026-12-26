@@ -61,8 +61,8 @@ fn changes_outside_the_page_repaint_nothing_and_send_nothing() {
     let after = stats(tab);
     assert_eq!(after.layer_rasters, before.layer_rasters, "fixed layers were rastered again: {before:?} -> {after:?}");
     assert!(during.len() <= 2, "{} identical frames sent in 1.5 s ({before:?} -> {after:?})", during.len());
-    // (The page did repaint: its fixed group changes with every timer tick.)
-    assert!(after.full + after.partial >= before.full + before.partial + 5, "the page was not repainted: {before:?} -> {after:?}");
+    // (The page did change with every timer tick, and was asked to paint.)
+    assert!(after.full + after.partial + after.unchanged >= before.full + before.partial + before.unchanged + 5, "the page was not repainted: {before:?} -> {after:?}");
     let last = during.last().or(settled.last()).unwrap_or(&first);
     let want = fresh(tab + 1000, &page(""));
     let bad = mismatches(&shown(last), &shown(&want));
@@ -125,7 +125,7 @@ fn a_fixed_wrapped_page_keeps_its_layer_when_the_list_changes_off_canvas() {
     let before = stats(tab);
     let during = frames_for(&rx, tab, Duration::from_millis(1500));
     let after = stats(tab);
-    assert!(after.full + after.partial >= before.full + before.partial + 5, "the page was not repainted: {before:?} -> {after:?}");
+    assert!(after.full + after.partial + after.unchanged >= before.full + before.partial + before.unchanged + 5, "the page was not repainted: {before:?} -> {after:?}");
     assert_eq!(after.layer_rasters, before.layer_rasters, "the fixed layer was rastered again: {before:?} -> {after:?}");
     let last = during.last().unwrap_or(&first);
     let want = fresh(tab + 1000, &wrapped(""));
@@ -495,5 +495,86 @@ fn unseen_kinds_of_animation() {
         eprintln!("UNSEEN {name}: {n} paints in 1.5 s");
         // Nothing is emitted for these, so the list does not change and the paints are no-ops.
         if name == "hidden" || name == "opacity0" { assert!(n <= 30, "{name}: {n} paints in 1.5 s"); }
+    }
+}
+
+/// A script that restyles, many times a second, something that paints nothing: the paints end
+/// before any raster work, whatever layers the page has, and what is shown stays right.
+#[test]
+fn a_restyle_that_paints_the_same_ends_before_the_raster() {
+    let html = |script: &str| page(script).replace("<div id=far", "<div id=ghost style='visibility:hidden;position:absolute;top:80px'>ghost</div><div style='position:sticky;top:50px;height:20px;background:#fc3'>sticky</div><div id=far");
+    let tab = unique_tab();
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    load(&h, &html("setInterval(function(){document.getElementById('ghost').style.color=(++n%2)?'red':'blue';document.getElementById('ghost').style.width=(100+n%7)+'px'},40)"));
+    let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
+    let settled = frames_for(&rx, tab, Duration::from_millis(1500));
+    let before = stats(tab);
+    let during = frames_for(&rx, tab, Duration::from_millis(1500));
+    let after = stats(tab);
+    assert!(after.unchanged >= before.unchanged + 5, "the page did not restyle, or painted all the same: {before:?} -> {after:?}");
+    assert_eq!((after.full + after.partial, during.len()), (before.full + before.partial, 0), "{before:?} -> {after:?}");
+    let last = settled.last().unwrap_or(&first);
+    assert_eq!(mismatches(&shown(last), &shown(&fresh(unique_tab(), &html("")))), 0);
+    // What does show is painted at once.
+    h.send(ToContent::Eval("document.getElementById('ghost').style.visibility='visible';1".into()));
+    let seen = frames_for(&rx, tab, Duration::from_millis(800));
+    assert!(seen.last().is_some_and(|f| mismatches(&shown(f), &shown(last)) > 0), "the element made visible was not shown");
+}
+
+/// A timer that scrolls an element and does nothing else has its paint.
+#[test]
+fn an_element_scrolled_by_a_timer_is_painted() {
+    let html = |script: &str| page(script).replace("<div id=far", "<div id=box style='position:absolute;top:150px;left:300px;width:120px;height:100px;overflow:auto;scrollbar-width:none'><div style='height:400px;background:linear-gradient(#fff,#000)'></div></div><div id=far");
+    for (steps, name) in [("box.scrollTop=65", "once"), ("box.scrollTop=20;setTimeout(function(){box.scrollTop=65},100)", "twice")] {
+        let tab = unique_tab();
+        let (sink, rx) = sink();
+        let h = spawn(tab, &sink);
+        load(&h, &html(&format!("var box;setTimeout(function(){{box=document.getElementById('box')}},300);setTimeout(function(){{{steps}}},900)")));
+        wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+        let last = frames_for(&rx, tab, Duration::from_millis(1800)).pop().expect("a frame for the scroll");
+        assert_eq!(mismatches(&shown(&last), &shown(&fresh(unique_tab(), &html("document.getElementById('box').scrollTop=65")))), 0, "{name}");
+    }
+}
+
+/// Changes of every kind, seen and unseen, one after the other: the last frame is what a page
+/// that made them all before its first paint shows. (Laid out after each: a scroller is clamped
+/// to the content it has then.)
+#[test]
+fn unseen_and_seen_changes_in_any_order_end_in_the_right_picture() {
+    const OPS: &str = "var seed=SEED;function r(k){seed=(seed*1103515245+12345)%2147483648;return Math.floor(seed/65536)%k}\
+        function $(i){return document.getElementById(i)}\
+        function op(){switch(r(12)){\
+          case 0:$('ghost').style.color='rgb('+r(255)+',0,0)';break;\
+          case 1:$('ghost').style.width=(50+r(90))+'px';break;\
+          case 2:$('ghost').style.visibility=r(2)?'visible':'hidden';break;\
+          case 3:$('bar').style.background='rgb(0,'+r(255)+',90)';break;\
+          case 4:$('far').textContent='far '+r(99);break;\
+          case 5:$('box').scrollTop=r(300);break;\
+          case 6:$('box').firstElementChild.style.height=(400+r(4)*100)+'px';break;\
+          case 7:$('st').style.zIndex=r(3);break;\
+          case 8:$('late').innerHTML=r(2)?'<b style=\"color:#a0'+r(9)+'\">late</b>':'';break;\
+          case 9:$('float').style.display=r(2)?'none':'block';break;\
+          case 10:$('float').style.transform='translateX('+r(200)+'px)';break;\
+          case 11:$('under').style.opacity=(r(5)/4);break}}";
+    let html = |seed: u32, run: &str| {
+        let ops = OPS.replace("SEED", &seed.to_string());
+        page(&format!("{ops}{run}")).replace("<div id=far", "<div id=ghost style='visibility:hidden;position:absolute;top:90px;background:#8f8'>ghost</div>\
+            <div id=box style='position:absolute;top:150px;left:300px;width:120px;height:100px;overflow:auto;overflow-anchor:none;scrollbar-width:none'><div style='height:400px;background:linear-gradient(#fff,#000)'></div></div>\
+            <div id=st style='position:sticky;top:50px;height:20px;background:#fc3'>sticky</div><div id=late style='position:absolute;top:300px'></div>\
+            <div id=under style='position:absolute;top:340px;width:90px;height:40px;background:#64c'></div>\
+            <div id=float style='position:fixed;bottom:10px;left:20px;width:80px;height:30px;background:#c46'>float</div><div id=far")
+    };
+    for seed in 1..=6u32 {
+        let tab = unique_tab();
+        let (sink, rx) = sink();
+        let h = spawn(tab, &sink);
+        load(&h, &html(seed, "setTimeout(function(){var k=0,t=setInterval(function(){op();if(++k==40)clearInterval(t)},25)},300)"));
+        wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+        let mut last = frames_for(&rx, tab, Duration::from_millis(2600)).pop();
+        while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, Duration::from_millis(500), is_frame) { last = Some(f); }
+        let want = shown(&fresh(unique_tab(), &html(seed, "for(var k=0;k<40;k++){op();document.body.offsetHeight}")));
+        let bad = mismatches(&shown(&last.expect("a frame")), &want);
+        assert_eq!(bad, 0, "seed {seed}: {bad} pixels differ ({:?})", stats(tab));
     }
 }

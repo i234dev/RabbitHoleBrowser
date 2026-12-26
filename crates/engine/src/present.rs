@@ -487,7 +487,7 @@ impl Page {
         self.video_sources.iter().any(|s| s.resync) || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.has_video_resync()))
     }
 
-    pub(crate) fn has_video_sources(&self) -> bool {
+    pub fn has_video_sources(&self) -> bool {
         !self.video_sources.is_empty() || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.has_video_sources()))
     }
 }
@@ -565,13 +565,24 @@ impl Engine {
             match page.incr.present_area {
                 None => self.raster_svgs(page, |_| true),
                 Some(area) => {
-                    // Placeholders outside the painted area stay pending.
+                    // Placeholders outside the painted area stay pending. (Where they are is asked
+                    // again only when the page, its scroll positions or the area changed.)
+                    let nodes = page.incr.pending_svgs.iter().fold(page.incr.pending_svgs.len() as u64, |h, p| (h.rotate_left(5) ^ p.node as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95));
+                    let key = (page.incr.generation(), page.pointer.scroll_gen, area, page.page_scroll, nodes);
+                    if page.incr.svgs_far == Some(key) {
+                        return self.present_rest(page, all_canvases);
+                    }
                     let near: std::collections::HashSet<NodeId> = page.incr.pending_svgs.iter()
                         .filter(|p| page.layout.near_scrollports(&page.doc, p.node, area, 0.0, page.page_scroll)).map(|p| p.node).collect();
+                    page.incr.svgs_far = near.is_empty().then_some(key);
                     self.raster_svgs(page, |p| near.contains(&p.node));
                 }
             }
         }
+        self.present_rest(page, all_canvases);
+    }
+
+    fn present_rest(&self, page: &mut Page, all_canvases: bool) {
         if !page.incr.pending_canvases.is_empty() {
             self.take_canvases(page, all_canvases);
         }

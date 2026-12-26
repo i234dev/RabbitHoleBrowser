@@ -358,6 +358,9 @@ pub(crate) struct PaintStats {
     pub backdrop_rasters: u64,
     /// Paints whose frame equalled the one already sent, so none was sent.
     pub skipped: u64,
+    /// Of those, paints that ended before any raster work: the page still painted the list of
+    /// the last frame.
+    pub unchanged: u64,
     /// Paints made while animation steps were throttled (the paint before it saw no change).
     pub throttled: u64,
     /// Paints that drew some images with the quicker animated scaling.
@@ -459,6 +462,28 @@ struct LastSent {
     /// The tiles of the frame: the store's generation counter, the window's
     /// device origin and size.
     tiles: Option<(u64, u64, (i32, i32), (u32, u32), Vec<((i32, i32), (u32, u32), Option<super::tiles::LayerProps>, Option<Arc<rabbithole_engine::layout::paint::LiveBackdrop>>)>)>,
+}
+
+/// What the last frame was made from besides the display list, to know before a paint
+/// that it would make the same frame (see [`Worker::frame_still_shows`]).
+struct ShownFrom {
+    size: (u32, u32),
+    viewport: (f32, f32),
+    scale: f32,
+    scroll: (f32, f32),
+    margins: (f32, f32),
+    scroll_dir: i32,
+    fonts: (u64, u64),
+    remote_revision: u64,
+    content: (f32, f32),
+    min_scroll_x: f32,
+    background: Color,
+    /// Has fixed or sticky boxes; is laid out for the scroll position.
+    fixed: (bool, bool),
+    containers: Arc<Vec<super::frame::ScrollContainer>>,
+    buttons: Arc<Vec<(Rect, bool)>>,
+    /// [`rabbithole_engine::IncrementalState::generation`] the last three were read at.
+    generation: u64,
 }
 
 /// What the last frame covered.
@@ -607,6 +632,9 @@ struct Worker {
     blocked_buttons: Vec<(NodeId, Rect)>,
     painted: Option<Painted>,
     last_sent: Option<LastSent>,
+    /// Set with `last_sent` when that frame showed the page alone (no highlight, caret or
+    /// ring, no video, no picture drawn in a hurry).
+    shown_from: Option<ShownFrom>,
     /// Consecutive paints that changed no pixel.
     quiet_paints: u32,
     /// The user has sent input to this renderer.
@@ -802,6 +830,7 @@ impl Worker {
             blocked_buttons: Vec::new(),
             painted: None,
             last_sent: None,
+            shown_from: None,
             quiet_paints: 0,
             interacted: false,
             cache: None,
@@ -2939,6 +2968,87 @@ impl Worker {
         true
     }
 
+    /// Would painting now make the frame the UI already has? Asked before any raster work, with
+    /// everything a frame is made from: the display list (the very items of the last paint, those
+    /// of fixed and sticky layers included, or others whose changes lie outside all that is painted), the view, the scroll, the tiles still to come and what
+    /// travels beside the pixels. Scripts that restyle something nobody sees, many times a
+    /// second, otherwise cost a whole paint each time.
+    fn frame_still_shows(&mut self) -> bool {
+        if skip_send_off() || early_skip_off() || self.last_sent.is_none() || self.cache.is_none() || self.painted.is_none() {
+            return false;
+        }
+        let margins = self.margins();
+        let dir = if self.scroll_dir_at.elapsed() < SCROLL_DIR_TTL && !self.legacy_scroll && !legacy_scroll_paint() { self.scroll_dir as i32 } else { 0 };
+        // (Tiles of the margin that came, or are due, are taken in by a paint.)
+        if self.fast_images_active || self.scale_anim_until.is_some() || self.tiles.pending() > 0 || self.tiles.retry_in().is_some()
+            || self.inspect.is_some() || self.edit.is_some() || !self.find.query.is_empty() {
+            return false;
+        }
+        let Some(page) = self.page.as_mut() else { return false };
+        let Some(was) = self.shown_from.as_mut() else { return false };
+        let vp = self.view.viewport;
+        if was.size != (self.view.width, self.view.height) || was.viewport != (vp.width, vp.height) || was.scale != self.view.scale
+            || was.scroll != self.scroll || was.margins != margins || was.scroll_dir != dir || was.fonts != page.fonts.selection_generation()
+            || was.background != page.background || was.content != (page.content_width(), page.content_height())
+            || was.min_scroll_x != page.viewport_scroll_end().0.min(0.0)
+            // (A compositor may have moved the animated layers on since the frame.)
+            || (self.compositor && !page.display_list.animated.is_empty())
+            || page.has_video_sources() || page.frames_video_pending() || Self::ring_node(self.focus, None, page).is_some() {
+            return false;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if was.remote_revision != self.remote.revision {
+            return false;
+        }
+        if !self.engine.painted_list_still_shows(page) {
+            // (Where a list changed costs a comparison that the paint makes again: it is asked
+            // only when the paint before this one found nothing to do.)
+            if self.quiet_paints == 0 {
+                return false;
+            }
+            let (Some(painted), Some(cache)) = (&self.painted, &self.cache) else { return false };
+            let view = Rect::new(self.scroll.0, self.scroll.1, vp.width, vp.height);
+            if !self.engine.changes_are_unseen(page, painted.covered, view, cache.fixed_tail.unwrap_or(0)) {
+                return false;
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.remote.has_children() {
+            let mattes = page.remote_frame_mattes(self.view.scale, self.scroll, (self.view.width, self.view.height));
+            if self.last_sent.as_ref().is_none_or(|l| *l.mattes != mattes) {
+                return false;
+            }
+        }
+        // The list is the same; the boxes behind it may not be.
+        let generation = page.incr.generation();
+        if was.generation != generation {
+            if was.fixed != (page.layout.has_sticky_or_fixed(), page.layout.depends_on_page_scroll()) {
+                return false;
+            }
+            let mut containers = Vec::new();
+            collect_scroll_containers(&page.layout.root, false, &mut containers);
+            collect_frame_containers(page, (0.0, 0.0), None, &mut containers);
+            let mut buttons = Vec::new();
+            collect_blocked_buttons(page, &mut buttons);
+            if *was.containers != containers || !was.buttons.iter().copied().eq(buttons.iter().map(|(_, r, s)| (*r, *s))) {
+                return false;
+            }
+            self.blocked_buttons = buttons.iter().map(|(n, r, _)| (*n, *r)).collect();
+            was.generation = generation;
+        } else if !page.frame_pages().is_empty() || !was.buttons.is_empty() {
+            // (A child document scrolls, and a video starts, without a layout of this one.)
+            let mut containers = Vec::new();
+            collect_scroll_containers(&page.layout.root, false, &mut containers);
+            collect_frame_containers(page, (0.0, 0.0), None, &mut containers);
+            let mut buttons = Vec::new();
+            collect_blocked_buttons(page, &mut buttons);
+            if *was.containers != containers || !was.buttons.iter().copied().eq(buttons.iter().map(|(_, r, s)| (*r, *s))) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn paint_frame(&mut self) {
         let paint_start = Instant::now();
         let want_layers = self.animated_layers_possible();
@@ -3005,6 +3115,30 @@ impl Worker {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.sync_remote_frames();
         self.dirty = false;
+        if video_paint.is_none() && self.frame_still_shows() {
+            self.quiet_paints = self.quiet_paints.saturating_add(1);
+            if let Some(page) = self.page.as_mut() {
+                if page.anim.throttle_ms > 0.0 { self.paint_stats.throttled += 1; }
+                page.anim.throttle_ms = if self.quiet_paints >= 2 && !anim_throttle_off() { ANIM_QUIET_MS } else { 0.0 };
+            }
+            self.paint_stats.skipped += 1;
+            self.paint_stats.unchanged += 1;
+            self.paint_stats.nanos += paint_start.elapsed().as_nanos() as u64;
+            #[cfg(test)]
+            {
+                let mut all = TEST_PAINT_STATS.lock().unwrap();
+                all.retain(|e| e.0 != self.tab_id);
+                all.push((self.tab_id, self.paint_stats));
+            }
+            if pp_on {
+                pp.reason = "unchanged";
+                pp.skipped = true;
+                pp.partial = true;
+                pp.total_us = paint_start.elapsed().as_micros() as u64;
+                pp.emit();
+            }
+            return;
+        }
         let margins_now = self.margins();
         let page = self.page.as_mut().expect("page");
         let present_end = video_paint.map(|_| Instant::now());
@@ -4126,6 +4260,23 @@ impl Worker {
             }
         }
         self.last_sent = Some(sig);
+        self.shown_from = (overlays_idle && !self.fast_images_active && frame.video.is_empty() && frame.raster_timing.is_none()).then(|| ShownFrom {
+            size: (self.view.width, self.view.height),
+            viewport: (vp.width, vp.height),
+            scale: s,
+            scroll: (sx, sy),
+            margins: margins_now,
+            scroll_dir: dir as i32,
+            fonts: page.fonts.selection_generation(),
+            remote_revision: frame_remote_revision(&frame),
+            content: frame.content,
+            min_scroll_x: frame.min_scroll_x,
+            background: page.background,
+            fixed: (fixed, page.layout.depends_on_page_scroll()),
+            containers: frame.scroll_containers.clone(),
+            buttons: frame.blocked_buttons.clone(),
+            generation: page.incr.generation(),
+        });
         // A frame whose animated layers a compositor moves: later ticks may follow it with properties alone.
         self.anim_follow = None;
         if want_layers && !page.display_list.animated.is_empty() {
@@ -6140,13 +6291,15 @@ fn collect_blocked_buttons(page: &Page, out: &mut Vec<(NodeId, Rect, bool)>) {
     if page.doc.media_ui.values().all(|u| !u.blocked) {
         return;
     }
-    fn walk(b: &LayoutBox, fixed: bool, page: &Page, out: &mut Vec<(NodeId, Rect, bool)>) {
+    // (Few: looked through for each box, where a hash of every box's node cost far more.)
+    let blocked: Vec<NodeId> = page.doc.media_ui.iter().filter(|(_, u)| u.blocked).map(|(n, _)| *n).collect();
+    fn walk(b: &LayoutBox, fixed: bool, page: &Page, blocked: &[NodeId], out: &mut Vec<(NodeId, Rect, bool)>) {
         if out.len() >= BLOCKED_BUTTONS_MAX {
             return;
         }
         let fixed = fixed || b.fixed;
-        if let Some(n) = b.node.filter(|_| !fixed) {
-            if let Some(u) = page.doc.media_ui.get(&n).filter(|u| u.blocked) {
+        if let Some(n) = b.node.filter(|n| !fixed && blocked.contains(n)) {
+            if let Some(u) = page.doc.media_ui.get(&n) {
                 if page.doc.attr(n, "controls").is_none() {
                     if let Some(target) = page.video_button_target(n) {
                         let (sx, sy) = page.page_scroll;
@@ -6160,10 +6313,10 @@ fn collect_blocked_buttons(page: &Page, out: &mut Vec<(NodeId, Rect, bool)>) {
             }
         }
         for c in &b.children {
-            walk(c, fixed, page, out);
+            walk(c, fixed, page, blocked, out);
         }
     }
-    walk(&page.layout.root, false, page, out);
+    walk(&page.layout.root, false, page, &blocked, out);
 }
 
 /// The most play buttons a frame lists (the host accepts 64).
@@ -6474,6 +6627,12 @@ impl PaintProf {
 fn no_damage_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("RH_NO_DAMAGE_LAYER_REUSE").is_some())
+}
+
+/// `RH_NO_EARLY_SKIP=1`: a paint of an unchanged page does its work and finds out at the end.
+fn early_skip_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("RH_NO_EARLY_SKIP").is_some())
 }
 
 fn skip_send_off() -> bool {

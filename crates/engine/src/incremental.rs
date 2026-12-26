@@ -105,6 +105,9 @@ pub struct IncrementalState {
     pub(crate) svg_selection: Option<Box<crate::svg_selection::Selections>>,
     /// Inline `<svg>` roots rasterized when the page is presented.
     pub(crate) pending_svgs: Vec<crate::present::PendingSvg>,
+    /// None of `pending_svgs` was near the painted area for this state of the page: its
+    /// generation, the inner scrolls, the area, the scroll and the pictures asked about.
+    pub(crate) svgs_far: Option<(u64, u64, rabbithole_gfx::Rect, (f32, f32), u64)>,
     /// Document area (CSS px) the embedder is about to paint: child
     /// frames and inline SVGs outside it keep their last raster until
     /// they come near. `None`: everything is rasterized when presented.
@@ -126,6 +129,9 @@ pub struct IncrementalState {
     pub(crate) parked_canvases: HashSet<NodeId>,
     /// A canvas drew since the last script task ended.
     pub(crate) canvas_drawn: bool,
+    /// An element was scrolled since the last [`Engine::settle`]: the display list was brought up
+    /// to date at once, and nothing else asks for the paint.
+    pub(crate) element_moved: bool,
     /// Inputs of the last layout, to detect changes made behind our back.
     images_seen: HashMap<NodeId, usize>,
     bg_seen: Vec<(String, usize)>,
@@ -1438,6 +1444,54 @@ impl Engine {
             (CanvasSync::Stale(_), Some(prev)) => page.display_list.same_but_animation_with(prev, pictures_moved),
             _ => false,
         }
+    }
+
+    /// Does the page still paint the very display list the embedder last marked painted, with no
+    /// animated picture on another frame? The canvas made from it, at the same view and scroll,
+    /// is then what a new paint would give. (A list equal to the painted one takes its place: the
+    /// next question and the next damage need no comparison.) Ask after [`Engine::present`].
+    pub fn painted_list_still_shows(&self, page: &mut Page) -> bool {
+        if page.incr.video_frame_pending || !page.incr.animated.is_empty() {
+            return false;
+        }
+        match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
+            (CanvasSync::Current(_), _) => true,
+            (CanvasSync::Stale(at), Some(prev)) if page.display_list.same_paint(prev) => {
+                page.incr.painted_dl = None;
+                page.incr.canvas = CanvasSync::Current(at);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// [`Engine::painted_list_still_shows`] for a list that did change since: is every change
+    /// outside `canvas` (what the embedder painted) and `viewport`, both in document coordinates,
+    /// and outside the last `tail` items, which the embedder keeps as layers? What was painted is
+    /// then right as it is, and stays the picture that later changes are measured against.
+    pub fn changes_are_unseen(&self, page: &Page, canvas: rabbithole_gfx::Rect, viewport: rabbithole_gfx::Rect, tail: usize) -> bool {
+        use rabbithole_gfx::Rect;
+        if page.incr.video_frame_pending {
+            return false;
+        }
+        let prev = match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
+            (CanvasSync::Current(_), _) => None,
+            (CanvasSync::Stale(_), Some(prev)) => Some(prev),
+            _ => return false,
+        };
+        if prev.is_some_and(|prev| !page.display_list.same_tail(prev, tail)) {
+            return false;
+        }
+        [canvas, viewport].iter().all(|area| {
+            let at = (area.x, area.y);
+            let seen = Rect::new(-2.0, -2.0, area.w + 4.0, area.h + 4.0);
+            let list = match prev {
+                Some(prev) => rabbithole_layout::display_list_damage(prev, &page.display_list, at),
+                None => Some(Vec::new()),
+            };
+            let (Some(list), Some(pictures)) = (list, page.incr.animated_damage(&page.display_list, at)) else { return false };
+            list.iter().chain(&pictures).all(|r| r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() && r.intersect(&seen).is_empty())
+        })
     }
 
     /// Rebuild the display list if layout or paint inputs changed.
