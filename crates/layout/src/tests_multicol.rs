@@ -1659,3 +1659,14 @@ fn a_float_after_a_truncated_margin_starts_the_column() {
     let f = fx.rect(&tree, "f");
     assert!(close(f.x, 100.0) && close(f.y, 0.0), "{f:?}\n{}", tree.dump());
 }
+
+#[test]
+fn a_collapsed_border_table_with_cell_borders_breaks_between_rows() {
+    let fx = Fx::new(r#"<style>table { border-collapse:collapse; width:100% } td, th { padding:0 } td { border-bottom:1px solid }</style>
+        <div style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
+        <table id=t><tr><th style="height:40px"></th></tr><tr><td style="height:40px"></td></tr>
+        <tr><td id=c style="height:40px"></td></tr></table></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "t").len(), 2, "{}", tree.dump());
+    assert!(close(fx.rect(&tree, "c").x, 100.0), "{}", tree.dump());
+}

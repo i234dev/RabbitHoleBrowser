@@ -3151,36 +3151,52 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         for e in edges {
             let Some(row) = table.children.get(e.path.0).and_then(|c| match e.path.1 { Some(j) => c.children.get(j), None => Some(c) }) else { continue };
             let Some(cell) = row.children.get(e.path.2) else { continue };
-            let (c, t, w) = (cell.rect, table, e.width);
-            let x0 = if (c.x - t.content_rect.x).abs() < 0.5 { t.rect.x } else { c.x };
-            let x1 = if (c.right() - t.content_rect.right()).abs() < 0.5 { t.rect.right() } else { c.right() };
-            let (before, after) = e.join;
-            let (rect, widths) = match e.side {
-                0 => (Rect::new(x0 - before, c.y - w, x1 - x0 + before + after, w), [w, 0.0, 0.0, 0.0]),
-                1 => (Rect::new(c.right(), c.y - before, w, c.h + before + after), [0.0, w, 0.0, 0.0]),
-                2 => (Rect::new(x0 - before, c.bottom(), x1 - x0 + before + after, w), [0.0, 0.0, w, 0.0]),
-                _ => (Rect::new(c.x - w, c.y - before, w, c.h + before + after), [0.0, 0.0, 0.0, w]),
-            };
-            let clip = if let Some((part, index)) = e.gap_boundary {
-                let Some(row) = table.children.get(part).and_then(|part| match index { Some(index) => part.children.get(index), None => Some(part) }) else { continue };
-                let gap = match e.side {
-                    0 => Rect::new(rect.x, row.rect.y, rect.w, (c.y - row.rect.y).max(0.0)),
-                    _ => Rect::new(rect.x, c.bottom(), rect.w, (row.rect.bottom() - c.bottom()).max(0.0)),
+            let (t, w) = (table, e.width);
+            // A cell broken across columns has one rectangle in each.
+            let mut pieces = vec![cell.rect];
+            if let Some(p) = cell.col_pieces.as_deref() {
+                pieces = p.pieces.iter().map(|p| p.rect).collect();
+            }
+            for (k, &c) in pieces.iter().enumerate() {
+                if (e.side == 0 && k > 0) || (e.side == 2 && k + 1 < pieces.len()) {
+                    continue;
+                }
+                // (The table's own edges are those of its fragment here.)
+                let part = t.col_pieces.as_deref().and_then(|p| p.pieces.iter().find(|p| c.x >= p.rect.x - 0.5 && c.x < p.rect.right()));
+                let (outer, inner) = match part {
+                    Some(p) => (p.rect, Rect::new(t.content_rect.x + p.dx, 0.0, t.content_rect.w, 0.0)),
+                    None => (t.rect, t.content_rect),
                 };
-                Some(rect.intersect(&gap))
-            } else {
-                None
-            };
-            let visible = clip.unwrap_or(rect);
-            if visible.is_empty() || !self.visible(&visible) {
-                continue;
-            }
-            if let Some(clip) = clip {
-                self.list.push(DisplayItem::PushClip(clip));
-            }
-            self.list.push(DisplayItem::Border { rect, widths, colors: [e.color; 4], styles: [e.style; 4], radii: [(0.0, 0.0); 4] });
-            if clip.is_some() {
-                self.list.push(DisplayItem::PopClip);
+                let x0 = if (c.x - inner.x).abs() < 0.5 { outer.x } else { c.x };
+                let x1 = if (c.right() - inner.right()).abs() < 0.5 { outer.right() } else { c.right() };
+                let (before, after) = e.join;
+                let (rect, widths) = match e.side {
+                    0 => (Rect::new(x0 - before, c.y - w, x1 - x0 + before + after, w), [w, 0.0, 0.0, 0.0]),
+                    1 => (Rect::new(c.right(), c.y - before, w, c.h + before + after), [0.0, w, 0.0, 0.0]),
+                    2 => (Rect::new(x0 - before, c.bottom(), x1 - x0 + before + after, w), [0.0, 0.0, w, 0.0]),
+                    _ => (Rect::new(c.x - w, c.y - before, w, c.h + before + after), [0.0, 0.0, 0.0, w]),
+                };
+                let clip = if let Some((part, index)) = e.gap_boundary {
+                    let Some(row) = table.children.get(part).and_then(|part| match index { Some(index) => part.children.get(index), None => Some(part) }) else { continue };
+                    let gap = match e.side {
+                        0 => Rect::new(rect.x, row.rect.y, rect.w, (c.y - row.rect.y).max(0.0)),
+                        _ => Rect::new(rect.x, c.bottom(), rect.w, (row.rect.bottom() - c.bottom()).max(0.0)),
+                    };
+                    Some(rect.intersect(&gap))
+                } else {
+                    None
+                };
+                let visible = clip.unwrap_or(rect);
+                if visible.is_empty() || !self.visible(&visible) {
+                    continue;
+                }
+                if let Some(clip) = clip {
+                    self.list.push(DisplayItem::PushClip(clip));
+                }
+                self.list.push(DisplayItem::Border { rect, widths, colors: [e.color; 4], styles: [e.style; 4], radii: [(0.0, 0.0); 4] });
+                if clip.is_some() {
+                    self.list.push(DisplayItem::PopClip);
+                }
             }
         }
     }

@@ -575,7 +575,9 @@ fn table_part(c: &LayoutBox) -> bool {
     use crate::table::is_row_group;
     match c.kind {
         BoxKind::Block if c.formatting == Formatting::TableWrapper || is_row_group(c) => stacked_children(c),
-        BoxKind::Table => c.table_paint.is_none() && stacked_children(c),
+        // (Collapsed border edges follow their cells; column backgrounds
+        // and projected borders do not break yet.)
+        BoxKind::Table => matches!(c.table_paint.as_deref(), None | Some(crate::tree::TablePaint::CollapsedBorders { projected: None, .. })) && stacked_children(c),
         BoxKind::TableRow if c.flex_order().is_some() => true,
         BoxKind::TableRow => {
             let mut cells = c.children.iter().filter(|i| i.flow == Flow::InFlow && i.kind == BoxKind::TableCell);
