@@ -27,7 +27,7 @@ mod path;
 mod sources;
 
 use path::matrix;
-pub(crate) use sources::{account, attribute_changed, charged, make_room};
+pub(crate) use sources::{account, attribute_changed, canvas_inserted, charged, make_room};
 pub(crate) use sources::surface_id;
 
 pub struct Surface {
@@ -45,6 +45,8 @@ pub struct Surface {
     space: sources::Space,
     /// Changes with every reset, which the context state follows.
     generation: u32,
+    /// The realm (serial) and the node of its document that show it.
+    shown: Option<(u64, rabbithole_dom::NodeId)>,
     pub width: u32,
     pub height: u32,
     /// The pixels once the recorded drawing is done (see [`Surface::flush`]).
@@ -234,7 +236,7 @@ impl Surface {
             Some(rgba) => (width, height, rgba),
             None => (0, 0, Vec::new()),
         };
-        Surface { owner: 0, charge: None, attr, tainted: false, space: Default::default(), generation: 0, width, height, rgba, clips: HashMap::new(), next_clip: 0, queue: Vec::new(), queued_bytes: 0, full_clear: None }
+        Surface { owner: 0, charge: None, attr, tainted: false, space: Default::default(), generation: 0, shown: None, width, height, rgba, clips: HashMap::new(), next_clip: 0, queue: Vec::new(), queued_bytes: 0, full_clear: None }
     }
 
     /// A new, transparent, origin-clean bitmap; recorded drawing is gone.
@@ -672,6 +674,23 @@ fn decode_path(f: &[f64]) -> Vec<PathSeg> {
     out
 }
 
+/// Drop the subpath at `from` if it never leaves its first point: it has no line
+/// to stroke, so no caps either (HTML "trace a path").
+fn drop_point(segs: &mut Vec<PathSeg>, from: usize) {
+    let Some(PathSeg::MoveTo(first)) = segs.get(from) else { return };
+    let here = |p: &Point| (p.x, p.y) == (first.x, first.y);
+    let point = segs[from..].iter().all(|sg| match sg {
+        PathSeg::MoveTo(a) | PathSeg::LineTo(a) => here(a),
+        PathSeg::QuadTo(a, b) => here(a) && here(b),
+        PathSeg::CubicTo(a, b, c) => here(a) && here(b) && here(c),
+        PathSeg::Close => true,
+        PathSeg::ArcTo { .. } => false,
+    });
+    if point {
+        segs.truncate(from);
+    }
+}
+
 fn fill_polys(segs: &[PathSeg]) -> Polylines {
     let mut poly = flatten(segs, &rabbithole_gfx::IDENTITY, 0.2);
     // Fills close every subpath.
@@ -982,16 +1001,53 @@ fn read_params(realm: &mut Realm, args: &[Value], at: usize) -> JsResult<Params>
     Ok(Params { alpha, op, clip, shadow })
 }
 
+/// Each byte of `out` is the largest of `data` (rows of `w`) up to `r` away on
+/// both axes: by rows and then by columns, in a time that does not depend on
+/// `r`.
+fn dilate(data: &[u8], out: &mut [u8], w: usize, r: usize) {
+    let h = data.len() / w;
+    // The places of values that may still be the largest, falling.
+    let mut falling = std::collections::VecDeque::new();
+    let mut line = |from: &[u8], put: &mut dyn FnMut(usize, u8)| {
+        falling.clear();
+        let mut next = 0;
+        for i in 0..from.len() {
+            while next < from.len() && next <= i.saturating_add(r) {
+                while falling.back().is_some_and(|&b: &usize| from[b] <= from[next]) {
+                    falling.pop_back();
+                }
+                falling.push_back(next);
+                next += 1;
+            }
+            while falling.front().is_some_and(|&f| f.saturating_add(r) < i) {
+                falling.pop_front();
+            }
+            put(i, from[falling[0]]);
+        }
+    };
+    for (from, to) in data.chunks_exact(w).zip(out.chunks_exact_mut(w)) {
+        line(from, &mut |x, v| to[x] = v);
+    }
+    let mut column = vec![0; h];
+    for x in 0..w {
+        for (y, v) in column.iter_mut().enumerate() {
+            *v = out[y * w + x];
+        }
+        line(&column, &mut |y, v| out[y * w + x] = v);
+    }
+}
+
 /// Paint `src` through a coverage mask onto the surface.
 fn paint_mask(s: &mut Surface, mask: &Mask, src: &Src, p: &DrawParams) {
     let w = s.width as i32;
     let h = s.height as i32;
     if let Some((color, blur, ox, oy)) = p.shadow {
         // Shadow: the mask offset and blurred, in the shadow colour.
-        let pad = (blur * 1.5).ceil() as i32 + 2;
-        let mw = mask.width as i32 + 2 * pad;
-        let mh = mask.height as i32 + 2 * pad;
-        if mw > 0 && mh > 0 && (mw as i64) * (mh as i64) < 64_000_000 {
+        // (One that would take too large a mask is not drawn.)
+        let pad = (blur * 1.5).ceil().min(1e9) as i64 + 2;
+        let (mw, mh) = (mask.width as i64 + 2 * pad, mask.height as i64 + 2 * pad);
+        if mw * mh < 64_000_000 {
+            let (pad, mw, mh) = (pad as i32, mw as i32, mh as i32);
             let Some(mut data) = scratch((mw * mh) as usize) else { return };
             // The shadow's opacity is the coverage times the source's alpha
             // (transparent gradients and patterns cast no shadow).
@@ -1008,7 +1064,8 @@ fn paint_mask(s: &mut Surface, mask: &Mask, src: &Src, p: &DrawParams) {
             }
             let r = rabbithole_gfx::raster::blur_radius_for_sigma((blur / 2.0) as f32);
             box_blur(&mut data, mw as usize, mh as usize, r, 3);
-            let sh = Mask { x0: mask.x0 - pad + ox.round() as i32, y0: mask.y0 - pad + oy.round() as i32, width: mw as u32, height: mh as u32, data };
+            let at = |from: i32, by: f64| (from as i64 - pad as i64 + (by.round() as i64).clamp(-(1 << 30), 1 << 30)).clamp(-(1 << 30), 1 << 30) as i32;
+            let sh = Mask { x0: at(mask.x0, ox), y0: at(mask.y0, oy), width: mw as u32, height: mh as u32, data };
             let sp = DrawParams { alpha: p.alpha, op: p.op, clip: p.clip.clone(), shadow: None };
             paint_mask(s, &sh, &Src::Solid(color), &sp);
         }
@@ -1095,7 +1152,13 @@ fn draw(s: &mut Surface, op: Op) {
                 let (x, y) = apply(mm, pt.x as f64, pt.y as f64);
                 Point { x: x as f32, y: y as f32 }
             };
+            // Where the last subpath begins.
+            let mut from = 0;
             for sg in &segs {
+                if let PathSeg::MoveTo(_) = sg {
+                    drop_point(&mut user, from);
+                    from = user.len();
+                }
                 user.push(match sg {
                     PathSeg::MoveTo(a) => PathSeg::MoveTo(map(a, &inv)),
                     PathSeg::LineTo(a) => PathSeg::LineTo(map(a, &inv)),
@@ -1104,6 +1167,7 @@ fn draw(s: &mut Surface, op: Op) {
                     other => other.clone(),
                 });
             }
+            drop_point(&mut user, from);
             let outline = rabbithole_gfx::canvas_ext::stroke_outline(&user, &style);
             let mut dev = Polylines::default();
             for c in outline.contours {
@@ -1272,20 +1336,9 @@ fn draw(s: &mut Surface, op: Op) {
             if let Some(r) = stroke {
                 // strokeText: outline = dilated coverage minus the glyph interior.
                 let Some(mut out) = scratch(data.len()) else { return };
-                for yy in 0..mh as i32 {
-                    for xx in 0..mw as i32 {
-                        let mut mx = 0u8;
-                        for ddy in -r..=r {
-                            for ddx in -r..=r {
-                                let (sx, sy) = (xx + ddx, yy + ddy);
-                                if sx >= 0 && sy >= 0 && sx < mw as i32 && sy < mh as i32 {
-                                    mx = mx.max(data[(sy as u32 * mw + sx as u32) as usize]);
-                                }
-                            }
-                        }
-                        let inner = data[(yy as u32 * mw + xx as u32) as usize];
-                        out[(yy as u32 * mw + xx as u32) as usize] = mx.saturating_sub(inner / 2);
-                    }
+                dilate(&data, &mut out, mw as usize, r as usize);
+                for (out, inner) in out.iter_mut().zip(&data) {
+                    *out = out.saturating_sub(inner / 2);
                 }
                 data = out;
             }
@@ -1770,6 +1823,31 @@ pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     realm.define_method(o, "canvasAddFont", 4, canvas_add_font);
     realm.define_method(o, "canvasFillText", 15, canvas_fill_text);
     realm.define_method(o, "decodeImage", 1, decode_image);
+}
+
+#[cfg(test)]
+mod dilate_tests {
+    #[test]
+    fn the_largest_value_around_each_is_found_for_any_distance() {
+        let mut seed = 1u32;
+        for (w, h) in [(1, 1), (1, 9), (9, 1), (13, 7)] {
+            let data: Vec<u8> = (0..w * h)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    if seed >> 30 == 0 { (seed >> 16) as u8 } else { 0 }
+                })
+                .collect();
+            for r in [0, 1, 2, 5, 12, 13, 1000, i32::MAX as usize] {
+                let mut out = vec![0; data.len()];
+                super::dilate(&data, &mut out, w, r);
+                for (i, &got) in out.iter().enumerate() {
+                    let near = |a: usize, b: usize| a.abs_diff(b) <= r;
+                    let want = data.iter().enumerate().filter(|(j, _)| near(j % w, i % w) && near(j / w, i / w)).map(|(_, &v)| v).max();
+                    assert_eq!(Some(got), want, "{w}x{h}, {r}, {i}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

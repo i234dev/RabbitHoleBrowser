@@ -521,6 +521,18 @@ fn owner_of(realm: &Realm, n: NodeRef) -> Option<(usize, NodeRef)> {
     Some((i, n))
 }
 
+/// The wrapper node `n` (relative to the running realm) has in the agent,
+/// whichever realm keeps it.
+pub(crate) fn wrapper_of(realm: &Realm, n: NodeRef) -> Option<rabbithole_js::ObjectId> {
+    if !multi_realm(realm) {
+        return crate::host::state().borrow().wrappers.get(&n).copied();
+    }
+    let (index, owned) = owner_of(realm, n)?;
+    let entry = table(realm)?.entries.get(index)?.as_ref()?;
+    let state = entry.state.try_borrow().ok()?;
+    state.wrappers.get(&owned).copied()
+}
+
 /// Read a node's current document from its wrapper, which is repointed
 /// during adoption even when the wrapper itself is already on an event path.
 pub(crate) fn node_document_fully_active(realm: &Realm, node: &Value) -> bool {
