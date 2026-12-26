@@ -7,8 +7,10 @@
 //! every inherited property, and values are shared token lists.
 
 use rabbithole_css::Token;
-use std::collections::HashMap;
 use std::rc::Rc;
+
+/// (Looked up by name for every `var()` and compared whole: a quick hash.)
+type HashMap<K, V> = crate::cascade::FxMap<K, V>;
 
 /// Layers deeper than this are flattened, which bounds lookups.
 const MAX_DEPTH: u16 = 24;
@@ -45,7 +47,7 @@ impl Vars {
         if parent.depth >= MAX_DEPTH {
             return Vars { own: parent.flatten(), parent: None, depth: 0, has_random: parent.has_random, attrs: parent.attrs.clone() };
         }
-        Vars { own: HashMap::new(), parent: Some(parent.clone()), depth: parent.depth + 1, has_random: parent.has_random, attrs: parent.attrs.clone() }
+        Vars { own: HashMap::default(), parent: Some(parent.clone()), depth: parent.depth + 1, has_random: parent.has_random, attrs: parent.attrs.clone() }
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&[Token]> {
@@ -107,7 +109,7 @@ impl Vars {
             layers.push(l);
             cur = l.parent.as_deref();
         }
-        let mut out: HashMap<Rc<str>, Option<Rc<[Token]>>> = HashMap::new();
+        let mut out: HashMap<Rc<str>, Option<Rc<[Token]>>> = HashMap::default();
         for l in layers.into_iter().rev() {
             for (k, v) in &l.own {
                 match v {
@@ -124,8 +126,17 @@ impl Vars {
     }
 }
 
+/// (Values are shared lists: mostly the very same one.)
+fn same_value(a: Option<&[Token]>, b: Option<&[Token]>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => std::ptr::eq(a, b) || a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn same_own(a: &Vars, b: &Vars) -> bool {
-    a.own.len() == b.own.len() && a.own.iter().all(|(k, v)| b.own.get(k).map(|o| o.as_deref() == v.as_deref()).unwrap_or(false))
+    a.own.len() == b.own.len() && a.own.iter().all(|(k, v)| b.own.get(k).is_some_and(|o| same_value(o.as_deref(), v.as_deref())))
 }
 
 /// The same entries layered the same way (layers compared by address
@@ -166,8 +177,23 @@ impl PartialEq for Vars {
         if same_base {
             return self.own.keys().chain(other.own.keys()).all(|k| self.get(k) == other.get(k));
         }
-        let (a, b) = (self.flatten(), other.flatten());
-        a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).map(|o| o.as_deref() == v.as_deref()).unwrap_or(false))
+        // Only a name that a layer of one alone sets can differ (the first one that does ends it).
+        let layers = |v: &Vars| {
+            let mut out = vec![v as *const Vars];
+            let mut cur = v.parent.as_deref();
+            while let Some(l) = cur { out.push(l); cur = l.parent.as_deref(); }
+            out
+        };
+        let (mine, theirs) = (layers(self), layers(other));
+        let agree = |from: &Vars, shared: &[*const Vars]| {
+            let mut cur = Some(from);
+            while let Some(l) = cur.filter(|l| !shared.contains(&(*l as *const Vars))) {
+                if !l.own.keys().all(|k| same_value(self.get(k), other.get(k))) { return false; }
+                cur = l.parent.as_deref();
+            }
+            true
+        };
+        agree(self, &theirs) && agree(other, &mine)
     }
 }
 
@@ -227,6 +253,32 @@ mod tests {
         assert!(layer(&|v| v.remove("--b")) == layer(&|v| v.remove("--b")));
         assert!(layer(&|v| v.insert("--c", val("4"))) != layer(&|v| v.insert("--d", val("4"))));
         assert!(layer(&|v| v.insert("--c", val("4"))) == layer(&|v| v.insert("--c", val("4"))));
+    }
+
+    /// Maps of random layers, some shared: equal when, and only when, what they define is.
+    #[test]
+    fn equality_is_that_of_the_flat_maps() {
+        let mut state = 7u32;
+        let mut r = move |n: u32| { state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345); (state >> 16) % n };
+        let mut all: Vec<Rc<Vars>> = vec![Rc::new(Vars::default())];
+        for _ in 0..160 {
+            let mut v = Vars::child_of(&all[r(all.len() as u32) as usize]);
+            for _ in 0..r(3) {
+                let name = format!("--{}", r(4));
+                if r(4) == 0 { v.remove(&name) } else { v.insert(&name, val(&r(2).to_string())) }
+            }
+            all.push(Rc::new(v));
+        }
+        let flat = |v: &Vars| v.flatten().into_iter().map(|(k, v)| (k.to_string(), format!("{v:?}"))).collect::<std::collections::BTreeMap<_, _>>();
+        let flats: Vec<_> = all.iter().map(|v| flat(v)).collect();
+        let mut equal = 0;
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(**a == **b, flats[i] == flats[j], "{a:?} {b:?}");
+                equal += (i != j && **a == **b) as u32;
+            }
+        }
+        assert!(equal > 100);
     }
 
     #[test]

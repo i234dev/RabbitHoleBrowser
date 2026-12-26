@@ -136,6 +136,24 @@ pub(crate) fn ancestor_hashes(sel: &Selector) -> [u32; 4] {
     out
 }
 
+/// Two maps of custom properties compared: kept with the answer, so that their addresses stay theirs.
+type Compared = (Rc<crate::cascade::Vars>, Rc<crate::cascade::Vars>, bool);
+
+/// `a == b`, where the elements under one whose custom properties changed ask about the same pair
+/// one after the other.
+fn same_vars(known: &mut Vec<Compared>, a: &Rc<crate::cascade::Vars>, b: &Rc<crate::cascade::Vars>) -> bool {
+    const KEPT: usize = 8;
+    if let Some((_, _, same)) = known.iter().rev().find(|(x, y, _)| Rc::ptr_eq(x, a) && Rc::ptr_eq(y, b)) {
+        return *same;
+    }
+    let same = **a == **b;
+    if known.len() >= KEPT {
+        known.remove(0);
+    }
+    known.push((a.clone(), b.clone(), same));
+    same
+}
+
 // ------------------------------------------------------------ invalidation
 
 pub(crate) fn debug_enabled() -> bool {
@@ -928,6 +946,9 @@ struct Marks<'d> {
     state: &'d MatchState,
     /// `:has()` re-evaluations left before falling back to a full restyle.
     has_budget: u32,
+    /// Elements [`Marks::has_scope`] went up from or through, and those it asked as preceding
+    /// siblings (the ones before them were asked, too).
+    has_asked: (HashSet<NodeId>, HashSet<NodeId>),
     /// Subtrees whose `:has()` subjects are restyled without their cached
     /// results being re-evaluated: (root, root itself included). Their
     /// entries are dropped once marking is done ([`Marks::drop_stale_has`]).
@@ -1219,10 +1240,15 @@ impl Marks<'_> {
         // (The children of a shadow root changed: see below.)
         let mut cur = if self.doc.is_shadow_root(node) { self.doc.shadow_host(node) } else { Some(node) };
         while let Some(a) = cur {
+            // Asked from here for another change of this pass: the document is the same, and so
+            // are all the answers from here up.
+            if !self.has_asked.0.insert(a) {
+                return;
+            }
             self.has_subject(a, false);
             if self.has_sib {
                 let mut sib = self.doc.prev_sibling(a);
-                while let Some(s) = sib {
+                while let Some(s) = sib.filter(|&s| self.has_asked.1.insert(s)) {
                     self.has_subject(s, true);
                     sib = self.doc.prev_sibling(s);
                 }
@@ -2106,7 +2132,7 @@ impl StyleEngine {
             }
         }
         let forced = std::mem::take(&mut self.forced);
-        let mut m = Marks { doc, need: &mut self.need, shadow, global: false, has_global, why: "", has_rules: &inval.has_rules, has_sib: inval.has_sib, has_cache: &mut self.has_cache, state: new_state, has_budget: 4096, has_stale: Vec::new(), has_subjects: (!inval.has_subjects_all).then_some(&inval.has_subjects[..]), has_subtrees: Vec::new(), has_flips: Vec::new() };
+        let mut m = Marks { doc, need: &mut self.need, shadow, global: false, has_global, why: "", has_rules: &inval.has_rules, has_sib: inval.has_sib, has_cache: &mut self.has_cache, state: new_state, has_budget: 4096, has_asked: Default::default(), has_stale: Vec::new(), has_subjects: (!inval.has_subjects_all).then_some(&inval.has_subjects[..]), has_subtrees: Vec::new(), has_flips: Vec::new() };
         for n in forced {
             if n < doc.nodes.len() && doc.is_connected(n) {
                 m.mark(n, N_SELF);
@@ -2701,6 +2727,7 @@ impl StyleEngine {
             Exit(NodeId),
         }
         let matcher = SelectorMatcher::new(doc, opts.state).with_class_filter();
+        let mut compared = Vec::new();
         let mut bloom = AncestorBloom::default();
         let mut candidates = Vec::new();
         let mut matched: Vec<Matched> = Vec::new();
@@ -2798,7 +2825,7 @@ impl StyleEngine {
                     }
                 };
                 let vars = match &self.vars[node] {
-                    Some(v) if Rc::ptr_eq(v, &out.vars) || **v == *out.vars => v.clone(),
+                    Some(v) if Rc::ptr_eq(v, &out.vars) || same_vars(&mut compared, v, &out.vars) => v.clone(),
                     _ => {
                         if let Some(v) = &self.vars[node] {
                             child_change |= P_INH;
