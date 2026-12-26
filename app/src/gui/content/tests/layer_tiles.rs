@@ -333,9 +333,55 @@ fn a_blurred_box_shows_what_is_below_it_at_the_scroll_shown() {
             // Drawn in parts, it is the same picture.
             let area = Rect::new(0.0, 0.0, dev.0 as f32, dev.1 as f32);
             let mut parts = Canvas::from_pixels(dev.0, dev.1, page.clone());
-            held.present_patches(&mut parts, area, &held.backdrop_rects(area), scroll, dev.2);
+            held.present_patches(&mut parts, area, &held.backdrop_rects(area, scroll, dev.2), scroll, dev.2);
             assert_eq!(parts.data, got, "moved {d}: patches: {}", diff(&parts.data, &got, dev.0));
         }
+    }
+}
+
+/// A header that stays at the top once the page has scrolled past it. (Laid out on a whole device
+/// pixel at both scales: its text keeps its phase on the way there.)
+const BAR_PAGE: &str = "<!doctype html><style>body{margin:0;background:#fff} p{height:40px;margin:0;font:20px sans-serif} p:nth-child(3n){background:#035;color:#fff} #bar{position:sticky;top:0;height:50px;background:rgba(255,255,255,.4);font:20px sans-serif;border-radius:0 0 12px 12px;FX} #c{padding-top:120px}</style><div style='height:160px;background:#fda'>top</div><div id=bar>a header</div><div id=c></div><script>let h='';for(let i=0;i<200;i++)h+='<p>line '+i+' of the page, some words more</p>';c.innerHTML=h</script>";
+
+#[test]
+fn a_blurred_sticky_header_shows_what_is_below_it_at_the_scroll_shown() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let blurred = BAR_PAGE.replace("FX", "backdrop-filter:blur(3px)");
+    for dev in [DEV1, DEV2] {
+        // Not yet at the top, on its way there, and held there.
+        for (from, moves) in [(40.0, [0.0, 6.0, -8.0, 200.0]), (800.0, [0.0, 4.0, -17.0, 61.0])] {
+            let steps: Vec<Step> = std::iter::once(Step::Scroll(from)).chain(moves.iter().map(|d| Step::Scroll(from + d))).collect();
+            let tiles = run(1596, &blurred, dev, Mode::Wire, &steps);
+            let held = &tiles[1].frame;
+            let sticky = |f: &Frame| f.tiles.as_ref().map(|t| t.tree.layers.iter().filter(|l| l.kind == TileLayerKind::Sticky && l.backdrop.is_some()).count());
+            assert_eq!(sticky(held), Some(1), "the header's filter is the compositor's");
+            let bare = run(1597, &BAR_PAGE.replace("FX", ""), dev, Mode::Wire, &steps);
+            for (k, d) in moves.iter().enumerate() {
+                let fresh = &tiles[k + 2];
+                let got = present(held, (0.0, from + d), dev);
+                assert_eq!(fresh.frame.scroll, (0.0, from + d));
+                assert_eq!(got, fresh.px, "{from} moved {d}: {}", diff(&got, &fresh.px, dev.0));
+                assert_ne!(got, bare[k + 2].px, "{from} moved {d}: nothing is blurred");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sticky_header_filtered_by_the_compositor_looks_as_the_page_paints_it() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let blurred = BAR_PAGE.replace("FX", "backdrop-filter:blur(3px)");
+    let steps = [Step::Scroll(40.0), Step::Scroll(800.0)];
+    let (live, painted) = (run(1598, &blurred, DEV2, Mode::Wire, &steps), run(1599, &blurred, DEV2, Mode::Bands, &steps));
+    for (a, b) in live.iter().zip(&painted) {
+        assert!(b.frame.tiles.as_ref().is_none_or(|t| t.tree.layers.iter().all(|l| l.backdrop.is_none())));
+        // (Two blurs of their own: near, not equal.)
+        let far = a.px.iter().zip(&b.px).map(|(p, q)| (0..3).map(|k| (p >> (8 * k) & 255).abs_diff(q >> (8 * k) & 255)).max().unwrap()).max().unwrap();
+        assert!(far <= 16, "{far} levels: {}", diff(&a.px, &b.px, DEV2.0));
+        // Sent to a peer that takes no tiles, it is the same picture.
+        let flat = present(&a.frame.flattened(), a.frame.scroll, DEV2);
+        let far = a.px.iter().zip(&flat).map(|(p, q)| (0..3).map(|k| (p >> (8 * k) & 255).abs_diff(q >> (8 * k) & 255)).max().unwrap()).max().unwrap();
+        assert!(far <= 16, "flattened: {far} levels: {}", diff(&a.px, &flat, DEV2.0));
     }
 }
 

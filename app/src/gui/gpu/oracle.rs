@@ -356,7 +356,7 @@ fn boxes_that_filter_what_is_below_them_are_drawn_from_the_plan() {
 #[test]
 fn a_box_the_cpu_composes_is_left_to_the_patch() {
     let (_, f, scrolls, area) = live_boxes().remove(3);
-    let r = f.backdrop_rects(area);
+    let r = f.backdrop_rects(area, scrolls[0], DPR);
     let mut inp = input(&f, area, scrolls[0], DPR, TARGET);
     let patches = irects(&r);
     inp.patch = PatchInfo { rects: &patches, video_patched: true };

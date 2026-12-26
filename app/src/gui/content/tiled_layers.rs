@@ -35,7 +35,7 @@ use rabbithole_engine::layout::paint::parallel::{raster_tiles, OwnedSource, Tile
 use rabbithole_engine::layout::paint::pool::{Priority, RasterPool};
 use rabbithole_engine::layout::paint::{
     MAX_LIVE_PIXELS,
-    live_parts, LiveBackdrop,
+    live_parts, live_sticky, live_sticky_box, LiveBackdrop,
     raster_tile_indexed, sticky_shift, LayerMotion, LayerTile, PageLayer, TileRect, TileRef, TileView, TILE_SIZE,
 };
 use rabbithole_engine::layout::DisplayList;
@@ -145,6 +145,15 @@ struct Run {
     backdrop: Option<(Vec<u32>, PageLayer)>,
     /// The box the compositor filters below this layer.
     live: Option<Arc<LiveBackdrop>>,
+    /// A sticky run's box of that kind, and the items it was found for.
+    filtered: Option<Filtered>,
+}
+
+/// The box a sticky run filters, on the grid of the run's tiles.
+struct Filtered {
+    over: Arc<Vec<DisplayItem>>,
+    filter: DisplayItem,
+    found: Option<((i32, i32), LiveBackdrop)>,
 }
 
 /// Where a scroller's tiles were rastered.
@@ -378,7 +387,8 @@ impl TiledLayers {
         for (kind, range) in input.runs {
             match kind {
                 LayerKind::Fixed | LayerKind::Scroll => {}
-                LayerKind::Sticky(n) => {
+                LayerKind::StickyBackdrop(_) if !input.backdrops || !live_backdrops_on() || live_sticky(&input.items[range.clone()]).is_none() => return Err(Decline::Kind),
+                LayerKind::Sticky(n) | LayerKind::StickyBackdrop(n) => {
                     let Some(p) = input.sticky.get(*n) else { return Err(Decline::Anchor) };
                     if p.port.is_some() || p.viewport_anchor(input.viewport_css).is_none() || !matches!(input.items.get(range.start), Some(DisplayItem::PushTransform(_))) {
                         return Err(Decline::Anchor);
@@ -386,11 +396,11 @@ impl TiledLayers {
                 }
                 // (Filled once the frame below it is there; its effects need no tile of their own.)
                 LayerKind::FixedBackdrop if input.backdrops => {}
-                LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_) => return Err(Decline::Kind),
+                LayerKind::FixedBackdrop => return Err(Decline::Kind),
                 // (An animated run a compositor cannot move is painted as it is, like a scrolling run.)
                 LayerKind::Animated(_) => {}
             }
-            if *kind != LayerKind::FixedBackdrop && super::tiled::needs_whole_paint(&input.items[range.clone()]) {
+            if !matches!(kind, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_)) && super::tiled::needs_whole_paint(&input.items[range.clone()]) {
                 return Err(Decline::Whole);
             }
             let (w, h) = if matches!(kind, LayerKind::Fixed | LayerKind::FixedBackdrop) { input.viewport_dev } else { input.canvas.size };
@@ -416,6 +426,8 @@ impl TiledLayers {
         // What the browser may filter for one picture of the page: below what it refuses.
         // (On a phone the GPU blurs what it can, at any size up to that.)
         let mut room = (MAX_LIVE_PIXELS, input.viewport_dev.0 as u64 * input.viewport_dev.1 as u64 * MAX_LIVE_PERCENT / 100);
+        // By piece: the filter of a sticky run, and its place among the items.
+        let mut filters: Vec<Option<(usize, DisplayItem)>> = Vec::new();
         for (n, (kind, range)) in input.runs.iter().enumerate() {
             let items = &input.items[range.clone()];
             if let (LayerKind::Animated(k), Some(runs)) = (kind, input.animated) {
@@ -432,6 +444,15 @@ impl TiledLayers {
                     pieces.extend(parts.iter().map(|(items, live)| Piece { kind: LayerKind::Fixed, items: std::borrow::Cow::Owned(items.clone()), scroller: None, live: live.clone() }));
                     continue;
                 }
+            }
+            if let (LayerKind::StickyBackdrop(n), Some(at)) = (kind, live_sticky(items)) {
+                // (Its filter is the compositor's; the rest is a sticky run like any other.)
+                let mut over = items.to_vec();
+                let filter = over.remove(at);
+                filters.resize(pieces.len(), None);
+                filters.push(Some((at, filter)));
+                pieces.push(Piece { kind: LayerKind::Sticky(*n), items: std::borrow::Cow::Owned(over), scroller: None, live: None });
+                continue;
             }
             if cut && *kind != LayerKind::FixedBackdrop {
                 // Room for this run's pieces, leaving one for each run after it.
@@ -450,7 +471,7 @@ impl TiledLayers {
         let mut frames = Vec::with_capacity(pieces.len());
         for (i, piece) in pieces.into_iter().enumerate() {
             if self.runs.len() <= i {
-                self.runs.push(Run { kind: piece.kind, key: RunKey { kind: 255, width: 0, scale: 0.0, fonts: (0, 0) }, items: Arc::default(), index: None, tiles: HashMap::new(), base: None, page_layer: None, version: 0, scroller: None, backdrop: None, live: None });
+                self.runs.push(Run { kind: piece.kind, key: RunKey { kind: 255, width: 0, scale: 0.0, fonts: (0, 0) }, items: Arc::default(), index: None, tiles: HashMap::new(), base: None, page_layer: None, version: 0, scroller: None, backdrop: None, live: None, filtered: None });
             }
             self.runs[i].live = piece.live;
             let f = match piece.scroller {
@@ -458,6 +479,7 @@ impl TiledLayers {
                 None if piece.kind == LayerKind::FixedBackdrop => Some(self.update_backdrop(i, &piece.items, input)),
                 None => {
                     let mut f = self.update_run(i, piece.kind, &piece.items, input, work);
+                    if let Some((at, filter)) = filters.get_mut(i).and_then(Option::take) { self.place_filter(i, at, filter, &f, input); }
                     if let (LayerKind::Animated(n), Some(runs)) = (piece.kind, input.animated) {
                         if let Some(props) = animated_props(input, runs, n, &input.runs[i].1) {
                             f.kind = TileLayerKind::Animated;
@@ -470,6 +492,12 @@ impl TiledLayers {
             };
             frames.extend(f);
         }
+        // The boxes of sticky runs are known only now: past what is left, the page paints them.
+        let stuck = taken(self.runs.iter().filter(|r| r.filtered.is_some()).filter_map(|r| r.live.as_deref()), input.scale);
+        if stuck.0 > room.0 || stuck.1 > room.1 {
+            self.over = true;
+            self.declined.set(DECLINE_PAINTS);
+        }
         self.let_go_far(&frames, input);
         self.totals.rastered += work.rastered;
         self.totals.reused += work.reused;
@@ -477,6 +505,21 @@ impl TiledLayers {
         self.totals.raster_ns += work.raster_ns;
         self.totals.runs_rastered += work.runs_rastered;
         frames
+    }
+
+    /// The box sticky run `i` filters, for its window in `f`.
+    fn place_filter(&mut self, i: usize, at: usize, filter: DisplayItem, f: &RunFrame, input: &LayerInput) {
+        let run = &mut self.runs[i];
+        let known = run.filtered.as_ref().is_some_and(|k| Arc::ptr_eq(&k.over, &run.items) && DisplayList::same_fixed_items(std::slice::from_ref(&k.filter), std::slice::from_ref(&filter)));
+        if !known {
+            // (As its tiles were rastered: what moves the run since moves the box with them.)
+            let mut items = run.items.to_vec();
+            items.insert(at, filter.clone());
+            let shift = run.base.map_or((0.0, 0.0), |b| b.shift);
+            run.filtered = Some(Filtered { over: run.items.clone(), filter, found: live_sticky_box(&items, at, shift, input.scale, input.fonts) });
+        }
+        let found = run.filtered.as_ref().and_then(|k| k.found.as_ref());
+        run.live = found.and_then(|((x, y), b)| b.placed((x - f.window.origin.0, y - f.window.origin.1), f.window.size)).map(Arc::new);
     }
 
     /// The parts of a fixed run that reads what is below it, when the compositor can filter that

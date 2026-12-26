@@ -18,7 +18,7 @@ pub use solid::{SolidBand, SolidBudget};
 mod tile;
 mod reach;
 mod live;
-pub use live::{filter_in_range, filters_live, live_parts, ColorChange, LiveBackdrop, LiveBlur, MAX_BLUR_COLORS, MAX_BLUR_WEIGHTS, MAX_COVER_RUNS, MAX_LIVE_FILTERS, MAX_LIVE_PIXELS};
+pub use live::{filter_in_range, filters_live, live_parts, live_sticky, live_sticky_box, ColorChange, LiveBackdrop, LiveBlur, MAX_BLUR_COLORS, MAX_BLUR_WEIGHTS, MAX_COVER_RUNS, MAX_LIVE_FILTERS, MAX_LIVE_PIXELS};
 pub use reach::{census, has_reach, needs_whole_paint_base, reaches, Reach, ReachKind, MAX_REACH_AREA};
 pub mod pool;
 pub mod parallel;

@@ -54,7 +54,25 @@ pub fn filters_live(filters: &[FilterOp]) -> bool {
         && (blurs == 0 || blurs == 1 && !filters.iter().any(|f| matches!(f, FilterOp::Opacity(_))))
 }
 
+/// Most device pixels of one box.
+const MAX_BOX_PIXELS: f32 = (8 << 20) as f32;
+
 impl LiveBackdrop {
+    /// This box with its corner at `at` in a layer's window of `size`: the part that is in it.
+    pub fn placed(&self, at: (i32, i32), size: (u32, u32)) -> Option<LiveBackdrop> {
+        let (w, h) = (self.w as i64, self.h as i64);
+        let (x0, y0) = ((at.0 as i64).max(0), (at.1 as i64).max(0));
+        let (x1, y1) = ((at.0 as i64 + w).min(size.0 as i64), (at.1 as i64 + h).min(size.1 as i64));
+        if x0 >= x1 || y0 >= y1 { return None; }
+        let part = (x1 - x0, y1 - y0);
+        let place = |cover| LiveBackdrop { x: x0 as u32, y: y0 as u32, w: part.0 as u32, h: part.1 as u32, filters: self.filters.clone(), cover };
+        if part == (w, h) { return Some(place(self.cover.clone())); }
+        let all: Vec<u8> = self.cover.iter().flat_map(|&(n, c)| std::iter::repeat_n(c, n as usize)).collect();
+        let (left, top) = ((x0 - at.0 as i64) as usize, (y0 - at.1 as i64) as usize);
+        let rows = all.chunks_exact(w as usize).skip(top).take(part.1 as usize).flat_map(|r| r[left..left + part.0 as usize].iter().copied());
+        cover_runs(rows).map(place)
+    }
+
     /// Is this one a compositor may paint over a window of `size` device px?
     pub fn valid(&self, size: (u32, u32)) -> bool {
         let inside = |at: u32, len: u32, all: u32| len > 0 && at.checked_add(len).is_some_and(|e| e <= all);
@@ -233,7 +251,7 @@ pub fn live_parts(items: &[DisplayItem], size: (u32, u32), scale: f32, fonts: &d
             continue;
         };
         if !group[..at].iter().all(is_scope) { return None; }
-        let backdrop = live_box(group, at, size, scale, fonts)?;
+        let backdrop = live_box(group, at, Some(size), (1, (0.0, 0.0)), scale, fonts)?.map(|((x, y), b)| LiveBackdrop { x: x as u32, y: y as u32, ..b });
         let mut over = group.to_vec();
         over.remove(at);
         match (parts.last_mut(), backdrop) {
@@ -271,9 +289,55 @@ fn fixed_groups(items: &[DisplayItem]) -> Option<Vec<Range<usize>>> {
     (depth == 0).then_some(out)
 }
 
-/// The box of the filter `group[at]`: `Some(None)` when nothing of it shows.
-#[allow(clippy::option_option)]
-fn live_box(group: &[DisplayItem], at: usize, size: (u32, u32), scale: f32, fonts: &dyn TextRaster) -> Option<Option<LiveBackdrop>> {
+/// The only effect of a sticky run (one scope and all in it) that reads what is below, when it is
+/// a plain `backdrop-filter` below all the run paints, on a box that is only moved.
+pub fn live_sticky(items: &[DisplayItem]) -> Option<usize> {
+    use DisplayItem as D;
+    let mut effect = None;
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            D::BackdropFilter { filters, svg: None, .. } if effect.is_none() && filters_live(filters) => effect = Some(i),
+            D::BackdropFilter { .. } | D::LayerBlend(_) | D::Blended { .. } | D::PushFixed => return None,
+            D::Transform3d(g) if g.blend != 0 => return None,
+            _ => {}
+        }
+    }
+    let at = effect?;
+    let still = |item: &DisplayItem| is_scope(item) && match item { D::PushTransform(m) => only_moves(m), _ => true };
+    items[..at].iter().all(still).then_some(at)
+}
+
+/// The box of the effect [`live_sticky`] found in `items`, painted `shift` device px away: where
+/// its corner lies on the page's device grid, and the box (at no place in a layer yet). `None`:
+/// nothing of it shows.
+pub fn live_sticky_box(items: &[DisplayItem], at: usize, shift: (f32, f32), scale: f32, fonts: &dyn TextRaster) -> Option<((i32, i32), LiveBackdrop)> {
+    live_box(items, at, None, (0, shift), scale, fonts).flatten()
+}
+
+fn only_moves(m: &[f32; 6]) -> bool {
+    (m[0] - 1.0).abs() <= 1e-6 && m[1].abs() <= 1e-6 && m[2].abs() <= 1e-6 && (m[3] - 1.0).abs() <= 1e-6
+}
+
+/// `pixels` as runs of equal shares.
+fn cover_runs(pixels: impl Iterator<Item = u8>) -> Option<Vec<(u32, u8)>> {
+    let mut cover: Vec<(u32, u8)> = Vec::new();
+    for v in pixels {
+        match cover.last_mut() {
+            Some(last) if last.1 == v => last.0 += 1,
+            _ => {
+                if cover.len() == MAX_COVER_RUNS { return None; }
+                cover.push((1, v));
+            }
+        }
+    }
+    Some(cover)
+}
+
+/// The box of the filter `group[at]`: `Some(None)` when nothing of it shows. `size`: only the part
+/// inside such a viewport. `fixed`, `shift`: how deep in fixed scopes it is, and the device px it
+/// is painted away.
+#[allow(clippy::option_option, clippy::type_complexity)]
+fn live_box(group: &[DisplayItem], at: usize, size: Option<(u32, u32)>, (depth, by): (i32, (f32, f32)), scale: f32, fonts: &dyn TextRaster) -> Option<Option<((i32, i32), LiveBackdrop)>> {
     use DisplayItem as D;
     let D::BackdropFilter { rect, radii, filters, svg: None } = &group[at] else { return None };
     if !filters_live(filters) || !(scale.is_finite() && scale > 0.0) { return None; }
@@ -282,7 +346,7 @@ fn live_box(group: &[DisplayItem], at: usize, size: (u32, u32), scale: f32, font
     for item in &group[..at] {
         match item {
             D::PushTransform(m) => {
-                if (m[0] - 1.0).abs() > 1e-6 || m[1].abs() > 1e-6 || m[2].abs() > 1e-6 || (m[3] - 1.0).abs() > 1e-6 { return None; }
+                if !only_moves(m) { return None; }
                 let last = moves[moves.len() - 1];
                 moves.push((last.0 + m[4], last.1 + m[5]));
             }
@@ -293,14 +357,16 @@ fn live_box(group: &[DisplayItem], at: usize, size: (u32, u32), scale: f32, font
         }
     }
     let shift = *moves.last()?;
-    if fixed != 1 { return None; }
+    if fixed != depth { return None; }
     // (Like `backdrop_filter`: whole device pixels at scale 1, partly covered edges at others.)
     let rect = if scale == 1.0 { snap_edges(rect.translate(shift.0, shift.1)).translate(-shift.0, -shift.1) } else { *rect };
-    let d = Rect::new((rect.x + shift.0) * scale, (rect.y + shift.1) * scale, rect.w * scale, rect.h * scale);
-    let d = Rect::new(d.x.floor(), d.y.floor(), d.right().ceil() - d.x.floor(), d.bottom().ceil() - d.y.floor()).intersect(&Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32));
+    let d = Rect::new((rect.x + shift.0) * scale + by.0, (rect.y + shift.1) * scale + by.1, rect.w * scale, rect.h * scale);
+    let d = Rect::new(d.x.floor(), d.y.floor(), d.right().ceil() - d.x.floor(), d.bottom().ceil() - d.y.floor());
+    let d = size.map_or(d, |size| d.intersect(&Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32)));
     if !(d.x.is_finite() && d.y.is_finite() && d.w.is_finite() && d.h.is_finite()) { return None; }
     if d.is_empty() { return Some(None); }
-    let (x, y, w, h) = (d.x as u32, d.y as u32, d.w as u32, d.h as u32);
+    if d.w * d.h > MAX_BOX_PIXELS || d.x.abs().max(d.y.abs()) > 1e8 { return None; }
+    let (x, y, w, h) = (d.x as i32, d.y as i32, d.w as u32, d.h as u32);
     // How much shows: the box in white on black, under its group's scopes and mask alone.
     let mut only: Vec<D> = Vec::new();
     for (i, item) in group.iter().enumerate() {
@@ -317,23 +383,14 @@ fn live_box(group: &[DisplayItem], at: usize, size: (u32, u32), scale: f32, font
     }
     let mut c = Canvas::new(w, h);
     c.data.fill(0);
-    c.origin = (x as i32, y as i32);
-    c.push_surface_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+    c.origin = (x, y);
+    c.push_surface_transform([scale, 0.0, 0.0, scale, by.0, by.1]);
     paint_items(&only, &mut c, fonts, 0.0, 0.0, Rect::new(-1e7, -1e7, 2e7, 2e7), (0.0, 0.0));
     c.pop_transform();
-    let mut cover: Vec<(u32, u8)> = Vec::new();
-    for p in &c.data {
-        let v = (p & 0xff) as u8;
-        match cover.last_mut() {
-            Some(last) if last.1 == v => last.0 += 1,
-            _ => {
-                if cover.len() == MAX_COVER_RUNS { return None; }
-                cover.push((1, v));
-            }
-        }
-    }
+    // (A shape with more runs than one may have is shown in fewer steps.)
+    let cover = [1u32, 17, 51, 255].into_iter().find_map(|step| cover_runs(c.data.iter().map(|p| (((p & 0xff) + step / 2) / step * step).min(255) as u8)))?;
     if cover.iter().all(|r| r.1 == 0) { return Some(None); }
-    Some(Some(LiveBackdrop { x, y, w, h, filters: filters.clone(), cover }))
+    Some(Some(((x, y), LiveBackdrop { x: 0, y: 0, w, h, filters: filters.clone(), cover })))
 }
 
 #[cfg(test)]
@@ -354,6 +411,17 @@ mod tests {
         for yes in [vec![FilterOp::Opacity(0.5), FilterOp::Invert(1.0)], vec![FilterOp::Saturate(1.8), FilterOp::Blur(20.0)], vec![FilterOp::HueRotate(-90.0)]] {
             assert!(filters_live(&yes), "{yes:?}");
         }
+    }
+
+    #[test]
+    fn a_box_partly_in_its_window_keeps_that_part() {
+        let b = LiveBackdrop { x: 0, y: 0, w: 4, h: 3, filters: vec![FilterOp::Blur(2.0)], cover: vec![(5, 255), (3, 9), (4, 0)] };
+        assert_eq!(b.placed((2, 7), (10, 10)).unwrap(), LiveBackdrop { x: 2, y: 7, ..b.clone() });
+        let part = b.placed((-1, -1), (3, 10)).unwrap();
+        assert_eq!((part.x, part.y, part.w, part.h, part.cover), (0, 0, 3, 2, vec![(3, 9), (3, 0)]));
+        assert!(b.placed((-1, -1), (3, 10)).unwrap().valid((3, 10)));
+        assert_eq!(b.placed((0, 10), (10, 10)), None);
+        assert_eq!(b.placed((-4, 0), (10, 10)), None);
     }
 
     #[test]

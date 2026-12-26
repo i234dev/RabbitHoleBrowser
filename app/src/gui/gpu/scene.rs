@@ -814,7 +814,7 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
         tiled: tiles.is_some(),
         tree_ok: tiles.is_some_and(|t| tree_valid(&t.tree)),
         animated: tiles.is_some_and(|t| t.tree.layers.iter().any(|l| l.kind == TileLayerKind::Animated && !l.props.is_some_and(|p| p.valid()))),
-        video_now: !inp.patch.video_patched && frame.is_some_and(|f| !f.video.is_empty() && inp.scroll == f.scroll && inp.scale == f.scale || f.cpu_backdrop_rects(inp.area, inp.scale).iter().any(|r| !r.is_empty())),
+        video_now: !inp.patch.video_patched && frame.is_some_and(|f| !f.video.is_empty() && inp.scroll == f.scroll && inp.scale == f.scale || f.cpu_backdrop_rects(inp.area, inp.scroll, inp.scale).iter().any(|r| !r.is_empty())),
     };
     if let Some(reason) = cpu_reason(&facts, &inp.clear) {
         return ScenePlan::cpu(inp.target, area, reason);
