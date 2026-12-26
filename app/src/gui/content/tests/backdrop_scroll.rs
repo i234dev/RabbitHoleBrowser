@@ -233,13 +233,12 @@ fn a_blurred_bar_follows_a_moving_picture_under_it() {
         rabbithole_engine::tiles::set_test_override(Some(tiles));
         let tab = 32_031 + n as u64 * 4 + if tiles { 0 } else { 2 };
         let html = page(bar, "").replace("<script>", &format!("{under}<script>"));
-        // (The page is never idle.)
         let (sink, rx) = sink();
         let h = spawn(tab, &sink);
         load(&h, &html);
         wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
-        let warm = Instant::now() + Duration::from_millis(1000);
-        while wait_for(&rx, tab, warm.saturating_duration_since(Instant::now()), is_frame).is_some() {}
+        // Between two steps of the picture, once it is loaded and every tile is in: what comes after is finished.
+        frames_until(&h, &rx, tab, false);
         let mut seen: Vec<(Vec<u32>, usize)> = Vec::new();
         // For a while, and on a slow machine until each picture has come round again.
         let (least, end) = (Instant::now() + Duration::from_millis(1500), Instant::now() + Duration::from_secs(30));
