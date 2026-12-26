@@ -437,7 +437,7 @@ impl CanvasStore {
 
     fn remove(&mut self, id: u32) {
         self.surfaces.remove(&id);
-        self.webgl.contexts.remove(&id);
+        self.webgl.remove(id);
     }
 
     /// The bytes realm `owner` has charged.

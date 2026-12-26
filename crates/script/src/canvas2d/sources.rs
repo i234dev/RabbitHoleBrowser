@@ -553,7 +553,7 @@ fn free(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         let id = *id;
         let before = charged();
         store(|st| {
-            st.webgl.contexts.remove(&id);
+            st.webgl.remove(id);
             st.surfaces.remove(&id)
         });
         account(realm, before);

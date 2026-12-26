@@ -6,9 +6,11 @@
 
 use crate::canvas2d::{self, Surface};
 use crate::host::{arg, arg_str, object_from};
+use crate::webgl_trace::Traces;
 use rabbithole_dom::NodeId;
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_webgl::command::{Command, Reply};
+use rabbithole_webgl::trace::Create;
 use rabbithole_webgl::Context;
 use std::collections::HashMap;
 
@@ -21,9 +23,16 @@ const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct WebGlStore {
     pub(crate) contexts: HashMap<u32, DrawingContext>,
+    /// Recorders of those contexts, when tracing is on.
+    traces: Traces,
 }
 
 impl WebGlStore {
+    pub(crate) fn remove(&mut self, id: u32) {
+        self.contexts.remove(&id);
+        self.traces.end(id);
+    }
+
     /// Copies the drawing buffer of every context that was drawn to since its last copy.
     pub(crate) fn sync_dirty(&mut self, surfaces: &mut HashMap<u32, Surface>) {
         for (id, record) in &mut self.contexts {
@@ -330,6 +339,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
                 return Err(OUT_OF_MEMORY);
             }
             store.webgl.contexts.insert(id, context);
+            store.webgl.traces.start(id, &Create { width: w, height: h, version: version as u8, alpha, depth, stencil, premultiplied, preserve });
             Ok(Reply::Void)
         })
     });
@@ -348,6 +358,9 @@ pub(crate) fn resize_surface(id: u32, w: u32, h: u32) -> Result<(), u32> {
             .resize(w.max(1), h.max(1))
             .map_err(|e| e.code())?;
         record.dirty = false;
+        if let Some(trace) = store.webgl.traces.get(id) {
+            trace.resize(w.max(1), h.max(1));
+        }
         if let Some(surface) = store.surfaces.get_mut(&id) {
             surface.attr = (w, h);
             record.sync(surface);
@@ -370,7 +383,7 @@ fn resize(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 fn lose(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     canvas2d::store(|store| {
-        store.webgl.contexts.remove(&id);
+        store.webgl.remove(id);
         if let Some(surface) = store.surfaces.get_mut(&id) {
             surface.width = 0;
             surface.height = 0;
@@ -648,6 +661,9 @@ fn command(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     // The surface is copied when something reads it, not after every draw.
     let result = canvas2d::store_unsynced(|store| {
         let record = store.webgl.contexts.get_mut(&id).ok_or(INVALID_OPERATION)?;
+        if let Some(trace) = store.webgl.traces.get(id) {
+            trace.command(&command);
+        }
         let waiting = record.ctx.deferred_commands() > 0;
         // Occlusion queries need the rasteriser's counts: with them, and after
         // a read that had to wait, nothing is deferred any more.
@@ -725,6 +741,11 @@ fn may_defer(id: u32) -> bool {
 /// Returns whether its picture is still deferred.
 pub(crate) fn present_info(id: u32, node: NodeId) -> bool {
     canvas2d::store_unsynced(|store| {
+        // The frame ends here: a buffer that is not preserved is discarded
+        // right after, with no page code in between.
+        if let Some(trace) = store.webgl.traces.get(id) {
+            trace.present();
+        }
         store.webgl.contexts.get_mut(&id).is_some_and(|record| {
             record.visibility.owner = Some(node);
             record.has_deferred()

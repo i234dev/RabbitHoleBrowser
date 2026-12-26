@@ -14,6 +14,7 @@ mod raster;
 mod glsl;
 mod program;
 mod texture;
+pub mod trace;
 mod vertex_array;
 pub mod wire;
 use glsl::types::{Scalar, Type};
