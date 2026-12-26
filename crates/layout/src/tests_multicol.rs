@@ -1617,3 +1617,13 @@ fn a_start_border_that_does_not_fit_moves_the_box_to_the_next_column() {
     let (mc, b) = (fx.rect(&tree, "mc"), fx.rect(&tree, "b"));
     assert!(close(b.y, mc.y) && close(b.x, mc.x + 50.0) && close(b.h, 50.0), "{b:?}");
 }
+
+#[test]
+fn column_fill_auto_without_a_height_fills_one_column() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:200px; column-fill:auto">
+        <div style="height:50px"></div><div id=b style="height:50px"></div></div>"#);
+    let tree = fx.layout();
+    assert!(close(fx.rect(&tree, "mc").h, 100.0), "{}", tree.dump());
+    let b = fx.rect(&tree, "b");
+    assert!(close(b.x, 0.0) && close(b.y, 50.0), "{b:?}");
+}

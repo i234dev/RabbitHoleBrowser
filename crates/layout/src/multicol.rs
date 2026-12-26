@@ -2785,7 +2785,10 @@ impl Layouter<'_> {
         // The enclosing columns left from where this one starts.
         let columns_left = nested_frame.map_or(usize::MAX, |(y, h, count)| (count as usize).saturating_sub(((content_y - y) / h.max(1.0) + 1e-4).floor().max(0.0) as usize));
         let row_gap = if first_row.is_some() || style.row_gap_normal { 0.0 } else { style.row_gap.resolve_or_zero(cb.height.unwrap_or(0.0)).max(0.0) };
-        let params = FlowParams { y0: content_y, total, n, fill_auto: style.column_fill_auto, avail: avail_h, step, trim: style.margin_trim, column_height, wrap, row_gap, first_row, definite: cb.height.is_some() };
+        // (Inside an enclosing flow its columns end where those do.)
+        // (A keyword `max-height` limits them too.)
+        let sequential = style.column_fill_auto && avail_h.is_none() && style.max_height.is_auto() && !wrap && first_row.is_none() && !in_columns;
+        let params = FlowParams { y0: content_y, total, n, fill_auto: style.column_fill_auto, avail: avail_h, step, trim: style.margin_trim, column_height, wrap, row_gap, first_row, definite: cb.height.is_some(), sequential };
         let (rows, end, misplaced, violated_first) = fragment_flow(b, deltas, params);
         b.columns = crate::tree::ColumnRows { step: step as f32, rows: rows.iter().map(|r| (r.top, r.used as u32)).collect() };
         let mut rules = Vec::new();
@@ -2891,6 +2894,8 @@ struct FlowParams {
     first_row: Option<f32>,
     /// The container has a definite height.
     definite: bool,
+    /// `column-fill: auto` with nothing that limits the column height.
+    sequential: bool,
 }
 
 /// Choose the column heights of a laid out flow (the contents of `root`)
@@ -2974,7 +2979,16 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
             let room = p.avail.map(|h| (p.y0 + h - phys).max(0.0));
             // (Wrapping columns are as tall as `column-height`, else as the
             // container.)
-            let fixed = if p.column_height.is_some() { p.column_height } else if last && (p.fill_auto || p.wrap) { room } else { None };
+            // Filled in order with no height to fill up to, the last set
+            // is one column as tall as its content (Multicol 1 §7.1). Forced
+            // breaks still start columns: those are left to balancing.
+            let whole = (last && p.sequential && !evs[a..].iter().any(|e| matches!(e, Ev::Start { forced: true, .. } | Ev::Leaf { forced: true, .. }))).then(|| {
+                evs[a..].iter().enumerate().fold(total, |m, (i, e)| match *e {
+                    Ev::Leaf { bottom, .. } | Ev::End { bottom, .. } if !marks.clipped[a + i] => m.max(bottom + off - y0),
+                    _ => m,
+                })
+            });
+            let fixed = if p.column_height.is_some() { p.column_height } else if last && (p.fill_auto || p.wrap) { room.or(whole) } else { None };
             let cap = if last { room } else { None };
             // (Only the first set of a broken multicol starts in the space
             // left in the enclosing fragmentainer.)
