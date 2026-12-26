@@ -421,6 +421,9 @@ pub struct Realm {
     pub(crate) array_protos_index_free: u32,
     /// How arrays iterate (see `Realm::array_iteration`).
     pub(crate) array_iteration: crate::interop::ArrayIteration,
+    /// The allocation of the last frame resumed, for the next one that
+    /// suspends (see `Realm::park_frame`).
+    pub(crate) parked_box: Option<Box<std::mem::MaybeUninit<crate::vm::Frame>>>,
     pub(crate) closure_shapes: Option<crate::vm::ClosureShapes>,
     /// `new.target` for the innermost native constructor call.
     pub new_target_stack: Vec<Value>,
@@ -926,6 +929,7 @@ impl Realm {
             native_roots: Vec::new(),
             array_protos_index_free: 0,
             array_iteration: Default::default(),
+            parked_box: None,
             closure_shapes: None,
             new_target_stack: Vec::new(),
             gc_threshold: 200_000,

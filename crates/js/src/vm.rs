@@ -527,6 +527,28 @@ impl Realm {
         extra.saved.extend(self.vstack.drain(bottom..));
     }
 
+    /// Box a frame that suspends, in the allocation the last resumed one
+    /// left when there is one.
+    #[inline]
+    fn park_frame(&mut self, f: Frame) -> Box<Frame> {
+        match self.parked_box.take() {
+            Some(b) => Box::write(b, f),
+            None => Box::new(f),
+        }
+    }
+
+    #[inline]
+    fn unpark_frame(&mut self, f: Box<Frame>) -> Frame {
+        let p = Box::into_raw(f);
+        // SAFETY: `p` owns an initialized frame; it is moved out once, and
+        // the allocation goes on as uninitialized memory of the same layout.
+        unsafe {
+            let frame = std::ptr::read(p);
+            self.parked_box = Some(Box::from_raw(p.cast()));
+            frame
+        }
+    }
+
     /// Put a suspended frame's slots back on top of the value stack.
     fn attach_slots(&mut self, f: &mut Frame) {
         let bottom = self.vstack.len();
@@ -900,7 +922,7 @@ impl Realm {
         };
         self.push_closure_frame(p.id, std::ptr::NonNull::from(&*p.code), p.scope, ArgSrc::Slice(args), args.len(), this, new_target, 0, false, true)?;
         self.entry_tick();
-        match self.run_pushed(&p.code)? {
+        match self.run_pushed(&p.code, 0)? {
             Exit::Return(v) => Ok(v),
             _ => unreachable!("non-generator frame suspended"),
         }
@@ -918,28 +940,28 @@ impl Realm {
         Some(PlainCallback { id, code: c.code.clone(), scope: c.scope, lexical })
     }
 
-    /// [`Realm::run`] of the entry frame just pushed for `code`: straight
-    /// into its native code when it has some.
+    /// [`Realm::run`] of the entry frame just pushed for `code`, at `pc`:
+    /// straight into its native code when it has some.
     #[inline(always)]
-    fn run_pushed(&mut self, code: &FunctionCode) -> JsResult<Exit> {
+    fn run_pushed(&mut self, code: &FunctionCode, pc: usize) -> JsResult<Exit> {
         #[cfg(feature = "jit")]
         {
             let entry = code.jit.s.entry.get();
             if entry != 0 && self.jit.on && code.realm.get() == self.current_realm && !crate::stack::exhausted() {
-                return self.run_native(code, entry);
+                return self.run_native(code, entry, pc);
             }
         }
-        let _ = code;
+        let _ = (code, pc);
         self.run()
     }
 
     #[cfg(feature = "jit")]
-    fn run_native(&mut self, code: &FunctionCode, entry: usize) -> JsResult<Exit> {
+    fn run_native(&mut self, code: &FunctionCode, entry: usize, pc: usize) -> JsResult<Exit> {
         // As `run` does around its loops.
         let caller_realm = self.current_realm;
         let several = !self.realms.is_empty();
         let outer_entry_realm = if several { std::mem::replace(&mut self.entry_realm, caller_realm) } else { self.entry_realm };
-        let first = match self.jit_run(code, entry, 0) {
+        let first = match self.jit_run(code, entry, pc) {
             // SAFETY: `Done` is only returned after setting `loop_end`.
             Ctl::Done => unsafe { self.loop_end.take().unwrap_unchecked() },
             Ctl::Next | Ctl::Reload => self.run_inner(),
@@ -1542,7 +1564,7 @@ impl Realm {
             GeneratorState::SuspendedYield => {}
         }
         let mut frame = match frame {
-            Some(f) => *f,
+            Some(f) => self.unpark_frame(f),
             None => return self.type_error("Generator frame missing"),
         };
         set_state(self, GeneratorState::Executing, None);
@@ -1596,7 +1618,10 @@ impl Realm {
                 Err(e) => Err(e),
             }
         } else {
-            self.run()
+            let (code, pc) = self.frames.last().map(|f| (f.code, f.pc)).expect("the frame just pushed");
+            // SAFETY: the generator's closure owns the code (as for every
+            // frame, see `Frame::code`).
+            self.run_pushed(unsafe { code.as_ref() }, pc)
         };
         match result {
             Ok(Exit::Return(v)) => {
@@ -5012,14 +5037,14 @@ impl Realm {
                     frame!().extra_mut().resume_slot = (sp - fb) as u32;
                     let mut f = self.frames.pop().unwrap();
                     self.detach_slots(&mut f);
-                    return Ok(Flow::Exit(Exit::Yield(v, Box::new(f))));
+                    return Ok(Flow::Exit(Exit::Yield(v, self.park_frame(f))));
                 }
                 Op::Await => {
                     let v = pop!();
                     frame!().extra_mut().resume_slot = (sp - fb) as u32;
                     let mut f = self.frames.pop().unwrap();
                     self.detach_slots(&mut f);
-                    return Ok(Flow::Exit(Exit::Await(v, Box::new(f))));
+                    return Ok(Flow::Exit(Exit::Await(v, self.park_frame(f))));
                 }
                 Op::StoreCompletion => {
                     let v = pop!();
