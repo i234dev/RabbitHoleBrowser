@@ -52,6 +52,7 @@ const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 /// silently vanish. This bounds memory like the texture and renderbuffer totals.
 const MAX_TOTAL_BUFFER_BYTES: usize = 512 * 1024 * 1024;
 const MAX_SHADER_SOURCE: usize = 4 * 1024 * 1024;
+const MAX_UNIFORM_BUFFER_BINDINGS: u32 = 24;
 /// Index and vertex counts a single draw may process (memory stays bounded by the work guard).
 const MAX_DRAW_VERTICES: u32 = 4_194_304;
 
@@ -367,7 +368,7 @@ impl Context {
             buffers: BTreeMap::new(),
             array_buffer: 0,
             other_buffers: BTreeMap::new(),
-            uniform_bindings: vec![(0, 0, 0); 24],
+            uniform_bindings: vec![(0, 0, 0); MAX_UNIFORM_BUFFER_BINDINGS as usize],
             element_buffer: 0,
             current_program: 0,
             attributes: [Attribute::default(); MAX_VERTEX_ATTRIBS as usize],
@@ -1372,7 +1373,7 @@ impl Context {
         if self.max_glsl_version < 300 || !matches!(target, 0x8A11 | 0x8C8E) {
             return Err(Error::InvalidEnum);
         }
-        let max = if target == 0x8A11 { 24 } else { 4 };
+        let max = if target == 0x8A11 { MAX_UNIFORM_BUFFER_BINDINGS } else { 4 };
         if index >= max || offset < 0 || size < 0 {
             return Err(Error::InvalidValue);
         }
@@ -1550,11 +1551,15 @@ impl Context {
     }
     pub fn uniform_block_binding(&mut self, program: u32, index: u32, binding: u32) -> Result<()> {
         self.alive()?;
-        if binding >= 24 {
+        if binding >= MAX_UNIFORM_BUFFER_BINDINGS {
             return Err(Error::InvalidValue);
         }
         let e = self.programs.get_mut(&program).and_then(|p| p.executable.as_mut()).ok_or(Error::InvalidOperation)?;
-        if e.blocks.get(index as usize).ok_or(Error::InvalidValue)?.binding != binding {
+        let block = e.blocks.get(index as usize).ok_or(Error::InvalidValue)?;
+        if block.instances > MAX_UNIFORM_BUFFER_BINDINGS - binding {
+            return Err(Error::InvalidValue);
+        }
+        if block.binding != binding {
             Arc::make_mut(e).blocks[index as usize].binding = binding;
         }
         Ok(())

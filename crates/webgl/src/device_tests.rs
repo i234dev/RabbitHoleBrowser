@@ -1086,6 +1086,54 @@ fn unbound_framebuffers_and_arrays_keep_their_attachments_until_detach() {
     assert_eq!(fake.seen().released, [Resource::Texture(t), Resource::Buffer(b), Resource::Renderbuffer(r)]);
 }
 
+fn attach_source(c: &mut Context, p: u32, kind: u32, source: &str) -> u32 {
+    let s = c.create_shader(kind).unwrap();
+    c.shader_source(s, source).unwrap();
+    c.compile_shader(s).unwrap();
+    assert!(c.shader_compile_status(s).unwrap(), "{}", c.shader_info_log(s).unwrap());
+    c.attach_shader(p, s).unwrap();
+    s
+}
+
+#[test]
+fn block_limits_use_padded_sizes_and_all_active_instances() {
+    for mut c in [
+        Context::new_with_glsl_version(1, 1, 300).unwrap(),
+        Context::new_remote(1, 1, true, Box::new(Fake::default())).unwrap(),
+    ] {
+        let link = |c: &mut Context, vs: &str, fs: &str| {
+            let p = c.create_program();
+            attach_source(c, p, VERTEX_SHADER, &format!("#version 300 es\n{vs}"));
+            attach_source(c, p, FRAGMENT_SHADER, &format!("#version 300 es\nprecision highp float; out vec4 o; {fs}"));
+            c.link_program(p).unwrap();
+            p
+        };
+        let vs = "void main(){gl_Position = vec4(0.0);}";
+        let size = |n| format!("layout(std140) uniform U {{ float x[{n}]; }} u; void main(){{o = vec4(u.x[0]);}}");
+        let p = link(&mut c, vs, &size(1024));
+        assert_eq!(c.active_uniform_block_parameter(p, 0, 0x8A40).unwrap(), [16384.0]);
+        let p = link(&mut c, vs, &size(1025));
+        assert!(!c.program_link_status(p).unwrap());
+        assert!(c.program_info_log(p).unwrap().contains("MAX_UNIFORM_BLOCK_SIZE"));
+        let p = link(&mut c, vs, "layout(std140, row_major) uniform U { mat4x2 m[512]; } u; void main(){o = vec4(u.m[0][0], 0., 1.);}");
+        assert_eq!(c.active_uniform_block_parameter(p, 0, 0x8A40).unwrap(), [16384.0]);
+
+        let a = "uniform A { vec4 x; } a[12]; void main(){gl_Position = a[0].x;}";
+        let b = |n| format!("uniform B {{ vec4 y; }} b[{n}]; void main(){{o = b[0].y;}}");
+        let p = link(&mut c, a, &b(12));
+        c.uniform_block_binding(p, 1, 12).unwrap();
+        for index in [13, 23, u32::MAX] {
+            assert_eq!(c.uniform_block_binding(p, 1, index), Err(Error::InvalidValue));
+            assert_eq!(c.active_uniform_block_parameter(p, 1, 0x8A3F).unwrap(), [12.0]);
+        }
+        let p = link(&mut c, a, &b(13));
+        assert!(!c.program_link_status(p).unwrap());
+        let p = link(&mut c, a, "uniform A { vec4 x; } b[2]; void main(){o = b[0].x;}");
+        assert!(!c.program_link_status(p).unwrap());
+        assert!(!c.is_lost());
+    }
+}
+
 #[test]
 fn relink_and_last_use_release_the_driver_program() {
     let fake = Fake::default();
