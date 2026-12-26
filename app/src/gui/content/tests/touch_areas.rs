@@ -200,17 +200,63 @@ fn what_a_scroll_container_holds_is_placed_at_its_box() {
     only_the_box(&a);
 }
 
+/// A page as a shop builds its carousels: the box that hears the finger
+/// clips a strip moved by a transform.
 #[test]
-fn a_child_document_with_a_listener_is_everywhere() {
-    let child = "<div ontouchstart='1' id=b>x</div><script>document.getElementById('b').addEventListener('touchstart', function(){}, {passive: false})</script>";
-    let (h, rx) = open(&page(&format!("<iframe srcdoc=\"{child}\"></iframe>"), ""));
+fn what_moves_inside_a_box_that_clips_it_is_placed_at_that_box() {
+    let strip = "<div style='position:absolute; width:900px; transform:translateX(-120px)'><div style='position:absolute; left:300px'></div></div>";
+    let listen = "a.addEventListener('touchstart', f, no)";
+    let a = areas(&format!("<div id=a style='position:relative; overflow:hidden; touch-action:pan-y'>{strip}</div>"), listen);
+    only_the_box(&a);
+    assert!(!a.action_unknown && !a.unknown_at((50.0, 50.0), (0.0, 0.0)), "{a:?}");
+    assert_eq!((pans(&a, 50.0, 50.0), pans(&a, 50.0, 300.0)), (TOUCH_ACTION_PAN_Y, TOUCH_ACTION_AUTO), "{a:?}");
+    // The listener and the `touch-action` are of something that moves.
+    let a = areas("<div style='overflow:hidden'><div id=a style='transform:translateX(5px); touch-action:none'></div></div>", listen);
+    only_the_box(&a);
+    assert!(!a.action_unknown && a.unknown_at((50.0, 50.0), (0.0, 0.0)) && !a.unknown_at((50.0, 300.0), (0.0, 0.0)), "{a:?}");
+    let a = areas("<div style='overflow:hidden'><div id=a style='transform:translateX(5px)'></div></div>", "a.addEventListener('pointerdown', f)");
+    assert!(adds(&a, 50.0, 50.0) && !adds(&a, 50.0, 300.0), "{a:?}");
+}
+
+#[test]
+fn what_leaves_the_box_that_clips_it_or_moves_with_it_is_everywhere() {
+    let listen = "a.addEventListener('touchstart', f, no)";
+    for body in [
+        // Not the containing block of the strip.
+        "<div style='overflow:hidden'><div id=a style='position:absolute; transform:translateX(5px)'></div></div>",
+        // The box that clips moves itself, or with something above it.
+        "<div style='overflow:hidden; transform:translateX(5px)'><div id=a></div></div>",
+        "<div style='position:sticky; top:0'><div style='overflow:hidden'><div id=a></div></div></div>",
+    ] {
+        assert!(areas(body, listen).everywhere, "{body}");
+    }
+}
+
+/// The areas of a page with a child document, once `pred` holds.
+fn with_child(style: &str, child: &str, pred: fn(&TouchAreas) -> bool) -> Arc<TouchAreas> {
+    let (h, rx) = open(&page(&format!("<iframe style='border:0; display:block; width:100px; height:100px; {style}' srcdoc=\"{child}\"></iframe>"), ""));
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut tag = 1;
-    while !after(&h, &rx, tag, "").everywhere {
-        assert!(Instant::now() < deadline, "the frame's listener is not seen");
+    loop {
+        let a = after(&h, &rx, tag, "");
+        if pred(&a) { return a; }
+        assert!(Instant::now() < deadline, "the frame's document is not seen: {a:?}");
         tag = tag % 200 + 1;
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn what_a_child_document_hears_is_placed_at_its_frame() {
+    let child = "<p id=b>x</p><script>document.getElementById('b').addEventListener('touchstart', function(){}, {passive: false})</script>";
+    only_the_box(&with_child("", child, |a| !a.areas.is_empty()));
+    assert!(with_child("transform:translateX(5px)", child, |a| a.everywhere).everywhere);
+    let child = "<p id=b>x</p><script>document.getElementById('b').addEventListener('pointerdown', function(){})</script>";
+    let a = with_child("", child, |a| !a.starts.is_empty());
+    assert!(!a.everywhere && !a.start_everywhere && adds(&a, 50.0, 50.0) && !adds(&a, 50.0, 300.0), "{a:?}");
+    let a = with_child("", "<p style='touch-action:none'>x</p>", |a| !a.areas.is_empty());
+    assert!(!a.everywhere && !a.action_unknown, "{a:?}");
+    assert!(a.unknown_at((50.0, 50.0), (0.0, 0.0)) && !a.unknown_at((50.0, 300.0), (0.0, 0.0)), "{a:?}");
 }
 
 #[test]

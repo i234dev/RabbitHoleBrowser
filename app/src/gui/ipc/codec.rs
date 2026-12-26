@@ -1162,6 +1162,7 @@ fn encode_touch_areas(t: &rabbithole_engine::TouchAreas, w: &mut Writer) {
         a.fixed.encode(w);
         a.listener.encode(w);
         a.action.encode(w);
+        a.unknown.encode(w);
     }
     t.start_everywhere.encode(w);
     w.len(t.starts.len());
@@ -1180,15 +1181,15 @@ fn decode_touch_areas(r: &mut Reader) -> Result<rabbithole_engine::TouchAreas, W
     let everywhere = bool::decode(r)?;
     let action = pans(r)?;
     let action_unknown = bool::decode(r)?;
-    // Each area takes four floats and three bytes.
-    let n = r.len(19)?;
+    // Each area takes four floats and four bytes.
+    let n = r.len(20)?;
     if n > rabbithole_engine::MAX_TOUCH_AREAS { return Err(WireError::Invalid("touch areas")); }
     let mut areas = Vec::with_capacity(n);
     for _ in 0..n {
         let rect = Rect::decode(r)?;
         if ![rect.x, rect.y, rect.w, rect.h].iter().all(|v| v.is_finite()) { return Err(WireError::Invalid("touch area")); }
         let (fixed, listener) = (bool::decode(r)?, bool::decode(r)?);
-        areas.push(rabbithole_engine::TouchArea { rect, fixed, listener, action: pans(r)? });
+        areas.push(rabbithole_engine::TouchArea { rect, fixed, listener, action: pans(r)?, unknown: bool::decode(r)? });
     }
     let start_everywhere = bool::decode(r)?;
     let n = r.len(17)?;
@@ -2237,8 +2238,8 @@ mod tests {
             touch_areas: Arc::new(rabbithole_engine::TouchAreas {
                 everywhere: false, action: 2, action_unknown: true,
                 areas: vec![
-                    rabbithole_engine::TouchArea { rect: Rect::new(1.0, 2.0, 3.0, 4.0), fixed: false, listener: true, action: 3 },
-                    rabbithole_engine::TouchArea { rect: Rect::new(0.0, 5.0, 9.0, 9.0), fixed: true, listener: false, action: 0 },
+                    rabbithole_engine::TouchArea { rect: Rect::new(1.0, 2.0, 3.0, 4.0), fixed: false, listener: true, action: 3, unknown: true },
+                    rabbithole_engine::TouchArea { rect: Rect::new(0.0, 5.0, 9.0, 9.0), fixed: true, listener: false, action: 0, unknown: false },
                 ],
                 starts: vec![(Rect::new(4.0, 3.0, 2.0, 1.0), true)], start_everywhere: true,
             }),
@@ -2830,7 +2831,7 @@ mod tests {
             encode_frame(&f, &mut w, true);
             decode_frame(&mut Reader::new(&w.buf), None).map(|f| f.touch_areas)
         };
-        let one = TouchArea { rect: Rect::new(0.0, 0.0, 5.0, 5.0), fixed: false, listener: true, action: 3 };
+        let one = TouchArea { rect: Rect::new(0.0, 0.0, 5.0, 5.0), fixed: false, listener: true, action: 3, unknown: false };
         assert_eq!(decode(3, vec![one; MAX_TOUCH_AREAS]).unwrap().areas.len(), MAX_TOUCH_AREAS);
         assert!(decode(3, vec![one; MAX_TOUCH_AREAS + 1]).is_err());
         assert!(decode(4, Vec::new()).is_err());
