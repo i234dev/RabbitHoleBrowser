@@ -82,6 +82,7 @@ mod webanim;
 pub use webanim::{key_node, key_pseudo, pseudo_key, pseudo_name, CssAnimationInfo, CssTimelineInfo, WebAnimEffect, WebAnimKeyframe, WebAnimRegistry, WebAnimations};
 mod sockets;
 mod rtc;
+mod observed;
 mod observers;
 mod serialization;
 mod shadow;

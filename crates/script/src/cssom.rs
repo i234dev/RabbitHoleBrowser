@@ -5120,27 +5120,51 @@ fn resize_box(n: NodeRef) -> Option<[f64; 7]> {
 /// measured geometry survives a callback or a rendering update here.
 pub(crate) fn resize_box_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Bool(false)) };
-    let V::Object(id) = arg(args, 1).v() else { return Ok(Value::Bool(false)) };
-    let rabbithole_js::ObjectKind::TypedArray(view) = &realm.obj(id).kind else { return Ok(Value::Bool(false)) };
-    if view.kind != rabbithole_js::heap::TypedArrayKind::Float64
-        || rabbithole_js::builtins::typed_array::typed_array_length(realm, view) < 7
-    {
-        return Ok(Value::Bool(false));
-    }
     let Some(values) = resize_box(n) else { return Ok(Value::Bool(false)) };
-    for (i, v) in values.into_iter().enumerate() {
-        rabbithole_js::builtins::typed_array_set(realm, view, i, v);
+    Ok(Value::Bool(arg_float_view(realm, &arg(args, 1), &values)))
+}
+
+/// Write `values` to the start of a Float64Array (false: it is not one, or
+/// is too short).
+pub(crate) fn arg_float_view(realm: &mut Realm, array: &Value, values: &[f64]) -> bool {
+    let V::Object(id) = array.v() else { return false };
+    let rabbithole_js::ObjectKind::TypedArray(view) = &realm.obj(id).kind else { return false };
+    if view.kind != rabbithole_js::heap::TypedArrayKind::Float64
+        || rabbithole_js::builtins::typed_array::typed_array_length(realm, view) < values.len()
+    {
+        return false;
     }
-    Ok(Value::Bool(true))
+    for (i, v) in values.iter().enumerate() {
+        rabbithole_js::builtins::typed_array_set(realm, view, i, *v);
+    }
+    true
+}
+
+/// Does a Float64Array start with `values`?
+pub(crate) fn float_view_is(realm: &Realm, array: &Value, values: &[f64]) -> bool {
+    let V::Object(id) = array.v() else { return false };
+    let rabbithole_js::ObjectKind::TypedArray(view) = &realm.obj(id).kind else { return false };
+    view.kind == rabbithole_js::heap::TypedArrayKind::Float64
+        && rabbithole_js::builtins::typed_array::typed_array_length(realm, view) >= values.len()
+        && values.iter().enumerate().all(|(i, v)| rabbithole_js::builtins::typed_array::get_element(realm, view, i).and_then(|x| x.as_number()) == Some(*v))
+}
+
+/// `getComputedStyle(n)[property]` of an element without pending sheets.
+pub(crate) fn resolved_value(n: NodeRef, property: &str) -> Option<String> {
+    style_value(n, property, ValueStage::Resolved)
 }
 
 /// Is the element in the skipped contents of an ancestor (CSS Contain 2
 /// §4: no resize observations there)?
 pub(crate) fn in_skipped_contents_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(n) = node_of(realm, &arg(args, 0)).filter(|n| n.doc == 0) else { return Ok(Value::Bool(false)) };
-    Ok(Value::Bool(with_env(|env| {
+    Ok(Value::Bool(in_skipped_contents(n.node)))
+}
+
+pub(crate) fn in_skipped_contents(node: rabbithole_dom::NodeId) -> bool {
+    with_env(|env| {
         let mut ancestors = Vec::new();
-        let mut cur = env.doc().flat_parent(n.node);
+        let mut cur = env.doc().flat_parent(node);
         while let Some(a) = cur.filter(|&a| a != rabbithole_dom::Document::ROOT) {
             ancestors.push(a);
             cur = env.doc().flat_parent(a);
@@ -5159,7 +5183,7 @@ pub(crate) fn in_skipped_contents_native(realm: &mut Realm, _: Value, args: &[Va
             }
         }
         false
-    })))
+    })
 }
 
 /// A retained computed declaration observes stylesheet edits in the same task.
