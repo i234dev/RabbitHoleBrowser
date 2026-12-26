@@ -68,6 +68,23 @@ fn the_page_shows_where_a_frame_paints_nothing() {
     }
 }
 
+/// A page on its own lies on the canvas of its color scheme.
+#[test]
+fn a_dark_page_without_a_background_is_dark() {
+    let boxed = "<body style='margin:0'><div style='width:40px;height:40px;background:#00f'></div>";
+    for (style, expected) in [
+        (":root{color-scheme:dark;background:none}", "#121212"),
+        (":root{color-scheme:dark;background:rgba(0,128,0,.5)}", "#094909"),
+        (":root{color-scheme:dark;background:#0f0}", "#00ff00"),
+        (":root{color-scheme:dark light;background:none}", "#ffffff"),
+        ("html{background:none}body{color-scheme:dark}", "#ffffff"),
+        ("html{background:none}", "#ffffff"),
+    ] {
+        let (engine, mut page) = load(&format!("<style>{style}</style>{boxed}"));
+        assert_eq!(colors(&engine, &mut page, &[(20, 20), (120, 60)]), ["#0000ff", expected], "{style}");
+    }
+}
+
 #[test]
 fn effects_on_the_element_apply_to_what_the_frame_paints() {
     let (engine, mut page) = load(&format!("<style>iframe{{opacity:.5}}</style>{}", framed(BLUE_BOX)));

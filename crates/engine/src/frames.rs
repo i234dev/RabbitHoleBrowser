@@ -247,7 +247,7 @@ enum PendingFrameDocument {
 pub const DARK_CANVAS: [u8; 3] = [18, 18, 18];
 
 /// Whether the style of an element uses the dark color scheme.
-fn is_dark(style: Option<&Rc<rabbithole_style::ComputedStyle>>) -> bool {
+pub(crate) fn is_dark(style: Option<&Rc<rabbithole_style::ComputedStyle>>) -> bool {
     style.is_some_and(|s| s.color_scheme_dark)
 }
 

@@ -3342,7 +3342,7 @@ pub struct ComputedStyle {
     pub image_orientation_none: bool,
     /// `accent-color` (`None` = auto). Inherited.
     pub accent_color: Option<Color>,
-    /// `color-scheme` includes `dark` (and not `light` first): native
+    /// `color-scheme` lists `dark` and not `light`: native
     /// controls use dark colors. Inherited.
     pub color_scheme_dark: bool,
 
