@@ -562,6 +562,23 @@ impl RoundedBox {
         (span.0 < span.1).then_some(span)
     }
 
+    /// The rows between the top and the bottom corners that the box covers
+    /// from edge to edge of the pixel: all have the same coverage.
+    pub(crate) fn straight_rows(&self) -> (i32, i32) {
+        let g = self.geo();
+        let top = g.y + g.radii[0].1.max(g.radii[1].1);
+        let bottom = g.bottom - g.radii[2].1.max(g.radii[3].1);
+        (top.max(g.y).ceil() as i32, bottom.min(g.bottom).floor() as i32)
+    }
+
+    /// Is every pixel of `limit` [x0,y0,x1,y1) covered whole?
+    pub(crate) fn holds(&self, limit: (i32, i32, i32, i32)) -> bool {
+        let (x0, y0, x1, y1) = limit;
+        let whole = |y: i32| self.solid_span(y).is_some_and(|(a, b)| a <= x0 && b >= x1);
+        // (The first and the last row are the ones that fail.)
+        x0 < x1 && y0 < y1 && whole(y0) && whole(y1 - 1) && (y0 + 1..y1 - 1).all(whole)
+    }
+
     /// Render the coverage into a mask limited to `limit` [x0,y0,x1,y1).
     pub fn mask(&self, limit: (i32, i32, i32, i32)) -> Mask {
         let r = self.r;

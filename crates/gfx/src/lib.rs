@@ -35,6 +35,8 @@ mod tests_font_ranges;
 mod tests_line_metrics;
 #[cfg(test)]
 mod tests_raster_fonts;
+#[cfg(test)]
+mod tests_rounded;
 
 pub use canvas::{Canvas, Color, ColorStop, FillRule, LineCap, LineJoin, Matrix, Paint, PathSeg, Point, Radii, Rect, StrokeStyle, IDENTITY};
 pub use canvas_ext::{text_runs, blend_mode_index, blend_pixel, ellipse_path, parse_svg_path, rounded_rect_path};
