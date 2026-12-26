@@ -74,8 +74,8 @@ impl App {
         });
         let slop = TOUCH_SLOP * self.ui_scale();
         let mut pinch = Pinch::new([at(first.pos), at(pos)], slop);
-        let zooms = self.tab().is_some_and(|t| t.can_pinch());
-        if first.page_owned || !zooms {
+        // (On a page that may not be zoomed they move it, as in Chrome.)
+        if first.page_owned {
             pinch.refuse();
         }
         let finger = Finger { id, start: pos, last: pos, pos, down_at: now, dragging: false, crossed: false, paired: true, ..first };

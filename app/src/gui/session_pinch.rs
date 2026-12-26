@@ -64,8 +64,7 @@ impl Session {
         let prevented = answers.iter().any(|a| a.1);
         // (Only the answers to the first events carry `touch-action`.)
         let action = answers.iter().filter(|a| a.0 <= 2).fold(TOUCH_ACTION_AUTO, |bits, a| bits & a.2);
-        let zooms = self.app.tab().is_some_and(|t| t.can_pinch());
-        let taken = !prevented && action & TOUCH_ACTION_PINCH != 0 && zooms;
+        let taken = !prevented && action & TOUCH_ACTION_PINCH != 0;
         let mut pinch = Pinch::new(down, SLOP / 2.0);
         for (i, at) in past.into_iter().enumerate() {
             pinch.moved(i, at);
@@ -243,8 +242,6 @@ mod tests {
     #[test]
     fn a_page_can_keep_or_forbid_the_pinch() {
         for (html, why) in [
-            ("<meta name=viewport content='width=device-width,user-scalable=no'><p>x", "user-scalable=no"),
-            ("<meta name=viewport content='maximum-scale=1'><p>x", "maximum-scale=1"),
             ("<style>html{touch-action:pan-y}</style><p>x", "touch-action"),
             ("<script>addEventListener('touchstart',e=>e.preventDefault(),{passive:false})</script><p>x", "touchstart"),
             ("<script>addEventListener('touchmove',e=>{if(e.touches.length==2)e.preventDefault()},{passive:false})</script><p>x", "touchmove"),
@@ -252,6 +249,17 @@ mod tests {
             let mut s = open(html);
             let r = s.pinch("300 200 2").unwrap();
             assert!(r.starts_with("refused") && !s.app.visual().zoomed(), "{why}: {r}");
+            s.finish();
+        }
+        // A page that may not be zoomed follows the point between the fingers.
+        for meta in ["width=device-width,user-scalable=no", "maximum-scale=1"] {
+            let mut s = open(&format!("<meta name=viewport content='{meta}'>{TALL}"));
+            for (gesture, scroll) in [("300 200 3", 0.0), ("300 200 3 0 -150", 150.0), ("300 200 0.4", 150.0)] {
+                s.pinch(gesture).unwrap();
+                let tab = s.app.tab().unwrap();
+                assert!(!tab.visual.zoomed() && !tab.zoomed_by_hand, "{meta}: {gesture}");
+                near(tab.scroll.1, scroll);
+            }
             s.finish();
         }
         for (html, max) in [("<meta name=viewport content='maximum-scale=2.5'><p>x", 2.5), ("<style>html{touch-action:manipulation}</style><p>x", 5.0), ("<meta name=viewport content='maximum-scale=99'><p>x", 10.0)] {

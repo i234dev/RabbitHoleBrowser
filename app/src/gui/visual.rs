@@ -167,9 +167,10 @@ impl App {
         next
     }
 
-    /// Two fingers moved: zoom by `ratio` about the point between them, which
-    /// went from `from` to `to` (window px). The page scrolls from `scroll`
-    /// by what the visual viewport cannot move; its new position.
+    /// Two fingers moved: zoom by `ratio`, if the page may be zoomed, about
+    /// the point between them, which went from `from` to `to` (window px). The
+    /// page scrolls from `scroll` by what the visual viewport cannot move; its
+    /// new position.
     pub(crate) fn pinch_by(&mut self, scroll: Point, ratio: f32, from: Point, to: Point) -> Point {
         let (area, s) = (self.chrome().page_area(), self.page_scale());
         let at = |p: Point| ((p.0 - area.x) / s, (p.1 - area.y) / s);
@@ -177,7 +178,7 @@ impl App {
         let Some(tab) = self.tab() else { return scroll };
         let (visual, (min, max)) = (tab.visual, tab.zoom_limits());
         let scale = (visual.scale * ratio).clamp(min, max);
-        if let Some(tab) = self.tab_mut() {
+        if let Some(tab) = self.tab_mut().filter(|_| max > min) {
             tab.zoomed_by_hand = true;
         }
         let (next, rest) = visual.zoom_about(scale, at(from), at(to), vp);
