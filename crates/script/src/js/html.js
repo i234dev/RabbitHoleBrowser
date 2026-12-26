@@ -209,9 +209,10 @@
     const runScripts = !safe && !!(opts && opts.runScripts);
     N.streamOpen(node, pos, { check: true });
     const cfg = streamSanitizerConfig(opts, safe);
-    if (safe && isScriptEl(positional ? node.parentNode : node)) return new g.WritableStream({ write(chunk) { void `${chunk}`; } });
+    const { WritableStream } = N.streamHooks;
+    if (safe && isScriptEl(positional ? node.parentNode : node)) return new WritableStream({ write(chunk) { void `${chunk}`; } });
     const h = N.streamOpen(node, pos, { runScripts });
-    return new g.WritableStream({
+    return new WritableStream({
       write(chunk) {
         // DOMString conversion (a Symbol throws TypeError).
         const text = `${chunk}`;
@@ -223,18 +224,16 @@
   }
   const STREAMS = [['streamHTML', 'html'], ['streamAppendHTML', 'append'], ['streamPrependHTML', 'prepend']];
   const POSITIONAL_STREAMS = [['streamBeforeHTML', 'before'], ['streamAfterHTML', 'after'], ['streamReplaceWithHTML', 'replaceWith']];
-  if (g.WritableStream) {
-    for (const C of [E, SR]) {
-      for (const [name, pos] of STREAMS) {
-        method(C, name, function (opts) { return makeStream(this, pos, true, opts); });
-        method(C, name + 'Unsafe', function (opts) { return makeStream(this, pos, false, opts); });
-      }
+  for (const C of [E, SR]) {
+    for (const [name, pos] of STREAMS) {
+      method(C, name, function (opts) { return makeStream(this, pos, true, opts); });
+      method(C, name + 'Unsafe', function (opts) { return makeStream(this, pos, false, opts); });
     }
-    for (const C of [E, CD]) {
-      for (const [name, pos] of POSITIONAL_STREAMS) {
-        method(C, name, function (opts) { return makeStream(this, pos, true, opts); });
-        method(C, name + 'Unsafe', function (opts) { return makeStream(this, pos, false, opts); });
-      }
+  }
+  for (const C of [E, CD]) {
+    for (const [name, pos] of POSITIONAL_STREAMS) {
+      method(C, name, function (opts) { return makeStream(this, pos, true, opts); });
+      method(C, name + 'Unsafe', function (opts) { return makeStream(this, pos, false, opts); });
     }
   }
 

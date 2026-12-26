@@ -66,6 +66,27 @@
     return load;
   }
   const hidden = (o, k, v) => defineProperty(o, k, { __proto__: null, value: v, writable: true, configurable: true });
+  // Fetch and structured clone need to recognise a stream from another
+  // realm without building all of Streams for an ordinary request or message.
+  const key = N.agentSymbol('streams.stream');
+  const hasOwn = uncurry(Object.prototype.hasOwnProperty);
+  function streamSlot(v) {
+    if (v == null || (typeof v !== 'object' && typeof v !== 'function') || !hasOwn(v, key)) return;
+    const slot = v[key];
+    if (slot !== null && typeof slot === 'object') return slot;
+  }
+  hidden(N, 'isReadableStream', v => streamSlot(v)?.k === 'RS');
+  const taByName = { Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array };
+  if (typeof Float16Array !== 'undefined') taByName.Float16Array = Float16Array;
+  bindings.streams = {
+    key, slot: streamSlot, objToString: Object.prototype.toString, getPrototypeOf: Object.getPrototypeOf,
+    Promise, PThen: Promise.prototype.then, PResolve: Promise.resolve, PReject: Promise.reject, PAll: Promise.all,
+    ArrayBuffer, abTransfer: ArrayBuffer.prototype.transfer, abSlice: ArrayBuffer.prototype.slice,
+    detachedGetter: getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get,
+    DataViewC: DataView, isView: ArrayBuffer.isView, taByName,
+    taNameGetter: getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get,
+  };
+  register('streams', 'ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStream WritableStreamDefaultWriter WritableStreamDefaultController TransformStream TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy TextEncoderStream TextDecoderStream CompressionStream DecompressionStream', 'streamHooks');
   register('urlpattern', 'URLPattern');
   register('reporting', 'ReportingObserver');
   if (g.WebSocket) register('websocketstream', 'WebSocketStream WebSocketError');
@@ -137,6 +158,17 @@
   }
   hidden(g, 'createImageBitmap', function createImageBitmap(source, ...rest) { return invoke(canvasHooks().createImageBitmap, this, arguments); });
   const codec = bindings.cloneCodec;
+  if (codec?.transferables) {
+    codec.transferables.push({
+      is(v) {
+        const kind = streamSlot(v)?.k;
+        return kind === 'RS' || kind === 'WS' || kind === 'TS';
+      },
+      check: v => N.streamHooks.checkTransferable(v),
+      take: v => N.streamHooks.takeTransferable(v),
+    });
+    codec.platform.push({ kind: 'xfer', encode: () => null, decode: id => N.streamHooks.receiveTransferable(id) });
+  }
   if (codec) {
     // (Only canvases and bitmaps of a loaded module exist to be sent.)
     // (Loading replaces these with the module's.)

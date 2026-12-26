@@ -7,37 +7,16 @@
 // The core follows the specification's abstract operations one to one: the
 // slots of each object live in a hidden record under a per-agent symbol so
 // that objects of other realms of the agent pass the brand checks.
-(function () {
+(function (bindings, exports) {
   'use strict';
-  // Internal state keys shared by the realms of the agent (see agentSymbol).
-  const agentSymbol = (name) => (globalThis.__rhNative && globalThis.__rhNative.agentSymbol) ? globalThis.__rhNative.agentSymbol(name) : Symbol(name);
-  const g = globalThis;
-  const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
-  const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
-  const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
-  const S = agentSymbol('streams.stream');
-  const { apply } = Reflect;
-  const hasOwn = Object.prototype.hasOwnProperty;
-  const objToString = Object.prototype.toString;
-  // (Zones and polyfills replace the global one after this ran.)
-  const Promise = g.Promise;
-  const PThen = Promise.prototype.then;
-  const PResolve = Promise.resolve;
-  const PReject = Promise.reject;
-  const PAll = Promise.all;
-  const abTransfer = ArrayBuffer.prototype.transfer;
-  const abSlice = ArrayBuffer.prototype.slice;
-  const detachedGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get;
-  const U8 = Uint8Array;
-  const DataViewC = DataView;
-  const isView = ArrayBuffer.isView;
-  const taProto = Object.getPrototypeOf(Uint8Array.prototype);
-  const taNameGetter = Object.getOwnPropertyDescriptor(taProto, Symbol.toStringTag).get;
-  const taByName = { Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array };
-  if (typeof Float16Array !== 'undefined') taByName.Float16Array = Float16Array;
-  const taGetLength = Object.getOwnPropertyDescriptor(taProto, 'length').get;
+  const { g, N, Symbol, Map, DOMException, create, defineProperty, getOwnPropertyDescriptor,
+    invoke: apply, uniformLength: taGetLength, queueMicrotask: queueMicro, ByteView: U8 } = bindings;
+  const { key: S, slot, objToString, getPrototypeOf, Promise, PThen, PResolve, PReject, PAll,
+    ArrayBuffer, abTransfer, abSlice, detachedGetter, DataViewC, isView, taNameGetter, taByName } = bindings.streams;
+  const hidden = (o, k, v) => defineProperty(o, k, { __proto__: null, value: v, writable: true, configurable: true });
+  const define = (name, value) => hidden(exports, name, value);
+  const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { __proto__: null, value: name, configurable: true });
   const viewBuffer = (v) => v.buffer;
-  const queueMicro = (f) => { const q = g.queueMicrotask; if (typeof q === 'function') q(f); else apply(PThen, apply(PResolve, Promise, [undefined]), [f]); };
 
   // ----------------------------------------------------------- promise helpers
   const promiseResolve = (v) => apply(PResolve, Promise, [v]);
@@ -66,9 +45,8 @@
 
   const isObject = (v) => (typeof v === 'object' && v !== null) || typeof v === 'function';
   const slotOf = (o, k) => {
-    if (!isObject(o) || !hasOwn.call(o, S)) return undefined;
-    const s = o[S];
-    return s !== null && typeof s === 'object' && s.k === k ? s : undefined;
+    const s = slot(o);
+    return s?.k === k ? s : undefined;
   };
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const notBranded = (name) => new TypeError(`Illegal invocation: ${name} called on an object that is not of the right type`);
@@ -268,12 +246,12 @@
     else byteControllerPullInto(stream[S].controller, view, min, readIntoRequest);
   }
   function acquireDefaultReader(stream) {
-    const reader = Object.create(ReadableStreamDefaultReader.prototype);
+    const reader = create(ReadableStreamDefaultReader.prototype);
     setUpDefaultReader(reader, stream);
     return reader;
   }
   function acquireBYOBReader(stream) {
-    const reader = Object.create(ReadableStreamBYOBReader.prototype);
+    const reader = create(ReadableStreamBYOBReader.prototype);
     setUpBYOBReader(reader, stream);
     return reader;
   }
@@ -313,16 +291,16 @@
 
   // Creates a stream without going through the public constructor.
   function createReadableStream(startAlgorithm, pullAlgorithm, cancelAlgorithm, hwm = 1, sizeAlgorithm = () => 1) {
-    const stream = Object.create(ReadableStream.prototype);
+    const stream = create(ReadableStream.prototype);
     hidden(stream, S, newRSSlot());
-    const controller = Object.create(ReadableStreamDefaultController.prototype);
+    const controller = create(ReadableStreamDefaultController.prototype);
     setUpDefaultController(stream, controller, startAlgorithm, pullAlgorithm, cancelAlgorithm, hwm, sizeAlgorithm);
     return stream;
   }
   function createReadableByteStream(startAlgorithm, pullAlgorithm, cancelAlgorithm) {
-    const stream = Object.create(ReadableStream.prototype);
+    const stream = create(ReadableStream.prototype);
     hidden(stream, S, newRSSlot());
-    const controller = Object.create(ReadableByteStreamController.prototype);
+    const controller = create(ReadableByteStreamController.prototype);
     setUpByteController(stream, controller, startAlgorithm, pullAlgorithm, cancelAlgorithm, 0, undefined);
     return stream;
   }
@@ -412,12 +390,12 @@
       const o = dictObject(options, "Failed to execute 'values' on 'ReadableStream': The options");
       const preventCancel = o === undefined ? false : !!o.preventCancel;
       const reader = acquireDefaultReader(this);
-      const it = Object.create(AsyncIteratorProto);
+      const it = create(AsyncIteratorProto);
       hidden(it, S, { k: 'RSAI', reader, preventCancel, finished: false, ongoing: null });
       return it;
     }
   }
-  Object.defineProperty(ReadableStream.prototype, Symbol.asyncIterator, { value: ReadableStream.prototype.values, writable: true, configurable: true });
+  defineProperty(ReadableStream.prototype, Symbol.asyncIterator, { value: ReadableStream.prototype.values, writable: true, configurable: true });
   tag(ReadableStream, 'ReadableStream');
 
   function pipeOptionsDict(options) {
@@ -433,7 +411,7 @@
   const isAbortSignal = (v) => {
     if (!isObject(v)) return false;
     const proto = g.AbortSignal && g.AbortSignal.prototype;
-    const getter = proto && Object.getOwnPropertyDescriptor(proto, 'aborted')?.get;
+    const getter = proto && getOwnPropertyDescriptor(proto, 'aborted')?.get;
     if (!getter) return false;
     try { apply(getter, v, []); return true; } catch (e) { return false; }
   };
@@ -819,7 +797,7 @@
     const settle = () => { if (st.ongoing === p) st.ongoing = null; };
     uponPromise(p, settle, settle);
   }
-  const AsyncIteratorProto = Object.create(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype)), {
+  const AsyncIteratorProto = create(getPrototypeOf(getPrototypeOf((async function* () {}).prototype)), {
     next: {
       value: function next() {
         const st = slotOf(this, 'RSAI');
@@ -864,7 +842,7 @@
       writable: true, enumerable: true, configurable: true,
     },
   });
-  Object.defineProperty(AsyncIteratorProto, Symbol.toStringTag, { value: 'ReadableStream AsyncIterator', configurable: true });
+  defineProperty(AsyncIteratorProto, Symbol.toStringTag, { value: 'ReadableStream AsyncIterator', configurable: true });
 
   // ------------------------------------------------- default controller
   function newDefaultControllerSlot(stream) {
@@ -961,7 +939,7 @@
     }, (r) => defaultControllerError(controller, r));
   }
   function setUpDefaultControllerFromUnderlyingSource(stream, source, dict, hwm, sizeAlgorithm) {
-    const controller = Object.create(ReadableStreamDefaultController.prototype);
+    const controller = create(ReadableStreamDefaultController.prototype);
     const startAlgorithm = dict.start ? () => apply(dict.start, source, [controller]) : noop;
     const pullAlgorithm = dict.pull ? () => promiseCall(dict.pull, source, [controller]) : () => promiseResolve(undefined);
     const cancelAlgorithm = dict.cancel ? (reason) => promiseCall(dict.cancel, source, [reason]) : () => promiseResolve(undefined);
@@ -1133,7 +1111,7 @@
     if (c.byobRequest === null && c.pendingPullIntos.length > 0) {
       const first = c.pendingPullIntos[0];
       const view = new U8(first.buffer, first.byteOffset + first.bytesFilled, first.byteLength - first.bytesFilled);
-      const req = Object.create(ReadableStreamBYOBRequest.prototype);
+      const req = create(ReadableStreamBYOBRequest.prototype);
       hidden(req, S, { k: 'RSBR', controller, view });
       c.byobRequest = req;
     }
@@ -1331,7 +1309,7 @@
     }, (r) => byteControllerError(controller, r));
   }
   function setUpByteControllerFromUnderlyingSource(stream, source, dict, hwm) {
-    const controller = Object.create(ReadableByteStreamController.prototype);
+    const controller = create(ReadableByteStreamController.prototype);
     const startAlgorithm = dict.start ? () => apply(dict.start, source, [controller]) : noop;
     const pullAlgorithm = dict.pull ? () => promiseCall(dict.pull, source, [controller]) : () => promiseResolve(undefined);
     const cancelAlgorithm = dict.cancel ? (reason) => promiseCall(dict.cancel, source, [reason]) : () => promiseResolve(undefined);
@@ -1520,17 +1498,17 @@
   tag(WritableStream, 'WritableStream');
 
   function createWritableStream(startAlgorithm, writeAlgorithm, closeAlgorithm, abortAlgorithm, hwm = 1, sizeAlgorithm = () => 1) {
-    const stream = Object.create(WritableStream.prototype);
+    const stream = create(WritableStream.prototype);
     hidden(stream, S, {
       k: 'WS', state: 'writable', storedError: undefined, writer: undefined, controller: undefined, inFlightWriteRequest: undefined, closeRequest: undefined,
       inFlightCloseRequest: undefined, pendingAbortRequest: undefined, backpressure: false, writeRequests: [],
     });
-    const controller = Object.create(WritableStreamDefaultController.prototype);
+    const controller = create(WritableStreamDefaultController.prototype);
     setUpWritableController(stream, controller, startAlgorithm, writeAlgorithm, closeAlgorithm, abortAlgorithm, hwm, sizeAlgorithm);
     return stream;
   }
   function acquireWritableWriter(stream) {
-    const writer = Object.create(WritableStreamDefaultWriter.prototype);
+    const writer = create(WritableStreamDefaultWriter.prototype);
     setUpWriter(writer, stream);
     return writer;
   }
@@ -1822,7 +1800,7 @@
     });
   }
   function setUpWritableControllerFromUnderlyingSink(stream, sink, dict, hwm, sizeAlgorithm) {
-    const controller = Object.create(WritableStreamDefaultController.prototype);
+    const controller = create(WritableStreamDefaultController.prototype);
     const startAlgorithm = dict.start ? () => apply(dict.start, sink, [controller]) : noop;
     const writeAlgorithm = dict.write ? (chunk) => promiseCall(dict.write, sink, [chunk, controller]) : () => promiseResolve(undefined);
     const closeAlgorithm = dict.close ? () => promiseCall(dict.close, sink, []) : () => promiseResolve(undefined);
@@ -1971,7 +1949,7 @@
     ts.backpressure = backpressure;
   }
   function setUpTransformControllerFromTransformer(stream, transformer, dict) {
-    const controller = Object.create(TransformStreamDefaultController.prototype);
+    const controller = create(TransformStreamDefaultController.prototype);
     const c = { k: 'TSDC', stream, transformAlgorithm: undefined, flushAlgorithm: undefined, cancelAlgorithm: undefined, finishPromise: undefined };
     hidden(controller, S, c);
     c.transformAlgorithm = dict.transform
@@ -2120,7 +2098,7 @@
           if (last >= 0xd800 && last <= 0xdbff) { pending = s.slice(-1); s = s.slice(0, -1); }
           if (s) c.enqueue(enc.encode(s));
         },
-        flush(c) { if (pending) c.enqueue(new Uint8Array([0xef, 0xbf, 0xbd])); },
+        flush(c) { if (pending) c.enqueue(new U8([0xef, 0xbf, 0xbd])); },
       });
       hidden(this, S, ts);
     }
@@ -2151,14 +2129,13 @@
   // written chunk yields the output available so far (DEFLATE, zlib,
   // gzip, Brotli). Errors (invalid, truncated or trailing data) error the
   // stream after the output decoded before them.
-  const N = g.__rhNative;
   const FORMATS = ['deflate', 'deflate-raw', 'gzip', 'brotli'];
   const toBytes = (chunk) => {
     const buffer = N.isArrayBuffer(chunk);
     // Web IDL copies a detached BufferSource as no bytes.
-    if ((buffer || ArrayBuffer.isView(chunk)) && N.bufferSourceDetached(chunk)) return new Uint8Array(0);
-    if (buffer) return new Uint8Array(chunk);
-    if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if ((buffer || isView(chunk)) && N.bufferSourceDetached(chunk)) return new U8(0);
+    if (buffer) return new U8(chunk);
+    if (isView(chunk)) return new U8(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     if (g.SharedArrayBuffer && chunk instanceof g.SharedArrayBuffer) throw new TypeError('The provided value is a SharedArrayBuffer.');
     throw new TypeError('The provided value is not of type \'(ArrayBuffer or ArrayBufferView)\'');
   };
@@ -2167,7 +2144,7 @@
     if (!FORMATS.includes(format)) throw new TypeError(`Failed to construct '${iface}': Unsupported compression format: '${format}'`);
     const codec = N.codecNew(format, compress);
     const emit = (r, c) => {
-      if (r.output.byteLength) c.enqueue(new Uint8Array(r.output));
+      if (r.output.byteLength) c.enqueue(new U8(r.output));
       if (r.error !== null) throw new TypeError(`Failed to execute '${compress ? 'compress' : 'decompress'}': ${r.error}`);
     };
     hidden(self, S, new TransformStream({
@@ -2194,7 +2171,7 @@
   // (cross-realm transform streams of the Streams specification). The
   // transfer record travels through the structured clone codec as a small
   // id into a per-realm table.
-  const dataCloneError = (m) => new g.DOMException(m, 'DataCloneError');
+  const dataCloneError = (m) => new DOMException(m, 'DataCloneError');
   let portPost, portClose;
   const portApi = () => {
     if (!portPost) { portPost = g.MessagePort.prototype.postMessage; portClose = g.MessagePort.prototype.close; }
@@ -2206,7 +2183,7 @@
   };
   const disentangle = (port) => { portApi(); apply(portClose, port, []); };
   function setUpCrossRealmReadable(stream, port) {
-    const controller = Object.create(ReadableStreamDefaultController.prototype);
+    const controller = create(ReadableStreamDefaultController.prototype);
     port.addEventListener('message', (event) => {
       const data = event.data;
       if (!isObject(data)) return;
@@ -2230,7 +2207,7 @@
     setUpDefaultController(stream, controller, noop, pull, cancel, 0, () => 1);
   }
   function setUpCrossRealmWritable(stream, port) {
-    const controller = Object.create(WritableStreamDefaultController.prototype);
+    const controller = create(WritableStreamDefaultController.prototype);
     let backpressurePromise = newCap();
     const release = () => { if (backpressurePromise !== undefined) { backpressurePromise.resolve(undefined); backpressurePromise = undefined; } };
     port.addEventListener('message', (event) => {
@@ -2264,9 +2241,9 @@
     });
     setUpWritableController(stream, controller, noop, write, close, abort, 1, () => 1);
   }
-  const newBareReadable = () => { const rs = Object.create(ReadableStream.prototype); hidden(rs, S, newRSSlot()); return rs; };
+  const newBareReadable = () => { const rs = create(ReadableStream.prototype); hidden(rs, S, newRSSlot()); return rs; };
   const newBareWritable = () => {
-    const ws = Object.create(WritableStream.prototype);
+    const ws = create(WritableStream.prototype);
     hidden(ws, S, {
       k: 'WS', state: 'writable', storedError: undefined, writer: undefined, controller: undefined, inFlightWriteRequest: undefined, closeRequest: undefined,
       inFlightCloseRequest: undefined, pendingAbortRequest: undefined, backpressure: false, writeRequests: [],
@@ -2310,11 +2287,10 @@
     transferTable.delete(id);
     if (entry.k === 'RS') { const rs = newBareReadable(); setUpCrossRealmReadable(rs, entry.port); return rs; }
     if (entry.k === 'WS') { const ws = newBareWritable(); setUpCrossRealmWritable(ws, entry.port); return ws; }
-    const ts = Object.create(TransformStream.prototype);
+    const ts = create(TransformStream.prototype);
     hidden(ts, S, { k: 'TS', readable: receiveTransferable(entry.readable), writable: receiveTransferable(entry.writable), backpressure: undefined, backpressureChangePromise: undefined, controller: undefined });
     return ts;
   }
-  const isTransferableStream = (v) => !!(rsOf(v) || wsOf(v) || slotOf(v, 'TS'));
 
   // ---------------------------------------------------------------- exports
   define('ReadableStream', ReadableStream);
@@ -2334,17 +2310,12 @@
   define('TextDecoderStream', TextDecoderStream);
   define('CompressionStream', CompressionStream);
   define('DecompressionStream', DecompressionStream);
-  hidden(g, '__rhStreams', {
+  hidden(exports, 'streamHooks', {
+    ReadableStream, WritableStream, TextDecoderStream, checkTransferable, takeTransferable, receiveTransferable,
     cloneBody: (stream) => rsTee(stream, true),
     acquireBodyReader: (stream) => acquireDefaultReader(stream),
     readBodyChunk: (reader) => readInternal(reader),
     isDisturbed: (s) => !!(s && s[S] && s[S].disturbed),
     isByteStream: (s) => s?.[S]?.controller?.[S]?.k === 'RBSC',
-    // Registers the stream transfer steps with the structured clone codec.
-    installTransfer: (codec) => {
-      if (!codec.transferables) return;
-      codec.transferables.push({ is: isTransferableStream, check: checkTransferable, take: takeTransferable });
-      codec.platform.push({ kind: 'xfer', encode: () => null, decode: receiveTransferable });
-    },
   });
-})();
+})

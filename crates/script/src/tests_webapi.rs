@@ -4806,6 +4806,45 @@ fn lazy_apis_look_eagerly_installed() {
     assert_eq!(out, ["opened 1"]);
 }
 
+#[test]
+fn lazy_streams_start_at_the_first_stream_not_at_the_first_message_or_response() {
+    let probe = r#"
+        const bytes = structuredClone({ data: new Uint8Array([65]) }).data;
+        const response = new Response(bytes);
+        const desc = () => Object.getOwnPropertyDescriptor(window, 'WritableStream');
+        const before = [response.bodyUsed, typeof desc().get, typeof Element.prototype.streamHTML];
+        window.ReadableStream = 17;
+        delete window.ReadableStreamDefaultReader;
+        const stream = response.body;
+        const reader = stream.getReader();
+        const after = [typeof desc().value, stream === response.body, stream.locked,
+                       ReadableStream, 'ReadableStreamDefaultReader' in window, typeof window.__rhStreams];
+        reader.read().then(({value}) => console.log([...before, ...after, value[0], response.bodyUsed].join('|')));
+    "#;
+    for _ in 0..2 {
+        assert_eq!(logs_of("<body></body>", probe),
+            ["false|function|function|function|true|true|17|false|undefined|65|true"]);
+    }
+}
+
+#[test]
+fn lazy_stream_constructors_keep_the_realms_promise_and_view_operations() {
+    let out = logs_of("<body></body>", r#"
+        const P = Promise, view = ArrayBuffer.isView;
+        window.Promise = undefined;
+        ArrayBuffer.isView = () => false;
+        const stream = new ReadableStream({ type: 'bytes', start(c) {
+            c.enqueue(new Uint8Array([42]));
+            c.close();
+        } });
+        const read = stream.getReader().read();
+        window.Promise = P;
+        ArrayBuffer.isView = view;
+        read.then(({value}) => console.log(read instanceof P, value[0]));
+    "#);
+    assert_eq!(out, ["true 42"]);
+}
+
 /// `sendBeacon` rejects non-HTTP(S) URLs and bodies over the 64 KiB
 /// keepalive quota, and queues the rest.
 #[test]
