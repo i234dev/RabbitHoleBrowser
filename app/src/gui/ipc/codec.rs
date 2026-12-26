@@ -1519,6 +1519,7 @@ impl Encode for ToContent {
             }
             ToContent::TouchPointerCancel { id, mods } => { w.tag(44); id.encode(w); mods.encode(w); }
             ToContent::Compositor(on) => { w.tag(45); on.encode(w); }
+            ToContent::ScrollHeld(on) => { w.tag(51); on.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteSiblings { origin, peers } => { w.tag(46); origin.encode(w); peers.encode(w); }
             // (Test-only message: never sent between processes.)
@@ -1636,6 +1637,7 @@ impl Decode for ToContent {
             },
             44 => ToContent::TouchPointerCancel { id: u32::decode(r)?, mods: Modifiers::decode(r)? },
             45 => ToContent::Compositor(bool::decode(r)?),
+            51 => ToContent::ScrollHeld(bool::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             46 => ToContent::RemoteSiblings {
                 origin: super::embedding::read_origin(r)?,
@@ -1858,13 +1860,14 @@ mod tests {
             T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44,
             T::Compositor(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 45 } else { 42 },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::FormRefused(_) => 50,
+            T::ScrollHeld(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 51 } else { 44 },
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestTouchCompat => 253,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
             #[cfg(test)] T::TestIdle { .. } => 252,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 51 } else { 44 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 52 } else { 45 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1959,6 +1962,7 @@ mod tests {
             T::ForgetStorage,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::FormRefused(RefusedForm { source: 3, by: vec![0, 2], url: url("https://a.test/send") }),
+            T::ScrollHeld(true),
         ]
     }
 

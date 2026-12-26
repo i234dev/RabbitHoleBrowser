@@ -203,6 +203,7 @@ impl Session {
         if self.last_paint.elapsed() >= FRAME {
             self.last_paint = Instant::now();
             self.app.tick_scroll();
+            self.app.sync_scroll_held();
             let _ = self.app.paint(1200, 800);
         }
         self.observe();

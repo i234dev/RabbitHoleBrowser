@@ -46,3 +46,25 @@ fn keys_scroll_the_pressed_container_then_the_viewport() {
     wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::ScrollTo { y, .. } if *y > 4000.0)).expect("viewport scroll sent to the UI");
     assert_eq!(eval(&h, &rx, "document.getElementById('box').scrollTop + '|' + (scrollY > 4000)"), "300|true");
 }
+
+#[test]
+fn a_scroll_by_the_user_ends_once_the_ui_lets_go() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, PAGE);
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("initial frame");
+    eval(&h, &rx, "window.ends = []; document.addEventListener('scrollend', () => ends.push(scrollY)); 0");
+    h.send(ToContent::ScrollHeld(true));
+    for y in [50.0, 100.0, 150.0] {
+        h.send(ToContent::Scroll { x: 0.0, y });
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(eval(&h, &rx, "ends.join()"), "");
+    h.send(ToContent::ScrollHeld(false));
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while eval(&h, &rx, "ends.join()").is_empty() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(eval(&h, &rx, "ends.join()"), "150");
+}

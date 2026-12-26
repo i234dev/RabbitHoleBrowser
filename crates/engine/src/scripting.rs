@@ -3430,7 +3430,8 @@ impl Engine {
             images_changed = true;
         }
         let anim_out = self.dispatch_animation_events(page);
-        let scroll_anim_out = self.advance_scroll_animations(page);
+        let mut scroll_anim_out = self.settle_user_scrolls(page);
+        scroll_anim_out.merge(self.advance_scroll_animations(page));
         let link_out = self.fire_link_events(page);
         let resize_out = self.fire_resize_event(page);
         let mut scroll_out = self.fire_scroll_events(page);
@@ -4442,6 +4443,9 @@ impl Page {
         }
         if !self.scroll_animations.is_empty() {
             due = Some(due.map_or(self.scroll_animation_due, |d| d.min(self.scroll_animation_due)));
+        }
+        if let Some(at) = self.user_scrolls.due() {
+            due = Some(due.map_or(at, |d| d.min(at)));
         }
         if !self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some()) {
             // While they are held there is nothing to do for them until the

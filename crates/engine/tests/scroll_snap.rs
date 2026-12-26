@@ -795,9 +795,16 @@ fn a_container_left_at_a_fraction_snaps_back_to_a_whole_pixel() {
           <div style="height:100px;scroll-snap-align:start"></div><div style="height:900px"></div>
         </div>"#);
     engine.flush_display_list(&mut page);
-    for i in 0..60 {
-        let step = 0.37 * (i + 1) as f32;
+    for i in 0..12 {
+        // (So close to the snap position that the user's scroll ends there;
+        // while it lasts, a layout change does not snap.)
+        let step = 0.037 * (i + 1) as f32;
         assert!(engine.scroll_at(&mut page, 20., 20., 0., step), "{i}");
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(130);
+        while std::time::Instant::now() < end {
+            engine.tick(&mut page);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let height = 201 + i;
         let at = eval(&engine, &mut page, &format!("document.getElementById('pad').style.height = '{height}px'; document.getElementById('p').scrollTop"));
         assert_eq!(at, (400 + height).to_string(), "{i}");

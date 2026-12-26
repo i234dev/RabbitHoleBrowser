@@ -232,6 +232,7 @@ impl Engine {
         let node = target.node();
         let now = self.start.elapsed().as_secs_f64() * 1000.0;
         page.scroll_animations.retain(|a| a.target.node() != node);
+        page.user_scrolls.replaced(node);
         if smooth {
             let from = match node {
                 Some(n) => self.element_scroll(page, n).map_or((0.0, 0.0), |s| s.0),
@@ -276,12 +277,26 @@ impl Engine {
 
     /// A scroll of `node` (`None` = the viewport) is over: the snap events it
     /// queued come before its `scrollend`.
-    fn end_scroll(&self, page: &mut Page, node: Option<NodeId>) -> ScriptOutcome {
+    pub(crate) fn end_scroll(&self, page: &mut Page, node: Option<NodeId>) -> ScriptOutcome {
         let mut out = if page.snap_changes.is_empty() { ScriptOutcome::default() } else { self.fire_snap_events(page) };
         if node.is_none_or(|n| page.doc.is_connected(n)) {
             out.merge(self.fire_scrollend(page, node));
         }
         out
+    }
+
+    /// Glide from where the user left a scroller to a snap position (both in
+    /// layout axes for an element).
+    pub(crate) fn animate_to_snap(&self, page: &mut Page, node: Option<NodeId>, from: (f32, f32), to: (f32, f32)) {
+        let to = snap_to_layout_units(to);
+        match node {
+            None => self.start_script_animation(page, ScrollTarget::Viewport { relative: true }, from, to),
+            Some(node) => {
+                let Some((_, _, axes)) = page.layout.scrollport(&page.doc, node) else { return };
+                let (from, to) = (axes.to_physical(from), axes.to_physical(to));
+                self.start_script_animation(page, ScrollTarget::Element { node, relative: true, placed: true }, from, to);
+            }
+        }
     }
 
     fn fire_scrollend(&self, page: &mut Page, node: Option<NodeId>) -> ScriptOutcome {
@@ -296,6 +311,7 @@ impl Engine {
     /// scroll of that box replaces it (CSSOM View "perform a scroll").
     pub(crate) fn cancel_scroll_animation(&self, page: &mut Page, node: Option<NodeId>) {
         page.scroll_animations.retain(|a| a.target.node() != node);
+        page.user_scrolls.replaced(node);
         if page.scroll_cancelled.len() > 64 {
             page.scroll_cancelled.clear();
         }
@@ -493,23 +509,33 @@ impl Engine {
         keep.append(&mut page.scroll_animations);
         page.scroll_animations = keep;
         page.scroll_animation_due = now + 16.0;
-        // A scroll that ended early leaves the snapping it held back.
-        let running = |p: &Page, node| p.scroll_animations.iter().any(|a| a.target.node() == node);
-        if page.snap_held.iter().any(|&n| !running(page, n)) {
+        self.release_snap(page);
+        out
+    }
+
+    /// A scroll that ended early, or without a snap position to go to,
+    /// leaves the snapping it held back.
+    pub(crate) fn release_snap(&self, page: &mut Page) {
+        if page.snap_held.iter().any(|&n| !page.scrolling(n)) {
             let held = std::mem::take(&mut page.snap_held);
-            page.snap_held = held.into_iter().filter(|&n| running(page, n)).collect();
+            page.snap_held = held.into_iter().filter(|&n| page.scrolling(n)).collect();
             page.snap_layouts = !0;
             self.resnap_after_layout(page);
         }
-        out
     }
 }
 
 impl Page {
-    /// Whether a smooth scroll of `node` (`None` = the viewport) is running.
-    /// If so, snapping it after a layout change waits until that ends.
+    /// Whether a smooth scroll or a scroll by the user of `node` (`None` =
+    /// the viewport) goes on.
+    fn scrolling(&self, node: Option<NodeId>) -> bool {
+        self.user_scrolls.moves(node) || self.scroll_animations.iter().chain(&self.scroll_in_flight).any(|a| a.target.node() == node)
+    }
+
+    /// Whether `node` is scrolling. If so, snapping it after a layout change
+    /// waits until that ends.
     pub(crate) fn hold_snap(&mut self, node: Option<NodeId>) -> bool {
-        let running = self.scroll_animations.iter().chain(&self.scroll_in_flight).any(|a| a.target.node() == node);
+        let running = self.scrolling(node);
         if running && !self.snap_held.contains(&node) {
             self.snap_held.push(node);
         }

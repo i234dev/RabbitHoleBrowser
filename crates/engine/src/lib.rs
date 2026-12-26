@@ -46,6 +46,7 @@ pub mod scripting;
 pub mod select;
 mod sizes;
 mod text;
+mod userscroll;
 mod view_transition;
 
 pub use select::{SelectStart, TextRun};
@@ -2926,6 +2927,8 @@ pub struct Page {
     /// Smooth keyboard scrolls in progress and when the next step is due.
     pub(crate) scroll_animations: Vec<keyscroll::ScrollAnimation>,
     pub(crate) scroll_animation_due: f64,
+    /// Scrolls by the user that have not settled yet.
+    pub(crate) user_scrolls: userscroll::UserScrolls,
     /// The scroll anchor selected in the last clean layout (CSS Scroll
     /// Anchoring), invalidated when the page scrolls.
     pub(crate) scroll_anchor: Option<rabbithole_layout::ScrollAnchor>,
@@ -3483,6 +3486,7 @@ impl Engine {
             carousel: Default::default(),
             scroll_animations: Vec::new(),
             scroll_animation_due: 0.0,
+            user_scrolls: Default::default(),
             scroll_anchor: None,
             element_anchors: Vec::new(),
             content: Default::default(),
@@ -3935,6 +3939,9 @@ impl Engine {
         let (nx, ny) = (snap(info.offset.0, nx, end_x), snap(info.offset.1, ny, end_y));
         let delta = (nx - info.offset.0, ny - info.offset.1);
         page.initial_scroll.note_scroll(Some(info.node));
+        if let Some(from) = page.layout.box_of(&page.doc, info.node).map(|b| b.scroll_offset) {
+            self.note_user_scroll(page, Some(info.node), from);
+        }
         self.apply_scroll_motion(page, info.node, info.axes.to_layout((nx, ny)), Some(delta));
         true
     }

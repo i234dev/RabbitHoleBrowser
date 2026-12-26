@@ -324,6 +324,8 @@ pub struct App {
     pub(crate) closed: ClosedTabs,
     pub(crate) tab_drag: Option<TabDrag>,
     pub(crate) scrollbar_drag: Option<interact::ScrollbarDrag>,
+    /// The tab told that the user's scroll goes on (`ToContent::ScrollHeld`).
+    pub(crate) scroll_held: Option<u64>,
     pub(crate) window: Option<Rc<Window>>,
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     pub(crate) sink: Sink,
@@ -570,6 +572,7 @@ impl App {
             closed: ClosedTabs::default(),
             tab_drag: None,
             scrollbar_drag: None,
+            scroll_held: None,
             window: None,
             surface: None,
             sink,
@@ -2708,6 +2711,24 @@ impl App {
         self.scroll_by_smooth(x.clamp(min_x, max.0) - cx, y.clamp(0.0, max.1) - cy);
     }
 
+    /// Tell the page when a scroll of the user starts and when it is over:
+    /// one message each, none for the steps between.
+    pub(crate) fn sync_scroll_held(&mut self) {
+        let moving = self.scrollbar_drag.is_some() || self.scroll_anim.is_some();
+        #[cfg(target_os = "android")]
+        let moving = moving || self.touch.scrolls_page();
+        let now = if moving { self.tab().map(|t| t.id) } else { None };
+        if now == self.scroll_held {
+            return;
+        }
+        for (id, held) in [(self.scroll_held, false), (now, true)] {
+            if let Some(tab) = id.and_then(|id| self.tabs.iter().find(|t| t.id == id)) {
+                tab.send(ToContent::ScrollHeld(held));
+            }
+        }
+        self.scroll_held = now;
+    }
+
     /// Advance the scroll animation.
     pub(crate) fn tick_scroll(&mut self) {
         let Some(a) = self.scroll_anim else { return };
@@ -4225,6 +4246,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_scroll_held();
         self.sync_page_fullscreen();
         self.stats.report();
         self.check_background_memory();

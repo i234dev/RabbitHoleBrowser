@@ -498,7 +498,7 @@ impl Tree {
         }
         match msg {
             ToContent::SetActive(_) | ToContent::Settings(_) | ToContent::TrimMemory
-            | ToContent::Settle | ToContent::MemReport(_) => {
+            | ToContent::Settle | ToContent::MemReport(_) | ToContent::ScrollHeld(_) => {
                 if let ToContent::SetActive(active) = msg {
                     if *active { self.resume_input(); } else { self.cancel_input(); }
                 }
