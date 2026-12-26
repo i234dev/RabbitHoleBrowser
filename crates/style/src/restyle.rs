@@ -136,6 +136,24 @@ pub(crate) fn ancestor_hashes(sel: &Selector) -> [u32; 4] {
     out
 }
 
+/// Two maps of custom properties compared: kept with the answer, so that their addresses stay theirs.
+type Compared = (Rc<crate::cascade::Vars>, Rc<crate::cascade::Vars>, bool);
+
+/// `a == b`, where the elements under one whose custom properties changed ask about the same pair
+/// one after the other.
+fn same_vars(known: &mut Vec<Compared>, a: &Rc<crate::cascade::Vars>, b: &Rc<crate::cascade::Vars>) -> bool {
+    const KEPT: usize = 8;
+    if let Some((_, _, same)) = known.iter().rev().find(|(x, y, _)| Rc::ptr_eq(x, a) && Rc::ptr_eq(y, b)) {
+        return *same;
+    }
+    let same = **a == **b;
+    if known.len() >= KEPT {
+        known.remove(0);
+    }
+    known.push((a.clone(), b.clone(), same));
+    same
+}
+
 // ------------------------------------------------------------ invalidation
 
 pub(crate) fn debug_enabled() -> bool {
@@ -2701,6 +2719,7 @@ impl StyleEngine {
             Exit(NodeId),
         }
         let matcher = SelectorMatcher::new(doc, opts.state).with_class_filter();
+        let mut compared = Vec::new();
         let mut bloom = AncestorBloom::default();
         let mut candidates = Vec::new();
         let mut matched: Vec<Matched> = Vec::new();
@@ -2798,7 +2817,7 @@ impl StyleEngine {
                     }
                 };
                 let vars = match &self.vars[node] {
-                    Some(v) if Rc::ptr_eq(v, &out.vars) || **v == *out.vars => v.clone(),
+                    Some(v) if Rc::ptr_eq(v, &out.vars) || same_vars(&mut compared, v, &out.vars) => v.clone(),
                     _ => {
                         if let Some(v) = &self.vars[node] {
                             child_change |= P_INH;
