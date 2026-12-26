@@ -3435,6 +3435,35 @@ fn canvas_coordinates_are_converted_like_any_number() {
     );
 }
 
+/// Every part of the state comes back as it was saved, whatever changed since,
+/// through any number of saves.
+#[test]
+fn canvas_save_and_restore_keep_every_part_of_the_state() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=20 height=20></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        const parts = { fillStyle: (i) => `#0000${10 + i}`, strokeStyle: (i) => `#${10 + i}0000`, globalAlpha: (i) => i / 64, globalCompositeOperation: (i) => ['xor', 'copy', 'lighter'][i % 3],
+            lineWidth: (i) => i + 2, lineCap: (i) => ['round', 'square'][i % 2], lineJoin: (i) => ['round', 'bevel'][i % 2], miterLimit: (i) => i + 3, lineDashOffset: (i) => i, font: (i) => `${10 + i}px serif`,
+            textAlign: (i) => ['left', 'right'][i % 2], textBaseline: (i) => ['top', 'middle'][i % 2], letterSpacing: (i) => `${i}px`, shadowBlur: (i) => i, shadowColor: (i) => `#00${10 + i}00`, shadowOffsetX: (i) => i, imageSmoothingEnabled: (i) => i % 2 === 0 };
+        const now = () => JSON.stringify([Object.keys(parts).map((k) => ctx[k]), ctx.getLineDash(), ctx.getTransform().toString()]);
+        const seen = [now()];
+        for (let i = 1; i <= 40; i++) {
+            ctx.save();
+            for (const [k, v] of Object.entries(parts)) ctx[k] = v(i);
+            ctx.setLineDash([i, 1]); ctx.translate(i, 1); ctx.scale(1.5, 1);
+            seen.push(now());
+        }
+        let wrong = 0;
+        while (seen.length > 1) { if (now() !== seen.pop()) wrong++; ctx.restore(); }
+        console.log(wrong, now() === seen[0], new Set(seen).size);
+        ctx.restore();
+        console.log(now() === seen[0]);
+        "#,
+    );
+    assert_eq!(out, ["0 true 1", "true"]);
+}
+
 /// The page's code that a conversion runs can change the state: the operation
 /// then uses what it left.
 #[test]

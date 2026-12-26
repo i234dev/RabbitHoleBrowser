@@ -603,7 +603,8 @@
     constructor() { ILLEGAL(); }
     get canvas() { return this[S].canvas; }
     getContextAttributes() { return Object.assign({}, this[S].attrs); }
-    save() { const st = this[S].state; this[S].stack.push(Object.assign({}, st, { m: st.m.slice(), lineDash: st.lineDash.slice() })); }
+    // (The arrays in a state are replaced, never written to: both share them.)
+    save() { const o = this[S]; o.stack.push(N.canvasCopyState(o.state)); }
     restore() {
       const s = this[S].stack.pop();
       if (!s) return;

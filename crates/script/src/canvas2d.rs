@@ -1329,6 +1329,15 @@ fn record(realm: &mut Realm, v: &Value, tainted: bool, op: Op) -> JsResult<Value
     }
 }
 
+/// `canvasCopyState(state)`: an object with the same properties, for `save()`.
+fn copy_state(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(state) = arg(args, 0).as_object() else { return Err(realm.throw_type_error("Illegal invocation")) };
+    let copy = realm.new_object();
+    let props = realm.obj(state).props.clone();
+    realm.obj_mut(copy).props = props;
+    Ok(Value::Object(copy))
+}
+
 /// `canvasFill(canvas, path, pathMatrix, evenOdd, paint, matrix, ...params)`:
 /// `pathMatrix` maps a path in user space (a `Path2D`), none for one in
 /// device space.
@@ -1747,6 +1756,7 @@ fn decode_image(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
 pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     path::install(realm, o);
     sources::install(realm, o);
+    realm.define_method(o, "canvasCopyState", 1, copy_state);
     realm.define_method(o, "canvasFill", 10, canvas_fill);
     realm.define_method(o, "canvasStroke", 10, canvas_stroke);
     realm.define_method(o, "canvasClip", 5, canvas_clip);
