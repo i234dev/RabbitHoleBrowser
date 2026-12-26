@@ -12,7 +12,8 @@
     mapGet: uncurry(Map.prototype.get), mapSet: uncurry(Map.prototype.set),
     mapForEach: uncurry(Map.prototype.forEach), setForEach: uncurry(Set.prototype.forEach),
     structuredCopy: g.structuredClone,
-    g, N, Event, EventTarget, DOMException, Symbol, WeakMap, Map, Set,
+    g, N, Event, EventTarget, DOMException, Symbol, WeakMap, Map, Set, Promise,
+    AbortController, AbortSignal, assign: Object.assign,
     defineProperty, getOwnPropertyDescriptor, entries: Object.entries, ownKeys: Reflect.ownKeys,
     setTimeout, clearTimeout, queueMicrotask, HTMLCanvasElementC: g.HTMLCanvasElement,
     HTMLImageElementC: g.HTMLImageElement, HTMLVideoElementC: g.HTMLVideoElement,
@@ -80,13 +81,17 @@
   if (typeof Float16Array !== 'undefined') taByName.Float16Array = Float16Array;
   bindings.streams = {
     key, slot: streamSlot, objToString: Object.prototype.toString, getPrototypeOf: Object.getPrototypeOf,
-    Promise, PThen: Promise.prototype.then, PResolve: Promise.resolve, PReject: Promise.reject, PAll: Promise.all,
+    PThen: Promise.prototype.then, PResolve: Promise.resolve, PReject: Promise.reject, PAll: Promise.all,
     ArrayBuffer, abTransfer: ArrayBuffer.prototype.transfer, abSlice: ArrayBuffer.prototype.slice,
     detachedGetter: getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get,
     DataViewC: DataView, isView: ArrayBuffer.isView, taByName,
     taNameGetter: getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get,
   };
   register('streams', 'ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStream WritableStreamDefaultWriter WritableStreamDefaultController TransformStream TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy TextEncoderStream TextDecoderStream CompressionStream DecompressionStream', 'streamHooks');
+  const observable = register('observable', 'Observable Subscriber');
+  hidden(EventTarget.prototype, 'when', function when(type, options) {
+    return observable().__when(this, type, options);
+  });
   register('urlpattern', 'URLPattern');
   register('reporting', 'ReportingObserver');
   if (g.WebSocket) register('websocketstream', 'WebSocketStream WebSocketError');

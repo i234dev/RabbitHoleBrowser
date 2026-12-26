@@ -1,20 +1,14 @@
 // Observable (WICG Observable, integrated into DOM): Observable,
 // Subscriber, the operators, the Promise-returning methods and
 // EventTarget.prototype.when().
-(function () {
+(function (bindings, exports) {
   'use strict';
-  // The engine's own timers, bound now: internal tasks (port messages,
-  // idle callbacks, observer deliveries, ...) must not go through a page's
-  // replacement of these globals, which may wrap, delay or drop them.
-  const { setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame, queueMicrotask } = globalThis;
-  const g = globalThis;
-  if (typeof g.Observable === 'function') return;
-  const fullyActive = g.__rhNative.fullyActive;
+  const { N, Symbol, Promise, AbortController, AbortSignal, defineProperty, create, assign } = bindings;
+  const { fullyActive, reportCallbackError: report } = N;
   const S = Symbol('rhObservable');
-  const report = g.__rhNative.reportCallbackError;
   const reportException = (e) => report(e);
-  const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true, enumerable: false });
-  const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  const define = (name, value) => defineProperty(exports, name, { __proto__: null, value, writable: true, configurable: true });
+  const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { __proto__: null, value: name, configurable: true });
 
   // ------------------------------------------------------------ Subscriber
   let constructing = false;
@@ -62,7 +56,7 @@
     constructing = true;
     let sub;
     try { sub = new Subscriber(); } finally { constructing = false; }
-    Object.defineProperty(sub, S, { value: { active: true, observer, teardowns: [], controller: new AbortController() } });
+    defineProperty(sub, S, { __proto__: null, value: { active: true, observer, teardowns: [], controller: new AbortController() } });
     return sub;
   }
   function closeSubscription(sub, reason) {
@@ -126,7 +120,7 @@
   class Observable {
     constructor(callback) {
       if (typeof callback !== 'function') throw new TypeError("Failed to construct 'Observable': parameter 1 is not of type 'Function'.");
-      Object.defineProperty(this, S, { value: { callback, native: null } });
+      defineProperty(this, S, { __proto__: null, value: { callback, native: null } });
     }
     subscribe(observer = {}, options = {}) {
       obs(this, 'subscribe');
@@ -175,7 +169,7 @@
       fn(mapper, 'map');
       return nativeObservable((sub) => {
         let idx = 0;
-        subscribeInternal(source, Object.assign(passthrough(sub), {
+        subscribeInternal(source, assign(passthrough(sub), {
           next: (v) => {
             let r;
             try { r = mapper.call(undefined, v, idx++); } catch (e) { sub.error(e); return; }
@@ -189,7 +183,7 @@
       fn(predicate, 'filter');
       return nativeObservable((sub) => {
         let idx = 0;
-        subscribeInternal(source, Object.assign(passthrough(sub), {
+        subscribeInternal(source, assign(passthrough(sub), {
           next: (v) => {
             let keep;
             try { keep = predicate.call(undefined, v, idx++); } catch (e) { sub.error(e); return; }
@@ -204,7 +198,7 @@
       return nativeObservable((sub) => {
         let left = remaining;
         if (left === 0) { sub.complete(); return; }
-        subscribeInternal(source, Object.assign(passthrough(sub), {
+        subscribeInternal(source, assign(passthrough(sub), {
           next: (v) => {
             sub.next(v);
             if (--left === 0) sub.complete();
@@ -217,7 +211,7 @@
       const n = toCount(amount);
       return nativeObservable((sub) => {
         let left = n;
-        subscribeInternal(source, Object.assign(passthrough(sub), {
+        subscribeInternal(source, assign(passthrough(sub), {
           next: (v) => {
             if (left > 0) { left--; return; }
             sub.next(v);
@@ -461,8 +455,8 @@
     return { next: (v) => sub.next(v), error: (e) => sub.error(e), complete: () => sub.complete() };
   }
   function nativeObservable(native) {
-    const o = Object.create(Observable.prototype);
-    Object.defineProperty(o, S, { value: { callback: null, native } });
+    const o = create(Observable.prototype);
+    defineProperty(o, S, { __proto__: null, value: { callback: null, native } });
     return o;
   }
   // A Promise settled by a subscription with an internal controller (so a
@@ -524,22 +518,16 @@
   define('Subscriber', Subscriber);
 
   // EventTarget.prototype.when(type, options)
-  if (g.EventTarget) {
-    Object.defineProperty(g.EventTarget.prototype, 'when', {
-      value: function when(type, options) {
-        if (this === null || this === undefined) throw new TypeError("Failed to execute 'when' on 'EventTarget': Illegal invocation");
-        const target = this;
-        type = String(type);
-        const capture = !!(options && options.capture);
-        const passive = options && options.passive !== undefined ? !!options.passive : undefined;
-        return nativeObservable((sub) => {
-          if (sub.signal.aborted) return;
-          const opts = { capture, signal: sub.signal };
-          if (passive !== undefined) opts.passive = passive;
-          target.addEventListener(type, (e) => sub.next(e), opts);
-        });
-      },
-      writable: true, configurable: true, enumerable: false,
+  exports.__when = function (target, type, options) {
+    if (target === null || target === undefined) throw new TypeError("Failed to execute 'when' on 'EventTarget': Illegal invocation");
+    type = String(type);
+    const capture = !!(options && options.capture);
+    const passive = options && options.passive !== undefined ? !!options.passive : undefined;
+    return nativeObservable((sub) => {
+      if (sub.signal.aborted) return;
+      const opts = { capture, signal: sub.signal };
+      if (passive !== undefined) opts.passive = passive;
+      target.addEventListener(type, (e) => sub.next(e), opts);
     });
-  }
-})();
+  };
+})

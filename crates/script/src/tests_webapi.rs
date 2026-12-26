@@ -4807,6 +4807,26 @@ fn lazy_apis_look_eagerly_installed() {
 }
 
 #[test]
+fn lazy_observable_can_start_through_event_target_when() {
+    let out = result_of("<body></body>", r#"
+        const t = new EventTarget();
+        const when = t.when;
+        const r = [typeof Object.getOwnPropertyDescriptor(window, 'Observable').get];
+        window.Subscriber = 23;
+        const clicks = t.when('click');
+        r.push(clicks instanceof Observable, Subscriber, when === t.when,
+               Object.getOwnPropertyDescriptor(Observable.prototype, 'subscribe').enumerable);
+        const controller = new AbortController();
+        clicks.subscribe(e => r.push(e.type), { signal: controller.signal });
+        t.dispatchEvent(new Event('click'));
+        controller.abort();
+        t.dispatchEvent(new Event('click'));
+        window.result = r.join('|');
+    "#);
+    assert_eq!(out, "'function|true|23|true|true|click'");
+}
+
+#[test]
 fn lazy_streams_start_at_the_first_stream_not_at_the_first_message_or_response() {
     let probe = r#"
         const bytes = structuredClone({ data: new Uint8Array([65]) }).data;

@@ -9,9 +9,9 @@
 // that objects of other realms of the agent pass the brand checks.
 (function (bindings, exports) {
   'use strict';
-  const { g, N, Symbol, Map, DOMException, create, defineProperty, getOwnPropertyDescriptor,
+  const { g, N, Symbol, Map, Promise, DOMException, create, defineProperty, getOwnPropertyDescriptor,
     invoke: apply, uniformLength: taGetLength, queueMicrotask: queueMicro, ByteView: U8 } = bindings;
-  const { key: S, slot, objToString, getPrototypeOf, Promise, PThen, PResolve, PReject, PAll,
+  const { key: S, slot, objToString, getPrototypeOf, PThen, PResolve, PReject, PAll,
     ArrayBuffer, abTransfer, abSlice, detachedGetter, DataViewC, isView, taNameGetter, taByName } = bindings.streams;
   const hidden = (o, k, v) => defineProperty(o, k, { __proto__: null, value: v, writable: true, configurable: true });
   const define = (name, value) => hidden(exports, name, value);
