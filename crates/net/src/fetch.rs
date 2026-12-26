@@ -2077,11 +2077,16 @@ impl Fetcher {
     fn hop(&self, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool, fetch_cache_headers: bool, long_idle: bool, cancel: Option<&crate::client::CancelToken>) -> Result<Hop, FetchError> {
         let key = url.without_fragment().to_string();
         // Test tool (`RH_NET_REPLAY`): serve from a recording, never the network.
+        // `RH_NET_REPLAY_DELAY` makes it answer like a slow one.
         if let Some(store) = crate::rec::replayer() {
             return match store.find(method, &key) {
                 Some(r) => {
                     let len = r.body.len() as u64;
-                    Ok(Hop { status: r.status, reason: Some(r.reason), headers: r.headers, body: Box::new(std::io::Cursor::new(r.body)), content_length: Some(len), h1_framing: None, body_abort: None })
+                    let body: Box<dyn Read + Send> = match crate::rec::network() {
+                        Some(net) => net.exchange(&url.origin(), url.scheme == "https", &r.headers, r.body),
+                        None => Box::new(std::io::Cursor::new(r.body)),
+                    };
+                    Ok(Hop { status: r.status, reason: Some(r.reason), headers: r.headers, body, content_length: Some(len), h1_framing: None, body_abort: None })
                 }
                 None => Err(FetchError::Io(format!("replay: no recorded response for {method} {key}"))),
             };
