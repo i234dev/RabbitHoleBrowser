@@ -356,14 +356,22 @@ pub(crate) fn used_gap(style: &ComputedStyle, basis: f32) -> f32 {
 
 /// Intrinsic (min, max) content widths of a multicol container from those
 /// of its contents (the old CSS Sizing 3 definition browsers follow).
-pub(crate) fn intrinsic(style: &ComputedStyle, (mut min, mut max): (f32, f32)) -> (f32, f32) {
+/// `nested_spanner`: the contents hold a spanner below their first level,
+/// whose width is not that of a column.
+pub(crate) fn intrinsic(style: &ComputedStyle, (mut min, mut max): (f32, f32), nested_spanner: bool) -> (f32, f32) {
     if let Some(w) = style.column_width {
         min = min.min(w);
         max = max.max(w).max(min);
     }
     if let Some(n) = style.column_count {
         let gap = used_gap(style, 0.0);
-        max = max * n as f32 + gap * (n as f32 - 1.0);
+        let all = |w: f32| w * n as f32 + gap * (n as f32 - 1.0);
+        max = all(max);
+        // (With the count alone, every column is as wide as the widest
+        // piece that cannot be broken.)
+        if style.column_width.is_none() && !nested_spanner {
+            min = all(min);
+        }
     }
     (min, max.max(min))
 }
@@ -2706,7 +2714,7 @@ pub(crate) fn spanner_intrinsic(lay: &mut Layouter, b: &mut LayoutBox) -> Option
         t.0 = t.0.max(lo + ex);
         t.1 = t.1.max(hi + ex);
     }
-    let (lo, hi) = intrinsic(&style, cols);
+    let (lo, hi) = intrinsic(&style, cols, false);
     Some((lo.max(span.0), hi.max(span.1)))
 }
 

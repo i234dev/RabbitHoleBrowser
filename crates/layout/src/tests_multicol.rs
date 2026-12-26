@@ -1670,3 +1670,11 @@ fn a_collapsed_border_table_with_cell_borders_breaks_between_rows() {
     assert_eq!(fx.pieces(&tree, "t").len(), 2, "{}", tree.dump());
     assert!(close(fx.rect(&tree, "c").x, 100.0), "{}", tree.dump());
 }
+
+#[test]
+fn min_content_width_counts_every_column() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:10px; width:min-content">
+        <div style="width:100px; height:10px"></div><div style="column-span:all; height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert!(close(fx.rect(&tree, "mc").w, 210.0), "{}", tree.dump());
+}
