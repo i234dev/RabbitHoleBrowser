@@ -645,7 +645,8 @@ impl Page {
             let (x0, y0, w, h) = (region.x as i32, region.y as i32, region.w as u32, region.h as u32);
             if canvas.width != w || canvas.height != h { canvas.resize(w, h); }
             canvas.clear(rabbithole_gfx::Color::WHITE);
-            if background.a > 0 { canvas.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background); }
+            // (The items paint a translucent one.)
+            if background.a == 255 { canvas.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background); }
             canvas.push_transform([scale, 0.0, 0.0, scale, -(x0 as f32) + nudge, -(y0 as f32) + nudge]);
             // paint_items culls with a view that is a superset of the area in user
             // space (CSS px less scroll) and of the canvas in device px.

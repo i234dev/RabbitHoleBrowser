@@ -3013,7 +3013,9 @@ impl Worker {
         let base_end = fixed_split.unwrap_or(page.display_list.items.len());
         let fixed_origin = (sx - origin.0, sy - origin.1);
         let raster_view = Rect::new(0.0, 0.0, w as f32, h as f32);
-        let background = page.background;
+        // As it shows; the list paints a translucent one itself.
+        let background = over_white(page.background);
+        let list_paints_it = page.background.a < 255;
         // Without reusable pixels the damage is relative to the viewport.
         let fixed_scroll = (fixed && !reusable).then_some(self.scroll);
         // Damage is relative to the viewport when fixed items are present.
@@ -3158,6 +3160,7 @@ impl Worker {
                 origin: dev_origin,
                 size: (w, h),
                 background,
+                list_paints_it,
                 damage: if reuse.is_some() { damage } else { None },
                 focus_row: ((sy + vp.height / 2.0) * s) as i32,
                 view_rows: ((sy * s).floor() as i32, ((sy + vp.height) * s).ceil() as i32),
@@ -3274,7 +3277,7 @@ impl Worker {
                         for r in &regions {
                             cv.push_clip(*r);
                             cv.fill_rect(*r, Color::WHITE);
-                            if background.a > 0 {
+                            if !list_paints_it {
                                 cv.fill_rect(*r, background);
                             }
                             cv.pop_clip();
@@ -3321,7 +3324,7 @@ impl Worker {
             None => {
                 let mut cv = spare.unwrap_or_else(|| Canvas::new(w, h));
                 cv.clear(Color::WHITE);
-                if background.a > 0 {
+                if !list_paints_it {
                     cv.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background);
                 }
                 // Fixed content (interleaved in stacking order) is painted
@@ -3780,7 +3783,7 @@ impl Worker {
                 super::tiles::TiledFrame::new(Arc::new(super::tiles::LayerTree {
                     layers: infos,
                     scale: s,
-                    background: if page.background.a > 0 { page.background } else { Color::WHITE },
+                    background: if background.a > 0 { background } else { Color::WHITE },
                 }), updates)
             }),
             origin,
@@ -3788,7 +3791,7 @@ impl Worker {
             scroll: (sx, sy),
             content: (page.content_width(), page.content_height()),
             min_scroll_x: page.viewport_scroll_end().0.min(0.0),
-            background: if page.background.a > 0 { page.background } else { Color::WHITE },
+            background: if background.a > 0 { background } else { Color::WHITE },
             scroll_containers: Arc::new(containers),
             blocked_buttons: Arc::new(blocked_buttons),
         };
@@ -4910,6 +4913,12 @@ enum Overlays {
 const FLATTENED_CACHE_BYTES: usize = 64 << 20;
 
 /// The layer tree of a frame whose base layer is tiles: the base layer's window.
+/// A page's background as it shows on white (or none).
+fn over_white(c: Color) -> Color {
+    let mix = |v: u8| ((v as u32 * c.a as u32 + 255 * (255 - c.a as u32) + 127) / 255) as u8;
+    if c.a == 0 { c } else { Color { r: mix(c.r), g: mix(c.g), b: mix(c.b), a: 255 } }
+}
+
 fn tile_tree(dev_origin: (i32, i32), size: (u32, u32), scale: f32, background: Color) -> Arc<super::tiles::LayerTree> {
     Arc::new(super::tiles::LayerTree {
         layers: vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None, props: None }],
