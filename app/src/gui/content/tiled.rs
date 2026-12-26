@@ -329,13 +329,14 @@ impl TiledBase {
         self.gen.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// What the tiles are rastered from, with fonts for the device `rows` of the page.
-    pub fn far_source(&mut self, input: &Input, rows: (i32, i32)) -> super::far::Source {
-        let items = self.snapshot.get_or_insert_with(|| Arc::new(input.items.to_vec())).clone();
-        let index = self.index.get_or_insert_with(|| Arc::new(ItemIndex::build_items(input.items, &input.sticky))).clone();
-        let view = TileView { scale: input.scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: input.background, layer_shift: None };
-        let all = TileJob { rect: TileRect::new(input.origin.0, rows.0, input.size.0, (rows.1 - rows.0).max(1) as u32), priority: Priority::Behind };
-        super::far::Source { source: OwnedSource::prepare(items, index, view, input.fonts, &[all]), rows }
+    /// What the tiles are rastered from (`items`, the list last painted), with fonts for the device
+    /// `rows` of the page; `across`: its left edge and width.
+    pub fn far_source(&mut self, items: &[DisplayItem], sticky: &[usize], fonts: &FontContext, (scale, background): (f32, Color), across: (i32, u32), rows: (i32, i32)) -> OwnedSource {
+        let list = self.snapshot.get_or_insert_with(|| Arc::new(items.to_vec())).clone();
+        let index = self.index.get_or_insert_with(|| Arc::new(ItemIndex::build_items(items, sticky))).clone();
+        let view = TileView { scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background, layer_shift: None };
+        let all = TileJob { rect: TileRect::new(across.0, rows.0, across.1, (rows.1 - rows.0).max(1) as u32), priority: Priority::Behind };
+        OwnedSource::prepare(list, index, view, fonts, &[all])
     }
 
     /// Every tile under the `size` window at device `origin`, in the form a

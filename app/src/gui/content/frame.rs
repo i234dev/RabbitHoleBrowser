@@ -558,6 +558,28 @@ impl Frame {
         self.video.iter().map(|v| v.plane.device_clip().translate(area.x, area.y).intersect(&area)).filter(|r| !r.is_empty()).collect()
     }
 
+    /// What a tile frame shows under its layer `layer` where it was painted for: the viewport of
+    /// `size` device px, drawn at least inside `rects`.
+    pub(crate) fn compose_below(&self, layer: usize, size: (u32, u32), rects: &[Rect]) -> Canvas {
+        let mut dst = Canvas::new(size.0, size.1);
+        let Some(t) = &self.tiles else { return dst };
+        let mut under = t.clone();
+        let mut tree = (*under.tree).clone();
+        tree.layers.truncate(layer);
+        under.tree = Arc::new(tree);
+        under.updates.retain(|u| (u.key.layer as usize) < layer);
+        let area = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+        let (s, x, y) = self.placement(area, self.scroll, self.scale);
+        for r in rects {
+            // (Effects snap their boxes to device pixels.)
+            let clip = Rect::new(r.x.floor() - 3.0, r.y.floor() - 3.0, r.w.ceil() + 7.0, r.h.ceil() + 7.0).intersect(&area);
+            dst.fill_rect(clip, Color { a: 255, ..self.background });
+            blit_tiled(&mut dst, &under, x as i32, y as i32, clip);
+            self.blend_tile_layers(&mut dst, &under, area, (x as i32, y as i32), clip, self.scroll, s);
+        }
+        dst
+    }
+
     /// The page (tiles or canvas, layers) of `present_within`, without video.
     fn present_page_within(&self, dst: &mut Canvas, area: Rect, clip: Rect, scroll: (f32, f32), scale: f32) {
         self.present_layers(dst, area, clip, (0, 0), scroll, scale, true, None);

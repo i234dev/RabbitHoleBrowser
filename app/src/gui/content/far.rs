@@ -15,15 +15,15 @@
 //! [`Far::end_paint`] nothing is sent from here. So a generation taken for a tile here is
 //! always older than those of a later paint, and the browser never sees one go back.
 //!
-//! Layers above the base keep the tiles they have: a run of content above
-//! a fixed box is missing in the new rows until the page paints.
+//! The layers above the base that scroll with it are painted the same way.
+//! Scrollers and sticky boxes keep the tiles they have.
 
-use super::tiles::{TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
+use super::tiles::{LayerProps, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
 use super::{now_ms, Frame, FromContent, Sink, ToContent};
 use rabbithole_engine::layout::paint::parallel::{raster_tiles_prepared, OwnedSource, TileJob, TileSource};
 use rabbithole_engine::layout::paint::pool::{Priority, RasterPool};
 use rabbithole_engine::layout::paint::{LayerMotion, TileRect, TILE_SIZE};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -37,6 +37,8 @@ const POLL: Duration = Duration::from_millis(8);
 const IDLE_LOOKS: u32 = 12;
 /// Most margin tiles rastered at once, so that a new scroll position is not kept waiting.
 const MARGIN_JOBS: usize = 10;
+/// Most tiles with pixels in a frame: they must fit the slots of a tab (see `ipc::tile_pool`), less a few that change hands.
+const MAX_PIXEL_TILES: usize = if cfg!(target_os = "android") { 184 } else { 368 };
 /// A scroll goes on for this long after its last message, as far as the margin is concerned.
 const SCROLLING: Duration = Duration::from_millis(1000);
 
@@ -44,11 +46,22 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What the tiles of the base layer are rastered from.
+/// What the tiles are rastered from.
 pub(super) struct Source {
     pub source: OwnedSource,
+    /// The layers that scroll like the base, by their id in the frame they come from.
+    pub layers: Vec<(u16, OwnedSource)>,
+    /// The kinds of that frame's layers above the base: the ids mean the same in a frame with the same ones.
+    pub kinds: Vec<TileLayerKind>,
     /// Device rows of the page the fonts were prepared for.
     pub rows: (i32, i32),
+}
+
+impl Source {
+    fn of(&self, layer: u16) -> Option<&OwnedSource> {
+        if layer == 0 { return Some(&self.source); }
+        self.layers.iter().find(|(id, _)| *id == layer).map(|(_, s)| s)
+    }
 }
 
 struct Current {
@@ -56,6 +69,11 @@ struct Current {
     /// The base's tiles as the page's thread sent them. It goes on using them, so one that left
     /// the window comes back as it was: rastered again here it would be newer than the page's.
     painted: HashMap<TileKey, TileUpdate>,
+    /// Tile rows of that frame: a layer's tile it lacks there holds nothing, unless it was let go of.
+    rows: (i32, i32),
+    let_go: HashSet<TileKey>,
+    /// Tiles of layers found empty here.
+    empty: HashSet<TileKey>,
     /// Height of the viewport, device px.
     view: i32,
     /// Height of the page, device px.
@@ -164,12 +182,21 @@ fn movable(frame: &Frame) -> bool {
 impl Far {
     /// The page's thread starts to change its tiles: nothing is sent from here
     /// until [`Far::end_paint`]. Lets go of the last frame's pixels (a tile nobody
-    /// else holds is patched in place).
-    pub fn begin_paint(&self) {
+    /// else holds is patched in place). Were frames sent from here since the last paint?
+    pub fn begin_paint(&self) -> bool {
         let mut st = lock(&self.state);
         st.painting = true;
         st.stamp += 1;
         st.current = None;
+        st.sent
+    }
+
+    /// The page's thread moves the animated layers of frame `seq`: a frame sent from here later has
+    /// them where they are now.
+    pub fn layer_props(&self, seq: u64, props: Vec<(u16, LayerProps)>, send: impl FnOnce(Vec<(u16, LayerProps)>)) {
+        let mut st = lock(&self.state);
+        if let Some(cur) = &mut st.current { cur.frame.apply_layer_props(seq, &props); }
+        send(props);
     }
 
     /// Frames went out from here since the last paint: what the page's thread
@@ -179,10 +206,13 @@ impl Far {
     }
 
     /// The paint is over. `frame` is what the browser has (or gets from `send`).
-    pub fn end_paint(&self, frame: &Frame, view_rows: i32, send: Option<Box<dyn FnOnce() + '_>>) {
+    pub fn end_paint(&self, frame: &Frame, view_rows: i32, let_go: Vec<TileKey>, send: Option<Box<dyn FnOnce() + '_>>) {
         let mut st = lock(&self.state);
         st.current = movable(frame).then(|| Current {
-            painted: frame.tiles.iter().flat_map(|t| &t.updates).filter(|u| u.key.layer == 0 && !matches!(u.data, TileData::Unchanged)).map(|u| (u.key, u.clone())).collect(),
+            painted: frame.tiles.iter().flat_map(|t| &t.updates).filter(|u| !matches!(u.data, TileData::Unchanged)).map(|u| (u.key, u.clone())).collect(),
+            rows: frame.tiles.as_ref().map_or((0, 0), |t| { let g = t.tree.layers[0].grid(); (g.2, g.3) }),
+            let_go: let_go.into_iter().collect(),
+            empty: HashSet::new(),
             frame: frame.clone(), view: view_rows, page: (frame.content.1 * frame.scale).ceil() as i32,
         });
         if let Some(send) = send {
@@ -263,37 +293,47 @@ impl Far {
             let tiles = cur.frame.tiles.as_ref().expect("movable");
             let view = &source.source.view;
             if scroll.0 != cur.frame.scroll.0 || view.scale != tiles.tree.scale { return Step::Done; }
-            let Some(plan) = plan(cur, tiles, scroll.1, dir, moving, source.rows) else { return Step::Done };
+            let Some(plan) = plan(cur, tiles, scroll.1, dir, moving, &source) else { return Step::Done };
             (st.stamp, source.clone(), plan)
         };
         if !busy || now_ms().saturating_sub(since) < PATIENCE_MS {
             return Step::Wait { busy };
         }
-        let src = &source.source;
-        let missed = src.fonts.misses();
-        let from = TileSource { items: &src.items, index: Some(&src.index), view: src.view, fast: src.fast.as_ref() };
-        let done = if plan.jobs.is_empty() { Vec::new() } else { raster_tiles_prepared(RasterPool::global(), &from, &src.fonts, &plan.jobs).0 };
-        if src.fonts.misses() != missed {
-            // The snapshot lacks a font here: only the page's thread can paint this.
-            return Step::Done;
+        let mut done = Vec::new();
+        for (id, jobs) in &plan.jobs {
+            let src = source.of(*id).expect("planned from it");
+            let missed = src.fonts.misses();
+            let from = TileSource { items: &src.items, index: Some(&src.index), view: src.view, fast: src.fast.as_ref() };
+            done.extend(raster_tiles_prepared(RasterPool::global(), &from, &src.fonts, jobs).0.into_iter().map(|d| (*id, d)));
+            if src.fonts.misses() != missed {
+                // The snapshot lacks a font here: only the page's thread can paint this.
+                return Step::Done;
+            }
         }
         let mut st = lock(&self.state);
         if st.painting || st.stamp != stamp || lock(&self.mail).stopped {
             return Step::Again;
         }
+        // (The page's thread looks at `sent` after it has said it is idle.)
+        if self.busy.load(Ordering::SeqCst) == 0 { return Step::Wait { busy: false }; }
         let Some(cur) = &mut st.current else { return Step::Done };
         let mut fresh = plan.back;
-        for d in done {
+        for (layer, d) in done {
             // (A tile that cannot be rastered would be asked for again and again.)
             let Ok(pixels) = d.pixels else { return Step::Done };
+            let key = TileKey { layer, col: d.rect.x.div_euclid(TS), row: d.rect.y.div_euclid(TS) };
             let data = match pixels.first() {
+                Some(&p) if layer != 0 && p >> 24 == 0 && pixels.iter().all(|&q| q == p) => {
+                    cur.empty.insert(key);
+                    continue;
+                }
                 Some(&p) if pixels.iter().all(|&q| q == p) => TileData::Solid(p),
                 _ => match TileBuf::owned(pixels) { Some(b) => TileData::Pixels(b), None => return Step::Done },
             };
             let gen = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
-            fresh.push(TileUpdate { key: TileKey { layer: 0, col: d.rect.x.div_euclid(TS), row: d.rect.y.div_euclid(TS) }, gen, data, patch: None });
+            fresh.push(TileUpdate { key, gen, data, patch: None });
         }
-        move_window(&mut cur.frame, plan.top, fresh);
+        move_window(&mut cur.frame, plan.top, &plan.ids, plan.view, fresh);
         let frame = cur.frame.clone();
         (self.sink)(self.tab, self.epoch, FromContent::Frame(frame));
         st.sent = true;
@@ -315,13 +355,17 @@ struct Plan {
     top: i32,
     /// Tiles of the page's own frame that come into the window again.
     back: Vec<TileUpdate>,
-    jobs: Vec<TileJob>,
+    /// By layer.
+    jobs: Vec<(u16, Vec<TileJob>)>,
+    /// The layers whose windows move, the base among them, and the viewport's rows.
+    ids: Vec<u16>,
+    view: (i32, i32),
 }
 
 /// The next tiles to raster for a viewport at `y` (CSS px): the missing ones it
 /// shows, else (`moving`: the UI scrolls) some of the margin around it. `None`: nothing is missing, or
 /// rows outside `known` would be needed.
-fn plan(cur: &Current, tiles: &TiledFrame, y: f32, dir: i32, moving: bool, known: (i32, i32)) -> Option<Plan> {
+fn plan(cur: &Current, tiles: &TiledFrame, y: f32, dir: i32, moving: bool, source: &Source) -> Option<Plan> {
     let base = &tiles.tree.layers[0];
     let ((x0, y0), (w, h)) = (base.origin_dev, (base.size_dev.0 as i32, base.size_dev.1 as i32));
     let last_top = (cur.page - h).max(0);
@@ -338,49 +382,78 @@ fn plan(cur: &Current, tiles: &TiledFrame, y: f32, dir: i32, moving: bool, known
     let (c0, c1) = (x0.div_euclid(TS), (x0 + w - 1).div_euclid(TS));
     let (r0, r1) = (top.div_euclid(TS), (top + h - 1).div_euclid(TS));
     let (mut missing, mut back) = (Vec::new(), Vec::new());
-    for row in r0..=r1 {
-        for col in c0..=c1 {
-            let key = TileKey { layer: 0, col, row };
+    let known = source.rows;
+    let mut ids = vec![0];
+    if tiles.tree.layers[1..].iter().map(|l| l.kind).eq(source.kinds.iter().copied()) {
+        ids.extend(source.layers.iter().map(|(id, _)| *id).filter(|&id| tiles.tree.layers.get(id as usize).is_some_and(|l| l.origin_dev == base.origin_dev && l.size_dev == base.size_dev && l.offset_dev == (0, 0))));
+    }
+    for (row, col, layer) in (r0..=r1).flat_map(|r| (c0..=c1).map(move |c| (r, c))).flat_map(|(r, c)| ids.iter().map(move |&l| (r, c, l))) {
+        {
+            let key = TileKey { layer, col, row };
             if tiles.tile(key).is_some_and(|u| !matches!(u.data, TileData::Unchanged)) { continue; }
             if let Some(u) = cur.painted.get(&key) {
                 back.push(u.clone());
                 continue;
             }
+            if layer != 0 && (cur.empty.contains(&key) || ((cur.rows.0..=cur.rows.1).contains(&row) && !cur.let_go.contains(&key))) { continue; }
             let (a, b) = (row * TS, row * TS + TS);
             if a < known.0 || b > known.1 { continue; }
             let distance = if b <= view.0 { view.0 - b + 1 } else if a >= view.1 { a - view.1 + 1 } else { 0 };
-            missing.push((distance, TileJob { rect: TileRect::new(col * TS, a, TILE_SIZE, TILE_SIZE), priority: if distance == 0 { Priority::Visible } else { Priority::Ahead } }));
+            missing.push((distance, layer, TileJob { rect: TileRect::new(col * TS, a, TILE_SIZE, TILE_SIZE), priority: if distance == 0 { Priority::Visible } else { Priority::Ahead } }));
         }
     }
-    missing.sort_by_key(|(d, _)| *d);
-    let seen = missing.iter().filter(|(d, _)| *d == 0).count();
+    missing.sort_by_key(|(d, ..)| *d);
+    let seen = missing.iter().filter(|(d, ..)| *d == 0).count();
     if seen == 0 && back.is_empty() && !moving { return None; }
-    let jobs: Vec<TileJob> = missing.into_iter().take(if seen > 0 { seen } else if moving { MARGIN_JOBS } else { 0 }).map(|(_, j)| j).collect();
-    (!jobs.is_empty() || !back.is_empty()).then_some(Plan { top, back, jobs })
+    // (A full frame has no room for the margin.)
+    let full = tiles.updates.iter().filter(|u| matches!(u.data, TileData::Pixels(_))).count() + MARGIN_JOBS > MAX_PIXEL_TILES;
+    let mut jobs: Vec<(u16, Vec<TileJob>)> = Vec::new();
+    for (_, layer, job) in missing.into_iter().take(if seen > 0 { seen } else if moving && !full { MARGIN_JOBS } else { 0 }) {
+        match jobs.iter_mut().find(|(id, _)| *id == layer) {
+            Some((_, all)) => all.push(job),
+            None => jobs.push((layer, vec![job])),
+        }
+    }
+    (!jobs.is_empty() || !back.is_empty()).then_some(Plan { top, back, jobs, ids, view })
 }
 
-/// Put the base's window at device row `top` with the tiles it had there and
-/// `fresh`. The layers above it stay where they are on the page and the screen.
-fn move_window(frame: &mut Frame, top: i32, fresh: Vec<TileUpdate>) {
+/// Put the windows of the layers `ids` at device row `top` with the tiles they had there and
+/// `fresh`. The other layers stay where they are on the page and the screen.
+fn move_window(frame: &mut Frame, top: i32, ids: &[u16], view: (i32, i32), fresh: Vec<TileUpdate>) {
     let Some(tiles) = frame.tiles.as_mut() else { return };
     let mut tree = (*tiles.tree).clone();
     let moved = top - tree.layers[0].origin_dev.1;
-    tree.layers[0].origin_dev.1 = top;
-    for l in &mut tree.layers[1..] {
+    for l in &mut tree.layers {
+        if ids.contains(&l.id) {
+            l.origin_dev.1 = top;
+            continue;
+        }
         // (An animated layer is placed on the page's grid, a fixed one on the screen; the others from the window's corner.)
         if !matches!(l.kind, TileLayerKind::Fixed | TileLayerKind::Animated) { l.offset_dev.1 -= moved; }
     }
     let (c0, c1, r0, r1) = tree.layers[0].grid();
-    let mut base: HashMap<TileKey, TileUpdate> = HashMap::new();
+    let mut moving: HashMap<TileKey, TileUpdate> = HashMap::new();
     let mut updates = Vec::with_capacity(tiles.updates.len() + fresh.len());
     for u in std::mem::take(&mut tiles.updates).into_iter().chain(fresh) {
-        if u.key.layer != 0 {
+        if !ids.contains(&u.key.layer) {
             updates.push(u);
         } else if (c0..=c1).contains(&u.key.col) && (r0..=r1).contains(&u.key.row) {
-            base.insert(u.key, u);
+            moving.insert(u.key, u);
         }
     }
-    updates.extend(base.into_values());
+    let mut moving: Vec<TileUpdate> = moving.into_values().collect();
+    let pixels = |all: &[TileUpdate]| all.iter().filter(|u| matches!(u.data, TileData::Pixels(_))).count();
+    let mut over = (pixels(&updates) + pixels(&moving)).saturating_sub(MAX_PIXEL_TILES);
+    if over > 0 {
+        // The tiles farthest from the viewport make room.
+        moving.sort_by_key(|u| std::cmp::Reverse((view.0 - (u.key.row + 1) * TS).max(u.key.row * TS - view.1)));
+        moving.retain(|u| {
+            let go = over > 0 && matches!(u.data, TileData::Pixels(_));
+            over -= go as usize;
+            !go
+        });
+    }
+    updates.extend(moving);
     let scale = tree.scale;
     *tiles = TiledFrame::new(Arc::new(tree), updates);
     if moved != 0 { frame.origin.1 = top as f32 / scale; }

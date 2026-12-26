@@ -243,3 +243,48 @@ fn layers_over_the_pixel_budget_are_painted_as_bands_with_the_same_pixels() {
     let within = run(1582, WRAPPER_PAGE, DEV1, Mode::Wire, steps);
     assert!(within[0].frame.tiles.as_ref().is_some_and(|t| t.tree.layers.len() > 1));
 }
+
+/// A big fixed box, a fixed box that blurs what is below it over all of them, and rows between.
+const BACKDROP_PAGE: &str = "<!doctype html><style>body{margin:0;background:#def} p{height:40px;margin:0;font:20px sans-serif} p:nth-child(3n){background:#fc8} #big{position:fixed;left:10%;right:10%;top:30%;bottom:0;background:#fff;border:3px solid #246} #chat{position:fixed;left:20px;bottom:20px;width:120px;height:60px;border-radius:30px;background:rgba(255,255,255,.4);backdrop-filter:blur(8px);border:1px solid #088} #top{position:relative;z-index:1;background:#8f8}</style><div id=c></div><div id=big>a dialog</div><p id=top>above the dialog</p><div id=chat>chat</div><script>let h='';for(let i=0;i<200;i++)h+='<p>line '+i+' of the page</p>';c.innerHTML=h</script>";
+
+#[test]
+fn a_box_that_blurs_what_is_below_it_travels_as_tiles_with_the_same_pixels() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let steps = &[
+        Step::Scroll(130.0),
+        Step::Scroll(2000.0),
+        Step::Eval("document.getElementById('big').style.background='#ace'"),
+        Step::Eval("document.getElementById('chat').textContent='!'"),
+        Step::Eval("document.getElementById('c').style.color='#c00'"),
+        Step::Scroll(300.0),
+    ];
+    for dev in [DEV1, DEV2] {
+        let bands = run(1590, BACKDROP_PAGE, dev, Mode::Bands, steps);
+        let tiles = run(1591, BACKDROP_PAGE, dev, Mode::Wire, steps);
+        for (i, (a, b)) in bands.iter().zip(&tiles).enumerate() {
+            assert_eq!(a.px, b.px, "step {i}: {}", diff(&a.px, &b.px, dev.0));
+            let t = b.frame.tiles.as_ref().expect("a tile frame");
+            assert!(t.valid() && t.tree.layers.len() > 1 && b.frame.layers.is_empty(), "step {i}: all of it is tiles");
+        }
+    }
+}
+
+#[test]
+fn layers_far_from_the_viewport_make_room_and_come_back() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    // Text in every tile of a layer above a fixed box.
+    let html = "<!doctype html><style>body{margin:0} #f{position:fixed;top:0;left:0;width:90px;height:40px;background:#fa0} #c{position:relative;z-index:1;font:16px/20px sans-serif;margin-left:100px}</style><div id=f>x</div><div id=c></div><script>let h='';for(let i=0;i<400;i++)h+='<div>'+('line '+i+' ').repeat(9)+'</div>';c.innerHTML=h</script>";
+    let steps = &[Step::Scroll(300.0), Step::Scroll(900.0), Step::Scroll(3000.0), Step::Scroll(2600.0), Step::Scroll(0.0)];
+    let all = run(1592, html, DEV2, Mode::Wire, steps);
+    let held = |s: &Shot| s.frame.tiles.as_ref().map_or(0, |t| t.updates.iter().filter(|u| u.key.layer > 0 && matches!(u.data, crate::gui::content::tiles::TileData::Pixels(_))).count());
+    // Two rows of tiles too few for the widest margin.
+    let room = all.iter().map(held).max().unwrap() - 2 * (DEV2.0 as usize).div_ceil(256);
+    super::super::tiled_layers::set_pixel_limit_test_override(Some(room * crate::gui::content::tiles::TILE_BYTES));
+    let some = run(1593, html, DEV2, Mode::Wire, steps);
+    super::super::tiled_layers::set_pixel_limit_test_override(None);
+    for (i, (a, b)) in all.iter().zip(&some).enumerate() {
+        assert_eq!(a.px, b.px, "step {i}: {}", diff(&a.px, &b.px, DEV2.0));
+        assert!(b.frame.tiles.as_ref().is_some_and(|t| t.tree.layers.len() > 1), "step {i}: still tiles");
+        assert!(held(b) <= room, "step {i}: {} tiles held, room for {room}", held(b));
+    }
+}

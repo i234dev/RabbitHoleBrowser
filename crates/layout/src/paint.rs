@@ -1018,7 +1018,7 @@ impl PageLayer {
 
     /// Where the effects of a [`PageLayer::fixed_backdrop`] run draw, in
     /// device pixels: the whole viewport when that is not known.
-    fn fixed_backdrop_regions(items: &[DisplayItem], w: u32, h: u32, scale: f32) -> Vec<Rect> {
+    pub fn fixed_backdrop_regions(items: &[DisplayItem], w: u32, h: u32, scale: f32) -> Vec<Rect> {
         let full = Rect::new(0.0, 0.0, w as f32, h as f32);
         match backdrop_regions(items) {
             Some(regions) => regions.into_iter().map(|r| Rect::new(r.x * scale, r.y * scale, r.w * scale, r.h * scale).intersect(&full)).filter(|r| !r.is_empty()).collect(),
