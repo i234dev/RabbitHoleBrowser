@@ -195,29 +195,24 @@
   const fin = Number.isFinite;
   const ok4 = (a, b, c, d) => fin(a) && fin(b) && fin(c) && fin(d);
   const ok6 = (a, b, c, d, e, f) => fin(a) && fin(b) && fin(c) && fin(d) && fin(e) && fin(f);
-    // HTML "roundRect(x, y, w, h, radii)": radii are numbers or
-    // DOMPointInit (elliptical corners); negative sizes mirror the corners.
-  function roundRect(path, m, x, y, w, h, radii = 0) {
-    x = +x; y = +y; w = +w; h = +h;
-    if (!ok4(x, y, w, h)) return;
+  // The radii argument, converted: a list of [x, y].
+  function radiiOf(radii = 0) {
     const list = (radii !== null && typeof radii === 'object' && typeof radii[Symbol.iterator] === 'function') ? Array.from(radii) : [radii];
-    if (list.length < 1 || list.length > 4) throw new RangeError(`Failed to execute 'roundRect': ${list.length} radii provided. Between one and four radii are necessary.`);
-    const norm = [];
-    let skip = false;
-    for (const v of list) {
-      if (v !== null && typeof v === 'object') {
-        const rx = v.x === undefined ? 0 : +v.x, ry = v.y === undefined ? 0 : +v.y;
-        if (!Number.isFinite(rx) || !Number.isFinite(ry)) { skip = true; continue; }
-        if (rx < 0 || ry < 0) throw new RangeError(`Failed to execute 'roundRect': X and Y radii must be positive.`);
-        norm.push([rx, ry]);
-      } else {
-        const r = +v;
-        if (!Number.isFinite(r)) { skip = true; continue; }
-        if (r < 0) throw new RangeError("Failed to execute 'roundRect': Radius value is negative.");
-        norm.push([r, r]);
-      }
+    return list.map((v) => {
+      if (v === null || typeof v !== 'object') { const r = +v; return [r, r]; }
+      const x = v.x, rx = x === undefined ? 0 : +x, y = v.y;
+      return [rx, y === undefined ? 0 : +y];
+    });
+  }
+  // HTML "roundRect(x, y, w, h, radii)": radii are numbers or
+  // DOMPointInit (elliptical corners); negative sizes mirror the corners.
+  function roundRect(path, m, x, y, w, h, norm) {
+    if (!ok4(x, y, w, h)) return;
+    if (norm.length < 1 || norm.length > 4) throw new RangeError(`Failed to execute 'roundRect': ${norm.length} radii provided. Between one and four radii are necessary.`);
+    for (const r of norm) {
+      if (!ok(r[0], r[1])) return;
+      if (r[0] < 0 || r[1] < 0) throw new RangeError("Failed to execute 'roundRect': Radii must not be negative.");
     }
-    if (skip) return;
     const n = norm.length;
     let [ul, ur, lr, ll] = n === 1 ? [norm[0], norm[0], norm[0], norm[0]] : n === 2 ? [norm[0], norm[1], norm[0], norm[1]] : n === 3 ? [norm[0], norm[1], norm[2], norm[1]] : norm;
     if (w < 0) { [ul, ur] = [ur, ul]; [ll, lr] = [lr, ll]; }
@@ -272,7 +267,7 @@
     arc(x, y, r, a0, a1, ccw) { N.canvasArc(this[S], null, x, y, r, a0, a1, ccw); },
     arcTo(x1, y1, x2, y2, r) { N.canvasArcTo(this[S], null, x1, y1, x2, y2, r); },
     rect(x, y, w, h) { N.canvasRect(this[S], null, x, y, w, h); },
-    roundRect(x, y, w, h, radii) { roundRect(this[S], null, x, y, w, h, radii); },
+    roundRect(x, y, w, h, radii) { roundRect(this[S], null, +x, +y, +w, +h, radiiOf(radii)); },
   };
   // (The arguments are converted before the state is read: a conversion can
   // run the page's code.)
@@ -286,7 +281,7 @@
     arc(x, y, r, a0, a1, ccw) { x = +x; y = +y; r = +r; a0 = +a0; a1 = +a1; const o = this[S]; N.canvasArc(o.path, o.state.m, x, y, r, a0, a1, ccw); },
     arcTo(x1, y1, x2, y2, r) { x1 = +x1; y1 = +y1; x2 = +x2; y2 = +y2; r = +r; const o = this[S]; N.canvasArcTo(o.path, o.state.m, x1, y1, x2, y2, r); },
     rect(x, y, w, h) { x = +x; y = +y; w = +w; h = +h; const o = this[S]; N.canvasRect(o.path, o.state.m, x, y, w, h); },
-    roundRect(x, y, w, h, radii) { x = +x; y = +y; w = +w; h = +h; const o = this[S]; roundRect(o.path, o.state.m, x, y, w, h, radii); },
+    roundRect(x, y, w, h, radii) { x = +x; y = +y; w = +w; h = +h; radii = radiiOf(radii); const o = this[S]; roundRect(o.path, o.state.m, x, y, w, h, radii); },
   };
   for (const k of Object.keys(PATH2D_METHODS)) hidden(Path2D.prototype, k, PATH2D_METHODS[k]);
   tag(Path2D, 'Path2D');

@@ -3478,6 +3478,29 @@ fn canvas_text_is_stroked_with_a_line_of_any_width() {
     assert_eq!(out, ["true", "true", "true", "true"]);
 }
 
+/// The radii of a rounded rectangle are converted before the state is read.
+#[test]
+fn canvas_round_rect_converts_its_radii_first() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=40 height=20></canvas></body></html>",
+        r#"
+        const c = document.getElementById('c'), ctx = c.getContext('2d');
+        const px = (x, y) => ctx.getImageData(x, y, 1, 1).data[3];
+        ctx.beginPath(); ctx.roundRect(0, 0, 10, 10, { get x() { ctx.translate(20, 0); return 1; }, y: 1 }); ctx.fill();
+        console.log(px(5, 5), px(25, 5));
+        ctx.beginPath(); ctx.roundRect(0, 0, 10, 10, [{ get y() { c.width = 40; return 1; } }]); ctx.fill();
+        console.log(px(5, 5), px(25, 5));
+        const log = [];
+        ctx.roundRect({ valueOf() { log.push('x'); return NaN; } }, 0, 1, 1, [{ get x() { log.push('rx'); return -1; }, get y() { log.push('ry'); return 1; } }, 1, 1, 1, 1]);
+        console.log(log.join());
+        for (const radii of [[], [1, 1, 1, 1, 1], [-1, NaN], [{ x: -1 }], [1, NaN, -1]]) {
+            try { ctx.roundRect(0, 0, 1, 1, radii); console.log('drawn'); } catch (e) { console.log(e.name); }
+        }
+        "#,
+    );
+    assert_eq!(out, ["0 255", "255 0", "x,rx,ry", "RangeError", "RangeError", "RangeError", "RangeError", "drawn"]);
+}
+
 /// Every part of the state comes back as it was saved, whatever changed since,
 /// through any number of saves.
 #[test]
