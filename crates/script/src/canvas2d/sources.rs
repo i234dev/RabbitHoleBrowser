@@ -9,7 +9,7 @@
 //! conversion of its arguments, so no page code runs in between. Pixels
 //! that are not origin-clean never become script values.
 
-use super::{arg_str, copied, materialize, pixel_bytes, dict_value, floats, num, read_matrix, read_params, store, store_unsynced, with_surface, Charge, Op, Releases, Surface};
+use super::{arg_str, copied, materialize, pixel_bytes, dict_value, floats, num, matrix, read_params, store, store_unsynced, with_surface, Charge, Op, Releases, Surface};
 use crate::env::with_env;
 use crate::host::*;
 use rabbithole_dom::{Namespace, NodeId};
@@ -659,13 +659,13 @@ fn source_read(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 /// `canvasDrawImage(canvas, source, [sx, sy, sw, sh], [dx, dy, dw, dh],
-/// matrix, params, smoothing)`; the source rectangle is in raster pixels.
+/// matrix, smoothing, ...params)`; the source rectangle is in raster pixels.
 fn draw_image(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let sr = floats(realm, &arg(args, 2))?;
     let dr = floats(realm, &arg(args, 3))?;
-    let m = read_matrix(realm, &arg(args, 4))?;
-    let smooth = realm.to_boolean(&arg(args, 6));
-    let p = read_params(realm, &arg(args, 5))?;
+    let m = matrix(realm, &arg(args, 4));
+    let smooth = realm.to_boolean(&arg(args, 5));
+    let p = read_params(realm, args, 6)?;
     let id = surface_id(realm, &arg(args, 0))?;
     let Source::Pixels(source, _) = resolve(realm, &arg(args, 1), true, true)? else { return Ok(Value::Undefined) };
     if sr.len() < 4 || dr.len() < 4 {
