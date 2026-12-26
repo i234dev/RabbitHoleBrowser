@@ -767,7 +767,7 @@ impl Collector {
                 });
                 idx += 1;
             } else {
-                self.float(&b.children[i]);
+                self.float(&b.children[i], NONE);
             }
         }
     }
@@ -854,12 +854,12 @@ impl Collector {
     }
 
     /// A float: fragmented like a block when it is a block container.
-    fn float(&mut self, c: &LayoutBox) {
+    fn float(&mut self, c: &LayoutBox, prev: u32) {
         if fragmentable_box(c) {
-            self.container(c, false, false, NONE, false);
+            self.container(c, false, false, prev, false);
         } else {
             let r = c.margin_rect();
-            self.push(Ev::Leaf { top: r.y, bottom: r.bottom(), forced: false, avoid_before: false, prev: NONE, mt: 0.0, line: None });
+            self.push(Ev::Leaf { top: r.y, bottom: r.bottom(), forced: false, avoid_before: false, prev, mt: 0.0, line: None });
         }
     }
 
@@ -934,7 +934,16 @@ impl Collector {
             }
             match c.flow {
                 Flow::Absolute => {}
-                Flow::FloatLeft | Flow::FloatRight => self.float(c),
+                Flow::FloatLeft | Flow::FloatRight => {
+                    // A float a margin parts from the box above: that
+                    // margin goes when a column ends in it, too.
+                    let after_margin = b.formatting == Formatting::Block && c.margin.top <= EPS
+                        && above.is_some_and(|(bottom, margin)| c.rect.y - bottom > EPS && c.rect.y - bottom <= margin + EPS);
+                    if after_margin {
+                        self.margins.push(self.evs.len());
+                    }
+                    self.float(c, if after_margin { prev } else { NONE });
+                }
                 Flow::InFlow if is_spanner(c) && self.nested == 0 => {
                     let delta = self.deltas.pop_front().unwrap_or(0.0);
                     self.push(Ev::Span { top: c.rect.y, h: c.rect.h, mt: c.margin.top, mb: c.margin.bottom, delta });

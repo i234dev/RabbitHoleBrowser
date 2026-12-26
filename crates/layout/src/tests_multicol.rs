@@ -1650,3 +1650,12 @@ fn the_margin_before_a_spanner_stays_in_the_columns_above_it() {
     // Columns of 45px (90px balanced), then the spanner's own margin.
     assert!(close(s.y, 57.0), "{s:?}\n{}", tree.dump());
 }
+
+#[test]
+fn a_float_after_a_truncated_margin_starts_the_column() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
+        <div style="height:100px; margin-bottom:10px"></div><div id=f style="float:left; width:20px; height:20px"></div></div>"#);
+    let tree = fx.layout();
+    let f = fx.rect(&tree, "f");
+    assert!(close(f.x, 100.0) && close(f.y, 0.0), "{f:?}\n{}", tree.dump());
+}
