@@ -4125,6 +4125,31 @@ fn same_document_traversal_restores_the_saved_scroll_position() {
 }
 
 #[test]
+fn lazy_web_animations_wait_for_the_api_even_on_a_frame() {
+    let (mut env, mut host) = setup("<body><div></div></body>");
+    let out = run(&mut env, &mut host, r#"
+        const animate = Element.prototype.animate;
+        const get = Document.prototype.getAnimations;
+        requestAnimationFrame(() => { window.frameSeen = true; });
+        console.log(typeof animate, typeof get, typeof Object.getOwnPropertyDescriptor(window, 'Animation').get);
+    "#);
+    assert_eq!(out, ["function function function"]);
+    host.run_timers(&mut env, 1100.0);
+    assert!(host.state.borrow().webanim.hook.is_none());
+    let out = run(&mut env, &mut host, r#"
+        delete window.ScrollTimeline;
+        const timeline = document.timeline;
+        console.log(frameSeen, timeline instanceof DocumentTimeline, timeline === document.timeline,
+                    typeof timeline.currentTime, 'ScrollTimeline' in window);
+        console.log(get === document.getAnimations, animate === Element.prototype.animate, document.getAnimations().length);
+        const root = document.querySelector('div').attachShadow({mode:'open'});
+        console.log(root.getAnimations().length);
+    "#);
+    assert!(host.state.borrow().webanim.hook.is_some());
+    assert_eq!(out, ["true true true number false", "true true 0", "0"]);
+}
+
+#[test]
 fn web_animations_and_font_loading() {
     let out = logs_of(
         "<html><body><div id=d></div></body></html>",

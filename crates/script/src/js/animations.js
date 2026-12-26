@@ -12,20 +12,17 @@
 // document timeline advances at animation frames, where the host calls
 // the hook below to update animations (phase 0) and send their events
 // (phase 1).
-(function () {
+(function (bindings, exports) {
   'use strict';
-  // The engine's own timers, bound now: internal tasks (port messages,
-  // idle callbacks, observer deliveries, ...) must not go through a page's
-  // replacement of these globals, which may wrap, delay or drop them.
-  const { setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame, queueMicrotask } = globalThis;
-  const g = globalThis;
-  const N = g.__rhNative;
-  const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
-  const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
-  const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  const { g, N, Event, EventTarget, Symbol, Map, Set, Promise, DOMException, queueMicrotask,
+    Element, Document, ShadowRoot, getComputedStyle, defineProperty, getOwnPropertyDescriptor,
+    keys, assign, create, construct, split, arrayMap, concat } = bindings;
+  const hidden = (o, k, v) => defineProperty(o, k, { __proto__: null, value: v, writable: true, configurable: true });
+  const define = (name, value) => hidden(exports, name, value);
+  const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { __proto__: null, value: name, configurable: true });
   const S = Symbol('anim');
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
-  const domError = (msg, name) => new g.DOMException(msg, name);
+  const domError = (msg, name) => new DOMException(msg, name);
   const abortError = () => domError('The user aborted a request.', 'AbortError');
   const handled = (p) => { p.catch(() => {}); return p; };
 
@@ -167,7 +164,7 @@
 
   // ------------------------------------------------------- properties
   // Animatable CSS properties (CSS names).
-  const ANIMATABLE = new Set((
+  const ANIMATABLE = new Set(split(
     'accent-color align-content align-items align-self all aspect-ratio backdrop-filter background background-attachment background-blend-mode ' +
     'background-clip background-color background-image background-origin background-position background-position-x background-position-y ' +
     'background-repeat background-size block-size border border-block border-block-color border-block-end border-block-end-color ' +
@@ -224,8 +221,8 @@
     'white-space-collapse position-area position-try inset-area overlay content-visibility contain-intrinsic-size contain-intrinsic-width contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-block-size scroll-timeline view-timeline timeline-scope ' +
     'fit-tolerance flow-tolerance grid-lanes grid-lanes-direction grid-lanes-pack hyphenate-character text-wrap-style ' +
     'font-synthesis-weight font-synthesis-style font-synthesis-small-caps font-synthesis-position ' +
-    'border-shape dynamic-range-limit interactivity print-color-adjust scroll-axis-lock scroll-marker-group scroll-target-group forced-color-adjust text-size-adjust'
-  ).split(' '));
+    'border-shape dynamic-range-limit interactivity print-color-adjust scroll-axis-lock scroll-marker-group scroll-target-group forced-color-adjust text-size-adjust',
+    ' '));
   // IDL attribute name -> CSS property name, or null when not animatable.
   function cssName(idl) {
     if (typeof idl !== 'string') return null;
@@ -255,7 +252,7 @@
   };
   // Validate and apply the members of an (Optional)EffectTiming dictionary.
   function applyTiming(t, input) {
-    const out = Object.assign({}, t);
+    const out = assign({}, t);
     if (input === undefined || input === null) return out;
     if (typeof input !== 'object' && typeof input !== 'function') throw new TypeError('EffectTiming must be an object');
     // Dictionary members in lexicographic order.
@@ -288,11 +285,11 @@
     return out;
   }
   function timingFromOptions(options) {
-    if (options === undefined || options === null) return Object.assign({}, TIMING_DEFAULTS);
+    if (options === undefined || options === null) return assign({}, TIMING_DEFAULTS);
     if (typeof options !== 'object' && typeof options !== 'function') {
       const d = Number(options);
       if (Number.isNaN(d) || d < 0) throw new TypeError("Failed to read the 'duration' property: duration must be non-negative or auto.");
-      return Object.assign({}, TIMING_DEFAULTS, { duration: d });
+      return assign({}, TIMING_DEFAULTS, { duration: d });
     }
     return applyTiming(TIMING_DEFAULTS, options);
   }
@@ -385,7 +382,7 @@
   // Properties of a keyframe-like object (sorted by IDL name), read once.
   function readProps(obj, allowLists) {
     const names = [];
-    for (const k of Object.keys(obj)) { const css = cssName(k); if (css) names.push([k, css]); }
+    for (const k of keys(obj)) { const css = cssName(k); if (css) names.push([k, css]); }
     names.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
     const out = [];
     for (const [k, css] of names) {
@@ -545,7 +542,7 @@
   tag(AnimationTimeline, 'AnimationTimeline');
   class DocumentTimeline extends AnimationTimeline {
     constructor(options = undefined) {
-      const t = Object.create(new.target ? new.target.prototype : DocumentTimeline.prototype);
+      const t = create(new.target ? new.target.prototype : DocumentTimeline.prototype);
       let origin = 0;
       if (options !== undefined && options !== null) origin = finiteDouble(options.originTime === undefined ? 0 : options.originTime, 'originTime');
       hidden(t, S, { origin });
@@ -553,7 +550,7 @@
     }
   }
   tag(DocumentTimeline, 'DocumentTimeline');
-  const docTimeline = Object.create(DocumentTimeline.prototype);
+  const docTimeline = create(DocumentTimeline.prototype);
   hidden(docTimeline, S, { origin: 0 });
   const isProgress = (tl) => !!tl && !!tl[S] && tl[S].progress === true;
   // The timeline's time as the timing model sees it: ms for a document
@@ -571,7 +568,7 @@
   const ABS_UNITS = { px: 1, cm: 96 / 2.54, mm: 96 / 25.4, Q: 96 / 101.6, q: 96 / 101.6, in: 96, pt: 4 / 3, pc: 16 };
   const AXES = ['block', 'inline', 'x', 'y'];
   const VIEW_RANGES = ['cover', 'contain', 'entry', 'exit', 'entry-crossing', 'exit-crossing'];
-  const RANGE_NAMES = ['normal', 'scroll'].concat(VIEW_RANGES);
+  const RANGE_NAMES = concat(['normal', 'scroll'], VIEW_RANGES);
   const typeErr = (m) => new TypeError(m);
   // CSSNumericValue (or its text) -> { pct, px, scalar } (a <length-percentage>
   // without relative units, or a plain number as scalar).
@@ -685,7 +682,7 @@
     const root = isRootEl(el);
     const scroller = root ? doc.scrollingElement : el;
     if (!scroller) return null;
-    const cs = g.getComputedStyle(root ? doc.documentElement : el);
+    const cs = getComputedStyle(root ? doc.documentElement : el);
     let display;
     if (!root) {
       if (!rendered(el)) return null;
@@ -717,7 +714,7 @@
     if (!subject || !subject.isConnected || !rendered(subject)) return null;
     for (let n = subject.parentElement || (subject.parentNode && subject.parentNode.host) || null; n; n = n.parentElement || (n.parentNode && n.parentNode.host) || null) {
       if (isRootEl(n)) break;
-      const cs = g.getComputedStyle(n);
+      const cs = getComputedStyle(n);
       const d = cs.display;
       if (d === 'inline' || d === 'contents' || d === 'none') continue;
       if (axis === undefined) { if (scrollish(cs.overflowX) || scrollish(cs.overflowY)) return n; continue; }
@@ -815,12 +812,12 @@
   };
   class ScrollTimeline extends AnimationTimeline {
     constructor(options = undefined) {
-      const t = Object.create(new.target ? new.target.prototype : ScrollTimeline.prototype);
+      const t = create(new.target ? new.target.prototype : ScrollTimeline.prototype);
       if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw typeErr("Failed to construct 'ScrollTimeline': The provided value is not of type 'ScrollTimelineOptions'.");
       const o = options || {};
       let source = o.source;
       if (source === undefined) source = g.document.scrollingElement;
-      else if (source !== null && !(source instanceof g.Element)) throw typeErr("Failed to construct 'ScrollTimeline': Failed to read the 'source' property: The provided value is not of type 'Element'.");
+      else if (source !== null && !(source instanceof Element)) throw typeErr("Failed to construct 'ScrollTimeline': Failed to read the 'source' property: The provided value is not of type 'Element'.");
       const axis = checkAxis(o.axis);
       hidden(t, S, { progress: true, kind: 'scroll', source, subject: null, axis, inset: null, snap: undefined, snapTimer: false });
       return t;
@@ -855,11 +852,11 @@
   }
   class ViewTimeline extends ScrollTimeline {
     constructor(options) {
-      const t = Object.create(new.target ? new.target.prototype : ViewTimeline.prototype);
+      const t = create(new.target ? new.target.prototype : ViewTimeline.prototype);
       if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw typeErr("Failed to construct 'ViewTimeline': The provided value is not of type 'ViewTimelineOptions'.");
       const o = options || {};
       let subject = o.subject === undefined ? null : o.subject;
-      if (subject !== null && !(subject instanceof g.Element)) throw typeErr("Failed to construct 'ViewTimeline': Failed to read the 'subject' property: The provided value is not of type 'Element'.");
+      if (subject !== null && !(subject instanceof Element)) throw typeErr("Failed to construct 'ViewTimeline': Failed to read the 'subject' property: The provided value is not of type 'Element'.");
       const axis = checkAxis(o.axis);
       const inset = readInset(o.inset);
       hidden(t, S, { progress: true, kind: 'view', source: null, subject, axis, inset, snap: undefined, snapTimer: false });
@@ -888,7 +885,7 @@
     o.source = source === undefined ? null : source;
     return new ScrollTimeline(o);
   }
-  N.makeAnimationTimeline = makeTimeline;
+  hidden(exports, 'makeAnimationTimeline', makeTimeline);
   void timelineCache;
 
   // Animation range of `a` in timeline percent: [start, end] (0..100 while
@@ -914,7 +911,7 @@
     return isProgress(a[S].timeline) ? progressTiming(t, rangeSpan(a)) : t;
   }
   function progressTiming(t, span) {
-    const n = Object.assign({}, t);
+    const n = assign({}, t);
     const dur = t.duration;
     if (dur === 'auto' || dur === Infinity) {
       n.duration = t.iterations === Infinity || t.iterations === 0 ? 0 : Math.max(0, span - t.delay - t.endDelay) / t.iterations;
@@ -981,8 +978,8 @@
       const out = this.getTiming();
       out.duration = r.dur;
       out.fill = t.fill === 'auto' ? 'none' : t.fill;
-      if (prog) return Object.assign(out, { duration: pctValue(r.dur), activeDuration: pctValue(r.active), currentIteration: r.iteration, endTime: pctValue(r.end), localTime: pubTime(a, local), progress: r.progress, startTime: pctValue(0) });
-      return Object.assign(out, { activeDuration: r.active, currentIteration: r.iteration, endTime: r.end, localTime: local, progress: r.progress, startTime: 0 });
+      if (prog) return assign(out, { duration: pctValue(r.dur), activeDuration: pctValue(r.active), currentIteration: r.iteration, endTime: pctValue(r.end), localTime: pubTime(a, local), progress: r.progress, startTime: pctValue(0) });
+      return assign(out, { activeDuration: r.active, currentIteration: r.iteration, endTime: r.end, localTime: local, progress: r.progress, startTime: 0 });
     }
     updateTiming(timing = undefined) {
       const st = this[S];
@@ -1008,7 +1005,7 @@
   }
   function checkTarget(t) {
     if (t === undefined || t === null) return null;
-    if (N.nodeKind(t) !== 1 && !(t instanceof g.Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
+    if (N.nodeKind(t) !== 1 && !(t instanceof Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
     return t;
   }
   function checkComposite(v, type) {
@@ -1018,10 +1015,10 @@
   }
   class KeyframeEffect extends AnimationEffect {
     constructor(target, keyframes = undefined, options = undefined) {
-      const e = Object.create(new.target ? new.target.prototype : KeyframeEffect.prototype);
+      const e = create(new.target ? new.target.prototype : KeyframeEffect.prototype);
       if (arguments.length === 1 && target instanceof KeyframeEffect) {
         const s = target[S];
-        hidden(e, S, { id: ++effectSeq, target: s.target, pseudo: s.pseudo, frames: s.frames.slice(), timing: Object.assign({}, s.timing), composite: s.composite, iterationComposite: s.iterationComposite, animation: null, version: 1, pushed: false });
+        hidden(e, S, { id: ++effectSeq, target: s.target, pseudo: s.pseudo, frames: s.frames.slice(), timing: assign({}, s.timing), composite: s.composite, iterationComposite: s.iterationComposite, animation: null, version: 1, pushed: false });
         return e;
       }
       const tgt = checkTarget(target);
@@ -1091,16 +1088,16 @@
   // target's writing mode.
   const SIDES = ['top', 'right', 'bottom', 'left'];
   const SHORT = {
-    margin: SIDES.map((s) => 'margin-' + s), padding: SIDES.map((s) => 'padding-' + s), inset: SIDES,
-    'border-width': SIDES.map((s) => `border-${s}-width`), 'border-style': SIDES.map((s) => `border-${s}-style`), 'border-color': SIDES.map((s) => `border-${s}-color`),
-    'border-radius': ['top-left', 'top-right', 'bottom-right', 'bottom-left'].map((c) => `border-${c}-radius`),
+    margin: arrayMap(SIDES, (s) => 'margin-' + s), padding: arrayMap(SIDES, (s) => 'padding-' + s), inset: SIDES,
+    'border-width': arrayMap(SIDES, (s) => `border-${s}-width`), 'border-style': arrayMap(SIDES, (s) => `border-${s}-style`), 'border-color': arrayMap(SIDES, (s) => `border-${s}-color`),
+    'border-radius': arrayMap(['top-left', 'top-right', 'bottom-right', 'bottom-left'], (c) => `border-${c}-radius`),
     'margin-block': ['margin-block-start', 'margin-block-end'], 'margin-inline': ['margin-inline-start', 'margin-inline-end'],
     'padding-block': ['padding-block-start', 'padding-block-end'], 'padding-inline': ['padding-inline-start', 'padding-inline-end'],
     'inset-block': ['inset-block-start', 'inset-block-end'], 'inset-inline': ['inset-inline-start', 'inset-inline-end'],
     gap: ['row-gap', 'column-gap'], overflow: ['overflow-x', 'overflow-y'], 'border-spacing': ['border-spacing'],
   };
   for (const s of SIDES) SHORT['border-' + s] = [`border-${s}-width`, `border-${s}-style`, `border-${s}-color`];
-  SHORT.border = [].concat(SHORT['border-width'], SHORT['border-style'], SHORT['border-color']);
+  SHORT.border = concat([], SHORT['border-width'], SHORT['border-style'], SHORT['border-color']);
   function physicalSide(axis, edge, cs) {
     const vertical = /^(vertical|sideways)/.test(cs.writingMode || '');
     const rtl = cs.direction === 'rtl';
@@ -1115,7 +1112,7 @@
   function physicalProp(css, target) {
     let m = /^(margin|padding)-(block|inline)-(start|end)$/.exec(css);
     let cs = null;
-    const style = () => cs || (cs = g.getComputedStyle(target));
+    const style = () => cs || (cs = getComputedStyle(target));
     if (m) return `${m[1]}-${physicalSide(m[2], m[3], style())}`;
     m = /^border-(block|inline)-(start|end)(-(?:width|style|color))?$/.exec(css);
     if (m) return `border-${physicalSide(m[1], m[2], style())}${m[3] || ''}`;
@@ -1409,7 +1406,7 @@
     const e = a[S].effect;
     if (!e) return null;
     const base = timingOf(a);
-    const t = fillBoth ? Object.assign({}, base, { fill: 'both' }) : base;
+    const t = fillBoth ? assign({}, base, { fill: 'both' }) : base;
     return computeTiming(t, currentTimeOf(a), a[S].rate < 0, endInclusive(a, t));
   }
   // [rows, signature of the resolved timeline offsets]
@@ -1504,11 +1501,11 @@
   }
 
   // The frame hook.
-  N.animSetHook(function update(phase) {
+  function update(phase) {
     tlCache = null;
     inHook = true;
     try { updateFrame(phase); } finally { inHook = false; }
-  });
+  }
   function updateFrame(phase) {
     if (phase === 0) {
       for (const a of Array.from(pendingSet)) runPendingTask(a);
@@ -1544,7 +1541,7 @@
     refreshActive();
   }
 
-  class Animation extends g.EventTarget {
+  class Animation extends EventTarget {
     constructor(effect = null, timeline) {
       super();
       if (effect !== null && !(effect instanceof AnimationEffect)) throw new TypeError("Failed to construct 'Animation': parameter 1 is not of type 'AnimationEffect'.");
@@ -1713,7 +1710,7 @@
       if (!target.style) throw domError("Failed to execute 'commitStyles' on 'Animation': Target element does not have a style attribute.", 'NoModificationAllowedError');
       let rendered = target.isConnected;
       for (let n = target; rendered && n && n.nodeType === 1; n = n.parentElement || (n.parentNode && n.parentNode.host) || null) {
-        if (g.getComputedStyle(n).display === 'none') rendered = false;
+        if (getComputedStyle(n).display === 'none') rendered = false;
       }
       if (!rendered) throw domError("Failed to execute 'commitStyles' on 'Animation': Target element is not rendered.", 'InvalidStateError');
       // Logical properties commit as their physical counterparts; a
@@ -1759,7 +1756,7 @@
     a[S].effect = e;
   }
 
-  class AnimationPlaybackEvent extends g.Event {
+  class AnimationPlaybackEvent extends Event {
     constructor(type, init = undefined) {
       if (arguments.length < 1) throw new TypeError("Failed to construct 'AnimationPlaybackEvent': 1 argument required, but only 0 present.");
       init = init || {};
@@ -1788,11 +1785,11 @@
   function cssObject(info) {
     let a = cssAnims.get(info.id);
     if (!a) {
-      a = Reflect.construct(g.EventTarget, [], info.transition ? CSSTransition : CSSAnimation);
+      a = construct(EventTarget, [], info.transition ? CSSTransition : CSSAnimation);
       initState(a, docTimeline, true);
       a[S].cssId = info.id;
-      const effect = Object.create(KeyframeEffect.prototype);
-      hidden(effect, S, { id: 0, target: info.target, pseudo: info.pseudo, frames: [], timing: Object.assign({}, TIMING_DEFAULTS), composite: 'replace', iterationComposite: 'replace', animation: a, version: 1, pushed: false });
+      const effect = create(KeyframeEffect.prototype);
+      hidden(effect, S, { id: 0, target: info.target, pseudo: info.pseudo, frames: [], timing: assign({}, TIMING_DEFAULTS), composite: 'replace', iterationComposite: 'replace', animation: a, version: 1, pushed: false });
       a[S].effect = effect;
       cssAnims.set(info.id, a);
     }
@@ -1943,15 +1940,15 @@
   for (const C of [CSSAnimation, CSSTransition]) {
     const P = C.prototype;
     for (const k of ['currentTime', 'startTime', 'playbackRate', 'playState', 'pending', 'replaceState', 'ready', 'finished', 'overallProgress']) {
-      const d = Object.getOwnPropertyDescriptor(Animation.prototype, k);
-      const desc = { configurable: true, enumerable: true, get() { cssRefresh(this); return d.get.call(this); } };
+      const d = getOwnPropertyDescriptor(Animation.prototype, k);
+      const desc = { __proto__: null, configurable: true, enumerable: true, get() { cssRefresh(this); return d.get.call(this); } };
       if (d.set) desc.set = function (v) { cssRefresh(this); cssAdopt(this); d.set.call(this, v); };
-      Object.defineProperty(P, k, desc);
+      defineProperty(P, k, desc);
     }
     // Detaching the timeline makes the engine's animation idle.
-    const td = Object.getOwnPropertyDescriptor(Animation.prototype, 'timeline');
-    Object.defineProperty(P, 'timeline', {
-      configurable: true, enumerable: true,
+    const td = getOwnPropertyDescriptor(Animation.prototype, 'timeline');
+    defineProperty(P, 'timeline', {
+      __proto__: null, configurable: true, enumerable: true,
       get() { return td.get.call(this); },
       set(v) {
         cssRefresh(this); cssAdopt(this);
@@ -1974,9 +1971,8 @@
   }
 
   // ------------------------------------------------------ Element.animate
-  const E = g.Element;
-  hidden(E.prototype, 'animate', function animate(keyframes, options = undefined) {
-    if (!(this instanceof E)) throw new TypeError('Illegal invocation');
+  hidden(exports, '__animate', function animate(keyframes, options = undefined) {
+    if (!(this instanceof Element)) throw new TypeError('Illegal invocation');
     const effect = new KeyframeEffect(this, keyframes, options);
     let timeline = docTimeline;
     if (options !== null && typeof options === 'object' && options.timeline !== undefined) timeline = options.timeline;
@@ -2020,8 +2016,8 @@
     }).sort((x, y) => x[S].seq - y[S].seq);
     return css.concat(script);
   }
-  hidden(E.prototype, 'getAnimations', function getAnimations(options = undefined) {
-    if (!(this instanceof E)) throw new TypeError('Illegal invocation');
+  hidden(exports, '__elementAnimations', function getAnimations(options = undefined) {
+    if (!(this instanceof Element)) throw new TypeError('Illegal invocation');
     const subtree = !!(options && options.subtree);
     let pseudo = null;
     if (options && options.pseudoElement !== undefined && options.pseudoElement !== null) {
@@ -2034,12 +2030,15 @@
     if (pseudo !== null) return collect((t, p) => p === pseudo && t === this);
     return collect((t, p) => (t === this && p === null) || (subtree && (t === this || this.contains(t))));
   });
-  hidden(g.Document.prototype, 'getAnimations', function getAnimations() {
-    if (!(this instanceof g.Document)) throw new TypeError('Illegal invocation');
+  hidden(exports, '__documentAnimations', function getAnimations() {
+    if (!(this instanceof Document)) throw new TypeError('Illegal invocation');
     return collect((t) => t.isConnected && t.ownerDocument === this && t.getRootNode() === this);
   });
-  if (g.ShadowRoot) hidden(g.ShadowRoot.prototype, 'getAnimations', function getAnimations() { if (!(this instanceof g.ShadowRoot)) throw new TypeError('Illegal invocation'); return collect((t) => t.getRootNode() === this); });
-  Object.defineProperty(g.Document.prototype, 'timeline', Object.assign(Object.getOwnPropertyDescriptor({ get timeline() { if (!(this instanceof g.Document)) throw new TypeError('Illegal invocation'); return docTimeline; } }, 'timeline'), { configurable: true, enumerable: true }));
+  hidden(exports, '__shadowAnimations', function getAnimations() {
+    if (!(this instanceof ShadowRoot)) throw new TypeError('Illegal invocation');
+    return collect((t) => t.getRootNode() === this);
+  });
+  exports.__timeline = docTimeline;
 
   define('AnimationTimeline', AnimationTimeline);
   define('ScrollTimeline', ScrollTimeline);
@@ -2057,11 +2056,12 @@
     constructor(source, newTarget) {
       if (!(source instanceof Animation)) throw new TypeError("Failed to construct 'ShadowAnimation': parameter 1 is not of type 'Animation'.");
       super(null, source.timeline);
-      Object.defineProperty(this, SHADOW_SRC, { value: { source, target: newTarget } });
+      defineProperty(this, SHADOW_SRC, { __proto__: null, value: { source, target: newTarget } });
     }
     get sourceAnimation() { return this[SHADOW_SRC].source; }
   }
-  Object.defineProperty(ShadowAnimation.prototype, Symbol.toStringTag, { value: 'ShadowAnimation', configurable: true });
+  defineProperty(ShadowAnimation.prototype, Symbol.toStringTag, { __proto__: null, value: 'ShadowAnimation', configurable: true });
   define('ShadowAnimation', ShadowAnimation);
   define('AnimationPlaybackEvent', AnimationPlaybackEvent);
-})();
+  N.animSetHook(update);
+})

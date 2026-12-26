@@ -16,6 +16,8 @@
     g, N, Event, EventTarget, DOMException, Symbol, WeakMap, Map, Set, Promise,
     AbortController, AbortSignal, assign: Object.assign, keys: Object.keys, hasOwn,
     getComputedStyle: g.getComputedStyle, checkVisibility: g.Element.prototype.checkVisibility,
+    Element: g.Element, Document: g.Document, ShadowRoot: g.ShadowRoot, construct: Reflect.construct,
+    split: uncurry(String.prototype.split), arrayMap: uncurry(Array.prototype.map), concat: uncurry(Array.prototype.concat),
     defineProperty, getOwnPropertyDescriptor, entries: Object.entries, ownKeys: Reflect.ownKeys,
     setTimeout, clearTimeout, queueMicrotask, HTMLCanvasElementC: g.HTMLCanvasElement,
     HTMLImageElementC: g.HTMLImageElement, HTMLVideoElementC: g.HTMLVideoElement,
@@ -93,6 +95,23 @@
   hidden(EventTarget.prototype, 'when', function when(type, options) {
     return observable().__when(this, type, options);
   });
+  // The host keeps the document clock even without Web Animations. The
+  // script frame hook is only needed after an animation can exist in JS.
+  const animations = register('animations', 'AnimationTimeline ScrollTimeline ViewTimeline DocumentTimeline AnimationEffect KeyframeEffect Animation CSSAnimation CSSTransition ShadowAnimation AnimationPlaybackEvent', 'makeAnimationTimeline');
+  hidden(g.Element.prototype, 'animate', function animate(keyframes, options = undefined) {
+    return bindings.invoke(animations().__animate, this, arguments);
+  });
+  for (const [C, op] of [[g.Element, '__elementAnimations'], [g.Document, '__documentAnimations'], [g.ShadowRoot, '__shadowAnimations']]) {
+    if (C) hidden(C.prototype, 'getAnimations', function getAnimations() {
+      return bindings.invoke(animations()[op], this, arguments);
+    });
+  }
+  defineProperty(g.Document.prototype, 'timeline', getOwnPropertyDescriptor({
+    get timeline() {
+      if (!(this instanceof bindings.Document)) throw new TypeError('Illegal invocation');
+      return animations().__timeline;
+    },
+  }, 'timeline'));
   const transitions = register('view_transitions', 'ViewTransition ViewTransitionTypeSet');
   for (const [C, iface] of [[g.Document, 'Document'], [g.Element, 'Element']]) {
     const members = {
