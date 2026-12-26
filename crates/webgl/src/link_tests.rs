@@ -977,6 +977,59 @@ fn program() -> Vec<Command> {
 }
 
 #[test]
+fn both_ends_refuse_the_same_translation_and_can_relink() {
+    crate::glsl::on_service_stack(|| {
+        let (send, receive) = queues();
+        let budgets = Arc::new(Budgets::default());
+        let thread = spawn(Box::new(receive), Box::new(software), budgets.clone(), Arc::new(())).unwrap();
+        let client = Client::new(Box::new(send));
+        let (mut context, line) = client.create(&attributes(4, 4, 1)).unwrap();
+        let deep = format!(
+            "precision highp float; uniform float u; void main(){{ gl_FragColor=vec4({}u{}); }}",
+            "abs(".repeat(250), ")".repeat(250)
+        );
+        for command in program() {
+            let command = match command {
+                Command::ShaderSource(1, _) => Command::ShaderSource(1,
+                    "void main(){ gl_Position=vec4(0.,0.,0.,1.); gl_PointSize=2.; }".into()),
+                Command::ShaderSource(2, _) => Command::ShaderSource(2, deep.clone()),
+                Command::UseProgram(3) => {
+                    assert_eq!(context.shader_compile_status(2), Ok(true));
+                    assert_eq!(context.program_link_status(3), Ok(false));
+                    assert!(context.program_info_log(3).unwrap().contains("deeply"));
+                    // Failed state changes are sent too. If the software
+                    // service accepted that link, the batch outcomes differ.
+                    assert_eq!(line.execute(&mut context, command).err(), Some(gl::INVALID_OPERATION));
+                    continue;
+                }
+                other => other,
+            };
+            line.execute(&mut context, command).unwrap();
+        }
+        line.present(&mut context, true).unwrap();
+        assert_eq!(line.lost(), None);
+        for command in [
+            Command::ShaderSource(2, "void main(){ gl_FragColor=vec4(1.,0.,0.,1.); }".into()),
+            Command::CompileShader(2),
+            Command::LinkProgram(3),
+            Command::UseProgram(3),
+            Command::DrawArrays(gl::POINTS, 0, 1),
+        ] {
+            line.execute(&mut context, command).unwrap();
+        }
+        assert_eq!(context.program_link_status(3), Ok(true));
+        assert_eq!(context.program_info_log(3), Ok(""));
+        let picture = line.present(&mut context, true).unwrap().unwrap();
+        assert!(picture.chunks_exact(4).any(|p| p == [255, 0, 0, 255]));
+        assert_eq!(line.lost(), None);
+        drop((context, line));
+        client.shut_down();
+        assert_eq!(thread.join().unwrap(), End::Closed);
+        assert_eq!(budgets.live(), 0);
+    });
+}
+
+#[test]
 fn a_long_queue_is_reported_while_it_runs() {
     let create = attributes(4, 4, 1);
     let mut model = create.context().unwrap();

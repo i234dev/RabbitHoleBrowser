@@ -2148,8 +2148,13 @@ impl<'a> Front<'a> {
                     }
                     let constant = args.iter().all(|a| a.constant)
                         && !matches!(b, Builtin::Texture(_) | Builtin::TextureSize | Builtin::TexelFetch | Builtin::TexelFetchOffset | Builtin::Dfdx | Builtin::Dfdy | Builtin::Fwidth | Builtin::Modf);
-                    if matches!(b, Builtin::Texture(t) if t.offset) || b == Builtin::TexelFetchOffset {
-                        let off = args.last().unwrap();
+                    let offset = match b {
+                        Builtin::Texture(t) => t.offset_argument(),
+                        Builtin::TexelFetchOffset => Some(3),
+                        _ => None,
+                    };
+                    if let Some(i) = offset {
+                        let off = &args[i];
                         if !off.constant {
                             return err(line, "texel offset must be a constant expression");
                         }

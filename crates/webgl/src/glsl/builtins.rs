@@ -28,6 +28,14 @@ pub(crate) struct Tex {
     pub offset: bool,
 }
 
+impl Tex {
+    /// An offset follows the coordinates and any explicit LOD or gradients.
+    /// An optional bias comes after the offset.
+    pub(super) fn offset_argument(self) -> Option<usize> {
+        self.offset.then_some(2 + self.lod as usize + 2 * self.grad as usize)
+    }
+}
+
 fn gen(t: &Type, s: Scalar) -> bool {
     t.scalar_kind() == Some(s) && !t.is_matrix() && t.array.is_none()
 }

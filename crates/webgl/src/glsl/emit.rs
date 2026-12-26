@@ -1210,7 +1210,7 @@ impl<'a, 'n> Stage<'a, 'n> {
     /// is opaque but its other arguments are values and evaluated once.
     fn texture(&mut self, t: Tex, args: &[Expr], out: &mut String) -> R {
         let [sampler, coord, ..] = args else { return Err("missing texture arguments".into()) };
-        let offset = t.offset.then_some(2 + t.lod as usize + 2 * t.grad as usize);
+        let offset = t.offset_argument();
         let mut literal = String::new();
         if let Some(index) = offset {
             let a = args.get(index).ok_or("missing texture offset")?;

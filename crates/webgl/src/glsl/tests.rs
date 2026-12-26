@@ -171,6 +171,19 @@ fn structures_nest_four_deep_and_no_more() {
 }
 
 #[test]
+fn a_texture_offset_must_be_constant_even_when_followed_by_bias() {
+    let shader = |offset: &str, bias: &str| es3(&format!(
+        "uniform sampler2D s; uniform ivec2 delta; uniform float b;
+         void main() {{ o = textureOffset(s, vec2(0.0), {offset}, {bias}); }}"
+    ));
+    compile(&shader("ivec2(-8, 7)", "b"), false, 300, &Limits::default()).unwrap();
+    for offset in ["delta", "ivec2(-9, 0)", "ivec2(0, 8)"] {
+        let e = compile(&shader(offset, "0.0"), false, 300, &Limits::default()).unwrap_err();
+        assert!(e.contains("texel offset"), "{e}");
+    }
+}
+
+#[test]
 fn nesting_is_limited() {
     on_service_stack(check_nesting);
 }

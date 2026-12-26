@@ -1005,14 +1005,19 @@ fn calls_that_expand_without_bound_are_refused() {
     for n in [30, 90] {
         assert!(translate(vs, &tower(n), &[], LOOP_LIMIT).unwrap_err().contains("expand"));
     }
-    let vs = "#version 300 es\nvoid main(){ gl_Position = vec4(1.0); }";
-    let global = |n| {
-        let source = tower(n);
-        let (functions, _) = source.split_once(" void main").unwrap();
-        format!("#version 300 es\n{functions} float v = f{n}(); out vec4 o; void main(){{ o = vec4(v); }}")
-    };
-    assert!(translate(vs, &global(8), &[], LOOP_LIMIT).is_ok());
-    assert!(translate(vs, &global(30), &[], LOOP_LIMIT).unwrap_err().contains("expand"));
+    // A large unreachable body costs nothing. Calling the same smaller
+    // function in two live statements charges it twice.
+    let source = tower(30);
+    let (functions, _) = source.split_once(" void main").unwrap();
+    let main = |body: &str| format!("{functions} void main(){{ {body} }}");
+    assert!(translate(vs, &main("gl_FragColor = vec4(f15());"), &[], LOOP_LIMIT).is_ok());
+    let twice = main("float a = f15(); gl_FragColor = vec4(a + f15());");
+    assert!(translate(vs, &twice, &[], LOOP_LIMIT).unwrap_err().contains("expand"));
+
+    // User calls in global initializers are refused by the front end.
+    let global = format!("#version 300 es\n{functions} float v = f30(); out vec4 o; void main(){{ o = vec4(v); }}");
+    let e = glsl::compile(&global, false, 300, &limits()).unwrap_err();
+    assert!(e.contains("function calls are not allowed in global initializers"), "{e}");
 }
 
 #[test]
