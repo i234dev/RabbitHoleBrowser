@@ -169,3 +169,68 @@ fn structures_nest_four_deep_and_no_more() {
     let one = "precision mediump float; struct A{float x;}; struct B{A a;}; struct C{B b;}; struct D{C c;}; struct E{D d;}; void main(){ gl_FragColor = vec4(1.0); }";
     fails(one, 100);
 }
+
+#[test]
+fn nesting_is_limited() {
+    on_service_stack(check_nesting);
+}
+
+fn check_nesting() {
+    let verdict = |src: String| compile(&src, false, 300, &Limits::default()).map(drop);
+    let shapes: [fn(usize) -> String; 16] = [
+        |n| format!("o = vec4({}1.0{});", "(".repeat(n), ")".repeat(n)),
+        |n| format!("float x = o.x{}; o = vec4(x);", " + o.x".repeat(n)),
+        |n| format!("float x = 1.0{}; o = vec4(x);", " * 1.0".repeat(n)),
+        |n| format!("o = vec4({}o.x);", "- ".repeat(n)),
+        |n| format!("o = vec4({}o.x{});", "abs(".repeat(n), ")".repeat(n)),
+        |n| format!("o = vec4({}o.x);", "o.x > 0.0 ? 1.0 : ".repeat(n)),
+        |n| format!("float x; {}1.0; o = vec4(x);", "x = ".repeat(n)),
+        |n| format!("o = o{};", ".xyzw".repeat(n)),
+        |n| format!("float x = (o.x{}); o = vec4(x);", ", o.x".repeat(n)),
+        |n| format!("{}o = vec4(1.0);{}", "{ ".repeat(n), " }".repeat(n)),
+        |n| format!("{}o = vec4(1.0);", "if (o.x > 0.0) ".repeat(n)),
+        |n| format!("{}o = vec4(1.0);", "if (o.x > 0.0) {} else ".repeat(n)),
+        |n| format!("{}o = vec4(1.0);{}", "while (false) { ".repeat(n), " }".repeat(n)),
+        |n| format!("{}o = vec4(1.0);{}", "switch (1) { case 1: ".repeat(n), " }".repeat(n)),
+        |n| format!("o = vec4({}1.0{});", "1.0 + (".repeat(n), ")".repeat(n)),
+        |n| format!("o = vec4({}o.x{});", "float(".repeat(n), ")".repeat(n)),
+    ];
+    for (i, shape) in shapes.iter().enumerate() {
+        let src = |n| es3(&format!("void main() {{ {} }}", shape(n)));
+        assert_eq!(verdict(src(200)), Ok(()), "shape {i}");
+        for n in [600, 6_000] {
+            let e = verdict(src(n)).unwrap_err();
+            assert!(e.contains("too deeply"), "shape {i} at {n}: {e}");
+        }
+    }
+    // A short chain after a tall operand, over and over, is tall too.
+    let mut e = String::from("o.x");
+    for _ in 0..40 {
+        e = format!("({e}){}", " + o.x".repeat(40));
+    }
+    assert!(verdict(es3(&format!("void main() {{ o = vec4({e}); }}"))).unwrap_err().contains("too deeply"));
+    // Constants are folded by walking them.
+    let e = verdict(es3(&format!("const float k = 1.0{}; void main() {{ o = vec4(k); }}", " + 1.0".repeat(20_000))));
+    assert!(e.unwrap_err().contains("too deeply"));
+}
+
+#[test]
+fn checking_calls_uses_an_explicit_stack() {
+    // Declarations in caller-first order force a single deep traversal.
+    let mut s = String::new();
+    for i in 0..3000 {
+        s.push_str(&format!("float f{i}();"));
+    }
+    for i in 0..2999 {
+        s.push_str(&format!("float f{i}() {{ return f{}(); }}", i + 1));
+    }
+    for (tail, cycle) in [("1.0", false), ("f0()", true)] {
+        let src = es3(&format!("{s} float f2999() {{ return {tail}; }} void main() {{ o = vec4(f0()); }}"));
+        let result = compile(&src, false, 300, &Limits::default()).map(drop);
+        if cycle {
+            assert!(result.unwrap_err().contains("recursive function calls"));
+        } else {
+            assert_eq!(result, Ok(()));
+        }
+    }
+}

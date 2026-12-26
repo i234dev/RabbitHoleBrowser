@@ -319,5 +319,16 @@ fn used_vars(m: &front::Module) -> Vec<bool> {
     used
 }
 
+/// The test harness itself may have a much smaller stack than a connection.
+#[cfg(test)]
+fn on_service_stack(test: fn()) {
+    std::thread::Builder::new()
+        .stack_size(crate::service::STACK_BYTES)
+        .spawn(test)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[cfg(test)]
 mod tests;

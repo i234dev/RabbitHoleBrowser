@@ -58,9 +58,21 @@ struct Front<'a> {
     calls: Vec<Vec<FnId>>,
     current_fn: Option<FnId>,
     fold: &'a dyn Fn(&[Var], &Expr) -> Option<Vec<u32>>,
+    /// How deep the parser is in statements, expressions and structures.
+    nest: u32,
+    /// The statements among them.
+    statements: u32,
+    /// Height of the tree of the expression parsed last.
+    tall: u32,
 }
 
 type R<T> = Result<T, String>;
+
+/// Statements and expressions inside one another: how deep the parser recurses,
+/// and how tall a tree it hands to everything that recurses over it (constant
+/// folding, code generation, the translator, `Drop`). A chain such as
+/// `a + b + c` is as tall as it is long.
+const MAX_NESTING: u32 = 512;
 
 /// Structures inside one another (WebGL 1.0 §6.28; ANGLE applies it to both versions).
 const MAX_STRUCT_NESTING: u32 = 4;
@@ -104,6 +116,9 @@ pub(crate) fn parse(
         calls: Vec::new(),
         current_fn: None,
         fold,
+        nest: 0,
+        statements: 0,
+        tall: 0,
     };
     f.builtins();
     f.default_precisions();
@@ -392,7 +407,38 @@ impl<'a> Front<'a> {
         Ok(None)
     }
 
+    /// One level further into the source; [`Front::leave`] undoes it. An error
+    /// ends the compile, so none is undone on the way out of one.
+    fn enter(&mut self) -> R<()> {
+        self.nest += 1;
+        if self.nest > MAX_NESTING {
+            return self.too_deep();
+        }
+        Ok(())
+    }
+    fn leave(&mut self) {
+        self.nest -= 1;
+    }
+    /// Records the height of a new node over children at most `below` tall.
+    fn grow(&mut self, below: u32) -> R<()> {
+        self.tall = below + 1;
+        if self.statements + self.tall > MAX_NESTING {
+            return self.too_deep();
+        }
+        Ok(())
+    }
+    fn too_deep<T>(&self) -> R<T> {
+        err(self.line(), "the shader nests too deeply")
+    }
+
     fn struct_specifier(&mut self) -> R<Type> {
+        self.enter()?;
+        let ty = self.struct_body()?;
+        self.leave();
+        Ok(ty)
+    }
+
+    fn struct_body(&mut self) -> R<Type> {
         let line = self.line();
         self.next(); // struct
         let name = if let Tok::Ident(_) = self.peek() { self.ident()? } else { String::new() };
@@ -1062,26 +1108,30 @@ impl<'a> Front<'a> {
     fn check_calls(&self) -> R<()> {
         // Recursion is forbidden (ESSL §6.1); detect any cycle in the call graph.
         let n = self.funcs.len();
+        // Without recursion: a chain of calls may be as long as the source.
         let mut state = vec![0u8; n];
-        fn visit(f: usize, calls: &[Vec<FnId>], state: &mut [u8]) -> bool {
-            if state[f] == 1 {
-                return true;
-            }
-            if state[f] == 2 {
-                return false;
+        let mut path: Vec<(FnId, usize)> = Vec::new();
+        for f in 0..n {
+            if state[f] != 0 {
+                continue;
             }
             state[f] = 1;
-            for &g in &calls[f] {
-                if visit(g, calls, state) {
-                    return true;
+            path.push((f, 0));
+            while let Some((g, next)) = path.last_mut() {
+                let Some(&h) = self.calls[*g].get(*next) else {
+                    state[*g] = 2;
+                    path.pop();
+                    continue;
+                };
+                *next += 1;
+                match state[h] {
+                    0 => {
+                        state[h] = 1;
+                        path.push((h, 0));
+                    }
+                    1 => return Err(format!("ERROR: 0:{}: recursive function calls are not allowed", self.funcs[f].line)),
+                    _ => {}
                 }
-            }
-            state[f] = 2;
-            false
-        }
-        for f in 0..n {
-            if visit(f, &self.calls, &mut state) {
-                return Err(format!("ERROR: 0:{}: recursive function calls are not allowed", self.funcs[f].line));
             }
         }
         for (f, called) in self.calls.iter().enumerate() {
@@ -1107,13 +1157,33 @@ impl<'a> Front<'a> {
     }
 
     fn statement(&mut self) -> R<Stmt> {
+        self.substatement(true)
+    }
+
+    // Count braced loop and conditional bodies too, even when the caller
+    // has already opened their scope.
+    fn substatement(&mut self, new_scope: bool) -> R<Stmt> {
+        self.enter()?;
+        self.statements += 1;
+        let s = if self.eat("{") {
+            if new_scope {
+                self.push_scope();
+            }
+            let body = self.block_body()?;
+            if new_scope {
+                self.pop_scope();
+            }
+            Stmt::Block(body)
+        } else {
+            self.statement_inside()?
+        };
+        self.statements -= 1;
+        self.leave();
+        Ok(s)
+    }
+
+    fn statement_inside(&mut self) -> R<Stmt> {
         let line = self.line();
-        if self.eat("{") {
-            self.push_scope();
-            let b = self.block_body();
-            self.pop_scope();
-            return Ok(Stmt::Block(b?));
-        }
         if self.eat(";") {
             return Ok(Stmt::Block(Vec::new()));
         }
@@ -1147,7 +1217,7 @@ impl<'a> Front<'a> {
                 let cond = self.condition()?;
                 self.expect(")")?;
                 self.loops += 1;
-                let body = self.statement_no_scope();
+                let body = self.substatement(false);
                 self.loops -= 1;
                 self.pop_scope();
                 Ok(Stmt::While(Box::new(cond), Box::new(body?)))
@@ -1234,15 +1304,9 @@ impl<'a> Front<'a> {
     /// Sub-statement of if/for that gets its own scope (ESSL 3.00 §6.3).
     fn scoped_statement(&mut self) -> R<Stmt> {
         self.push_scope();
-        let s = self.statement_no_scope();
+        let s = self.substatement(false);
         self.pop_scope();
         s
-    }
-    fn statement_no_scope(&mut self) -> R<Stmt> {
-        if self.eat("{") {
-            return Ok(Stmt::Block(self.block_body()?));
-        }
-        self.statement()
     }
 
     fn starts_declaration(&self) -> bool {
@@ -1323,7 +1387,7 @@ impl<'a> Front<'a> {
                 self.loop_indices.push(i);
             }
             self.loops += 1;
-            let body = self.statement_no_scope();
+            let body = self.substatement(false);
             self.loops -= 1;
             if index.is_some() {
                 self.loop_indices.pop();
@@ -1418,7 +1482,9 @@ impl<'a> Front<'a> {
         while self.is(",") {
             let line = self.line();
             self.next();
+            let left = self.tall;
             let r = self.assignment(ctx)?;
+            self.grow(left.max(self.tall))?;
             if self.version < 300 && (r.ty.is_array() || e.ty.is_array()) {
                 return err(line, "sequence operator on arrays");
             }
@@ -1429,6 +1495,13 @@ impl<'a> Front<'a> {
     }
 
     fn assignment(&mut self, ctx: ExprCtx) -> R<Expr> {
+        self.enter()?;
+        let e = self.assignment_inside(ctx)?;
+        self.leave();
+        Ok(e)
+    }
+
+    fn assignment_inside(&mut self, ctx: ExprCtx) -> R<Expr> {
         let line = self.line();
         let lhs = self.conditional(ctx)?;
         let op = match self.peek() {
@@ -1446,7 +1519,9 @@ impl<'a> Front<'a> {
             _ => return Ok(lhs),
         };
         self.next();
+        let left = self.tall;
         let rhs = self.assignment(ctx)?;
+        self.grow(left.max(self.tall))?;
         self.check_lvalue(&lhs, line)?;
         if let Some(op) = op {
             if matches!(op, BinOp::Mod | BinOp::Shl | BinOp::Shr | BinOp::And | BinOp::Or | BinOp::Xor) && self.version < 300 {
@@ -1505,9 +1580,12 @@ impl<'a> Front<'a> {
         if c.ty != Type::boolean() {
             return err(line, "ternary condition must be a scalar bool");
         }
+        let mut below = self.tall;
         let a = self.expr(ctx)?;
+        below = below.max(self.tall);
         self.expect(":")?;
         let b = self.assignment(ctx)?;
+        self.grow(below.max(self.tall))?;
         if a.ty != b.ty {
             return err(line, format!("ternary operands differ: {} and {}", a.ty, b.ty));
         }
@@ -1552,7 +1630,12 @@ impl<'a> Front<'a> {
             let line = self.line();
             let and = self.is("&&");
             self.next();
+            let left = self.tall;
+            // Parentheses can restart the precedence ladder at any level.
+            self.enter()?;
             let rhs = self.binary(prec, ctx)?;
+            self.leave();
+            self.grow(left.max(self.tall))?;
             lhs = match op {
                 None => {
                     if lhs.ty != Type::boolean() || rhs.ty != Type::boolean() {
@@ -1668,12 +1751,21 @@ impl<'a> Front<'a> {
         }
     }
 
+    /// The operand of a prefix operator.
+    fn operand(&mut self, ctx: ExprCtx) -> R<Expr> {
+        self.enter()?;
+        let e = self.unary(ctx)?;
+        self.leave();
+        self.grow(self.tall)?;
+        Ok(e)
+    }
+
     fn unary(&mut self, ctx: ExprCtx) -> R<Expr> {
         let line = self.line();
         match self.peek() {
             Tok::Punct("+") => {
                 self.next();
-                let e = self.unary(ctx)?;
+                let e = self.operand(ctx)?;
                 if !matches!(e.ty.scalar_kind(), Some(Scalar::Float | Scalar::Int | Scalar::Uint)) {
                     return err(line, "unary + requires a numeric operand");
                 }
@@ -1681,7 +1773,7 @@ impl<'a> Front<'a> {
             }
             Tok::Punct("-") => {
                 self.next();
-                let e = self.unary(ctx)?;
+                let e = self.operand(ctx)?;
                 if !matches!(e.ty.scalar_kind(), Some(Scalar::Float | Scalar::Int | Scalar::Uint)) {
                     return err(line, "unary - requires a numeric operand");
                 }
@@ -1690,7 +1782,7 @@ impl<'a> Front<'a> {
             }
             Tok::Punct("!") => {
                 self.next();
-                let e = self.unary(ctx)?;
+                let e = self.operand(ctx)?;
                 if e.ty != Type::boolean() {
                     return err(line, "! requires a scalar bool");
                 }
@@ -1699,7 +1791,7 @@ impl<'a> Front<'a> {
             }
             Tok::Punct("~") => {
                 self.next();
-                let e = self.unary(ctx)?;
+                let e = self.operand(ctx)?;
                 if self.version < 300 || !matches!(e.ty.scalar_kind(), Some(Scalar::Int | Scalar::Uint)) || e.ty.is_matrix() {
                     return err(line, "~ requires an integer operand");
                 }
@@ -1709,7 +1801,7 @@ impl<'a> Front<'a> {
             Tok::Punct("++") | Tok::Punct("--") => {
                 let inc = self.is("++");
                 self.next();
-                let e = self.unary(ctx)?;
+                let e = self.operand(ctx)?;
                 self.check_incdec(&e, line)?;
                 Ok(Expr { ty: e.ty.clone(), kind: ExprKind::IncDec(true, inc, Box::new(e)), constant: false })
             }
@@ -1729,7 +1821,9 @@ impl<'a> Front<'a> {
         loop {
             let line = self.line();
             if self.eat("[") {
+                let base = self.tall;
                 let idx = self.expr(ExprCtx::Plain)?;
+                self.grow(base.max(self.tall))?;
                 self.expect("]")?;
                 e = self.index(e, idx, line)?;
             } else if self.eat(".") {
@@ -1743,13 +1837,16 @@ impl<'a> Front<'a> {
                     self.expect(")")?;
                     let n = e.ty.array.unwrap_or(0);
                     e = Expr::int(n as i32);
+                    self.tall = 1;
                     continue;
                 }
                 e = self.field(e, &name, l)?;
+                self.grow(self.tall)?;
             } else if self.is("++") || self.is("--") {
                 let inc = self.is("++");
                 self.next();
                 self.check_incdec(&e, line)?;
+                self.grow(self.tall)?;
                 e = Expr { ty: e.ty.clone(), kind: ExprKind::IncDec(false, inc, Box::new(e)), constant: false };
             } else {
                 break;
@@ -1846,10 +1943,12 @@ impl<'a> Front<'a> {
                 if overflow || (!unsigned && self.version < 300 && value > i32::MAX as u32) {
                     return err(line, "integer literal is too large");
                 }
+                self.tall = 1;
                 return Ok(if unsigned { Expr::lit(Type::uint(), vec![value]) } else { Expr::int(value as i32) });
             }
             Tok::Float(v) => {
                 self.next();
+                self.tall = 1;
                 return Ok(Expr::float(v));
             }
             Tok::Punct("(") => {
@@ -1860,6 +1959,7 @@ impl<'a> Front<'a> {
             }
             Tok::Ident(w) if w == "true" || w == "false" => {
                 self.next();
+                self.tall = 1;
                 return Ok(Expr::lit(Type::boolean(), vec![(w == "true") as u32]));
             }
             Tok::Ident(_) => {}
@@ -1873,6 +1973,7 @@ impl<'a> Front<'a> {
         if self.is("(") {
             return self.call(&name, line);
         }
+        self.tall = 1;
         match self.lookup(&name) {
             Some(Sym::Var(id)) => {
                 let id = *id;
@@ -1886,6 +1987,7 @@ impl<'a> Front<'a> {
             }
             Some(Sym::Member(var, k)) => {
                 let (var, k) = (*var, *k);
+                self.grow(1)?;
                 let Base::Struct(sd) = &self.vars[var].ty.base else { unreachable!() };
                 let ty = sd.fields[k].1.clone();
                 let base = Expr { ty: self.vars[var].ty.clone(), kind: ExprKind::Var(var), constant: false };
@@ -1935,13 +2037,17 @@ impl<'a> Front<'a> {
         if self.is_word("void") && matches!(self.peek_at(1), Tok::Punct(")")) {
             self.next();
         }
+        let mut tallest = 0;
         while !self.is(")") {
             args.push(self.assignment(ExprCtx::Plain)?);
+            tallest = tallest.max(self.tall);
             if !self.eat(",") {
                 break;
             }
         }
         self.expect(")")?;
+        // For the constructor or call these are the arguments of.
+        self.grow(tallest)?;
         Ok(args)
     }
 
