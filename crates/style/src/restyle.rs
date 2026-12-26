@@ -3252,21 +3252,32 @@ impl StyleEngine {
         let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        let mut scratch = Vec::new();
         for (node, style) in tree.styles.iter().enumerate() {
             let Some(style) = style.as_ref().filter(|s| !s.display.is_none()) else { continue };
             if doc.element(node).is_none() || !doc.is_connected(node) {
+                continue;
+            }
+            // Most elements of a page have no such pseudo-element: only the
+            // parts some rule styles here can generate a box.
+            let styled = crate::cascade::carousel_parts(doc, node, &cx, &mut scratch);
+            let target_group = crate::props::keyword_props::declared(style, "scroll-target-group") == Some("auto");
+            let has_group = crate::props::keyword_props::declared(style, "scroll-marker-group").is_some();
+            if styled.is_empty() && !target_group && !has_group {
                 continue;
             }
             let vars = self.vars.get(node).cloned().flatten().unwrap_or_else(Vars::empty);
             let origin = Origin { doc, node, style, vars: &vars, root_font_size: tree.root_font_size };
             let states_of = |part| states.get(&(node, part)).copied().unwrap_or(0);
             let generated = |part, states| {
+                if !styled.iter().any(|&p| p == part || matches!((p, part), (CarouselPart::Button(_), CarouselPart::Button(_)))) {
+                    return None;
+                }
                 let s = carousel::pseudo_style(&origin, &cx, part, states);
                 (matches!(s.content, Content::Items(_)) && !s.display.is_none()).then(|| Rc::new(s))
             };
-            let mut found = CarouselStyles::default();
-            found.target_group = crate::props::keyword_props::declared(style, "scroll-target-group") == Some("auto");
-            if crate::props::keyword_props::declared(style, "scroll-marker-group").is_some() {
+            let mut found = CarouselStyles { target_group, ..Default::default() };
+            if has_group {
                 let s = carousel::pseudo_style(&origin, &cx, CarouselPart::Group, states_of(CarouselPart::Group));
                 found.group = (!s.display.is_none()).then(|| Rc::new(s));
             }
