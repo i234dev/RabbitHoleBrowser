@@ -25,6 +25,7 @@ struct Seen {
     captures: usize,
     /// Says it wants no upload bytes.
     no_data: bool,
+    no_float_linear: bool,
     /// `Feedback::written` as the last draw saw it.
     written_at_draw: [usize; 4],
     drawing_buffers: usize,
@@ -37,9 +38,15 @@ struct Seen {
 }
 
 #[derive(Debug, Default, Clone)]
-struct Fake(Arc<Mutex<Seen>>);
+pub(crate) struct Fake(Arc<Mutex<Seen>>);
 
 impl Fake {
+    /// A device like those of phones that cannot filter float textures.
+    pub(crate) fn without_float_linear() -> Self {
+        let fake = Self::default();
+        fake.seen().no_float_linear = true;
+        fake
+    }
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -72,6 +79,9 @@ fn check_pixels(fmt: &Format, data: &Pixels, texels: usize) {
 }
 
 impl Device for Fake {
+    fn float_linear(&self) -> bool {
+        !self.seen().no_float_linear
+    }
     fn wants_data(&self) -> bool {
         !self.seen().no_data
     }

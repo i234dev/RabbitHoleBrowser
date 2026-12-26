@@ -218,6 +218,7 @@ impl Client {
         // What we would refuse ourselves is not worth a question.
         crate::dimensions(create.width, create.height).map_err(|_| CreateError::Refused)?;
         let flag = Flag::default();
+        let float_linear;
         let id = {
             let mut c = lock(&self.connection);
             let id = c.next_id;
@@ -225,7 +226,7 @@ impl Client {
             let create = *create;
             let answered = c.ask(|seq| ToService::Create { seq, ctx: id, create }).map_err(CreateError::Lost)?;
             match ToClient::decode(&answered.bytes) {
-                Some(ToClient::Created { refusal: 0, .. }) => {}
+                Some(ToClient::Created { refusal: 0, float_linear: has, .. }) => float_linear = has,
                 Some(ToClient::Created { .. }) => return Err(CreateError::Refused),
                 _ => return Err(CreateError::Lost(c.die(Lost::Refused))),
             }
@@ -240,7 +241,7 @@ impl Client {
             blocks: Mutex::new(Default::default()),
         });
         let remote = Remote { stream: stream.clone(), alpha: create.alpha, preserve: create.preserve };
-        let mut context = Context::new_remote(create.width, create.height, create.version == 2, Box::new(Proxy { stream }))
+        let mut context = Context::new_remote(create.width, create.height, create.version == 2, Box::new(Proxy { stream, float_linear }))
             .map_err(|_| CreateError::Refused)?;
         context.set_alpha_channel(create.alpha);
         context.set_depth_channel(create.depth);
@@ -474,6 +475,7 @@ impl Drop for Remote {
 /// through [`Remote::execute`], so only questions do anything here.
 struct Proxy {
     stream: Arc<Stream>,
+    float_linear: bool,
 }
 
 impl std::fmt::Debug for Proxy {
@@ -485,6 +487,9 @@ impl std::fmt::Debug for Proxy {
 impl Device for Proxy {
     fn wants_data(&self) -> bool {
         false
+    }
+    fn float_linear(&self) -> bool {
+        self.float_linear
     }
     fn drawing_buffer(&mut self, _: &Context) -> DeviceResult {
         self.stream.alive()

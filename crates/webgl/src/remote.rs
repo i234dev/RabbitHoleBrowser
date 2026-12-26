@@ -164,6 +164,11 @@ impl Context {
     pub(super) fn wants_data(&self) -> bool {
         self.device.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_none_or(|d| d.wants_data())
     }
+    /// Whether the page may be offered `OES_texture_float_linear`: not every
+    /// GPU of a phone filters 32-bit float textures.
+    pub fn float_linear(&self) -> bool {
+        self.device.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_none_or(|d| d.float_linear())
+    }
     /// An upload without bytes, for a device that wants none.
     fn no_data(fmt: &Format) -> Pixels {
         let (_, format, ty) = device::storage(fmt);

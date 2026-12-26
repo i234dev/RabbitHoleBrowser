@@ -194,6 +194,11 @@ pub(crate) trait Device: std::fmt::Debug + Send + Sync {
     fn wants_data(&self) -> bool {
         true
     }
+    /// Whether 32-bit float textures can be filtered: what lacks it must not
+    /// be offered `OES_texture_float_linear`.
+    fn float_linear(&self) -> bool {
+        true
+    }
     /// Starts reading the picture without waiting; false when not supported.
     fn picture_begin(&mut self) -> DeviceResult<bool> {
         Ok(false)

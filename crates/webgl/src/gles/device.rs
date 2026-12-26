@@ -926,6 +926,9 @@ unsafe fn upload(g: &glow::Context, location: &glow::UniformLocation, base: &Bas
 // SAFETY of the unsafe blocks below: `run` has checked the thread and made the
 // context current, and every size handed to GL was checked on the way.
 impl Device for GlesDevice {
+    fn float_linear(&self) -> bool {
+        self.probe.has_extension("GL_OES_texture_float_linear")
+    }
     fn drawing_buffer(&mut self, cx: &Context) -> DeviceResult {
         self.run(|d| unsafe {
             d.drawing(cx)?;

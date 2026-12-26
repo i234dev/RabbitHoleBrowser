@@ -27,9 +27,10 @@ const NEEDED: [(&str, u32, i32); 18] = [
 ];
 const UNIFORM_BUFFER_OFFSET_ALIGNMENT: u32 = 0x8A34;
 
-/// Extensions whose lack rules the device out: the pages are offered linear
-/// filtering of float textures and float render targets.
-const NEEDED_EXTENSIONS: [&str; 2] = ["GL_OES_texture_float_linear", "GL_EXT_color_buffer_float"];
+/// Extensions whose lack rules the device out: every page is offered float
+/// render targets. Without `GL_OES_texture_float_linear` the page is not
+/// offered that extension (`Context::float_linear`).
+const NEEDED_EXTENSIONS: [&str; 1] = ["GL_EXT_color_buffer_float"];
 
 #[derive(Clone, Debug, Default)]
 pub struct Probe {
