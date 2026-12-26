@@ -148,7 +148,7 @@ fn stmt(r: &mut Rng, vars: &[&str], depth: u32, out: &mut String, ind: usize) {
 }
 
 const TYPED: &[&str] = &["i8", "u8", "uc", "i16", "u16", "i32", "u32", "f32", "f64", "i64", "short"];
-const ITERABLES: &[&str] = &["arr", "[a, b, c]", "[1, , 3]", "[]", "'xyz'", "new Set([1, a])", "new Map([[1, b]])", "gen(a)", "own", "i32", "arr.entries()", "s", "null", "bad", "[[1, 2], [a, b]]"];
+const ITERABLES: &[&str] = &["arr", "[a, b, c]", "[1, , 3]", "[]", "'xyz'", "new Set([1, a])", "new Map([[1, typeof b]])", "gen(a)", "own", "i32", "arr.entries()", "s", "null", "bad", "[[1, 2], ['q', 3]]"];
 
 /// Typed arrays, iteration, patterns, classes, callbacks of built-ins,
 /// generators and async functions.
@@ -178,7 +178,7 @@ fn feature(r: &mut Rng, vars: &[&str], depth: u32, out: &mut String, ind: usize)
         9..=11 => {
             // (Each pass counts: what a body appends to the array in use
             // ends all the same.)
-            out.push_str(&format!("{pad}var turns = 0; for ({} of {}) {{\n{pad}  if (++turns > 9) break;\n{pad}  log(big64({v}));\n", if r.below(2) == 0 { "const q".to_string() } else { v.to_string() }, r.pick(ITERABLES)));
+            out.push_str(&format!("{pad}var turns{depth} = 0; for ({} of {}) {{\n{pad}  if (++turns{depth} > 9) break;\n{pad}  log(big64({v}));\n", if r.below(2) == 0 { "const q".to_string() } else { v.to_string() }, r.pick(ITERABLES)));
             stmt(r, vars, depth - 1, out, ind + 2);
             match r.below(6) {
                 0 => out.push_str(&format!("{pad}  if ({e2}) continue;\n")),
