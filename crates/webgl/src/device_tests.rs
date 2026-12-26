@@ -1463,6 +1463,26 @@ fn capturing(bytes: usize) -> (Context, Fake, u32) {
 }
 
 #[test]
+fn feedback_questions_read_the_latest_device_range() {
+    use crate::service::buffer_bytes;
+    let (mut c, fake, _) = capturing(64);
+    let id = c.feedbacks[&c.current_feedback].buffers[0].0;
+    assert_eq!(buffer_bytes(&c, id, 5, 9).unwrap(), [0; 4]);
+    c.begin_transform_feedback(TRIANGLES).unwrap();
+    c.draw_arrays(TRIANGLES, 0, 3).unwrap();
+    c.end_transform_feedback().unwrap();
+    fake.seen().feedback.insert(id, (0..64).collect());
+    assert_eq!(buffer_bytes(&c, id, 5, 9).unwrap(), [5, 6, 7, 8]);
+    fake.seen().fail_after = Some(0);
+    assert_eq!(buffer_bytes(&c, id, 5, 4), Err(Lost::Refused));
+    assert_eq!(buffer_bytes(&c, id, 0, 65), Err(Lost::Refused));
+    assert!(buffer_bytes(&c, id, 64, 64).unwrap().is_empty());
+    assert!(!c.is_lost());
+    assert_eq!(buffer_bytes(&c, id, 0, 4), Err(Lost::Reset));
+    assert!(c.is_lost());
+}
+
+#[test]
 fn a_draw_sees_the_feedback_written_before_it() {
     let (mut c, fake, _) = capturing(256);
     c.begin_transform_feedback(TRIANGLES).unwrap();

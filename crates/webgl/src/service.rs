@@ -825,10 +825,12 @@ fn clear_presented(live: &mut Live) {
 }
 
 /// Bytes `start..end` of a buffer, as transform feedback left them.
-fn buffer_bytes(context: &Context, buffer: u32, start: usize, end: usize) -> Result<Vec<u8>, Lost> {
+pub(super) fn buffer_bytes(context: &Context, buffer: u32, start: usize, end: usize) -> Result<Vec<u8>, Lost> {
     let len = context.buffers.get(&buffer).map(|b| b.bytes.len()).ok_or(Lost::Refused)?;
     if start > end || end > len {
         return Err(Lost::Refused);
     }
-    Ok(context.buffers[&buffer].bytes[start..end].to_vec())
+    context.buffer_bytes_of(buffer, start..end)
+        .map(|bytes| bytes.into_owned())
+        .map_err(|e| context.lost.get().copied().unwrap_or_else(|| lost_by(e)))
 }

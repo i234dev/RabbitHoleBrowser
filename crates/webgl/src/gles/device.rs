@@ -24,6 +24,16 @@ const COLOR: u32 = 0x1800;
 const CONTEXT_LOST: u32 = 0x0507;
 const SCISSOR_TEST: u32 = 0x0C11;
 
+/// Draws target only the locations present in the linked fragment stage.
+/// Clears and blits use the framebuffer selection alone.
+fn draw_attachment(index: usize, enabled: bool, outputs: Option<&[Option<Scalar>; 4]>) -> u32 {
+    if enabled && outputs.is_none_or(|kinds| kinds[index].is_some()) {
+        gl::COLOR_ATTACHMENT0 + index as u32
+    } else {
+        gl::NONE
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     /// Longest wait for the GPU before the context counts as hung. Well under
@@ -354,11 +364,11 @@ impl GlesDevice {
     }
 
     /// Binds the draw framebuffer and says what it has.
-    unsafe fn bind_draw(&mut self, cx: &Context) -> DeviceResult<Target> {
+    unsafe fn bind_draw(&mut self, cx: &Context, outputs: Option<&[Option<Scalar>; 4]>) -> DeviceResult<Target> {
         if cx.draw_framebuffer == 0 {
             let fbo = self.drawing(cx)?;
             self.gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(fbo));
-            self.gl.draw_buffers(&[if cx.default_draw_color { gl::COLOR_ATTACHMENT0 } else { gl::NONE }]);
+            self.gl.draw_buffers(&[draw_attachment(0, cx.default_draw_color, outputs)]);
             return Ok(Target { default: true, depth: cx.default_depth_channel, stencil: cx.stencil_channel });
         }
         let key = Self::attachments(cx, cx.draw_framebuffer)?;
@@ -366,9 +376,7 @@ impl GlesDevice {
         let chosen = cx.framebuffers.get(&cx.draw_framebuffer).ok_or(Lost::Refused)?.draw_buffers;
         let mut buffers = [gl::NONE; 4];
         for i in 0..4 {
-            if chosen[i] != gl::NONE && key[i] != Attach::None {
-                buffers[i] = gl::COLOR_ATTACHMENT0 + i as u32;
-            }
+            buffers[i] = draw_attachment(i, chosen[i] != gl::NONE && key[i] != Attach::None, outputs);
         }
         self.gl.draw_buffers(&buffers);
         Ok(Target { default: false, depth: key[4] != Attach::None, stencil: key[5] != Attach::None })
@@ -691,7 +699,7 @@ impl GlesDevice {
         if call.count > MAX_DRAW_VERTICES || call.instances > MAX_INSTANCES || call.first.checked_add(call.count).is_none_or(|end| end > i32::MAX as u32) {
             return Err(Lost::Refused);
         }
-        let target = self.bind_draw(cx)?;
+        let target = self.bind_draw(cx, Some(&e.output_kinds))?;
         state::apply(&self.gl, &mut self.raster, Raster::of(cx, target));
         self.uniforms(cx, &e, &memory)?;
         self.blocks(cx, &e)?;
@@ -1012,7 +1020,7 @@ impl Device for GlesDevice {
 
     fn clear(&mut self, cx: &Context, mask: u32) -> DeviceResult {
         self.run(|d| unsafe {
-            let target = d.bind_draw(cx)?;
+            let target = d.bind_draw(cx, None)?;
             let mut raster = Raster::of(cx, target);
             // The software path clears whatever rasterizer discard says.
             raster.discard = false;
@@ -1031,7 +1039,7 @@ impl Device for GlesDevice {
             if index >= 4 {
                 return Err(Lost::Refused);
             }
-            let target = d.bind_draw(cx)?;
+            let target = d.bind_draw(cx, None)?;
             let mut raster = Raster::of(cx, target);
             raster.discard = false;
             state::apply(&d.gl, &mut d.raster, raster);
@@ -1052,7 +1060,7 @@ impl Device for GlesDevice {
     fn blit(&mut self, cx: &Context, source: [i32; 4], destination: [i32; 4], mask: u32, filter: u32) -> DeviceResult {
         self.run(|d| unsafe {
             d.bind_read(cx)?;
-            let target = d.bind_draw(cx)?;
+            let target = d.bind_draw(cx, None)?;
             state::apply(&d.gl, &mut d.raster, Raster::of(cx, target));
             let (s, t) = (source, destination);
             d.gl.blit_framebuffer(s[0], s[1], s[2], s[3], t[0], t[1], t[2], t[3], mask, filter);
@@ -1194,6 +1202,20 @@ impl Device for GlesDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn draws_only_enable_present_fragment_outputs() {
+        let color = gl::COLOR_ATTACHMENT0;
+        assert_eq!(draw_attachment(0, true, Some(&[None; 4])), gl::NONE);
+        let sparse = [None, Some(Scalar::Uint), None, Some(Scalar::Float)];
+        let enabled = [true, true, true, false];
+        let selected = |outputs| std::array::from_fn::<_, 4, _>(|i| draw_attachment(i, enabled[i], outputs));
+        assert_eq!(selected(Some(&sparse)), [gl::NONE, color + 1, gl::NONE, gl::NONE]);
+        assert_eq!(selected(None), [color, color + 1, color + 2, gl::NONE]);
+        let broadcast = [Some(Scalar::Float); 4];
+        assert_eq!(selected(Some(&broadcast)), selected(None));
+        assert_eq!(draw_attachment(0, false, None), gl::NONE);
+    }
+
     #[test]
     fn rectangles_are_cut_to_the_image_without_overflow() {
         assert_eq!(inside([-2, 1, 4, 10], 8, 4), Some([0, 1, 2, 3]));
