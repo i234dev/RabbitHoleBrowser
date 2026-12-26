@@ -57,16 +57,20 @@ impl Path {
         self.ops.extend_from_slice(&[m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]);
     }
 
+    fn has_room(&self, more: usize) -> bool {
+        self.ops.capacity() - self.ops.len() >= more
+    }
+
     /// Make room for `more` numbers. False: that is more than a path, or all
-    /// of them together, may take.
-    fn reserve(&mut self, more: usize) -> bool {
+    /// of them together (`limit` bytes), may take.
+    fn reserve(&mut self, more: usize, limit: u64) -> bool {
         let (len, capacity) = (self.ops.len(), self.ops.capacity());
         if len + more <= capacity {
             return true;
         }
         let wanted = (len + more).max(capacity * 2).min(MAX_NUMBERS.max(len + more));
         let others = HELD.with(Cell::get) - self.room.0;
-        if len + more > MAX_NUMBERS || ((others + wanted) * std::mem::size_of::<f64>()) as u64 > super::budget() / 4 || self.ops.try_reserve_exact(wanted - len).is_err() {
+        if len + more > MAX_NUMBERS || ((others + wanted) * std::mem::size_of::<f64>()) as u64 > limit || self.ops.try_reserve_exact(wanted - len).is_err() {
             return false;
         }
         self.room.0 = self.ops.capacity();
@@ -268,6 +272,30 @@ fn path_mut<'a>(realm: &'a mut Realm, v: &Value) -> Option<&'a mut Path> {
     realm.host_data_mut::<Path>(v.as_object()?)
 }
 
+/// Make room for `more` numbers in the path `v`. What the paths no one holds
+/// any more take counts until they are collected: that is done before a path
+/// is refused.
+fn reserve(realm: &mut Realm, v: &Value, more: usize, args: &[Value]) -> JsResult<()> {
+    let Some(before) = path_mut(realm, v).map(|p| p.room.0) else { return Err(realm.throw_type_error("Illegal invocation")) };
+    let limit = super::budget() / 4;
+    let mut fits = path_mut(realm, v).is_some_and(|p| p.reserve(more, limit));
+    if !fits && path_mut(realm, v).is_some_and(|p| p.ops.len() + more <= MAX_NUMBERS) {
+        // (Where nothing can be collected, as in a comparison function of
+        // `sort`, the limit gives way.)
+        let held = [args, std::slice::from_ref(v)].concat();
+        let limit = if realm.collect_in_native(&held) { limit } else { limit * 2 };
+        fits = path_mut(realm, v).is_some_and(|p| p.reserve(more, limit));
+    }
+    if !fits {
+        return Err(too_long(realm));
+    }
+    let grown = path_mut(realm, v).map_or(0, |p| p.room.0.saturating_sub(before));
+    if grown > 0 {
+        realm.note_external_bytes((grown * std::mem::size_of::<f64>()) as isize);
+    }
+    Ok(())
+}
+
 fn too_long(realm: &mut Realm) -> Value {
     realm.throw_range_error("The path is too long")
 }
@@ -276,19 +304,14 @@ fn too_long(realm: &mut Realm) -> Value {
 /// `more` numbers.
 fn change(realm: &mut Realm, args: &[Value], more: usize, f: impl FnOnce(&mut Path, &[f64; 6])) -> JsResult<Value> {
     let m = matrix(realm, &arg(args, 1));
-    let grown = match path_mut(realm, &arg(args, 0)) {
-        Some(p) => {
-            let before = p.room.0;
-            if !p.reserve(more) {
-                return Err(too_long(realm));
-            }
-            f(p, &m);
-            p.room.0.saturating_sub(before)
-        }
-        None => return Err(realm.throw_type_error("Illegal invocation")),
-    };
-    if grown > KEPT_NUMBERS {
-        realm.note_external_bytes((grown * std::mem::size_of::<f64>()) as isize);
+    let path = arg(args, 0);
+    if let Some(p) = path_mut(realm, &path).filter(|p| p.has_room(more)) {
+        f(p, &m);
+        return Ok(Value::Undefined);
+    }
+    reserve(realm, &path, more, args)?;
+    if let Some(p) = path_mut(realm, &path) {
+        f(p, &m);
     }
     Ok(Value::Undefined)
 }
@@ -307,20 +330,23 @@ pub(super) fn segments(realm: &mut Realm, v: &Value, m: &Value) -> JsResult<Vec<
 
 /// `canvasPath([path])`: a new path, or a copy of one.
 fn new_path(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let mut path = Path::default();
-    if let Some(from) = arg(args, 0).as_object().and_then(|o| realm.host_data::<Path>(o)) {
-        if !path.reserve(from.ops.len()) {
-            return Err(too_long(realm));
-        }
-        path.ops.extend_from_slice(&from.ops);
-        (path.last, path.start) = (from.last, from.start);
-    }
-    if path.room.0 > KEPT_NUMBERS {
-        realm.note_external_bytes((path.room.0 * std::mem::size_of::<f64>()) as isize);
-    }
     let obj: ObjectId = realm.new_object_with_proto(None);
-    realm.set_host_data(obj, Box::new(path));
-    Ok(Value::Object(obj))
+    realm.set_host_data(obj, Box::new(Path::default()));
+    let path = Value::Object(obj);
+    let given = arg(args, 0);
+    if let Some(len) = path_mut(realm, &given).map(|from| from.ops.len()) {
+        reserve(realm, &path, len, args)?;
+        // (Taken out for the copy: both are in the heap.)
+        let Some(mut copy) = path_mut(realm, &path).map(std::mem::take) else { return Ok(path) };
+        if let Some(from) = path_mut(realm, &given) {
+            copy.ops.extend_from_slice(&from.ops);
+            (copy.last, copy.start) = (from.last, from.start);
+        }
+        if let Some(p) = path_mut(realm, &path) {
+            *p = copy;
+        }
+    }
+    Ok(path)
 }
 
 /// `canvasPathClear(path)`

@@ -3501,6 +3501,31 @@ fn canvas_round_rect_converts_its_radii_first() {
     assert_eq!(out, ["0 255", "255 0", "x,rx,ry", "RangeError", "RangeError", "RangeError", "RangeError", "drawn"]);
 }
 
+/// What the paths no one holds take is given back before one is refused, and
+/// a path that is held is refused past the limit.
+#[test]
+fn canvas_paths_that_are_garbage_leave_room_for_others() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const big = () => { const p = new Path2D(); p.rect(0, 0, 1, 1); while (true) { try { p.addPath(p); } catch (e) { return [p, e.name]; } } };
+        const doubled = (n) => { const p = new Path2D(); p.rect(0, 0, 1, 1); for (let i = 0; i < n; i++) p.addPath(p); return p; };
+        console.log(big()[1]);
+        for (let i = 0; i < 40; i++) doubled(17);
+        console.log('loop');
+        [2, 1].sort(() => { for (let i = 0; i < 12; i++) doubled(17); new Path2D().lineTo(1, 1); return 0; });
+        console.log('sort');
+        let kept = [], refused = '';
+        try { for (let i = 0; i < 100; i++) kept.push(doubled(17)); } catch (e) { refused = e.name; }
+        console.log(refused, kept.length > 4);
+        kept = null;
+        doubled(17);
+        console.log('again');
+        "#,
+    );
+    assert_eq!(out, ["RangeError", "loop", "sort", "RangeError true", "again"]);
+}
+
 /// Every part of the state comes back as it was saved, whatever changed since,
 /// through any number of saves.
 #[test]
