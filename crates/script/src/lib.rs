@@ -137,6 +137,8 @@ mod tests_document_write;
 mod tests_service_worker;
 #[cfg(test)]
 mod tests_webgl;
+#[cfg(all(test, unix))]
+mod tests_webgl_gpu;
 #[cfg(test)]
 mod tests_cached_bodies;
 #[cfg(test)]

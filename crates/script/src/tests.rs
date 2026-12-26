@@ -324,6 +324,10 @@ impl HostEnv for MockEnv {
 pub(crate) fn setup(html: &str) -> (MockEnv, ScriptHost) {
     let mut env = MockEnv::new(html);
     let host = ScriptHost::new(&mut env);
+    #[cfg(unix)]
+    if std::env::var_os("RH_TEST_WEBGL_GPU").is_some() {
+        crate::tests_webgl_gpu::connect(&crate::tests_webgl_gpu::gpu(Default::default()).0);
+    }
     (env, host)
 }
 
