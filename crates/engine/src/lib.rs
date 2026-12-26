@@ -1047,6 +1047,9 @@ pub struct LoadedPage {
     /// The sandboxing the document was loaded under: its requests were made
     /// for it, and the page takes it.
     pub(crate) sandbox: frames::DocumentSandbox,
+    /// What its scripts' requests say of where they come from: the policy the
+    /// document was loaded under and those of its elements.
+    request_policy: (Option<rabbithole_net::ReferrerPolicy>, Arc<HashMap<String, rabbithole_net::ReferrerPolicy>>),
 }
 
 impl LoadedPage {
@@ -1056,6 +1059,7 @@ impl LoadedPage {
         let mut loader = loader.clone();
         loader.report_to(&self.resource_timings);
         loader.sandbox = self.sandbox;
+        (loader.referrer_policy, loader.element_referrer_policies) = self.request_policy.clone();
         if self.sandbox.opaque_origin {
             loader.initiator = Some(self.url.clone());
         }
@@ -1464,6 +1468,7 @@ impl Loader {
             permissions_policy: None,
             reporting_endpoints: Vec::new(),
             resource_timings: ResourceTimings::default(),
+            request_policy: (self.referrer_policy, self.element_referrer_policies.clone()),
         }
     }
 
