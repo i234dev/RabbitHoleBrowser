@@ -17,6 +17,28 @@ fn pump(env: &mut crate::tests::MockEnv, host: &mut ScriptHost, from: u32, to: u
 }
 
 #[test]
+fn checking_for_a_transition_needs_no_frame_hook() {
+    let (mut env, mut host) = setup("<body></body>");
+    let out = run(&mut env, &mut host, r#"
+        const start = document.startViewTransition;
+        console.log(typeof start, document.activeViewTransition, document.body.activeViewTransition);
+        console.log(typeof Object.getOwnPropertyDescriptor(window, 'ViewTransition').get);
+    "#);
+    assert_eq!(out, ["function null null", "function"]);
+    assert!(host.state.borrow().vt_hook.is_none());
+    let mut out = run(&mut env, &mut host, r#"
+        delete window.ViewTransitionTypeSet;
+        const t = document.documentElement.startViewTransition();
+        console.log(t instanceof ViewTransition, t === document.activeViewTransition,
+                    t === document.documentElement.activeViewTransition, 'ViewTransitionTypeSet' in window);
+        t.finished.then(() => console.log(document.activeViewTransition));
+    "#);
+    assert!(host.state.borrow().vt_hook.is_some());
+    out.extend(pump(&mut env, &mut host, 1000, 1600));
+    assert_eq!(out, ["true true true false", "null"]);
+}
+
+#[test]
 fn promises_resolve_in_order_and_the_transition_ends() {
     let (mut env, mut host) = setup("<body><div id=a>x</div></body>");
     let mut out = run(&mut env, &mut host, r#"

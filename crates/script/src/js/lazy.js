@@ -6,6 +6,7 @@
   const g = globalThis, N = g.__rhNative;
   const { defineProperty, getOwnPropertyDescriptor, create } = Object;
   const uncurry = Function.prototype.bind.bind(Function.prototype.call);
+  const hasOwn = uncurry(Object.prototype.hasOwnProperty);
   const bindings = {
     // For modules that handle the encoded form of messages: they run after
     // page scripts, so they cannot look these up themselves.
@@ -13,7 +14,8 @@
     mapForEach: uncurry(Map.prototype.forEach), setForEach: uncurry(Set.prototype.forEach),
     structuredCopy: g.structuredClone,
     g, N, Event, EventTarget, DOMException, Symbol, WeakMap, Map, Set, Promise,
-    AbortController, AbortSignal, assign: Object.assign,
+    AbortController, AbortSignal, assign: Object.assign, keys: Object.keys, hasOwn,
+    getComputedStyle: g.getComputedStyle, checkVisibility: g.Element.prototype.checkVisibility,
     defineProperty, getOwnPropertyDescriptor, entries: Object.entries, ownKeys: Reflect.ownKeys,
     setTimeout, clearTimeout, queueMicrotask, HTMLCanvasElementC: g.HTMLCanvasElement,
     HTMLImageElementC: g.HTMLImageElement, HTMLVideoElementC: g.HTMLVideoElement,
@@ -70,7 +72,6 @@
   // Fetch and structured clone need to recognise a stream from another
   // realm without building all of Streams for an ordinary request or message.
   const key = N.agentSymbol('streams.stream');
-  const hasOwn = uncurry(Object.prototype.hasOwnProperty);
   function streamSlot(v) {
     if (v == null || (typeof v !== 'object' && typeof v !== 'function') || !hasOwn(v, key)) return;
     const slot = v[key];
@@ -92,6 +93,21 @@
   hidden(EventTarget.prototype, 'when', function when(type, options) {
     return observable().__when(this, type, options);
   });
+  const transitions = register('view_transitions', 'ViewTransition ViewTransitionTypeSet');
+  for (const [C, iface] of [[g.Document, 'Document'], [g.Element, 'Element']]) {
+    const members = {
+      startViewTransition() {
+        if (!(this instanceof C)) throw new TypeError('Illegal invocation');
+        return transitions().__start(this, arguments[0], iface);
+      },
+      get activeViewTransition() {
+        if (!(this instanceof C)) throw new TypeError('Illegal invocation');
+        return transitions.loaded() ? transitions().__active(this) : null;
+      },
+    };
+    for (const name of ['startViewTransition', 'activeViewTransition'])
+      defineProperty(C.prototype, name, getOwnPropertyDescriptor(members, name));
+  }
   register('urlpattern', 'URLPattern');
   register('reporting', 'ReportingObserver');
   if (g.WebSocket) register('websocketstream', 'WebSocketStream WebSocketError');
