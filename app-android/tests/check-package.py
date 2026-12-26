@@ -71,7 +71,14 @@ def check_manifest(directory, package, entry, permissions, view_categories):
     require(filters == expected_filters, f"Unexpected activity intent filters in {directory}")
 
     services = application.findall("service")
-    require(len(services) == len(SLOTS), f"Unexpected service count in {directory}")
+    # WebGL's GPU process: the only service that is not isolated, and it may
+    # never run in the browser's own process.
+    require(len(services) == len(SLOTS) + 1, f"Unexpected service count in {directory}")
+    declaration = attributes(services[0])
+    declaration["name"] = component_name(declaration.get("name", ""), package)
+    require(declaration == {"name": f"{PACKAGE}.GpuService", "process": ":gpu", "exported": "false"}
+            and len(services[0]) == 0, f"Unexpected GPU service in {directory}")
+    services = services[1:]
     for index, (service, slot) in enumerate(zip(services, SLOTS)):
         declaration = attributes(service)
         declaration["name"] = component_name(declaration.get("name", ""), package)

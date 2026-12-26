@@ -21,6 +21,7 @@ rabbithole-engine = { path = "crates/engine" }
 rabbithole-js = { path = "crates/js" }
 rabbithole-svg = { path = "crates/svg" }
 rabbithole-script = { path = "crates/script" }
+rabbithole-webgl = { path = "crates/webgl" }
 rabbithole-agent = { path = "crates/agent" }
 rabbithole-wasm = { path = "crates/wasm" }
 rabbithole-wasm-js = { path = "crates/wasm-js" }

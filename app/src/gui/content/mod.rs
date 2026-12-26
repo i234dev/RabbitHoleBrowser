@@ -631,7 +631,10 @@ pub(crate) fn spawn_worker_thread(
             stop.install();
             // Media players created here bind browser-side decoders to this tab.
             #[cfg(target_os = "android")]
-            rabbithole_engine::script::android_avc::set_thread_owner(tab_id, epoch);
+            {
+                rabbithole_engine::script::android_avc::set_thread_owner(tab_id, epoch);
+                crate::gui::ipc::gpu_process::connect_this_thread();
+            }
             worker::run(tab_id, epoch, config, sink, rx, tx, busy);
             on_exit();
         })
