@@ -214,6 +214,8 @@ pub struct HostState {
     /// The same for the collections a document keeps (`node::DocumentList`
     /// order).
     pub document_lists: [rabbithole_js::SymbolId; 6],
+    /// The private slot of a document's `getElementsByName` lists.
+    pub name_lists: rabbithole_js::SymbolId,
     /// Request/Response internal slots (`fetch::FETCH_SLOTS` order).
     pub fetch_slots: Vec<rabbithole_js::SymbolId>,
     /// Private GC edges for files in form entries and the source of each iterator.
