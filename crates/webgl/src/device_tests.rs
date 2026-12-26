@@ -1717,23 +1717,13 @@ fn uploads_carry_the_software_texels() {
                 client += 1;
                 let level = level_of(&soft);
                 let sent = fake.seen().pixels.clone().unwrap();
-                // Client ALPHA: the software path reads the byte as red, so
-                // the same data as LUMINANCE says what alpha was meant.
-                let expected = if format_ == ALPHA {
-                    let lum = Format { layout: Layout::Luminance, ..level.fmt };
-                    let plain = Unpack { premultiply: false, image_height: 0, skip_images: 0, ..*unpack };
-                    let plain = if target == TEXTURE_2D { plain } else { Unpack { premultiply: false, ..*unpack } };
-                    soft.decode(w, h, d, LUMINANCE, ty, &lum, Some(&data), &plain).unwrap().iter().map(|t| [0, 0, 0, t[0]]).collect()
-                } else {
-                    level.texels
-                };
                 let compare = |got: &[[u32; 4]], want: &[[u32; 4]], what: &str| if unpack.premultiply { same_to_precision(&level.fmt, got, want, what) } else { same(got, want, what) };
-                compare(&decoded(&level.fmt, &sent), &expected, &what);
+                compare(&decoded(&level.fmt, &sent), &level.texels, &what);
                 // A region.
                 let sub = client_data(&mut rng, ty, 8 * 16 * 4 * 16);
                 let first = soft.tex_sub_image(target, 0, 1, 2, 0, 3, 2, 1, format_, ty, &sub, unpack);
                 assert_eq!(first, remote.tex_sub_image(target, 0, 1, 2, 0, 3, 2, 1, format_, ty, &sub, unpack), "{what}");
-                if first.is_ok() && format_ != ALPHA {
+                if first.is_ok() {
                     regions += 1;
                     let level = level_of(&soft);
                     let region: Vec<_> = (0..2usize).flat_map(|y| (0..3usize).map(move |x| (x + 1, y + 2))).map(|(x, y)| level.texels[y * w as usize + x]).collect();

@@ -787,6 +787,11 @@ impl GlesDevice {
             return Err(Lost::Refused);
         }
         let target = self.bind_for_upload(cx, at.texture)?;
+        // Only WebGL 1 uses legacy float layouts. Its base is always zero,
+        // and a complete cube has the same layout on all six faces.
+        if at.level == 0 && at.face == 0 {
+            self.objects.set_swizzle(&self.gl, at.texture, &fmt)?;
+        }
         let [w, h, d] = size.map(|s| s as i32);
         let data = glow::PixelUnpackData::Slice(Some(&bytes));
         if matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY) {
@@ -831,6 +836,7 @@ impl GlesDevice {
         let fmt = t.level(0, 0).ok_or(Lost::Refused)?.fmt;
         let (internal, format, ty) = crate::device::storage(&fmt);
         let target = self.bind_for_upload(cx, texture)?;
+        self.objects.set_swizzle(&self.gl, texture, &fmt)?;
         if matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY) {
             self.gl.tex_storage_3d(target, levels as i32, internal, w, h, d);
         } else {

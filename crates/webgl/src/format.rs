@@ -297,8 +297,11 @@ fn read_pixel(src: &[u8], format: u32, ty: u32) -> [f64; 4] {
         }
         _ => {}
     }
-    // Missing alpha reads as 1.
-    if channels > 0 && channels < 4 && !matches!(format, gl::ALPHA) {
+    if format == gl::ALPHA {
+        v[3] = v[0];
+        v[0] = 0.0;
+    } else if channels > 0 && channels < 4 {
+        // Missing alpha reads as 1. LUMINANCE_ALPHA takes its alpha from v[1].
         v[3] = 1.0;
     }
     v
@@ -389,7 +392,7 @@ pub(crate) fn from_rgba(v: [f64; 4], fmt: &Format) -> [u32; 4] {
         Layout::LuminanceAlpha => {
             // Client LUMINANCE_ALPHA data stores L in the first channel and A in the second.
             let l = q(0);
-            let a = quantize(v[1], 8, false);
+            let a = q(1);
             out = [l.to_bits(), l.to_bits(), l.to_bits(), a.to_bits()];
         }
         _ => {

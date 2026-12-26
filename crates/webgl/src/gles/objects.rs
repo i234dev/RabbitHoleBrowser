@@ -107,10 +107,25 @@ pub(crate) fn params_key(p: &Params) -> [u32; 10] {
     [p.min, p.mag, p.wrap_s, p.wrap_t, p.wrap_r, p.min_lod.to_bits(), p.max_lod.to_bits(), p.compare_mode, p.compare_func, p.anisotropy.to_bits()]
 }
 
+const IDENTITY: [u32; 4] = [gl::RED, glow::GREEN, glow::BLUE, gl::ALPHA];
+
+/// WebGL 1 legacy float images use R or RG storage. Byte images have
+/// native luminance and alpha formats, with the default channel mapping.
+fn swizzle(fmt: &Format) -> [u32; 4] {
+    use format::Layout;
+    match (fmt.float, fmt.layout) {
+        (true, Layout::Luminance) => [gl::RED, gl::RED, gl::RED, gl::ONE],
+        (true, Layout::Alpha) => [gl::ZERO, gl::ZERO, gl::ZERO, gl::RED],
+        (true, Layout::LuminanceAlpha) => [gl::RED, gl::RED, gl::RED, glow::GREEN],
+        _ => IDENTITY,
+    }
+}
+
 pub(crate) struct Tex {
     pub tex: glow::Texture,
     pub target: u32,
     levels: (u32, u32),
+    swizzle: [u32; 4],
 }
 
 pub(crate) struct Buf {
@@ -272,8 +287,24 @@ impl Objects {
             return Ok((t.tex, t.target));
         }
         let tex = g.create_texture().map_err(|_| Lost::Memory)?;
-        self.textures.insert(id, Tex { tex, target, levels: (0, 1000) });
+        self.textures.insert(id, Tex { tex, target, levels: (0, 1000), swizzle: IDENTITY });
         Ok((tex, target))
+    }
+
+    /// Also restore the default mapping when an upload replaces a legacy image.
+    pub unsafe fn set_swizzle(&mut self, g: &glow::Context, id: u32, fmt: &Format) -> DeviceResult {
+        let t = self.textures.get_mut(&id).ok_or(Lost::Refused)?;
+        let wanted = swizzle(fmt);
+        if t.swizzle != wanted {
+            let names = [glow::TEXTURE_SWIZZLE_R, glow::TEXTURE_SWIZZLE_G, glow::TEXTURE_SWIZZLE_B, glow::TEXTURE_SWIZZLE_A];
+            for (i, name) in names.into_iter().enumerate() {
+                if t.swizzle[i] != wanted[i] {
+                    g.tex_parameter_i32(t.target, name, wanted[i] as i32);
+                }
+            }
+            t.swizzle = wanted;
+        }
+        Ok(())
     }
 
     /// Sets the levels a mipmapped lookup of the bound texture may use.
@@ -570,6 +601,44 @@ mod tests {
     use super::*;
     use crate::device::storage;
     use crate::glsl::types::Type;
+
+    #[test]
+    fn legacy_float_images_sample_the_channels_of_the_base_image() {
+        let mut c = Context::new(1, 1).unwrap();
+        c.enable_extension("OES_texture_float");
+        c.enable_extension("OES_texture_half_float");
+        let t = c.create_texture();
+        c.bind_texture(gl::TEXTURE_2D, t).unwrap();
+        for ty in [gl::FLOAT, gl::HALF_FLOAT_OES] {
+            for (format, channels, rgba) in [
+                (gl::LUMINANCE, gl::RED, [0.25, 0.25, 0.25, 1.0]),
+                (gl::ALPHA, gl::RED, [0.0, 0.0, 0.0, 0.25]),
+                (gl::LUMINANCE_ALPHA, gl::RG, [0.25, 0.25, 0.25, 0.75]),
+            ] {
+                let data: Vec<u8> = if ty == gl::FLOAT {
+                    [0.25f32, 0.75].into_iter().flat_map(f32::to_le_bytes).collect()
+                } else {
+                    [0x3400u16, 0x3a00].into_iter().flat_map(u16::to_le_bytes).collect()
+                };
+                c.tex_image_2d(gl::TEXTURE_2D, 0, format, 1, 1, 0, format, ty, Some(&data)).unwrap();
+                let level = c.textures[&t].level(0, 0).unwrap();
+                assert_eq!(storage(&level.fmt).1, channels);
+                let sampled = swizzle(&level.fmt).map(|src| match src {
+                    gl::ZERO => 0.0,
+                    gl::ONE => 1.0,
+                    gl::RED => 0.25,
+                    glow::GREEN if channels == gl::RG => 0.75,
+                    _ => panic!("unexpected source {src:#x}"),
+                });
+                assert_eq!(sampled, rgba);
+                assert_eq!(level.texels[0].map(f32::from_bits), rgba);
+                c.tex_image_2d(gl::TEXTURE_2D, 0, format, 1, 1, 0, format, gl::UNSIGNED_BYTE, None).unwrap();
+                assert_eq!(swizzle(&c.textures[&t].level(0, 0).unwrap().fmt), IDENTITY);
+            }
+        }
+        assert_eq!(swizzle(&format::sized(gl::RG16F).unwrap()), IDENTITY);
+        assert_eq!(swizzle(&format::sized(gl::RGBA32F).unwrap()), IDENTITY);
+    }
 
     #[test]
     fn every_sized_format_has_an_upload_the_context_accepts() {
