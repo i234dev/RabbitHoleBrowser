@@ -1,6 +1,6 @@
 //! Builtin scripts compiled once per thread and run as fresh copies in
 //! every realm (`Realm::eval_builtin`): each realm gets its own caches.
-use crate::Realm;
+use crate::{Realm, Value};
 
 /// Long enough for the lazy parse (function bodies compile on first call).
 fn builtin() -> &'static str {
@@ -81,4 +81,23 @@ fn the_function_around_a_builtin_file_is_compiled_with_it() {
     assert!(!code.functions[0].functions.is_empty() && code.functions[0].functions.iter().any(|f| f.lazy.is_some()));
     let code = crate::compiler::compile_program(&program, "page.js", builtin()).unwrap();
     assert!(code.functions[0].lazy.is_some());
+}
+
+#[test]
+fn mem_realm_a_native_function_and_its_name_are_one_string() {
+    let mut r = Realm::new();
+    let before = r.heap_census().dup_strings;
+    for _ in 0..8 {
+        let f = r.new_native_function("memRealmTwin", 0, |_, _, _| Ok(Value::Undefined));
+        r.extra_roots.push(Value::Object(f));
+    }
+    assert!(r.heap_census().dup_strings <= before);
+}
+
+#[test]
+fn mem_realm_functions_share_the_names_they_repeat() {
+    let mut r = Realm::new();
+    let before = r.heap_census().dup_strings;
+    r.eval("var memRealmFns = [function () { var memRealmLocal = 1; return memRealmLocal; }, function () { var memRealmLocal = 2; return memRealmLocal; }]; memRealmFns[0](); memRealmFns[1]();", "t").expect("eval");
+    assert!(r.heap_census().dup_strings <= before);
 }

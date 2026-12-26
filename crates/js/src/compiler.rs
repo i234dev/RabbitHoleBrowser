@@ -344,7 +344,7 @@ impl FnState {
             tries: Vec::new(),
             loops: Vec::new(),
             flags,
-            name: JsStr::from_source(name),
+            name: JsStr::intern_source(name),
             param_count: 0,
             param_locs: Vec::new(),
             arg_map: None,
@@ -848,7 +848,7 @@ impl Compiler {
         } else {
             let r = fs.nregs;
             fs.nregs += 1;
-            fs.reg_names.push(JsStr::new(name));
+            fs.reg_names.push(JsStr::intern(name));
             Loc::Reg(r)
         };
         let scope = &mut fs.scopes[si];
@@ -872,7 +872,7 @@ impl Compiler {
         let name = format!("%{}{}", tag, fs.hidden_counter);
         let r = fs.nregs;
         fs.nregs += 1;
-        fs.reg_names.push(JsStr::new(&name));
+        fs.reg_names.push(JsStr::intern(&name));
         r
     }
 
@@ -1071,7 +1071,7 @@ impl Compiler {
         };
         let code = FunctionCode {
             tables: self.empty_tables.get_or_init(Rc::default).clone(),
-            name: JsStr::from_source(&fname),
+            name: JsStr::intern_source(&fname),
             ops: Vec::new(),
             constants: Vec::new(),
             param_count,
@@ -1377,7 +1377,7 @@ impl Compiler {
             let mut names = vec![JsStr::empty(); n as usize];
             for (name, b) in &scope.names {
                 if let Loc::Slot(s) = b.loc {
-                    names[s as usize] = JsStr::new(name);
+                    names[s as usize] = JsStr::intern(name);
                 }
             }
             let names_idx = self.fs_ref().block_names.len() as u16;
@@ -5397,7 +5397,7 @@ fn finish(mut fs: FnState, module: Option<u32>) -> FunctionCode {
     for (n, b) in &scope.names {
         if let Loc::Slot(s) = b.loc {
             if (s as usize) < slot_names.len() {
-                slot_names[s as usize] = JsStr::new(n);
+                slot_names[s as usize] = JsStr::intern(n);
             }
         }
     }

@@ -1176,10 +1176,13 @@ impl Realm {
     /// (kept alive by the GC).
     pub fn new_native_function_full(&mut self, name: &str, arity: u32, func: NativeFn, data: Option<Rc<dyn Any>>, captures: Vec<Value>, is_constructor: bool) -> ObjectId {
         let proto = self.intrinsics.function_proto;
-        let id = self.alloc(Object::new(Some(proto), ObjectKind::Native(Box::new(NativeFunction { func, name: JsStr::new(name), data, captures, is_constructor, intrinsic: 0, gc_safe: false, realm: self.current_realm }))));
+        // One string for the function and its `name` property, the instance
+        // that equal property keys use too.
+        let name = JsStr::intern(name);
+        let id = self.alloc(Object::new(Some(proto), ObjectKind::Native(Box::new(NativeFunction { func, name: name.clone(), data, captures, is_constructor, intrinsic: 0, gc_safe: false, realm: self.current_realm }))));
         let o = self.heap.get_mut(id);
         o.props.insert(names::length(), Property::data(Value::Number(arity as f64), CONFIGURABLE));
-        o.props.insert(names::name(), Property::data(Value::str(name), CONFIGURABLE));
+        o.props.insert(names::name(), Property::data(Value::String(name), CONFIGURABLE));
         id
     }
 
