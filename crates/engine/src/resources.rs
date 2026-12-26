@@ -220,7 +220,8 @@ impl ResourceLoads {
     /// When the page must be polled next (engine clock, ms).
     pub(crate) fn due(&self) -> Option<f64> {
         let origin = self.clock?;
-        let now = Instant::now().saturating_duration_since(origin).as_secs_f64() * 1000.0;
+        // (Asked at every step of the page: the clock is read only for a font that waits.)
+        let now = if self.waiting.is_empty() { 0.0 } else { Instant::now().saturating_duration_since(origin).as_secs_f64() * 1000.0 };
         let mut due: Option<f64> = None;
         let mut at = |t: f64| due = Some(due.map_or(t, |d: f64| d.min(t)));
         if self.in_flight() && self.look.stale() {

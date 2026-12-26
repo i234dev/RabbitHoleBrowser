@@ -3526,7 +3526,6 @@ impl Engine {
         self.deliver_resource_timings(page);
         // Images first: install finished background loads, fire their
         // events and advance animations.
-        let install_start = std::time::Instant::now();
         let mut images_changed = self.poll_images(page);
         let installed = images_changed;
         // Stylesheets and web fonts that arrived (or font block periods
@@ -3542,7 +3541,7 @@ impl Engine {
         if installed {
             use std::sync::atomic::Ordering::Relaxed;
             crate::IMAGE_INSTALLS.fetch_add(1, Relaxed);
-            crate::IMAGE_INSTALL_US.fetch_add(install_start.elapsed().as_micros() as u64, Relaxed);
+            crate::IMAGE_INSTALL_US.fetch_add(tick_start.elapsed().as_micros() as u64, Relaxed);
         }
         // Events queued by fetches finished now, or by sources installed
         // straight from the cache during an earlier restyle.
