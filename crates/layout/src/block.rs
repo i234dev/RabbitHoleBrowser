@@ -4299,6 +4299,12 @@ impl ScrollBounds {
             return;
         }
         let (w, h) = self.extent(r);
+        // A box wholly before a start edge is unreachable, and adds nothing
+        // along the other axis either (CSS Overflow 3 §2.2): off-screen
+        // labels at `top: -1000px` or `left: -9999px`.
+        if self.scroll_container && (w < 0. || h < 0. || w == 0. && r.w > 0. || h == 0. && r.h > 0.) {
+            return;
+        }
         self.size.0 = self.size.0.max(w + extra.0);
         self.size.1 = self.size.1.max(h + extra.1);
     }

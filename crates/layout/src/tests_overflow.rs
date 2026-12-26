@@ -76,3 +76,13 @@ fn text_overflow_reaches_the_lines_of_anonymous_blocks() {
     let text = fx.painted();
     assert!(text.contains('\u{2026}') && !text.contains("long"), "{text}");
 }
+
+#[test]
+fn boxes_before_the_scroll_origin_add_no_scrollable_overflow() {
+    let fx = Fx::new("<div id=s style='position:relative;width:200px;height:200px;overflow:auto'>\
+        <div style='position:absolute;top:-1000px;width:1000px;height:1000px'></div>\
+        <div style='position:absolute;left:-999px;width:50px;height:900px'></div></div>");
+    let tree = fx.layout();
+    let s = fx.block(&tree, "s");
+    assert_eq!((s.scroll_width, s.scroll_height), (200.0, 200.0));
+}
