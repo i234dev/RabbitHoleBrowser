@@ -248,3 +248,41 @@ fn checking_calls_uses_an_explicit_stack() {
         }
     }
 }
+
+#[test]
+fn constants_cost_what_they_are_and_not_what_came_before() {
+    // Each would have paid for every variable before it: 50 million cells.
+    let mut source = String::from("precision mediump float;\n");
+    for i in 0..10_000 {
+        source.push_str(&format!("const float a{i}={i}.+1.;\n"));
+    }
+    source.push_str("void main(){gl_FragColor=vec4(a9999);}");
+    let compiled = compile(&source, false, 100, &Limits::default()).unwrap();
+    let mut mem = compiled.memory();
+    compiled.run(&mut mem, &exec::NoTextures);
+    let at = compiled.builtin("gl_FragColor").unwrap() as usize;
+    assert_eq!(f32::from_bits(mem[at]), 10_000.0);
+}
+
+#[test]
+fn a_long_constant_is_kept_once_and_its_use_in_constants_is_limited() {
+    let array = |n: usize| format!("#version 300 es\nprecision highp float;out vec4 o;const float a[{n}]=float[{n}]({});\n", vec!["2."; n].join(","));
+    let mentions = |n: usize, times: usize| {
+        let sum = vec!["o.x+=a[int(gl_FragCoord.x)];"; times].concat();
+        compile(&format!("{}void main(){{o=vec4(0.);{sum}}}", array(n)), false, 300, &Limits::default()).unwrap()
+    };
+    let (few, many) = (mentions(1000, 1), mentions(1000, 500));
+    assert!(many.program.init.len() < few.program.init.len() + 20_000, "{}", many.program.init.len());
+    let mut mem = many.memory();
+    many.run(&mut mem, &exec::NoTextures);
+    assert_eq!(f32::from_bits(mem[many.find("o").unwrap().addr as usize]), 1000.0);
+    // Folding still has to hold the array to look into it: that has an end,
+    // the same on both sides of a connection.
+    let folds = |times: usize| {
+        let consts: String = (0..times).map(|i| format!("const float b{i}=a[{i}%4000];\n")).collect();
+        compile(&format!("{}{consts}void main(){{o=vec4(b0);}}", array(4000)), false, 300, &Limits::default())
+    };
+    assert!(folds(1000).is_ok());
+    let error = folds(8_000).unwrap_err();
+    assert!(error.contains("could not be evaluated"), "{error}");
+}

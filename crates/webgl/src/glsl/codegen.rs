@@ -29,6 +29,8 @@ pub(crate) struct Gen<'a> {
     continues: Vec<Vec<usize>>,
     ret_addr: Option<Addr>,
     temps: Addr,
+    /// Where each long literal of the tree is held.
+    literals: std::collections::HashMap<usize, Addr>,
 }
 
 pub(crate) fn generate(m: &Module) -> Program {
@@ -101,6 +103,7 @@ impl<'a> Gen<'a> {
             continues: Vec::new(),
             ret_addr: None,
             temps: 0,
+            literals: Default::default(),
         };
         for v in vars {
             let a = g.alloc(v.ty.cells().max(1));
@@ -139,6 +142,20 @@ impl<'a> Gen<'a> {
         let a = self.alloc(cells.len().max(1));
         self.mem[a as usize..a as usize + cells.len()].copy_from_slice(cells);
         a
+    }
+    /// A value of the page's. One that is long is held once however often it is
+    /// named: nothing writes into a literal.
+    fn literal(&mut self, cells: &std::sync::Arc<Vec<u32>>) -> Addr {
+        if cells.len() <= 16 {
+            return self.constant(cells);
+        }
+        let key = std::sync::Arc::as_ptr(cells) as usize;
+        if let Some(at) = self.literals.get(&key) {
+            return *at;
+        }
+        let at = self.constant(cells);
+        self.literals.insert(key, at);
+        at
     }
     fn one(&mut self, k: Scalar) -> Addr {
         let c = match k {
@@ -393,7 +410,7 @@ impl<'a> Gen<'a> {
     /// Evaluates `e` and returns the address of its value.
     pub(crate) fn expr(&mut self, e: &Expr) -> Addr {
         match &e.kind {
-            ExprKind::Lit(c) => self.constant(c),
+            ExprKind::Lit(c) => self.literal(c),
             ExprKind::Var(id) => self.var_addr[*id],
             ExprKind::Index(..) | ExprKind::Field(..) | ExprKind::Swizzle(..) => {
                 let p = self.place(e);

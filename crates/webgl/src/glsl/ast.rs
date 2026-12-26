@@ -44,7 +44,7 @@ pub(crate) struct Var {
     pub storage: Storage,
     pub precision: Option<Precision>,
     /// Value of `const` variables, folded at compile time.
-    pub constant: Option<Vec<u32>>,
+    pub constant: Option<std::sync::Arc<Vec<u32>>>,
     pub location: Option<u32>,
     pub flat: bool,
     pub invariant: bool,
@@ -108,8 +108,9 @@ pub(crate) struct Expr {
 
 #[derive(Clone, Debug)]
 pub(crate) enum ExprKind {
-    /// Literal cells of `ty`.
-    Lit(Vec<u32>),
+    /// Literal cells of `ty`. Shared: a constant array is named often and
+    /// kept once.
+    Lit(std::sync::Arc<Vec<u32>>),
     Var(VarId),
     Index(Box<Expr>, Box<Expr>),
     Field(Box<Expr>, usize),
@@ -132,7 +133,7 @@ pub(crate) enum ExprKind {
 
 impl Expr {
     pub fn lit(ty: Type, cells: Vec<u32>) -> Self {
-        Expr { ty, kind: ExprKind::Lit(cells), constant: true }
+        Expr { ty, kind: ExprKind::Lit(cells.into()), constant: true }
     }
     pub fn float(v: f32) -> Self {
         Self::lit(Type::float(), vec![v.to_bits()])

@@ -291,7 +291,7 @@ impl<'a> Front<'a> {
             ty,
             storage,
             precision: Some(Precision::High),
-            constant,
+            constant: constant.map(Into::into),
             location: None,
             flat: false,
             invariant: false,
@@ -915,7 +915,7 @@ impl<'a> Front<'a> {
             return err(line, format!("no precision specified for {ty}"));
         }
         let constant = match (&init, storage) {
-            (Some((e, l)), Storage::Const) => Some((self.fold)(&self.vars, e).ok_or_else(|| format!("ERROR: 0:{l}: constant initializer could not be evaluated"))?),
+            (Some((e, l)), Storage::Const) => Some((self.fold)(&self.vars, e).ok_or_else(|| format!("ERROR: 0:{l}: constant initializer could not be evaluated"))?.into()),
             _ => None,
         };
         let id = self.add_var(Var {
