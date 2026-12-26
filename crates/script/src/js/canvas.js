@@ -113,7 +113,7 @@
     if (e && space !== 'srgb') {
       const wide = N.canvasColor(text, !el, space);
       const rgb = wide ? wide.slice(0, 3) : convertRgb8(e[1], 'srgb', space);
-      e = [e[0], Object.freeze(rgb.concat([e[1][3]]))];
+      e = [e[0], rgb.concat([e[1][3]])];
     }
     return e;
   }
@@ -123,7 +123,7 @@
     let e = colorCache.get(key);
     if (e === undefined) {
       const c = parseColor(s, noContext);
-      e = c ? [serializeColor(c), Object.freeze(c)] : null;
+      e = c ? [serializeColor(c), c] : null;
       if (colorCache.size >= 512) colorCache.clear();
       colorCache.set(key, e);
     }
@@ -158,14 +158,13 @@
     setTransform(m = {}) { const x = g.DOMMatrix.fromMatrix(m); this[S].matrix = [x.a, x.b, x.c, x.d, x.e, x.f]; }
   }
   tag(CanvasPattern, 'CanvasPattern');
-  const F64 = (a) => new Float64Array(a);
   function paintOf(style, solid) {
     if (style instanceof CanvasGradient) {
       const st = style[S];
       // Degenerate gradients (a linear one whose points coincide, a radial
       // one with equal circles) paint nothing.
-      if ((st.type === 'linear' && st.x0 === st.x1 && st.y0 === st.y1) || (st.type === 'radial' && st.x0 === st.x1 && st.y0 === st.y1 && st.r0 === st.r1)) return { kind: 'solid', color: F64([0, 0, 0, 0]) };
-      const stops = F64(st.stops.flatMap(([o, c]) => [o, c[0], c[1], c[2], c[3]]));
+      if ((st.type === 'linear' && st.x0 === st.x1 && st.y0 === st.y1) || (st.type === 'radial' && st.x0 === st.x1 && st.y0 === st.y1 && st.r0 === st.r1)) return [0, 0, 0, 0];
+      const stops = st.stops.flatMap(([o, c]) => [o, c[0], c[1], c[2], c[3]]);
       return Object.assign({}, st, { kind: st.type, stops });
     }
     if (style instanceof CanvasPattern) {
@@ -178,174 +177,119 @@
         const [a,b,c,d,e,f] = matrix || [1,0,0,1,0,0];
         matrix = [a*sx, b*sx, c*sy, d*sy, e, f];
       }
-      return { kind: 'pattern', pattern: style, repetition: st.repetition, matrix: matrix ? F64(matrix) : null };
+      return { kind: 'pattern', pattern: style, repetition: st.repetition, matrix };
     }
-    return { kind: 'solid', color: F64(solid) };
+    return solid;
   }
 
   // ----------------------------------------------------------------- paths
-  // A path records ops (0 move, 1 line, 2 quad, 3 cubic, 4 close) with
-  // points mapped by `map` (the context transform for the current path,
-  // identity for Path2D objects, which are in user space).
+  // A path is a native object (canvas2d/path.rs) that records operations
+  // (0 move, 1 line, 2 quad, 3 cubic, 4 close) with points mapped by the
+  // matrix given with each: the context's transform for the current path,
+  // none for Path2D objects, which are in user space. The natives convert
+  // the arguments and ignore a call with one that is not finite.
   const IDENT = [1, 0, 0, 1, 0, 0];
-  function newPathState(map) { return { ops: [], map: map || null, last: null, start: null }; }
-  function mapPt(st, x, y) { const m = st.map ? st.map() : IDENT; return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]; }
   // (No rest array or callback per call.)
   function ok() { for (let i = 0; i < arguments.length; i++) if (!Number.isFinite(arguments[i])) return false; return true; }
   // Fixed-arity forms for the hot operations (no rest array per call).
   const fin = Number.isFinite;
-  const ok2 = (a, b) => fin(a) && fin(b);
   const ok4 = (a, b, c, d) => fin(a) && fin(b) && fin(c) && fin(d);
   const ok6 = (a, b, c, d, e, f) => fin(a) && fin(b) && fin(c) && fin(d) && fin(e) && fin(f);
-  const P = {
-    moveTo(st, x, y) { if (!ok2(x, y)) return; const p = mapPt(st, x, y); st.ops.push(0, p[0], p[1]); st.last = [x, y]; st.start = [x, y]; },
-    lineTo(st, x, y) { if (!ok2(x, y)) return; if (!st.last) { P.moveTo(st, x, y); return; } const p = mapPt(st, x, y); st.ops.push(1, p[0], p[1]); st.last = [x, y]; },
-    quadraticCurveTo(st, cx, cy, x, y) { if (!ok4(cx, cy, x, y)) return; if (!st.last) P.moveTo(st, cx, cy); const c = mapPt(st, cx, cy), p = mapPt(st, x, y); st.ops.push(2, c[0], c[1], p[0], p[1]); st.last = [x, y]; },
-    bezierCurveTo(st, a, b, c, d, x, y) { if (!ok6(a, b, c, d, x, y)) return; if (!st.last) P.moveTo(st, a, b); const c1 = mapPt(st, a, b), c2 = mapPt(st, c, d), p = mapPt(st, x, y); st.ops.push(3, c1[0], c1[1], c2[0], c2[1], p[0], p[1]); st.last = [x, y]; },
-    closePath(st) { if (!st.last) return; st.ops.push(4); st.last = st.start; },
-    ellipse(st, x, y, rx, ry, rot, a0, a1, ccw = false) {
-      if (!(ok4(x, y, rx, ry) && fin(rot) && fin(a0) && fin(a1))) return;
-      if (rx < 0 || ry < 0) throw domError(`The ${rx < 0 ? 'major' : 'minor'}-axis radius provided (${rx < 0 ? rx : ry}) is negative.`, 'IndexSizeError');
-      const TAU = Math.PI * 2;
-      let sweep = a1 - a0;
-      if (!ccw && sweep >= TAU) sweep = TAU;
-      else if (ccw && -sweep >= TAU) sweep = -TAU;
-      else { if (!ccw && sweep < 0) sweep = (sweep % TAU) + TAU; if (ccw && sweep > 0) sweep = (sweep % TAU) - TAU; }
-      const cr = Math.cos(rot), sr = Math.sin(rot);
-      const pt = (a) => { const ex = rx * Math.cos(a), ey = ry * Math.sin(a); return [x + ex * cr - ey * sr, y + ex * sr + ey * cr]; };
-      const d = (a) => { const ex = -rx * Math.sin(a), ey = ry * Math.cos(a); return [ex * cr - ey * sr, ex * sr + ey * cr]; };
-      const p0 = pt(a0);
-      if (st.last) P.lineTo(st, p0[0], p0[1]); else P.moveTo(st, p0[0], p0[1]);
-      const n = Math.max(1, Math.ceil(Math.abs(sweep) / (Math.PI / 2)));
-      const step = sweep / n, k = (4 / 3) * Math.tan(step / 4);
-      for (let i = 0; i < n; i++) {
-        const s = a0 + step * i, e = s + step;
-        const ps = pt(s), pe = pt(e), ds = d(s), de = d(e);
-        P.bezierCurveTo(st, ps[0] + k * ds[0], ps[1] + k * ds[1], pe[0] - k * de[0], pe[1] - k * de[1], pe[0], pe[1]);
-      }
-    },
-    arc(st, x, y, r, a0, a1, ccw = false) {
-      // Non-finite arguments are ignored before the radius is checked.
-      if (!(fin(+x) && fin(+y) && fin(+r) && fin(+a0) && fin(+a1))) return;
-      if (r < 0) throw domError(`The radius provided (${r}) is negative.`, 'IndexSizeError');
-      P.ellipse(st, x, y, r, r, 0, a0, a1, ccw);
-    },
-    arcTo(st, x1, y1, x2, y2, r) {
-      if (!ok(x1, y1, x2, y2, r)) return;
-      if (r < 0) throw domError(`The radius provided (${r}) is negative.`, 'IndexSizeError');
-      if (!st.last) P.moveTo(st, x1, y1);
-      const [x0, y0] = st.last;
-      const v1 = [x0 - x1, y0 - y1], v2 = [x2 - x1, y2 - y1];
-      const l1 = Math.hypot(...v1), l2 = Math.hypot(...v2);
-      const cross = v1[0] * v2[1] - v1[1] * v2[0];
-      if (!l1 || !l2 || !r || Math.abs(cross) < 1e-9) { P.lineTo(st, x1, y1); return; }
-      const ang = Math.acos(Math.max(-1, Math.min(1, (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2))));
-      const dd = r / Math.tan(ang / 2);
-      const t1 = [x1 + (v1[0] / l1) * dd, y1 + (v1[1] / l1) * dd], t2 = [x1 + (v2[0] / l2) * dd, y1 + (v2[1] / l2) * dd];
-      const bis = [v1[0] / l1 + v2[0] / l2, v1[1] / l1 + v2[1] / l2], bl = Math.hypot(...bis);
-      const dc = r / Math.sin(ang / 2);
-      const c = [x1 + (bis[0] / bl) * dc, y1 + (bis[1] / bl) * dc];
-      P.lineTo(st, t1[0], t1[1]);
-      P.ellipse(st, c[0], c[1], r, r, 0, Math.atan2(t1[1] - c[1], t1[0] - c[0]), Math.atan2(t2[1] - c[1], t2[0] - c[0]), cross > 0);
-    },
-    rect(st, x, y, w, h) { if (!ok4(x, y, w, h)) return; P.moveTo(st, x, y); P.lineTo(st, x + w, y); P.lineTo(st, x + w, y + h); P.lineTo(st, x, y + h); P.closePath(st); },
     // HTML "roundRect(x, y, w, h, radii)": radii are numbers or
     // DOMPointInit (elliptical corners); negative sizes mirror the corners.
-    roundRect(st, x, y, w, h, radii = 0) {
-      if (!ok4(x, y, w, h)) return;
-      x = +x; y = +y; w = +w; h = +h;
-      const list = (radii !== null && typeof radii === 'object' && typeof radii[Symbol.iterator] === 'function') ? Array.from(radii) : [radii];
-      if (list.length < 1 || list.length > 4) throw new RangeError(`Failed to execute 'roundRect': ${list.length} radii provided. Between one and four radii are necessary.`);
-      const norm = [];
-      let skip = false;
-      for (const v of list) {
-        if (v !== null && typeof v === 'object') {
-          const rx = v.x === undefined ? 0 : +v.x, ry = v.y === undefined ? 0 : +v.y;
-          if (!Number.isFinite(rx) || !Number.isFinite(ry)) { skip = true; continue; }
-          if (rx < 0 || ry < 0) throw new RangeError(`Failed to execute 'roundRect': X and Y radii must be positive.`);
-          norm.push([rx, ry]);
-        } else {
-          const r = +v;
-          if (!Number.isFinite(r)) { skip = true; continue; }
-          if (r < 0) throw new RangeError("Failed to execute 'roundRect': Radius value is negative.");
-          norm.push([r, r]);
-        }
+  function roundRect(path, m, x, y, w, h, radii = 0) {
+    x = +x; y = +y; w = +w; h = +h;
+    if (!ok4(x, y, w, h)) return;
+    const list = (radii !== null && typeof radii === 'object' && typeof radii[Symbol.iterator] === 'function') ? Array.from(radii) : [radii];
+    if (list.length < 1 || list.length > 4) throw new RangeError(`Failed to execute 'roundRect': ${list.length} radii provided. Between one and four radii are necessary.`);
+    const norm = [];
+    let skip = false;
+    for (const v of list) {
+      if (v !== null && typeof v === 'object') {
+        const rx = v.x === undefined ? 0 : +v.x, ry = v.y === undefined ? 0 : +v.y;
+        if (!Number.isFinite(rx) || !Number.isFinite(ry)) { skip = true; continue; }
+        if (rx < 0 || ry < 0) throw new RangeError(`Failed to execute 'roundRect': X and Y radii must be positive.`);
+        norm.push([rx, ry]);
+      } else {
+        const r = +v;
+        if (!Number.isFinite(r)) { skip = true; continue; }
+        if (r < 0) throw new RangeError("Failed to execute 'roundRect': Radius value is negative.");
+        norm.push([r, r]);
       }
-      if (skip) return;
-      const n = norm.length;
-      let [ul, ur, lr, ll] = n === 1 ? [norm[0], norm[0], norm[0], norm[0]] : n === 2 ? [norm[0], norm[1], norm[0], norm[1]] : n === 3 ? [norm[0], norm[1], norm[2], norm[1]] : norm;
-      if (w < 0) { [ul, ur] = [ur, ul]; [ll, lr] = [lr, ll]; }
-      if (h < 0) { [ul, ll] = [ll, ul]; [ur, lr] = [lr, ur]; }
-      const top = ul[0] + ur[0], right = ur[1] + lr[1], bottom = lr[0] + ll[0], left = ul[1] + ll[1];
-      const fit = (len, sum) => (sum > 0 ? Math.abs(len) / sum : Infinity);
-      const f = Math.min(1, fit(w, top), fit(h, right), fit(w, bottom), fit(h, left));
-      [ul, ur, lr, ll] = [ul, ur, lr, ll].map((r) => [r[0] * f, r[1] * f]);
-      const sx = w < 0 ? -1 : 1, sy = h < 0 ? -1 : 1;
-      const corner = (cx, cy, r, fromX, fromY, toX, toY) => {
-        if (r[0] > 0 && r[1] > 0) {
-          const a0 = Math.atan2((fromY - cy) / r[1], (fromX - cx) / r[0]);
-          const a1 = Math.atan2((toY - cy) / r[1], (toX - cx) / r[0]);
-          P.ellipse(st, cx, cy, r[0], r[1], 0, a0, a1, sx * sy < 0);
-        } else P.lineTo(st, toX, toY);
-      };
-      P.moveTo(st, x + sx * ul[0], y);
-      P.lineTo(st, x + w - sx * ur[0], y);
-      corner(x + w - sx * ur[0], y + sy * ur[1], ur, x + w - sx * ur[0], y, x + w, y + sy * ur[1]);
-      P.lineTo(st, x + w, y + h - sy * lr[1]);
-      corner(x + w - sx * lr[0], y + h - sy * lr[1], lr, x + w, y + h - sy * lr[1], x + w - sx * lr[0], y + h);
-      P.lineTo(st, x + sx * ll[0], y + h);
-      corner(x + sx * ll[0], y + h - sy * ll[1], ll, x + sx * ll[0], y + h, x, y + h - sy * ll[1]);
-      P.lineTo(st, x, y + sy * ul[1]);
-      corner(x + sx * ul[0], y + sy * ul[1], ul, x, y + sy * ul[1], x + sx * ul[0], y);
-      P.closePath(st);
-      P.moveTo(st, x, y);
-    },
-  };
+    }
+    if (skip) return;
+    const n = norm.length;
+    let [ul, ur, lr, ll] = n === 1 ? [norm[0], norm[0], norm[0], norm[0]] : n === 2 ? [norm[0], norm[1], norm[0], norm[1]] : n === 3 ? [norm[0], norm[1], norm[2], norm[1]] : norm;
+    if (w < 0) { [ul, ur] = [ur, ul]; [ll, lr] = [lr, ll]; }
+    if (h < 0) { [ul, ll] = [ll, ul]; [ur, lr] = [lr, ur]; }
+    const top = ul[0] + ur[0], right = ur[1] + lr[1], bottom = lr[0] + ll[0], left = ul[1] + ll[1];
+    const fit = (len, sum) => (sum > 0 ? Math.abs(len) / sum : Infinity);
+    const f = Math.min(1, fit(w, top), fit(h, right), fit(w, bottom), fit(h, left));
+    [ul, ur, lr, ll] = [ul, ur, lr, ll].map((r) => [r[0] * f, r[1] * f]);
+    const sx = w < 0 ? -1 : 1, sy = h < 0 ? -1 : 1;
+    const corner = (cx, cy, r, fromX, fromY, toX, toY) => {
+      if (r[0] > 0 && r[1] > 0) {
+        const a0 = Math.atan2((fromY - cy) / r[1], (fromX - cx) / r[0]);
+        const a1 = Math.atan2((toY - cy) / r[1], (toX - cx) / r[0]);
+        N.canvasEllipse(path, m, cx, cy, r[0], r[1], 0, a0, a1, sx * sy < 0);
+      } else N.canvasLineTo(path, m, toX, toY);
+    };
+    N.canvasMoveTo(path, m, x + sx * ul[0], y);
+    N.canvasLineTo(path, m, x + w - sx * ur[0], y);
+    corner(x + w - sx * ur[0], y + sy * ur[1], ur, x + w - sx * ur[0], y, x + w, y + sy * ur[1]);
+    N.canvasLineTo(path, m, x + w, y + h - sy * lr[1]);
+    corner(x + w - sx * lr[0], y + h - sy * lr[1], lr, x + w, y + h - sy * lr[1], x + w - sx * lr[0], y + h);
+    N.canvasLineTo(path, m, x + sx * ll[0], y + h);
+    corner(x + sx * ll[0], y + h - sy * ll[1], ll, x + sx * ll[0], y + h, x, y + h - sy * ll[1]);
+    N.canvasLineTo(path, m, x, y + sy * ul[1]);
+    corner(x + sx * ul[0], y + sy * ul[1], ul, x, y + sy * ul[1], x + sx * ul[0], y);
+    N.canvasClose(path);
+    N.canvasMoveTo(path, m, x, y);
+  }
   class Path2D {
     constructor(arg) {
       const p = Object.create(new.target ? new.target.prototype : Path2D.prototype);
-      hidden(p, S, newPathState(null));
-      if (arg instanceof Path2D) { p[S].ops = arg[S].ops.slice(); p[S].last = arg[S].last; p[S].start = arg[S].start; }
-      else if (typeof arg === 'string') parseSvgPath(p[S], arg);
+      hidden(p, S, N.canvasPath(arg instanceof Path2D ? arg[S] : undefined));
+      if (typeof arg === 'string') parseSvgPath(p[S], arg);
       return p;
     }
     addPath(path, m) {
       const mat = m ? g.DOMMatrix.fromMatrix(m) : null;
       const t = mat ? [mat.a, mat.b, mat.c, mat.d, mat.e, mat.f] : IDENT;
       if (!t.every(Number.isFinite)) return;
-      this[S].ops.push(...transformOps(path[S].ops, t));
+      N.canvasPathAdd(this[S], path[S], t);
     }
   }
   // The path methods of Path2D and of the context (CanvasPath), with
   // fixed parameter lists: plain calls without rest or spread arrays.
-  function pathMethods(stOf) {
-    return {
-      moveTo(x, y) { P.moveTo(stOf(this), x, y); },
-      lineTo(x, y) { P.lineTo(stOf(this), x, y); },
-      quadraticCurveTo(cx, cy, x, y) { P.quadraticCurveTo(stOf(this), cx, cy, x, y); },
-      bezierCurveTo(a, b, c, d, x, y) { P.bezierCurveTo(stOf(this), a, b, c, d, x, y); },
-      closePath() { P.closePath(stOf(this)); },
-      ellipse(x, y, rx, ry, rot, a0, a1, ccw) { P.ellipse(stOf(this), x, y, rx, ry, rot, a0, a1, ccw); },
-      arc(x, y, r, a0, a1, ccw) { P.arc(stOf(this), x, y, r, a0, a1, ccw); },
-      arcTo(x1, y1, x2, y2, r) { P.arcTo(stOf(this), x1, y1, x2, y2, r); },
-      rect(x, y, w, h) { P.rect(stOf(this), x, y, w, h); },
-      roundRect(x, y, w, h, radii) { P.roundRect(stOf(this), x, y, w, h, radii); },
-    };
-  }
-  const PATH2D_METHODS = pathMethods((o) => o[S]);
-  for (const k of Object.keys(P)) hidden(Path2D.prototype, k, PATH2D_METHODS[k]);
+  const PATH2D_METHODS = {
+    moveTo(x, y) { N.canvasMoveTo(this[S], null, x, y); },
+    lineTo(x, y) { N.canvasLineTo(this[S], null, x, y); },
+    quadraticCurveTo(cx, cy, x, y) { N.canvasQuadTo(this[S], null, cx, cy, x, y); },
+    bezierCurveTo(a, b, c, d, x, y) { N.canvasCubicTo(this[S], null, a, b, c, d, x, y); },
+    closePath() { N.canvasClose(this[S]); },
+    ellipse(x, y, rx, ry, rot, a0, a1, ccw) { N.canvasEllipse(this[S], null, x, y, rx, ry, rot, a0, a1, ccw); },
+    arc(x, y, r, a0, a1, ccw) { N.canvasArc(this[S], null, x, y, r, a0, a1, ccw); },
+    arcTo(x1, y1, x2, y2, r) { N.canvasArcTo(this[S], null, x1, y1, x2, y2, r); },
+    rect(x, y, w, h) { N.canvasRect(this[S], null, x, y, w, h); },
+    roundRect(x, y, w, h, radii) { roundRect(this[S], null, x, y, w, h, radii); },
+  };
+  // (The arguments are converted before the state is read: a conversion can
+  // run the page's code.)
+  const CTX_PATH_METHODS = {
+    moveTo(x, y) { x = +x; y = +y; const o = this[S]; N.canvasMoveTo(o.path, o.state.m, x, y); },
+    lineTo(x, y) { x = +x; y = +y; const o = this[S]; N.canvasLineTo(o.path, o.state.m, x, y); },
+    quadraticCurveTo(cx, cy, x, y) { cx = +cx; cy = +cy; x = +x; y = +y; const o = this[S]; N.canvasQuadTo(o.path, o.state.m, cx, cy, x, y); },
+    bezierCurveTo(a, b, c, d, x, y) { a = +a; b = +b; c = +c; d = +d; x = +x; y = +y; const o = this[S]; N.canvasCubicTo(o.path, o.state.m, a, b, c, d, x, y); },
+    closePath() { const o = this[S]; N.canvasClose(o.path); },
+    ellipse(x, y, rx, ry, rot, a0, a1, ccw) { x = +x; y = +y; rx = +rx; ry = +ry; rot = +rot; a0 = +a0; a1 = +a1; const o = this[S]; N.canvasEllipse(o.path, o.state.m, x, y, rx, ry, rot, a0, a1, ccw); },
+    arc(x, y, r, a0, a1, ccw) { x = +x; y = +y; r = +r; a0 = +a0; a1 = +a1; const o = this[S]; N.canvasArc(o.path, o.state.m, x, y, r, a0, a1, ccw); },
+    arcTo(x1, y1, x2, y2, r) { x1 = +x1; y1 = +y1; x2 = +x2; y2 = +y2; r = +r; const o = this[S]; N.canvasArcTo(o.path, o.state.m, x1, y1, x2, y2, r); },
+    rect(x, y, w, h) { x = +x; y = +y; w = +w; h = +h; const o = this[S]; N.canvasRect(o.path, o.state.m, x, y, w, h); },
+    roundRect(x, y, w, h, radii) { x = +x; y = +y; w = +w; h = +h; const o = this[S]; roundRect(o.path, o.state.m, x, y, w, h, radii); },
+  };
+  for (const k of Object.keys(PATH2D_METHODS)) hidden(Path2D.prototype, k, PATH2D_METHODS[k]);
   tag(Path2D, 'Path2D');
-  function transformOps(ops, m) {
-    const out = [];
-    for (let i = 0; i < ops.length;) {
-      const op = ops[i];
-      const n = op === 0 || op === 1 ? 1 : op === 2 ? 2 : op === 3 ? 3 : 0;
-      out.push(op);
-      for (let j = 0; j < n; j++) { const x = ops[i + 1 + 2 * j], y = ops[i + 2 + 2 * j]; out.push(m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]); }
-      i += 1 + 2 * n;
-    }
-    return out;
-  }
   function parseSvgPath(st, d) {
     const toks = String(d).match(/[MmLlHhVvCcSsQqTtAaZz]|-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g) || [];
     let i = 0, cmd = '', cx = 0, cy = 0, sx = 0, sy = 0, lcx = 0, lcy = 0, lastCmd = '';
@@ -355,16 +299,16 @@
       const rel = cmd === cmd.toLowerCase(), C = cmd.toUpperCase();
       const ox = rel ? cx : 0, oy = rel ? cy : 0;
       switch (C) {
-        case 'M': cx = ox + num(); cy = oy + num(); P.moveTo(st, cx, cy); sx = cx; sy = cy; cmd = rel ? 'l' : 'L'; break;
-        case 'L': cx = ox + num(); cy = oy + num(); P.lineTo(st, cx, cy); break;
-        case 'H': cx = (rel ? cx : 0) + num(); P.lineTo(st, cx, cy); break;
-        case 'V': cy = (rel ? cy : 0) + num(); P.lineTo(st, cx, cy); break;
-        case 'C': { const a = ox + num(), b = oy + num(), c = ox + num(), e = oy + num(); cx = ox + num(); cy = oy + num(); P.bezierCurveTo(st, a, b, c, e, cx, cy); lcx = c; lcy = e; break; }
-        case 'S': { const a = /[CS]/.test(lastCmd) ? 2 * cx - lcx : cx, b = /[CS]/.test(lastCmd) ? 2 * cy - lcy : cy; const c = ox + num(), e = oy + num(); cx = ox + num(); cy = oy + num(); P.bezierCurveTo(st, a, b, c, e, cx, cy); lcx = c; lcy = e; break; }
-        case 'Q': { const a = ox + num(), b = oy + num(); cx = ox + num(); cy = oy + num(); P.quadraticCurveTo(st, a, b, cx, cy); lcx = a; lcy = b; break; }
-        case 'T': { const a = /[QT]/.test(lastCmd) ? 2 * cx - lcx : cx, b = /[QT]/.test(lastCmd) ? 2 * cy - lcy : cy; cx = ox + num(); cy = oy + num(); P.quadraticCurveTo(st, a, b, cx, cy); lcx = a; lcy = b; break; }
+        case 'M': cx = ox + num(); cy = oy + num(); N.canvasMoveTo(st, null, cx, cy); sx = cx; sy = cy; cmd = rel ? 'l' : 'L'; break;
+        case 'L': cx = ox + num(); cy = oy + num(); N.canvasLineTo(st, null, cx, cy); break;
+        case 'H': cx = (rel ? cx : 0) + num(); N.canvasLineTo(st, null, cx, cy); break;
+        case 'V': cy = (rel ? cy : 0) + num(); N.canvasLineTo(st, null, cx, cy); break;
+        case 'C': { const a = ox + num(), b = oy + num(), c = ox + num(), e = oy + num(); cx = ox + num(); cy = oy + num(); N.canvasCubicTo(st, null, a, b, c, e, cx, cy); lcx = c; lcy = e; break; }
+        case 'S': { const a = /[CS]/.test(lastCmd) ? 2 * cx - lcx : cx, b = /[CS]/.test(lastCmd) ? 2 * cy - lcy : cy; const c = ox + num(), e = oy + num(); cx = ox + num(); cy = oy + num(); N.canvasCubicTo(st, null, a, b, c, e, cx, cy); lcx = c; lcy = e; break; }
+        case 'Q': { const a = ox + num(), b = oy + num(); cx = ox + num(); cy = oy + num(); N.canvasQuadTo(st, null, a, b, cx, cy); lcx = a; lcy = b; break; }
+        case 'T': { const a = /[QT]/.test(lastCmd) ? 2 * cx - lcx : cx, b = /[QT]/.test(lastCmd) ? 2 * cy - lcy : cy; cx = ox + num(); cy = oy + num(); N.canvasQuadTo(st, null, a, b, cx, cy); lcx = a; lcy = b; break; }
         case 'A': { const rx = num(), ry = num(), rot = num(), large = num(), sweep = num(); const x = ox + num(), y = oy + num(); svgArc(st, cx, cy, rx, ry, rot, large, sweep, x, y); cx = x; cy = y; break; }
-        case 'Z': P.closePath(st); cx = sx; cy = sy; break;
+        case 'Z': N.canvasClose(st); cx = sx; cy = sy; break;
         default: i++;
       }
       lastCmd = C;
@@ -372,7 +316,7 @@
     }
   }
   function svgArc(st, x1, y1, rx, ry, phiDeg, fa, fs, x2, y2) {
-    if (!rx || !ry) { P.lineTo(st, x2, y2); return; }
+    if (!rx || !ry) { N.canvasLineTo(st, null, x2, y2); return; }
     rx = Math.abs(rx); ry = Math.abs(ry);
     const phi = (phiDeg * Math.PI) / 180, cp = Math.cos(phi), sp = Math.sin(phi);
     const dx = (x1 - x2) / 2, dy = (y1 - y2) / 2;
@@ -388,7 +332,7 @@
     const t1 = ang(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry);
     let dt = ang((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry);
     if (!fs && dt > 0) dt -= 2 * Math.PI; else if (fs && dt < 0) dt += 2 * Math.PI;
-    P.ellipse(st, cx, cy, rx, ry, phi, t1, t1 + dt, !fs);
+    N.canvasEllipse(st, null, cx, cy, rx, ry, phi, t1, t1 + dt, !fs);
   }
   // Point-in-path (device space) by flattening curves.
   function flattenOps(ops) {
@@ -436,7 +380,7 @@
 
   // SVG geometry (svg.js): path data → flattened subpaths with a closed flag.
   define('svgPathPolys', (d) => {
-    const ops = new Path2D(String(d))[S].ops;
+    const ops = N.canvasPathNumbers(new Path2D(String(d))[S]);
     const out = [];
     let cur = null, last = [0, 0];
     for (let i = 0; i < ops.length;) {
@@ -458,7 +402,10 @@
     }
     return out;
   });
-  define('measureText', (text, font) => N.canvasMeasureText(String(text), String(font)));
+  define('measureText', (text, font) => {
+    const r = N.canvasMeasureText(String(text), String(font));
+    return { width: r[0], ascent: r[1], descent: r[2], fontAscent: r[3], fontDescent: r[4], inkLeft: r[5], inkRight: r[6], size: r[7] };
+  });
 
   // -------------------------------------------------------- color spaces
   // PredefinedColorSpace: 8-bit canvas and ImageData pixels are encoded in
@@ -552,18 +499,27 @@
   const surfaces = new WeakMap();
   function surfaceOf(canvas) {
     let s = surfaces.get(canvas);
-    const w = canvas.width >>> 0, h = canvas.height >>> 0;
     const generation = N.canvasSync(canvas);
+    // (A 2D bitmap of another size is another generation.)
+    if (s && s.mode === '2d' && s.generation === generation) return s;
+    const w = canvas.width >>> 0, h = canvas.height >>> 0;
     if (!s) { s = { width: w, height: h, owner: canvas, el: true, ctx: null, generation, unshown: false }; surfaces.set(canvas, s); }
-    else if (s.width !== w || s.height !== h || s.generation !== generation) {
-      // Resizing a canvas clears it and resets the context.
-      s.width = w; s.height = h; s.generation = generation;
-      if (s.mode === 'webgl') N.resizeWebGLSurface(s, w, h);
-      else if (s.ctx && s.mode === '2d') resetState(s.ctx);
-      markDirty(s);
-    }
+    else if (s.width !== w || s.height !== h || s.generation !== generation) resized(s, w, h, generation);
     return s;
   }
+  // Resizing a canvas clears it and resets the context.
+  function resized(s, w, h, generation) {
+    s.width = w; s.height = h; s.generation = generation;
+    if (s.mode === 'webgl') N.resizeWebGLSurface(s, w, h);
+    else if (s.ctx && s.mode === '2d') resetState(s.ctx);
+    markDirty(s);
+  }
+  // The DOM calls this when a dimension attribute of a canvas that is not
+  // WebGL's has been set, with the size and generation of its new bitmap.
+  N.registerProto('__canvas_resized', function changed(canvas, w, h, generation) {
+    const s = surfaces.get(canvas);
+    if (s) resized(s, w, h, generation);
+  });
   // A new bitmap of the surface's size, outside of a resize.
   function clearSurface(s) {
     N.canvasResize(s.owner, s.width, s.height);
@@ -572,7 +528,8 @@
   const pendingFlush = new Set();
   let flushQueued = false;
   function markDirty(s) {
-    if (!s.el) return;
+    if (!s.el || (s.pending && flushQueued)) return;
+    s.pending = true;
     pendingFlush.add(s);
     if (!flushQueued) { flushQueued = true; queueMicrotask(flushCanvases); }
   }
@@ -587,6 +544,7 @@
   function flushCanvases() {
     flushQueued = false;
     for (const s of pendingFlush) {
+      s.pending = false;
       // (False: connected, but to a document that is not shown.)
       s.unshown = !ownerConnected(s.owner) || N.canvasPresent(s.owner) === false;
       // (A buffer that was not shown is not discarded.)
@@ -607,27 +565,46 @@
 
   // ------------------------------------------------ CanvasRenderingContext2D
   const DEFAULT_STATE = () => ({ fillStyle: '#000000', fill: [0, 0, 0, 1], strokeStyle: '#000000', stroke: [0, 0, 0, 1], globalAlpha: 1, globalCompositeOperation: 'source-over', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, lineDash: [], lineDashOffset: 0, font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic', direction: 'inherit', letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadow: [0, 0, 0, 0], shadowOffsetX: 0, shadowOffsetY: 0, filter: 'none', imageSmoothingEnabled: true, imageSmoothingQuality: 'low', lang: 'inherit', m: [1, 0, 0, 1, 0, 0], clip: null });
-  function resetState(ctx) { ctx[S].state = DEFAULT_STATE(); ctx[S].stack = []; ctx[S].path = newPathState(() => ctx[S].state.m); }
+  function resetState(ctx) { ctx[S].state = DEFAULT_STATE(); ctx[S].stack = []; ctx[S].path = N.canvasPath(); }
   const surf = (ctx) => { const c = ctx[S]; return c.el ? surfaceOf(c.canvas) : c.surface; };
-  function params(ctx) {
-    const st = ctx[S].state;
-    return { alpha: st.globalAlpha, op: st.globalCompositeOperation, clip: st.clip, shadowColor: st.shadow[3] > 0 ? F64(st.shadow) : null, shadowBlur: st.shadowBlur, shadowOffsetX: st.shadowOffsetX, shadowOffsetY: st.shadowOffsetY };
+  // The last arguments of a drawing native: opacity, operator (null: the
+  // usual one), clip and this. (A plain drawing state makes no object.)
+  const operatorOf = (st) => (st.globalCompositeOperation === 'source-over' ? null : st.globalCompositeOperation);
+  function shadowOf(st) {
+    const c = st.shadow;
+    return c[3] > 0 && (st.shadowBlur > 0 || st.shadowOffsetX !== 0 || st.shadowOffsetY !== 0) ? [c[0], c[1], c[2], c[3], st.shadowBlur, st.shadowOffsetX, st.shadowOffsetY] : null;
   }
-  // Ops of the current path or of a Path2D (user space → device).
-  const opsOf = (ctx, path) => F64(path ? transformOps(path[S].ops, ctx[S].state.m) : ctx[S].path.ops);
+  // The operations of the current path (device space) or of a Path2D
+  // mapped to it, as numbers.
+  const numbersOf = (ctx, path) => (path ? N.canvasPathNumbers(path[S], ctx[S].state.m) : N.canvasPathNumbers(ctx[S].path));
+  // The path of the rectangle operations: used and forgotten in each.
+  const rectPath = N.canvasPath();
   function strokeSpec(st) {
-    return { width: st.lineWidth, cap: st.lineCap, join: st.lineJoin, miter: st.miterLimit, dashes: st.lineDash.length ? F64(st.lineDash) : null, dashOffset: st.lineDashOffset };
+    return { width: st.lineWidth, cap: st.lineCap, join: st.lineJoin, miter: st.miterLimit, dashes: st.lineDash.length ? st.lineDash : null, dashOffset: st.lineDashOffset };
   }
   function transformBy(ctx, a, b, c, d, e, f) {
+    a = +a; b = +b; c = +c; d = +d; e = +e; f = +f;
     if (!ok6(a, b, c, d, e, f)) return;
     const st = ctx[S].state, m = st.m;
     st.m = [m[0] * a + m[2] * b, m[1] * a + m[3] * b, m[0] * c + m[2] * d, m[1] * c + m[3] * d, m[0] * e + m[2] * f + m[4], m[1] * e + m[3] * f + m[5]];
+  }
+  // Draw a path; `m` maps one in user space (Path2D).
+  function fillWith(ctx, sf, path, m, evenOdd) {
+    const st = ctx[S].state;
+    N.canvasFill(sf.owner, path, m, evenOdd, paintOf(st.fillStyle, st.fill), st.m, st.globalAlpha, operatorOf(st), st.clip, shadowOf(st));
+    markDirty(sf);
+  }
+  function strokeWith(ctx, sf, path, m) {
+    const st = ctx[S].state;
+    N.canvasStroke(sf.owner, path, m, strokeSpec(st), paintOf(st.strokeStyle, st.stroke), st.m, st.globalAlpha, operatorOf(st), st.clip, shadowOf(st));
+    markDirty(sf);
   }
   class CanvasRenderingContext2D {
     constructor() { ILLEGAL(); }
     get canvas() { return this[S].canvas; }
     getContextAttributes() { return Object.assign({}, this[S].attrs); }
-    save() { const st = this[S].state; this[S].stack.push(Object.assign({}, st, { m: st.m.slice(), lineDash: st.lineDash.slice() })); }
+    // (The arrays in a state are replaced, never written to: both share them.)
+    save() { const o = this[S]; o.stack.push(N.canvasCopyState(o.state)); }
     restore() {
       const s = this[S].stack.pop();
       if (!s) return;
@@ -640,7 +617,7 @@
     // (scale, rotate and translate transform directly, not through the
     // public operation and its checks.)
     scale(x, y) { transformBy(this, x, 0, 0, y, 0, 0); }
-    rotate(a) { const c = Math.cos(a), s = Math.sin(a); transformBy(this, c, s, -s, c, 0, 0); }
+    rotate(a) { a = +a; const c = Math.cos(a), s = Math.sin(a); transformBy(this, c, s, -s, c, 0, 0); }
     translate(x, y) { transformBy(this, 1, 0, 0, 1, x, y); }
     transform(a, b, c, d, e, f) { transformBy(this, a, b, c, d, e, f); }
     getTransform() { const m = this[S].state.m; return new g.DOMMatrix([m[0], m[1], m[2], m[3], m[4], m[5]]); }
@@ -652,58 +629,54 @@
         if (v.every(Number.isFinite)) this[S].state.m = v;
         return;
       }
+      a = +a; b = +b; c = +c; d = +d; e = +e; f = +f;
       if (!ok6(a, b, c, d, e, f)) return;
       this[S].state.m = [a, b, c, d, e, f];
     }
     resetTransform() { this[S].state.m = [1, 0, 0, 1, 0, 0]; }
-    beginPath() { this[S].path = newPathState(() => this[S].state.m); }
+    beginPath() { N.canvasPathClear(this[S].path); }
     fill(a, b) {
-      const [path, rule] = a instanceof Path2D ? [a, b] : [null, a];
-      const st = this[S].state, sf = surf(this);
-      N.canvasFill(sf.owner, opsOf(this, path), rule === 'evenodd' ? 'evenodd' : 'nonzero', paintOf(st.fillStyle, st.fill), F64(st.m), params(this));
-      markDirty(sf);
+      const sf = surf(this);
+      if (a instanceof Path2D) fillWith(this, sf, a[S], this[S].state.m, b === 'evenodd');
+      else fillWith(this, sf, this[S].path, null, a === 'evenodd');
     }
     stroke(path) {
-      const st = this[S].state, sf = surf(this);
-      N.canvasStroke(sf.owner, opsOf(this, path instanceof Path2D ? path : null), strokeSpec(st), paintOf(st.strokeStyle, st.stroke), F64(st.m), params(this));
-      markDirty(sf);
+      const sf = surf(this);
+      if (path instanceof Path2D) strokeWith(this, sf, path[S], this[S].state.m);
+      else strokeWith(this, sf, this[S].path, null);
     }
     clip(a, b) {
       const [path, rule] = a instanceof Path2D ? [a, b] : [null, a];
       const sf = surf(this);
       const old = this[S].state.clip;
-      this[S].state.clip = N.canvasClip(sf.owner, opsOf(this, path), rule === 'evenodd' ? 'evenodd' : 'nonzero', old);
+      this[S].state.clip = N.canvasClip(sf.owner, path ? path[S] : this[S].path, path ? this[S].state.m : null, rule === 'evenodd', old);
       releaseClip(this, old);
     }
     isPointInPath(a, b, c, d) {
       const [path, x, y, rule] = a instanceof Path2D ? [a, b, c, d] : [null, a, b, c];
-      return pointInPolys(flattenOps(Array.from(opsOf(this, path))), +x, +y, rule === 'evenodd');
+      return pointInPolys(flattenOps(numbersOf(this, path)), +x, +y, rule === 'evenodd');
     }
     isPointInStroke(a, b, c) {
       const [path, x, y] = a instanceof Path2D ? [a, b, c] : [null, a, b];
       const st = this[S].state;
       const scale = Math.sqrt(Math.abs(st.m[0] * st.m[3] - st.m[1] * st.m[2])) || 1;
-      return nearPolyline(flattenOps(Array.from(opsOf(this, path))), +x, +y, (st.lineWidth * scale) / 2);
+      return nearPolyline(flattenOps(numbersOf(this, path)), +x, +y, (st.lineWidth * scale) / 2);
     }
     fillRect(x, y, w, h) {
-      if (!ok4(x, y, w, h)) return;
-      const p = newPathState(() => this[S].state.m); P.rect(p, +x, +y, +w, +h);
-      const st = this[S].state, sf = surf(this);
-      N.canvasFill(sf.owner, F64(p.ops), 'nonzero', paintOf(st.fillStyle, st.fill), F64(st.m), params(this));
-      markDirty(sf);
+      x = +x; y = +y; w = +w; h = +h;
+      if (!N.canvasOnlyRect(rectPath, this[S].state.m, x, y, w, h)) return;
+      fillWith(this, surf(this), rectPath, null, false);
     }
     strokeRect(x, y, w, h) {
-      if (!ok4(x, y, w, h)) return;
-      const p = newPathState(() => this[S].state.m); P.rect(p, +x, +y, +w, +h);
-      const st = this[S].state, sf = surf(this);
-      N.canvasStroke(sf.owner, F64(p.ops), strokeSpec(st), paintOf(st.strokeStyle, st.stroke), F64(st.m), params(this));
-      markDirty(sf);
+      x = +x; y = +y; w = +w; h = +h;
+      if (!N.canvasOnlyRect(rectPath, this[S].state.m, x, y, w, h)) return;
+      strokeWith(this, surf(this), rectPath, null);
     }
     clearRect(x, y, w, h) {
-      if (!ok4(x, y, w, h)) return;
-      const p = newPathState(() => this[S].state.m); P.rect(p, +x, +y, +w, +h);
+      x = +x; y = +y; w = +w; h = +h;
+      if (!N.canvasOnlyRect(rectPath, this[S].state.m, x, y, w, h)) return;
       const sf = surf(this);
-      N.canvasClear(sf.owner, F64(p.ops), { clip: this[S].state.clip });
+      N.canvasClear(sf.owner, rectPath, this[S].state.clip);
       markDirty(sf);
     }
     createImageData(a, b, settings) {
@@ -734,6 +707,7 @@
       markDirty(sf);
     }
     drawImage(image, ...a) {
+      for (let i = 0; i < a.length; i++) a[i] = +a[i];
       const src = sourceInfo(image);
       if (!src) return;
       // SVG source rectangles use the intrinsic viewport. A raster with
@@ -765,10 +739,10 @@
         sx *= rx; sw *= rx; sy *= ry; sh *= ry;
       }
       const st = this[S].state, sf = surf(this);
-      N.canvasDrawImage(sf.owner, image, F64([sx, sy, sw, sh]), F64([dx, dy, dw, dh]), F64(st.m), params(this), st.imageSmoothingEnabled);
+      N.canvasDrawImage(sf.owner, image, [sx, sy, sw, sh], [dx, dy, dw, dh], st.m, st.imageSmoothingEnabled, st.globalAlpha, operatorOf(st), st.clip, shadowOf(st));
       markDirty(sf);
     }
-    createLinearGradient(x0, y0, x1, y1) { if (!ok(x0, y0, x1, y1)) throw new TypeError("Failed to execute 'createLinearGradient': The provided double value is non-finite."); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'linear', x0: +x0, y0: +y0, x1: +x1, y1: +y1, stops: [], noContext: !this[S].el }); return gr; }
+    createLinearGradient(x0, y0, x1, y1) { x0 = +x0; y0 = +y0; x1 = +x1; y1 = +y1; if (!ok4(x0, y0, x1, y1)) throw new TypeError("Failed to execute 'createLinearGradient': The provided double value is non-finite."); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'linear', x0: +x0, y0: +y0, x1: +x1, y1: +y1, stops: [], noContext: !this[S].el }); return gr; }
     createRadialGradient(x0, y0, r0, x1, y1, r1) { if (!ok6(+x0, +y0, +r0, +x1, +y1, +r1)) throw new TypeError("Failed to execute 'createRadialGradient': The provided double value is non-finite."); if (r0 < 0 || r1 < 0) throw domError(`The ${r0 < 0 ? 'r0' : 'r1'} provided is less than 0.`, 'IndexSizeError'); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'radial', x0: +x0, y0: +y0, r0: +r0, x1: +x1, y1: +y1, r1: +r1, stops: [], noContext: !this[S].el }); return gr; }
     createConicGradient(angle, x, y) { if (!(fin(+angle) && fin(+x) && fin(+y))) throw new TypeError("Failed to execute 'createConicGradient': The provided double value is non-finite."); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'conic', angle: +angle, x0: +x, y0: +y, stops: [], noContext: !this[S].el }); return gr; }
     createPattern(image, repetition) {
@@ -788,16 +762,19 @@
     fillText(text, x, y, maxWidth) { drawText(this, text, x, y, maxWidth, false); }
     strokeText(text, x, y, maxWidth) { drawText(this, text, x, y, maxWidth, true); }
     measureText(text) {
-      const sp = spacingPx(this[S].state);
+      text = String(text);
+      const st = this[S].state;
+      const sp = spacingPx(st);
       resolveDirection(this);
-      const r = N.canvasMeasureText(String(text), this[S].state.font, sp[0], sp[1], this[S].state.fontKerning === 'none' ? 1 : 0);
-      const tm = Object.create(TextMetrics.prototype);
-      const align = alignOffset(this[S].state, r.width);
-      const base = baselineOffset(this[S].state.textBaseline, r);
+      const r = N.canvasMeasureText(text, st.font, sp[0], sp[1], st.fontKerning === 'none' ? 1 : 0);
+      const tm = create(TextMetrics.prototype);
+      const width = r[0], asc = r[3], desc = r[4];
+      const align = alignOffset(st, width);
+      const base = baselineOffset(st.textBaseline, asc, desc);
       // The em square split in the font's ascent : descent proportion.
-      const asc = r.fontAscent, desc = r.fontDescent, em = r.size || (asc + desc);
+      const em = r[7] || (asc + desc);
       const emAscent = asc + desc > 0 ? em * asc / (asc + desc) : em;
-      hidden(tm, S, { width: r.width, actualBoundingBoxLeft: align - r.inkLeft, actualBoundingBoxRight: r.inkRight - align, fontBoundingBoxAscent: asc - base, fontBoundingBoxDescent: desc + base, actualBoundingBoxAscent: r.ascent - base, actualBoundingBoxDescent: r.descent + base, emHeightAscent: emAscent - base, emHeightDescent: em - emAscent + base, hangingBaseline: asc * 0.8 - base, alphabeticBaseline: -base, ideographicBaseline: -desc - base });
+      hidden(tm, S, { width, actualBoundingBoxLeft: align - r[5], actualBoundingBoxRight: r[6] - align, fontBoundingBoxAscent: asc - base, fontBoundingBoxDescent: desc + base, actualBoundingBoxAscent: r[1] - base, actualBoundingBoxDescent: r[2] + base, emHeightAscent: emAscent - base, emHeightDescent: em - emAscent + base, hangingBaseline: asc * 0.8 - base, alphabeticBaseline: -base, ideographicBaseline: -desc - base });
       return tm;
     }
     setLineDash(segments) { const s = Array.from(segments).map(Number); if (s.some((v) => !(v >= 0) || !isFinite(v))) return; this[S].state.lineDash = s.length % 2 ? s.concat(s) : s; }
@@ -806,8 +783,7 @@
     scrollPathIntoView() {}
   }
   tag(CanvasRenderingContext2D, 'CanvasRenderingContext2D');
-  const CTX_PATH_METHODS = pathMethods((o) => o[S].path);
-  for (const k of Object.keys(P)) hidden(CanvasRenderingContext2D.prototype, k, CTX_PATH_METHODS[k]);
+  for (const k of Object.keys(CTX_PATH_METHODS)) hidden(CanvasRenderingContext2D.prototype, k, CTX_PATH_METHODS[k]);
   // Free a clip mask once neither the state nor the save stack uses it.
   function releaseClip(ctx, id) {
     if (id === null || ctx[S].state.clip === id || ctx[S].stack.some((s) => s.clip === id)) return;
@@ -825,12 +801,12 @@
     }
   }
   // Distance from the requested baseline to the alphabetic one (added to y).
-  function baselineOffset(baseline, r) {
+  function baselineOffset(baseline, ascent, descent) {
     switch (baseline) {
-      case 'top': return r.fontAscent;
-      case 'hanging': return r.fontAscent * 0.8;
-      case 'middle': return (r.fontAscent - r.fontDescent) / 2;
-      case 'ideographic': case 'bottom': return -r.fontDescent;
+      case 'top': return ascent;
+      case 'hanging': return ascent * 0.8;
+      case 'middle': return (ascent - descent) / 2;
+      case 'ideographic': case 'bottom': return -descent;
       default: return 0;
     }
   }
@@ -923,22 +899,24 @@
   function drawText(ctx, text, x, y, maxWidth, stroke) {
     text = String(text);
     if (TEXT_SPACE.test(text)) text = text.replace(TEXT_SPACE_ALL, ' ');
-    if (!ok(x, y)) return;
+    x = +x; y = +y;
+    if (!fin(x) || !fin(y)) return;
     // A maxWidth of zero, a negative one or NaN draws nothing.
-    if (maxWidth !== undefined && !(+maxWidth > 0)) return;
+    if (maxWidth !== undefined && !((maxWidth = +maxWidth) > 0)) return;
     const st = ctx[S].state, sf = surf(ctx);
     resolveDirection(ctx);
     const sp = spacingPx(st);
     const r = N.canvasMeasureText(text, st.font, sp[0], sp[1], st.fontKerning === 'none' ? 1 : 0);
+    const width = r[0];
     let m = st.m;
-    if (maxWidth !== undefined && r.width > maxWidth && maxWidth > 0) {
+    if (maxWidth !== undefined && width > maxWidth) {
       // Condense horizontally to fit.
-      const f = maxWidth / r.width;
+      const f = maxWidth / width;
       m = [m[0] * f, m[1] * f, m[2], m[3], m[4] + (1 - f) * (m[0] * x), m[5] + (1 - f) * (m[1] * x)];
     }
-    const tx = x - alignOffset(st, r.width), ty = y + baselineOffset(st.textBaseline, r);
+    const tx = x - alignOffset(st, width), ty = y + baselineOffset(st.textBaseline, r[3], r[4]);
     const paint = stroke ? paintOf(st.strokeStyle, st.stroke) : paintOf(st.fillStyle, st.fill);
-    N.canvasFillText(sf.owner, text, tx, ty, st.font, paint, F64(m), params(ctx), stroke ? st.lineWidth : 0, sp[0], sp[1], st.fontKerning === 'none' ? 1 : 0);
+    N.canvasFillText(sf.owner, text, tx, ty, st.font, paint, m, stroke ? st.lineWidth : 0, sp[0], sp[1], st.fontKerning === 'none' ? 1 : 0, st.globalAlpha, operatorOf(st), st.clip, shadowOf(st));
     markDirty(sf);
   }
   // Serialized fonts by source text; false: the size is relative.
@@ -1107,13 +1085,6 @@
     if (surface && surface.mode === 'webgl') {
       surface.width = canvas.width >>> 0; surface.height = canvas.height >>> 0;
       N.resizeWebGLSurface(surface, surface.width, surface.height);
-      markDirty(surface);
-    } else if (surface && surface.width === canvas.width >>> 0 && surface.height === canvas.height >>> 0) {
-      // A 2D bitmap is cleared and its context reset even when the
-      // size does not change (a new size is applied, lazily, by
-      // surfaceOf()).
-      clearSurface(surface);
-      if (surface.ctx) resetState(surface.ctx);
       markDirty(surface);
     }
   };
@@ -1297,7 +1268,7 @@
         if (isA(from, HTMLCanvasElement)) surfaceOf(from);
         const bm = newBitmap();
         const answer = isA(from, HTMLVideoElement) && from.readyState < 2 ? null
-          : N.canvasBitmapNew(bm, from, crop ? F64(crop) : null, rw ?? null, rh ?? null, orientation === 'flipY', quality !== 'pixelated', premultiply === 'premultiply');
+          : N.canvasBitmapNew(bm, from, crop || null, rw ?? null, rh ?? null, orientation === 'flipY', quality !== 'pixelated', premultiply === 'premultiply');
         if (answer === true) setTimeout(() => resolve(bm), 0);
         else if (answer === 'allocation') reject(domError('The ImageBitmap could not be allocated.', 'InvalidStateError'));
         else reject(sourceError(answer) || domError('The source image could not be decoded.', 'InvalidStateError'));

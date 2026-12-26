@@ -214,6 +214,9 @@ impl HostEnv for WorkerEnv<'_> {
     fn detached_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         self.outer.detached_fetcher()
     }
+    fn network_signal(&self) -> Option<rabbithole_net::wake::NetworkSignal> {
+        self.outer.network_signal()
+    }
     fn fetch(&mut self, mut req: Request) -> Result<Response, String> {
         let Some(fetcher) = self.detached(&mut req) else { self.name_client(&mut req); return self.outer.fetch(req) };
         let started = std::time::Instant::now();
@@ -232,7 +235,7 @@ impl HostEnv for WorkerEnv<'_> {
         if !req.url.is_http() {
             return None;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = rabbithole_net::wake::wake_channel(fetcher.signal.as_ref());
         std::thread::spawn(move || {
             let _ = tx.send(fetcher.request(&req).map_err(|e| e.to_string()));
         });
@@ -243,7 +246,7 @@ impl HostEnv for WorkerEnv<'_> {
         if !req.url.is_http() {
             return None;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = rabbithole_net::wake::wake_channel(fetcher.signal.as_ref());
         std::thread::spawn(move || {
             let result = fetcher.request(&req).map_err(|e| e.to_string());
             let _ = tx.send((std::time::Instant::now(), result));
@@ -761,6 +764,7 @@ impl ScriptHost {
     fn finish_pending_workers(&mut self, env: &mut dyn HostEnv) -> bool {
         let mut progress = false;
         let mut index = 0;
+        self.state.borrow_mut().looks.workers.take(env.network_signal().as_ref());
         while let Some(pending) = self.pending_workers.get(index) {
             let response = match pending.fetch.reply.try_recv() {
                 Ok(result) => result.and_then(|reply| reply.into_buffered()),
@@ -946,9 +950,14 @@ impl ScriptHost {
         !self.state.borrow().workers.ops.is_empty() || self.workers.iter().any(|w| !w.inbox.is_empty() || w.host.has_worker_work())
     }
 
+    /// Whether a worker waits for the network, or its script does.
+    pub(crate) fn workers_wait_for_network(&self) -> bool {
+        !self.pending_workers.is_empty() || self.workers.iter().any(|w| w.host.waits_for_network())
+    }
+
     /// Earliest due time of the workers' timers.
     pub(crate) fn workers_next_due(&self) -> Option<f64> {
-        let startup_poll = (!self.pending_workers.is_empty()).then(|| self.state.borrow().last_tick + 10.0);
+        let startup_poll = (!self.pending_workers.is_empty() && self.state.borrow().looks.workers.stale()).then(|| self.state.borrow().last_tick + 10.0);
         // A worker collection under way needs ticks to go on (see `pump_workers`).
         let collecting = self.workers.iter().any(|w| w.host.gc_work_pending()).then(|| self.state.borrow().last_tick + 16.0);
         let startup_poll = match (startup_poll, collecting) {

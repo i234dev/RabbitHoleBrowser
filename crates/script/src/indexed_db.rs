@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rabbithole_js::{JsResult, Realm, Value, V};
+use rabbithole_net::wake::NetworkSignal;
 
 mod changes;
 mod store_update;
@@ -35,6 +36,8 @@ struct Registry {
     next: Ticket,
     databases: BTreeMap<(String, String), Database>,
     notices: BTreeMap<Ticket, Vec<Notice>>,
+    /// How to wake the event loop of a binding, which may be another thread's.
+    signals: BTreeMap<Ticket, NetworkSignal>,
     backend: Option<Backend>,
     /// Brokered mode: origins whose databases were already fetched.
     loaded: BTreeSet<String>,
@@ -435,6 +438,7 @@ impl IndexedDbRegistry {
                 let notices = registry.notices.entry(owner).or_default();
                 notices.retain(|notice| !matches!(notice, Notice::VersionChange { connection: pending, .. } if *pending == connection));
                 notices.push(Notice::ForcedClose(connection));
+                if let Some(signal) = registry.signals.get(&owner) { signal.notify(); }
             }
         }
         Ok(())
@@ -445,7 +449,12 @@ impl Binding {
     fn new() -> Self {
         let (origin, registry) = with_env(|env| (env.security_origin(), env.indexed_db_registry()));
         let registry = if origin == "null" { IndexedDbRegistry::default() } else { registry.unwrap_or_default() };
-        let owner = registry.0.lock().unwrap().ticket();
+        let owner = {
+            let mut registry = registry.0.lock().unwrap();
+            let owner = registry.ticket();
+            if let Some(signal) = with_env(|env| env.network_signal()) { registry.signals.insert(owner, signal); }
+            owner
+        };
         Self { registry, owner, origin, callback: None, cleanups: Vec::new() }
     }
 
@@ -462,6 +471,7 @@ impl Drop for Binding {
     fn drop(&mut self) {
         let mut registry = self.registry.0.lock().unwrap();
         registry.notices.remove(&self.owner);
+        registry.signals.remove(&self.owner);
         for ((origin, _), db) in &mut registry.databases {
             if origin != &self.origin { continue; }
             db.connections.retain(|_, owner| *owner != self.owner);
@@ -641,6 +651,7 @@ fn poll_connection(registry: &mut Registry, key: &(String, String), owner: Ticke
                 registry.notices.entry(target).or_default().push(Notice::VersionChange {
                     name: key.1.clone(), request: id, connection, old_version: old, new_version,
                 });
+                if let Some(signal) = registry.signals.get(&target) { signal.notify(); }
             }
         }
         if op.awaiting.as_ref().is_some_and(|awaiting| awaiting.is_empty()) && !op.blocked {

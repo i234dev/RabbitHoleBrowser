@@ -167,6 +167,7 @@ use rabbithole_js::V;
 use host::{state, HostState, StateGuard};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_js::{Realm, Value};
+use rabbithole_net::wake::NetworkSignal;
 use rabbithole_net::Url;
 use std::cell::RefCell;
 use crate::host::{HashMap, HashSet};
@@ -579,6 +580,29 @@ pub struct ScriptHost {
     service_workers: Option<ServiceWorkerRegistry>,
 }
 
+/// Call the functions that wait for a stylesheet or font of the document
+/// (`N.afterNetwork`), when something arrived. One that still waits asks again.
+fn run_network_waiters(realm: &mut Realm) -> bool {
+    let signal = with_env(|env| env.network_signal());
+    let waiters = {
+        let st = state();
+        let mut st = st.borrow_mut();
+        if st.network_waiters.is_empty() || !st.looks.waiters.stale() {
+            return false;
+        }
+        st.looks.waiters.take(signal.as_ref());
+        std::mem::take(&mut st.network_waiters)
+    };
+    for f in waiters {
+        realm.begin_task();
+        host::call_logged(realm, &f, Value::Undefined, &[], "font loading");
+        host::unroot_value(realm, &f);
+        shadow::flush(realm);
+        realm.run_jobs();
+    }
+    true
+}
+
 /// Worker realms: the worker global scope (after the window APIs).
 const WORKER_JS: &str = include_str!("js/worker.js");
 
@@ -728,6 +752,7 @@ impl ScriptHost {
             cur_chain: 0,
             grace_until: 0.0,
             last_tick: 0.0,
+            last_tick_at: None,
             last_hidden: media::page_hidden(),
             unload_hidden: false,
             dirty: false,
@@ -777,6 +802,8 @@ impl ScriptHost {
             console_marks: HashMap::default(),
             console_counts: HashMap::default(),
             pending_script_events: Vec::new(),
+            looks: Default::default(),
+            network_waiters: Vec::new(),
             pending_script_fetches: Vec::new(),
             pending_fetches: Vec::new(),
             keepalive_bytes: None,
@@ -1518,14 +1545,16 @@ impl ScriptHost {
     /// [`TICK_SLICE`] of timer work the call yields; timers still due stay
     /// due and run on the next call.
     pub fn run_timers(&mut self, env: &mut dyn HostEnv, now_ms: f64) -> bool {
-        self.poll_script_fetches();
+        self.poll_script_fetches(env.network_signal().as_ref());
         self.run_timers_after_script_poll(env, now_ms)
     }
 
     /// Take a snapshot of completed dynamic scripts before the embedder
     /// drains Resource Timing. Each response is sent after its timing entry.
-    pub fn poll_script_fetches(&mut self) {
-        node::poll_script_fetches(&mut self.state.borrow_mut().pending_script_fetches);
+    pub fn poll_script_fetches(&mut self, signal: Option<&NetworkSignal>) {
+        let mut st = self.state.borrow_mut();
+        st.looks.scripts.take(signal);
+        node::poll_script_fetches(&mut st.pending_script_fetches);
     }
 
     /// Like [`Self::run_timers`] after [`Self::poll_script_fetches`]. Responses
@@ -1534,7 +1563,12 @@ impl ScriptHost {
         let own = self.enter(env, |realm| {
             let slice_end = std::time::Instant::now() + TICK_SLICE;
             let slice_end = realm.wall_deadline().map(|deadline| deadline.min(slice_end)).unwrap_or(slice_end);
-            state().borrow_mut().last_tick = now_ms;
+            {
+                let st = state();
+                let mut st = st.borrow_mut();
+                st.last_tick = now_ms;
+                st.last_tick_at = Some(std::time::Instant::now());
+            }
             realm.begin_task();
             // The embedder showed or hid the tab: document.hidden changed.
             let hidden = media::page_hidden();
@@ -1545,6 +1579,7 @@ impl ScriptHost {
             let mut ran = visibility_changed;
             ran |= node::run_ready_script_fetches(realm);
             ran |= fetch::run_ready_fetches(realm);
+            ran |= run_network_waiters(realm);
             ran |= indexed_db::deliver_notices(realm);
             // Timers due, in order of due time then id. Fetch completions
             // may have used the whole slice: a due timer still gets one
@@ -1786,8 +1821,9 @@ impl ScriptHost {
             let soon = st.last_tick + 50.0;
             due = Some(due.map(|d| d.min(soon)).unwrap_or(soon));
         }
-        if !st.sockets_idle() {
-            // Poll open connections every ~16 ms.
+        if !st.sockets_idle() && st.looks.sockets.stale() {
+            // Something may have come through a connection. What comes in
+            // bursts is delivered every ~16 ms.
             let soon = st.last_tick + 16.0;
             due = Some(due.map(|d| d.min(soon)).unwrap_or(soon));
         }
@@ -1801,12 +1837,20 @@ impl ScriptHost {
         if st.indexed_db.as_ref().is_some_and(indexed_db::Binding::has_work) {
             due = Some(due.map(|time| time.min(st.last_tick)).unwrap_or(st.last_tick));
         }
-        if !st.pending_script_fetches.is_empty() || !st.pending_fetches.is_empty() || !st.pending_fetch_reads.is_empty() {
-            // Poll background script downloads every ~10 ms (a hidden tab: every 250 ms).
+        let answers = (!st.pending_script_fetches.is_empty() && st.looks.scripts.stale())
+            || (!st.pending_fetches.is_empty() && st.looks.fetches.stale())
+            || (!st.pending_fetch_reads.is_empty() && st.looks.reads.stale())
+            || (!st.network_waiters.is_empty() && st.looks.waiters.stale());
+        if answers {
+            // A background request may have been answered. Answers that come
+            // in bursts are delivered every ~10 ms (a hidden tab: 250 ms).
             let soon = st.last_tick + if st.hidden && st.throttled { 250.0 } else { 10.0 };
             due = Some(due.map(|d| d.min(soon)).unwrap_or(soon));
         }
         drop(st);
+        if let Some(limit) = self.xhr_timeout_due() {
+            due = Some(due.map(|d| d.min(limit)).unwrap_or(limit));
+        }
         if self.has_worker_work() {
             let now = self.state.borrow().last_tick;
             due = Some(due.map(|d| d.min(now)).unwrap_or(now));
@@ -1818,6 +1862,35 @@ impl ScriptHost {
             due = Some(due.map(|d| d.min(w)).unwrap_or(w));
         }
         due
+    }
+
+    /// When the first asynchronous XMLHttpRequest still waiting reaches its
+    /// `timeout`. (One without a signal is looked at all the time anyway.)
+    fn xhr_timeout_due(&self) -> Option<f64> {
+        let st = self.state.borrow();
+        let (tick, at) = (st.last_tick, st.last_tick_at?);
+        if st.pending_fetches.is_empty() {
+            return None;
+        }
+        // SAFETY: a host that is asked when it is due runs no script.
+        let deadline = fetch::first_xhr_deadline(unsafe { &*self.agent.realm_ptr() }, &st.pending_fetches)?;
+        Some(tick + deadline.saturating_duration_since(at).as_secs_f64() * 1000.0)
+    }
+
+    /// Time (ms) of the last `run_timers` call.
+    pub fn last_tick(&self) -> f64 {
+        self.state.borrow().last_tick
+    }
+
+    /// Whether anything waits for the network: a request, a connection or a
+    /// worker's script (workers included).
+    pub fn waits_for_network(&self) -> bool {
+        let own = {
+            let st = self.state.borrow();
+            !st.pending_script_fetches.is_empty() || !st.pending_fetches.is_empty() || !st.pending_fetch_reads.is_empty() || !st.network_waiters.is_empty() || !st.sockets_idle()
+        };
+        own || self.workers_wait_for_network()
+            || self.service_workers.as_ref().is_some_and(ServiceWorkerRegistry::waits_for_network)
     }
 
     /// Are there listeners for `event_type` on `node` (not counting ancestors)?

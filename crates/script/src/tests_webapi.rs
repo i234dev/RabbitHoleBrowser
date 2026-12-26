@@ -3337,6 +3337,226 @@ fn canvas_present_job_survives_an_owner_that_is_not_a_node() {
     assert_eq!(out, ["done 255"]);
 }
 
+/// Setting a dimension of a canvas, however it is done and whether or not it
+/// changes the size, resets its context there and then: what the page sets
+/// afterwards is for every following drawing.
+#[test]
+fn canvas_state_set_after_a_resize_is_kept() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r##"
+        const resizes = {
+            width: (c) => { c.width = 30; },
+            same: (c) => { c.width = 20; },
+            height: (c) => { c.height = 30; },
+            both: (c) => { c.width = 40; c.height = 40; },
+            attribute: (c) => c.setAttribute('width', '30'),
+            'same attribute': (c) => c.setAttribute('height', '20'),
+            namespace: (c) => c.setAttributeNS(null, 'height', '30'),
+            removed: (c) => c.removeAttribute('width'),
+        };
+        for (const [name, resize] of Object.entries(resizes)) for (const early of [false, true]) {
+            const c = document.createElement('canvas'); c.width = c.height = 20;
+            if (early) document.body.appendChild(c);
+            const ctx = c.getContext('2d');
+            const at = (x, y) => '#' + Array.from(ctx.getImageData(x, y, 1, 1).data, (v) => (v >> 4).toString(16)).join('');
+            ctx.fillStyle = 'blue'; ctx.translate(3, 3); ctx.lineWidth = 9; ctx.save(); ctx.rect(0, 0, 20, 20); ctx.fill();
+            resize(c);
+            const cleared = [at(10, 10), ctx.fillStyle, ctx.lineWidth, ctx.getTransform().isIdentity, ctx.isPointInPath(5, 5)].join();
+            ctx.fillStyle = '#f00'; ctx.strokeStyle = '#0f0'; ctx.lineWidth = 2; ctx.translate(1, 0);
+            ctx.beginPath(); ctx.rect(0, 0, 4, 4);
+            ctx.fill();
+            ctx.fillRect(6, 0, 4, 4);
+            ctx.beginPath(); ctx.moveTo(0, 10); ctx.lineTo(18, 10); ctx.stroke();
+            ctx.strokeRect(2, 14, 4, 4);
+            // (The state saved before the resize is gone.)
+            ctx.restore();
+            ctx.fillRect(12, 0, 4, 4);
+            const drawn = [at(2, 2), at(8, 2), at(14, 2), at(5, 10), at(3, 16), at(0, 2)].join();
+            if (cleared !== '#0000,#000000,1,true,false' || drawn !== '#f00f,#f00f,#f00f,#0f0f,#0f0f,#0000') console.log(name, early, cleared, drawn);
+        }
+        console.log('done');
+        "##,
+    );
+    assert_eq!(out, ["done"]);
+}
+
+/// The coordinates of paths, rectangles and transforms are WebIDL numbers:
+/// converted once, in order, and a call with one that is not finite does
+/// nothing.
+#[test]
+fn canvas_coordinates_are_converted_like_any_number() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=20 height=20></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        const px = (x, y) => ctx.getImageData(x, y, 1, 1).data[3];
+        const fresh = (f) => { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, 20, 20); ctx.beginPath(); f(); };
+        fresh(() => ctx.fillRect('2', '3', '5', { valueOf: () => 6 }));
+        console.log('rect', px(1, 3), px(2, 3), px(6, 8), px(7, 8), px(6, 9));
+        fresh(() => { ctx.moveTo('0', '0'); ctx.lineTo('10', 0); ctx.lineTo(10, [10]); ctx.lineTo('0', '10'); ctx.closePath(); ctx.fill(); });
+        console.log('lines', px(0, 0), px(9, 9), px(10, 10));
+        fresh(() => { ctx.arc('10', '10', '4', '0', '7'); ctx.fill(); });
+        console.log('arc', px(10, 10), px(10, 15));
+        fresh(() => { ctx.translate('5', 0); ctx.scale('2', '1'); ctx.fillRect(0, 0, 2, 2); });
+        console.log('transform', px(4, 0), px(5, 0), px(8, 0), px(9, 0));
+        const off = new OffscreenCanvas(4, 4); off.getContext('2d').fillRect(0, 0, 4, 4);
+        fresh(() => { ctx.drawImage(off, '3', '4'); ctx.fillStyle = ctx.createLinearGradient('0', '0', '20', '0'); });
+        console.log('image', px(3, 4), px(6, 7), px(7, 7), ctx.fillStyle instanceof CanvasGradient);
+        ctx.fillStyle = '#000';
+        fresh(() => { ctx.rect(0, 0, NaN, 5); ctx.arc(5, 5, Infinity, 0, 1); ctx.arc(5, 5, -1, 0, undefined); ctx.lineTo('x', 1); ctx.fillRect(0, 0, 5, 'x'); ctx.fill(); });
+        console.log('not finite', px(0, 0));
+        const order = [];
+        const n = (name, v) => ({ valueOf() { order.push(name); return v; } });
+        fresh(() => ctx.ellipse(n('x', NaN), n('y', 1), n('rx', 1), n('ry', 1), n('rot', 0), n('a0', 0), n('a1', 1), n('ccw', 0)));
+        console.log('order', order.join(' '));
+        for (const f of [() => ctx.arc(5, 5, -1, 0, 1), () => ctx.ellipse(5, 5, -2, 1, 0, 0, 1), () => ctx.ellipse(5, 5, 1, -3, 0, 0, 1), () => new Path2D().arcTo(1, 1, 5, 5, -4), () => ctx.lineTo(1n, 1), () => ctx.arc(1, 2, 3)]) {
+            try { f(); console.log('no error'); } catch (e) { console.log(e.name + ': ' + e.message); }
+        }
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "rect 0 255 255 0 0",
+            "lines 255 255 0",
+            "arc 255 0",
+            "transform 0 255 255 0",
+            "image 255 255 0 true",
+            "not finite 0",
+            "order x y rx ry rot a0 a1",
+            "IndexSizeError: The radius provided (-1) is negative.",
+            "IndexSizeError: The major-axis radius provided (-2) is negative.",
+            "IndexSizeError: The minor-axis radius provided (-3) is negative.",
+            "IndexSizeError: The radius provided (-4) is negative.",
+            "TypeError: Cannot convert a BigInt value to a number",
+            "TypeError: Failed to execute 'arc' on 'CanvasRenderingContext2D': 5 arguments required, but only 3 present.",
+        ]
+    );
+}
+
+/// Every part of the state comes back as it was saved, whatever changed since,
+/// through any number of saves.
+#[test]
+fn canvas_save_and_restore_keep_every_part_of_the_state() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=20 height=20></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        const parts = { fillStyle: (i) => `#0000${10 + i}`, strokeStyle: (i) => `#${10 + i}0000`, globalAlpha: (i) => i / 64, globalCompositeOperation: (i) => ['xor', 'copy', 'lighter'][i % 3],
+            lineWidth: (i) => i + 2, lineCap: (i) => ['round', 'square'][i % 2], lineJoin: (i) => ['round', 'bevel'][i % 2], miterLimit: (i) => i + 3, lineDashOffset: (i) => i, font: (i) => `${10 + i}px serif`,
+            textAlign: (i) => ['left', 'right'][i % 2], textBaseline: (i) => ['top', 'middle'][i % 2], letterSpacing: (i) => `${i}px`, shadowBlur: (i) => i, shadowColor: (i) => `#00${10 + i}00`, shadowOffsetX: (i) => i, imageSmoothingEnabled: (i) => i % 2 === 0 };
+        const now = () => JSON.stringify([Object.keys(parts).map((k) => ctx[k]), ctx.getLineDash(), ctx.getTransform().toString()]);
+        const seen = [now()];
+        for (let i = 1; i <= 40; i++) {
+            ctx.save();
+            for (const [k, v] of Object.entries(parts)) ctx[k] = v(i);
+            ctx.setLineDash([i, 1]); ctx.translate(i, 1); ctx.scale(1.5, 1);
+            seen.push(now());
+        }
+        let wrong = 0;
+        while (seen.length > 1) { if (now() !== seen.pop()) wrong++; ctx.restore(); }
+        console.log(wrong, now() === seen[0], new Set(seen).size);
+        ctx.restore();
+        console.log(now() === seen[0]);
+        "#,
+    );
+    assert_eq!(out, ["0 true 1", "true"]);
+}
+
+/// The page's code that a conversion runs can change the state: the operation
+/// then uses what it left.
+#[test]
+fn canvas_arguments_are_converted_before_the_transform_is_read() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=20 height=20></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        const move = (v) => ({ valueOf() { ctx.translate(10, 0); return v; } });
+        ctx.rect(move(0), 0, 4, 4);
+        console.log(ctx.isPointInPath(12, 2), ctx.isPointInPath(2, 2));
+        ctx.resetTransform();
+        ctx.fillRect(0, 0, move(4), 4);
+        console.log(ctx.getImageData(12, 2, 1, 1).data[3], ctx.getImageData(2, 2, 1, 1).data[3]);
+        "#,
+    );
+    assert_eq!(out, ["true false", "255 0"]);
+}
+
+/// Text placed far outside of the numbers a pixel can have is not drawn, and
+/// the rest is.
+#[test]
+fn canvas_text_far_away_is_left_out() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        for (const [k, v] of [['letterSpacing', '-3000000000px'], ['letterSpacing', '3000000000px'], ['wordSpacing', '-3e9px'], ['letterSpacing', '-2147483650px']]) {
+            const draw = (text, x, y) => {
+                const ctx = Object.assign(document.createElement('canvas'), { width: 60, height: 30 }).getContext('2d');
+                ctx.font = '20px sans-serif';
+                if (text.length > 1) ctx[k] = v;
+                ctx.fillText(text, x, y);
+                ctx.fillRect(50, 0, 5, 5);
+                return ctx.getImageData(0, 0, 60, 30).data.join();
+            };
+            const text = k === 'wordSpacing' ? 'A A A' : 'AAAA';
+            console.log(draw(text, 10, 20) === draw('A', 10, 20), draw(text, -3e9, 3e9) === draw(text, 1e300, -1e300));
+        }
+        "#,
+    );
+    assert_eq!(out, ["true true"; 4]);
+}
+
+/// A path cannot grow until the memory ends.
+#[test]
+fn canvas_paths_have_a_longest_length() {
+    let out = logs_of(
+        "<html><body><canvas id=c></canvas></body></html>",
+        r#"
+        const p = new Path2D(); p.rect(0, 0, 4, 4);
+        let turns = 0;
+        try { for (; turns < 60; turns++) p.addPath(p); } catch (e) { console.log(e.name, turns > 10 && turns < 30); }
+        const ctx = document.getElementById('c').getContext('2d');
+        const kept = [];
+        try { for (let i = 0; i < 1000; i++) kept.push(new Path2D(p)); } catch (e) { console.log(e.name, kept.length > 1); }
+        kept.length = 0;
+        // (The path is as it was, and others can still be made.)
+        const q = new Path2D(); q.rect(0, 0, 4, 4); ctx.fill(q);
+        console.log(ctx.isPointInPath(q, 2, 2), ctx.getImageData(2, 2, 1, 1).data[3]);
+        "#,
+    );
+    assert_eq!(out, ["RangeError true", "RangeError true", "true 255"]);
+}
+
+/// The current path is the context's own: `Path2D` copies, the rectangle
+/// operations and a resized canvas neither share it nor keep it.
+#[test]
+fn canvas_paths_are_independent() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=20 height=20></canvas></body></html>",
+        r#"
+        const c = document.getElementById('c'), ctx = c.getContext('2d');
+        const hit = (...a) => ctx.isPointInPath(...a);
+        ctx.rect(2, 2, 6, 6);
+        ctx.fillRect(10, 10, 5, 5); ctx.strokeRect(10, 10, 5, 5); ctx.clearRect(0, 0, 1, 1);
+        console.log('kept', hit(4, 4), hit(12, 12));
+        ctx.save(); ctx.translate(10, 0); ctx.rect(0, 0, 5, 5); ctx.restore();
+        console.log('mapped', hit(12, 2), hit(2, 1));
+        const a = new Path2D(); a.rect(0, 0, 5, 5);
+        const b = new Path2D(a); b.rect(10, 0, 5, 5);
+        const d = new Path2D(); d.addPath(a, { e: 5, f: 5 }); d.addPath(d);
+        console.log('copies', hit(a, 12, 2), hit(b, 2, 2), hit(b, 12, 2), hit(d, 7, 7), hit(d, 2, 2));
+        ctx.setTransform(2, 0, 0, 2, 0, 0);
+        console.log('device', hit(a, 8, 8), hit(a, 11, 1));
+        ctx.beginPath();
+        console.log('begun', hit(4, 4));
+        ctx.rect(0, 0, 5, 5); c.width = 20;
+        console.log('reset', hit(4, 4), ctx.getTransform().a);
+        "#,
+    );
+    assert_eq!(out, ["kept true false", "mapped true false", "copies false true true true false", "device true false", "begun false", "reset false 1"]);
+}
+
 #[test]
 fn canvas_2d_rasterizes_and_encodes() {
     let out = logs_of(

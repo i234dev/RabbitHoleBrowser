@@ -9,7 +9,7 @@
 //! conversion of its arguments, so no page code runs in between. Pixels
 //! that are not origin-clean never become script values.
 
-use super::{arg_str, copied, materialize, pixel_bytes, dict_value, floats, num, read_matrix, read_params, store, store_unsynced, with_surface, Charge, Op, Releases, Surface};
+use super::{arg_str, copied, materialize, pixel_bytes, dict_value, floats, num, matrix, read_params, store, store_unsynced, with_surface, Charge, Op, Releases, Surface};
 use crate::env::with_env;
 use crate::host::*;
 use rabbithole_dom::{Namespace, NodeId};
@@ -290,8 +290,10 @@ fn canvas_of(realm: &mut Realm, v: &Value) -> Option<u32> {
     Some(id)
 }
 
-/// A `width` or `height` attribute changed: a `<canvas>` drops the bitmap of
-/// its old size at once, not at its next use.
+/// A `width` or `height` attribute was set or removed. A `<canvas>` drops its
+/// bitmap at once, not at its next use, and so does its 2D context with its
+/// drawing state and path, even if the size stays the same (HTML 4.12.5: what
+/// the page sets next is for the new bitmap).
 pub(crate) fn attribute_changed(realm: &mut Realm, n: NodeRef, name: &str) {
     if !matches!(name, "width" | "height") || !is_element(n, "canvas", Namespace::Html) {
         return;
@@ -300,16 +302,25 @@ pub(crate) fn attribute_changed(realm: &mut Realm, n: NodeRef, name: &str) {
     let Some(holder) = realm.slot(wrapper) else { return };
     let Some(&Held::Canvas { id, .. }) = realm.host_data::<Held>(holder) else { return };
     let (w, h) = attribute_size(n);
-    let webgl = store(|st| {
-        let webgl = st.webgl.contexts.contains_key(&id);
-        if !webgl && st.surfaces.get(&id).is_some_and(|s| s.attr != (w, h)) {
-            st.reset_surface(id, w, h);
+    let generation = store(|st| {
+        if st.webgl.contexts.contains_key(&id) {
+            return Err(st.surfaces.get(&id).is_some_and(|s| s.attr != (w, h)));
         }
-        webgl && st.surfaces.get(&id).is_some_and(|s| s.attr != (w, h))
+        st.reset_surface(id, w, h);
+        Ok(st.surfaces.get(&id).map_or(0, |s| s.generation))
     });
-    if webgl {
+    match generation {
         // (A size the context refuses leaves its buffer as it was.)
-        let _ = crate::webgl::resize_surface(id, w, h);
+        Err(true) => drop(crate::webgl::resize_surface(id, w, h)),
+        Err(false) => {}
+        Ok(generation) => {
+            // (Registered by canvas.js: without it there is no context.)
+            let resized = state().borrow().protos.get("__canvas_resized").copied();
+            if let Some(f) = resized {
+                let args = [Value::Object(wrapper), Value::Number(w as f64), Value::Number(h as f64), Value::Number(generation as f64)];
+                let _ = realm.call(Value::Object(f), Value::Undefined, &args);
+            }
+        }
     }
 }
 
@@ -648,13 +659,13 @@ fn source_read(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 /// `canvasDrawImage(canvas, source, [sx, sy, sw, sh], [dx, dy, dw, dh],
-/// matrix, params, smoothing)`; the source rectangle is in raster pixels.
+/// matrix, smoothing, ...params)`; the source rectangle is in raster pixels.
 fn draw_image(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let sr = floats(realm, &arg(args, 2))?;
     let dr = floats(realm, &arg(args, 3))?;
-    let m = read_matrix(realm, &arg(args, 4))?;
-    let smooth = realm.to_boolean(&arg(args, 6));
-    let p = read_params(realm, &arg(args, 5))?;
+    let m = matrix(realm, &arg(args, 4));
+    let smooth = realm.to_boolean(&arg(args, 5));
+    let p = read_params(realm, args, 6)?;
     let id = surface_id(realm, &arg(args, 0))?;
     let Source::Pixels(source, _) = resolve(realm, &arg(args, 1), true, true)? else { return Ok(Value::Undefined) };
     if sr.len() < 4 || dr.len() < 4 {

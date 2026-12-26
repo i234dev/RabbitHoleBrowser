@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use crate::wake::{wake_channel, NetworkSignal, WakeSender};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -679,7 +680,7 @@ pub struct ApiResponse {
 const FETCH_BODY_CHUNK_BYTES: usize = 32 * 1024;
 type BodyChunk = Result<Vec<u8>, FetchError>;
 enum BodyReply {
-    Direct(mpsc::Sender<BodyChunk>),
+    Direct(WakeSender<BodyChunk>),
     Tee(TeeReply),
 }
 
@@ -710,7 +711,7 @@ impl Drop for TeeReply {
 #[derive(Default)]
 struct TeeBranch {
     available: VecDeque<Arc<Vec<u8>>>,
-    waiting: VecDeque<mpsc::Sender<BodyChunk>>,
+    waiting: VecDeque<WakeSender<BodyChunk>>,
 }
 
 #[derive(Default)]
@@ -780,7 +781,7 @@ impl TeeReader {
         Self { source: self.source.clone(), state: self.state.clone(), slot }
     }
 
-    fn read(&self, reply: mpsc::Sender<BodyChunk>) {
+    fn read(&self, reply: WakeSender<BodyChunk>) {
         let mut state = self.state.lock().unwrap();
         let TeeState { branches, end, pending } = &mut *state;
         let branch = branches[self.slot].as_mut().unwrap();
@@ -938,11 +939,13 @@ enum ApiBodySource {
 /// one chunk. Other bodies read on demand.
 pub struct ApiBodyStream {
     source: ApiBodySource,
+    /// Told of each answer to [`ApiBodyStream::read`].
+    signal: Option<NetworkSignal>,
 }
 
 impl ApiBodyStream {
     pub fn read(&self) -> mpsc::Receiver<BodyChunk> {
-        let (reply, result) = mpsc::channel();
+        let (reply, result) = wake_channel(self.signal.as_ref());
         match &self.source {
             ApiBodySource::Tee(reader) => reader.read(reply),
             _ => self.request(BodyReply::Direct(reply)),
@@ -961,12 +964,13 @@ impl ApiBodyStream {
     /// Split the unread body of a Fetch response. Repeated clones share
     /// the same producer and any queued bytes, even after it reaches EOF.
     pub fn tee(self) -> (Self, Self) {
+        let signal = self.signal.clone();
         let first = match self.source {
             ApiBodySource::Tee(reader) => reader,
             _ => TeeReader::new(self),
         };
         let second = first.fork();
-        (Self { source: ApiBodySource::Tee(first) }, Self { source: ApiBodySource::Tee(second) })
+        (Self { source: ApiBodySource::Tee(first), signal: signal.clone() }, Self { source: ApiBodySource::Tee(second), signal })
     }
 
     /// Whether another branch may hold bytes this one has already read.
@@ -1120,6 +1124,10 @@ pub struct Fetcher {
     /// Which `file:` URLs may be read. The engine marks the fetchers of its
     /// documents (see [`crate::may_load_file`]).
     pub local_files: crate::LocalFiles,
+    /// Told when a result is in the channel of a request made in the
+    /// background, a WebSocket or an EventSource (see [`crate::wake`]).
+    /// Without one the owner of those channels polls them.
+    pub signal: Option<NetworkSignal>,
 }
 
 /// One finished HTTP request, for a network log.
@@ -1324,6 +1332,7 @@ impl Default for Fetcher {
             observer: None,
             timing: None,
             local_files: crate::LocalFiles::default(),
+            signal: None,
         }
     }
 }
@@ -2640,7 +2649,7 @@ impl Fetcher {
     /// Start a request on a background thread; the result arrives on the
     /// returned channel.
     pub fn request_async(&self, req: Request) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = wake_channel(self.signal.as_ref());
         let me = self.clone();
         std::thread::spawn(move || {
             let _ = tx.send(me.request(&req));
@@ -2650,7 +2659,7 @@ impl Fetcher {
 
     /// Fetch-API request on a background thread.
     pub fn fetch_api_async(&self, req: Request) -> std::sync::mpsc::Receiver<Result<ApiResponse, FetchError>> {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = wake_channel(self.signal.as_ref());
         let me = self.clone();
         std::thread::spawn(move || {
             let _ = tx.send(me.fetch_api(&req));
@@ -2660,7 +2669,7 @@ impl Fetcher {
 
     /// Expose HTTP(S) headers without waiting for the whole body.
     pub fn fetch_api_stream_async(&self, mut req: Request) -> std::sync::mpsc::Receiver<Result<ApiStreamResponse, FetchError>> {
-        let (heads, result) = std::sync::mpsc::channel();
+        let (heads, result) = wake_channel(self.signal.as_ref());
         let fetcher = self.clone();
         std::thread::spawn(move || {
             if req.mode.is_none() {
@@ -2693,6 +2702,7 @@ impl Fetcher {
                 let state = Arc::new(BufferedBodyState::default());
                 let opaque_transport = body_abort.map(|abort| ApiBodyStream {
                     source: ApiBodySource::Buffered(BufferedBodyReader { state: state.clone(), abort: Some(abort) }),
+                    signal: fetcher.signal.clone(),
                 });
                 let draining = opaque_transport.is_some();
                 if heads.send(Ok(ApiStreamResponse { head, body: None, opaque_transport })).is_ok() && draining {
@@ -2722,7 +2732,7 @@ impl Fetcher {
             if let Some((capacity, limit)) = lookahead {
                 let state = Arc::new(BufferedBodyState::default());
                 let reader = BufferedBodyReader { state: state.clone(), abort: body_abort };
-                let stream = ApiBodyStream { source: ApiBodySource::Buffered(reader) };
+                let stream = ApiBodyStream { source: ApiBodySource::Buffered(reader), signal: fetcher.signal.clone() };
                 if heads.send(Ok(ApiStreamResponse { head, body: Some(stream), opaque_transport: None })).is_ok() {
                     pump_buffered_body(body, state, capacity, limit);
                 }
@@ -2730,7 +2740,7 @@ impl Fetcher {
             }
             let (commands, reads) = mpsc::channel::<BodyReply>();
             let source = ApiBodySource::Demand { commands, abort: body_abort };
-            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { source }), opaque_transport: None })).is_err() {
+            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then(|| ApiBodyStream { source, signal: fetcher.signal.clone() }), opaque_transport: None })).is_err() {
                 return;
             }
             if !has_body {
@@ -3242,7 +3252,7 @@ mod tests {
     #[test]
     fn response_tee_is_driven_by_either_branch_and_queues_for_the_slower_one() {
         let (commands, reads) = mpsc::channel();
-        let body = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None } };
+        let body = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None }, signal: None };
         let (page, worker) = body.tee();
         let bound = Duration::from_secs(2);
         let first = page.read();
@@ -3270,7 +3280,7 @@ mod tests {
         state.body.lock().unwrap().enqueue(b"payload");
         state.body.lock().unwrap().finish(Ok(()));
         let reader = BufferedBodyReader { state, abort: None };
-        let (page, worker) = ApiBodyStream { source: ApiBodySource::Buffered(reader) }.tee();
+        let (page, worker) = ApiBodyStream { source: ApiBodySource::Buffered(reader), signal: None }.tee();
         let bound = Duration::from_secs(2);
         assert_eq!(worker.read().recv_timeout(bound).unwrap().unwrap(), b"payload");
         assert!(worker.read().recv_timeout(bound).unwrap().unwrap().is_empty());
@@ -3286,7 +3296,7 @@ mod tests {
         let (commands, reads) = mpsc::channel();
         let (cancel, aborted) = mpsc::channel();
         let abort = Some(BodyAbort::new(move || { let _ = cancel.send(()); }));
-        let (page, worker) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort } }.tee();
+        let (page, worker) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort }, signal: None }.tee();
         let bound = Duration::from_secs(2);
         let pending = page.read();
         page.cancel();
@@ -3302,7 +3312,7 @@ mod tests {
     #[test]
     fn response_tee_shares_queued_bytes_and_drops_them_with_the_branches() {
         let (commands, reads) = mpsc::channel();
-        let (page, idle) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None } }.tee();
+        let (page, idle) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None }, signal: None }.tee();
         let mut clones = Vec::new();
         let mut page = page;
         for _ in 0..50 {
@@ -3333,7 +3343,7 @@ mod tests {
     #[test]
     fn response_tee_rejects_all_pending_reads_if_the_producer_disconnects() {
         let (commands, reads) = mpsc::channel();
-        let (page, worker) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None } }.tee();
+        let (page, worker) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None }, signal: None }.tee();
         let pending = [page.read(), worker.read(), worker.read()];
         drop(reads);
         for result in pending {
@@ -3360,7 +3370,7 @@ mod tests {
         let body = ObservedBody { source: std::io::Cursor::new(b"abcdefgh"), reads };
         let state = Arc::new(BufferedBodyState::default());
         let reader = BufferedBodyReader { state: state.clone(), abort: None };
-        let stream = ApiBodyStream { source: ApiBodySource::Buffered(reader) };
+        let stream = ApiBodyStream { source: ApiBodySource::Buffered(reader), signal: None };
         let pump = std::thread::spawn(move || pump_buffered_body(Box::new(body), state, 4, 16));
         let deadline = Duration::from_secs(2);
 

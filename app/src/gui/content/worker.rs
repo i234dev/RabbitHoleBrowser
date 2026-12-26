@@ -13,6 +13,7 @@ use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::tree::clamp_scroll;
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, LayoutBox};
 use rabbithole_engine::net::csp::RefusedForm;
+use rabbithole_engine::net::wake::NetworkSignal;
 use rabbithole_engine::net::Initiator;
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::script::EventInit;
@@ -184,6 +185,10 @@ fn is_user_input(m: &ToContent) -> bool {
 const DRAG_THRESHOLD: f32 = 4.0;
 /// Minimum interval between `scroll` events (one per frame).
 const SCROLL_EVENT_INTERVAL: Duration = Duration::from_millis(16);
+/// A sleep up to this long goes on when a result of the network arrives.
+const NETWORK_REST: Duration = Duration::from_millis(10);
+/// How long the messages of a connection wait for one another.
+const NETWORK_BATCH: Duration = Duration::from_millis(16);
 
 /// A text control being edited.
 struct ControlEdit {
@@ -597,6 +602,10 @@ struct Worker {
     tiles: tiled::TiledBase,
     /// Tiles rastered in the background are waiting to be taken in by a paint.
     tiles_wake: bool,
+    /// Sends [`Inbox::Network`] when a result of the network arrives.
+    network: NetworkSignal,
+    /// Its arrivals when the last tick began.
+    network_seen: u64,
     /// Is the base layer made from tiles? Read once, when the tab starts.
     tiled_base: bool,
     /// Do frames carry the base layer as tiles (`RH_TILES_NO_TRANSPORT=1` off)? Read once, when the tab starts.
@@ -671,6 +680,13 @@ impl Worker {
         }
         engine.set_device_pixel_ratio(config.view.device_scale);
         engine.set_screen_size(config.view.screen_css());
+        let network = {
+            let tx = std::sync::Mutex::new(tx.clone());
+            NetworkSignal::new(move || {
+                let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(Inbox::Network);
+            })
+        };
+        engine.loader.fetcher.signal = Some(network.clone());
         let view = config.view;
         // A batch of tiles rastered in the background asks for a paint when it is done.
         let mut tiles = tiled::TiledBase::new();
@@ -746,6 +762,8 @@ impl Worker {
             image_counts: Default::default(),
             tiles,
             tiles_wake: false,
+            network,
+            network_seen: 0,
             tiled_base: tiled::base_on(),
             tile_transport: tiled::transport_on(),
             tiled_layers_on: tiled_layers::layers_on(),
@@ -794,7 +812,7 @@ impl Worker {
             { let mut t = TEST_LOOP_TURNS.lock().unwrap(); match t.iter_mut().find(|e| e.0 == self.tab_id) { Some(e) => e.1 += 1, None => t.push((self.tab_id, 1)) } }
             self.busy.store(0, Ordering::Relaxed);
             self.pool_return();
-            let wake = self.next_wakeup();
+            let wake = self.sleep_time();
             // Idle: garbage collector work in short steps, messages first.
             // A settle past its deadline runs before further idle collection.
             let overdue = matches!(self.settle_step(), SettleStep::Run { forced: true });
@@ -816,11 +834,14 @@ impl Worker {
             } else {
                 match wake {
                 Some(d) => match rx.recv_timeout(d) {
+                    // (What arrived is due now, or a little later when more came just before it.)
+                    Ok(Inbox::Network) => continue,
                     Ok(m) => Some(m),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => return,
                 },
                 None => match rx.recv() {
+                    Ok(Inbox::Network) => continue,
                     Ok(m) => Some(m),
                     Err(_) => return,
                 },
@@ -870,6 +891,8 @@ impl Worker {
                     Inbox::Load { generation, result } => self.on_load(generation, result),
                     Inbox::Download(req) => self.download(req),
                     Inbox::TilesReady => self.tiles_wake = true,
+                    // `next_wakeup` sees what arrived.
+                    Inbox::Network => {}
                 }
                 if self.quit {
                     return;
@@ -952,6 +975,7 @@ impl Worker {
             (self.load_phase.is_some() || self.remaining_load_phase().is_some(), "loading (images still in flight)"),
             (self.scroll_event_pending, "a scroll event"),
             (timers && page.is_some_and(|p| p.next_script_due().is_some()), "a timer or an animation frame"),
+            (timers && page.is_some_and(|p| p.waits_for_network()), "a result of the network"),
             (shown && self.dirty, "a paint"),
             (shown && self.tiles_wake, "tiles to take in"),
             (shown && self.tiles.pending() > 0, "tiles rastering in the background"),
@@ -1157,12 +1181,32 @@ impl Worker {
         }
     }
 
+    /// [`Self::next_wakeup`] when the loop goes to sleep. A sleep longer than
+    /// [`NETWORK_REST`] ends with the next result of the network, a shorter
+    /// one does not. When results have arrived since the last tick, that holds
+    /// for the whole [`NETWORK_BATCH`] they may wait for: a burst takes one
+    /// message for each delivery and not one for each result.
+    fn sleep_time(&self) -> Option<Duration> {
+        let wait = self.next_wakeup();
+        let rest = if self.network.arrivals() != self.network_seen { NETWORK_BATCH } else { NETWORK_REST };
+        if wait.is_some_and(|d| d <= rest) {
+            return wait;
+        }
+        // From here on a result sends a message. One that came before it is
+        // seen by the second look.
+        self.network.listen();
+        self.next_wakeup()
+    }
+
     /// How long to wait for messages before running timers.
     fn next_wakeup(&self) -> Option<Duration> {
         if self.load_scripts_due() || self.tick_deferred || (!self.scrolled_containers.is_empty() && self.page.is_some()) {
             return Some(Duration::ZERO);
         }
-        let mut wait: Option<f64> = self.service_worker_navigation.as_ref().map(|_| 10.0);
+        let mut wait: Option<f64> = self.service_worker_navigation.as_ref().map(|navigation| {
+            let now = self.engine.start.elapsed().as_secs_f64() * 1000.0;
+            (navigation.next_due(now) - now).max(0.0)
+        });
         if let Some(t) = self.scale_anim_until.filter(|_| self.active) {
             let left = t.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
             wait = Some(wait.map_or(left, |w| w.min(left)));
@@ -1171,10 +1215,6 @@ impl Worker {
             let now = self.engine.start.elapsed().as_secs_f64() * 1000.0;
             let left = (due - now).max(0.0);
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
-        }
-        if self.load_phase.is_some() && !self.awaiting_scripts {
-            // Watch for the end of image or embedded document loading.
-            wait = Some(wait.map(|w| w.min(200.0)).unwrap_or(200.0));
         }
         if let Some(next) = self.consent.as_ref().and_then(|d| d.next).filter(|_| !self.awaiting_scripts && self.running_scripts.is_none()) {
             let left = next.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
@@ -1235,6 +1275,7 @@ impl Worker {
         if self.compositor && self.anim_follow.is_some() {
             page.anim.pace_ms = page.anim.pace_ms.max(1000.0 / 60.0);
         }
+        self.network_seen = self.network.arrivals();
         let out = self.engine.tick(page);
         self.apply_outcome(out);
         if st.is_some() {

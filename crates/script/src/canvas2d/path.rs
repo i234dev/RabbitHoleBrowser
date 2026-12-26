@@ -1,0 +1,465 @@
+//! The current default path of a 2D context, and `Path2D` (HTML "CanvasPath").
+//!
+//! A path is a list of numbers: an operation (0 move, 1 line, 2 quadratic,
+//! 3 cubic, 4 close) followed by its points, already mapped by the transform
+//! that was current when they were added. The state script would otherwise
+//! keep in arrays is held by an object the page never sees.
+
+use super::{decode_path, PathSeg};
+use crate::host::*;
+use rabbithole_js::{JsResult, ObjectId, Realm, Value};
+use std::cell::Cell;
+use std::f64::consts::PI;
+
+const TAU: f64 = PI * 2.0;
+pub(super) const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+/// A cleared path keeps its buffer up to this many numbers.
+const KEPT_NUMBERS: usize = 1 << 12;
+/// The longest path, in numbers.
+const MAX_NUMBERS: usize = 1 << 23;
+/// More numbers than any one operation adds.
+const MOST_ADDED: usize = 40;
+
+rabbithole_tls::thread_local! {
+    /// The numbers all the paths of the thread have room for.
+    static HELD: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The room a path has, as counted in [`HELD`].
+#[derive(Default)]
+struct Room(usize);
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let _ = HELD.try_with(|held| held.set(held.get().saturating_sub(self.0)));
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Path {
+    pub(super) ops: Vec<f64>,
+    /// The last point and the first of its subpath, in user space.
+    last: Option<(f64, f64)>,
+    start: Option<(f64, f64)>,
+    room: Room,
+}
+
+fn finite(v: &[f64]) -> bool {
+    v.iter().all(|n| n.is_finite())
+}
+
+fn hypot(x: f64, y: f64) -> f64 {
+    (0.0 + x * x + y * y).sqrt()
+}
+
+impl Path {
+    fn point(&mut self, m: &[f64; 6], x: f64, y: f64) {
+        self.ops.extend_from_slice(&[m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]);
+    }
+
+    /// Make room for `more` numbers. False: that is more than a path, or all
+    /// of them together, may take.
+    fn reserve(&mut self, more: usize) -> bool {
+        let (len, capacity) = (self.ops.len(), self.ops.capacity());
+        if len + more <= capacity {
+            return true;
+        }
+        let wanted = (len + more).max(capacity * 2).min(MAX_NUMBERS.max(len + more));
+        let others = HELD.with(Cell::get) - self.room.0;
+        if len + more > MAX_NUMBERS || ((others + wanted) * std::mem::size_of::<f64>()) as u64 > super::budget() / 4 || self.ops.try_reserve_exact(wanted - len).is_err() {
+            return false;
+        }
+        self.room.0 = self.ops.capacity();
+        HELD.with(|held| held.set(others + self.room.0));
+        true
+    }
+
+    fn clear(&mut self) {
+        if self.ops.capacity() > KEPT_NUMBERS {
+            *self = Path::default();
+        } else {
+            self.ops.clear();
+            (self.last, self.start) = (None, None);
+        }
+    }
+
+    // (Points with a coordinate that is not finite are ignored.)
+    fn move_to(&mut self, m: &[f64; 6], x: f64, y: f64) {
+        if !finite(&[x, y]) {
+            return;
+        }
+        self.ops.push(0.0);
+        self.point(m, x, y);
+        (self.last, self.start) = (Some((x, y)), Some((x, y)));
+    }
+
+    fn line_to(&mut self, m: &[f64; 6], x: f64, y: f64) {
+        if !finite(&[x, y]) {
+            return;
+        }
+        if self.last.is_none() {
+            return self.move_to(m, x, y);
+        }
+        self.ops.push(1.0);
+        self.point(m, x, y);
+        self.last = Some((x, y));
+    }
+
+    fn quad_to(&mut self, m: &[f64; 6], v: [f64; 4]) {
+        if !finite(&v) {
+            return;
+        }
+        if self.last.is_none() {
+            self.move_to(m, v[0], v[1]);
+        }
+        self.ops.push(2.0);
+        self.point(m, v[0], v[1]);
+        self.point(m, v[2], v[3]);
+        self.last = Some((v[2], v[3]));
+    }
+
+    fn cubic_to(&mut self, m: &[f64; 6], v: [f64; 6]) {
+        if !finite(&v) {
+            return;
+        }
+        if self.last.is_none() {
+            self.move_to(m, v[0], v[1]);
+        }
+        self.ops.push(3.0);
+        self.point(m, v[0], v[1]);
+        self.point(m, v[2], v[3]);
+        self.point(m, v[4], v[5]);
+        self.last = Some((v[4], v[5]));
+    }
+
+    fn close(&mut self) {
+        if self.last.is_some() {
+            self.ops.push(4.0);
+            self.last = self.start;
+        }
+    }
+
+    pub(super) fn rect(&mut self, m: &[f64; 6], [x, y, w, h]: [f64; 4]) {
+        if !finite(&[x, y, w, h]) {
+            return;
+        }
+        self.move_to(m, x, y);
+        self.line_to(m, x + w, y);
+        self.line_to(m, x + w, y + h);
+        self.line_to(m, x, y + h);
+        self.close();
+    }
+
+    /// An arc of the ellipse, as one cubic per quarter turn or part of one
+    /// (`rx` and `ry` are not negative).
+    fn ellipse(&mut self, m: &[f64; 6], v: [f64; 7], ccw: bool) {
+        if !finite(&v) {
+            return;
+        }
+        let [x, y, rx, ry, rot, a0, a1] = v;
+        let mut sweep = a1 - a0;
+        if !ccw && sweep >= TAU {
+            sweep = TAU;
+        } else if ccw && -sweep >= TAU {
+            sweep = -TAU;
+        } else if !ccw && sweep < 0.0 {
+            sweep = sweep % TAU + TAU;
+        } else if ccw && sweep > 0.0 {
+            sweep = sweep % TAU - TAU;
+        }
+        // (`Math.cos` and `Math.sin`: one call for both, which the compiler
+        // would make, can differ from them in the last bit.)
+        let turn = |a: f64| (a.cos(), std::hint::black_box(a).sin());
+        let (cr, sr) = turn(rot);
+        // The point at an angle, and the curve's direction there.
+        let at = |a: f64| {
+            let (cos, sin) = turn(a);
+            let (ex, ey) = (rx * cos, ry * sin);
+            let (dx, dy) = (-rx * sin, ry * cos);
+            ((x + ex * cr - ey * sr, y + ex * sr + ey * cr), (dx * cr - dy * sr, dx * sr + dy * cr))
+        };
+        let (p0, _) = at(a0);
+        self.line_to(m, p0.0, p0.1);
+        let n = (sweep.abs() / (PI / 2.0)).ceil().max(1.0);
+        let step = sweep / n;
+        let k = (4.0 / 3.0) * (step / 4.0).tan();
+        for i in 0..n as u32 {
+            let s = a0 + step * i as f64;
+            let ((sx, sy), (dsx, dsy)) = at(s);
+            let ((ex, ey), (dex, dey)) = at(s + step);
+            self.cubic_to(m, [sx + k * dsx, sy + k * dsy, ex - k * dex, ey - k * dey, ex, ey]);
+        }
+    }
+
+    fn arc_to(&mut self, m: &[f64; 6], [x1, y1, x2, y2, r]: [f64; 5]) {
+        if self.last.is_none() {
+            self.move_to(m, x1, y1);
+        }
+        let Some((x0, y0)) = self.last else { return };
+        let (v1, v2) = ((x0 - x1, y0 - y1), (x2 - x1, y2 - y1));
+        let (l1, l2) = (hypot(v1.0, v1.1), hypot(v2.0, v2.1));
+        let cross = v1.0 * v2.1 - v1.1 * v2.0;
+        if l1 == 0.0 || l2 == 0.0 || r == 0.0 || cross.abs() < 1e-9 {
+            return self.line_to(m, x1, y1);
+        }
+        let ang = ((v1.0 * v2.0 + v1.1 * v2.1) / (l1 * l2)).clamp(-1.0, 1.0).acos();
+        let dd = r / (ang / 2.0).tan();
+        let t1 = (x1 + (v1.0 / l1) * dd, y1 + (v1.1 / l1) * dd);
+        let t2 = (x1 + (v2.0 / l2) * dd, y1 + (v2.1 / l2) * dd);
+        let bis = (v1.0 / l1 + v2.0 / l2, v1.1 / l1 + v2.1 / l2);
+        let bl = hypot(bis.0, bis.1);
+        let dc = r / (ang / 2.0).sin();
+        let c = (x1 + (bis.0 / bl) * dc, y1 + (bis.1 / bl) * dc);
+        self.line_to(m, t1.0, t1.1);
+        let (a0, a1) = ((t1.1 - c.1).atan2(t1.0 - c.0), (t2.1 - c.1).atan2(t2.0 - c.0));
+        self.ellipse(m, [c.0, c.1, r, r, 0.0, a0, a1], cross > 0.0);
+    }
+}
+
+/// The numbers of path operations `ops` mapped by `m`.
+fn mapped(ops: &[f64], m: &[f64; 6]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut i = 0;
+    while i < ops.len() {
+        let points = match ops[i] as u32 {
+            0 | 1 => 1,
+            2 => 2,
+            3 => 3,
+            _ => 0,
+        };
+        out.push(ops[i]);
+        for p in ops[i + 1..i + 1 + 2 * points].chunks_exact(2) {
+            out.extend_from_slice(&[m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]]);
+        }
+        i += 1 + 2 * points;
+    }
+    out
+}
+
+// ------------------------------------------------------------- natives
+
+/// The numeric arguments from `at` on (WebIDL "unrestricted double").
+fn numbers<const N: usize>(realm: &mut Realm, args: &[Value], at: usize) -> JsResult<[f64; N]> {
+    let mut out = [f64::NAN; N];
+    for (i, n) in out.iter_mut().enumerate() {
+        *n = match args.get(at + i) {
+            Some(v) => match v.as_number() {
+                Some(n) => n,
+                None => realm.to_number(v.clone())?,
+            },
+            None => f64::NAN,
+        };
+    }
+    Ok(out)
+}
+
+/// The transform in an array of six numbers; the identity for none.
+pub(super) fn matrix(realm: &Realm, v: &Value) -> [f64; 6] {
+    let mut m = IDENTITY;
+    if let Some(e) = v.as_object().and_then(|o| realm.obj(o).array_elements()).filter(|e| e.len() == 6) {
+        for (n, v) in m.iter_mut().zip(e) {
+            *n = v.as_number().unwrap_or(f64::NAN);
+        }
+    }
+    m
+}
+
+fn path_mut<'a>(realm: &'a mut Realm, v: &Value) -> Option<&'a mut Path> {
+    realm.host_data_mut::<Path>(v.as_object()?)
+}
+
+fn too_long(realm: &mut Realm) -> Value {
+    realm.throw_range_error("The path is too long")
+}
+
+/// Change the path `args[0]` with the transform `args[1]`, adding at most
+/// `more` numbers.
+fn change(realm: &mut Realm, args: &[Value], more: usize, f: impl FnOnce(&mut Path, &[f64; 6])) -> JsResult<Value> {
+    let m = matrix(realm, &arg(args, 1));
+    let grown = match path_mut(realm, &arg(args, 0)) {
+        Some(p) => {
+            let before = p.room.0;
+            if !p.reserve(more) {
+                return Err(too_long(realm));
+            }
+            f(p, &m);
+            p.room.0.saturating_sub(before)
+        }
+        None => return Err(realm.throw_type_error("Illegal invocation")),
+    };
+    if grown > KEPT_NUMBERS {
+        realm.note_external_bytes((grown * std::mem::size_of::<f64>()) as isize);
+    }
+    Ok(Value::Undefined)
+}
+
+/// The segments of the path `v`, mapped by the transform `m` when given.
+pub(super) fn segments(realm: &mut Realm, v: &Value, m: &Value) -> JsResult<Vec<PathSeg>> {
+    let by = (!m.is_nullish()).then(|| matrix(realm, m));
+    match v.as_object().and_then(|o| realm.host_data::<Path>(o)) {
+        Some(p) => Ok(match by {
+            Some(m) => decode_path(&mapped(&p.ops, &m)),
+            None => decode_path(&p.ops),
+        }),
+        None => Err(realm.throw_type_error("Illegal invocation")),
+    }
+}
+
+/// `canvasPath([path])`: a new path, or a copy of one.
+fn new_path(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let mut path = Path::default();
+    if let Some(from) = arg(args, 0).as_object().and_then(|o| realm.host_data::<Path>(o)) {
+        if !path.reserve(from.ops.len()) {
+            return Err(too_long(realm));
+        }
+        path.ops.extend_from_slice(&from.ops);
+        (path.last, path.start) = (from.last, from.start);
+    }
+    if path.room.0 > KEPT_NUMBERS {
+        realm.note_external_bytes((path.room.0 * std::mem::size_of::<f64>()) as isize);
+    }
+    let obj: ObjectId = realm.new_object_with_proto(None);
+    realm.set_host_data(obj, Box::new(path));
+    Ok(Value::Object(obj))
+}
+
+/// `canvasPathClear(path)`
+fn clear(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(p) = path_mut(realm, &arg(args, 0)) {
+        p.clear();
+    }
+    Ok(Value::Undefined)
+}
+
+/// `canvasPathNumbers(path[, matrix])`: its operations, as an array.
+fn path_numbers(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let by = args.get(1).filter(|m| !m.is_nullish()).map(|m| matrix(realm, m));
+    let Some(p) = arg(args, 0).as_object().and_then(|o| realm.host_data::<Path>(o)) else {
+        return Err(realm.throw_type_error("Illegal invocation"));
+    };
+    let ops = match by {
+        Some(m) => mapped(&p.ops, &m),
+        None => p.ops.clone(),
+    };
+    Ok(realm.new_array_value(ops.into_iter().map(Value::Number).collect()))
+}
+
+/// `canvasPathAdd(path, other, matrix)`: `Path2D.addPath`.
+fn add_path(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let m = matrix(realm, &arg(args, 2));
+    let Some(added) = arg(args, 1).as_object().and_then(|o| realm.host_data::<Path>(o)).map(|p| mapped(&p.ops, &m)) else {
+        return Err(realm.throw_type_error("Illegal invocation"));
+    };
+    change(realm, args, added.len(), |p, _| p.ops.extend_from_slice(&added))
+}
+
+// `(path, matrix, ...the operation's own arguments)`:
+
+fn move_to(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let [x, y] = numbers(realm, args, 2)?;
+    change(realm, args, MOST_ADDED, |p, m| p.move_to(m, x, y))
+}
+
+fn line_to(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let [x, y] = numbers(realm, args, 2)?;
+    change(realm, args, MOST_ADDED, |p, m| p.line_to(m, x, y))
+}
+
+fn quad_to(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let v = numbers(realm, args, 2)?;
+    change(realm, args, MOST_ADDED, |p, m| p.quad_to(m, v))
+}
+
+fn cubic_to(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let v = numbers(realm, args, 2)?;
+    change(realm, args, MOST_ADDED, |p, m| p.cubic_to(m, v))
+}
+
+fn close(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    change(realm, args, MOST_ADDED, |p, _| p.close())
+}
+
+fn rect(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let v = numbers(realm, args, 2)?;
+    change(realm, args, MOST_ADDED, |p, m| p.rect(m, v))
+}
+
+/// `canvasOnlyRect(path, matrix, x, y, w, h)`: the path becomes that
+/// rectangle. False: a number is not finite.
+fn only_rect(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let v: [f64; 4] = numbers(realm, args, 2)?;
+    if !finite(&v) {
+        return Ok(Value::Bool(false));
+    }
+    change(realm, args, MOST_ADDED, |p, m| {
+        p.clear();
+        p.rect(m, v);
+    })?;
+    Ok(Value::Bool(true))
+}
+
+/// The error for a radius below zero.
+fn negative(realm: &mut Realm, what: &str, r: f64) -> JsResult<Value> {
+    let r = realm.to_rust_string(Value::Number(r))?;
+    Err(crate::misc::dom_exception(realm, "IndexSizeError", &format!("The {what} provided ({r}) is negative.")))
+}
+
+/// `arc(x, y, radius, startAngle, endAngle, counterclockwise)`
+fn arc(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let v: [f64; 5] = numbers(realm, args, 2)?;
+    let ccw = realm.to_boolean(&arg(args, 7));
+    if !finite(&v) {
+        return Ok(Value::Undefined);
+    }
+    let [x, y, r, a0, a1] = v;
+    if r < 0.0 {
+        return negative(realm, "radius", r);
+    }
+    change(realm, args, MOST_ADDED, |p, m| p.ellipse(m, [x, y, r, r, 0.0, a0, a1], ccw))
+}
+
+fn ellipse(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let v: [f64; 7] = numbers(realm, args, 2)?;
+    let ccw = realm.to_boolean(&arg(args, 9));
+    if !finite(&v) {
+        return Ok(Value::Undefined);
+    }
+    for (r, what) in [(v[2], "major-axis radius"), (v[3], "minor-axis radius")] {
+        if r < 0.0 {
+            return negative(realm, what, r);
+        }
+    }
+    change(realm, args, MOST_ADDED, |p, m| p.ellipse(m, v, ccw))
+}
+
+fn arc_to(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let v: [f64; 5] = numbers(realm, args, 2)?;
+    if !finite(&v) {
+        return Ok(Value::Undefined);
+    }
+    if v[4] < 0.0 {
+        return negative(realm, "radius", v[4]);
+    }
+    change(realm, args, MOST_ADDED, |p, m| p.arc_to(m, v))
+}
+
+pub(super) fn install(realm: &mut Realm, o: ObjectId) {
+    realm.define_method(o, "canvasPath", 1, new_path);
+    realm.define_method(o, "canvasPathClear", 1, clear);
+    realm.define_method(o, "canvasPathNumbers", 2, path_numbers);
+    realm.define_method(o, "canvasPathAdd", 3, add_path);
+    realm.define_method(o, "canvasMoveTo", 4, move_to);
+    realm.define_method(o, "canvasLineTo", 4, line_to);
+    realm.define_method(o, "canvasQuadTo", 6, quad_to);
+    realm.define_method(o, "canvasCubicTo", 8, cubic_to);
+    realm.define_method(o, "canvasClose", 1, close);
+    realm.define_method(o, "canvasRect", 6, rect);
+    realm.define_method(o, "canvasOnlyRect", 6, only_rect);
+    realm.define_method(o, "canvasArc", 8, arc);
+    realm.define_method(o, "canvasEllipse", 10, ellipse);
+    realm.define_method(o, "canvasArcTo", 7, arc_to);
+}
+
+#[cfg(test)]
+#[path = "path_tests.rs"]
+mod tests;

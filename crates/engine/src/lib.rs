@@ -909,6 +909,7 @@ impl TimingQueue {
 /// Make `fetcher` report its requests to the document owning `queue`.
 pub(crate) fn report_timings_to(fetcher: &mut Fetcher, queue: &ResourceTimings) {
     let queue = queue.clone();
+    let signal = fetcher.signal.clone();
     // One append per subresource fetch; fetch()/XHR (reported by
     // script) and navigations are skipped.
     fetcher.timing = Some(rabbithole_net::TimingObserver(Arc::new(move |event: rabbithole_net::TimingEvent| {
@@ -929,6 +930,10 @@ pub(crate) fn report_timings_to(fetcher: &mut Fetcher, queue: &ResourceTimings) 
             queue.remove(0);
         }
         queue.push(event);
+        drop(queue);
+        if let Some(signal) = &signal {
+            signal.notify();
+        }
     })));
 }
 
@@ -1042,6 +1047,9 @@ pub struct LoadedPage {
     /// The sandboxing the document was loaded under: its requests were made
     /// for it, and the page takes it.
     pub(crate) sandbox: frames::DocumentSandbox,
+    /// What its scripts' requests say of where they come from: the policy the
+    /// document was loaded under and those of its elements.
+    request_policy: (Option<rabbithole_net::ReferrerPolicy>, Arc<HashMap<String, rabbithole_net::ReferrerPolicy>>),
 }
 
 impl LoadedPage {
@@ -1051,6 +1059,7 @@ impl LoadedPage {
         let mut loader = loader.clone();
         loader.report_to(&self.resource_timings);
         loader.sandbox = self.sandbox;
+        (loader.referrer_policy, loader.element_referrer_policies) = self.request_policy.clone();
         if self.sandbox.opaque_origin {
             loader.initiator = Some(self.url.clone());
         }
@@ -1459,6 +1468,7 @@ impl Loader {
             permissions_policy: None,
             reporting_endpoints: Vec::new(),
             resource_timings: ResourceTimings::default(),
+            request_policy: (self.referrer_policy, self.element_referrer_policies.clone()),
         }
     }
 
@@ -2609,6 +2619,13 @@ impl Loader {
         let origin = self.document_origin(page_url);
         for (idx, index) in external {
             scripts[idx].finish_fetch(&results[index], &origin);
+        }
+    }
+
+    /// Something the page's event loop waits for is there.
+    pub(crate) fn notify_arrival(&self) {
+        if let Some(signal) = &self.fetcher.signal {
+            signal.notify();
         }
     }
 

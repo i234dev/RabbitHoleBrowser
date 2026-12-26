@@ -857,3 +857,108 @@ fn paused_audio_read_ahead_is_bounded_and_preserves_packet_order() {
     assert!(held.pop().is_none());
     assert_eq!(held.bytes, 0);
 }
+
+/// The players of the tests below, at rest: name, player, its MediaSource.
+fn players_at_rest() -> Vec<(&'static str, Player, Option<MseHandle>)> {
+    let read = |n: &str| std::fs::read(format!("{}/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let file = |n: &str, mime: &str| Player::for_element(PlayerSource::Bytes { data: read(n), mime: mime.into() }, mime.starts_with("video"));
+    let mut players = vec![
+        ("audio file", file("tone.webm", "audio/webm"), None),
+        ("video file", file("red-av1.webm", "video/webm"), None),
+    ];
+    for (name, fixture, mime, codec) in [("media source", "red-av1-frag.mp4", "video/mp4; codecs=\"av01.0.00M.08\"", "av1"), ("media source with an h264 video", "blue-h264-bframes-frag.mp4", "video/mp4; codecs=\"avc1.64000a\"", "h264")] {
+        if !crate::video::can_decode_video(codec) {
+            continue;
+        }
+        let h = MseHandle::new();
+        let mut sb = SourceBufferState::new(mime).unwrap();
+        sb.append(&read(fixture)).unwrap();
+        {
+            let mut m = h.lock();
+            m.duration = sb.buffered().last().unwrap().1;
+            m.buffers.push(sb);
+        }
+        players.push((name, Player::new(PlayerSource::Mse(h.clone())), Some(h)));
+    }
+    for (name, p, _) in &players {
+        wait_for(p, 30.0, name, |s| s.error.is_none() && s.ready >= 2 && (!s.has_video || p.video_reader().current().is_some()));
+    }
+    players
+}
+
+/// Wait until the threads of `p` sleep and stay asleep.
+fn wait_for_rest(name: &str, p: &Player) {
+    let t0 = Instant::now();
+    loop {
+        let before = p.shared.sleeps.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(250));
+        if p.shared.sleeps.load(Ordering::SeqCst) == before {
+            return;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "{name}: its threads never rest: {:?}", p.status());
+    }
+}
+
+#[test]
+fn a_paused_or_ended_player_sleeps_until_it_is_used() {
+    null_env();
+    for (name, p, mse) in players_at_rest() {
+        wait_for_rest(name, &p);
+        if let Some(h) = &mse {
+            // The page ends the stream: a paused player sees it.
+            h.lock().ended = true;
+            wait_for(&p, 10.0, name, |s| s.idle);
+            wait_for_rest(name, &p);
+        }
+        p.play();
+        let end = wait_for(&p, 30.0, name, |s| s.ended);
+        wait_for_rest(name, &p);
+        // A media element plays again from the start.
+        let serial = p.status().seek_serial;
+        p.seek(0.0);
+        wait_for(&p, 10.0, name, |s| !s.seeking && s.seek_serial > serial && s.ready >= 2);
+        wait_for_rest(name, &p);
+        p.play();
+        let again = wait_for(&p, 30.0, name, |s| s.ended);
+        assert!((again.time - end.time).abs() < 0.05, "{name}: {end:?} {again:?}");
+        // Nothing holds on to a dropped player.
+        let shared = Arc::downgrade(&p.shared);
+        drop(p);
+        let t0 = Instant::now();
+        while shared.strong_count() != 0 {
+            assert!(t0.elapsed() < Duration::from_secs(10), "{name}: a thread is left");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// Commands come at every moment of the threads' way to sleep.
+#[test]
+fn no_command_to_a_player_going_to_sleep_is_lost() {
+    null_env();
+    for (name, p, mse) in players_at_rest() {
+        let length = p.status().duration;
+        for round in 0..120u32 {
+            std::thread::sleep(Duration::from_millis(u64::from(round * 7 % 60)));
+            let serial = p.status().seek_serial;
+            p.seek(length * f64::from(round % 5) / 10.0);
+            wait_for(&p, 10.0, name, |s| !s.seeking && s.seek_serial > serial);
+            match round % 3 {
+                0 => {
+                    p.play();
+                    let from = p.status().time;
+                    wait_for(&p, 10.0, name, |s| s.time > from || s.ended);
+                    p.pause();
+                }
+                1 => {
+                    if let Some(h) = &mse {
+                        let ended = !p.status().idle;
+                        h.lock().ended = ended;
+                        wait_for(&p, 10.0, name, |s| s.idle == ended);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
