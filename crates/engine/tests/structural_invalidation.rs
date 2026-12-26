@@ -379,6 +379,14 @@ fn random_child_changes_match_a_full_restyle_with_controls() {
     sequences_with(5000..5500, "<!doctype html>", false, true, form_sheet);
 }
 
+/// Found by longer runs: a child of a host whose slot went, and a legend's box
+/// kept from the last layout that was not the rendered legend any more.
+#[test]
+fn sequences_that_once_differed_from_a_full_restyle() {
+    sequences(73814..73815, "<!doctype html>", true);
+    sequences_with(247371..247372, "<!doctype html>", false, true, form_sheet);
+}
+
 #[test]
 fn random_child_changes_in_a_shadow_tree_match_a_full_restyle_with_values_that_depend_on_siblings() {
     sequences_with(4000..4300, "<!doctype html>", true, false, value_sheet);
@@ -528,26 +536,6 @@ fn a_child_whose_forwarding_slot_is_gone_loses_its_style() {
     assert!(page.styles.get(c).is_some());
     restyled(&engine, &mut page, "the forwarding slot removed", |page| page.doc.detach(slot));
     assert!(page.styles.get(c).is_none());
-}
-
-/// Which box is a fieldset's rendered legend (no part of its baselines) follows
-/// its children, also for a legend box kept from the last layout.
-#[test]
-fn a_kept_legend_box_is_the_rendered_legend_only_while_it_comes_first() {
-    let html = "<!doctype html><html><body><div><span style='display: inline-block'><fieldset id=f><legend id=l>legend</legend><p>text</p></fieldset></span> after</div>\
-         <div><span style='display: inline-block'><div id=d></div></span> after</div></body></html>";
-    let (engine, mut page) = load(html);
-    let (f, l) = (page.doc.element_by_id("f").unwrap(), page.doc.element_by_id("l").unwrap());
-    let new = page.doc.create_element("p", vec![]);
-    let text = page.doc.create_text("first");
-    page.doc.append_child(new, text);
-    restyled(&engine, &mut page, "an element before the legend", |page| page.doc.insert_before(f, new, Some(l)));
-    restyled(&engine, &mut page, "the legend first again", |page| page.doc.detach(new));
-    let d = page.doc.element_by_id("d").unwrap();
-    restyled(&engine, &mut page, "the legend taken elsewhere", |page| {
-        page.doc.detach(l);
-        page.doc.append_child(d, l);
-    });
 }
 
 /// `sibling-index()` and `sibling-count()` in each kind of value, on a page
