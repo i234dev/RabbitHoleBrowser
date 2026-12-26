@@ -138,7 +138,7 @@ pub(crate) fn ancestor_hashes(sel: &Selector) -> [u32; 4] {
 
 // ------------------------------------------------------------ invalidation
 
-fn debug_enabled() -> bool {
+pub(crate) fn debug_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RH_DEBUG_INCREMENTAL").is_some())
 }
@@ -294,6 +294,36 @@ struct HasRule {
 }
 
 impl HasRule {
+    /// Do both ask the same of an element?
+    fn same_question(&self, other: &HasRule) -> bool {
+        self.down == other.down && self.side == other.side && self.tag == other.tag && self.id == other.id
+            && self.classes == other.classes && self.rest == other.rest && self.list == other.list
+    }
+
+    /// The known answers of the rules `old` under the numbers the same questions have in `new`.
+    /// (A sheet that comes or goes does not change the answers. Without them the next change of
+    /// the document would count every `:has()` as flipped, and restyle all it relates to.)
+    fn renumber(answers: &mut HashMap<(NodeId, u32), bool>, old: &[HasRule], new: &[HasRule]) {
+        if answers.is_empty() {
+            return;
+        }
+        // Rules keep their order: each is looked for a little after the one before it.
+        const AHEAD: usize = 64;
+        let mut at = 0;
+        let mut now: Vec<Vec<u32>> = vec![Vec::new(); old.len()];
+        for (i, rule) in new.iter().enumerate() {
+            let end = old.len().min(at + AHEAD);
+            if let Some(j) = (at..end).find(|&j| old[j].same_question(rule)) {
+                now[j].push(i as u32);
+                at = j + 1;
+            }
+        }
+        if now.iter().enumerate().all(|(j, l)| l[..] == [j as u32]) {
+            return;
+        }
+        *answers = answers.drain().flat_map(|((n, j), v)| now.get(j as usize).into_iter().flatten().map(move |&i| ((n, i), v))).collect();
+    }
+
     /// Could the compound match `node` apart from its pseudo-classes and
     /// attributes? (Otherwise its `:has()` result cannot matter there.)
     fn prefilter(&self, doc: &Document, node: NodeId, state: &MatchState) -> bool {
@@ -1483,6 +1513,8 @@ pub struct StyleEngine {
     /// Elements restyled by the next update whatever changed (see
     /// [`StyleEngine::restyle_elements`]).
     forced: Vec<NodeId>,
+    /// Rules the document got since the last update: what they match is restyled by the next one.
+    added_rules: crate::cascade::AddedRules,
     /// `@keyframes` names added or removed by the last sheet update: an
     /// element whose animations name one needs the full recomputation.
     keyframes_changed: Vec<String>,
@@ -1726,6 +1758,7 @@ impl StyleEngine {
             sample_frame: false,
             share_inputs: None,
             forced: Vec::new(),
+            added_rules: Default::default(),
             keyframes_changed: Vec::new(),
         }
     }
@@ -1803,6 +1836,7 @@ impl StyleEngine {
         self.collect_aux(&mut tree, author, opts);
         self.shadow_seen = doc.shadow_roots.clone();
         self.pending_roots.clear();
+        self.added_rules = Default::default();
         let n = doc.nodes.len();
         tree.styles = vec![None; n];
         tree.before = vec![None; n];
@@ -1948,14 +1982,15 @@ impl StyleEngine {
                 }
                 None => {
                     // Rule indices changed: the dependencies are recorded again.
-                    self.inval = InvalidationMap::build(&self.index);
-                    self.has_cache.clear();
+                    let old = std::mem::replace(&mut self.inval, InvalidationMap::build(&self.index));
+                    HasRule::renumber(&mut self.has_cache, &old.has_rules, &self.inval.has_rules);
                 }
             }
-            if !ins.features.is_empty() {
+            if !ins.removed.is_empty() {
                 self.forced.extend(doc.descendants(Document::ROOT)
-                    .filter(|&n| doc.element(n).is_some_and(|el| ins.features.may_match(el))));
+                    .filter(|&n| doc.element(n).is_some_and(|el| ins.removed.may_match(el))));
             }
+            self.added_rules.extend(ins.added);
         } else {
             self.inval.add_groups(&self.index, &added);
         }
@@ -2031,6 +2066,10 @@ impl StyleEngine {
         self.need.clear();
         self.need.resize(n, 0);
         let mut flat_changed = Vec::new();
+        let added = std::mem::take(&mut self.added_rules);
+        if !added.is_empty() {
+            added.matched(&self.index.doc, doc, opts.state, &mut self.forced);
+        }
         let new_chains = state_chains(doc, opts.state);
         let global = self.invalidate(doc, tree, log, opts.state, &new_chains, &mut flat_changed);
         self.state = opts.state.clone();

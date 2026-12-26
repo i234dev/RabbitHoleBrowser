@@ -291,3 +291,106 @@ fn sheet_changes_keep_the_engine_and_match_a_full_restyle() {
     check(&engine, &mut page, "universal");
     assert!(page.incr.stats.engine_drops_sheets >= 1);
 }
+
+/// A sheet whose rules name common tags under a class nobody has (a chat or consent widget that
+/// brings its own reset): what it does not match is not restyled.
+#[test]
+fn a_new_sheet_restyles_only_what_its_rules_match() {
+    verify_every_flush();
+    let rows: String = (0..400).map(|i| format!("<div class=row><p>text {i}</p><span class='c{}'>x</span></div>", i % 7)).collect();
+    let (engine, mut page) = load(&format!("<html><head><style>.row {{ padding: 1px }}</style></head><body>{rows}<div class=chat id=chat><div><p id=in>chat</p></div></div></body></html>"));
+    check(&engine, &mut page, "initial");
+    let (full, restyled) = (page.incr.stats.style_full, page.incr.stats.elements_restyled);
+    let st = add_style(&mut page, ".chat div, .chat p { color: teal } .gone *, .gone :not(b) { margin: 0 } :root { outline-offset: 3px } *:not(html):not(head):not(body):empty { outline-width: 2px } #in::before { content: 'x'; padding: 3px }");
+    engine.restyle(&mut page);
+    let few = page.incr.stats.elements_restyled - restyled;
+    if let Err(e) = engine.check_incremental(&mut page) { panic!("{e}"); }
+    assert_eq!((page.incr.stats.style_full, page.incr.stats.engine_drops_sheets), (full, 0), "{:?}", page.incr.stats);
+    assert!(few < 30, "{few} elements restyled for a sheet that matches five");
+    // An element the rules match later is found like for any other rule.
+    let row = page.doc.element_by_id("chat").and_then(|c| page.doc.prev_sibling(c)).unwrap();
+    page.doc.set_attr(row, "class", Some("row chat"));
+    check(&engine, &mut page, "a row becomes a chat");
+    page.doc.detach(st);
+    check(&engine, &mut page, "the sheet went");
+}
+
+/// Sheets that come, change and go in the same flush as changes of the document they style, in
+/// any order: always what a full restyle gives.
+#[test]
+fn random_sheets_and_document_changes_match_a_full_restyle() {
+    verify_every_flush();
+    const SELECTORS: &[&str] = &["*", ":root", "html", "body > *", ".a", ".b .a", ".a ~ .b", "div:not(.a)", "p:first-child", "p:nth-child(2n+1)", ":is(.a, .b) > span", ".a:has(> .b)", "div:has(p.b)", "[data-x]", "[data-x='1'] p",
+        "#k", "#k *", ".a::before", "*::after", "span:empty", ":root:not(.dark) p", ".dark .a", ":where(div) :where(p)", "p:last-of-type", ".a + *", "ul li", ":hover", "p:only-child", "body:has(.dark) span"];
+    const DECLARATIONS: &[&str] = &["color: red", "margin-left: 3px", "font-size: 1.2em", "--v: 4px", "padding: var(--v, 1px)", "display: inline-block", "content: 'z'", "border: 1px solid", "color: inherit", "font-size: 18px", "all: unset", "opacity: 0.5"];
+    for seed in 1..=12u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut r = move |n: usize| { state ^= state << 13; state ^= state >> 7; state ^= state << 17; (state % n as u64) as usize };
+        let (engine, mut page) = load("<html><head><style>.a { color: blue }</style></head><body><div id=k class=a><p>1</p><p class=b>2<span></span></p></div><div data-x=1><p>3</p><span class=a>4</span><ul><li>5</li></ul></div><p class='a b'>6</p></body></html>");
+        check(&engine, &mut page, "initial");
+        let mut sheets = Vec::new();
+        for step in 0..40 {
+            for _ in 0..1 + r(3) {
+                let rule = format!("{} {{ {}; {} }}", SELECTORS[r(SELECTORS.len())], DECLARATIONS[r(DECLARATIONS.len())], DECLARATIONS[r(DECLARATIONS.len())]);
+                let rule = if r(6) == 0 { format!("@media (min-width: {}px) {{ {rule} }}", [100, 9000][r(2)]) } else { rule };
+                let nodes: Vec<_> = page.doc.descendants(page.doc.body().unwrap()).skip(1).filter(|&n| page.doc.element(n).is_some()).collect();
+                let node = nodes.get(r(nodes.len().max(1))).copied();
+                match (r(8), node) {
+                    (0 | 1, _) => sheets.push(add_style(&mut page, &rule)),
+                    (2, _) if !sheets.is_empty() => {
+                        let s = sheets[r(sheets.len())];
+                        let old = page.doc.text_content(s);
+                        set_style_text(&mut page, s, &if r(2) == 0 { format!("{old} {rule}") } else { format!("{rule} {old}") });
+                    }
+                    (3, _) if !sheets.is_empty() => { let s = sheets.swap_remove(r(sheets.len())); page.doc.detach(s); }
+                    (4, Some(n)) => page.doc.set_attr(n, "class", [None, Some("a"), Some("b"), Some("a b"), Some("dark")][r(5)]),
+                    (5, Some(n)) => page.doc.set_attr(n, "data-x", [None, Some("1"), Some("2")][r(3)]),
+                    (6, Some(n)) => {
+                        let e = page.doc.create_element(["p", "span", "div", "li"][r(4)], vec![]);
+                        page.doc.set_attr(e, "class", [None, Some("a"), Some("b")][r(3)]);
+                        page.doc.append_child(n, e);
+                    }
+                    (7, Some(n)) if nodes.len() > 8 => page.doc.detach(n),
+                    _ => {}
+                }
+            }
+            check(&engine, &mut page, &format!("seed {seed} step {step}"));
+        }
+    }
+}
+
+/// A page whose `body` has a `:has()` that relates to all it holds, and a script that adds rules
+/// to a sheet in the middle of the others (CSS-in-JS): the next small change of the document is
+/// not taken for a flip of the `:has()`, and a real flip still is found.
+#[test]
+fn has_answers_survive_a_sheet_that_changes() {
+    verify_every_flush();
+    let rows: String = (0..300).map(|i| format!("<p class=r{}>text</p>", i % 5)).collect();
+    let (engine, mut page) = load(&format!("<html><head><style id=s1>.w {{ color: red }}</style><style>body:has(.sel.open) p {{ color: green }} html:has(.dark) * {{ background-color: black }}</style></head><body>{rows}<div id=w class=w></div></body></html>"));
+    check(&engine, &mut page, "initial");
+    let w = page.doc.element_by_id("w").unwrap();
+    let s1 = page.doc.element_by_id("s1").unwrap();
+    // (The first change finds no known answer.)
+    page.doc.set_attr(w, "class", Some("w sel"));
+    check(&engine, &mut page, "first change");
+    let mut css = String::from(".w { color: red }");
+    for i in 0..10 {
+        css += &format!(" .k{i} {{ margin-top: {i}px }}");
+        if i == 5 { css += " .w:has(.k9) p { color: blue }"; }
+        set_style_text(&mut page, s1, &css);
+        let before = page.incr.stats.elements_restyled;
+        page.doc.set_attr(w, "class", Some(&format!("w k{i}{}", if i % 2 == 0 { "" } else { " sel" })));
+        engine.restyle(&mut page);
+        let few = page.incr.stats.elements_restyled - before;
+        if let Err(e) = engine.check_incremental(&mut page) { panic!("rule {i}: {e}"); }
+        assert!(few < 20, "rule {i}: {few} elements restyled for one");
+    }
+    set_style_text(&mut page, s1, ".w { color: blue }");
+    page.doc.set_attr(w, "class", Some("w sel open"));
+    check(&engine, &mut page, "opened");
+    page.doc.set_attr(w, "class", Some("dark"));
+    check(&engine, &mut page, "dark");
+    set_style_text(&mut page, s1, "");
+    page.doc.set_attr(w, "class", None);
+    check(&engine, &mut page, "neither");
+}
