@@ -222,26 +222,31 @@ impl Texture {
                 return false;
             }
         }
-        if mipmapped {
-            let (mut w, mut h, mut d) = (b.w, b.h, b.d);
-            let mut level = base;
-            let last = self.effective_max_level();
-            while (w > 1 || h > 1 || (d > 1 && self.target == gl::TEXTURE_3D)) && level < last {
-                w = (w / 2).max(1);
-                h = (h / 2).max(1);
-                if self.target == gl::TEXTURE_3D {
-                    d = (d / 2).max(1);
-                }
-                level += 1;
-                for f in 0..self.faces.len() {
-                    match self.level(f, level) {
-                        Some(l) if l.w == w && l.h == h && l.d == d && l.fmt == b.fmt => {}
-                        _ => return false,
-                    }
+        !mipmapped || self.mipmap_range(b).1
+    }
+
+    /// Last contiguous, correctly sized image and whether the chain reaches
+    /// its required end. A 2D array keeps its layer count at every level.
+    fn mipmap_range(&self, b: &Level) -> (u32, bool) {
+        let (mut w, mut h, mut d) = (b.w, b.h, b.d);
+        let mut level = self.base_level;
+        let last = self.effective_max_level();
+        let three = self.target == gl::TEXTURE_3D;
+        while (w > 1 || h > 1 || (three && d > 1)) && level < last {
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+            if three {
+                d = (d / 2).max(1);
+            }
+            for face in 0..self.faces.len() {
+                match self.level(face, level + 1) {
+                    Some(l) if l.w == w && l.h == h && l.d == d && l.fmt == b.fmt => {}
+                    _ => return (level, false),
                 }
             }
+            level += 1;
         }
-        true
+        (level, true)
     }
 }
 
@@ -428,6 +433,34 @@ impl Context {
             None => t.params(),
         }
     }
+    /// Driver bounds, even for a non-mipmapped minification filter. Such a
+    /// texture can pass completeness with only the base image defined.
+    #[cfg(any(feature = "gles", test))]
+    pub(crate) fn device_levels(&self, id: u32) -> Option<(u32, u32)> {
+        let t = self.textures.get(&id)?;
+        let base = t.base_level;
+        let b = t.level(0, base)?;
+        if base > t.effective_max_level() || b.w == 0 || b.h == 0 || b.d == 0 {
+            return None;
+        }
+        // Immutable allocation is sent as a whole based on level zero.
+        let held = |level| {
+            let at = device::Image { texture: id, face: 0, level };
+            t.level(0, level).is_some_and(|l| self.device_holds(at, l))
+        };
+        if !held(base) || (t.immutable_levels != 0 && !held(0)) {
+            return None;
+        }
+        // Both sampling and generation require a complete cube base.
+        if t.target == gl::TEXTURE_CUBE_MAP && !(0..6).all(|f| {
+            t.level(f, base).is_some_and(|l| l.w == b.w && l.h == b.w && l.fmt == b.fmt)
+        }) {
+            return None;
+        }
+        let last = t.mipmap_range(b).0;
+        held(last).then_some((base, last))
+    }
+
     /// Texture bound to the active unit for `target` (a cube face selects the cube map).
     fn bound_texture(&self, target: u32) -> Result<(u32, usize)> {
         let (bind, face) = match target {

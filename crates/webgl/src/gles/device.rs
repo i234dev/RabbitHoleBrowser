@@ -570,12 +570,10 @@ impl GlesDevice {
             let compare = p.compare_mode == gl::COMPARE_REF_TO_TEXTURE;
             let usable = t.complete(&p, cx.max_glsl_version < 300)
                 && t.level(0, t.base_level).is_some_and(|l| objects::class_matches(class, l.fmt.kind, compare));
-            if usable && self.objects.textures.contains_key(&id) {
+            if let Some((base, max)) = cx.device_levels(id).filter(|_| usable && self.objects.textures.contains_key(&id)) {
                 let (tex, target) = self.objects.texture(&self.gl, cx, id)?;
                 self.gl.bind_texture(target, Some(tex));
-                if cx.max_glsl_version >= 300 {
-                    self.objects.levels(&self.gl, id, t.base_level, t.max_level);
-                }
+                self.objects.levels(&self.gl, id, base, max);
                 return self.objects.sampler(&self.gl, device_unit, &p);
             }
         }
@@ -798,7 +796,11 @@ impl GlesDevice {
 
     unsafe fn storage_all(&mut self, cx: &Context, texture: u32) -> DeviceResult {
         let t = cx.textures.get(&texture).ok_or(Lost::Refused)?;
-        let levels = (0..32).take_while(|&l| t.level(0, l).is_some()).count() as u32;
+        // Older mutable images past this allocation do not belong to it.
+        let levels = t.immutable_levels;
+        if !(1..=32).contains(&levels) {
+            return Err(Lost::Refused);
+        }
         let first = Image { texture, face: 0, level: 0 };
         let [w, h, d] = self.level_size(cx, first)?.map(|s| s as i32);
         let fmt = t.level(0, 0).ok_or(Lost::Refused)?.fmt;
@@ -956,7 +958,12 @@ impl Device for GlesDevice {
 
     fn mipmap(&mut self, cx: &Context, texture: u32) -> DeviceResult {
         self.run(|d| unsafe {
-            let (base, max) = cx.textures.get(&texture).map(|t| (t.base_level, t.max_level)).ok_or(Lost::Refused)?;
+            // The context has already listed the new images. Reopen the
+            // range after a base-only draw, but never generate past it.
+            let Some((base, max)) = cx.device_levels(texture) else { return Ok(()) };
+            if max == base {
+                return Ok(());
+            }
             let target = d.bind_for_upload(cx, texture)?;
             d.objects.levels(&d.gl, texture, base, max);
             d.gl.generate_mipmap(target);

@@ -1119,6 +1119,66 @@ fn a_failure_during_release_loses_the_context() {
 }
 
 #[test]
+fn driver_levels_stop_at_the_first_missing_or_wrong_image() {
+    let mut c = Context::new_remote(4, 4, true, Box::new(Fake::default())).unwrap();
+    let t = c.create_texture();
+    c.bind_texture(TEXTURE_2D, t).unwrap();
+    c.tex_parameter_i(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST as i32).unwrap();
+    let image = |c: &mut Context, l, side, format| {
+        c.tex_image_2d(TEXTURE_2D, l, format, side, side, 0, format, UNSIGNED_BYTE, None).unwrap();
+    };
+    image(&mut c, 0, 64, RGBA);
+    let tex = &c.textures[&t];
+    assert!(tex.complete(&tex.params(), false));
+    assert_eq!(c.device_levels(t), Some((0, 0)));
+    image(&mut c, 2, 16, RGBA);
+    assert_eq!(c.device_levels(t), Some((0, 0)));
+    image(&mut c, 1, 16, RGBA);
+    assert_eq!(c.device_levels(t), Some((0, 0)));
+    image(&mut c, 1, 32, RGB);
+    assert_eq!(c.device_levels(t), Some((0, 0)));
+    image(&mut c, 1, 32, RGBA);
+    assert_eq!(c.device_levels(t), Some((0, 2)));
+    c.tex_parameter_i(TEXTURE_2D, TEXTURE_BASE_LEVEL, 1).unwrap();
+    c.tex_parameter_i(TEXTURE_2D, TEXTURE_MAX_LEVEL, 1).unwrap();
+    assert_eq!(c.device_levels(t), Some((1, 1)));
+    c.tex_parameter_i(TEXTURE_2D, TEXTURE_MAX_LEVEL, 0).unwrap();
+    assert_eq!(c.device_levels(t), None);
+    c.tex_parameter_i(TEXTURE_2D, TEXTURE_MAX_LEVEL, 1000).unwrap();
+    c.generate_mipmap(TEXTURE_2D).unwrap();
+    assert_eq!(c.device_levels(t), Some((1, 6)));
+    image(&mut c, 1, 0, RGBA);
+    assert_eq!(c.device_levels(t), None);
+}
+
+#[test]
+fn driver_levels_respect_all_faces_volume_depth_and_immutable_storage() {
+    let mut c = Context::new_remote(4, 4, true, Box::new(Fake::default())).unwrap();
+    let cube = c.create_texture();
+    c.bind_texture(TEXTURE_CUBE_MAP, cube).unwrap();
+    for face in 0..6 {
+        let target = TEXTURE_CUBE_MAP_POSITIVE_X + face;
+        c.tex_image_2d(target, 0, RGBA, 8, 8, 0, RGBA, UNSIGNED_BYTE, None).unwrap();
+        if face == 5 {
+            assert_eq!(c.device_levels(cube), Some((0, 0)));
+        }
+        c.tex_image_2d(target, 1, RGBA, 4, 4, 0, RGBA, UNSIGNED_BYTE, None).unwrap();
+        if face < 5 {
+            assert_eq!(c.device_levels(cube), None);
+        }
+    }
+    assert_eq!(c.device_levels(cube), Some((0, 1)));
+    for (target, levels, w, h, d) in [(TEXTURE_3D, 4, 1, 1, 8), (TEXTURE_2D_ARRAY, 3, 4, 4, 8), (TEXTURE_2D, 2, 64, 64, 1)] {
+        let t = c.create_texture();
+        c.bind_texture(target, t).unwrap();
+        c.tex_storage(target, levels, RGBA8, w, h, d).unwrap();
+        assert_eq!(c.device_levels(t), Some((0, levels as u32 - 1)));
+        c.tex_parameter_i(target, TEXTURE_BASE_LEVEL, 1).unwrap();
+        assert_eq!(c.device_levels(t), Some((1, levels as u32 - 1)));
+    }
+}
+
+#[test]
 fn a_minimum_lod_above_the_maximum_still_samples() {
     let mut c = Context::new_webgl2(4, 4).unwrap();
     let p = c.create_program();

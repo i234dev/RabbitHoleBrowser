@@ -271,7 +271,7 @@ impl Objects {
     /// Sets the levels a mipmapped lookup of the bound texture may use.
     pub unsafe fn levels(&mut self, g: &glow::Context, id: u32, base: u32, max: u32) {
         let Some(t) = self.textures.get_mut(&id) else { return };
-        let wanted = (base.min(1000), max.min(1000));
+        let wanted = (base, max);
         if t.levels != wanted {
             g.tex_parameter_i32(t.target, gl::TEXTURE_BASE_LEVEL, wanted.0 as i32);
             g.tex_parameter_i32(t.target, gl::TEXTURE_MAX_LEVEL, wanted.1 as i32);
