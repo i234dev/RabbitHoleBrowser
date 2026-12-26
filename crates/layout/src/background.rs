@@ -74,16 +74,22 @@ impl BoxGeometry {
 
 /// Resolved border-box radii of a laid out box.
 pub(crate) fn box_radii(b: &LayoutBox) -> Radii {
+    box_radii_in(b, b.rect)
+}
+
+/// The radii of `b` on the border box `rect`: that of the whole box for a
+/// slice of one (`box-decoration-break: slice`, CSS Fragmentation 3 §5.4).
+pub(crate) fn box_radii_in(b: &LayoutBox, rect: Rect) -> Radii {
     // The legacy single radius applies only when no corner radius was set
     // (`25px 0` is a square corner, not a fallback).
     let zero = |l: &Length| matches!(l, Length::Px(v) | Length::Percent(v) if *v == 0.0);
     let unset = b.style.border_radii.iter().all(|(h, v)| zero(h) && zero(v));
     if unset {
         // Older single-value radius (kept for compatibility).
-        let v = b.style.border_radius.min(b.rect.w / 2.0).min(b.rect.h / 2.0).max(0.0);
+        let v = b.style.border_radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
         return [(v, v); 4];
     }
-    b.style.resolved_radii(b.rect.w, b.rect.h)
+    b.style.resolved_radii(rect.w, rect.h)
 }
 
 /// A sliced inline box keeps its curved outer ends. Each edge at

@@ -1678,3 +1678,23 @@ fn min_content_width_counts_every_column() {
     let tree = fx.layout();
     assert!(close(fx.rect(&tree, "mc").w, 210.0), "{}", tree.dump());
 }
+
+#[test]
+fn a_sliced_box_keeps_the_corners_of_the_whole_box() {
+    let fx = Fx::new(r#"<div style="columns:3; column-gap:0; width:600px; height:100px; column-fill:auto">
+        <div style="height:300px; border-radius:80px; background:green"></div></div>"#);
+    let (images, bgs, scrolls) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let ctx = LayoutContext {
+        doc: &fx.doc,
+        styles: &fx.styles,
+        fonts: &fx.fonts,
+        images: &images,
+        background_images: &bgs,
+        viewport_width: 800.0,
+        viewport_height: 600.0,
+        scroll_offsets: &scrolls,
+        page_scroll: (0.0, 0.0),
+    };
+    let list = format!("{:?}", crate::build_display_list(&layout(&ctx), &ctx).items);
+    assert!(list.contains("(80.0, 80.0)"), "{list}");
+}

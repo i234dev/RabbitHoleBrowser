@@ -2900,7 +2900,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if style.visibility == Visibility::Hidden || empty || (!visible && !hit) {
             return;
         }
-        let mut shaped_radii = box_radii(b);
+        let mut shaped_radii = crate::background::box_radii_in(b, rect);
         if crate::widgets::native_rounding(b, self.ctx) {
             shaped_radii = [(2.0, 2.0); 4];
         }
