@@ -3220,20 +3220,29 @@ mod reader_original_tests {
         let text = "FILEWORDS of a local article, with commas, and enough words to be one. ".repeat(8);
         std::fs::write(dir.join("a.html"), format!("<title>Local</title><article><h1>Local</h1><p>{text}</p><p>{text}</p></article>")).unwrap();
         let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
-        let reader = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&file).unwrap());
+        let original = rabbithole_engine::net::Url::parse(&file).unwrap();
+        let reader = crate::gui::reader_page::address(&original);
+        let view = rabbithole_engine::net::Url::parse(&reader).unwrap();
         let mut s = Session::new(None, false).unwrap();
-        // No frame gets into the view, to borrow what it may open.
-        let click = "expect-url about:reader\nexpect-eval document.querySelectorAll('iframe,frame').length 0\nclick-text View original\nwait 3\nexpect-url a.html";
-        let shows_file = |s: &Session| s.app.tabs[s.app.active].current_url.as_ref().is_some_and(|u| u.scheme == "file");
+        let return_to_file = |s: &mut Session| {
+            assert_eq!(s.app.tab().unwrap().current_url.as_ref(), Some(&view));
+            // No frame gets into the view, to borrow what it may open.
+            assert_eq!(s.run_script("expect-eval document.querySelectorAll('iframe,frame').length 0\nclick-text View original"), 0);
+            // The reader address itself contains the file name.
+            assert!(s.pump_until(Duration::from_secs(3), |s| {
+                s.app.tab().is_some_and(|t| t.current_url.as_ref() == Some(&original) && !t.is_loading())
+            }), "still at {:?}", s.app.tab().unwrap().current_url);
+        };
         // The reader button on the open file.
-        assert_eq!(s.run_script(&format!("open {file}\nwait-load 20\nwait 1")), 0);
+        assert_eq!(s.run_script(&format!("open {file}\nwait-load 20")), 0);
         let idx = s.app.active;
         s.app.open_reader(idx);
-        assert_eq!(s.run_script(&format!("wait 2\n{click}")), 0);
-        assert!(shows_file(&s));
+        assert!(s.app.tabs[idx].is_loading(), "the request is pending before the first reply");
+        assert!(s.pump_until(Duration::from_secs(2), |s| !s.app.tabs[idx].is_loading()));
+        return_to_file(&mut s);
         // The same view by its typed address.
-        assert_eq!(s.run_script(&format!("open {reader}\nwait-load 20\nwait 2\n{click}")), 0);
-        assert!(shows_file(&s));
+        assert_eq!(s.run_script(&format!("open {reader}\nwait-load 20")), 0);
+        return_to_file(&mut s);
         let other = rabbithole_engine::net::Url::parse(&format!("{}b.html", file.trim_end_matches("a.html"))).unwrap();
         let idx = s.app.active;
         s.app.tabs[idx].current_url = rabbithole_engine::net::Url::parse(&reader);

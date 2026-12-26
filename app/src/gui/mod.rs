@@ -2042,6 +2042,12 @@ impl App {
             self.set_status(site_navigation::Notice::Full.hint());
             return;
         }
+        // Extraction runs on the content thread. Until it commits and
+        // sends Loading(None), the tab still shows the previous document.
+        if self.tabs[idx].content.is_some() {
+            self.tabs[idx].load_phase = Some("Loading");
+            self.request_redraw();
+        }
         // (An answer still on its way is not wanted any more.)
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { self.tabs[idx].early = None; }
