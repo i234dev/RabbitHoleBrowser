@@ -4100,8 +4100,10 @@ impl Engine {
             registry.update_focus(page.frame_id, node, update);
             if registry.document_has_focus(page.frame_id) { node } else { None }
         };
+        let ring = page.state.focus_visible;
         let changed = self.update_page_focus(page, focused);
-        if changed && page.has_dynamic_rules {
+        // (The focus ring is the user agent's own `:focus-visible` rule.)
+        if changed && (page.has_dynamic_rules || ring || page.state.focus_visible) {
             self.restyle(page);
         }
         changed
