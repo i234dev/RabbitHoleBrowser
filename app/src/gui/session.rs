@@ -1321,6 +1321,29 @@ mod process_tests {
             s.finish();
         }
 
+        /// The reader and text views are made from the page on show: the page
+        /// asked for before does not take their place when its answer comes.
+        #[test]
+        fn a_view_of_the_page_ends_the_load_of_the_next_one() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            for view in ["reader", "text"] {
+                let (port, seen, release) = serve_holding();
+                let mut s = begin(port);
+                let idx = s.app.active;
+                s.app.navigate_tab(idx, &format!("http://localhost:{port}/held"), true);
+                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 1));
+                if view == "reader" { s.app.open_reader(idx) } else { s.app.navigate_tab(idx, "about:text", true) }
+                let shown = |s: &Session| s.app.tab().unwrap().current_url.as_ref().is_some_and(|u| u.scheme == "about" && u.path == view);
+                assert!(s.pump_until(Duration::from_secs(20), |s| shown(s)), "{view}: not shown");
+                over(&mut s, view);
+                release.send(()).unwrap();
+                s.pump(Duration::from_millis(1500));
+                assert!(shown(&s) && !s.app.tab().unwrap().is_loading(), "{view}: {:?}", s.app.tab().unwrap().current_url);
+                assert_eq!(count(&seen, "GET localhost/held"), 1, "{view}");
+                s.finish();
+            }
+        }
+
         #[test]
         fn the_page_on_show_cannot_hold_up_the_next_one() {
             let _host = TestHost::new(ProcessModel::Site, 12);
@@ -1729,24 +1752,38 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
         let (port, seen) = reader_server(file.clone());
         let mut s = Session::new(None, false).unwrap();
-        let shown = "expect-eval (document.body.textContent.indexOf('FILEWORDS')>=0)";
-        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/linker\nwait-load 20\nclick-text local\nwait 2\n{shown} false")), 0);
+        let shown = "(document.body.textContent.indexOf('FILEWORDS')>=0)";
+        // What was asked for is a new document, however long the page takes.
+        let next = |s: &mut Session, ask: &dyn Fn(&mut Session)| {
+            let before = s.app.tab().unwrap().document;
+            ask(s);
+            assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().document != before), "nothing new is shown: {:?}", s.app.tab().unwrap().current_url);
+        };
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/linker\nwait-load 20\nclick-text local\nwait 2\nexpect-eval {shown} false")), 0);
         let typed = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&file).unwrap());
-        assert_eq!(s.run_script(&format!("open {typed}\nwait-load 20\nwait 1\n{shown} true")), 0);
+        assert_eq!(s.run_script(&format!("open {typed}\nwait-eval {shown} true\nwait-load 20\nwait 1")), 0);
         // The reader button, and a page's link to its own reader view.
         let reading = "expect-url about:reader\nexpect-eval document.title Story";
         assert_eq!(s.run_script(&format!("open http://localhost:{port}/own\nwait-load 20")), 0);
         let idx = s.app.active;
-        s.app.open_reader(idx);
-        assert_eq!(s.run_script(&format!("wait 2\n{reading}\nreload\nwait 2\n{reading}")), 0);
-        assert_eq!(s.run_script(&format!("open http://localhost:{port}/own\nwait-load 20\nclick-text read me\nwait 2\n{reading}\nreload\nwait 2\n{reading}")), 0);
+        // (The page is busy when it is asked.)
+        s.app.tab().unwrap().send(ToContent::Eval("const end = Date.now() + 3000; while (Date.now() < end);".into()));
+        next(&mut s, &|s| s.app.open_reader(idx));
+        assert_eq!(s.run_script(reading), 0);
+        next(&mut s, &|s| s.app.reload(false));
+        assert_eq!(s.run_script(reading), 0);
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/own\nwait-load 20")), 0);
+        next(&mut s, &|s| assert_eq!(s.run_script("click-text read me"), 0));
+        assert_eq!(s.run_script(reading), 0);
+        next(&mut s, &|s| s.app.reload(false));
+        assert_eq!(s.run_script(reading), 0);
         assert_eq!(requests_of(&seen, "/own").len(), 2, "the view is made from the page shown");
         // A theme change draws the open view again.
-        assert!(s.app.change_setting("theme", "dark"));
-        assert_eq!(s.run_script(&format!("wait 2\n{reading}")), 0);
-        assert_eq!(s.run_script(&format!("open {typed}\nwait-load 20\nwait 1")), 0);
+        next(&mut s, &|s| assert!(s.app.change_setting("theme", "dark")));
+        assert_eq!(s.run_script(reading), 0);
+        assert_eq!(s.run_script(&format!("open {typed}\nwait-eval {shown} true\nwait-load 20\nwait 1")), 0);
         assert!(s.app.change_setting("theme", "light"));
-        assert_eq!(s.run_script(&format!("wait 2\n{shown} true")), 0);
+        assert_eq!(s.run_script(&format!("wait 2\nexpect-eval {shown} true")), 0);
         let _ = std::fs::remove_dir_all(&dir);
         s.finish();
     }
