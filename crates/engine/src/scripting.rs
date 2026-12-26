@@ -104,9 +104,16 @@ pub struct ScriptState {
     /// `<link>` elements whose `load`/`error` event was queued, with the
     /// resource URL it was for (a new `href` fires again).
     pub link_loads: HashMap<NodeId, String>,
+    /// For the links of `link_loads`: a hash of what their key there was made from (attributes,
+    /// base URL, origin). While it is the same the URL is not resolved again.
+    pub(crate) link_sources: HashMap<NodeId, u64>,
     /// State of the document when [`Engine::queue_link_events`] last found
     /// nothing waiting, and whether it saw an image preload.
     pub(crate) links_seen: Option<(u64, bool)>,
+    /// The same when only sheets still on their way were left: their keys in the sheet cache.
+    pub(crate) links_wait: Option<(u64, bool, Vec<String>)>,
+    /// How often [`Engine::queue_link_events`] went through the document, for tests.
+    pub link_scans: u64,
     /// The fetched sheet of each loaded stylesheet link, by cache key: held
     /// for CSSOM while the shared cache is trimmed.
     linked_sheets: HashMap<NodeId, (String, std::sync::Arc<crate::CssSheet>)>,
@@ -3741,10 +3748,26 @@ impl Engine {
             page.image_state.preloads_dirty |= image_preload;
             return;
         }
+        if let Some((_, image_preload, keys)) = page.script.links_wait.as_ref().filter(|w| w.0 == seen) {
+            let caches = self.loader.caches.lock().unwrap();
+            if !keys.iter().any(|k| caches.css.contains_key(k)) {
+                page.image_state.preloads_dirty |= *image_preload;
+                return;
+            }
+        }
         page.script.links_seen = None;
+        page.script.links_wait = None;
+        page.script.link_scans += 1;
         let mut image_preload = false;
-        let mut waiting = false;
-        let mut found: Vec<(NodeId, String, bool)> = Vec::new();
+        let mut waiting = Vec::new();
+        let mut found: Vec<(NodeId, String, bool, u64)> = Vec::new();
+        let context = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            page.base_url.to_string().hash(&mut h);
+            crate::frames::page_origin(page).hash(&mut h);
+            h.finish()
+        };
         let mut style_events: Vec<NodeId> = Vec::new();
         for root in roots {
             for n in page.doc.descendants(root) {
@@ -3784,13 +3807,23 @@ impl Engine {
                     continue;
                 }
                 let Some(href) = el.attr("href").map(str::trim).filter(|h| !h.is_empty()) else { continue };
+                let source = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (context, href, sheet, el.attr("crossorigin")).hash(&mut h);
+                    h.finish()
+                };
+                if page.script.link_sources.get(&n) == Some(&source) {
+                    continue;
+                }
                 let Some(url) = page.base_url.join(href) else { continue };
                 let cors = sheet.then(|| crate::link_cors(&url, el.attr("crossorigin"))).flatten();
                 let key = crate::page_css_key(page, &url, cors);
                 if page.script.link_loads.get(&n) == Some(&key) {
+                    page.script.link_sources.insert(n, source);
                     continue;
                 }
-                found.push((n, key, sheet));
+                found.push((n, key, sheet, source));
             }
         }
         // A `<style>` element refused by Content Security Policy fires
@@ -3810,7 +3843,7 @@ impl Engine {
             return;
         }
         let caches = self.loader.caches.lock().unwrap();
-        for (n, key, sheet) in found {
+        for (n, key, sheet, source) in found {
             let ev = if sheet && self.loader.load_stylesheets {
                 if !page.doc.blocked_sheets.is_empty() && page.doc.blocked_sheets.contains(&n) {
                     // Refused by Content Security Policy or integrity.
@@ -3826,17 +3859,20 @@ impl Engine {
                     if entry.failed { "error" } else { "load" }
                 } else {
                     // Not fetched (yet): the next flush that collects it fires.
-                    waiting = true;
+                    waiting.push(key);
                     continue;
                 }
             } else {
                 "load"
             };
             page.script.link_loads.insert(n, key);
+            page.script.link_sources.insert(n, source);
             page.script.link_events.push((n, ev));
         }
-        if !waiting {
+        if waiting.is_empty() {
             page.script.links_seen = Some((seen, image_preload));
+        } else {
+            page.script.links_wait = Some((seen, image_preload, waiting));
         }
     }
 

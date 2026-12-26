@@ -359,6 +359,46 @@ fn random_sheets_and_document_changes_match_a_full_restyle() {
     }
 }
 
+/// While a linked sheet is on its way, the flushes of a page that changes all the time do not
+/// look for link events in the whole document each time; the sheet's `load` still fires.
+#[test]
+fn a_sheet_on_its_way_is_not_looked_for_at_every_flush() {
+    let mut routes = Routes::new();
+    route(&mut routes, "/", "text/html", "<html><head></head><body><p id=p>x</p><script>var loads = 0; function late(href) { var l = document.createElement('link'); l.rel = 'stylesheet'; l.href = href; l.onload = function () { loads++ }; document.head.appendChild(l); return l }</script></body></html>", false);
+    route(&mut routes, "/late.css", "text/css", "p { color: rgb(1, 2, 3) }", true);
+    let (origin, gate) = serve(routes);
+    let (engine, mut page) = open(&origin);
+    eval(&engine, &mut page, "var link = late('/late.css')");
+    for _ in 0..5 { let _ = engine.tick(&mut page); engine.restyle(&mut page); }
+    let before = page.script.link_scans;
+    for i in 0..50 {
+        eval(&engine, &mut page, &format!("p.title = '{i}'; p.style.marginLeft = '{i}px'; p.offsetLeft"));
+        let _ = engine.tick(&mut page);
+        engine.restyle(&mut page);
+    }
+    assert!(page.script.link_scans - before <= 2, "{} scans in 50 flushes", page.script.link_scans - before);
+    assert_eq!(eval(&engine, &mut page, "String(loads)"), "0");
+    gate.open();
+    let wait = |page: &mut Page, n: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while eval(&engine, page, "String(loads)") != n {
+            assert!(Instant::now() < deadline, "load {n} did not fire");
+            let _ = engine.tick(page);
+            engine.restyle(page);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&mut page, "1");
+    assert_eq!(eval(&engine, &mut page, "getComputedStyle(p).color"), "rgb(1, 2, 3)");
+    // The same address again, by another element and by the same one after another address.
+    eval(&engine, &mut page, "late('/late.css')");
+    wait(&mut page, "2");
+    eval(&engine, &mut page, "link.href = '/late.css?2'");
+    wait(&mut page, "3");
+    eval(&engine, &mut page, "link.href = '/late.css'");
+    wait(&mut page, "4");
+}
+
 /// A page whose `body` has a `:has()` that relates to all it holds, and a script that adds rules
 /// to a sheet in the middle of the others (CSS-in-JS): the next small change of the document is
 /// not taken for a flip of the `:has()`, and a real flip still is found.

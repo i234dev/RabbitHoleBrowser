@@ -1832,7 +1832,7 @@ impl Engine {
                 // of the old one.
                 let roots = std::iter::once(Document::ROOT).chain(page.doc.connected_shadow_roots());
                 roots
-                    .flat_map(|r| page.doc.descendants(r))
+                    .flat_map(|r| page.doc.frame_like_elements(r))
                     .filter(|&n| (matches!(page.doc.tag(n), Some("iframe" | "frame")) || rabbithole_layout::object_shows_document(&page.doc, n) || (self.scripting && rabbithole_layout::object_has_script_document(&page.doc, n))) && !(self.scripting && crate::in_noscript(&page.doc, n)))
                     .take(MAX_FRAMES_PER_PAGE)
                     .collect()

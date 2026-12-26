@@ -1943,13 +1943,13 @@ impl ScriptHost {
 
     /// Does any node listen for `event_type` (anywhere), or the window?
     pub fn any_listener_for(&self, event_type: &str) -> bool {
-        self.state.borrow().listened().types.contains(event_type)
+        self.state.borrow().listened().types.contains_key(event_type)
     }
 
     /// Does a listener that may cancel `event_type` (not passive) exist
     /// anywhere? (Wheel input must wait for those before scrolling.)
     pub fn any_blocking_listener_for(&self, event_type: &str) -> bool {
-        self.state.borrow().listened().blocking.contains(event_type)
+        self.state.borrow().listened().blocking.contains_key(event_type)
     }
 
     /// How often the listener tables were read through for the questions
