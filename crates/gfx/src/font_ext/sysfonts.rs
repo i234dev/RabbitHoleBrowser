@@ -88,7 +88,7 @@ pub fn scan_system_fonts() -> Vec<SystemFace> {
 #[cfg(target_os = "linux")]
 fn ask_fontconfig(directories: &[PathBuf]) -> std::sync::mpsc::Receiver<(&'static str, String, String)> {
     let (tx, rx) = std::sync::mpsc::channel();
-    if directories.iter().any(|d| std::fs::read_dir(d).is_ok()) {
+    if !crate::font::bundled_generics() && directories.iter().any(|d| std::fs::read_dir(d).is_ok()) {
         for generic in ["sans-serif", "serif", "monospace", "system-ui"] {
             let tx = tx.clone();
             let _ = std::thread::Builder::new().name("fontconfig".into()).spawn(move || {

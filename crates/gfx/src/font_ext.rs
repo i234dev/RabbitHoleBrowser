@@ -64,6 +64,10 @@ fn generic_candidates(name: &str) -> Option<&'static [&'static str]> {
     generic_candidates_for(name, platform)
 }
 
+/// The family name in the file of San Francisco, the font Core Text gives
+/// for the interface of macOS.
+const MAC_SYSTEM_FONT: &str = "System Font";
+
 #[cfg(test)]
 pub(crate) fn first_generic_candidate(name: &str) -> Option<&'static str> {
     generic_candidates(name)?.first().copied()
@@ -94,6 +98,7 @@ fn generic_candidates_for(name: &str, platform: Platform) -> Option<&'static [&'
         (Platform::Windows, "monospace") => return Some(&["Consolas", "Courier New", "Liberation Mono", "Noto Sans Mono", "DejaVu Sans Mono"]),
         (Platform::Mac, "monospace") => return Some(&["Menlo", "Courier", "Courier New", "Liberation Mono", "Noto Sans Mono", "DejaVu Sans Mono"]),
         (Platform::Linux, "monospace") => return Some(&[".generic monospace", "Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono", "Courier New", "Consolas", "Menlo"]),
+        (Platform::Mac, "system-ui" | "ui-sans-serif" | "-apple-system") => return Some(&[MAC_SYSTEM_FONT, "Helvetica Neue", "Helvetica", "Arial"]),
         (Platform::Linux, "system-ui" | "ui-sans-serif") => return Some(&[".generic system-ui", "Cantarell", "Ubuntu", "Noto Sans", "Liberation Sans", "DejaVu Sans"]),
         _ => {}
     }
@@ -306,6 +311,14 @@ impl FontContext {
         let host = self.host_scope();
         let found = sysfonts::scan_system_fonts();
         let n = found.len();
+        let found = found.into_iter().flat_map(|f| {
+            // The interface font of macOS is one variable file.
+            let weights = if cfg!(target_os = "macos") && f.family == MAC_SYSTEM_FONT { 1..=9 } else { 0..=0 };
+            weights.map(move |w| match w * 100 {
+                0 => f.clone(),
+                weight => sysfonts::SystemFace { weight, index: crate::shaping::instance_index(f.index, weight), ..f.clone() },
+            })
+        });
         for f in found {
             if host.has_exact_face(&f.family, f.weight, f.italic) {
                 continue;
@@ -531,7 +544,7 @@ pub fn decode_font_container(data: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod generic_candidate_tests {
-    use super::{generic_candidates_for, Platform};
+    use super::{generic_candidates_for, Platform, MAC_SYSTEM_FONT};
 
     #[test]
     fn android_generics_use_the_stock_fonts() {
@@ -552,6 +565,10 @@ mod generic_candidate_tests {
         let ui: &[&str] = &["Segoe UI", "Helvetica Neue", "Helvetica", "Arial", "Noto Sans", "Liberation Sans", "DejaVu Sans", "Cantarell", "Ubuntu", "Roboto"];
         for p in [Platform::Windows, Platform::Mac, Platform::Linux] {
             for n in ["system-ui", "ui-sans-serif", "-apple-system", "cursive", "fantasy"] {
+                if p == Platform::Mac && (n.contains("ui") || n == "-apple-system") {
+                    assert_eq!(generic_candidates_for(n, p).unwrap()[..2], [MAC_SYSTEM_FONT, "Helvetica Neue"]);
+                    continue;
+                }
                 if p == Platform::Linux && n.contains("ui") {
                     assert_eq!(generic_candidates_for(n, p).unwrap()[0], ".generic system-ui");
                     continue;

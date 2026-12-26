@@ -417,6 +417,12 @@ pub struct FontContext {
     blocked: RefCell<Vec<String>>,
 }
 
+/// `RH_BUNDLED_GENERICS`: generic families keep the bundled fonts.
+pub(crate) fn bundled_generics() -> bool {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| std::env::var_os("RH_BUNDLED_GENERICS").is_some())
+}
+
 impl Default for FontContext {
     fn default() -> Self {
         Self::new()
@@ -901,8 +907,7 @@ impl FontContext {
     /// context without system fonts, which test runners use, or with
     /// `RH_BUNDLED_GENERICS` set. (Android always takes the host's.)
     pub fn use_system_generics(&self) {
-        static BUNDLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if self.system_loaded.get() && !*BUNDLED.get_or_init(|| std::env::var_os("RH_BUNDLED_GENERICS").is_some()) {
+        if self.system_loaded.get() && !bundled_generics() {
             self.system_generics.set(true);
             // (Caches keyed by revision may serve views of both kinds.)
             self.local_generation.set(self.local_generation.get() | 1 << 63);
