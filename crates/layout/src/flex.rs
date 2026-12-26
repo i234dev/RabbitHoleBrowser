@@ -6,7 +6,7 @@
 //! block machinery (`layout_block`) given a fixed main size, measured, and
 //! translated into its final position.
 
-use crate::block::{resolve_edges, Cb, Layouter, WidthMode};
+use crate::block::{calc_size_of_inner, is_auto_calc_size, resolve_edges, Cb, Layouter, WidthMode};
 use crate::float::Bfc;
 use crate::tree::{BoxKind, Flow, LayoutBox};
 use rabbithole_style::{AlignMods, AlignPos, BoxSizing, ComputedStyle, ContentDistribution, Direction, Edges, FlexDirection, FlexWrap, ItemAlign, Length, Overflow};
@@ -94,6 +94,8 @@ pub(crate) fn resolve_size(l: Length, avail: Option<f32>, border_box: bool, pb: 
     let v = match l {
         Length::Px(v) => v,
         Length::Percent(p) => avail? * p / 100.0,
+        // (Its `size` is a content size the caller has to find.)
+        Length::Math(_) if rabbithole_style::is_calc_size(l) && rabbithole_style::calc_size_needs_intrinsic(l, avail) => return None,
         Length::Calc(..) | Length::Math(_) => l.resolve(avail?)?,
         _ => return None,
     };
@@ -617,7 +619,12 @@ impl<'a> Layouter<'a> {
                             // Auto margins keep the item from stretching.
                             if it.cross_auto && !ma && !mb {
                                 let inner = (lc - it.edges.pb(cross_axis) - it.margin_sum_axis(cross_axis)).max(0.0);
-                                stretch_to = Some(inner);
+                                let cs = &b.children[it.idx].style;
+                                let (size, base) = match axis {
+                                    Axis::Row => (cs.height, cb.height),
+                                    Axis::Column => (cs.width, Some(cbw)),
+                                };
+                                stretch_to = Some(calc_size_of_inner(size, base, inner, cs.box_sizing == BoxSizing::BorderBox, it.edges.pb(cross_axis)));
                             }
                             // A non-stretched item sits at the cross start,
                             // which wrap-reverse puts at the far edge.
@@ -1004,10 +1011,11 @@ impl<'a> Layouter<'a> {
             (0.0, f32::INFINITY)
         };
         let (ma, mb) = edges.autos(cross_axis);
-        let stretch_like = cross_prop.is_auto() && matches!(align, ItemAlign::Stretch | ItemAlign::Normal) && !ma && !mb;
+        let cross_auto = cross_prop.is_auto() || ratio.is_none() && !is_replaced && is_auto_calc_size(cross_prop);
+        let stretch_like = cross_auto && matches!(align, ItemAlign::Stretch | ItemAlign::Normal) && !ma && !mb;
         let stretched_cross = {
             let stretched = stretch_like;
-            stretch_line.filter(|_| stretched).map(|line| (line - pb_cross - edges.margin_sum(cross_axis)).max(0.0).clamp(cross_min, cross_max))
+            stretch_line.filter(|_| stretched).map(|line| calc_size_of_inner(cross_prop, avail_cross, (line - pb_cross - edges.margin_sum(cross_axis)).max(0.0), bb, pb_cross).clamp(cross_min, cross_max))
         };
         let definite_cross = ratio.and_then(|_| resolve_size(cross_prop, avail_cross, bb, pb_cross).map(|c| c.clamp(cross_min, cross_max)).or(stretched_cross));
         let transferred = definite_cross.and_then(transfer);
@@ -1136,7 +1144,6 @@ impl<'a> Layouter<'a> {
         let hyp = base.clamp(min, max);
         // (Only an automatic cross size stretches: `max-content` & co.
         // keep their size.)
-        let cross_auto = cross_prop.is_auto();
         FlexItem {
             idx,
             edges,
@@ -1276,7 +1283,7 @@ impl<'a> Layouter<'a> {
                     Some(w) => WidthMode::Fixed(w),
                     // In a multi-line container the line's cross size is not
                     // known yet: the hypothetical cross size is fit-content.
-                    None if stretch_like && !(multi_line && stretched_cross.is_none()) => WidthMode::Fixed(stretched_cross.unwrap_or(cbw - edges.pb_h - edges.margin_sum(Axis::Row)).max(0.0)),
+                    None if stretch_like && !(multi_line && stretched_cross.is_none()) => WidthMode::Fixed(stretched_cross.unwrap_or_else(|| calc_size_of_inner(child.style.width, Some(cbw), (cbw - edges.pb_h - edges.margin_sum(Axis::Row)).max(0.0), bb, edges.pb_h)).max(0.0)),
                     None => WidthMode::ShrinkToFit,
                 };
                 let cb = Cb {
@@ -1386,7 +1393,7 @@ impl<'a> Layouter<'a> {
                         None => {
                             // (Multi-line: the line's size decides; fit-content here.)
                             if !multi_line && it.cross_auto && matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto) && !it.edges.auto.left && !it.edges.auto.right {
-                                WidthMode::Fixed((cbw - it.edges.pb_h - it.edges.margin_sum(Axis::Row)).max(0.0))
+                                WidthMode::Fixed(calc_size_of_inner(child.style.width, Some(cbw), (cbw - it.edges.pb_h - it.edges.margin_sum(Axis::Row)).max(0.0), bb, it.edges.pb_h))
                             } else {
                                 WidthMode::ShrinkToFit
                             }

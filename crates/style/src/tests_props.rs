@@ -2846,3 +2846,46 @@ fn combine_digits_calculations_and_percentage_thickness() {
     assert_eq!(one("text-decoration-thickness: calc(200% - 50%)").text_decoration_thickness_pct, Some(150.0));
     assert_eq!(one("line-break: normal").line_break, 4);
 }
+
+/// Utility sheets write the round corners of a pill as the largest number.
+#[test]
+fn huge_lengths_stay_finite() {
+    for radius in ["3.40282e38px", "calc(infinity * 1px)", "9e99px", "1e38em", "9999px"] {
+        let s = one(&format!("border-radius: {radius}"));
+        for (x, y) in s.resolved_radii(90.0, 40.0) {
+            assert!((x - 20.0).abs() < 0.01 && (y - 20.0).abs() < 0.01, "{radius}: {x} {y}");
+        }
+    }
+    assert_eq!(one("width: 1e39px").width, Length::Px(1e9));
+    assert_eq!(one("margin-left: -1e39px").margin.left, Length::Px(-1e9));
+}
+
+/// The usual reset, `all: unset; display: revert`: `revert` goes back past
+/// the `all` of its own origin, which keeps what other properties it set.
+#[test]
+fn revert_goes_back_past_an_all_of_the_same_origin() {
+    let display = |css: &str, html: &str, tag: &str| {
+        let (doc, t) = styled(html, css);
+        let s = style_of(&doc, &t, tag);
+        (s.display, s.margin.top)
+    };
+    let html = "<p>a</p><style>x</style><b>b</b><ul><li>c</ul>";
+    for css in [
+        ":where(:not(img)) { all: unset; display: revert }",
+        "@layer a, b; @layer a { * { all: unset; display: revert } }",
+        "* { all: unset } * { display: flex } * { display: revert }",
+        "@layer a { * { all: unset } } @layer b { * { display: revert } }",
+    ] {
+        assert_eq!(display(css, html, "style"), (Display::None, Length::Px(0.0)), "{css}");
+        assert_eq!(display(css, html, "p"), (Display::Block, Length::Px(0.0)), "{css}");
+        assert_eq!(display(css, html, "li").0, Display::ListItem, "{css}");
+        assert_eq!(display(css, html, "b").0, Display::Inline, "{css}");
+    }
+    // Only what is rolled back: an `all` of an earlier layer stays.
+    assert_eq!(display("@layer a { p { display: flex; all: unset } } @layer b { p { all: initial; display: revert-layer } }", html, "p").0, Display::Inline);
+    assert_eq!(display("@layer a { p { all: unset; display: flex } } @layer b { p { all: unset; display: revert-layer } }", html, "p").0, Display::Flex);
+    // Declarations after it win as ever, and nothing below means `unset`.
+    assert_eq!(display("* { all: unset; display: revert } p { display: grid }", html, "p").0, Display::Grid);
+    let (doc, t) = styled("<div><p>a</p></div>", "div { color: rgb(1, 2, 3) } p { all: initial; color: revert }");
+    assert_eq!(style_of(&doc, &t, "p").color, rabbithole_gfx::Color::rgb(1, 2, 3));
+}

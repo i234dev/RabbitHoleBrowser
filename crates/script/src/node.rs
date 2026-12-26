@@ -1665,8 +1665,18 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                 if dbg {
                     eprintln!("[script] async done  {url} in {:?}", t.elapsed());
                 }
-                state().borrow_mut().current_script = prev;
-                script_outcome(realm, r, is_module, &url, muted)
+                if is_module {
+                    state().borrow_mut().current_script = prev;
+                    script_outcome(realm, r, is_module, &url, muted)
+                } else {
+                    let event = script_outcome(realm, r, is_module, &url, muted);
+                    // The checkpoint that ends a classic script still has it
+                    // as `document.currentScript`.
+                    realm.begin_task();
+                    realm.run_jobs();
+                    state().borrow_mut().current_script = prev;
+                    event
+                }
             }
             None => "error",
         };

@@ -3242,7 +3242,7 @@ impl Engine {
         if async_document.is_some() {
             host.set_running_async_script(true);
         }
-        if script.is_module && async_document.is_some() {
+        if script.is_module {
             host.mark_script_ran(script.node);
             host.set_current_script(None);
         } else {
@@ -3265,6 +3265,11 @@ impl Engine {
                 let _ = host.run_muted_script(env, &script.source, &name);
             } else {
                 let _ = host.run_script(env, &script.source, &name, false);
+            }
+            // The checkpoint that ends a classic script still has it as
+            // `document.currentScript` (HTML, "execute the script element").
+            if !script.is_module {
+                host.run_jobs(env);
             }
         }
         host.set_current_script(None);

@@ -217,7 +217,14 @@ impl Hitter<'_> {
                     target.map(|t| self.record(t));
                 }
             }
-            Kind::Use { href, x, y, width, height } => {
+            // (By its box: the other document's shapes are not looked at.)
+            Kind::Use { sheet: Some(_), .. } => {
+                let (fill, _) = hit_areas(props.pointer_events, props.visible, true, false);
+                if fill && self.local(&m).zip(node.bbox).is_some_and(|(p, b)| b.contains(p.x, p.y)) {
+                    target.map(|t| self.record(t));
+                }
+            }
+            Kind::Use { href, x, y, width, height, .. } => {
                 if self.use_depth >= MAX_USE_DEPTH {
                     return;
                 }

@@ -35,6 +35,10 @@ pub trait FilterResources {
     fn image(&self, url: &str) -> Option<filter::FilterImage>;
     fn filter(&self, url: &str) -> Option<(Arc<filter::FilterDef>, Arc<SvgTree>)>;
     fn local_filter_id(&self, url: &str) -> Option<String>;
+    /// The document a `<use>` names in another file, once it is loaded.
+    fn used_document(&self, _url: &str) -> Option<Arc<SvgTree>> {
+        None
+    }
 }
 
 /// Decode a URL fragment once, preserving literal plus signs and malformed
@@ -145,6 +149,12 @@ pub struct TextSelection<'a> {
 /// A parsed, renderable SVG document.
 pub struct SvgTree {
     built: Built,
+}
+
+impl SvgTree {
+    pub(crate) fn built(&self) -> &Built {
+        &self.built
+    }
 }
 
 impl std::fmt::Debug for SvgTree {

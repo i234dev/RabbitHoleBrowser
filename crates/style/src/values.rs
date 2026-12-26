@@ -1167,6 +1167,9 @@ pub fn set_container_unit_basis(width: f32, height: f32) {
 }
 
 pub(crate) fn dimension(v: f32, unit: &str) -> Option<LengthValue> {
+    // The largest length, as for calc(): `3.40282e38px`, which minifiers
+    // write for `calc(infinity * 1px)`, must not overflow in sums.
+    let v = v.clamp(-1e9, 1e9);
     Some(match unit {
         "px" => LengthValue::Px(v),
         "em" => LengthValue::Em(v),

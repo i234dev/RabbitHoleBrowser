@@ -664,6 +664,7 @@ impl Engine {
             swaps.push((p.placeholder, img));
         }
         page.incr.pending_svgs = keep;
+        self.start_used_documents(page);
         if !swaps.is_empty() { page.invalidate_video_foreground(); }
         self.install_rasters(page, &swaps);
     }

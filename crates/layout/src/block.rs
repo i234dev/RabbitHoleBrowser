@@ -277,6 +277,24 @@ pub(crate) fn calc_size_basis_is_intrinsic(l: Length) -> bool {
     rabbithole_style::is_calc_size(l) && rabbithole_style::calc_size_needs_intrinsic(l, None)
 }
 
+/// A `calc-size()` whose `size` is the box's automatic size: it stretches
+/// where an automatic size does.
+#[inline]
+pub(crate) fn is_auto_calc_size(l: Length) -> bool {
+    rabbithole_style::is_calc_size(l) && matches!(rabbithole_style::calc_size_of(l).as_deref(), Some(rabbithole_style::MathNode::CalcSize(c)) if innermost_keyword(&c.0) == Some("auto"))
+}
+
+/// The inner size a `calc-size()` gives when the inner size its keyword
+/// stands for is `inner`; `inner` itself for any other length.
+#[inline]
+pub(crate) fn calc_size_of_inner(l: Length, base: Option<f32>, inner: f32, border_box: bool, pb: f32) -> f32 {
+    if !rabbithole_style::is_calc_size(l) {
+        return inner;
+    }
+    let extra = if border_box { pb } else { 0.0 };
+    rabbithole_style::resolve_calc_size(l, base, Some(inner + extra)).map_or(inner, |v| (v - extra).max(0.0))
+}
+
 /// Quirks mode: whether a percentage (or other containing-block relative)
 /// height in `b`'s subtree resolves through `b`: on a child, or on a
 /// descendant reached through automatic-height blocks and inlines that pass
@@ -3467,7 +3485,10 @@ impl<'a> Layouter<'a> {
         let table = matches!(c.formatting, Formatting::Table | Formatting::TableWrapper);
         let limit_stretch_w = rabbithole_style::is_stretch(style.min_width) || rabbithole_style::is_stretch(style.max_width);
         let any_stretch_w = limit_stretch_w || rabbithole_style::is_stretch(style.width);
-        let (mut mode, mut avail) = match (l, r, style.width.is_auto()) {
+        let border_box = style.box_sizing == BoxSizing::BorderBox;
+        let calc_stretches = ratio.is_none() && c.kind != BoxKind::Image;
+        let auto_like = |l: Length| l.is_auto() || calc_stretches && is_auto_calc_size(l);
+        let (mut mode, mut avail) = match (l, r, auto_like(style.width)) {
             (Some(l), Some(r), true) if table || (anchored.is_some() && style.justify_self != ItemAlign::Stretch) => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
             // An auto width between two insets is fit-content when
             // `justify-self` aligns the box (CSS Align §6.1, Position §4).
@@ -3476,7 +3497,7 @@ impl<'a> Layouter<'a> {
                 && abs_align_fraction_bl(style.justify_self, rabbithole_style::AlignMods::of_item(style.justify_self, style.justify_self_flags), false, false, true).is_some()
                 => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
             // (A `stretch` minimum or maximum fills the space between the insets.)
-            (Some(l), Some(r), true) => (WidthMode::Fixed((cb.w - l - r - ml - mr - pb_h).max(0.0)), if limit_stretch_w { (cb.w - l - r).max(0.0) } else { cb.w }),
+            (Some(l), Some(r), true) => (WidthMode::Fixed(calc_size_of_inner(style.width, Some(cb.w), (cb.w - l - r - ml - mr - pb_h).max(0.0), border_box, pb_h)), if limit_stretch_w { (cb.w - l - r).max(0.0) } else { cb.w }),
             _ => {
                 // With both insets auto the box starts at its static
                 // position (CSS 2.1 §10.3.7); one left of the containing
@@ -3547,7 +3568,7 @@ impl<'a> Layouter<'a> {
         // between two insets fit-content (CSS Align §6.2).
         let fit_h = static_rect.is_some()
             && anchored.is_none()
-            && style.height.is_auto()
+            && auto_like(style.height)
             && !matches!(style.align_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch)
             && abs_align_fraction_bl(style.align_self, rabbithole_style::AlignMods::of_item(style.align_self, style.align_self_flags), false, false, false).is_some();
         // A replaced box's `stretch` height fills the inset-modified block.
@@ -3573,11 +3594,11 @@ impl<'a> Layouter<'a> {
         // between them (CSS 2.1 §10.6.4; overlays, outlines, `inset: 0`).
         if let Some(height) = ratio_stretched_height {
             self.forced_content_height = Some(height);
-        } else if let (Some(t), Some(bt), true) = (t, btm, style.height.is_auto()) {
+        } else if let (Some(t), Some(bt), true) = (t, btm, auto_like(style.height)) {
             if c.kind != BoxKind::Image && ratio.is_none() {
                 // (A table is not stretched by the insets either.)
                 if (anchored.is_none() && !fit_h && !table) || style.align_self == ItemAlign::Stretch {
-                    self.forced_content_height = Some((cb.h - t - bt - mt - mb - pb_v).max(0.0));
+                    self.forced_content_height = Some(calc_size_of_inner(style.height, Some(cb.h), (cb.h - t - bt - mt - mb - pb_v).max(0.0), border_box, pb_v));
                 }
             }
         } else if rabbithole_style::is_stretch(style.height) && c.kind != BoxKind::Image && anchored.is_none() {

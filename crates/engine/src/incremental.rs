@@ -968,6 +968,7 @@ impl Engine {
                 rasterize_inline_svgs(page, &self.loader, Some(&roots));
             }
         }
+        self.start_used_documents(page);
         if anim_full {
             // A full restyle lists no changes: compare the elements with
             // transitions against their styles before it.

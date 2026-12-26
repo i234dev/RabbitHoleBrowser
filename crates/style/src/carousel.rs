@@ -144,7 +144,7 @@ pub(crate) fn pseudo_style(origin: &Origin<'_>, cx: &MatchCtx<'_, '_, '_>, part:
 mod tests {
     use super::*;
 
-    thread_local! { pub(super) static CASCADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    rabbithole_tls::thread_local! { pub(super) static CASCADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
     /// Rules for these pseudo-elements cost only the elements they match: a
     /// page may carry them for a component it does not show.

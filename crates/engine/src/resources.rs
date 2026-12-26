@@ -34,6 +34,8 @@ enum Done {
     Fonts(Vec<String>),
     /// One font the first paint did not wait for (`None`: it failed).
     FirstPaint(String, Option<Arc<Vec<u8>>>),
+    /// A document that `<use>` elements take content from.
+    Used(crate::svg_filters::UsedArrival),
 }
 
 /// Web fonts still on their way when the first paint stopped waiting. The
@@ -133,6 +135,8 @@ pub struct ResourceLoads {
     /// `load` may be waiting for `first_paint`: it needs a tick once they
     /// are all here, however they were noticed.
     pub(crate) holds_load: bool,
+    /// Documents of `<use>` elements being fetched.
+    used_in_flight: usize,
     waiting: HashMap<String, Waiting>,
     /// Families whose swap period ended before their font arrived: the
     /// page keeps their fallback.
@@ -170,6 +174,7 @@ impl Default for ResourceLoads {
             fonts_fetching: HashSet::new(),
             first_paint: Vec::new(),
             holds_load: false,
+            used_in_flight: 0,
             waiting: HashMap::new(),
             given_up: HashSet::new(),
             blocked: Vec::new(),
@@ -185,9 +190,18 @@ impl Default for ResourceLoads {
 }
 
 impl ResourceLoads {
-    /// Stylesheets or fonts are being fetched.
+    /// Stylesheets, fonts or documents of `<use>` elements are being fetched.
     pub fn in_flight(&self) -> bool {
-        !self.css_in_flight.is_empty() || !self.fonts_fetching.is_empty()
+        !self.css_in_flight.is_empty() || !self.fonts_fetching.is_empty() || self.used_in_flight != 0
+    }
+
+    /// A fetch of a document for `<use>` elements starts; what to call with
+    /// its result, from any thread.
+    pub(crate) fn used_document_started(&mut self, clock: Instant) -> impl FnOnce(crate::svg_filters::UsedArrival) + Send + 'static {
+        self.clock.get_or_insert(clock);
+        self.used_in_flight += 1;
+        let tx = self.tx.clone();
+        move |arrival| drop(tx.send(Done::Used(arrival)))
     }
 
     pub(crate) fn in_background(&self) -> bool {
@@ -357,6 +371,7 @@ impl Engine {
         let mut css = false;
         let mut fonts = false;
         let mut arrived: Vec<LoadedFont> = Vec::new();
+        let mut used = false;
         while let Ok(done) = page.resources.rx.try_recv() {
             match done {
                 Done::Css(keys) => {
@@ -382,11 +397,16 @@ impl Engine {
                     });
                     fonts = true;
                 }
+                Done::Used(arrival) => {
+                    page.resources.used_in_flight -= 1;
+                    self.used_document_arrived(page, arrival);
+                    used = true;
+                }
             }
         }
         let gen = page.incr.generation();
         self.update_font_blocks(page);
-        let mut changed = page.incr.generation() != gen || page.incr.dirty();
+        let mut changed = used || page.incr.generation() != gen || page.incr.dirty();
         if css || fonts {
             page.resources.sheets_arrived |= css;
             // `font-display: fallback` / `optional` past their swap period:
