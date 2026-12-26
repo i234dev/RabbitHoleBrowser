@@ -3879,3 +3879,16 @@ fn background_blend_mode_and_square_insets_animate() {
     assert!(eval(&e, &mut page, js).ends_with("|true:hue-rotate(calc(90deg))"), "{}", eval(&e, &mut page, js));
     assert_eq!(eval(&e, &mut page, "d.style.filter = ''; d.style.filter = 'hue-rotate(calc(sign(50%) * 1deg))'; d.style.filter"), "");
 }
+
+#[test]
+fn computed_shorthands_of_pseudo_elements_combine_their_longhands() {
+    let (e, mut page) = load(
+        "<!doctype html><style>#t::before { content: 'x'; background: url(\"data:,\") no-repeat blue; margin: 4px; padding: 2px 3px; border-style: solid; }</style><div id=t>a</div>",
+    );
+    let js = "const t = document.getElementById('t'); const c = getComputedStyle(t, '::before'); [c.background, c.margin, c.padding, c.borderStyle, c.marginBlockStart, c.paddingInline, c.borderBlockWidth, c.fill].join('|')";
+    assert_eq!(eval(&e, &mut page, js),
+        "rgb(0, 0, 255) url(\"data:,\") no-repeat scroll 0% 0% / auto padding-box border-box|4px|2px 3px|solid|4px|3px|3px|rgb(0, 0, 0)");
+    let js = "const d = document.getElementById('t'); [getComputedStyle(d).background, getComputedStyle(d, '::backdrop').background, getComputedStyle(d, '::backdrop').inset].join('|')";
+    let empty = "rgba(0, 0, 0, 0) none repeat scroll 0% 0% / auto padding-box border-box";
+    assert_eq!(eval(&e, &mut page, js), format!("{empty}|{empty}|0px"));
+}

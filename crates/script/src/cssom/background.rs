@@ -624,6 +624,21 @@ fn repeat_css(r: (rabbithole_style::BackgroundRepeat, rabbithole_style::Backgrou
     }
 }
 
+/// The computed `background` shorthand from its computed longhands, every
+/// value written out as other browsers do (CSSOM leaves its form open,
+/// w3c/csswg-drafts#418): one layer per image, the color before the image of
+/// the last one.
+pub(super) fn computed_shorthand(get: &dyn Fn(&str) -> String) -> String {
+    let [image, x, y, size, repeat, attachment, origin, clip] = std::array::from_fn(|i| list(&get(LONGHANDS[i])));
+    let at = |values: &[String], i: usize| values.get(i % values.len().max(1)).cloned().unwrap_or_default();
+    let layers: Vec<String> = (0..image.len()).map(|i| {
+        let color = if i + 1 == image.len() { format!("{} ", get("background-color")) } else { String::new() };
+        format!("{color}{} {} {} {} / {} {} {}", image[i], at(&repeat, i), at(&attachment, i),
+            position_text(&at(&x, i), &at(&y, i)), at(&size, i), at(&origin, i), at(&clip, i))
+    }).collect();
+    layers.join(", ")
+}
+
 /// A computed layered longhand: the list as written, or the value of the
 /// first layer (the initial value without one) when it has a single value.
 pub(super) fn computed(s: &rabbithole_style::ComputedStyle, prop: &str) -> Option<String> {

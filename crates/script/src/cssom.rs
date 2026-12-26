@@ -3858,6 +3858,40 @@ fn preserves_auto_min_size(n: NodeRef, style: &ComputedStyle) -> bool {
     parent == Some(true) || style.aspect_ratio_terms.is_some()
 }
 
+/// The styles (and presentation attributes) from `node` up, through which an
+/// SVG painting property inherits, after those already in `chain`. None
+/// when the first one has no style.
+fn svg_chain(prop: &str, node: rabbithole_dom::NodeId, mut chain: Vec<(std::rc::Rc<ComputedStyle>, Option<String>)>) -> Option<Vec<(std::rc::Rc<ComputedStyle>, Option<String>)>> {
+    let presentation = rabbithole_style::cascade::svg_paint_for_color(prop).unwrap_or(prop);
+    let mut cur = Some(node);
+    while let Some(node) = cur {
+        if with_doc(0, |doc| doc.element(node).is_some()) {
+            // (The presentation attribute of an SVG element, except an
+            // animation element's own fill.)
+            let attribute = with_doc(0, |doc| doc.element(node).filter(|e| e.ns == rabbithole_dom::Namespace::Svg
+                && !(presentation == "fill" && matches!(e.tag.as_str(), "animate" | "animateMotion" | "animateTransform" | "set")))
+                .and_then(|e| {
+                    if prop == "d" && !e.tag.eq_ignore_ascii_case("path") { return None; }
+                    if prop == "path-length" {
+                        let raw = e.attr("pathLength").or_else(|| e.attr("pathlength"))?;
+                        let n: f32 = raw.trim().parse().ok()?;
+                        return (n >= 0.0 && n.is_finite()).then(|| raw.to_string());
+                    }
+                    e.attr(presentation).map(str::to_string)
+                }));
+            match with_env(|env| env.computed_style(node)) {
+                Some(s) => chain.push((s, attribute)),
+                None if chain.is_empty() => return None,
+                None => break,
+            }
+        }
+        // The page cascade already resolved explicit d inheritance.
+        if prop == "d" { break; }
+        cur = with_doc(0, |doc| doc.flat_parent(node));
+    }
+    Some(chain)
+}
+
 fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<String> {
     let prop = match prop {
         "-webkit-transform" => "transform",
@@ -3875,35 +3909,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
         });
     }
     if n.doc == 0 && svg::handles(prop) {
-        let mut chain = Vec::new();
-        let presentation = rabbithole_style::cascade::svg_paint_for_color(prop).unwrap_or(prop);
-        let mut cur = Some(n.node);
-        while let Some(node) = cur {
-            if with_doc(0, |doc| doc.element(node).is_some()) {
-                // (The presentation attribute of an SVG element, except an
-                // animation element's own fill.)
-                let attribute = with_doc(0, |doc| doc.element(node).filter(|e| e.ns == rabbithole_dom::Namespace::Svg
-                    && !(presentation == "fill" && matches!(e.tag.as_str(), "animate" | "animateMotion" | "animateTransform" | "set")))
-                    .and_then(|e| {
-                        if prop == "d" && !e.tag.eq_ignore_ascii_case("path") { return None; }
-                        if prop == "path-length" {
-                            let raw = e.attr("pathLength").or_else(|| e.attr("pathlength"))?;
-                            let n: f32 = raw.trim().parse().ok()?;
-                            return (n >= 0.0 && n.is_finite()).then(|| raw.to_string());
-                        }
-                        e.attr(presentation).map(str::to_string)
-                    }));
-                match with_env(|env| env.computed_style(node)) {
-                    Some(s) => chain.push((s, attribute)),
-                    None if chain.is_empty() => return None,
-                    None => break,
-                }
-            }
-            // The page cascade already resolved explicit d inheritance.
-            if prop == "d" { break; }
-            cur = with_doc(0, |doc| doc.flat_parent(node));
-        }
-        return svg::computed(prop, &chain);
+        return svg::computed(prop, &svg_chain(prop, n.node, Vec::new())?);
     }
     // Geometry and transform presentation attributes of SVG elements.
     if n.doc == 0 && matches!(prop, "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" | "width" | "height" | "transform") {
@@ -4086,6 +4092,29 @@ pub(crate) fn computed_value_of_style(s: &ComputedStyle, prop: &str) -> String {
 /// of the properties CSSOM lists for it when the pseudo-element has a box,
 /// else the computed one.
 fn pseudo_value(n: NodeRef, pseudo: PseudoElement, prop: &str, s: std::rc::Rc<ComputedStyle>) -> String {
+    let one = |p: &str| pseudo_value(n, pseudo, p, s.clone());
+    // Shorthands combine their longhands, each resolved on the
+    // pseudo-element's own box.
+    if prop.starts_with("border-block") || prop.starts_with("border-inline") {
+        if let Some(sides) = border_sides(prop) {
+            let parts: Vec<Vec<String>> = sides.iter().map(|side| side.iter().map(|l| one(l)).collect()).collect();
+            return if parts.windows(2).all(|w| w[0] == w[1]) { parts[0].join(" ") } else { String::new() };
+        }
+    }
+    if let Some(longhands) = box_longhands(prop).filter(|_| prop.contains("-block") || prop.contains("-inline") || matches!(prop, "margin" | "padding" | "inset" | "border-width" | "border-style")) {
+        let values: Vec<String> = longhands.iter().map(|l| one(l)).collect();
+        let texts: Vec<&str> = values.iter().map(String::as_str).collect();
+        return combine_box(&texts).unwrap_or_default();
+    }
+    if prop == "marker" {
+        let [start, mid, end] = rabbithole_style::cascade::MARKER_LONGHANDS.map(&one);
+        return if start == mid && mid == end { start } else { String::new() };
+    }
+    // SVG painting properties: declared tokens, inherited from the
+    // originating element.
+    if svg::handles(prop) {
+        return svg_chain(prop, n.node, vec![(s.clone(), None)]).and_then(|chain| svg::computed(prop, &chain)).unwrap_or_default();
+    }
     let name = physical_property(prop, s.writing_mode, s.direction == rabbithole_style::Direction::Rtl).unwrap_or_else(|| prop.to_string());
     let fixed = |l: &Length| matches!(l, Length::Px(_));
     let edge = match name.as_str() {
@@ -4132,7 +4161,7 @@ fn pseudo_value(n: NodeRef, pseudo: PseudoElement, prop: &str, s: std::rc::Rc<Co
                     _ => false,
                 };
                 let rect = if sized { used().map(|b| b.rect) } else { None };
-                computed_from_style(&s, prop, rect.unwrap_or_default(), Default::default())
+                computed_from_style(&s, &name, rect.unwrap_or_default(), Default::default())
             }
         },
     };
@@ -4254,6 +4283,9 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
     }
     if let Some(longhand) = page_break_longhand(prop) {
         return page_break_reading(prop, &computed_from_style(s, longhand, r, cb));
+    }
+    if prop == "background" {
+        return background::computed_shorthand(&|l| computed_from_style(s, l, r, cb));
     }
     if let Some(value) = background::computed(s, prop) { return value; }
     if prop == "mask" {
