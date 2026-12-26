@@ -4271,7 +4271,7 @@ impl Engine {
 
 impl Page {
     fn has_load_delaying_resource(&self) -> bool {
-        self.script.async_scripts.is_some() || self.has_load_delaying_frame() || self.has_load_delaying_image()
+        self.script.async_scripts.is_some() || self.has_load_delaying_frame() || self.has_load_delaying_image() || !self.resources.first_paint.is_empty()
             || (self.resources.progressive && !self.script.load_complete && self.resources.in_flight())
     }
 
@@ -4468,8 +4468,10 @@ impl Page {
         }
         if self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
             || self.script.load_held || self.script.focus_fixup_pending.is_some()
-            // (What `load` waited for may have been taken in by a script.)
-            || (self.resources.progressive && self.script.waiting_for_load && !self.has_load_delaying_resource()) || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
+            || self.script.load_held || self.script.focus_fixup_pending.is_some()
+            // (A script asking `document.fonts` may have taken in the last
+            // font `load` waited for.)
+            || ((self.resources.holds_load || self.resources.progressive) && self.script.waiting_for_load && !self.has_load_delaying_resource()) || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
             due = Some(0.0);
         }
         if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).and_then(AsyncScriptLoads::next_due) {

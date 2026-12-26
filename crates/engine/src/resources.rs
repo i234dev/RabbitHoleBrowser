@@ -10,16 +10,93 @@
 //!   fallback font but painted invisible; when the font arrives within the
 //!   swap period it replaces the fallback, after it (`fallback`,
 //!   `optional`) the page keeps the fallback.
+//!
+//! A progressive loader (`Loader::defer_scripts`) does not hold the first
+//! paint for web fonts either: what is still on its way then is handed to
+//! the page (`PendingFonts`), and those fonts delay its `load` event.
 
-use crate::{CssRequest, Engine, FontFetch, Loader, Page};
+use crate::{face_key, CssRequest, Engine, FontFetch, LoadedFont, Loader, Page};
+use rabbithole_dom::Document;
+use rabbithole_net::Url;
+use rabbithole_style::{FontFace, StyledTree};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long the first paint of a progressive loader waits for web fonts:
+/// enough for those in the HTTP cache, so a repeated visit does not flash.
+const FONT_FIRST_PAINT_WAIT: Duration = Duration::from_millis(100);
 
 /// Background fetches finished: stylesheet or font URLs now in the cache.
 enum Done {
     Css(Vec<String>),
     Fonts(Vec<String>),
+    /// One font the first paint did not wait for (`None`: it failed).
+    FirstPaint(String, Option<Arc<Vec<u8>>>),
+}
+
+/// Web fonts still on their way when the first paint stopped waiting. The
+/// threads fetching them report to the page that takes this.
+pub(crate) struct PendingFonts {
+    tx: Sender<Done>,
+    rx: Receiver<Done>,
+    faces: Vec<(FontFace, Url)>,
+}
+
+impl PendingFonts {
+    pub(crate) fn faces(&self) -> &[(FontFace, Url)] {
+        &self.faces
+    }
+}
+
+impl Loader {
+    /// The fonts of a document about to be painted, waiting at most
+    /// [`FONT_FIRST_PAINT_WAIT`] for the network: those here by then, and
+    /// the fetches of the others, which go on.
+    pub(crate) fn fonts_for_first_paint(&self, doc: &Document, styles: &StyledTree) -> (Vec<LoadedFont>, Option<PendingFonts>) {
+        if styles.font_faces.is_empty() {
+            return (Vec::new(), None);
+        }
+        let pick = self.pick_fonts(doc, styles, None, &|_| false);
+        let picked = pick.picked.clone();
+        let (_, fetch) = self.cached_fonts(pick);
+        let (tx, rx) = channel();
+        let mut pending: HashSet<String> = HashSet::new();
+        // A thread each: a slow font must not hold back the others.
+        for u in &fetch.urls {
+            pending.insert(u.to_string());
+            let loader = self.clone();
+            let one = FontFetch { urls: vec![u.clone()], ..fetch.clone() };
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                loader.fetch_fonts_into_cache(&one);
+                let url = one.urls[0].to_string();
+                let data = loader.caches.lock().unwrap().fonts.get(&loader.client_key(&url)).cloned().flatten();
+                let _ = tx.send(Done::FirstPaint(url, data));
+                loader.notify_arrival();
+            });
+        }
+        let deadline = Instant::now() + FONT_FIRST_PAINT_WAIT;
+        while !pending.is_empty() {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Done::FirstPaint(url, _)) => {
+                    pending.remove(&url);
+                }
+                _ => break,
+            }
+        }
+        let loaded = {
+            let caches = self.caches.lock().unwrap();
+            picked
+                .iter()
+                .filter(|(_, u)| !pending.contains(&u.to_string()))
+                .filter_map(|(face, u)| caches.fonts.get(&self.client_key(&u.to_string())).cloned().flatten().map(|data| LoadedFont { face: face.clone(), data }))
+                .collect()
+        };
+        let faces: Vec<(FontFace, Url)> = picked.into_iter().filter(|(_, u)| pending.contains(&u.to_string())).collect();
+        (loaded, (!faces.is_empty()).then(|| PendingFonts { tx, rx, faces }))
+    }
 }
 
 /// Block and swap periods (ms) of a `font-display` value; `None`: the
@@ -50,6 +127,12 @@ pub struct ResourceLoads {
     fonts_in_flight: HashMap<String, Vec<String>>,
     /// Font URLs a background fetch is loading.
     fonts_fetching: HashSet<String>,
+    /// Faces the first paint did not wait for, still loading: they delay
+    /// `load`.
+    pub(crate) first_paint: Vec<(FontFace, Url)>,
+    /// `load` may be waiting for `first_paint`: it needs a tick once they
+    /// are all here, however they were noticed.
+    pub(crate) holds_load: bool,
     waiting: HashMap<String, Waiting>,
     /// Families whose swap period ended before their font arrived: the
     /// page keeps their fallback.
@@ -85,6 +168,8 @@ impl Default for ResourceLoads {
             css_in_flight: HashSet::new(),
             fonts_in_flight: HashMap::new(),
             fonts_fetching: HashSet::new(),
+            first_paint: Vec::new(),
+            holds_load: false,
             waiting: HashMap::new(),
             given_up: HashSet::new(),
             blocked: Vec::new(),
@@ -107,6 +192,24 @@ impl ResourceLoads {
 
     pub(crate) fn in_background(&self) -> bool {
         self.background || self.progressive
+    }
+
+    /// Whether a source of `face` is being fetched.
+    pub(crate) fn is_fetching(&self, face: &FontFace) -> bool {
+        !self.fonts_fetching.is_empty()
+            && face.sources.iter().any(|s| Url::parse_absolute(&s.url).is_some_and(|u| self.fonts_fetching.contains(&u.to_string())))
+    }
+
+    /// The fetch of the font at `url` ended.
+    fn font_done(&mut self, url: &str) {
+        self.fonts_fetching.remove(url);
+        if let Some(fams) = self.fonts_in_flight.remove(url) {
+            for f in fams {
+                if !self.fonts_in_flight.values().any(|v| v.contains(&f)) {
+                    self.waiting.remove(&f);
+                }
+            }
+        }
     }
 
     /// Families waiting for their fonts (to keep picking their faces).
@@ -204,6 +307,20 @@ impl Engine {
         });
     }
 
+    /// Take over the fetches the first paint did not wait for. Called
+    /// before the first layout, where the block periods start.
+    pub(crate) fn adopt_pending_fonts(&self, page: &mut Page, pending: PendingFonts) {
+        let PendingFonts { tx, rx, faces } = pending;
+        let res = &mut page.resources;
+        res.tx = tx;
+        res.rx = rx;
+        res.holds_load = true;
+        res.first_paint = faces.clone();
+        // Marked as fetching: nothing below asks for them again.
+        res.fonts_fetching.extend(faces.iter().map(|(_, u)| u.to_string()));
+        self.start_font_loads(page, FontFetch { faces, ..FontFetch::default() });
+    }
+
     /// Recompute which families are in their block period and which gave
     /// up; repaint when the invisible text changed.
     fn update_font_blocks(&self, page: &mut Page) {
@@ -238,6 +355,7 @@ impl Engine {
         page.resources.look.take(self.loader.fetcher.signal.as_ref());
         let mut css = false;
         let mut fonts = false;
+        let mut arrived: Vec<LoadedFont> = Vec::new();
         while let Ok(done) = page.resources.rx.try_recv() {
             match done {
                 Done::Css(keys) => {
@@ -248,15 +366,19 @@ impl Engine {
                 }
                 Done::Fonts(urls) => {
                     for u in urls {
-                        page.resources.fonts_fetching.remove(&u);
-                        if let Some(fams) = page.resources.fonts_in_flight.remove(&u) {
-                            for f in fams {
-                                if !page.resources.fonts_in_flight.values().any(|v| v.contains(&f)) {
-                                    page.resources.waiting.remove(&f);
-                                }
-                            }
-                        }
+                        page.resources.font_done(&u);
                     }
+                    fonts = true;
+                }
+                Done::FirstPaint(url, data) => {
+                    page.resources.font_done(&url);
+                    page.resources.first_paint.retain(|(face, u)| {
+                        let here = u.to_string() == url;
+                        if let Some(data) = data.as_ref().filter(|_| here) {
+                            arrived.push(LoadedFont { face: face.clone(), data: data.clone() });
+                        }
+                        !here
+                    });
                     fonts = true;
                 }
             }
@@ -266,6 +388,13 @@ impl Engine {
         let mut changed = page.incr.generation() != gen || page.incr.dirty();
         if css || fonts {
             page.resources.sheets_arrived |= css;
+            // `font-display: fallback` / `optional` past their swap period:
+            // loaded, but the page keeps the fallback.
+            let (late, usable): (Vec<_>, Vec<_>) = arrived.into_iter().partition(|f| page.resources.given_up.contains(&f.face.family.to_ascii_lowercase()));
+            for f in late {
+                page.incr.note_registered_face(face_key(&f.face));
+            }
+            self.register_web_fonts(page, &usable);
             if fonts {
                 // Register the faces whose fonts arrived (the restyle below
                 // need not reach the font step: nothing else may have

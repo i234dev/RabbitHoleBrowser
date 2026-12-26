@@ -532,7 +532,9 @@ pub struct Loader {
     pub defer_offscreen_images: bool,
     /// Leave external scripts unfetched in [`LoadedPage::scripts`] (empty
     /// `source`, `url` set) so the page can be painted before they arrive;
-    /// fetch them with [`Loader::fetch_script_sources`].
+    /// fetch them with [`Loader::fetch_script_sources`]. Such a progressive
+    /// loader does not hold the first paint for slow web fonts either (see
+    /// `resources`).
     pub defer_scripts: bool,
     /// Parse `text/xml` / `application/xml` responses as XML documents
     /// (frames do; top-level views show XML sources as text).
@@ -644,9 +646,10 @@ pub(crate) struct FontFetch {
 }
 
 /// The document's `@font-face` rules as CSS-connected `FontFace`s for
-/// `document.fonts`: loaded when the face was fetched and decoded, else
-/// unloaded (faces no text uses are not fetched).
-fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSet<String>) -> Vec<rabbithole_dom::CssFontFace> {
+/// `document.fonts`: loaded when the face was fetched and decoded, loading
+/// when the first paint did not wait for it (`pending`) and it has not
+/// ended, else unloaded (faces no text uses are not fetched).
+fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSet<String>, pending: &[(FontFace, Url)]) -> Vec<rabbithole_dom::CssFontFace> {
     let percent = |(lo, hi): (u16, u16)| if lo == hi { format!("{lo}%") } else { format!("{lo}% {hi}%") };
     faces
         .iter()
@@ -663,7 +666,13 @@ fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSe
             },
             display: f.display.clone(),
             has_url: f.sources.iter().any(|s| !s.url.is_empty()),
-            status: if loaded.iter().any(|l| l.face == *f) || registered.contains(&face_key(f)) { "loaded" } else { "unloaded" },
+            status: if loaded.iter().any(|l| l.face == *f) || registered.contains(&face_key(f)) {
+                "loaded"
+            } else if pending.iter().any(|(p, _)| p == f) {
+                "loading"
+            } else {
+                "unloaded"
+            },
         })
         .collect()
 }
@@ -1068,6 +1077,8 @@ pub struct LoadedPage {
     request_policy: (Option<rabbithole_net::ReferrerPolicy>, Arc<HashMap<String, rabbithole_net::ReferrerPolicy>>),
     /// Style sheets not in use, which the first paint did not wait for.
     late_sheets: Vec<CssRequest>,
+    /// Web fonts the first paint did not wait for, still on their way.
+    pub(crate) pending_fonts: Option<resources::PendingFonts>,
 }
 
 impl LoadedPage {
@@ -1442,7 +1453,14 @@ impl Loader {
             eprintln!("[load] background images {:?}", t.elapsed());
         }
         let t = std::time::Instant::now();
-        let fonts = if self.load_fonts { self.load_fonts(&doc, &styles) } else { Vec::new() };
+        // A progressive loader paints without waiting for slow fonts.
+        let (fonts, pending_fonts) = if !self.load_fonts {
+            (Vec::new(), None)
+        } else if self.defer_scripts {
+            self.fonts_for_first_paint(&doc, &styles)
+        } else {
+            (self.load_fonts(&doc, &styles), None)
+        };
         if debug {
             eprintln!("[load] fonts {:?}", t.elapsed());
         }
@@ -1457,7 +1475,8 @@ impl Loader {
         if debug {
             eprintln!("[load] scripts {:?}", t.elapsed());
         }
-        let css_font_faces = css_font_faces(&styles.font_faces, &fonts, &HashSet::new());
+        let pending_faces = pending_fonts.as_ref().map_or(&[][..], |p| p.faces());
+        let css_font_faces = css_font_faces(&styles.font_faces, &fonts, &HashSet::new(), pending_faces);
         drop(styles);
         let mut doc = doc;
         if let Some(inherited) = fallback_base.filter(|_| url.is_inherited_document()) {
@@ -1468,6 +1487,7 @@ impl Loader {
         LoadedPage {
             sandbox: self.sandbox,
             late_sheets,
+            pending_fonts,
             url,
             base_url,
             srcdoc: None,
@@ -3368,7 +3388,9 @@ impl Engine {
             let bound = self.loader.bound_to(page);
             let also: HashSet<String> = fresh_families.into_iter().chain(page.resources.waiting_families().cloned()).chain(page.resources.requested.iter().cloned()).collect();
             let registered = page.incr.registered_faces();
-            bound.load_fonts_skipping(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)))
+            // (One already on its way is neither asked for again nor waited
+            // for here: it delays `load` itself.)
+            bound.load_fonts_skipping(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)) || page.resources.is_fetching(f))
         } else {
             // Families still waiting for their fonts stay picked (their
             // faces register once the fonts arrive).
@@ -3386,10 +3408,23 @@ impl Engine {
             }
             loaded
         };
+        self.register_web_fonts(page, &loaded);
+        if !first {
+            page.doc.css_font_faces = css_font_faces(&page.styles.font_faces, &loaded, &page.incr.registered_faces(), &page.resources.first_paint);
+        }
+        let unloaded: HashSet<String> = page.styles.font_faces.iter()
+            .filter(|f| !page.doc.css_font_faces.iter().any(|c| c.family == f.family && c.status == "loaded"))
+            .map(|f| f.family.to_ascii_lowercase()).collect();
+        page.incr.set_unloaded_families(unloaded);
+    }
+
+    /// Give `loaded` to the page's fonts, leaving out those it has, and
+    /// mark what names their families to be styled and laid out again.
+    pub(crate) fn register_web_fonts(&self, page: &mut Page, loaded: &[LoadedFont]) {
         let mut added = false;
         let mut added_families: HashSet<String> = HashSet::new();
         let fonts_before = page.fonts.selection_generation();
-        for f in &loaded {
+        for f in loaded {
             let key = format!("{:?}", (f.face.family.to_ascii_lowercase(), f.face.weight, f.face.italic, f.face.stretch, &f.face.unicode_range, f.data.len()));
             if page.incr.register_web_font(key) {
                 page.incr.note_registered_face(face_key(&f.face));
@@ -3408,13 +3443,6 @@ impl Engine {
         if !added_families.is_empty() {
             page.resources.requested.retain(|f| !added_families.contains(f));
         }
-        if !first {
-            page.doc.css_font_faces = css_font_faces(&page.styles.font_faces, &loaded, &page.incr.registered_faces());
-        }
-        let unloaded: HashSet<String> = page.styles.font_faces.iter()
-            .filter(|f| !page.doc.css_font_faces.iter().any(|c| c.family == f.family && c.status == "loaded"))
-            .map(|f| f.family.to_ascii_lowercase()).collect();
-        page.incr.set_unloaded_families(unloaded);
         if added {
             // Only text whose `font-family` names an added family can
             // change (glyphs, metrics, font-relative units).
@@ -3629,6 +3657,9 @@ impl Engine {
         page.resources.progressive = self.loader.defer_scripts && page.frame_depth == 0;
         let mut late_sheets = std::mem::take(&mut loaded.late_sheets);
         self.apply_load_time_style_policy(&mut page, style_refusals, &mut late_sheets);
+        if let Some(pending) = loaded.pending_fonts.take() {
+            self.adopt_pending_fonts(&mut page, pending);
+        }
         if !late_sheets.is_empty() {
             self.start_css_loads(&mut page, late_sheets);
         }
