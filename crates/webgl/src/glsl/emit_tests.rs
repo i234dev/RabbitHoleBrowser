@@ -610,6 +610,34 @@ fn evaluate(fs: &str, limit: u32) -> ([f32; 4], glsl::Outcome) {
 }
 
 #[test]
+fn trigonometry_reduces_large_angles_once_per_component() {
+    // A non-constant argument exercises the code the driver actually sees.
+    let fs = "precision highp float; uniform vec4 clock;
+        void main(){ gl_FragColor = vec4(sin(clock.x), cos(clock.y), tan(clock.z), sin(clock).w); }";
+    let (_, em) = translate(VS1, fs, &[], LOOP_LIMIT).unwrap();
+    assert_eq!(em.fragment.matches("floatBitsToUint").count(), 1);
+    let c = glsl::compile(&em.fragment, false, 300, &limits()).unwrap_or_else(|e| panic!("{e}\n{}", em.fragment));
+    let uniform = c.find(&em.uniforms[0].0).unwrap().addr as usize;
+    let at = c.find("o0").unwrap().addr as usize;
+    for x in [0.125_f32, 1024.0, 366_437.0, 524_288.0, 524_289.0, 33_554_432.0, 1.0e9, 1.0e22, f32::MAX] {
+        let mut mem = c.memory();
+        mem[uniform..uniform + 4].copy_from_slice(&[x, -x, x, -x].map(f32::to_bits));
+        assert_eq!(c.run(&mut mem, &glsl::exec::NoTextures), glsl::Outcome::Done);
+        let got: [f32; 4] = std::array::from_fn(|i| f32::from_bits(mem[at + i]));
+        for (i, expected) in [x.sin(), (-x).cos(), x.tan(), (-x).sin()].into_iter().enumerate() {
+            // tan's derivative is 1 + tan^2, so bound the error in radians.
+            let slope = if i == 2 { 1.0 + expected * expected } else { 1.0 };
+            assert!((got[i] - expected).abs() <= 1.0e-6 * slope, "{x} lane {i}: {} vs {expected}", got[i]);
+        }
+    }
+    let (got, outcome) = evaluate("precision highp float;
+        void main(){ float x = 0.0; vec2 a = cos(vec2(x++)); vec3 b = tan(vec3(x++));
+        gl_FragColor = vec4(a, b.x, x); }", LOOP_LIMIT);
+    assert_eq!(outcome, glsl::Outcome::Done);
+    assert_eq!(got, [1.0, 1.0, 1.0_f32.tan(), 2.0]);
+}
+
+#[test]
 fn loops_leave_at_the_limit() {
     let head = "#version 300 es\nprecision highp float; precision highp int; out vec4 o;";
     let vs = "#version 300 es\nvoid main(){ gl_Position = vec4(0.0); }";
@@ -809,7 +837,8 @@ fn loops_are_judged_short_only_in_exact_arithmetic() {
     let vs = "attribute vec4 p; void main(){ gl_Position = p; }";
     let text = |head: &str| {
         let fs = format!("precision mediump float; precision mediump int; void main(){{ float a = 0.0; for ({head}) {{ a += 1.0; }} gl_FragColor = vec4(a); }}");
-        translate(vs, &fs, &[], LOOP_LIMIT).unwrap().fragment
+        let (_, emitted) = translate(vs, &fs, &[], LOOP_LIMIT).unwrap();
+        emitted.fragment
     };
     // Sixteen bits never get from 256 to 256.1.
     for head in ["float i = 0.0; i < 400.0; i += 0.1", "float i = 0.0; i < 1.0; i += 0.25", "float i = 0.5; i < 4.0; i++"] {

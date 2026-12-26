@@ -997,6 +997,58 @@ impl<'a, 'n> Stage<'a, 'n> {
         root(e).and_then(|v| self.m.vars[v].precision)
     }
 
+    /// Keep a clock-sized argument out of the driver's trigonometric
+    /// range reduction. Passing it by value also evaluates it exactly once.
+    fn angle_helper(&mut self, width: u8) -> String {
+        let key = format!("angle {width}");
+        if let Some(h) = self.helper_names.get(&key) {
+            return h.clone();
+        }
+        let name = self.names.fresh("h");
+        if width == 1 {
+            // Up to 2^19 radians the first two parts of 2 pi (201/32 and
+            // 127/65536) times the integral turn count are exact in float.
+            // Beyond that use the 64 bits of 1/(2 pi) at this exponent. The
+            // table is 2/pi in base 2^32, with a leading zero word. For a
+            // significand m and biased exponent E the turn count is
+            // m * (2/pi) * 2^(E-152). We only need its low 32 fractional
+            // bits. Form the high half of m * lo with 16-bit products.
+            self.helpers.push_str(&format!(r#"highp float {name}(highp float x) {{
+    highp float a = abs(x);
+    if (!(a >= 1024.0) || isinf(x)) {{ return x; }}
+    if (a <= 524288.0) {{
+        highp float k = floor(x * 0.15915494309189535 + 0.5);
+        return ((x - k * 6.28125) - k * 0.0019378662109375) + k * 0.00000255903135127;
+    }}
+    const highp uint digits[7] = uint[7](0u, 0xa2f9836eu, 0x4e441529u, 0xfc2757d1u, 0xf534ddc0u, 0xdb629599u, 0x3c439041u);
+    highp uint bits = floatBitsToUint(a);
+    highp uint m = (bits & 8388607u) | 8388608u;
+    highp uint n = (bits >> 23u) - 120u;
+    highp int j = int(n >> 5u);
+    highp uint r = n & 31u;
+    highp uint hi = digits[j];
+    highp uint lo = digits[j + 1];
+    if (r != 0u) {{
+        hi = (hi << r) | (lo >> (32u - r));
+        lo = (lo << r) | (digits[j + 2] >> (32u - r));
+    }}
+    highp uint ml = m & 65535u;
+    highp uint mh = m >> 16u;
+    highp uint t = ((ml * (lo & 65535u)) >> 16u) + mh * (lo & 65535u);
+    highp uint carry = mh * (lo >> 16u) + (t >> 16u) + (((t & 65535u) + ml * (lo >> 16u)) >> 16u);
+    highp float angle = float(int(m * hi + carry)) * 1.4629180792671596e-9;
+    return x < 0.0 ? -angle : angle;
+}}
+"#));
+        } else {
+            let one = self.angle_helper(1);
+            let lanes = "xyzw".chars().take(width as usize).map(|c| format!("{one}(x.{c})")).collect::<Vec<_>>();
+            self.helpers.push_str(&format!("highp vec{width} {name}(highp vec{width} x) {{ return vec{width}({}); }}\n", lanes.join(", ")));
+        }
+        self.helper_names.insert(key, name.clone());
+        name
+    }
+
     fn builtin(&mut self, b: Builtin, args: &[Expr], out: &mut String) -> R {
         use Builtin as B;
         let name = match b {
@@ -1094,7 +1146,15 @@ impl<'a, 'n> Stage<'a, 'n> {
         };
         out.push_str(name);
         out.push('(');
-        self.list(args, out)?;
+        if matches!(b, B::Sin | B::Cos | B::Tan) {
+            let arg = args.first().ok_or("missing angle")?;
+            out.push_str(&self.angle_helper(arg.ty.rows()));
+            out.push('(');
+            self.expr(arg, out)?;
+            out.push(')');
+        } else {
+            self.list(args, out)?;
+        }
         out.push(')');
         Ok(())
     }

@@ -241,7 +241,18 @@ fn draw_buffers(cx: &mut Context) -> Result<(), String> {
     ok("blit", cx.blit_framebuffer(all, all, gl::COLOR_BUFFER_BIT, gl::NEAREST))
 }
 
-const SCENES: [(&str, bool, Scene); 14] = [
+/// Exercise the clock argument at run time, so that a compiler cannot
+/// constant-fold the trigonometry.
+fn large_angles(cx: &mut Context) -> Result<(), String> {
+    let p = program(cx, FLAT_VS, "precision highp float; uniform vec4 color;
+        void main(){ vec2 a = sin(color.xy); gl_FragColor = vec4(0.5 + 0.5 * vec3(a, cos(color.z)), 1.0); }")?;
+    array(cx, p, "p", 2, &QUAD)?;
+    color(cx, p, [366_437.0, -366_437.0, 1_000_000_000.0, 0.0])?;
+    ok("draw", cx.draw_arrays(gl::TRIANGLES, 0, 6))
+}
+
+const SCENES: [(&str, bool, Scene); 15] = [
+    ("large angles", false, large_angles),
     ("clear", false, clear),
     ("triangle", false, triangle),
     ("textured", false, textured),
