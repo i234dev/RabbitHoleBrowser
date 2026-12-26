@@ -383,7 +383,9 @@ fn resolve(realm: &mut Realm, v: &Value, drawing: bool, pixels: bool) -> JsResul
         _ => {}
     }
     if let Some(id) = canvas_of(realm, v) {
-        return Ok(match surface_snapshot(id, pixels) {
+        let taken = surface_snapshot(id, pixels);
+        crate::webgl::notice_loss(realm, v);
+        return Ok(match taken {
             Some(p) if p.width > 0 && p.height > 0 => Source::Pixels(p, None),
             _ => Source::Unavailable,
         });
@@ -537,7 +539,10 @@ fn resize(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let _room = make_room(realm, super::byte_len(w, h), Some(id), &[arg(args, 0)]);
     let before = charged();
     if store(|st| st.webgl.contexts.contains_key(&id)) {
-        crate::webgl::resize_surface(id, w, h).map_err(|_| realm.throw_range_error("Canvas drawing buffer is too large"))?;
+        // (A context lost by the GPU process takes no size, and that is no error.)
+        if crate::webgl::resize_surface(id, w, h).is_err_and(|e| e != rabbithole_webgl::gl::CONTEXT_LOST_WEBGL) {
+            return Err(realm.throw_range_error("Canvas drawing buffer is too large"));
+        }
         store(|st| st.surfaces.get_mut(&id).map(|s| s.attr = (w, h)));
         account(realm, before);
         return Ok(Value::Undefined);
@@ -853,7 +858,9 @@ fn bitmap_close(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> 
 /// canvas's pixels and their origin move to the bitmap.
 fn bitmap_from(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = surface_id(realm, &arg(args, 1))?;
-    let Some(pixels) = surface_snapshot(id, true) else { return Ok(Value::Bool(false)) };
+    let taken = surface_snapshot(id, true);
+    crate::webgl::notice_loss(realm, &arg(args, 1));
+    let Some(pixels) = taken else { return Ok(Value::Bool(false)) };
     // A canvas over the size limits has no bitmap to hand over.
     if store(|st| st.surfaces.get(&id).is_some_and(|s| s.width == 0 && s.attr.0 > 0 && s.attr.1 > 0)) {
         return Ok(Value::Bool(false));
@@ -876,7 +883,7 @@ fn bitmap_from(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         None
     });
     if let Some((w, h)) = drawing {
-        if crate::webgl::resize_surface(id, w, h).is_err() {
+        if crate::webgl::resize_surface(id, w, h).is_err_and(|e| e != rabbithole_webgl::gl::CONTEXT_LOST_WEBGL) {
             return Err(realm.throw_type_error("canvas surface is gone"));
         }
     }

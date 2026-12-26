@@ -2,11 +2,13 @@
 // Unsupported commands set GL errors; extensions remain unavailable.
 (function (bindings, exports) {
   'use strict';
-  const { g, N, Event, WeakMap, Symbol, queueMicrotask, HTMLCanvasElementC, invoke, UniformFloats, UniformInts, uniformLength, truncateOffset, finiteOffset, defineProperty, getOwnPropertyDescriptor, entries, ownKeys } = bindings;
+  const { g, N, Event, WeakMap, Symbol, setTimeout, queueMicrotask, HTMLCanvasElementC, invoke, UniformFloats, UniformInts, uniformLength, truncateOffset, finiteOffset, defineProperty, getOwnPropertyDescriptor, entries, ownKeys } = bindings;
   const hidden = (o, k, value) => defineProperty(o, k, { value, configurable: true, writable: true });
   const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   const illegal = () => { throw new TypeError('Illegal constructor'); };
   const contexts = new WeakMap(), objects = new WeakMap(), locations = new WeakMap();
+  // Canvas (element or offscreen) of each context the GPU process draws.
+  const remotes = new WeakMap();
   const limits = N.webglLimits();
   const GL = {
     FRONT: 0x0404, BACK: 0x0405, FRONT_AND_BACK: 0x0408, LINE_WIDTH: 0x0B21, ALIASED_POINT_SIZE_RANGE: 0x846D, ALIASED_LINE_WIDTH_RANGE: 0x846E, CULL_FACE_MODE: 0x0B45, DEPTH_RANGE: 0x0B70, STENCIL_CLEAR_VALUE: 0x0B91, STENCIL_FUNC: 0x0B92, STENCIL_FAIL: 0x0B94, STENCIL_PASS_DEPTH_FAIL: 0x0B95, STENCIL_PASS_DEPTH_PASS: 0x0B96, STENCIL_REF: 0x0B97, STENCIL_VALUE_MASK: 0x0B93, STENCIL_WRITEMASK: 0x0B98, STENCIL_BACK_FUNC: 0x8800, STENCIL_BACK_FAIL: 0x8801, STENCIL_BACK_PASS_DEPTH_FAIL: 0x8802, STENCIL_BACK_PASS_DEPTH_PASS: 0x8803, STENCIL_BACK_REF: 0x8CA3, STENCIL_BACK_VALUE_MASK: 0x8CA4, STENCIL_BACK_WRITEMASK: 0x8CA5, SUBPIXEL_BITS: 0x0D50, POLYGON_OFFSET_UNITS: 0x2A00, POLYGON_OFFSET_FACTOR: 0x8038, SAMPLE_COVERAGE_VALUE: 0x80AA, SAMPLE_COVERAGE_INVERT: 0x80AB, COMPRESSED_TEXTURE_FORMATS: 0x86A3, DONT_CARE: 0x1100, FASTEST: 0x1101, NICEST: 0x1102, GENERATE_MIPMAP_HINT: 0x8192, DEPTH_COMPONENT: 0x1902, UNSIGNED_SHORT_4_4_4_4: 0x8033, UNSIGNED_SHORT_5_5_5_1: 0x8034, UNSIGNED_SHORT_5_6_5: 0x8363, MAX_VERTEX_UNIFORM_VECTORS: 0x8DFB, MAX_VARYING_VECTORS: 0x8DFC, MAX_VERTEX_TEXTURE_IMAGE_UNITS: 0x8B4C, MAX_FRAGMENT_UNIFORM_VECTORS: 0x8DFD, KEEP: 0x1E00, REPLACE: 0x1E01, INCR: 0x1E02, DECR: 0x1E03, INVERT: 0x150A, INCR_WRAP: 0x8507, DECR_WRAP: 0x8508, TEXTURE_BINDING_CUBE_MAP: 0x8514, TEXTURE_CUBE_MAP_POSITIVE_X: 0x8515, TEXTURE_CUBE_MAP_NEGATIVE_X: 0x8516, TEXTURE_CUBE_MAP_POSITIVE_Y: 0x8517, TEXTURE_CUBE_MAP_NEGATIVE_Y: 0x8518, TEXTURE_CUBE_MAP_POSITIVE_Z: 0x8519, TEXTURE_CUBE_MAP_NEGATIVE_Z: 0x851A, MAX_CUBE_MAP_TEXTURE_SIZE: 0x851C, TEXTURE1: 0x84C1, TEXTURE2: 0x84C2, TEXTURE3: 0x84C3, TEXTURE4: 0x84C4, TEXTURE5: 0x84C5, TEXTURE6: 0x84C6, TEXTURE7: 0x84C7, TEXTURE8: 0x84C8, TEXTURE9: 0x84C9, TEXTURE10: 0x84CA, TEXTURE11: 0x84CB, TEXTURE12: 0x84CC, TEXTURE13: 0x84CD, TEXTURE14: 0x84CE, TEXTURE15: 0x84CF, TEXTURE16: 0x84D0, TEXTURE17: 0x84D1, TEXTURE18: 0x84D2, TEXTURE19: 0x84D3, TEXTURE20: 0x84D4, TEXTURE21: 0x84D5, TEXTURE22: 0x84D6, TEXTURE23: 0x84D7, TEXTURE24: 0x84D8, TEXTURE25: 0x84D9, TEXTURE26: 0x84DA, TEXTURE27: 0x84DB, TEXTURE28: 0x84DC, TEXTURE29: 0x84DD, TEXTURE30: 0x84DE, TEXTURE31: 0x84DF, INT_VEC2: 0x8B53, INT_VEC3: 0x8B54, INT_VEC4: 0x8B55, BOOL_VEC2: 0x8B57, BOOL_VEC3: 0x8B58, BOOL_VEC4: 0x8B59, SAMPLER_CUBE: 0x8B60, RGB5_A1: 0x8057, RGBA8: 0x8058, RGB565: 0x8D62, STENCIL_INDEX8: 0x8D48, DEPTH_STENCIL: 0x84F9,
@@ -62,20 +64,39 @@
     const nativeArgs = { __proto__: null, 0: s.surface.owner, 1: command, length: args.length + 2 };
     for (let i = 0; i < args.length; ++i) nativeArgs[i + 2] = args[i];
     const result = invoke(N.webglCall, N, nativeArgs);
-    if (result.error) flag(s, result.error);
+    // Only a context the GPU process draws is ever lost by a call.
+    if (result.error === GL.CONTEXT_LOST_WEBGL) gpuLost(s);
+    else if (result.error) flag(s, result.error);
     return result;
   };
   function resize(s, width, height) {
     if (s.lost) return;
     const result = N.webglResize(s.surface.owner, width, height);
     s.logicalWidth = width; s.logicalHeight = height;
-    if (result.error) {
+    if (result.error === GL.CONTEXT_LOST_WEBGL) gpuLost(s);
+    else if (result.error) {
       N.webglLose(s.surface.owner);
-      s.lost = true; s.surface.lost = true;
-      s.errors = [GL.CONTEXT_LOST_WEBGL];
+      s.surface.lost = true;
+      markLost(s);
       queueMicrotask(() => s.canvas.dispatchEvent(new WebGLContextEvent('webglcontextlost', { cancelable: true, statusMessage: 'Drawing buffer allocation failed' })));
     }
   }
+  function markLost(s) {
+    s.lost = true;
+    s.errors = [GL.CONTEXT_LOST_WEBGL];
+  }
+  // The GPU process lost the context. The canvas keeps its picture; a page that
+  // prevents the default of the event gets a context drawn here instead.
+  function gpuLost(s) {
+    if (s.lost) return;
+    N.webglDrop(s.surface.owner);
+    markLost(s);
+    setTimeout(() => {
+      const event = new WebGLContextEvent('webglcontextlost', { cancelable: true, statusMessage: 'The GPU context was lost' });
+      if (!s.canvas.dispatchEvent(event)) setTimeout(() => restore(s), 0);
+    }, 0);
+  }
+  N.registerProto('__webgl_lost', (owner) => { const ctx = remotes.get(owner); if (ctx) gpuLost(contexts.get(ctx)); });
   function syncSize(s) {
     if (s.lost) return;
     if (typeof HTMLCanvasElementC === 'function' && s.canvas instanceof HTMLCanvasElementC) N.canvasRefresh(s.canvas);
@@ -1141,6 +1162,26 @@
     }
   }
   tag(WEBGL_debug_renderer_info, 'WebGLDebugRendererInfo');
+  // The JavaScript state of a context as it is made: also of a restored one,
+  // which knows none of the objects and settings of the lost one.
+  function freshState(ctx, canvas, surface, attrs, version, w, h) {
+    const s = { ctx, canvas, surface, attrs, version, drawFramebuffer: null, readFramebuffer: null, renderbuffer: null, currentVAO: null, defaultVAO: null, lost: false, errors: [], logicalWidth: w, logicalHeight: h, viewport: [0, 0, Math.max(w, 1), Math.max(h, 1)], scissor: [0, 0, Math.max(w, 1), Math.max(h, 1)], scissorEnabled: false, depthEnabled: false, blendEnabled: false, blendFactors: [GL.ONE, GL.ZERO, GL.ONE, GL.ZERO], blendEquations: [GL.FUNC_ADD, GL.FUNC_ADD], blendColor: [0, 0, 0, 0], clearColor: [0, 0, 0, 0], clearDepth: 1, depthMask: true, depthFunc: GL.LESS, frontFace: GL.CCW, colorMask: [true, true, true, true], program: null, bindings: {}, activeTexture: 0, textures: Array.from({ length: limits.maxTextureUnits }, () => null), packAlignment: 4, unpackAlignment: 4, flipY: false, unpackPremultiplied: false, unpackColorspace: GL.BROWSER_DEFAULT_WEBGL, attribs: Array.from({ length: limits.maxVertexAttribs }, () => ({ enabled: false, buffer: null, size: 4, type: GL.FLOAT, normalized: false, stride: 0, offset: 0, divisor: 0, current: [0, 0, 0, 1] })) };
+    s.defaultVAO = { attribs: s.attribs, element: null };
+    contexts.set(ctx, s);
+    return s;
+  }
+  // The software context that takes the place of one the GPU process lost.
+  function restore(lost) {
+    const { ctx, canvas, surface, attrs, version } = lost;
+    if (typeof HTMLCanvasElementC === 'function' && canvas instanceof HTMLCanvasElementC) N.canvasRefresh(canvas);
+    const w = surface.width, h = surface.height;
+    if (Math.max(w, 1) > limits.maxDimension || Math.max(h, 1) > limits.maxDimension || Math.max(w, 1) * Math.max(h, 1) > limits.maxPixels) return;
+    if (N.webglNew(surface.owner, w, h, attrs.alpha, attrs.premultipliedAlpha, version, attrs.depth, attrs.stencil, attrs.preserveDrawingBuffer, true).error) return;
+    remotes.delete(surface.owner);
+    freshState(ctx, canvas, surface, attrs, version, w, h);
+    N.canvasMarkDirty(surface);
+    canvas.dispatchEvent(new WebGLContextEvent('webglcontextrestored', { cancelable: true, statusMessage: '' }));
+  }
   hidden(exports, 'makeWebGLContext', function (canvas, surface, options, version = 1) {
     if (options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError('WebGL context attributes must be a dictionary');
     const alpha = options.alpha, depth = options.depth, premultipliedAlpha = options.premultipliedAlpha, powerPreference = options.powerPreference;
@@ -1151,12 +1192,12 @@
     const w = surface.width, h = surface.height;
     if (Math.max(w, 1) > limits.maxDimension || Math.max(h, 1) > limits.maxDimension || Math.max(w, 1) * Math.max(h, 1) > limits.maxPixels) return null;
     if (attrs.failIfMajorPerformanceCaveat) { canvas.dispatchEvent(new WebGLContextEvent('webglcontextcreationerror', { cancelable: true, statusMessage: 'The software renderer is a major performance caveat' })); return null; }
-    const result = N.webglNew(surface.owner, w, h, attrs.alpha, attrs.premultipliedAlpha, version, attrs.depth, attrs.stencil, attrs.preserveDrawingBuffer);
+    const result = N.webglNew(surface.owner, w, h, attrs.alpha, attrs.premultipliedAlpha, version, attrs.depth, attrs.stencil, attrs.preserveDrawingBuffer, false);
     if (result.error) { canvas.dispatchEvent(new WebGLContextEvent('webglcontextcreationerror', { cancelable: true, statusMessage: 'Software drawing buffer creation failed' })); return null; }
     const ctx = Object.create(version === 2 ? WebGL2RenderingContext.prototype : WebGLRenderingContext.prototype);
-    const s = { canvas, surface, attrs, version, drawFramebuffer: null, readFramebuffer: null, renderbuffer: null, currentVAO: null, defaultVAO: null, lost: false, errors: [], logicalWidth: w, logicalHeight: h, viewport: [0, 0, Math.max(w, 1), Math.max(h, 1)], scissor: [0, 0, Math.max(w, 1), Math.max(h, 1)], scissorEnabled: false, depthEnabled: false, blendEnabled: false, blendFactors: [GL.ONE, GL.ZERO, GL.ONE, GL.ZERO], blendEquations: [GL.FUNC_ADD, GL.FUNC_ADD], blendColor: [0, 0, 0, 0], clearColor: [0, 0, 0, 0], clearDepth: 1, depthMask: true, depthFunc: GL.LESS, frontFace: GL.CCW, colorMask: [true, true, true, true], program: null, bindings: {}, activeTexture: 0, textures: Array.from({ length: limits.maxTextureUnits }, () => null), packAlignment: 4, unpackAlignment: 4, flipY: false, unpackPremultiplied: false, unpackColorspace: GL.BROWSER_DEFAULT_WEBGL, attribs: Array.from({ length: limits.maxVertexAttribs }, () => ({ enabled: false, buffer: null, size: 4, type: GL.FLOAT, normalized: false, stride: 0, offset: 0, divisor: 0, current: [0, 0, 0, 1] })) };
-    s.defaultVAO = { attribs: s.attribs, element: null };
-    contexts.set(ctx, s); surface.ctx = ctx; surface.mode = 'webgl';
+    freshState(ctx, canvas, surface, attrs, version, w, h);
+    if (result.value === 1) remotes.set(surface.owner, ctx);
+    surface.ctx = ctx; surface.mode = 'webgl';
     N.canvasMarkDirty(surface);
     return ctx;
   });

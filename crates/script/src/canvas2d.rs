@@ -1298,8 +1298,10 @@ fn draw(s: &mut Surface, op: Op) {
 // ------------------------------------------------------------- natives
 
 fn with_surface<R>(realm: &mut Realm, id: &Value, f: impl FnOnce(&mut Realm, &mut Surface) -> JsResult<R>) -> JsResult<R> {
-    let id = sources::surface_id(realm, id)?;
+    let owner = id;
+    let id = sources::surface_id(realm, owner)?;
     materialize(id, true);
+    crate::webgl::notice_loss(realm, owner);
     let surface = store(|st| st.surfaces.remove(&id));
     let Some(mut s) = surface else { return Err(realm.throw_type_error("canvas surface is gone")) };
     let r = f(realm, &mut s);

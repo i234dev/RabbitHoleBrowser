@@ -3,22 +3,36 @@
 //! JavaScript owns WebIDL conversion, object brands and the GL error flags.
 //! The host owns the real contexts and copies their drawing buffers into the
 //! same RGBA surfaces that Canvas2D presents to the engine.
+//!
+//! A context made through a connector ([`crate::webgl_gpu`]) is drawn by a GPU
+//! process instead: the page's [`Context`] checks every command and answers
+//! queries, and holds no pixels. Its surface is filled from the service when
+//! the frame is presented to somebody or the page reads it, never in between.
 
 use crate::canvas2d::{self, Surface};
 use crate::host::{arg, arg_str, object_from};
 use crate::webgl_trace::Traces;
 use rabbithole_dom::NodeId;
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
+use rabbithole_webgl::client::Remote;
 use rabbithole_webgl::command::{Command, Reply};
 use rabbithole_webgl::trace::Create;
 use rabbithole_webgl::Context;
+use std::cell::Cell;
 use std::collections::HashMap;
 
 const INVALID_OPERATION: u32 = 0x0502;
 const OUT_OF_MEMORY: u32 = 0x0505;
+const CONTEXT_LOST: u32 = rabbithole_webgl::gl::CONTEXT_LOST_WEBGL;
 // Limit a single upload before copying JS-owned bytes. The backend also
 // enforces its own aggregate resource budget across all buffer objects.
 const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+rabbithole_tls::thread_local! {
+    /// A context of this thread was found lost by the GPU process. Until then
+    /// reads of a canvas look for no loss.
+    static LOSS_SEEN: Cell<bool> = const { Cell::new(false) };
+}
 
 #[derive(Default)]
 pub(crate) struct WebGlStore {
@@ -28,6 +42,12 @@ pub(crate) struct WebGlStore {
 }
 
 impl WebGlStore {
+    /// Bytes of drawing buffers the contexts hold in this process.
+    #[cfg(test)]
+    pub(crate) fn drawing_buffer_bytes(&self) -> usize {
+        self.contexts.values().map(|record| record.ctx.framebuffer_rgba().len()).sum()
+    }
+
     pub(crate) fn remove(&mut self, id: u32) {
         self.contexts.remove(&id);
         self.traces.end(id);
@@ -36,7 +56,8 @@ impl WebGlStore {
     /// Copies the drawing buffer of every context that was drawn to since its last copy.
     pub(crate) fn sync_dirty(&mut self, surfaces: &mut HashMap<u32, Surface>) {
         for (id, record) in &mut self.contexts {
-            if record.dirty {
+            // (A GPU drawing buffer is fetched by who needs it, see `materialize`.)
+            if record.dirty && record.remote.is_none() {
                 // A surface lent out for the duration of a canvas call stays dirty.
                 if let Some(surface) = surfaces.get_mut(id) {
                     record.dirty = false;
@@ -54,6 +75,15 @@ impl WebGlStore {
     /// canvas is not deferred again (it would pay for its frames twice).
     pub(crate) fn materialize(&mut self, id: u32, surfaces: &mut HashMap<u32, Surface>, page_read: bool) {
         let Some(record) = self.contexts.get_mut(&id) else { return };
+        if record.remote.is_some() {
+            if record.dirty {
+                if let Some(surface) = surfaces.get_mut(&id) {
+                    record.pull(surface);
+                }
+            }
+            record.note_loss();
+            return;
+        }
         if !record.has_deferred() {
             return;
         }
@@ -95,6 +125,9 @@ fn blank(surface: &mut Surface) {
 
 pub(crate) struct DrawingContext {
     ctx: Context,
+    /// The line to the GPU process, for a context it draws. `ctx` then holds no
+    /// pixels, and `dirty` says the surface lacks what the service has.
+    remote: Option<Remote>,
     alpha: bool,
     premultiplied: bool,
     /// preserveDrawingBuffer: the buffer is never deferred.
@@ -165,7 +198,61 @@ impl DrawingContext {
 
     /// False when the surface's copy of the buffer could not be allocated.
     fn sync(&self, surface: &mut Surface) -> bool {
-        self.copy_pixels(self.ctx.framebuffer_rgba(), surface)
+        if self.remote.is_none() {
+            return self.copy_pixels(self.ctx.framebuffer_rgba(), surface);
+        }
+        // Used when the buffer is new or resized: blank, nothing to ask for.
+        let (w, h) = self.ctx.dimensions();
+        let len = w as usize * h as usize * 4;
+        let mut blank_buffer = Vec::new();
+        if blank_buffer.try_reserve_exact(len).is_err() {
+            blank(surface);
+            return false;
+        }
+        blank_buffer.resize(len, 0);
+        self.copy_pixels(&blank_buffer, surface)
+    }
+
+    fn lost(&self) -> bool {
+        self.remote.as_ref().is_some_and(|remote| remote.lost().is_some() || self.ctx.is_lost())
+    }
+
+    fn note_loss(&self) {
+        if self.lost() {
+            LOSS_SEEN.set(true);
+        }
+    }
+
+    /// Fetches the GPU drawing buffer into the surface, which keeps what it
+    /// has if the context is lost.
+    fn pull(&mut self, surface: &mut Surface) {
+        if let Ok(rgba) = self.ctx.picture() {
+            self.dirty = false;
+            self.copy_pixels(&rgba, surface);
+        }
+        self.note_loss();
+    }
+
+    /// [`Command::execute`] for a context the GPU process draws. `surface` is
+    /// None while it is lent out.
+    fn execute_remote(&mut self, surface: Option<&mut Surface>, command: Command) -> GlResult {
+        // A presented frame nobody fetched: this read clears it in the service.
+        if self.dirty && !self.ctx.default_framebuffer_drawn() && command.reads() && self.ctx.reads_default_framebuffer() {
+            if let Some(surface) = surface {
+                self.pull(surface);
+            }
+        }
+        let to_default = command.draws() && self.ctx.framebuffer_binding(rabbithole_webgl::gl::FRAMEBUFFER).unwrap_or(0) == 0;
+        let Some(remote) = &self.remote else { return Err(INVALID_OPERATION) };
+        let result = remote.execute(&mut self.ctx, command);
+        if to_default && result.is_ok() && self.ctx.default_framebuffer_drawn() {
+            self.dirty = true;
+        }
+        self.note_loss();
+        if self.lost() {
+            return Err(CONTEXT_LOST);
+        }
+        result
     }
 
     /// Converts `rgba` (the drawing buffer's layout) into the surface.
@@ -308,18 +395,33 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let depth = realm.to_boolean(&arg(args, 6));
     let stencil = realm.to_boolean(&arg(args, 7));
     let preserve = realm.to_boolean(&arg(args, 8));
+    // What takes the place of a lost GPU context is drawn here.
+    let software = realm.to_boolean(&arg(args, 9));
     let _room = canvas2d::make_room(realm, u64::from(w) * u64::from(h) * 4, Some(id), args);
     let before = canvas2d::charged();
-    let result = match version {
-        1 => Context::new(w, h),
-        2 => Context::new_webgl2(w, h),
-        _ => Err(rabbithole_webgl::Error::InvalidValue),
-    }
-    .map_err(|e| e.code())
-    .and_then(|mut ctx| {
-        ctx.set_alpha_channel(alpha);
-        ctx.set_depth_channel(depth);
-        ctx.set_stencil_channel(stencil);
+    let attributes = Create { width: w, height: h, version: version as u8, alpha, depth, stencil, premultiplied, preserve };
+    // A service that cannot take it, or is gone, is not the page's business.
+    let connected = if software || !matches!(version, 1 | 2) {
+        None
+    } else {
+        crate::webgl_gpu::connect().and_then(|client| client.create(&attributes).ok())
+    };
+    let made = match connected {
+        Some((ctx, remote)) => Ok((ctx, Some(remote))),
+        None => match version {
+            1 => Context::new(w, h),
+            2 => Context::new_webgl2(w, h),
+            _ => Err(rabbithole_webgl::Error::InvalidValue),
+        }
+        .map_err(|e| e.code())
+        .map(|mut ctx| {
+            ctx.set_alpha_channel(alpha);
+            ctx.set_depth_channel(depth);
+            ctx.set_stencil_channel(stencil);
+            (ctx, None)
+        }),
+    };
+    let result = made.and_then(|(ctx, remote)| {
         canvas2d::store(|store| {
             if !store.surfaces.contains_key(&id) || store.webgl.contexts.contains_key(&id) {
                 return Err(INVALID_OPERATION);
@@ -327,8 +429,10 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             if !store.has_room(id, w, h) {
                 return Err(OUT_OF_MEMORY);
             }
+            let flags = if remote.is_some() { Reply::Number(1.0) } else { Reply::Void };
             let context = DrawingContext {
                 ctx,
+                remote,
                 alpha,
                 premultiplied,
                 preserve,
@@ -339,8 +443,8 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
                 return Err(OUT_OF_MEMORY);
             }
             store.webgl.contexts.insert(id, context);
-            store.webgl.traces.start(id, &Create { width: w, height: h, version: version as u8, alpha, depth, stencil, premultiplied, preserve });
-            Ok(Reply::Void)
+            store.webgl.traces.start(id, &attributes);
+            Ok(flags)
         })
     });
     canvas2d::account(realm, before);
@@ -353,10 +457,19 @@ pub(crate) fn resize_surface(id: u32, w: u32, h: u32) -> Result<(), u32> {
             return Err(OUT_OF_MEMORY);
         }
         let record = store.webgl.contexts.get_mut(&id).ok_or(INVALID_OPERATION)?;
-        record
-            .ctx
-            .resize(w.max(1), h.max(1))
-            .map_err(|e| e.code())?;
+        let resized = match &record.remote {
+            Some(remote) => remote.resize(&mut record.ctx, w.max(1), h.max(1)),
+            None => record.ctx.resize(w.max(1), h.max(1)).map_err(|e| e.code()),
+        };
+        record.note_loss();
+        if record.lost() {
+            // The last picture stays; the canvas still has its new size.
+            if let Some(surface) = store.surfaces.get_mut(&id) {
+                surface.attr = (w, h);
+            }
+            return Err(CONTEXT_LOST);
+        }
+        resized?;
         record.dirty = false;
         if let Some(trace) = store.webgl.traces.get(id) {
             trace.resize(w.max(1), h.max(1));
@@ -391,6 +504,30 @@ fn lose(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         }
     });
     Ok(Value::Undefined)
+}
+
+/// The context of a canvas the GPU process lost. Unlike `webglLose`, the
+/// surface keeps its last picture.
+fn drop_lost(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let id = canvas2d::surface_id(realm, &arg(args, 0))?;
+    canvas2d::store_unsynced(|store| store.webgl.remove(id));
+    Ok(Value::Undefined)
+}
+
+/// The page is about to have the pixels of canvas `owner`: if fetching them
+/// showed its context lost, webgl.js is told.
+pub(crate) fn notice_loss(realm: &mut Realm, owner: &Value) {
+    if !LOSS_SEEN.get() {
+        return;
+    }
+    let Ok(id) = canvas2d::surface_id(realm, owner) else { return };
+    if !canvas2d::store_unsynced(|store| store.webgl.contexts.get(&id).is_some_and(DrawingContext::lost)) {
+        return;
+    }
+    let told = crate::host::state().borrow().protos.get("__webgl_lost").copied();
+    if let Some(f) = told {
+        let _ = realm.call(Value::Object(f), Value::Undefined, std::slice::from_ref(owner));
+    }
 }
 
 fn discard(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
@@ -664,6 +801,9 @@ fn command(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         if let Some(trace) = store.webgl.traces.get(id) {
             trace.command(&command);
         }
+        if record.remote.is_some() {
+            return record.execute_remote(store.surfaces.get_mut(&id), command);
+        }
         let waiting = record.ctx.deferred_commands() > 0;
         // Occlusion queries need the rasteriser's counts: with them, and after
         // a read that had to wait, nothing is deferred any more.
@@ -715,7 +855,7 @@ fn may_defer(id: u32) -> bool {
             v.run = if v.last_frame != 0 && frame == v.last_frame + 1 { v.run + 1 } else { 0 };
             v.last_frame = frame;
         }
-        if v.read || record.preserve || v.run < DEFER_AFTER_FRAMES {
+        if v.read || record.preserve || record.remote.is_some() || v.run < DEFER_AFTER_FRAMES {
             return (None, None);
         }
         (v.owner, (v.checked_frame == frame).then_some(v.visible))
@@ -740,6 +880,9 @@ fn may_defer(id: u32) -> bool {
 /// The canvas element of WebGL surface `id` is known (first presentation).
 /// Returns whether its picture is still deferred.
 pub(crate) fn present_info(id: u32, node: NodeId) -> bool {
+    if canvas2d::store_unsynced(|store| store.webgl.contexts.get(&id).is_some_and(|record| record.remote.is_some())) {
+        return present_remote(id, node);
+    }
     canvas2d::store_unsynced(|store| {
         // The frame ends here: a buffer that is not preserved is discarded
         // right after, with no page code in between.
@@ -753,13 +896,49 @@ pub(crate) fn present_info(id: u32, node: NodeId) -> bool {
     })
 }
 
+/// The end of a GPU context's frame: the picture comes with it if somebody
+/// sees the canvas. Returns whether the surface still lacks it.
+fn present_remote(id: u32, node: NodeId) -> bool {
+    // Decided before the canvas store is borrowed: the engine is asked.
+    let hidden = crate::host::state().borrow().hidden;
+    let visible = !hidden && crate::env::with_env(|env| env.canvas_near_viewport(node));
+    canvas2d::store_unsynced(|store| {
+        if let Some(trace) = store.webgl.traces.get(id) {
+            trace.present();
+        }
+        let Some(record) = store.webgl.contexts.get_mut(&id) else { return false };
+        record.visibility.owner = Some(node);
+        // Nothing drawn since the last one.
+        if !record.ctx.default_framebuffer_drawn() && !record.dirty {
+            return false;
+        }
+        let surface = store.surfaces.get_mut(&id);
+        let want = visible && record.dirty && surface.is_some();
+        let Some(remote) = &record.remote else { return false };
+        let pending = match remote.present(&mut record.ctx, want) {
+            Ok(Some(rgba)) => {
+                if let Some(surface) = surface {
+                    record.dirty = false;
+                    record.copy_pixels(&rgba, surface);
+                }
+                false
+            }
+            Ok(None) => record.dirty,
+            Err(_) => false,
+        };
+        record.note_loss();
+        pending && !record.lost()
+    })
+}
+
 pub(crate) fn install(realm: &mut Realm, target: ObjectId) {
     realm.define_method(target, "webglLimits", 0, limits);
-    realm.define_method(target, "webglNew", 9, create);
+    realm.define_method(target, "webglNew", 10, create);
     realm.define_method(target, "webglResize", 3, resize);
     realm.define_method(target, "webglCall", 2, command);
     realm.define_method(target, "webglLose", 1, lose);
     realm.define_method(target, "webglDiscard", 1, discard);
+    realm.define_method(target, "webglDrop", 1, drop_lost);
 }
 
 /// Pixel-store arguments: alignment, row length, image height, skip pixels,
@@ -788,7 +967,7 @@ mod tests {
         ctx.clear_color([1.0, 0.0, 0.0, 1.0]);
         ctx.clear(rabbithole_webgl::gl::COLOR_BUFFER_BIT).unwrap();
         let mut store = WebGlStore::default();
-        store.contexts.insert(1, DrawingContext { ctx, alpha: true, premultiplied: false, preserve: false, dirty: true, visibility: Visibility::default() });
+        store.contexts.insert(1, DrawingContext { ctx, remote: None, alpha: true, premultiplied: false, preserve: false, dirty: true, visibility: Visibility::default() });
         let mut surfaces = HashMap::new();
         store.sync_dirty(&mut surfaces);
         assert!(store.contexts[&1].dirty, "the pending copy was dropped while the surface was lent out");
