@@ -93,7 +93,8 @@ fn classify_all(op: &Op) -> Class {
         Op::CallEval(..) | Op::CallEvalSpread | Op::EvalSite(..) | Op::NewEvalVars | Op::DeclareEvalVar(..) | Op::DeclareEvalGlobalVar(..) | Op::DeclareEvalGlobalFunction(..) => Reject("direct eval"),
         // (These write a register of the frame out of line: no template
         // keeps one across an instruction it does not flow into.)
-        Op::IteratorStepReg(..) | Op::IteratorRestReg(..) | Op::IteratorCloseIfNotDoneReg(..) | Op::IteratorCloseOnThrow(..) => exec,
+        Op::IteratorStepReg(..) | Op::IteratorNextReg(..) => Helper(h_iter_step as *const () as usize, "h_iter_step"),
+        Op::IteratorRestReg(..) | Op::IteratorCloseIfNotDoneReg(..) | Op::IteratorCloseOnThrow(..) => exec,
         Op::GetPrivate | Op::GetPrivateKeep | Op::SetPrivate | Op::DefinePrivate | Op::CopyPrivate | Op::TakePrivate => exec,
         // Everything else: the interpreter's out-of-line code.
         Op::Const(..) | Op::Undefined | Op::Null | Op::True | Op::False | Op::Empty | Op::Pop | Op::Dup | Op::Dup2 | Op::Swap | Op::Rot3 | Op::Rot4 => exec,
@@ -118,7 +119,7 @@ fn classify_all(op: &Op) -> Class {
         Op::ToNumeric | Op::ToString | Op::ToPropertyKey | Op::PrivateIn(..) | Op::NewArray(..) | Op::ArrayPush => exec,
         Op::ArrayHole | Op::ArraySpread | Op::NewRegExp(..) | Op::TemplateObject(..) | Op::MakeClass(..) => exec,
         Op::SetClassFields | Op::NewPrivateName(..) | Op::InitFields | Op::This | Op::ThisChecked | Op::NewTarget | Op::Arguments => exec,
-        Op::ArgsLength | Op::ArgsGet | Op::Callee | Op::ImportMeta | Op::DynamicImport(_) | Op::DynamicImportWith(_) | Op::GetIterator | Op::GetAsyncIterator => exec,
+        Op::ArgsLength | Op::ArgsGet | Op::Callee | Op::ImportMeta | Op::DynamicImport(_) | Op::DynamicImportWith(_) | Op::GetIterator | Op::GetIteratorReg | Op::GetAsyncIterator => exec,
         Op::ForInNext => Helper(h_for_in_next as *const () as usize, "h_for_in_next"),
         Op::IteratorNextResult | Op::IteratorNext | Op::IteratorClose | Op::ForInStart | Op::IteratorStep => exec,
         Op::IteratorRest | Op::IteratorCloseIfNotDone | Op::IteratorCloseQuiet | Op::StoreCompletion | Op::LoadCompletion => exec,
@@ -142,7 +143,7 @@ pub(super) fn validate(code: &FunctionCode) -> Result<(), String> {
             Op::GetPropR(a, b, _) | Op::SetPropR(a, b, _) | Op::DefinePropR(a, b, _) => (vec![a, b], None, None),
             Op::GetElemR(a, b, c) | Op::SetElemR(a, b, c) => (vec![a, b, c], None, None),
             Op::GetLocalR(r, _, _) | Op::SetLocalR(r, _, _) | Op::GetGlobalR(r, _) | Op::SetGlobalR(r, _) => (vec![r], None, None),
-            Op::IteratorStepReg(a, b) => (vec![a, b], None, None),
+            Op::IteratorStepReg(a, b) | Op::IteratorNextReg(a, b) => (vec![a, b], None, None),
             Op::LoadK(d, c) => (vec![d], Some(c), None),
             Op::AddRR(d, a, b) | Op::SubRR(d, a, b) | Op::MulRR(d, a, b) | Op::DivRR(d, a, b) | Op::ModRR(d, a, b) | Op::BinRR(_, d, a, b) | Op::CmpRR(_, d, a, b) => (vec![d, a, b], None, None),
             Op::AddRK(d, a, c) | Op::SubRK(d, a, c) | Op::MulRK(d, a, c) | Op::DivRK(d, a, c) | Op::ModRK(d, a, c) | Op::BinRK(_, d, a, c) | Op::CmpRK(_, d, a, c) => (vec![d, a], Some(c as u32), None),

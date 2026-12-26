@@ -595,6 +595,38 @@ fn array_patterns_run_in_native_code() {
 }
 
 #[test]
+fn arrays_iterate_by_index_only_when_nobody_can_tell() {
+    // Changes of the array while it is iterated; holes; `for-of` in every
+    // way out of the loop.
+    check(
+        "function f(a, g) { var o = []; for (const x of a) { o.push(x); g && g(a, x) } return o.join('|') }
+         [f([1, 2, 3]), f([1, , 3]), f([1, 2, 3], (a, x) => x < 3 && a.push(x + 9)), f([1, 2, 3], a => { a.length = 1 }), f([1, 2, 3, 4], (a, x) => { if (x == 1) a.shift() })].join()",
+        "1|2|3,1||3,1|2|3|10|11,1,1|3|4",
+    );
+    check("Array.prototype[1] = 'p'; function f(a) { var o = []; for (const x of a) o.push(x); const [, b] = a; return o + ':' + b } f([1, , 3])", "1,p,3:p");
+    check("function f(a) { for (const x of a) { if (x == 2) return 'r' + x } } function g(a) { l: for (const y of a) { for (const x of a) { if (x == 2) continue l; if (y == 3) break l } } return y0 = a.length } var y0; [f([1, 2]), g([1, 2, 3])].join()", "r2,3");
+    // An array's own iterator, a subclass, changed prototypes, before and
+    // during the iteration.
+    check("function f(a) { var o = []; for (const x of a) o.push(x); const [p, q] = a; return o + ':' + p + q } var a = [1, 2]; a[Symbol.iterator] = function* () { yield 7; yield 8 }; class B extends Array { *[Symbol.iterator]() { yield 5; yield 6 } } [f(a), f(new B(3)), f([3, 4])].join(';')", "7,8:78;5,6:56;3,4:34");
+    check(
+        "var log = [], AI = Object.getPrototypeOf([][Symbol.iterator]()), next = AI.next;
+         function f(a, h) { for (const x of a) { log.push(x); if (h) h() } } function d(a) { const [x] = a; log.push('d' + x) }
+         f([1, 2], () => { AI.next = function () { log.push('n'); return next.call(this) } });
+         f([3]); d([4, 5]); AI.next = next; f([6]);
+         AI.return = function () { log.push('ret' + (Object.prototype.toString.call(this)) + next.call(this).value); return {} };
+         d([7, 8]); (function (a) { for (const x of a) { log.push(x); break } })([9, 10]); (function (a) { try { for (const x of a) throw 'T' } catch (e) { log.push(e) } })([11, 12]); d([13]); const [z] = [];
+         delete AI.return; d([14, 15]);
+         var v = Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator] = function* () { yield 'g' }; f([1]); d([2]); Array.prototype[Symbol.iterator] = v; d([16]);
+         log.join()",
+        "1,2,n,3,n,n,d4,6,ret[object Array Iterator]8,d7,9,ret[object Array Iterator]10,ret[object Array Iterator]12,T,ret[object Array Iterator]undefined,d13,d14,g,dg,d16",
+    );
+    // A `next` that is a number is no index.
+    check("var o = { [Symbol.iterator]() { return { next: 0, return() { throw 'no' } } } }, a = []; a.next = 1; function f(x) { try { for (const y of x) return 'in'; return 'end' } catch (e) { return e.name } } function g(x) { try { const [y] = x; return 'got' } catch (e) { return e.name } } [f(o), g(o), f({ [Symbol.iterator]: () => a }), g({ [Symbol.iterator]: () => a })].join()", "TypeError,TypeError,TypeError,TypeError");
+    // Suspended in the middle.
+    check("function* f(a) { for (const x of a) { const [p, q] = [yield x, yield x * 2]; yield p + q } } var it = f([1, 2]), o = [], r = it.next(); while (!r.done) { o.push(r.value); r = it.next(o.length) } o.join()", "1,2,3,2,4,9");
+}
+
+#[test]
 fn generators_and_async_functions_run_in_native_code() {
     check("function* g(n) { for (let i = 0; i < n; i++) { const r = yield i * 2; if (r) i += r } return 'end' } function f() { var s = '', it = g(9), x = it.next(); while (!x.done) { s += x.value + ','; x = it.next(x.value == 4 ? 3 : 0) } return s + x.value } f()", "0,2,4,12,14,16,end");
     check("function* a() { try { yield 1; yield 2 } finally { yield 'f' } } function f() { var it = a(); return [it.next().value, it.return(5).value, JSON.stringify(it.next())].join() } f()", "1,f,{\"value\":5,\"done\":true}");

@@ -4633,6 +4633,39 @@ impl Realm {
                     push!(it);
                     push!(next);
                 }
+                Op::GetIteratorReg => {
+                    let v = pop!();
+                    if self.iterates_by_index(&v) {
+                        push!(v);
+                        push!(Value::Number(0.0));
+                    } else {
+                        let (it, next) = self.get_iterator(v)?;
+                        push!(it);
+                        // (A number stands for an index here; as a method,
+                        // it fails the first step like any other value that
+                        // cannot be called.)
+                        push!(match next.as_number() {
+                            Some(n) => Value::str(&number_to_string(n)),
+                            None => next,
+                        });
+                    }
+                }
+                Op::IteratorNextReg(ri, rn) => {
+                    let (it, next) = (sl!(ri).clone(), sl!(rn).clone());
+                    match self.step_reg(&it, &next)? {
+                        Some((v, moved)) => {
+                            if let Some(n) = moved {
+                                sl!(rn) = n;
+                            }
+                            push!(v);
+                            push!(Value::Bool(false));
+                        }
+                        None => {
+                            push!(Value::Undefined);
+                            push!(Value::Bool(true));
+                        }
+                    }
+                }
                 Op::GetAsyncIterator => {
                     let v = pop!();
                     let (it, next) = self.get_async_iterator(v)?;
@@ -4703,8 +4736,13 @@ impl Realm {
                         push!(Value::Undefined);
                     } else {
                         let it = sl!(ri).clone();
-                        match self.iterator_step(&it, &next) {
-                            Ok(Some(v)) => push!(v),
+                        match self.step_reg(&it, &next) {
+                            Ok(Some((v, moved))) => {
+                                if let Some(n) = moved {
+                                    sl!(rn) = n;
+                                }
+                                push!(v)
+                            }
                             Ok(None) => {
                                 sl!(rn) = Value::Empty;
                                 push!(Value::Undefined);
@@ -4722,7 +4760,7 @@ impl Realm {
                     if !next.is_empty() {
                         let it = sl!(ri).clone();
                         // Rooted while the iterator runs (it may collect).
-                        let r = self.collect_iterator(&it, &next);
+                        let r = self.collect_reg(&it, &next);
                         sl!(rn) = Value::Empty;
                         items = r?;
                     }
@@ -4731,16 +4769,16 @@ impl Realm {
                 }
                 Op::IteratorCloseIfNotDoneReg(ri, rn) => {
                     if !sl!(rn).is_empty() {
-                        sl!(rn) = Value::Empty;
+                        let next = std::mem::replace(&mut sl!(rn), Value::Empty);
                         let it = sl!(ri).clone();
-                        self.iterator_close(&it)?;
+                        self.close_reg(&it, &next)?;
                     }
                 }
                 Op::IteratorCloseOnThrow(ri, rn) => {
                     if !sl!(rn).is_empty() && !self.terminating {
-                        sl!(rn) = Value::Empty;
+                        let next = std::mem::replace(&mut sl!(rn), Value::Empty);
                         let it = sl!(ri).clone();
-                        let _ = self.iterator_close(&it);
+                        let _ = self.close_reg(&it, &next);
                     }
                 }
                 Op::IteratorCloseIfNotDone => {
@@ -4751,15 +4789,15 @@ impl Realm {
                     }
                 }
                 Op::IteratorClose => {
-                    let _next = pop!();
+                    let next = pop!();
                     let it = pop!();
-                    self.iterator_close(&it)?;
+                    self.close_reg(&it, &next)?;
                 }
                 Op::IteratorCloseQuiet => {
-                    let _next = pop!();
+                    let next = pop!();
                     let it = pop!();
                     if !self.terminating {
-                        let _ = self.iterator_close(&it);
+                        let _ = self.close_reg(&it, &next);
                     }
                 }
                 Op::ForInStart => {

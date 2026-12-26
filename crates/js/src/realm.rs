@@ -419,6 +419,8 @@ pub struct Realm {
     /// Prototype epoch at which `Array.prototype` and `Object.prototype`
     /// were last seen without indexed properties (0: not known).
     pub(crate) array_protos_index_free: u32,
+    /// How arrays iterate (see `Realm::array_iteration`).
+    pub(crate) array_iteration: crate::interop::ArrayIteration,
     pub(crate) closure_shapes: Option<crate::vm::ClosureShapes>,
     /// `new.target` for the innermost native constructor call.
     pub new_target_stack: Vec<Value>,
@@ -923,6 +925,7 @@ impl Realm {
             gc_block: 0,
             native_roots: Vec::new(),
             array_protos_index_free: 0,
+            array_iteration: Default::default(),
             closure_shapes: None,
             new_target_stack: Vec::new(),
             gc_threshold: 200_000,

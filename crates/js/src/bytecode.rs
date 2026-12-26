@@ -262,6 +262,14 @@ pub enum Op {
     // --- iteration
     /// iterable -> iterator nextMethod
     GetIterator,
+    /// iterable -> iterator nextMethod, for a loop or pattern that keeps
+    /// both in registers used by nothing but the instructions below: an
+    /// array whose iteration nobody can observe stays itself, with the next
+    /// index (a number) for the method
+    GetIteratorReg,
+    /// (iter, next registers) -> value done(bool): one step of what
+    /// `GetIteratorReg` gave
+    IteratorNextReg(u16, u16),
     /// iterable -> asyncIterator nextMethod
     GetAsyncIterator,
     /// iterator next -> iterator next result_object
@@ -1043,7 +1051,8 @@ impl Op {
             This | ThisChecked | NewTarget | Arguments | ArgsLength | Callee | ImportMeta => (0, 1),
             ArgsGet | DynamicImport(_) => (1, 1),
             DynamicImportWith(_) => (2, 1),
-            GetIterator | GetAsyncIterator => (1, 2),
+            GetIterator | GetIteratorReg | GetAsyncIterator => (1, 2),
+            IteratorNextReg(..) => (0, 2),
             IteratorNextResult => (2, 1),
             IteratorNext => (2, 2),
             IteratorClose | IteratorCloseIfNotDone | IteratorCloseQuiet => (2, 0),
