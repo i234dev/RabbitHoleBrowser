@@ -1777,6 +1777,14 @@ impl Proc {
             // The decoder has a new picture: the video pump copies it into
             // shared memory for the browser to composite.
             FromContent::VideoReady => ctx.video.nudge(),
+            FromContent::RasterReleased => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let mut tiles = lock(&ctx.tiles);
+                    tiles.retire();
+                    free_tile_grants(&out, &mut tiles, tab, epoch);
+                }
+            }
             other => out.send(&ToBrowser::FromTab { tab, epoch, msg: other }),
         })
     }
@@ -1885,19 +1893,30 @@ fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame,
         super::codec::encode_tiles(&tiles.tree, &prepared.wire, w);
     });
     if len > super::transport::MAX_PAYLOAD - 64 {
-        lock(&ctx.tiles).rollback(prepared);
+        let mut tiles = lock(&ctx.tiles);
+        tiles.rollback(prepared);
+        free_tile_grants(out, &mut tiles, tab, epoch);
         return false;
     }
     let written = prepared.wire.iter().filter(|t| matches!(t.data, super::codec::WireTileData::Slot { .. })).count() * crate::gui::content::tiles::TILE_BYTES;
     let payload = w.buf;
-    if out.0.send(Outbound::Control(payload)).is_ok() {
-        lock(&ctx.tiles).commit(prepared);
+    let sent = out.0.send(Outbound::Control(payload)).is_ok();
+    let mut sender = lock(&ctx.tiles);
+    if sent { sender.commit(prepared) } else { sender.rollback(prepared) }
+    free_tile_grants(out, &mut sender, tab, epoch);
+    if sent {
         // The copy into the slots is the frame's only copy.
         crate::gui::scrollstats::add(crate::gui::scrollstats::C::CopyBytes, written as u64);
-        true
-    } else {
-        lock(&ctx.tiles).rollback(prepared);
-        false
+    }
+    sent
+}
+
+/// Give back the tile buffers of a hidden tab, once no frame is on its way
+/// into them (the browser reads the frames sent before first).
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+fn free_tile_grants(out: &Out, tiles: &mut super::tile_pool::TileSender, tab: u64, epoch: u64) {
+    for buffer in tiles.take_retired() {
+        out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: super::protocol::BUFFER_TILES, stream: 0, buffer });
     }
 }
 

@@ -148,6 +148,10 @@ pub struct Tab {
     /// `frame` has only the picture of the visible part, kept while the app
     /// is out of view and shown until the page has painted again.
     pub kept: bool,
+    /// That picture, packed: the tab is behind another (`resting`).
+    pub(super) packed: Option<super::resting::Packed>,
+    /// When a tab out of view is packed.
+    pub(super) rest_at: Option<std::time::Instant>,
     /// `frame` is of a document that has gone: the one in its place has not
     /// painted yet. Such a picture is never kept.
     pub outlived: bool,
@@ -277,6 +281,8 @@ impl Tab {
             last_used: next_use_stamp(),
             frame: None,
             kept: false,
+            packed: None,
+            rest_at: None,
             outlived: false,
             stale: false,
             tile_store: Default::default(),
@@ -405,6 +411,7 @@ impl Tab {
 
     /// The kept picture is of another page, or of another size.
     pub(crate) fn drop_kept(&mut self) {
+        self.packed = None;
         if std::mem::take(&mut self.kept) {
             if let Some(f) = &mut self.frame { f.canvas = Arc::new(super::content::Pixels::none()); }
         }
@@ -413,7 +420,7 @@ impl Tab {
     /// Show nothing until the page paints: no pixels, layers or color of the
     /// last frame are left.
     pub(crate) fn drop_picture(&mut self) {
-        (self.frame, self.leaving, self.kept) = (None, None, false);
+        (self.frame, self.leaving, self.kept, self.packed) = (None, None, false, None);
     }
 
     /// The tab goes out of view, or is back in it: from here on its picture

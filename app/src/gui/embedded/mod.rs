@@ -1043,7 +1043,7 @@ impl Tree {
                 if active && !self.nodes[pos].spec.clip.is_empty() { app.request_redraw(); }
                 return;
             }
-            FromContent::VideoReady => {}
+            FromContent::VideoReady | FromContent::RasterReleased => {}
             FromContent::State(state) => {
                 doc.state = state;
                 self.sync_fullscreen(app, idx, pos);

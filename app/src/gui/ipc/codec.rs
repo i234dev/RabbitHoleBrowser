@@ -70,7 +70,7 @@ fn known(table: &'static [&'static str], s: &str) -> &'static str {
 pub fn crosses_process(msg: &FromContent) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     if matches!(msg, FromContent::Arrived(_)) { return false; }
-    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. } | FromContent::Hanging | FromContent::PopupBlocked(_))
+    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. } | FromContent::Hanging | FromContent::RasterReleased | FromContent::PopupBlocked(_))
 }
 
 /// Enum with explicit tags: the encoder match is exhaustive.
@@ -1872,6 +1872,7 @@ impl Encode for FromContent {
             FromContent::Navigate { request, push_history } => { w.tag(13); request.encode(w); push_history.encode(w); }
             FromContent::ContextHandoff { .. } => unreachable!("browser-only context handoff"),
             FromContent::Hanging => unreachable!("the browser says this itself"),
+            FromContent::RasterReleased => unreachable!("the renderer's own transport hears this"),
             FromContent::PopupBlocked(_) => unreachable!("browser-only notice"),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::Arrived(_) => unreachable!("browser-only answer"),
@@ -2084,7 +2085,7 @@ mod tests {
             F::PressRejected => 37, F::TouchAck { .. } => 38,
             F::LayerProps { .. } => 39,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::Arrived(_) => unreachable!("not a protocol variant"),
-            F::ContextHandoff { .. } | F::Hanging | F::PopupBlocked(_) => unreachable!("not a protocol variant"),
+            F::ContextHandoff { .. } | F::Hanging | F::RasterReleased | F::PopupBlocked(_) => unreachable!("not a protocol variant"),
         }
     }
     const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 43 } else { 41 };

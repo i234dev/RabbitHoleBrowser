@@ -41,6 +41,7 @@ pub mod pages;
 pub mod reader_page;
 pub mod pdf;
 mod render;
+mod resting;
 mod site_navigation;
 pub mod smooth;
 pub mod memlog;
@@ -1291,11 +1292,13 @@ impl App {
                 old.send(ToContent::SetActive(false));
                 old.last_used = tab::next_use_stamp();
                 old.turn_away();
+                self.rest_tab(self.active);
             }
             self.scroll_anim = None;
             self.tabs[idx].turn_away();
         }
         self.active = idx;
+        self.tabs[idx].unpack_picture();
         self.tabs[idx].last_used = tab::next_use_stamp();
         if let Some(notice) = &mut self.tabs[idx].popup_notice { notice.seen(); }
         crash::event(format_args!("tab switch {idx}"));
@@ -1321,7 +1324,7 @@ impl App {
         let frames: usize = self.tabs.iter().filter_map(|t| t.frame.as_ref()).map(|f| f.pixel_bytes() + f.layers.iter().map(|l| l.approx_bytes()).sum::<usize>()).sum();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let frames: usize = frames + self.tabs.iter().map(|t| t.embeds.bytes()).sum::<usize>();
-        (self.canvas.data.capacity() * 4, frames)
+        (self.canvas.data.capacity() * 4, frames + self.packed_bytes())
     }
 
     /// One `rh-mem` line per tab plus the process (diagnostics).
@@ -1347,9 +1350,15 @@ impl App {
     /// without the margins around it. The page paints anew when the app
     /// comes back, but its thread may be busy until then.
     fn keep_front_picture(&mut self) {
-        let (area, scale) = (self.chrome().page_area(), self.page_scale());
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        let Some(frame) = tab.frame.as_ref().filter(|_| !tab.kept && !tab.outlived && !self.options.private) else { return };
+        if !self.options.private { self.keep_picture_of(self.active); }
+    }
+
+    /// The same of any tab.
+    fn keep_picture_of(&mut self, idx: usize) {
+        let (area, ui_scale) = (self.chrome().page_area(), self.ui_scale());
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        let scale = ui_scale * tab.zoom;
+        let Some(frame) = tab.frame.as_ref().filter(|_| !tab.kept && !tab.outlived) else { return };
         let (w, h) = (area.w as u32, area.h as u32);
         if frame.canvas_size().0 == 0 || w == 0 || h == 0 || (frame.scale - scale).abs() >= 1e-3 { return; }
         let mut canvas = Canvas::new(w, h);
@@ -1370,6 +1379,7 @@ impl App {
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             tab.turn_away();
             tab.kept &= keep_front && i == self.active;
+            (tab.packed, tab.rest_at) = (None, None);
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             tab.embeds.drop_rasters();
             if let Some(f) = &mut tab.frame {
@@ -2931,6 +2941,7 @@ impl App {
             FromContent::Hanging => {
                 if active { self.request_redraw(); }
             }
+            FromContent::RasterReleased => {}
             FromContent::VideoReady => {
                 if active {
                     rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsVideo, 1);
@@ -2993,8 +3004,9 @@ impl App {
                 }
                 self.tabs[idx].frame = Some(frame);
                 self.tabs[idx].leaving = None;
-                (self.tabs[idx].kept, self.tabs[idx].outlived) = (false, false);
+                (self.tabs[idx].kept, self.tabs[idx].outlived, self.tabs[idx].packed) = (false, false, None);
                 self.tabs[idx].stale = self.in_background || !active;
+                if !active { self.rest_tab(idx); }
                 // Painted before the page heard that the app is hidden: only
                 // what is kept of a picture stays in memory.
                 if self.in_background { self.drop_ui_buffers(true); }
@@ -4312,7 +4324,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.expire_popup_notice(Instant::now());
         // (Not in the background, where nothing is painted.)
         let notice = self.popup_redraw.filter(|_| self.suspended_at.is_none() && !self.hidden);
-        let wakeup = self.next_wakeup().into_iter().chain(notice).min();
+        let resting = self.pack_resting_tabs();
+        let wakeup = self.next_wakeup().into_iter().chain(notice).chain(resting).min();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).chain(self.expire_leaving()).min();
         let wakeup = self.arm_wakeup(wakeup);

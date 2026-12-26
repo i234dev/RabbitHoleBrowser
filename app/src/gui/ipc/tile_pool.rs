@@ -120,9 +120,27 @@ pub(super) struct TileSender {
     grants: Vec<Grant>,
     /// Tiles the last tile frame listed, with their generations.
     sent: HashMap<TileKey, u64>,
+    /// Frames prepared and neither sent nor dropped yet: they name slots.
+    open: usize,
+    /// The grants go back when no frame is open.
+    retiring: bool,
 }
 
 impl TileSender {
+    /// The tab is hidden: it needs no slots until it paints again.
+    pub fn retire(&mut self) {
+        self.retiring = true;
+    }
+
+    /// The buffers to give back now. The browser forgets the tiles with the
+    /// last of them, so the next frame sends every tile.
+    pub fn take_retired(&mut self) -> Vec<u32> {
+        if !self.retiring || self.open > 0 { return Vec::new(); }
+        self.retiring = false;
+        self.sent.clear();
+        self.grants.drain(..).map(|g| g.id).collect()
+    }
+
     pub fn add_grant(&mut self, id: u32, buf: SharedBuffer) {
         let n = buf.len() / TILE_BYTES;
         self.grants.push(Grant { id, buf, busy: vec![false; n] });
@@ -163,6 +181,7 @@ impl TileSender {
         if want > self.free_slots() {
             return Err(if self.grants.len() < max_grants() && want <= SLOTS_PER_GRANT * max_grants() { Need::Grant } else { Need::Full });
         }
+        self.open += 1;
         let mut p = Prepared { wire: Vec::with_capacity(frame.updates.len()), reserved: Vec::new(), next: HashMap::with_capacity(frame.updates.len()) };
         for u in &frame.updates {
             p.next.insert(u.key, u.gen);
@@ -196,6 +215,7 @@ impl TileSender {
             return Err(Need::Full);
         }
         let id = if want > 0 { Some(credit(GRANT_BYTES).ok_or(Need::Full)?) } else { None };
+        self.open += 1;
         let mut p = ChunkedPrepared { prepared: Prepared { wire: Vec::with_capacity(frame.updates.len()), reserved: Vec::new(), next: HashMap::with_capacity(frame.updates.len()) }, pixels: Vec::with_capacity(want), credit: id };
         for u in &frame.updates {
             p.prepared.next.insert(u.key, u.gen);
@@ -228,11 +248,13 @@ impl TileSender {
 
     /// The frame was queued: the browser will hold these.
     pub fn commit(&mut self, p: Prepared) {
+        self.open = self.open.saturating_sub(1);
         self.sent = p.next;
     }
 
     /// The frame was not sent: its slots are free again.
     pub fn rollback(&mut self, p: Prepared) {
+        self.open = self.open.saturating_sub(1);
         for (b, s) in p.reserved {
             self.release(b, &[s]);
         }
@@ -430,6 +452,12 @@ impl TileMirror {
     /// The renderer gave a grant back. Views on it stay valid (they hold the mapping).
     pub fn remove_grant(&mut self, id: u32) {
         self.grants.retain(|g| g.id != id);
+        if self.grants.is_empty() {
+            // The renderer sends every tile again (`TileSender::take_retired`).
+            self.tiles = HashMap::new();
+            self.starved = HashMap::new();
+            if let Mode::Copy(mem) = &mut self.mode { mem.spare = Default::default(); }
+        }
     }
 
     /// Take a tile frame: the frame's tiles with `Unchanged` resolved, and
@@ -608,6 +636,41 @@ mod tests {
         let l = log.clone();
         let release: Release = Arc::new(move |b, s| l.lock().unwrap().extend(s.iter().map(|s| (b, *s))));
         (s, m, log, release)
+    }
+
+    /// (The browser copies the tiles out, as on Android.)
+    #[test]
+    fn a_hidden_tab_gives_its_buffers_back_and_sends_everything_again() {
+        let (r, b) = grant(9, 8);
+        let mem = TileMem::new(Arc::default(), 64 * TILE_BYTES);
+        let (mut s, mut m) = (TileSender::default(), TileMirror::copying(mem.clone()));
+        s.add_grant(9, r);
+        m.add_grant(9, b);
+        let release: Release = Arc::new(|_, _| {});
+        let t = tree(512, 256);
+        let f = frame(&t, &[(0, 0, 1, Some(0xaa)), (1, 0, 2, Some(0xbb))]);
+        let p = s.prepare(&f).unwrap();
+        // Hidden while a frame is on its way: its buffer stays until it was sent.
+        s.retire();
+        assert!(s.take_retired().is_empty());
+        let (shown, _) = m.apply(t.clone(), &p.wire, &release).unwrap();
+        s.commit(p);
+        assert_eq!(s.take_retired(), [9]);
+        assert_eq!((s.grants(), s.take_retired()), (0, vec![]), "once");
+        assert_eq!(mem.held(), 2 * TILE_BYTES);
+        m.remove_grant(9);
+        assert_eq!(mem.held(), 2 * TILE_BYTES, "the frame on show keeps its tiles");
+        drop(shown);
+        assert_eq!(mem.held(), 0, "nothing else holds them");
+        // Shown again: a new buffer, and every tile although none changed.
+        assert_eq!(s.prepare(&f).err(), Some(Need::Grant));
+        let (r, b) = grant(10, 8);
+        s.add_grant(10, r);
+        m.add_grant(10, b);
+        let p = s.prepare(&f).unwrap();
+        assert!(p.wire.iter().all(|w| matches!(w.data, WireTileData::Slot { buffer: 10, .. })));
+        let (again, resync) = m.apply(t, &p.wire, &release).unwrap();
+        assert!(!resync && again.updates.len() == 2);
     }
 
     // (Views on the mapping: Linux shows slots directly.)

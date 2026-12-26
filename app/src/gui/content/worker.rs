@@ -1714,6 +1714,7 @@ impl Worker {
                         all.retain(|e| e.0 != self.tab_id);
                         all.push((self.tab_id, held, self.tiles.bytes(), self.layer_tiles.pixel_bytes()));
                     }
+                    self.send(FromContent::RasterReleased);
                     // The freed pages go back to the OS a moment from now, off this thread.
                     crate::gui::memlog::purge_later();
                 }
