@@ -98,8 +98,20 @@ fn mem_realm_a_native_function_and_its_name_are_one_string() {
 fn mem_realm_functions_share_the_names_they_repeat() {
     let mut r = Realm::new();
     let before = r.heap_census().dup_strings;
-    r.eval("var memRealmFns = [function () { var memRealmLocal = 1; return memRealmLocal; }, function () { var memRealmLocal = 2; return memRealmLocal; }]; memRealmFns[0](); memRealmFns[1]();", "t").expect("eval");
+    r.eval_builtin("var memRealmFns = [function () { var memRealmLocal = 1; return memRealmLocal; }, function () { var memRealmLocal = 2; return memRealmLocal; }]; memRealmFns[0](); memRealmFns[1]();", "rabbithole:t.js").expect("eval");
     assert!(r.heap_census().dup_strings <= before);
+}
+
+/// The interner never lets go: what pages call their variables stays out of it.
+#[test]
+fn the_names_in_a_page_script_are_not_kept_for_ever() {
+    let mut r = Realm::new();
+    let names = |n: usize| (0..200).map(|i| format!("(function pageFn{n}x{i}() {{ var pageLocal{n}x{i} = 1; let pageSlot{n}x{i} = 2; return () => pageSlot{n}x{i} + pageLocal{n}x{i}; }})();")).collect::<String>();
+    r.eval(&names(0), "https://example.test/a.js").expect("eval");
+    let before = crate::value::intern_table_stats().0;
+    r.eval(&names(1), "https://example.test/b.js").expect("eval");
+    let grown = crate::value::intern_table_stats().0 - before;
+    assert!(grown < 250, "{grown} more names kept");
 }
 
 #[test]
