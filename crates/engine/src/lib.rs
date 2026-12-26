@@ -5006,8 +5006,8 @@ fn stylesheet_signature(doc: &Document) -> u64 {
 }
 
 /// The id `:target` matches for a URL with this fragment.
-pub(crate) fn target_id(fragment: Option<&str>) -> Option<String> {
-    fragment.filter(|f| !f.is_empty()).map(rabbithole_net::percent_decode)
+pub(crate) fn target_id(fragment: Option<&str>) -> Option<std::sync::Arc<str>> {
+    fragment.filter(|f| !f.is_empty()).map(|f| rabbithole_net::percent_decode(f).into())
 }
 
 fn sheet_has_dynamic_rules(sheet: &Stylesheet) -> bool {

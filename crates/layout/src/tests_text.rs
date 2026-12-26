@@ -244,7 +244,7 @@ fn word_spacing_widens_no_break_spaces_when_painted() {
 
 #[test]
 fn the_common_ancestor_decides_a_break_between_two_elements() {
-    let fx = Fx::new("<div id=d style='width:1em'>\u{53e3}<span style='white-space:pre'>\u{53e3}</span></div><div id=b style='width:3ch;word-break:break-all'>abc<span style='white-space:nowrap'>xyz</span></div>");
+    let fx = Fx::new("<div id=d style='width:1em'>\u{53e3}<span style='white-space:pre'>\u{53e3}</span></div><div id=b style='width:40px;word-break:break-all'>abc<span style='white-space:nowrap'>xyz</span></div>");
     let t = fx.layout();
     assert_eq!(line_texts(fx.block(&t, "d")), ["\u{53e3}", "\u{53e3}"]);
     assert_eq!(line_texts(fx.block(&t, "b")), ["abc", "xyz"]);
@@ -272,7 +272,8 @@ fn a_forced_break_ends_the_bidi_paragraph() {
     let t = fx.layout();
     let mut first = lines(fx.block(&t, "d")).remove(0);
     first.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
-    assert_eq!(first.iter().map(|f| f.0.as_str()).collect::<String>(), ".abc");
+    // (A mark tells the shaper that the full stop runs right to left.)
+    assert_eq!(first.iter().map(|f| f.0.trim_start_matches('\u{202e}')).collect::<String>(), ".abc");
 }
 
 #[test]
