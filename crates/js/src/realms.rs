@@ -260,6 +260,10 @@ impl Realm {
         if r == 0 && self.realms.is_empty() {
             return;
         }
+        if r == 0 {
+            // A function of that realm, which would keep it.
+            self.await_native = None;
+        }
         let r = r as usize;
         if self.weak_realms.len() <= r {
             self.weak_realms.resize_with(r + 1, || None);
@@ -396,6 +400,22 @@ mod tests {
         assert!(realm.realm_collected(frame), "the frame's module records keep its realm alive");
         // The records are released with the realm: they hold no code.
         assert!(!realm.modules.holds_anything());
+    }
+
+    #[test]
+    fn a_finished_await_does_not_keep_the_first_realm() {
+        let mut realm = Realm::new();
+        realm.eval("(async () => { await null; await null })(); var p = Promise.withResolvers(); (async () => { await p.promise; await null })();", "a.js").unwrap();
+        realm.run_jobs();
+        let frame = realm.create_realm();
+        realm.set_realm_weak(0, Vec::new());
+        // One that ends while the realm is weak already.
+        realm.eval("p.resolve()", "a.js").unwrap();
+        realm.run_jobs();
+        realm.switch_realm(frame);
+        realm.gc();
+        realm.gc();
+        assert!(realm.realm_collected(0), "the function of a finished await keeps its realm");
     }
 
     #[test]

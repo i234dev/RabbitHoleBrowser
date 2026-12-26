@@ -1574,6 +1574,8 @@ impl Realm {
             let slot = frame.base as usize + frame.extra.as_ref().map_or(0, |e| e.resume_slot as usize);
             self.vstack[slot] = Value::Undefined;
         }
+        // (A resumption that failed before running left its own.)
+        self.resume_mode = 0;
         // `yield*` dispatches every resumption itself.
         let mut throw_in = mode == ResumeMode::Throw;
         if state == GeneratorState::SuspendedYield && matches!(frame.code().ops.get(frame.pc), Some(Op::ResumeMode)) {

@@ -208,6 +208,13 @@ pub fn promise_resolve(realm: &mut Realm, v: Value) -> JsResult<ObjectId> {
     realm.native_roots.extend([Value::Object(p), v.clone()]);
     resolve_promise(realm, p, v);
     realm.native_roots.truncate(mark);
+    if realm.terminating {
+        // The script is being stopped inside a `then` getter, whose error
+        // went to the promise: stop the caller at its next tick as well (as
+        // `Realm::call_native` does for natives).
+        realm.tick = 1;
+        realm.entry_ticks = 1;
+    }
     Ok(p)
 }
 
@@ -316,8 +323,10 @@ impl Realm {
             self.native_roots.push(Value::Object(nf));
             let r = self.call(Value::Object(nf), Value::Undefined, &[argument]);
             self.native_roots.truncate(mark);
-            // (Only of the first realm, which lives as long as the others.)
-            if async_fn && self.current_realm == 0 && self.await_native.is_none() {
+            // (Only of the first realm, the usual one, and not once it is
+            // weak: this is a root.)
+            let weak = self.weak_realms.first().is_some_and(Option::is_some);
+            if async_fn && self.current_realm == 0 && !weak && self.await_native.is_none() {
                 if let ObjectKind::Native(n) = &mut self.obj_mut(nf).kind {
                     if n.realm == 0 {
                         n.captures[0] = Value::Undefined;
