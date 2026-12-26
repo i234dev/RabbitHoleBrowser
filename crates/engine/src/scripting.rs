@@ -937,7 +937,9 @@ impl EngineEnv<'_> {
     /// out when it is in them.
     fn layout_for_geometry(&mut self, node: NodeId) {
         self.ensure_layout();
-        if self.page.client_rect_of(node).is_none() {
+        // (There is a client rectangle exactly when there is one in the
+        // document; this one is kept, and does not walk the ancestors.)
+        if self.page.layout_rect_of(node).is_none() {
             self.engine.lay_out_skipped(self.page, node);
             self.engine.lay_out_hidden(self.page, node);
         }
