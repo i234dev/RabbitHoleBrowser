@@ -209,6 +209,14 @@ fn text_beside_a_float_is_balanced() {
 }
 
 #[test]
+fn text_box_trim_reaches_the_first_line_past_the_start_of_a_split_inline() {
+    let fx = Fx::new("<div id=d style='font:20px/40px monospace;text-box-trim:trim-both;text-box-edge:text'><span><div>A</div></span></div><div id=c style='font:20px/40px monospace'>A</div>");
+    let t = fx.layout();
+    let (d, plain) = (fx.block(&t, "d").rect.h, fx.block(&t, "c").rect.h);
+    assert!(d < plain - 10.0, "{d} {plain}");
+}
+
+#[test]
 fn letter_spacing_is_not_applied_at_the_line_end() {
     let fx = Fx::new("<div id=d style='letter-spacing:10px;width:300px;text-align:right'>ab</div>");
     let t = fx.layout();
