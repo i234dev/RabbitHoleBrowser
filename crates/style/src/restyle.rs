@@ -2914,17 +2914,24 @@ impl StyleEngine {
     }
 
     pub fn style_chain_from(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>) -> Option<Rc<ComputedStyle>> {
-        self.style_chain_with_vars(doc, opts, target, tree).map(|(style, _)| style)
+        self.style_chain_with_vars(doc, opts, target, tree, &mut ChainStyles::default()).map(|(style, _)| style)
+    }
+
+    /// [`StyleEngine::style_chain_from`] of an element the tree holds no
+    /// style for. `kept` holds what was computed on the way to others of its
+    /// subtree; the caller drops it when styles are flushed again.
+    pub fn unrendered_style(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, target: NodeId, kept: &mut ChainStyles) -> Option<Rc<ComputedStyle>> {
+        self.style_chain_with_vars(doc, opts, target, Some(tree), kept).map(|(style, _)| style)
     }
 
     /// The computed value of custom property `name` of `target`, an element
     /// the tree holds no style for (inside a `display: none` subtree).
     pub fn unrendered_custom_property(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, target: NodeId, name: &str) -> Option<Option<Vec<rabbithole_css::Token>>> {
-        let (_, vars) = self.style_chain_with_vars(doc, opts, target, Some(tree))?;
+        let (_, vars) = self.style_chain_with_vars(doc, opts, target, Some(tree), &mut ChainStyles::default())?;
         Some(crate::cascade::resolve_custom_property(name, &vars))
     }
 
-    fn style_chain_with_vars(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>) -> Option<(Rc<ComputedStyle>, Rc<Vars>)> {
+    fn style_chain_with_vars(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>, kept: &mut ChainStyles) -> Option<(Rc<ComputedStyle>, Rc<Vars>)> {
         let html = doc.html_element().or_else(|| doc.svg_root())?;
         let mut chain = Vec::new();
         let mut cur = Some(target);
@@ -2973,17 +2980,40 @@ impl StyleEngine {
             style_source: so_far.as_ref().map(|s| s as &dyn rabbithole_css::container::StyleSource),
         };
         for &node in &chain {
-            let out = compute_element(doc, node, &parent, &vars, root_fs, &cx, &mut decls, None, &mut candidates, &mut matched, None);
+            // (An element is kept with all the ones above it.)
+            let (style, its_vars) = match kept.styles.get(&node) {
+                Some((style, vars)) => (style.clone(), vars.clone()),
+                None => {
+                    let out = compute_element(doc, node, &parent, &vars, root_fs, &cx, &mut decls, None, &mut candidates, &mut matched, None);
+                    kept.computed += 1;
+                    kept.styles.insert(node, (out.style.clone(), out.vars.clone()));
+                    (out.style, out.vars)
+                }
+            };
             if node == html {
-                root_fs = out.style.unzoomed_font_size();
+                root_fs = style.unzoomed_font_size();
             }
-            let style = out.style;
-            vars = out.vars;
+            vars = its_vars;
             overlay.borrow_mut().insert(node, (style.clone(), vars.clone(), hidden));
             hidden |= style.display.is_none();
             parent = style;
         }
         Some((parent, vars))
+    }
+}
+
+/// Styles of elements that are not rendered, computed along their ancestor
+/// chains (see [`StyleEngine::unrendered_style`]).
+#[derive(Default)]
+pub struct ChainStyles {
+    styles: HashMap<NodeId, (Rc<ComputedStyle>, Rc<Vars>)>,
+    /// Elements computed so far.
+    pub computed: usize,
+}
+
+impl ChainStyles {
+    pub fn clear(&mut self) {
+        self.styles.clear();
     }
 }
 
