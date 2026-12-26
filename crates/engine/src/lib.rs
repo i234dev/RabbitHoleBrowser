@@ -573,6 +573,9 @@ pub struct ScriptSource {
     /// An external script's `integrity` attribute, as the element had it
     /// when the script was planned.
     pub integrity: Option<String>,
+    /// The document's policy was asked about it (it is, once, before it runs
+    /// or its imports are requested).
+    pub prepared: bool,
 }
 
 /// The base URL of the scripts after the elements seen so far. A script starts
@@ -619,6 +622,7 @@ pub(crate) fn plan_script(doc: &Document, n: NodeId, fallback_base: &Url, base: 
         fetched: false,
         failed: false,
         integrity: None,
+        prepared: false,
     };
     match rabbithole_script::script_reference(el).map(str::trim).filter(|s| !s.is_empty()) {
         Some(src) => {
@@ -640,7 +644,7 @@ impl ScriptSource {
     pub(crate) fn preload(node: NodeId, cors: Option<bool>) -> ScriptSource {
         ScriptSource {
             node, url: None, source: String::new(), is_module: false, script_encoding: None, defer: false, is_async: false, render_blocking: false,
-            cors, opaque: false, fetched: false, failed: false, integrity: None,
+            cors, opaque: false, fetched: false, failed: false, integrity: None, prepared: false,
         }
     }
 

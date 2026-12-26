@@ -1199,7 +1199,8 @@ impl Worker {
     fn sleep_time(&self) -> Option<Duration> {
         let wait = self.next_wakeup();
         let rest = if self.network.arrivals() != self.network_seen { NETWORK_BATCH } else { NETWORK_REST };
-        if wait.is_some_and(|d| d <= rest) {
+        // (A script of the load that waits for its modules goes on at once.)
+        if wait.is_some_and(|d| d <= rest) && !self.page.as_ref().is_some_and(Page::waits_for_script) {
             return wait;
         }
         // From here on a result sends a message. One that came before it is

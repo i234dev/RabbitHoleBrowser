@@ -30,6 +30,7 @@ impl NodeRef {
 #[derive(Default)]
 pub struct NetworkLooks {
     pub scripts: rabbithole_net::wake::Look,
+    pub modules: rabbithole_net::wake::Look,
     pub fetches: rabbithole_net::wake::Look,
     pub reads: rabbithole_net::wake::Look,
     pub sockets: rabbithole_net::wake::Look,

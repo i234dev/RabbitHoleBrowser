@@ -83,7 +83,7 @@ mod tests_callback_gc;
 
 pub use heap::{NativeFn, ObjectKind, Property, ALL, CONFIGURABLE, ENUMERABLE, HIDDEN, WRITABLE};
 pub use interop::JsResult;
-pub use modules::{ImportMetaHook, ModuleId, ModuleLoader, ModuleStatus};
+pub use modules::{ImportMetaHook, ImportWaiter, ModuleId, ModuleLoader, ModuleStatus};
 pub use parser::{parse_program, ParseError};
 pub use realm::{exclude_from_watchdog, obey_stop_soon, request_post_native, set_helped_clock, set_waited_clock, trim_thread_caches, Realm, Root, StopSignal};
 pub use value::{JsStr, ObjectId, PropertyKey, SymbolId, Value, V};
