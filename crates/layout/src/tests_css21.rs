@@ -1307,3 +1307,15 @@ fn automatic_calc_sizes_stretch_like_automatic_sizes() {
         assert!(close(r.x, want[0]) && close(r.y, want[1]) && close(r.w, want[2]) && close(r.h, want[3]), ".{outer} {style}: {r:?}, not {want:?}");
     }
 }
+
+/// A heading with tight tracking fits the box that its own width gives.
+#[test]
+fn negative_letter_spacing_does_not_cut_a_text_that_fits() {
+    let css = "span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; letter-spacing: -.8px; font-size: 32px }
+        section { display: flex; width: 320px } p { display: inline-block; margin: 0; letter-spacing: -.8px }";
+    let fx = Fx::new("<!DOCTYPE html><section><span id=s>react</span><b>x</b></section><p id=p>react react</p>", &format!("{RESET} {css}"));
+    let t = fx.layout();
+    let dump = t.dump();
+    assert!(dump.contains("react") && !dump.contains('\u{2026}'), "{dump}");
+    assert!(fx.rect(&t, "p").h < 30.0, "one line: {dump}");
+}
