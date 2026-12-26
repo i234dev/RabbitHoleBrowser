@@ -45,6 +45,27 @@ fn settle(engine: &Engine, page: &mut Page) -> String {
     eval(engine, page, "log.join()")
 }
 
+/// The engine's: a scroll by steps ends when the scroller was still this long.
+const QUIET: Duration = Duration::from_millis(100);
+
+/// A glide here takes 120 ms or more: a page ticked more often than this shows a step of it.
+const HALF_GLIDE: Duration = Duration::from_millis(60);
+
+/// `settle` for a scroll begun after `since`, and the longest the page then
+/// went without a tick until the end.
+fn settle_timed(engine: &Engine, page: &mut Page, since: Instant) -> (String, Duration) {
+    let (mut last, mut gap) = (since, Duration::ZERO);
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end && eval(engine, page, "String(log.some(l => l.endsWith('scrollend')))") != "true" {
+        engine.tick(page);
+        engine.update_rendering(page);
+        std::thread::sleep(Duration::from_millis(5));
+        gap = gap.max(last.elapsed());
+        last = Instant::now();
+    }
+    (settle(engine, page), gap)
+}
+
 const PLAIN: &str = "<div id=port style='width:200px;height:200px;overflow:auto'><div style='height:2000px'></div></div><div style='height:3000px'></div>";
 
 const SLIDES: &str = r#"<div id=port style="width:300px;height:100px;overflow:auto;display:flex;scroll-snap-type:x mandatory">
@@ -53,11 +74,20 @@ const SLIDES: &str = r#"<div id=port style="width:300px;height:100px;overflow:au
 
 #[test]
 fn several_steps_end_in_one_scrollend() {
-    let (e, mut page) = load(PLAIN);
-    for _ in 0..4 {
-        assert!(e.scroll_at(&mut page, 20., 20., 0., 25.));
-        e.tick(&mut page);
-    }
+    // (A machine that stalls between a step and its tick ends the scroll there: once more.)
+    let (e, mut page) = (0..5)
+        .find_map(|_| {
+            let (e, mut page) = load(PLAIN);
+            let mut stalled = false;
+            for _ in 0..4 {
+                let step = Instant::now();
+                assert!(e.scroll_at(&mut page, 20., 20., 0., 25.));
+                e.tick(&mut page);
+                stalled |= step.elapsed() >= QUIET;
+            }
+            (!stalled).then_some((e, page))
+        })
+        .expect("a run of steps without a stall");
     assert_eq!(eval(&e, &mut page, "log.join()"), "");
     assert_eq!(settle(&e, &mut page), "port:scrollend");
     assert_eq!(eval(&e, &mut page, "port.scrollTop"), "100");
@@ -87,13 +117,22 @@ fn nothing_settles_while_the_finger_is_down() {
 
 #[test]
 fn a_short_scroll_goes_back_and_does_not_jump_on_the_way() {
-    let (e, mut page) = load(SLIDES);
-    eval(&e, &mut page, "window.seen = []; port.addEventListener('scroll', () => seen.push(port.scrollLeft)); 0");
-    assert!(e.scroll_at(&mut page, 20., 20., 100., 0.));
-    assert_eq!(settle(&e, &mut page), "port:scrollend");
-    assert_eq!(eval(&e, &mut page, "port.scrollLeft"), "0");
-    // It glides: some step lies between where the user left it and the end.
-    assert_eq!(eval(&e, &mut page, "String(seen.some(x => x > 0 && x < 100))"), "true");
+    // (A machine that stalls for the whole glide shows no step: once more.)
+    for _ in 0..5 {
+        let (e, mut page) = load(SLIDES);
+        eval(&e, &mut page, "window.seen = []; port.addEventListener('scroll', () => seen.push(port.scrollLeft)); 0");
+        let since = Instant::now();
+        assert!(e.scroll_at(&mut page, 20., 20., 100., 0.));
+        let (log, gap) = settle_timed(&e, &mut page, since);
+        assert_eq!(log, "port:scrollend");
+        assert_eq!(eval(&e, &mut page, "port.scrollLeft"), "0");
+        // It glides: some step lies between where the user left it and the end.
+        if eval(&e, &mut page, "String(seen.some(x => x > 0 && x < 100))") == "true" {
+            return;
+        }
+        assert!(gap >= HALF_GLIDE, "no step between the ends: {}", eval(&e, &mut page, "seen.join()"));
+    }
+    panic!("the machine stalled in every run");
 }
 
 #[test]
@@ -115,11 +154,19 @@ fn a_script_scroll_replaces_the_users() {
 
 #[test]
 fn a_smooth_script_scroll_glides_to_its_snap_position() {
-    let (e, mut page) = load(SLIDES);
-    eval(&e, &mut page, "window.seen = []; port.addEventListener('scroll', () => seen.push(port.scrollLeft)); port.scrollTo({ left: 280, behavior: 'smooth' }); 0");
-    settle(&e, &mut page);
-    assert_eq!(eval(&e, &mut page, "port.scrollLeft"), "300");
-    assert_eq!(eval(&e, &mut page, "String(seen.some(x => x > 0 && x < 300))"), "true", "{}", eval(&e, &mut page, "seen.join()"));
+    // (A machine that stalls for the whole glide shows no step: once more.)
+    for _ in 0..5 {
+        let (e, mut page) = load(SLIDES);
+        let since = Instant::now();
+        eval(&e, &mut page, "window.seen = []; port.addEventListener('scroll', () => seen.push(port.scrollLeft)); port.scrollTo({ left: 280, behavior: 'smooth' }); 0");
+        let (_, gap) = settle_timed(&e, &mut page, since);
+        assert_eq!(eval(&e, &mut page, "port.scrollLeft"), "300");
+        if eval(&e, &mut page, "String(seen.some(x => x > 0 && x < 300))") == "true" {
+            return;
+        }
+        assert!(gap >= HALF_GLIDE, "no step between the ends: {}", eval(&e, &mut page, "seen.join()"));
+    }
+    panic!("the machine stalled in every run");
 }
 
 #[test]

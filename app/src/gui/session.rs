@@ -959,6 +959,15 @@ mod process_tests {
 
         /// The same paths on two sites, `127.0.0.1` and `localhost`.
         fn serve() -> (u16, Seen) {
+            let (port, seen, _) = serve_holding();
+            (port, seen)
+        }
+
+        /// `serve`, where each answer of `/held` waits until the test sends
+        /// for it (or has dropped the sender).
+        fn serve_holding() -> (u16, Seen, std::sync::mpsc::Sender<()>) {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Arc::new(Mutex::new(held));
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let seen = Seen::default();
@@ -966,7 +975,7 @@ mod process_tests {
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { continue };
-                    let log = log.clone();
+                    let (log, held) = (log.clone(), held.clone());
                     std::thread::spawn(move || {
                         let mut head = Vec::new();
                         let mut byte = [0u8; 1];
@@ -1003,6 +1012,10 @@ mod process_tests {
                                 std::thread::sleep(Duration::from_millis(if path == "/slow" { 1500 } else { 4000 }));
                                 ("200 OK", String::new(), page("slow"))
                             }
+                            "/held" => {
+                                let _ = held.lock().unwrap().recv();
+                                ("200 OK", String::new(), page("held"))
+                            }
                             // Its forms may go to its own site only.
                             "/form" => ("200 OK", "Content-Security-Policy: form-action 'self'\r\n".into(), page("form") + "<iframe name=inner></iframe><form method=post><input name=q value=1></form><script>window.refused = []; document.addEventListener('securitypolicyviolation', e => refused.push(e.effectiveDirective + ' ' + e.blockedURI)); function go(action, target) { const f = document.forms[0]; f.action = action; f.target = target || ''; f.submit(); }</script>"),
                             "/to-here" => ("307 Temporary Redirect", "Location: /end\r\n".into(), String::new()),
@@ -1013,7 +1026,7 @@ mod process_tests {
                     });
                 }
             });
-            (port, seen)
+            (port, seen, release)
         }
 
         fn count(seen: &Seen, what: &str) -> usize {
@@ -1286,18 +1299,22 @@ mod process_tests {
         #[test]
         fn going_back_to_another_site_and_stopping_keeps_the_place_in_the_list() {
             let _host = TestHost::new(ProcessModel::Site, 12);
-            let (port, seen) = serve();
+            let (port, seen, release) = serve_holding();
             let mut s = Session::new(None, false).unwrap();
-            assert_eq!(s.run_script(&format!("open http://localhost:{port}/slow\nwait-load 20\nopen http://127.0.0.1:{port}/start\nwait-load 20\neval window.mark = 7")), 0);
+            // (The first visit is answered at once; the way back waits.)
+            release.send(()).unwrap();
+            assert_eq!(s.run_script(&format!("open http://localhost:{port}/held\nwait-load 20\nopen http://127.0.0.1:{port}/start\nwait-load 20\neval window.mark = 7")), 0);
             assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tab().unwrap().frame.is_some()));
             let active = s.app.active;
             s.app.go_history_tab(active, -1);
-            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/slow") == 2), "{:?} {:?} {:?}", seen.lock().unwrap(), s.app.status, s.app.tab().unwrap().history);
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 2), "{:?} {:?} {:?}", seen.lock().unwrap(), s.app.status, s.app.tab().unwrap().history);
             // The page adds an entry of its own meanwhile.
             s.command("eval history.pushState(1, '', '/start?2')").unwrap();
             s.pump(Duration::from_millis(500));
             assert!(s.app.tab().unwrap().is_loading() && s.app.tab().unwrap().index == 1);
             s.app.stop_loading();
+            // The late answer is nobody's.
+            release.send(()).unwrap();
             let tab = s.app.tab().unwrap();
             assert_eq!((tab.index, tab.history.len()), (3, 4), "{:?}", tab.history);
             assert_eq!(s.run_script("expect-eval window.mark 7\nback\nwait 1\nexpect-eval window.mark 7\nexpect-url /start"), 0);

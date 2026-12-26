@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 const PNG: &[u8] = include_bytes!("fixtures/images/red_20x10.png");
 
+/// The engine's: a tick this long makes `load` wait for the next one.
+const LOAD_TURN: Duration = Duration::from_millis(50);
+
 /// Serves `html` at `/` and, once told so, a picture anywhere else.
 fn serve(html: String) -> (String, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -48,8 +51,8 @@ fn eval(engine: &Engine, page: &mut Page, js: &str) -> String {
 
 /// Loads a page whose only picture, inserted by a script, is still missing, runs `prepare` in it,
 /// lets the picture come and ticks until `load`. Returns what the log held
-/// after each tick that changed it.
-fn turns(prepare: &str) -> Vec<String> {
+/// after each tick that changed it, and how long the longest tick took.
+fn turns(prepare: &str) -> (Vec<String>, Duration) {
     let (origin, open) = serve(
         "<!doctype html><body><script>const i = new Image(); i.id = 'i'; i.src = '/i.png'; document.body.append(i); window.log = []; onload = () => { log.push('load'); Promise.resolve().then(() => log.push('load job')); };
          i.onload = () => log.push('img'); i.onerror = () => log.push('no img');
@@ -66,10 +69,13 @@ fn turns(prepare: &str) -> Vec<String> {
     assert_eq!(seen[0], "", "the picture delays load");
     eval(&engine, &mut page, prepare);
     open.store(true, Ordering::SeqCst);
+    let mut longest = Duration::ZERO;
     let deadline = Instant::now() + Duration::from_secs(30);
     while !seen.last().unwrap().contains("load job") {
         assert!(Instant::now() < deadline, "no load event: {seen:?}");
+        let started = Instant::now();
         let _ = engine.tick(&mut page);
+        longest = longest.max(started.elapsed());
         let log = eval(&engine, &mut page, "log.join()");
         if &log != seen.last().unwrap() {
             let done = log.contains("load");
@@ -81,13 +87,13 @@ fn turns(prepare: &str) -> Vec<String> {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    seen
+    (seen, longest)
 }
 
 #[test]
 fn load_waits_for_the_next_tick_after_a_long_one() {
     // The picture's own handler is what makes the tick long.
-    let seen = turns("document.getElementById('i').addEventListener('load', () => { busy(80); log.push('long'); Promise.resolve().then(() => log.push('job')); setTimeout(() => log.push('timer'), 0); }); 0");
+    let (seen, _) = turns("document.getElementById('i').addEventListener('load', () => { busy(80); log.push('long'); Promise.resolve().then(() => log.push('job')); setTimeout(() => log.push('timer'), 0); }); 0");
     let at = seen.iter().position(|s| s.contains("long")).unwrap_or_else(|| panic!("{seen:?}"));
     assert!(seen[at].starts_with("img,long,job"), "microtasks belong to their task: {seen:?}");
     assert!(!seen[at].contains("load"), "a turn of its own: {seen:?}");
@@ -98,7 +104,17 @@ fn load_waits_for_the_next_tick_after_a_long_one() {
 
 #[test]
 fn load_comes_with_a_short_tick() {
-    let seen = turns("0");
-    assert_eq!(seen.last().unwrap(), "img,load,load job");
-    assert_eq!(seen.len(), 2, "no turn between the picture and load: {seen:?}");
+    // (A machine that stalls within a tick makes it a long one: once more.)
+    let mut last = (Vec::new(), Duration::ZERO);
+    for _ in 0..5 {
+        last = turns("0");
+        let (seen, tick) = &last;
+        assert_eq!(seen.last().unwrap(), "img,load,load job");
+        if seen.len() > 2 && *tick >= LOAD_TURN {
+            continue;
+        }
+        assert_eq!(seen.len(), 2, "no turn between the picture and load: {seen:?} the longest tick took {tick:?}");
+        return;
+    }
+    panic!("no short tick in five runs: {last:?}");
 }

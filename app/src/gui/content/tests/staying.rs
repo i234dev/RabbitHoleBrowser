@@ -9,12 +9,16 @@ const PAGE: &str = "<!doctype html><title>first</title><body><script>\
         addEventListener(name, function () { localStorage.log += name[0]; });\
     </script></body>";
 
-fn serve_answers() -> String {
+/// `/next` and `/late.js` are answered when the test says so.
+fn serve_answers() -> (String, std::sync::mpsc::Sender<()>) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(std::sync::Mutex::new(held));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
+            let held = held.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).unwrap_or(0);
@@ -24,11 +28,11 @@ fn serve_answers() -> String {
                     "/reset" => ("205 Reset Content", "", ""),
                     "/file" => ("200 OK", "Content-Disposition: attachment; filename=staying.bin\r\n", "bytes"),
                     "/next" => {
-                        std::thread::sleep(Duration::from_millis(700));
+                        let _ = held.lock().unwrap().recv();
                         ("200 OK", "", "<!doctype html><title>second</title>")
                     }
                     "/late.js" => {
-                        std::thread::sleep(Duration::from_millis(900));
+                        let _ = held.lock().unwrap().recv();
                         ("200 OK", "", "document.title = 'scripted';")
                     }
                     "/scripts" => ("200 OK", "", "<!doctype html><title>waiting</title><body><script src=/late.js></script>"),
@@ -38,7 +42,7 @@ fn serve_answers() -> String {
             });
         }
     });
-    format!("http://{addr}")
+    (format!("http://{addr}"), release)
 }
 
 fn go(h: &ContentHandle, address: &str) {
@@ -54,7 +58,7 @@ fn eval(h: &ContentHandle, rx: &Received, src: &str) -> String {
 
 #[test]
 fn only_a_new_document_makes_the_page_leave() {
-    let base = serve_answers();
+    let (base, release) = serve_answers();
     let (sink, rx) = sink();
     let h = spawn(1, &sink);
     go(&h, &format!("{base}/"));
@@ -73,6 +77,7 @@ fn only_a_new_document_makes_the_page_leave() {
     std::thread::sleep(Duration::from_millis(200));
     assert!(eval_number(&h, &rx, "beats") > before, "the page stopped");
     assert_eq!(eval(&h, &rx, "localStorage.log"), "bbbb");
+    release.send(()).unwrap();
     wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Committed { .. })).expect("the next page");
     assert_eq!(eval(&h, &rx, "localStorage.log"), "bbbbpu");
 }
@@ -81,13 +86,14 @@ fn only_a_new_document_makes_the_page_leave() {
 /// scripts does not cost it those.
 #[test]
 fn a_page_that_stays_finishes_its_load() {
-    let base = serve_answers();
+    let (base, release) = serve_answers();
     let (sink, rx) = sink();
     let h = spawn(1, &sink);
     go(&h, &format!("{base}/scripts"));
     wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Committed { .. })).expect("commit");
     go(&h, &format!("{base}/none"));
     wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::NoDocument)).expect("no document");
+    release.send(()).unwrap();
     let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Title(_))).expect("its script runs");
     assert!(matches!(m, FromContent::Title(ref t) if t == "scripted"), "{m:?}");
     wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Loading(None))).expect("loaded");
