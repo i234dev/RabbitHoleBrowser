@@ -2474,6 +2474,13 @@ impl Document {
 
     /// The slot a slottable is assigned to (its parent must be a shadow
     /// host whose shadow tree has a matching slot).
+    /// Is the flat-tree parent `slot` of `id` a slot of a closed shadow
+    /// tree (`assignedSlot` does not tell of it)?
+    pub fn in_closed_slot(&self, id: NodeId, slot: NodeId) -> bool {
+        self.nodes[id].parent != Some(slot)
+            && self.containing_shadow_root(slot).is_some_and(|root| self.containing_shadow_root(id) != Some(root) && !self.shadow_info.get(&root).is_some_and(|i| i.open))
+    }
+
     pub fn assigned_slot(&self, id: NodeId) -> Option<NodeId> {
         let parent = self.nodes[id].parent?;
         let root = self.shadow_root(parent)?;

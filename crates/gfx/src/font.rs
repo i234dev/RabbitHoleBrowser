@@ -291,6 +291,33 @@ pub struct ShapedRun {
 }
 
 impl ShapedRun {
+    /// Where the last of the glyphs [`ShapedRun::position`] gives, without
+    /// letter spacing, ends: the same sums, in the same order.
+    pub(crate) fn width(&self, size: f32) -> f32 {
+        let mut x = 0.0f32;
+        for seg in &self.segs {
+            match seg {
+                RunSeg::Special { tab, .. } => x += tab.map_or(0.0, |(space, upem)| (size / upem) * space * 4.0),
+                RunSeg::Units { run, .. } => {
+                    let scale = size / run.upem.max(1.0);
+                    for g in &run.glyphs {
+                        x += g.x_advance as f32 * scale;
+                    }
+                }
+                RunSeg::Plain { upem, glyphs, .. } => {
+                    let scale = size / upem;
+                    for g in glyphs {
+                        if let Some(k) = g.kern {
+                            x += k * scale;
+                        }
+                        x += scale * g.adv;
+                    }
+                }
+            }
+        }
+        x
+    }
+
     /// The glyphs at `size` with `letter_spacing` after each glyph. The
     /// float operations are those `shape` always did.
     pub fn position(&self, size: f32, letter_spacing: f32) -> Vec<ShapedGlyph> {
@@ -1033,14 +1060,15 @@ impl FontContext {
         out
     }
 
-    /// The printable ASCII characters face `idx` renders itself.
+    /// The printable ASCII characters (space included) face `idx` renders
+    /// itself.
     fn ascii_cover(&self, idx: usize) -> u128 {
         if let Some(&c) = self.shaping.ascii_cover.borrow().get(&idx) {
             return c;
         }
         let face = self.face(idx);
         let mut cover = 0u128;
-        for b in 0x21u8..0x7F {
+        for b in 0x20u8..0x7F {
             if self.covers(idx, b as u32) && face.metrics.lookup_glyph_index(b as char) != 0 {
                 cover |= 1u128 << b;
             }
@@ -1051,10 +1079,8 @@ impl FontContext {
 
     /// Width of `text` at `size`, including kerning and fallback.
     pub fn measure(&self, font: FontId, size: f32, text: &str) -> f32 {
-        self.shape(font, size, text, 0.0)
-            .last()
-            .map(|g| g.x + g.advance)
-            .unwrap_or(0.0)
+        let (forced, skip) = bidi_override_prefix(text);
+        self.shape_run(font, &text[skip..], crate::ShapeFeatures::default(), forced).width(size)
     }
 
     /// Does the `unicode-range` of face `idx` include `ch`?
@@ -1275,6 +1301,16 @@ impl FontContext {
     pub(crate) fn shape_run(&self, font: FontId, text: &str, features: crate::ShapeFeatures, forced: Option<bool>) -> ShapedRun {
         let primary = self.resolve_index(font.0);
         let primary_face = self.face(primary);
+        // Plain text whose characters are all in the face itself (nearly
+        // every word) is one run of it: no look at each character.
+        if forced.is_none() && !text.is_empty() {
+            let cover = self.ascii_cover(primary);
+            if text.bytes().all(|b| b < 0x7F && cover & (1u128 << b) != 0) && self.wants_shaping(primary) {
+                if let Some(run) = self.shape_units(primary, text, features, None) {
+                    return ShapedRun { segs: vec![RunSeg::Units { face: primary, start: 0, run }] };
+                }
+            }
+        }
         let mut out: Vec<RunSeg> = Vec::new();
         const SPECIAL: usize = usize::MAX;
         let mut segs: Vec<(usize, usize, usize, bool)> = Vec::new(); // (start, end, face, rtl)

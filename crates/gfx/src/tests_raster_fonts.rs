@@ -137,3 +137,22 @@ fn glyphs_align_when_the_layer_starts_half_a_pixel_below_the_baseline() {
         assert!(full.data != render(48, 31.48, oblique).data);
     }
 }
+
+#[test]
+fn widths_and_plain_runs_are_those_of_the_shaped_glyphs() {
+    let fc = FontContext::new();
+    for f in [fc.select(Family::Sans, 400, false), fc.select(Family::Serif, 700, true), fc.select(Family::Mono, 400, false)] {
+        for t in TEXTS.iter().copied().chain(["plain words, To AV (x) ~", " ", "a\u{7f}b", "x\ny"]) {
+            for size in [11.0f32, 13.3, 16.0, 40.7] {
+                let end = fc.shape(f, size, t, 0.0).last().map_or(0.0, |g| g.x + g.advance);
+                assert_eq!(fc.measure(f, size, t).to_bits(), end.to_bits(), "{t:?} at {size}");
+            }
+            // (An explicit direction looks at every character.)
+            if t.bytes().all(|b| (0x20..0x7F).contains(&b)) && !t.is_empty() {
+                let plain: Vec<_> = fc.shape(f, 13.3, t, 0.0).iter().map(|g| (g.font, g.glyph, g.x.to_bits(), g.byte_index)).collect();
+                let slow: Vec<_> = fc.shape(f, 13.3, &format!("\u{202D}{t}"), 0.0).iter().map(|g| (g.font, g.glyph, g.x.to_bits(), g.byte_index - 3)).collect();
+                assert_eq!(plain, slow, "{t:?}");
+            }
+        }
+    }
+}

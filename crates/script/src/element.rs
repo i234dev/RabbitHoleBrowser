@@ -1716,26 +1716,44 @@ fn is_plain_inline_box(n: NodeRef) -> bool {
 
 fn e_client_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "clientWidth")?;
+    Ok(Value::Number(client_length(n, false)))
+}
+
+/// `clientWidth` / `clientHeight` (`vertical`).
+fn client_length(n: NodeRef, vertical: bool) -> f64 {
+    let pick = |(w, h): (f32, f32)| if vertical { h } else { w };
     if is_viewport_client(n) {
-        return Ok(Value::Number(with_env(|env| env.viewport().0).round() as f64));
+        return pick(with_env(|env| env.viewport())).round() as f64;
     }
-    let size = client_size(n).0;
+    let size = pick(client_size(n));
     if size == 0.0 || is_plain_inline_box(n) {
-        return Ok(Value::Number(0.0));
+        return 0.0;
     }
-    Ok(Value::Number(unzoomed_length(n, size)))
+    unzoomed_length(n, size)
+}
+
+/// The padding box in viewport coordinates, as observers.js works it out:
+/// the painted border box less the borders, scaled as it is. Main document.
+pub(crate) fn padding_box(n: NodeRef) -> [f64; 4] {
+    let r = with_env(|env| {
+        env.ensure_layout();
+        let (sx, sy) = env.scroll();
+        env.node_client_rect(n.node).map(|r| r.translate(-sx, -sy)).unwrap_or_default()
+    });
+    let (x, y, w, h) = (r.x as f64, r.y as f64, r.w as f64, r.h as f64);
+    let size = offset_size(n);
+    let (ow, oh) = (unzoomed_length(n, size.0), unzoomed_length(n, size.1));
+    let scale = |painted: f64, own: f64| if own > 0.0 && painted > 0.0 { painted / own } else { 1.0 };
+    let (sx, sy) = (scale(w, ow), scale(h, oh));
+    let (cl, ct) = (border_length(n, false), border_length(n, true));
+    let or = |v: f64, other: f64| if v != 0.0 { v } else { other };
+    let (cw, ch) = (or(client_length(n, false), ow - 2.0 * cl), or(client_length(n, true), oh - 2.0 * ct));
+    [x + cl * sx, y + ct * sy, x + (cl + cw) * sx, y + (ct + ch) * sy]
 }
 
 fn e_client_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "clientHeight")?;
-    if is_viewport_client(n) {
-        return Ok(Value::Number(with_env(|env| env.viewport().1).round() as f64));
-    }
-    let size = client_size(n).1;
-    if size == 0.0 || is_plain_inline_box(n) {
-        return Ok(Value::Number(0.0));
-    }
-    Ok(Value::Number(unzoomed_length(n, size)))
+    Ok(Value::Number(client_length(n, true)))
 }
 
 /// `__rhNative.layoutSize(el)`: the untransformed border-box size of the
@@ -1754,8 +1772,12 @@ pub(crate) fn layout_size_native(realm: &mut Realm, _this: Value, args: &[Value]
 /// boxes that generate none, inline boxes and the document's scrolling element).
 fn client_border(realm: &mut Realm, this: &Value, name: &str, top: bool) -> JsResult<Value> {
     let n = this_node(realm, this, name)?;
+    Ok(Value::Number(border_length(n, top)))
+}
+
+fn border_length(n: NodeRef, top: bool) -> f64 {
     if n.doc != 0 || is_document_scroller(n) {
-        return Ok(Value::Number(0.0));
+        return 0.0;
     }
     let width = with_env(|env| {
         env.computed_style(n.node)
@@ -1763,7 +1785,7 @@ fn client_border(realm: &mut Realm, this: &Value, name: &str, top: bool) -> JsRe
             .map(|s| if top { s.border_width.top } else { s.border_width.left })
             .unwrap_or(0.0)
     });
-    Ok(Value::Number(width.floor() as f64))
+    width.floor() as f64
 }
 
 fn e_client_top(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

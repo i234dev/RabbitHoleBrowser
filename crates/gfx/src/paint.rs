@@ -1,12 +1,13 @@
 //! Paint evaluation: solid colors and gradients sampled per pixel.
 
 use crate::canvas::{Color, ColorStop, Matrix, Paint, Point};
+use std::sync::Arc;
 
 const LUT_SIZE: usize = 1024;
 
 /// A gradient's color table over its offset domain.
 pub struct Lut {
-    colors: Vec<Color>,
+    colors: Arc<[Color]>,
     sparse: bool,
     lo: f64,
     /// 1 / (hi - lo); 0 for a degenerate domain.
@@ -18,9 +19,38 @@ impl Lut {
         let (lo, hi) = crate::canvas::gradient_domain(stops, repeat);
         let span = hi - lo;
         let inv_span = if span > 1e-9 && span.is_finite() { 1.0 / span } else { 0.0 };
-        let colors = build_lut_range(stops, lo, hi);
-        let sparse = !repeat && Self::few_shades(&colors);
+        let (colors, sparse) = Self::table(stops, lo, hi);
+        let sparse = !repeat && sparse;
         Lut { colors, sparse, lo: lo as f64, inv_span: inv_span as f64 }
+    }
+
+    /// The colors between `lo` and `hi`, and whether they are few. The same
+    /// gradient is filled again for every tile and every element that has it:
+    /// the last tables made by this thread are kept, by all they are made from.
+    fn table(stops: &[ColorStop], lo: f32, hi: f32) -> (Arc<[Color]>, bool) {
+        type Tables = std::collections::VecDeque<(Vec<u32>, Arc<[Color]>, bool)>;
+        rabbithole_tls::thread_local! {
+            static TABLES: std::cell::RefCell<Tables> = const { std::cell::RefCell::new(Tables::new()) };
+        }
+        const KEPT: usize = 16;
+        let mut key = Vec::with_capacity(2 + stops.len() * 2);
+        key.extend([lo.to_bits(), hi.to_bits()]);
+        for s in stops {
+            key.extend([s.offset.to_bits(), u32::from_be_bytes([s.color.r, s.color.g, s.color.b, s.color.a])]);
+        }
+        if let Some(found) = TABLES.with(|t| t.borrow().iter().find(|(k, ..)| *k == key).map(|(_, c, few)| (c.clone(), *few))) {
+            return found;
+        }
+        let colors: Arc<[Color]> = build_lut_range(stops, lo, hi).into();
+        let few = Self::few_shades(&colors);
+        TABLES.with(|t| {
+            let mut t = t.borrow_mut();
+            if t.len() == KEPT {
+                t.pop_front();
+            }
+            t.push_back((key, colors.clone(), few));
+        });
+        (colors, few)
     }
 
     /// Check the final 8-bit table, including rounding, sharp stops and
@@ -269,7 +299,8 @@ impl Shader {
             Self::Shifted(inner, sx, sy) => inner.composite_row(x + sx, y + sy, dst, coverage, clip),
             Self::Linear { coef, lut, repeat } => {
                 let v = coef.1 * py;
-                gradient(dst, coverage, clip, lut.sparse && !*repeat,
+                // (A vertical gradient has one color along a row.)
+                gradient(dst, coverage, clip, lut.sparse && !*repeat || coef.0 == 0.0,
                     |i| lut.lookup(coef.0 * (px + i as f64) + v + coef.2, *repeat), |_, _| true);
             }
             Self::Radial { inv, center, rx, ry, lut, repeat } if inv[1] == 0. => {

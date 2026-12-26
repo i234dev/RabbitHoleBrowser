@@ -191,10 +191,13 @@ impl Vector {
             return Some(img);
         }
         let img = Arc::new(self.renderer.render(w, h, scale)?);
-        if cache.len() >= 8 {
+        cache.push((key, img.clone()));
+        // An icon used at many sizes keeps all of them: small ones cost
+        // next to nothing, and eight are kept whatever they cost.
+        let bytes = |c: &[(VectorSize, Arc<Image>)]| c.iter().map(|(_, i)| i.width as usize * i.height as usize * 4).sum::<usize>();
+        while cache.len() > 64 || cache.len() > 8 && bytes(&cache) > 512 * 1024 {
             cache.remove(0);
         }
-        cache.push((key, img.clone()));
         Some(img)
     }
 }

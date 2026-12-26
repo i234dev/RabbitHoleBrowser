@@ -162,6 +162,9 @@ pub(crate) fn span_coverage(p: f32, a: f32, b: f32) -> f32 {
 pub(crate) struct ClipEntry {
     pub rect: Rect,
     pub mask: Option<Rc<Mask>>,
+    /// The clip has another shape than a rectangle, also when all its pixels
+    /// here are inside and it needs no mask.
+    pub shaped: bool,
 }
 
 /// An offscreen layer: the saved pixels of a region, restored and blended
@@ -304,6 +307,13 @@ impl Canvas {
         self.clips.last().and_then(|c| c.mask.clone())
     }
 
+    /// Is some clip shaped (see [`ClipEntry::shaped`])? What picks another
+    /// filter for a plain rectangle asks this, to pick the same one in every
+    /// tile of a shaped clip.
+    pub(crate) fn clip_is_shaped(&self) -> bool {
+        self.clips.last().is_some_and(|c| c.shaped)
+    }
+
     /// Push a clip rectangle (in current user space) intersected with the
     /// current clip. Under a rotating/skewing transform the rectangle
     /// becomes a path clip.
@@ -313,7 +323,8 @@ impl Canvas {
             let dr = if is_identity(&m) { rect } else { transform_rect_aligned(&m, rect) };
             let c = self.clip().intersect(&dr);
             let mask = self.current_mask();
-            self.clips.push(ClipEntry { rect: c, mask });
+            let shaped = self.clip_is_shaped();
+            self.clips.push(ClipEntry { rect: c, mask, shaped });
         } else {
             self.push_clip_path(&rect_path(rect), FillRule::NonZero);
         }
@@ -341,7 +352,7 @@ impl Canvas {
                 m
             }
         };
-        self.clips.push(ClipEntry { rect, mask: Some(Rc::new(combined)) });
+        self.clips.push(ClipEntry { rect, mask: Some(Rc::new(combined)), shaped: true });
     }
 
     /// Integer pixel bounds of the device-space `rect` intersected with the
@@ -448,10 +459,21 @@ impl Canvas {
 
     /// Composite a coverage mask with a shader, honoring clip and clip mask.
     pub(crate) fn fill_mask(&mut self, cov: &Mask, shader: &Shader) {
+        self.fill_coverage(cov, None, shader);
+    }
+
+    /// [`Canvas::fill_mask`]; with `rows`, the one row of `cov` is the
+    /// coverage of each of those rows.
+    pub(crate) fn fill_coverage(&mut self, cov: &Mask, rows: Option<(i32, i32)>, shader: &Shader) {
         if cov.is_empty() {
             return;
         }
-        let b = self.bounds(&cov.rect());
+        debug_assert!(rows.is_none() || cov.height == 1);
+        let area = match rows {
+            Some((y0, y1)) => Rect::new(cov.x0 as f32, y0 as f32, cov.width as f32, (y1 - y0) as f32),
+            None => cov.rect(),
+        };
+        let b = self.bounds(&area);
         if b.is_empty() {
             return;
         }
@@ -459,23 +481,40 @@ impl Canvas {
         let w = self.width as usize;
         let solid = shader.is_solid();
         let cw = cov.width as usize;
+        // The pixels covered whole of a row that repeats, found once.
+        let whole = if rows.is_some() && solid.is_some() && clipmask.is_none() {
+            let row = &cov.data[(b.x0 - cov.x0) as usize..(b.x1 - cov.x0) as usize];
+            let from = row.iter().position(|&c| c == 255).unwrap_or(row.len());
+            from..from + row[from..].iter().take_while(|&&c| c == 255).count()
+        } else {
+            0..0
+        };
         for y in b.y0..b.y1 {
             let row = y as usize * w;
-            let mrow = (y - cov.y0) as usize * cw;
+            let mrow = if rows.is_some() { 0 } else { (y - cov.y0) as usize * cw };
             let covrow = &cov.data[mrow + (b.x0 - cov.x0) as usize..mrow + (b.x1 - cov.x0) as usize];
             let dst = &mut self.data[row + b.x0 as usize..row + b.x1 as usize];
             match (solid, &clipmask) {
                 (Some(color), None) => {
                     let ca = color.a as u32;
                     let v = color.to_u32();
-                    for (d, &c) in dst.iter_mut().zip(covrow) {
-                        if c == 0 {
-                            continue;
+                    if ca == 255 {
+                        dst[whole.clone()].fill(v);
+                    } else {
+                        for d in &mut dst[whole.clone()] {
+                            *d = blend(*d, color, ca);
                         }
-                        if c == 255 && ca == 255 {
-                            *d = v;
-                        } else {
-                            *d = blend(*d, color, (c as u32 * ca + 127) / 255);
+                    }
+                    for part in [0..whole.start, whole.end..dst.len()] {
+                        for (d, &c) in dst[part.clone()].iter_mut().zip(&covrow[part]) {
+                            if c == 0 {
+                                continue;
+                            }
+                            if c == 255 && ca == 255 {
+                                *d = v;
+                            } else {
+                                *d = blend(*d, color, (c as u32 * ca + 127) / 255);
+                            }
                         }
                     }
                 }
@@ -776,16 +815,33 @@ pub(crate) fn sample_nearest(img: Samples<'_>, u: f32, v: f32) -> [f32; 4] {
 /// Bilinear sample at source coordinates (u, v) in pixel units (centre at .5
 /// already subtracted by the caller). Returns straight RGBA 0..255.
 pub(crate) fn sample_bilinear(img: Samples<'_>, u: f32, v: f32) -> [f32; 4] {
-    let maxx = (img.width - 1) as f32;
-    let maxy = (img.height - 1) as f32;
-    let u = u.clamp(0.0, maxx);
-    let v = v.clamp(0.0, maxy);
-    let x0 = u.floor() as u32;
-    let y0 = v.floor() as u32;
-    let x1 = (x0 + 1).min(img.width - 1);
-    let y1 = (y0 + 1).min(img.height - 1);
-    let fx = u - x0 as f32;
-    let fy = v - y0 as f32;
+    sample_taps(img, &LineTaps::new(u, img.width), &LineTaps::new(v, img.height))
+}
+
+/// The two columns (or rows) a bilinear sample reads, and how far it is
+/// between them.
+#[derive(Clone, Copy)]
+pub(crate) struct LineTaps {
+    first: u32,
+    second: u32,
+    f: f32,
+}
+
+impl LineTaps {
+    /// At coordinate `u` of an image `size` pixels long.
+    #[inline]
+    pub(crate) fn new(u: f32, size: u32) -> LineTaps {
+        let u = u.clamp(0.0, (size - 1) as f32);
+        let first = u.floor() as u32;
+        LineTaps { first, second: (first + 1).min(size - 1), f: u - first as f32 }
+    }
+}
+
+/// [`sample_bilinear`] with the column and the row worked out.
+#[inline]
+pub(crate) fn sample_taps(img: Samples<'_>, column: &LineTaps, row: &LineTaps) -> [f32; 4] {
+    let LineTaps { first: x0, second: x1, f: fx } = *column;
+    let LineTaps { first: y0, second: y1, f: fy } = *row;
     let px = img.pixels;
     let p = |x: u32, y: u32| {
         let i = ((y * img.width + x) * 4) as usize;

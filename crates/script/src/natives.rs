@@ -36,6 +36,7 @@ pub struct RenderState {
     /// Sorted targets and explicit roots, without retaining JS wrappers.
     /// None means the whole page can matter (visibility or foreign nodes).
     pub transform_targets: Option<Vec<rabbithole_dom::NodeId>>,
+    pub(crate) observed: crate::observed::Observed,
 }
 
 impl RenderState {
@@ -126,6 +127,10 @@ pub(crate) fn update_rendering(realm: &mut Realm, now: f64, frame: bool) -> bool
 fn verify_observers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| cfg!(debug_assertions) || std::env::var("RH_VERIFY_OBSERVERS").is_ok_and(|v| v == "1"))
+}
+
+fn o_verify(realm: &mut Realm, o: rabbithole_js::ObjectId) {
+    realm.define_property(o, "verifyObservers", Value::Bool(verify_observers()), rabbithole_js::ALL);
 }
 
 /// `missedObservation(kind, target)`: see [`verify_observers`].
@@ -1202,6 +1207,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
     realm.define_method(o, "layoutSize", 1, crate::element::layout_size_native);
     realm.define_method(o, "resizeBox", 2, crate::cssom::resize_box_native);
+    realm.define_method(o, "observedGeometry", 3, crate::observed::observed_geometry_native);
+    o_verify(realm, o);
     realm.define_method(o, "inSkippedContents", 1, crate::cssom::in_skipped_contents_native);
     realm.define_method(o, "frameVisibility", 0, frame_visibility);
     realm.define_method(o, "setFactory", 2, set_factory);

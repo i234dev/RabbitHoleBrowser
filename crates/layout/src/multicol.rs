@@ -2761,6 +2761,7 @@ impl Layouter<'_> {
         b.content_rect.w = w;
         let mut local = Bfc::new();
         let flow_cb = Cb { x: x0, width: w, height: cb.height };
+        self.saw_columns = true;
         let in_columns = std::mem::replace(&mut self.in_column_flow, true);
         let h = match b.formatting {
             Formatting::Inline => self.layout_inline(b, &flow_cb, &mut local),
