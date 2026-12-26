@@ -3449,9 +3449,12 @@ pub(crate) mod tests {
 
     /// The page threads of a renderer (their names are cut to 15 bytes).
     #[cfg(target_os = "linux")]
-    fn page_threads(pid: u32) -> usize {
+    fn page_threads(pid: u32) -> usize { threads_named(pid, "rabbithole-tab-") }
+
+    #[cfg(target_os = "linux")]
+    fn threads_named(pid: u32, start: &str) -> usize {
         std::fs::read_dir(format!("/proc/{pid}/task")).unwrap()
-            .filter(|t| std::fs::read_to_string(t.as_ref().unwrap().path().join("comm")).is_ok_and(|name| name.starts_with("rabbithole-tab-")))
+            .filter(|t| std::fs::read_to_string(t.as_ref().unwrap().path().join("comm")).is_ok_and(|name| name.starts_with(start)))
             .count()
     }
 
@@ -3461,11 +3464,12 @@ pub(crate) mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn the_endless_script_of_a_closed_tab_is_stopped_in_a_shared_process() {
-        // Draws large enough for the raster threads, which both tabs use.
-        let draws = |n: &str| format!("{{ const gl = document.createElement('canvas').getContext('webgl'); gl.canvas.width = gl.canvas.height = 512; gl.viewport(0, 0, 512, 512);
+        // Draws large enough for the raster threads, which both tabs use: its pixels and the length of the
+        // shader's code decide that, while the time of a draw goes with `turns`.
+        let draws = |n: &str, turns: u32| format!("{{ const gl = document.createElement('canvas').getContext('webgl'); gl.canvas.width = gl.canvas.height = 1024; gl.viewport(0, 0, 1024, 1024);
             const p = gl.createProgram();
             for (const [kind, source] of [[gl.VERTEX_SHADER, 'attribute vec2 a; varying vec2 v; void main() {{ v = a; gl_Position = vec4(a, 0.0, 1.0); }}'],
-                [gl.FRAGMENT_SHADER, 'precision mediump float; varying vec2 v; void main() {{ float x = v.y; for (int i = 0; i < 40; i++) x = sin(x * 3.0 + v.x); gl_FragColor = vec4(1.0, x * 0.001, 0.0, 1.0); }}']]) {{
+                [gl.FRAGMENT_SHADER, 'precision mediump float; varying vec2 v; void main() {{ float x = v.y; for (int i = 0; i < {turns}; i++) x = sin(x * 3.0 + v.x); gl_FragColor = vec4(1.0, x * 0.001, 0.0, 1.0); }}']]) {{
                 const s = gl.createShader(kind); gl.shaderSource(s, source); gl.compileShader(s); gl.attachShader(p, s); }}
             gl.linkProgram(p); gl.useProgram(p); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
             gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
@@ -3473,7 +3477,7 @@ pub(crate) mod tests {
             const px = new Uint8Array(4);
             for (let i = 0; i < {n}; i++) {{ gl.drawArrays(gl.TRIANGLES, 0, 3); gl.readPixels(9, 9, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); }}
             'red ' + px[0] }}");
-        let endless_draws = draws("Infinity");
+        let endless_draws = draws("Infinity", 10);
         for endless in ["for (;;) {}", "for (;;) { try { for (;;) {} } catch (e) {} }", "const f = () => Promise.resolve().then(f); f()", "for (;;) localStorage.setItem('k', String(Math.random()))", &endless_draws] {
             let t = TestHost::new(ProcessModel::Site, 12);
             let (h1, rx1) = t.spawn(1, 1, Some(A));
@@ -3508,8 +3512,10 @@ pub(crate) mod tests {
             assert!(eval(&h2, &rx2, "'left ' + localStorage.getItem('left')").contains("left yes"), "{endless}");
             // Nothing the tabs share is left locked or missing.
             assert!(eval(&h2, &rx2, "localStorage.setItem('k', 'mine'); 'k ' + localStorage.getItem('k')").contains("k mine"), "{endless}");
-            let drawn = eval(&h2, &rx2, &draws("3"));
+            // (A script of the console has ten seconds of processor time.)
+            let drawn = eval(&h2, &rx2, &draws("3", 2));
             assert!(drawn.contains("red 255"), "{endless}: {drawn}");
+            assert!(threads_named(pid, "webgl-raster") > 0, "{endless}: the draws used the raster threads");
             assert!(!gone(pid, 1), "the process survives");
         }
     }
