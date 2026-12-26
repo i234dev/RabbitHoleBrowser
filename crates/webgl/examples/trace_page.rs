@@ -5,7 +5,7 @@
 //! The page draws one recorded frame per animation frame and at the end sends
 //! `{frames, ms, interval}` to `result` (POST). `?stop=N` stops after frame N
 //! and sends that picture as a PNG data URL too; `?loop=N` repeats the frames
-//! from N on.
+//! from N on. `?check` asks for errors after every call and sends them too.
 //!
 //! A trace holds what a page drew with: keep what this writes private.
 use rabbithole_webgl::command::{Command, Reply};
