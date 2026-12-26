@@ -805,6 +805,8 @@ fn a_container_left_at_a_fraction_snaps_back_to_a_whole_pixel() {
             engine.tick(&mut page);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        // (On a busy machine the last tick can be older than the end.)
+        engine.tick(&mut page);
         let height = 201 + i;
         let at = eval(&engine, &mut page, &format!("document.getElementById('pad').style.height = '{height}px'; document.getElementById('p').scrollTop"));
         assert_eq!(at, (400 + height).to_string(), "{i}");
