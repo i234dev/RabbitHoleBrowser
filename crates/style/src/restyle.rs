@@ -2835,7 +2835,7 @@ impl StyleEngine {
                 if !all && (!old_hidden || flags & N_DESC != 0) {
                     // Descendants are not rendered (it just got hidden, or
                     // elements were inserted below a hidden one).
-                    let below: Vec<NodeId> = if doc.shadow_roots.is_empty() { doc.descendants(node).skip(1).collect() } else { doc.shadow_including_descendants(node).into_iter().skip(1).collect() };
+                    let below: Vec<NodeId> = if doc.shadow_roots.is_empty() { doc.descendants(node).skip(1).collect() } else { rendered_in(doc, node).into_iter().skip(1).collect() };
                     for d in below {
                         if d < tree.styles.len() && tree.styles[d].is_some() {
                             tree.styles[d] = None;
@@ -3034,10 +3034,33 @@ fn has_more_content_children(doc: &Document, p: NodeId, k: u32) -> bool {
     false
 }
 
-/// Drop the styles of `node` and everything below it, shadow trees
-/// included (it left the flat tree).
+/// `node` and everything rendered only if it is: its descendants, those in
+/// shadow trees, and what is assigned to the slots among them all, which is
+/// somewhere else in the document.
+fn rendered_in(doc: &Document, node: NodeId) -> Vec<NodeId> {
+    let mut out = doc.shadow_including_descendants(node);
+    if doc.shadow_roots.is_empty() {
+        return out;
+    }
+    let mut assigned: HashSet<NodeId> = HashSet::new();
+    let mut i = 0;
+    while i < out.len() {
+        if doc.is_element(out[i], "slot") {
+            for n in doc.assigned_nodes(out[i]) {
+                if assigned.insert(n) {
+                    out.extend(doc.shadow_including_descendants(n));
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Drop the styles of `node` and everything rendered in it (it left the flat
+/// tree).
 fn clear_styles(doc: &Document, tree: &mut StyledTree, node: NodeId) {
-    for d in doc.shadow_including_descendants(node) {
+    for d in rendered_in(doc, node) {
         if d < tree.styles.len() {
             tree.styles[d] = None;
             tree.before[d] = None;

@@ -379,11 +379,16 @@ fn random_child_changes_match_a_full_restyle_with_controls() {
     sequences_with(5000..5500, "<!doctype html>", false, true, form_sheet);
 }
 
-/// Found by longer runs: a child of a host whose slot went, and a legend's box
-/// kept from the last layout that was not the rendered legend any more.
+/// Found by a longer run: a slot hidden by a rule about its place.
 #[test]
-fn sequences_that_once_differed_from_a_full_restyle() {
+fn a_sequence_that_hides_a_slot_matches_a_full_restyle() {
     sequences(73814..73815, "<!doctype html>", true);
+}
+
+/// Found by a longer run: a legend's box kept from the last layout that was
+/// not the rendered legend any more.
+#[test]
+fn a_sequence_that_moves_a_legend_matches_a_full_restyle() {
     sequences_with(247371..247372, "<!doctype html>", false, true, form_sheet);
 }
 
@@ -482,6 +487,25 @@ fn a_node_moved_into_unused_fallback_content_loses_its_style() {
     assert!(page.styles.get(a).is_none());
     restyled(&engine, &mut page, "the slot is free", |page| page.doc.detach(used));
     assert!(page.styles.get(a).is_some());
+}
+
+/// What is assigned to a slot is hidden with it, or with what the slot is in,
+/// though it is a child of the host.
+#[test]
+fn what_is_in_a_hidden_slot_loses_its_style() {
+    for inner in ["<slot></slot>", "<div><slot></slot><u></u></div>"] {
+        let html = format!("<!doctype html><html><head></head><body><div id=host><template shadowrootmode=open><style>*:last-child {{ display: none }}</style>{inner}<i>2</i></template><span id=c><b id=b>1</b></span></div></body></html>");
+        let (engine, mut page) = load(&html);
+        let id = |page: &Page, id| page.doc.element_by_id(id).unwrap();
+        let (c, b) = (id(&page, "c"), id(&page, "b"));
+        let root = page.doc.shadow_root(id(&page, "host")).unwrap();
+        let i = page.doc.child_elements(root).last().unwrap();
+        assert!(page.styles.get(c).is_some() && page.styles.get(b).is_some(), "{inner}");
+        restyled(&engine, &mut page, "hidden", |page| page.doc.detach(i));
+        assert!(page.styles.get(c).is_none() && page.styles.get(b).is_none(), "{inner}: hidden");
+        restyled(&engine, &mut page, "shown again", |page| page.doc.append_child(root, i));
+        assert!(page.styles.get(c).is_some() && page.styles.get(b).is_some(), "{inner}: shown again");
+    }
 }
 
 /// A child of a host whose slot goes has left the flat tree: it keeps no style,
