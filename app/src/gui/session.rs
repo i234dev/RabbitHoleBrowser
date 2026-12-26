@@ -1230,7 +1230,7 @@ mod process_tests {
         #[test]
         fn frames_sent_as_the_app_is_hidden_do_not_outlive_their_page() {
             let _host = TestHost::new(ProcessModel::Site, 12);
-            let (port, seen) = serve();
+            let (port, seen, release) = serve_holding();
             let color = |s: &Session| s.app.tab().unwrap().frame.as_ref().map(|f| f.background);
             let mut s = begin(port);
             s.command("eval document.body.style.background = '#c00'; var n = document.body.appendChild(document.createElement('p')); setInterval(() => n.textContent = +n.textContent + 1, 5)").unwrap();
@@ -1238,12 +1238,13 @@ mod process_tests {
             for round in 0..6 {
                 assert!(s.pump_until(Duration::from_secs(20), |s| color(s) == red), "round {round}: {:?}", color(&s));
                 seen.lock().unwrap().clear();
-                s.command("eval location.href = '/slow'").unwrap();
-                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET 127.0.0.1/slow") == 1));
+                s.command("eval location.href = '/held'").unwrap();
+                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET 127.0.0.1/held") == 1));
                 s.app.tab().unwrap().send(ToContent::SetActive(false));
                 s.app.in_background = true;
                 s.app.release_for_background();
-                assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "slow"), "round {round}");
+                release.send(()).unwrap();
+                assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "held"), "round {round}");
                 s.pump(Duration::from_millis(100));
                 assert_eq!(color(&s), None, "round {round}: a picture under the next address");
                 s.app.in_background = false;
@@ -1361,21 +1362,25 @@ mod process_tests {
         #[test]
         fn the_page_on_show_cannot_hold_up_the_next_one() {
             let _host = TestHost::new(ProcessModel::Site, 12);
-            let (port, seen) = serve();
+            let (port, seen, release) = serve_holding();
             for fate in ["hangs", "dies"] {
                 let mut s = begin(port);
                 seen.lock().unwrap().clear();
-                s.app.navigate_tab(s.app.active, &format!("http://localhost:{port}/slow"), true);
-                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/slow") == 1));
+                s.app.navigate_tab(s.app.active, &format!("http://localhost:{port}/held"), true);
+                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 1));
                 if fate == "hangs" {
                     s.app.tab().unwrap().send(ToContent::Eval("for (;;) {}".into()));
+                    assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().content.as_ref().is_some_and(|c| c.busy_for().is_some_and(|d| d >= Duration::from_millis(300)))), "it does not hang");
                 } else {
+                    let before = s.stats.crashes;
                     s.app.tab().unwrap().send(ToContent::Crash);
+                    assert!(s.pump_until(Duration::from_secs(20), |s| s.stats.crashes > before), "it does not die");
                 }
-                assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "slow"), "{fate}: no next page");
+                release.send(()).unwrap();
+                assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "held"), "{fate}: no next page");
                 over(&mut s, fate);
-                assert_eq!(s.run_script("expect-eval window.mark 0\nexpect-url /slow"), 0, "{fate}");
-                assert_eq!(count(&seen, "GET localhost/slow"), 1, "{fate}: asked once");
+                assert_eq!(s.run_script("expect-eval window.mark 0\nexpect-url /held"), 0, "{fate}");
+                assert_eq!(count(&seen, "GET localhost/held"), 1, "{fate}: asked once");
                 s.finish();
             }
         }
