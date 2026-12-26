@@ -400,6 +400,9 @@ mod tests {
         assert_eq!(fake.started.load(Ordering::SeqCst), 2);
     }
 
+    // Not on macOS: a connection whose descriptor its sender closed before it
+    // was received never shows its end there. The process only runs on Android.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_renderer_gets_two_connections_and_all_get_eight() {
         let fake = Arc::new(Fake::default());
