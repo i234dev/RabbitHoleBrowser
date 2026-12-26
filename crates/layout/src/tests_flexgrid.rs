@@ -1786,3 +1786,24 @@ fn a_first_row_without_cells_gives_the_table_the_baseline_of_its_top() {
     let table = fx.by_id(&t, "t");
     assert_near!(table.first_baseline().expect("a table has a baseline") - table.rect.y, 10.0);
 }
+
+#[test]
+fn an_orthogonal_flex_item_is_as_wide_as_its_lines_at_the_stretched_height() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=a><span></span> <span></span></div><div id=b></div></div>",
+        "#c { display: flex; width: 200px; height: 30px; font-size: 0 } #a { writing-mode: vertical-lr } #b { width: 10px } span { display: inline-block; width: 25px; height: 25px }",
+    );
+    let c = fx.by_id(&t, "c");
+    assert_near!(c.children[0].rect.w, 50.0);
+    assert_near!(c.children[0].rect.h, 30.0);
+    assert_near!(c.children[1].rect.x, 50.0);
+}
+
+#[test]
+fn a_shrink_to_fit_row_counts_the_lines_of_its_orthogonal_items_at_its_height() {
+    let (fx, t) = boxes(
+        "<div id=c><div id=a><span></span> <span></span></div></div>",
+        "#c { display: inline-flex; height: 30px; font-size: 0 } #a { writing-mode: vertical-lr } span { display: inline-block; width: 25px; height: 25px }",
+    );
+    assert_near!(fx.by_id(&t, "c").rect.w, 50.0);
+}
