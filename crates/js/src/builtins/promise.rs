@@ -316,8 +316,10 @@ impl Realm {
             self.native_roots.push(Value::Object(nf));
             let r = self.call(Value::Object(nf), Value::Undefined, &[argument]);
             self.native_roots.truncate(mark);
-            // (Only of the first realm, which lives as long as the others.)
-            if async_fn && self.current_realm == 0 && self.await_native.is_none() {
+            // (Only of the first realm, the usual one, and not once it is
+            // weak: this is a root.)
+            let weak = self.weak_realms.first().is_some_and(Option::is_some);
+            if async_fn && self.current_realm == 0 && !weak && self.await_native.is_none() {
                 if let ObjectKind::Native(n) = &mut self.obj_mut(nf).kind {
                     if n.realm == 0 {
                         n.captures[0] = Value::Undefined;
