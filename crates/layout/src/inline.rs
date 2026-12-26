@@ -1154,7 +1154,7 @@ impl<'a> Layouter<'a> {
                         let wanted = if pretty { g == last && orphan && (2..=12).contains(&n) } else { (2..=6).contains(&n) };
                         // (Beside floats lines are shorter than the
                         // widest one: start from no reduction at all.)
-                        let widest = if floats_before.is_some() { cb.width } else { used.min(cb.width) };
+                        let widest = if bfc.is_empty() { used.min(cb.width) } else { cb.width };
                         (0.0, widest, n, wanted)
                     })
                     .collect();

@@ -502,3 +502,14 @@ fn text_box_trim_on_an_inline_box_moves_the_edges_of_its_box_not_the_line() {
     // Trimming the start only keeps the bottom of the box.
     assert!((c_box.y - b_box.y).abs() < 0.01 && c_box.h > b_box.h + 0.5, "{b_box:?} {c_box:?}");
 }
+
+#[test]
+fn text_balanced_beside_a_float_of_another_block_keeps_its_line_count() {
+    let lines = |wrap: &str| {
+        let fx = Fx::new(&format!("<div style='float:left;width:150px;height:200px'></div><div id=d style='width:300px;{wrap}'>aa bb cc dd ee ff gg hh ii jj kk ll</div>"));
+        let tree = fx.layout();
+        fx.block(&tree, "d").lines.len()
+    };
+    assert!(lines("") >= 2);
+    assert_eq!(lines("text-wrap:balance"), lines(""));
+}
