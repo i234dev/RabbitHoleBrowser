@@ -4688,7 +4688,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             if d.lines.overline {
                 let t = thick(fm.underline);
-                line(baseline - asc, t);
+                // A thicker overline grows upwards, away from the text.
+                let grown = if d.thickness.is_some() { (t - auto_t).max(0.0) } else { 0.0 };
+                line(baseline - asc - grown, t);
             }
         }
     }
