@@ -392,6 +392,14 @@ fn auto_hyphens(style: &ComputedStyle) -> bool {
         && style.word_break != WordBreak::AutoPhrase
 }
 
+/// `hyphenate-limit-chars` (CSS Text 4 §5.3.2): the shortest word to
+/// hyphenate and the fewest letters before and after a break.
+fn hyphen_limits(style: &ComputedStyle) -> (usize, usize, usize) {
+    let set = style.rare.as_ref().map_or([rabbithole_style::HYPHENATE_AUTO; 3], |r| r.hyphenate_limit_chars());
+    let get = |v: i32, auto: usize| if v == rabbithole_style::HYPHENATE_AUTO { auto } else { v.max(1) as usize };
+    (get(set[0], 5), get(set[1], 2), get(set[2], 3))
+}
+
 /// Does a word continue after `text` (it ends with a letter or digit;
 /// empty text keeps the previous state)?
 fn continues_word(text: &str, before: bool) -> bool {
@@ -430,8 +438,16 @@ fn hyphenate_items(items: &[InlineItem]) -> Vec<Option<String>> {
     let mut glued_before = false;
     let mut pts = Vec::new();
     let mut flush = |word: &mut Vec<(usize, usize)>, letters: &mut String, glued: bool, inserts: &mut Vec<(usize, usize)>| {
-        if !glued && word.len() >= 5 && word.iter().all(|(i, _)| matches!(&items[*i], InlineItem::Text { style, .. } if auto_hyphens(style))) {
-            lb::hyphenate_en(letters, &mut pts);
+        if !glued && word.len() >= 3 && word.iter().all(|(i, _)| matches!(&items[*i], InlineItem::Text { style, .. } if auto_hyphens(style))) {
+            let (shortest, before, after) = match word.first().map(|w| &items[w.0]) {
+                Some(InlineItem::Text { style, .. }) => hyphen_limits(style),
+                _ => (5, 2, 3),
+            };
+            if word.len() >= shortest {
+                lb::hyphenate_en(letters, (before, after), &mut pts);
+            } else {
+                pts.clear();
+            }
             inserts.extend(pts.iter().map(|&p| word[p]));
         }
         word.clear();

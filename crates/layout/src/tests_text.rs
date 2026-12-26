@@ -217,6 +217,14 @@ fn text_box_trim_reaches_the_first_line_past_the_start_of_a_split_inline() {
 }
 
 #[test]
+fn hyphenation_honours_the_character_limits() {
+    let fx = Fx::new("<div id=a lang=en style='width:1ch;hyphens:auto;hyphenate-character:\"-\";hyphenate-limit-chars:auto 2 4'>example</div><div id=b lang=en style='width:1ch;hyphens:auto;hyphenate-limit-chars:8'>example</div>");
+    let t = fx.layout();
+    assert_eq!(line_texts(fx.block(&t, "a")), ["ex-", "ample"]);
+    assert_eq!(line_texts(fx.block(&t, "b")), ["example"]);
+}
+
+#[test]
 fn letter_spacing_is_not_applied_at_the_line_end() {
     let fx = Fx::new("<div id=d style='letter-spacing:10px;width:300px;text-align:right'>ab</div>");
     let t = fx.layout();

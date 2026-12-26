@@ -58,18 +58,18 @@ fn en_us() -> &'static Patterns {
 }
 
 /// Hyphenation points of an English `word` (char offsets where a hyphen
-/// may break it), keeping at least 2 letters before and 3 after a break;
-/// none for words shorter than 5 letters or with non-ASCII letters.
-pub(crate) fn hyphenate_en(word: &str, out: &mut Vec<usize>) {
+/// may break it), keeping at least `before` letters before and `after`
+/// after a break (2 and 3 when `auto`); none for words shorter than that or with non-ASCII letters.
+pub(crate) fn hyphenate_en(word: &str, (before, after): (usize, usize), out: &mut Vec<usize>) {
     out.clear();
     let n = word.len();
-    if n < 5 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+    if n < before + after || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
         return;
     }
     let p = en_us();
     let lower = word.to_ascii_lowercase();
     if let Some(e) = p.exceptions.get(&lower) {
-        out.extend_from_slice(e);
+        out.extend(e.iter().copied().filter(|&k| k >= before && k + after <= n));
         return;
     }
     let s = format!(".{lower}.");
@@ -86,7 +86,7 @@ pub(crate) fn hyphenate_en(word: &str, out: &mut Vec<usize>) {
         }
     }
     // points[k + 1] is the digit before letter k of the word.
-    for k in 2..=n.saturating_sub(3) {
+    for k in before..=n - after {
         if points[k + 1] % 2 == 1 {
             out.push(k);
         }
@@ -99,7 +99,7 @@ mod tests {
 
     fn hy(w: &str) -> String {
         let mut pts = Vec::new();
-        hyphenate_en(w, &mut pts);
+        hyphenate_en(w, (2, 3), &mut pts);
         let mut out = String::new();
         for (i, c) in w.chars().enumerate() {
             if pts.contains(&i) {
