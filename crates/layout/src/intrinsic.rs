@@ -111,7 +111,8 @@ impl<'a> Layouter<'a> {
             && crate::flex::wraps_columns(&b.style)
             && (pct(b.style.min_height) || pct(b.style.max_height));
         let table_available = cb_w.filter(|_| b.formatting == Formatting::Table && b.style.width.is_auto());
-        if forced_h.is_none() && !repeat_pct && !flex_limit_pct && table_available.is_none() {
+        // (Few tables look at the width around them.)
+        if forced_h.is_none() && !repeat_pct && !flex_limit_pct && (table_available.is_none() || !b.width_from_outside) {
             if let Some(c) = b.intrinsic_cache {
                 return c;
             }
@@ -344,7 +345,7 @@ impl<'a> Layouter<'a> {
         self.intrinsic_cb_used = saved_used || reads_outer;
         // A table's own available width does not belong in its intrinsic
         // contribution to other formatting contexts.
-        let cacheable = !reads_outer && table_available.is_none();
+        let cacheable = !reads_outer && (table_available.is_none() || !b.width_from_outside);
         result = self.finish_intrinsic(&style, result, adj);
         // `min-width` / `max-width: calc-size(<basis>, ...)` limit the
         // contributions with the contents' sizes as `size`.

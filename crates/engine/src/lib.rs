@@ -5507,7 +5507,7 @@ impl Page {
             }
             {
                 // Inline elements: the union of their line fragments.
-                let mut rect = self.incr.cached_inline_rect(node, || self.layout.inline_rect_index(&self.doc));
+                let mut rect = self.incr.cached_inline_rect(&self.layout, &self.doc, node);
                 // Block-level children split out of an inline element (CSS
                 // 2.1 §9.2.1.1) are part of it too; an inline wrapping only
                 // a block has no fragments of its own at all.
@@ -5542,7 +5542,7 @@ impl Page {
                         // Contents owns no element box, but its visible text
                         // may retain fragments indexed by that ID. Otherwise
                         // continue to the nearest ancestor that owns geometry.
-                        rect = self.incr.cached_inline_rect(parent, || self.layout.inline_rect_index(&self.doc));
+                        rect = self.incr.cached_inline_rect(&self.layout, &self.doc, parent);
                     } else if rect.is_none() {
                         rect = self.layout_rect_of(parent);
                     }

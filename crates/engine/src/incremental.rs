@@ -145,9 +145,9 @@ pub struct IncrementalState {
     /// Element border boxes looked up since the last layout change
     /// (`offsetWidth` & co. read twice cost nothing).
     rects: std::cell::RefCell<HashMap<NodeId, Option<rabbithole_gfx::Rect>>>,
-    /// Border-box unions of the line fragments of every inline element
-    /// (built in one pass over the layout on first use).
-    inline_index: std::cell::RefCell<Option<HashMap<NodeId, rabbithole_gfx::Rect>>>,
+    /// Border-box unions of the line fragments of inline elements, by the
+    /// element whose box holds the lines (each made on first use).
+    inline_index: std::cell::RefCell<HashMap<NodeId, HashMap<NodeId, rabbithole_gfx::Rect>>>,
     /// Styles of unrendered elements computed since the last style flush
     /// (`getComputedStyle` inside `display: none` subtrees).
     unrendered: std::cell::RefCell<HashMap<NodeId, Option<std::rc::Rc<rabbithole_style::ComputedStyle>>>>,
@@ -344,14 +344,18 @@ impl IncrementalState {
 
     fn clear_rects(&self) {
         self.rects.borrow_mut().clear();
-        *self.inline_index.borrow_mut() = None;
+        self.inline_index.borrow_mut().clear();
     }
 
-    /// The rect of inline element `node` from the inline index, built with
-    /// `build` when the layout changed since the last use.
-    pub(crate) fn cached_inline_rect(&self, node: NodeId, build: impl FnOnce() -> HashMap<NodeId, rabbithole_gfx::Rect>) -> Option<rabbithole_gfx::Rect> {
-        let mut idx = self.inline_index.borrow_mut();
-        idx.get_or_insert_with(build).get(&node).copied()
+    /// The rect of `node`, an element without a box, from the lines of the
+    /// box that holds it. Those are looked through once per layout.
+    pub(crate) fn cached_inline_rect(&self, layout: &rabbithole_layout::LayoutTree, doc: &Document, node: NodeId) -> Option<rabbithole_gfx::Rect> {
+        let container = layout.line_container(doc, node)?;
+        let rect = self.inline_index.borrow_mut().entry(container).or_insert_with(|| layout.inline_rects_of_container(doc, container)).get(&node).copied();
+        if verify_enabled() {
+            assert_eq!(rect, layout.inline_rect_index(doc).get(&node).copied(), "RH_VERIFY_INCREMENTAL: inline rectangle of {node}");
+        }
+        rect
     }
 
     /// Cached element rectangle lookup.

@@ -185,6 +185,8 @@ struct FlexItem {
     stretches: bool,
     /// The measuring layout was skipped: lay out in the stretch step.
     must_relayout: bool,
+    /// Its measuring layout was not run: `cross_hyp` is remembered.
+    remembered: bool,
     /// Resolved `align-self` (flex-relative: `start`/`end`/`self-*` are
     /// mapped to `FlexStart`/`FlexEnd`).
     align: ItemAlign,
@@ -385,21 +387,18 @@ impl<'a> Layouter<'a> {
         // twice per level on every layout).
         for it in items.iter_mut() {
             let child = &b.children[it.idx];
-            if axis == Axis::Row && it.stretches && child.kind != BoxKind::Image && self.definite_relayouts == 0 && depends_on_definite_height(child) {
-                if let Some(&(main, w, h, cross, ascent)) = child.flex_measure.as_deref() {
-                    if main == it.main && w == cbw && h == cb.height {
-                        it.cross_hyp = cross;
-                        it.ascent = ascent;
-                        it.must_relayout = true;
-                        continue;
-                    }
+            let by_percentage = axis == Axis::Row && it.stretches && child.kind != BoxKind::Image && self.definite_relayouts == 0 && depends_on_definite_height(child);
+            if by_percentage || axis == Axis::Row && it.stretches && self.may_remember_measure() && column_with_growing_items(child) {
+                let key = MeasureKey { column: false, size: Some(it.main), cbw, cbh: cb.height, ortho_scroller: self.ortho_scroller };
+                if let Some(m) = child.flex_measure.as_deref().filter(|m| m.key == key) {
+                    it.cross_hyp = m.cross;
+                    it.ascent = m.ascent;
+                    it.must_relayout = by_percentage;
+                    it.remembered = true;
+                    continue;
                 }
                 self.layout_flex_item(b, it, axis, cbw, cb.height, None);
-                let m = (it.main, cbw, cb.height, it.cross_hyp, it.ascent);
-                match &mut b.children[it.idx].flex_measure {
-                    Some(slot) => **slot = m,
-                    slot => *slot = Some(Box::new(m)),
-                }
+                Measured { key, cross: it.cross_hyp, ascent: it.ascent }.keep(&mut b.children[it.idx]);
             } else {
                 self.layout_flex_item(b, it, axis, cbw, cb.height, None);
             }
@@ -677,6 +676,9 @@ impl<'a> Layouter<'a> {
                         self.definite_relayouts += for_definiteness as u32;
                         self.layout_flex_item(b_ptr, it, axis, cbw, cb.height, Some(inner));
                         self.definite_relayouts -= for_definiteness as u32;
+                    } else if it.remembered {
+                        // The measured layout is the final one: run it.
+                        self.layout_flex_item(b, it, axis, cbw, cb.height, None);
                     }
                 }
                 it.cross_pos = line_start + offset;
@@ -1150,6 +1152,7 @@ impl<'a> Layouter<'a> {
             cross_hyp: 0.0,
             stretches: stretch_like,
             must_relayout: false,
+            remembered: false,
             // (Flex and grid containers as items of a column container of
             // indefinite height are no more definite than blocks: their
             // percentage children resolve as auto.)
@@ -1170,6 +1173,12 @@ impl<'a> Layouter<'a> {
             cross_pos: 0.0,
             margin: edges.margin,
         }
+    }
+
+    /// Is a layout made now the same as any other with the same inputs?
+    /// (Not while lines are clamped or content is broken into columns.)
+    fn may_remember_measure(&self) -> bool {
+        self.definite_relayouts == 0 && self.clamp.is_none() && self.column_frame.is_none() && !self.in_column_flow
     }
 
     /// (min-content, max-content) sizes of an item along the main axis.
@@ -1275,10 +1284,27 @@ impl<'a> Layouter<'a> {
                     width: cbw,
                     height: cbh,
                 };
-                let mut bfc = Bfc::new();
-                self.layout_block(child, &cb, 0.0, &mut bfc, mode);
-                let h = child.content_rect.h;
-                (h, h)
+                // Contents that depend on the item's used height are laid out
+                // with it afterwards; measured again here each time, they
+                // would never be found laid out.
+                let size = match mode {
+                    WidthMode::Fixed(w) => Some(w),
+                    _ => None,
+                };
+                let key = MeasureKey { column: true, size, cbw, cbh, ortho_scroller: self.ortho_scroller };
+                let remember = child.kind != BoxKind::Image && !child.wm_wrapper && self.may_remember_measure();
+                match child.flex_measure.as_deref().filter(|m| remember && m.key == key) {
+                    Some(m) => (m.cross, m.cross),
+                    None => {
+                        let mut bfc = Bfc::new();
+                        self.layout_block(child, &cb, 0.0, &mut bfc, mode);
+                        let h = child.content_rect.h;
+                        if remember {
+                            Measured { key, cross: h, ascent: 0.0 }.keep(child);
+                        }
+                        (h, h)
+                    }
+                }
             }
         };
         if let Some(((style, icache, lcache), wcache)) = inner_original {
@@ -2114,6 +2140,43 @@ fn overflow_fallback(dist: ContentDistribution, mods: AlignMods, free: f32, reve
         _ if mods.safe => if reversed { ContentDistribution::FlexEnd } else { ContentDistribution::FlexStart },
         d => d,
     }
+}
+
+/// What a flex item was measured with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MeasureKey {
+    /// For the height of a column's item (else for a row's, at its width).
+    column: bool,
+    /// Its content width (`None`: shrink to fit).
+    size: Option<f32>,
+    cbw: f32,
+    cbh: Option<f32>,
+    ortho_scroller: Option<f32>,
+}
+
+/// A flex item's measuring layout: see `LayoutBox::flex_measure`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Measured {
+    key: MeasureKey,
+    /// The height it came out with, and in a row its baseline.
+    cross: f32,
+    ascent: f32,
+}
+
+impl Measured {
+    fn keep(self, item: &mut LayoutBox) {
+        match &mut item.flex_measure {
+            Some(slot) => **slot = self,
+            slot => *slot = Some(Box::new(self)),
+        }
+    }
+}
+
+/// A column whose items grow into a height it is given.
+fn column_with_growing_items(b: &LayoutBox) -> bool {
+    b.formatting == crate::tree::Formatting::Flex
+        && matches!(b.style.flex_direction, rabbithole_style::FlexDirection::Column | rabbithole_style::FlexDirection::ColumnReverse)
+        && b.children.iter().any(|c| c.is_in_flow() && c.style.flex_grow > 0.0)
 }
 
 /// Whether laying out `b` with a definite content height (rather than an
