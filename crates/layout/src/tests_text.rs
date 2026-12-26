@@ -290,6 +290,7 @@ fn preserved_spaces_hang_at_the_end_of_right_to_left_lines() {
     let ls = lines(fx.block(&t, "d"));
     let right = |l: &[(String, Rect)]| l.iter().map(|f| f.1.right()).fold(0.0, f32::max);
     assert!((right(&ls[0]) - right(&ls[1])).abs() < 0.5, "{ls:?}");
+    assert_eq!(ls[0].iter().map(|f| f.0.as_str()).collect::<String>(), "XXX");
 }
 
 #[test]

@@ -2703,32 +2703,37 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         self.cur.x += hw;
     }
 
-    fn trim_trailing_space(&mut self) {
-        if let Some(PF {
-            kind: PFKind::Text { text, item },
-            w,
-            ..
-        }) = self.cur.frags.last_mut()
-        {
-            // Preserved spaces stay (they hang or overflow instead; right-
-            // to-left lines still drop them where they would hang, their
-            // hanging is not modelled, and one of `pre`).
-            let preserved_ws = item_style(self.items, self.cstyle, *item).white_space;
-            let preserved = (matches!(preserved_ws, rabbithole_style::WhiteSpace::Pre | rabbithole_style::WhiteSpace::PreWrap) || preserved_ws.is_break_spaces())
-                && self.cstyle.direction != Direction::Rtl;
-            if text.ends_with(' ') && text.len() > 1 && !preserved {
-                let hanging = if preserved_ws == rabbithole_style::WhiteSpace::PreWrap {
-                    (text.len() - text.trim_end_matches(' ').len()).min(text.len() - 1)
-                } else {
-                    1
-                };
-                text.truncate(text.len() - hanging);
-                let style = item_style(self.items, self.cstyle, *item).clone();
-                let font = self.lay.font_for(&style);
-                let sw = self.lay.measurer.space_width(font, style.font_size) * hanging as f32;
-                *w -= sw;
-                self.cur.x -= sw;
+    /// `soft`: the line ends at a soft wrap opportunity.
+    fn trim_trailing_space(&mut self, soft: bool) {
+        // Preserved spaces stay (they hang or overflow instead). Hanging is
+        // not modelled in right-to-left lines: they drop what hangs at a
+        // soft wrap, and one space elsewhere.
+        let rtl = self.cstyle.direction == Direction::Rtl;
+        while let Some(PF { kind: PFKind::Text { text, item }, w, .. }) = self.cur.frags.last_mut() {
+            let ws = item_style(self.items, self.cstyle, *item).white_space;
+            let preserved = matches!(ws, rabbithole_style::WhiteSpace::Pre | rabbithole_style::WhiteSpace::PreWrap) || ws.is_break_spaces();
+            if !text.ends_with(' ') || (preserved && !rtl) {
+                return;
             }
+            let hangs = soft && ws == rabbithole_style::WhiteSpace::PreWrap;
+            let spaces = if hangs { text.len() - text.trim_end_matches(' ').len() } else { 1 };
+            if spaces == text.len() {
+                // Nothing but spaces: they go with the fragment, unless the
+                // line has no other.
+                if hangs && self.cur.frags.len() > 1 {
+                    self.cur.x -= *w;
+                    self.cur.frags.pop();
+                    continue;
+                }
+                return;
+            }
+            text.truncate(text.len() - spaces);
+            let style = item_style(self.items, self.cstyle, *item).clone();
+            let font = self.lay.font_for(&style);
+            let sw = self.lay.measurer.space_width(font, style.font_size) * spaces as f32;
+            *w -= sw;
+            self.cur.x -= sw;
+            return;
         }
     }
 
@@ -3602,7 +3607,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // (Whether the line ends at a space, for joining scripts.)
         let mut at_space = self.cur.pending_space.take().is_some();
         at_space |= matches!(self.cur.frags.last(), Some(PF { kind: PFKind::Text { text, .. }, .. }) if text.ends_with(' '));
-        self.trim_trailing_space();
+        self.trim_trailing_space(!forced && !self.final_flush);
         if !forced && !self.final_flush {
             self.show_hyphen();
         }
