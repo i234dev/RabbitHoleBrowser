@@ -1626,6 +1626,18 @@ fn watchdog_interrupts_infinite_loops() {
 }
 
 #[test]
+fn a_timeout_in_a_then_getter_stops_the_caller_of_await_soon() {
+    let mut realm = crate::Realm::new();
+    realm.eval("var n = 0; function inc() { n++ } async function f() { await { get then() { for (;;); } } }", "t.js").unwrap();
+    realm.set_deadline(Some(std::time::Instant::now() + std::time::Duration::from_millis(100)));
+    assert!(realm.eval("f(); for (let i = 0; i < 100000; i++) inc();", "t.js").is_err());
+    assert!(realm.timed_out());
+    realm.set_deadline(None);
+    let n = realm.eval("n", "t.js").unwrap().as_number().unwrap();
+    assert!(n <= 2.0, "{n} more calls");
+}
+
+#[test]
 fn watchdog_abort_count_survives_task_resets_and_counts_each_abort_once() {
     let mut realm = crate::Realm::new();
     let expired = || Some(std::time::Instant::now() - std::time::Duration::from_millis(1));

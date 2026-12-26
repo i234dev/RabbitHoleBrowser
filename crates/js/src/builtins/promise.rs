@@ -208,6 +208,13 @@ pub fn promise_resolve(realm: &mut Realm, v: Value) -> JsResult<ObjectId> {
     realm.native_roots.extend([Value::Object(p), v.clone()]);
     resolve_promise(realm, p, v);
     realm.native_roots.truncate(mark);
+    if realm.terminating {
+        // The script is being stopped inside a `then` getter, whose error
+        // went to the promise: stop the caller at its next tick as well (as
+        // `Realm::call_native` does for natives).
+        realm.tick = 1;
+        realm.entry_ticks = 1;
+    }
     Ok(p)
 }
 
