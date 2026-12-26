@@ -2332,7 +2332,7 @@ fn cssom_style_sheet_edits_reach_the_engine() {
         console.log(c.cssRules.length, c.cssRules[0].name, c.cssRules[0].findRule('to').keyText, c.cssRules[1].style.getPropertyValue('color'));
         "#,
     );
-    assert_eq!(out, vec!["true 1 p red 1", "2 true (min-width: 10px) .a { margin: 0; }", "2 k 100% green"]);
+    assert_eq!(out, vec!["true 1 p red 1", "2 true (min-width: 10px) .a { margin: 0px; }", "2 k 100% green"]);
     let style = env.doc.element_by_id("s").unwrap();
     let (_, text) = env.doc.sheet_overrides.get(&style).cloned().expect("sheet override");
     assert!(text.contains("p { color: blue; }") && text.contains("@media (min-width: 10px)"), "{text}");
