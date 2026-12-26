@@ -79,6 +79,13 @@ pub fn allows_pan(bits: u8, vertical: bool) -> bool {
 #[cfg(any(test, target_os = "android"))]
 pub const TOUCH_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// The same where the answer is not likely to matter or to come: only a
+/// listener the page may add as the finger goes down is waited for, or the
+/// page is already known to be stuck (`TOUCH_BUSY`) and the frame could not
+/// say all of `touch-action`.
+#[cfg(any(test, target_os = "android"))]
+pub const TOUCH_ACK_SHORT: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// A page that has been busy with one task, or has left a cancelable touch
 /// message unanswered, for longer than this as the finger leaves the tap slop
 /// is not going to answer in time: the browser pans at once.
@@ -172,8 +179,12 @@ pub struct Gesture {
     /// (`declare`), as the allowed bits missing from `TOUCH_ACTION_AUTO`.
     forbidden: u8,
     /// The frame did not know all of `touch-action`: the page is waited for
-    /// as long as ever.
+    /// (`TOUCH_ACK_SHORT`) even when it is stuck.
     patient: bool,
+    /// The page was stuck when the wait began.
+    stuck: bool,
+    /// Until when the last verdict waits.
+    until: Option<std::time::Instant>,
     /// An answer said a listener hears this finger.
     listening: bool,
 }
@@ -292,6 +303,7 @@ impl Gesture {
                 if stuck && !self.patient {
                     return self.pan(vertical);
                 }
+                self.stuck = stuck;
                 self.waiting = Some((now, self.unacked.iter().map(|&(s, _)| s).collect()));
                 now
             }
@@ -305,10 +317,12 @@ impl Gesture {
                 !may_add || self.start_seq.is_none_or(|s| !required.contains(&s))
             }
         });
-        if answered || force || now.saturating_duration_since(since) >= TOUCH_ACK_TIMEOUT {
+        let limit = if self.stuck || !(blocking || self.listening) { TOUCH_ACK_SHORT } else { TOUCH_ACK_TIMEOUT };
+        if answered || force || now.saturating_duration_since(since) >= limit {
             return self.pan(vertical);
         }
-        Verdict::Wait(since + TOUCH_ACK_TIMEOUT)
+        self.until = Some(since + limit);
+        Verdict::Wait(since + limit)
     }
 
     /// The page is not waited for any longer: the browser pans, unless the
@@ -324,7 +338,7 @@ impl Gesture {
         if self.owner != Owner::Undecided {
             return None;
         }
-        self.waiting.as_ref().map(|(since, _)| *since + TOUCH_ACK_TIMEOUT)
+        self.until
     }
 
     /// Browser took the gesture and the page has not been told yet.
@@ -616,12 +630,24 @@ mod tests {
         let mut g = Gesture::default();
         let start = g.start(t);
         let (m, _) = g.moved(t, false, true).unwrap();
-        assert_eq!(g.verdict(t, (false, true), true, false, None), Verdict::Wait(ms(t, 200)));
-        // The answer says it added one: its moves are awaited too.
+        assert_eq!(g.verdict(t, (false, true), true, false, None), Verdict::Wait(ms(t, 50)));
+        // The answer says it added one: its moves are awaited too, and for
+        // as long as those of any listener.
         g.ack(start, false, AUTO, true);
         assert_eq!(g.verdict(ms(t, 2), (false, true), true, false, None), Verdict::Wait(ms(t, 200)));
+        assert_eq!(g.deadline(), Some(ms(t, 200)));
         g.ack(m, true, AUTO, true);
         assert_eq!(g.verdict(ms(t, 4), (false, true), true, false, None), Verdict::Decided(Owner::Page));
+    }
+
+    #[test]
+    fn a_listener_that_may_only_be_added_is_waited_for_shortly() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        g.start(t);
+        assert!(matches!(g.verdict(t, (false, true), true, false, None), Verdict::Wait(_)));
+        assert_eq!(g.deadline(), Some(ms(t, 50)));
+        assert_eq!(g.verdict(ms(t, 50), (false, true), true, false, None), Verdict::Decided(Owner::Browser));
     }
 
     #[test]
@@ -690,12 +716,18 @@ mod tests {
     }
 
     #[test]
-    fn a_page_with_a_touch_action_the_frame_cannot_say_is_waited_for() {
+    fn a_stuck_page_is_waited_for_shortly_for_a_touch_action_the_frame_cannot_say() {
         let t = Instant::now();
         let mut g = Gesture::default();
         g.start(t);
         g.declare(point(AUTO, true));
-        assert_eq!(g.verdict(t, (true, true), true, false, Some(Duration::from_secs(3))), Verdict::Wait(ms(t, 200)));
+        assert_eq!(g.verdict(t, (true, true), true, false, Some(Duration::from_secs(3))), Verdict::Wait(ms(t, 50)));
+        assert_eq!(g.verdict(ms(t, 50), (true, true), true, false, None), Verdict::Decided(Owner::Browser));
+        // One that is not stuck has the whole time.
+        let mut g = Gesture::default();
+        g.start(t);
+        g.declare(point(AUTO, true));
+        assert_eq!(g.verdict(t, (true, true), true, false, None), Verdict::Wait(ms(t, 200)));
     }
 
     #[test]

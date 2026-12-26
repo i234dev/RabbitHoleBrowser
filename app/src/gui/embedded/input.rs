@@ -385,8 +385,8 @@ impl Tree {
     pub(in crate::gui) fn touch_point(&self, root: Option<&Frame>, css: Point, scroll: Point) -> TouchPoint {
         let read = |f: &Frame, css: Point, scroll: Point| {
             let t = &f.touch_areas;
-            let action = t.action_at(css, scroll);
-            TouchPoint { asks: t.action_unknown || action != crate::gui::touch::TOUCH_ACTION_AUTO || t.listens_at(css, scroll), action, unknown: t.action_unknown, adds: t.may_add_at(css, scroll) }
+            let (action, unknown) = (t.action_at(css, scroll), t.unknown_at(css, scroll));
+            TouchPoint { asks: unknown || action != crate::gui::touch::TOUCH_ACTION_AUTO || t.listens_at(css, scroll), action, unknown, adds: t.may_add_at(css, scroll) }
         };
         match self.input.touch.get() {
             Some(Target::Child(route)) => self.at(route, css.0, css.1)
