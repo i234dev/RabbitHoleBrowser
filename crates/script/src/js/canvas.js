@@ -555,15 +555,22 @@
     const w = canvas.width >>> 0, h = canvas.height >>> 0;
     const generation = N.canvasSync(canvas);
     if (!s) { s = { width: w, height: h, owner: canvas, el: true, ctx: null, generation, unshown: false }; surfaces.set(canvas, s); }
-    else if (s.width !== w || s.height !== h || s.generation !== generation) {
-      // Resizing a canvas clears it and resets the context.
-      s.width = w; s.height = h; s.generation = generation;
-      if (s.mode === 'webgl') N.resizeWebGLSurface(s, w, h);
-      else if (s.ctx && s.mode === '2d') resetState(s.ctx);
-      markDirty(s);
-    }
+    else if (s.width !== w || s.height !== h || s.generation !== generation) resized(s, w, h, generation);
     return s;
   }
+  // Resizing a canvas clears it and resets the context.
+  function resized(s, w, h, generation) {
+    s.width = w; s.height = h; s.generation = generation;
+    if (s.mode === 'webgl') N.resizeWebGLSurface(s, w, h);
+    else if (s.ctx && s.mode === '2d') resetState(s.ctx);
+    markDirty(s);
+  }
+  // The DOM calls this when a dimension attribute of a canvas that is not
+  // WebGL's has been set, with the size and generation of its new bitmap.
+  N.registerProto('__canvas_resized', function changed(canvas, w, h, generation) {
+    const s = surfaces.get(canvas);
+    if (s) resized(s, w, h, generation);
+  });
   // A new bitmap of the surface's size, outside of a resize.
   function clearSurface(s) {
     N.canvasResize(s.owner, s.width, s.height);
@@ -1107,13 +1114,6 @@
     if (surface && surface.mode === 'webgl') {
       surface.width = canvas.width >>> 0; surface.height = canvas.height >>> 0;
       N.resizeWebGLSurface(surface, surface.width, surface.height);
-      markDirty(surface);
-    } else if (surface && surface.width === canvas.width >>> 0 && surface.height === canvas.height >>> 0) {
-      // A 2D bitmap is cleared and its context reset even when the
-      // size does not change (a new size is applied, lazily, by
-      // surfaceOf()).
-      clearSurface(surface);
-      if (surface.ctx) resetState(surface.ctx);
       markDirty(surface);
     }
   };

@@ -1076,6 +1076,22 @@ pub fn compare(results: &[Outcome], base: &Baseline) -> (Vec<Outcome>, Vec<Strin
     (regressions, fixes)
 }
 
+/// Folders where a run of the whole suite has another number of tests than
+/// the baseline (an incomplete checkout passes everything it still has):
+/// one line each, after the totals. Empty when all agree.
+pub fn count_differences(results: &[Outcome], base: &Baseline) -> Vec<String> {
+    let all = |c: &Counts| c.pass + c.fail + c.skip;
+    let (_, dirs) = tally(results);
+    let names: std::collections::BTreeSet<&String> = dirs.keys().chain(base.dirs.keys()).collect();
+    let of = |m: &BTreeMap<String, Counts>, d: &String| m.get(d).map_or(0, all);
+    let mut out: Vec<String> =
+        names.into_iter().filter(|d| of(&dirs, d) != of(&base.dirs, d)).map(|d| format!("{d}: {} tests, baseline {}", of(&dirs, d), of(&base.dirs, d))).collect();
+    if !out.is_empty() {
+        out.insert(0, format!("all: {} tests, baseline {}", results.len(), base.dirs.values().map(all).sum::<usize>()));
+    }
+    out
+}
+
 /// The suite's git commit, if it is a checkout.
 pub fn suite_commit(suite: &Path) -> String {
     Command::new("git")
