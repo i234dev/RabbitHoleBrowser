@@ -4296,6 +4296,11 @@ impl Page {
         self.script.pending_scripts.as_ref().and_then(|queue| queue.front()).is_some_and(ScriptSource::is_coming)
     }
 
+    /// Whether a script that runs before `DOMContentLoaded` is not here yet.
+    pub(crate) fn has_scripts_to_come(&self) -> bool {
+        self.script.before_scripts || self.script.pending_scripts.iter().flatten().any(ScriptSource::is_coming)
+    }
+
     fn has_load_delaying_resource(&self) -> bool {
         self.script.async_scripts.is_some() || self.has_load_delaying_frame() || self.has_load_delaying_image() || !self.resources.first_paint.is_empty()
             || (self.resources.progressive && !self.script.load_complete && self.resources.in_flight())

@@ -2350,6 +2350,7 @@ impl Loader {
             (key, img)
         };
         let decoded = if on_worker {
+            let _turn = images::DecodeTurn::wait();
             vec![decode(&jobs[0])]
         } else {
             let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
