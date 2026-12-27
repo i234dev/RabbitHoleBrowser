@@ -2382,3 +2382,28 @@ fn an_anchored_container_query_sees_the_applied_position_try_fallback() {
     let mut page = load(&mut e, "<style>body{margin:0}#anchor{anchor-name:--a;margin-top:100px;width:100px;height:100px}.anchored{position:absolute;position-anchor:--a;position-area:top;position-try-fallbacks:flip-block;width:100px;height:100px;container-type:anchored}.anchored+.anchored{height:200px}@container anchored(fallback: none){div{--f:no}}@container anchored(fallback: flip-block){div{--f:yes}}</style><div id=anchor></div><div class=anchored><div id=t1></div></div><div class=anchored><div id=t2></div></div>");
     assert_eq!(eval(&e, &mut page, "[getComputedStyle(t1).getPropertyValue('--f'), getComputedStyle(t2).getPropertyValue('--f'), getComputedStyle(t1.parentNode).containerType].join()"), "no,yes,anchored");
 }
+
+/// Everything a page can read of a link follows from the same set of visited
+/// links: style, boxes, scroll position, hit testing and what canvas paints.
+#[test]
+fn styles_boxes_scrolling_and_canvas_agree_on_which_links_are_visited() {
+    let mut e = engine(true);
+    e.visited.borrow_mut().insert("https://other.test/seen".into());
+    let html = |href: &str| format!("<!doctype html><style>body {{ margin: 0 }} a {{ display: block; width: 50px; height: 20px; color: rgb(0, 0, 255) }}
+        a:visited {{ width: 90px; height: 3000px; color: rgb(255, 0, 0) }} a:visited + p {{ margin-left: 7px }}</style><a id=a href='{href}'>x</a><p id=p>y</p><canvas id=c width=2 height=2></canvas>");
+    let probe = "(() => {
+        const s = getComputedStyle(a), g = c.getContext('2d');
+        g.fillStyle = s.color; g.fillRect(0, 0, 2, 2);
+        scrollTo(0, 2000);
+        const out = [s.color, s.width, a.offsetHeight, a.getClientRects()[0].width, getComputedStyle(p).marginLeft,
+            document.documentElement.scrollHeight > 2000, scrollY > 0, [...g.getImageData(0, 0, 1, 1).data].join('/')];
+        scrollTo(0, 0);
+        return [...out, document.elementFromPoint(70, 10) === a].join('|');
+    })()";
+    let blue = "rgb(0, 0, 255)|50px|20|50|0px|false|false|0/0/255/255|false";
+    let red = "rgb(255, 0, 0)|90px|3000|90|7px|true|true|255/0/0/255|true";
+    for (href, expected) in [("https://other.test/seen", blue), ("https://other.test/new", blue), ("/new", blue), ("page.html", red)] {
+        let mut page = load(&mut e, &html(href));
+        assert_eq!(eval(&e, &mut page, probe), expected, "{href}");
+    }
+}
