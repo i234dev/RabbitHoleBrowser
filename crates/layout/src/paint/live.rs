@@ -250,7 +250,7 @@ pub fn live_parts(items: &[DisplayItem], size: (u32, u32), scale: f32, fonts: &d
             }
             continue;
         };
-        if !group[..at].iter().all(is_scope) { return None; }
+        if !group[..at].iter().all(is_scope) || !apart(group, at) { return None; }
         let backdrop = live_box(group, at, Some(size), (1, (0.0, 0.0)), scale, fonts)?.map(|((x, y), b)| LiveBackdrop { x: x as u32, y: y as u32, ..b });
         let mut over = group.to_vec();
         over.remove(at);
@@ -304,7 +304,32 @@ pub fn live_sticky(items: &[DisplayItem]) -> Option<usize> {
     }
     let at = effect?;
     let still = |item: &DisplayItem| is_scope(item) && match item { D::PushTransform(m) => only_moves(m), _ => true };
-    items[..at].iter().all(still).then_some(at)
+    (items[..at].iter().all(still) && apart(items, at)).then_some(at)
+}
+
+/// Does the box of `items[at]` look the same when it is drawn first and the rest of `items` over
+/// it? Not when both are in a group that is drawn translucent or through a mask: what the group
+/// paints over the box hides it before the group fades.
+fn apart(items: &[DisplayItem], at: usize) -> bool {
+    use DisplayItem as D;
+    // The groups open at the box, and how many more have been opened since.
+    let mut around = items[..at].iter().fold(0usize, |n, i| match i { D::PushLayer(_) => n + 1, D::PopLayer(_) => n.saturating_sub(1), _ => n });
+    let (mut within, mut painted) = (0usize, false);
+    for item in &items[at + 1..] {
+        match item {
+            _ if around == 0 => break,
+            D::PushLayer(_) => within += 1,
+            D::PopLayer(_) if within > 0 => within -= 1,
+            D::PopLayer(o) => {
+                if painted && *o < 1.0 { return false; }
+                around -= 1;
+            }
+            D::LayerMask(_) if within == 0 => if painted { return false; },
+            D::LayerMask(_) => {}
+            item => painted |= !is_scope(item),
+        }
+    }
+    true
 }
 
 /// The box of the effect [`live_sticky`] found in `items`, painted `shift` device px away: where

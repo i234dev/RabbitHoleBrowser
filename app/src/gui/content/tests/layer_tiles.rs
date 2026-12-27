@@ -400,6 +400,39 @@ fn a_sticky_header_filtered_by_the_compositor_looks_as_the_page_paints_it() {
     }
 }
 
+/// What a translucent (or masked) group paints over its own filtered box hides it before the group fades.
+#[test]
+fn a_fill_over_a_filtered_box_hides_it_in_a_translucent_group() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let page = |fx: &str, inner: &str| format!("<!doctype html><style>body{{margin:0;background:#000}} #b{{position:fixed;left:20px;top:20px;width:100px;height:60px;backdrop-filter:invert(1);{fx}}}</style><div style='height:3000px'></div><div id=b>{inner}</div>");
+    let mask = "-webkit-mask-image:linear-gradient(rgba(0,0,0,.5),rgba(0,0,0,.5));mask-image:linear-gradient(rgba(0,0,0,.5),rgba(0,0,0,.5))";
+    let filled = "<div style='height:60px;background:blue'></div>";
+    // (Whether the browser filters the box, and the colour at its centre.)
+    let cases = [
+        ("background:blue;opacity:.5".to_string(), "", false, (0u32, 0u32, 128u32)),
+        (format!("background:blue;{mask}"), "", false, (0, 0, 128)),
+        ("opacity:.5".into(), filled, false, (0, 0, 128)),
+        ("background:blue".into(), "", true, (0, 0, 255)),
+        ("opacity:.5".into(), "", true, (128, 128, 128)),
+    ];
+    for (i, (fx, inner, live, want)) in cases.iter().enumerate() {
+        let steps = &[Step::Scroll(100.0)];
+        let html = page(fx, inner);
+        for mode in [Mode::Bands, Mode::Wire] {
+            for (n, s) in run(1602, &html, DEV1, mode, steps).iter().enumerate() {
+                let p = s.px[(50 * DEV1.0 + 70) as usize];
+                let got = (p >> 16 & 255, p >> 8 & 255, p & 255);
+                let near = got.0.abs_diff(want.0).max(got.1.abs_diff(want.1)).max(got.2.abs_diff(want.2));
+                assert!(near <= 2, "case {i} step {n} {}: {got:?}, not {want:?}", if mode == Mode::Wire { "tiles" } else { "bands" });
+                if mode == Mode::Wire {
+                    let lives = s.frame.tiles.as_ref().is_some_and(|t| t.tree.layers.iter().any(|l| l.backdrop.is_some()));
+                    assert_eq!(lives, *live, "case {i} step {n}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_round_blurred_box_leaves_its_corners_alone() {
     let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
