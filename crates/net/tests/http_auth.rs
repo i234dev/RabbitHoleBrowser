@@ -5,7 +5,7 @@
 mod dual;
 
 use dual::{answer, fetcher, serve, Seen, Server};
-use rabbithole_net::{transport::base64_encode, AuthPrompt, AuthQuestion, Body, CredentialsMode, Credentials, Destination, Fetcher, Initiator, Request, RequestMode, Url, WebSocket};
+use rabbithole_net::{transport::base64_encode, AuthPrompt, AuthQuestion, Body, CancelToken, CredentialsMode, Credentials, Destination, Fetcher, Initiator, Request, RequestMode, Url, WebSocket};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -395,4 +395,59 @@ fn only_the_pages_of_a_site_use_its_password() {
     f.request(&image("x.a.test", "/in/i", &own)).unwrap();
     assert_eq!(sent(&server), [None]);
     assert_eq!(user.asked().len(), 1);
+}
+
+/// Gives the request up while the user thinks, and then answers.
+struct TooLate(CancelToken, Mutex<usize>);
+
+impl AuthPrompt for TooLate {
+    fn ask(&self, _: &AuthQuestion) -> Option<Credentials> {
+        *self.1.lock().unwrap() += 1;
+        self.0.cancel();
+        who("ann", "right")
+    }
+}
+
+#[test]
+fn a_request_given_up_asks_nobody_and_sends_no_password() {
+    let server = guarded();
+    let mut f = fetcher();
+    let token = CancelToken::new();
+    let user = Arc::new(TooLate(token.clone(), Mutex::default()));
+    f.auth_prompt = Some(user.clone());
+    let mut page = typed(server.url("http", "a.test", "/"));
+    page.cancel = Some(token);
+    assert!(f.request(&page).is_err());
+    assert_eq!(*user.1.lock().unwrap(), 1);
+    assert_eq!(sent(&server), [None]);
+
+    // The page of a refusal that never ends does not hold it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (refused, reading) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().unwrap();
+        let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+        while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) { head.push(byte[0]); }
+        let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\nContent-Length: 100\r\n\r\nout");
+        let _ = refused.send(());
+        // Until the other side closes.
+        let _ = stream.read(&mut byte);
+    });
+    let (mut f, user) = with_user(&[who("ann", "right")]);
+    f.timeout = Duration::from_secs(30);
+    let token = CancelToken::new();
+    let mut page = typed(Url::parse_absolute(&format!("http://127.0.0.1:{port}/")).unwrap());
+    page.cancel = Some(token.clone());
+    let stop = std::thread::spawn(move || {
+        reading.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        token.cancel();
+    });
+    let started = std::time::Instant::now();
+    assert!(f.request(&page).is_err());
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(user.asked().is_empty());
+    stop.join().unwrap();
 }

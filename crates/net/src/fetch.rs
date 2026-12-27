@@ -2540,7 +2540,10 @@ impl Fetcher {
                 by_user: asker.is_some_and(|req| *req.client() == Initiator::Browser || req.user_activation),
             };
             let prompt = self.auth_prompt.as_deref().filter(|_| asker.is_some() && attempt < MAX_QUESTIONS).map(|prompt| (prompt, &question));
+            let gave_up = || wire.cancel.is_some_and(crate::client::CancelToken::is_cancelled);
+            if gave_up() { return Err(FetchError::Other("request cancelled".into())); }
             let Some(who) = who.or_else(|| logins.find(&space, challenge.is_digest(), bad.as_ref(), prompt)) else { return Ok(result?) };
+            if gave_up() { return Err(FetchError::Other("request cancelled".into())); }
             drop(result);
             // (The target is another one each time: only the store counts.)
             logins.answer(&space, &place, &challenge, who, "", "");
@@ -2725,6 +2728,8 @@ impl Fetcher {
                     request.navigation_redirect = Some(NavigationRedirectContext { site, same_site_chain: cookie_ctx.same_site_chain });
                     request.redirect_check = None;
                     request.redirect_handoff = None;
+                    // The next owner supplies its own cancellation.
+                    request.cancel = None;
                     if (handoff.0)(&RedirectNext { status: 307, request }) {
                         return Err(FetchError::Other(REDIRECT_HANDED_OFF.into()));
                     }
@@ -2823,17 +2828,33 @@ impl Fetcher {
                     break hop;
                 }
                 let Some(sign_in) = sign_in.as_mut() else { break hop };
+                // The caller still awaits the final head while a refusal is
+                // read. Who gave the request up is asked nothing, and their
+                // password goes nowhere.
+                let reading = |hop: &Hop| req.cancel.as_ref().zip(hop.body_abort.clone()).map(|(token, abort)| token.on_cancel(move || abort.cancel()));
+                let wanted = || match &req.cancel {
+                    Some(token) if token.is_cancelled() => Err(FetchError::Other("request cancelled".into())),
+                    _ => Ok(()),
+                };
                 // The page of the server is kept while the user thinks: it is
                 // what they get when they say no.
                 if sign_in.may_ask() {
                     let mut start = Vec::new();
+                    let guard = reading(&hop);
                     let _ = hop.body.by_ref().take(1 << 20).read_to_end(&mut start);
+                    drop(guard);
                     hop.body = Box::new(std::io::Cursor::new(start).chain(hop.body));
                 }
-                if !sign_in.answer(&hop.headers) {
+                wanted()?;
+                let again = sign_in.answer(&hop.headers);
+                wanted()?;
+                if !again {
                     break hop;
                 }
+                let guard = reading(&hop);
                 let _ = read_limited(&mut hop.body, 256 * 1024);
+                drop(guard);
+                wanted()?;
                 // A refusal the cache holds must not answer again.
                 if cache_mode == CacheMode::Default && (hop.live.is_none() || cache::storable_request(&method, hop.status, &headers, &hop.headers)) {
                     cache_mode = CacheMode::Reload;
