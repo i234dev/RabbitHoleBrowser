@@ -37,15 +37,13 @@ fn shown(f: &Frame) -> Vec<u32> {
     dst.data
 }
 
-/// The frame a new tab paints for `html`, once it is quiet.
+/// The frame a new tab paints for `html`, once it has nothing left to do.
 fn fresh(tab: u64, html: &str) -> Frame {
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);
     load(&h, html);
     let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("reference frame") };
-    let mut last = Some(first);
-    while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, Duration::from_millis(400), is_frame) { last = Some(f); }
-    last.expect("reference frame")
+    settle(&h, &rx, tab).unwrap_or(first)
 }
 
 #[test]
@@ -558,7 +556,7 @@ fn an_element_scrolled_by_a_timer_is_painted() {
         let h = spawn(tab, &sink);
         load(&h, &html(&format!("var box;setTimeout(function(){{box=document.getElementById('box')}},300);setTimeout(function(){{{steps}}},900)")));
         wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
-        let last = frames_for(&rx, tab, Duration::from_millis(1800)).pop().expect("a frame for the scroll");
+        let last = settle(&h, &rx, tab).expect("a frame for the scroll");
         assert_eq!(mismatches(&shown(&last), &shown(&fresh(unique_tab(), &html("document.getElementById('box').scrollTop=65")))), 0, "{name}");
     }
 }
@@ -596,11 +594,12 @@ fn unseen_and_seen_changes_in_any_order_end_in_the_right_picture() {
         let (sink, rx) = sink();
         let h = spawn(tab, &sink);
         load(&h, &html(seed, "setTimeout(function(){var k=0,t=setInterval(function(){op();if(++k==40)clearInterval(t)},25)},300)"));
-        wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
-        let mut last = frames_for(&rx, tab, Duration::from_millis(2600)).pop();
-        while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, Duration::from_millis(500), is_frame) { last = Some(f); }
+        let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
+        // (Until its timer has made them all: on a busy machine half a second can pass without a
+        // frame between two of them. Nothing here makes the tab paint again.)
+        let last = settle(&h, &rx, tab).unwrap_or(first);
         let want = shown(&fresh(unique_tab(), &html(seed, "for(var k=0;k<40;k++){op();document.body.offsetHeight}")));
-        let bad = mismatches(&shown(&last.expect("a frame")), &want);
+        let bad = mismatches(&shown(&last), &want);
         assert_eq!(bad, 0, "seed {seed}: {bad} pixels differ ({:?})", stats(tab));
     }
 }
