@@ -23,6 +23,8 @@
 //! expect-frames N [SECONDS] (N live, committed, painted frames in separate processes)
 //! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
 //! shot NAME | tabs
+//! phone                    (heed viewport metas; before the page is opened)
+//! expect-list open|closed  (the list of a select)
 //! page-shot NAME           (the page area alone, frames of other processes composed)
 //! ```
 //!
@@ -416,6 +418,17 @@ impl Session {
                 // A following shot can capture the browser's immediate scroll
                 // before the renderer supplies its next frame.
                 Ok(String::new())
+            }
+            // Heed the pages' viewport metas, as on a phone.
+            "phone" => {
+                self.app.viewport_meta = true;
+                Ok(String::new())
+            }
+            // Is the list of a select on show, after another picture?
+            "expect-list" => {
+                let _ = self.app.paint(1200, 800);
+                let shown = if self.app.dropdown.is_some() { "open" } else { "closed" };
+                if shown == arg { Ok(String::new()) } else { Err(format!("the list is {shown}, expected {arg:?}")) }
             }
             // Two fingers around a point of the page area (CSS px).
             #[cfg(not(target_os = "android"))]

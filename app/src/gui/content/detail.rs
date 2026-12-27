@@ -12,7 +12,7 @@
 //! layer, on a grid of its own. A change of the page rasters the tiles its
 //! damage touches; moving over the page, those that come into view.
 
-use super::tiles::{LayerInfo, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame, LayerTree, TILE_PIXELS};
+use super::tiles::{detail_scale_valid, LayerInfo, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame, LayerTree, TILE_PIXELS};
 use super::Frame;
 use rabbithole_engine::gfx::{Canvas, Color, FontContext, Rect};
 use rabbithole_engine::layout::paint::parallel::{raster_tiles, TileJob, TileSource};
@@ -350,6 +350,10 @@ impl Detail {
             self.cut.clear();
         }
         let Some(t) = frame.tiles.as_mut() else { return };
+        // (Kept under two fingers while the page itself got another scale.)
+        if !detail_scale_valid(self.scale, t.tree.scale) {
+            return;
+        }
         let Some((info, updates)) = self.layer(t.tree.layers.len() as u16, loose) else { return };
         let mut tree = (*t.tree).clone();
         tree.layers.push(info);
@@ -525,6 +529,23 @@ mod tests {
         let (info, updates) = d.layer(1, false).unwrap();
         assert!(updates.iter().all(|u| u.key.row.abs() <= super::super::tiles::MAX_COORD), "{info:?}");
         assert_eq!(info.origin_dev.1 + info.offset_dev.1, d.window.1);
+        // The browser takes the frame.
+        let mut frame = crate::gui::snapshots::frame_from(&mut Canvas::new(300, 600), 400_000.0);
+        frame.scale = 3.0;
+        d.attach(&mut frame, false);
+        let t = frame.tiles.as_ref().unwrap();
+        assert!(t.tree.layers[1].offset_dev.1 > 3_000_000 && t.valid(), "{:?}", t.tree.layers[1]);
+        // But not one that is smaller than the page, or larger than a zoom makes it.
+        for scale in [14.0, 1.0] {
+            let mut frame = crate::gui::snapshots::frame_from(&mut Canvas::new(300, 600), 400_000.0);
+            frame.scale = scale;
+            d.attach(&mut frame, false);
+            let t = frame.tiles.unwrap();
+            assert!(t.valid() && t.tree.layers.len() == 1);
+            let mut tree = (*t.tree).clone();
+            tree.layers.push(info.clone());
+            assert!(!super::super::tiles::tree_valid(&tree), "a page at {scale}");
+        }
     }
 
     #[test]

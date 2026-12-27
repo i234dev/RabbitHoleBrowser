@@ -2377,6 +2377,32 @@ tabs"#;
 }
 
 #[test]
+fn desktop_the_list_of_a_nested_select_ends_when_the_page_zooms() {
+    let script = r#"phone
+open $A/input-owner
+wait-load 20
+wait-eval window.reported ready
+expect-frames 2
+click 60 196
+expect-list open
+eval document.head.insertAdjacentHTML('beforeend', '<meta id=meta name=viewport content="width=device-width,initial-scale=2">')
+wait-eval visualViewport.scale 2
+expect-list closed
+eval document.getElementById('meta').content = 'width=device-width,initial-scale=1'
+wait-eval visualViewport.scale 1
+click 60 196
+expect-list open
+key Escape
+eval document.getElementById('meta').content = 'width=device-width,minimum-scale=2'
+wait-eval visualViewport.scale 2
+click 120 392
+expect-list closed
+expect-eval window.reported ready"#;
+    let (report, _, _) = loopback_session(script, 12, |_| {});
+    assert!(report.contains("crashes: 0"), "{report}");
+}
+
+#[test]
 fn desktop_nested_select_and_focus_follow_the_visible_control() {
     // Leaf spans y=120..360, clipped by its parent at y=240. After scrolling
     // 48px the clicked point is gone but 12px of the editor remain. At 96px

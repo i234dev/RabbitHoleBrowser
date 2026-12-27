@@ -4,6 +4,7 @@
 
 use super::{FromContent, Overlays, Worker};
 use crate::gui::content::detail::{self, Detail, Marks};
+use crate::gui::content::tiles::SCALES;
 use crate::gui::content::Frame;
 use crate::gui::visual::Visual;
 use rabbithole_engine::dom::NodeId;
@@ -149,7 +150,8 @@ impl Worker {
     }
 
     fn detail_scale(&self) -> f32 {
-        self.view.scale * self.zoom.frame.map_or(self.zoom.visual.scale, |f| f.0)
+        // (No larger than a frame may be: the window magnifies the rest.)
+        (self.view.scale * self.zoom.frame.map_or(self.zoom.visual.scale, |f| f.0)).min(*SCALES.end())
     }
 
     /// What the screen shows of the document (CSS px).

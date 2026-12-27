@@ -124,6 +124,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::gui::content::tests::far::Tiles;
+    use crate::gui::content::FromContent;
 
     /// A session and what keeps its tiles on: without them a zoomed page is
     /// never sharp.
@@ -529,5 +530,32 @@ mod tests {
             assert!((now[0] - before[0]).abs() < 0.01 && (now[1] - before[1]).abs() < 1.5, "{now:?}, not {before:?}");
         }
         s.finish();
+    }
+
+    #[test]
+    fn a_window_that_heeds_no_viewport_meta_is_not_zoomed_by_a_page() {
+        let mut s = open("<p>text");
+        let state = crate::gui::content::PageState { zoom_max: 10.0, zoom_min: 3.0, zoom_initial: 3.0, zoom_layout: 2.0, ..s.app.tab().unwrap().state };
+        let say = |s: &mut Session| {
+            let (id, epoch) = s.app.tab().map(|t| (t.id, t.content.as_ref().unwrap().epoch)).unwrap();
+            s.app.on_content(None, id, epoch, FromContent::State(state));
+            (s.app.visual().scale, s.app.tab().unwrap().layout_zoom())
+        };
+        s.app.viewport_meta = false;
+        assert_eq!(say(&mut s), (1.0, 1.0));
+        s.app.viewport_meta = true;
+        assert_eq!(say(&mut s), (3.0, 2.0));
+        s.finish();
+    }
+
+    #[test]
+    fn a_page_laid_out_narrow_stays_within_the_scales_of_a_frame() {
+        use crate::gui::content::{layout_zoom_at, ViewSize};
+        for scale in [1.0, 3.0, 15.0, 64.0] {
+            let view = ViewSize::new(1200, 800, scale).with_viewport_meta(10.0);
+            assert_eq!(view.scale, scale * layout_zoom_at(10.0, scale));
+            assert_eq!(view.scale, (scale * 10.0).min(64.0));
+            assert_eq!(view.viewport_meta, Some(view.scale / scale));
+        }
     }
 }

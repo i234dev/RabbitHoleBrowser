@@ -85,6 +85,13 @@ pub struct ViewSize {
     pub viewport_meta: Option<f32>,
 }
 
+/// How many times narrower a page shown at `scale` may be laid out when it
+/// asks for `zoom`: a frame has a largest scale.
+pub fn layout_zoom_at(zoom: f32, scale: f32) -> f32 {
+    let most = (tiles::SCALES.end() / scale).clamp(1.0, 10.0);
+    if zoom.is_finite() { zoom.clamp(1.0, most) } else { 1.0 }
+}
+
 impl ViewSize {
     /// View of `width × height` device pixels at `scale`.
     pub fn new(width: u32, height: u32, scale: f32) -> ViewSize {
@@ -103,7 +110,7 @@ impl ViewSize {
     /// times narrower and magnified as much. The document is not told of
     /// another pixel ratio, nor of another screen.
     pub fn with_viewport_meta(mut self, zoom: f32) -> ViewSize {
-        let zoom = if zoom.is_finite() { zoom.clamp(1.0, 10.0) } else { 1.0 };
+        let zoom = layout_zoom_at(zoom, self.scale);
         if zoom > 1.0 {
             self.scale *= zoom;
             self.viewport = Viewport { width: (self.width as f32 / self.scale).max(1.0), height: (self.height as f32 / self.scale).max(1.0) };
@@ -417,6 +424,13 @@ pub struct PageState {
     pub manual_scroll: bool,
     /// The viewport meta does not rule out double-tap zoom.
     pub double_tap: bool,
+}
+
+impl PageState {
+    /// The window does not heed viewport metas: the page says nothing of its zoom.
+    pub fn leave_zoom(&mut self) {
+        (self.zoom_max, self.zoom_min, self.zoom_initial, self.zoom_layout) = (0.0, 0.0, 0.0, 0.0);
+    }
 }
 
 /// `screen.orientation.lock()` keywords.

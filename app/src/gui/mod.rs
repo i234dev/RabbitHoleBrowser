@@ -804,8 +804,9 @@ impl App {
     }
 
     pub(crate) fn page_scale(&self) -> f32 {
-        let layout = |t: &Tab| if self.viewport_meta { t.layout_zoom() } else { 1.0 };
-        self.ui_scale() * self.tabs.get(self.active).map(|t| t.zoom * layout(t)).unwrap_or(1.0)
+        let Some(tab) = self.tabs.get(self.active) else { return self.ui_scale() };
+        let scale = self.ui_scale() * tab.zoom;
+        if self.viewport_meta { scale * content::layout_zoom_at(tab.layout_zoom(), scale) } else { scale }
     }
 
     /// CSS viewport of the active tab.
@@ -3170,7 +3171,10 @@ impl App {
                     self.request_redraw();
                 }
             }
-            FromContent::State(s) => {
+            FromContent::State(mut s) => {
+                if !self.viewport_meta {
+                    s.leave_zoom();
+                }
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 let s = self.tabs[idx].embeds.root_state(s);
                 self.tabs[idx].state = s;

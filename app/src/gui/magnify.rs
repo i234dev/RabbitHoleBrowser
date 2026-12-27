@@ -142,6 +142,10 @@ pub struct Piece<'a> {
     pub part: IRect,
 }
 
+/// More fixed boxes, frames and videos than this over the sharp picture, and
+/// the page is only magnified: each of them cuts every tile.
+const MAX_CUTS: usize = 64;
+
 /// The sharp tiles to draw over the magnified picture.
 pub struct Sharp<'a> {
     pub pieces: Vec<Piece<'a>>,
@@ -262,6 +266,9 @@ pub fn sharp<'a>(frame: &'a Frame, m: &Magnify, scroll: (f32, f32), scale: f32, 
         cuts.extend(pinned(frame, picture, scroll, scale).into_iter().map(|r| outward(m.to_window(r))));
     }
     cuts.retain(|c| !c.intersect(&area).is_empty());
+    if cuts.len() > MAX_CUTS {
+        return None;
+    }
     let edge = |v: i32, at: f32| (at + v as f32 * k).round() as i32;
     let start = t.updates.partition_point(|u| (u.key.layer as usize) < id);
     let mut pieces = Vec::new();
@@ -384,5 +391,23 @@ mod tests {
             }
         }
         assert!(without(r, &[IRect::new(-1, -1, 40, 40)]).is_empty());
+    }
+
+    #[test]
+    fn a_page_with_too_much_over_it_is_only_magnified() {
+        use crate::gui::content::{LayerInfo, LayerTree, TileData, TiledFrame};
+        use rabbithole_engine::gfx::Color;
+        use std::sync::Arc;
+        let info = |id, kind, size| LayerInfo { id, kind, origin_dev: (0, 0), size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None };
+        let kind = TileLayerKind::Detail { scale: 2.0f32.to_bits(), loose: false };
+        let tree = LayerTree { layers: vec![info(0, TileLayerKind::Base, (512, 512)), info(1, kind, (16384, 16384))], scale: 1.0, background: Color::WHITE };
+        let tiles = (0..4096).map(|i| TileUpdate { key: TileKey { layer: 1, col: i % 64, row: i / 64 }, gen: 1, data: TileData::Solid(0), patch: None }).collect();
+        let mut frame = crate::gui::snapshots::frame_from(&mut Canvas::new(512, 512), 512.0);
+        frame.tiles = Some(TiledFrame::new(Arc::new(tree), tiles));
+        let m = Magnify { area: IRect::new(0, 0, 512, 512), k: 2.0, at: (0.0, 0.0) };
+        let bands = |n: usize| (0..n).map(|i| Rect::new((i % 64) as f32 * 4.0, (i / 64) as f32 / 64.0, 1.0, 0.5)).collect::<Vec<_>>();
+        assert_eq!(sharp(&frame, &m, (0.0, 0.0), 1.0, &[]).unwrap().pieces.len(), 4);
+        assert!(sharp(&frame, &m, (0.0, 0.0), 1.0, &bands(MAX_CUTS)).unwrap().pieces.len() > 64);
+        assert!(sharp(&frame, &m, (0.0, 0.0), 1.0, &bands(16_000)).is_none());
     }
 }
