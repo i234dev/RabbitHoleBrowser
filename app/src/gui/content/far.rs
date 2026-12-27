@@ -350,6 +350,11 @@ impl Far {
         let busy = since != 0;
         let (stamp, source, plan) = {
             let mut st = lock(&self.state);
+            // (What is missing is worked out only for a thread that will not paint it in time.)
+            if !st.painting && st.current.is_some() && st.source.is_some() && (!busy || now_ms().saturating_sub(since) < PATIENCE_MS) {
+                self.say(&st, scroll.1, if busy { "to paint" } else { "idle thread" });
+                return Step::Wait { busy };
+            }
             if !st.painting { if let Some(cur) = st.current.as_mut() { cur.prepare(); } }
             if st.painting { self.say(&st, scroll.1, "painting"); return Step::Wait { busy: true }; }
             let (Some(cur), Some(source)) = (&st.current, &st.source) else {
@@ -360,12 +365,9 @@ impl Far {
             let view = &source.source.view;
             if scroll.0 != cur.frame.scroll.0 || view.scale != tiles.tree.scale { self.say(&st, scroll.1, "another scale"); return Step::Done; }
             let Some(plan) = plan(cur, tiles, scroll.1, dir, moving, &source) else { self.say(&st, scroll.1, "beyond the list"); return Step::Done };
-            self.say(&st, scroll.1, if !busy { "idle thread" } else { "to paint" });
+            self.say(&st, scroll.1, "to paint");
             (st.stamp, source.clone(), plan)
         };
-        if !busy || now_ms().saturating_sub(since) < PATIENCE_MS {
-            return Step::Wait { busy };
-        }
         let mut done = Vec::new();
         for (id, jobs) in &plan.jobs {
             let src = source.of(*id).expect("planned from it");
