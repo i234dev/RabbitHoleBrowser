@@ -492,6 +492,23 @@ fn absolute_does_not_affect_height() {
 }
 
 #[test]
+fn a_fixed_background_without_a_picture_does_not_depend_on_the_scroll() {
+    let depends = |css: &str| Fixture::new("<p>text <b>bold</b></p>", css).layout().depends_on_page_scroll();
+    assert!(!depends("body{background-attachment:fixed;background-size:cover;background-color:#eee}"));
+    assert!(!depends("b{background:red fixed}"));
+    assert!(depends("body{background-attachment:fixed;background-image:linear-gradient(red,blue)}"));
+    assert!(depends("body{background:url(a.png) fixed, none}"));
+    assert!(depends("b{background:linear-gradient(red,blue) fixed}"));
+    // The colour covers the same box whatever the attachment is.
+    let list = |css: &str| {
+        let mut fx = Fixture::new("<p>text <b>bold</b></p>", css);
+        fx.page_scroll = (0.0, 40.0);
+        format!("{:?}", fx.display_list().items)
+    };
+    assert_eq!(list("p,b{background-color:#eee;background-attachment:fixed}"), list("p,b{background-color:#eee}"));
+}
+
+#[test]
 fn overflow_hidden_keeps_height() {
     let html = "<div style='height:40px;overflow:hidden'><p>a</p><p>b</p><p>c</p><p>d</p></div>";
     let fx = Fixture::new(html, "");
