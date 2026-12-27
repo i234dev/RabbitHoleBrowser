@@ -62,7 +62,13 @@ struct Scratch {
     /// Where the document last asked about hides its owner whatever that shows
     /// (its `under` is left out). Empty when nothing worth it.
     solid: Option<(ChildView, Rect)>,
+    /// Pictures of one document in a row where only its owner changed.
+    moves: u32,
 }
+
+/// Pictures of a page that moves under a document before it is worth asking what the document hides:
+/// that takes about as long as two of them, and the first ones show where a finger is going.
+const MOVES_FIRST: u32 = 4;
 
 impl Scratch {
     fn pixels(&mut self, (w, h): (u32, u32), view: Option<ChildView>, paint: impl FnOnce(&mut Canvas)) -> &Canvas {
@@ -95,11 +101,15 @@ impl Scratch {
         let alone = |v: ChildView| ChildView { under: None, ..v };
         let kept = self.canvas.as_ref().is_some_and(|c| (c.width, c.height) == (w, h))
             && self.painted.is_some_and(|p| p != view && alone(p) == alone(view));
+        if self.painted != Some(view) { self.moves = if kept { self.moves.saturating_add(1) } else { 0 }; }
         if !kept {
             return self.pixels((w, h), Some(view), |dst| paint(dst, whole));
         }
         let known = self.solid.filter(|s| s.0 == alone(view)).map(|s| s.1);
         let Some(solid) = known else {
+            if self.moves < MOVES_FIRST {
+                return self.pixels((w, h), Some(view), |dst| paint(dst, whole));
+            }
             self.solid = Some((alone(view), solid_box((w, h), whole, document)));
             return self.pixels((w, h), Some(view), |dst| paint(dst, whole));
         };

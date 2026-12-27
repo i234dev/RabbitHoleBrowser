@@ -310,7 +310,7 @@ fn a_page_that_scrolls_under_a_dialog_is_painted_only_beside_it() {
     let red = Color::rgb(200, 0, 0);
     let mut tree = Tree::default();
     let route = node(&mut tree, ROOT, AT, RemoteAnchor::Viewport, picture(red));
-    for scroll in [0, 3, 21, 22, 40] {
+    for scroll in [0, 3, 21, 22, 40, 41, 7] {
         let root = page();
         assert_eq!(window(&mut tree, &root, scroll as f32).data, alone(&root, scroll, red), "scroll {scroll}");
     }
@@ -320,17 +320,17 @@ fn a_page_that_scrolls_under_a_dialog_is_painted_only_beside_it() {
     let green = Color::rgb(0, 160, 0);
     tree.nodes[0].document.as_mut().unwrap().frame = Some(picture(green));
     tree.display.frame_changed(route);
-    for scroll in [40, 41, 60] {
+    for scroll in [7, 41, 60, 0, 1, 2, 30] {
         let root = page();
         assert_eq!(window(&mut tree, &root, scroll as f32).data, alone(&root, scroll, green), "new picture, scroll {scroll}");
     }
 
-    // Asked for only beside the box from the third picture on.
+    // Once it moves, asked for only beside the box.
     let (size, whole) = ((90, 70), Rect::new(0.0, 0.0, 90.0, 70.0));
     let mut scratch = Scratch::default();
     let areas = std::cell::RefCell::new(Vec::new());
-    for step in 0..4 {
-        let view = ChildView { route, seq: 1, visible: whole, scroll: (0.0, 0.0), scale: 1.0, under: Some((ROOT, 1, (0.0, step as f32), (4, 2))) };
+    for step in 0..MOVES_FIRST as u8 + 3 {
+        let view = ChildView { route, seq: 1, visible: whole, scroll: (0.0, 0.0), scale: 1.0, under: Some((ROOT, 1, (0.0, f32::from(step)), (4, 2))) };
         areas.borrow_mut().push(0.0);
         scratch.pixels_over(size, view, whole, |c, r| {
             c.fill_rect(r, Color::rgb(step, 0, 0));
@@ -341,5 +341,6 @@ fn a_page_that_scrolls_under_a_dialog_is_painted_only_beside_it() {
         assert!((0..70).all(|y| (0..90).all(|x| c.data[y * 90 + x] & 0xff_ffff == if dialog.contains(x as f32 + 0.5, y as f32 + 0.5) { 0xff_ffff } else { u32::from(step) << 16 })), "step {step}");
     }
     let areas = areas.into_inner();
-    assert!(areas[..2] == [6300.0; 2] && areas[2] == areas[3] && areas[2] <= 6300.0 - 48.0 * 32.0, "{areas:?}");
+    let (first, rest) = areas.split_at(MOVES_FIRST as usize + 1);
+    assert!(first.iter().all(|a| *a == 6300.0) && rest.len() == 2 && rest.iter().all(|a| *a <= 6300.0 - 48.0 * 32.0), "{areas:?}");
 }
