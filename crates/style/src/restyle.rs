@@ -36,10 +36,11 @@ fn feature_hash(kind: u8, s: &str) -> u32 {
     hash_bytes(kind, s.bytes())
 }
 
-/// [`feature_hash`] of an element's tag as selectors name it: they have `foreignObject` in small
-/// letters and match it without looking at the case.
+/// [`feature_hash`] of a tag, the same for both cases of a letter: selectors have `foreignObject`
+/// in small letters and match it without looking at the case. (One bit is all that tells them
+/// apart; other characters that share a hash only make the filter say "maybe".)
 fn tag_hash(tag: &str) -> u32 {
-    hash_bytes(b't', tag.bytes().map(|b| b.to_ascii_lowercase()))
+    hash_bytes(b't', tag.bytes().map(|b| b | 0x20))
 }
 
 #[inline]
@@ -138,7 +139,7 @@ pub(crate) fn ancestor_hashes(sel: &Selector) -> [u32; 4] {
         } else if let Some(cls) = c.classes.first() {
             feature_hash(b'.', cls)
         } else if let Some(t) = c.tag.as_deref().filter(|t| *t != "*") {
-            feature_hash(b't', t)
+            tag_hash(t)
         } else {
             continue;
         };
