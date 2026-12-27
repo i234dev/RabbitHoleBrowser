@@ -76,6 +76,32 @@ fn scrolling_layers_follow_added_and_removed_background_and_float_phases() {
 }
 
 #[test]
+fn only_links_within_the_origin_are_visited() {
+    let (engine, mut page) = load(
+        r#"<!doctype html><a id="own" href="/seen">Own</a><a id="other" href="https://other.test/seen">Other</a>
+        <a id="like" href="https://example.test.other.test/seen">Like</a><a id="port" href="https://example.test:8443/seen">Port</a>"#,
+    );
+    for url in ["https://example.test/seen", "https://other.test/seen", "https://example.test.other.test/seen", "https://example.test:8443/seen"] {
+        engine.visited.borrow_mut().insert(url.to_string());
+    }
+    engine.restyle(&mut page);
+    let expected: std::collections::HashSet<_> = [id(&page, "own")].into();
+    assert_eq!(*page.state.visited, expected);
+}
+
+#[test]
+fn a_link_to_a_part_of_the_page_is_visited_once_followed() {
+    let (engine, mut page) = load(r##"<!doctype html><a id="page" href="?">Page</a><a id="part" href="#part">Part</a><a id="rest" href="#rest">Rest</a>"##);
+    page.doc.set_attr(id(&page, "page"), "href", Some("./"));
+    engine.restyle(&mut page);
+    let visited = |page: &rabbithole_engine::Page| ["page", "part", "rest"].map(|n| page.state.visited.contains(&id(page, n)));
+    assert_eq!(visited(&page), [true, false, false]);
+    let url = Url::parse("https://example.test/#part").unwrap();
+    assert!(engine.navigate_fragment(&mut page, url, true, false).is_some());
+    assert_eq!(visited(&page), [true, true, false]);
+}
+
+#[test]
 fn visited_links_follow_subtree_removals_and_base_changes() {
     let (engine, mut page) = load(
         r#"<!doctype html><main id="container"><div id="remove"><a href="/other">Other</a></div>

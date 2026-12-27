@@ -3066,7 +3066,7 @@ impl App {
             FromContent::Hanging => {
                 if active { self.request_redraw(); }
             }
-            FromContent::RasterReleased => {}
+            FromContent::RasterReleased | FromContent::RasterQuiet => {}
             FromContent::VideoReady => {
                 if active {
                     rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsVideo, 1);

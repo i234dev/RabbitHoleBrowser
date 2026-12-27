@@ -510,6 +510,9 @@ pub enum FromContent {
     /// The hidden page let go of its raster memory: its transport may give the
     /// shared buffers back as well (never crosses to the browser).
     RasterReleased,
+    /// No frame of tiles for a while: the transport may give back the buffers
+    /// it has to spare (never crosses to the browser).
+    RasterQuiet,
     /// A release on the play button of a blocked video was handled by the
     /// page without starting the video: the UI drops its pressed state.
     PressRejected,

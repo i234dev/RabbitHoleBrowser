@@ -37,12 +37,14 @@ impl CacheConfig {
 
     /// Android allocates every slice up front. Start with room for a
     /// phone viewport and its prefetch ring (96 tiles, 24 MiB). Larger
-    /// scenes grow the array in one step. Never shrink it during a fling.
+    /// scenes grow the array by steps of 8 MiB (doubled at once, a scene of
+    /// a few tiles more held 24 MiB it never filled). It never shrinks while
+    /// tiles are shown: a new size sends every tile up again.
     pub fn for_scene(mut self, pinned: usize, current: usize) -> Self {
         const PHONE_SLOTS: usize = 96;
-        if current <= PHONE_SLOTS && pinned.saturating_add(self.prefetch_per_frame) <= PHONE_SLOTS {
-            self.capacity_slots = self.capacity_slots.min(PHONE_SLOTS);
-        }
+        const STEP: usize = 32;
+        let need = pinned.saturating_add(self.prefetch_per_frame).saturating_sub(PHONE_SLOTS).div_ceil(STEP).saturating_mul(STEP).saturating_add(PHONE_SLOTS);
+        self.capacity_slots = self.capacity_slots.min(need.max(current));
         self
     }
 
@@ -408,7 +410,12 @@ mod tests {
         let cfg = CacheConfig::default();
         assert_eq!(cfg.for_scene(45, 0).capacity_slots, 96);
         assert_eq!(cfg.for_scene(88, 96).capacity_slots, 96);
-        assert_eq!(cfg.for_scene(89, 96).capacity_slots, 192);
+        assert_eq!(cfg.for_scene(89, 96).capacity_slots, 128);
+        assert_eq!(cfg.for_scene(120, 128).capacity_slots, 128);
+        assert_eq!(cfg.for_scene(121, 128).capacity_slots, 160);
+        assert_eq!(cfg.for_scene(45, 128).capacity_slots, 128, "not smaller while tiles are shown");
+        assert_eq!(cfg.for_scene(400, 96).capacity_slots, 192);
+        assert_eq!(cfg.for_scene(45, 1).capacity_slots, 96, "after its storage was let go");
         assert_eq!(cfg.for_scene(45, 192).capacity_slots, 192);
         assert_eq!(CacheConfig::with_mib(12).for_scene(45, 0).capacity_slots, 48);
     }

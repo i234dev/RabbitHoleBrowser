@@ -4281,7 +4281,8 @@ impl Engine {
         self.sync_frames(page);
         // (After the events: `popstate` still sees the old `:target`.)
         let retargeted = page.set_target(url.fragment.as_deref());
-        if retargeted && page.has_dynamic_rules {
+        let first_visit = self.visited.borrow_mut().insert(url.to_string());
+        if retargeted && page.has_dynamic_rules || first_visit {
             self.restyle(page);
         }
         if let Some(y) = self.fragment_scroll(page, url.fragment.as_deref().unwrap_or("")) {
