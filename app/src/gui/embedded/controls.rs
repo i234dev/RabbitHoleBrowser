@@ -41,7 +41,11 @@ impl Tree {
             || app.dropdown.is_some() || !options_ok(&options) {
             return;
         }
+        // (Below that zoom the page cannot be shown: see `App::select_document`.)
+        if app.viewport_meta && tab.zoom_limits().0 > 1.0 { return; }
         let Some((anchor, clip)) = self.display.control(route, rect) else { return };
+        // The list is placed in the unmagnified picture of the page.
+        app.set_visual(Default::default(), false);
         let chrome = app.chrome();
         let target = Select { route, node, control: rect, anchor, bounds: Rect::default() };
         let mut selected = None;
@@ -88,6 +92,9 @@ impl App {
     fn select_document(&self, target: Select) -> Option<&Document> {
         let tab = self.tab()?;
         if tab.frame.is_none() || !self.select_allowed() { return None; }
+        // The list is part of the picture that is magnified, while a press
+        // looks for its rows where they were: a zoom ends it.
+        if tab.visual.zoomed() || tab.shown_visual().zoomed() { return None; }
         let tree = &tab.embeds;
         let doc = tree.focused(target.route, tab.scroll)?;
         if doc.state.focus_control != Some((target.node, target.control))

@@ -217,6 +217,39 @@ Tests: `tests/framebuffers.rs`, `tests/blit.rs`, `tests/buffer_selection.rs`,
 (one draw writing a 2D texture and a cube face) and the `webgl2_*` framebuffer
 script tests.
 
+## Drawing in a GPU process (Android, off by default)
+
+With the system property `debug.rabbithole.webgl_gpu` set to 1, read once per
+browser process, WebGL contexts of ordinary windows are drawn by OpenGL ES in a
+process of their own. Private windows never use it. Everything else on this page
+describes the software renderer, which stays in use everywhere else and takes
+over when the GPU process cannot be had.
+
+- The renderer keeps the whole WebGL state without pixels, answers the page and
+  sends each command on (`crates/webgl/src/client.rs`). The service runs the same
+  state machine again and is the judge: it draws only what that accepts, and ends
+  the context when the two disagree (`service.rs`). Our own GLSL front end checks
+  every shader and prints it anew for the driver, without the page's text or names
+  (`glsl/emit*`).
+- The browser starts the service (`GpuService`: its own process, not exported,
+  with the browser's user id) and hands each renderer one end of a socket. It sees
+  none of what goes through it (`app/src/gui/ipc/gpu.rs`, `gpu_link.rs`).
+- Limits, all in `gpu.rs` and `service.rs`: connections and contexts, bytes, work
+  per frame, memory of the process, and time without progress. A process that
+  breaks one ends itself; contexts are lost, and after repeated losses a site, or
+  the session, draws in software.
+- Pictures come back through shared memory. A canvas that has presented four
+  animation frames in a row is shown one frame late, so the page makes the next
+  frame meanwhile. A page waits at most 50 ms for a picture; later ones hold its
+  animation frames, not its timers or events. Commands the service has not read
+  wait in the renderer, up to 32 MiB. Reading the canvas always gives the frame
+  the page drew.
+- A page is told of a lost context within about a second, also when it makes no
+  call.
+
+Known gaps: uploads over 48 MiB are refused; a draw whose shadow sampler reads a
+colour texture is accepted, which Chrome refuses.
+
 ## Not supported
 
 - Multisampled rendering. `renderbufferStorageMultisample` accepts up to four

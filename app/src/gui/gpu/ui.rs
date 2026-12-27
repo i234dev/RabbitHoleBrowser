@@ -6,7 +6,7 @@
 use super::patch;
 use super::scene::{cpu_plan, plan, Clearances, CpuReason, IRect, PatchInfo, SceneConfig, SceneInput, ScenePlan, ThumbSpec};
 use super::tile_cache::CacheConfig;
-use crate::gui::chrome::{pal, PageScrollbar};
+use crate::gui::chrome::pal;
 use crate::gui::content::clip_ints;
 use crate::gui::App;
 use std::collections::BTreeMap;
@@ -32,7 +32,7 @@ pub(crate) fn window_damage(
 ) -> crate::gui::present_damage::Damage {
     let (w, h) = size;
     let Some(job) = scene else { return tracker.diff(canvas, w, h, key) };
-    let regions = job.plan.quads.iter().filter(|q| q.source == super::scene::Source::Window).map(|q| {
+    let regions = job.plan.window_quads().map(|q| {
         crate::gui::present_damage::DRect {
             x: q.src.0 as usize, y: q.src.1 as usize, w: q.dest.w as usize, h: q.dest.h as usize,
         }
@@ -252,15 +252,28 @@ impl App {
         let chrome = self.chrome();
         let area = chrome.page_area();
         let scale = self.page_scale();
-        let vp = self.css_viewport();
         // The page area in whole px, and what the CPU composes in it.
         let area_px = clip_ints(w, h, area).map(|(x0, y0, x1, y1)| IRect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))).unwrap_or(IRect::new(0, 0, 0, 0));
         let overlays = self.overlay_rects(area);
-        let set = self.patch_set(area, area_px, scale, &overlays);
+        let magnify = self.magnify(w, h);
+        if magnify.is_some() && super::array_backend::NO_PAGE_TARGET.load(std::sync::atomic::Ordering::Relaxed) {
+            count_path(Some(CpuReason::Unproven("zoom")));
+            return None;
+        }
+        // At rest the CPU draws the sharp pictures of frames of other processes.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if magnify.is_some() && self.zoom_rests() && self.tab().is_some_and(|t| t.embeds.has_sharp()) {
+            count_path(Some(CpuReason::Unproven("zoomed-frames")));
+            return None;
+        }
+        let set = self.patch_set(area, area_px, scale, &overlays, magnify.is_some());
         let clear = self.gpu_clearances(set.embeds_ok, set.overlays_ok);
+        let holes = if magnify.is_some() { self.picture_holes(area, scale) } else { Vec::new() };
+        let bar = self.page_scrollbar();
         let tab = self.tabs.get(self.active)?;
-        let thumb = PageScrollbar::new(area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1).map(|b| ThumbSpec { rect: b.thumb, color: crate::gui::chrome::scroll_thumb(tab.frame.as_ref().map(|f| f.background)) });
-        let input = SceneInput { frame: tab.frame.as_ref(), scroll: tab.shown_scroll(), scale, area, target: (w, h), tab: tab.id, clear, thumb, patch: PatchInfo { rects: &set.rects, video_patched: set.video_ok } };
+        let zoom = magnify.map(|m| (m, tab.frame.as_ref().and_then(|f| crate::gui::magnify::sharp(f, &m, tab.shown_scroll(), scale, &holes))));
+        let thumb = bar.map(|b| ThumbSpec { rect: b.thumb, color: crate::gui::chrome::scroll_thumb(tab.frame.as_ref().map(|f| f.background)) });
+        let input = SceneInput { frame: tab.frame.as_ref(), scroll: tab.shown_scroll(), scale, area, target: (w, h), tab: tab.id, clear, thumb, patch: PatchInfo { rects: &set.rects, video_patched: set.video_ok }, zoom };
         let mut p = plan(&input, &SceneConfig::default());
         let capacity = cache_config().capacity_slots;
         if p.cpu.is_none() {
@@ -292,7 +305,7 @@ impl App {
     /// over the page (`overlays`, any size: only their part in the area
     /// counts). Merged, whole px. Over budget (or patches off) the CPU
     /// composes the page and nothing is covered.
-    fn patch_set(&self, area: rabbithole_engine::gfx::Rect, area_px: IRect, scale: f32, overlays: &[(rabbithole_engine::gfx::Rect, &'static str)]) -> PatchSet {
+    fn patch_set(&self, area: rabbithole_engine::gfx::Rect, area_px: IRect, scale: f32, overlays: &[(rabbithole_engine::gfx::Rect, &'static str)], zoomed: bool) -> PatchSet {
         let mut set = PatchSet { rects: Vec::new(), embeds_ok: true, video_ok: true, overlays_ok: true, embed_n: 0, video_n: 0, overlay_n: 0 };
         let overlay_px: Vec<IRect> = overlays.iter().map(|(r, _)| patch::pixels_of(r.inset(-OVERLAY_MARGIN, -OVERLAY_MARGIN, -OVERLAY_MARGIN, -OVERLAY_MARGIN), area_px)).filter(|r| !r.is_empty()).collect();
         let (embeds, video) = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (t, f))) {
@@ -315,7 +328,9 @@ impl App {
         }
         // A child frame without a pixel in view needs no patch (and a child
         // that has none yet leaves its marker, as on the CPU).
-        if patches_enabled() && patch::within_budget(&all, area_px) {
+        // (Patches are part of the page picture: over a zoomed one the CPU
+        // draws the overlays, which are not magnified.)
+        if patches_enabled() && patch::within_budget(&all, area_px) && !(zoomed && on > 0) {
             set.rects = all;
             (set.embed_n, set.video_n, set.overlay_n) = (en, vn, on);
         } else {

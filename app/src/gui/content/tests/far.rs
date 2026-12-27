@@ -3,16 +3,40 @@
 use super::*;
 use crate::gui::content::tiles::{LayerProps, TileData, TileKey, TileLayerKind};
 use std::collections::HashMap;
+use std::thread::ThreadId;
 
 /// Tile frames of a tab that runs in this process.
 struct Tab { h: ContentHandle, rx: Received, id: u64, gens: HashMap<TileKey, u64>, frames: u32, props: Option<LayerProps>, _tiles: Tiles }
 
-/// The tiles stay on while the test runs.
-struct Tiles(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+/// The tiles stay on while the test runs. (Others switch them off for the whole program.)
+pub(in crate::gui) struct Tiles(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+/// The test that has them.
+static OWNER: std::sync::Mutex<Option<ThreadId>> = std::sync::Mutex::new(None);
+
+fn owner() -> std::sync::MutexGuard<'static, Option<ThreadId>> {
+    OWNER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tests take turns, and each ends in a minute or two even on a busy machine.
+const TURN: Duration = Duration::from_secs(900);
 
 impl Tiles {
-    fn on() -> Tiles {
-        let guard = super::tiled_base::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    pub(in crate::gui) fn on() -> Tiles {
+        let me = std::thread::current().id();
+        // (A lock taken twice by one thread is never given.)
+        assert!(*owner() != Some(me), "this test has the tiles already: let go of them first");
+        let end = Instant::now() + TURN;
+        let guard = loop {
+            match super::tiled_base::SWITCH.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            assert!(Instant::now() < end, "no turn with the tiles in {TURN:?}: another test keeps them");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        *owner() = Some(me);
         rabbithole_engine::tiles::set_test_override(Some(true));
         super::super::tiled::set_transport_test_override(Some(true));
         Tiles(guard)
@@ -21,6 +45,7 @@ impl Tiles {
 
 impl Drop for Tiles {
     fn drop(&mut self) {
+        *owner() = None;
         super::super::tiled::set_transport_test_override(None);
         rabbithole_engine::tiles::set_test_override(None);
     }
@@ -284,4 +309,57 @@ fn both_senders_keep_tiles_in_order() {
     let last = t.drain(Duration::from_millis(1500)).expect("frames");
     let px = shown(&last, y);
     for at in [5u32, 300, 590] { assert_eq!(px[at as usize * 800 + 700], row_color((y as u32 + at) / 40), "at {at} of {y}"); }
+}
+
+fn detail(f: &Frame) -> bool {
+    f.tiles.as_ref().unwrap().tree.layers.last().is_some_and(|l| matches!(l.kind, TileLayerKind::Detail { .. }))
+}
+
+/// A zoomed page: the sharp picture is on a grid of its own and stays out of the frames painted here; the
+/// page's thread brings it back.
+#[test]
+fn a_zoomed_page_is_painted_ahead_without_its_sharp_picture() {
+    let mut t = Tab::open(&page("", ""));
+    t.h.send(ToContent::VisualViewport { scale: 3.0, x: 100.0, y: 100.0, pinching: false });
+    t.frame(Duration::from_secs(5), detail).expect("a sharp picture");
+    t.drain(Duration::from_millis(700));
+    t.block(2500);
+    std::thread::sleep(Duration::from_millis(200));
+    let y = 6000.0;
+    t.h.send(ToContent::Scroll { x: 0.0, y });
+    let (_, f) = t.frame(Duration::from_secs(2), |f| f.missing_px(600.0, y, 1.0) == 0.0).expect("painted during the script");
+    assert!(!detail(&f), "{:?}", f.tiles.as_ref().unwrap().tree.layers);
+    assert_eq!(shown(&f, y)[300 * 800 + 700], row_color((y as u32 + 300) / 40));
+    t.frame(Duration::from_secs(8), |f| f.scroll.1 == y && detail(f)).expect("sharp again");
+}
+
+/// While text is edited on a zoomed page its frames are one canvas cut into tiles: nothing is painted
+/// ahead from tiles that do not hold what that canvas does. Afterwards it is again.
+#[test]
+fn nothing_is_painted_ahead_of_a_canvas_cut_into_tiles() {
+    let mut t = Tab::open(&page("#i{position:absolute;left:300px;top:20px}", "<input id=i>"));
+    t.h.send(ToContent::VisualViewport { scale: 3.0, x: 200.0, y: 0.0, pinching: false });
+    t.frame(Duration::from_secs(5), detail).expect("a sharp picture");
+    let y = 6000.0;
+    for edited in [true, false] {
+        t.h.send(ToContent::Eval(if edited { "i.focus({ preventScroll: true })" } else { "i.blur()" }.into()));
+        t.h.send(ToContent::Scroll { x: 0.0, y: 0.0 });
+        t.drain(Duration::from_millis(1000));
+        t.block(2000);
+        std::thread::sleep(Duration::from_millis(200));
+        t.h.send(ToContent::Scroll { x: 0.0, y });
+        let ahead = t.frame(Duration::from_millis(1300), |f| f.missing_px(600.0, y, 1.0) == 0.0);
+        assert_eq!(ahead.is_none(), edited, "edited: {edited}");
+        t.frame(Duration::from_secs(8), |f| f.scroll.1 == y).expect("the page's own frame");
+    }
+}
+
+/// A second turn asked for by the test that has the first fails at once instead of waiting for ever.
+#[test]
+fn the_tiles_cannot_be_taken_twice_by_one_test() {
+    let tiles = Tiles::on();
+    let twice = std::panic::catch_unwind(|| drop(Tiles::on()));
+    assert!(twice.is_err());
+    drop(tiles);
+    drop(Tiles::on());
 }

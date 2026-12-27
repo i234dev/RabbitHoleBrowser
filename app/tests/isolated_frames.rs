@@ -534,6 +534,9 @@ const CHAIN_THREE: &str = r#"<!doctype html><style>html,body{margin:0;background
 
 const MATTE_LEAF: &str = r#"<!doctype html><style>html,body{margin:0;background:#33bb33;height:100%}</style><body>"#;
 
+/// Lines of one CSS px.
+const ZOOM_CHILD: &str = "<!doctype html><style>body{margin:0;height:2000px;background:repeating-linear-gradient(90deg,#f00 0 1px,#0f0 1px 2px)}</style>";
+
 fn matte_page(path: &str) -> Option<String> {
     let frame = r#"<div id="box"><iframe src="$B/matte-child"></iframe></div>"#;
     Some(match path {
@@ -552,6 +555,8 @@ fn matte_page(path: &str) -> Option<String> {
         "/matte-local-block" => matte_owner(".dim{background:rgba(0,0,0,.2);pointer-events:auto}", r#"<div id="box"><iframe src="$A/matte-local-middle"></iframe></div><div class="dim" onclick="window.ownerClicks++"></div>"#),
         "/matte-local-middle" => MATTE_LOCAL_MIDDLE.into(),
         "/matte-child" => MATTE_CHILD.into(),
+        "/zoom-lines" => matte_owner("", &frame.replace("matte-child", "zoom-child")),
+        "/zoom-child" => ZOOM_CHILD.into(),
         "/matte-middle" => MATTE_MIDDLE.into(),
         "/deep-owner" => chain_owner(".dim{background:rgba(0,0,0,.2);pointer-events:none}", "$A/deep-one"),
         "/deep-one" => DEEP_ONE.into(),
@@ -1740,6 +1745,23 @@ fn desktop_frame_under_a_translucent_owner_overlay_shows_through_it() {
     });
 }
 
+#[test]
+fn desktop_frame_of_another_process_is_sharp_on_a_zoomed_page() {
+    let script = "open $A/zoom-lines\nwait-load 20\nexpect-frames 1 20\nwait 1\nshot flat\npinch 190 140 3\nwait 2\nshot zoomed\npinch 190 140 0.1\nwait 1\nshot again";
+    let (report, _, _) = loopback_session(script, 30, |dir| {
+        let shot = |name: &str| image::open(dir.join(name)).unwrap().into_rgb8();
+        let (flat, zoomed, again) = (shot("flat.png"), shot("zoomed.png"), shot("again.png"));
+        let top = matte_top(&flat);
+        let row: Vec<[u8; 3]> = (60..500).map(|x| zoomed.get_pixel(x, top + 140).0).collect();
+        // Every CSS px is three px wide, with nothing between the colours.
+        assert!(row.iter().all(|&p| near(p, [255, 0, 0]) || near(p, [0, 255, 0])), "{:?}", &row[..12]);
+        let edges = row.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!((144..=149).contains(&edges), "{edges} edges in 440 px");
+        assert!(flat == again, "unzoomed, the page is as it was");
+    });
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+}
+
 fn reddish(p: [u8; 3]) -> bool { near(p, [0xcc, 0x22, 0x22]) }
 fn bluish(p: [u8; 3]) -> bool { near(p, [0x22, 0x22, 0xcc]) }
 
@@ -2361,6 +2383,38 @@ tabs"#;
     }
     #[cfg(windows)]
     assert!(report.contains("restricted token+LPAC+job+Win32k lockdown"), "{report}");
+    assert!(report.contains("crashes: 0"), "{report}");
+}
+
+#[test]
+fn desktop_the_list_of_a_nested_select_ends_when_the_page_zooms() {
+    let script = r#"phone
+open $A/input-owner
+wait-load 20
+wait-eval window.reported ready
+expect-frames 2
+click 60 196
+expect-list open
+eval document.head.insertAdjacentHTML('beforeend', '<meta id=meta name=viewport content="width=device-width,initial-scale=2">')
+wait-eval visualViewport.scale 2
+expect-list closed
+eval document.getElementById('meta').content = 'width=device-width,initial-scale=1'
+wait-eval visualViewport.scale 1
+click 60 196
+expect-list open
+key Escape
+eval document.getElementById('meta').content = 'width=device-width,initial-scale=2'
+wait-eval visualViewport.scale 2
+click 60 196
+expect-list open
+wait-eval visualViewport.scale 1
+key Escape
+eval document.getElementById('meta').content = 'width=device-width,minimum-scale=2'
+wait-eval visualViewport.scale 2
+click 60 196
+expect-list closed
+expect-eval window.reported ready"#;
+    let (report, _, _) = loopback_session(script, 12, |_| {});
     assert!(report.contains("crashes: 0"), "{report}");
 }
 

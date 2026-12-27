@@ -7,5 +7,17 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# The device that keeps the pixels on a GPU (OpenGL ES 3.0 through EGL).
+gles = ["dep:glow"]
+
 [dependencies]
 rabbithole-tls.workspace = true
+glow = { version = "0.16", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+glow = "0.16"
+
+[[example]]
+name = "gles_check"
+required-features = ["gles"]

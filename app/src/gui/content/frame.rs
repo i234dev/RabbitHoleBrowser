@@ -82,6 +82,9 @@ impl VideoLayer {
         Self { plane, source: VideoSource::Local { reader, _wake: wake }, size, pending }
     }
 
+    /// Where it is drawn: CSS px of the page.
+    pub(super) fn place(&self) -> Rect { self.plane.clip }
+
     /// A layer showing the pictures of a renderer process's stream.
     pub fn remote(plane: VideoPlane, size: (u32, u32), video: Arc<RemoteVideo>) -> Self {
         Self { plane, source: VideoSource::Remote(video), size, pending: Arc::new(AtomicBool::new(false)) }
@@ -381,7 +384,7 @@ impl Frame {
     /// scroll (fixed or sticky bands, or the layers above a tiled page's
     /// base). Without any, everything is baked at the painted scroll.
     pub fn has_moving_layers(&self) -> bool {
-        !self.layers.is_empty() || self.tiles.as_ref().is_some_and(|t| t.tree.layers.len() > 1)
+        !self.layers.is_empty() || self.tiles.as_ref().is_some_and(|t| t.tree.layers.iter().skip(1).any(|l| !l.kind.is_detail()))
     }
 
     /// The same frame with its tiles composed into a canvas (what a peer
@@ -594,7 +597,7 @@ impl Frame {
 
     /// `clip` with all of each such box it touches: a box is filtered whole, from what is drawn
     /// below it.
-    fn with_backdrops(&self, area: Rect, corner: (i32, i32), mut clip: Rect, scroll: (f32, f32), scale: f32) -> Rect {
+    pub(crate) fn with_backdrops(&self, area: Rect, corner: (i32, i32), mut clip: Rect, scroll: (f32, f32), scale: f32) -> Rect {
         let mut boxes: Vec<Rect> = self.backdrop_rects(area, scroll, scale).into_iter().map(|r| r.translate(-corner.0 as f32, -corner.1 as f32)).collect();
         while let Some(i) = boxes.iter().position(|b| !b.intersect(&clip).is_empty()) {
             clip = clip.union(&boxes.swap_remove(i));
@@ -761,7 +764,7 @@ impl Frame {
     fn blend_tile_layers(&self, dst: &mut Canvas, t: &TiledFrame, area: Rect, base: (i32, i32), clip: Rect, corner: (i32, i32), scroll: (f32, f32), s: f32, end: usize) {
         let Some((cx0, cy0, cx1, cy1)) = clip_ints(dst.width, dst.height, clip) else { return };
         let painted = self.painted_origin(area, s);
-        for (i, info) in t.tree.layers.iter().enumerate().take(end).skip(1) {
+        for (i, info) in t.tree.layers.iter().enumerate().take(end).skip(1).filter(|(_, l)| !l.kind.is_detail()) {
             if info.kind == super::tiles::TileLayerKind::Animated {
                 // Moved and faded by the compositor properties, on the page grid: its origin lies where the base's window corner does, less that corner's grid position.
                 if let Some(p) = &info.props {
@@ -773,7 +776,7 @@ impl Frame {
             }
             let (x, y) = self.tile_layer_origin(info, area, base, painted, scroll, s);
             let (x, y) = (x - corner.0, y - corner.1);
-            if let Some(b) = info.backdrop.as_ref().filter(|b| !b.rect((x, y)).intersect(&clip).is_empty()) {
+            if let Some(b) = info.backdrop.as_ref().filter(|b| !b.rect((x, y)).intersect(&clip).is_empty() && super::cpu_filters::take(b.pixels(s))) {
                 let timer = crate::gui::scrollstats::start();
                 b.paint(dst, (x, y), area.translate(-corner.0 as f32, -corner.1 as f32), clip, s);
                 if let Some(t) = timer {

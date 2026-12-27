@@ -36,7 +36,7 @@ use rabbithole_engine::layout::paint::pool::{Priority, RasterPool};
 use rabbithole_engine::layout::paint::{
     MAX_LIVE_PIXELS,
     live_parts, live_sticky, live_sticky_box, LiveBackdrop,
-    raster_tile_indexed, sticky_shift, LayerMotion, LayerTile, PageLayer, TileRect, TileRef, TileView, TILE_SIZE,
+    layer_tile_is_blank, raster_tile_indexed, sticky_shift, LayerMotion, LayerTile, PageLayer, TileRect, TileRef, TileView, TILE_SIZE,
 };
 use rabbithole_engine::layout::DisplayList;
 use rabbithole_engine::layout::{items_damage, AnimatedRun, DisplayItem, ItemIndex, LayerKind, ScrollerSpan, StickyPatch};
@@ -103,6 +103,57 @@ impl Declined {
 }
 
 #[cfg(test)]
+mod far_scroller_tests {
+    use super::*;
+    use rabbithole_engine::gfx::Color;
+
+    #[test]
+    fn a_scroller_outside_the_canvas_does_not_make_the_others_raster_again() {
+        let rect = |r: Rect| DisplayItem::Rect { rect: r, color: Color::rgb(200, 10, 10), radius: 0.0 };
+        // A header, a scroller at 3000 px and what follows it.
+        let clip = Rect::new(0.0, 3000.0, 300.0, 200.0);
+        let page = |scrolled: f32| (
+            vec![
+                rect(Rect::new(10.0, 10.0, 200.0, 40.0)),
+                DisplayItem::PushClip(clip),
+                rect(Rect::new(20.0 - scrolled, 3020.0, 900.0, 100.0)),
+                DisplayItem::PopClip,
+                rect(Rect::new(10.0, 3300.0, 200.0, 40.0)),
+            ],
+            [ScrollerSpan { id: 7, item: 1, end: 3, clip, offset: (scrolled, 0.0) }],
+        );
+        let fonts = FontContext::new();
+        let mut layers = TiledLayers::new(Default::default());
+        layers.scrollers = true;
+        let paint = |layers: &mut TiledLayers, scrolled: f32, y: i32| {
+            let (items, scrollers) = page(scrolled);
+            let runs = [(LayerKind::Scroll, 0..items.len())];
+            let mut work = LayerWork::default();
+            let frames = layers.update(&LayerInput {
+                items: &items, sticky: &[], runs: &runs, fonts: &fonts, font_generation: (0, 0), scale: 1.0, viewport_dev: (400, 600),
+                canvas: Window { origin: (0, y), size: (400, 1000) }, scrollers: &scrollers, animated: None, content: (400.0, 5000.0), min_scroll_x: 0.0,
+                page_scroll: (0.0, y as f32), viewport_css: (400.0, 600.0), backdrops: false, gpu: false, cpu_parts: Vec::new(),
+            }, &mut work);
+            (work.rastered + work.empty, work.reused, frames.iter().any(|f| layers.runs[f.run].scroller.is_some()))
+        };
+        let first = paint(&mut layers, 0.0, 0);
+        assert!(first.0 > 0 && !first.2, "{first:?}");
+        assert_eq!(paint(&mut layers, 0.0, 0), (0, first.0, false), "the same page again");
+        // Scrolled by a script while nobody sees it.
+        assert_eq!(paint(&mut layers, 40.0, 0), (0, first.0, false));
+        // In the canvas it is rastered as it is now, and gone from it again it leaves nothing.
+        let mut new = TiledLayers::new(Default::default());
+        new.scrollers = true;
+        let shown = paint(&mut layers, 40.0, 2800);
+        assert!(shown.2);
+        assert_eq!(shown.0 + shown.1, paint(&mut new, 40.0, 2800).0);
+        assert_eq!(paint(&mut layers, 40.0, 2800).0, 0);
+        assert!(!paint(&mut layers, 40.0, 0).2);
+        assert!(paint(&mut layers, 40.0, 2800).2);
+    }
+}
+
+#[cfg(test)]
 mod declined_tests {
     use super::*;
 
@@ -132,8 +183,75 @@ mod declined_tests {
     }
 }
 
-/// Most of the viewport (percent) the boxes a compositor filters by itself may cover.
+/// Most of the viewport (percent) the boxes the browser's CPU filters for each picture may cover.
 const MAX_LIVE_PERCENT: u64 = 40;
+/// The same where they are only sometimes the CPU's: one over the whole viewport besides those
+/// (a dialog), which is still less work for the CPU there than a paint of the page here.
+const MAX_SHARED_PERCENT: u64 = 100 + MAX_LIVE_PERCENT;
+
+/// Does a GPU draw what is around the boxes of a page, in the browser? (`embedded`: the document
+/// is in a frame, which the CPU always draws.)
+pub(super) fn gpu_draws(embedded: bool) -> bool {
+    #[cfg(test)]
+    let android = GPU_TEST.load(Ordering::Relaxed) == 1;
+    #[cfg(not(test))]
+    let android = cfg!(target_os = "android");
+    android && !embedded
+}
+
+#[cfg(test)]
+static GPU_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(cfg!(target_os = "android") as u8);
+
+/// Tests: does a GPU draw the window of pages painted from now on (`None`: as on this platform)?
+#[cfg(test)]
+pub(super) fn set_gpu_test_override(draws: Option<bool>) {
+    GPU_TEST.store(draws.unwrap_or(cfg!(target_os = "android")) as u8, Ordering::Relaxed);
+}
+
+/// Something in the page that the CPU draws even then (a frame of another site, a video), in CSS
+/// px of the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum CpuPart {
+    Page(Rect),
+    /// It stays in the viewport, there.
+    Fixed(Rect),
+    /// It moves in some other way.
+    Anywhere,
+}
+
+/// Device pixels filtered for one picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Work {
+    all: u64,
+    /// Those the CPU may have to do: a box is its work while it draws any part of what is below.
+    shared: u64,
+    /// Those only the CPU does.
+    cpu: u64,
+}
+
+impl Work {
+    /// Of `boxes`, each with where it lies in the viewport (device px).
+    fn of<'a>(boxes: impl Iterator<Item = (&'a LiveBackdrop, Rect)>, input: &LayerInput) -> Work {
+        boxes.fold(Work::default(), |w, (b, at)| {
+            let n = b.pixels(input.scale);
+            let gpu = input.gpu && b.gpu_blur(b.w.min(b.h), input.scale).is_some();
+            let alone = gpu && !input.meets_cpu_part(b, at);
+            Work { all: w.all + n, shared: w.shared + if alone { 0 } else { n }, cpu: w.cpu + if gpu { 0 } else { n } }
+        })
+    }
+
+    /// Most of it for a page in a viewport of `size` device px: below what the browser refuses.
+    fn room(size: (u32, u32)) -> Work {
+        let view = size.0 as u64 * size.1 as u64;
+        Work { all: MAX_LIVE_PIXELS, shared: view * MAX_SHARED_PERCENT / 100, cpu: view * MAX_LIVE_PERCENT / 100 }
+    }
+
+    /// What is left after `other`, when it fits.
+    fn less(self, other: Work) -> Option<Work> {
+        Some(Work { all: self.all.checked_sub(other.all)?, shared: self.shared.checked_sub(other.shared)?, cpu: self.cpu.checked_sub(other.cpu)? })
+    }
+}
+
 /// Layers (plan runs and scrollers cut out of them) of one page.
 pub(super) const MAX_PIECES: usize = 48;
 /// Largest distance, in device px, of a scroller's contents from the position
@@ -207,7 +325,9 @@ struct Run {
     page_layer: Option<(Arc<PageLayer>, PageKey)>,
     /// Tiles of this run were rastered since `page_layer` was made.
     version: u64,
-    /// A scroller cut out of a plan run (its items hold the scroller's contents).
+    /// Is it a scroller cut out of a plan run?
+    cut: bool,
+    /// That scroller (its items hold its contents); none while it is outside the canvas.
     scroller: Option<ScrollerRun>,
     /// A fixed run that reads what is below it: what it read, and what it gave.
     backdrop: Option<(Vec<u32>, PageLayer)>,
@@ -261,9 +381,9 @@ fn live_backdrops_on() -> bool {
 
 pub(super) struct TiledLayers {
     runs: Vec<Run>,
-    /// Counts the tiles ever rastered here: never repeats for a layer id,
-    /// so a receiver that keeps tiles by key and generation is never fooled
-    /// by a layer that changed kind.
+    /// Numbers the tiles, with one counter for all the layers of the tab's
+    /// frames: no number is ever used twice, so a receiver that keeps tiles by
+    /// key and generation is never fooled by a layer that changed kind.
     gen: Arc<AtomicU64>,
     pub totals: LayerWork,
     /// Are the scrollers layers of their own? Read once, as the worker starts: a plan whose
@@ -290,15 +410,6 @@ struct LiveRun {
     height: u32,
     /// `None`: it has an effect only a paint of the frame below it can give.
     parts: Option<LiveParts>,
-}
-
-/// Device pixels the browser filters for `boxes` in one picture: all, and those the GPU leaves to the CPU.
-fn taken<'a>(boxes: impl Iterator<Item = &'a LiveBackdrop>, scale: f32) -> (u64, u64) {
-    boxes.fold((0, 0), |(all, cpu), b| {
-        let n = b.pixels(scale);
-        let gpu = cfg!(target_os = "android") && b.gpu_blur(b.w.min(b.h), scale).is_some();
-        (all + n, if gpu { cpu } else { cpu + n })
-    })
 }
 
 /// The items of each part, and the box filtered below it.
@@ -333,6 +444,9 @@ pub(super) struct LayerInput<'a> {
     pub viewport_css: (f32, f32),
     /// Can a fixed run read what is below it from the tiles of the frame ([`TiledLayers::fill_backdrop`])?
     pub backdrops: bool,
+    /// Does a GPU filter what it can of what is below its boxes, but where it meets `cpu_parts`?
+    pub gpu: bool,
+    pub cpu_parts: Vec<CpuPart>,
 }
 
 impl LayerInput<'_> {
@@ -346,6 +460,25 @@ impl LayerInput<'_> {
     fn distance(&self, top: i32, bottom: i32) -> i32 {
         let (a, b) = self.view_rows();
         (a - bottom).max(top - b).max(0)
+    }
+
+    /// Can a scroll of the page bring something the CPU draws to box `b`, at `at` in the viewport
+    /// (device px)?
+    fn meets_cpu_part(&self, b: &LiveBackdrop, at: Rect) -> bool {
+        let blur: f32 = b.filters.iter().map(|f| if let rabbithole_engine::style::FilterOp::Blur(v) = f { v * self.scale } else { 0.0 }).sum();
+        // (And a pixel for places that are not whole.)
+        let near = at.inset(-blur - 1.0, -blur - 1.0, -blur - 1.0, -blur - 1.0);
+        let most = |content: f32, view: f32| (content - view).max(0.0);
+        let (right, down) = (most(self.content.0, self.viewport_css.0), most(self.content.1, self.viewport_css.1));
+        self.cpu_parts.iter().any(|part| {
+            let r = match *part {
+                CpuPart::Anywhere => return true,
+                CpuPart::Fixed(r) => r,
+                // All the places it has as the page scrolls from one end to the other.
+                CpuPart::Page(r) => Rect::new(r.x - right, r.y - down, r.w + right - self.min_scroll_x.min(0.0), r.h + down),
+            };
+            !Rect::new(r.x * self.scale, r.y * self.scale, r.w * self.scale, r.h * self.scale).intersect(&near).is_empty()
+        })
     }
 
     /// Tiles nearer to the viewport than this are never let go of.
@@ -509,9 +642,8 @@ impl TiledLayers {
         let cut = self.scrollers && !input.scrollers.is_empty();
         let mut pieces: Vec<Piece> = Vec::with_capacity(input.runs.len());
         let mut live = Vec::new();
-        // What the browser may filter for one picture of the page: below what it refuses.
-        // (On a phone the GPU blurs what it can, at any size up to that.)
-        let mut room = (MAX_LIVE_PIXELS, input.viewport_dev.0 as u64 * input.viewport_dev.1 as u64 * MAX_LIVE_PERCENT / 100);
+        // What the browser may filter for one picture of the page.
+        let mut room = Work::room(input.viewport_dev);
         // By piece: the filter of a sticky run, and its place among the items.
         let mut filters: Vec<Option<(usize, DisplayItem)>> = Vec::new();
         for (n, (kind, range)) in input.runs.iter().enumerate() {
@@ -525,8 +657,9 @@ impl TiledLayers {
             }
             if *kind == LayerKind::FixedBackdrop {
                 let left = MAX_PIECES.saturating_sub(pieces.len() + (input.runs.len() - n - 1));
-                if let Some((parts, taken)) = self.live_run(items, input, &mut live).filter(|p| p.len() <= left).map(|p| (p, taken(p.iter().filter_map(|p| p.1.as_deref()), input.scale))).filter(|(_, t)| t.0 <= room.0 && t.1 <= room.1) {
-                    room = (room.0 - taken.0, room.1 - taken.1);
+                let parts = self.live_run(items, input, &mut live).filter(|p| p.len() <= left);
+                if let Some((parts, rest)) = parts.and_then(|p| Some((p, room.less(Work::of(p.iter().filter_map(|p| p.1.as_deref()).map(|b| (b, b.rect((0, 0)))), input))?))) {
+                    room = rest;
                     pieces.extend(parts.iter().map(|(items, live)| Piece { kind: LayerKind::Fixed, items: std::borrow::Cow::Owned(items.clone()), scroller: None, live: live.clone() }));
                     continue;
                 }
@@ -549,15 +682,16 @@ impl TiledLayers {
             }
         }
         self.live = live;
-        // Runs are matched by position and kind; any other plan starts over.
-        let same_plan = self.runs.len() == pieces.len() && self.runs.iter().zip(&pieces).all(|(r, p)| r.kind == p.kind && r.scroller.is_some() == p.scroller.is_some());
+        // Runs are matched by position and kind; any other plan starts over. (A scroller far from
+        // the viewport is in the plan too: with one, no paint kept a tile of the last.)
+        let same_plan = self.runs.len() == pieces.len() && self.runs.iter().zip(&pieces).all(|(r, p)| r.kind == p.kind && r.cut == p.scroller.is_some());
         if !same_plan {
             self.runs.clear();
         }
         let mut frames = Vec::with_capacity(pieces.len());
         for (i, piece) in pieces.into_iter().enumerate() {
             if self.runs.len() <= i {
-                self.runs.push(Run { kind: piece.kind, key: RunKey { kind: 255, width: 0, scale: 0.0, fonts: (0, 0) }, items: Arc::default(), index: None, tiles: HashMap::new(), base: None, page_layer: None, version: 0, scroller: None, backdrop: None, live: None, whole: false, filtered: None });
+                self.runs.push(Run { kind: piece.kind, key: RunKey { kind: 255, width: 0, scale: 0.0, fonts: (0, 0) }, items: Arc::default(), index: None, tiles: HashMap::new(), base: None, page_layer: None, version: 0, cut: piece.scroller.is_some(), scroller: None, backdrop: None, live: None, whole: false, filtered: None });
             }
             self.runs[i].live = piece.live;
             let f = match piece.scroller {
@@ -579,8 +713,10 @@ impl TiledLayers {
             frames.extend(f);
         }
         // The boxes of sticky runs are known only now: past what is left, the page paints them.
-        let stuck = taken(self.runs.iter().filter(|r| r.filtered.is_some()).filter_map(|r| r.live.as_deref()), input.scale);
-        if stuck.0 > room.0 || stuck.1 > room.1 {
+        // (They move over the viewport.)
+        let view = Rect::new(0.0, 0.0, input.viewport_dev.0 as f32, input.viewport_dev.1 as f32);
+        let stuck = Work::of(self.runs.iter().filter(|r| r.filtered.is_some()).filter_map(|r| r.live.as_deref()).map(|b| (b, view)), input);
+        if room.less(stuck).is_none() {
             self.over = true;
             self.declined.borrow_mut().add(self.shape.clone());
         }
@@ -814,6 +950,8 @@ impl TiledLayers {
             run.items = Arc::default();
             run.index = None;
             run.scroller = None;
+            run.page_layer = None;
+            run.version += 1;
             return None;
         }
         let key = RunKey { kind: 3, width: 0, scale: s, fonts: input.font_generation };
@@ -1233,9 +1371,19 @@ fn patch_tiles(run: &mut Run, regions: &[Rect], size: (u32, u32), area: Rect, px
     changed
 }
 
-/// Raster `jobs` of a layer's run: in the raster pool when there is more
-/// than one tile and the pool has threads, else here.
+/// Raster `jobs` of a layer's run. A tile that nothing is drawn in comes without pixels: a run can
+/// be the size of the page and hold one small box, and making and reading a megabyte of nothing for
+/// each of the others took longer than the painting.
 fn raster(items: &[DisplayItem], index: &ItemIndex, fonts: &FontContext, view: &TileView, jobs: &[TileJob]) -> Vec<Arc<Vec<u32>>> {
+    let blank: Vec<bool> = jobs.iter().map(|j| layer_tile_is_blank(index, j.rect, view)).collect();
+    let drawn: Vec<TileJob> = jobs.iter().zip(&blank).filter(|(_, b)| !**b).map(|(j, _)| *j).collect();
+    let mut pixels = if drawn.is_empty() { Vec::new() } else { raster_drawn(items, index, fonts, view, &drawn) }.into_iter();
+    blank.iter().map(|b| if *b { Arc::default() } else { pixels.next().expect("a tile for each job") }).collect()
+}
+
+/// [`raster`] of tiles something may be drawn in: in the raster pool when there is more
+/// than one and the pool has threads, else here.
+fn raster_drawn(items: &[DisplayItem], index: &ItemIndex, fonts: &FontContext, view: &TileView, jobs: &[TileJob]) -> Vec<Arc<Vec<u32>>> {
     let pool = RasterPool::global();
     let here = |j: &TileJob| Arc::new(raster_tile_indexed(items, index, j.rect, view, fonts).data);
     if pool.threads() > 0 && jobs.len() > 1 && rabbithole_engine::tiles::feature("POOL") {
@@ -1297,4 +1445,30 @@ pub(super) fn scrollers_on() -> bool {
         _ => {}
     }
     rabbithole_engine::tiles::feature("SCROLLERS")
+}
+
+#[cfg(test)]
+mod raster_tests {
+    use super::*;
+
+    #[test]
+    fn tiles_with_nothing_in_them_come_without_pixels() {
+        use rabbithole_engine::gfx::Color;
+        // A small box at the bottom of a run as tall as six tiles (and one at a tile's edge).
+        let rect = |x: f32, y: f32| DisplayItem::Rect { rect: Rect::new(x, y, 20.0, 10.0), color: Color::rgb(200, 0, 0), radius: 0.0 };
+        let ts = TILE_SIZE as f32;
+        let items = [rect(30.0, 5.0 * ts + 40.0), rect(30.0, 2.0 * ts - 5.0)];
+        let index = ItemIndex::build_items(&items, &[]);
+        let fonts = FontContext::new();
+        let view = TileView::layer(1.0, (0.0, 0.0));
+        let jobs: Vec<TileJob> = (0..6).map(|row| TileJob { rect: TileRect::new(0, row * TS, TILE_SIZE, TILE_SIZE), priority: Priority::Fixed }).collect();
+        let done = raster(&items, &index, &fonts, &view, &jobs);
+        assert_eq!(done.iter().map(|p| p.is_empty()).collect::<Vec<_>>(), [true, false, false, true, true, false]);
+        for (px, job) in done.into_iter().zip(&jobs) {
+            // What the whole raster says of the tile.
+            let whole = LayerTile::classify(raster_tile_indexed(&items, &index, job.rect, &view, &fonts).data);
+            assert_eq!(LayerTile::classify(Arc::unwrap_or_clone(px)), whole);
+            assert_eq!(whole == LayerTile::Empty, layer_tile_is_blank(&index, job.rect, &view));
+        }
+    }
 }

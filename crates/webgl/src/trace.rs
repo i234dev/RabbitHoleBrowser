@@ -46,10 +46,14 @@ impl Create {
             2 => Context::new_webgl2(self.width, self.height)?,
             _ => Context::new(self.width, self.height)?,
         };
+        self.set_channels(&mut context);
+        Ok(context)
+    }
+    /// The planes the traced drawing buffer had, on a new context.
+    pub fn set_channels(&self, context: &mut Context) {
         context.set_alpha_channel(self.alpha);
         context.set_depth_channel(self.depth);
         context.set_stencil_channel(self.stencil);
-        Ok(context)
     }
 }
 
@@ -220,6 +224,14 @@ impl<'a> Trace<'a> {
         Ok(Self { create, rest: bytes })
     }
 
+    /// The next record; None at the end.
+    pub fn next_record(&mut self) -> std::result::Result<Option<Record<'a>>, TraceError> {
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        self.record().map(Some)
+    }
+
     fn record(&mut self) -> std::result::Result<Record<'a>, TraceError> {
         let bytes = &mut self.rest;
         Ok(match take(bytes, 1)?[0] {
@@ -249,7 +261,9 @@ impl<'a> Trace<'a> {
                 }
                 Record::Present => {
                     frame(context);
-                    if !self.create.preserve {
+                    if self.create.preserve {
+                        context.sweep_device();
+                    } else {
                         context.present_drawing_buffer();
                     }
                 }

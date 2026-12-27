@@ -47,10 +47,14 @@ pub trait SceneBackend {
     /// of `slot`.
     fn upload(&mut self, slot: u32, x: u32, y: u32, w: u32, h: u32, pixels: &[u32], stride: usize);
     /// Start a frame on a `target` sized window. `reads`: some of what is drawn will be read
-    /// again ([`SceneBackend::backdrop`]).
-    fn begin(&mut self, target: (u32, u32), reads: bool);
+    /// again ([`SceneBackend::backdrop`]); `page`: the draws up to
+    /// [`SceneBackend::magnify`] go to a texture of that size instead.
+    fn begin(&mut self, target: (u32, u32), reads: bool, page: bool);
     /// Blur what has been drawn below box `n`, for the batches of [`Target::Backdrop`] `n`.
     fn backdrop(&mut self, n: u16, b: &PlanBackdrop);
+    /// Show the page drawn since `begin` magnified in the page area; the
+    /// draws that follow go to the window.
+    fn magnify(&mut self, m: &crate::gui::magnify::Magnify);
     fn draw(&mut self, batch: &Batch);
     fn end(&mut self);
 }
@@ -99,12 +103,12 @@ pub fn execute(cache: &mut TileCache, plan: &ScenePlan, epoch: u64, be: &mut dyn
         stats.prefetch_skipped = sync.prefetch_skipped;
         stats.resident = cache.resident() as u32;
     }
-    be.begin(plan.target, !plan.backdrops.is_empty());
+    be.begin(plan.target, !plan.backdrops.is_empty(), plan.zoom.is_some());
     let mut batch: Vec<Instance> = Vec::new();
     let mut open: Option<(Target, Blend)> = None;
     let mut last_target: Option<Target> = None;
     let mut made = 0;
-    let mut flush = |be: &mut dyn SceneBackend, open: &mut Option<(Target, Blend)>, batch: &mut Vec<Instance>, stats: &mut FrameStats, last: &mut Option<Target>| {
+    let flush = |be: &mut dyn SceneBackend, open: &mut Option<(Target, Blend)>, batch: &mut Vec<Instance>, stats: &mut FrameStats, last: &mut Option<Target>| {
         if let Some((target, blend)) = open.take() {
             if !batch.is_empty() {
                 be.draw(&Batch { target, blend, instances: batch });
@@ -118,22 +122,29 @@ pub fn execute(cache: &mut TileCache, plan: &ScenePlan, epoch: u64, be: &mut dyn
             batch.clear();
         }
     };
-    for q in &plan.quads {
-        let Some((target, inst)) = instance(cache, q) else { continue };
-        if open != Some((target, q.blend)) {
-            flush(be, &mut open, &mut batch, &mut stats, &mut last_target);
-            // (The boxes come in the order of the plan, each with all its quads together.)
-            if let Target::Backdrop(n) = target {
-                if n >= made {
-                    be.backdrop(n, &plan.backdrops[n as usize]);
-                    made = n + 1;
-                }
-            }
-            open = Some((target, q.blend));
+    let mut lists = vec![&plan.quads];
+    lists.extend(plan.zoom.iter().map(|z| &z.quads));
+    for (i, quads) in lists.into_iter().enumerate() {
+        if let Some(z) = plan.zoom.as_ref().filter(|_| i == 1) {
+            be.magnify(&z.magnify);
         }
-        batch.push(inst);
+        for q in quads {
+            let Some((target, inst)) = instance(cache, q) else { continue };
+            if open != Some((target, q.blend)) {
+                flush(be, &mut open, &mut batch, &mut stats, &mut last_target);
+                // (The boxes come in the order of the plan, each with all its quads together.)
+                if let Target::Backdrop(n) = target {
+                    if n >= made {
+                        be.backdrop(n, &plan.backdrops[n as usize]);
+                        made = n + 1;
+                    }
+                }
+                open = Some((target, q.blend));
+            }
+            batch.push(inst);
+        }
+        flush(be, &mut open, &mut batch, &mut stats, &mut last_target);
     }
-    flush(be, &mut open, &mut batch, &mut stats, &mut last_target);
     be.end();
     Ok(stats)
 }

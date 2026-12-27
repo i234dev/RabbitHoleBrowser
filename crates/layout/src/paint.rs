@@ -19,11 +19,11 @@ mod tile;
 mod reach;
 mod live;
 pub use live::{filter_in_range, filters_live, live_parts, live_sticky, live_sticky_box, ColorChange, LiveBackdrop, LiveBlur, MAX_BLUR_COLORS, MAX_BLUR_WEIGHTS, MAX_COVER_RUNS, MAX_LIVE_FILTERS, MAX_LIVE_PIXELS};
-pub use reach::{census, has_reach, needs_whole_paint_base, reaches, Reach, ReachKind, MAX_REACH_AREA};
+pub use reach::{census, grown_window, has_reach, needs_whole_paint_base, reaches, Reach, ReachKind, MAX_REACH_AREA};
 pub mod pool;
 pub mod parallel;
 pub use tile::needs_whole_paint;
-pub use tile::{compare, item_kinds_in, items_at, raster_grid, raster_layer_grid, raster_tile, raster_tile_indexed, raster_whole, LayerTile, PixelDiff, TileRect, TileView, CULL_MARGIN, TILE_SIZE};
+pub use tile::{compare, item_kinds_in, items_at, raster_grid, layer_tile_is_blank, raster_layer_grid, raster_tile, raster_tile_indexed, raster_whole, LayerTile, PixelDiff, TileRect, TileView, CULL_MARGIN, TILE_SIZE};
 
 /// Scale x, scale y, translation x, translation y.
 type Aff = (f32, f32, f32, f32);
@@ -2621,10 +2621,15 @@ fn filter_margin(filters: &[rabbithole_style::FilterOp], (w, h): (usize, usize),
     (crate::filter::spread(filters) * scale).ceil().clamp(0.0, w.max(h) as f32) as usize
 }
 
-/// Device pixels [`filtered_box`] works on for a box of `w` by `h`.
+/// Device pixels [`filtered_box`] works on for a box of `w` by `h`, as many times as its filters count.
 fn filtered_pixels(filters: &[rabbithole_style::FilterOp], (w, h): (usize, usize), scale: f32) -> u64 {
     let e = 2 * filter_margin(filters, (w, h), scale) as u64;
-    (w as u64 + e) * (h as u64 + e)
+    (w as u64 + e) * (h as u64 + e) * filter_rounds(filters)
+}
+
+/// What a list of filters counts for against one or two: each goes over every pixel.
+fn filter_rounds(filters: &[rabbithole_style::FilterOp]) -> u64 {
+    filters.len().div_ceil(4).max(1) as u64
 }
 
 /// What `filters` give for the box (`x0`, `y0`, `w`, `h`, device px) of `canvas`, over what it

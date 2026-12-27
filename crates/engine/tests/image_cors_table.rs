@@ -451,9 +451,8 @@ fn masks_of_the_pages_own_keep_painting() {
         )
     });
     let (engine, page) = settle(&format!("{own}/"));
-    // Known gap, as before: CSS images from a `blob:` URL (the third box and
-    // the fifth, a background) are not loaded at all.
-    assert_eq!(paint(&engine, &page, 5), "G- G- -- G- --");
+    // (The third box and the fifth, a background, have images of `blob:` URLs.)
+    assert_eq!(paint(&engine, &page, 5), "G- G- G- G- G-");
 }
 
 /// A page opened from a file keeps the mask file beside it, as before

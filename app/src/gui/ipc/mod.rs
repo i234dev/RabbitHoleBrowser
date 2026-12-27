@@ -42,6 +42,15 @@ mod tile_pool;
 #[cfg_attr(windows, path = "windows/child.rs")]
 #[cfg_attr(target_os = "android", path = "android/child.rs")]
 pub mod child;
+// WebGL drawn by a process with the GPU. Only Android starts one, and only
+// when told to; the rest is built where its tests run.
+#[cfg(any(target_os = "android", all(test, unix)))]
+pub(crate) mod gpu;
+#[cfg(any(target_os = "android", all(test, unix)))]
+pub(crate) mod gpu_link;
+#[cfg(target_os = "android")]
+#[path = "android/gpu_process.rs"]
+pub(crate) mod gpu_process;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 pub mod policy;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]

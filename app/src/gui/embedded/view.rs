@@ -3,7 +3,7 @@
 
 use super::placeholder::{Hole, Key, PLACEHOLDERS};
 use super::{Frame, Node, Route, Tree, CHILD, MAX_TREE_PIXELS};
-use crate::gui::content::Backdrop;
+use crate::gui::content::{cpu_filters, Backdrop};
 use crate::gui::frame_surface::{placement, Surface};
 use rabbithole_engine::gfx::{Canvas, Rect};
 
@@ -12,7 +12,7 @@ pub(super) struct Placement {
     pub route: Route,
     pub origin: (f32, f32),
     pub interactive: bool,
-    clip: Rect,
+    pub(super) clip: Rect,
     pub(super) scroll: (f32, f32),
     revision: u64,
     token: u8,
@@ -57,6 +57,8 @@ struct ChildView {
 struct Scratch {
     canvas: Option<Canvas>,
     painted: Option<ChildView>,
+    /// Pixels the CPU filtered for it.
+    filtered: u64,
 }
 
 impl Scratch {
@@ -70,14 +72,29 @@ impl Scratch {
             self.painted = None;
         }
         if view.is_none() || view != self.painted {
+            let before = cpu_filters::spent();
             paint(dst);
-            self.painted = view;
+            let after = cpu_filters::spent();
+            self.filtered = after.pixels.saturating_sub(before.pixels);
+            // (With a box left out it is only good for this picture.)
+            self.painted = view.filter(|_| after.refused == before.refused);
+        } else {
+            cpu_filters::count(self.filtered);
         }
         dst
     }
 }
 
+impl Placement {
+    pub(super) fn token(&self) -> u8 { self.token }
+}
+
 impl Display {
+    /// Whose pixel is at a point of the picture (device px)?
+    pub(super) fn owner(&self, x: f32, y: f32) -> Option<u8> {
+        if self.valid { self.surface.hit(x, y) } else { None }
+    }
+
     /// Do not depend on the renderer advancing its sequence number.
     pub(super) fn frame_changed(&mut self, route: Route) {
         if self.scratch.painted.is_some_and(|v| v.route == route) {

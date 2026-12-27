@@ -13,9 +13,12 @@
 //! and below), so the UI can scroll the last frame immediately while the
 //! content thread is busy and catch up later.
 
+mod detail;
 pub(in crate::gui) mod far;
+pub(crate) mod cpu_filters;
 mod frame;
 pub(in crate::gui) mod hang;
+mod numbers;
 mod tile_store;
 mod tiled;
 pub(crate) use tiled::note_still;
@@ -28,7 +31,7 @@ mod worker;
 pub(in crate::gui) use worker::embedded_keyboard_scroll;
 
 #[cfg(test)]
-mod tests;
+pub(in crate::gui) mod tests;
 
 /// This process sends frames to another one that cannot take tiles.
 #[allow(dead_code)]
@@ -78,6 +81,16 @@ pub struct ViewSize {
     /// The whole display in device pixels, when the embedder knows it
     /// (`screen.width`, `device-width`); `None` = the page area stands for it.
     pub screen: Option<(u32, u32)>,
+    /// Pages say with their viewport meta how they are zoomed (phones), and
+    /// this one asked to be laid out so much narrower than the screen.
+    pub viewport_meta: Option<f32>,
+}
+
+/// How many times narrower a page shown at `scale` may be laid out when it
+/// asks for `zoom`: a frame has a largest scale.
+pub fn layout_zoom_at(zoom: f32, scale: f32) -> f32 {
+    let most = (tiles::SCALES.end() / scale).clamp(1.0, 10.0);
+    if zoom.is_finite() { zoom.clamp(1.0, most) } else { 1.0 }
 }
 
 impl ViewSize {
@@ -85,12 +98,25 @@ impl ViewSize {
     pub fn new(width: u32, height: u32, scale: f32) -> ViewSize {
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let (width, height) = (width.max(1), height.max(1));
-        ViewSize { viewport: Viewport { width: (width as f32 / scale).max(1.0), height: (height as f32 / scale).max(1.0) }, device_scale: scale, scale, width, height, screen: None }
+        ViewSize { viewport: Viewport { width: (width as f32 / scale).max(1.0), height: (height as f32 / scale).max(1.0) }, device_scale: scale, scale, width, height, screen: None, viewport_meta: None }
     }
 
     /// The same view on a display of `width × height` device pixels.
     pub fn with_screen(mut self, width: u32, height: u32) -> ViewSize {
         self.screen = (width > 0 && height > 0).then_some((width, height));
+        self
+    }
+
+    /// The same view, heeding viewport metas, with the page laid out `zoom`
+    /// times narrower and magnified as much. The document is not told of
+    /// another pixel ratio, nor of another screen.
+    pub fn with_viewport_meta(mut self, zoom: f32) -> ViewSize {
+        let zoom = layout_zoom_at(zoom, self.scale);
+        if zoom > 1.0 {
+            self.scale *= zoom;
+            self.viewport = Viewport { width: (self.width as f32 / self.scale).max(1.0), height: (self.height as f32 / self.scale).max(1.0) };
+        }
+        self.viewport_meta = Some(zoom);
         self
     }
 
@@ -241,6 +267,16 @@ pub enum ToContent {
     SetActive(bool),
     /// The page scroll position (CSS px) set by the UI.
     Scroll { x: f32, y: f32 },
+    /// The part of the layout viewport the screen shows, changed by two
+    /// fingers or by moving over a zoomed page: a scale of 1 or more and an
+    /// offset in CSS px. While `pinching` the UI scales the picture it has;
+    /// after it a sharp one is painted.
+    VisualViewport { scale: f32, x: f32, y: f32, pinching: bool },
+    /// To a frame of another process on a zoomed page: how much the page is
+    /// magnified (1: not) and what is on screen of this frame's viewport (CSS px).
+    Sharpen { scale: f32, seen: Rect },
+    /// A double tap at a viewport point (CSS px): what block is there?
+    BlockAt { x: f32, y: f32 },
     /// Pointer at viewport CSS coordinates (may be outside the page area
     /// during a drag, clamped by the UI).
     PointerMove { x: f32, y: f32, mods: Modifiers },
@@ -382,6 +418,26 @@ pub struct PageState {
     /// The fullscreen page asked for the keyboard (`keyboardLock`): Escape
     /// goes to it, holding it leaves fullscreen.
     pub keyboard_lock: bool,
+    /// The largest pinch zoom the page's `viewport` meta allows (0: the
+    /// default). See `Tab::max_zoom`.
+    pub zoom_max: f32,
+    /// The smallest scale, and the one the page opens with (0 = not known yet).
+    pub zoom_min: f32,
+    pub zoom_initial: f32,
+    /// So much narrower than the screen the page wants to be laid out.
+    pub zoom_layout: f32,
+    /// The page scrolls itself when it is gone back to
+    /// (`history.scrollRestoration`).
+    pub manual_scroll: bool,
+    /// The viewport meta does not rule out double-tap zoom.
+    pub double_tap: bool,
+}
+
+impl PageState {
+    /// The window does not heed viewport metas: the page says nothing of its zoom.
+    pub fn leave_zoom(&mut self) {
+        (self.zoom_max, self.zoom_min, self.zoom_initial, self.zoom_layout) = (0.0, 0.0, 0.0, 0.0);
+    }
 }
 
 /// `screen.orientation.lock()` keywords.
@@ -501,6 +557,14 @@ pub enum FromContent {
     Dialog(String),
     /// The page scrolled itself (scripts, find, focus, keys).
     ScrollTo { x: f32, y: f32 },
+    /// The page scrolled to bring this document rectangle into its viewport
+    /// for the user (find, focus): a zoomed screen moves to it as well.
+    Reveal(Rect),
+    /// A script moved the visual viewport of its zoomed page inside the layout
+    /// viewport (`scrollIntoView`, `focus`).
+    VisualTo { x: f32, y: f32 },
+    /// The block `ToContent::BlockAt` asked for (document CSS px).
+    BlockAt(Option<Rect>),
     /// A wheel or touch step that no inner container consumed.
     ScrollBy { dx: f32, dy: f32, precise: bool },
     /// Go back (-1) or forward (1) in the tab's history (Backspace).
@@ -733,7 +797,10 @@ pub(crate) fn spawn_worker_thread(
             stop.install();
             // Media players created here bind browser-side decoders to this tab.
             #[cfg(target_os = "android")]
-            rabbithole_engine::script::android_avc::set_thread_owner(tab_id, epoch);
+            {
+                rabbithole_engine::script::android_avc::set_thread_owner(tab_id, epoch);
+                crate::gui::ipc::gpu_process::connect_this_thread();
+            }
             worker::run(tab_id, epoch, config, sink, rx, tx, busy);
             on_exit();
         })

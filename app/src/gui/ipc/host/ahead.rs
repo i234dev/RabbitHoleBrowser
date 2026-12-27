@@ -81,6 +81,19 @@ pub(crate) fn start(key: String, mut config: ContentConfig) -> Option<Ahead> {
     Some(Ahead { host, process, id, place })
 }
 
+/// How long an ended process keeps its place at most, when nothing says that it has gone.
+#[cfg(not(target_os = "android"))]
+const LEAVING: Duration = EXIT_GRACE.saturating_add(Duration::from_secs(1));
+/// (Here the system ends it and says nothing: always this long.)
+#[cfg(any(test, target_os = "android"))]
+const LEAVING_UNSEEN: Duration = Duration::from_secs(1);
+
+/// Keep `place` until the process has `gone`, `most` at the longest.
+fn leave(place: Option<Place>, gone: impl Fn() -> bool, most: Duration) {
+    let deadline = Instant::now() + most;
+    while place.is_some() && !gone() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+}
+
 impl Drop for Ahead {
     fn drop(&mut self) {
         if !self.host.finish_tab(&self.process, NO_TAB, self.id) { return; }
@@ -89,12 +102,33 @@ impl Drop for Ahead {
         let wait = move || {
             end(&process);
             #[cfg(not(target_os = "android"))]
-            {
-                let deadline = Instant::now() + EXIT_GRACE + Duration::from_secs(1);
-                while !process.exited.load(Ordering::SeqCst) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
-            }
-            drop(place);
+            leave(place, || process.exited.load(Ordering::SeqCst), LEAVING);
+            #[cfg(target_os = "android")]
+            leave(place, || false, LEAVING_UNSEEN);
         };
         if !spawn_stream_thread("rabbithole-ahead-end".into(), wait) { close_now(&self.process); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page that goes elsewhere all the time after one press.
+    #[test]
+    fn a_process_nobody_sees_end_keeps_its_place_a_while() {
+        let places: Arc<AtomicUsize> = Arc::default();
+        let mut started = Vec::new();
+        for _ in 0..20 {
+            let Some(place) = Place::take(&places) else { continue };
+            started.push(std::thread::spawn(move || leave(Some(place), || false, LEAVING_UNSEEN)));
+        }
+        assert_eq!(started.len(), MOST, "started by 20 navigations at once");
+        for t in started { t.join().unwrap(); }
+        assert_eq!(places.load(Ordering::SeqCst), 0, "and gives it back");
+        // One that is seen to end gives it back then.
+        let start = Instant::now();
+        leave(Place::take(&places), || true, Duration::from_secs(60));
+        assert!(start.elapsed() < Duration::from_secs(30) && places.load(Ordering::SeqCst) == 0);
     }
 }

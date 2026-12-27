@@ -1,0 +1,123 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>loading</title>
+<style>body { margin: 8px; font: 14px sans-serif; background: #ddd } canvas { display: block; margin: 8px 0 }</style>
+<div id="say">loading</div>
+<script>
+'use strict';
+const say = (t) => { document.title = t; document.getElementById('say').textContent = t; };
+const query = new URLSearchParams(location.search);
+const number = (name) => query.has(name) ? +query.get(name) : -1;
+const send = (o) => fetch('result', { method: 'POST', body: JSON.stringify({ query: location.search, agent: navigator.userAgent, ...o }) }).catch(() => {});
+async function main() {
+  const [calls, bytes] = await Promise.all([fetch('calls.json').then((r) => r.json()), fetch('data.bin').then((r) => r.arrayBuffer())]);
+  const canvas = document.createElement('canvas');
+  canvas.width = calls.width; canvas.height = calls.height;
+  canvas.style.width = calls.width / devicePixelRatio + 'px';
+  document.body.append(canvas);
+  const gl = canvas.getContext(calls.version === 2 ? 'webgl2' : 'webgl', calls.attributes);
+  if (!gl) { say('no context'); return send({ error: 'no context' }); }
+  // A recording does not say that the page asked for these.
+  for (const name of gl.getSupportedExtensions()) if (!query.has('plain')) gl.getExtension(name);
+  let lost = 0;
+  canvas.addEventListener('webglcontextlost', () => { lost++; });
+  // Objects by kind and by the number they had in the recording; 0 is none.
+  const made = {}, table = (kind) => made[kind] || (made[kind] = [null]);
+  const instancing = calls.version === 1 && gl.getExtension('ANGLE_instanced_arrays');
+  const arrays = calls.version === 1 && gl.getExtension('OES_vertex_array_object');
+  const buffers = calls.version === 1 && gl.getExtension('WEBGL_draw_buffers');
+  const views = { 0x1406: Float32Array, 0x1401: Uint8Array, 0x1400: Int8Array, 0x1403: Uint16Array, 0x1402: Int16Array, 0x1405: Uint32Array, 0x1404: Int32Array, 0x8D61: Uint16Array, 0x140B: Uint16Array, 0x8033: Uint16Array, 0x8034: Uint16Array, 0x8363: Uint16Array, 0x8368: Uint32Array, 0x8C3B: Uint32Array, 0x8C3E: Uint32Array, 0x84FA: Uint32Array };
+  const blob = (a, type) => {
+    if (a === null || typeof a !== 'object' || !a.b) return a;
+    const [at, len] = a.b, View = views[type] || Uint8Array;
+    return View.BYTES_PER_ELEMENT === 1 ? new View(bytes, at, len) : new View(bytes.slice(at, at + len));
+  };
+  let program = 0, unpacked = '';
+  const where = new Map();
+  const uniform = (a) => {
+    if (a === null) return null;
+    const key = program + ' ' + a.u;
+    if (!where.has(key)) where.set(key, gl.getUniformLocation(table('Program')[program], a.u));
+    return where.get(key);
+  };
+  const objects = {
+    shaderSource: ['Shader'], compileShader: ['Shader'], deleteShader: ['Shader'], attachShader: ['Program', 'Shader'], detachShader: ['Program', 'Shader'],
+    bindAttribLocation: ['Program'], deleteProgram: ['Program'], bindBuffer: [, 'Buffer'], deleteBuffer: ['Buffer'], bindFramebuffer: [, 'Framebuffer'],
+    deleteFramebuffer: ['Framebuffer'], framebufferTexture2D: [, , , 'Texture'], framebufferTextureLayer: [, , 'Texture'], framebufferRenderbuffer: [, , , 'Renderbuffer'],
+    bindRenderbuffer: [, 'Renderbuffer'], deleteRenderbuffer: ['Renderbuffer'], bindTexture: [, 'Texture'], deleteTexture: ['Texture'], bindVertexArray: ['VertexArray'],
+    deleteVertexArray: ['VertexArray'], bindSampler: [, 'Sampler'], samplerParameterf: ['Sampler'], bindBufferRange: [, , 'Buffer'], bindBufferBase: [, , 'Buffer'],
+  };
+  const unpack = (align, row, height, skipPixels, skipRows, skipImages, flip, premultiply) => {
+    const key = [align, row, height, skipPixels, skipRows, skipImages, flip, premultiply].join();
+    if (key === unpacked) return;
+    unpacked = key;
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, align); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flip); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiply);
+    if (calls.version === 2) { gl.pixelStorei(gl.UNPACK_ROW_LENGTH, row); gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, height); gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, skipPixels); gl.pixelStorei(gl.UNPACK_SKIP_ROWS, skipRows); gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, skipImages); }
+  };
+  const image = (a, w, h) => new ImageData(new Uint8ClampedArray(bytes, a.b[0], a.b[1]), w, h);
+  const own = {
+    make: (kind, id, shader) => { table(kind)[id] = kind === 'VertexArray' && arrays ? arrays.createVertexArrayOES() : gl['create' + kind](...(shader ? [shader] : [])); },
+    tight: () => unpack(1, 0, 0, 0, 0, 0, false, false),
+    unpack,
+    resize: (w, h) => { canvas.width = w; canvas.height = h; canvas.style.width = w / devicePixelRatio + 'px'; },
+    domImage: (target, level, internal, format, type, w, h, a) => gl.texImage2D(target, level, internal, format, type, image(a, w, h)),
+    domSubImage: (target, level, x, y, format, type, w, h, a) => gl.texSubImage2D(target, level, x, y, format, type, image(a, w, h)),
+    linkProgram: (p) => { for (const key of [...where.keys()]) if (key.startsWith(p + ' ')) where.delete(key); gl.linkProgram(table('Program')[p]); },
+    useProgram: (p) => { program = p; gl.useProgram(table('Program')[p]); },
+    blockBinding: (p, name, at) => { const o = table('Program')[p]; gl.uniformBlockBinding(o, gl.getUniformBlockIndex(o, name), at); },
+  };
+  if (instancing) {
+    own.vertexAttribDivisor = (...a) => instancing.vertexAttribDivisorANGLE(...a);
+    own.drawArraysInstanced = (...a) => instancing.drawArraysInstancedANGLE(...a);
+    own.drawElementsInstanced = (...a) => instancing.drawElementsInstancedANGLE(...a);
+  }
+  if (arrays) {
+    own.bindVertexArray = (id) => arrays.bindVertexArrayOES(table('VertexArray')[id]);
+    own.deleteVertexArray = (id) => arrays.deleteVertexArrayOES(table('VertexArray')[id]);
+  }
+  if (buffers) own.drawBuffers = (list) => buffers.drawBuffersWEBGL(list);
+  const run = (call) => {
+    const name = call[0], args = call.slice(1);
+    if (own[name]) return own[name](...args);
+    if (name.startsWith('uniform')) { args[0] = uniform(args[0]); return gl[name](...args); }
+    const kinds = objects[name];
+    if (kinds) kinds.forEach((kind, i) => { args[i] = table(kind)[args[i]] || null; });
+    if (name.startsWith('tex') && args.length > 8) args[args.length - 1] = blob(args[args.length - 1], args[args.length - 2]);
+    else if (name.startsWith('buffer')) for (let i = 1; i < args.length; i++) args[i] = blob(args[i]);
+    gl[name](...args);
+  };
+  const stop = number('stop'), loop = number('loop'), check = query.has('check'), wrong = [];
+  const last = calls.frames[calls.frames.length - 1].length ? calls.frames.length : calls.frames.length - 1;
+  const spent = [], between = [];
+  let frame = 0, before = 0;
+  const middle = (list) => [...list].sort((a, b) => a - b)[list.length >> 1];
+  const step = (now) => {
+    if (before) between.push(now - before);
+    before = now;
+    const start = performance.now();
+    for (const call of calls.frames[frame]) {
+      run(call);
+      if (!check) continue;
+      const code = gl.getError();
+      if (code && wrong.length < 20) wrong.push([frame, code, JSON.stringify(call).slice(0, 160)]);
+      if (call[0] === 'linkProgram' && !gl.getProgramParameter(table('Program')[call[1]], gl.LINK_STATUS)) wrong.push([frame, 'link', (gl.getProgramInfoLog(table('Program')[call[1]]) || '').slice(0, 300)]);
+      if (call[0] === 'compileShader' && !gl.getShaderParameter(table('Shader')[call[1]], gl.COMPILE_STATUS)) wrong.push([frame, 'compile', (gl.getShaderInfoLog(table('Shader')[call[1]]) || '').slice(0, 300)]);
+    }
+    spent.push(performance.now() - start);
+    // Read in the same task: the drawing buffer is not kept.
+    const picture = frame === stop ? canvas.toDataURL() : undefined;
+    frame++;
+    if (picture || frame >= last) {
+      const done = { frames: frame, ms: middle(spent), interval: middle(between), first: spent.slice(0, 5), error: gl.getError(), lost, wrong, picture };
+      say(`frame ${frame}: ${done.ms.toFixed(1)} ms of calls, one every ${done.interval.toFixed(1)} ms, error ${done.error}, lost ${lost}`);
+      send(done);
+      if (picture || loop < 0) return;
+      frame = loop;
+    }
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+main().catch((e) => { say(String(e)); send({ error: String(e) }); });
+</script>

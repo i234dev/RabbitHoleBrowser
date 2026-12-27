@@ -195,7 +195,7 @@ impl GlBackend {
         self.target_fbo = fbo;
     }
 
-    /// See [`GlBackend::set_target_framebuffer`].
+    /// Where frames go (see [`GlBackend::set_target_framebuffer`]).
     pub fn target_framebuffer(&self) -> Option<glow::Framebuffer> {
         self.target_fbo
     }

@@ -132,6 +132,22 @@ impl TileSender {
         self.grants.len()
     }
 
+    /// Give up the grants the browser reads nothing from: their ids, to be
+    /// freed. With the last one it forgets the tiles it holds
+    /// ([`TileMirror::remove_grant`]), and so does this side: the next frame
+    /// sends them all.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn retire_idle(&mut self) -> Vec<u32> {
+        let mut gone = Vec::new();
+        self.grants.retain(|g| {
+            let idle = !g.busy.contains(&true);
+            if idle { gone.push(g.id); }
+            !idle
+        });
+        if !gone.is_empty() && self.grants.is_empty() { self.sent.clear(); }
+        gone
+    }
+
     /// The browser does not hold what the last frames said it did.
     pub fn resync(&mut self) {
         self.sent.clear();
@@ -427,9 +443,16 @@ impl TileMirror {
         self.grants.push(Arc::new(HostGrant { id, buf, busy: Mutex::new(vec![false; n]) }));
     }
 
-    /// The renderer gave a grant back. Views on it stay valid (they hold the mapping).
+    /// The renderer gave a grant back. Views on it stay valid (they hold the
+    /// mapping). With the last grant of a tab go the tiles: it is not shown
+    /// any more, and copies count for the whole process.
     pub fn remove_grant(&mut self, id: u32) {
+        let had = !self.grants.is_empty();
         self.grants.retain(|g| g.id != id);
+        if had && self.grants.is_empty() {
+            self.tiles.clear();
+            self.starved.clear();
+        }
     }
 
     /// Take a tile frame: the frame's tiles with `Unchanged` resolved, and
@@ -666,6 +689,33 @@ mod tests {
         let mut many = Vec::new();
         for r in 0..40 { for c in 0..40 { many.push((c, r, 1, Some(5))); } }
         assert_eq!(s.prepare(&frame(&huge, &many)).err(), Some(Need::Full));
+    }
+
+    /// What a hidden tab does: its slots go to the others, what the browser shows of it stays.
+    #[test]
+    fn idle_grants_are_given_up_and_the_copies_go_with_the_last() {
+        let (mut s, mut m, mem, log, release) = setup_copy(2, 8);
+        let (r, b) = grant(10, 2);
+        s.add_grant(10, r);
+        m.add_grant(10, b);
+        let t = tree(768, 256);
+        let f = frame(&t, &[(0, 0, 1, Some(1)), (1, 0, 1, Some(2)), (2, 0, 1, Some(3))]);
+        let p = s.prepare(&f).unwrap();
+        let wire = p.wire.clone();
+        s.commit(p);
+        assert!(s.retire_idle().is_empty(), "the frame is on its way in both");
+        m.apply(t.clone(), &wire, &release).unwrap();
+        for (buffer, slot) in log.lock().unwrap().drain(..) { s.release(buffer, &[slot]); }
+        for id in s.retire_idle() { m.remove_grant(id); }
+        assert_eq!((s.grants(), m.grants(), mem.held()), (0, 0, 0));
+        // Shown again: the same picture, sent whole.
+        assert_eq!(s.prepare(&f).err(), Some(Need::Grant));
+        let (r, b) = grant(12, 4);
+        s.add_grant(12, r);
+        m.add_grant(12, b);
+        let p = s.prepare(&f).unwrap();
+        let (again, resync) = m.apply(t, &p.wire, &release).unwrap();
+        assert!(!resync && again.updates.len() == 3 && mem.held() == 3 * TILE_BYTES);
     }
 
     // (Views on the mapping: Linux shows slots directly.)

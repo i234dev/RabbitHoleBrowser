@@ -153,6 +153,22 @@ impl SharedBuffer {
         Ok(SharedBuffer { fd, ptr, len, writable: false })
     }
 
+    /// Creates a buffer for us to write and the peer to read. The peer maps it
+    /// with [`SharedBuffer::map_readonly`]; it cannot be shrunk under it.
+    pub fn create_for_reader(len: usize) -> io::Result<SharedBuffer> {
+        Self::create(len)
+    }
+
+    /// Copies the first `to.len()` bytes out; false if there are fewer.
+    pub fn copy_out(&self, to: &mut [u8]) -> bool {
+        if to.len() > self.len {
+            return false;
+        }
+        // SAFETY: the source range is inside the mapping, `to` is private.
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), to.as_mut_ptr(), to.len()) };
+        true
+    }
+
     /// The descriptor to send to the peer.
     pub fn fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
