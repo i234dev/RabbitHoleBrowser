@@ -378,7 +378,8 @@ enum SubjectKey { Id(String), Class(String), Tag(String), Attr(String) }
 
 fn subject_cover(c: &Compound, depth: usize) -> Option<Vec<SubjectKey>> {
     if let Some(id) = &c.id { return Some(vec![SubjectKey::Id(id.to_string())]); }
-    if let Some(class) = c.classes.first() { return Some(vec![SubjectKey::Class(class.to_string())]); }
+    // (Of several the last one, as a rule: `.button.active`.)
+    if let Some(class) = c.classes.last() { return Some(vec![SubjectKey::Class(class.to_string())]); }
     if let Some(tag) = c.tag.as_ref().filter(|t| &***t != "*") { return Some(vec![SubjectKey::Tag(tag.to_string())]); }
     if let Some(attr) = c.attrs.first() {
         // Elements outside HTML documents match the name as written.
@@ -483,7 +484,14 @@ impl RuleIndex {
                     self.host.push(idx);
                 }
                 let last: &Compound = sel.compounds.last().expect("non-empty selector");
-                if let Some(keys) = subject_cover(last, 0) {
+                if last.id.is_none() && last.classes.len() > 1 {
+                    // The class the fewest rules are kept under so far: pages with a class per
+                    // declaration write them all as `.dir.one`, `.dir.two`..., and each element
+                    // with the common class was checked against thousands of rules.
+                    let kept = |c: &str| self.by_class.get(c).map_or(0, |v| v.len());
+                    let class = last.classes.iter().rev().min_by_key(|c| kept(c)).expect("several classes").to_string();
+                    self.by_class.entry(class).or_default().push(idx);
+                } else if let Some(keys) = subject_cover(last, 0) {
                     for key in keys {
                         match key {
                             SubjectKey::Id(id) => self.by_id.entry(id).or_default().push(idx),
@@ -8164,6 +8172,27 @@ mod tests {
 #[cfg(test)]
 mod subject_cover_tests {
     use super::*;
+
+    #[test]
+    fn a_rule_with_several_classes_is_kept_under_the_rarest() {
+        let mut css = String::from(".dir{color:red}.dir.dir{top:0}.b.a7{left:0}");
+        for i in 0..300 {
+            css.push_str(&format!(".dir.a{i}{{width:{i}px}}.a{i}.dir:hover{{height:{i}px}}p.dir.a{i}::before{{top:{i}px}}"));
+        }
+        let doc = rabbithole_html::parse("<div class='dir a7 b'></div><p class='a9 dir'></p><i class=a7></i><b class=dir></b><u class='b a7 a7'></u>");
+        let env = MediaEnv { width: 100., height: 100., screen: true, scripting: true };
+        let index = ScopeIndex::build(&[parse_stylesheet(&css)], &env);
+        let mut candidates = Vec::new();
+        for node in doc.descendants(0).filter(|&n| doc.element(n).is_some()) {
+            index.doc.candidates(&doc, node, &mut candidates);
+            let of_page: Vec<_> = candidates.iter().copied().filter(|&i| !index.doc.rules[i].is_ua).collect();
+            assert!(of_page.len() < 12, "{} candidates of 903", of_page.len());
+            // None that matches is missing.
+            let matches = |i: usize| !index.doc.rules[i].is_ua && rabbithole_css::matches_with(&index.doc.rules[i].selector, &doc, node, &Default::default());
+            assert_eq!(of_page.into_iter().filter(|&i| matches(i)).collect::<Vec<_>>(), (0..index.doc.rules.len()).filter(|&i| matches(i)).collect::<Vec<_>>());
+        }
+    }
+
     #[test]
     fn nesting_subject_union_is_indexed_once_and_universal_alternative_survives() {
         let doc = rabbithole_html::parse("<div class='a b' id=target></div><span data-hit></span><em></em>");
