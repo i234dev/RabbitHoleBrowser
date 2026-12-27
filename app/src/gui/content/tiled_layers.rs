@@ -107,6 +107,17 @@ mod declined_tests {
     use super::*;
 
     #[test]
+    fn layers_of_two_viewports_fit_beside_a_base_that_shows_its_own() {
+        for (w, h) in [(1080, 1692), (1080, 1800), (1080, 2076), (1200, 2300)] {
+            let shown = super::super::tiled::shown_bytes(w, h);
+            let limit = share_pixels(shown);
+            let rows = |h: u32| h.div_ceil(TILE_SIZE) as usize + 1;
+            assert!(limit >= w.div_ceil(TILE_SIZE) as usize * rows(2 * h) * TILE_BYTES, "{w}x{h}: {} MB", limit >> 20);
+            assert!(shown + limit <= SLOT_PIXELS, "{w}x{h}");
+        }
+    }
+
+    #[test]
     fn a_plan_over_the_budget_does_not_keep_another_from_being_tried() {
         let mut d = Declined::default();
         let runs = |kinds: &[LayerKind]| shape(&kinds.iter().map(|k| (*k, 0..1)).collect::<Vec<_>>());
@@ -343,7 +354,7 @@ impl LayerInput<'_> {
     }
 }
 
-/// Most pixel bytes the layers' tiles may hold beside a base that holds `base` bytes, and the most
+/// Most pixel bytes the layers' tiles may hold beside a base that needs `base` bytes, and the most
 /// the base may then hold: the frame's tiles must fit a tab's slots, less a few that change hands.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(super) fn share_pixels(base: usize) -> usize {
@@ -429,13 +440,13 @@ impl TiledLayers {
         gen.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// Most pixel bytes the tiles may hold from now on (a test's own limit stays).
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn limit(&self) -> usize {
         self.limit
     }
 
+    /// Most pixel bytes the tiles may hold from now on (a test's own limit stays).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn set_limit(&mut self, bytes: usize) {
         if LIMIT_TEST.load(Ordering::Relaxed) == 0 {
             self.limit = bytes;

@@ -3410,8 +3410,9 @@ impl Worker {
             // The base and the layers share the slots of the tab.
             #[cfg(target_os = "android")]
             {
-                // (What the base holds says nothing when content has just moved between it and the layers.)
-                let base = if self.layer_tiles.same_shape(&p.layers) { self.tiles.bytes() } else { 0 };
+                // (Not what the base holds: its margins make room below. And that says nothing when
+                // content has just moved between it and the layers.)
+                let base = if self.layer_tiles.same_shape(&p.layers) { self.tiles.bytes().min(tiled::shown_bytes(w, self.view.height)) } else { 0 };
                 self.layer_tiles.set_limit(tiled_layers::share_pixels(base));
             }
             let fits = self.layer_tiles.check(&input);
@@ -3429,6 +3430,9 @@ impl Worker {
                 scrollstats::add(Stat::TilesRastered, work.rastered as u64);
                 scrollstats::add(Stat::TilesReused, work.reused as u64);
                 scrollstats::add(Stat::TileRasterUs, work.raster_ns / 1000);
+                if scrollstats::on() {
+                    scrollstats::trace(&format!("layers hold {} KiB of {} KiB, the base {} KiB", self.layer_tiles.pixel_bytes() >> 10, self.layer_tiles.limit() >> 10, self.tiles.bytes() >> 10));
+                }
                 // Holding more pixels than the budget allows: the layers are painted the old way for a while.
                 if self.layer_tiles.over_budget() {
                     if scrollstats::on() { scrollstats::trace("layer tiles over budget"); }
