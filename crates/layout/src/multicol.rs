@@ -246,16 +246,46 @@ pub(crate) fn record_grid_rows(grid: &mut LayoutBox, rows: &[(f32, f32)], mut it
             let reserve = (item.style.height.is_auto()).then(|| (item.content_rect.bottom() - used).max(0.0));
             order.push(FlexMember::new(i, n == 0, reserve));
         }
-        if !lines.is_empty() && row_gap > 0.0 {
+        if !lines.is_empty() {
             gaps.push(FlexGap { item: line[0].0, end: top, size: row_gap });
         }
         lines.push(FlexRow::new((top, height), grid, &order[start..]));
     }
+    trim_margin_tails(grid, &mut gaps);
     let mut edges = FlexBreaks::default();
     if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
         edges = FlexBreaks { before: first.edges.before, after: last.edges.after };
     }
     edges.store(grid, gaps, order, lines);
+}
+
+/// The margin that ends a line of items goes with the gap after it: both
+/// are dropped when a column ends there (CSS Fragmentation 3 §5.2). Gaps
+/// that are left with no size are removed.
+pub(crate) fn trim_margin_tails(b: &LayoutBox, gaps: &mut Vec<FlexGap>) {
+    // Per box in order of its top: the lowest border box so far (its bottom
+    // and its margin).
+    let mut lowest: Vec<(f32, f32, f32)> = b.children.iter()
+        .filter(|c| !gaps.is_empty() && c.flow == Flow::InFlow && !c.clamped)
+        .map(|c| (c.rect.y, c.rect.bottom(), c.margin.bottom))
+        .collect();
+    lowest.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for i in 1..lowest.len() {
+        let (before, this) = (lowest[i - 1], lowest[i]);
+        if before.1.total_cmp(&this.1).then(before.2.total_cmp(&this.2)).is_gt() {
+            (lowest[i].1, lowest[i].2) = (before.1, before.2);
+        }
+    }
+    for gap in gaps.iter_mut() {
+        let top = b.content_rect.y + gap.end - gap.size;
+        let above = lowest.partition_point(|b| b.0 < top - EPS);
+        if let Some(&(_, bottom, margin)) = above.checked_sub(1).map(|i| &lowest[i]) {
+            if bottom < top - EPS && bottom + margin >= top - EPS {
+                gap.size += top - bottom;
+            }
+        }
+    }
+    gaps.retain(|g| g.size > EPS);
 }
 
 /// Rows of a nested multi-column container or horizontal grid lanes.
@@ -335,14 +365,22 @@ pub(crate) fn used_gap(style: &ComputedStyle, basis: f32) -> f32 {
 
 /// Intrinsic (min, max) content widths of a multicol container from those
 /// of its contents (the old CSS Sizing 3 definition browsers follow).
-pub(crate) fn intrinsic(style: &ComputedStyle, (mut min, mut max): (f32, f32)) -> (f32, f32) {
+/// `nested_spanner`: the contents hold a spanner below their first level,
+/// whose width is not that of a column.
+pub(crate) fn intrinsic(style: &ComputedStyle, (mut min, mut max): (f32, f32), nested_spanner: bool) -> (f32, f32) {
     if let Some(w) = style.column_width {
         min = min.min(w);
         max = max.max(w).max(min);
     }
     if let Some(n) = style.column_count {
         let gap = used_gap(style, 0.0);
-        max = max * n as f32 + gap * (n as f32 - 1.0);
+        let all = |w: f32| w * n as f32 + gap * (n as f32 - 1.0);
+        max = all(max);
+        // (With the count alone, every column is as wide as the widest
+        // piece that cannot be broken.)
+        if style.column_width.is_none() && !nested_spanner {
+            min = all(min);
+        }
     }
     (min, max.max(min))
 }
@@ -554,7 +592,9 @@ fn table_part(c: &LayoutBox) -> bool {
     use crate::table::is_row_group;
     match c.kind {
         BoxKind::Block if c.formatting == Formatting::TableWrapper || is_row_group(c) => stacked_children(c),
-        BoxKind::Table => c.table_paint.is_none() && stacked_children(c),
+        // (Collapsed border edges follow their cells; column backgrounds
+        // and projected borders do not break yet.)
+        BoxKind::Table => matches!(c.table_paint.as_deref(), None | Some(crate::tree::TablePaint::CollapsedBorders { projected: None, .. })) && stacked_children(c),
         BoxKind::TableRow if c.flex_order().is_some() => true,
         BoxKind::TableRow => {
             let mut cells = c.children.iter().filter(|i| i.flow == Flow::InFlow && i.kind == BoxKind::TableCell);
@@ -687,7 +727,7 @@ fn spanner_barrier(c: &LayoutBox) -> bool {
 }
 
 /// Is `c` a spanner of the multicol flow it is in (Multicol 1 §6.1)?
-fn is_spanner(c: &LayoutBox) -> bool {
+pub(crate) fn is_spanner(c: &LayoutBox) -> bool {
     c.style.column_span_all && c.flow == Flow::InFlow && !c.is_inline_level() && c.kind != BoxKind::Text
 }
 
@@ -746,7 +786,7 @@ impl Collector {
                 });
                 idx += 1;
             } else {
-                self.float(&b.children[i]);
+                self.float(&b.children[i], NONE);
             }
         }
     }
@@ -833,12 +873,12 @@ impl Collector {
     }
 
     /// A float: fragmented like a block when it is a block container.
-    fn float(&mut self, c: &LayoutBox) {
+    fn float(&mut self, c: &LayoutBox, prev: u32) {
         if fragmentable_box(c) {
-            self.container(c, false, false, NONE, false);
+            self.container(c, false, false, prev, false);
         } else {
             let r = c.margin_rect();
-            self.push(Ev::Leaf { top: r.y, bottom: r.bottom(), forced: false, avoid_before: false, prev: NONE, mt: 0.0, line: None });
+            self.push(Ev::Leaf { top: r.y, bottom: r.bottom(), forced: false, avoid_before: false, prev, mt: 0.0, line: None });
         }
     }
 
@@ -913,7 +953,16 @@ impl Collector {
             }
             match c.flow {
                 Flow::Absolute => {}
-                Flow::FloatLeft | Flow::FloatRight => self.float(c),
+                Flow::FloatLeft | Flow::FloatRight => {
+                    // A float a margin parts from the box above: that
+                    // margin goes when a column ends in it, too.
+                    let after_margin = b.formatting == Formatting::Block && c.margin.top <= EPS
+                        && above.is_some_and(|(bottom, margin)| c.rect.y - bottom > EPS && c.rect.y - bottom <= margin + EPS);
+                    if after_margin {
+                        self.margins.push(self.evs.len());
+                    }
+                    self.float(c, if after_margin { prev } else { NONE });
+                }
                 Flow::InFlow if is_spanner(c) && self.nested == 0 => {
                     let delta = self.deltas.pop_front().unwrap_or(0.0);
                     self.push(Ev::Span { top: c.rect.y, h: c.rect.h, mt: c.margin.top, mb: c.margin.bottom, delta });
@@ -942,9 +991,20 @@ impl Collector {
                     let forced = before == BreakBetween::Force;
                     let avoid_before = before == BreakBetween::Avoid;
                     let here = self.evs.len() as u32;
-                    if b.formatting == Formatting::Block {
+                    // (Margins of stacked flex and grid items do not
+                    // collapse: they add up, with the gap between them.)
+                    if current.is_none() && matches!(b.formatting, Formatting::Block | Formatting::Flex | Formatting::Grid) {
                         let gap = above.map_or(0.0, |(bottom, _)| c.rect.y - bottom);
-                        if gap > EPS && above.is_some_and(|(_, margin)| gap <= margin.max(c.margin.top) + EPS) {
+                        if gap > EPS && above.is_some_and(|(_, margin)| {
+                            if b.formatting == Formatting::Block {
+                                gap <= margin.max(c.margin.top) + EPS
+                            } else {
+                                // (The start margin of a flex or grid item
+                                // is kept after a break.)
+                                margin > EPS && c.margin.top <= EPS
+                                    && gap <= margin + b.flex_gap_before(i).map_or(0.0, |(top, bottom)| bottom - top) + EPS
+                            }
+                        }) {
                             self.margins.push(here as usize);
                         }
                         above = Some((c.rect.bottom(), c.margin.bottom));
@@ -2694,7 +2754,7 @@ fn independent_spanner_rows(b: &LayoutBox, rows: &mut Vec<(f32, f32)>) -> bool {
     rows.windows(2).all(|p| p[0].0 + p[0].1 <= p[1].0 + EPS)
 }
 
-fn has_spanner(b: &LayoutBox) -> bool {
+pub(crate) fn has_spanner(b: &LayoutBox) -> bool {
     b.formatting == Formatting::Block && b.children.iter().any(|c| c.flow == Flow::InFlow && !c.clamped && (is_spanner(c) || (fragmentable(c) && !spanner_barrier(c) && has_spanner(c))))
 }
 
@@ -2717,7 +2777,7 @@ pub(crate) fn spanner_intrinsic(lay: &mut Layouter, b: &mut LayoutBox) -> Option
         t.0 = t.0.max(lo + ex);
         t.1 = t.1.max(hi + ex);
     }
-    let (lo, hi) = intrinsic(&style, cols);
+    let (lo, hi) = intrinsic(&style, cols, false);
     Some((lo.max(span.0), hi.max(span.1)))
 }
 
@@ -2840,7 +2900,10 @@ impl Layouter<'_> {
         // The enclosing columns left from where this one starts.
         let columns_left = nested_frame.map_or(usize::MAX, |(y, h, count)| (count as usize).saturating_sub(((content_y - y) / h.max(1.0) + 1e-4).floor().max(0.0) as usize));
         let row_gap = if first_row.is_some() || style.row_gap_normal { 0.0 } else { style.row_gap.resolve_or_zero(cb.height.unwrap_or(0.0)).max(0.0) };
-        let params = FlowParams { y0: content_y, total, n, fill_auto: style.column_fill_auto, avail: avail_h, step, trim: style.margin_trim, column_height, wrap, row_gap, first_row, definite: cb.height.is_some() };
+        // (Inside an enclosing flow its columns end where those do.)
+        // (A keyword `max-height` limits them too.)
+        let sequential = style.column_fill_auto && avail_h.is_none() && style.max_height.is_auto() && !wrap && first_row.is_none() && !in_columns;
+        let params = FlowParams { y0: content_y, total, n, fill_auto: style.column_fill_auto, avail: avail_h, step, trim: style.margin_trim, column_height, wrap, row_gap, first_row, definite: cb.height.is_some(), sequential };
         let (rows, end, misplaced, violated_first) = fragment_flow(b, deltas, params);
         b.columns = crate::tree::ColumnRows { step: step as f32, rows: rows.iter().map(|r| (r.top, r.used as u32)).collect() };
         let mut rules = Vec::new();
@@ -2946,6 +3009,8 @@ struct FlowParams {
     first_row: Option<f32>,
     /// The container has a definite height.
     definite: bool,
+    /// `column-fill: auto` with nothing that limits the column height.
+    sequential: bool,
 }
 
 /// Choose the column heights of a laid out flow (the contents of `root`)
@@ -3029,7 +3094,16 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
             let room = p.avail.map(|h| (p.y0 + h - phys).max(0.0));
             // (Wrapping columns are as tall as `column-height`, else as the
             // container.)
-            let fixed = if p.column_height.is_some() { p.column_height } else if last && (p.fill_auto || p.wrap) { room } else { None };
+            // Filled in order with no height to fill up to, the last set
+            // is one column as tall as its content (Multicol 1 §7.1). Forced
+            // breaks still start columns: those are left to balancing.
+            let whole = (last && p.sequential && !evs[a..].iter().any(|e| matches!(e, Ev::Start { forced: true, .. } | Ev::Leaf { forced: true, .. }))).then(|| {
+                evs[a..].iter().enumerate().fold(total, |m, (i, e)| match *e {
+                    Ev::Leaf { bottom, .. } | Ev::End { bottom, .. } if !marks.clipped[a + i] => m.max(bottom + off - y0),
+                    _ => m,
+                })
+            });
+            let fixed = if p.column_height.is_some() { p.column_height } else if last && (p.fill_auto || p.wrap) { room.or(whole) } else { None };
             let cap = if last { room } else { None };
             // (Only the first set of a broken multicol starts in the space
             // left in the enclosing fragmentainer.)

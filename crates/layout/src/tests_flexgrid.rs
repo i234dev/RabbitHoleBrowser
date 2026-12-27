@@ -1807,3 +1807,12 @@ fn a_shrink_to_fit_row_counts_the_lines_of_its_orthogonal_items_at_its_height() 
     );
     assert_near!(fx.by_id(&t, "c").rect.w, 50.0);
 }
+
+#[test]
+fn a_max_content_row_in_a_grid_counts_the_lines_at_its_stretched_height() {
+    let (fx, t) = boxes(
+        "<div id=g><div id=c><div id=a><span></span> <span></span></div></div></div>",
+        "#g { display: grid; grid-template: 30px / 200px; font-size: 0 } #c { display: flex; width: max-content } #a { writing-mode: vertical-lr } span { display: inline-block; width: 25px; height: 25px }",
+    );
+    assert_near!(fx.by_id(&t, "c").rect.w, 50.0);
+}

@@ -2680,7 +2680,16 @@ impl<'a> Layouter<'a> {
             }
             _ => None,
         };
+        // The content width of a row of orthogonal items depends on the height
+        // it is stretched to, which is definite (§6.2).
+        if child.formatting == crate::tree::Formatting::Flex && child.style.width.is_intrinsic() && child.style.height.is_auto()
+            && matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto) && !it.edges.auto.top && !it.edges.auto.bottom
+            && child.children.iter().any(crate::flex::lines_run_across_row)
+        {
+            self.intrinsic_forced_h = Some((ah - pbv - it.edges.margin_sum(Axis::Column)).max(0.0));
+        }
         let inner_w = match ratio_w { Some(w) => w, None => self.grid_item_width(child, it, aw, cbw) };
+        self.intrinsic_forced_h = None;
         self.layout_grid_item_with_inline(child,it,ax,ay,aw,ah,inner_w,block_basis);
     }
 

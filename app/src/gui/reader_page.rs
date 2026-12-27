@@ -232,4 +232,24 @@ mod tests {
         let other = Url::parse("https://example.com/other").unwrap();
         assert!(matches!(resolve(None, &other), Reader::Missing));
     }
+
+    #[test]
+    fn the_view_is_dark_when_the_document_prefers_it() {
+        use rabbithole_engine::{gfx::Canvas, Engine, Viewport};
+        let src = Url::parse("https://example.com/post").unwrap();
+        let mut corner = Vec::new();
+        for dark in [false, true] {
+            for (name, html) in [("reader", article_html(&article(), &src)), ("reader-missing", unavailable_html(&src))] {
+                let mut engine = Engine::new_bundled_fonts_only();
+                engine.set_prefers_dark(dark);
+                let mut page = engine.load_html(&html, src.clone(), Viewport { width: 400.0, height: 600.0 });
+                engine.flush_display_list(&mut page);
+                let mut canvas = Canvas::new(400, 600);
+                engine.render(&page, &mut canvas, 0.0, 0.0);
+                crate::gui::snapshots::save_png(&canvas, &format!("{}-page-{name}.png", if dark { "dark" } else { "light" }));
+                corner.push((canvas.data[400 * 595 + 3] & 0xff) > 0x80);
+            }
+        }
+        assert_eq!(corner, [true, true, false, false], "a light corner");
+    }
 }
