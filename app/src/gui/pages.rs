@@ -479,16 +479,6 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     if crate::lab::regular() && !private {
         body.push_str(&isolation_card(crate::lab::isolated()));
     }
-    body.push_str("<h2>On startup</h2><div class=\"card\"><table>");
-    body.push_str(&toggle_row("Restore previous session", "Reopen the tabs that were open (also after a crash)", "restore_session", s.restore_session));
-    body.push_str(&text_row("Home page", "about:home is the built-in start page", "homepage", &s.homepage, 320));
-    body.push_str("</table></div>");
-
-    body.push_str("<h2>Search</h2><div class=\"card\"><table>");
-    let engines: Vec<(&str, &str)> = SearchEngine::ALL.iter().map(|e| (e.id(), e.name())).collect();
-    body.push_str(&select_row("Search engine used in the address bar", "search_engine", &engines, s.search_engine.id()));
-    body.push_str("</table></div>");
-
     body.push_str("<h2>Appearance</h2><div class=\"card\"><table>");
     let themes: String = ThemeChoice::ALL
         .iter()
@@ -508,6 +498,17 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
         body.push_str(&toggle_row("GPU compositing (experimental)", "Draws the window with OpenGL ES instead of copying it with the CPU. Takes effect after the browser returns from the background or restarts; falls back to the CPU by itself if the GPU fails.", "gpu_compositing", s.gpu_compositing));
     }
     body.push_str("</table></div>");
+
+    body.push_str("<h2>On startup</h2><div class=\"card\"><table>");
+    body.push_str(&toggle_row("Restore previous session", "Reopen the tabs that were open (also after a crash)", "restore_session", s.restore_session));
+    body.push_str(&text_row("Home page", "about:home is the built-in start page", "homepage", &s.homepage, 320));
+    body.push_str("</table></div>");
+
+    body.push_str("<h2>Search</h2><div class=\"card\"><table>");
+    let engines: Vec<(&str, &str)> = SearchEngine::ALL.iter().map(|e| (e.id(), e.name())).collect();
+    body.push_str(&select_row("Search engine used in the address bar", "search_engine", &engines, s.search_engine.id()));
+    body.push_str("</table></div>");
+
 
     body.push_str("<h2>Content</h2><div class=\"card\"><table>");
     body.push_str(&toggle_row("JavaScript", "Applies when a page is (re)loaded", "javascript", s.javascript));

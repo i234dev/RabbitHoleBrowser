@@ -111,7 +111,7 @@ fn a_change_reaches_styles_and_media_query_lists() {
 #[test]
 fn a_frame_follows_its_element() {
     let inner = "<style>body{background:#ffeedd}@media (prefers-color-scheme:dark){body{background:#112233}}</style><body><script>\
-        const m = matchMedia('(prefers-color-scheme: dark)'), say = () => parent.document.title += m.matches + ' '; m.onchange = say; say()</script>";
+        const m = matchMedia('(prefers-color-scheme: dark)'), say = () => parent.document.title += m.matches + ','; m.onchange = say; say()</script>";
     let page = |outer: &str| format!("<!doctype html><title></title><style>body{{margin:0}}iframe{{display:block;border:0;width:200px;height:100px}}{outer}</style><iframe id=f srcdoc=\"{inner}\"></iframe>");
     for (dark, outer, seen, expected) in [
         (true, "", "false", "#ffeedd"),
@@ -121,14 +121,14 @@ fn a_frame_follows_its_element() {
         (true, ":root{color-scheme:light dark}iframe{color-scheme:light}", "false", "#ffeedd"),
     ] {
         let (engine, mut page) = load(dark, &page(outer));
-        assert_eq!((title(&page).trim(), color(&engine, &mut page, 150, 80).as_str()), (seen, expected), "{dark} {outer}");
+        assert_eq!((title(&page).trim_end_matches(','), color(&engine, &mut page, 150, 80).as_str()), (seen, expected), "{dark} {outer}");
     }
     let (mut engine, mut page) = load(false, &page(":root{color-scheme:light dark}"));
     prefer(&mut engine, &mut page, true);
-    assert_eq!((title(&page).trim(), color(&engine, &mut page, 150, 80).as_str()), ("false true", "#112233"));
+    assert_eq!((title(&page).trim_end_matches(','), color(&engine, &mut page, 150, 80).as_str()), ("false,true", "#112233"));
     engine.eval_in_page(&mut page, "f.style.colorScheme = 'light'");
     settle(&engine, &mut page);
-    assert_eq!((title(&page).trim(), color(&engine, &mut page, 150, 80).as_str()), ("false true false", "#ffeedd"));
+    assert_eq!((title(&page).trim_end_matches(','), color(&engine, &mut page, 150, 80).as_str()), ("false,true,false", "#ffeedd"));
 }
 
 #[test]

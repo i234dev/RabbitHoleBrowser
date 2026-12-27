@@ -4321,8 +4321,6 @@ impl ApplicationHandler<UserEvent> for App {
             self.save_session();
         }
         #[cfg(target_os = "android")]
-        self.set_os_dark(android::night_mode());
-        #[cfg(target_os = "android")]
         self.tick_touch(event_loop);
         if self.hang_bar_outdated() {
             self.request_redraw();

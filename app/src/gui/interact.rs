@@ -820,13 +820,20 @@ impl App {
                 // On Android the entry sits after "Open with…" instead.
                 items.retain(|i| i.action != Action::OpenInDefaultBrowser);
             }
+            // On a phone the end of the menu is a long way down.
+            if let Some(at) = items.iter().position(|i| i.action == Action::CycleTheme) {
+                let theme = items.remove(at);
+                items.insert(4, theme.sep());
+                if let Some(history) = items.iter_mut().find(|i| i.action == Action::History) { history.separator_before = false; }
+                if let Some(next) = items.iter_mut().find(|i| i.action == Action::Settings) { next.separator_before = true; }
+            }
             let label = if self.is_bookmarked() { "Remove bookmark" } else { "Bookmark this page" };
-            items.insert(5, MenuItem::new(label, Action::ToggleBookmark));
+            items.insert(6, MenuItem::new(label, Action::ToggleBookmark));
             if cfg!(target_os = "android") {
-                items.insert(6, MenuItem::new("Share…", Action::SharePage));
-                items.insert(7, MenuItem::new("Open with…", Action::OpenWith));
-                items.insert(8, MenuItem::new("Open in default browser", Action::OpenInDefaultBrowser).disabled(!page_external));
-                items.insert(9, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
+                items.insert(7, MenuItem::new("Share…", Action::SharePage));
+                items.insert(8, MenuItem::new("Open with…", Action::OpenWith));
+                items.insert(9, MenuItem::new("Open in default browser", Action::OpenInDefaultBrowser).disabled(!page_external));
+                items.insert(10, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
                 // Another window is a second process, which Android has not.
                 items.retain(|i| !matches!(i.action, Action::NewWindow | Action::NewPrivateWindow));
             }
