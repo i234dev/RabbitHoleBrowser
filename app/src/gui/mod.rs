@@ -385,6 +385,11 @@ pub struct App {
     pub(crate) hidden: bool,
     /// Android: the background work ran and the foreground work is pending.
     pub(crate) in_background: bool,
+    /// A tab out of view keeps one picture of what it showed and no tiles.
+    /// The isolated Android browser: its copies of the tiles of a renderer
+    /// process are limited all together, and the tabs that nobody sees must
+    /// not leave the one on screen without.
+    pub(crate) rest_hidden_tabs: bool,
     pub(crate) hover_tab: Option<usize>,
     pub(crate) hover_tab_close: bool,
     pub(crate) hover_plus: bool,
@@ -625,6 +630,10 @@ impl App {
             suspended_at: None,
             hidden: false,
             in_background: false,
+            #[cfg(target_os = "android")]
+            rest_hidden_tabs: crate::lab::isolated_browser(),
+            #[cfg(not(target_os = "android"))]
+            rest_hidden_tabs: false,
             hover_tab: None,
             hover_tab_close: false,
             hover_plus: false,
@@ -1324,6 +1333,7 @@ impl App {
         }
         self.scrollbar_drag = None;
         if idx != self.active {
+            if self.rest_hidden_tabs { self.rest_tab(self.active); }
             if let Some(old) = self.tabs.get_mut(self.active) {
                 old.send(ToContent::SetActive(false));
                 old.last_used = tab::next_use_stamp();
@@ -1380,13 +1390,15 @@ impl App {
         memlog::purge_later();
     }
 
-    /// The visible part of the tab in front, one picture of the page area
-    /// without the margins around it. The page paints anew when the app
-    /// comes back, but its thread may be busy until then.
-    fn keep_front_picture(&mut self) {
-        let (area, scale) = (self.chrome().page_area(), self.page_scale());
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        let Some(frame) = tab.frame.as_ref().filter(|_| !tab.kept && !tab.outlived && !self.options.private) else { return };
+    /// The visible part of a tab, one picture of the page area without the
+    /// margins around it. The page paints anew when it is shown again, but its
+    /// thread may be busy until then. `scale`: a frame painted for another
+    /// one is not kept.
+    fn keep_picture_of(&mut self, idx: usize, scale: Option<f32>) {
+        let area = self.chrome().page_area();
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        let Some(frame) = tab.frame.as_ref().filter(|_| !tab.kept && !tab.outlived) else { return };
+        let scale = scale.unwrap_or(frame.scale);
         let (w, h) = (area.w as u32, area.h as u32);
         if frame.canvas_size().0 == 0 || w == 0 || h == 0 || (frame.scale - scale).abs() >= 1e-3 { return; }
         let mut canvas = Canvas::new(w, h);
@@ -1397,11 +1409,23 @@ impl App {
         tab.keep_picture(content::Pixels::from_canvas(&mut canvas));
     }
 
+    /// The tab goes out of view, or painted while it was: only the picture of
+    /// what it showed is left.
+    fn rest_tab(&mut self, idx: usize) {
+        self.keep_picture_of(idx, None);
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        tab.let_tiles_go();
+        if !tab.kept {
+            if let Some(f) = &mut tab.frame { f.canvas = Arc::new(content::Pixels::none()); }
+        }
+    }
+
     /// App out of view: the UI's own large buffers go; they are rebuilt on
     /// the next redraw or repaint. `keep_front`: but not what the tab in
     /// front shows (the system has not asked for memory).
     pub(crate) fn drop_ui_buffers(&mut self, keep_front: bool) {
-        if keep_front { self.keep_front_picture(); }
+        let keep_front = keep_front && !self.options.private;
+        if keep_front { self.keep_picture_of(self.active, Some(self.page_scale())); }
         self.canvas.resize(0, 0);
         self.canvas.data.shrink_to_fit();
         for (i, tab) in self.tabs.iter_mut().enumerate() {
@@ -1409,15 +1433,9 @@ impl App {
             tab.kept &= keep_front && i == self.active;
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             tab.embeds.drop_rasters();
-            if let Some(f) = &mut tab.frame {
-                // The content thread repaints when the tab is shown again.
-                if !tab.kept { f.canvas = Arc::new(content::Pixels::none()); }
-                f.tiles = None;
-                f.layers.clear();
-                f.video.clear();
-            }
-            tab.tile_store.forget();
-            tab.tile_damage.unknown();
+            // The content thread repaints when the tab is shown again.
+            if let Some(f) = tab.frame.as_mut().filter(|_| !tab.kept) { f.canvas = Arc::new(content::Pixels::none()); }
+            tab.let_tiles_go();
         }
     }
 
@@ -3046,7 +3064,7 @@ impl App {
                 self.tabs[idx].stale = self.in_background || !active;
                 // Painted before the page heard that the app is hidden: only
                 // what is kept of a picture stays in memory.
-                if self.in_background { self.drop_ui_buffers(true); }
+                if self.in_background { self.drop_ui_buffers(true); } else if !active && self.rest_hidden_tabs { self.rest_tab(idx); }
                 self.press_after_frame(tab_id);
                 if active {
                     // The document may have shrunk under the scroll position.

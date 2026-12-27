@@ -436,6 +436,17 @@ impl Tab {
         self.kept = true;
     }
 
+    /// Nothing of the last frame is left but its canvas.
+    pub(crate) fn let_tiles_go(&mut self) {
+        if let Some(f) = &mut self.frame {
+            f.tiles = None;
+            f.layers.clear();
+            f.video.clear();
+        }
+        self.tile_store.forget();
+        self.tile_damage.unknown();
+    }
+
     /// The kept picture is of another page, or of another size.
     pub(crate) fn drop_kept(&mut self) {
         if std::mem::take(&mut self.kept) {

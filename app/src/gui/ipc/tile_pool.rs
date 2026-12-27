@@ -133,7 +133,9 @@ impl TileSender {
     }
 
     /// Give up the grants the browser reads nothing from: their ids, to be
-    /// freed. What it holds stays as it is.
+    /// freed. With the last one it forgets the tiles it holds
+    /// ([`TileMirror::remove_grant`]), and so does this side: the next frame
+    /// sends them all.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn retire_idle(&mut self) -> Vec<u32> {
         let mut gone = Vec::new();
@@ -142,6 +144,7 @@ impl TileSender {
             if idle { gone.push(g.id); }
             !idle
         });
+        if !gone.is_empty() && self.grants.is_empty() { self.sent.clear(); }
         gone
     }
 
@@ -440,9 +443,16 @@ impl TileMirror {
         self.grants.push(Arc::new(HostGrant { id, buf, busy: Mutex::new(vec![false; n]) }));
     }
 
-    /// The renderer gave a grant back. Views on it stay valid (they hold the mapping).
+    /// The renderer gave a grant back. Views on it stay valid (they hold the
+    /// mapping). With the last grant of a tab go the tiles: it is not shown
+    /// any more, and copies count for the whole process.
     pub fn remove_grant(&mut self, id: u32) {
+        let had = !self.grants.is_empty();
         self.grants.retain(|g| g.id != id);
+        if had && self.grants.is_empty() {
+            self.tiles.clear();
+            self.starved.clear();
+        }
     }
 
     /// Take a tile frame: the frame's tiles with `Unchanged` resolved, and
@@ -685,8 +695,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     /// What a hidden tab does: its slots go to the others, what the browser shows of it stays.
     #[test]
-    fn idle_grants_are_given_up_and_the_browser_keeps_its_tiles() {
-        let (mut s, mut m, _mem, log, release) = setup_copy(2, 8);
+    fn idle_grants_are_given_up_and_the_copies_go_with_the_last() {
+        let (mut s, mut m, mem, log, release) = setup_copy(2, 8);
         let (r, b) = grant(10, 2);
         s.add_grant(10, r);
         m.add_grant(10, b);
@@ -699,14 +709,15 @@ mod tests {
         m.apply(t.clone(), &wire, &release).unwrap();
         for (buffer, slot) in log.lock().unwrap().drain(..) { s.release(buffer, &[slot]); }
         for id in s.retire_idle() { m.remove_grant(id); }
-        assert_eq!((s.grants(), m.grants()), (0, 0));
-        // Shown again: nothing changed, so no slot is needed.
+        assert_eq!((s.grants(), m.grants(), mem.held()), (0, 0, 0));
+        // Shown again: the same picture, sent whole.
+        assert_eq!(s.prepare(&f).err(), Some(Need::Grant));
+        let (r, b) = grant(12, 4);
+        s.add_grant(12, r);
+        m.add_grant(12, b);
         let p = s.prepare(&f).unwrap();
         let (again, resync) = m.apply(t, &p.wire, &release).unwrap();
-        assert!(!resync && again.updates.len() == 3);
-        s.commit(p);
-        let changed = frame(&tree(768, 256), &[(0, 0, 2, Some(9)), (1, 0, 1, Some(2)), (2, 0, 1, Some(3))]);
-        assert_eq!(s.prepare(&changed).err(), Some(Need::Grant));
+        assert!(!resync && again.updates.len() == 3 && mem.held() == 3 * TILE_BYTES);
     }
 
     #[test]
