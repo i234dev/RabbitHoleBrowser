@@ -196,6 +196,11 @@ impl Blur {
         Ok(())
     }
 
+    /// The texture the scene is drawn into.
+    pub fn scene(&self) -> Option<glow::Texture> {
+        self.scene.as_ref().map(|s| s.texture)
+    }
+
     unsafe fn pass(&self, gl: &glow::Context, pass: i32, from: &Surface, to: &Surface, step: f32) {
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(to.fbo));
         gl.viewport(0, 0, to.size.0 as i32, to.size.1 as i32);

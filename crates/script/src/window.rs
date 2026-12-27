@@ -416,6 +416,19 @@ fn hist_state(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> 
     Ok(state().borrow().history_state.clone())
 }
 
+fn hist_scroll_restoration(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::str(if with_env(|env| env.manual_scroll_restoration()) { "manual" } else { "auto" }))
+}
+
+/// (A value that is not of the enumeration changes nothing.)
+fn hist_set_scroll_restoration(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let value = realm.to_string(args.first().cloned().unwrap_or(Value::Undefined))?.to_string();
+    if value == "auto" || value == "manual" {
+        with_env(|env| env.set_manual_scroll_restoration(value == "manual"));
+    }
+    Ok(Value::Undefined)
+}
+
 fn hist_push(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     hist_update(realm, args, true)
 }
@@ -521,7 +534,7 @@ fn make_history(realm: &mut Realm) -> ObjectId {
     let o = realm.new_object_with_proto(Some(p));
     realm.define_accessor(o, "length", Some(hist_length), None, ACC);
     realm.define_accessor(o, "state", Some(hist_state), None, ACC);
-    realm.define_property(o, "scrollRestoration", Value::str("auto"), ALL);
+    realm.define_accessor(o, "scrollRestoration", Some(hist_scroll_restoration), Some(hist_set_scroll_restoration), ACC);
     realm.define_method(o, "pushState", 3, hist_push);
     realm.define_method(o, "replaceState", 3, hist_replace);
     realm.define_method(o, "back", 0, hist_back);
@@ -922,6 +935,15 @@ pub(crate) fn viewport_height(_realm: &mut Realm, _this: Value, _: &[Value]) -> 
     Ok(Value::Number(with_env(|env| env.fresh_viewport().1) as f64))
 }
 
+/// The scale (`index` 0) or the offset (1: x, 2: y) of the visual viewport,
+/// or its scale on the layout viewport (3).
+pub(crate) fn visual_viewport(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let index = realm.to_number(args.first().cloned().unwrap_or(Value::Undefined))?;
+    let ((scale, x, y), zoom) = with_env(|env| (env.visual_viewport(), env.layout_zoom()));
+    let value = if index == 1.0 { x } else if index == 2.0 { y } else if index == 3.0 { scale } else { scale * zoom };
+    Ok(Value::Number(crate::element::exact(value)))
+}
+
 /// `innerWidth` / `innerHeight` are integers (CSSOM View: the viewport
 /// size rounded); `visualViewport` keeps the fractional size.
 fn inner_size(v: f32) -> f64 {
@@ -976,12 +998,12 @@ fn make_screen(realm: &mut Realm) -> ObjectId {
 
 fn win_inner_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     window_receiver(realm, &this)?;
-    Ok(Value::Number(inner_size(with_env(|env| env.fresh_viewport().0))))
+    Ok(Value::Number(inner_size(with_env(|env| env.inner_size().0))))
 }
 
 fn win_inner_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     window_receiver(realm, &this)?;
-    Ok(Value::Number(inner_size(with_env(|env| env.fresh_viewport().1))))
+    Ok(Value::Number(inner_size(with_env(|env| env.inner_size().1))))
 }
 
 fn win_device_pixel_ratio(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

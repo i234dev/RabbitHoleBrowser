@@ -161,14 +161,14 @@ impl Decode for Viewport {
 }
 
 impl Encode for ViewSize {
-    fn encode(&self, w: &mut Writer) { self.viewport.encode(w); self.device_scale.encode(w); self.scale.encode(w); self.width.encode(w); self.height.encode(w); let (sw, sh) = self.screen.unwrap_or((0, 0)); sw.encode(w); sh.encode(w); }
+    fn encode(&self, w: &mut Writer) { self.viewport.encode(w); self.device_scale.encode(w); self.scale.encode(w); self.width.encode(w); self.height.encode(w); let (sw, sh) = self.screen.unwrap_or((0, 0)); sw.encode(w); sh.encode(w); self.viewport_meta.encode(w); }
 }
 impl Decode for ViewSize {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
         let (viewport, device_scale, scale) = (Viewport::decode(r)?, f32::decode(r)?, f32::decode(r)?);
         let (width, height) = (u32::decode(r)?, u32::decode(r)?);
         let (sw, sh) = (u32::decode(r)?, u32::decode(r)?);
-        Ok(ViewSize { viewport, device_scale, scale, width, height, screen: (sw > 0 && sh > 0).then_some((sw, sh)) })
+        Ok(ViewSize { viewport, device_scale, scale, width, height, screen: (sw > 0 && sh > 0).then_some((sw, sh)), viewport_meta: Option::<f32>::decode(r)? })
     }
 }
 
@@ -597,6 +597,12 @@ impl Encode for PageState {
         self.keyboard_lock.encode(w);
         self.typed.encode(w);
         self.audible.encode(w);
+        self.zoom_max.encode(w);
+        self.zoom_min.encode(w);
+        self.zoom_initial.encode(w);
+        self.zoom_layout.encode(w);
+        self.manual_scroll.encode(w);
+        self.double_tap.encode(w);
     }
 }
 impl Decode for PageState {
@@ -622,6 +628,12 @@ impl Decode for PageState {
             keyboard_lock: bool::decode(r)?,
             typed: bool::decode(r)?,
             audible: bool::decode(r)?,
+            zoom_max: f32::decode(r)?,
+            zoom_min: f32::decode(r)?,
+            zoom_initial: f32::decode(r)?,
+            zoom_layout: f32::decode(r)?,
+            manual_scroll: bool::decode(r)?,
+            double_tap: bool::decode(r)?,
         })
     }
 }
@@ -1252,7 +1264,8 @@ pub fn encode_tiles(tree: &LayerTree, tiles: &[WireTile], w: &mut Writer) {
     w.len(tree.layers.len());
     for l in &tree.layers {
         w.bytes(&l.id.to_le_bytes());
-        w.u8(match l.kind { TileLayerKind::Base => 0, TileLayerKind::Fixed => 1, TileLayerKind::Sticky => 2, TileLayerKind::Scroller => 3, TileLayerKind::Animated => 4 });
+        w.u8(match l.kind { TileLayerKind::Base => 0, TileLayerKind::Fixed => 1, TileLayerKind::Sticky => 2, TileLayerKind::Scroller => 3, TileLayerKind::Animated => 4, TileLayerKind::Detail { .. } => 5 });
+        if let TileLayerKind::Detail { scale, loose } = l.kind { w.u32(scale); loose.encode(w); }
         l.origin_dev.encode(w);
         l.size_dev.encode(w);
         l.offset_dev.encode(w);
@@ -1329,6 +1342,7 @@ pub fn decode_tiles(r: &mut Reader) -> Result<(LayerTree, Vec<WireTile>), WireEr
             2 => TileLayerKind::Sticky,
             3 => TileLayerKind::Scroller,
             4 => TileLayerKind::Animated,
+            5 => TileLayerKind::Detail { scale: r.u32()?, loose: bool::decode(r)? },
             t => return Err(WireError::Tag("TileLayerKind", t as u32)),
         };
         let (origin_dev, size_dev, offset_dev, opaque) = (<(i32, i32)>::decode(r)?, <(u32, u32)>::decode(r)?, <(i32, i32)>::decode(r)?, bool::decode(r)?);
@@ -1721,6 +1735,9 @@ impl Encode for ToContent {
             ToContent::TouchPointerCancel { id, mods } => { w.tag(44); id.encode(w); mods.encode(w); }
             ToContent::Compositor(on) => { w.tag(45); on.encode(w); }
             ToContent::ScrollHeld(on) => { w.tag(51); on.encode(w); }
+            ToContent::VisualViewport { scale, x, y, pinching } => { w.tag(52); scale.encode(w); x.encode(w); y.encode(w); pinching.encode(w); }
+            ToContent::Sharpen { scale, seen } => { w.tag(54); scale.encode(w); seen.encode(w); }
+            ToContent::BlockAt { x, y } => { w.tag(53); x.encode(w); y.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteSiblings { origin, peers } => { w.tag(46); origin.encode(w); peers.encode(w); }
             // (Test-only message: never sent between processes.)
@@ -1853,6 +1870,9 @@ impl Decode for ToContent {
             }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             48 => ToContent::RemoteFullscreen { id: u64::decode(r)?, navigation: u64::decode(r)?, on: bool::decode(r)? },
+            52 => ToContent::VisualViewport { scale: f32::decode(r)?, x: f32::decode(r)?, y: f32::decode(r)?, pinching: bool::decode(r)? },
+            54 => ToContent::Sharpen { scale: f32::decode(r)?, seen: Rect::decode(r)? },
+            53 => ToContent::BlockAt { x: f32::decode(r)?, y: f32::decode(r)? },
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1922,6 +1942,9 @@ impl Encode for FromContent {
             }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
             FromContent::ReloadEntry(url) => { w.tag(40); url.encode(w); }
+            FromContent::Reveal(rect) => { w.tag(43); rect.encode(w); }
+            FromContent::BlockAt(rect) => { w.tag(44); rect.encode(w); }
+            FromContent::VisualTo { x, y } => { w.tag(45); x.encode(w); y.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -2001,6 +2024,9 @@ impl FromContent {
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             36 => FromContent::RemoteMessage(rabbithole_engine::RemoteMessage::decode(r)?),
+            43 => FromContent::Reveal(Rect::decode(r)?),
+            44 => FromContent::BlockAt(Option::<Rect>::decode(r)?),
+            45 => FromContent::VisualTo { x: f32::decode(r)?, y: f32::decode(r)? },
             t => return Err(WireError::Tag("FromContent", t)),
         })
     }
@@ -2031,7 +2057,7 @@ mod tests {
         r
     }
 
-    fn view() -> ViewSize { ViewSize::new(1200, 800, 2.0).with_screen(1440, 900) }
+    fn view() -> ViewSize { ViewSize::new(1200, 800, 2.0).with_screen(1440, 900).with_viewport_meta(2.0) }
     fn mods() -> Modifiers { Modifiers { ctrl: true, shift: false, alt: true, meta: false } }
 
     fn settings() -> ContentSettings {
@@ -2064,7 +2090,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteSiblings { .. } => 46,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::FrameGrant(_) => 47,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteFullscreen { .. } => 48,
-            T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44,
+            T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44, T::VisualViewport { .. } => 52, T::BlockAt { .. } => 53, T::Sharpen { .. } => 54,
             T::Compositor(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 45 } else { 42 },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::FormRefused(_) => 50,
             T::ScrollHeld(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 51 } else { 44 },
@@ -2093,7 +2119,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
-            F::LayerProps { .. } => 39,
+            F::LayerProps { .. } => 39, F::Reveal(_) => 43, F::BlockAt(_) => 44, F::VisualTo { .. } => 45,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::Arrived(_) => unreachable!("not a protocol variant"),
             F::ContextHandoff { .. } | F::Hanging | F::RasterReleased | F::PopupBlocked(_) | F::SignIn(_) => unreachable!("not a protocol variant"),
         }
@@ -2173,6 +2199,9 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::FormRefused(RefusedForm { source: 3, by: vec![0, 2], url: url("https://a.test/send") }),
             T::ScrollHeld(true),
+            T::VisualViewport { scale: 2.5, x: 10.0, y: 20.5, pinching: true },
+            T::BlockAt { x: 12.0, y: 30.5 },
+            T::Sharpen { scale: 2.0, seen: Rect::new(1.0, 2.5, 30.0, 40.0) },
             T::Theme(true),
         ]
     }
@@ -2268,6 +2297,12 @@ mod tests {
                 keyboard_lock: true,
                 typed: true,
                 audible: true,
+                zoom_max: 3.0,
+                zoom_min: 1.5,
+                zoom_initial: 2.0,
+                zoom_layout: 1.25,
+                manual_scroll: true,
+                double_tap: true,
             }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
             F::EvalResult("42".into()),
@@ -2309,7 +2344,11 @@ mod tests {
             F::LayerProps { seq: 9, props: vec![(1, LayerProps { transform: [1.0, 0.5, -0.5, 1.0, 3.0, 4.0], opacity: 0.25 }), (3, LayerProps::IDENTITY)] },
             F::ReloadEntry(url("https://a.test/entry")),
             F::Redirected { load: 22, url: url("https://other.test/back?code=1#top"), referrer_policy: ReferrerPolicy::Origin },
-            F::NoDocument { load: 23 }, F::LoadSeen(3),
+            F::NoDocument { load: 23 },
+            F::Reveal(Rect::new(10.0, 2000.5, 30.0, 12.0)),
+            F::BlockAt(Some(Rect::new(1.0, 2.0, 3.0, 4.0))),
+            F::VisualTo { x: 12.5, y: 300.0 },
+            F::LoadSeen(3),
         ]
     }
 
@@ -2524,9 +2563,9 @@ mod tests {
     #[test]
     fn samples_cover_every_variant_once() {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
-        assert_eq!(to, (0..TO_COUNT).chain([57]).collect::<Vec<_>>());
+        assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57]).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
-        assert_eq!(from, (0..FROM_COUNT).chain([LOAD_SEEN]).collect::<Vec<_>>());
+        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN]).collect::<Vec<_>>());
     }
 
     #[test]
@@ -2836,7 +2875,7 @@ mod tests {
         let one = TouchArea { rect: Rect::new(0.0, 0.0, 5.0, 5.0), fixed: false, listener: true, action: 3, unknown: false };
         assert_eq!(decode(3, vec![one; MAX_TOUCH_AREAS]).unwrap().areas.len(), MAX_TOUCH_AREAS);
         assert!(decode(3, vec![one; MAX_TOUCH_AREAS + 1]).is_err());
-        assert!(decode(4, Vec::new()).is_err());
+        assert!(decode(16, Vec::new()).is_err());
         let starts = |starts: Vec<(Rect, bool)>| {
             let mut f = frame();
             f.touch_areas = Arc::new(TouchAreas { starts, ..TouchAreas::nowhere() });
@@ -2848,7 +2887,7 @@ mod tests {
         assert_eq!(starts(vec![box_; MAX_TOUCH_AREAS]).unwrap().starts.len(), MAX_TOUCH_AREAS);
         assert!(starts(vec![box_; MAX_TOUCH_AREAS + 1]).is_err());
         assert!(starts(vec![(Rect { x: f32::NAN, y: 0.0, w: 1.0, h: 1.0 }, false)]).is_err());
-        assert!(decode(3, vec![TouchArea { action: 4, ..one }]).is_err());
+        assert!(decode(3, vec![TouchArea { action: 16, ..one }]).is_err());
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             for rect in [Rect { x: bad, y: 0.0, w: 1.0, h: 1.0 }, Rect { x: 0.0, y: bad, w: 1.0, h: 1.0 }, Rect { x: 0.0, y: 0.0, w: bad, h: 1.0 }, Rect { x: 0.0, y: 0.0, w: 1.0, h: bad }] {
                 assert!(decode(3, vec![TouchArea { rect, ..one }]).is_err(), "{rect:?}");
@@ -2904,10 +2943,10 @@ mod tests {
 
     #[test]
     fn unknown_tags_are_rejected() {
-        for tag in [TO_COUNT as u32, 1000, u32::MAX] {
+        for tag in [900, 1000, u32::MAX] {
             assert!(matches!(from_bytes::<ToContent>(&tag.to_le_bytes()), Err(WireError::Tag("ToContent", _))));
         }
-        for tag in [FROM_COUNT as u32, 1000, u32::MAX] {
+        for tag in [900, 1000, u32::MAX] {
             assert!(matches!(from_bytes::<FromContent>(&tag.to_le_bytes()), Err(WireError::Tag("FromContent", _))));
         }
     }

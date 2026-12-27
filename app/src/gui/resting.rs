@@ -160,8 +160,7 @@ impl App {
     pub(crate) fn pack_tab(&mut self, idx: usize) {
         self.tabs[idx].rest_at = None;
         if self.tabs[idx].outlived { return; }
-        // (A frame at another size or zoom is left as it is: the page paints it again.)
-        self.keep_picture_of(idx);
+        self.keep_picture_of(idx, None);
         let tab = &mut self.tabs[idx];
         if !tab.kept || tab.packed.is_some() { return; }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -169,12 +168,8 @@ impl App {
         if let Some(f) = &mut tab.frame {
             tab.packed = Some(Packed::new(&f.canvas));
             f.canvas = Arc::new(Pixels::none());
-            f.tiles = None;
-            f.layers.clear();
-            f.video.clear();
         }
-        tab.tile_store.forget();
-        tab.tile_damage.unknown();
+        tab.let_tiles_go();
         self.limit_packed(MAX_PACKED);
         super::memlog::purge_later();
     }

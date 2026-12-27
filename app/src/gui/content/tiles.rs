@@ -31,6 +31,10 @@ pub const MAX_LAYERS: usize = 64;
 /// The scales a frame may have been painted at.
 pub const SCALES: std::ops::RangeInclusive<f32> = 0.01..=64.0;
 pub const MAX_COORD: i32 = 4096;
+/// The farthest a layer may be moved (device px), and the sharp picture of a
+/// zoomed page, whose tiles count from a corner that goes along with it.
+const MAX_OFFSET: u32 = 1 << 20;
+const MAX_DETAIL_OFFSET: u32 = 1 << 28;
 pub const MAX_TILES: usize = 4096;
 
 /// Where a tile lies: the layer and the column and row of the layer's grid.
@@ -195,6 +199,18 @@ pub enum TileLayerKind {
     /// rastered at its rest position, without its animated transform and
     /// opacity.
     Animated,
+    /// The sharp picture of a zoomed page (`detail.rs`): the last layer,
+    /// opaque, on a page grid of its own `scale` (device px per CSS px, as
+    /// `f32` bits). `loose`: it only holds at the scroll of the frame.
+    Detail { scale: u32, loose: bool },
+}
+
+impl TileLayerKind {
+    /// Not a layer of the page at the frame's scale: whoever walks those
+    /// leaves it out.
+    pub fn is_detail(&self) -> bool {
+        matches!(self, TileLayerKind::Detail { .. })
+    }
 }
 
 /// What a compositor does to an [`TileLayerKind::Animated`] layer. The
@@ -618,7 +634,7 @@ impl TiledFrame {
         use rabbithole_engine::style::{Edges, Length};
         let mut out = Vec::new();
         for (i, info) in self.tree.layers.iter().enumerate().skip(1) {
-            if info.kind == TileLayerKind::Animated {
+            if info.kind == TileLayerKind::Animated || info.kind.is_detail() {
                 continue;
             }
             let mut stills = Vec::new();
@@ -746,15 +762,24 @@ pub fn tree_valid(tree: &LayerTree) -> bool {
             && (1..=16384).contains(&l.size_dev.1)
             && l.origin_dev.0.unsigned_abs() <= (MAX_COORD * TS) as u32
             && l.origin_dev.1.unsigned_abs() <= (MAX_COORD * TS) as u32
-            && l.offset_dev.0.unsigned_abs() <= 1 << 20
-            && l.offset_dev.1.unsigned_abs() <= 1 << 20
+            && l.offset_dev.0.unsigned_abs().max(l.offset_dev.1.unsigned_abs()) <= if matches!(l.kind, TileLayerKind::Detail { .. }) { MAX_DETAIL_OFFSET } else { MAX_OFFSET }
             && (l.kind == TileLayerKind::Sticky) == l.sticky.is_some()
             && l.sticky.as_ref().map_or(true, anchor_valid)
             && (i == 0) == (l.kind == TileLayerKind::Base)
             && (l.kind == TileLayerKind::Animated) == l.props.is_some()
+            && match l.kind {
+                TileLayerKind::Detail { scale, .. } => i + 1 == tree.layers.len() && detail_scale_valid(f32::from_bits(scale), tree.scale),
+                _ => true,
+            }
             && l.props.as_ref().map_or(true, LayerProps::valid)
             && l.backdrop.as_ref().map_or(true, |b| (l.kind == TileLayerKind::Fixed && l.origin_dev == (0, 0) || l.kind == TileLayerKind::Sticky) && b.valid(l.size_dev))
     })
+}
+
+/// May a frame of scale `frame` have a sharp picture of scale `scale`? (A
+/// page is shown 1 to 10 times as large as it was painted.)
+pub fn detail_scale_valid(scale: f32, frame: f32) -> bool {
+    SCALES.contains(&scale) && (0.99..=10.1).contains(&(scale / frame))
 }
 
 /// Is a sticky anchor something a frame may carry (finite, bounded numbers,

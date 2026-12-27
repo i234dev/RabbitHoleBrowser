@@ -47,6 +47,7 @@ pub const MAX_NETWORK: usize = 1000;
 pub struct Leaving {
     pub until: Instant,
     scroll: (f32, f32),
+    visual: super::visual::Visual,
 }
 
 /// How long it stays while the next document has not come.
@@ -118,6 +119,9 @@ pub struct Tab {
     pub discarded: bool,
     /// Scroll position to restore once a discarded tab has reloaded.
     pub restore_scroll: Option<(f32, f32)>,
+    /// That is of a history entry gone back to: the page can say it scrolls
+    /// itself.
+    pub restores_entry: bool,
     /// Pages the UI generated (`LoadHtml`) that have not committed yet: their
     /// commits carry the URL they stand for and say nothing about the process
     /// (site process model).
@@ -188,6 +192,25 @@ pub struct Tab {
     /// thread follows).
     pub scroll: (f32, f32),
     pub zoom: f32,
+    /// What part of the layout viewport the screen shows (pinch zoom).
+    pub visual: super::visual::Visual,
+    /// Two fingers are changing `visual`.
+    pub pinching: bool,
+    /// The document point of a double tap the page is asked about, and the
+    /// scale the last one led to.
+    pub double_tapped: Option<(f32, f32)>,
+    pub double_tap_scale: Option<f32>,
+    /// The user zoomed this document: its own scale no longer counts.
+    pub zoomed_by_hand: bool,
+    /// The scale the document asked to open with, once applied.
+    pub opened_at: Option<f32>,
+    /// What was on screen of the entry being loaded again.
+    pub restore_visual: Option<super::visual::Visual>,
+    /// The entries of `history` left zoomed or scrolled: address, screen and
+    /// page scroll.
+    views: Vec<Option<(Url, Option<super::visual::Visual>, (f32, f32))>>,
+    /// The entry whose document is shown.
+    shown_entry: Option<usize>,
     /// Navigation requested, document not committed yet.
     pub loading: Option<Url>,
     /// The browser's own request for the page `loading` names, while the page
@@ -274,6 +297,7 @@ impl Tab {
             embeds: Default::default(),
             discarded: false,
             restore_scroll: None,
+            restores_entry: false,
             generated_docs: 0,
             shortcut_asked: false,
             keep_source: false,
@@ -304,6 +328,15 @@ impl Tab {
             document: 0,
             scroll: (0.0, 0.0),
             zoom: 1.0,
+            visual: Default::default(),
+            pinching: false,
+            double_tapped: None,
+            double_tap_scale: None,
+            zoomed_by_hand: false,
+            opened_at: None,
+            restore_visual: None,
+            views: Vec::new(),
+            shown_entry: None,
             loading: None,
             load_phase: None,
             find: FindState::default(),
@@ -415,6 +448,17 @@ impl Tab {
         self.kept = true;
     }
 
+    /// Nothing of the last frame is left but its canvas.
+    pub(crate) fn let_tiles_go(&mut self) {
+        if let Some(f) = &mut self.frame {
+            f.tiles = None;
+            f.layers.clear();
+            f.video.clear();
+        }
+        self.tile_store.forget();
+        self.tile_damage.unknown();
+    }
+
     /// The kept picture is of another page, or of another size.
     pub(crate) fn drop_kept(&mut self) {
         self.packed = None;
@@ -439,6 +483,48 @@ impl Tab {
     /// Document size (CSS px) of the last frame.
     pub fn content_size(&self) -> (f32, f32) {
         self.frame.as_ref().map(|f| f.content).unwrap_or((0.0, 0.0))
+    }
+
+    /// How far the page may be zoomed out and in: the same when it forbids a
+    /// pinch. The numbers come from the content process, which is not trusted.
+    pub fn zoom_limits(&self) -> (f32, f32) {
+        let or = |v: f32, default: f32| if v.is_finite() && v >= 1.0 { v.min(10.0) } else { default };
+        let min = or(self.state.zoom_min, 1.0);
+        (min, or(self.state.zoom_max, super::visual::MAX_SCALE).max(min))
+    }
+
+    /// How much narrower than the screen the page is laid out, and how much
+    /// larger it is shown for that.
+    pub fn layout_zoom(&self) -> f32 {
+        let v = self.state.zoom_layout;
+        if v.is_finite() { v.clamp(1.0, 10.0) } else { 1.0 }
+    }
+
+    pub fn can_pinch(&self) -> bool {
+        let (min, max) = self.zoom_limits();
+        max > min
+    }
+
+    /// The document shown goes away: remember what was on screen, for when
+    /// its entry is loaded again.
+    pub fn keep_view(&mut self) {
+        let Some(i) = self.shown_entry.take().filter(|&i| i < self.history.len()) else { return };
+        self.views.resize(self.history.len(), None);
+        let url = self.current_url.clone().unwrap_or_else(|| self.history[i].clone());
+        // (Its scroll is the page's own business when it says so.)
+        let scroll = if self.state.manual_scroll { (0.0, 0.0) } else { self.scroll };
+        let visual = (self.visual.zoomed() || self.zoomed_by_hand).then_some(self.visual);
+        self.views[i] = (visual.is_some() || scroll != (0.0, 0.0)).then_some((url, visual, scroll));
+    }
+
+    /// The current entry was loaded again: show what was on screen of it.
+    pub fn restore_view(&mut self) {
+        let Some(Some((url, visual, scroll))) = self.views.get(self.index) else { return };
+        if self.history.get(self.index) == Some(url) {
+            self.restore_visual = *visual;
+            self.restore_scroll = Some(*scroll).filter(|s| *s != (0.0, 0.0));
+            self.restores_entry = self.restore_scroll.is_some();
+        }
     }
 
     /// Maximum vertical scroll for a CSS viewport height.
@@ -466,6 +552,7 @@ impl Tab {
         let source = self.source_at(self.index);
         if !self.history.is_empty() {
             self.history.truncate(self.index + 1);
+            self.views.truncate(self.index + 1);
         }
         self.sources.resize(self.history.len(), EntrySource::default());
         self.sources.push(source);
@@ -502,6 +589,12 @@ impl Tab {
         if let Some(d) = self.history_docs.get_mut(i) {
             *d = self.document;
         }
+        self.shown_entry = Some(i);
+    }
+
+    /// The document shown moved to its entry `i`.
+    pub fn shown_entry_is(&mut self, i: usize) {
+        self.shown_entry = Some(i);
     }
 
     /// The document moved itself `delta` entries through its own history,
@@ -511,6 +604,7 @@ impl Tab {
         let target = self.index as isize + delta;
         if target >= 0 && self.same_document_entry(target as usize) {
             self.index = target as usize;
+            self.shown_entry = Some(self.index);
             self.history[self.index] = url.clone();
         } else {
             self.replace_history(url.clone());
@@ -522,6 +616,16 @@ impl Tab {
     pub fn new_document(&mut self) {
         self.document += 1;
         self.popup_notice = None;
+        // A page starts unzoomed; what was still on its way to the content
+        // thread about the last one must not zoom this one.
+        self.pinching = false;
+        self.zoomed_by_hand = false;
+        self.opened_at = None;
+        (self.double_tapped, self.double_tap_scale) = (None, None);
+        if std::mem::take(&mut self.visual).zoomed() {
+            let super::visual::Visual { scale, x, y } = self.visual;
+            self.send(ToContent::VisualViewport { scale, x, y, pinching: false });
+        }
     }
 
     /// Whether history entry `target` belongs to the document shown, so
@@ -536,14 +640,14 @@ impl Tab {
 
     /// No picture follows: the one of the page that left goes too.
     pub fn drop_leaving(&mut self) {
-        if self.leaving.take().is_some() { self.frame = None; }
+        if self.leaving.is_some() { self.drop_picture(); }
     }
 
     /// Go on showing `picture`, scrolled to `scroll`: its page has been left
     /// for another renderer's.
     pub fn keep_leaving(&mut self, picture: Frame, scroll: (f32, f32)) {
         self.frame = Some(picture);
-        self.leaving = Some(Leaving { until: Instant::now() + LEAVING_LOADS, scroll });
+        self.leaving = Some(Leaving { until: Instant::now() + LEAVING_LOADS, scroll, visual: self.visual });
     }
 
     /// The next document is here, and its address is on show.
@@ -555,6 +659,11 @@ impl Tab {
     /// picture of the last one.
     pub fn shown_scroll(&self) -> (f32, f32) {
         self.leaving.as_ref().map_or(self.scroll, |l| l.scroll)
+    }
+
+    /// The pinch zoom `frame` is shown with (as above).
+    pub fn shown_visual(&self) -> super::visual::Visual {
+        self.leaving.as_ref().map_or(self.visual, |l| l.visual)
     }
 
     /// The load of another history entry ended without a document, or another

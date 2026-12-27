@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 
-fn pointer_capture_arguments(realm: &mut Realm, this: &Value, args: &[Value], operation: &str) -> JsResult<(NodeRef, bool)> {
+fn pointer_capture_arguments(realm: &mut Realm, this: &Value, args: &[Value], operation: &str) -> JsResult<(NodeRef, i32, bool)> {
     let node = this_node(realm, this, operation)?;
     if !with_doc(node.doc, |doc| doc.element(node.node).is_some()) {
         return Err(realm.throw_type_error("Illegal invocation: expected an Element."));
@@ -26,11 +26,11 @@ fn pointer_capture_arguments(realm: &mut Realm, this: &Value, args: &[Value], op
         let frame = frame_id_of(node.doc);
         (node.doc == 0 || frame.is_some()) && with_env(|env| env.pointer_active(frame, id))
     };
-    Ok((node, active))
+    Ok((node, id, active))
 }
 
 fn set_pointer_capture(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (node, active_pointer) = pointer_capture_arguments(realm, &this, args, "setPointerCapture")?;
+    let (node, id, active_pointer) = pointer_capture_arguments(realm, &this, args, "setPointerCapture")?;
     if !active_pointer {
         return Err(crate::misc::dom_exception(realm, "NotFoundError", "There is no active pointer with this id."));
     }
@@ -39,28 +39,28 @@ fn set_pointer_capture(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
     }
     let frame = frame_id_of(node.doc);
     if node.doc == 0 || frame.is_some() {
-        with_env(|env| env.set_pointer_capture(frame, node.node));
+        with_env(|env| env.set_pointer_capture(frame, id, node.node));
     }
     Ok(Value::Undefined)
 }
 
 fn release_pointer_capture(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (node, active_pointer) = pointer_capture_arguments(realm, &this, args, "releasePointerCapture")?;
+    let (node, id, active_pointer) = pointer_capture_arguments(realm, &this, args, "releasePointerCapture")?;
     if !active_pointer {
         return Err(crate::misc::dom_exception(realm, "NotFoundError", "There is no active pointer with this id."));
     }
     let frame = frame_id_of(node.doc);
     if node.doc == 0 || frame.is_some() {
-        with_env(|env| env.release_pointer_capture(frame, node.node));
+        with_env(|env| env.release_pointer_capture(frame, id, node.node));
     }
     Ok(Value::Undefined)
 }
 
 fn has_pointer_capture(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (node, active_pointer) = pointer_capture_arguments(realm, &this, args, "hasPointerCapture")?;
+    let (node, id, active_pointer) = pointer_capture_arguments(realm, &this, args, "hasPointerCapture")?;
     let frame = frame_id_of(node.doc);
     let captured = active_pointer && (node.doc == 0 || frame.is_some())
-        && with_env(|env| env.pending_pointer_capture(frame)) == Some(node.node);
+        && with_env(|env| env.pending_pointer_capture(frame, id)) == Some(node.node);
     Ok(Value::Bool(captured))
 }
 
@@ -2108,29 +2108,50 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
         }
     }
     let t = node_rect(n);
+    // Of a page zoomed with two fingers the screen shows a part: that is what
+    // the target must be brought into.
+    let (scale, ox, oy) = with_env(|env| env.visual_viewport());
+    let zoomed = scale > 1.0;
+    let mut stuck = false;
     let mut c = Some(n.node);
     while let Some(x) = c {
         // (A fixed box positioned against its default anchor can move with the document.)
         if with_env(|env| env.computed_style(x)).map(|s| s.position == rabbithole_style::Position::Sticky || s.position == rabbithole_style::Position::Fixed && !(s.needs_anchor_layout() && s.references_default_anchor())).unwrap_or(false) {
-            // Stuck / fixed in the viewport already.
-            return;
+            // Stuck / fixed in the layout viewport already.
+            stuck = true;
+            break;
         }
         c = with_doc(0, |doc| doc.flat_parent(x));
     }
+    if stuck && !zoomed {
+        return;
+    }
+    // (Where such a box shows, not where the flow has it.)
+    let t = if stuck { with_env(|env| env.node_client_rect(n.node)).unwrap_or(t) } else { t };
     // The viewport uses the root element's padding, never the body's.
     let root = with_doc(0, |doc| doc.html_element());
     with_env(|env| {
         let (vw, vh) = env.viewport();
         let (sx, sy) = env.scroll();
         let style = root.and_then(|id| env.computed_style(id));
-        let (lo_x, lo_y, hi_x, hi_y) = viewing_region(style.as_deref(), sx, sy, vw, vh);
+        // Where the screen is in the document, and its size there.
+        let (at_x, at_y) = (sx + ox, sy + oy);
+        let (lo_x, lo_y, hi_x, hi_y) = viewing_region(style.as_deref(), at_x, at_y, vw / scale, vh / scale);
         // A vertical root's block axis is x (mirrored in `vertical-rl`).
         let mode = style.as_deref().map(|s| s.writing_mode).filter(|m| m.is_vertical());
         let (bx, by) = if mode.is_some() { (block, inline) } else { (inline, block) };
         let flip_x = mode == Some(rabbithole_style::WritingMode::VerticalRl);
+        // Focus on a zoomed page moves the screen no further than it must
+        // when it shows a part of the target.
+        let how = |given, lo, hi, t0, t1| if zoomed && only_if_needed && t0 < hi && t1 > lo { "nearest" } else { given };
+        let (x0, x1, y0, y1) = (t.x - ml, t.x + t.w + mr, t.y - mt, t.y + t.h + mb);
         // (The embedder clamps to the scroll range.)
-        let nx = aligned(sx, lo_x, hi_x, t.x - ml, t.x + t.w + mr, bx, flip_x);
-        let ny = aligned(sy, lo_y, hi_y, t.y - mt, t.y + t.h + mb, by, false);
+        let nx = aligned(at_x, lo_x, hi_x, x0, x1, how(bx, lo_x, hi_x, x0, x1), flip_x);
+        let ny = aligned(at_y, lo_y, hi_y, y0, y1, how(by, lo_y, hi_y, y0, y1), false);
+        let (nx, ny) = env.show_from(nx, ny);
+        if stuck {
+            return;
+        }
         if !only_if_needed || (nx, ny) != (sx, sy) {
             env.set_scroll(nx, ny);
         }

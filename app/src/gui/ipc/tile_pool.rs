@@ -449,10 +449,13 @@ impl TileMirror {
         self.grants.push(Arc::new(HostGrant { id, buf, busy: Mutex::new(vec![false; n]) }));
     }
 
-    /// The renderer gave a grant back. Views on it stay valid (they hold the mapping).
+    /// The renderer gave a grant back. Views on it stay valid (they hold the
+    /// mapping). With the last grant of a tab go the tiles: it is not shown
+    /// any more, and copies count for the whole process.
     pub fn remove_grant(&mut self, id: u32) {
+        let had = !self.grants.is_empty();
         self.grants.retain(|g| g.id != id);
-        if self.grants.is_empty() {
+        if had && self.grants.is_empty() {
             // The renderer sends every tile again (`TileSender::take_retired`).
             self.tiles = HashMap::new();
             self.starved = HashMap::new();

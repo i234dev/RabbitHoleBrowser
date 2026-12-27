@@ -57,7 +57,7 @@ fn render_html(html: &str, url: &str, w: u32, h: u32) -> Canvas {
     canvas
 }
 
-fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
+pub(super) fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
     Frame {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         remote_revision: 0,
@@ -769,6 +769,65 @@ fn hiding_the_app_keeps_background_tabs_and_only_pressure_discards_them() {
     assert!(app.is_backgrounded());
     app.apply_trim(80);
     assert!(app.tabs[active].discarded);
+}
+
+/// On Android the browser may hold only so many tiles of a renderer process,
+/// whose tabs share them: a tab out of view keeps one picture of what it
+/// showed, and shows that when it comes back, until its page has painted.
+#[test]
+fn a_tab_out_of_view_keeps_one_picture_and_no_tiles() {
+    use crate::gui::content::tiles::{LayerInfo, LayerTree, TileBuf, TileData, TileKey, TileUpdate, TiledFrame, TILE_PIXELS};
+    use crate::gui::content::{FromContent, Pixels, TileLayerKind};
+    let _guard = lock();
+    let mut app = headless_app("rest-hidden");
+    let (one, two) = (app.new_tab(Some("data:text/html,x"), false), app.new_tab(Some("data:text/html,y"), true));
+    app.activate_tab(one);
+    let area = app.chrome().page_area();
+    let (aw, ah) = (area.w as u32, area.h as u32);
+    let page = |seed: u32| {
+        let (w, h) = (aw, ah * 3);
+        let tree = Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }], scale: 1.0, background: Color::WHITE });
+        let updates = (0..h.div_ceil(256)).flat_map(|row| (0..w.div_ceil(256)).map(move |col| (row, col))).map(|(row, col)| {
+            let color = |i: u32| 0xff00_0000 | (i / 256 + row * 256 + col * 31 + seed) * 7919 % 0xff_ffff;
+            TileUpdate { key: TileKey { layer: 0, col: col as i32, row: row as i32 }, gen: 1 + seed as u64, data: TileData::Pixels(TileBuf::owned(Arc::new((0..TILE_PIXELS as u32).map(color).collect())).unwrap()), patch: None }
+        }).collect();
+        let mut f = frame_from(&mut Canvas::new(1, 1), h as f32);
+        f.canvas = Arc::new(Pixels::none());
+        f.tiles = Some(TiledFrame::new(tree, updates));
+        f
+    };
+    let show = |app: &mut App| {
+        app.paint(1200, 800);
+        app.canvas.data.chunks(1200).skip(area.y as usize).take(ah as usize).flatten().copied().collect::<Vec<u32>>()
+    };
+    let bytes = |app: &App, i: usize| app.tabs[i].frame.as_ref().map_or(0, |f| f.pixel_bytes());
+    let send = |app: &mut App, i: usize, f| {
+        let (id, epoch) = (app.tabs[i].id, app.tabs[i].content.as_ref().unwrap().epoch);
+        app.on_content(None, id, epoch, FromContent::Frame(f));
+    };
+    let picture = (aw * ah * 4) as usize;
+    send(&mut app, one, page(1));
+    app.tabs[one].scroll = (0.0, 333.0);
+    let before = show(&mut app);
+    assert!(bytes(&app, one) > 2 * picture, "the tab in front has its tiles");
+    let packed = |app: &App| app.tabs[one].packed.as_ref().map(|p| p.bytes());
+    app.activate_tab(two);
+    app.pack_tab(one);
+    assert!(app.tabs[one].frame.as_ref().unwrap().tiles.is_none());
+    assert!(bytes(&app, one) == 0 && packed(&app).is_some_and(|b| b < picture), "only what it showed");
+    // One it had painted before it heard that it is hidden.
+    for seed in [2, 1] {
+        send(&mut app, one, page(seed));
+        assert!(packed(&app).is_none(), "the picture before is of no use");
+        assert!(app.pack_resting_tabs().is_some(), "a frame that comes late is packed too");
+        app.pack_tab(one);
+        assert!(bytes(&app, one) == 0 && packed(&app).is_some());
+    }
+    app.activate_tab(one);
+    assert_eq!(bytes(&app, one), picture);
+    assert!(show(&mut app) == before, "back, before the page has painted");
+    send(&mut app, one, page(1));
+    assert!(bytes(&app, one) > 2 * picture && show(&mut app) == before, "and after");
 }
 
 /// The page paints anew when the app comes back, but its thread can be busy

@@ -114,6 +114,10 @@ pub(super) struct Input {
     touch_sent: Cell<bool>,
     /// The finger of the sequence (for the cancel a revoked child gets).
     touch_id: Cell<u32>,
+    /// A second finger of the same sequence: it goes where the first does.
+    touch_second: Cell<Option<u32>>,
+    /// The next `Touch Start` is a second finger's.
+    touch_joins: Cell<bool>,
     /// The child that took the current Android touch drag, if any.
     #[cfg(any(test, target_os = "android"))]
     drag: Cell<Option<Route>>,
@@ -355,6 +359,12 @@ impl Tree {
         turns
     }
 
+    /// A second finger goes down: the next `Touch Start` belongs to the
+    /// sequence of the first one, wherever it is, as both make one gesture.
+    pub(in crate::gui) fn second_finger(&self) {
+        self.input.touch_joins.set(self.input.touch.get().is_some());
+    }
+
     /// What the page under the current touch sequence needs from the UI:
     /// (a listener may cancel, any listener). The sequence's own document,
     /// not the root's, when a child took it.
@@ -386,7 +396,9 @@ impl Tree {
         let read = |f: &Frame, css: Point, scroll: Point| {
             let t = &f.touch_areas;
             let (action, unknown) = (t.action_at(css, scroll), t.unknown_at(css, scroll));
-            TouchPoint { asks: unknown || action != crate::gui::touch::TOUCH_ACTION_AUTO || t.listens_at(css, scroll), action, unknown, adds: t.may_add_at(css, scroll) }
+            // (Whether two fingers may zoom is known without asking.)
+            let pans = crate::gui::touch::allows_pan(action, true) && crate::gui::touch::allows_pan(action, false);
+            TouchPoint { asks: unknown || !pans || t.listens_at(css, scroll), action, unknown, adds: t.may_add_at(css, scroll) }
         };
         match self.input.touch.get() {
             Some(Target::Child(route)) => self.at(route, css.0, css.1)
@@ -396,20 +408,17 @@ impl Tree {
     }
 
     /// May an answer from the root document count for the current sequence?
-    #[cfg(any(test, target_os = "android"))]
     pub(in crate::gui) fn accepts_root_touch_ack(&self) -> bool {
         self.accepts_touch_ack(None)
     }
 
     /// The last Touch Start or Move reached a page that will answer it.
-    #[cfg(any(test, target_os = "android"))]
     pub(in crate::gui) fn touch_delivered(&self) -> bool {
         self.input.touch_sent.get()
     }
 
     /// May an answer from `sender` (None: the root document) count for the
     /// current sequence? Only the document that took it can answer.
-    #[cfg(any(test, target_os = "android"))]
     pub(super) fn accepts_touch_ack(&self, sender: Option<Route>) -> bool {
         match (self.input.touch.get(), sender) {
             (Some(Target::Child(owner)), Some(sender)) => owner == sender,
@@ -475,9 +484,12 @@ impl Tree {
                 doc.handle.send(ToContent::PointerUp { x: 0.0, y: 0.0, button, mods: Modifiers::default(), inside: false });
             }
         }
+        let fingers = [self.input.touch_second.take(), Some(self.input.touch_id.get())];
         if let Some(Target::Child(route)) = self.input.touch.take() {
             if let Some(doc) = self.document(route) {
-                doc.handle.send(ToContent::Touch { seq: 0, phase: TouchPhase::Cancel, id: self.input.touch_id.get(), x: 0.0, y: 0.0, mods: Modifiers::default(), cancelable: false });
+                for id in fingers.into_iter().flatten() {
+                    doc.handle.send(ToContent::Touch { seq: 0, phase: TouchPhase::Cancel, id, x: 0.0, y: 0.0, mods: Modifiers::default(), cancelable: false });
+                }
             }
         }
         self.input.wheel.replace(None);
@@ -706,8 +718,13 @@ impl Tree {
     #[allow(clippy::too_many_arguments)]
     fn route_touch(&self, seq: u32, phase: TouchPhase, id: u32, (x, y): Point, mods: Modifiers, cancelable: bool, scroll: Point) -> bool {
         let input = &self.input;
-        if phase == TouchPhase::Start {
+        let joins = phase == TouchPhase::Start && input.touch_joins.take();
+        if joins {
+            input.touch_second.set(Some(id));
+        }
+        if phase == TouchPhase::Start && !joins {
             input.touch_sent.set(false);
+            input.touch_second.set(None);
             let previous = input.touch_id.replace(id);
             // A new sequence supersedes one that never ended.
             if let Some(Target::Child(old)) = input.touch.take() {
@@ -742,7 +759,17 @@ impl Tree {
         }
         let ends = matches!(phase, TouchPhase::End | TouchPhase::Cancel);
         let latched = input.touch.get();
-        if ends { input.touch.set(None); }
+        if ends {
+            // The sequence goes on while the other finger is down.
+            match input.touch_second.take() {
+                Some(other) if id == input.touch_id.get() => input.touch_id.set(other),
+                Some(other) if id == other => {}
+                other => {
+                    input.touch_second.set(other);
+                    if other.is_none() { input.touch.set(None); }
+                }
+            }
+        }
         match latched {
             Some(Target::Root) => {
                 input.touch_sent.set(true);
@@ -1090,7 +1117,7 @@ mod tests {
                 popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
             };
             let document = Document {
-                handle, url: Some(url), view: ViewSize::new(300, 300, 1.0), scroll: (0.0, 0.0), frame: Some(frame(content, Vec::new())),
+                handle, url: Some(url), view: ViewSize::new(300, 300, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: Some(frame(content, Vec::new())),
                 state: PageState::default(), revision: 0, handoffs: 0, retry: None, touched: Default::default(),
                 first_url: None, started: Instant::now(),
             };
