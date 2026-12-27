@@ -132,7 +132,7 @@ mod far_scroller_tests {
             let frames = layers.update(&LayerInput {
                 items: &items, sticky: &[], runs: &runs, fonts: &fonts, font_generation: (0, 0), scale: 1.0, viewport_dev: (400, 600),
                 canvas: Window { origin: (0, y), size: (400, 1000) }, scrollers: &scrollers, animated: None, content: (400.0, 5000.0), min_scroll_x: 0.0,
-                page_scroll: (0.0, y as f32), viewport_css: (400.0, 600.0), backdrops: false,
+                page_scroll: (0.0, y as f32), viewport_css: (400.0, 600.0), backdrops: false, gpu: false, cpu_parts: Vec::new(),
             }, &mut work);
             (work.rastered + work.empty, work.reused, frames.iter().any(|f| layers.runs[f.run].scroller.is_some()))
         };
