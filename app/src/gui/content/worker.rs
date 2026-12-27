@@ -15,7 +15,7 @@ use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, 
 use rabbithole_engine::net::csp::RefusedForm;
 use rabbithole_engine::net::wake::NetworkSignal;
 use rabbithole_engine::net::Initiator;
-use rabbithole_engine::net::{Request, Url};
+use rabbithole_engine::net::{CancelToken, Request, Url};
 use rabbithole_engine::script::EventInit;
 use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypress, key_init, plain_init};
 use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
@@ -553,6 +553,18 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
 #[path = "remote.rs"]
 mod remote;
 
+/// Stopping, replacing or dropping a pending navigation must also wake
+/// the loader while it is waiting for its response.
+struct PendingNavigation {
+    url: Url,
+    push_history: bool,
+    cancel: CancelToken,
+}
+
+impl Drop for PendingNavigation {
+    fn drop(&mut self) { self.cancel.cancel_in_background(); }
+}
+
 struct Worker {
     /// Tests: who waits for the tab to be idle (see `ToContent::TestIdle`).
     #[cfg(test)]
@@ -578,8 +590,7 @@ struct Worker {
     page: Option<Page>,
     /// Incremented per navigation; stale load results are dropped.
     generation: u64,
-    /// Load in flight: request URL and whether it adds a history entry.
-    pending: Option<(Url, bool)>,
+    pending: Option<PendingNavigation>,
     /// Local realm operation; it is never sent to a loader/network thread.
     service_worker_navigation: Option<rabbithole_engine::PendingServiceWorkerNavigation>,
     /// Who started the navigation a service worker is answering.
@@ -1917,7 +1928,7 @@ impl Worker {
         self.engine.loader.fetcher.accept_language = s.accept_language.clone();
         let policy_changed = s.consent != self.config.settings.consent;
         self.config.settings = s;
-        let current = self.page.as_ref().map(|p| p.url.clone()).or_else(|| self.pending.as_ref().map(|(u, _)| u.clone()));
+        let current = self.page.as_ref().map(|p| p.url.clone()).or_else(|| self.pending.as_ref().map(|nav| nav.url.clone()));
         match current {
             Some(url) => {
                 let base = self.blocked_base;
@@ -2065,7 +2076,7 @@ impl Worker {
         rabbithole_engine::script::set_autoplay_allowed(autoplay);
     }
 
-    fn navigate(&mut self, request: Request, push_history: bool) {
+    fn navigate(&mut self, mut request: Request, push_history: bool) {
         self.set_blocking_for(&request.url);
         // Tell the old page it is going away.
         if let Some(page) = self.page.as_mut() {
@@ -2078,7 +2089,9 @@ impl Worker {
         self.generation += 1;
         self.service_worker_navigation = None;
         self.navigation_client = None;
-        self.pending = Some((request.url.clone(), push_history));
+        let cancel = CancelToken::new();
+        request.cancel = Some(cancel.clone());
+        self.pending = Some(PendingNavigation { url: request.url.clone(), push_history, cancel });
         self.committing = EntrySource::of(&request);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.config.embedding.is_some() {
@@ -2172,7 +2185,7 @@ impl Worker {
                     self.reject_embedding();
                     return;
                 }
-                let push = self.pending.take().map(|(_, p)| p).unwrap_or(true);
+                let push = self.pending.take().map(|nav| nav.push_history).unwrap_or(true);
                 self.leave_page();
                 let t = Instant::now();
                 let mut page = self.engine.build_page_unscripted(*loaded, self.view.viewport);
@@ -2188,7 +2201,7 @@ impl Worker {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             LoadResult::Loaded(Ok(LoadOutcome::NoContent)) if self.config.embedding.is_some() => {
                 // (The frame's process has nothing else to show.)
-                let (url, push) = self.pending.take().unwrap_or_else(|| (crate::gui::about_url(), true));
+                let (url, push) = self.pending.take().map(|nav| (nav.url.clone(), nav.push_history)).unwrap_or_else(|| (crate::gui::about_url(), true));
                 self.show_html("<!doctype html>", url, push);
             }
             LoadResult::Loaded(Ok(outcome @ (LoadOutcome::Download | LoadOutcome::NoContent))) => {
@@ -2198,7 +2211,7 @@ impl Worker {
                     return;
                 }
                 self.navigation_client = None;
-                let url = self.pending.take().map(|(u, _)| u.to_string()).unwrap_or_default();
+                let url = self.pending.take().map(|nav| nav.url.to_string()).unwrap_or_default();
                 self.stay_on_page();
                 if matches!(outcome, LoadOutcome::Download) { self.send(FromContent::Status(format!("Downloading {url}"))); }
             }
@@ -2222,7 +2235,7 @@ impl Worker {
                     return;
                 }
                 self.navigation_client = None;
-                let (url, push) = self.pending.take().unwrap_or_else(|| (crate::gui::about_url(), true));
+                let (url, push) = self.pending.take().map(|nav| (nav.url.clone(), nav.push_history)).unwrap_or_else(|| (crate::gui::about_url(), true));
                 let html = pages::error_page(&url.to_string(), &e);
                 self.show_html(&html, url, push);
             }

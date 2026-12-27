@@ -120,6 +120,18 @@ impl CancelToken {
         }
     }
 
+    /// Mark the request immediately. Closing a transport may wait for its
+    /// writer, so a tab being torn down need not do that on the UI thread.
+    pub fn cancel_in_background(&self) {
+        if self.0.cancelled.swap(true, Ordering::SeqCst) { return; }
+        if self.0.action.lock().unwrap().is_some() {
+            let token = self.clone();
+            if std::thread::Builder::new().spawn(move || token.cancel()).is_err() {
+                self.cancel();
+            }
+        }
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.0.cancelled.load(Ordering::SeqCst)
     }
@@ -133,6 +145,19 @@ impl CancelToken {
         } else {
             *slot = Some(Box::new(action));
         }
+    }
+
+    /// Wake a transport waiting for the response head, including a broker
+    /// waiting across IPC. One wait at a time owns this token. Dropping the
+    /// guard detaches the callback before the body changes hands.
+    #[must_use]
+    pub fn on_cancel(&self, action: impl FnOnce() + Send + 'static) -> impl Drop + '_ {
+        struct Waiting<'a>(&'a CancelToken);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) { self.0.disarm(); }
+        }
+        self.arm(action);
+        Waiting(self)
     }
 
     /// The head arrived: later cancellation must not touch the connection.
@@ -398,8 +423,9 @@ impl Client {
         self.origins.lock().unwrap().clear();
     }
 
-    fn acquire_slot(self: &Arc<Self>, key: &str, prio: Priority, timeout: Duration) -> Result<SlotGuard, ClientError> {
+    fn acquire_slot(self: &Arc<Self>, key: &str, prio: Priority, timeout: Duration, cancel: Option<&CancelToken>) -> Result<SlotGuard, ClientError> {
         let l = &self.limiter;
+        let mut wake = None;
         let deadline = Instant::now() + timeout;
         let mut st = l.st.lock().unwrap();
         st.1 += 1;
@@ -407,6 +433,13 @@ impl Client {
         st.0.entry(key.to_string()).or_default().waiters.insert(ticket);
         loop {
             let h = st.0.get_mut(key).unwrap();
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                h.waiters.remove(&ticket);
+                if h.active == 0 && h.waiters.is_empty() { st.0.remove(key); }
+                drop(st);
+                l.cv.notify_all();
+                return Err(ClientError::Io("request cancelled".into()));
+            }
             if h.active < l.per_host && h.waiters.iter().next() == Some(&ticket) {
                 h.waiters.remove(&ticket);
                 h.active += 1;
@@ -421,6 +454,18 @@ impl Client {
                 drop(st);
                 l.cv.notify_all();
                 return Err(ClientError::Timeout);
+            }
+            if let Some(token) = cancel.filter(|_| wake.is_none()) {
+                // Only register for a real wait. The callback may run
+                // immediately, so release the lock and recheck afterwards.
+                drop(st);
+                let client = self.clone();
+                wake = Some(token.on_cancel(move || {
+                    drop(client.limiter.st.lock().unwrap());
+                    client.limiter.cv.notify_all();
+                }));
+                st = l.st.lock().unwrap();
+                continue;
             }
             st = l.cv.wait_timeout(st, deadline - now).unwrap().0;
         }
@@ -710,6 +755,7 @@ impl Client {
                         hook();
                     }
                 }
+                let mut wake = None;
                 let mut o = self.origins.lock().unwrap();
                 // The fast-path miss can precede another thread publishing
                 // h2 and clearing `connecting`. Recheck before claiming
@@ -719,6 +765,9 @@ impl Client {
                     continue;
                 }
                 loop {
+                    if req.cancel.is_some_and(CancelToken::is_cancelled) {
+                        return Err(ClientError::Io("request cancelled".into()));
+                    }
                     let info = o.entry(key.clone()).or_default();
                     if info.no_h2 || info.is_h1 {
                         break;
@@ -732,7 +781,17 @@ impl Client {
                     if now >= deadline {
                         return Err(ClientError::Timeout);
                     }
-                    o = self.origins_cv.wait_timeout(o, deadline - now).unwrap().0;
+                    if let Some(token) = req.cancel.filter(|_| wake.is_none()) {
+                        drop(o);
+                        let client = self.clone();
+                        wake = Some(token.on_cancel(move || {
+                            drop(client.origins.lock().unwrap());
+                            client.origins_cv.notify_all();
+                        }));
+                        o = self.origins.lock().unwrap();
+                    } else {
+                        o = self.origins_cv.wait_timeout(o, deadline - now).unwrap().0;
+                    }
                     if self.h2.lock().unwrap().get(&key).map(|c| c.is_usable()).unwrap_or(false) {
                         break;
                     }
@@ -779,7 +838,7 @@ impl Client {
         let slot = if discovering {
             None
         } else {
-            Some(self.acquire_slot(key, req.priority, timeout)?)
+            Some(self.acquire_slot(key, req.priority, timeout, req.cancel)?)
         };
         let reused = if discovering { None } else { self.take_idle(key) };
         let no_h2 = self.origins.lock().unwrap().get(key).map(|o| o.no_h2).unwrap_or(false);
@@ -875,6 +934,11 @@ impl Client {
         };
         if let Some(token) = req.cancel {
             token.disarm();
+            // A cancellation that took the socket just before disarm can
+            // still shut it down. Never put that connection in the pool.
+            if token.is_cancelled() {
+                return Err(ClientError::Io("request cancelled".into()));
+            }
         }
         self.stats.h1_requests.fetch_add(1, Ordering::Relaxed);
         let framing = h1::framing(req.method, &head);
