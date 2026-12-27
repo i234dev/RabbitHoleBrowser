@@ -122,6 +122,10 @@ pub struct Tab {
     /// That is of a history entry gone back to: the page can say it scrolls
     /// itself.
     pub restores_entry: bool,
+    /// Where the page last scrolled itself to.
+    pub(super) page_scroll: Option<(f32, f32)>,
+    /// What the user put in the forms of the history entries.
+    pub forms: super::form_state::FormStates,
     /// Pages the UI generated (`LoadHtml`) that have not committed yet: their
     /// commits carry the URL they stand for and say nothing about the process
     /// (site process model).
@@ -154,6 +158,12 @@ pub struct Tab {
     /// `frame` has only the picture of the visible part, kept while the app
     /// is out of view and shown until the page has painted again.
     pub kept: bool,
+    /// That picture, packed: the tab is behind another (`resting`).
+    pub(super) packed: Option<super::resting::Packed>,
+    /// When a tab out of view is packed.
+    pub(super) rest_at: Option<std::time::Instant>,
+    /// When the tab was last brought to the front, until its page paints.
+    pub(super) shown_at: Option<std::time::Instant>,
     /// `frame` is of a document that has gone: the one in its place has not
     /// painted yet. Such a picture is never kept.
     pub outlived: bool,
@@ -292,6 +302,8 @@ impl Tab {
             discarded: false,
             restore_scroll: None,
             restores_entry: false,
+            page_scroll: None,
+            forms: Default::default(),
             generated_docs: 0,
             shortcut_asked: false,
             keep_source: false,
@@ -304,6 +316,9 @@ impl Tab {
             last_used: next_use_stamp(),
             frame: None,
             kept: false,
+            packed: None,
+            rest_at: None,
+            shown_at: None,
             outlived: false,
             stale: false,
             tile_store: Default::default(),
@@ -355,6 +370,11 @@ impl Tab {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.embeds.route(&msg, self.scroll, self.content.as_ref()) { return; }
+        if let ToContent::Navigate { request, push_history: false } = &msg {
+            if let Some(controls) = self.forms.due(self.index, &request.url) {
+                self.send(ToContent::RestoreForm { url: request.url.clone(), controls: controls.to_vec() });
+            }
+        }
         if let Some(c) = &self.content {
             c.send_to(msg, self.traversed_from.map(|_| self.index));
         }
@@ -452,6 +472,7 @@ impl Tab {
 
     /// The kept picture is of another page, or of another size.
     pub(crate) fn drop_kept(&mut self) {
+        self.packed = None;
         if std::mem::take(&mut self.kept) {
             if let Some(f) = &mut self.frame { f.canvas = Arc::new(super::content::Pixels::none()); }
         }
@@ -460,7 +481,7 @@ impl Tab {
     /// Show nothing until the page paints: no pixels, layers or color of the
     /// last frame are left.
     pub(crate) fn drop_picture(&mut self) {
-        (self.frame, self.leaving, self.kept) = (None, None, false);
+        (self.frame, self.leaving, self.kept, self.packed) = (None, None, false, None);
     }
 
     /// The tab goes out of view, or is back in it: from here on its picture
@@ -543,6 +564,7 @@ impl Tab {
         if !self.history.is_empty() {
             self.history.truncate(self.index + 1);
             self.views.truncate(self.index + 1);
+            self.forms.truncate(self.history.len());
         }
         self.sources.resize(self.history.len(), EntrySource::default());
         self.sources.push(source);
@@ -602,6 +624,19 @@ impl Tab {
         self.current_url = Some(url);
     }
 
+    /// The page on show says what its forms hold: that is the state of the
+    /// entry it is shown at, by the browser's own record of its address.
+    pub(super) fn keep_form_state(&mut self, controls: Vec<rabbithole_engine::SavedControl>) {
+        let entry = self.traversed_from.unwrap_or(self.index);
+        let (Some(at), Some(shown)) = (self.history.get(entry), &self.current_url) else { return };
+        let ours = self.document != 0 && self.history_docs.get(entry) == Some(&self.document);
+        if ours && !self.opaque && (shown.is_http() || shown.scheme == "file")
+            && super::form_state::address(at) == super::form_state::address(shown)
+        {
+            self.forms.store(entry, shown, controls);
+        }
+    }
+
     /// A new document was committed.
     pub fn new_document(&mut self) {
         self.document += 1;
@@ -630,7 +665,7 @@ impl Tab {
 
     /// No picture follows: the one of the page that left goes too.
     pub fn drop_leaving(&mut self) {
-        if self.leaving.take().is_some() { self.frame = None; }
+        if self.leaving.is_some() { self.drop_picture(); }
     }
 
     /// Go on showing `picture`, scrolled to `scroll`: its page has been left
@@ -732,6 +767,7 @@ impl Tab {
         self.find.count = 0;
         self.find.current = 0;
         self.scroll = (0.0, 0.0);
+        self.page_scroll = None;
         self.clear_console();
         self.favicon = None;
         self.state = PageState::default();

@@ -5,6 +5,7 @@
 //! thread-local code cache cannot share them. The text of a script is
 //! immutable, though, so one allocation can serve all of them: [`share`]
 //! returns the live allocation holding the same text when there is one.
+//! Built-in scripts go through [`share_builtin`], whatever their size.
 //! `RH_NO_SHARED_SOURCE` turns the sharing off.
 
 use std::collections::HashMap;
@@ -47,7 +48,21 @@ pub fn share(text: &str) -> Arc<str> {
 /// Obtain shared storage only when sharing is enabled and worthwhile.
 /// Owners of an existing string need not copy it for shorter scripts.
 pub fn share_large(text: &str) -> Option<Arc<str>> {
-    if text.len() < MIN_LEN || !enabled() {
+    if text.len() < MIN_LEN {
+        return None;
+    }
+    lookup(text)
+}
+
+/// The text of a script built into the program, shared whatever its size:
+/// every thread loads every one of them.
+pub(crate) fn share_builtin(text: &str) -> Arc<str> {
+    lookup(text).unwrap_or_else(|| Arc::from(text))
+}
+
+/// The shared allocation of `text`; `None` when sharing is off.
+fn lookup(text: &str) -> Option<Arc<str>> {
+    if !enabled() {
         return None;
     }
     let key = (text.len(), hash(text));
@@ -99,6 +114,13 @@ mod tests {
         assert_eq!(&*a, &*b);
         let other = share(&"var b = 2;\n".repeat(10_000));
         assert!(!Arc::ptr_eq(&a, &other));
+    }
+
+    #[test]
+    fn small_builtin_texts_are_one_allocation_across_threads() {
+        let a = share_builtin("var builtinShared = 1;");
+        let b = std::thread::spawn(|| share_builtin("var builtinShared = 1;")).join().unwrap();
+        assert_eq!(Arc::ptr_eq(&a, &b), enabled());
     }
 
     #[test]

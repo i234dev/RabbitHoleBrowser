@@ -59,6 +59,7 @@ fn serve(html: String, png: Vec<u8>, gate: Option<mpsc::Receiver<()>>) -> String
                 let (status, mime, body): (u16, &str, &[u8]) = match path.as_str() {
                     "/" => (200, "text/html", html.as_bytes()),
                     "/big.png" => (200, "image/png", png.as_slice()),
+                    "/gone.png" => (404, "image/png", png.as_slice()),
                     _ => (404, "text/plain", b"not found"),
                 };
                 let _ = write!(stream, "HTTP/1.1 {status} OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
@@ -426,4 +427,17 @@ fn pictures_that_are_not_displayed_keep_only_their_encoded_bytes() {
             assert!(engine.loader.image_cache_stats().1 < 40 * (encoded + 16 * 16 * 4), "{:?}", engine.loader.image_cache_stats());
         }
     }
+}
+
+#[test]
+fn a_picture_sent_with_an_error_status_is_shown() {
+    let html = "<!doctype html><img id=a src=/gone.png><img id=b src=/missing.png>".to_string();
+    let origin = serve(html, checker_png(), None);
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    let vp = Viewport { width: 412.0, height: 800.0 };
+    let loaded = engine.loader.load(&format!("{origin}/"), vp).expect("page loads");
+    let mut page = engine.build_page(loaded, vp);
+    run_until(&engine, &mut page, |p| p.images.len() == 2 && p.images_in_flight() == 0);
+    assert_eq!(engine.eval_in_page(&mut page, "document.getElementById('a').naturalWidth+','+document.getElementById('b').naturalWidth"), format!("'{W},0'"));
 }

@@ -50,6 +50,11 @@ impl Default for DialogPolicy {
 /// Script-related state kept on a page.
 #[derive(Default)]
 pub struct ScriptState {
+    /// Form state of this history entry, put back once the document has
+    /// loaded, before `pageshow`.
+    pub form_restore: Vec<crate::SavedControl>,
+    /// It has changed controls (the embedder takes note).
+    pub form_restored: bool,
     pub(crate) service_worker_client: Option<rabbithole_script::ServiceWorkerClient>,
     pub host: Option<ScriptHost>,
     /// Documents that left this page's frames (iframe removed or replaced)
@@ -1042,6 +1047,8 @@ impl EngineEnv<'_> {
         if self.page.refuses_local(&request.url) {
             return;
         }
+        // The data is on its way: the document holds it no longer.
+        self.page.doc.forget_user_entries(form);
         let doc = &self.page.doc;
         let target = submitter.and_then(|node| doc.attr(node, "formtarget")).or_else(|| doc.attr(form, "target")).filter(|name| !name.is_empty()).map(str::to_owned);
         let rel = doc.attr(form, "rel").unwrap_or("").to_owned();
@@ -3508,13 +3515,20 @@ impl Engine {
         if let Some(early) = page.early.take() {
             early.clear();
         }
+        let restore = std::mem::take(&mut page.script.form_restore);
         let Some(mut host) = page.script.host.take() else {
+            page.script.form_restored = page.restore_form_state(&restore);
             page.resources.background = true;
             return ScriptOutcome::default();
         };
         {
+            host.fire_load(&mut EngineEnv { engine: self, page });
+            // As Chrome: after `load`, before `pageshow`, without events.
+            if !restore.is_empty() {
+                page.script.form_restored = page.restore_form_state(&restore);
+            }
             let mut env = EngineEnv { engine: self, page };
-            host.document_loaded(&mut env);
+            host.fire_pageshow(&mut env);
             host.run_jobs(&mut env);
         }
         page.script.host = Some(host);
@@ -4111,7 +4125,21 @@ impl Engine {
                 _ => {}
             }
         }
-        self.dispatch_dom_event(page, target, event_type, init)
+        // (The engine's `input` events are the user's own edits.)
+        if event_type == "input" && !page.pointer.by_browser && page.doc.is_connected(target) {
+            page.doc.note_user_entry(target);
+        }
+        let enter = event_type == "keydown" && matches!(&init.detail, Some(EventDetail::Key { key, .. }) if key == "Enter");
+        let out = self.dispatch_dom_event(page, target, event_type, init);
+        // Enter hands a search to the page, which may send it by script.
+        if enter && page.doc.is_search_field(target) {
+            page.doc.forget_user_entry(target);
+        }
+        // A page that cancels `beforeinput` writes what the user typed itself.
+        if event_type == "beforeinput" && out.default_prevented && page.doc.is_connected(target) {
+            page.doc.note_user_entry(target);
+        }
+        out
     }
 
     /// The queued `scrollsnapchanging` and `scrollsnapchange` events. At the
@@ -4675,6 +4703,19 @@ impl Page {
     pub fn media_active(&self) -> bool {
         self.script.host.as_ref().is_some_and(|h| h.media_active())
             || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.media_active()))
+    }
+
+    /// Sound may be coming out of this document or a frame in it.
+    pub fn media_audible(&self) -> bool {
+        self.script.host.as_ref().is_some_and(|h| h.media_audible())
+            || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.media_audible()))
+    }
+
+    /// This document or a frame in it holds what the user entered and has
+    /// not submitted.
+    pub fn holds_user_entry(&self) -> bool {
+        self.doc.holds_user_entry()
+            || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.holds_user_entry()))
     }
 
     pub fn set_offscreen(&mut self, on: bool) {

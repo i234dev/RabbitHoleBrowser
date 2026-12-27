@@ -8,7 +8,8 @@
   'use strict';
   const { g, N, defineProperty, WeakMap, setTimeout } = bindings;
   const WS = g.WebSocket, DOMExceptionC = g.DOMException, URLC = g.URL;
-  const ReadableStreamC = g.ReadableStream, WritableStreamC = g.WritableStream, AbortSignalC = g.AbortSignal;
+  const { ReadableStream: ReadableStreamC, WritableStream: WritableStreamC } = N.streamHooks;
+  const AbortSignalC = g.AbortSignal;
   const TextEncoderC = g.TextEncoder, ArrayBufferC = ArrayBuffer, Uint8ArrayC = Uint8Array, SAB = g.SharedArrayBuffer;
   const define = (name, value) => defineProperty(exports, name, { value, writable: true, configurable: true });
   const utf8Length = (s) => new TextEncoderC().encode(s).length;

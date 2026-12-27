@@ -250,6 +250,9 @@ pub enum ToContent {
     Stop,
     /// Browsing data was cleared: drop what this document cached of it.
     ForgetStorage,
+    /// The form state of the history entry about to be loaded from `url`,
+    /// sent before its `Navigate`.
+    RestoreForm { url: Url, controls: Vec<rabbithole_engine::SavedControl> },
     /// The UI leaves fullscreen (Back, system gesture): the page's
     /// fullscreen elements are unfullscreened and `fullscreenchange` fires.
     ExitFullscreen,
@@ -418,6 +421,11 @@ pub struct PageState {
     /// The fullscreen page asked for the keyboard (`keyboardLock`): Escape
     /// goes to it, holding it leaves fullscreen.
     pub keyboard_lock: bool,
+    /// A control or editable element of the document (or of a frame in it)
+    /// holds what the user entered and has not submitted.
+    pub typed: bool,
+    /// Sound may be coming out of the document or a frame in it.
+    pub audible: bool,
     /// The largest pinch zoom the page's `viewport` meta allows (0: the
     /// default). See `Tab::max_zoom`.
     pub zoom_max: f32,
@@ -434,6 +442,11 @@ pub struct PageState {
 }
 
 impl PageState {
+    /// Discarding the page would lose what the user typed or stop its sound.
+    pub fn holds_user_work(&self) -> bool {
+        self.typed || self.audible
+    }
+
     /// The window does not heed viewport metas: the page says nothing of its zoom.
     pub fn leave_zoom(&mut self) {
         (self.zoom_max, self.zoom_min, self.zoom_initial, self.zoom_layout) = (0.0, 0.0, 0.0, 0.0);
@@ -494,6 +507,9 @@ pub enum FromContent {
     /// (layer ids of its tile tree). Nothing else changed since that frame.
     LayerProps { seq: u64, props: Vec<(u16, tiles::LayerProps)> },
     VideoReady,
+    /// The hidden page let go of its raster memory: its transport may give the
+    /// shared buffers back as well (never crosses to the browser).
+    RasterReleased,
     /// A release on the play button of a blocked video was handled by the
     /// page without starting the video: the UI drops its pressed state.
     PressRejected,
@@ -594,6 +610,9 @@ pub enum FromContent {
     /// The history entry the UI is on is another document after all: load
     /// it as the UI recorded it.
     ReloadEntry(Url),
+    /// What the document's form controls hold that its markup does not, for
+    /// the history entry it is shown at.
+    FormState(Vec<rabbithole_engine::SavedControl>),
 }
 
 /// Callback receiving a tab's messages: (tab id, epoch, message). Called

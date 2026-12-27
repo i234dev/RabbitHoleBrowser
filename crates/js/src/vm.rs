@@ -5989,7 +5989,7 @@ impl Realm {
     }
 
     /// Shapes of closures (built once per realm).
-    fn closure_shapes(&mut self) -> &ClosureShapes {
+    pub(crate) fn closure_shapes(&mut self) -> &ClosureShapes {
         if self.closure_shapes.is_none() {
             let root = crate::shape::Shape::root();
             let ln = root.add(&names::length()).add(&names::name());

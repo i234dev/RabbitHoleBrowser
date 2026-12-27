@@ -145,6 +145,23 @@ fn a_slider_follows_the_pointer_and_the_keys() {
 }
 
 #[test]
+fn a_vertical_slider_follows_the_pointer_along_its_track_only() {
+    let (h, rx) = page("<input id=v type=range min=0 max=100 step=10 style='top:0;writing-mode:vertical-lr;width:20px;height:216px'>\
+        <input id=u type=range min=0 max=100 step=10 style='top:0;left:100px;writing-mode:vertical-lr;direction:rtl;width:20px;height:216px'>");
+    let mods = Modifiers::default();
+    // 50 is in the middle, which a move across leaves; the ends are 8px in.
+    for (id, x, top, bottom) in [("v", 10.0, "0", "100"), ("u", 110.0, "100", "0")] {
+        for (to, value) in [((x + 150.0, 108.0), "50"), ((x, 8.0), top), ((x, 208.0), bottom), ((x, 48.0), if top == "0" { "20" } else { "80" })] {
+            eval(&h, &rx, &format!("{id}.value=50"));
+            h.send(ToContent::PointerDown { x, y: 108.0, button: 0, mods, click_count: 1 });
+            h.send(ToContent::PointerMove { x: to.0, y: to.1, mods });
+            h.send(ToContent::PointerUp { x: to.0, y: to.1, button: 0, mods, inside: true });
+            assert_eq!(eval(&h, &rx, &format!("{id}.value")), value, "{id} to {to:?}");
+        }
+    }
+}
+
+#[test]
 fn arrows_step_numbers_choose_radios_and_tab_stops_once_per_group() {
     let (h, rx) = page("<input id=n type=number value=5 max=6 style='top:0;width:100px;height:30px'>\
         <div style='top:40px'><input type=radio name=g id=g1><input type=radio name=g id=g2><input type=radio name=g id=g3 disabled><input type=radio name=g id=g4></div>\

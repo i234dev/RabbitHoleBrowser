@@ -10,8 +10,6 @@
   const g = globalThis;
   const N = g.__rhNative;
   const cloneCodec = g.__rhClone;
-  // (Bodies stay readable where a page or a worker's sandbox removes it.)
-  const InstalledStream = g.ReadableStream;
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -34,9 +32,9 @@
   method(Blob, 'bytes', function () { return this.arrayBuffer().then((b) => new Uint8Array(b)); });
   method(Blob, 'stream', function () {
     const blob = this;
-    return new InstalledStream({ type: 'bytes', start(c) { return blob.arrayBuffer().then((b) => { if (b.byteLength) c.enqueue(new Uint8Array(b)); c.close(); }); } });
+    return new N.streamHooks.ReadableStream({ type: 'bytes', start(c) { return blob.arrayBuffer().then((b) => { if (b.byteLength) c.enqueue(new Uint8Array(b)); c.close(); }); } });
   }, true);
-  method(Blob, 'textStream', function () { return this.stream().pipeThrough(new g.TextDecoderStream()); });
+  method(Blob, 'textStream', function () { return this.stream().pipeThrough(new N.streamHooks.TextDecoderStream()); });
 
   const File = g.File;
   Object.setPrototypeOf(File, Blob);
@@ -198,8 +196,7 @@
   const transferredBodies = new WeakSet();
   const liveBodies = new WeakMap();
   const bodyFinalizers = new FinalizationRegistry(detach => detach());
-  const { acquireBodyReader, cloneBody, isDisturbed, readBodyChunk } = g.__rhStreams;
-  const isStream = (b) => !!(b && typeof b === 'object' && g.ReadableStream && b instanceof g.ReadableStream);
+  const isDisturbed = stream => !!stream && N.streamHooks.isDisturbed(stream);
   const bodyStream = (value) => streamBodies.get(value) ?? bodies.get(value);
   const bodyUsed = (value) => N.fetchBodyUsed(value) || transferredBodies.has(value) || isDisturbed(bodyStream(value));
   function bodyUnusable(value) {
@@ -224,7 +221,7 @@
       if (own) throw new TypeError('The response body is no longer available');
       // The native read must not share its chunks with an exposed stream.
       const exposed = bodies.get(value);
-      if (exposed) acquireBodyReader(exposed);
+      if (exposed) N.streamHooks.acquireBodyReader(exposed);
       return undefined;
     }
     if (own) return drain(own, signal, limit, tooLarge);
@@ -273,7 +270,7 @@
   }
   function makeLiveBody(response) {
     const state = liveBodyState(response);
-    return new InstalledStream({
+    return new N.streamHooks.ReadableStream({
       type: 'bytes',
       start(controller) {
         state.controller = controller;
@@ -299,7 +296,7 @@
   }
   const typedArrayName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
   async function drain(stream, signal, limit = Infinity, tooLarge = undefined) {
-    const reader = acquireBodyReader(stream);
+    const reader = N.streamHooks.acquireBodyReader(stream);
     const abort = () => reader.cancel(signal.reason).catch(() => {});
     if (signal) {
       if (signal.aborted) abort();
@@ -309,7 +306,7 @@
     let n = 0;
     try {
       for (;;) {
-        const { done, value } = await readBodyChunk(reader);
+        const { done, value } = await N.streamHooks.readBodyChunk(reader);
         if (signal?.aborted) throw signal.reason;
         if (done) break;
         if (typedArrayName.call(value) !== 'Uint8Array') {
@@ -348,12 +345,12 @@
     return values;
   }
   function transferRequestBody(stream) {
-    const reader = acquireBodyReader(stream);
+    const reader = N.streamHooks.acquireBodyReader(stream);
     let cancelled = false;
-    return new InstalledStream({
-      type: g.__rhStreams.isByteStream(stream) ? 'bytes' : undefined,
+    return new N.streamHooks.ReadableStream({
+      type: N.streamHooks.isByteStream(stream) ? 'bytes' : undefined,
       async pull(controller) {
-        const { value, done } = await readBodyChunk(reader);
+        const { value, done } = await N.streamHooks.readBodyChunk(reader);
         if (cancelled) return;
         if (done) controller.close();
         else controller.enqueue(value);
@@ -367,7 +364,7 @@
       if (!new.target || !arguments.length) throw new TypeError("Request requires new and a URL");
       const options = snapshotRequestInit(init);
       const body = options?.body;
-      const streaming = isStream(body);
+      const streaming = N.isReadableStream(body);
       const source = input instanceof NativeRequest && body == null ? input : null;
       if (source && bodyUnusable(source)) throw new TypeError('Request body is already used or locked');
       if (streaming) {
@@ -398,7 +395,7 @@
     const NativeResponse = g.Response;
     const Response = function Response(body, init) {
       if (!new.target) throw new TypeError("Failed to construct 'Response': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
-      if (!isStream(body)) return Reflect.construct(NativeResponse, arguments, new.target);
+      if (!N.isReadableStream(body)) return Reflect.construct(NativeResponse, arguments, new.target);
       if (body.locked || isDisturbed(body)) throw new TypeError("Failed to construct 'Response': Response body object should not be disturbed or locked");
       const r = Reflect.construct(NativeResponse, [null, init], new.target);
       if ([204, 205, 304].includes(r.status)) throw new TypeError('Response status does not allow a body');
@@ -422,7 +419,7 @@
           // exposed stream.
           const previous = bodies.get(this);
           if (previous) {
-            acquireBodyReader(previous);
+            N.streamHooks.acquireBodyReader(previous);
             bodies.delete(this);
           }
           const state = liveBodies.get(this);
@@ -434,7 +431,7 @@
         }
         const sb = streamBodies.get(this) ?? (N.hasNetworkFetchBody(this) ? this.body : undefined);
         if (!sb) return c;
-        const [a, b] = cloneBody(sb);
+        const [a, b] = N.streamHooks.cloneBody(sb);
         streamBodies.set(this, a);
         streamBodies.set(c, b);
         return c;
@@ -487,7 +484,7 @@
         }
         const self = this;
         const consumed = N.fetchBodyUsed(this);
-        const stream = new InstalledStream({
+        const stream = new N.streamHooks.ReadableStream({
           type: 'bytes',
           start(c) { if (consumed) c.close(); },
           pull(c) {
@@ -501,7 +498,7 @@
         return stream;
       } }, 'body').get, configurable: true, enumerable: true,
     });
-    method(C, 'textStream', function () { const b = this.body; return b ? b.pipeThrough(new g.TextDecoderStream()) : null; });
+    method(C, 'textStream', function () { const b = this.body; return b ? b.pipeThrough(new N.streamHooks.TextDecoderStream()) : null; });
   }
   if (g.Request) {
     const requestClone = g.Request.prototype.clone;
@@ -510,7 +507,7 @@
       const clone = requestClone.call(this);
       const stream = streamBodies.get(this);
       if (stream) {
-        const [left, right] = cloneBody(stream);
+        const [left, right] = N.streamHooks.cloneBody(stream);
         streamBodies.set(this, left);
         streamBodies.set(clone, right);
       }
@@ -535,7 +532,7 @@
       const inheritsBody = input instanceof g.Request && init?.body == null;
       if (inheritsBody && bodyUnusable(input)) throw new TypeError('Request body is already used or locked');
       const inputStream = inheritsBody && streamBodies.get(input);
-      if (isStream(init?.body) || inputStream) {
+      if (N.isReadableStream(init?.body) || inputStream) {
         const request = new g.Request(input, init);
         return drain(request.body, request.signal).then(({ bytes }) => fetch(request, { body: bytes }));
       }
@@ -621,7 +618,7 @@
         if (Number.isNaN(activateAfter)) throw new TypeError("Failed to execute 'fetchLater' on 'Window': activateAfter is not a number.");
         if (activateAfter < 0) throw new RangeError("Failed to execute 'fetchLater' on 'Window': activateAfter must be non-negative.");
       }
-      if (init.body && typeof init.body === 'object' && g.ReadableStream && init.body instanceof g.ReadableStream) {
+      if (N.isReadableStream(init.body)) {
         throw new TypeError("Failed to execute 'fetchLater' on 'Window': keepalive requests cannot have a ReadableStream body.");
       }
       const request = new g.Request(input, { ...init, keepalive: true });

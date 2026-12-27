@@ -17,6 +17,7 @@ mod embedded;
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "android", windows))]
 #[path = "embedded/surface.rs"]
 mod frame_surface;
+mod form_state;
 #[cfg(not(target_os = "android"))]
 mod appicon;
 pub mod bench;
@@ -36,6 +37,7 @@ mod interact;
 mod double_tap;
 mod magnify;
 mod adblock_ui;
+mod discard;
 pub(crate) mod auth;
 pub mod shortcut;
 pub mod loader;
@@ -44,6 +46,7 @@ pub mod pages;
 pub mod reader_page;
 pub mod pdf;
 mod render;
+mod resting;
 mod site_navigation;
 pub mod smooth;
 pub mod memlog;
@@ -396,11 +399,6 @@ pub struct App {
     pub(crate) hidden: bool,
     /// Android: the background work ran and the foreground work is pending.
     pub(crate) in_background: bool,
-    /// A tab out of view keeps one picture of what it showed and no tiles.
-    /// The isolated Android browser: its copies of the tiles of a renderer
-    /// process are limited all together, and the tabs that nobody sees must
-    /// not leave the one on screen without.
-    pub(crate) rest_hidden_tabs: bool,
     pub(crate) hover_tab: Option<usize>,
     pub(crate) hover_tab_close: bool,
     pub(crate) hover_plus: bool,
@@ -510,6 +508,9 @@ pub struct App {
     /// A full site-process pool discards the least recently used background
     /// tab instead of refusing the visible navigation (Android's fixed pool).
     pub(crate) evict_on_full: bool,
+    /// Pages may have processes over the limit, and when a tab last gave one up for it.
+    pub(crate) places_lent: bool,
+    pub(crate) place_freed: Option<Instant>,
 }
 
 /// May a document whose requests are `client`'s send the browser to `url`?
@@ -659,10 +660,6 @@ impl App {
             suspended_at: None,
             hidden: false,
             in_background: false,
-            #[cfg(target_os = "android")]
-            rest_hidden_tabs: crate::lab::isolated_browser(),
-            #[cfg(not(target_os = "android"))]
-            rest_hidden_tabs: false,
             hover_tab: None,
             hover_tab_close: false,
             hover_plus: false,
@@ -731,6 +728,8 @@ impl App {
             popup_redraw: None,
             wake_at: None,
             evict_on_full: cfg!(target_os = "android"),
+            places_lent: false,
+            place_freed: None,
         };
         app.apply_engine_settings();
         app.apply_theme();
@@ -760,7 +759,8 @@ impl App {
             local.clear_all();
         }
         // Renderers ask again for what they had cached.
-        for tab in &self.tabs {
+        for tab in &mut self.tabs {
+            tab.forms.clear();
             tab.send(ToContent::ForgetStorage);
         }
         let local_saved = local.save();
@@ -1134,7 +1134,7 @@ impl App {
             return Some(key);
         }
         // Make room for the internal binding too before refusing it.
-        if evict && key != sites::INTERNAL {
+        if evict && key != sites::INTERNAL && !sites::can_start(tab_id, self.next_epoch, Some(sites::INTERNAL)) {
             let _ = self.make_room(tab_id, sites::INTERNAL);
         }
         Some(sites::INTERNAL.to_string())
@@ -1183,7 +1183,7 @@ impl App {
         { tab.early = None; }
         tab.leaving = None;
         tab.keep_view();
-        tab.frame = None;
+        tab.drop_picture();
         tab.reset_page_state();
         tab.document = 0;
         tab.history_docs.clear();
@@ -1381,22 +1381,26 @@ impl App {
         let hold = !self.by_hand && self.on_login() && (self.keys_held || idx != self.active);
         self.scrollbar_drag = None;
         if idx != self.active {
-            if self.rest_hidden_tabs { self.rest_tab(self.active); }
             if let Some(old) = self.tabs.get_mut(self.active) {
                 old.send(ToContent::SetActive(false));
                 old.last_used = tab::next_use_stamp();
                 old.turn_away();
+                self.rest_tab(self.active);
             }
             self.scroll_anim = None;
             self.tabs[idx].turn_away();
         }
         self.active = idx;
+        // The page starts to paint while its last picture is unpacked.
+        let live = !self.tabs[idx].discarded && self.tabs[idx].content.is_some();
+        if live { self.tabs[idx].send(ToContent::SetActive(true)); }
+        self.tabs[idx].unpack_picture();
         self.tabs[idx].last_used = tab::next_use_stamp();
         if let Some(notice) = &mut self.tabs[idx].popup_notice { notice.seen(); }
         crash::event(format_args!("tab switch {idx}"));
         self.wake_tab(idx, true);
         self.note_tab_urls();
-        self.tabs[idx].send(ToContent::SetActive(true));
+        if !live { self.tabs[idx].send(ToContent::SetActive(true)); }
         self.sync_view(idx);
         self.close_popups();
         self.ui_focus = UiFocus::Page;
@@ -1417,7 +1421,7 @@ impl App {
         let frames: usize = self.tabs.iter().filter_map(|t| t.frame.as_ref()).map(|f| f.pixel_bytes() + f.layers.iter().map(|l| l.approx_bytes()).sum::<usize>()).sum();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let frames: usize = frames + self.tabs.iter().map(|t| t.embeds.bytes()).sum::<usize>();
-        (self.canvas.data.capacity() * 4, frames)
+        (self.canvas.data.capacity() * 4, frames + self.packed_bytes())
     }
 
     /// One `rh-mem` line per tab plus the process (diagnostics).
@@ -1459,17 +1463,6 @@ impl App {
         tab.keep_picture(content::Pixels::from_canvas(&mut canvas));
     }
 
-    /// The tab goes out of view, or painted while it was: only the picture of
-    /// what it showed is left.
-    fn rest_tab(&mut self, idx: usize) {
-        self.keep_picture_of(idx, None);
-        let Some(tab) = self.tabs.get_mut(idx) else { return };
-        tab.let_tiles_go();
-        if !tab.kept {
-            if let Some(f) = &mut tab.frame { f.canvas = Arc::new(content::Pixels::none()); }
-        }
-    }
-
     /// App out of view: the UI's own large buffers go; they are rebuilt on
     /// the next redraw or repaint. `keep_front`: but not what the tab in
     /// front shows (the system has not asked for memory).
@@ -1481,23 +1474,13 @@ impl App {
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             tab.turn_away();
             tab.kept &= keep_front && i == self.active;
+            (tab.packed, tab.rest_at) = (None, None);
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             tab.embeds.drop_rasters();
             // The content thread repaints when the tab is shown again.
             if let Some(f) = tab.frame.as_mut().filter(|_| !tab.kept) { f.canvas = Arc::new(content::Pixels::none()); }
             tab.let_tiles_go();
         }
-    }
-
-    /// Background tabs are discarded (they reload when shown); the active
-    /// tab is never touched.
-    pub(crate) fn discard_background_tabs(&mut self) {
-        for i in 0..self.tabs.len() {
-            if i != self.active {
-                self.discard_tab(i);
-            }
-        }
-        memlog::purge_later();
     }
 
     /// Give memory back under real pressure: background tabs are discarded,
@@ -1507,7 +1490,7 @@ impl App {
         // Real pressure only: frames far from the viewport go, reload on return.
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.evict_far_frames();
-        self.discard_background_tabs();
+        self.discard_for(TrimResponse::DiscardBackground);
         self.trim_live_tabs();
         if no_surface {
             self.drop_ui_buffers(false);
@@ -1540,13 +1523,10 @@ impl App {
         if r != TrimResponse::Caches {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             self.evict_far_frames();
-            self.discard_background_tabs();
-        }
-        // TRIM_MEMORY_COMPLETE (80) while hidden: the process is next to be
-        // killed; drop the page so it may survive. Lower levels (screen off,
-        // moved to the background) keep the active tab.
-        if r == TrimResponse::DiscardAll {
-            self.discard_active_in_background("trim level");
+            // TRIM_MEMORY_COMPLETE (80) while hidden: the process is next to
+            // be killed, so the active tab goes too. Lower levels (screen
+            // off, moved to the background) keep it.
+            self.discard_for(r);
         }
     }
 
@@ -1666,7 +1646,7 @@ impl App {
     /// and scrolls back when the app returns).
     pub(crate) fn discard_active_in_background(&mut self, why: &str) {
         let a = self.active;
-        if !self.is_backgrounded() || self.tabs.get(a).is_none_or(|t| t.discarded) {
+        if !self.is_backgrounded() || self.tabs.get(a).is_none_or(|t| t.discarded || t.holds_user_work()) {
             return;
         }
         crash::event(format_args!("discard active tab: {why}"));
@@ -1829,6 +1809,7 @@ impl App {
         if load {
             let url = hint.map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
             let (restore, visual) = (tab.restore_scroll.take(), tab.restore_visual.take());
+            tab.forms.show_again(tab.index);
             self.navigate_entry(idx, &url, false);
             (self.tabs[idx].restore_scroll, self.tabs[idx].restore_visual) = (restore, visual);
         }
@@ -2059,6 +2040,7 @@ impl App {
             let tab = &mut self.tabs[idx];
             tab.by_page = std::mem::take(&mut tab.page_asks);
             tab.asked_for(&url, push_history);
+            if push_history { tab.forms.forget_again(); }
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if sites::active() && self.ask_early(idx, &req, push_history) {
@@ -2165,6 +2147,12 @@ impl App {
         if sites::active() && !self.ensure_process(idx, Some(sites::key_for_url(&source))) {
             self.set_status(site_navigation::Notice::Full.hint());
             return;
+        }
+        // Extraction runs on the content thread. Until it commits and
+        // sends Loading(None), the tab still shows the previous document.
+        if self.tabs[idx].content.is_some() {
+            self.tabs[idx].load_phase = Some("Loading");
+            self.request_redraw();
         }
         // (An answer still on its way is not wanted any more.)
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -2531,6 +2519,7 @@ impl App {
                 tab.replace_history(url.clone());
                 tab.restore_view();
             }
+            tab.forms.committed(tab.index, &url);
             if !std::mem::take(&mut tab.keep_source) || push_history {
                 tab.set_source(source);
             }
@@ -2608,6 +2597,7 @@ impl App {
             }
             return;
         }
+        self.tabs[idx].forms.show_again(target);
         self.navigate_entry(idx, &url.to_string(), false);
     }
 
@@ -2634,7 +2624,8 @@ impl App {
 
     pub(crate) fn reload_tab(&mut self, idx: usize) {
         self.end_sign_ins(idx, auth::SignIns::reset);
-        let Some(tab) = self.tabs.get(idx) else { return };
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        tab.forms.reload(tab.index);
         let recovering_url = tab.content.as_ref().and_then(|content| content.recovery_url.as_ref());
         if let Some(url) = tab.current_url.as_ref().or(recovering_url) {
             let url = url.to_string();
@@ -2812,7 +2803,9 @@ impl App {
             tab.restore_scroll = None;
         }
         let Some((x, y)) = tab.restore_scroll else { return };
-        if tab.scroll != (0.0, 0.0) {
+        // (The page's own move to the fragment of its address does not count.)
+        let to_fragment = tab.page_scroll == Some(tab.scroll) && tab.current_url.as_ref().is_some_and(|u| u.fragment.is_some());
+        if tab.scroll != (0.0, 0.0) && !to_fragment {
             memlog::log_line(&format!("restore scroll cancelled: scrolled to {:?}", tab.scroll));
             tab.restore_scroll = None;
             return;
@@ -3073,6 +3066,7 @@ impl App {
             FromContent::Hanging => {
                 if active { self.request_redraw(); }
             }
+            FromContent::RasterReleased => {}
             FromContent::VideoReady => {
                 if active {
                     rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsVideo, 1);
@@ -3135,11 +3129,12 @@ impl App {
                 }
                 self.tabs[idx].frame = Some(frame);
                 self.tabs[idx].leaving = None;
-                (self.tabs[idx].kept, self.tabs[idx].outlived) = (false, false);
+                (self.tabs[idx].kept, self.tabs[idx].outlived, self.tabs[idx].packed) = (false, false, None);
                 self.tabs[idx].stale = self.in_background || !active;
+                if active { self.tabs[idx].note_painted(); } else { self.rest_tab(idx); }
                 // Painted before the page heard that the app is hidden: only
                 // what is kept of a picture stays in memory.
-                if self.in_background { self.drop_ui_buffers(true); } else if !active && self.rest_hidden_tabs { self.rest_tab(idx); }
+                if self.in_background { self.drop_ui_buffers(true); }
                 self.press_after_frame(tab_id);
                 if active {
                     // The document may have shrunk under the scroll position.
@@ -3227,6 +3222,7 @@ impl App {
                 self.go_history_tab(idx, delta as isize);
                 if let Some(idx) = self.tab_index(tab_id) { self.tabs[idx].sign_ins.script_went(unanswered); }
             }
+            FromContent::FormState(controls) => self.tabs[idx].keep_form_state(controls),
             FromContent::HistoryTraversed { delta, url } => {
                 if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
                 self.tabs[idx].own_history(|tab| tab.follow_traversal(delta as isize, url));
@@ -3344,6 +3340,7 @@ impl App {
                 // no-op for the content thread when nothing else moved).
                 let tab = &mut self.tabs[idx];
                 tab.scroll = (x, y);
+                tab.page_scroll = Some((x, y));
                 tab.send(ToContent::Scroll { x, y });
                 if active {
                     self.scroll_anim = None;
@@ -4489,9 +4486,11 @@ impl ApplicationHandler<UserEvent> for App {
         self.expire_popup_notice(Instant::now());
         // (Not in the background, where nothing is painted.)
         let notice = self.popup_redraw.filter(|_| self.suspended_at.is_none() && !self.hidden);
+        self.give_places_back();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let notice = notice.into_iter().chain(self.frames_rest_at());
-        let wakeup = self.next_wakeup().into_iter().chain(notice).min();
+        let resting = self.pack_resting_tabs();
+        let wakeup = self.next_wakeup().into_iter().chain(notice).chain(resting).min();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).chain(self.expire_leaving()).min();
         let wakeup = self.arm_wakeup(wakeup);
@@ -4818,6 +4817,8 @@ fn nav_event(args: std::fmt::Arguments<'_>) {
 pub(crate) enum TrimResponse {
     /// Trim caches; UI buffers go too when hidden. No tab is discarded.
     Caches,
+    /// Also discard the least recently used background tabs.
+    DiscardOldest,
     /// Also discard the background tabs.
     DiscardBackground,
     /// Also discard the active tab (hidden only).
@@ -4833,7 +4834,8 @@ pub(crate) enum TrimResponse {
 pub(crate) fn trim_response(level: i32, hidden: bool) -> TrimResponse {
     match level {
         ..10 | 20..40 => TrimResponse::Caches,
-        10..20 | 40..80 => TrimResponse::DiscardBackground,
+        10..15 => TrimResponse::DiscardOldest,
+        15..20 | 40..80 => TrimResponse::DiscardBackground,
         _ if hidden => TrimResponse::DiscardAll,
         _ => TrimResponse::DiscardBackground,
     }
@@ -4873,7 +4875,7 @@ mod trim_tests {
         // (level, visible, hidden)
         let table = [
             (5, Caches, Caches),                              // RUNNING_MODERATE
-            (10, DiscardBackground, DiscardBackground),       // RUNNING_LOW
+            (10, DiscardOldest, DiscardOldest),               // RUNNING_LOW
             (15, DiscardBackground, DiscardBackground),       // RUNNING_CRITICAL
             (20, Caches, Caches),                             // UI_HIDDEN
             (40, DiscardBackground, DiscardBackground),       // BACKGROUND
@@ -4891,6 +4893,7 @@ mod trim_tests {
         for hidden in [false, true] {
             assert_eq!(trim_response(0, hidden), Caches);
             assert_eq!(trim_response(9, hidden), Caches);
+            assert_eq!(trim_response(14, hidden), DiscardOldest);
             assert_eq!(trim_response(19, hidden), DiscardBackground);
             assert_eq!(trim_response(25, hidden), Caches);
             assert_eq!(trim_response(39, hidden), Caches);

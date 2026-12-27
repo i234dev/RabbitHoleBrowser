@@ -25,6 +25,17 @@ pub(super) enum Choice {
 /// the top-level budget there instead of taking one more service.
 const RESERVE_INTERNAL: bool = !cfg!(target_os = "android");
 
+/// Does this process count towards the budget of pages (no partition) or of
+/// embedded documents?
+fn counts(slot: &Slot<'_>, partition: Option<u64>) -> bool {
+    slot.partition.is_some() == partition.is_some()
+        && (partition.is_some() || !RESERVE_INTERNAL || slot.site != Some(sites::INTERNAL))
+}
+
+pub(super) fn used(slots: &[Slot<'_>], partition: Option<u64>) -> usize {
+    slots.iter().filter(|s| counts(s, partition)).count()
+}
+
 /// Top-level pages and embedded documents have independent budgets. Entries
 /// from other embedding trees count towards the latter but cannot be joined.
 /// Reserve one internal process so a full browser can still show its own UI.
@@ -44,11 +55,7 @@ pub(super) fn choose(
             return Choice::New;
         }
     }
-    let counts = |s: &Slot<'_>| {
-        s.partition.is_some() == partition.is_some()
-            && (partition.is_some() || !RESERVE_INTERNAL || s.site != Some(sites::INTERNAL))
-    };
-    let used = slots.iter().filter(|s| counts(s)).count();
+    let used = used(slots, partition);
     if used < limit {
         return Choice::New;
     }
@@ -56,7 +63,7 @@ pub(super) fn choose(
         // There is room for at most one temporary replacement per pool.
         // Count its predecessor until Shutdown actually removes it.
         if let Some(i) = slots.iter().position(|s| {
-            counts(s) && !s.retiring && s.partition == partition
+            counts(s, partition) && !s.retiring && s.partition == partition
                 && s.sole.is_some_and(|(id, old)| id == tab && old < epoch)
         }) {
             return Choice::Replace(i);

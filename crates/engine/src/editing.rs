@@ -96,6 +96,13 @@ impl Engine {
             }
             _ => {}
         }
+        // Paste and cut change the text without an `input` event of the engine.
+        if command != "copy" {
+            if let Some(node) = page.state.focused.or_else(|| page.doc.selection().map(|s| s.focus().node)) {
+                let target = if matches!(page.doc.tag(node), Some("input" | "textarea")) { Some(node) } else { page.doc.editing_host(node) };
+                if let Some(target) = target { page.doc.note_user_entry(target); }
+            }
+        }
         Some(self.settle(page, false))
     }
 

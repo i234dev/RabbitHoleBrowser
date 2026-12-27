@@ -539,7 +539,7 @@ fn layers_far_from_the_viewport_make_room_and_come_back() {
 
 /// Advertisements in columns: sticky boxes inside a clip, most as tall as their column, one with
 /// room to move at 3000 px (and another sticky box in it).
-fn columns_page(columns: usize) -> String {
+pub(super) fn columns_page(columns: usize) -> String {
     let rows = |n: usize, from: usize| (0..n).map(|i| format!("<p>row {}</p>", from + i)).collect::<String>();
     let ad = |class: &str, i: usize| format!("<div class='column {class}'><div class=ad>ad {i}{}</div></div>", if class.is_empty() { "" } else { "<i>x</i>" });
     let ads: String = (0..columns).map(|i| rows(12, i * 20) + &ad("", i)).collect();

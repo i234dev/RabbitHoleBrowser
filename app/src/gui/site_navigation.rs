@@ -124,15 +124,24 @@ impl App {
         let mut tried: Vec<u64> = Vec::new();
         loop {
             let requester = self.tab_index(tab_id);
+            let protected: Vec<usize> = self.tabs.iter().enumerate()
+                .filter(|(i, t)| *i == self.active || Some(*i) == requester || t.holds_user_work())
+                .map(|(i, _)| i).collect();
             let cands: Vec<Option<Candidate<'_>>> = self.tabs.iter().enumerate().map(|(i, t)| {
                 let content = t.content.as_ref().filter(|_| !t.discarded);
-                let protected = i == self.active || Some(i) == requester;
-                content.filter(|_| protected || !tried.contains(&t.id)).map(|c| Candidate { key: c.site(), stamp: t.last_used })
+                content.filter(|_| protected.contains(&i) || !tried.contains(&t.id)).map(|c| Candidate { key: c.site(), stamp: t.last_used })
             }).collect();
-            let protected: Vec<usize> = std::iter::once(self.active).chain(requester).collect();
             let unit = eviction_unit(&cands, &protected);
             if unit.is_empty() {
-                return false;
+                // All of them hold the user's work: none is given up for a
+                // new page, which gets a place over the limit while there is memory.
+                // (The page in front, without such work, goes as soon as the
+                // new tab takes its place: that one starts on the browser's own page.)
+                let waits = key != sites::INTERNAL && requester.is_none()
+                    && self.tabs.get(self.active).is_some_and(|t| !t.discarded && !t.holds_user_work());
+                let lent = !waits && super::memlog::memory_left() && sites::lend_place();
+                self.places_lent |= lent;
+                return lent && sites::can_start(tab_id, self.next_epoch, Some(key));
             }
             for idx in unit {
                 let id = self.tabs[idx].id;
@@ -148,6 +157,27 @@ impl App {
         }
     }
 
+    /// Pages over the limit: discard a background tab as soon as one has no
+    /// work of the user. One at a time, its process takes a moment to end.
+    pub(crate) fn give_places_back(&mut self) {
+        if !self.places_lent || self.place_freed.is_some_and(|at| at.elapsed() < 2 * EVICTION_WAIT) {
+            return;
+        }
+        self.places_lent = sites::take_places_back();
+        if !self.places_lent {
+            return;
+        }
+        let protected: Vec<usize> = self.tabs.iter().enumerate()
+            .filter(|(i, t)| *i == self.active || t.holds_user_work()).map(|(i, _)| i).collect();
+        let cands: Vec<Option<Candidate<'_>>> = self.tabs.iter()
+            .map(|t| t.content.as_ref().filter(|_| !t.discarded).map(|c| Candidate { key: c.site(), stamp: t.last_used })).collect();
+        for idx in eviction_unit(&cands, &protected) {
+            super::crash::event(format_args!("isolation evicted tab {idx} over the limit"));
+            self.discard_tab(idx);
+            self.place_freed = Some(Instant::now());
+        }
+    }
+
     /// An embedded document of the active page found its pool full: discard
     /// the least recently used background tabs that keep cross-site frames
     /// (each page's frames have processes of their own) until it can start.
@@ -159,10 +189,21 @@ impl App {
         }
         loop {
             let victim = self.tabs.iter().enumerate()
-                .filter(|(i, t)| *i != self.active && !t.discarded && t.embeds.live_frames().next().is_some())
+                .filter(|(i, t)| *i != self.active && !t.discarded && !t.holds_user_work() && t.embeds.live_frames().next().is_some())
                 .min_by_key(|(_, t)| t.last_used)
                 .map(|(i, _)| i);
-            let Some(idx) = victim else { return false };
+            let Some(idx) = victim else {
+                // Tabs with the user's work keep their page, not the frames
+                // that have no part in it: those load again when shown.
+                let mut order: Vec<usize> = (0..self.tabs.len()).filter(|&i| i != self.active && !self.tabs[i].discarded).collect();
+                order.sort_by_key(|&i| self.tabs[i].last_used);
+                return order.into_iter().any(|i| {
+                    let mut tree = std::mem::take(&mut self.tabs[i].embeds);
+                    let released = tree.release_behind(self, i);
+                    self.tabs[i].embeds = tree;
+                    released > 0 && sites::wait_until(EVICTION_WAIT, || sites::can_start_frame(tab, epoch, key, partition))
+                });
+            };
             let id = self.tabs[idx].id;
             #[cfg(target_os = "android")]
             log::info!("isolation evicted tab={id} for frames of the active page");

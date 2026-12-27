@@ -9,6 +9,12 @@ fn proc_kb(file: &str, key: &str) -> Option<u64> {
     line[key.len()..].trim().trim_end_matches("kB").trim().parse().ok()
 }
 
+/// Can the system carry another page? (Unknown: yes.)
+pub fn memory_left() -> bool {
+    let kb = |key| proc_kb("/proc/meminfo", key);
+    kb("MemAvailable:").zip(kb("MemTotal:")).is_none_or(|(left, all)| left > all / 16)
+}
+
 /// Resident set size of this process, in kB.
 pub fn rss_kb() -> Option<u64> {
     proc_kb("/proc/self/status", "VmRSS:")

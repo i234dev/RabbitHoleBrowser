@@ -780,7 +780,6 @@ fn a_tab_out_of_view_keeps_one_picture_and_no_tiles() {
     use crate::gui::content::{FromContent, Pixels, TileLayerKind};
     let _guard = lock();
     let mut app = headless_app("rest-hidden");
-    app.rest_hidden_tabs = true;
     let (one, two) = (app.new_tab(Some("data:text/html,x"), false), app.new_tab(Some("data:text/html,y"), true));
     app.activate_tab(one);
     let area = app.chrome().page_area();
@@ -811,21 +810,24 @@ fn a_tab_out_of_view_keeps_one_picture_and_no_tiles() {
     app.tabs[one].scroll = (0.0, 333.0);
     let before = show(&mut app);
     assert!(bytes(&app, one) > 2 * picture, "the tab in front has its tiles");
+    let packed = |app: &App| app.tabs[one].packed.as_ref().map(|p| p.bytes());
     app.activate_tab(two);
+    app.pack_tab(one);
     assert!(app.tabs[one].frame.as_ref().unwrap().tiles.is_none());
-    assert_eq!(bytes(&app, one), picture, "only what it showed");
+    assert!(bytes(&app, one) == 0 && packed(&app).is_some_and(|b| b < picture), "only what it showed");
     // One it had painted before it heard that it is hidden.
-    send(&mut app, one, page(2));
-    assert_eq!(bytes(&app, one), picture, "a frame that comes late");
-    send(&mut app, one, page(1));
+    for seed in [2, 1] {
+        send(&mut app, one, page(seed));
+        assert!(packed(&app).is_none(), "the picture before is of no use");
+        assert!(app.pack_resting_tabs().is_some(), "a frame that comes late is packed too");
+        app.pack_tab(one);
+        assert!(bytes(&app, one) == 0 && packed(&app).is_some());
+    }
     app.activate_tab(one);
+    assert_eq!(bytes(&app, one), picture);
     assert!(show(&mut app) == before, "back, before the page has painted");
     send(&mut app, one, page(1));
     assert!(bytes(&app, one) > 2 * picture && show(&mut app) == before, "and after");
-    // Elsewhere the tiles stay.
-    app.rest_hidden_tabs = false;
-    app.activate_tab(two);
-    assert!(bytes(&app, one) > 2 * picture);
 }
 
 /// The page paints anew when the app comes back, but its thread can be busy
@@ -928,6 +930,57 @@ fn the_page_in_front_keeps_its_picture_while_the_app_is_hidden() {
     assert_eq!(bytes(&app), 0);
 }
 
+/// A tab left behind keeps the visible part of its page, packed, and shows it
+/// pixel for pixel on the way back; its frame is gone meanwhile.
+#[test]
+fn a_tab_behind_is_packed_and_comes_back_as_it_was() {
+    let _guard = lock();
+    let mut app = headless_app("packed-tabs");
+    let other = app.new_tab(Some("data:text/html,other"), false);
+    let tabs = [1, 2, 3].map(|_| app.new_tab(Some("data:text/html,x"), false));
+    let area = app.chrome().page_area();
+    let (aw, ah) = (area.w as u32, area.h as u32);
+    let page = |seed: u32| {
+        let mut c = Canvas::new(aw, ah * 3);
+        for (i, px) in c.data.iter_mut().enumerate() { *px = 0xff00_0000 | (i as u32 / aw / 3 + seed) * 7919 % 0xff_ffff; }
+        frame_from(&mut c, ah as f32 * 3.0)
+    };
+    let show = |app: &mut App| {
+        app.paint(1200, 800);
+        app.canvas.data.chunks(1200).skip(area.y as usize).take(ah as usize).flatten().copied().collect::<Vec<u32>>()
+    };
+    let held = |app: &App, i: usize| app.tabs[i].frame.as_ref().map_or(0, |f| f.pixel_bytes());
+    let mut before = Vec::new();
+    for (n, &i) in tabs.iter().enumerate() {
+        app.activate_tab(i);
+        app.tabs[i].outlived = false;
+        app.tabs[i].scroll = (0.0, 333.0);
+        app.tabs[i].frame = Some(page(n as u32 * 1000));
+        before.push(show(&mut app));
+    }
+    app.activate_tab(other);
+    // Not at once: the user may be back in a moment.
+    let due = app.pack_resting_tabs().expect("a time to pack");
+    assert!(due > std::time::Instant::now() && tabs.iter().all(|&i| held(&app, i) > 0));
+    for &i in &tabs { app.pack_tab(i); }
+    assert!(tabs.iter().all(|&i| held(&app, i) == 0 && app.tabs[i].kept));
+    assert!(app.packed_bytes() * 10 < (aw * ah * 4) as usize * 3, "{} bytes", app.packed_bytes());
+    assert!(app.pack_resting_tabs().is_none(), "nothing left to do");
+    for (n, &i) in tabs.iter().enumerate() {
+        app.activate_tab(i);
+        assert_eq!(app.tabs[i].scroll, (0.0, 333.0));
+        assert!(show(&mut app) == before[n], "tab {n} as it was");
+        assert!(app.tabs[i].packed.is_none());
+        app.activate_tab(other);
+        app.pack_tab(i);
+    }
+    // Over the limit the one used longest ago goes, and is blank until its page paints.
+    let one = app.tabs[tabs[2]].packed.as_ref().unwrap().bytes();
+    app.limit_packed(one);
+    assert_eq!(tabs.map(|i| app.tabs[i].packed.is_some()), [false, false, true]);
+    assert!(!app.tabs[tabs[0]].kept && held(&app, tabs[0]) == 0);
+}
+
 /// Out of view (the app hidden, or another tab in front) the next page does not
 /// paint when it takes the place of the one on show. What the user finds on the
 /// way back under its address is never a picture of the last one, whichever
@@ -953,7 +1006,7 @@ fn no_picture_of_the_last_page_waits_under_the_address_of_the_next() {
         f
     };
     let mut wrong = Vec::new();
-    for hidden in [true, false] {
+    for (hidden, packed) in [(true, false), (false, false), (false, true)] {
         for tiles in [false, true] {
             for order in ["frame commit", "commit", "frame back commit", "back commit", "frame frame commit", "commit old", "first", "first commit", "frame", "none"] {
                 let mut app = headless_app("last-picture");
@@ -978,6 +1031,7 @@ fn no_picture_of_the_last_page_waits_under_the_address_of_the_next() {
                     app.apply_trim(20);
                 } else {
                     app.activate_tab(other);
+                    if packed { app.pack_tab(idx); }
                 }
                 let back = |app: &mut App| if hidden { app.in_background = false } else { app.activate_tab(idx) };
                 let mut away = true;
@@ -995,8 +1049,8 @@ fn no_picture_of_the_last_page_waits_under_the_address_of_the_next() {
                 if away { back(&mut app); }
                 let (page, behind) = (shown(&mut app, PAGE), shown(&mut app, BEHIND));
                 if ["frame", "none"].contains(&order) {
-                    assert!(page > 100_000, "its own page is on show again: hidden {hidden} tiles {tiles} {order}");
-                } else if page + behind > 0 { wrong.push(format!("{} {} [{order}]: {page} pixels of the page, {behind} of its background", if hidden { "hidden" } else { "other tab" }, if tiles { "tiles" } else { "canvas" })); }
+                    assert!(page > 100_000, "its own page is on show again: hidden {hidden} packed {packed} tiles {tiles} {order}");
+                } else if page + behind > 0 { wrong.push(format!("{} {} [{order}]: {page} pixels of the page, {behind} of its background", if hidden { "hidden" } else if packed { "packed" } else { "other tab" }, if tiles { "tiles" } else { "canvas" })); }
             }
         }
     }

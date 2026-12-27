@@ -1076,6 +1076,10 @@ fn lazy_initializer(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
         return realm.type_error("Expected a built-in API name");
     };
     let (src, file) = match name.to_rust_string().as_str() {
+        "streams" => (include_str!("js/streams.js"), "rabbithole:streams.js"),
+        "observable" => (include_str!("js/observable.js"), "rabbithole:observable.js"),
+        "view_transitions" => (include_str!("js/view_transitions.js"), "rabbithole:view_transitions.js"),
+        "animations" => (include_str!("js/animations.js"), "rabbithole:animations.js"),
         "idb" => (include_str!("js/idb.js"), "rabbithole:idb.js"),
         "webgl" => (include_str!("js/webgl.js"), "rabbithole:webgl.js"),
         "webaudio" => (include_str!("js/webaudio.js"), "rabbithole:webaudio.js"),

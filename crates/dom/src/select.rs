@@ -153,6 +153,7 @@ impl Document {
         state.selected = selected;
         state.dirty |= dirty;
         if old != selected {
+            self.control_epoch += 1;
             // Same invalidation signal as checkedness; no attribute is changed.
             self.record(Mutation::Attr { node: option, name: "selected".into(), old: old.then(String::new) });
         }

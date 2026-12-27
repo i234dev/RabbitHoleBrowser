@@ -6,30 +6,28 @@
 // __rhNative.viewTransition(op) (`capture-old`, `capture-new`, `running`,
 // `end`, `skip`). The call answers a boolean (the `running` answer) or, when the
 // operation fails, a string `"Name: message"` naming the DOMException to use.
-(function () {
+(function (bindings, exports) {
   'use strict';
-  const g = globalThis;
-  if (typeof g.ViewTransition === 'function') return;
-  const { setTimeout, clearTimeout } = g;
-  const N = g.__rhNative;
+  const { g, N, Symbol, Map, Set, Promise, DOMException, setTimeout, clearTimeout, getComputedStyle,
+    checkVisibility, defineProperty, getOwnPropertyDescriptor, keys, hasOwn, create: createObject } = bindings;
   const S = Symbol('rhViewTransition');
   const CALLBACK_TIMEOUT_MS = 4000;
 
-  const domError = (msg, name) => new g.DOMException(msg, name);
-  const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true, enumerable: false });
-  const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  const domError = (msg, name) => new DOMException(msg, name);
+  const define = (name, value) => defineProperty(exports, name, { __proto__: null, value, writable: true, configurable: true, enumerable: false });
+  const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { __proto__: null, value: name, configurable: true });
   // WebIDL members: enumerable, configurable.
   const operations = (C, ops) => {
-    for (const k of Object.keys(ops)) Object.defineProperty(C.prototype, k, { value: ops[k], writable: true, enumerable: true, configurable: true });
+    for (const k of keys(ops)) defineProperty(C.prototype, k, { __proto__: null, value: ops[k], writable: true, enumerable: true, configurable: true });
   };
   const attributes = (C, getters) => {
-    for (const k of Object.keys(getters)) {
-      const d = Object.getOwnPropertyDescriptor(getters, k);
-      Object.defineProperty(C.prototype, k, { get: d.get, enumerable: true, configurable: true });
+    for (const k of keys(getters)) {
+      const d = getOwnPropertyDescriptor(getters, k);
+      defineProperty(C.prototype, k, { __proto__: null, get: d.get, enumerable: true, configurable: true });
     }
   };
   const brand = (o, C, what) => {
-    if (o === null || typeof o !== 'object' || !Object.prototype.hasOwnProperty.call(o, S) || !(o instanceof C)) throw new TypeError(`Illegal invocation: ${what}`);
+    if (o === null || typeof o !== 'object' || !hasOwn(o, S) || !(o instanceof C)) throw new TypeError(`Illegal invocation: ${what}`);
     return o[S];
   };
   // "Name: message" (from the engine) -> DOMException.
@@ -53,8 +51,6 @@
   const pending = new Set();     // transitions in a phase the frame step handles
 
   const isDocumentRoot = (root) => root === g.document;
-  const { getComputedStyle } = g;
-  const checkVisibility = g.Element.prototype.checkVisibility;
   const activeFor = (element) => active.get(element === g.document.documentElement ? g.document : element);
   // CSS View Transitions 2: the scope must keep its principal box and
   // document through both captures. A scope becoming the document element
@@ -147,11 +143,11 @@
     },
   });
   attributes(ViewTransitionTypeSet, { get size() { return typeSetState(this).items.size; } });
-  Object.defineProperty(ViewTransitionTypeSet.prototype, Symbol.iterator, { value: ViewTransitionTypeSet.prototype.values, writable: true, configurable: true });
+  defineProperty(ViewTransitionTypeSet.prototype, Symbol.iterator, { __proto__: null, value: ViewTransitionTypeSet.prototype.values, writable: true, configurable: true });
   tag(ViewTransitionTypeSet, 'ViewTransitionTypeSet');
   const makeTypeSet = (values) => {
-    const set = Object.create(ViewTransitionTypeSet.prototype);
-    Object.defineProperty(set, S, { value: { items: new Set(values), owner: null } });
+    const set = createObject(ViewTransitionTypeSet.prototype);
+    defineProperty(set, S, { __proto__: null, value: { items: new Set(values), owner: null } });
     return set;
   };
 
@@ -179,7 +175,7 @@
       finishedResolved: false, viewport: null,
     };
     typeSet[S].owner = st;
-    Object.defineProperty(t, S, { value: st });
+    defineProperty(t, S, { __proto__: null, value: st });
     return t;
   };
   const state = (o) => brand(o, ViewTransition, 'ViewTransition');
@@ -333,7 +329,6 @@
     }
     N.viewTransitionPending(pending.size > 0);
   };
-  N.setViewTransitionHook(frameStep);
   function ensureFrame() { if (pending.size) N.viewTransitionPending(true); }
 
   // ------------------------------------------------------------ the entry points
@@ -374,23 +369,9 @@
     return t;
   }
 
-  Object.defineProperty(g.Document.prototype, 'startViewTransition', {
-    value: { startViewTransition() { if (!(this instanceof g.Document)) throw new TypeError('Illegal invocation'); return start(this, arguments[0], 'Document'); } }.startViewTransition,
-    writable: true, enumerable: true, configurable: true,
-  });
-  Object.defineProperty(g.Document.prototype, 'activeViewTransition', {
-    get: Object.getOwnPropertyDescriptor({ get activeViewTransition() { if (!(this instanceof g.Document)) throw new TypeError('Illegal invocation'); return active.get(this) || null; } }, 'activeViewTransition').get,
-    enumerable: true, configurable: true,
-  });
-  Object.defineProperty(g.Element.prototype, 'startViewTransition', {
-    value: { startViewTransition() { if (!(this instanceof g.Element)) throw new TypeError('Illegal invocation'); return start(this, arguments[0], 'Element'); } }.startViewTransition,
-    writable: true, enumerable: true, configurable: true,
-  });
-  Object.defineProperty(g.Element.prototype, 'activeViewTransition', {
-    get: Object.getOwnPropertyDescriptor({ get activeViewTransition() { if (!(this instanceof g.Element)) throw new TypeError('Illegal invocation'); return activeFor(this) || null; } }, 'activeViewTransition').get,
-    enumerable: true, configurable: true,
-  });
-
+  exports.__start = start;
+  exports.__active = target => activeFor(target) || null;
   define('ViewTransition', ViewTransition);
   define('ViewTransitionTypeSet', ViewTransitionTypeSet);
-})();
+  N.setViewTransitionHook(frameStep);
+})
