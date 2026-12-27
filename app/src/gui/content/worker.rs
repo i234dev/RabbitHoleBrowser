@@ -707,6 +707,8 @@ struct Worker {
     over_budget: Option<OverBudget>,
     backdrop_cache: Vec<CachedBackdrop>,
     fixed_trace: Option<&'static str>,
+    /// Why the last paint had layers that are no tiles.
+    painted_whole: Option<String>,
     paint_stats: PaintStats,
     /// Node outlined for the devtools Elements view.
     inspect: Option<NodeId>,
@@ -889,6 +891,7 @@ impl Worker {
             over_budget: None,
             backdrop_cache: Vec::new(),
             fixed_trace: None,
+            painted_whole: None,
             paint_stats: PaintStats::default(),
             inspect: None,
             sent_hover: ("default", None),
@@ -3433,6 +3436,19 @@ impl Worker {
                     tile_layers = Some(frames);
                 }
             }
+        }
+        #[cfg(target_os = "android")]
+        if layered && self.active {
+            // (Such a page scrolls at the pace of its thread: said once each time it starts.)
+            let why = match (&tile_layers, &plan) {
+                (Some(_), _) => None,
+                (None, None) => Some(format!("no plan: {}", self.fixed_trace.unwrap_or_default())),
+                (None, Some(p)) => Some(format!("tiles={} free={reusable} nested={nested_sticky} whole={whole_origin} layers={}", self.tiled_layers_on && self.tiled_base, p.layers.len())),
+            };
+            if why.is_some() != self.painted_whole.is_some() {
+                crate::gui::memlog::log_line(&format!("layers without tiles: {} (held {} KiB, limit {} KiB, base {} KiB)", why.as_deref().unwrap_or("no longer"), self.layer_tiles.pixel_bytes() >> 10, self.layer_tiles.limit() >> 10, self.tiles.bytes() >> 10));
+            }
+            self.painted_whole = why;
         }
         if tile_layers.is_none() {
             self.layer_tiles.reset();

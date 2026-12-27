@@ -408,6 +408,8 @@ impl TiledLayers {
     /// so the page is painted the old way.
     pub fn over_budget(&mut self) -> bool {
         if !self.over && self.pixel_bytes() > self.limit {
+            #[cfg(target_os = "android")]
+            crate::gui::memlog::log_line(&format!("layers over the budget: {} KiB of {} KiB; runs {:?}", self.pixel_bytes() >> 10, self.limit >> 10, self.runs.iter().map(|r| (r.kind, r.whole, r.tiles.values().filter(|t| matches!(t.content, Content::Pixels(_))).count())).collect::<Vec<_>>()));
             self.over = true;
             self.declined.borrow_mut().add(self.shape.clone());
         }
@@ -429,6 +431,11 @@ impl TiledLayers {
 
     /// Most pixel bytes the tiles may hold from now on (a test's own limit stays).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
     pub fn set_limit(&mut self, bytes: usize) {
         if LIMIT_TEST.load(Ordering::Relaxed) == 0 {
             self.limit = bytes;
