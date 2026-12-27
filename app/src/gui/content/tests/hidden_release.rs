@@ -38,8 +38,13 @@ fn shown(tab: u64, hide: bool) -> (Vec<u32>, usize, usize, usize, usize) {
         h.send(ToContent::SetActive(true));
     }
     let again = if hide {
-        wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("frame after showing");
-        settle(&h, &rx, tab).expect("settled again")
+        let Some((_, FromContent::Frame(back))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("frame after showing") };
+        // The screen comes first and is complete, the rows around it follow.
+        assert!(present(&back, back.scroll, DEV) == before, "the first frame shows the screen as it was");
+        let all = settle(&h, &rx, tab).expect("settled again");
+        let rows = |f: &Frame| f.canvas.height;
+        assert!(rows(&back) < rows(&all), "{} rows, then {}", rows(&back), rows(&all));
+        all
     } else {
         first
     };

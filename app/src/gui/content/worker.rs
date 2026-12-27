@@ -623,6 +623,8 @@ struct Worker {
     rest_due: Option<Instant>,
     /// Its images are at rest until the first paint after it is shown again.
     resting: bool,
+    /// Shown again with nothing painted: the screen first, the rows around it after.
+    returning: bool,
     /// When the last document was committed, until its first frame is sent
     /// (Android memory diagnostics).
     #[cfg(target_os = "android")]
@@ -847,6 +849,7 @@ impl Worker {
             settle_pending: None,
             rest_due: None,
             resting: false,
+            returning: false,
             #[cfg(target_os = "android")]
             commit_at: None,
             last_input: Instant::now(),
@@ -1693,6 +1696,7 @@ impl Worker {
             }
             ToContent::Resize(view) => self.resize(view),
             ToContent::SetActive(active) => {
+                self.returning = active && (self.returning || !self.active && self.page.is_some() && release_hidden_raster_on(self.tab_id));
                 self.active = active;
                 rabbithole_engine::script::set_page_hidden(!active);
                 if !active {
@@ -2858,6 +2862,7 @@ impl Worker {
 
     /// Margins (top, bottom) in viewport heights the next paint should have.
     fn margins(&self) -> (f32, f32) {
+        if self.returning { return (0.0, 0.0); }
         let live = self.scroll_dir_at.elapsed() < SCROLL_DIR_TTL && !self.legacy_scroll && !legacy_scroll_paint();
         let dir = if live { self.scroll_dir } else { 0 };
         if !self.ahead_on {
@@ -4373,6 +4378,7 @@ impl Worker {
             }
             None => self.send(FromContent::Frame(frame)),
         }
+        if std::mem::take(&mut self.returning) { self.dirty = true; }
         // What the screen shows kept its pixels: the others are decoded
         // after this frame, not beside it.
         if self.active && std::mem::take(&mut self.resting) {
