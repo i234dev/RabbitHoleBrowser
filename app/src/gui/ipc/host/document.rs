@@ -15,7 +15,8 @@ pub(super) struct DocumentState {
     /// The committed document's URL, as the browser accepted it.
     committed: Option<Url>,
     /// Orders waiting for their acknowledgements, including Stop. An earlier
-    /// document may still commit in the meantime, even to the same URL.
+    /// document may still commit in the meantime, even to the same URL. `None`:
+    /// not a request, or one of many that wait ([`MOST_ORDERS`]).
     pending: std::collections::VecDeque<Option<Box<Request>>>,
     /// The load the tab last read and has not seen commit.
     issued: Option<Request>,
@@ -34,6 +35,13 @@ pub(super) struct DocumentState {
     /// When the browser was last told of a tab a frame may not open.
     blocked: Option<Instant>,
 }
+
+/// Requests kept while the tab does not read its orders, and the bytes of their
+/// addresses and bodies together (the newest is kept at any size). An older one
+/// was replaced by those after it: should the tab still ask for it, it is taken
+/// as the page's own request.
+const MOST_ORDERS: usize = 64;
+const MOST_ORDER_BYTES: usize = 40 << 20;
 
 fn same_target(a: &Url, b: &Url) -> bool {
     a.without_fragment().to_string() == b.without_fragment().to_string()
@@ -61,6 +69,7 @@ impl DocumentState {
                 _ => None,
             };
             self.pending.push_back(request.map(Box::new));
+            self.forget_old_orders();
             self.loads.issue();
             return;
         }
@@ -84,6 +93,18 @@ impl DocumentState {
                 self.input = Some(Instant::now());
             }
             _ => {}
+        }
+    }
+
+    fn forget_old_orders(&mut self) {
+        // (Each keeps its place: the tab counts them all.)
+        let mut left = MOST_ORDER_BYTES;
+        for (n, order) in self.pending.iter_mut().rev().enumerate() {
+            let Some(request) = order else { continue };
+            let size = request.url.to_string().len() + request.body.as_ref().map_or(0, |body| body.data.len());
+            let fits = n < MOST_ORDERS && size <= left;
+            left = left.saturating_sub(size);
+            if n > 0 && !fits { *order = None; }
         }
     }
 
@@ -346,6 +367,35 @@ mod tests {
             self.sent(msg);
             assert!(self.accept_load(&FromContent::LoadSeen(self.loads.sent())));
         }
+    }
+
+    #[test]
+    fn a_tab_that_does_not_read_its_orders_has_few_of_them_kept() {
+        let go = |n: usize, body: usize| {
+            let mut request = Request::get(Url::parse_absolute(&format!("https://a.test/{n}")).unwrap()).from_client(Initiator::Browser);
+            if body > 0 { request.body = Some(rabbithole_engine::net::Body { content_type: "text/plain".into(), data: vec![0; body] }); }
+            ToContent::Navigate { request, push_history: true }
+        };
+        let kept = |state: &DocumentState| state.pending.iter().map(|o| o.is_some()).collect::<Vec<_>>();
+        let mut state = DocumentState::default();
+        for n in 1..=MOST_ORDERS + 2 { state.sent(&go(n, 0)); }
+        // The tab reads them one by one all the same.
+        for n in 1..=MOST_ORDERS + 2 {
+            assert!(state.accept_load(&FromContent::LoadSeen(n as u32)));
+            let path = state.issued.as_ref().map(|r| r.url.path.clone());
+            assert_eq!(path, (n > 2).then(|| format!("/{n}")), "order {n}");
+        }
+        // Bodies count by their size; the last order stands whatever it weighs.
+        let mut state = DocumentState::default();
+        let half = MOST_ORDER_BYTES / 2;
+        state.sent(&go(1, half));
+        state.sent(&go(2, 0));
+        state.sent(&go(3, half - 1000));
+        assert_eq!(kept(&state), [true; 3]);
+        state.sent(&go(4, half - 1000));
+        assert_eq!(kept(&state), [false, true, true, true]);
+        state.sent(&go(5, MOST_ORDER_BYTES + 1));
+        assert_eq!(kept(&state), [false, false, false, false, true]);
     }
 
     #[test]
