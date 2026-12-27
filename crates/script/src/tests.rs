@@ -76,6 +76,8 @@ pub(crate) struct MockEnv {
     pub(crate) screen: Option<(f32, f32)>,
     /// Canvas bitmaps the page handed over (`set_canvas_image`).
     pub(crate) canvas_images: u32,
+    /// The pixels of the last one.
+    pub(crate) canvas_image: Option<Vec<u8>>,
     /// Take canvas surfaces like the engine does (`set_canvas_surface`), and
     /// read their pixels later.
     pub(crate) takes_canvas_surfaces: bool,
@@ -116,6 +118,7 @@ impl MockEnv {
             dpr: 1.0,
             screen: None,
             canvas_images: 0,
+            canvas_image: None,
             takes_canvas_surfaces: false,
             canvas_surfaces: Vec::new(),
         }
@@ -128,8 +131,9 @@ impl MockEnv {
 }
 
 impl HostEnv for MockEnv {
-    fn set_canvas_image(&mut self, _node: NodeId, _width: u32, _height: u32, _rgba: Option<Vec<u8>>) {
+    fn set_canvas_image(&mut self, _node: NodeId, _width: u32, _height: u32, rgba: Option<Vec<u8>>) {
         self.canvas_images += 1;
+        self.canvas_image = rgba;
     }
     fn set_canvas_surface(&mut self, node: NodeId, surface: u32, _width: u32, _height: u32) -> bool {
         if self.takes_canvas_surfaces {
@@ -332,6 +336,10 @@ impl HostEnv for MockEnv {
 pub(crate) fn setup(html: &str) -> (MockEnv, ScriptHost) {
     let mut env = MockEnv::new(html);
     let host = ScriptHost::new(&mut env);
+    #[cfg(unix)]
+    if std::env::var_os("RH_TEST_WEBGL_GPU").is_some() {
+        crate::tests_webgl_gpu::connect(&crate::tests_webgl_gpu::gpu(Default::default()).0);
+    }
     (env, host)
 }
 

@@ -47,6 +47,10 @@ miniz_oxide = "0.8"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The tests of the GPU process, which only Android starts.
+[target.'cfg(unix)'.dev-dependencies]
+rabbithole-webgl.workspace = true
+
 # Desktop GL contexts for the GPU presenter (experimental, off by default):
 # CGL on macOS, EGL on Linux, WGL on Windows. Android has its own EGL code.
 [target.'cfg(target_os = "macos")'.dependencies.glutin]

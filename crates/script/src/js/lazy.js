@@ -13,7 +13,7 @@
     mapGet: uncurry(Map.prototype.get), mapSet: uncurry(Map.prototype.set),
     mapForEach: uncurry(Map.prototype.forEach), setForEach: uncurry(Set.prototype.forEach),
     structuredCopy: g.structuredClone,
-    g, N, Event, EventTarget, DOMException, Symbol, WeakMap, Map, Set, Promise,
+    g, N, Event, EventTarget, DOMException, Symbol, WeakMap, WeakRef: g.WeakRef, Map, Set, Promise,
     AbortController, AbortSignal, assign: Object.assign, keys: Object.keys, hasOwn,
     getComputedStyle: g.getComputedStyle, checkVisibility: g.Element.prototype.checkVisibility,
     Element: g.Element, Document: g.Document, ShadowRoot: g.ShadowRoot, construct: Reflect.construct,

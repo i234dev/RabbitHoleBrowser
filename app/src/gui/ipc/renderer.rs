@@ -324,6 +324,12 @@ impl FdLink {
     }
 }
 
+/// A connection to the GPU process, or None when the browser gives none.
+#[cfg(target_os = "android")]
+pub(super) fn open_gpu(lost: bool) -> Option<OwnedFd> {
+    FD_LINK.get()?.request(None, |id| ToBrowser::GpuOpen { id, lost })?.1
+}
+
 // ------------------------------------------------------------------- fonts
 
 /// Font files this renderer keeps open at most; the least recently used is
@@ -2282,12 +2288,16 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
             return 3;
         }
         match decoded {
-            ToRenderer::Hello { filter_lists, private, #[cfg(target_os = "android")] avc, #[cfg(target_os = "android")] media_stats } => {
+            ToRenderer::Hello { filter_lists, private, #[cfg(target_os = "android")] avc, #[cfg(target_os = "android")] media_stats, #[cfg(target_os = "android")] webgl_gpu } => {
                 // Only the first `Hello` counts: the sandbox is entered once.
                 if let Some(rx) = pending_threads.take() {
                     #[cfg(target_os = "android")]
                     rabbithole_engine::script::perf::set_stats_enabled(media_stats);
                     proc.hello(filter_lists, private);
+                    #[cfg(target_os = "android")]
+                    if webgl_gpu {
+                        super::gpu_process::allow();
+                    }
                     // H.264 is decoded by the browser; `avc` is its capability.
                     #[cfg(target_os = "android")]
                     if crate::lab::isolated_browser() {

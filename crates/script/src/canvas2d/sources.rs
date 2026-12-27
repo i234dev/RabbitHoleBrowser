@@ -11,6 +11,7 @@
 
 use super::{arg_str, copied, materialize, pixel_bytes, dict_value, floats, num, matrix, read_params, store, store_unsynced, with_surface, Charge, Op, Releases, Surface};
 use crate::env::with_env;
+use crate::webgl::Presented;
 use crate::host::*;
 use rabbithole_dom::{Namespace, NodeId};
 use rabbithole_js::{JsResult, ObjectId, ObjectKind, Realm, Value, V};
@@ -169,6 +170,11 @@ fn dimension(value: Option<&str>, default: u32) -> u32 {
 
 fn attribute_size(n: NodeRef) -> (u32, u32) {
     with_doc(n.doc, |d| (dimension(d.attr(n.node, "width"), 300), dimension(d.attr(n.node, "height"), 150)))
+}
+
+/// The size the attributes of a `<canvas>` ask for now (None: `v` is not one).
+pub(crate) fn canvas_size(realm: &Realm, v: &Value) -> Option<(u32, u32)> {
+    canvas_element(realm, v).map(attribute_size)
 }
 
 /// Before `bytes` are refused for want of budget (`except` being the surface
@@ -420,7 +426,9 @@ fn resolve(realm: &mut Realm, v: &Value, drawing: bool, pixels: bool) -> JsResul
         _ => {}
     }
     if let Some(id) = canvas_of(realm, v) {
-        return Ok(match surface_snapshot(id, pixels) {
+        let taken = surface_snapshot(id, pixels);
+        crate::webgl::notice_loss(realm, v);
+        return Ok(match taken {
             Some(p) if p.width > 0 && p.height > 0 => Source::Pixels(p, None),
             _ => Source::Unavailable,
         });
@@ -574,7 +582,10 @@ fn resize(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let _room = make_room(realm, super::byte_len(w, h), Some(id), &[arg(args, 0)]);
     let before = charged();
     if store(|st| st.webgl.contexts.contains_key(&id)) {
-        crate::webgl::resize_surface(id, w, h).map_err(|_| realm.throw_range_error("Canvas drawing buffer is too large"))?;
+        // (A context lost by the GPU process takes no size, and that is no error.)
+        if crate::webgl::resize_surface(id, w, h).is_err_and(|e| e != rabbithole_webgl::gl::CONTEXT_LOST_WEBGL) {
+            return Err(realm.throw_range_error("Canvas drawing buffer is too large"));
+        }
         store(|st| st.surfaces.get_mut(&id).map(|s| s.attr = (w, h)));
         account(realm, before);
         return Ok(Value::Undefined);
@@ -890,7 +901,9 @@ fn bitmap_close(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> 
 /// canvas's pixels and their origin move to the bitmap.
 fn bitmap_from(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = surface_id(realm, &arg(args, 1))?;
-    let Some(pixels) = surface_snapshot(id, true) else { return Ok(Value::Bool(false)) };
+    let taken = surface_snapshot(id, true);
+    crate::webgl::notice_loss(realm, &arg(args, 1));
+    let Some(pixels) = taken else { return Ok(Value::Bool(false)) };
     // A canvas over the size limits has no bitmap to hand over.
     if store(|st| st.surfaces.get(&id).is_some_and(|s| s.width == 0 && s.attr.0 > 0 && s.attr.1 > 0)) {
         return Ok(Value::Bool(false));
@@ -913,7 +926,7 @@ fn bitmap_from(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         None
     });
     if let Some((w, h)) = drawing {
-        if crate::webgl::resize_surface(id, w, h).is_err() {
+        if crate::webgl::resize_surface(id, w, h).is_err_and(|e| e != rabbithole_webgl::gl::CONTEXT_LOST_WEBGL) {
             return Err(realm.throw_type_error("canvas surface is gone"));
         }
     }
@@ -1072,7 +1085,8 @@ fn bitmap_restore(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
 // ----------------------------------------------------------- presentation
 
 /// `canvasPresent(canvas, colorSpace)`: hand the bitmap to the engine.
-/// False: the canvas is in another document, which is not shown.
+/// False: the canvas is in another document, which is not shown. True: its
+/// picture comes later, see `canvasCollect`.
 fn present(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     // (One adopted into the document of another realm is shown there.)
     if let Some(shown) = crate::agent::in_node_realm(realm, &arg(args, 0), args, present) {
@@ -1086,7 +1100,15 @@ fn present(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let node: NodeId = n.node;
     store_unsynced(|st| st.surfaces.get_mut(&id).map(|s| s.shown = Some((serial(), node))));
     let webgl = store(|st| st.webgl.contexts.contains_key(&id));
-    if webgl && crate::webgl::present_info(id, node) {
+    let presented = if webgl { crate::webgl::present_info(id, node) } else { Presented::Shown };
+    if let Presented::Late { news } = presented {
+        crate::webgl::notice_loss(realm, &arg(args, 0));
+        if news {
+            show_surface(id, node);
+        }
+        return Ok(Value::Bool(true));
+    }
+    if matches!(presented, Presented::Pending) {
         // The engine takes the pixels when the canvas can be seen, which is
         // when they are rasterised.
         let plain = store_unsynced(|st| st.surfaces.get(&id).filter(|s| s.space == Space::default()).map(|s| (s.width, s.height)));
@@ -1114,6 +1136,40 @@ fn present(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
         with_env(|env| env.set_canvas_image(node, w, h, rgba));
         Ok(Value::Undefined)
     })
+}
+
+/// Hands the engine the surface's pixels as they are: what WebGL has drawn
+/// since is not fetched for them.
+fn show_surface(id: u32, node: NodeId) {
+    let picture = store_unsynced(|st| {
+        st.surfaces.get(&id).map(|s| {
+            let rgba = (s.width > 0 && s.height > 0).then(|| copied(&s.rgba)).flatten().map(|mut px| {
+                convert(&mut px, s.space, Space::default());
+                px
+            });
+            (s.width, s.height, rgba)
+        })
+    });
+    if let Some((w, h, rgba)) = picture {
+        with_env(|env| env.set_canvas_image(node, w, h, rgba));
+    }
+}
+
+/// `canvasCollect(canvas)`: shows the picture that was on its way, if it is
+/// here. True: it is still to come.
+fn collect(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    // (One adopted into the document of another realm is shown there.)
+    if let Some(coming) = crate::agent::in_node_realm(realm, &arg(args, 0), args, collect) {
+        return coming;
+    }
+    let Some(n) = canvas_element(realm, &arg(args, 0)) else { return Ok(Value::Bool(false)) };
+    let id = surface_id(realm, &arg(args, 0))?;
+    let (arrived, coming) = crate::webgl::collect_late(id);
+    crate::webgl::notice_loss(realm, &arg(args, 0));
+    if arrived && n.doc == 0 {
+        show_surface(id, n.node);
+    }
+    Ok(Value::Bool(coming))
 }
 
 /// `canvasColorSpace(canvas, space)`: set once, by `getContext`.
@@ -1149,6 +1205,7 @@ pub(super) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "canvasImageDataClone", 1, image_data_clone);
     realm.define_method(o, "canvasRecordBytes", 1, record_bytes);
     realm.define_method(o, "canvasPresent", 2, present);
+    realm.define_method(o, "canvasCollect", 1, collect);
 }
 
 #[cfg(test)]

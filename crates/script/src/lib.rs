@@ -76,6 +76,7 @@ mod webcrypto;
 pub use webcrypto::{integrity_has_hash, integrity_matches};
 pub use csp::digest_base64;
 mod webgl;
+pub mod webgl_gpu;
 mod webgl_trace;
 pub use webgl_trace::set_webgl_trace_dir;
 mod natives;
@@ -139,6 +140,8 @@ mod tests_document_write;
 mod tests_service_worker;
 #[cfg(test)]
 mod tests_webgl;
+#[cfg(all(test, unix))]
+mod tests_webgl_gpu;
 #[cfg(test)]
 mod tests_cached_bodies;
 #[cfg(test)]
@@ -1730,12 +1733,14 @@ impl ScriptHost {
                 !st.throttling_at(now_ms) && !st.render_suppressed && (!st.rafs.is_empty() || st.webanim.frames_wanted() || st.vt_pending) && now_ms - st.last_frame >= 16.0
             };
             if frame_due {
+                let held = webgl::frames_held();
                 let rafs = {
                     let st = state();
                     let mut st = st.borrow_mut();
                     st.last_frame = now_ms;
                     st.frame_serial += 1;
-                    std::mem::take(&mut st.rafs)
+                    // (They run at a later frame.)
+                    if held { Vec::new() } else { std::mem::take(&mut st.rafs) }
                 };
                 let origin = state().borrow().time_origin;
                 // Update animations and send their events, then the

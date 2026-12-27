@@ -82,6 +82,9 @@ impl VideoLayer {
         Self { plane, source: VideoSource::Local { reader, _wake: wake }, size, pending }
     }
 
+    /// Where it is drawn: CSS px of the page.
+    pub(super) fn place(&self) -> Rect { self.plane.clip }
+
     /// A layer showing the pictures of a renderer process's stream.
     pub fn remote(plane: VideoPlane, size: (u32, u32), video: Arc<RemoteVideo>) -> Self {
         Self { plane, source: VideoSource::Remote(video), size, pending: Arc::new(AtomicBool::new(false)) }
@@ -773,7 +776,7 @@ impl Frame {
             }
             let (x, y) = self.tile_layer_origin(info, area, base, painted, scroll, s);
             let (x, y) = (x - corner.0, y - corner.1);
-            if let Some(b) = info.backdrop.as_ref().filter(|b| !b.rect((x, y)).intersect(&clip).is_empty()) {
+            if let Some(b) = info.backdrop.as_ref().filter(|b| !b.rect((x, y)).intersect(&clip).is_empty() && super::cpu_filters::take(b.pixels(s))) {
                 let timer = crate::gui::scrollstats::start();
                 b.paint(dst, (x, y), area.translate(-corner.0 as f32, -corner.1 as f32), clip, s);
                 if let Some(t) = timer {

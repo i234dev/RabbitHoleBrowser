@@ -7,11 +7,13 @@ pub(crate) mod ast;
 pub(crate) mod builtins;
 pub(crate) mod carried;
 pub(crate) mod codegen;
+pub(crate) mod emit;
 pub(crate) mod exec;
 pub(crate) mod front;
 pub(crate) mod ir;
 pub(crate) mod lex;
 pub(crate) mod opt;
+mod storage;
 pub(crate) mod types;
 
 use ast::{Storage, Var};
@@ -33,6 +35,9 @@ pub(crate) struct Limits {
     pub max_identifier: u32,
     /// Shader extensions the context has enabled with getExtension.
     pub extensions: Vec<String>,
+    /// Apply the driver's input checks and keep the typed tree for emission.
+    /// Both ends of a service connection set this, even for software replay.
+    pub for_translation: bool,
 }
 
 /// Language extensions enabled by #extension directives.
@@ -57,6 +62,7 @@ impl Default for Limits {
             draw_buffers: 1,
             max_identifier: 1024,
             extensions: Vec::new(),
+            for_translation: false,
         }
     }
 }
@@ -100,6 +106,8 @@ pub(crate) struct Compiled {
     pub blocks: Vec<BlockInfo>,
     /// Built-in variables: name, address, type and whether the code uses them.
     pub builtins: Vec<(String, u32, Type, bool)>,
+    /// The typed tree the code was generated from, when asked for.
+    pub tree: Option<std::sync::Arc<front::Module>>,
 }
 
 impl Compiled {
@@ -118,9 +126,39 @@ impl Compiled {
     }
 }
 
+/// What the constant expressions of one shader may cost together, in cells of
+/// memory and instructions. Counted, not timed: both ends of a connection
+/// have to refuse the same shader.
+const FOLD_WORK: usize = 20_000_000;
+
+/// Whether `e` names a variable. A constant that has a value is not named: its
+/// value stands in its place.
+fn names_variable(e: &ast::Expr) -> bool {
+    use ast::ExprKind::*;
+    match &e.kind {
+        Var(_) => true,
+        Lit(_) => false,
+        Index(a, b) | Binary(_, a, b) | Logical(_, a, b) | Assign(_, a, b) | Comma(a, b) => names_variable(a) || names_variable(b),
+        Field(a, _) | Swizzle(a, _) | Unary(_, a) | IncDec(_, _, a) => names_variable(a),
+        Ternary(a, b, c) => names_variable(a) || names_variable(b) || names_variable(c),
+        Construct(args) | Builtin(_, args) | Call(_, args) => args.iter().any(names_variable),
+    }
+}
+
 /// Folds a constant expression by compiling and running it.
 fn fold(vars: &[Var], e: &ast::Expr) -> Option<Vec<u32>> {
-    let (prog, at) = codegen::generate_expr(vars, e);
+    fold_within(vars, e, &std::cell::Cell::new(FOLD_WORK))
+}
+
+/// [`fold`], taking its cost from `work`; None when that is used up.
+fn fold_within(vars: &[Var], e: &ast::Expr, work: &std::cell::Cell<usize>) -> Option<Vec<u32>> {
+    // Memory for every variable so far, for each expression, would be work
+    // that grows with the square of the shader.
+    let vars = if names_variable(e) { vars } else { &[] };
+    let before = vars.iter().fold(0usize, |sum, v| sum.saturating_add(v.ty.cells()));
+    work.set(work.get().checked_sub(before)?);
+    let (prog, at) = codegen::generate_expr(vars, e).ok()?;
+    work.set(work.get().checked_sub(prog.init.len() + prog.code.len())?);
     let mut mem = prog.init.clone();
     match exec::run(&prog, &mut mem, &exec::NoTextures, 1_000_000) {
         Outcome::Done => Some(mem[at as usize..at as usize + e.ty.cells()].to_vec()),
@@ -164,13 +202,14 @@ pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Lim
     }
     let limits = &gated;
     let toks = lex::lex(&text, version)?;
-    let module = front::parse(&toks, version, vertex, limits, ext, &fold)?;
+    let work = std::cell::Cell::new(FOLD_WORK);
+    let module = front::parse(&toks, version, vertex, limits, ext, &|vars: &[Var], e: &ast::Expr| fold_within(vars, e, &work))?;
     if version >= 300 && !vertex {
         let outs: Vec<_> = module.interface.iter().filter(|v| module.vars[**v].storage == Storage::FragOut).collect();
         for v in &outs {
             let var = &module.vars[**v];
-            let last = var.location.unwrap_or(0) + var.ty.array.unwrap_or(1) - 1;
-            if last >= limits.draw_buffers {
+            let end = var.location.unwrap_or(0).checked_add(var.ty.array.unwrap_or(1));
+            if end.is_none_or(|end| end > limits.draw_buffers) {
                 return Err(format!("ERROR: 0:1: fragment output '{}' location exceeds MAX_DRAW_BUFFERS", var.name));
             }
         }
@@ -188,7 +227,7 @@ pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Lim
             return Err("ERROR: 0:1: multiple fragment outputs require explicit locations".into());
         }
     }
-    let program = codegen::generate(&module);
+    let program = codegen::generate(&module, front::stage_cells(limits))?;
     let used = used_vars(&module);
     let interface = module
         .interface
@@ -225,7 +264,8 @@ pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Lim
         .iter()
         .map(|b| BlockInfo { name: b.name.clone(), instance: b.instance.clone(), ty: module.vars[b.var].ty.clone(), addr: program.var_addr[b.var], row_major: b.row_major.clone(), used: used[b.var] })
         .collect();
-    Ok(Compiled { version, vertex, program, interface, blocks, builtins })
+    let tree = limits.for_translation.then(|| std::sync::Arc::new(module));
+    Ok(Compiled { version, vertex, program, interface, blocks, builtins, tree })
 }
 
 /// Variables referenced from code reachable from main (static use, ESSL §7).
@@ -310,6 +350,17 @@ fn used_vars(m: &front::Module) -> Vec<bool> {
         }
     }
     used
+}
+
+/// The test harness itself may have a much smaller stack than a connection.
+#[cfg(test)]
+pub(crate) fn on_service_stack(test: fn()) {
+    std::thread::Builder::new()
+        .stack_size(crate::service::STACK_BYTES)
+        .spawn(test)
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[cfg(test)]

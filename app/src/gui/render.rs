@@ -308,6 +308,8 @@ impl App {
         } else if self.zoom_picture.width > 0 {
             self.zoom_picture = rabbithole_engine::gfx::Canvas::new(0, 0);
         }
+        // (Until the frames in it are drawn too.)
+        let _filters = super::content::cpu_filters::picture(area);
         let picture = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.shown_scroll()))) {
             Some((frame, scroll)) if gpu => {
                 let rects: Vec<Rect> = patches.iter().map(|r| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)).collect();

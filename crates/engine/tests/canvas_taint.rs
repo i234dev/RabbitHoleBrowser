@@ -828,6 +828,29 @@ fn a_dimension_of_a_canvas_adopted_by_another_realm_resets_its_context() {
         "reset:255.0.0.255.0.#000000,10");
 }
 
+/// The same for WebGL, whose next call finds the buffer of the new size.
+#[test]
+fn a_dimension_of_a_webgl_canvas_adopted_by_another_realm_resizes_its_buffer() {
+    expect(r#"
+        resized: async () => {
+          const frame = document.createElement('iframe');
+          const ready = loaded(frame); frame.src = '/frame.html'; document.body.appendChild(frame); await ready;
+          const answers = [];
+          for (const [from, to] of [[document, frame.contentDocument], [frame.contentDocument, document]]) {
+            const c = from.createElement('canvas'); c.width = c.height = 20;
+            const gl = c.getContext('webgl', { preserveDrawingBuffer: true });
+            const at = (x, y) => { const p = new Uint8Array(4); gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p); return p[0]; };
+            gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); const drawn = at(1, 1);
+            to.body.append(c);
+            const kept = at(1, 1); c.width = 30; const blank = at(1, 1); gl.clear(gl.COLOR_BUFFER_BIT); const wide = at(25, 1);
+            c.setAttribute('height', '40'); gl.clear(gl.COLOR_BUFFER_BIT); const high = at(25, 35);
+            answers.push([drawn, kept, blank, wide, high, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.getError()].join('.'));
+          }
+          return [...new Set(answers)].join(',') + ',' + answers.length;
+        }"#,
+        "resized:255.255.0.255.255.30.40.0,2");
+}
+
 /// Texture uploads of every kind of source, whole (WebGL 1 and 2) and cropped
 /// (only WebGL 2 has the parameters), by the pixels that arrive: each channel
 /// of the pixel read as 1 (bright) or 0. The pictures are red, green / blue,
