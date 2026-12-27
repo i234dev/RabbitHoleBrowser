@@ -213,6 +213,7 @@ impl ScriptOutcome {
         if o.scroll_to.is_some() {
             self.scroll_to = o.scroll_to;
         }
+        self.visual_to = o.visual_to.or(self.visual_to);
     }
 }
 
@@ -1258,7 +1259,11 @@ impl Engine {
         page.pointer.dialog_press = related_dialog(page, target, x, y);
         let disabled = chain(&page.doc, target).into_iter().any(|n| is_disabled_control(&page.doc, n));
         let mut prevented = false;
-        page.pointer.pointer_modality = true;
+        // Only a press on something that takes focus (or on its label) says
+        // the pointer is moving focus: after a press elsewhere, focus a
+        // script moves still shows `:focus-visible`, as in other browsers.
+        page.pointer.pointer_modality = page.click_focus_target(target).is_some()
+            || chain(&page.doc, target).into_iter().any(|n| page.doc.is_element(n, "label"));
         page.pointer.suppress_mouse = false;
         if page.pointer.touch_compat {
             let hover = Some(target);

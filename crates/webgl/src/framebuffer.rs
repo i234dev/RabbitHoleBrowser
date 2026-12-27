@@ -42,12 +42,12 @@ impl Attach {
 
 #[derive(Debug)]
 pub(super) struct Framebuffer {
-    colors: [Attach; MAX_COLOR_ATTACHMENTS],
-    depth: Attach,
-    stencil: Attach,
+    pub(super) colors: [Attach; MAX_COLOR_ATTACHMENTS],
+    pub(super) depth: Attach,
+    pub(super) stencil: Attach,
     /// drawBuffers: COLOR_ATTACHMENTi or NONE per draw buffer.
-    draw_buffers: [u32; MAX_COLOR_ATTACHMENTS],
-    read_buffer: u32,
+    pub(super) draw_buffers: [u32; MAX_COLOR_ATTACHMENTS],
+    pub(super) read_buffer: u32,
 }
 impl Default for Framebuffer {
     fn default() -> Self {
@@ -57,9 +57,9 @@ impl Default for Framebuffer {
 
 #[derive(Debug)]
 pub(super) struct Renderbuffer {
-    width: u32,
-    height: u32,
-    format: u32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) format: u32,
     /// RGBA8 color (rows bottom-up), depth and stencil storage as the format needs.
     color: Vec<u8>,
     /// Integer and floating-point color as canonical texels (rows bottom-up).
@@ -68,15 +68,32 @@ pub(super) struct Renderbuffer {
     stencil: Vec<u8>,
     samples: u32,
     deleted: bool,
+    /// Bytes the planes take, counted against the renderbuffer budget.
+    size: usize,
 }
 impl Default for Renderbuffer {
     fn default() -> Self {
-        Self { width: 0, height: 0, format: gl::RGBA4, color: Vec::new(), wide: Vec::new(), depth: Vec::new(), stencil: Vec::new(), samples: 0, deleted: false }
+        Self { width: 0, height: 0, format: gl::RGBA4, color: Vec::new(), wide: Vec::new(), depth: Vec::new(), stencil: Vec::new(), samples: 0, deleted: false, size: 0 }
     }
 }
 impl Renderbuffer {
     fn bytes(&self) -> usize {
-        self.color.len() + self.wide.len() * 16 + self.depth.len() * 4 + self.stencil.len()
+        self.size
+    }
+    // What the storage holds is told by the format and the size, not by the
+    // planes: a remote context has none.
+    fn texels(&self) -> bool {
+        self.width != 0 && self.height != 0
+    }
+    /// Colour plane, normalized or wide (the formats without fixed bits).
+    fn has_color(&self) -> bool {
+        self.texels() && renderbuffer_bits(self.format).is_none_or(|b| b[..4].iter().any(|b| *b > 0))
+    }
+    fn has_depth(&self) -> bool {
+        self.texels() && renderbuffer_bits(self.format).is_some_and(|b| b[4] > 0)
+    }
+    fn has_stencil(&self) -> bool {
+        self.texels() && renderbuffer_bits(self.format).is_some_and(|b| b[5] > 0)
     }
 }
 
@@ -216,28 +233,29 @@ impl Context {
             Attach::None => None,
         }
     }
+    pub(super) fn texture_color_renderable(&self, f: &format::Format) -> bool {
+        f.kind == Kind::Float && !f.float && !f.signed && matches!(f.layout, Layout::Rgba | Layout::Rgb | Layout::Rg | Layout::Red) && f.renderable
+            || (!self.webgl2() && f.kind == Kind::Float && !f.float && matches!(f.layout, Layout::Rgba | Layout::Rgb))
+            || (self.webgl2() && matches!(f.kind, Kind::Int | Kind::Uint) && f.renderable)
+            || (self.webgl2() && self.has_ext("EXT_color_buffer_float") && float_renderable(f.internal))
+    }
     fn color_renderable(&self, a: Attach) -> bool {
         match a {
-            Attach::Renderbuffer(id) => self.renderbuffers.get(&id).is_some_and(|r| !r.color.is_empty() || !r.wide.is_empty() || r.width == 0),
-            Attach::Texture { .. } => self.attach_format(a).is_some_and(|f| {
-                f.kind == Kind::Float && !f.float && !f.signed && matches!(f.layout, Layout::Rgba | Layout::Rgb | Layout::Rg | Layout::Red) && f.renderable
-                    || (!self.webgl2() && f.kind == Kind::Float && !f.float && matches!(f.layout, Layout::Rgba | Layout::Rgb))
-                    || (self.webgl2() && matches!(f.kind, Kind::Int | Kind::Uint) && f.renderable)
-                    || (self.webgl2() && self.has_ext("EXT_color_buffer_float") && float_renderable(f.internal))
-            }),
+            Attach::Renderbuffer(id) => self.renderbuffers.get(&id).is_some_and(|r| r.has_color() || r.width == 0),
+            Attach::Texture { .. } => self.attach_format(a).is_some_and(|f| self.texture_color_renderable(&f)),
             Attach::None => false,
         }
     }
     fn depth_renderable(&self, a: Attach) -> bool {
         match a {
-            Attach::Renderbuffer(id) => self.renderbuffers.get(&id).is_some_and(|r| !r.depth.is_empty()),
+            Attach::Renderbuffer(id) => self.renderbuffers.get(&id).is_some_and(|r| r.has_depth()),
             Attach::Texture { .. } => self.attach_format(a).is_some_and(|f| f.kind == Kind::Depth),
             Attach::None => false,
         }
     }
     fn stencil_renderable(&self, a: Attach) -> bool {
         match a {
-            Attach::Renderbuffer(id) => self.renderbuffers.get(&id).is_some_and(|r| !r.stencil.is_empty()),
+            Attach::Renderbuffer(id) => self.renderbuffers.get(&id).is_some_and(|r| r.has_stencil()),
             Attach::Texture { .. } => self.attach_format(a).is_some_and(|f| f.layout == Layout::DepthStencil),
             Attach::None => false,
         }
@@ -245,7 +263,8 @@ impl Context {
     /// Canonical texels of an integer or float color attachment (GL orientation).
     fn read_wide(&self, a: Attach) -> Option<Vec<[u32; 4]>> {
         match a {
-            Attach::Renderbuffer(id) => self.renderbuffers.get(&id).map(|r| r.wide.clone()),
+            // An sRGB renderbuffer is kept as bytes only.
+            Attach::Renderbuffer(id) => self.renderbuffers.get(&id).map(|r| if r.wide.is_empty() { r.color.chunks_exact(4).map(|p| std::array::from_fn(|c| (p[c] as f32 / 255.).to_bits())).collect() } else { r.wide.clone() }),
             Attach::Texture { id, face, level, layer } => {
                 let l = self.textures.get(&id)?.level(face, level)?;
                 let plane = (l.w * l.h) as usize;
@@ -260,6 +279,10 @@ impl Context {
                 if let Some(r) = self.renderbuffers.get_mut(&id) {
                     if r.wide.len() == texels.len() {
                         r.wide.copy_from_slice(texels);
+                    } else if r.wide.is_empty() && r.color.len() == texels.len() * 4 {
+                        for (byte, value) in r.color.iter_mut().zip(texels.iter().flatten()) {
+                            *byte = (f32::from_bits(*value).clamp(0., 1.) * 255.).round() as u8;
+                        }
                     }
                 }
             }
@@ -307,6 +330,52 @@ impl Context {
         let fmt = self.attach_format(a).filter(|f| wide_format(f) && !f.srgb)?;
         let (w, h) = self.attach_size(a)?;
         Some((w, h, fmt, self.read_wide(a)?))
+    }
+    /// What `read_wide_image` describes, without the texels.
+    pub(super) fn read_wide_info(&self) -> Option<(u32, u32, format::Format)> {
+        if self.read_framebuffer == 0 {
+            return None;
+        }
+        let a = self.read_attachment(self.read_framebuffer)?;
+        let fmt = self.attach_format(a).filter(|f| wide_format(f) && !f.srgb)?;
+        let (w, h) = self.attach_size(a)?;
+        self.attachment_exists(a).then_some((w, h, fmt))
+    }
+    /// Whether reading the attachment's image would find one.
+    fn attachment_exists(&self, a: Attach) -> bool {
+        match a {
+            Attach::Renderbuffer(id) => self.renderbuffers.contains_key(&id),
+            Attach::Texture { id, face, level, layer } => self.textures.get(&id).and_then(|t| t.level(face, level)).is_some_and(|l| (layer as usize + 1) * (l.w * l.h) as usize <= (l.w * l.h) as usize * l.d as usize),
+            Attach::None => false,
+        }
+    }
+    /// Whether this texture image is attached to the read framebuffer.
+    pub(super) fn read_framebuffer_holds(&self, texture: u32, face: usize, level: u32) -> bool {
+        self.framebuffers.get(&self.read_framebuffer).is_some_and(|f| {
+            f.colors.iter().chain([&f.depth, &f.stencil]).any(|a| matches!(*a, Attach::Texture { id, face: f, level: l, .. } if id == texture && f == face && l == level))
+        })
+    }
+    /// The size `read_buffer` answers, after the same checks, without reading.
+    pub(super) fn read_source_size(&self) -> Result<(u32, u32)> {
+        if self.framebuffer_status(self.read_framebuffer) != gl::FRAMEBUFFER_COMPLETE {
+            return Err(Error::InvalidFramebufferOperation);
+        }
+        if self.read_framebuffer == 0 {
+            if !self.default_read_color {
+                return Err(Error::InvalidOperation);
+            }
+            return Ok((self.width, self.height));
+        }
+        let a = self.read_attachment(self.read_framebuffer).ok_or(Error::InvalidOperation)?;
+        self.attach_size(a).filter(|_| self.attachment_exists(a)).ok_or(Error::InvalidOperation)
+    }
+    /// The size of what is drawn into: the framebuffer object's, else the
+    /// drawing buffer's.
+    pub(super) fn draw_size(&self) -> (u32, u32) {
+        match self.framebuffers.get(&self.draw_framebuffer) {
+            Some(f) => f.colors.iter().chain([&f.depth, &f.stencil]).find_map(|a| self.attach_size(*a)).unwrap_or((0, 0)),
+            None => (self.width, self.height),
+        }
     }
     /// Reads a color attachment as RGBA8 in GL orientation.
     fn read_color(&self, a: Attach) -> Option<Image> {
@@ -527,6 +596,10 @@ impl Context {
         if (!color && !depth) || spans.contains(&0) {
             return Ok(());
         }
+        if self.remote {
+            let mask = if color { gl::COLOR_BUFFER_BIT } else { 0 } | if depth { gl::DEPTH_BUFFER_BIT } else { 0 };
+            return self.device_call(|d, cx| d.blit(cx, source, destination, mask, filter));
+        }
         let src_img = if color {
             self.read_image_of(read)?
         } else {
@@ -654,9 +727,12 @@ impl Context {
     // ------------------------------------------------------------------ buffer selection
     /// Whether the default drawing buffer has depth storage.
     pub fn set_depth_channel(&mut self, enabled: bool) {
-        self.default_depth_channel = enabled;
+        if std::mem::replace(&mut self.default_depth_channel, enabled) != enabled && self.remote {
+            self.remote_drawing_buffer();
+        }
     }
     pub fn draw_buffers(&mut self, buffers: &[u32]) -> Result<()> {
+        self.alive()?;
         if self.context_version != 2 && !self.has_ext("WEBGL_draw_buffers") {
             return Err(Error::InvalidOperation);
         }
@@ -684,6 +760,7 @@ impl Context {
         Ok(())
     }
     pub fn read_buffer_select(&mut self, selection: u32) -> Result<()> {
+        self.alive()?;
         if self.context_version != 2 {
             return Err(Error::InvalidOperation);
         }
@@ -753,6 +830,7 @@ impl Context {
         id
     }
     pub fn bind_framebuffer(&mut self, target: u32, id: u32) -> Result<()> {
+        self.alive()?;
         self.framebuffer_target(target)?;
         if id != 0 && !self.framebuffers.contains_key(&id) {
             return Err(Error::InvalidOperation);
@@ -766,6 +844,7 @@ impl Context {
         Ok(())
     }
     pub fn delete_framebuffer(&mut self, id: u32) -> Result<()> {
+        self.alive()?;
         if id == 0 {
             return Ok(());
         }
@@ -776,8 +855,7 @@ impl Context {
         if self.read_framebuffer == id {
             self.read_framebuffer = 0;
         }
-        self.collect_framebuffer_resources();
-        Ok(())
+        self.collect_framebuffer_resources()
     }
     pub fn create_renderbuffer(&mut self) -> u32 {
         if self.renderbuffers.len() >= MAX_OBJECTS {
@@ -790,6 +868,7 @@ impl Context {
         id
     }
     pub fn bind_renderbuffer(&mut self, target: u32, id: u32) -> Result<()> {
+        self.alive()?;
         if target != gl::RENDERBUFFER {
             return Err(Error::InvalidEnum);
         }
@@ -800,9 +879,11 @@ impl Context {
         Ok(())
     }
     pub fn renderbuffer_storage(&mut self, target: u32, format: u32, width: u32, height: u32) -> Result<()> {
+        self.alive()?;
         self.renderbuffer_storage_multisample(target, 0, format, width, height)
     }
     pub fn renderbuffer_storage_multisample(&mut self, target: u32, samples: u32, format: u32, width: u32, height: u32) -> Result<()> {
+        self.alive()?;
         if target != gl::RENDERBUFFER {
             return Err(Error::InvalidEnum);
         }
@@ -844,6 +925,11 @@ impl Context {
         rb.height = height;
         rb.format = format;
         rb.samples = samples;
+        if self.remote {
+            rb.size = bytes;
+            self.renderbuffer_bytes = self.renderbuffer_bytes.saturating_sub(old) + bytes;
+            return self.device_call(|d, cx| d.renderbuffer(cx, id));
+        }
         rb.color = if color { [0u8, 0, 0, if bits[3] == 0 { 255 } else { 0 }].repeat(n) } else { Vec::new() };
         rb.wide = match wide {
             Some(f) => vec![if matches!(f.kind, Kind::Int | Kind::Uint) { [0, 0, 0, 0] } else { format::from_rgba([0.0; 4], &f) }; n],
@@ -851,6 +937,7 @@ impl Context {
         };
         rb.depth = if bits[4] > 0 { vec![1.0; n] } else { Vec::new() };
         rb.stencil = if bits[5] > 0 { vec![0; n] } else { Vec::new() };
+        rb.size = bytes;
         self.renderbuffer_bytes = self.renderbuffer_bytes.saturating_sub(old) + bytes;
         Ok(())
     }
@@ -887,6 +974,7 @@ impl Context {
         })
     }
     pub fn delete_renderbuffer(&mut self, id: u32) -> Result<()> {
+        self.alive()?;
         if id == 0 {
             return Ok(());
         }
@@ -907,8 +995,7 @@ impl Context {
                 }
             }
         }
-        self.collect_framebuffer_resources();
-        Ok(())
+        self.collect_framebuffer_resources()
     }
     /// Stores `a` at `attachment`; DEPTH_STENCIL_ATTACHMENT sets both points.
     fn attach(&mut self, fb: u32, attachment: u32, a: Attach) -> Result<()> {
@@ -923,8 +1010,7 @@ impl Context {
             }
             _ => return Err(Error::InvalidEnum),
         }
-        self.collect_framebuffer_resources();
-        Ok(())
+        self.collect_framebuffer_resources()
     }
     fn check_attachment_point(&self, attachment: u32) -> Result<()> {
         let max_color = if self.webgl2() || self.has_ext("WEBGL_draw_buffers") { MAX_COLOR_ATTACHMENTS as u32 } else { 1 };
@@ -935,6 +1021,7 @@ impl Context {
         }
     }
     pub fn framebuffer_texture_2d(&mut self, target: u32, attachment: u32, textarget: u32, texture: u32, level: i32) -> Result<()> {
+        self.alive()?;
         let fb = self.framebuffer_target(target)?;
         self.check_attachment_point(attachment)?;
         let face = match textarget {
@@ -960,6 +1047,7 @@ impl Context {
     }
     /// framebufferTextureLayer (WebGL 2): a layer of a 3D or 2D array texture.
     pub fn framebuffer_texture_layer(&mut self, target: u32, attachment: u32, texture: u32, level: i32, layer: i32) -> Result<()> {
+        self.alive()?;
         if !self.webgl2() {
             return Err(Error::InvalidOperation);
         }
@@ -983,6 +1071,7 @@ impl Context {
         self.attach(fb, attachment, Attach::Texture { id: texture, face: 0, level: level as u32, layer: layer as u32 })
     }
     pub fn framebuffer_renderbuffer(&mut self, target: u32, attachment: u32, rbtarget: u32, renderbuffer: u32) -> Result<()> {
+        self.alive()?;
         let fb = self.framebuffer_target(target)?;
         self.check_attachment_point(attachment)?;
         if rbtarget != gl::RENDERBUFFER {
@@ -1084,7 +1173,7 @@ impl Context {
                 (gl::BACK | gl::DEPTH | gl::STENCIL, gl::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) => Ok(0x8218),
                 (gl::BACK, 0x8212..=0x8215) => Ok(if pname == 0x8215 && !self.alpha_channel { 0 } else { 8 }),
                 (gl::DEPTH, 0x8216) => Ok(if self.default_depth_channel { 24 } else { 0 }),
-                (gl::STENCIL, 0x8217) => Ok(if self.stencil.is_empty() { 0 } else { 8 }),
+                (gl::STENCIL, 0x8217) => Ok(if self.has_default_stencil() { 8 } else { 0 }),
                 (gl::BACK | gl::DEPTH | gl::STENCIL, 0x8211) => Ok(gl::UNSIGNED_NORMALIZED),
                 (gl::BACK | gl::DEPTH | gl::STENCIL, 0x8210) => Ok(gl::LINEAR),
                 (gl::BACK | gl::DEPTH | gl::STENCIL, _) => Err(Error::InvalidEnum),
@@ -1171,8 +1260,15 @@ impl Context {
         })
     }
     pub fn read_dimensions(&self) -> Result<(u32, u32)> {
+        if self.remote {
+            return self.read_source_size();
+        }
         let (w, h, _, _) = self.read_buffer()?;
         Ok((w, h))
+    }
+    /// Whether the default drawing buffer holds a stencil value per pixel.
+    fn has_default_stencil(&self) -> bool {
+        self.stencil_channel && self.width != 0 && self.height != 0
     }
     /// Whether the draw framebuffer has a stencil image.
     pub(super) fn draw_has_stencil(&self) -> bool {
@@ -1249,7 +1345,8 @@ impl Context {
     }
     fn with_draw_framebuffer_raw<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let fbid = self.draw_framebuffer;
-        if fbid == 0 {
+        // The device draws into the attachments themselves.
+        if fbid == 0 || self.remote {
             return op(self);
         }
         let f = &self.framebuffers[&fbid];
@@ -1342,16 +1439,19 @@ impl Context {
             }
         }
     }
-    pub(super) fn collect_framebuffer_resources(&mut self) {
+    pub(super) fn collect_framebuffer_resources(&mut self) -> Result<()> {
         let used = |c: &Context, f: &dyn Fn(Attach) -> bool| c.framebuffers.values().any(|fb| fb.colors.iter().chain([&fb.depth, &fb.stencil]).any(|a| f(*a)));
         let textures: Vec<u32> = self.textures.iter().filter(|(id, t)| t.deleted && !used(self, &|a| a.texture() == Some(**id))).map(|(&id, _)| id).collect();
         for id in textures {
             self.texture_bytes = self.texture_bytes.saturating_sub(self.textures.remove(&id).unwrap().bytes());
+            self.release(device::Resource::Texture(id))?;
         }
         let renderbuffers: Vec<u32> = self.renderbuffers.iter().filter(|(id, r)| r.deleted && !used(self, &|a| a.renderbuffer() == Some(**id))).map(|(&id, _)| id).collect();
         for id in renderbuffers {
             self.renderbuffer_bytes = self.renderbuffer_bytes.saturating_sub(self.renderbuffers.remove(&id).unwrap().bytes());
+            self.release(device::Resource::Renderbuffer(id))?;
         }
+        Ok(())
     }
 }
 
@@ -1387,4 +1487,17 @@ fn blit_sample(img: &Image, x: (i64, f64), y: (i64, f64), linear: bool, srgb: bo
 }
 fn blit_store(v: [f64; 4], srgb: bool) -> [u8; 4] {
     std::array::from_fn(|k| if srgb && k < 3 { srgb_encode8(v[k]) } else { v[k].round().clamp(0., 255.) as u8 })
+}
+
+#[cfg(test)]
+impl Context {
+    /// The format rules of a renderbuffer against what its planes say.
+    pub(crate) fn check_renderbuffer_rules(&self, id: u32) {
+        let r = &self.renderbuffers[&id];
+        let what = format!("{:#x} {}x{}", r.format, r.width, r.height);
+        assert_eq!(r.has_color(), !r.color.is_empty() || !r.wide.is_empty(), "color {what}");
+        assert_eq!(r.has_depth(), !r.depth.is_empty(), "depth {what}");
+        assert_eq!(r.has_stencil(), !r.stencil.is_empty(), "stencil {what}");
+        assert_eq!(r.bytes(), r.color.len() + r.wide.len() * 16 + r.depth.len() * 4 + r.stencil.len(), "bytes {what}");
+    }
 }

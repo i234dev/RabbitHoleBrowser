@@ -2190,8 +2190,9 @@ pub struct MatchState {
     /// The element being activated (mouse button down); matches it and its
     /// ancestors.
     pub active: Option<NodeId>,
-    /// The id named by the URL fragment, for `:target`.
-    pub target_id: Option<String>,
+    /// The id named by the URL fragment, for `:target`. (Shared: every query
+    /// of a script copies this state.)
+    pub target_id: Option<std::sync::Arc<str>>,
     /// The links of `scroll-target-group` containers that are current,
     /// before or after the current one (`carousel_state` bits).
     pub scroll_markers: std::sync::Arc<std::collections::HashMap<NodeId, u16>>,
@@ -2542,6 +2543,10 @@ fn featureless_compound<'s>(c: &'s Compound, doc: &Document, host: NodeId, state
     let mut ok = true;
     let match_one = |list: &'s [Selector]| list.iter().filter_map(|s| featureless_selector(s, doc, host, state, matcher)).max();
     for p in &c.pseudos {
+        // (What follows `::part()` is the part's: see `matches_part`.)
+        if matcher.part_host.get() && matches!(p, Pseudo::Part(_)) {
+            break;
+        }
         match p {
             Pseudo::Host(list) => {
                 hostish = true;
@@ -2567,8 +2572,6 @@ fn featureless_compound<'s>(c: &'s Compound, doc: &Document, host: NodeId, state
                 ok &= !rs.contains(&Some(true));
                 hostish = true;
             }
-            // (Checked on the part.)
-            Pseudo::Part(_) if matcher.part_host.get() => {}
             Pseudo::Has(list) => {
                 // Relative to the host, the shadow tree holds its descendants.
                 let root = doc.shadow_root(host)?;
@@ -2655,24 +2658,51 @@ pub fn is_part_selector(sel: &Selector) -> bool {
     sel.compounds.last().is_some_and(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Part(_))))
 }
 
-/// Does a `::part()` rule (see [`is_part_selector`]) match `node`, an
-/// element of `host`'s shadow tree? Its `part` attribute must hold every
-/// name, and the rest of the selector must match the host.
-pub fn matches_part<'s>(matcher: &SelectorMatcher<'_, 's>, sel: &'s Selector, doc: &Document, node: NodeId, host: NodeId, own_tree: bool) -> bool {
-    let Some(parts) = doc.attr(node, "part") else { return false };
-    let Some(names) = sel.compounds.last().and_then(|c| c.pseudos.iter().find_map(|p| match p {
-        Pseudo::Part(n) => Some(n),
+#[cold]
+fn matches_modal(doc: &Document, node: NodeId) -> bool {
+    doc.is_modal(node) || doc.is_fullscreen(node)
+}
+
+/// The names under which `host` exports the parts its shadow tree knows as
+/// `names` (the `exportparts` attribute, CSS Shadow Parts §3.2).
+pub fn exported_parts<'a>(exportparts: &'a str, names: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for entry in exportparts.split(',') {
+        let mut sides = entry.split(':').map(|s| s.trim_matches(|c: char| c.is_ascii_whitespace()));
+        let (Some(inner), outer, None) = (sides.next(), sides.next(), sides.next()) else { continue };
+        let outer = outer.unwrap_or(inner);
+        if !outer.is_empty() && names.contains(&inner) && !out.contains(&outer) {
+            out.push(outer);
+        }
+    }
+    out
+}
+
+/// Does a `::part()` rule (see [`is_part_selector`]) match `node`, which
+/// `host` knows by the part names `parts`? Every name of the selector must
+/// be among them, what precedes `::part()` must match the host and what
+/// follows it the element.
+pub fn matches_part<'s>(matcher: &SelectorMatcher<'_, 's>, sel: &'s Selector, doc: &Document, node: NodeId, parts: &[&str], host: NodeId, own_tree: bool) -> bool {
+    let Some((at, names)) = sel.compounds.last().and_then(|c| c.pseudos.iter().enumerate().find_map(|(at, p)| match p {
+        Pseudo::Part(n) => Some((at, n)),
         _ => None,
     })) else {
         return false;
     };
-    if !names.iter().all(|n| parts.split_ascii_whitespace().any(|p| p == n)) {
+    if !names.iter().all(|n| parts.contains(&n.as_str())) {
         return false;
+    }
+    let after = &sel.compounds[sel.compounds.len() - 1].pseudos[at + 1..];
+    if !after.is_empty() {
+        let own = Compound { pseudos: after.into(), ..Default::default() };
+        if !match_compound_with(&own, doc, node, matcher.state) {
+            return false;
+        }
     }
     // `:host::part()` selects the parts of the rule's own host, from its
     // shadow tree (where the host is featureless); from the host's tree,
     // `:host` cannot match the host.
-    let host_rule = sel.compounds.last().is_some_and(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Host(_) | Pseudo::HostContext(_))));
+    let host_rule = sel.compounds.last().is_some_and(compound_is_host);
     if host_rule != own_tree {
         return false;
     }
@@ -2844,6 +2874,10 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
     // Structural pseudo-classes count siblings whether or not there is a
     // parent element: the root element is its only child (Selectors 4).
     for p in &c.pseudos {
+        // (What follows `::part()` is the part's: see `matches_part`.)
+        if matcher.part_host.get() && matches!(p, Pseudo::Part(_)) {
+            break;
+        }
         let ok = match p {
             Pseudo::Root => doc.parent(node).map(|p| matches!(doc.node(p).data, NodeData::Document)).unwrap_or(false),
             Pseudo::FirstChild => prev_element_sibling(doc, node).is_none(),
@@ -2961,7 +2995,8 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
                 _ => false,
             },
             Pseudo::Open => matches!(el.tag.as_str(), "details" | "dialog") && el.attr("open").is_some(),
-            Pseudo::Modal => doc.is_modal(node),
+            // (A fullscreen element matches too: HTML §4.16.3.)
+            Pseudo::Modal => !doc.top_layer.is_empty() && matches_modal(doc, node),
             Pseudo::PopoverOpen => doc.popover_open(node),
             Pseudo::Fullscreen => doc.is_fullscreen(node),
             Pseudo::NeverState => false,
@@ -2987,7 +3022,7 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::FocusVisible => state.focus_visible && state.focused == Some(node),
             Pseudo::FocusWithin => MatchState::is_or_contains(doc, state.focused, node),
             Pseudo::Target => match (&state.target_id, el.id()) {
-                (Some(t), Some(id)) => t == id,
+                (Some(t), Some(id)) => **t == *id,
                 _ => false,
             },
             Pseudo::Visited => !matcher.unvisited.get() && matches!(el.tag.as_str(), "a" | "area") && el.attr("href").is_some() && state.visited.contains(&node),

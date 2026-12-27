@@ -392,6 +392,14 @@ fn auto_hyphens(style: &ComputedStyle) -> bool {
         && style.word_break != WordBreak::AutoPhrase
 }
 
+/// `hyphenate-limit-chars` (CSS Text 4 §5.3.2): the shortest word to
+/// hyphenate and the fewest letters before and after a break.
+fn hyphen_limits(style: &ComputedStyle) -> (usize, usize, usize) {
+    let set = style.rare.as_ref().map_or([rabbithole_style::HYPHENATE_AUTO; 3], |r| r.hyphenate_limit_chars());
+    let get = |v: i32, auto: usize| if v == rabbithole_style::HYPHENATE_AUTO { auto } else { v.max(1) as usize };
+    (get(set[0], 5), get(set[1], 2), get(set[2], 3))
+}
+
 /// Does a word continue after `text` (it ends with a letter or digit;
 /// empty text keeps the previous state)?
 fn continues_word(text: &str, before: bool) -> bool {
@@ -430,8 +438,16 @@ fn hyphenate_items(items: &[InlineItem]) -> Vec<Option<String>> {
     let mut glued_before = false;
     let mut pts = Vec::new();
     let mut flush = |word: &mut Vec<(usize, usize)>, letters: &mut String, glued: bool, inserts: &mut Vec<(usize, usize)>| {
-        if !glued && word.len() >= 5 && word.iter().all(|(i, _)| matches!(&items[*i], InlineItem::Text { style, .. } if auto_hyphens(style))) {
-            lb::hyphenate_en(letters, &mut pts);
+        if !glued && word.len() >= 3 && word.iter().all(|(i, _)| matches!(&items[*i], InlineItem::Text { style, .. } if auto_hyphens(style))) {
+            let (shortest, before, after) = match word.first().map(|w| &items[w.0]) {
+                Some(InlineItem::Text { style, .. }) => hyphen_limits(style),
+                _ => (5, 2, 3),
+            };
+            if word.len() >= shortest {
+                lb::hyphenate_en(letters, (before, after), &mut pts);
+            } else {
+                pts.clear();
+            }
             inserts.extend(pts.iter().map(|&p| word[p]));
         }
         word.clear();
@@ -516,6 +532,10 @@ fn is_cursive(c: char) -> bool {
 fn justify_between(p: char, c: char, mode: u8) -> bool {
     fn ideo(c: char) -> bool {
         matches!(c as u32, 0x2E80..=0x2FFF | 0x3001..=0x303F | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFF01..=0xFF60 | 0x20000..=0x3FFFD)
+    }
+    // (Adjacent atomic inlines stay together, as in Chrome.)
+    if p == '\u{FFFC}' && c == '\u{FFFC}' && mode == 3 {
+        return false;
     }
     match mode {
         1 => false,
@@ -698,6 +718,9 @@ impl<'a> Layouter<'a> {
         };
         // Does the text so far end inside a word (for `capitalize`)?
         let mut mid_word = false;
+        // The fewest inline boxes open since the last word: the common
+        // ancestor of it and the next one.
+        let mut shallowest = 0;
         for (i, item) in items.iter().enumerate() {
             if !matches!(item, InlineItem::Text { .. } | InlineItem::Open { .. } | InlineItem::Close | InlineItem::Float(_) | InlineItem::Absolute(_)) {
                 mid_word = false;
@@ -737,8 +760,16 @@ impl<'a> Layouter<'a> {
 
                                 // A break between the previous word and this
                                 // one when no space separates them
-                                // (ideographs, punctuation)...
-                                if wraps && !prev_break_opp {
+                                // (ideographs, punctuation), if the nearest
+                                // common ancestor of the two wraps (CSS
+                                // Text 3 §5.1)...
+                                let wraps_between = if shallowest < stack.len() {
+                                    shallowest.checked_sub(1).map_or(container_wraps, |d| item_style(items, container, stack[d]).white_space.wraps())
+                                } else {
+                                    wraps
+                                };
+                                shallowest = stack.len();
+                                if wraps_between && !prev_break_opp {
                                     if let (Some(p), Some(c)) = (prev_char, w.chars().next()) {
                                         let something = Some(lb::Unit { c: 'a', cls: lb::Lb::AL });
                                         // `anywhere` breaks around preserved spaces too.
@@ -898,6 +929,7 @@ impl<'a> Layouter<'a> {
                 }
                 InlineItem::Close => {
                     if let Some(o) = stack.pop() {
+                        shallowest = shallowest.min(stack.len());
                         pieces.push(Piece::Close(o));
                     }
                 }
@@ -1002,7 +1034,8 @@ impl<'a> Layouter<'a> {
         // visible. The other non-visible values make it scrollable.
         let clips = cstyle.overflow_x.clips() || matches!(cstyle.overflow_y,
             rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto);
-        let ellipsis = cstyle.text_overflow != TextOverflow::Clip && clips;
+        // (An anonymous block has the value only when its container clips.)
+        let ellipsis = cstyle.text_overflow != TextOverflow::Clip && (clips || b.kind == crate::tree::BoxKind::AnonymousBlock);
         // Lines left by the `line-clamp` in progress (this box's own
         // clamp is set up by the caller).
         let outer_clamp = self.clamp.as_ref().map(|c| c.remaining);
@@ -1034,20 +1067,29 @@ impl<'a> Layouter<'a> {
         // `text-wrap: balance` (CSS Text 4 §6.1.2): per group of lines
         // between forced breaks, the narrowest wrap width that keeps its
         // line count, found by bisection over trial layouts (groups of at
-        // most 6 lines; not with floats, which trial layouts would place
-        // repeatedly).
+        // most 6 lines). The width is taken off every line's end, those
+        // beside floats too, and a width that cuts a word which the plain
+        // layout keeps whole does not fit.
         // `text-wrap: pretty` does the same for the final group only, and only
         // when its last line is a lone short word (an orphan).
         let pretty = cstyle.text_wrap_style == 3;
-        let balance = (cstyle.text_wrap_style == 1 || pretty) && cstyle.white_space.wraps() && !items.iter().any(|it| matches!(it, InlineItem::Float(_)));
+        let balance = (cstyle.text_wrap_style == 1 || pretty) && cstyle.white_space.wraps();
+        // (Trial layouts place the block's own floats again each time.)
+        let floats_before = (balance && items.iter().any(|it| matches!(it, InlineItem::Float(_)))).then(|| bfc.snapshot());
+        // Groups whose words the plain layout had to cut.
+        let mut plain_cuts = 0u64;
         let mut wrap_limits: Vec<Option<f32>> = Vec::new();
         let mut passes = if balance { 14 } else { 0 };
         // Per group: (lo, hi, wanted lines, balanced).
         let mut groups: Vec<(f32, f32, usize, bool)> = Vec::new();
         let mut first_pass = true;
         loop {
+        if let Some(floats) = floats_before.as_ref().filter(|_| !first_pass) {
+            bfc.restore(floats.clone());
+        }
         let mut lines = Vec::new();
         let group_stats;
+        let cuts;
         let clamped;
         let end_overflow;
         let reversed;
@@ -1092,10 +1134,12 @@ impl<'a> Layouter<'a> {
                 wrap_limits: wrap_limits.clone(),
                 group: 0,
                 group_stats: Vec::new(),
+                cuts: 0,
             };
             let h = il.run(pieces, inside_marker.as_ref());
             il.resolve_insets();
             group_stats = std::mem::take(&mut il.group_stats);
+            cuts = il.cuts;
             clamped = il.done;
             end_overflow = il.end_overflow;
             reversed = il.reversed;
@@ -1104,13 +1148,17 @@ impl<'a> Layouter<'a> {
         if passes > 0 {
             if first_pass {
                 first_pass = false;
+                plain_cuts = cuts;
                 let last = group_stats.len().saturating_sub(1);
                 groups = group_stats
                     .iter()
                     .enumerate()
                     .map(|(g, &(n, used, orphan))| {
                         let wanted = if pretty { g == last && orphan && (2..=12).contains(&n) } else { (2..=6).contains(&n) };
-                        (0.0, used.min(cb.width), n, wanted)
+                        // (Beside floats lines are shorter than the
+                        // widest one: start from no reduction at all.)
+                        let widest = if floats_before.is_some() { cb.width } else { used.min(cb.width) };
+                        (0.0, widest, n, wanted)
                     })
                     .collect();
                 if clamped || !groups.iter().any(|g| g.3) {
@@ -1121,7 +1169,8 @@ impl<'a> Layouter<'a> {
                 for (g, st) in groups.iter_mut().enumerate().filter(|(_, st)| st.3) {
                     let limit = wrap_limits.get(g).copied().flatten().unwrap_or(f32::MAX);
                     let (n, used, _) = group_stats.get(g).copied().unwrap_or((usize::MAX, f32::MAX, false));
-                    if !clamped && n <= st.2 && used <= limit + 0.01 {
+                    let cut = (cuts & !plain_cuts) & (1 << g.min(63)) != 0;
+                    if !clamped && !cut && n <= st.2 && used <= limit + 0.01 {
                         st.1 = limit.min(st.1);
                     } else {
                         st.0 = limit;
@@ -1406,6 +1455,8 @@ struct BgFrag {
 
 #[derive(Debug, Default)]
 struct Line {
+    /// The paragraph direction bidi reordering used, when it ran.
+    rtl: Option<bool>,
     y: f32,
     left: f32,
     right: f32,
@@ -1494,6 +1545,8 @@ struct InlineLayout<'l, 'a> {
     /// Per group: line count and widest line content (trailing hanging
     /// spaces and justification excluded).
     group_stats: Vec<(usize, f32, bool)>,
+    /// Groups (a bit each) where a word was cut to fit a line.
+    cuts: u64,
     /// See [`open_parents`].
     parent_open: Vec<Option<usize>>,
     /// Baseline raises and groups computed once for the paragraph.
@@ -1641,11 +1694,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
 
     fn start_line(&mut self, y: f32) {
         let (l, r) = self.bfc.inline_available(y, self.strut_h().max(1.0), self.content_x, self.content_w);
+        self.cur.rtl = None;
         self.cur.y = y;
         self.cur.left = l;
         self.cur.align_right = r;
         self.cur.right = match self.wrap_limits.get(self.group).copied().flatten() {
-            Some(w) => r.min(l + w),
+            Some(w) => (r - (self.content_w - w).max(0.0)).max(l),
             None => r,
         };
         self.cur.x = l + if self.indented() { self.indent } else { 0.0 };
@@ -1794,7 +1848,15 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     }
                     self.children[*c].static_align = None;
                 }
-                Piece::Break => self.finish_line(true),
+                Piece::Break => {
+                    // What follows the last allowed line makes no line of its
+                    // own: nothing was cut (CSS Overflow 4 §4.4, phantom line
+                    // boxes of CSS Inline 3).
+                    if self.max_lines.is_some_and(|n| self.lines.len() + 1 >= n) && self.only_phantom(&pieces[i + 1..]) {
+                        self.final_flush = true;
+                    }
+                    self.finish_line(true)
+                }
                 Piece::ClearBreak(c) => {
                     self.finish_line(true);
                     let y = self.bfc.clear_y(*c);
@@ -1972,6 +2034,19 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
     }
 
+    /// Would `rest` leave only a phantom line: collapsible spaces and
+    /// inline boxes without margins, borders or padding?
+    fn only_phantom(&self, rest: &[Piece]) -> bool {
+        rest.iter().all(|p| match p {
+            Piece::Space { .. } | Piece::Gap(_) | Piece::Close(_) => true,
+            Piece::Open(i) => {
+                let style = self.style(*i);
+                inline_edge(style, self.content_w, false) == (0., 0.) && inline_edge(style, self.content_w, true) == (0., 0.)
+            }
+            _ => false,
+        })
+    }
+
     fn clone_end_w(&self) -> f32 {
         self.cur.open.iter().map(|o| {
             let (margin, edge) = self.clone_end(o.item);
@@ -2061,7 +2136,11 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             let fits = self.cur.x + self.pending_w() + width - trailing_ls - sep_hang + end <= self.cur.right + 0.01;
             // Preserved spaces at the end of a `pre-wrap` line hang: they
             // never move to the next line (CSS Text 3 §4.1.3).
-            let hangs = wraps &&  !self.style(item).white_space.is_break_spaces() && self.cur.has_content && !text.is_empty() && text.chars().all(|c| c == ' ' || c == '\t');
+            // (Other space separators hang the same way when they follow
+            // preserved spaces or text, but after a collapsible space they
+            // start the next line, as in browsers.)
+            let hangs = wraps && !self.style(item).white_space.is_break_spaces() && self.cur.has_content && !text.is_empty()
+                && text.chars().all(|c| c == ' ' || c == '\t' || (self.cur.pending_space.is_none() && lb::is_space_separator(c)));
             if fits || hangs || guard > 10_000 {
                 self.push_text(text, width, item, break_before);
                 return;
@@ -2079,8 +2158,17 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     continue;
                 }
             }
-            if self.cur.has_content && policy != BreakPolicy::Anywhere {
+            // (A word that does not wrap moves whole to the next line,
+            // however the words around it may be cut.)
+            if self.cur.has_content && (policy != BreakPolicy::Anywhere || !wraps) {
                 if break_before {
+                    // A soft hyphen whose hyphenation character would
+                    // overflow the line is not an opportunity (CSS Text 3
+                    // §5.4): the line ends at the one before it.
+                    if let Some(idx) = self.cur.break_at.filter(|i| *i > 0 && self.hyphen_overflows()) {
+                        self.carry_over(idx);
+                        continue;
+                    }
                     self.break_before_open_boxes();
                     break_before = false;
                     continue;
@@ -2127,6 +2215,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             self.push_text(head, head_w, item, break_before);
             if tail.is_empty() {
                 return;
+            }
+            if policy == BreakPolicy::IfNeeded {
+                self.cuts |= 1 << self.group.min(63);
             }
             self.finish_line(false);
             let style = self.style(item).clone();
@@ -2428,7 +2519,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let shift = l - self.cur.left;
         self.cur.left = l;
         self.cur.right = match self.wrap_limits.get(self.group).copied().flatten() {
-            Some(w) => r.min(l + w),
+            Some(w) => (r - (self.content_w - w).max(0.0)).max(l),
             None => r,
         };
         self.cur.align_right = r;
@@ -2599,47 +2690,78 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
     }
 
-    /// A line broken at a soft hyphen ends with the hyphenation character
-    /// (`hyphenate-character`; U+2010, or `-` when the font lacks it).
-    fn show_hyphen(&mut self) {
-        let Some(PF { kind: PFKind::Text { text, item }, w, .. }) = self.cur.frags.last_mut() else { return };
-        if !text.ends_with('\u{ad}') {
-            return;
-        }
-        let style = item_style(self.items, self.cstyle, *item).clone();
+    /// The hyphenation character of `item` (`hyphenate-character`; U+2010,
+    /// or `-` when the font lacks it) and its advance.
+    fn hyphen(&mut self, item: usize) -> (Rc<str>, f32) {
+        let style = item_style(self.items, self.cstyle, item).clone();
         let font = self.lay.font_for(&style);
         let hyphen: Rc<str> = match &style.hyphenate_character {
             Some(h) => h.clone(),
             None if self.lay.ctx.fonts.has_glyph(font, '\u{2010}') => Rc::from("\u{2010}"),
             None => Rc::from("-"),
         };
+        let width = if hyphen.is_empty() { 0.0 } else { self.lay.measurer.width(font, style.font_size, &hyphen) + style.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&hyphen) as f32 };
+        (hyphen, width)
+    }
+
+    /// Would ending the line at its last fragment's soft hyphen push the
+    /// hyphenation character past the line's end?
+    fn hyphen_overflows(&mut self) -> bool {
+        let Some(PF { kind: PFKind::Text { text, item }, .. }) = self.cur.frags.last() else { return false };
+        if !text.ends_with('\u{ad}') {
+            return false;
+        }
+        let item = *item;
+        self.cur.x + self.hyphen(item).1 > self.cur.right + 0.01
+    }
+
+    /// A line broken at a soft hyphen ends with the hyphenation character.
+    fn show_hyphen(&mut self) {
+        let Some(PF { kind: PFKind::Text { text, item }, .. }) = self.cur.frags.last() else { return };
+        if !text.ends_with('\u{ad}') {
+            return;
+        }
+        let (hyphen, hw) = self.hyphen(*item);
+        let Some(PF { kind: PFKind::Text { text, .. }, w, .. }) = self.cur.frags.last_mut() else { return };
         text.pop();
         text.push_str(&hyphen);
-        let hw = if hyphen.is_empty() { 0.0 } else { self.lay.measurer.width(font, style.font_size, &hyphen) + style.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&hyphen) as f32 };
         *w += hw;
         self.cur.x += hw;
     }
 
-    fn trim_trailing_space(&mut self) {
-        if let Some(PF {
-            kind: PFKind::Text { text, item },
-            w,
-            ..
-        }) = self.cur.frags.last_mut()
-        {
-            // Preserved spaces stay (they hang or overflow instead; right-
-            // to-left lines still drop one, their hanging is not modelled).
-            let preserved_ws = item_style(self.items, self.cstyle, *item).white_space;
-            let preserved = (matches!(preserved_ws, rabbithole_style::WhiteSpace::Pre | rabbithole_style::WhiteSpace::PreWrap) || preserved_ws.is_break_spaces())
-                && self.cstyle.direction != Direction::Rtl;
-            if text.ends_with(' ') && text.len() > 1 && !preserved {
-                text.pop();
-                let style = item_style(self.items, self.cstyle, *item).clone();
-                let font = self.lay.font_for(&style);
-                let sw = self.lay.measurer.space_width(font, style.font_size);
-                *w -= sw;
-                self.cur.x -= sw;
+    /// `soft`: the line ends at a soft wrap opportunity.
+    fn trim_trailing_space(&mut self, soft: bool) {
+        // Preserved spaces stay (they hang or overflow instead). Hanging is
+        // not modelled in right-to-left lines: they drop what hangs at a
+        // soft wrap, and one space elsewhere.
+        let rtl = self.cstyle.direction == Direction::Rtl;
+        loop {
+            let pieces = self.cur.frags.len();
+            let Some(PF { kind: PFKind::Text { text, item }, w, .. }) = self.cur.frags.last_mut() else { return };
+            let ws = item_style(self.items, self.cstyle, *item).white_space;
+            let preserved = matches!(ws, rabbithole_style::WhiteSpace::Pre | rabbithole_style::WhiteSpace::PreWrap) || ws.is_break_spaces();
+            if !text.ends_with(' ') || (preserved && !rtl) {
+                return;
             }
+            let hangs = soft && ws == rabbithole_style::WhiteSpace::PreWrap;
+            let spaces = if hangs { text.len() - text.trim_end_matches(' ').len() } else { 1 };
+            if spaces == text.len() {
+                // Nothing but spaces: they go with the fragment, unless the
+                // line has no other.
+                if hangs && pieces > 1 {
+                    self.cur.x -= *w;
+                    self.cur.frags.pop();
+                    continue;
+                }
+                return;
+            }
+            text.truncate(text.len() - spaces);
+            let style = item_style(self.items, self.cstyle, *item).clone();
+            let font = self.lay.font_for(&style);
+            let sw = self.lay.measurer.space_width(font, style.font_size) * spaces as f32;
+            *w -= sw;
+            self.cur.x -= sw;
+            return;
         }
     }
 
@@ -2811,7 +2933,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
     /// characters and the `unicode-bidi` / `direction` of inline elements;
     /// then runs of increasing level are reversed (L2) by mirroring their
     /// positions within the span they occupy.
-    fn bidi_line(&mut self) {
+    /// `forced`: the line ends in a forced break, which ends its bidi
+    /// paragraph.
+    fn bidi_line(&mut self, forced: bool) {
         use crate::bidi::*;
         let base_rtl = self.cstyle.direction == Direction::Rtl;
         let container_bidi = self.cstyle.unicode_bidi;
@@ -2840,7 +2964,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 // the end of the paragraph: those go right to left ("abc."
                 // reads ".abc"). (Levels are resolved per line: elsewhere the
                 // paragraph's letters after the line would hold them.)
-                || (has_l && self.final_flush && self.cur.frags.iter().any(|f| matches!(&f.kind, PFKind::Text { text, .. } if ltr_text_outer_neutrals(text).1)))
+                || (has_l && (self.final_flush || forced) && self.cur.frags.iter().any(|f| matches!(&f.kind, PFKind::Text { text, .. } if ltr_text_outer_neutrals(text).1)))
                 || (!has_l
                     && self.cur.frags.iter().any(|f| classes(f, &|c| matches!(c, BidiClass::EN | BidiClass::AN)))
                     && self.cur.frags.iter().any(|f| classes(f, &|c| !matches!(c, BidiClass::EN | BidiClass::AN))))
@@ -2900,6 +3024,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         if base_rtl != (self.cstyle.direction == Direction::Rtl) && self.cstyle.text_overflow != TextOverflow::Clip {
             self.reversed.get_or_insert_with(Default::default).push(self.lines.len());
         }
+        self.cur.rtl = Some(base_rtl);
         let base = base_rtl as u8;
         let mut levels = resolve_levels(&chars, base);
         reset_line_end(&chars, &mut levels, base);
@@ -3248,7 +3373,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
 
     /// How far a line's content moves for `align` with `free` space left.
     fn align_shift(&self, align: TextAlign, free: f32) -> f32 {
-        if self.cstyle.direction == Direction::Rtl {
+        // (A `plaintext` line has a direction of its own: its content is
+        // already at that start edge, CSS Text 3 §7.1.)
+        if self.cur.rtl.unwrap_or(self.cstyle.direction == Direction::Rtl) {
             // Content was mirrored to the right edge (start); `right` means
             // the end (left) edge.
             match align {
@@ -3508,7 +3635,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // (Whether the line ends at a space, for joining scripts.)
         let mut at_space = self.cur.pending_space.take().is_some();
         at_space |= matches!(self.cur.frags.last(), Some(PF { kind: PFKind::Text { text, .. }, .. }) if text.ends_with(' '));
-        self.trim_trailing_space();
+        self.trim_trailing_space(!forced && !self.final_flush);
         if !forced && !self.final_flush {
             self.show_hyphen();
         }
@@ -3607,7 +3734,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         if inner_shift < 0.0 && overflows {
             self.end_overflow = self.end_overflow.max(self.cur.x - self.content_x - self.content_w);
         }
-        self.bidi_line();
+        self.bidi_line(forced);
         self.cur.bg.retain(|b| !b.spacing_only);
 
         // Vertical metrics.
@@ -3977,7 +4104,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                             size: tm.size,
                             color: style.text_fill_color.unwrap_or(style.color),
                             letter_spacing: style.letter_spacing,
-                            word_spacing: self.cur.frag_ws.get(fi).copied().unwrap_or(0.0),
+                            // (A fragment's inner word separators are
+                            // no-break spaces: `word-spacing` widens them
+                            // too, as its measured width already does.)
+                            word_spacing: self.cur.frag_ws.get(fi).copied().unwrap_or(0.0) + style.word_spacing,
                             hidden: style.visibility == Visibility::Hidden,
                             decoration_info: decorated.then(|| {
                                 let spaces = skip_spaces.get(fi).copied().unwrap_or((0.0, 0.0));

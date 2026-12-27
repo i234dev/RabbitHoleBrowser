@@ -405,6 +405,8 @@ impl ColumnRows {
 
 #[derive(Debug)]
 pub struct LayoutBox {
+    /// The space of classic scrollbars (an internal setting, off by default).
+    pub(crate) gutter: Option<Box<crate::scrollbars::Gutter>>,
     pub kind: BoxKind,
     pub node: Option<NodeId>,
     pub style: Rc<ComputedStyle>,
@@ -666,6 +668,7 @@ impl LayoutBox {
             grid_items_overlap: false,
             colspan: 1,
             bfc_root: false,
+            gutter: None,
             clips: false,
             table_tracks_collapsed: false,
             projected_table_border: false,
@@ -856,9 +859,22 @@ impl LayoutBox {
         (p.x, p.y)
     }
 
+    /// The space classic scrollbars take in this box, per side (top,
+    /// right, bottom, left), and in the viewport for the root (beside,
+    /// below).
+    pub fn scrollbar_space(&self) -> ([f32; 4], (f32, f32)) {
+        self.gutter.as_ref().map(|g| ([g.top, g.right, g.bottom, g.left], g.viewport)).unwrap_or_default()
+    }
+
     /// Padding box rectangle.
     pub fn padding_rect(&self) -> Rect {
-        let b = &self.style.border_width;
+        let mut b = self.style.border_width;
+        if let Some(g) = &self.gutter {
+            b.left += g.left;
+            b.right += g.right;
+            b.top += g.top;
+            b.bottom += g.bottom;
+        }
         Rect::new(
             self.rect.x + b.left,
             self.rect.y + b.top,
@@ -2387,6 +2403,9 @@ impl LayoutTree {
         for &i in &path {
             b = &mut b.children[i];
             b.extent.set(None);
+        }
+        if b.gutter.is_some() {
+            return false;
         }
         b.style = new.clone();
         if transform_changed && !covered(b) {

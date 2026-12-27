@@ -297,8 +297,11 @@ fn read_pixel(src: &[u8], format: u32, ty: u32) -> [f64; 4] {
         }
         _ => {}
     }
-    // Missing alpha reads as 1.
-    if channels > 0 && channels < 4 && !matches!(format, gl::ALPHA) {
+    if format == gl::ALPHA {
+        v[3] = v[0];
+        v[0] = 0.0;
+    } else if channels > 0 && channels < 4 {
+        // Missing alpha reads as 1. LUMINANCE_ALPHA takes its alpha from v[1].
         v[3] = 1.0;
     }
     v
@@ -369,37 +372,41 @@ pub(crate) fn from_framebuffer_rgba(mut v: [f64; 4], fmt: &Format) -> [u32; 4] {
     from_rgba(v, fmt)
 }
 
+/// One channel of `bits` bits as `fmt` stores it. Run for every channel of every
+/// texel: it takes the value and not its index, which would be checked each time.
+#[inline]
+fn channel(v: f64, bits: u8, fmt: &Format) -> f32 {
+    if !fmt.float {
+        quantize(v, bits, fmt.signed)
+    } else if bits == 16 {
+        crate::glsl::builtins::half_to_f32(crate::glsl::builtins::f32_to_half(v as f32))
+    } else {
+        v as f32
+    }
+}
+
 /// Converts straight RGBA (0..1 or float) into a canonical texel of `fmt`
 /// (DOM sources and copies from the framebuffer).
 pub(crate) fn from_rgba(v: [f64; 4], fmt: &Format) -> [u32; 4] {
-    let mut out = [0u32; 4];
-    let q = |c: usize| -> f32 {
-        if fmt.float {
-            if fmt.bits[c] == 16 { crate::glsl::builtins::half_to_f32(crate::glsl::builtins::f32_to_half(v[c] as f32)) } else { v[c] as f32 }
-        } else {
-            quantize(v[c], fmt.bits[c], fmt.signed)
-        }
-    };
     match fmt.layout {
         Layout::Luminance => {
-            let l = q(0);
-            out = [l.to_bits(), l.to_bits(), l.to_bits(), 1f32.to_bits()];
+            let l = channel(v[0], fmt.bits[0], fmt).to_bits();
+            [l, l, l, 1f32.to_bits()]
         }
-        Layout::Alpha => out = [0, 0, 0, q(3).to_bits()],
+        Layout::Alpha => [0, 0, 0, channel(v[3], fmt.bits[3], fmt).to_bits()],
         Layout::LuminanceAlpha => {
             // Client LUMINANCE_ALPHA data stores L in the first channel and A in the second.
-            let l = q(0);
-            let a = quantize(v[1], 8, false);
-            out = [l.to_bits(), l.to_bits(), l.to_bits(), a.to_bits()];
+            let l = channel(v[0], fmt.bits[0], fmt).to_bits();
+            [l, l, l, channel(v[1], fmt.bits[1], fmt).to_bits()]
         }
         _ => {
-            for (c, o) in out.iter_mut().enumerate() {
-                *o = q(c).to_bits();
-            }
+            let [r, g, b, a] = v;
+            let bits = fmt.bits;
+            let mut out = [channel(r, bits[0], fmt), channel(g, bits[1], fmt), channel(b, bits[2], fmt), channel(a, bits[3], fmt)].map(f32::to_bits);
             mask_layout(&mut out, fmt.layout, 0, 1f32.to_bits());
+            out
         }
     }
-    out
 }
 
 pub(crate) fn mask_layout(v: &mut [u32; 4], layout: Layout, zero: u32, one: u32) {

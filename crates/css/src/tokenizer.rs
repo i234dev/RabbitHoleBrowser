@@ -8,6 +8,22 @@ pub enum NumberType {
     Number,
 }
 
+/// Has any style used `cap` or `lh`? They need font metrics that are not
+/// asked for otherwise.
+static FONT_HEIGHT_UNITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Did [`note_unit`] get `cap` or `lh`? (Every one read from text did.)
+pub fn font_height_units_seen() -> bool {
+    FONT_HEIGHT_UNITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A dimension token gets the unit `unit`, in lower case.
+pub fn note_unit(unit: &str) {
+    if matches!(unit, "cap" | "lh") {
+        FONT_HEIGHT_UNITS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     Ident(String),
@@ -387,6 +403,7 @@ impl<'a> Tokenizer<'a> {
                     Token::Percentage(n.parse().unwrap_or(0.0))
                 } else if self.would_start_ident(0) {
                     let unit = self.consume_name().to_ascii_lowercase();
+                    note_unit(&unit);
                     Token::Dimension(n.parse().unwrap_or(0.0), unit)
                 } else {
                     Token::Number(n.parse().unwrap_or(0.0), kind)

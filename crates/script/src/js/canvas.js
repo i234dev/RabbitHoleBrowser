@@ -538,12 +538,21 @@
   function ownerConnected(owner) {
     try { return owner.isConnected; } catch (e) { return false; }
   }
+  // The picture of an animation drawn by the GPU process comes after its
+  // frame. The next frame takes it; this is for the last one, and for one that
+  // is here long before the next.
+  function collect(s) {
+    s.collecting = false;
+    if (!s.lost && ownerConnected(s.owner) && N.canvasCollect(s.owner)) { s.collecting = true; setTimeout(collect, 4, s); }
+  }
   function flushCanvases() {
     flushQueued = false;
     for (const s of pendingFlush) {
       s.pending = false;
       // (False: connected, but to a document that is not shown.)
-      s.unshown = !ownerConnected(s.owner) || N.canvasPresent(s.owner) === false;
+      const shown = ownerConnected(s.owner) && N.canvasPresent(s.owner);
+      s.unshown = shown === false;
+      if (shown === true && !s.collecting) { s.collecting = true; setTimeout(collect, 8, s); }
       // (A buffer that was not shown is not discarded.)
       if (!s.unshown && s.mode === 'webgl') N.webglSurfacePresented(s);
     }

@@ -520,3 +520,273 @@ fn a_tap_does_not_leave_a_hovering_mouse_for_layout_to_refresh() {
     compat_tap(&e, &mut p, 20.0, 20.0);
     assert_eq!(eval(&e, &mut p, "seen.join(',')"), "mouseover-box,mouseenter-box,mouseout-box,mouseover-child");
 }
+
+// Several fingers.
+
+fn finger(e: &Engine, p: &mut Page, phase: TouchPhase, id: u32, x: f32, y: f32) -> rabbithole_engine::TouchResult {
+    e.touch(p, phase, id, x, y, M, true)
+}
+
+const TWO_BOXES: &str = r#"<div id=a style="position:absolute;left:0;top:0;width:100px;height:100px"></div>
+    <div id=b style="position:absolute;left:200px;top:0;width:100px;height:100px"></div>@@LOGGER@@"#;
+
+#[test]
+fn two_fingers_carry_touch_lists_and_their_own_pointers() {
+    let mut e = engine();
+    let mut p = load(&mut e, &with_logger(&format!(r#"{TWO_BOXES}
+      <script>
+      const ids = list => Array.from(list, t => t.identifier + t.target.id + '@' + t.clientX).join('+');
+      for (const type of ALL_TOUCH) document.addEventListener(type, ev =>
+        log.push([ev.type, ev.target.id, ids(ev.touches), ids(ev.targetTouches), ids(ev.changedTouches)].join(' ')), {{passive: true}});
+      for (const type of ['pointerdown', 'pointermove', 'pointerup']) document.addEventListener(type, ev =>
+        log.push([ev.type, ev.target.id, ev.pointerId, ev.isPrimary].join(' ')));
+      </script>"#)));
+    finger(&e, &mut p, TouchPhase::Start, 0, 10.0, 10.0);
+    finger(&e, &mut p, TouchPhase::Start, 1, 210.0, 10.0);
+    finger(&e, &mut p, TouchPhase::Move, 0, 20.0, 10.0);
+    finger(&e, &mut p, TouchPhase::End, 0, 20.0, 10.0);
+    finger(&e, &mut p, TouchPhase::Move, 1, 220.0, 10.0);
+    // A finger that goes down while another is still down is not primary.
+    finger(&e, &mut p, TouchPhase::Start, 0, 30.0, 10.0);
+    finger(&e, &mut p, TouchPhase::Cancel, 1, 220.0, 10.0);
+    finger(&e, &mut p, TouchPhase::End, 0, 30.0, 10.0);
+    assert_eq!(eval(&e, &mut p, "log.join('|')"), concat!(
+        "pointerdown a 2 true|touchstart a 0a@10 0a@10 0a@10|",
+        "pointerdown b 3 false|touchstart b 0a@10+1b@210 1b@210 1b@210|",
+        "pointermove a 2 true|touchmove a 0a@20+1b@210 0a@20 0a@20|",
+        "pointerup a 2 true|touchend a 1b@210  0a@20|",
+        "pointermove b 3 false|touchmove b 1b@220 1b@220 1b@220|",
+        "pointerdown a 2 false|touchstart a 1b@220+0a@30 0a@30 0a@30|",
+        "touchcancel b 0a@30  1b@220|",
+        "pointerup a 2 false|touchend a   0a@30",
+    ));
+}
+
+#[test]
+fn second_finger_reports_its_own_touch_action_and_cancellation() {
+    let mut e = engine();
+    let mut p = load(&mut e, &with_logger(&format!(r#"{TWO_BOXES}
+      <script>
+      b.style.touchAction = 'none';
+      document.getElementById('a').addEventListener('touchmove', ev => {{ if (ev.touches.length > 1) ev.preventDefault(); }}, {{passive: false}});
+      record(a, ['pointercancel', 'touchmove']);
+      record(b, ['pointercancel', 'touchmove']);
+      </script>"#)));
+    e.tick(&mut p);
+    assert_eq!(finger(&e, &mut p, TouchPhase::Start, 0, 10.0, 10.0).touch_action, TouchAction::AUTO);
+    assert!(!finger(&e, &mut p, TouchPhase::Move, 0, 12.0, 10.0).prevented);
+    assert_eq!(finger(&e, &mut p, TouchPhase::Start, 1, 210.0, 10.0).touch_action, TouchAction::NONE);
+    assert!(finger(&e, &mut p, TouchPhase::Move, 0, 14.0, 10.0).prevented);
+    // The browser takes the gesture: each finger's pointer is cancelled.
+    e.touch_pointer_cancel(&mut p, 0, M);
+    e.touch_pointer_cancel(&mut p, 1, M);
+    assert!(!finger(&e, &mut p, TouchPhase::Move, 0, 40.0, 10.0).prevented);
+    assert_eq!(eval(&e, &mut p, "log.join(',')"), "touchmove,touchmove,pointercancel,pointercancel,touchmove");
+}
+
+#[test]
+fn each_finger_captures_on_its_own() {
+    let mut e = engine();
+    let mut p = load(&mut e, &with_logger(&format!(r#"{TWO_BOXES}
+      <div id=c style="position:absolute;left:0;top:200px;width:300px;height:100px"></div>
+      <script>
+      window.has = () => [a.hasPointerCapture(2), c.hasPointerCapture(2), b.hasPointerCapture(3), c.hasPointerCapture(3)].join();
+      for (const el of [a, b, c]) record(el, ['gotpointercapture', 'lostpointercapture', 'pointermove'], ev => ':' + el.id + ev.pointerId);
+      </script>"#)));
+    finger(&e, &mut p, TouchPhase::Start, 0, 10.0, 10.0);
+    finger(&e, &mut p, TouchPhase::Start, 1, 210.0, 10.0);
+    // Both captured implicitly, whichever stepped last.
+    assert_eq!(eval(&e, &mut p, "has()"), "true,false,true,false");
+    finger(&e, &mut p, TouchPhase::Move, 0, 10.0, 210.0);
+    finger(&e, &mut p, TouchPhase::Move, 1, 210.0, 210.0);
+    // Move the capture of the finger that did not step last.
+    eval(&e, &mut p, "c.setPointerCapture(2)");
+    assert_eq!(eval(&e, &mut p, "has()"), "false,true,true,false");
+    finger(&e, &mut p, TouchPhase::Move, 1, 211.0, 210.0);
+    finger(&e, &mut p, TouchPhase::Move, 0, 11.0, 210.0);
+    eval(&e, &mut p, "c.releasePointerCapture(2)");
+    finger(&e, &mut p, TouchPhase::End, 1, 211.0, 210.0);
+    finger(&e, &mut p, TouchPhase::Move, 0, 12.0, 210.0);
+    assert_eq!(eval(&e, &mut p, "log.join(',')"), concat!(
+        "gotpointercapture:a2,pointermove:a2,gotpointercapture:b3,pointermove:b3,pointermove:b3,",
+        "lostpointercapture:a2,gotpointercapture:c2,pointermove:c2,lostpointercapture:b3,",
+        "lostpointercapture:c2,pointermove:c2",
+    ));
+}
+
+#[test]
+fn a_second_finger_leaves_the_tap_of_the_next_touch_alone() {
+    let mut e = engine();
+    let mut p = load(&mut e, &with_logger(r#"<button id=b style="position:absolute;left:0;top:0;width:100px;height:50px">go</button>
+      <div id=pad style="position:absolute;left:0;top:100px;width:100px;height:100px"></div>@@LOGGER@@
+      <script>pad.addEventListener('touchstart', ev => ev.preventDefault(), {passive: false});
+      b.addEventListener('click', ev => log.push(ev.pointerId + ':' + ev.isPrimary));</script>"#));
+    // The primary finger's tap is cancelled, a second one comes and goes,
+    // and no compatibility events follow: the gesture was not a tap.
+    finger(&e, &mut p, TouchPhase::Start, 0, 10.0, 150.0);
+    finger(&e, &mut p, TouchPhase::Start, 1, 10.0, 10.0);
+    finger(&e, &mut p, TouchPhase::End, 0, 10.0, 150.0);
+    finger(&e, &mut p, TouchPhase::End, 1, 10.0, 10.0);
+    finger(&e, &mut p, TouchPhase::Start, 4, 10.0, 10.0);
+    finger(&e, &mut p, TouchPhase::End, 4, 10.0, 10.0);
+    compat_tap(&e, &mut p, 10.0, 10.0);
+    assert_eq!(eval(&e, &mut p, "log.join(',')"), "6:true");
+}
+
+// Pinch zoom limits and `window.visualViewport`.
+
+#[test]
+fn viewport_meta_limits_the_pinch_zoom() {
+    let mut e = engine();
+    e.viewport_meta = Some(1.0);
+    let mut p = load(&mut e, "");
+    assert_eq!(e.pinch_zoom_limits(&p).max, 5.0);
+    eval(&e, &mut p, "window.m = document.head.appendChild(document.createElement('meta')); m.name = 'Viewport'");
+    for (content, max) in [
+        ("", 5.0),
+        ("width=device-width, initial-scale=1", 5.0),
+        ("user-scalable=no", 1.0),
+        ("USER-SCALABLE = 0", 1.0),
+        ("user-scalable=-0.5", 1.0),
+        ("user-scalable=what", 1.0),
+        ("user-scalable=yes", 5.0),
+        ("user-scalable=-1", 5.0),
+        ("user-scalable=device-width", 5.0),
+        ("width=device-width;maximum-scale=1.0;user-scalable=1", 1.0),
+        ("maximum-scale=2.5x", 2.5),
+        ("maximum-scale\t=\n3 minimum-scale=1", 3.0),
+        ("maximum-scale=20", 10.0),
+        ("maximum-scale=0.5", 1.0),
+        ("maximum-scale=yes", 1.0),
+        ("maximum-scale=no", 1.0),
+        ("maximum-scale=big", 1.0),
+        ("maximum-scale=device-height", 10.0),
+        ("maximum-scale=-1", 5.0),
+        ("maximum-scale=2, minimum-scale=3", 3.0),
+        ("minimum-scale=8", 8.0),
+        ("maximum-scale=2, maximum-scale=4", 4.0),
+        ("maximum-scale=4, user-scalable=no", 1.0),
+    ] {
+        eval(&e, &mut p, &format!("m.content = {content:?}"));
+        assert_eq!(e.pinch_zoom_limits(&p).max, max, "{content}");
+    }
+    // The last one in the document counts, one without content does not.
+    eval(&e, &mut p, "m.content = 'maximum-scale=2'; window.n = document.body.appendChild(document.createElement('meta')); n.name = 'viewport'");
+    assert_eq!(e.pinch_zoom_limits(&p).max, 2.0);
+    eval(&e, &mut p, "n.content = 'maximum-scale=3'");
+    assert_eq!(e.pinch_zoom_limits(&p).max, 3.0);
+    eval(&e, &mut p, "n.remove()");
+    assert_eq!(e.pinch_zoom_limits(&p).max, 2.0);
+    eval(&e, &mut p, "m.remove()");
+    assert_eq!(e.pinch_zoom_limits(&p).max, 5.0);
+}
+
+/// What Chrome opens such pages with, as measured with a phone's viewport.
+#[test]
+fn a_page_opens_at_its_initial_scale_within_its_limits() {
+    let mut e = engine();
+    // A desktop does not ask it.
+    let p = load(&mut e, "<meta name=viewport content='width=device-width,minimum-scale=2'><p>x");
+    assert_eq!(e.pinch_zoom_limits(&p), Default::default());
+    assert_eq!(eval(&e, &mut { p }, "innerWidth"), "800");
+    e.viewport_meta = Some(1.0);
+    for (content, min, max, initial) in [
+        ("width=device-width", 1.0, 5.0, 1.0),
+        ("width=device-width,initial-scale=2", 1.0, 5.0, 2.0),
+        ("width=device-width,minimum-scale=2", 2.0, 5.0, 2.0),
+        ("width=device-width,initial-scale=1,minimum-scale=2", 2.0, 5.0, 2.0),
+        ("width=device-width,initial-scale=8", 1.0, 5.0, 5.0),
+        ("width=device-width,initial-scale=2,maximum-scale=1", 1.0, 1.0, 1.0),
+        ("width=device-width,initial-scale=2,user-scalable=no", 2.0, 2.0, 2.0),
+        ("width=device-width,initial-scale=0.5", 1.0, 5.0, 1.0),
+        // Laid out half as wide: the scales are of that.
+        ("initial-scale=2", 1.0, 2.5, 1.0),
+        ("initial-scale=2,user-scalable=no", 1.0, 1.0, 1.0),
+        // A layout of another width, which there is not.
+        ("width=600,initial-scale=2", 1.0, 5.0, 1.0),
+    ] {
+        let p = load(&mut e, &format!("<meta name=viewport content='{content}'><p>x"));
+        let l = e.pinch_zoom_limits(&p);
+        assert_eq!((l.min, l.max, l.initial), (min, max, initial), "{content}");
+    }
+    for (content, for_phones) in [("", false), ("width=device-width", true), ("width=device-width,initial-scale=1", true), ("width=device-width,initial-scale=0.5", false), ("initial-scale=1", true), ("width=600", false), ("user-scalable=yes", false)] {
+        let p = load(&mut e, &format!("<meta name=viewport content='{content}'><p>x"));
+        assert_eq!(e.pinch_zoom_limits(&p).for_phones, for_phones, "{content}");
+    }
+}
+
+#[test]
+fn a_page_without_a_width_is_laid_out_as_its_initial_scale_says() {
+    let mut e = engine();
+    e.viewport_meta = Some(1.0);
+    for (content, layout) in [("", 1.0), ("initial-scale=1", 1.0), ("initial-scale=2", 2.0), ("initial-scale=0.5", 1.0), ("minimum-scale=2", 1.0), ("initial-scale=1,minimum-scale=2", 2.0),
+        ("initial-scale=3,maximum-scale=2", 2.0), ("initial-scale=2,width=device-width", 1.0), ("initial-scale=2,height=device-height", 1.0)] {
+        let p = load(&mut e, &format!("<meta name=viewport content='{content}'><p>x"));
+        assert_eq!(e.pinch_zoom_limits(&p).layout, layout, "{content}");
+    }
+}
+
+/// Chrome's numbers for a phone's screen of 360x640.
+#[test]
+fn inner_width_is_that_of_the_page_zoomed_out() {
+    let mut e = engine();
+    let ask = "[innerWidth, innerHeight, document.documentElement.clientWidth, matchMedia('(width: 800px)').matches].join()";
+    for (content, zoom, inner) in [("minimum-scale=2", 2.0, "400,300,800,true"), ("initial-scale=2,user-scalable=no", 2.0, "400,300,800,true"), ("initial-scale=2", 2.0, "800,600,800,true"), ("minimum-scale=0.5", 1.0, "800,600,800,true")] {
+        e.viewport_meta = Some(1.0);
+        let mut p = load(&mut e, &format!("<meta name=viewport content='width=device-width,{content}'><p>x"));
+        e.set_visual_viewport(&mut p, zoom, 0.0, 0.0);
+        assert_eq!(eval(&e, &mut p, ask), inner, "{content}");
+        e.set_visual_viewport(&mut p, 4.0, 0.0, 0.0);
+        assert_eq!(eval(&e, &mut p, ask), inner, "{content}, zoomed in");
+    }
+    // The view is as narrow as the page asked: the scale tells.
+    let mut p = load(&mut e, "<meta name=viewport content='initial-scale=2'><p>x");
+    e.viewport_meta = Some(2.0);
+    let vv = "[innerWidth, visualViewport.scale, visualViewport.width].join()";
+    assert_eq!(eval(&e, &mut p, vv), "800,2,800");
+    e.set_visual_viewport(&mut p, 2.0, 0.0, 0.0);
+    assert_eq!(eval(&e, &mut p, vv), "800,4,400");
+}
+
+#[test]
+fn visual_viewport_reports_the_zoom_and_only_its_own_events() {
+    let mut e = engine();
+    let mut p = load(&mut e, &with_logger(r#"<div style="height:2000px"></div>@@LOGGER@@
+      <script>
+      window.vv = () => { const v = visualViewport; return [v.scale, v.offsetLeft, v.offsetTop, v.pageLeft, v.pageTop, v.width, v.height, innerWidth, innerHeight, scrollY].join(); };
+      for (const t of ['resize', 'scroll']) {
+        visualViewport.addEventListener(t, () => log.push('vv ' + t + ' ' + visualViewport.scale));
+        addEventListener(t, () => log.push('window ' + t));
+      }
+      </script>"#));
+    e.set_page_scroll(&mut p, 0.0, 100.0);
+    assert_eq!(eval(&e, &mut p, "vv()"), "1,0,0,0,100,800,600,800,600,100");
+    eval(&e, &mut p, "log.length = 0");
+    e.set_visual_viewport(&mut p, 3.0, 10.5, 20.0);
+    assert_eq!(eval(&e, &mut p, "vv()"), "3,10.5,20,10.5,120,266.6666666666667,200,800,600,100");
+    assert_eq!(eval(&e, &mut p, "log.join()"), "vv resize 3,vv scroll 3");
+    eval(&e, &mut p, "log.length = 0");
+    e.set_visual_viewport(&mut p, 3.0, 10.5, 20.0);
+    e.set_visual_viewport(&mut p, 3.0, 11.0, 20.0);
+    e.set_visual_viewport(&mut p, 2.0, 11.0, 20.0);
+    assert_eq!(eval(&e, &mut p, "log.join()"), "vv scroll 3,vv resize 2");
+    eval(&e, &mut p, "log.length = 0");
+    e.set_visual_viewport(&mut p, 1.0, 0.0, 0.0);
+    assert_eq!(eval(&e, &mut p, "vv()"), "1,0,0,0,100,800,600,800,600,100");
+    assert_eq!(eval(&e, &mut p, "log.join()"), "vv resize 1,vv scroll 1");
+}
+
+#[test]
+fn a_subframe_sees_no_pinch_zoom() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<iframe id=frame style="border:0;width:200px;height:100px"
+      srcdoc="<script>window.vv = () => { const v = visualViewport; return [v.scale, v.offsetLeft, v.width, v.height].join(); };</script>"></iframe>"#);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while p.frames_loading() && std::time::Instant::now() < deadline {
+        e.tick(&mut p);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    e.set_visual_viewport(&mut p, 2.0, 30.0, 40.0);
+    assert_eq!(eval(&e, &mut p, "frame.contentWindow.vv()"), "1,0,200,100");
+    assert_eq!(eval(&e, &mut p, "visualViewport.scale"), "2");
+}

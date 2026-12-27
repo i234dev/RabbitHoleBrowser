@@ -62,6 +62,7 @@
                 <data android:scheme="https" />
             </intent-filter>
         </activity>
+        <service android:name=".GpuService" android:process=":gpu" android:exported="false" />
         <service android:name=".IsolatedRenderer$R0" android:process=":renderer0" android:isolatedProcess="true" android:exported="false" />
         <service android:name=".IsolatedRenderer$R1" android:process=":renderer1" android:isolatedProcess="true" android:exported="false" />
         <service android:name=".IsolatedRenderer$R2" android:process=":renderer2" android:isolatedProcess="true" android:exported="false" />

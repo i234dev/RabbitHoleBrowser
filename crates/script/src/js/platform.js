@@ -565,13 +565,13 @@
   // ---------------------------------------------------------- VisualViewport
   class VisualViewport extends g.EventTarget {
     constructor() { super(); ILLEGAL(); }
-    get offsetLeft() { return 0; }
-    get offsetTop() { return 0; }
-    get pageLeft() { return g.scrollX; }
-    get pageTop() { return g.scrollY; }
-    get width() { return N.viewportWidth(); }
-    get height() { return N.viewportHeight(); }
-    get scale() { return 1; }
+    get offsetLeft() { return N.visualViewport(1); }
+    get offsetTop() { return N.visualViewport(2); }
+    get pageLeft() { return g.scrollX + N.visualViewport(1); }
+    get pageTop() { return g.scrollY + N.visualViewport(2); }
+    get width() { return N.viewportWidth() / N.visualViewport(3); }
+    get height() { return N.viewportHeight() / N.visualViewport(3); }
+    get scale() { return N.visualViewport(0); }
   }
   tag(VisualViewport, 'VisualViewport');
   N.installHandlers(VisualViewport.prototype, ['resize', 'scroll', 'scrollend']);
@@ -580,7 +580,11 @@
   try { delete g.visualViewport; } catch (e) {}
   replaceableWindowValue('visualViewport', vv);
   g.addEventListener('resize', () => vv.dispatchEvent(new Event('resize')));
-  g.addEventListener('scroll', () => vv.dispatchEvent(new Event('scroll')));
+  // The embedder fires these when a pinch zoom or a pan of the zoomed page
+  // moved the visual viewport over the layout viewport. (A scroll of the page
+  // itself is no scroll of this one.)
+  g.addEventListener('rh-visualresize', () => vv.dispatchEvent(new Event('resize')));
+  g.addEventListener('rh-visualscroll', () => vv.dispatchEvent(new Event('scroll')));
   // Scripts cannot move or resize the window; the receiver is still checked.
   for (const name of ['moveTo', 'moveBy', 'resizeTo', 'resizeBy']) {
     hidden(g, name, { [name](x, y) { if (!isWindow(this)) throw new TypeError('Illegal invocation'); } }[name]);
@@ -619,15 +623,15 @@
     });
     if (g.MediaQueryListEvent) Object.defineProperty(g.MediaQueryListEvent, 'length', { value: 1, configurable: true });
     const recheck = () => {
-      for (let i = live.length - 1; i >= 0; i--) {
+      // In the order the lists were created (CSSOM View §4.2).
+      for (let i = 0, n = live.length; i < n; i++) {
         const m = live[i];
         const now = m.matches;
         if (now !== m[S].last) { m[S].last = now; m.dispatchEvent(new g.MediaQueryListEvent('change', { media: m.media, matches: now })); }
       }
     };
-    g.addEventListener('resize', recheck);
-    // The embedder fires this when only the device pixel ratio changed
-    // (zoom, a display change): lists re-evaluate, but no `resize` happens.
+    // The embedder fires this after the resize listeners ran, and when only
+    // the device pixel ratio changed (zoom, a display change).
     g.addEventListener('rh-mediachange', recheck);
   }
 
@@ -1421,7 +1425,16 @@
         if (!this.isConnected) return false;
         const checkOpacity = !!(o.checkOpacity || o.opacityProperty);
         const checkVis = !!(o.checkVisibilityCSS || o.visibilityProperty);
+        // (Skipped contents of `content-visibility: auto` off screen.)
+        if (o.contentVisibilityAuto && N.inSkippedContents(this)) return false;
         for (let n = this, self = true; n; n = flatParent(n), self = false) {
+          // Not in the flat tree: a child of a shadow host no slot takes, or
+          // what a closed <details> hides.
+          const p = n.parentNode;
+          if (p && p.nodeType === 1) {
+            if (p.shadowRoot && !n.assignedSlot) return false;
+            if (p.localName === 'details' && !p.open && n !== p.querySelector(':scope > summary')) return false;
+          }
           const s = g.getComputedStyle(n);
           if (s.display === 'none' || (self && s.display === 'contents')) return false;
           if (!self && s.getPropertyValue('content-visibility') === 'hidden') return false;

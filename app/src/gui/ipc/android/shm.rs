@@ -24,6 +24,7 @@ fn check_size(bytes: usize) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
 pub struct SharedBuffer {
     fd: OwnedFd,
     addr: NonNull<u32>,
@@ -52,9 +53,43 @@ impl SharedBuffer {
             return Err(io::Error::last_os_error());
         }
         let buf = Self::map(fd, bytes, false)?;
-        // An ashmem driver's size is fixed after the first mapping. On a
-        // memfd backend require kernel size seals before exporting the fd.
-        // SAFETY: buf owns raw and stat is a valid out parameter.
+        buf.require_fixed_size()?;
+        Ok(buf)
+    }
+
+    /// Creates a buffer for us to write and the peer only to read
+    /// ([`SharedBuffer::map_readonly`]).
+    pub fn create_for_reader(bytes: usize) -> io::Result<Self> {
+        check_size(bytes)?;
+        // SAFETY: constant C string and a checked nonzero size.
+        let raw = unsafe { ASharedMemory_create(c"rh-pixels".as_ptr(), bytes) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: ownership of a newly created descriptor.
+        let buf = Self::map(unsafe { OwnedFd::from_raw_fd(raw) }, bytes, true)?;
+        buf.require_fixed_size()?;
+        // Our mapping stays writable; every later one can only read.
+        // SAFETY: buf owns raw.
+        if unsafe { ASharedMemory_setProt(raw, libc::PROT_READ) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(buf)
+    }
+
+    /// Maps a descriptor made by the peer with `create_for_reader`. One that
+    /// could be shrunk while we read it is refused.
+    pub fn map_readonly(fd: OwnedFd, bytes: usize) -> io::Result<Self> {
+        let buf = Self::map(fd, bytes, false)?;
+        buf.require_fixed_size()?;
+        Ok(buf)
+    }
+
+    /// An ashmem driver's size is fixed after the first mapping. On a memfd
+    /// backend require kernel size seals.
+    fn require_fixed_size(&self) -> io::Result<()> {
+        let raw = self.fd.as_raw_fd();
+        // SAFETY: self owns raw and stat is a valid out parameter.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(raw, &mut st) } != 0 {
             return Err(io::Error::last_os_error());
@@ -72,7 +107,21 @@ impl SharedBuffer {
         if !stable {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "resizable shared memory"));
         }
-        Ok(buf)
+        Ok(())
+    }
+
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    /// Copies the first `to.len()` bytes out; false if there are fewer.
+    pub fn copy_out(&self, to: &mut [u8]) -> bool {
+        if to.len() > self.bytes {
+            return false;
+        }
+        // SAFETY: the source range is inside the mapping, `to` is private.
+        unsafe { std::ptr::copy_nonoverlapping(self.addr.as_ptr().cast::<u8>(), to.as_mut_ptr(), to.len()) };
+        true
     }
 
     pub fn map_readwrite(fd: OwnedFd, bytes: usize) -> io::Result<Self> {
@@ -196,6 +245,7 @@ impl SnapshotBudget {
 
 // One reusable private image per grant. A second presentation before the
 // first lease is returned fails, even if the buffer id is still valid.
+#[derive(Debug)]
 struct Slot {
     used: Arc<AtomicUsize>,
     bytes: usize,

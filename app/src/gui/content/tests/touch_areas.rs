@@ -2,8 +2,11 @@
 //! `touch-action` forbids it (`Frame::touch_areas`).
 use super::*;
 use rabbithole_engine::gfx::Color;
-use crate::gui::touch::{TOUCH_ACTION_AUTO, TOUCH_ACTION_PAN_X, TOUCH_ACTION_PAN_Y};
+use crate::gui::touch::{TOUCH_ACTION_PAN_X, TOUCH_ACTION_PAN_Y, TOUCH_ACTION_PINCH};
 use rabbithole_engine::TouchAreas;
+
+/// Nothing is ruled out that a frame tells of.
+const ALL: u8 = TOUCH_ACTION_PAN_X | TOUCH_ACTION_PAN_Y | TOUCH_ACTION_PINCH;
 
 /// A page with a box `#a` of 100x100 at the top left, and `script`.
 fn page(body: &str, script: &str) -> String {
@@ -43,7 +46,7 @@ fn at(a: &TouchAreas, x: f32, y: f32) -> bool {
     a.listens_at((x, y), (0.0, 0.0))
 }
 
-/// The pans the frame says `touch-action` allows at a point.
+/// The pans and the pinch zoom the frame says `touch-action` allows at a point.
 fn pans(a: &TouchAreas, x: f32, y: f32) -> u8 {
     a.action_at((x, y), (0.0, 0.0))
 }
@@ -98,7 +101,7 @@ fn outside_the_blocking_elements_of_a_page_nothing_is_asked() {
     let a = areas(BOX, "document.addEventListener('touchstart', f, {passive: true}); a.addEventListener('touchmove', f, no)");
     only_the_box(&a);
     assert!(!adds(&a, 50.0, 300.0) && !a.action_unknown, "{a:?}");
-    assert_eq!(pans(&a, 50.0, 300.0), TOUCH_ACTION_AUTO);
+    assert_eq!(pans(&a, 50.0, 300.0), ALL);
 }
 
 #[test]
@@ -124,13 +127,17 @@ fn a_listener_on_a_shadow_root_covers_its_host() {
 
 #[test]
 fn touch_action_makes_an_area_with_its_axes() {
-    for (value, bits) in [("none", 0), ("pan-x", TOUCH_ACTION_PAN_X), ("pan-y", TOUCH_ACTION_PAN_Y)] {
+    for (value, bits) in [("none", 0), ("pan-x", TOUCH_ACTION_PAN_X), ("pan-y", TOUCH_ACTION_PAN_Y),
+        ("pan-x pan-y", TOUCH_ACTION_PAN_X | TOUCH_ACTION_PAN_Y), ("pinch-zoom", TOUCH_ACTION_PINCH)] {
         let a = areas(&format!("<div id=a style='touch-action:{value}'></div>"), "");
         assert!(!a.everywhere && !a.action_unknown, "{a:?}");
-        assert_eq!((pans(&a, 50.0, 50.0), pans(&a, 50.0, 300.0)), (bits, TOUCH_ACTION_AUTO), "{value}");
+        assert_eq!((pans(&a, 50.0, 50.0), pans(&a, 50.0, 300.0)), (bits, ALL), "{value}");
         assert!(!at(&a, 50.0, 50.0), "no listener there: {a:?}");
     }
-    nowhere(&areas("<div id=a style='touch-action:auto'></div>", ""));
+    // (`manipulation` only rules the double tap out, which waits for nobody.)
+    for value in ["auto", "manipulation"] {
+        nowhere(&areas(&format!("<div id=a style='touch-action:{value}'></div>"), "document.body.style.touchAction = a.style.touchAction"));
+    }
 }
 
 #[test]
@@ -209,12 +216,12 @@ fn a_handle_in_a_list_does_not_forbid_the_pan_of_its_other_rows() {
     let list = |style: &str| areas(&format!("<div style='width:300px; height:180px; overflow:auto; {style}'>{rows}</div>"), "");
     let a = list("");
     assert!(!a.action_unknown && !a.everywhere, "{a:?}");
-    assert_eq!(pans(&a, 150.0, 90.0), TOUCH_ACTION_AUTO, "{a:?}");
+    assert_eq!(pans(&a, 150.0, 90.0), ALL, "{a:?}");
     assert!(a.unknown_at((150.0, 90.0), (0.0, 0.0)) && a.unknown_at((10.0, 10.0), (0.0, 0.0)), "the page is asked: {a:?}");
     assert!(!a.unknown_at((150.0, 300.0), (0.0, 0.0)), "{a:?}");
     // What the list itself forbids is forbidden on every row.
     let a = list("touch-action:pan-y");
-    assert_eq!((pans(&a, 150.0, 90.0), pans(&a, 150.0, 300.0)), (TOUCH_ACTION_PAN_Y, TOUCH_ACTION_AUTO), "{a:?}");
+    assert_eq!((pans(&a, 150.0, 90.0), pans(&a, 150.0, 300.0)), (TOUCH_ACTION_PAN_Y, ALL), "{a:?}");
     assert!(a.unknown_at((150.0, 90.0), (0.0, 0.0)), "{a:?}");
 }
 
@@ -227,7 +234,7 @@ fn what_moves_inside_a_box_that_clips_it_is_placed_at_that_box() {
     let a = areas(&format!("<div id=a style='position:relative; overflow:hidden; touch-action:pan-y'>{strip}</div>"), listen);
     only_the_box(&a);
     assert!(!a.action_unknown && !a.unknown_at((50.0, 50.0), (0.0, 0.0)), "{a:?}");
-    assert_eq!((pans(&a, 50.0, 50.0), pans(&a, 50.0, 300.0)), (TOUCH_ACTION_PAN_Y, TOUCH_ACTION_AUTO), "{a:?}");
+    assert_eq!((pans(&a, 50.0, 50.0), pans(&a, 50.0, 300.0)), (TOUCH_ACTION_PAN_Y, ALL), "{a:?}");
     // The listener and the `touch-action` are of something that moves.
     let a = areas("<div style='overflow:hidden'><div id=a style='transform:translateX(5px); touch-action:none'></div></div>", listen);
     only_the_box(&a);

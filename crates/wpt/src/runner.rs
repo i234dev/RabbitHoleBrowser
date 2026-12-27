@@ -226,6 +226,9 @@ struct Finger {
     start: (f32, f32),
     last_scroll: (f32, f32),
     down: bool,
+    /// No other finger was down when this one went down: it is the one that
+    /// pans and taps.
+    leads: bool,
     owner: TouchOwner,
     action: TouchAction,
     /// touchstart or a cancelable touchmove before the decision was cancelled.
@@ -237,7 +240,7 @@ struct Finger {
 
 impl Finger {
     fn new(id: u32) -> Finger {
-        Finger { id, pos: (0.0, 0.0), start: (0.0, 0.0), last_scroll: (0.0, 0.0), down: false, owner: TouchOwner::Undecided, action: TouchAction::AUTO, prevented: false, last_tap: None }
+        Finger { id, pos: (0.0, 0.0), start: (0.0, 0.0), last_scroll: (0.0, 0.0), down: false, leads: true, owner: TouchOwner::Undecided, action: TouchAction::AUTO, prevented: false, last_tap: None }
     }
 }
 
@@ -267,6 +270,10 @@ fn user_scroll(engine: &Engine, page: &mut Page, at: (f32, f32), dx: f32, dy: f3
 /// Pan the scroller under the finger, else the page, by the finger's travel
 /// since the last step.
 fn touch_pan(engine: &Engine, page: &mut Page, f: &mut Finger) {
+    // The browser pans with the gesture, not once per finger.
+    if !f.leads {
+        return;
+    }
     let (dx, dy) = (f.last_scroll.0 - f.pos.0, f.last_scroll.1 - f.pos.1);
     f.last_scroll = f.pos;
     if dx == 0.0 && dy == 0.0 {
@@ -320,7 +327,7 @@ fn touch_action_step(engine: &Engine, page: &mut Page, m: rabbithole_engine::Mod
             f.down = false;
             engine.hold_user_scroll(page, false);
             engine.touch(page, TouchPhase::End, f.id, f.pos.0, f.pos.1, m, f.owner != TouchOwner::Browser);
-            if f.owner == TouchOwner::Undecided {
+            if f.owner == TouchOwner::Undecided && f.leads {
                 // A tap: the compatibility mouse events (swallowed by the
                 // engine when touchstart or touchend was cancelled).
                 let was = std::mem::replace(&mut page.pointer.touch_compat, true);
@@ -381,8 +388,12 @@ fn perform_test_driver(engine: &Engine, page: &mut Page, req: &Value) -> Result<
                 for (index, src) in sources.iter().enumerate() {
                     let Some(a) = src["actions"].as_array().and_then(|a| a.get(i)) else { continue };
                     if src["type"].as_str() == Some("pointer") && src["parameters"]["pointerType"].as_str() == Some("touch") {
-                        let f = fingers.entry(index).or_insert_with(|| Finger::new(index as u32 + 2));
-                        touch_action_step(engine, page, m, f, a);
+                        let down = fingers.entry(index).or_insert_with(|| Finger::new(index as u32 + 2)).down;
+                        if a["type"].as_str() == Some("pointerDown") && !down {
+                            let alone = !fingers.values().any(|f| f.down);
+                            fingers.get_mut(&index).expect("inserted").leads = alone;
+                        }
+                        touch_action_step(engine, page, m, fingers.get_mut(&index).expect("inserted"), a);
                         continue;
                     }
                     let button = a["button"].as_u64().unwrap_or(0) as u8;

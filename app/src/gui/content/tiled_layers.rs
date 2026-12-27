@@ -314,9 +314,9 @@ fn live_backdrops_on() -> bool {
 
 pub(super) struct TiledLayers {
     runs: Vec<Run>,
-    /// Counts the tiles ever rastered here: never repeats for a layer id,
-    /// so a receiver that keeps tiles by key and generation is never fooled
-    /// by a layer that changed kind.
+    /// Numbers the tiles, with one counter for all the layers of the tab's
+    /// frames: no number is ever used twice, so a receiver that keeps tiles by
+    /// key and generation is never fooled by a layer that changed kind.
     gen: Arc<AtomicU64>,
     pub totals: LayerWork,
     /// Are the scrollers layers of their own? Read once, as the worker starts: a plan whose

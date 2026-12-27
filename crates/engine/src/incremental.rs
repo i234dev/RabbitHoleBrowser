@@ -998,7 +998,10 @@ impl Engine {
                     continue;
                 }
                 let old = page.anim.base_style(n).or_else(|| previous_styles.get(n).cloned().flatten());
-                if let Some(old) = old.filter(|o| **o != **new) {
+                // (One with no style before may have one to start from.)
+                if old.is_none() && page.incr.style_engine().is_some_and(|e| e.has_starting_style()) {
+                    anim_changes.push((n, None, Some(new.clone())));
+                } else if let Some(old) = old.filter(|o| **o != **new) {
                     anim_changes.push((n, Some(old), Some(new.clone())));
                 }
             }
@@ -1836,7 +1839,8 @@ fn collect_containers(
     let units = |s: &rabbithole_style::ComputedStyle| {
         let (ch, ex, ic) = rabbithole_style::values::font_units(s);
         let z = if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 };
-        ((ch * s.font_size) / z, (ex * s.font_size) / z, (ic * s.font_size) / z, 0.7 * s.font_size / z, s.line_height_px() / z)
+        let cap = rabbithole_style::values::font_cap_height(s).unwrap_or(0.7);
+        ((ch * s.font_size) / z, (ex * s.font_size) / z, (ic * s.font_size) / z, cap * s.font_size / z, s.line_height_px() / z)
     };
     let (root_fs, root_units) = match root_style {
         Some(s) => (s.unzoomed_font_size(), units(s)),

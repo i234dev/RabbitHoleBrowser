@@ -828,6 +828,21 @@ fn text_size_adjust_interpolates_and_color_scheme_flips() {
 }
 
 #[test]
+fn a_backdrop_animates_again_each_time_its_dialog_is_shown() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>dialog[open]::backdrop { animation: fade 100s } @keyframes fade { from { opacity: 0 } }</style><dialog id=d>x</dialog><script>
+        const d = document.getElementById('d');
+        const count = () => d.getAnimations({ subtree: true }).length;
+        d.showModal(); const first = count(); d.close(); const closed = count();
+        setTimeout(() => { d.showModal(); console.log(first, closed, count()); }, 20);</script>",
+    );
+    e.settle_for_snapshot(&mut p, std::time::Duration::from_millis(200));
+    assert_eq!(logs(&mut p), vec!["1 0 1"]);
+}
+
+#[test]
 fn elements_below_inherit_the_animated_color_and_visibility() {
     let out = held(
         "@keyframes c { to { color: rgb(100, 0, 0) } } @keyframes v { from, to { visibility: visible } }

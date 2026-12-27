@@ -1163,6 +1163,9 @@ pub fn build_with_vt(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<
         list.items.extend(overlay);
     }
     list.validate_animated();
+    if root.gutter.is_some() {
+        crate::scrollbars::paint_viewport(root, &mut list.items, (ctx.viewport_width, ctx.viewport_height), (tree.width, tree.height), ctx.page_scroll);
+    }
     list
 }
 
@@ -3123,6 +3126,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 self.paint_collapsed_edges(b, edges);
             }
         }
+        if b.gutter.is_some() {
+            crate::scrollbars::paint(b, &mut self.list.items);
+        }
         if let Some(crate::widgets::Widget::Overlay(items)) = widget {
             for it in items {
                 self.list.push(it);
@@ -4749,7 +4755,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             if d.lines.overline {
                 let t = thick(fm.underline);
-                line(baseline - asc, t);
+                // A thicker overline grows upwards, away from the text.
+                let grown = if d.thickness.is_some() { (t - auto_t).max(0.0) } else { 0.0 };
+                line(baseline - asc - grown, t);
             }
         }
     }

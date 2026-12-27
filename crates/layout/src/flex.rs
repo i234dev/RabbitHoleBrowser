@@ -280,9 +280,11 @@ impl<'a> Layouter<'a> {
         let rtl = style.direction == Direction::Rtl;
         let reverse_main = dir_reverse ^ (axis == Axis::Row && rtl);
         let wrap_reverse = style.flex_wrap == FlexWrap::WrapReverse;
-        // `left`/`right` name physical sides only along a horizontal axis.
+        // `left`/`right` name physical sides along a horizontal axis, and
+        // line-left / line-right along a vertical inline axis (Align 3 §5.1).
         let physical = match (axis, style.writing_mode) {
-            (Axis::Row, wm) if !wm.is_vertical() => Some(reverse_main),
+            (Axis::Row, rabbithole_style::WritingMode::SidewaysLr) => Some(!reverse_main),
+            (Axis::Row, _) => Some(reverse_main),
             // A column's block axis is horizontal in vertical writing modes.
             (Axis::Column, rabbithole_style::WritingMode::VerticalRl) => Some(!dir_reverse),
             (Axis::Column, rabbithole_style::WritingMode::VerticalLr | rabbithole_style::WritingMode::SidewaysLr) => Some(dir_reverse),
@@ -389,6 +391,17 @@ impl<'a> Layouter<'a> {
         // twice per level on every layout).
         for it in items.iter_mut() {
             let child = &b.children[it.idx];
+            // Inside a relayout for definiteness the second one below is
+            // not run: a single line of a definite height already knows
+            // its items' stretched size (§9.8).
+            if axis == Axis::Row && it.stretches && child.kind != BoxKind::Image && self.definite_relayouts > 0 && !is_multi_line(&b.style) && depends_on_definite_height(child) {
+                if let Some(line) = cb.height {
+                    let (min, max) = self.height_limits(&child.style, cb.height, it.edges.pb_v);
+                    let inner = (line - it.edges.pb_v - it.edges.margin_sum(Axis::Column)).max(0.0).min(max).max(min);
+                    self.layout_flex_item(b, it, axis, cbw, cb.height, Some(inner));
+                    continue;
+                }
+            }
             let by_percentage = axis == Axis::Row && it.stretches && child.kind != BoxKind::Image && self.definite_relayouts == 0 && depends_on_definite_height(child);
             if by_percentage || axis == Axis::Row && it.stretches && self.may_remember_measure() && column_with_growing_items(child) {
                 let key = MeasureKey { column: false, size: Some(it.main), cbw, cbh: cb.height, ortho_scroller: self.ortho_scroller };
@@ -760,16 +773,17 @@ impl<'a> Layouter<'a> {
                 Axis::Column => (container_cross, main_extent),
             };
             for c in b.children.iter_mut().filter(|c| c.flow == Flow::Absolute) {
-                // (Items in another writing mode keep the start position.)
-                if c.style.writing_mode != style.writing_mode {
-                    continue;
-                }
                 let (align, flags) = match c.style.align_self {
                     ItemAlign::Auto => (style.align_items, style.align_items_flags),
                     a => (a, c.style.align_self_flags),
                 };
                 let mods = rabbithole_style::AlignMods::of_item(align, flags);
-                let flip_self = axis == Axis::Column && c.style.direction != style.direction;
+                // `self-start` / `self-end` follow the child's own writing
+                // mode (Align 3 §6.1); the factor is turned with the cross
+                // axis below.
+                let own = if c.wm_wrapper { c.children.first().map_or(&c.style, |r| &r.style) } else { &c.style };
+                let cross_horizontal = (axis == Axis::Column) != style.writing_mode.is_vertical();
+                let flip_self = crate::block::self_start_is_far(style.writing_mode, own.writing_mode, own.direction == Direction::Rtl, cross_horizontal) ^ flip_cross;
                 let at_end = match (mods.pos, align) {
                     (AlignPos::Start | AlignPos::Left | AlignPos::Right, _) => Some(false),
                     (AlignPos::End, _) => Some(true),
@@ -1005,8 +1019,20 @@ impl<'a> Layouter<'a> {
         };
         // (Cross limits only matter for ratios and stretched sizes.)
         let (cross_min, cross_max) = if ratio.is_some() || stretch_line.is_some() {
-            let lo = resolve_size(cross_min_prop, avail_cross, bb, pb_cross).unwrap_or(0.0);
-            (lo, resolve_size(cross_max_prop, avail_cross, bb, pb_cross).unwrap_or(f32::INFINITY).max(lo))
+            // An intrinsic keyword limit of a replaced item is its automatic
+            // size in that axis (CSS Sizing 3 §5.1).
+            let natural = (is_replaced && (cross_min_prop.is_intrinsic() || cross_max_prop.is_intrinsic())).then(|| {
+                let mut st = (*child_style).clone();
+                (st.width, st.min_width, st.max_width) = (Length::Auto, Length::Auto, Length::Auto);
+                (st.height, st.min_height, st.max_height) = (Length::Auto, Length::Auto, Length::Auto);
+                let original = std::mem::replace(&mut b.children[idx].style, std::rc::Rc::new(st));
+                let size = self.replaced_size(&b.children[idx], Some(cbw), cbh, edges.pb_h);
+                b.children[idx].style = original;
+                if axis == Axis::Row { size.1 } else { size.0 }
+            });
+            let limit = |l: Length| if l.is_intrinsic() { natural } else { resolve_size(l, avail_cross, bb, pb_cross) };
+            let lo = limit(cross_min_prop).unwrap_or(0.0);
+            (lo, limit(cross_max_prop).unwrap_or(f32::INFINITY).max(lo))
         } else {
             (0.0, f32::INFINITY)
         };
@@ -1208,6 +1234,15 @@ impl<'a> Layouter<'a> {
             && (size != Length::Auto || (min != Length::Auto && min != Length::Px(0.0)) || max != Length::Auto);
         // Measured with its stretched height when that can matter.
         let forced_h = if axis == Axis::Row && child.kind != BoxKind::Image { stretched_cross.filter(|_| may_use_definite_height(child)) } else { None };
+        // The width of an orthogonal item is its block size: its lines wrap at
+        // the stretched height of a single line, or else in the container's
+        // definite height (CSS Writing Modes 4 §7.3.1).
+        let orthogonal_height = if axis == Axis::Row && lines_run_across_row(child) {
+            let margins = child.style.margin.top.resolve_or_zero(cbw) + child.style.margin.bottom.resolve_or_zero(cbw);
+            stretched_cross.map(|h| h + margins).or(cbh.filter(|_| !multi_line))
+        } else {
+            None
+        };
         // The unconstrained row measurement is remembered like the
         // ordinary intrinsic sizes (when those could be cached).
         if unconstrain && axis == Axis::Row && forced_h.is_none() {
@@ -1268,6 +1303,8 @@ impl<'a> Layouter<'a> {
                     // The content size ignores the item's own min/max-width.
                     let (w, _) = self.replaced_size_with(child, Some(fill), cbh, pb, false);
                     (w, w)
+                } else if let Some(line) = orthogonal_height {
+                    self.wm_wrapper_intrinsic_in(child, Some(line))
                 } else {
                     self.intrinsic_forced_h = forced_h;
                     let r = self.intrinsic_in(child, cbh);
@@ -1469,6 +1506,15 @@ impl<'a> Layouter<'a> {
         let margin_top = child.rect.y - it.edges.margin.top;
         let margin_bottom = child.rect.bottom() + it.edges.margin.bottom;
         let synthesized = if b.style.central_baseline() { child.rect.y + child.rect.h / 2.0 } else { child.rect.bottom() };
+        // An item whose block flow runs against the cross axis shares the
+        // group of the opposite preference (Align 3 §9.1).
+        if it.align == ItemAlign::Baseline && crate::grid::runs_against(&b.style, child) {
+            let at = crate::grid::line_baseline(child, !it.last_preference).unwrap_or(synthesized);
+            it.last_baseline = !it.last_preference;
+            it.ascent = at - margin_top;
+            it.below = margin_bottom - at;
+            return;
+        }
         it.ascent = child.first_baseline().unwrap_or(synthesized) - margin_top;
         if it.last_baseline {
             it.below = margin_bottom - child.last_baseline().unwrap_or(synthesized);
@@ -1689,7 +1735,14 @@ impl<'a> Layouter<'a> {
                         (content_min.max(preferred.unwrap_or(0.0)), content_max.max(preferred.unwrap_or(0.0)))
                     }
                 }
-                None => self.intrinsic(c),
+                None => match self.intrinsic_cb_h.filter(|_| row && !wraps && lines_run_across_row(c)) {
+                    // (As in `flex_content_sizes`; not cached.)
+                    Some(h) => {
+                        self.intrinsic_cb_used = true;
+                        self.wm_wrapper_intrinsic_in(c, Some(h))
+                    }
+                    None => self.intrinsic(c),
+                },
             };
             self.intrinsic_forced_h = None;
             let mut lo_hi = (0.0f32, f32::INFINITY);
@@ -1976,6 +2029,12 @@ fn flex_fraction_size(items: &[FlexFraction], use_max: bool) -> f32 {
             (r.base + flex).clamp(f.lo, f.hi).max(0.0) + f.extras
         })
         .sum()
+}
+
+/// Is `c` an item in an orthogonal writing mode, whose lines run along the
+/// cross axis of a row?
+fn lines_run_across_row(c: &LayoutBox) -> bool {
+    c.wm_wrapper && c.wm_kind != crate::tree::WmKind::Flip && c.children.first().is_some_and(|r| r.kind != BoxKind::Image)
 }
 
 /// Whether a flex container is multi-line (`-webkit-box` does not

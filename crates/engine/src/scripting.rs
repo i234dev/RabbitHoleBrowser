@@ -1192,30 +1192,41 @@ impl HostEnv for EngineEnv<'_> {
         id == 1 || page.is_some_and(|page| page.pointer.touch.pointer_active(id))
     }
 
-    fn pending_pointer_capture(&mut self, frame: Option<u64>) -> Option<NodeId> {
+    fn pending_pointer_capture(&mut self, frame: Option<u64>, id: i32) -> Option<NodeId> {
         let page = match frame {
             Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id)?,
             _ => &mut *self.page,
         };
-        page.doc.pending_pointer_capture()
+        match page.pointer.touch.parked(id) {
+            Some(finger) => finger.pending.filter(|&node| page.doc.is_connected(node)),
+            None => page.doc.pending_pointer_capture(),
+        }
     }
 
-    fn set_pointer_capture(&mut self, frame: Option<u64>, node: NodeId) {
+    fn set_pointer_capture(&mut self, frame: Option<u64>, id: i32, node: NodeId) {
         let page = match frame {
             Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id),
             _ => Some(&mut *self.page),
         };
-        if let Some(page) = page.filter(|page| page.pointer.pressed || page.pointer.touch.pointer_active_any()) {
+        let Some(page) = page else { return };
+        if let Some(finger) = page.pointer.touch.parked(id) {
+            if !finger.pointer_cancelled {
+                finger.pending = Some(node);
+            }
+        } else if page.pointer.pressed || page.pointer.touch.pointer_active_any() {
             page.doc.set_pending_pointer_capture(Some(node));
         }
     }
 
-    fn release_pointer_capture(&mut self, frame: Option<u64>, node: NodeId) {
+    fn release_pointer_capture(&mut self, frame: Option<u64>, id: i32, node: NodeId) {
         let page = match frame {
             Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id),
             _ => Some(&mut *self.page),
         };
-        if let Some(page) = page.filter(|page| page.doc.pending_pointer_capture() == Some(node)) {
+        let Some(page) = page else { return };
+        if let Some(finger) = page.pointer.touch.parked(id) {
+            finger.pending = finger.pending.filter(|&pending| pending != node);
+        } else if page.doc.pending_pointer_capture() == Some(node) {
             page.doc.set_pending_pointer_capture(None);
         }
     }
@@ -1826,6 +1837,17 @@ impl HostEnv for EngineEnv<'_> {
         let (b, _) = self.page.layout.box_in_document(&self.page.doc, node)?;
         Some(crate::geometry::box_edges(b))
     }
+    fn scrollbar_space(&mut self, node: NodeId) -> (f32, f32) {
+        if !rabbithole_layout::classic_scrollbars() {
+            return (0.0, 0.0);
+        }
+        self.ensure_layout();
+        if node == rabbithole_dom::Document::ROOT {
+            return self.page.layout.root.scrollbar_space().1;
+        }
+        let edges = self.page.layout.box_in_document(&self.page.doc, node).map(|(b, _)| b.scrollbar_space().0);
+        edges.map_or((0.0, 0.0), |[t, r, b, l]| (l + r, t + b))
+    }
     fn element_scroll(&mut self, node: NodeId) -> Option<((f32, f32), (f32, f32))> {
         self.ensure_layout();
         self.engine.element_scroll(self.page, node)
@@ -1896,6 +1918,26 @@ impl HostEnv for EngineEnv<'_> {
         self.sync_frame_viewport();
         (self.page.viewport.width, self.page.viewport.height)
     }
+    fn manual_scroll_restoration(&self) -> bool {
+        self.page.manual_scroll_restoration
+    }
+    fn set_manual_scroll_restoration(&mut self, manual: bool) {
+        self.page.manual_scroll_restoration = manual;
+    }
+    fn inner_size(&mut self) -> (f32, f32) {
+        let size = self.fresh_viewport();
+        self.engine.inner_size(self.page, size)
+    }
+    fn layout_zoom(&self) -> f32 {
+        let top = self.engine.frames.borrow().parent(self.page.frame_id).is_none();
+        self.engine.viewport_meta.filter(|_| top).unwrap_or(1.0)
+    }
+    fn visual_viewport(&self) -> (f32, f32, f32) {
+        self.page.visual.state()
+    }
+    fn show_from(&mut self, x: f32, y: f32) -> (f32, f32) {
+        self.page.show_from(x, y)
+    }
     fn scroll(&self) -> (f32, f32) {
         self.page.page_scroll
     }
@@ -1932,6 +1974,9 @@ impl HostEnv for EngineEnv<'_> {
     fn scroll_settled(&mut self) -> (f32, f32) {
         self.ensure_layout();
         self.engine.settle_scroll_anchoring(self.page);
+        if crate::snap::root_snap_type(self.page) != self.page.snap_root {
+            self.engine.resnap_after_layout(self.page);
+        }
         self.page.page_scroll
     }
     fn set_scroll(&mut self, x: f32, y: f32) {
@@ -2150,7 +2195,11 @@ impl HostEnv for EngineEnv<'_> {
         }
         self.ensure_layout();
         if let Some(y) = self.page.fragment_scroll(fragment) {
-            self.set_scroll(0.0, y);
+            let (x, y) = match self.page.visual.zoomed {
+                Some((_, x, _)) => self.page.show_from(self.page.page_scroll.0 + x, y),
+                None => (0.0, y),
+            };
+            self.set_scroll(x, y);
         }
     }
     fn history_url_changed(&mut self, url: &str) {
@@ -2922,14 +2971,16 @@ impl HostEnv for EngineEnv<'_> {
             registry.update_focus(self.page.frame_id, node, update);
             if registry.document_has_focus(self.page.frame_id) { node } else { None }
         };
+        let visible = node.map(|n| self.page.focus_should_be_visible(n)).unwrap_or(false);
         if self.page.state.focused != node {
             self.page.doc.break_edit_group();
             self.page.pointer.sequential_focus_start = None;
-            self.page.script.dom_dirty |= self.page.has_dynamic_rules;
+            // (A focus ring comes from the user agent's own rules.)
+            self.page.script.dom_dirty |= self.page.has_dynamic_rules || visible || self.page.state.focus_visible;
         }
         self.page.doc.focus_editing_host(node);
         self.page.state.focused = node;
-        self.page.state.focus_visible = node.map(|n| self.page.focus_should_be_visible(n)).unwrap_or(false);
+        self.page.state.focus_visible = visible;
     }
 }
 
@@ -2972,6 +3023,8 @@ pub struct ScriptOutcome {
     pub dialogs: Vec<Dialog>,
     /// Scroll position requested by scripts.
     pub scroll_to: Option<(f32, f32)>,
+    /// Offset of the visual viewport requested by scripts (a zoomed page).
+    pub visual_to: Option<(f32, f32)>,
 }
 
 /// A tick that ran this long leaves the `load` event to the next one.
@@ -3677,6 +3730,7 @@ impl Engine {
         if out.scroll_to.is_none() {
             out.scroll_to = img_out.scroll_to;
         }
+        out.visual_to = out.visual_to.or(img_out.visual_to);
         (result, out)
     }
 
@@ -3940,7 +3994,13 @@ impl Engine {
         if first && !media_changed {
             return ScriptOutcome::default();
         }
-        self.dispatch_window_event(page, if first { "rh-mediachange" } else { "resize" })
+        if first {
+            return self.dispatch_window_event(page, "rh-mediachange");
+        }
+        let mut out = self.dispatch_window_event(page, "resize");
+        // Media queries are evaluated after the resize steps (HTML §8.1.7.3).
+        out.merge(self.dispatch_window_event(page, "rh-mediachange"));
+        out
     }
 
     fn fire_scroll_events(&self, page: &mut Page) -> ScriptOutcome {
@@ -4191,8 +4251,17 @@ impl Engine {
             }
         }
         self.sync_frames(page);
+        // (After the events: `popstate` still sees the old `:target`.)
+        let retargeted = page.set_target(url.fragment.as_deref());
+        if retargeted && page.has_dynamic_rules {
+            self.restyle(page);
+        }
         if let Some(y) = self.fragment_scroll(page, url.fragment.as_deref().unwrap_or("")) {
-            self.set_instant_page_scroll(page, 0.0, y);
+            let (x, y) = match page.visual.zoomed {
+                Some((_, x, _)) => page.show_from(page.page_scroll.0 + x, y),
+                None => (0.0, y),
+            };
+            self.set_instant_page_scroll(page, x, y);
         }
         if let Some(target) = url.fragment.as_deref().and_then(|f| page.indicated_node(f)) {
             self.target_scroll_markers(page, target);
@@ -4469,6 +4538,7 @@ impl Engine {
         out.new_windows = std::mem::take(&mut page.script.new_windows);
         out.dialogs = std::mem::take(&mut page.script.dialogs);
         out.scroll_to = page.requested_scroll.take();
+        out.visual_to = page.visual.moved.take();
         if let Ok(mut ls) = self.local_storage.lock() {
             let _ = ls.save();
         }

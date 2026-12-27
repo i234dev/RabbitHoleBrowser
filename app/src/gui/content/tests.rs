@@ -19,7 +19,7 @@ mod consent;
 mod controls;
 mod vertical_scroll;
 mod editing;
-mod far;
+pub(in crate::gui) mod far;
 mod feeds;
 mod fixed_reuse;
 mod focus;

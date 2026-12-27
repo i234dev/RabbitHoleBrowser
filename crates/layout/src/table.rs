@@ -47,6 +47,8 @@ struct CellInfo {
     col: usize,
     rowspan: usize,
     colspan: usize,
+    /// It spans columns in the markup, whether or not they were merged.
+    spanning: bool,
 }
 
 struct MeasuredCell {
@@ -138,6 +140,44 @@ fn uses_fixed_layout(style: &ComputedStyle) -> bool {
 }
 
 /// Build the slot grid of a table (HTML table model, simplified).
+/// In the automatic layout a column in which no cell starts, and which no
+/// `col` gives a width, takes no room and no border spacing (CSS Tables 3,
+/// "track merging"): it is removed from the grid. The first `explicit`
+/// columns come from `col` elements: they stay where a cell spans them.
+/// Returns the columns left.
+fn merge_columns(g: &mut Grid, ncols: usize, explicit: usize) -> usize {
+    if g.cells.is_empty() {
+        return ncols;
+    }
+    let mut kept: Vec<bool> = g.col_widths.iter().map(|w| !matches!(w, Length::Auto | Length::Px(0.0))).collect();
+    for c in &g.cells {
+        kept[c.col] = true;
+        kept[c.col..(c.col + c.colspan).min(explicit).max(c.col)].fill(true);
+    }
+    if kept.iter().all(|&k| k) {
+        return ncols;
+    }
+    // The new index of each old column line.
+    let mut line = Vec::with_capacity(ncols + 1);
+    let mut n = 0;
+    for &k in &kept {
+        line.push(n);
+        n += usize::from(k);
+    }
+    line.push(n);
+    for c in &mut g.cells {
+        c.colspan = line[c.col + c.colspan] - line[c.col];
+        c.col = line[c.col];
+    }
+    for b in &mut g.col_boxes {
+        b.span = line[(b.first + b.span).min(ncols)] - line[b.first.min(ncols)];
+        b.first = line[b.first.min(ncols)];
+    }
+    let mut old = kept.iter();
+    g.col_widths.retain(|_| old.next() == Some(&true));
+    n
+}
+
 fn build_grid(table: &LayoutBox, doc: &rabbithole_dom::Document) -> Grid {
     let mut g = Grid::default();
     // Row order: the first header group, then the body, then the first
@@ -243,13 +283,16 @@ fn build_grid(table: &LayoutBox, doc: &rabbithole_dom::Document) -> Grid {
                     *slot = true;
                 }
             }
-            g.cells.push(CellInfo { row_path: g.rows[r], idx, row: r, col, rowspan, colspan });
+            g.cells.push(CellInfo { row_path: g.rows[r], idx, row: r, col, rowspan, colspan, spanning: colspan > 1 });
             col += colspan;
             ncols = ncols.max(col);
         }
     }
-    g.ncols = ncols;
     g.col_widths.resize(ncols, Length::Auto);
+    if !uses_fixed_layout(&table.style) {
+        ncols = merge_columns(&mut g, ncols, ncol_elems);
+    }
+    g.ncols = ncols;
     g.slots = vec![vec![None; ncols]; nrows];
     for (i, c) in g.cells.iter().enumerate() {
         for rr in c.row..c.row + c.rowspan {
@@ -600,6 +643,24 @@ impl<'a> Layouter<'a> {
         }
     }
 
+    /// The part of a spanning cell's percentage that its columns do not
+    /// have yet goes to the columns without one, in proportion to their
+    /// maximum widths, or evenly when they are all empty (CSS Tables 3
+    /// §3.8.3).
+    fn apply_colspan_percentage(cols: &mut Columns, range: Range<usize>, percent: f32) {
+        let has: f32 = cols.pct[range.clone()].iter().flatten().sum();
+        let rest: Vec<usize> = range.filter(|&c| cols.pct[c].is_none()).collect();
+        let surplus = percent - has;
+        if surplus <= 0.0 || rest.is_empty() {
+            return;
+        }
+        let total: f32 = rest.iter().map(|&c| cols.max[c]).sum();
+        for &c in &rest {
+            let part = if total > 0.0 { cols.max[c] / total } else { 1.0 / rest.len() as f32 };
+            cols.pct[c] = Some(surplus * part);
+        }
+    }
+
     /// Per-column min/max widths (cell border boxes).
     fn column_constraints(&mut self, table: &mut LayoutBox, g: &Grid) -> Columns {
         let n = g.ncols;
@@ -683,10 +744,17 @@ impl<'a> Layouter<'a> {
                 _ => None,
             };
             let (s, e) = (info.col, info.col + info.colspan);
+            if info.colspan > 1 {
+                if let Some(p) = pct {
+                    Self::apply_colspan_percentage(&mut cols, s..e, p);
+                }
+            }
             if info.colspan == 1 {
                 cols.min[s] = cols.min[s].max(cmin);
                 cols.max[s] = cols.max[s].max(cmax);
-                if let Some(f) = fixed {
+                // (A spanning cell's width does not constrain its columns,
+                // also when they merged into one, Tables 3 §3.8.)
+                if let Some(f) = fixed.filter(|_| !info.spanning) {
                     cols.fixed[s] = Some(cols.fixed[s].unwrap_or(0.0).max(f));
                 }
                 if let Some(p) = pct {
@@ -698,7 +766,7 @@ impl<'a> Layouter<'a> {
                 let declared = fixed.is_some();
                 let fixed = |c: usize| cols.fixed[c].is_some() && cols.pct[c].is_none();
                 let auto = |c: usize| cols.fixed[c].is_none() && cols.pct[c].is_none();
-                if !table.style.border_collapse && range.clone().any(fixed) && range.clone().any(auto) {
+                if !table.style.border_collapse && range.clone().any(fixed) && range.clone().any(auto) || range.clone().any(|c| cols.pct[c].is_some()) {
                     Self::apply_mixed_colspan_widths(&mut cols, range, cmin - gaps, cmax - gaps);
                     continue;
                 }
@@ -786,18 +854,23 @@ impl<'a> Layouter<'a> {
             return min.to_vec();
         }
         let mut out = min.to_vec();
-        // Percentage columns first.
+        // Percentage columns first; when there is not room for all of them
+        // each gets the same part of what it is missing (CSS Tables 3
+        // §3.9.3, the min-content-percentage guess).
         let mut remaining = w - sum_min;
         let mut pct_total = 0.0;
-        for c in 0..n {
-            if let Some(p) = pct[c] {
-                let p = p.min(100.0 - pct_total).max(0.0);
-                pct_total += p;
-                let want = (w * p / 100.0).max(min[c]);
-                let add = (want - min[c]).min(remaining).max(0.0);
-                out[c] += add;
-                remaining -= add;
+        let want: Vec<f32> = (0..n).map(|c| pct[c].map_or(0.0, |p| {
+            let p = p.min(100.0 - pct_total).max(0.0);
+            pct_total += p;
+            (w * p / 100.0 - min[c]).max(0.0)
+        })).collect();
+        let total: f32 = want.iter().sum();
+        if total > 0.0 {
+            let part = (remaining / total).min(1.0);
+            for c in 0..n {
+                out[c] += want[c] * part;
             }
+            remaining -= total * part;
         }
         let fixed: Vec<usize> = (0..n).filter(|&c| pct[c].is_none() && fixed_widths[c].is_some()).collect();
         let auto: Vec<usize> = (0..n).filter(|&c| pct[c].is_none() && fixed_widths[c].is_none()).collect();
@@ -826,7 +899,8 @@ impl<'a> Layouter<'a> {
             } else {
                 (0..n).collect()
             };
-            let weights: Vec<f32> = targets.iter().map(|&c| out[c]).collect();
+            // (Percentage columns share it by their percentages.)
+            let weights: Vec<f32> = targets.iter().map(|&c| pct[c].filter(|p| *p > 0.0).unwrap_or(out[c])).collect();
             let mut add = vec![0.0; targets.len()];
             spread(&mut add, &weights, remaining);
             for (k, &c) in targets.iter().enumerate() {
@@ -844,6 +918,7 @@ impl<'a> Layouter<'a> {
         let mut widths: Vec<Option<f32>> = g.col_widths.iter().map(plain).collect();
         let mut percent: Vec<bool> = g.col_widths.iter().map(|l| matches!(l, Length::Percent(_))).collect();
         let mut border_floors = Vec::new();
+        let spacing = self.spacing(table).0;
         let rtl = table.style.direction == rabbithole_style::Direction::Rtl;
         // Only the first row participates in fixed column sizing.
         for info in g.cells.iter().take_while(|c| c.row == 0) {
@@ -861,13 +936,26 @@ impl<'a> Layouter<'a> {
             }
             let ex = cell_extras(&cell.style);
             let Some(cw) = plain(&cell.style.width) else { continue };
-            let cw = if cell.style.box_sizing == BoxSizing::BorderBox { cw } else { cw + ex };
+            let cw = if cell.style.box_sizing == BoxSizing::BorderBox { cw.max(ex) } else { cw + ex };
             let span = info.colspan as f32;
+            // (A length covers the spacing between the columns too; a
+            // percentage is shared as it is.)
+            let share = if matches!(cell.style.width, Length::Percent(_)) { cw / span } else { (cw - (span - 1.0) * spacing).max(0.0) / span };
             for c in info.col..info.col + info.colspan {
                 if widths[c].is_none() {
-                    widths[c] = Some(cw / span);
+                    widths[c] = Some(share);
                     percent[c] = matches!(cell.style.width, Length::Percent(_));
                 }
+            }
+        }
+        // Percentages that do not fit beside the lengths share the room the
+        // lengths leave.
+        let sum = |percentages: bool| widths.iter().zip(&percent).filter(|(_, &p)| p == percentages).filter_map(|(x, _)| *x).sum::<f32>();
+        let (lengths, percentages) = (sum(false), sum(true));
+        if percentages > 0.0 && w > 0.0 && lengths + percentages > w + 0.01 {
+            let part = (w - lengths).max(0.0) / percentages;
+            for (x, _) in widths.iter_mut().zip(&percent).filter(|(_, &p)| p) {
+                *x = x.map(|x| x * part);
             }
         }
         let used: f32 = widths.iter().flatten().sum();
@@ -900,7 +988,10 @@ impl<'a> Layouter<'a> {
             width.unwrap_or_else(|| share.max(border_floors.get(c).copied().unwrap_or(0.0)))
         }).collect();
         let total: f32 = out.iter().sum();
-        if free == 0 && total < w && total > 0.0 {
+        if free == 0 && total == 0.0 && w > 0.0 && !out.is_empty() {
+            let each = w / out.len() as f32;
+            out.fill(each);
+        } else if free == 0 && total < w && total > 0.0 {
             // All columns sized: the extra goes to them proportionally,
             // to the non-percentage ones when there are any.
             let fixed: f32 = out.iter().zip(&percent).filter(|(_, p)| !**p).map(|(x, _)| *x).sum();
@@ -1224,7 +1315,8 @@ impl<'a> Layouter<'a> {
             };
             let cells = || g.cells.iter().filter(|c| c.row == r).map(|c| cell_ref(b, c));
             let aligned = cells().any(|c| baseline_aligned(&c.style) && !(cell_is_empty(c) && c.first_baseline().is_none()));
-            let base = if aligned { Some(row_base[r]) } else { cells().map(|c| c.content_rect.bottom() - row_y[r]).reduce(f32::max) };
+            // (A row without cells has its baseline at its top.)
+            let base = if aligned { Some(row_base[r]) } else { cells().map(|c| c.content_rect.bottom() - row_y[r]).reduce(f32::max).or(Some(0.0)) };
             b.edge_baselines = !aligned;
             b.flex_baselines[set] = base.map_or(crate::tree::FLEX_BASELINE_UNSET, |base| (row_y[r] + base - b.rect.y).to_bits());
         }

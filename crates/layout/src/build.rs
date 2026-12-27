@@ -857,6 +857,9 @@ impl<'a> Builder<'a> {
         if contained && (style.contain_paint || style.contain_layout) {
             b.bfc_root = true;
         }
+        if b.clips && crate::scrollbars::classic_scrollbars() {
+            crate::scrollbars::reserve_static(&mut b);
+        }
         if matches!(tag, "td" | "th") {
             if let Some(cs) = doc.attr(node, "colspan").and_then(|v| v.trim().parse::<u32>().ok()) {
                 b.colspan = cs.clamp(1, 1000);
@@ -935,7 +938,10 @@ impl<'a> Builder<'a> {
             "input" => self.build_input(node, style),
             "select" => {
                 let (kids, min_w) = self.build_select(node, style);
-                let min_w = min_w.filter(|_| !style.field_sizing_content());
+                // (Size containment with a `contain-intrinsic-width` sizes
+                // the control as if it had no options.)
+                let contained = (style.contain_size || style.container_size) && style.contain_intrinsic_width.is_some();
+                let min_w = min_w.filter(|_| !style.field_sizing_content() && !contained);
                 if let Some(w) = min_w {
                     // Wide enough for the longest option (a menu sizes to
                     // its options, not to the selected one).
@@ -958,7 +964,21 @@ impl<'a> Builder<'a> {
                     t = LayoutBox::new(BoxKind::Text, None, self.placeholder_style(node, style));
                     t.text = Some(Rc::from(if ph.is_empty() { "\u{200B}" } else { ph }));
                 } else {
-                    t = LayoutBox::new(BoxKind::Text, None, style.clone());
+                    // A text area shows the spaces and line breaks of its
+                    // value whatever `white-space` says (HTML §15.5.14,
+                    // as browsers do): only wrapping follows it.
+                    use rabbithole_style::WhiteSpace;
+                    let preserving = match style.white_space {
+                        WhiteSpace::Normal | WhiteSpace::PreLine => Some(WhiteSpace::PreWrap),
+                        WhiteSpace::Nowrap => Some(WhiteSpace::Pre),
+                        _ => None,
+                    };
+                    let style = preserving.map_or_else(|| style.clone(), |ws| {
+                        let mut s = (**style).clone();
+                        s.white_space = ws;
+                        Rc::new(s)
+                    });
+                    t = LayoutBox::new(BoxKind::Text, None, style);
                     t.text = Some(Rc::from(value.as_str()));
                 }
                 vec![t]
@@ -1580,6 +1600,15 @@ impl<'a> Builder<'a> {
         // element: an anonymous block after another block is not it.
         if flow && parent_style.text_indent_flags == 0 && out.iter().any(|c| c.flow.is_in_flow()) {
             anon_style.text_indent = rabbithole_style::Length::ZERO;
+        }
+        // `text-overflow` applies to the block container's lines, also to
+        // those an anonymous block holds for it (CSS Overflow 3 §6.1). The
+        // box never clips: the line layout asks this of anonymous boxes only.
+        if parent_style.text_overflow != rabbithole_style::TextOverflow::Clip
+            && (parent_style.overflow_x.clips() || parent_style.overflow_y.clips())
+            && !matches!(parent_style.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+        {
+            anon_style.text_overflow = parent_style.text_overflow.clone();
         }
         let style = Rc::new(anon_style);
         let mut anon = LayoutBox::new(BoxKind::AnonymousBlock, None, style);

@@ -140,8 +140,38 @@ public abstract class RendererActivity extends NativeActivity {
         });
     }
 
+    /** Main thread only. */
+    private GpuLink gpu;
+
+    /** Called by a native thread. Duplicates the fd before returning. */
+    public final boolean bindGpu(int id, int fd) {
+        if (destroying || fd < 0) return false;
+        try {
+            GpuLink link = new GpuLink(getApplicationContext(), id, ParcelFileDescriptor.fromFd(fd));
+            runOnUiThread(() -> {
+                if (gpu != null) gpu.close();
+                gpu = link;
+                if (destroying) link.close();
+                else link.bind();
+            });
+            return true;
+        } catch (IOException e) {
+            Log.e(TAG, "Cannot duplicate GPU socket", e);
+            return false;
+        }
+    }
+
+    public final void unbindGpu(int id) {
+        runOnUiThread(() -> {
+            if (gpu == null || gpu.id != id) return;
+            gpu.close();
+            gpu = null;
+        });
+    }
+
     @Override protected void onDestroy() {
         destroying = true;
+        if (gpu != null) gpu.close();
         for (Link link : links.values()) link.close();
         super.onDestroy();
     }

@@ -50,7 +50,8 @@ impl App {
 
     pub(crate) fn page_scrollbar(&self) -> Option<PageScrollbar> {
         let tab = self.tab()?;
-        PageScrollbar::new(self.chrome().page_area(), self.ui_scale(), tab.content_size().1, self.css_viewport().height, tab.scroll.1)
+        let visual = tab.visual;
+        PageScrollbar::new(self.chrome().page_area(), self.ui_scale(), tab.content_size().1, self.css_viewport().height / visual.scale, tab.scroll.1 + visual.y)
     }
 
     /// Called before forwarding a page press. The whole track owns input,
@@ -94,7 +95,8 @@ impl App {
         };
         if let Some(grab) = drag.grab {
             let x = self.tab().unwrap().scroll.0;
-            self.set_scroll(x, bar.scroll_at(self.cursor.y as f32 - grab));
+            let y = bar.scroll_at(self.cursor.y as f32 - grab) - self.visual().y;
+            self.set_scroll(x, y);
         }
         self.apply_cursor();
         true

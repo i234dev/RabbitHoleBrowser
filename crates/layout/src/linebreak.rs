@@ -383,6 +383,9 @@ pub(crate) fn direct_break(rules: &Rules, before_a: Option<Unit>, a: Unit, b: Un
         (AL | HL | NU, OP) if !wide(b.c) => return false,
         (CP, AL | HL | NU) if !wide(a.c) => return false,
         (RI, RI) | (EB, EM) => return false,
+        // Browsers keep runs of ASCII prefix and postfix signs together
+        // (`\\\`, `$$`), which UAX #14 alone would let break.
+        (PR | PO, PR | PO) if a.c.is_ascii() && b.c.is_ascii() => return false,
         _ => {}
     }
     // keep-all: no break between letters.
@@ -476,6 +479,12 @@ mod tests {
         }
         out.push(w[start..].to_string());
         out
+    }
+
+    #[test]
+    fn ascii_signs_stay_together_under_break_all() {
+        let rules = Rules { line_break: 0, word_break: 3, cjk: false, break_spaces: false };
+        assert_eq!(split(rules, r"XX\\\"), ["X", "X", r"\\\"]);
     }
 
     #[test]

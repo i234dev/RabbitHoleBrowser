@@ -51,8 +51,10 @@ mod sizes;
 mod text;
 mod userscroll;
 mod view_transition;
+mod visual;
 
 pub use select::{SelectStart, TextRun};
+pub use visual::{ScreenAnchor, ZoomLimits};
 
 pub use forms::{ChosenFile, ControlKind};
 pub use pointer::{ClickAction, Modifiers};
@@ -1702,8 +1704,10 @@ impl Loader {
         let mut sources: Vec<(Src, Option<NodeId>, Option<NodeId>)> = Vec::new();
         // `<link>` elements with integrity metadata.
         let mut link_integrity: HashMap<NodeId, String> = HashMap::new();
+        // Alternate style sheets nobody enabled: fetched, not applied.
+        let mut unapplied: std::collections::HashSet<NodeId> = Default::default();
         let quirks = doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks;
-        let scan = |root: NodeId, scope: Option<NodeId>, sources: &mut Vec<(Src, Option<NodeId>, Option<NodeId>)>, link_integrity: &mut HashMap<NodeId, String>| {
+        let mut scan = |root: NodeId, scope: Option<NodeId>, sources: &mut Vec<(Src, Option<NodeId>, Option<NodeId>)>, link_integrity: &mut HashMap<NodeId, String>| {
             for n in doc.descendants(root) {
                 let Some(el) = doc.element(n) else { continue };
                 // With scripting enabled `<noscript>` content is inert raw text
@@ -1712,7 +1716,18 @@ impl Loader {
                 if matches!(el.tag.as_str(), "style" | "link") && self.load_scripts && in_noscript(doc, n) {
                     continue;
                 }
-                if let Some((source, text)) = doc.sheet_overrides.get(&n) {
+                // A disabled link has no style sheet and requests none.
+                if el.tag == "link" {
+                    if el.attr("disabled").is_some() {
+                        continue;
+                    }
+                    if el.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("alternate")))
+                        && !doc.enabled_sheet_links.contains(&n)
+                    {
+                        unapplied.insert(n);
+                    }
+                }
+                if let Some((source, text)) = doc.sheet_overrides.get(&n).filter(|_| !unapplied.contains(&n)) {
                     // Sheet modified through the CSSOM (insertRule, ...).
                     if el.tag == "link" || *source == doc.text_content(n) {
                         let media = el.attr("media").map(|m| m.to_string());
@@ -1863,6 +1878,9 @@ impl Loader {
         // ids: the style engine tells sheets apart by id.
         let mut occurrences: HashMap<Src, u32> = HashMap::new();
         for (s, scope, elem) in sources {
+            if elem.is_some_and(|n| unapplied.contains(&n)) {
+                continue;
+            }
             if let Some(root) = scope {
                 if let Some(&i) = shadow_sheet_of.get(&s) {
                     sheets[i].shadow_scopes.push(root);
@@ -3025,6 +3043,10 @@ pub struct Engine {
     pub(crate) prefers_dark: bool,
     /// The whole display in CSS pixels, when the embedder knows it (see [`Engine::set_screen_size`]).
     pub screen_size: Option<(f32, f32)>,
+    /// Heed the viewport meta of top documents (phones), and how many times
+    /// narrower than the screen the view is because the document asked for it
+    /// ([`ZoomLimits::layout`]). `None`: only the size of the view counts.
+    pub viewport_meta: Option<f32>,
     /// How `confirm()`/`prompt()` are answered on newly built pages
     /// (before their scripts run).
     pub dialog_policy: scripting::DialogPolicy,
@@ -3149,11 +3171,15 @@ pub struct Page {
     pub cosmetic_sheet: Option<Stylesheet>,
     /// Scroll position requested by scripts (consumed by the UI).
     pub requested_scroll: Option<(f32, f32)>,
+    /// `history.scrollRestoration` is `manual`.
+    pub manual_scroll_restoration: bool,
     /// A layout moved `page_scroll` to keep the scroll anchor in place
     /// (the embedder follows and clears it).
     pub scroll_anchored: bool,
     /// Layout count and snap signatures at the last re-snap check.
     pub(crate) snap_layouts: u64,
+    /// The root's `scroll-snap-type` at the last check.
+    pub(crate) snap_root: Option<(bool, bool, bool)>,
     pub(crate) initial_scroll: snap::InitialScroll,
     pub(crate) scroll_snapshots: std::collections::HashMap<NodeId, snap::ScrollSnapshot>,
     /// A re-snap is running (its own scrolls lay out again).
@@ -3199,6 +3225,8 @@ pub struct Page {
     svg_filters: svg_filters::Cache,
     /// Hover / pressed-button state for pointer events.
     pub pointer: pointer::PointerState,
+    /// Pinch zoom (see [`visual`]).
+    pub(crate) visual: visual::VisualState,
     /// Incremental style/layout state (see [`incremental`]).
     pub incr: incremental::IncrementalState,
     /// Engine-wide id of this document's browsing context.
@@ -3340,6 +3368,7 @@ impl Engine {
             device_pixel_ratio: 1.0,
             prefers_dark: false,
             screen_size: None,
+            viewport_meta: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
             link_download: None,
@@ -3375,6 +3404,7 @@ impl Engine {
             device_pixel_ratio: 1.0,
             prefers_dark: false,
             screen_size: None,
+            viewport_meta: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
             link_download: None,
@@ -3688,6 +3718,7 @@ impl Engine {
             }
         }
         let has_dynamic_rules = loaded.sheets.iter().any(sheet_has_dynamic_rules);
+        let target = target_id(loaded.url.fragment.as_deref());
         let loaded_sandbox = loaded.sandbox;
         let mut frame = self.frame_context.borrow_mut().take();
         let inherited_policy = frame.as_mut().and_then(|f| f.inherited_policy.take());
@@ -3736,12 +3767,14 @@ impl Engine {
             background: Color::TRANSPARENT,
             page_scroll: (0.0, 0.0),
             scroll_offsets: HashMap::new(),
-            state: MatchState::default(),
+            state: MatchState { target_id: target, ..Default::default() },
             has_dynamic_rules,
             script: ScriptState::default(),
             requested_scroll: None,
+            manual_scroll_restoration: false,
             scroll_anchored: false,
             snap_layouts: 0,
+            snap_root: None,
             initial_scroll: Default::default(),
             scroll_snapshots: Default::default(),
             snapping: false,
@@ -3764,6 +3797,7 @@ impl Engine {
             snap_changes: Vec::new(),
             snap_held: Vec::new(),
             pointer: pointer::PointerState::default(),
+            visual: Default::default(),
             sheet_signature: 0,
             prefers_dark: frame.as_ref().map_or(self.prefers_dark, |f| f.dark),
             color_scheme_meta: None,
@@ -3966,6 +4000,7 @@ impl Engine {
         if out.scroll_to.is_some() {
             page.requested_scroll = out.scroll_to;
         }
+        page.visual.moved = out.visual_to.or(page.visual.moved);
         self.shrink_oversized_images(page);
         // `<meta http-equiv="refresh" content="N; url=...">` (N <= 5 s is
         // followed right away; longer delays are left to the user).
@@ -4368,8 +4403,10 @@ impl Engine {
             registry.update_focus(page.frame_id, node, update);
             if registry.document_has_focus(page.frame_id) { node } else { None }
         };
+        let ring = page.state.focus_visible;
         let changed = self.update_page_focus(page, focused);
-        if changed && page.has_dynamic_rules {
+        // (The focus ring is the user agent's own `:focus-visible` rule.)
+        if changed && (page.has_dynamic_rules || ring || page.state.focus_visible) {
             self.restyle(page);
         }
         changed
@@ -5300,6 +5337,11 @@ fn stylesheet_signature(doc: &Document) -> u64 {
     h.finish()
 }
 
+/// The id `:target` matches for a URL with this fragment.
+pub(crate) fn target_id(fragment: Option<&str>) -> Option<std::sync::Arc<str>> {
+    fragment.filter(|f| !f.is_empty()).map(|f| rabbithole_net::percent_decode(f).into())
+}
+
 fn sheet_has_dynamic_rules(sheet: &Stylesheet) -> bool {
     use rabbithole_css::selector::{Compound, Pseudo};
     fn compound_dynamic(c: &Compound) -> bool {
@@ -5539,7 +5581,8 @@ impl Page {
     pub fn fragment_scroll(&self, fragment: &str) -> Option<f32> {
         let fragment = fragment.trim_start_matches('#');
         let id = rabbithole_net::percent_decode(fragment);
-        let max = (self.content_height() - self.viewport.height).max(0.0);
+        // (The screen can show the end of a zoomed page alone.)
+        let max = (self.content_height() - self.viewport.height / self.visual.state().0).max(0.0);
         if let Some(target) = self.indicated_node(fragment) {
             // Contents hidden by `content-visibility: hidden` cannot be
             // scrolled to (CSS Contain 2 §4).
@@ -5581,7 +5624,7 @@ impl Page {
 
     /// Make the element `fragment` names the `:target`; true when that changed.
     pub(crate) fn set_target(&mut self, fragment: Option<&str>) -> bool {
-        let id = fragment.and_then(|f| self.indicated_node(f)).and_then(|n| self.doc.attr(n, "id")).map(str::to_owned);
+        let id = fragment.and_then(|f| self.indicated_node(f)).and_then(|n| self.doc.attr(n, "id")).map(std::sync::Arc::from);
         let changed = self.state.target_id != id;
         self.state.target_id = id;
         changed
@@ -5595,6 +5638,23 @@ impl Page {
             self.doc.descendants(Document::ROOT)
                 .find(|&n| self.doc.is_element(n, "a") && self.doc.attr(n, "name") == Some(id))
         })
+    }
+
+    /// The box of the innermost block under a viewport point (document
+    /// coordinates): what a double tap zooms to.
+    pub fn block_at_viewport(&self, x: f32, y: f32) -> Option<Rect> {
+        self.block_node_at_viewport(x, y).map(|(_, rect)| rect)
+    }
+
+    pub(crate) fn block_node_at_viewport(&self, x: f32, y: f32) -> Option<(NodeId, Rect)> {
+        let mut node = Some(self.node_at_viewport(x, y)?);
+        while let Some(n) = node {
+            if let Some((_, rect)) = self.layout.box_in_document(&self.doc, n).filter(|(b, _)| !b.is_inline_level()) {
+                return Some((n, rect));
+            }
+            node = self.doc.flat_parent(n);
+        }
+        None
     }
 
     /// Border-box rect of an element (document coordinates); climbs to a

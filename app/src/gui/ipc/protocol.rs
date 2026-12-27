@@ -54,6 +54,10 @@ pub enum ToRenderer {
         /// read by the browser: renderers cannot read system properties).
         #[cfg(target_os = "android")]
         media_stats: bool,
+        /// WebGL may be drawn by the GPU process
+        /// (`debug.rabbithole.webgl_gpu`): [`ToBrowser::GpuOpen`] may be sent.
+        #[cfg(target_os = "android")]
+        webgl_gpu: bool,
     },
     /// Start a content worker for a tab.
     StartTab {
@@ -332,6 +336,11 @@ pub enum ToBrowser {
     /// Ask for a read-only descriptor of font file `file` of the catalog the
     /// browser sent. Never a path. The answer is `Granted`.
     FontOpen { id: u64, file: u32 },
+    /// Ask for a connection to the GPU process, for WebGL (Android, and only
+    /// after a `Hello` that allows it; a violation otherwise). `lost`: the last
+    /// one broke. The answer is `Granted` with the socket; a refusal means
+    /// drawing in software.
+    GpuOpen { id: u64, lost: bool },
     /// Work for an H.264 decoder the browser runs for this renderer
     /// (isolated Android renderer; a violation on other platforms).
     Avc(AvcRequest),
@@ -437,7 +446,7 @@ pub enum RpcReply {
 impl Encode for ToRenderer {
     fn encode(&self, w: &mut Writer) {
         match self {
-            ToRenderer::Hello { filter_lists, private, #[cfg(target_os = "android")] avc, #[cfg(target_os = "android")] media_stats } => {
+            ToRenderer::Hello { filter_lists, private, #[cfg(target_os = "android")] avc, #[cfg(target_os = "android")] media_stats, #[cfg(target_os = "android")] webgl_gpu } => {
                 w.tag(0);
                 filter_lists.encode(w);
                 private.encode(w);
@@ -445,6 +454,8 @@ impl Encode for ToRenderer {
                 avc.encode(w);
                 #[cfg(target_os = "android")]
                 media_stats.encode(w);
+                #[cfg(target_os = "android")]
+                webgl_gpu.encode(w);
             }
             ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window,
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] site,
@@ -497,6 +508,8 @@ impl Decode for ToRenderer {
                 avc: bool::decode(r)?,
                 #[cfg(target_os = "android")]
                 media_stats: bool::decode(r)?,
+                #[cfg(target_os = "android")]
+                webgl_gpu: bool::decode(r)?,
             },
             1 => ToRenderer::StartTab {
                 tab: u64::decode(r)?,
@@ -633,6 +646,7 @@ impl Encode for ToBrowser {
                 buffer.encode(w);
             }
             ToBrowser::FontOpen { id, file } => { w.tag(20); id.encode(w); file.encode(w); }
+            ToBrowser::GpuOpen { id, lost } => { w.tag(70); id.encode(w); lost.encode(w); }
             ToBrowser::Avc(request) => { w.tag(21); request.encode(w); }
             ToBrowser::Stats { seq, at_ms, cpu_ms, memory_kb, memory_is_rss, read_us } => {
                 w.tag(22); seq.encode(w); at_ms.encode(w); cpu_ms.encode(w); memory_kb.encode(w); memory_is_rss.encode(w); read_us.encode(w);
@@ -721,6 +735,7 @@ impl ToBrowser {
             19 => ToBrowser::FreeBuffer { tab: u64::decode(r)?, epoch: u64::decode(r)?, kind: u8::decode(r)?, stream: u32::decode(r)?, buffer: u32::decode(r)? },
             20 => ToBrowser::FontOpen { id: u64::decode(r)?, file: u32::decode(r)? },
             21 => ToBrowser::Avc(AvcRequest::decode(r)?),
+            70 => ToBrowser::GpuOpen { id: u64::decode(r)?, lost: bool::decode(r)? },
             23 => ToBrowser::TileFrame { tab: u64::decode(r)?, epoch: u64::decode(r)?, meta: r.byte_vec()? },
             22 => ToBrowser::Stats { seq: u32::decode(r)?, at_ms: u64::decode(r)?, cpu_ms: u64::decode(r)?, memory_kb: Option::<u64>::decode(r)?, memory_is_rss: bool::decode(r)?, read_us: u32::decode(r)? },
             25 => ToBrowser::Preconnect { tab: u64::decode(r)?, epoch: u64::decode(r)?, url: Url::decode(r)?, initiator: Initiator::decode(r)? },
@@ -1255,7 +1270,7 @@ mod tests {
 
     #[test]
     fn envelopes_round_trip_and_reject_unknown_tags() {
-        let hello = ToRenderer::Hello { filter_lists: vec![("easylist".into(), "! Version: 1\n".into())], private: true, #[cfg(target_os = "android")] avc: true, #[cfg(target_os = "android")] media_stats: false };
+        let hello = ToRenderer::Hello { filter_lists: vec![("easylist".into(), "! Version: 1\n".into())], private: true, #[cfg(target_os = "android")] avc: true, #[cfg(target_os = "android")] media_stats: false, #[cfg(target_os = "android")] webgl_gpu: true };
         assert_eq!(format!("{:?}", from_bytes::<ToRenderer>(&to_bytes(&hello)).unwrap()), format!("{hello:?}"));
         let busy = ToBrowser::Busy { tab: 1, epoch: 2, since_ms_ago: Some(30) };
         assert_eq!(format!("{:?}", from_bytes::<ToBrowser>(&to_bytes(&busy)).unwrap()), format!("{busy:?}"));
@@ -1484,6 +1499,7 @@ mod tests {
             ToBrowser::AllocBuffer { id: 1, tab: 2, epoch: 3, kind: BUFFER_VIDEO, stream: 4, len: 4096 },
             ToBrowser::FreeBuffer { tab: 2, epoch: 3, kind: BUFFER_FRAME, stream: 0, buffer: 9 },
             ToBrowser::FontOpen { id: 8, file: 12 },
+            ToBrowser::GpuOpen { id: 9, lost: true },
             ToBrowser::Stats { seq: 3, at_ms: 123_456, cpu_ms: 987, memory_kb: Some(54_321), memory_is_rss: false, read_us: 4200 },
             ToBrowser::Stats { seq: 4, at_ms: 1, cpu_ms: 0, memory_kb: None, memory_is_rss: true, read_us: 0 },
         ] {

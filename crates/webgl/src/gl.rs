@@ -4,6 +4,7 @@ pub const INVALID_ENUM: u32 = 0x0500;
 pub const INVALID_VALUE: u32 = 0x0501;
 pub const INVALID_OPERATION: u32 = 0x0502;
 pub const OUT_OF_MEMORY: u32 = 0x0505;
+pub const CONTEXT_LOST_WEBGL: u32 = 0x9242;
 pub const INVALID_FRAMEBUFFER_OPERATION: u32 = 0x0506;
 pub const COLOR_BUFFER_BIT: u32 = 0x4000;
 pub const DEPTH_BUFFER_BIT: u32 = 0x0100;

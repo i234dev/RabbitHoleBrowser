@@ -33,6 +33,8 @@ pub mod external;
 pub mod input;
 pub mod ipc;
 mod interact;
+mod double_tap;
+mod magnify;
 mod adblock_ui;
 pub(crate) mod auth;
 pub mod shortcut;
@@ -55,6 +57,10 @@ pub mod stats;
 pub mod tab;
 pub mod tabstrip;
 pub mod touch;
+pub mod visual;
+mod pinch;
+#[cfg(target_os = "android")]
+mod two_fingers;
 
 #[cfg(test)]
 mod snapshots;
@@ -333,6 +339,15 @@ pub struct App {
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     pub(crate) sink: Sink,
     pub(crate) canvas: Canvas,
+    /// The size of the window when there is none (sessions, tests).
+    pub(crate) windowless_size: PhysicalSize<u32>,
+    /// Pages say with a viewport meta how they are zoomed: on phones.
+    pub(crate) viewport_meta: bool,
+    /// The unmagnified picture of a zoomed page the CPU shows; empty otherwise.
+    pub(crate) zoom_picture: Canvas,
+    /// What pages answered to the touch events of a scripted session.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) touch_answers: Vec<(u32, bool, u8)>,
     /// Android: the present thread and the second canvas buffer.
     #[cfg(target_os = "android")]
     pub(crate) presenter: android_present::Presenter,
@@ -381,6 +396,11 @@ pub struct App {
     pub(crate) hidden: bool,
     /// Android: the background work ran and the foreground work is pending.
     pub(crate) in_background: bool,
+    /// A tab out of view keeps one picture of what it showed and no tiles.
+    /// The isolated Android browser: its copies of the tiles of a renderer
+    /// process are limited all together, and the tabs that nobody sees must
+    /// not leave the one on screen without.
+    pub(crate) rest_hidden_tabs: bool,
     pub(crate) hover_tab: Option<usize>,
     pub(crate) hover_tab_close: bool,
     pub(crate) hover_plus: bool,
@@ -433,6 +453,9 @@ pub struct App {
     /// Name of the report selected for the "closed unexpectedly" bar at startup.
     crash_banner: Option<String>,
     pub(crate) scroll_anim: Option<ScrollAnim>,
+    zoom_anim: Option<double_tap::ZoomAnim>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    rest: embedded::sharp::Rest,
     /// The session changed since it was last saved.
     pub(crate) session_dirty: bool,
     pub(crate) session_saved: Instant,
@@ -603,6 +626,11 @@ impl App {
             surface: None,
             sink,
             canvas: Canvas::new(1, 1),
+            windowless_size: PhysicalSize::new(1200, 800),
+            viewport_meta: cfg!(target_os = "android"),
+            zoom_picture: Canvas::new(0, 0),
+            #[cfg(not(target_os = "android"))]
+            touch_answers: Vec::new(),
             #[cfg(target_os = "android")]
             presenter: Default::default(),
             #[cfg(not(target_os = "android"))]
@@ -631,6 +659,10 @@ impl App {
             suspended_at: None,
             hidden: false,
             in_background: false,
+            #[cfg(target_os = "android")]
+            rest_hidden_tabs: crate::lab::isolated_browser(),
+            #[cfg(not(target_os = "android"))]
+            rest_hidden_tabs: false,
             hover_tab: None,
             hover_tab_close: false,
             hover_plus: false,
@@ -669,6 +701,9 @@ impl App {
                 .and_then(|d| d.banner_report(crash::unix_now()).map(|n| crash::report_words(crash::name_kind(&n), &d.read(&n).unwrap_or_default())))
                 .unwrap_or_else(|| crash::report_words("unexpected", "")),
             scroll_anim: None,
+            zoom_anim: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            rest: Default::default(),
             session_dirty: false,
             session_saved: Instant::now(),
             recovered_crash,
@@ -754,7 +789,7 @@ impl App {
             let (l, t, r, b) = self.android_window().rect;
             return PhysicalSize::new((r - l) as u32, (b - t) as u32);
         }
-        self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(1200, 800))
+        self.window.as_ref().map(|w| w.inner_size()).unwrap_or(self.windowless_size)
     }
 
     /// UI scale (device pixels per logical pixel).
@@ -798,7 +833,9 @@ impl App {
     }
 
     pub(crate) fn page_scale(&self) -> f32 {
-        self.ui_scale() * self.tabs.get(self.active).map(|t| t.zoom).unwrap_or(1.0)
+        let Some(tab) = self.tabs.get(self.active) else { return self.ui_scale() };
+        let scale = self.ui_scale() * tab.zoom;
+        if self.viewport_meta { scale * content::layout_zoom_at(tab.layout_zoom(), scale) } else { scale }
     }
 
     /// CSS viewport of the active tab.
@@ -811,10 +848,14 @@ impl App {
         let area = self.chrome().page_area();
         let zoom = self.tabs.get(idx).map(|t| t.zoom).unwrap_or(1.0);
         let view = ViewSize::new(area.w.max(1.0) as u32, area.h.max(1.0) as u32, self.ui_scale() * zoom);
-        match self.screen_pixels() {
+        let view = match self.screen_pixels() {
             Some((w, h)) => view.with_screen(w, h),
             None => view,
+        };
+        if !self.viewport_meta {
+            return view;
         }
+        view.with_viewport_meta(self.tabs.get(idx).map_or(1.0, Tab::layout_zoom))
     }
 
     /// The whole display in device pixels: the full Android window
@@ -848,6 +889,7 @@ impl App {
             self.with_embeds(idx, |tree, app| tree.sync_scale(app, idx));
             #[cfg(target_os = "android")]
             if let Some((x, y)) = reveal { self.set_scroll(x, y); }
+            self.fit_visual(idx);
         }
     }
 
@@ -859,7 +901,7 @@ impl App {
             return None;
         }
         let s = self.page_scale();
-        Some(((x - area.x) / s, (y - area.y) / s))
+        Some(self.visual().to_layout(((x - area.x) / s, (y - area.y) / s)))
     }
 
     /// CSS coordinates of a window position, clamped into the page area
@@ -869,7 +911,7 @@ impl App {
         let s = self.page_scale();
         let x = (pos.x as f32).clamp(area.x, area.right() - 1.0);
         let y = (pos.y as f32).clamp(area.y, area.bottom() - 1.0);
-        ((x - area.x) / s, (y - area.y) / s)
+        self.visual().to_layout(((x - area.x) / s, (y - area.y) / s))
     }
 
     /// Document rect → physical window rect.
@@ -877,7 +919,10 @@ impl App {
         let area = self.chrome().page_area();
         let s = self.page_scale();
         let scroll = self.tabs.get(self.active).map(|t| t.scroll).unwrap_or((0.0, 0.0));
-        Rect::new(area.x + (r.x - scroll.0) * s, area.y + (r.y - scroll.1) * s, r.w * s, r.h * s)
+        let visual = self.visual();
+        let (x, y) = visual.to_screen((r.x - scroll.0, r.y - scroll.1));
+        let zoomed = s * visual.scale;
+        Rect::new(area.x + x * s, area.y + y * s, r.w * zoomed, r.h * zoomed)
     }
 
     pub(crate) fn tab(&self) -> Option<&Tab> {
@@ -1137,6 +1182,7 @@ impl App {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { tab.early = None; }
         tab.leaving = None;
+        tab.keep_view();
         tab.frame = None;
         tab.reset_page_state();
         tab.document = 0;
@@ -1195,6 +1241,7 @@ impl App {
         tab.loading = None;
         tab.load_started = None;
         tab.restore_scroll = None;
+        tab.restore_visual = None;
         let html = pages::error_page(&url.to_string(), reason);
         tab.generated_docs = 1;
         tab.redirect_swapped = false;
@@ -1334,6 +1381,7 @@ impl App {
         let hold = !self.by_hand && self.on_login() && (self.keys_held || idx != self.active);
         self.scrollbar_drag = None;
         if idx != self.active {
+            if self.rest_hidden_tabs { self.rest_tab(self.active); }
             if let Some(old) = self.tabs.get_mut(self.active) {
                 old.send(ToContent::SetActive(false));
                 old.last_used = tab::next_use_stamp();
@@ -1391,13 +1439,15 @@ impl App {
         memlog::purge_later();
     }
 
-    /// The visible part of the tab in front, one picture of the page area
-    /// without the margins around it. The page paints anew when the app
-    /// comes back, but its thread may be busy until then.
-    fn keep_front_picture(&mut self) {
-        let (area, scale) = (self.chrome().page_area(), self.page_scale());
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        let Some(frame) = tab.frame.as_ref().filter(|_| !tab.kept && !tab.outlived && !self.options.private) else { return };
+    /// The visible part of a tab, one picture of the page area without the
+    /// margins around it. The page paints anew when it is shown again, but its
+    /// thread may be busy until then. `scale`: a frame painted for another
+    /// one is not kept.
+    fn keep_picture_of(&mut self, idx: usize, scale: Option<f32>) {
+        let area = self.chrome().page_area();
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        let Some(frame) = tab.frame.as_ref().filter(|_| !tab.kept && !tab.outlived) else { return };
+        let scale = scale.unwrap_or(frame.scale);
         let (w, h) = (area.w as u32, area.h as u32);
         if frame.canvas_size().0 == 0 || w == 0 || h == 0 || (frame.scale - scale).abs() >= 1e-3 { return; }
         let mut canvas = Canvas::new(w, h);
@@ -1408,11 +1458,23 @@ impl App {
         tab.keep_picture(content::Pixels::from_canvas(&mut canvas));
     }
 
+    /// The tab goes out of view, or painted while it was: only the picture of
+    /// what it showed is left.
+    fn rest_tab(&mut self, idx: usize) {
+        self.keep_picture_of(idx, None);
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        tab.let_tiles_go();
+        if !tab.kept {
+            if let Some(f) = &mut tab.frame { f.canvas = Arc::new(content::Pixels::none()); }
+        }
+    }
+
     /// App out of view: the UI's own large buffers go; they are rebuilt on
     /// the next redraw or repaint. `keep_front`: but not what the tab in
     /// front shows (the system has not asked for memory).
     pub(crate) fn drop_ui_buffers(&mut self, keep_front: bool) {
-        if keep_front { self.keep_front_picture(); }
+        let keep_front = keep_front && !self.options.private;
+        if keep_front { self.keep_picture_of(self.active, Some(self.page_scale())); }
         self.canvas.resize(0, 0);
         self.canvas.data.shrink_to_fit();
         for (i, tab) in self.tabs.iter_mut().enumerate() {
@@ -1420,15 +1482,9 @@ impl App {
             tab.kept &= keep_front && i == self.active;
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             tab.embeds.drop_rasters();
-            if let Some(f) = &mut tab.frame {
-                // The content thread repaints when the tab is shown again.
-                if !tab.kept { f.canvas = Arc::new(content::Pixels::none()); }
-                f.tiles = None;
-                f.layers.clear();
-                f.video.clear();
-            }
-            tab.tile_store.forget();
-            tab.tile_damage.unknown();
+            // The content thread repaints when the tab is shown again.
+            if let Some(f) = tab.frame.as_mut().filter(|_| !tab.kept) { f.canvas = Arc::new(content::Pixels::none()); }
+            tab.let_tiles_go();
         }
     }
 
@@ -1771,9 +1827,9 @@ impl App {
         tab.send(ToContent::SetActive(idx == self.active));
         if load {
             let url = hint.map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
-            let restore = tab.restore_scroll.take();
+            let (restore, visual) = (tab.restore_scroll.take(), tab.restore_visual.take());
             self.navigate_entry(idx, &url, false);
-            self.tabs[idx].restore_scroll = restore;
+            (self.tabs[idx].restore_scroll, self.tabs[idx].restore_visual) = (restore, visual);
         }
     }
 
@@ -1790,8 +1846,10 @@ impl App {
         // scroll is zero (a stale non-zero value would look like a manual
         // scroll and cancel the restore when the page reloads). A discard
         // before an earlier restore finished keeps that restore.
+        tab.keep_view();
         let at = std::mem::take(&mut tab.scroll);
         tab.restore_scroll = Some(at).filter(|s| *s != (0.0, 0.0)).or(tab.restore_scroll);
+        tab.restores_entry = false;
         if tab.current_url.is_none() {
             tab.current_url = tab.history.get(tab.index).cloned();
         }
@@ -2024,6 +2082,7 @@ impl App {
         tab.keep_source = false;
         tab.nav_not_replayable = !matches!(method, "GET" | "HEAD");
         tab.restore_scroll = None;
+        tab.restore_visual = None;
         tab.loading = Some(url.clone());
         tab.load_phase = None;
         tab.load_started = Some(Instant::now());
@@ -2441,6 +2500,7 @@ impl App {
         let zoom = self.zoom_for_host(&host);
         {
             let tab = &mut self.tabs[idx];
+            tab.keep_view();
             tab.reset_page_state();
             #[cfg(target_os = "android")]
             {
@@ -2468,6 +2528,7 @@ impl App {
             } else {
                 // Redirects: keep the final URL in the history entry.
                 tab.replace_history(url.clone());
+                tab.restore_view();
             }
             if !std::mem::take(&mut tab.keep_source) || push_history {
                 tab.set_source(source);
@@ -2536,6 +2597,7 @@ impl App {
             if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
             let tab = &mut self.tabs[idx];
             tab.current_url = Some(url.clone());
+            tab.shown_entry_is(target);
             tab.send(ToContent::TraverseSameDocument(url));
             self.session_dirty = true;
             if idx == self.active {
@@ -2745,6 +2807,9 @@ impl App {
         }
         let vp = self.css_viewport();
         let Some(tab) = self.tabs.get_mut(idx) else { return };
+        if tab.restores_entry && tab.state.manual_scroll {
+            tab.restore_scroll = None;
+        }
         let Some((x, y)) = tab.restore_scroll else { return };
         if tab.scroll != (0.0, 0.0) {
             memlog::log_line(&format!("restore scroll cancelled: scrolled to {:?}", tab.scroll));
@@ -2807,7 +2872,7 @@ impl App {
     /// Tell the page when a scroll of the user starts and when it is over:
     /// one message each, none for the steps between.
     pub(crate) fn sync_scroll_held(&mut self) {
-        let moving = self.scrollbar_drag.is_some() || self.scroll_anim.is_some();
+        let moving = self.scrollbar_drag.is_some() || self.scroll_anim.is_some() || self.tab().is_some_and(|t| t.pinching);
         #[cfg(target_os = "android")]
         let moving = moving || self.touch.scrolls_page();
         let now = if moving { self.tab().map(|t| t.id) } else { None };
@@ -2824,6 +2889,9 @@ impl App {
 
     /// Advance the scroll animation.
     pub(crate) fn tick_scroll(&mut self) {
+        self.tick_zoom();
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        self.tick_frames_rest();
         let Some(a) = self.scroll_anim else { return };
         let now = Instant::now();
         let (x, y) = a.position(now);
@@ -3070,7 +3138,7 @@ impl App {
                 self.tabs[idx].stale = self.in_background || !active;
                 // Painted before the page heard that the app is hidden: only
                 // what is kept of a picture stays in memory.
-                if self.in_background { self.drop_ui_buffers(true); }
+                if self.in_background { self.drop_ui_buffers(true); } else if !active && self.rest_hidden_tabs { self.rest_tab(idx); }
                 self.press_after_frame(tab_id);
                 if active {
                     // The document may have shrunk under the scroll position.
@@ -3180,11 +3248,19 @@ impl App {
                     self.request_redraw();
                 }
             }
-            FromContent::State(s) => {
+            FromContent::State(mut s) => {
+                if !self.viewport_meta {
+                    s.leave_zoom();
+                }
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 let s = self.tabs[idx].embeds.root_state(s);
                 self.tabs[idx].state = s;
+                self.sync_view(idx);
+                self.fit_visual(idx);
             }
+            FromContent::Reveal(rect) => self.reveal_on_screen(idx, rect),
+            FromContent::VisualTo { x, y } => self.move_visual(idx, x, y),
+            FromContent::BlockAt(rect) => self.double_tap_block(idx, rect),
             FromContent::TouchAck { seq, prevented, touch_action, listening } => {
                 // Only the document that took the finger can answer for it.
                 #[cfg(target_os = "android")]
@@ -3192,7 +3268,11 @@ impl App {
                     self.touch_ack(seq, prevented, touch_action, listening);
                 }
                 #[cfg(not(target_os = "android"))]
-                let _ = (seq, prevented, touch_action, listening);
+                if active && self.tabs[idx].embeds.accepts_root_touch_ack() {
+                    self.touch_answers.push((seq, prevented, touch_action));
+                }
+                #[cfg(not(target_os = "android"))]
+                let _ = listening;
             }
             FromContent::ShortcutLinks(links) => {
                 if let Some(links) = self.asked_shortcut(idx, links) {
@@ -4153,7 +4233,7 @@ impl App {
         // The "not responding" bar counts the seconds. (`FromContent::Hanging`
         // says when it is due: a page that is only busy needs no redraw.)
         let hanging = self.active_hanging();
-        if self.scroll_anim.is_some() {
+        if self.scroll_anim.is_some() || self.zoom_anim.is_some() {
             Some(Instant::now() + Duration::from_millis(8))
         } else if self.show_stats {
             Some(Instant::now() + Duration::from_millis(50))
@@ -4408,6 +4488,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.expire_popup_notice(Instant::now());
         // (Not in the background, where nothing is painted.)
         let notice = self.popup_redraw.filter(|_| self.suspended_at.is_none() && !self.hidden);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let notice = notice.into_iter().chain(self.frames_rest_at());
         let wakeup = self.next_wakeup().into_iter().chain(notice).min();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).chain(self.expire_leaving()).min();

@@ -3,7 +3,7 @@ use super::*;
 /// Guard against runaway draws; large scenes are slow in software but must still draw.
 const MAX_WORK: usize = 2 * 1024 * 1024 * 1024;
 // A terminal grid draws one instance per cell: thousands per call.
-const MAX_INSTANCES: u32 = 1 << 20;
+pub(super) const MAX_INSTANCES: u32 = 1 << 20;
 const MAX_INSTANCE_VERTICES: usize = 4_194_304;
 const MAX_PREPARED_BYTES: usize = 64 * 1024 * 1024;
 /// Vertex shader work (runs x instructions, loops not counted) from which it
@@ -15,6 +15,26 @@ const VERTEX_CHUNK: usize = 256;
 const VERTEX_BATCH: usize = 64 * 1024;
 #[cfg(test)]
 static VERTEX_THREADS: std::sync::Mutex<Vec<std::thread::ThreadId>> = std::sync::Mutex::new(Vec::new());
+
+/// A draw that passed every check and has something to do.
+struct Checked {
+    executable: std::sync::Arc<Executable>,
+    memory: std::sync::Arc<crate::program::Memory>,
+    lines: bool,
+    capture: bool,
+}
+
+/// Vertices transform feedback records for `n` vertices of one instance.
+fn feedback_vertices(mode: u32, n: usize) -> usize {
+    match mode {
+        gl::POINTS => n,
+        gl::LINES => n / 2 * 2,
+        gl::LINE_STRIP => 2 * n.saturating_sub(1),
+        gl::LINE_LOOP => 2 * n,
+        gl::TRIANGLES => n / 3 * 3,
+        _ => 3 * n.saturating_sub(2),
+    }
+}
 
 /// What one run of the vertex shader produced.
 struct Shaded {
@@ -146,7 +166,7 @@ impl Context {
         })
     }
     /// ES 3.0 §4.2.1: an output must have the base type of the draw buffer it writes.
-    fn validate_output_types(&self) -> Result<()> {
+    pub(super) fn validate_output_types(&self) -> Result<()> {
         let Some(e) = self.programs.get(&self.current_program).and_then(|p| p.executable.as_ref()) else { return Ok(()) };
         use framebuffer::BufferKind::*;
         use glsl::types::Scalar;
@@ -168,7 +188,7 @@ impl Context {
     }
     /// WebGL 1.0 §6.11: with a stencil buffer and the stencil test on, front and back
     /// must agree on the reference value (clamped) and on both masks within its bits.
-    fn validate_stencil_faces(&self) -> Result<()> {
+    pub(super) fn validate_stencil_faces(&self) -> Result<()> {
         if !self.stencil_test {
             return Ok(());
         }
@@ -182,23 +202,24 @@ impl Context {
         }
         Ok(())
     }
-    fn draw_instances_current(&mut self, mode: u32, indices: &[u32], instances: u32) -> Result<()> {
+    /// Every check of a draw that both paths make, for `len` vertices reading
+    /// up to vertex `max`. `None`: the draw does nothing and is no error.
+    fn draw_checks(&mut self, mode: u32, max: Option<u32>, len: usize, instances: u32) -> Result<Option<Checked>> {
         let executable = self
             .programs
             .get(&self.current_program)
             .and_then(|p| p.executable.as_ref())
             .ok_or(Error::InvalidOperation)?
             .clone();
-        self.validate_arrays_for_instances(indices.iter().copied().max(), instances)?;
+        self.validate_arrays_for_instances(max, instances)?;
         let memory = self.programs[&self.current_program].memory.clone();
         self.validate_samplers(&executable, &memory)?;
         self.prime_completeness(&executable, &memory);
         let lines = matches!(mode, gl::LINES | gl::LINE_STRIP | gl::LINE_LOOP);
         let minimum = if mode == gl::POINTS { 1 } else if lines { 2 } else { 3 };
-        if indices.len() < minimum || instances == 0 {
-            return Ok(());
+        if len < minimum || instances == 0 {
+            return Ok(None);
         }
-        let mut points: Vec<Vertex> = Vec::new();
         // Transform feedback: per-instance captured vertex outputs.
         let capture = {
             let f = &self.feedbacks[&self.current_feedback];
@@ -215,19 +236,61 @@ impl Context {
                 return Err(Error::InvalidOperation);
             }
         }
-        let mut captured: Vec<Vec<u32>> = Vec::new();
-        let mut segments: Vec<[Vertex; 2]> = Vec::new();
-        let mut vmem = memory.vs.clone();
-        let mut fmem = memory.fs.clone();
         // Uniform blocks read their bound buffer ranges; a missing or short one is an error.
         for b in &executable.blocks {
             for i in 0..b.instances {
-                match self.uniform_range(b.binding + i) {
+                match self.uniform_slice(b.binding + i) {
                     Some(bytes) if bytes.len() as u32 >= b.data_size => {}
                     _ => return Err(Error::InvalidOperation),
                 }
             }
         }
+        Ok(Some(Checked { executable, memory, lines, capture }))
+    }
+    /// The cut of a remote context, where validation is complete.
+    pub(super) fn draw_remote_current(&mut self, mode: u32, max: Option<u32>, len: usize, call: crate::device::DrawCall) -> Result<()> {
+        let Some(Checked { executable, capture, .. }) = self.draw_checks(mode, max, len, call.instances)? else { return Ok(()) };
+        self.refuse_in_feedback(&call)?;
+        // (The interpreter's work limits do not apply; the sizes do.)
+        let vertex_work = len.checked_mul(call.instances as usize).ok_or(Error::OutOfMemory)?;
+        if call.instances > MAX_INSTANCES || vertex_work > MAX_INSTANCE_VERTICES {
+            return Err(Error::OutOfMemory);
+        }
+        self.before_default_write();
+        let rect = self.clip_rect(true);
+        if rect[0] >= rect[2] || rect[1] >= rect[3] {
+            return Ok(());
+        }
+        let feedback = match capture {
+            true => Some(self.check_feedback(&executable, feedback_vertices(mode, len) * call.instances as usize)?),
+            false => None,
+        };
+        self.device_call(|d, cx| d.draw(cx, &call))?;
+        if let Some(streams) = feedback {
+            for id in self.advance_feedback(mode, &streams) {
+                self.gpu_written.insert(id);
+                self.buffer_changed(id);
+            }
+        }
+        Ok(())
+    }
+    /// GLES 3.0 §2.15.2 (and WebGL 2): while transform feedback is active and
+    /// not paused, no indexed draw, no other mode than its primitive mode and no
+    /// other program. The driver would refuse; the software path allows them.
+    fn refuse_in_feedback(&self, call: &crate::device::DrawCall) -> Result<()> {
+        let f = &self.feedbacks[&self.current_feedback];
+        if f.active && !f.paused && (call.index.is_some() || call.mode != f.mode || f.program != self.current_program) {
+            return Err(Error::InvalidOperation);
+        }
+        Ok(())
+    }
+    fn draw_instances_current(&mut self, mode: u32, indices: &[u32], instances: u32) -> Result<()> {
+        let Some(Checked { executable, memory, lines, capture }) = self.draw_checks(mode, indices.iter().copied().max(), indices.len(), instances)? else { return Ok(()) };
+        let mut points: Vec<Vertex> = Vec::new();
+        let mut captured: Vec<Vec<u32>> = Vec::new();
+        let mut segments: Vec<[Vertex; 2]> = Vec::new();
+        let mut vmem = memory.vs.clone();
+        let mut fmem = memory.fs.clone();
         executable.load_blocks(&mut vmem, &mut fmem, &|binding| self.uniform_range(binding));
         let vertex_work = indices
             .len()
@@ -885,11 +948,6 @@ impl Context {
                 _ => (0..n.saturating_sub(2)).flat_map(|i| [0, i + 1, i + 2]).collect(),
             }
         };
-        let verts_per_prim = match mode {
-            gl::POINTS => 1,
-            gl::LINES | gl::LINE_STRIP | gl::LINE_LOOP => 2,
-            _ => 3,
-        };
         let mut sequence: Vec<&Vec<u32>> = Vec::new();
         for i in 0..instances as usize {
             let base = i * per_instance;
@@ -897,29 +955,12 @@ impl Context {
                 sequence.push(&captured[base + k]);
             }
         }
-        let separate = e.feedback_mode == 0x8C8D;
-        let f = self.feedbacks[&self.current_feedback].clone();
-        // Check every destination range before writing anything.
-        let streams: Vec<(usize, usize, usize)> = if separate {
-            e.feedback.iter().enumerate().scan(0usize, |cell, (i, v)| {
-                let start = *cell;
-                *cell += v.cells as usize;
-                Some((i, start, v.cells as usize))
-            }).collect()
-        } else {
-            vec![(0, 0, e.feedback.iter().map(|v| v.cells as usize).sum())]
-        };
-        for &(binding, _, cells) in &streams {
-            let (id, offset, size) = f.buffers[binding];
-            let len = self.buffers.get(&id).map_or(0, |b| b.bytes.len());
-            let limit = if size == 0 { len.saturating_sub(offset) } else { size.min(len.saturating_sub(offset)) };
-            if f.written[binding] + sequence.len() * cells * 4 > limit {
-                return Err(Error::InvalidOperation);
-            }
-        }
-        for &(binding, start, cells) in &streams {
-            let (id, offset, _) = f.buffers[binding];
-            let mut at = offset + f.written[binding];
+        let streams = self.check_feedback(e, sequence.len())?;
+        let f = &self.feedbacks[&self.current_feedback];
+        let (buffers, written) = (f.buffers, f.written);
+        for &(binding, start, cells, _) in &streams {
+            let (id, offset, _) = buffers[binding];
+            let mut at = offset + written[binding];
             let bytes = &mut Arc::make_mut(self.buffers.get_mut(&id).unwrap()).bytes;
             for v in &sequence {
                 for c in &v[start..start + cells] {
@@ -927,10 +968,50 @@ impl Context {
                     at += 4;
                 }
             }
-            self.feedbacks.get_mut(&self.current_feedback).unwrap().written[binding] += sequence.len() * cells * 4;
         }
-        self.feedbacks.get_mut(&self.current_feedback).unwrap().primitives += (sequence.len() / verts_per_prim) as u64;
+        for id in self.advance_feedback(mode, &streams) {
+            self.buffer_changed(id);
+        }
         Ok(())
+    }
+    /// Checks every destination range of `vertices` captured vertices before
+    /// anything is written: (binding, first cell, cells, vertices) per stream.
+    fn check_feedback(&self, e: &Executable, vertices: usize) -> Result<Vec<(usize, usize, usize, usize)>> {
+        let streams: Vec<(usize, usize, usize, usize)> = if e.feedback_mode == 0x8C8D {
+            e.feedback.iter().enumerate().scan(0usize, |cell, (i, v)| {
+                let start = *cell;
+                *cell += v.cells as usize;
+                Some((i, start, v.cells as usize, vertices))
+            }).collect()
+        } else {
+            vec![(0, 0, e.feedback.iter().map(|v| v.cells as usize).sum(), vertices)]
+        };
+        let f = &self.feedbacks[&self.current_feedback];
+        for &(binding, _, cells, _) in &streams {
+            let (id, offset, size) = f.buffers[binding];
+            let len = self.buffers.get(&id).map_or(0, |b| b.bytes.len());
+            let limit = if size == 0 { len.saturating_sub(offset) } else { size.min(len.saturating_sub(offset)) };
+            if f.written[binding] + vertices * cells * 4 > limit {
+                return Err(Error::InvalidOperation);
+            }
+        }
+        Ok(streams)
+    }
+    /// Counts what a draw captured; returns the buffers it wrote.
+    fn advance_feedback(&mut self, mode: u32, streams: &[(usize, usize, usize, usize)]) -> Vec<u32> {
+        let verts_per_prim = match mode {
+            gl::POINTS => 1,
+            gl::LINES | gl::LINE_STRIP | gl::LINE_LOOP => 2,
+            _ => 3,
+        };
+        let f = self.feedbacks.get_mut(&self.current_feedback).unwrap();
+        let mut ids = Vec::new();
+        for &(binding, _, cells, vertices) in streams {
+            f.written[binding] += vertices * cells * 4;
+            ids.push(f.buffers[binding].0);
+        }
+        f.primitives += (streams.first().map_or(0, |s| s.3) / verts_per_prim) as u64;
+        ids
     }
     fn depth_passes(&self, stored: f32, at: usize) -> bool {
         self.depth_compare(stored, self.depth[at])
