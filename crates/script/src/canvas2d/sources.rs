@@ -171,6 +171,11 @@ fn attribute_size(n: NodeRef) -> (u32, u32) {
     with_doc(n.doc, |d| (dimension(d.attr(n.node, "width"), 300), dimension(d.attr(n.node, "height"), 150)))
 }
 
+/// The size the attributes of a `<canvas>` ask for now (None: `v` is not one).
+pub(crate) fn canvas_size(realm: &Realm, v: &Value) -> Option<(u32, u32)> {
+    canvas_element(realm, v).map(attribute_size)
+}
+
 /// Before `bytes` are refused for want of budget (`except` being the surface
 /// they replace), collect what garbage holds. `held` are the values still in
 /// use.
@@ -524,7 +529,11 @@ fn attach(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 /// Returns its generation, which changes with every reset.
 fn sync(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(id) = canvas_of(realm, &arg(args, 0)) else { return Err(realm.throw_type_error("canvas surface is gone")) };
-    Ok(Value::Number(store_unsynced(|st| st.surfaces.get(&id).map_or(0, |s| s.generation)) as f64))
+    let size = canvas_size(realm, &arg(args, 0));
+    Ok(Value::Number(store_unsynced(|st| {
+        st.webgl.note_size(id, size);
+        st.surfaces.get(&id).map_or(0, |s| s.generation)
+    }) as f64))
 }
 
 /// `canvasResize(canvas[, w, h])`: a new, clean, transparent bitmap.

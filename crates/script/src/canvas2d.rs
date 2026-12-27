@@ -28,7 +28,7 @@ mod sources;
 
 use path::matrix;
 pub(crate) use sources::{account, attribute_changed, charged, make_room};
-pub(crate) use sources::surface_id;
+pub(crate) use sources::{canvas_size, surface_id};
 
 pub struct Surface {
     /// The size the canvas was given: the element's attributes, or what a

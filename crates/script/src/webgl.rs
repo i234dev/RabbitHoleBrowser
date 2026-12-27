@@ -42,6 +42,13 @@ pub(crate) struct WebGlStore {
 }
 
 impl WebGlStore {
+    /// webgl.js looks at the canvas, whose size is `size`.
+    pub(crate) fn note_size(&mut self, id: u32, size: Option<(u32, u32)>) {
+        if let Some(record) = self.contexts.get_mut(&id) {
+            record.seen_size = size;
+        }
+    }
+
     /// Bytes of drawing buffers the contexts hold in this process.
     #[cfg(test)]
     pub(crate) fn drawing_buffer_bytes(&self) -> usize {
@@ -136,6 +143,8 @@ pub(crate) struct DrawingContext {
     dirty: bool,
     /// Rasterising only when someone can see it (see [`Visibility`]).
     visibility: Visibility,
+    /// The size of the `<canvas>` when webgl.js last looked at it.
+    seen_size: Option<(u32, u32)>,
 }
 
 /// Decides whether the draws of a canvas animated by animation frames are
@@ -444,6 +453,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
                 preserve,
                 dirty: false,
                 visibility: Visibility::default(),
+                seen_size: None,
             };
             if !context.sync(store.surfaces.get_mut(&id).expect("checked canvas")) {
                 return Err(OUT_OF_MEMORY);
@@ -805,8 +815,14 @@ fn parse(realm: &mut Realm, op: &str, args: &[Value]) -> JsResult<Option<Command
     }))
 }
 
+/// `webglCall(canvas, command, ...)`: undefined, `{ error, value }`, or true
+/// when nothing was run because the canvas has a size webgl.js has not seen.
 fn command(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = canvas2d::surface_id(realm, &arg(args, 0))?;
+    let size = canvas2d::canvas_size(realm, &arg(args, 0));
+    if size.is_some() && canvas2d::store_unsynced(|store| store.webgl.contexts.get(&id).is_some_and(|record| record.seen_size != size)) {
+        return Ok(Value::Bool(true));
+    }
     let op = arg_str(realm, args, 1)?;
     let Some(command) = parse(realm, &op, args)? else {
         return Ok(response(realm, Err(INVALID_OPERATION)));
@@ -853,6 +869,10 @@ fn command(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     });
     if draws {
         rabbithole_js::obey_stop_soon();
+    }
+    // (Most calls: no object is made to say that nothing went wrong.)
+    if matches!(result, Ok(Reply::Void)) {
+        return Ok(Value::Undefined);
     }
     Ok(response(realm, result))
 }
@@ -988,7 +1008,7 @@ mod tests {
         ctx.clear_color([1.0, 0.0, 0.0, 1.0]);
         ctx.clear(rabbithole_webgl::gl::COLOR_BUFFER_BIT).unwrap();
         let mut store = WebGlStore::default();
-        store.contexts.insert(1, DrawingContext { ctx, remote: None, alpha: true, premultiplied: false, preserve: false, dirty: true, visibility: Visibility::default() });
+        store.contexts.insert(1, DrawingContext { ctx, remote: None, alpha: true, premultiplied: false, preserve: false, dirty: true, visibility: Visibility::default(), seen_size: None });
         let mut surfaces = HashMap::new();
         store.sync_dirty(&mut surfaces);
         assert!(store.contexts[&1].dirty, "the pending copy was dropped while the surface was lent out");

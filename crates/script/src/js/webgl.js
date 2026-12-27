@@ -57,13 +57,27 @@
   const state = (ctx) => { const s = contexts.get(ctx); if (!s) throw new TypeError('Illegal invocation'); return s; };
   const flag = (s, error) => { if (!s.lost && !s.errors.includes(error)) s.errors.push(error); };
   const required = (name, count, args) => { if (args.length < count) throw new TypeError(`${name}: ${count} arguments required`); };
-  const call = (s, command, ...args) => {
-    syncSize(s);
+  const DONE = Object.freeze({ __proto__: null, error: 0, value: undefined });
+  // (The native reads a missing argument as undefined, so the usual few are
+  // passed as they are: this runs for every call of a page.)
+  function call(s, command, a, b, c, d) {
+    // The native looks at the size of a <canvas> itself.
+    if (!s.surface.el) syncSize(s);
     if (s.lost) return { error: GL.CONTEXT_LOST_WEBGL, value: null };
-    // Native invocation consumes an array-like list, never a page iterator.
-    const nativeArgs = { __proto__: null, 0: s.surface.owner, 1: command, length: args.length + 2 };
-    for (let i = 0; i < args.length; ++i) nativeArgs[i + 2] = args[i];
-    const result = invoke(N.webglCall, N, nativeArgs);
+    const owner = s.surface.owner;
+    let list, result;
+    if (arguments.length > 6) {
+      // Native invocation consumes an array-like list, never a page iterator.
+      list = { __proto__: null, 0: owner, length: arguments.length };
+      for (let i = 1; i < arguments.length; ++i) list[i] = arguments[i];
+      result = invoke(N.webglCall, N, list);
+    } else result = N.webglCall(owner, command, a, b, c, d);
+    if (result === true) {
+      syncSize(s);
+      if (s.lost) return { error: GL.CONTEXT_LOST_WEBGL, value: null };
+      result = list ? invoke(N.webglCall, N, list) : N.webglCall(owner, command, a, b, c, d);
+    }
+    if (result === undefined) return DONE;
     // Only a context the GPU process draws is ever lost by a call.
     if (result.error === GL.CONTEXT_LOST_WEBGL) gpuLost(s);
     else if (result.error) flag(s, result.error);
