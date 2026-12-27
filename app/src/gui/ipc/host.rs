@@ -2203,8 +2203,7 @@ fn on_tile_frame(process: &Arc<Process>, entry: &Arc<TabEntry>, tab: u64, epoch:
 /// Is every number of the frame usable? (The renderer is not trusted.)
 fn sane(frame: &Frame) -> bool {
     let finite = |(a, b): (f32, f32)| a.is_finite() && b.is_finite();
-    frame.scale.is_finite()
-        && frame.scale > 0.0
+    crate::gui::content::tiles::SCALES.contains(&frame.scale)
         && finite(frame.origin)
         && finite(frame.scroll)
         && finite(frame.content)
@@ -3858,7 +3857,7 @@ pub(crate) mod tests {
             blocked_buttons: Arc::new(Vec::new()),
         };
         assert!(sane(&frame));
-        for bad in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+        for bad in [f32::NAN, f32::INFINITY, 0.0, -1.0, 1e35] {
             frame.scale = bad;
             assert!(!sane(&frame));
         }

@@ -358,6 +358,44 @@ fn a_round_blurred_box_leaves_its_corners_alone() {
     }
 }
 
+/// The boxes the browser filters in what `html` sends at `dev`, and that it takes the frame and
+/// shows the page as its own paint does (the boxes left out).
+fn boxes_sent(html: &str, dev: Dev, boxes: &[(f32, f32, f32, f32)]) -> usize {
+    let steps = &[Step::Scroll(300.0)];
+    let (tiles, bands) = (run(1604, html, dev, Mode::Wire, steps), run(1605, html, dev, Mode::Bands, steps));
+    let boxes: Vec<DeviceBox> = boxes.iter().map(|b| device_box(*b, dev)).collect();
+    let mut live = 0;
+    for (i, (a, b)) in tiles.iter().zip(&bands).enumerate() {
+        if let Some(t) = &a.frame.tiles {
+            assert!(super::super::tiles::tree_valid(&t.tree), "step {i}: the browser would give the process up");
+            live = live.max(t.tree.layers.iter().filter(|l| l.backdrop.is_some()).count());
+        }
+        assert_eq!(apart(&a.px, &b.px, dev, &boxes).1, (0, 0), "step {i}");
+    }
+    live
+}
+
+#[test]
+fn boxes_the_browser_does_not_take_are_painted_by_the_page() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let page = |boxes: &str| format!("<!doctype html><style>body{{margin:0}} .f{{position:fixed;left:0;width:100%}} .m{{position:relative;z-index:1;height:20px;background:#8f8}} p{{margin:0;height:40px}} p:nth-child(3n){{background:#035}}</style><div id=c></div>{boxes}<script>let h='';for(let i=0;i<100;i++)h+='<p>line '+i+'</p>';c.innerHTML=h</script>");
+    let one = |css: &str| page(&format!("<div class=f style='top:20px;height:60px;{css}'></div>"));
+    let bar = [(0.0, 20.0, 4000.0, 60.0)];
+    assert_eq!(boxes_sent(&one("backdrop-filter:blur(4px)"), DEV1, &bar), 1);
+    for css in [
+        "backdrop-filter:blur(10001px)",
+        "backdrop-filter:brightness(20000)",
+        "backdrop-filter:blur(4px) blur(3px)",
+        "width:1px;height:100vh;top:0;backdrop-filter:blur(4000px) opacity(.99)",
+    ] {
+        assert_eq!(boxes_sent(&one(css), DEV1, &[(0.0, 0.0, 4000.0, 600.0)]), 0, "{css}");
+    }
+    // Large ones with rows of the page between them, on a large screen: as many as fit together.
+    let big: String = (0..3).map(|i| format!("<div class=f style='top:{}px;height:720px;z-index:{};backdrop-filter:blur(4px)'></div><div class=m style='z-index:{}'></div>", i * 720, 2 * i + 1, 2 * i + 2)).collect();
+    let live = boxes_sent(&page(&big), (3840, 2160, 1.0), &[(0.0, 0.0, 3840.0, 2160.0)]);
+    assert!(live <= 1, "{live} boxes");
+}
+
 #[test]
 fn layers_far_from_the_viewport_make_room_and_come_back() {
     let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());

@@ -18,7 +18,7 @@ pub use solid::{SolidBand, SolidBudget};
 mod tile;
 mod reach;
 mod live;
-pub use live::{filters_live, live_parts, LiveBackdrop, MAX_COVER_RUNS, MAX_LIVE_FILTERS};
+pub use live::{filter_in_range, filters_live, live_parts, LiveBackdrop, MAX_COVER_RUNS, MAX_LIVE_FILTERS, MAX_LIVE_PIXELS};
 pub use reach::{census, has_reach, needs_whole_paint_base, reaches, Reach, ReachKind, MAX_REACH_AREA};
 pub mod pool;
 pub mod parallel;
@@ -86,6 +86,15 @@ pub struct VideoBackdrop {
     pub radii: Radii,
     /// Plain filter functions only (no `url()`, no `drop-shadow()`).
     pub filters: Vec<rabbithole_style::FilterOp>,
+}
+
+impl VideoBackdrop {
+    /// Device pixels filtering the box takes at `scale`, the margin its blurs read included.
+    fn pixels(&self, scale: f32) -> u64 {
+        // (Whole device pixels: one more each way at most.)
+        let side = |v: f32| (v * scale).ceil().max(0.0) as usize + 1;
+        filtered_pixels(&self.filters, (side(self.rect.w), side(self.rect.h)), scale)
+    }
 }
 
 pub fn video_plane(list: &DisplayList, target: &std::sync::Arc<rabbithole_gfx::Image>, viewport: Rect, scale: f32, fonts: &dyn TextRaster) -> Option<VideoPlane> {
@@ -226,6 +235,7 @@ pub fn video_plane_kept(list: &DisplayList, target: &std::sync::Arc<rabbithole_g
                 if filters.iter().any(|f| matches!(f, FilterOp::Blur(v) if *v != 0.0) || matches!(f, FilterOp::DropShadow { .. })) { fallback!("video-filter-spatial", items.len()) }
                 if filters.iter().any(|f| matches!(f, FilterOp::Opacity(v) if *v != 1.0)) { fallback!("video-filter-opacity", items.len()) }
                 if filters.len() > MAX_GROUP_FILTERS { fallback!("video-filter-many", items.len()) }
+                if !filters.iter().all(filter_in_range) { fallback!("video-filter-range", items.len()) }
                 let start = items.len();
                 items.extend(inner.iter());
                 split = Some((start, items.len(), filters.as_slice()));
@@ -344,6 +354,7 @@ pub fn video_plane_kept(list: &DisplayList, target: &std::sync::Arc<rabbithole_g
                     // It reads nothing outside its own box.
                     if r.intersect(&v.clip).is_empty() { continue; }
                     if svg.is_some() || filters.iter().any(|f| matches!(f, FilterOp::Url(_) | FilterOp::DropShadow { .. })) { fallback!("backdrop-svg", index); }
+                    if filters.len() > MAX_LIVE_FILTERS || !filters.iter().all(filter_in_range) { fallback!("backdrop-range", index); }
                     if !layers.is_empty() { fallback!("backdrop-in-layer", index); }
                     if in_group { fallback!("video-filter-backdrop", index); }
                     // Only the video's rectangle is recomputed (the compositor
@@ -465,6 +476,7 @@ pub fn video_plane_kept(list: &DisplayList, target: &std::sync::Arc<rabbithole_g
             fallback!("backdrop-rounded", target_index);
         }
     }
+    if backdrops.iter().map(|b| b.pixels(scale)).sum::<u64>() > MAX_LIVE_PIXELS { fallback!("backdrop-big", target_index); }
     plane.backdrops = backdrops.into();
     Ok(plane)
 }
@@ -675,7 +687,11 @@ impl VideoPlane {
         canvas.push_clip(visible);
         // CSS pixels relative to the device clip, drawn at its place.
         canvas.push_transform([scale, 0.0, 0.0, scale, clip.x, clip.y]);
+        let mut left = MAX_LIVE_PIXELS;
         for b in self.backdrops.iter() {
+            // (More than a page's own process sends: at another scale, or from one that is not honest.)
+            let Some(rest) = left.checked_sub(b.pixels(scale)) else { break };
+            left = rest;
             backdrop_filter(b.rect, b.radii, &b.filters, None, canvas, 0.0, 0.0, true);
         }
         canvas.pop_transform();
@@ -2600,6 +2616,17 @@ fn backdrop_filter(rect: Rect, radii: Radii, filters: &[rabbithole_style::Filter
     canvas.pop_clip();
 }
 
+/// Device pixels around a box of `w` by `h` its filters read.
+fn filter_margin(filters: &[rabbithole_style::FilterOp], (w, h): (usize, usize), scale: f32) -> usize {
+    (crate::filter::spread(filters) * scale).ceil().clamp(0.0, w.max(h) as f32) as usize
+}
+
+/// Device pixels [`filtered_box`] works on for a box of `w` by `h`.
+fn filtered_pixels(filters: &[rabbithole_style::FilterOp], (w, h): (usize, usize), scale: f32) -> u64 {
+    let e = 2 * filter_margin(filters, (w, h), scale) as u64;
+    (w as u64 + e) * (h as u64 + e)
+}
+
 /// What `filters` give for the box (`x0`, `y0`, `w`, `h`, device px) of `canvas`, over what it
 /// holds there: opaque RGBA. `svg`: the `url()` filters, the fonts their text needs and the
 /// map from layout coordinates to `canvas`; without it `url()` entries are skipped.
@@ -2608,7 +2635,7 @@ fn filtered_box(canvas: &Canvas, (x0, y0, w, h): (usize, usize, usize, usize), f
     // it extended by mirroring at the box edges (no bleeding in from
     // outside).
     // Mirroring repeats the box beyond its size: no need for more margin.
-    let e = (crate::filter::spread(filters) * scale).ceil().min(w.max(h) as f32) as i32;
+    let e = filter_margin(filters, (w, h), scale) as i32;
     let (pw, ph) = (w + 2 * e as usize, h + 2 * e as usize);
     let mirror = |i: i32, n: usize| -> usize {
         let n = n as i32;

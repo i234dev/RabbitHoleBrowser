@@ -13,6 +13,11 @@ mod quick;
 pub const MAX_COVER_RUNS: usize = 1 << 15;
 /// Most filter functions a box may have.
 pub const MAX_LIVE_FILTERS: usize = 16;
+/// Most device pixels a compositor filters for one picture, the margins its blurs read included.
+/// The page's side and the browser's count alike ([`LiveBackdrop::pixels`]).
+pub const MAX_LIVE_PIXELS: u64 = 8 << 20;
+/// The narrowest blur, in device px, made on a reduced copy.
+const QUICK_BLUR: f32 = 1.5;
 
 /// A `backdrop-filter` box of a viewport-fixed layer.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,9 +33,22 @@ pub struct LiveBackdrop {
     pub cover: Vec<(u32, u8)>,
 }
 
-/// Can a compositor apply these filters by itself?
+/// Is it a filter function of one number, and that number one the browser takes?
+pub fn filter_in_range(f: &FilterOp) -> bool {
+    match *f {
+        FilterOp::HueRotate(v) => v.is_finite() && v.abs() <= 1e4,
+        FilterOp::Blur(v) | FilterOp::Brightness(v) | FilterOp::Contrast(v) | FilterOp::Grayscale(v) | FilterOp::Sepia(v)
+            | FilterOp::Saturate(v) | FilterOp::Invert(v) | FilterOp::Opacity(v) => (0.0..=1e4).contains(&v),
+        FilterOp::DropShadow { .. } | FilterOp::Url(_) => false,
+    }
+}
+
+/// Can a compositor apply these filters by itself? At most one blur, among filters that change
+/// colors alone: others need the whole box at full size with its margins.
 pub fn filters_live(filters: &[FilterOp]) -> bool {
-    filters.len() <= MAX_LIVE_FILTERS && filters.iter().all(|f| !matches!(f, FilterOp::DropShadow { .. } | FilterOp::Url(_)))
+    let blurs = filters.iter().filter(|f| matches!(f, FilterOp::Blur(_))).count();
+    filters.len() <= MAX_LIVE_FILTERS && filters.iter().all(filter_in_range)
+        && (blurs == 0 || blurs == 1 && !filters.iter().any(|f| matches!(f, FilterOp::Opacity(_))))
 }
 
 impl LiveBackdrop {
@@ -41,6 +59,14 @@ impl LiveBackdrop {
             && filters_live(&self.filters)
             && self.cover.len() <= MAX_COVER_RUNS
             && self.cover.iter().try_fold(0u64, |n, r| (r.0 > 0).then_some(n + r.0 as u64)) == Some(self.w as u64 * self.h as u64)
+    }
+
+    /// Device pixels a picture of the box takes: the box, and the margin its blur reads.
+    pub fn pixels(&self, scale: f32) -> u64 {
+        match self.one_blur() {
+            Some((sigma, ..)) if sigma * scale >= QUICK_BLUR => self.w as u64 * self.h as u64,
+            _ => filtered_pixels(&self.filters, (self.w as usize, self.h as usize), scale),
+        }
     }
 
     /// The box where the layer's corner lies at `at`.
@@ -69,7 +95,7 @@ impl LiveBackdrop {
         let pixels = |y: usize| (y0 + y) * cw + x0 + cx0..(y0 + y) * cw + x0 + cx1;
         match self.one_blur() {
             // (Narrower ones are cheap as they are, and box sums are too coarse for them.)
-            Some((sigma, before, after)) if sigma * scale >= 1.5 => {
+            Some((sigma, before, after)) if sigma * scale >= QUICK_BLUR => {
                 let b = quick::blur(&canvas.data, cw, (x0, y0, w, h), sigma * scale, |px, blurred| tint(px, if blurred { after } else { before }));
                 let (mut line, mut colors) = (Vec::new(), vec![0u32; w]);
                 for y in cy0..cy1 {
@@ -312,11 +338,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_work_of_a_box_counts_the_margins_its_blur_reads() {
+        let b = |filters: Vec<FilterOp>, w: u32, h: u32| LiveBackdrop { x: 0, y: 0, w, h, filters, cover: vec![(w * h, 255)] };
+        assert_eq!(b(vec![FilterOp::Invert(1.0)], 10, 20).pixels(2.0), 200);
+        // Made on a reduced copy of the box alone, or at full size with three deviations around.
+        assert_eq!(b(vec![FilterOp::Blur(4000.0)], 1, 2400).pixels(1.0), 2400);
+        assert_eq!(b(vec![FilterOp::Blur(1.0)], 10, 20).pixels(1.0), 16 * 26);
+        assert_eq!(filtered_pixels(&[FilterOp::Blur(4000.0), FilterOp::Opacity(0.99)], (1, 2400), 1.0), 4801 * 7200);
+        for no in [vec![FilterOp::Blur(2.0); 2], vec![FilterOp::Blur(2.0), FilterOp::Opacity(0.9)], vec![FilterOp::Blur(-1.0)], vec![FilterOp::Blur(10001.0)], vec![FilterOp::HueRotate(f32::NAN)]] {
+            assert!(!filters_live(&no), "{no:?}");
+        }
+        for yes in [vec![FilterOp::Opacity(0.5), FilterOp::Invert(1.0)], vec![FilterOp::Saturate(1.8), FilterOp::Blur(20.0)], vec![FilterOp::HueRotate(-90.0)]] {
+            assert!(filters_live(&yes), "{yes:?}");
+        }
+    }
+
+    #[test]
     fn only_what_the_coverage_shows_changes() {
         let (w, h) = (90u32, 40u32);
         // Runs that end inside a row, at its end and rows later.
         let cover = vec![(7, 0), (3, 128), (80, 255), (90 * 5 + 11, 255), (1, 64), (78, 0), (90 * 3, 0), (90 * 30, 255)];
-        for filters in [vec![FilterOp::Blur(6.0)], vec![FilterOp::Blur(6.0), FilterOp::Blur(1.0)]] {
+        for filters in [vec![FilterOp::Blur(6.0)], vec![FilterOp::Blur(1.0)], vec![FilterOp::Invert(1.0), FilterOp::Opacity(0.5)]] {
             let b = LiveBackdrop { x: 5, y: 4, w, h, filters: filters.clone(), cover: cover.clone() };
             assert!(b.valid((100, 60)));
             let full = LiveBackdrop { cover: vec![(w * h, 255)], ..b.clone() };
