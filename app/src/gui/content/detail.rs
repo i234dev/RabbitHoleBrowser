@@ -482,8 +482,8 @@ mod tests {
                 assert_eq!(at(&d, x as f32, y), p, "at {x},{y}");
             }
         }
-        // One of the size of a screen would be painted many times over.
-        let big = blurred(800.0);
+        // One of 1800 x 6000 device px is more than the limit.
+        let big = blurred(1200.0);
         let mut d = Detail::default();
         paint(&mut d, &big, seen, 5.0, (0.0, 0.0), false, false);
         assert!(d.is_empty() && !d.lacks(&seen, 5.0), "it is not tried again for the same place");
