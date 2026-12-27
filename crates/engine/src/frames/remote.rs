@@ -487,9 +487,8 @@ impl Engine {
         }
     }
 
-    /// Validate before the loader, including inline resources. A remote
-    /// opaque sandbox may be described, but must be denied by the browser
-    /// until a credential-free process is available.
+    /// Validate before the loader, including inline resources. An opaque
+    /// sandbox needs a browser-issued, credentialless HTTP(S) navigation.
     pub(super) fn frame_preflight(&self, page: &Page, node: NodeId, mut sandbox: Sandbox, target: Option<&Url>) -> (Sandbox, Vec<String>, bool) {
         if self.frame_isolation.is_none() { return (sandbox, Vec::new(), true); }
         let policy = self.frame_policy(page, node);
@@ -502,7 +501,7 @@ impl Engine {
                 return (sandbox, policy, false);
             }
         }
-        let allowed = !sandbox.opaque || target.is_some_and(|url| self.requires_remote_frame(url));
+        let allowed = !sandbox.opaque || target.is_some_and(Url::is_http);
         (sandbox, policy, allowed)
     }
 
@@ -698,9 +697,12 @@ impl Engine {
         page.frame_depth >= MAX_DEPTH || (self.has_remote_parent() && page.frame_ancestor_origins.len() >= MAX_DEPTH as usize)
     }
 
-    pub(super) fn requires_remote_frame(&self, url: &Url) -> bool {
+    /// Check before consulting a service worker or the local loader. Even
+    /// a same-URL iframe needs its own process under the origin sandbox.
+    pub(super) fn requires_remote_frame(&self, url: &Url, origin_sandboxed: bool) -> bool {
         self.frame_isolation.as_ref().is_some_and(|state| {
-            (url.is_http() || url.scheme == "file") && rabbithole_net::site_key(url) != state.site
+            (url.is_http() && origin_sandboxed)
+                || ((url.is_http() || url.scheme == "file") && rabbithole_net::site_key(url) != state.site)
         })
     }
 

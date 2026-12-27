@@ -212,7 +212,7 @@ fn snapshot_rejects_truncation_duplicate_ids_and_excess_count() {
 }
 
 #[test]
-fn snapshot_rejects_invalid_geometry_and_opaque_or_sandboxed_frames() {
+fn snapshot_accepts_opaque_frames_but_rejects_invalid_geometry_and_opaque_owner_claims() {
     for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 16_777_218.0] {
         let mut candidate = frame(1);
         candidate.rect.x = invalid;
@@ -224,7 +224,11 @@ fn snapshot_rejects_invalid_geometry_and_opaque_or_sandboxed_frames() {
     assert!(descriptor_size(&candidate).is_none());
     candidate.clip.w = 1.0;
     candidate.origin_sandboxed = true;
-    assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate.clone()]))).is_err());
+    candidate.sandbox_flags = rabbithole_engine::script::SANDBOX_NO_TOP_NAVIGATION;
+    let decoded = from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate.clone()]))).unwrap();
+    assert!(decoded.frames[0].origin_sandboxed);
+    assert_eq!(decoded.frames[0].sandbox_flags, candidate.sandbox_flags);
+    assert!(descriptor_size(&candidate).is_some());
     candidate.origin_sandboxed = false;
     candidate.ancestors = vec!["null".into()];
     assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![candidate]))).is_err());
@@ -278,7 +282,7 @@ fn navigation_preserves_the_form_but_replaces_renderer_authority() {
     source.follow_redirects = false;
     source.referrer_policy = ReferrerPolicy::Origin;
 
-    let trusted = navigation(&source, PARENT).unwrap();
+    let trusted = navigation(&source, PARENT, false).unwrap();
     assert_eq!(trusted.url, source.url);
     assert_eq!(trusted.method, "POST");
     let body = trusted.body.clone().unwrap();
@@ -294,14 +298,20 @@ fn navigation_preserves_the_form_but_replaces_renderer_authority() {
     assert_eq!(trusted.cache, CacheMode::Default);
     assert_eq!(trusted.redirect, RedirectMode::Follow);
     assert!(trusted.follow_redirects);
+    let isolated = navigation(&source, PARENT, true).unwrap();
+    assert!(isolated.headers.is_empty());
+    assert_eq!(isolated.client().origin().as_deref(), Some("null"));
+    assert_eq!(isolated.client().creator().unwrap().origin(), PARENT);
+    assert_eq!(isolated.credentials, CredentialsMode::Omit);
+    assert_eq!(isolated.cache, CacheMode::NoStore);
 
-    assert!(navigation(&source, "https://parent.test:8443/forged-path").is_none());
+    assert!(navigation(&source, "https://parent.test:8443/forged-path", false).is_none());
     source.body.as_mut().unwrap().content_type = "application/json".into();
-    assert!(navigation(&source, PARENT).is_none());
+    assert!(navigation(&source, PARENT, false).is_none());
     source.body.as_mut().unwrap().content_type = "text/plain\r\nX-Forged: 1".into();
-    assert!(navigation(&source, PARENT).is_none());
+    assert!(navigation(&source, PARENT, false).is_none());
     for target in ["https://name:password@child.test/frame", "file:///fixture", "data:text/html,test"] {
-        assert!(navigation(&Request::get(Url::parse_absolute(target).unwrap()), PARENT).is_none());
+        assert!(navigation(&Request::get(Url::parse_absolute(target).unwrap()), PARENT, true).is_none());
     }
 }
 
@@ -405,7 +415,7 @@ fn placement_carries_no_body_and_denial_survives_free_capacity() {
     assert!(update.placement_only);
     assert_eq!(update.request.method, "POST");
     assert!(update.request.body.is_none());
-    assert!(navigation(&update.request, PARENT).is_none());
+    assert!(navigation(&update.request, PARENT, false).is_none());
     assert_eq!(to_bytes(&decoded), data);
 
     let denied = HashSet::from([(3, 7)]);

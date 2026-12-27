@@ -238,7 +238,7 @@ pub(crate) fn valid_request(request: &Request) -> bool {
 
 /// Carry only frame navigation data. Never forward a renderer-supplied
 /// cookie, authorization header, path in the referrer, or fetch override.
-pub(crate) fn navigation(source: &Request, initiator: &str) -> Option<Request> {
+pub(crate) fn navigation(source: &Request, initiator: &str, origin_sandboxed: bool) -> Option<Request> {
     if !valid_request(source) { return None; }
     let origin = origin_url(initiator)?;
     let mut request = Request::new(&source.method, source.url.clone());
@@ -246,6 +246,7 @@ pub(crate) fn navigation(source: &Request, initiator: &str) -> Option<Request> {
     request.dest = Destination::IFrame;
     request.referrer_policy = source.referrer_policy;
     request.set_client(Initiator::of(&origin));
+    if origin_sandboxed { policy::opaque_frame_request(&mut request); }
     if source.referer.is_some() {
         request.referer = Some(origin);
     }
@@ -285,7 +286,7 @@ fn valid_descriptor_request(frame: &RemoteFrame) -> bool {
 
 pub(crate) fn descriptor_size(frame: &RemoteFrame) -> Option<usize> {
     if frame.id == 0 || frame.navigation == 0 || !rect_ok(frame.rect) || !rect_ok(frame.clip)
-        || frame.name.len() > MAX_NAME || frame.origin_sandboxed || !(1..=MAX_DEPTH).contains(&frame.ancestors.len())
+        || frame.name.len() > MAX_NAME || !(1..=MAX_DEPTH).contains(&frame.ancestors.len())
         || !frame.ancestors.iter().all(|s| origin_url(s).is_some())
         || frame.frame_policy.len() > 16 || frame.frame_policy.iter().any(|s| s.len() > 4096)
         || frame.containers.len() > frame.ancestors.len() || !frame.containers.iter().all(valid_container)

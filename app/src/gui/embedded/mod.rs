@@ -645,6 +645,9 @@ impl Tree {
         let (url, inherited, scripts_disabled, forms_disabled, popups_disabled, sandbox_flags) = if owner.tab & CHILD != 0 {
             let Some(pos) = self.position(owner) else { return };
             let node = &mut self.nodes[pos];
+            // Only tuple origins can authenticate an ancestor chain. An
+            // opaque document cannot name its URL as the owner of a tree.
+            if node.spec.origin_sandboxed { return; }
             let Some(document) = &mut node.document else { return };
             let Some(url) = &document.url else { return };
             if snapshot.revision <= document.revision { return; }
@@ -653,7 +656,7 @@ impl Tree {
                 node.spec.popups_disabled, node.spec.sandbox_flags)
         } else {
             let Some(url) = app.tabs[idx].current_url.clone() else { return };
-            if !embedding::clean_url(&url) || snapshot.revision <= self.root_revision
+            if app.tabs[idx].opaque || !embedding::clean_url(&url) || snapshot.revision <= self.root_revision
                 || self.handle(app, idx, owner).and_then(|h| h.site()) != Some(sites::key_for_url(&url).as_str()) {
                 return;
             }
@@ -731,8 +734,8 @@ impl Tree {
             if frame.placement_only { continue; }
             let chain_ok = embedding::valid_chain(&frame.ancestors, &url, &inherited);
             let request = frame.ancestors.first()
-                .filter(|_| chain_ok && !frame.origin_sandboxed && sites::key_for_url(&frame.request.url) != sites::key_for_url(&url))
-                .and_then(|origin| embedding::navigation(&frame.request, origin));
+                .filter(|_| chain_ok && (frame.origin_sandboxed || sites::key_for_url(&frame.request.url) != sites::key_for_url(&url)))
+                .and_then(|origin| embedding::navigation(&frame.request, origin, frame.origin_sandboxed));
             if self.nodes.len() >= embedding::MAX_FRAMES || request.is_none() {
                 if let Some(handle) = self.handle(app, idx, owner) {
                     handle.send(ToContent::RemoteLoaded { id: frame.id, navigation: frame.navigation, document: 0 });
@@ -882,7 +885,7 @@ impl Tree {
             None if redirected => node.spec.ancestors[0].clone(),
             None => return,
         };
-        let Some(mut next) = embedding::navigation(&request, &initiator) else {
+        let Some(mut next) = embedding::navigation(&request, &initiator, node.spec.origin_sandboxed) else {
             if redirected { self.stop(app, idx, pos); }
             return;
         };

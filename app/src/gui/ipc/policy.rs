@@ -194,6 +194,15 @@ fn classify(client: &net::Initiator, scope: &Scope) -> Party {
     }
 }
 
+/// The initiating document's scheme still matters to mixed content.
+/// Apply this to the issued order and again at the transport boundary.
+pub(crate) fn opaque_frame_request(req: &mut Request) {
+    let creator = req.client().creator().cloned();
+    req.set_client(net::Initiator::Opaque(creator));
+    req.credentials = CredentialsMode::Omit;
+    req.cache = CacheMode::NoStore;
+}
+
 /// Apply the policy to a `NetStart` request.
 pub fn plan_net(mut req: Request, scope: &Scope) -> Result<NetPlan, Refusal> {
     if !matches!(req.url.scheme.as_str(), "http" | "https") || !req.url.has_host || req.url.host.is_empty() {
@@ -207,15 +216,11 @@ pub fn plan_net(mut req: Request, scope: &Scope) -> Result<NetPlan, Refusal> {
         // Only a browser-issued iframe load can be a navigation here.
         // Keep its creator for mixed content. Attribute all other traffic,
         // even requests without a tab, to the renderer's fixed site.
-        if req.dest.is_navigation() {
-            let creator = req.client().creator().cloned();
-            req.set_client(net::Initiator::Opaque(creator));
-        } else {
+        if !req.dest.is_navigation() {
             req.referer = None;
             req.set_client(client);
         }
-        req.credentials = CredentialsMode::Omit;
-        req.cache = CacheMode::NoStore;
+        opaque_frame_request(&mut req);
         return Ok(NetPlan { request: req, credentials: false });
     }
     // A navigation to a site of the process: the initiator only matters for
