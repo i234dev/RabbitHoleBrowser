@@ -31,6 +31,7 @@ fn state() -> SinkState {
         muted: false,
         speed: 1.0,
         last_gain: 1.0,
+        element: None,
         eos: false,
         clock: 0.0,
         floor: 0.0,
@@ -182,4 +183,92 @@ fn the_output_closes_while_nothing_plays() {
         std::thread::sleep(OUTPUT_REST - Duration::from_millis(10) + Duration::from_millis(round));
         plays();
     }
+}
+
+fn element_input() -> SinkState {
+    let mut st = state();
+    st.rate = 48_000;
+    st.queue.extend(std::iter::repeat_n([0.75, 0.25], 2048));
+    st
+}
+
+#[test]
+fn element_audio_no_direct_mix_and_the_clock_keeps_going() {
+    let access = Arc::new(MediaReadAccess::default());
+    access.response(true);
+    let mut st = element_input();
+    let mut direct = [[0.0; 2]; 32];
+    mix_sink(&mut st, &mut direct, 48_000, 0.0);
+    assert_eq!(direct, [[0.75, 0.25]; 32]);
+
+    st.element_route(access.clone(), true, 0.0, 48_000);
+    let mut disconnected = [[0.0; 2]; 32];
+    mix_sink(&mut st, &mut disconnected, 48_000, 0.0);
+    assert_eq!(disconnected, [[0.0; 2]; 32]);
+    assert_eq!(st.element_samples(32).unwrap(), vec![0.5; 32]);
+
+    st.volume = 0.5;
+    st.element_route(access.clone(), true, 0.5, 48_000);
+    let mut out = [[0.0; 2]; 32];
+    mix_sink(&mut st, &mut out, 48_000, 0.0);
+    assert_eq!(out, [[0.1875, 0.0625]; 32]);
+    assert_eq!(st.element_samples(32).unwrap(), vec![0.25; 32]);
+
+    st.element_route(access, false, 1.0, 48_000);
+    let mut suspended = [[0.0; 2]; 32];
+    mix_sink(&mut st, &mut suspended, 48_000, 0.0);
+    assert_eq!(suspended, [[0.0; 2]; 32]);
+    assert!(st.element_samples(32).is_none());
+    assert_eq!(st.frames_mixed, 128);
+    assert!((st.clock - 128.0 / 48_000.0).abs() < 1e-8);
+}
+
+#[test]
+fn element_audio_cors_is_silent_from_sample_zero_even_with_previous_gain() {
+    for denied_before_attach in [true, false] {
+        let access = Arc::new(MediaReadAccess::default());
+        let mut st = element_input();
+        assert_eq!(st.last_gain, 1.0);
+        if denied_before_attach { access.response(false); }
+        st.element_route(access.clone(), true, 1.0, 48_000);
+        // An unknown decision cannot release the first block either.
+        for _ in 0..2 {
+            let mut out = [[0.0; 2]; 128];
+            mix_sink(&mut st, &mut out, 48_000, 0.0);
+            assert_eq!(out[0], [0.0, 0.0]);
+            assert_eq!(out, [[0.0; 2]; 128]);
+            assert!(st.element_samples(128).is_none());
+            access.response(false);
+            access.response(true);
+        }
+        assert_eq!(st.frames_mixed, 256);
+    }
+}
+
+#[test]
+fn element_audio_origin_change_silences_a_running_graph_and_its_history() {
+    let mut st = element_input();
+    let access = Arc::new(MediaReadAccess::default());
+    access.response(true);
+    st.element_route(access.clone(), true, 1.0, 24_000);
+    let mut out = [[0.0; 2]; 64];
+    mix_sink(&mut st, &mut out, 48_000, 0.0);
+    assert_eq!(st.element_samples(32).unwrap(), vec![0.5; 32]);
+    assert_eq!(out[0], [0.75, 0.25]);
+    access.response(false);
+    assert!(st.element_samples(32).is_none());
+    // The muted sink must neither add anything nor mute another input.
+    let mut other = [[0.125; 2]; 64];
+    mix_sink(&mut st, &mut other, 48_000, 0.0);
+    assert_eq!(other, [[0.125; 2]; 64]);
+}
+
+#[test]
+fn element_audio_spectrum_resolves_a_known_bin() {
+    let samples = crate::wav::tone(8192, 1, 512.0, 0.125, 1.0);
+    let bins = element_spectrum(&samples);
+    assert_eq!(bins.len(), 512);
+    assert!((bins[64] - 0.21).abs() < 1e-5);
+    assert!(bins[60] < 1e-5 && bins[68] < 1e-5);
+    assert!(element_spectrum(&[0.0; 33]).is_empty());
 }

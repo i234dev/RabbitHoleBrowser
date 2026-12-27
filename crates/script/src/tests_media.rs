@@ -163,6 +163,184 @@ fn media_source_append_end_of_stream_and_play() {
     assert!(out.ends_with("ended|1.00|1,1'"), "{out}");
 }
 
+/// The player asks again after a connection that broke: the failed request
+/// in between gave no samples, so it must not silence those allowed by CORS.
+#[test]
+fn element_audio_survives_a_failed_request_of_an_allowed_resource() {
+    use rabbithole_net::{BrokeredResponse, BrokeredSocket, FetchError, Fetcher, Initiator, NetworkBroker, RedirectCheck, Request, Response, ResponseType, Url};
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { Err(std::io::ErrorKind::ConnectionReset.into()) }
+    }
+    struct Flaky(std::sync::Arc<AtomicUsize>);
+    impl NetworkBroker for Flaky {
+        fn run(&self, req: &Request, _: bool, _: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n == 1 { return Err(FetchError::Io("reset".into())); }
+            let bytes = rabbithole_media::wav::encode(8000, 1, &vec![0.5; 64_000]);
+            let length = bytes.len() as u64;
+            let body: Box<dyn Read + Send> = if n == 0 { Box::new(std::io::Cursor::new(bytes[..8000].to_vec()).chain(Broken)) } else { Box::new(std::io::Cursor::new(bytes)) };
+            Ok(BrokeredResponse {
+                url: req.url.clone(), status: 200, reason: None,
+                headers: vec![("content-type".into(), "audio/wav".into())],
+                content_length: Some(length), kind: ResponseType::Cors, url_list: vec![req.url.clone()],
+                opaque: false, raw_head: None, body, abort: None,
+            })
+        }
+        fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("no file") }
+        fn websocket_connect(&self, _: &Url, _: &[String], _: &Initiator) -> Result<BrokeredSocket, String> { panic!("no socket") }
+    }
+    if !rabbithole_net::cors_enforced() { return; }
+    null_audio();
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let (mut env, mut host) = setup("<button>Play</button><audio crossorigin></audio>");
+    let mut fetcher = Fetcher::isolated();
+    fetcher.network_broker = Some(std::sync::Arc::new(Flaky(requests.clone())));
+    env.net = Some(fetcher);
+    let button = env.doc.find_element("button").unwrap();
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    run(&mut env, &mut host, r#"
+        window.track = document.querySelector('audio');
+        window.ctx = new AudioContext();
+        ctx.createMediaElementSource(track).connect(ctx.destination);
+        track.src = 'https://media.test/flaky.wav';
+        track.play();
+    "#);
+    let out = pump(&mut env, &mut host, 20.0, "track.currentTime > 1 || track.error", "track.currentTime > 1 && !track.error");
+    assert_eq!(out, "true");
+    assert!(requests.load(Ordering::SeqCst) > 2);
+    assert!(host.state.borrow().media_audible());
+}
+
+#[test]
+fn element_audio_only_reaches_the_device_along_a_running_graph() {
+    null_audio();
+    let (mut env, mut host) = setup("<button>Play</button><audio></audio>");
+    let button = env.doc.find_element("button").unwrap();
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    run(&mut env, &mut host, WAV_JS);
+    let result = run(&mut env, &mut host, r#"
+        window.track = document.querySelector('audio');
+        window.ctx = new AudioContext();
+        ctx.resume();
+        window.input = ctx.createMediaElementSource(track);
+        console.log(input.mediaElement === track, input.numberOfInputs, input.numberOfOutputs);
+        try { new MediaElementAudioSourceNode(ctx, {mediaElement: track}); }
+        catch (e) { console.log(e.name); }
+        window.level = ctx.createGain();
+        level.gain.value = 0.5;
+        window.meter = ctx.createAnalyser();
+        meter.fftSize = 1024;
+        input.connect(level).connect(meter);
+        window.signal = () => {
+          const samples = new Float32Array(meter.fftSize);
+          meter.getFloatTimeDomainData(samples);
+          return samples.some(v => Math.abs(v) > 0.09) && samples.every(v => Math.abs(v) < 0.13);
+        };
+        track.src = URL.createObjectURL(new Blob([wav(8, 8000)], {type:'audio/wav'}));
+        track.play();
+    "#);
+    assert_eq!(result, ["true 0 1", "InvalidStateError"]);
+    let samples = pump(&mut env, &mut host, 15.0, "track.currentTime > .05 && signal()", "signal()");
+    assert_eq!(samples, "true", "the analyser sees the gain-adjusted signal before the destination is wired");
+    assert!(!host.state.borrow().media_audible());
+    let frequency = run(&mut env, &mut host, r#"
+        const bins = new Uint8Array(meter.frequencyBinCount);
+        meter.getByteFrequencyData(bins);
+        console.log(bins.some(v => v > 0));
+        meter.connect(ctx.destination);
+    "#);
+    assert_eq!(frequency, ["true"]);
+    assert!(host.state.borrow().media_audible());
+    for operation in ["ctx.suspend()", "level.gain.value = 0", "track.muted = true", "input.disconnect()"] {
+        run(&mut env, &mut host, operation);
+        assert!(!host.state.borrow().media_audible(), "{operation}");
+        assert_eq!(host.eval_for_console(&mut env, "signal()"), "false", "{operation}");
+        run(&mut env, &mut host, "ctx.resume(); level.gain.value = .5; track.muted = false; input.connect(level);");
+        assert!(host.state.borrow().media_audible());
+    }
+    run(&mut env, &mut host, "ctx.close()");
+    assert!(!host.state.borrow().media_audible());
+}
+
+/// The broker delivers real, non-silent samples even for a normal, playable
+/// cross-origin response. Only the explicit CORS request gets permission.
+#[test]
+fn element_audio_foreign_video_is_silent_from_the_start_and_rechecks_src() {
+    use rabbithole_net::{
+        BrokeredResponse, BrokeredSocket, FetchError, Fetcher, Initiator, NetworkBroker,
+        RedirectCheck, Request, RequestMode, Response, ResponseType, Url,
+    };
+    struct MediaBroker;
+    impl NetworkBroker for MediaBroker {
+        fn run(&self, req: &Request, _: bool, _: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
+            let body = rabbithole_media::wav::encode(8000, 1, &vec![0.5; 64_000]);
+            let cors = req.mode == Some(RequestMode::Cors) && req.url.path != "/requested-only.wav";
+            let mut headers = vec![("content-type".into(), "audio/wav".into())];
+            if cors { headers.push(("access-control-allow-origin".into(), "https://example.test".into())); }
+            let mut url_list = vec![req.url.clone()];
+            // Even a final same-origin response can have a foreign hop.
+            if req.url.path == "/redirect.wav" {
+                url_list.push(Url::parse("https://media.test/hop").unwrap());
+                url_list.push(req.url.clone());
+            }
+            // The browser can retain the taint of an earlier hop even
+            // when only the final address is available to the renderer.
+            let opaque = req.url.path == "/opaque.wav";
+            if opaque { url_list.clear(); }
+            Ok(BrokeredResponse {
+                url: req.url.clone(), status: 200, reason: None, headers,
+                content_length: Some(body.len() as u64),
+                kind: if cors { ResponseType::Cors } else { ResponseType::Basic },
+                url_list, opaque, raw_head: None, body: Box::new(std::io::Cursor::new(body)), abort: None,
+            })
+        }
+        fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("no file") }
+        fn websocket_connect(&self, _: &Url, _: &[String], _: &Initiator) -> Result<BrokeredSocket, String> { panic!("no socket") }
+    }
+
+    null_audio();
+    let (mut env, mut host) = setup("<button>Play</button><video></video>");
+    let mut fetcher = Fetcher::isolated();
+    fetcher.network_broker = Some(std::sync::Arc::new(MediaBroker));
+    env.net = Some(fetcher);
+    let button = env.doc.find_element("button").unwrap();
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    run(&mut env, &mut host, r#"
+        window.video = document.querySelector('video');
+        window.ctx = new AudioContext();
+        ctx.resume();
+        window.meter = ctx.createAnalyser();
+        meter.fftSize = 32768;
+        window.input = new MediaElementAudioSourceNode(ctx, {mediaElement: video});
+        input.connect(meter).connect(ctx.destination);
+        window.silent = () => {
+          const samples = new Float32Array(meter.fftSize);
+          samples.fill(1);
+          meter.getFloatTimeDomainData(samples);
+          return samples.every(s => s === 0);
+        };
+    "#);
+    for (url, cors, audible) in [
+        ("https://media.test/no-permission.wav", false, false),
+        ("https://example.test/direct.wav", false, true),
+        ("https://example.test/redirect.wav", false, false),
+        ("https://example.test/opaque.wav", false, false),
+        ("https://media.test/requested-only.wav", true, false),
+        ("https://media.test/allowed.wav", true, rabbithole_net::cors_enforced()),
+    ] {
+        let attr = if cors { "video.setAttribute('crossorigin', 'anonymous')" } else { "video.removeAttribute('crossorigin')" };
+        run(&mut env, &mut host, &format!("video.pause(); {attr}; video.src = '{url}'; video.play();"));
+        let playing = format!("video.currentSrc === '{url}' && video.currentTime > .06 && !video.error");
+        let advanced = pump(&mut env, &mut host, 15.0, &format!("({playing}) || video.error"), &playing);
+        assert_eq!(advanced, "true", "the track actually played for {url}");
+        assert_eq!(host.eval_for_console(&mut env, "silent()"), if audible { "false" } else { "true" }, "{url}");
+        assert_eq!(host.state.borrow().media_audible(), audible, "{url}");
+    }
+}
+
 #[test]
 fn web_audio_decode_play_and_offline_render() {
     null_audio();
