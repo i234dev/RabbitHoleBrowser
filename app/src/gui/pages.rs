@@ -8,7 +8,7 @@ use crate::autocookies::{AutoCookies, ConsentMode, SiteRule};
 use crate::bookmarks::Bookmarks;
 use crate::history::History;
 use crate::profile::Profile;
-use crate::settings::{SearchEngine, Settings};
+use crate::settings::{SearchEngine, Settings, ThemeChoice};
 
 static DARK: AtomicBool = AtomicBool::new(false);
 
@@ -82,7 +82,8 @@ button,input[type=submit]{padding:5px 12px;border:1px solid #738b9a;border-radiu
 .err code{background:#c9d8de;padding:1px 4px;border-radius:3px}
 ";
 
-const STYLE_DARK: &str = "<style>
+const STYLE_DARK: &str = ":root{color-scheme:dark}
+header svg g{stroke:#70edb0}
 body{font-family:\"RabbitHole UI\",sans-serif;margin:0;background:#090f19;color:#f0f7f9}
 header{background:#090f19;color:#f0f7f9;padding:14px 32px;border-bottom:1px solid #243746;display:flex;align-items:center}
 header svg{width:32px;height:32px;margin-right:14px;flex:none}
@@ -120,9 +121,15 @@ button,input[type=submit]{padding:5px 12px;border:1px solid #58708a;border-radiu
 .err code{background:#243746;padding:1px 4px;border-radius:3px}
 ";
 
-/// The stylesheet for the current theme.
+/// The stylesheet for the current theme. The light one goes dark by itself
+/// where the page is told so: content processes, which make error, text and
+/// reader pages, only know the preference of their documents.
 pub fn style() -> String {
-    format!("{}{}</style>", if is_dark() { STYLE_DARK } else { STYLE_LIGHT }, STYLE_MOBILE)
+    if is_dark() {
+        format!("<style>{STYLE_DARK}{STYLE_MOBILE}</style>")
+    } else {
+        format!("{STYLE_LIGHT}@media (prefers-color-scheme:dark){{{STYLE_DARK}}}{STYLE_MOBILE}</style>")
+    }
 }
 
 pub fn escape(s: &str) -> String {
@@ -472,18 +479,12 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     if crate::lab::regular() && !private {
         body.push_str(&isolation_card(crate::lab::isolated()));
     }
-    body.push_str("<h2>On startup</h2><div class=\"card\"><table>");
-    body.push_str(&toggle_row("Restore previous session", "Reopen the tabs that were open (also after a crash)", "restore_session", s.restore_session));
-    body.push_str(&text_row("Home page", "about:home is the built-in start page", "homepage", &s.homepage, 320));
-    body.push_str("</table></div>");
-
-    body.push_str("<h2>Search</h2><div class=\"card\"><table>");
-    let engines: Vec<(&str, &str)> = SearchEngine::ALL.iter().map(|e| (e.id(), e.name())).collect();
-    body.push_str(&select_row("Search engine used in the address bar", "search_engine", &engines, s.search_engine.id()));
-    body.push_str("</table></div>");
-
     body.push_str("<h2>Appearance</h2><div class=\"card\"><table>");
-    body.push_str(&select_row("Theme", "theme", &[("system", "Follow the system"), ("light", "Light"), ("dark", "Dark")], s.theme.id()));
+    let themes: String = ThemeChoice::ALL
+        .iter()
+        .map(|t| format!("<a class=\"toggle{}\" href=\"rabbithole://settings/set?key=theme&amp;value={}\">{}</a>", if *t == s.theme { " sel" } else { "" }, t.id(), ["System", "Light", "Dark"][*t as usize]))
+        .collect();
+    body.push_str(&format!("<tr><td class=\"k\">Theme<br><span class=\"muted\" style=\"font-size:12px\">Pages that have a dark version show it too</span></td><td>{themes}</td></tr>"));
     let zooms: Vec<(String, String)> = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200].iter().map(|z| (format!("{:.2}", *z as f32 / 100.0), format!("{z}%"))).collect();
     let zref: Vec<(&str, &str)> = zooms.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let cur = format!("{:.2}", s.default_zoom);
@@ -496,6 +497,16 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     if cfg!(target_os = "android") {
         body.push_str(&toggle_row("GPU compositing (experimental)", "Draws the window with OpenGL ES instead of copying it with the CPU. Takes effect after the browser returns from the background or restarts; falls back to the CPU by itself if the GPU fails.", "gpu_compositing", s.gpu_compositing));
     }
+    body.push_str("</table></div>");
+
+    body.push_str("<h2>On startup</h2><div class=\"card\"><table>");
+    body.push_str(&toggle_row("Restore previous session", "Reopen the tabs that were open (also after a crash)", "restore_session", s.restore_session));
+    body.push_str(&text_row("Home page", "about:home is the built-in start page", "homepage", &s.homepage, 320));
+    body.push_str("</table></div>");
+
+    body.push_str("<h2>Search</h2><div class=\"card\"><table>");
+    let engines: Vec<(&str, &str)> = SearchEngine::ALL.iter().map(|e| (e.id(), e.name())).collect();
+    body.push_str(&select_row("Search engine used in the address bar", "search_engine", &engines, s.search_engine.id()));
     body.push_str("</table></div>");
 
     body.push_str("<h2>Content</h2><div class=\"card\"><table>");
@@ -752,6 +763,8 @@ pub enum ErrorKind {
     Tls,
     Offline,
     Refused,
+    /// The connection was cut, before or during the answer.
+    Dropped,
     Timeout,
     Blocked,
     Http(u16),
@@ -772,6 +785,11 @@ pub fn classify_error(error: &str) -> ErrorKind {
         ErrorKind::Crashed
     } else if let Some(code) = e.strip_prefix("http error ").and_then(|c| c.trim().parse().ok()) {
         ErrorKind::Http(code)
+    } else if ["connection closed", "connection reset", "connection was forcibly closed", "connection aborted", "broken pipe", "os error 104", "os error 54", "os error 10054", "os error 10053"].iter().any(|cut| e.contains(cut)) {
+        // Also during the TLS handshake: a cut says nothing of the certificate.
+        ErrorKind::Dropped
+    } else if e.contains("handshake") && (e.contains("timed out") || e.contains("os error 10060")) {
+        ErrorKind::Timeout
     } else if e.contains("certificate") || e.contains("tls") || e.contains("handshake") || e.contains("alert") || e.contains("ssl") {
         ErrorKind::Tls
     } else if e.contains("network is unreachable") || e.contains("unreachable network") || e.contains("os error 10051") || e.contains("os error 101") || e.contains("temporary failure in name resolution") || e.contains("no route to host") {
@@ -809,6 +827,7 @@ pub fn error_page(url: &str, error: &str) -> String {
         ),
         ErrorKind::Offline => ("⌁", "You’re offline".into(), "The network is unreachable. RabbitHole will load the page when you retry with a working connection.".into(), &["Check cables, Wi‑Fi or mobile data.", "Check proxy or VPN settings."]),
         ErrorKind::Refused => ("✕", "This site can’t be reached".into(), format!("<b>{host}</b> refused to connect."), &["The server may be down or not accepting connections on this port."]),
+        ErrorKind::Dropped => ("✕", "The connection was interrupted".into(), format!("The connection to <b>{host}</b> was cut before the page arrived."), &["Check your network connection and try again.", "Check proxy, firewall or VPN settings."]),
         ErrorKind::Timeout => ("◷", "This site took too long to respond".into(), format!("<b>{host}</b> did not answer in time."), &["The server may be overloaded; try again in a moment.", "Check your network connection."]),
         ErrorKind::Blocked => ("⛔", "Blocked by the tracker blocker".into(), format!("<b>{host}</b> is on the list of known ad and tracking domains, so RabbitHole did not contact it."), &["You can turn off ad and tracker blocking in Settings."]),
         ErrorKind::Http(code) if code >= 500 => ("!", format!("Server error ({code})"), format!("<b>{host}</b> had a problem answering this request."), &["This is a problem with the site, not with your connection. Try again later."]),
@@ -1038,6 +1057,11 @@ mod tests {
         assert_eq!(classify_error("I/O error: Network is unreachable (os error 101)"), ErrorKind::Offline);
         assert_eq!(classify_error("I/O error: Connection refused (os error 111)"), ErrorKind::Refused);
         assert_eq!(classify_error("request timed out"), ErrorKind::Timeout);
+        for cut in ["connection closed during the TLS handshake", "Connection reset by peer (os error 104)", "Broken pipe (os error 32)"] {
+            assert_eq!(classify_error(&format!("I/O error: TLS handshake with a.test: {cut}")), ErrorKind::Dropped, "{cut}");
+        }
+        assert_eq!(classify_error("TLS handshake with a.test: connection timed out"), ErrorKind::Timeout);
+        assert_eq!(classify_error("TLS handshake with a.test: received fatal alert: HandshakeFailure"), ErrorKind::Tls);
         assert_eq!(classify_error("blocked ad/tracker host: ads.example"), ErrorKind::Blocked);
         assert_eq!(classify_error("HTTP error 404"), ErrorKind::Http(404));
         assert_eq!(classify_error("HTTP error 503"), ErrorKind::Http(503));

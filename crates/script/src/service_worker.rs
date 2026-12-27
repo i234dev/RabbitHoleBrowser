@@ -109,12 +109,23 @@ struct Store {
 pub(crate) struct FetchCancellation {
     cancelled: std::cell::Cell<bool>,
     reason: RefCell<Option<String>>,
+    /// A navigation preload runs in parallel with a possible fallback.
+    /// Each network wait needs its own cancellation callback.
+    preload: Option<rabbithole_net::CancelToken>,
+}
+impl Drop for FetchCancellation {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.preload { stop.cancel_in_background(); }
+    }
 }
 impl FetchCancellation {
     pub(crate) fn get(&self) -> bool { self.cancelled.get() }
     pub(crate) fn set(&self, value: bool) { if value { self.cancel(None); } }
     pub(crate) fn cancel(&self, reason: Option<String>) {
-        if !self.cancelled.replace(true) { *self.reason.borrow_mut() = reason; }
+        if !self.cancelled.replace(true) {
+            *self.reason.borrow_mut() = reason;
+            if let Some(stop) = &self.preload { stop.cancel_in_background(); }
+        }
     }
 }
 struct FetchTask {
@@ -786,7 +797,11 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
         let mut s = registry.0.borrow_mut();
         s.fetches.iter_mut().filter(|(_, f)| f.worker == worker && f.dispatched).filter_map(|(&id, f)| {
             let result = match f.preload.as_ref()?.try_recv() {
-                Ok(result) => result,
+                Ok(result) => result.map(|mut response| {
+                    // The loader's note, not a header of the server's.
+                    response.headers.retain(|(name, _)| name != rabbithole_net::SENT_REFERRER);
+                    response
+                }),
                 Err(std::sync::mpsc::TryRecvError::Empty) => return None,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("Navigation preload failed".into()),
             };
@@ -1359,12 +1374,16 @@ impl ServiceWorkerNavigationHandle {
             self.pending = if let Some(worker) = worker {
                 // Navigation preload: the same request, fetched in parallel
                 // with the fetch event (GET navigations only).
+                let mut cancellation = FetchCancellation::default();
                 let preload = preload_header.filter(|_| request.method == "GET").and_then(|value| {
                     let mut preload = request.clone();
+                    cancellation.preload = Some(rabbithole_net::CancelToken::new());
+                    preload.cancel = cancellation.preload.clone();
                     preload.headers.push(("Service-Worker-Navigation-Preload".into(), value.into()));
                     start_preload(env, preload)
                 });
-                let (tx, rx) = rabbithole_net::wake::wake_channel(env.network_signal().as_ref()); let token = Rc::new(FetchCancellation::default());
+                let (tx, rx) = rabbithole_net::wake::wake_channel(env.network_signal().as_ref());
+                let token = Rc::new(cancellation);
                 let mut s = self.registry.0.borrow_mut(); let id = s.id();
                 // The worker sees the navigation URL with its fragment, as the request URL keeps it.
                 let mut request = request; request.url = self.target.clone();

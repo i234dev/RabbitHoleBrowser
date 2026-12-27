@@ -767,14 +767,17 @@ impl NetworkBroker for RemoteNetworkBroker {
         if req.body.as_ref().is_some_and(|b| b.data.len() > policy::MAX_BODY) {
             return Err(FetchError::TooLarge);
         }
-        let id = self.net.next_id();
-        let stream = Arc::new(Stream { state: Mutex::new(StreamState::default()), cv: Condvar::new(), check: redirect_check.cloned() });
-        lock(&self.net.streams).insert(id, stream.clone());
         // A worker's main navigation can be an IFrame for an embedded
         // worker. A local subframe has no main-navigation marker.
         use rabbithole_engine::net::Destination;
         let top_level = crate::gui::loader::take_top_level_navigation()
             && matches!(req.dest, Destination::Document | Destination::IFrame);
+        if req.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(FetchError::Other("request cancelled".into()));
+        }
+        let id = self.net.next_id();
+        let stream = Arc::new(Stream { state: Mutex::new(StreamState::default()), cv: Condvar::new(), check: redirect_check.cloned() });
+        lock(&self.net.streams).insert(id, stream.clone());
         match self.tab.filter(|_| top_level) {
             Some((tab, epoch)) => self.net.out.send(&ToBrowser::NetStartNav { id, tab, epoch, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() }),
             None => {
@@ -785,27 +788,39 @@ impl NetworkBroker for RemoteNetworkBroker {
                 self.net.out.send(&ToBrowser::NetStart { id, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() })
             }
         }
+        // Register after queuing NetStart, so even an abort racing that send
+        // follows the start on the wire. The token remembers earlier aborts.
         let head = {
+            let _wake = req.cancel.as_ref().map(|token| {
+                let stream = stream.clone();
+                token.on_cancel(move || {
+                    // Pair with the predicate below to avoid a lost wake.
+                    drop(lock(&stream.state));
+                    stream.cv.notify_all();
+                })
+            });
             let deadline = std::time::Instant::now() + HEAD_TIMEOUT;
             let mut state = lock(&stream.state);
             loop {
+                if req.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    break Err(FetchError::Other("request cancelled".into()));
+                }
                 if let Some(head) = state.head.take() {
-                    break Some(head);
+                    break Ok(head);
                 }
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
-                    break None;
+                    break Err(FetchError::Timeout);
                 }
                 state = stream.cv.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
             }
         };
         let head = match head {
-            Some(Ok(head)) => head,
-            Some(Err(e)) => return Err(e),
-            None => {
+            Ok(reply) => reply?,
+            Err(error) => {
                 lock(&self.net.streams).remove(&id);
                 self.net.out.send(&ToBrowser::NetCancel { id });
-                return Err(FetchError::Timeout);
+                return Err(error);
             }
         };
         let abort: Option<rabbithole_engine::net::AbortHandle> = cancellable.then(|| {

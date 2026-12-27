@@ -603,6 +603,9 @@ impl Encode for ToBrowser {
                 w.tag(5);
                 id.encode(w);
                 req.encode(w);
+                // Only a brokered resource load has a lifetime independent
+                // of its document. No cancellation callback crosses IPC.
+                (req.keepalive || req.beacon).encode(w);
                 cancellable.encode(w);
                 has_redirect_check.encode(w);
             }
@@ -695,7 +698,12 @@ impl ToBrowser {
             24 => ToBrowser::Unloaded { tab: u64::decode(r)?, epoch: u64::decode(r)? },
             3 => ToBrowser::Call { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, call: RpcCall::decode(r)? },
             4 => ToBrowser::Download { tab: u64::decode(r)?, epoch: u64::decode(r)?, request: Request::decode(r)? },
-            5 => ToBrowser::NetStart { id: u64::decode(r)?, req: Request::decode(r)?, cancellable: bool::decode(r)?, has_redirect_check: bool::decode(r)? },
+            5 => {
+                let id = u64::decode(r)?;
+                let mut req = Request::decode(r)?;
+                req.keepalive = bool::decode(r)?;
+                ToBrowser::NetStart { id, req, cancellable: bool::decode(r)?, has_redirect_check: bool::decode(r)? }
+            }
             6 => ToBrowser::NetAck { id: u64::decode(r)?, bytes: u32::decode(r)? },
             7 => ToBrowser::NetCancel { id: u64::decode(r)? },
             8 => ToBrowser::RedirectCheckReply { id: u64::decode(r)?, allow: bool::decode(r)? },

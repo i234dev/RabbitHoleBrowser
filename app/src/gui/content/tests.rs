@@ -16,6 +16,7 @@ mod animated_idle;
 mod backdrop_scroll;
 mod clear;
 mod consent;
+mod controls;
 mod vertical_scroll;
 mod editing;
 mod far;
@@ -253,6 +254,22 @@ fn first_frame_and_commit_for_html() {
     assert_eq!(f.canvas.width, 800);
     assert!(f.canvas.height >= 600);
     assert_eq!(f.canvas.data.len(), (f.canvas.width * f.canvas.height) as usize);
+}
+
+#[test]
+fn returning_to_the_text_view_commits_in_its_own_entry() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<p>text</p>");
+    let commit = || wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Committed { .. })).expect("commit").1;
+    commit();
+    for push in [false, true] {
+        h.send(ToContent::ShowText { push_history: push });
+        let FromContent::Committed { url, push_history, source, .. } = commit() else { unreachable!() };
+        assert_eq!(url, crate::gui::about_page("text"));
+        assert_eq!(push_history, push);
+        assert_eq!(source, EntrySource::default());
+    }
 }
 
 #[test]
@@ -773,7 +790,7 @@ fn page_is_painted_before_slow_scripts_arrive() {
     assert!(painted.duration_since(start) < Duration::from_millis(2800), "first paint took {:?}", painted.duration_since(start));
     assert!(titled.duration_since(start) >= Duration::from_millis(2900), "script ran before it arrived?");
     assert!(painted < titled);
-    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Loading(None))).expect("load finished");
+    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Loading { load: 1, phase: None })).expect("load finished");
 }
 
 #[test]
@@ -786,7 +803,7 @@ fn stop_cancels_a_pending_load() {
     h.send(ToContent::Navigate { request: Request::get(url(&format!("{base}/hang"))), push_history: true });
     std::thread::sleep(Duration::from_millis(100));
     h.send(ToContent::Stop);
-    wait_for(&rx, 1, Duration::from_secs(5), |m| matches!(m, FromContent::Loading(None))).expect("stopped");
+    wait_for(&rx, 1, Duration::from_secs(5), |m| matches!(m, FromContent::Loading { load: 3, phase: None })).expect("stopped");
     // The late response is ignored.
     assert!(wait_for(&rx, 1, Duration::from_secs(6), |m| matches!(m, FromContent::Committed { .. })).is_none());
 }

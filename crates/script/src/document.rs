@@ -115,8 +115,13 @@ pub(crate) fn document_url(d: u32) -> String {
 }
 
 fn d_referrer(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let _ = this_doc(realm, &this)?;
-    Ok(Value::str(""))
+    let d = this_doc(realm, &this)?;
+    let referrer = match frame_id_of(d) {
+        Some(id) => with_env(|env| env.frame_referrer(id)),
+        None if d == 0 => Some(with_env(|env| env.document_referrer())),
+        None => None,
+    };
+    Ok(Value::str(&referrer.unwrap_or_default()))
 }
 
 /// `document.hidden`: documents of this host are always visible.

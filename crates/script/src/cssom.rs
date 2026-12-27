@@ -6051,6 +6051,7 @@ fn mql_matches(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
         if let Some(screen) = env.screen_size() {
             rabbithole_css::media::set_device_size(Some(screen));
         }
+        rabbithole_css::media::set_color_scheme(env.color_scheme());
         (w, h, env.device_pixel_ratio())
     });
     Ok(Value::Bool(q.evaluate_dpr(&rabbithole_css::MediaEnv { width: w, height: h, screen: true, scripting: true }, dpr)))

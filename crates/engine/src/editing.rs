@@ -8,6 +8,9 @@ use rabbithole_script::EventDetail;
 pub(crate) struct EditClipboard {
     serial: u64,
     platform_copy: String,
+    /// What a script copied with the user's activation, until the embedder
+    /// takes it.
+    pub(crate) script_copy: Option<String>,
     pub(crate) text: String,
     pub(crate) html: Option<String>,
 }
@@ -45,6 +48,12 @@ impl Engine {
 
     pub fn clipboard_serial(&self) -> u64 { self.edit_clipboard.borrow().serial }
 
+    /// What a page's script copied for the user (a "Copy" button) since the
+    /// last call, for the clipboard of the system.
+    pub fn take_script_copy(&self) -> Option<String> {
+        self.edit_clipboard.borrow_mut().script_copy.take()
+    }
+
     pub fn copied_text_since(&self, serial: u64) -> Option<String> {
         let clip = self.edit_clipboard.borrow();
         (clip.serial != serial).then(|| clip.platform_copy.clone())
@@ -81,6 +90,8 @@ impl Engine {
             rabbithole_script::ClipboardGesture::Copied(text) if platform_text.is_some() && command != "paste" => {
                 let mut clip = self.edit_clipboard.borrow_mut();
                 clip.platform_copy = text;
+                // (The gesture's own copy, which `copied_text_since` tells.)
+                clip.script_copy = None;
                 clip.serial = clip.serial.wrapping_add(1);
             }
             _ => {}

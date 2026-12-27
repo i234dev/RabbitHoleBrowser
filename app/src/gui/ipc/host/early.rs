@@ -13,6 +13,7 @@
 //! start, whatever the page does meanwhile. No body is read here.
 
 use super::*;
+use crate::gui::auth::Asker;
 use rabbithole_engine::net::csp::RefusedForm;
 use rabbithole_engine::net::{BrokeredResponse, RedirectHandoff};
 
@@ -73,11 +74,11 @@ pub(crate) struct Early {
     pub by_page: bool,
     /// The process the answer will be shown in, if it was started already.
     pub ahead: Option<super::ahead::Ahead>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: CancelToken,
 }
 
 impl Drop for Early {
-    fn drop(&mut self) { self.cancelled.store(true, Ordering::SeqCst); }
+    fn drop(&mut self) { self.cancelled.cancel_in_background(); }
 }
 
 /// What the browser knows of the tab a navigation is for.
@@ -99,19 +100,19 @@ pub(crate) struct ForTab {
 pub(crate) fn start(request: Request, push_history: bool, by_page: bool, to: ForTab) -> Option<Early> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled = CancelToken::new();
     let stop = cancelled.clone();
     let run = move || {
         let mut handoffs = to.handoffs;
         let end = ask(request, &to, &stop, &mut handoffs);
-        if !stop.load(Ordering::SeqCst) {
+        if !stop.is_cancelled() {
             (to.sink)(to.tab, to.epoch, FromContent::Arrived(Arrived { token, end, handoffs }));
         }
     };
     spawn_stream_thread("rabbithole-early".into(), run).then_some(Early { token, push_history, by_page, ahead: None, cancelled })
 }
 
-fn ask(mut request: Request, to: &ForTab, stop: &AtomicBool, handoffs: &mut u8) -> End {
+fn ask(mut request: Request, to: &ForTab, stop: &CancelToken, handoffs: &mut u8) -> End {
     let source = crate::profile::EntrySource::of(&request);
     request.dest = rabbithole_engine::net::Destination::Document;
     // (A redirect that a service worker gave has not been judged.)
@@ -119,9 +120,11 @@ fn ask(mut request: Request, to: &ForTab, stop: &AtomicBool, handoffs: &mut u8) 
         return End::Refused(form);
     }
     loop {
+        if stop.is_cancelled() { return End::Nothing; }
         let asked = request.clone();
-        let (result, next) = hop(request, to);
-        if stop.load(Ordering::SeqCst) { drop(Open(Some(result))); return End::Nothing; }
+        request.cancel = Some(stop.clone());
+        let (result, next) = hop(request, to, stop);
+        if stop.is_cancelled() { drop(Open(Some(result))); return End::Nothing; }
         if let Some(next) = next {
             let Some(n) = sites::handoffs(*handoffs, true) else { return End::TooMany };
             *handoffs = n;
@@ -158,7 +161,7 @@ fn answer(mut request: Request, result: Result<BrokeredResponse, FetchError>) ->
 
 /// One site's part of the chain, by the rules of a process for that site. A
 /// redirect that leaves it gives the request for the next.
-fn hop(request: Request, to: &ForTab) -> (Result<BrokeredResponse, FetchError>, Option<Request>) {
+fn hop(request: Request, to: &ForTab, stop: &CancelToken) -> (Result<BrokeredResponse, FetchError>, Option<Request>) {
     let scope = Scope::new(vec![sites::key_for_url(&request.url)], true);
     let refused = |why: &str| (Err(FetchError::Other(format!("refused by the browser: {why}"))), None);
     let mut plan = match policy::plan_net(request, &scope) {
@@ -183,6 +186,10 @@ fn hop(request: Request, to: &ForTab) -> (Result<BrokeredResponse, FetchError>, 
     if !plan.credentials {
         fetcher.cookies = None;
         fetcher.cookie_broker = None;
+        fetcher.auth = Arc::default();
+    } else {
+        let stop = stop.clone();
+        fetcher.auth_prompt = Some(Arc::new(Asker { tab: to.tab, epoch: to.epoch, sink: to.sink.clone(), gone: Box::new(move || stop.is_cancelled()) }));
     }
     let result = LocalNetworkBroker { fetcher }.run(&plan.request, true, None);
     if let Some(next) = lock(&moved).take() {

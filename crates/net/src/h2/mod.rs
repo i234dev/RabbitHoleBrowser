@@ -328,8 +328,12 @@ impl H2Conn {
         let deadline = Instant::now() + inner.timeout;
         // 1. Wait for a free stream slot.
         {
+            let mut wake = None;
             let mut st = inner.st.lock().unwrap();
             loop {
+                if cancel.is_some_and(crate::client::CancelToken::is_cancelled) {
+                    return Err(H2Error::Io("request cancelled".into()));
+                }
                 if let Some(e) = &st.closed {
                     return Err(if st.http11_required { H2Error::Http11Required } else { H2Error::Retryable(e.clone()) });
                 }
@@ -342,6 +346,18 @@ impl H2Conn {
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(H2Error::Timeout);
+                }
+                if let Some(token) = cancel.filter(|_| wake.is_none()) {
+                    // There is no stream id to reset yet. Wake this wait
+                    // without disturbing the streams using the connection.
+                    drop(st);
+                    let conn = inner.clone();
+                    wake = Some(token.on_cancel(move || {
+                        drop(conn.st.lock().unwrap());
+                        conn.cv.notify_all();
+                    }));
+                    st = inner.st.lock().unwrap();
+                    continue;
                 }
                 st = inner.cv.wait_timeout(st, deadline - now).unwrap().0;
             }

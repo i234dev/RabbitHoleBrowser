@@ -135,6 +135,8 @@ pub struct ScriptState {
     /// embedder). A later size fires `resize` at the window (HTML "update
     /// the rendering"), which also makes its media query lists report.
     pub resize_seen: Option<(f32, f32)>,
+    /// The color scheme changed: media query lists look again.
+    pub media_changed: bool,
     /// An instant viewport scroll completed and its `scrollend` is pending.
     scrollend_event_pending: bool,
     /// Pending instant scrolls of elements, ordered by first movement.
@@ -1232,6 +1234,13 @@ impl HostEnv for EngineEnv<'_> {
         self.page.url.clone()
     }
     fn referrer_policy(&self) -> rabbithole_net::ReferrerPolicy { self.page.referrer_policy }
+    fn document_referrer(&self) -> String { self.page.referrer.clone() }
+    fn frame_referrer(&mut self, id: u64) -> Option<String> {
+        if id == self.page.frame_id {
+            return Some(self.page.referrer.clone());
+        }
+        self.scriptable_frame_page(id).map(|page| page.referrer.clone())
+    }
     fn csp_headers(&self) -> Vec<(String, bool)> { self.page.csp_headers.clone() }
     fn reporting_endpoints(&self) -> Vec<(String, String)> { self.page.reporting_endpoints.clone() }
     fn document_is_complete(&self) -> bool { self.page.script.load_complete }
@@ -1651,6 +1660,9 @@ impl HostEnv for EngineEnv<'_> {
         clipboard.text = text;
         clipboard.html = html;
     }
+    fn copy_to_system(&mut self, text: &str) {
+        self.engine.edit_clipboard.borrow_mut().script_copy = Some(text.to_string());
+    }
     fn read_edit_clipboard(&mut self) -> Option<(String, Option<String>)> {
         let clipboard = self.engine.edit_clipboard.borrow();
         Some((clipboard.text.clone(), clipboard.html.clone()))
@@ -1873,6 +1885,9 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn device_pixel_ratio(&self) -> f32 {
         self.engine.device_pixel_ratio
+    }
+    fn color_scheme(&self) -> rabbithole_css::media::ColorScheme {
+        self.page.color_scheme()
     }
     fn screen_size(&self) -> Option<(f32, f32)> {
         self.engine.screen_size
@@ -2129,6 +2144,15 @@ impl HostEnv for EngineEnv<'_> {
             nav.reload_srcdoc = self.page.srcdoc.is_some();
         }
     }
+    fn indicate_fragment(&mut self, fragment: &str) {
+        if self.page.set_target(Some(fragment)) {
+            self.page.script.dom_dirty |= self.page.has_dynamic_rules;
+        }
+        self.ensure_layout();
+        if let Some(y) = self.page.fragment_scroll(fragment) {
+            self.set_scroll(0.0, y);
+        }
+    }
     fn history_url_changed(&mut self, url: &str) {
         if !Url::parse(url).is_some_and(|url| rabbithole_script::can_rewrite_url(&self.page.url, &url)) {
             return;
@@ -2297,7 +2321,7 @@ impl HostEnv for EngineEnv<'_> {
         self.page.script.dom_dirty = true;
     }
     fn image_state(&mut self, node: NodeId) -> Option<(u32, u32, bool, String)> {
-        let i = self.page.image_info(node);
+        let i = self.engine.available_image(self.page, node).unwrap_or_else(|| self.page.image_info(node));
         Some((i.natural_width, i.natural_height, i.complete, i.current_src))
     }
     fn frame_id(&self) -> u64 {
@@ -2564,6 +2588,11 @@ impl HostEnv for EngineEnv<'_> {
         let name = if request.name.eq_ignore_ascii_case("_blank") { String::new() } else { request.name.clone() };
         let opener = (!request.noopener).then_some(self.page.frame_id);
         let id = self.engine.create_aux_frame(self.page, &name, opener, &request.geometry)?;
+        if request.noreferrer {
+            if let Some(blank) = crate::frames::find_frame_page_mut(self.page, id) {
+                blank.referrer.clear();
+            }
+        }
         if let Some(url) = request.url {
             let (referrer, policy) = if request.noreferrer { (None, ReferrerPolicy::NoReferrer) } else { (Some(self.page.navigation_source_url()), request.referrer_policy.unwrap_or(self.page.referrer_policy)) };
             self.navigate_aux(id, url, referrer, policy);
@@ -3901,15 +3930,17 @@ impl Engine {
     /// HTML "run the resize steps": a document whose viewport changed fires
     /// `resize` at its window before the scroll steps.
     fn fire_resize_event(&self, page: &mut Page) -> ScriptOutcome {
+        let media_changed = std::mem::take(&mut page.script.media_changed);
         if !page.frame_resize_due() {
-            return ScriptOutcome::default();
+            // (No `resize`, but media query lists look again.)
+            return if media_changed { self.dispatch_window_event(page, "rh-mediachange") } else { ScriptOutcome::default() };
         }
         let first = page.script.resize_seen.is_none();
         page.script.resize_seen = Some((page.viewport.width, page.viewport.height));
-        if first {
+        if first && !media_changed {
             return ScriptOutcome::default();
         }
-        self.dispatch_window_event(page, "resize")
+        self.dispatch_window_event(page, if first { "rh-mediachange" } else { "resize" })
     }
 
     fn fire_scroll_events(&self, page: &mut Page) -> ScriptOutcome {
@@ -4163,7 +4194,7 @@ impl Engine {
         if let Some(y) = self.fragment_scroll(page, url.fragment.as_deref().unwrap_or("")) {
             self.set_instant_page_scroll(page, 0.0, y);
         }
-        if let Some(target) = url.fragment.as_deref().and_then(|f| page.anchor_node(&rabbithole_net::percent_decode(f))) {
+        if let Some(target) = url.fragment.as_deref().and_then(|f| page.indicated_node(f)) {
             self.target_scroll_markers(page, target);
         }
         Some(ScriptOutcome::default())
@@ -4656,7 +4687,7 @@ impl Page {
         if (!self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some())) && !self.holds_link_events() {
             due = Some(0.0);
         }
-        if self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
+        if self.script.scroll_event_pending || self.script.media_changed || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
             || self.script.load_held || self.script.focus_fixup_pending.is_some()
             // (Whatever else took in the last module: the script can run.)
             || (self.script.graph_waits && self.script.host.as_ref().is_some_and(|h| !h.modules_coming()))

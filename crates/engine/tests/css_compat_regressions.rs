@@ -3879,3 +3879,10 @@ fn background_blend_mode_and_square_insets_animate() {
     assert!(eval(&e, &mut page, js).ends_with("|true:hue-rotate(calc(90deg))"), "{}", eval(&e, &mut page, js));
     assert_eq!(eval(&e, &mut page, "d.style.filter = ''; d.style.filter = 'hue-rotate(calc(sign(50%) * 1deg))'; d.style.filter"), "");
 }
+
+#[test]
+fn a_hidden_input_stays_hidden_whatever_the_page_declares() {
+    let (e, mut page) = load("<!doctype html><style>input { display: block; }</style><input type=hidden id=h><input type=HIDDEN id=i style='display: inline !important'><input id=t>");
+    let js = "['h', 'i', 't'].map(id => getComputedStyle(document.getElementById(id)).display + document.getElementById(id).offsetHeight).join().replace(/[1-9]\\d*$/, '+')";
+    assert_eq!(eval(&e, &mut page, js), "none0,none0,block+");
+}

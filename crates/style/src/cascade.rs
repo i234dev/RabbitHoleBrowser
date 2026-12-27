@@ -2456,10 +2456,13 @@ fn apply_declarations(
             "color-scheme" => {
                 let ctx = ApplyCtx { len: parent_ctx, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
                 apply_property("color-scheme", value, &mut style, parent, &ctx);
+                if wide_keyword(value) == Some(Wide::Initial) {
+                    style.color_scheme_dark = rabbithole_css::media::color_scheme().page_dark;
+                }
             }
             "all" => {
                 if let Some(keyword) = wide_keyword(value) {
-                    style.color_scheme_dark = keyword != Wide::Initial && parent.color_scheme_dark;
+                    style.color_scheme_dark = if keyword == Wide::Initial { rabbithole_css::media::color_scheme().page_dark } else { parent.color_scheme_dark };
                     size_keyword = apply_font_size(value, &mut style, parent, &parent_ctx);
                     size_declared = size_keyword.is_some();
                 }
