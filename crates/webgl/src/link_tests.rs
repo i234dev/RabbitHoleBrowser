@@ -740,6 +740,7 @@ struct Calls {
     sweeps: AtomicUsize,
     pictures: AtomicUsize,
     finishes: AtomicUsize,
+    flushes: AtomicUsize,
     /// Jobs open now.
     jobs: AtomicUsize,
     dropped: AtomicUsize,
@@ -773,6 +774,10 @@ impl Drop for Counting {
     }
 }
 impl Device for Counting {
+    fn flush(&mut self) -> DeviceResult {
+        self.0.flushes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
     fn drawing_buffer(&mut self, _: &Context) -> DeviceResult {
         Ok(())
     }
@@ -1047,6 +1052,67 @@ fn storage_and_pixels_waiting_for_the_gpu_are_waited_for() {
     }
     // A small canvas is not slowed.
     assert_eq!(waits(256, vec![Command::Clear(gl::COLOR_BUFFER_BIT); 2000], 0), 0);
+}
+
+#[test]
+fn work_that_is_never_presented_is_given_to_the_driver() {
+    let flushes = |step: u64, present: bool| {
+        let create = attributes(4, 4, 2);
+        let mut model = Context::new_remote(4, 4, true, Box::new(Counting(Arc::default()))).unwrap();
+        let mut messages = vec![create_message(create)];
+        for _ in 0..6 {
+            messages.push(batch_message(&mut model, &[Command::Clear(gl::COLOR_BUFFER_BIT)]));
+            if present {
+                messages.push(ToService::Present { ctx: 1, seq: 0, want_picture: false }.encode());
+                model.present_drawing_buffer();
+            }
+        }
+        let calls = Arc::new(Calls::default());
+        let (end, heard) = counted(&calls, &Arc::new(Budgets::default()), messages, Duration::from_millis(step));
+        assert_eq!((end, losses(&heard)), (End::Closed, vec![]));
+        calls.flushes.load(Ordering::SeqCst)
+    };
+    assert_eq!(flushes(200, false), 6);
+    // Quick batches of one frame stay in one render pass.
+    assert_eq!(flushes(0, false), 0);
+    assert_eq!(flushes(0, true), 6);
+}
+
+#[test]
+fn a_context_learns_that_the_service_is_gone_without_asking() {
+    let (client, mut peer) = loopback::pair().unwrap();
+    let thread = std::thread::spawn(move || {
+        let budgets = Arc::new(Budgets::default());
+        let mut factory = |c: &Create| c.context().ok();
+        // One message, and then the process is gone.
+        let mut few = Few(&mut peer, 1);
+        run(&mut few, &mut factory, &budgets, &())
+    });
+    let client = Client::new(Box::new(client));
+    let (_context, line) = client.create(&attributes(4, 4, 1)).unwrap();
+    thread.join().unwrap();
+    assert_eq!(line.lost(), None, "nobody looked");
+    assert_eq!(line.check(), Some(Lost::Reset));
+    assert_eq!(line.lost(), Some(Lost::Reset));
+    assert!(client.is_dead());
+}
+
+/// Hears so many messages, and then nothing more.
+struct Few<'a>(&'a mut dyn Transport, usize);
+impl Transport for Few<'_> {
+    fn send(&mut self, message: &[u8], block: Option<&Arc<dyn Block>>, deadline: Instant) -> Result<(), TransportError> {
+        self.0.send(message, block, deadline)
+    }
+    fn receive(&mut self, limit: usize, deadline: Option<Instant>) -> Result<Received, TransportError> {
+        self.1 = self.1.checked_sub(1).ok_or(TransportError::Closed)?;
+        self.0.receive(limit, deadline)
+    }
+    fn create_block(&mut self, len: usize) -> Option<Arc<dyn Block>> {
+        self.0.create_block(len)
+    }
+    fn shut_down(&mut self) {
+        self.0.shut_down()
+    }
 }
 
 #[test]

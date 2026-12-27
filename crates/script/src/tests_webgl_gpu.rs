@@ -434,3 +434,51 @@ fn a_service_that_dies_with_a_picture_on_its_way_loses_the_context_once() {
     assert_eq!(out, ["c lost true true"]);
     assert_eq!(page.run("console.log(gl.isContextLost())"), ["true"]);
 }
+
+/// A service whose process ends when `gone` is set, whatever it was doing.
+struct Mortal<T>(T, Arc<std::sync::atomic::AtomicBool>);
+impl<T: rabbithole_webgl::messages::Transport> rabbithole_webgl::messages::Transport for Mortal<T> {
+    fn send(&mut self, message: &[u8], block: Option<&Arc<dyn rabbithole_webgl::messages::Block>>, deadline: std::time::Instant) -> Result<(), rabbithole_webgl::messages::TransportError> {
+        self.0.send(message, block, deadline)
+    }
+    fn receive(&mut self, limit: usize, _: Option<std::time::Instant>) -> Result<rabbithole_webgl::messages::Received, rabbithole_webgl::messages::TransportError> {
+        use rabbithole_webgl::messages::TransportError::{Closed, Timeout};
+        loop {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Closed);
+            }
+            match self.0.receive(limit, Some(std::time::Instant::now() + std::time::Duration::from_millis(2))) {
+                Err(Timeout) => {}
+                received => return received,
+            }
+        }
+    }
+    fn create_block(&mut self, len: usize) -> Option<Arc<dyn rabbithole_webgl::messages::Block>> {
+        self.0.create_block(len)
+    }
+    fn shut_down(&mut self) {
+        self.0.shut_down();
+    }
+}
+
+#[test]
+fn an_idle_page_is_told_that_its_context_is_lost() {
+    for keep in [false, true] {
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (client, peer) = rabbithole_webgl::loopback::pair().unwrap();
+        let factory = Box::new(|create: &rabbithole_webgl::trace::Create| create.context().ok());
+        let service = service::spawn(Box::new(Mortal(peer, gone.clone())), factory, Arc::new(Budgets::default()), Arc::new(())).unwrap();
+        let client = Client::new(Box::new(client));
+        let mut page = Page::new(Some(&client));
+        page.run(&format!("window.gl = scene('c'); watch('c', gl, {keep}); gl.paint(7, 0, 0)"));
+        // Two seconds of nothing.
+        let mut idle = |page: &mut Page| (0..30).flat_map(|_| page.tick()).collect::<Vec<_>>();
+        assert_eq!(idle(&mut page), Vec::<String>::new());
+        gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        service.join().unwrap();
+        let told: &[&str] = if keep { &["c lost true true", "c restored false 0"] } else { &["c lost true true"] };
+        assert_eq!(idle(&mut page), told, "{keep}");
+        assert_eq!(idle(&mut page), Vec::<String>::new(), "once");
+        assert_eq!(page.run("console.log(gl.isContextLost(), seen('c'))")[0].starts_with(if keep { "false" } else { "true 7,0,0,255" }), true);
+    }
+}

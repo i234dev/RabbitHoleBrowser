@@ -569,6 +569,20 @@ impl Remote {
         Ok(())
     }
 
+    /// Looks whether the service or its process gave the context up, which it
+    /// says without being asked, and returns what [`Remote::lost`] then does.
+    /// Never waits.
+    pub fn check(&self) -> Option<Lost> {
+        if self.lost().is_none() {
+            let mut c = lock(&self.stream.client.connection);
+            if c.dead.is_none() {
+                // (An error has told every context.)
+                let _ = c.drain();
+            }
+        }
+        self.lost()
+    }
+
     /// Whether a picture of [`Remote::present_late`] is still to be collected.
     pub fn in_flight(&self) -> bool {
         lock(&self.stream.flight).is_some()

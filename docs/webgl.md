@@ -244,10 +244,11 @@ over when the GPU process cannot be had.
   animation frames, not its timers or events. Commands the service has not read
   wait in the renderer, up to 32 MiB. Reading the canvas always gives the frame
   the page drew.
+- A page is told of a lost context within about a second, also when it makes no
+  call.
 
-Known gaps: a page that makes no call is not told that its context was lost until
-its next one; uploads over 48 MiB are refused; a draw whose shadow sampler reads
-a colour texture is accepted, which Chrome refuses.
+Known gaps: uploads over 48 MiB are refused; a draw whose shadow sampler reads a
+colour texture is accepted, which Chrome refuses.
 
 ## Not supported
 

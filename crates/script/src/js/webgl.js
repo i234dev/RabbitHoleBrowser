@@ -2,7 +2,7 @@
 // Unsupported commands set GL errors; extensions remain unavailable.
 (function (bindings, exports) {
   'use strict';
-  const { g, N, Event, WeakMap, Symbol, setTimeout, queueMicrotask, HTMLCanvasElementC, invoke, UniformFloats, UniformInts, uniformLength, truncateOffset, finiteOffset, defineProperty, getOwnPropertyDescriptor, entries, ownKeys } = bindings;
+  const { g, N, Event, WeakMap, WeakRef, Symbol, setTimeout, queueMicrotask, HTMLCanvasElementC, invoke, UniformFloats, UniformInts, uniformLength, truncateOffset, finiteOffset, defineProperty, getOwnPropertyDescriptor, entries, ownKeys } = bindings;
   const hidden = (o, k, value) => defineProperty(o, k, { value, configurable: true, writable: true });
   const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   const illegal = () => { throw new TypeError('Illegal constructor'); };
@@ -110,6 +110,23 @@
       const event = new WebGLContextEvent('webglcontextlost', { cancelable: true, statusMessage: 'The GPU context was lost' });
       if (!s.canvas.dispatchEvent(event)) setTimeout(() => restore(s), 0);
     }, 0);
+  }
+  // A page that makes no call is told too: contexts the GPU process draws are
+  // looked at once a second while there are any. (Held weakly: a context nobody
+  // keeps is still collected.)
+  let watched = [];
+  function watchContexts() {
+    watched = watched.filter((ref) => {
+      const s = ref.deref();
+      if (!s || s.lost) return false;
+      if (N.webglWatch(s.surface.owner)) gpuLost(s);
+      return !s.lost;
+    });
+    if (watched.length) setTimeout(watchContexts, 1000);
+  }
+  function watchContext(s) {
+    watched.push(new WeakRef(s));
+    if (watched.length === 1) setTimeout(watchContexts, 1000);
   }
   N.registerProto('__webgl_lost', (owner) => { const ctx = remotes.get(owner); if (ctx) gpuLost(contexts.get(ctx)); });
   function syncSize(s) {
@@ -1213,7 +1230,7 @@
     if (result.error) { canvas.dispatchEvent(new WebGLContextEvent('webglcontextcreationerror', { cancelable: true, statusMessage: 'Software drawing buffer creation failed' })); return null; }
     const ctx = Object.create(version === 2 ? WebGL2RenderingContext.prototype : WebGLRenderingContext.prototype);
     const made = freshState(ctx, canvas, surface, attrs, version, w, h);
-    if (result.value) { remotes.set(surface.owner, ctx); made.noFloatLinear = result.value === 2; }
+    if (result.value) { remotes.set(surface.owner, ctx); made.noFloatLinear = result.value === 2; watchContext(made); }
     surface.ctx = ctx; surface.mode = 'webgl';
     N.canvasMarkDirty(surface);
     return ctx;

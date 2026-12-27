@@ -70,6 +70,8 @@ const PIXEL_BYTES: usize = 8;
 /// end of the command then running: with the watchdog's limit on one command,
 /// its silence stays under the client's limit.
 const PROGRESS_EVERY: Duration = Duration::from_millis(500);
+/// Work that is not presented is given to the driver at least this often.
+const FLUSH_EVERY: Duration = Duration::from_millis(100);
 /// A progress message that finds no room is not worth waiting for.
 const PROGRESS_LIMIT: Duration = Duration::from_millis(100);
 
@@ -311,6 +313,8 @@ impl Work {
 struct Live {
     context: Context,
     create: Create,
+    /// When the driver was last given all of the work.
+    flushed: Instant,
     /// Presented and not yet cleared for the next frame.
     presented: bool,
     text_bytes: usize,
@@ -500,10 +504,9 @@ impl Connection<'_> {
                     // device has nothing to drop.)
                     let _job = Job::start(watchdog);
                     live.context.sweep_device();
-                    // Not after every batch: a flush ends the render pass, which
-                    // a tile GPU then has to load again. (What fails here, the
-                    // next call tells.)
+                    // (What fails here, the next call tells.)
                     let _ = live.context.flush_device();
+                    live.flushed = (self.now)();
                 }
                 if want_picture {
                     self.question(ctx, seq, Self::picture)
@@ -570,7 +573,7 @@ impl Connection<'_> {
             return OVER_BUDGET;
         }
         let slots = std::array::from_fn(|_| Slot { block: None, busy: false });
-        self.contexts.insert(id, Some(Box::new(Live { context, create, presented: false, text_bytes: 0, work: Work::default(), slots, part, _seat: seat })));
+        self.contexts.insert(id, Some(Box::new(Live { context, create, flushed: (self.now)(), presented: false, text_bytes: 0, work: Work::default(), slots, part, _seat: seat })));
         0
     }
 
@@ -656,6 +659,17 @@ impl Connection<'_> {
                     Ok(()) | Err(TransportError::Timeout) => {}
                     Err(error) => return Err(End::Transport(error)),
                 }
+            }
+        }
+        // Not after every batch: a flush ends the render pass, which a tile GPU
+        // then has to load again. But a page that never presents must not hand
+        // its work to whoever flushes next, so that a hang is found by the
+        // context that made it.
+        let now = (self.now)();
+        if now.saturating_duration_since(live.flushed) >= FLUSH_EVERY {
+            live.flushed = now;
+            if live.context.flush_device().is_err() {
+                return Ok(Some(Lost::Refused));
             }
         }
         Ok((outcome.value() != expected).then_some(Lost::Refused))

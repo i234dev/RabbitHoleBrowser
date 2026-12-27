@@ -607,6 +607,15 @@ pub(crate) fn notice_loss(realm: &mut Realm, owner: &Value) {
     }
 }
 
+/// `webglWatch(canvas)`: whether the context the GPU process draws for it is lost.
+fn watch(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let id = canvas2d::surface_id(realm, &arg(args, 0))?;
+    let lost = canvas2d::store_unsynced(|store| {
+        store.webgl.contexts.get(&id).and_then(|record| record.remote.as_ref()).is_some_and(|remote| remote.check().is_some())
+    });
+    Ok(Value::Bool(lost))
+}
+
 fn discard(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     let result = canvas2d::store(|store| {
@@ -1104,6 +1113,7 @@ pub(crate) fn install(realm: &mut Realm, target: ObjectId) {
     realm.define_method(target, "webglLose", 1, lose);
     realm.define_method(target, "webglDiscard", 1, discard);
     realm.define_method(target, "webglDrop", 1, drop_lost);
+    realm.define_method(target, "webglWatch", 1, watch);
 }
 
 /// Pixel-store arguments: alignment, row length, image height, skip pixels,
