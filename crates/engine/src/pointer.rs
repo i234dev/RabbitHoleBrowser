@@ -1550,13 +1550,30 @@ impl Engine {
         }
         if count >= 2 {
             let range = if count >= 3 { page.block_range_at(&page.fonts, dx, dy) } else { page.word_range_at(&page.fonts, dx, dy) };
-            if let Some((start, end)) = range {
+            let outside = page.doc.editing_host(target).filter(|&host| {
+                range.is_none_or(|(a, b)| page.doc.editing_host(a.node) != Some(host) || page.doc.editing_host(b.node) != Some(host))
+            });
+            if let Some(host) = outside {
+                let caret = page.host_press_caret(&page.fonts, dx, dy, target, host);
+                self.change_document_selection(page, out, |doc| doc.set_selection(caret, caret));
+            } else if let Some((start, end)) = range {
                 self.change_document_selection(page, out, |doc| doc.set_selection(start, end));
             }
             return;
         }
         let document = page.doc.weak_identity();
-        let start = page.selection_start_at(&page.fonts, dx, dy, Some(target));
+        let host = page.doc.editing_host(target);
+        let mut start = page.selection_start_at(&page.fonts, dx, dy, Some(target));
+        if let Some(host) = host {
+            let replace = match start {
+                SelectStart::At(_) => true,
+                SelectStart::None => page.position_at(&page.fonts, dx, dy).is_none(),
+                SelectStart::All(..) => false,
+            };
+            if replace {
+                start = SelectStart::At(page.host_press_caret(&page.fonts, dx, dy, target, host));
+            }
+        }
         if !matches!(start, SelectStart::None) {
             let prevented = self.dispatch_into(page, out, target, "selectstart", plain_init(true));
             if out.navigation.is_some() || !document.is_for(&page.doc) || !page.doc.is_connected(target) {
@@ -1571,7 +1588,8 @@ impl Engine {
             SelectStart::None => self.change_document_selection(page, out, Document::clear_selection),
             SelectStart::All(a, b) => self.change_document_selection(page, out, |doc| doc.set_selection(a, b)),
             SelectStart::At(point) if page.doc.is_connected(point.node) => {
-                let contain = page.select_contain_root(point.node);
+                // A selection begun in an editor stays in it.
+                let contain = page.select_contain_root(point.node).or(host);
                 self.start_selection_press(page, contain, out, |doc| doc.set_selection(point, point));
             }
             SelectStart::At(_) => {}
