@@ -758,6 +758,10 @@ static PROXY: OnceLock<Mutex<EventLoopProxy<UserEvent>>> = OnceLock::new();
 /// URLs other apps asked us to open, and trim levels, waiting for the UI thread.
 static PENDING_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PENDING_TRIM: Mutex<Option<i32>> = Mutex::new(None);
+/// Since when the activity is stopped.
+static STOPPED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// How many of the next `onLowMemory` are the activity's own: see [`native_trim`].
+static TRIM_WAKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The latest visibility the activity reported (`onStart` / `onStop`).
 static PENDING_VISIBLE: Mutex<Option<bool>> = Mutex::new(None);
 static PENDING_BACK: Mutex<bool> = Mutex::new(false);
@@ -780,6 +784,12 @@ pub fn take_pending_urls() -> Vec<String> {
 
 pub fn take_pending_trim() -> Option<i32> {
     PENDING_TRIM.lock().ok().and_then(|mut t| t.take())
+}
+
+/// The event loop runs only for the memory level that waits.
+pub fn take_trim_wake() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    TRIM_WAKES.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok()
 }
 
 pub fn take_pending_visible() -> Option<bool> {
@@ -809,6 +819,9 @@ extern "system" fn native_visible<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l
         super::crash::set_hidden(!visible);
         if let Ok(mut v) = PENDING_VISIBLE.lock() {
             *v = Some(visible);
+        }
+        if let Ok(mut at) = STOPPED_AT.lock() {
+            *at = (!visible).then(|| at.unwrap_or_else(std::time::Instant::now));
         }
         wake(UserEvent::Visibility);
         Ok(())
@@ -857,14 +870,19 @@ extern "system" fn native_intent<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
-/// `MainActivity.nativeTrim(int)`: onTrimMemory.
-extern "system" fn native_trim<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, level: i32) {
-    env.with_env(|_env| -> jni::errors::Result<()> {
+/// `MainActivity.nativeTrim(int)`: onTrimMemory. True when the event loop
+/// sleeps and has no look at the memory ahead: the activity then wakes it with
+/// a call to its own `onLowMemory`.
+extern "system" fn native_trim<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, level: i32) -> bool {
+    env.with_env(|_env| -> jni::errors::Result<bool> {
         if let Ok(mut t) = PENDING_TRIM.lock() {
             *t = Some(t.map_or(level, |old| old.max(level)));
         }
         wake(UserEvent::Trim);
-        Ok(())
+        let stopped = STOPPED_AT.lock().ok().and_then(|at| *at).map(|at| at.elapsed());
+        let asleep = super::trim_must_wake(level, stopped);
+        if asleep { TRIM_WAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+        Ok(asleep)
     })
     .resolve::<ThrowRuntimeExAndDefault>()
 }
@@ -921,7 +939,7 @@ pub fn register_natives(app: &AndroidApp) -> bool {
         let methods = unsafe {
             [
                 NativeMethod::from_raw_parts(jni_str!("nativeIntent"), jni_str!("(Ljava/lang/String;)V"), native_intent as *mut c_void),
-                NativeMethod::from_raw_parts(jni_str!("nativeTrim"), jni_str!("(I)V"), native_trim as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativeTrim"), jni_str!("(I)Z"), native_trim as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeVisible"), jni_str!("(Z)V"), native_visible as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeBack"), jni_str!("()V"), native_back as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeIsolationConfirmed"), jni_str!("()V"), native_isolation_confirmed as *mut c_void),

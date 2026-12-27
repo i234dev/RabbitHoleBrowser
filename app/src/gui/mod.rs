@@ -1057,10 +1057,16 @@ impl App {
             Some(id) => self.browsing_contexts.popup_binding(id, tab_id, epoch)?,
             None => self.browsing_contexts.reserve_tab(tab_id, epoch),
         };
-        let config = ContentConfig {
+        let config = self.content_config(tab_id, view, Some(binding), site);
+        Some(ContentHandle::spawn(tab_id, epoch, config, self.sink.clone()))
+    }
+
+    /// What a renderer is told to start tab `tab_id` with.
+    fn content_config(&self, tab_id: u64, view: ViewSize, window_context: Option<browsing_context::WindowBinding>, site: Option<String>) -> ContentConfig {
+        ContentConfig {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             embedding: None,
-            window_context: Some(binding),
+            window_context,
             loader: self.engine.loader.clone(),
             settings: self.content_settings(),
             local_storage: self.engine.local_storage.clone(),
@@ -1073,8 +1079,7 @@ impl App {
             console_to_stderr: self.engine.console_to_stderr,
             download: None,
             site,
-        };
-        Some(ContentHandle::spawn(tab_id, epoch, config, self.sink.clone()))
+        }
     }
 
     /// Retire the document only after a replacement has been admitted, or
@@ -1572,7 +1577,7 @@ impl App {
             self.suspended_at = None;
             return;
         }
-        if t.elapsed() < Duration::from_secs(30) {
+        if t.elapsed() < BACKGROUND_CHECK {
             return;
         }
         self.suspended_at = None;
@@ -4177,6 +4182,8 @@ impl ApplicationHandler<UserEvent> for App {
 
     /// Android `onLowMemory`: free what can be rebuilt.
     fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if android::take_trim_wake() { return; }
         crash::event(format_args!("memory warning"));
         self.log_memory("low memory");
         #[cfg(target_os = "android")]
@@ -4646,10 +4653,34 @@ pub(crate) fn trim_response(level: i32, hidden: bool) -> TrimResponse {
     }
 }
 
+/// When an app out of view looks at the memory it holds.
+const BACKGROUND_CHECK: Duration = Duration::from_secs(30);
+
+/// Must a memory level wake the event loop of an app `stopped` for so long?
+/// Android's sleeps once `BACKGROUND_CHECK` is over; until then that look takes
+/// the level with it, and the page of a user who is soon back stays as it was.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn trim_must_wake(level: i32, stopped: Option<Duration>) -> bool {
+    // (A second more: the look must be over, not about to start.)
+    trim_response(level, true) != TrimResponse::Caches && stopped.is_some_and(|d| d > BACKGROUND_CHECK + Duration::from_secs(1))
+}
+
 #[cfg(test)]
 mod trim_tests {
     use super::*;
     use TrimResponse::*;
+
+    #[test]
+    fn a_memory_level_wakes_the_app_only_after_its_own_look() {
+        let s = |n| Some(Duration::from_secs(n));
+        for level in [40, 60, 80] {
+            assert!(trim_must_wake(level, s(40)), "level {level}");
+            // In view, or about to look by itself.
+            assert!(!trim_must_wake(level, None) && !trim_must_wake(level, s(5)) && !trim_must_wake(level, s(30)), "level {level}");
+        }
+        // Every hide sends this one.
+        assert!(!trim_must_wake(20, s(40)));
+    }
 
     #[test]
     fn every_android_level_maps_to_its_response() {

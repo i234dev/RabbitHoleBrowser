@@ -71,6 +71,7 @@ use crate::gui::loader::{self, DownloadPrefs};
 
 mod nav;
 pub(crate) mod early;
+pub(crate) mod ahead;
 mod document;
 mod admission;
 mod frame_gate;
@@ -352,6 +353,19 @@ impl PreconnectRate {
         }
         self.count = self.count.saturating_add(1);
         self.count <= MAX_PRECONNECTS
+    }
+}
+
+/// A preconnect takes a slot only while half of them are free: it is a hint,
+/// and requests need theirs.
+const PRECONNECT_SLOTS: usize = MAX_STREAMS / 2;
+
+/// A slot of the process, given back when dropped.
+struct HeldSlot(Arc<Process>);
+
+impl Drop for HeldSlot {
+    fn drop(&mut self) {
+        self.0.release_slot();
     }
 }
 
@@ -712,8 +726,12 @@ impl Process {
 
     /// Take a slot for work that has no stream (a file read); false at the cap.
     fn take_slot(&self) -> bool {
+        self.take_slot_below(MAX_STREAMS)
+    }
+
+    fn take_slot_below(&self, cap: usize) -> bool {
         #[allow(deprecated)]
-        let taken = self.active.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_STREAMS).then_some(n + 1)).is_ok();
+        let taken = self.active.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < cap).then_some(n + 1)).is_ok();
         taken
     }
 
@@ -740,7 +758,7 @@ impl Process {
         Slot {
             site: self.key.as_deref(),
             partition: self.partition,
-            sole: if tabs.len() == 1 { tabs.keys().next().copied() } else { None },
+            sole: { let mut own = tabs.keys().filter(|(tab, _)| *tab != ahead::NO_TAB); own.next().copied().filter(|_| own.next().is_none()) },
             retiring: self.retiring.load(Ordering::SeqCst),
         }
     }
@@ -758,6 +776,9 @@ impl Process {
 pub(crate) struct Host {
     model: ProcessModel,
     limit: usize,
+    /// Processes started ahead of an answer that no tab has joined, those that
+    /// are on their way out included.
+    ahead: Arc<AtomicUsize>,
     procs: Mutex<Vec<Arc<Process>>>,
     /// Includes renderers removed from `procs` when their last tab closed.
     #[cfg(windows)]
@@ -822,7 +843,7 @@ pub fn overlay_processes() -> Vec<OverlayProcess> {
     let procs: Vec<_> = lock(&host().procs).iter().filter(|p| !p.closing.load(Ordering::SeqCst) && !p.exited.load(Ordering::SeqCst)).cloned().collect();
     procs.iter().map(|p| {
         let s = lock(&p.overlay);
-        OverlayProcess { pid: p.pid, key: p.key.clone(), tabs: lock(&p.tabs).len(), reading: s.reading, memory: s.memory }
+        OverlayProcess { pid: p.pid, key: p.key.clone(), tabs: lock(&p.tabs).keys().filter(|(tab, _)| *tab != ahead::NO_TAB).count(), reading: s.reading, memory: s.memory }
     }).collect()
 }
 
@@ -918,6 +939,7 @@ impl Host {
         Host {
             model,
             limit,
+            ahead: Arc::default(),
             procs: Mutex::new(Vec::new()),
             #[cfg(windows)]
             pending: Mutex::new(Vec::new()),
@@ -942,33 +964,7 @@ impl Host {
             || !key.as_ref().is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"))) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid embedded context"));
         }
-        let binding = config.window_context.clone();
-        let entry = Arc::new(TabEntry {
-            embedded: config.embedding.clone().map(frame_gate::EmbeddedTab::new),
-            sink,
-            host: binding.as_ref().map(|b| b.context().host),
-            binding,
-            loader: Mutex::new(config.loader.clone()),
-            session_storage: config.session_storage.clone(),
-            next_download_id: config.next_download_id.clone(),
-            settings: Mutex::new(config.settings.clone()),
-            busy,
-            buffers: Mutex::new(Vec::new()),
-            unders: Mutex::default(),
-                        tiles: Default::default(),
-            #[cfg(target_os = "macos")]
-            tile_credits: Mutex::new(Vec::new()),
-            videos: VideoStreams::default(),
-            crashed: AtomicBool::new(false),
-            nav: Mutex::default(),
-            document: Mutex::default(),
-            top: Mutex::new(None),
-            blocked: Arc::new(AtomicU64::new(0)),
-            blocked_base: AtomicU64::new(0),
-            preconnects: Default::default(),
-            last_state: Mutex::new(PageState::default()),
-            policy: Mutex::default(),
-        });
+        let entry = tab_entry(&config, sink, busy);
         let start_msg = ToRenderer::StartTab {
             tab,
             epoch,
@@ -999,6 +995,8 @@ impl Host {
                     procs.remove(i);
                     continue;
                 }
+                // (They may have changed while no tab was there to hear it.)
+                p.update_settings(&config.settings);
                 break Some(p);
             };
             let process = match joined {
@@ -1007,12 +1005,7 @@ impl Host {
                     // Only low-level unit fixtures can request an unbound worker.
                     let restrict = !cfg!(test) || key.is_some() || self.model == ProcessModel::Site;
                     let p = spawn_process(&config, key.clone(), restrict, tab, epoch, entry.clone())?;
-                    #[cfg(windows)]
-                    {
-                        let mut pending = lock(&self.pending);
-                        pending.retain(|proc| proc.upgrade().is_some_and(|p| !p.exited.load(Ordering::Acquire)));
-                        pending.push(Arc::downgrade(&p));
-                    }
+                    self.started(&p);
                     if let Some(i) = replace {
                         procs[i].retiring.store(true, Ordering::SeqCst);
                     }
@@ -1039,6 +1032,17 @@ impl Host {
             return Err(e);
         }
         Ok(pid)
+    }
+
+    /// A process to wait for when the browser closes.
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn started(&self, process: &Arc<Process>) {
+        #[cfg(windows)]
+        {
+            let mut pending = lock(&self.pending);
+            pending.retain(|proc| proc.upgrade().is_some_and(|p| !p.exited.load(Ordering::Acquire)));
+            pending.push(Arc::downgrade(process));
+        }
     }
 
     /// A tab left `process`. True when it was the last one: the process is
@@ -1074,6 +1078,52 @@ impl Host {
 #[cfg(target_os = "android")]
 pub(super) fn private_session() -> bool {
     CONFIG.get().is_some_and(|h| h.private)
+}
+
+/// What the browser keeps of a tab started with `config`.
+fn tab_entry(config: &ContentConfig, sink: Sink, busy: Arc<AtomicU64>) -> Arc<TabEntry> {
+    let binding = config.window_context.clone();
+    Arc::new(TabEntry {
+        embedded: config.embedding.clone().map(frame_gate::EmbeddedTab::new),
+        sink,
+        host: binding.as_ref().map(|b| b.context().host),
+        binding,
+        loader: Mutex::new(config.loader.clone()),
+        session_storage: config.session_storage.clone(),
+        next_download_id: config.next_download_id.clone(),
+        settings: Mutex::new(config.settings.clone()),
+        busy,
+        buffers: Mutex::new(Vec::new()),
+        unders: Mutex::default(),
+        tiles: Default::default(),
+        #[cfg(target_os = "macos")]
+        tile_credits: Mutex::new(Vec::new()),
+        videos: VideoStreams::default(),
+        crashed: AtomicBool::new(false),
+        nav: Mutex::default(),
+        document: Mutex::default(),
+        top: Mutex::new(None),
+        blocked: Arc::new(AtomicU64::new(0)),
+        blocked_base: AtomicU64::new(0),
+        preconnects: Default::default(),
+        last_state: Mutex::new(PageState::default()),
+        policy: Mutex::default(),
+    })
+}
+
+/// Close a renderer that has no tab left.
+fn end(process: &Arc<Process>) {
+    process.shutting_down.store(true, Ordering::SeqCst);
+    let _ = process.out.send(None);
+    #[cfg(windows)]
+    let _ = process.monitor.send(Lifecycle::Closing);
+    #[cfg(target_os = "android")]
+    {
+        process.channel.shutdown();
+        lock(&process.child).take();
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
+    wait_for_exit(process);
 }
 
 /// Start the renderer process of a new key with its reader and writer threads
@@ -1387,17 +1437,7 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
     if !last {
         return;
     }
-    process.shutting_down.store(true, Ordering::SeqCst);
-    let _ = process.out.send(None);
-    #[cfg(windows)]
-    let _ = process.monitor.send(Lifecycle::Closing);
-    #[cfg(target_os = "android")]
-    {
-        process.channel.shutdown();
-        lock(&process.child).take();
-    }
-    #[cfg(all(unix, not(target_os = "android")))]
-    wait_for_exit(&process);
+    end(&process);
 }
 
 #[cfg(all(unix, not(target_os = "android")))]
@@ -2227,8 +2267,7 @@ fn on_tile_frame(process: &Arc<Process>, entry: &Arc<TabEntry>, tab: u64, epoch:
 /// Is every number of the frame usable? (The renderer is not trusted.)
 fn sane(frame: &Frame) -> bool {
     let finite = |(a, b): (f32, f32)| a.is_finite() && b.is_finite();
-    frame.scale.is_finite()
-        && frame.scale > 0.0
+    crate::gui::content::tiles::SCALES.contains(&frame.scale)
         && finite(frame.origin)
         && finite(frame.scroll)
         && finite(frame.content)
@@ -2285,7 +2324,7 @@ fn spawn_stream_thread(name: String, f: impl FnOnce() + Send + 'static) -> bool 
 
 /// `Preconnect`: the checks of a subresource request of that document, then
 /// the connection alone (the fetcher starts its own thread).
-fn preconnect(process: &Process, tab: u64, epoch: u64, url: Url, initiator: Initiator) {
+fn preconnect(process: &Arc<Process>, tab: u64, epoch: u64, url: Url, initiator: Initiator) {
     let Some(entry) = process.entry(tab, epoch) else { return };
     if !lock(&entry.preconnects).allow(Instant::now()) {
         return;
@@ -2298,9 +2337,13 @@ fn preconnect(process: &Process, tab: u64, epoch: u64, url: Url, initiator: Init
     if frame_gate::Boundary::install(process.scope(), &mut plan, false).is_err() {
         return process.refuse("network", "preconnect refused");
     }
+    if !process.take_slot_below(PRECONNECT_SLOTS) {
+        return;
+    }
+    let slot = HeldSlot(process.clone());
     let tab = TabEntryRef { entry, tab, epoch };
     let fetcher = process.fetcher_for(Some(&tab), plan.credentials);
-    (LocalNetworkBroker { fetcher }).preconnect(&plan.request.url, plan.request.client());
+    (LocalNetworkBroker { fetcher }).preconnect_holding(&plan.request.url, plan.request.client(), Box::new(slot));
 }
 
 /// `NetStart`: run the request on a thread of its own and stream the answer.
@@ -3882,7 +3925,7 @@ pub(crate) mod tests {
             blocked_buttons: Arc::new(Vec::new()),
         };
         assert!(sane(&frame));
-        for bad in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+        for bad in [f32::NAN, f32::INFINITY, 0.0, -1.0, 1e35] {
             frame.scale = bad;
             assert!(!sane(&frame));
         }
@@ -4430,6 +4473,41 @@ pub(crate) mod tests {
         }
         assert!(unknown.accept().is_err() && named.accept().is_err());
         assert!(lock(&process.refused).contains("network"));
+    }
+
+    /// A preconnect is one of the process's requests while it lasts, and there
+    /// is none when many are under way.
+    #[test]
+    fn a_preconnect_takes_a_slot_that_is_free() {
+        let listener = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.set_nonblocking(true).unwrap();
+            let url = u(&format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port()));
+            (l, url)
+        };
+        let ((first, to_first), (second, to_second)) = (listener(), listener());
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, _end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let _tab = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1/");
+        let page = Initiator::of(&u("http://127.0.0.1/"));
+        let held: Vec<HeldSlot> = (0..PRECONNECT_SLOTS).map(|_| {
+            assert!(process.take_slot());
+            HeldSlot(process.clone())
+        }).collect();
+        preconnect(&process, 1, 1, to_first, page.clone());
+        assert_eq!(process.active.load(Ordering::SeqCst), PRECONNECT_SLOTS);
+        drop(held);
+        preconnect(&process, 1, 1, to_second, page);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until("no connection", &|| second.accept().is_ok());
+        until("its slot was kept", &|| process.active.load(Ordering::SeqCst) == 0);
+        assert!(first.accept().is_err());
     }
 
     #[test]

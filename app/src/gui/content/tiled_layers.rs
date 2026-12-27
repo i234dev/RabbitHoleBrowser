@@ -34,6 +34,7 @@ use rabbithole_engine::layout::display_list::StickyAnchor;
 use rabbithole_engine::layout::paint::parallel::{raster_tiles, OwnedSource, TileJob, TileSource};
 use rabbithole_engine::layout::paint::pool::{Priority, RasterPool};
 use rabbithole_engine::layout::paint::{
+    MAX_LIVE_PIXELS,
     live_parts, LiveBackdrop,
     raster_tile_indexed, sticky_shift, LayerMotion, LayerTile, PageLayer, TileRect, TileRef, TileView, TILE_SIZE,
 };
@@ -205,8 +206,11 @@ struct LiveRun {
     key: RunKey,
     height: u32,
     /// `None`: it has an effect only a paint of the frame below it can give.
-    parts: Option<Vec<(Vec<DisplayItem>, Option<Arc<LiveBackdrop>>)>>,
+    parts: Option<LiveParts>,
 }
+
+/// The items of each part, and the box filtered below it.
+type LiveParts = Vec<(Vec<DisplayItem>, Option<Arc<LiveBackdrop>>)>;
 
 /// The inputs of one paint.
 pub(super) struct LayerInput<'a> {
@@ -400,6 +404,8 @@ impl TiledLayers {
         let cut = self.scrollers && !input.scrollers.is_empty();
         let mut pieces: Vec<Piece> = Vec::with_capacity(input.runs.len());
         let mut live = Vec::new();
+        // What the browser may filter for one picture of the page: below what it refuses.
+        let mut room = (input.viewport_dev.0 as u64 * input.viewport_dev.1 as u64 * MAX_LIVE_PERCENT / 100).min(MAX_LIVE_PIXELS);
         for (n, (kind, range)) in input.runs.iter().enumerate() {
             let items = &input.items[range.clone()];
             if let (LayerKind::Animated(k), Some(runs)) = (kind, input.animated) {
@@ -411,7 +417,9 @@ impl TiledLayers {
             }
             if *kind == LayerKind::FixedBackdrop {
                 let left = MAX_PIECES.saturating_sub(pieces.len() + (input.runs.len() - n - 1));
-                if let Some(parts) = self.live_run(items, input, &mut live).filter(|p| p.len() <= left) {
+                let taken = |parts: &LiveParts| parts.iter().filter_map(|p| p.1.as_ref()).map(|b| b.pixels(input.scale)).sum::<u64>();
+                if let Some(parts) = self.live_run(items, input, &mut live).filter(|p| p.len() <= left && taken(p) <= room) {
+                    room -= taken(parts);
                     pieces.extend(parts.iter().map(|(items, live)| Piece { kind: LayerKind::Fixed, items: std::borrow::Cow::Owned(items.clone()), scroller: None, live: live.clone() }));
                     continue;
                 }
@@ -463,20 +471,17 @@ impl TiledLayers {
     }
 
     /// The parts of a fixed run that reads what is below it, when the compositor can filter that
-    /// itself. (Boxes that cover much of the viewport are left to the paint: filtering them for
-    /// each picture on the screen would cost more than the picture.)
-    fn live_run<'a>(&mut self, items: &[DisplayItem], input: &LayerInput, kept: &'a mut Vec<LiveRun>) -> Option<&'a Vec<(Vec<DisplayItem>, Option<Arc<LiveBackdrop>>)>> {
+    /// itself. (Boxes that cover much of the viewport together are left to the paint: filtering
+    /// them for each picture on the screen would cost more than the picture.)
+    fn live_run<'a>(&mut self, items: &[DisplayItem], input: &LayerInput, kept: &'a mut Vec<LiveRun>) -> Option<&'a LiveParts> {
         if !live_backdrops_on() { return None; }
         let key = RunKey { kind: 6, width: input.viewport_dev.0, scale: input.scale, fonts: input.font_generation };
         let old = self.live.iter().position(|l| l.key == key && l.height == input.viewport_dev.1 && DisplayList::same_fixed_items(&l.items, items));
         let run = match old {
             Some(i) => self.live.swap_remove(i),
             None => {
-                let parts = live_parts(items, input.viewport_dev, input.scale, input.fonts).filter(|parts| {
-                    let filtered: u64 = parts.iter().filter_map(|p| p.1.as_ref()).map(|b| b.w as u64 * b.h as u64).sum();
-                    filtered * 100 <= input.viewport_dev.0 as u64 * input.viewport_dev.1 as u64 * MAX_LIVE_PERCENT
-                        && !parts.iter().any(|p| super::tiled::needs_whole_paint(&p.0))
-                });
+                let parts = live_parts(items, input.viewport_dev, input.scale, input.fonts)
+                    .filter(|parts| !parts.iter().any(|p| super::tiled::needs_whole_paint(&p.0) || p.1.as_ref().is_some_and(|b| !b.valid(input.viewport_dev))));
                 LiveRun { items: items.to_vec(), key, height: input.viewport_dev.1, parts: parts.map(|p| p.into_iter().map(|(items, b)| (items, b.map(Arc::new))).collect()) }
             }
         };

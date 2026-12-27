@@ -2572,7 +2572,6 @@ dependencies = [
  "rcgen",
  "str0m",
  "time",
- "x509-parser",
 ]
 
 [[package]]

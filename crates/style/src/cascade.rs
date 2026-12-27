@@ -3929,6 +3929,16 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
             }
         }
     }
+    // Zero, or what is no number, takes the border away (HTML §15.4.3).
+    if tag == "iframe" {
+        if let Some(v) = el.attr("frameborder") {
+            let v = v.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+            let digits = v.strip_prefix(['-', '+']).unwrap_or(v);
+            if !digits.starts_with(|c: char| c.is_ascii_digit()) || digits.bytes().take_while(u8::is_ascii_digit).all(|d| d == b'0') {
+                css.push_str("border-width:0;");
+            }
+        }
+    }
     if let Some(c) = el.attr("bgcolor") {
         css.push_str(&format!("background-color:{};", legacy_color(c)));
     }
@@ -5549,6 +5559,14 @@ pub(crate) fn display_spec(comps: &[&[Token]]) -> Option<DisplaySpec> {
 
 pub(crate) fn family_of(comps: &[&[Token]]) -> Option<Family> {
     let lists = values::split_commas(comps);
+    // The generic family the list names; without one, what its names are like.
+    let generic = lists.iter().find_map(|fam| match fam.as_slice() {
+        [[Token::Ident(word)]] => crate::props::text::selected_generic(&word.to_ascii_lowercase()),
+        _ => None,
+    });
+    if generic.is_some() {
+        return generic;
+    }
     for fam in lists {
         let mut name = String::new();
         for c in fam {
@@ -5589,9 +5607,9 @@ pub(crate) fn family_of(comps: &[&[Token]]) -> Option<Family> {
         {
             return Some(Family::Sans);
         }
-        // Unknown family: keep scanning for a generic one.
+        // Unknown family: keep scanning.
     }
-    Some(Family::Sans)
+    Some(Family::Default)
 }
 
 fn weight_of(c: &[Token], parent: &ComputedStyle) -> Option<f32> {

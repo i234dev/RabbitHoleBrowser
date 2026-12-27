@@ -59,6 +59,7 @@ impl State {
     }
 
     pub(super) fn configure(engine: &mut Engine, config: &ContentConfig) -> Self {
+        engine.embedded = config.embedding.is_some();
         #[cfg(target_os = "android")]
         {
             if !crate::lab::isolated() { return Self::default(); }

@@ -481,6 +481,12 @@ impl<T> PanicFallback for Result<T, String> {
     }
 }
 
+impl PanicFallback for modules::ModuleRun {
+    fn after_panic(msg: &str) -> Self {
+        modules::ModuleRun { result: Err(format!("internal error: {msg}")), not_fetched: false }
+    }
+}
+
 impl PanicFallback for DispatchResult {
     fn after_panic(_: &str) -> DispatchResult {
         DispatchResult::nothing()
@@ -1020,7 +1026,7 @@ impl ScriptHost {
     /// policy. Imports in this realm share the entry's record.
     pub fn run_external_module(&mut self, env: &mut dyn HostEnv, source: &str, url: &str) -> Result<(), String> {
         self.own_realm().begin_task_with(script_budget(source.len()));
-        self.enter(env, |realm| modules::run_module_script(realm, None, source, url, true))
+        self.enter(env, |realm| modules::run_module_script(realm, None, source, url, true)).result
     }
 
     /// Whether a module that script element `node` needs is still on its way.
@@ -1033,9 +1039,11 @@ impl ScriptHost {
     }
 
     /// Evaluate the module script of element `node`, external or inline.
-    pub fn run_module_element(&mut self, env: &mut dyn HostEnv, node: NodeId, source: &str, url: &str, external: bool) -> Result<(), String> {
+    /// False: something it imports could not be fetched, which is an `error`
+    /// event at the element. (An exception is reported here.)
+    pub fn run_module_element(&mut self, env: &mut dyn HostEnv, node: NodeId, source: &str, url: &str, external: bool) -> bool {
         self.own_realm().begin_task_with(script_budget(source.len()));
-        self.enter(env, |realm| modules::run_module_script(realm, Some(node), source, url, external))
+        !self.enter(env, |realm| modules::run_module_script(realm, Some(node), source, url, external)).not_fetched
     }
 
     /// Whether modules requested in the background are still to be taken in.
@@ -1043,9 +1051,10 @@ impl ScriptHost {
         self.state.borrow().modules.waiting()
     }
 
-    /// Whether module scripts that scripts inserted wait for what they import.
-    pub fn inserted_modules_wait(&self) -> bool {
-        self.state.borrow().pending_script_fetches.iter().any(|f| f.entry.is_some())
+    /// Whether scripts that scripts inserted are still to run: their source
+    /// or, for a module, something it imports is on its way.
+    pub fn inserted_scripts_wait(&self) -> bool {
+        !self.state.borrow().pending_script_fetches.is_empty()
     }
 
     /// Evaluate a classic script or inline module. Errors are logged and returned.
@@ -1057,7 +1066,7 @@ impl ScriptHost {
     pub fn run_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, is_module: bool) -> Result<(), String> {
         if is_module {
             self.own_realm().begin_task_with(script_budget(source.len()));
-            return self.enter(env, |realm| modules::run_module_script(realm, None, source, url, false));
+            return self.enter(env, |realm| modules::run_module_script(realm, None, source, url, false)).result;
         }
         self.run_classic_script(env, source, url, false)
     }

@@ -15,7 +15,7 @@
 use super::frame::{Pixels, PixelSource};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::display_list::StickyAnchor;
-use rabbithole_engine::layout::paint::{LayerMotion, LiveBackdrop, PageLayer, TileRef, TILE_SIZE};
+use rabbithole_engine::layout::paint::{LayerMotion, LiveBackdrop, MAX_LIVE_PIXELS, PageLayer, TileRef, TILE_SIZE};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -28,8 +28,8 @@ const TS: i32 = TILE_SIZE as i32;
 /// Most layers a tree may list, and the largest grid coordinate and tile
 /// count a frame may name (the renderer is not trusted).
 pub const MAX_LAYERS: usize = 64;
-/// Most device pixels the boxes that filter what is below them may cover together.
-const MAX_FILTERED_PIXELS: u64 = 8 << 20;
+/// The scales a frame may have been painted at.
+pub const SCALES: std::ops::RangeInclusive<f32> = 0.01..=64.0;
 pub const MAX_COORD: i32 = 4096;
 pub const MAX_TILES: usize = 4096;
 
@@ -730,11 +730,11 @@ fn over(dst: &mut u32, src: u32) {
 /// Is the tree something a frame may carry: layers numbered in order, in
 /// range, with windows of sane size and position?
 pub fn tree_valid(tree: &LayerTree) -> bool {
-    if tree.layers.is_empty() || tree.layers.len() > MAX_LAYERS || !(tree.scale.is_finite() && tree.scale > 0.0) {
+    if tree.layers.is_empty() || tree.layers.len() > MAX_LAYERS || !SCALES.contains(&tree.scale) {
         return false;
     }
-    let filtered: u64 = tree.layers.iter().filter_map(|l| l.backdrop.as_ref()).map(|b| b.w as u64 * b.h as u64).sum();
-    filtered <= MAX_FILTERED_PIXELS && tree.layers.iter().enumerate().all(|(i, l)| {
+    let filtered = tree.layers.iter().filter_map(|l| l.backdrop.as_ref()).fold(0u64, |n, b| n.saturating_add(b.pixels(tree.scale)));
+    filtered <= MAX_LIVE_PIXELS && tree.layers.iter().enumerate().all(|(i, l)| {
         l.id as usize == i
             && (1..=16384).contains(&l.size_dev.0)
             && (1..=16384).contains(&l.size_dev.1)

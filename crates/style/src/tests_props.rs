@@ -2889,3 +2889,21 @@ fn revert_goes_back_past_an_all_of_the_same_origin() {
     let (doc, t) = styled("<div><p>a</p></div>", "div { color: rgb(1, 2, 3) } p { all: initial; color: revert }");
     assert_eq!(style_of(&doc, &t, "p").color, rabbithole_gfx::Color::rgb(1, 2, 3));
 }
+
+#[test]
+fn the_generic_family_of_a_list_is_the_first_generic_keyword() {
+    use rabbithole_gfx::Family;
+    let of = |list: &str| {
+        let s = one(&format!("font-family: {list}"));
+        (s.font_family, s.font_family_list)
+    };
+    let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(of("system-ui"), (Family::System, names(&[])));
+    assert_eq!(of("Georgia, sans-serif"), (Family::Sans, names(&["Georgia"])));
+    assert_eq!(of("Unknown, serif"), (Family::Serif, names(&["Unknown"])));
+    assert_eq!(of("monospace, Unknown"), (Family::Mono, names(&[])));
+    // Without a generic keyword: what the names are like, else the default.
+    assert_eq!(of("Georgia"), (Family::Serif, names(&["Georgia"])));
+    assert_eq!(of("Unknown"), (Family::Default, names(&["Unknown"])));
+    assert_eq!(of("'serif'"), (Family::Serif, names(&["\"serif\""])));
+}

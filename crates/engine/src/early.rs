@@ -163,6 +163,10 @@ impl Arriving {
             return;
         }
         if !text.is_empty() {
+            let encoding = stream.encoding();
+            if self.doc.character_set != encoding {
+                self.doc.character_set = encoding.to_string();
+            }
             self.parser.append(&text);
             self.run();
             self.look();
@@ -174,6 +178,7 @@ impl Arriving {
     pub(crate) fn finish(mut self) -> Option<(Document, &'static str)> {
         let mut text = String::new();
         let encoding = self.text.take()?.finish(&mut text).ok()?;
+        self.doc.character_set = encoding.to_string();
         self.parser.append(&text);
         self.parser.close();
         self.run();
@@ -221,9 +226,24 @@ impl Arriving {
         if !el.attr("rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("preconnect"))) {
             return;
         }
-        if let Some(url) = el.attr("href").and_then(|href| self.base().join(href)) {
+        if !self.media_matches(el.attr("media")) {
+            return;
+        }
+        if let Some(url) = el.attr("href").and_then(|href| self.base().join(href)).filter(|url| self.may_be_asked(url)) {
             self.loader.fetcher.preconnect(&url, &self.loader.font_client(), &self.connected);
         }
+    }
+
+    /// Whether the document's policies leave anything it could ask `url`'s
+    /// host for. (By host: the path of a source says nothing here.)
+    fn may_be_asked(&self, url: &Url) -> bool {
+        const KINDS: [&str; 10] = ["connect-src", "font-src", "frame-src", "img-src", "manifest-src", "media-src", "object-src", "script-src-elem", "style-src-elem", "worker-src"];
+        KINDS.iter().any(|kind| csp::check_url(&self.policies, kind, url, true).iter().all(|v| v.report_only))
+    }
+
+    /// Whether a link with this `media` applies to the screen.
+    fn media_matches(&self, media: Option<&str>) -> bool {
+        media.filter(|m| !m.trim().is_empty()).is_none_or(|m| parse_media_query(m).evaluate_dpr(&crate::media_env(self.viewport, self.loader.load_scripts), self.loader.device_pixel_ratio))
     }
 
     fn base(&self) -> &Url {
@@ -273,14 +293,14 @@ impl Arriving {
                     return None;
                 }
                 let choice = images::select_image(&self.doc, n, self.viewport, loader.device_pixel_ratio, loader.load_scripts, None).filter(|c| !images::is_dangling_fetch(&c.url))?;
-                self.image_request(self.base().join(&choice.url)?, images::cors_credentials(&self.doc, n))
+                self.image_request(crate::encoding_join(&self.doc, self.base(), &choice.url)?, images::cors_credentials(&self.doc, n))
             }
             "link" => {
                 let rel = attr("rel")?.to_ascii_lowercase();
                 let is = |name: &str| rel.split_ascii_whitespace().any(|r| r == name);
                 if images::is_image_preload(&self.doc, n) {
                     let choice = images::preload_choice(&self.doc, n, self.viewport, loader.device_pixel_ratio, loader.load_scripts).filter(|_| loader.load_images)?;
-                    return self.image_request(self.base().join(&choice.url)?, None);
+                    return self.image_request(crate::encoding_join(&self.doc, self.base(), &choice.url)?, None);
                 }
                 let sheet = is("stylesheet");
                 if !(sheet || is("preload")) {
@@ -288,8 +308,7 @@ impl Arriving {
                 }
                 let url = self.base().join(el.attr("href")?)?;
                 let env = crate::media_env(self.viewport, loader.load_scripts);
-                let applies = attr("media").is_none_or(|m| parse_media_query(m).evaluate_dpr(&env, loader.device_pixel_ratio));
-                if !sheet && (el.attr("disabled").is_some() || !applies) {
+                if !sheet && (el.attr("disabled").is_some() || !self.media_matches(el.attr("media"))) {
                     return None;
                 }
                 let kind = if sheet { "style".into() } else { attr("as")?.to_ascii_lowercase() };
@@ -523,6 +542,56 @@ mod tests {
         assert_eq!(loaded.doc.text_content(i), "caf\u{e9}");
         run(&loader, loaded);
         assert_eq!(seen.paths(), ["/a.js", "/doc"]);
+    }
+
+    /// An image's query is in the encoding of the document, early or not.
+    #[test]
+    fn an_image_of_a_document_that_is_not_utf8_is_asked_for_once() {
+        const IMAGES: &[u8] = b"<link rel=preload as=image href='b.png?q=caf\xe9'><img fetchpriority=high src='a.png?q=caf\xe9'>";
+        let declared: Vec<u8> = [b"<meta charset=windows-1252>".as_slice(), IMAGES].concat();
+        const LATIN1: &[&str] = &["/a.png?q=caf%e9", "/b.png?q=caf%e9"];
+        const UTF8: &[&str] = &["/a.png?q=caf%c3%a9", "/b.png?q=caf%c3%a9"];
+        let utf8 = String::from_utf8_lossy(IMAGES).replace('\u{fffd}', "\u{e9}").into_bytes();
+        for (headers, first, asked) in [("Content-Type: text/html; charset=windows-1252\r\n", IMAGES.to_vec(), LATIN1), ("Content-Type: text/html\r\n", declared, LATIN1), (HTML, utf8, UTF8)] {
+            let (url, seen, late) = serve(headers, first, asked, b"<img src='b.png?q=caf&eacute;'>".to_vec());
+            let loader = loader();
+            let loaded = load(&loader, &url);
+            assert!(!*late.lock().unwrap(), "asked for only later: {:?}", seen.paths());
+            run(&loader, loaded);
+            assert_eq!(seen.paths(), [asked, &["/doc"]].concat(), "{headers}");
+        }
+    }
+
+    /// A `media` that does not match the screen keeps a link from being used.
+    #[test]
+    fn only_a_link_in_use_has_its_connection_made() {
+        let hosts: Vec<TcpListener> = (0..3).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        let origin = |n: usize| format!("http://{}", hosts[n].local_addr().unwrap());
+        let html = format!("<!doctype html><link rel=preconnect media='(min-width: 9000px)' href={}><link rel=preconnect media='(max-width: 9000px)' href={}><link rel=preconnect href={}>", origin(0), origin(1), origin(2));
+        let loader = loader();
+        let url = Url::parse_absolute("http://127.0.0.1:1/doc").unwrap();
+        let mut arriving = Arriving::new(&loader.bound_to_response(&[], &url), &[], &url, Some("utf-8"), VIEW);
+        arriving.push(html.as_bytes());
+        let started = format!("{:?}", arriving.connected);
+        assert_eq!([0, 1, 2].map(|n| started.contains(&hosts[n].local_addr().unwrap().to_string())), [false, true, true], "{started}");
+    }
+
+    /// No connection to a host that the document's policies close to all.
+    #[test]
+    fn a_host_that_no_request_may_go_to_is_not_connected_to() {
+        let host = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", host.local_addr().unwrap());
+        for (policy, connected) in [
+            ("default-src 'none'".to_string(), false),
+            (format!("default-src 'none'; font-src {origin}/fonts/"), true),
+            ("script-src 'none'".to_string(), true),
+        ] {
+            let loader = loader();
+            let url = Url::parse_absolute("http://127.0.0.1:1/doc").unwrap();
+            let mut arriving = Arriving::new(&loader.bound_to_response(&[], &url), &[], &url, Some("utf-8"), VIEW);
+            arriving.push(format!("<!doctype html><meta http-equiv=Content-Security-Policy content=\"{policy}\"><link rel=preconnect href={origin}>").as_bytes());
+            assert_eq!(format!("{:?}", arriving.connected).contains(&origin), connected, "{policy}");
+        }
     }
 
     /// An answer is for the same request only, and for one taker.

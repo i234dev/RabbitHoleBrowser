@@ -42,7 +42,7 @@ import java.util.concurrent.TimeUnit;
 public class MainActivity extends RendererActivity {
     private static native void nativeIntent(String url);
 
-    private static native void nativeTrim(int level);
+    private static native boolean nativeTrim(int level);
 
     private static native void nativeVisible(boolean visible);
 
@@ -420,7 +420,9 @@ public class MainActivity extends RendererActivity {
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
         try {
-            nativeTrim(level);
+            // Its event loop ignores the wake-ups of the native side while
+            // the activity is paused, but not the callbacks of the system.
+            if (nativeTrim(level)) super.onLowMemory();
         } catch (UnsatisfiedLinkError e) {
             // Native side not registered yet.
         }

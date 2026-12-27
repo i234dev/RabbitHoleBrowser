@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use rabbithole_engine::consent::{Choice, ConsentOutcome};
 use rabbithole_engine::gfx::{Color, Image, Rect};
-use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoGroupFilter, VideoPlane, LiveBackdrop, MAX_COVER_RUNS, MAX_LIVE_FILTERS, MAX_GROUP_FILTERS, MAX_VIDEO_BACKDROPS};
+use rabbithole_engine::layout::paint::{filter_in_range, LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoGroupFilter, VideoPlane, LiveBackdrop, MAX_COVER_RUNS, MAX_LIVE_FILTERS, MAX_GROUP_FILTERS, MAX_VIDEO_BACKDROPS};
 use rabbithole_engine::layout::{display_list::StickyAnchor, StickyPatch};
 use rabbithole_engine::net::{Initiator,
     Body, CacheMode, CredentialsMode, Destination, NavigationRedirectContext, NetEvent, Priority, RedirectMode, ReferrerPolicy,
@@ -1456,16 +1456,7 @@ impl Encode for VideoInfo {
             b.rect.encode(w);
             for (h, v) in b.radii { h.encode(w); v.encode(w); }
             w.len(b.filters.len());
-            for f in &b.filters {
-                let (tag, v) = match f {
-                    FilterOp::Blur(v) => (0u8, *v), FilterOp::Brightness(v) => (1, *v), FilterOp::Contrast(v) => (2, *v),
-                    FilterOp::Grayscale(v) => (3, *v), FilterOp::Sepia(v) => (4, *v), FilterOp::Saturate(v) => (5, *v),
-                    FilterOp::HueRotate(v) => (6, *v), FilterOp::Invert(v) => (7, *v), FilterOp::Opacity(v) => (8, *v),
-                    FilterOp::DropShadow { .. } | FilterOp::Url(_) => (255, 0.0),
-                };
-                w.u8(tag);
-                v.encode(w);
-            }
+            for f in &b.filters { encode_plain_filter(f, w); }
         }
         // A group filter holds pixel-wise functions only (no blur, shadow or url).
         match p.group_filter() {
@@ -1501,12 +1492,13 @@ impl Encode for VideoInfo {
 fn decode_plain_filter(r: &mut Reader) -> Result<FilterOp, WireError> {
     let tag = r.u8()?;
     let v = f32::decode(r)?;
-    if !v.is_finite() || v.abs() > 1e4 { return Err(WireError::Invalid("backdrop filter")); }
-    Ok(match tag {
+    let f = match tag {
         0 => FilterOp::Blur(v), 1 => FilterOp::Brightness(v), 2 => FilterOp::Contrast(v), 3 => FilterOp::Grayscale(v),
         4 => FilterOp::Sepia(v), 5 => FilterOp::Saturate(v), 6 => FilterOp::HueRotate(v), 7 => FilterOp::Invert(v),
         8 => FilterOp::Opacity(v), _ => return Err(WireError::Invalid("backdrop filter tag")),
-    })
+    };
+    if !filter_in_range(&f) { return Err(WireError::Invalid("backdrop filter")); }
+    Ok(f)
 }
 
 fn encode_plain_filter(f: &FilterOp, w: &mut Writer) {
@@ -1590,14 +1582,9 @@ impl Decode for VideoInfo {
                 if n > MAX_GROUP_FILTERS { return Err(WireError::Length(n as u64)); }
                 let mut filters = Vec::with_capacity(n);
                 for _ in 0..n {
-                    let tag = r.u8()?;
-                    let v = f32::decode(r)?;
-                    if !v.is_finite() || v.abs() > 1e4 { return Err(WireError::Invalid("group filter")); }
-                    filters.push(match tag {
-                        1 => FilterOp::Brightness(v), 2 => FilterOp::Contrast(v), 3 => FilterOp::Grayscale(v),
-                        4 => FilterOp::Sepia(v), 5 => FilterOp::Saturate(v), 6 => FilterOp::HueRotate(v), 7 => FilterOp::Invert(v),
-                        8 => FilterOp::Opacity(v), _ => return Err(WireError::Invalid("group filter tag")),
-                    });
+                    let f = decode_plain_filter(r)?;
+                    if matches!(f, FilterOp::Blur(_)) { return Err(WireError::Invalid("group filter")); }
+                    filters.push(f);
                 }
                 let inner = match r.u8()? {
                     0 => None,
@@ -2958,6 +2945,15 @@ mod tests {
             bad[12..16].copy_from_slice(&value.to_le_bytes());
             assert!(from_bytes::<VideoInfo>(&bad).is_err(), "{value}");
         }
+        // A filter's number out of its range.
+        for f in [FilterOp::Blur(-5.0), FilterOp::Blur(10001.0), FilterOp::Brightness(-0.5), FilterOp::HueRotate(1e5)] {
+            let mut w = Writer::new();
+            Rect::new(0.0, 0.0, 9.0, 9.0).encode(&mut w);
+            for _ in 0..8 { 0.0f32.encode(&mut w); }
+            w.len(1);
+            encode_plain_filter(&f, &mut w);
+            assert!(decode_backdrop(&mut Reader::new(&w.buf)).is_err(), "{f:?}");
+        }
         // An edge count far beyond the message.
         let mut w = Writer::new();
         w.u32(1);
@@ -3032,7 +3028,7 @@ mod tests {
         };
         let (got, tree) = read(layer(good.clone()));
         assert_eq!(got.unwrap(), tree);
-        let refused: [(&str, LiveBackdrop); 9] = [
+        let refused: [(&str, LiveBackdrop); 14] = [
             ("wider than the layer", LiveBackdrop { x: 250, ..good.clone() }),
             ("a corner that overflows", LiveBackdrop { y: u32::MAX, ..good.clone() }),
             ("no width", LiveBackdrop { w: 0, cover: Vec::new(), ..good.clone() }),
@@ -3042,9 +3038,20 @@ mod tests {
             ("a number that is not one", LiveBackdrop { filters: vec![FilterOp::Blur(f32::NAN)], ..good.clone() }),
             ("a filter of another kind", LiveBackdrop { filters: vec![FilterOp::DropShadow { x: 0.0, y: 0.0, blur: 1.0, color: Color::BLACK, current: false }], ..good.clone() }),
             ("too many filters", LiveBackdrop { filters: vec![FilterOp::Invert(1.0); MAX_LIVE_FILTERS + 1], ..good.clone() }),
+            ("a blur below nothing", LiveBackdrop { filters: vec![FilterOp::Blur(-1.0)], ..good.clone() }),
+            ("a color filter below nothing", LiveBackdrop { filters: vec![FilterOp::Contrast(-1.0)], ..good.clone() }),
+            ("a number out of range", LiveBackdrop { filters: vec![FilterOp::Blur(10001.0)], ..good.clone() }),
+            ("two blurs", LiveBackdrop { filters: vec![FilterOp::Blur(2.0), FilterOp::Blur(2.0)], ..good.clone() }),
+            ("a blur and an opacity", LiveBackdrop { filters: vec![FilterOp::Blur(2.0), FilterOp::Opacity(0.99)], ..good.clone() }),
         ];
         for (what, b) in refused { assert!(read(layer(b)).0.is_err(), "{what}"); }
         assert!(read(LayerInfo { kind: TileLayerKind::Scroller, ..layer(good.clone()) }).0.is_err(), "on a layer that moves");
+        for scale in [0.0, 1e-5, 65.0, 1e35, f32::INFINITY, f32::NAN] {
+            let tree = LayerTree { layers: vec![base.clone(), layer(good.clone())], scale, background: Color::WHITE };
+            let mut w = Writer::new();
+            encode_tiles(&tree, &[], &mut w);
+            assert!(decode_tiles(&mut Reader::new(&w.buf)).is_err(), "scale {scale}");
+        }
         // Painted at the edge of a window, or wholly out of it, nothing goes wrong.
         let mut dst = rabbithole_engine::gfx::Canvas::new(64, 48);
         for at in [(0, 0), (-60, -210), (40, -180), (1000, 1000), (-1000, -1000)] {

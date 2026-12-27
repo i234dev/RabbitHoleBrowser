@@ -537,6 +537,9 @@ pub struct Loader {
     /// loader does not hold the first paint for slow web fonts either (see
     /// `resources`).
     pub defer_scripts: bool,
+    /// Of the document of a frame, while it is requested: the origins of its
+    /// ancestors. A response they may not embed asks for nothing.
+    pub(crate) embedded_in: Vec<String>,
     /// Parse `text/xml` / `application/xml` responses as XML documents
     /// (frames do; top-level views show XML sources as text).
     /// `application/xhtml+xml` and `image/svg+xml` are always XML.
@@ -1239,6 +1242,7 @@ impl Default for Loader {
             prefetch_images: true,
             defer_offscreen_images: images::image_defer_default(),
             defer_scripts: false,
+            embedded_in: Vec::new(),
             xml_documents: false,
             early: None,
             caches: Arc::new(Mutex::new(Caches::default())),
@@ -1305,11 +1309,17 @@ impl Loader {
         let html = stream.content_type.trim_start().starts_with("text/html");
         let bound = self.bound_to_response(&stream.headers, &stream.url);
         let mut arriving = (self.defer_scripts && html).then(|| early::Arriving::new(&bound, &stream.headers, &stream.url, stream.charset.as_deref(), viewport));
-        let resp = stream.into_response_seen(self.fetcher.max_body, |bytes| {
+        let refused = !self.embedded_in.is_empty() && frames::refuses_embedding(&stream.url, &stream.headers, &self.embedded_in);
+        let mut resp = stream.into_response_seen(self.fetcher.max_body, |bytes| {
             if let Some(arriving) = &mut arriving {
                 arriving.push(bytes);
             }
         })?;
+        if refused {
+            // (Its place is taken by an empty document when it is installed.)
+            resp.body.clear();
+            resp.content_type = "text/html".into();
+        }
         // An empty HTTP error in a frame is still a response. Keep its
         // final URL, status and embedding headers for the frame installer.
         if resp.status >= 400 && resp.body.is_empty()
@@ -1335,7 +1345,7 @@ impl Loader {
         let sandbox = self.sandbox.restrict(frames::response_sandbox(headers, url));
         let load_scripts = self.load_scripts && !sandbox.scripts_disabled;
         let early = self.defer_scripts.then(Arc::default);
-        Loader { initiator: Some(url.clone()), origin: None, client: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), sandbox, load_scripts, early, ..self.clone() }
+        Loader { initiator: Some(url.clone()), origin: None, client: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), sandbox, load_scripts, early, embedded_in: Vec::new(), ..self.clone() }
     }
 
     /// `parsed`: the document, if it was parsed while it arrived, and its
@@ -1358,13 +1368,12 @@ impl Loader {
             doc.character_set = encoding.to_string();
             self.load_document(doc, url, viewport)
         } else if ct.starts_with("text/html") || ct.starts_with("application/xhtml") || ct.is_empty() {
-            let (doc, encoding) = parsed.unwrap_or_else(|| {
+            let (mut doc, encoding) = parsed.unwrap_or_else(|| {
                 let (html, encoding) = rabbithole_net::decode_text_with_encoding(&resp.body, resp.charset.as_deref());
                 (rabbithole_html::parse_with_scripting(&html, self.load_scripts), encoding)
             });
-            let mut p = self.load_document(doc, url, viewport);
-            p.doc.character_set = encoding.to_string();
-            p
+            doc.character_set = encoding.to_string();
+            self.load_document(doc, url, viewport)
         } else if ct.starts_with("image/") {
             let html = format!(
                 "<html><head><title>{0}</title></head><body style=\"margin:0;background:#222;display:flex;align-items:center;justify-content:center;min-height:100vh\"><img src=\"{0}\" alt=\"image\"></body></html>",
@@ -2087,7 +2096,7 @@ impl Loader {
                 continue;
             }
             let Some(choice) = images::select_image(doc, n, viewport, self.device_pixel_ratio, self.load_scripts, None).filter(|c| !images::is_dangling_fetch(&c.url)) else { continue };
-            let Some(url) = base.join(&choice.url) else { continue };
+            let Some(url) = encoding_join(doc, base, &choice.url) else { continue };
             if url.scheme == "javascript" || !self.may_use(&url) {
                 continue;
             }
@@ -2930,6 +2939,10 @@ pub struct Engine {
     /// they are: for embedders that read the whole page rather than show a
     /// viewport of it (agents, text and capture commands).
     pub render_skipped_contents: bool,
+    /// Web pages take `sans-serif`, `serif`, `monospace` and `system-ui` from
+    /// the system's fonts (see `FontContext::use_system_generics`). Off by
+    /// default: test runners compare with the bundled fonts.
+    pub system_generics: bool,
     pub indexed_db: rabbithole_script::IndexedDbRegistry,
     /// Registrations survive document navigation within this Engine; no disk persistence yet.
     pub service_workers: rabbithole_script::ServiceWorkerRegistry,
@@ -2950,6 +2963,9 @@ pub struct Engine {
     /// contexts of the opening page (same-origin scripting, `opener`,
     /// named targets) instead of handing the URL to the embedder.
     pub aux_windows: bool,
+    /// The root document lies in a frame of a page elsewhere, which says what
+    /// it is seen on, with or without a parent set by `set_remote_parent`.
+    pub embedded: bool,
     /// Echo `console.*` output and script errors to stderr.
     pub console_to_stderr: bool,
     /// Origin-scoped `localStorage` shared by all pages (and by engines on
@@ -3258,12 +3274,14 @@ impl Engine {
         let fonts = Rc::new(fonts);
         Engine {
             render_skipped_contents: false,
+            system_generics: false,
             service_workers: Default::default(),
             fonts,
             loader: Loader::new(),
             scripting: true,
             shared_frame_agents: shared_frame_agents_enabled(),
             aux_windows: false,
+            embedded: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),
@@ -3290,12 +3308,14 @@ impl Engine {
         let fonts = Rc::new(FontContext::new());
         Engine {
             render_skipped_contents: false,
+            system_generics: false,
             service_workers: Default::default(),
             fonts,
             loader: Loader::new(),
             scripting: true,
             shared_frame_agents: shared_frame_agents_enabled(),
             aux_windows: false,
+            embedded: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),
@@ -3595,6 +3615,10 @@ impl Engine {
         }
         self.visited.borrow_mut().insert(loaded.url.without_fragment().to_string());
         let fonts = Rc::new(self.fonts.document_scope());
+        // (The browser's own pages keep the bundled fonts.)
+        if self.system_generics && (loaded.url.scheme != "about" || matches!(loaded.url.path.as_str(), "blank" | "srcdoc")) {
+            fonts.use_system_generics();
+        }
         let mut registered = HashSet::new();
         let mut initial_web_fonts = Vec::new();
         for f in &loaded.fonts {
