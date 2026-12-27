@@ -1313,8 +1313,8 @@ const GREY: u8 = 1;
 const BLACK_WEAK: u8 = 2;
 /// Scanned (or allocated during the cycle): nothing left to do.
 pub(crate) const BLACK: u8 = 3;
-/// An empty slot (on the free list when the cycle started): the sweep
-/// skips it without reading the slot.
+/// An empty slot. The sweep skips it without reading the object table
+/// and allocation changes its colour when the id becomes live again.
 const FREE: u8 = 4;
 
 const WEAK_PART: usize = 128;
@@ -1400,7 +1400,7 @@ fn grow_step(cap: usize, slot_bytes: usize) -> usize {
 /// in steps ([`Heap::mark_step`]) interleaved with the program, then sweeps
 /// in steps ([`Heap::sweep_step`]). Marking is snapshot-at-the-beginning:
 /// everything reachable when the cycle started, plus everything allocated
-/// since (allocated black), survives it. That holds because every change
+/// since (black or outside the remaining sweep), survives. Every change
 /// to an object goes through [`Heap::get_mut`] / [`Heap::try_get_mut`]
 /// (or native code that checks [`Heap::marking`] and takes those paths
 /// while it is set), whose write barrier scans an unscanned object before
@@ -1409,7 +1409,8 @@ fn grow_step(cap: usize, slot_bytes: usize) -> usize {
 /// `collections` moves), so ids stay unique within a cycle.
 pub struct Heap {
     objects: Vec<Option<Object>>,
-    free: Vec<u32>,
+    /// Descending. Allocate at the back and trim at the front.
+    free: std::collections::VecDeque<u32>,
     marks: Vec<u8>,
     /// A trim ([`Heap::shrink_slots`], [`Heap::trim_slots`]) was asked for
     /// while a cycle was running and has not happened yet.
@@ -1432,8 +1433,11 @@ pub struct Heap {
     /// Sweep position and end (the table length when marking finished).
     sweep_at: usize,
     sweep_end: usize,
-    /// Slots freed by the running sweep (reused once it finishes).
-    swept: Vec<u32>,
+    /// Private until the collection generation advances. During merging
+    /// the first part holds pending new holes, the suffix is the result.
+    swept: std::collections::VecDeque<u32>,
+    sweep_freed: usize,
+    merged: usize,
     pub allocated_since_gc: usize,
     pub live_count: usize,
     /// Objects allocated since the heap was made (pacing).
@@ -1464,35 +1468,6 @@ fn is_weak_kind(k: &ObjectKind) -> bool {
     matches!(k, ObjectKind::WeakMap(_) | ObjectKind::WeakSet(_))
 }
 
-/// Add the slots a sweep freed (`swept`, ascending) to the free list
-/// (`free`, descending: `pop` takes the lowest), keeping it descending.
-fn merge_free(free: &mut Vec<u32>, swept: &mut Vec<u32>) {
-    if swept.is_empty() {
-        return;
-    }
-    // Usually all of `free` lies above the new slots (a collection ends
-    // after the allocator took the low ones): append the new ones lowest last.
-    if free.last().is_none_or(|&lowest_old| lowest_old > *swept.last().unwrap()) {
-        free.extend(swept.drain(..).rev());
-        return;
-    }
-    let mut merged = Vec::with_capacity(free.len() + swept.len());
-    let (mut a, mut b) = (0, swept.len());
-    while a < free.len() && b > 0 {
-        if free[a] > swept[b - 1] {
-            merged.push(free[a]);
-            a += 1;
-        } else {
-            merged.push(swept[b - 1]);
-            b -= 1;
-        }
-    }
-    merged.extend_from_slice(&free[a..]);
-    merged.extend(swept[..b].iter().rev());
-    swept.clear();
-    *free = merged;
-}
-
 /// Grey `id` if it is white (allocated-black and out-of-range ids are left).
 #[inline(always)]
 fn shade(marks: &mut [u8], grey: &mut Vec<u32>, id: ObjectId) {
@@ -1520,7 +1495,7 @@ impl Heap {
     pub fn new() -> Heap {
         Heap {
             objects: Vec::with_capacity(1024),
-            free: Vec::new(),
+            free: Default::default(),
             marks: Vec::new(),
             trim_pending: false,
             marking: false,
@@ -1533,7 +1508,9 @@ impl Heap {
             ephemerons: Default::default(),
             sweep_at: 0,
             sweep_end: 0,
-            swept: Vec::new(),
+            swept: Default::default(),
+            sweep_freed: 0,
+            merged: 0,
             allocated_since_gc: 0,
             live_count: 0,
             allocated_total: 0,
@@ -1571,8 +1548,9 @@ impl Heap {
         self.allocated_since_gc += 1;
         self.allocated_total += 1;
         self.live_count += 1;
-        let i = if let Some(i) = self.free.pop() {
+        let i = if let Some(i) = self.free.pop_back() {
             self.objects[i as usize] = Some(obj);
+            self.marks[i as usize] = WHITE;
             i
         } else {
             if self.objects.len() == self.objects.capacity() {
@@ -1581,8 +1559,11 @@ impl Heap {
             self.objects.push(Some(obj));
             (self.objects.len() - 1) as u32
         };
-        if self.phase != GcPhase::Idle {
-            self.alloc_black(i as usize);
+        // The sweep has already prepared earlier slots for the next
+        // cycle. New slots past its end are outside this collection.
+        let index = i as usize;
+        if self.marking || (self.phase == GcPhase::Sweeping && (self.sweep_at..self.sweep_end).contains(&index)) {
+            self.alloc_black(index);
         }
         ObjectId(i)
     }
@@ -1647,7 +1628,7 @@ impl Heap {
     /// caller must verify that the slot has not been reused first.
     pub fn upgrade_weak(&mut self, id: ObjectId) -> Option<Value> {
         self.try_get(id)?;
-        if self.phase == GcPhase::Sweeping && self.marks.get(id.0 as usize) == Some(&WHITE) {
+        if self.phase == GcPhase::Sweeping && self.unswept_white(id.0 as usize) {
             return None;
         }
         let value = Value::Object(id);
@@ -1700,7 +1681,7 @@ impl Heap {
     /// Objects in use. A sweep under way has emptied the slots it freed but
     /// only takes them off `live_count` when it ends, so they are not counted.
     pub fn live_objects(&self) -> usize {
-        self.live_count.saturating_sub(self.swept.len())
+        self.live_count.saturating_sub(self.sweep_freed)
     }
 
     pub fn len(&self) -> usize {
@@ -1728,7 +1709,9 @@ impl Heap {
         self.ephemerons = Default::default();
         self.pending_roots = Vec::new();
         self.tracing = None;
-        self.swept = Vec::new();
+        self.swept = Default::default();
+        self.sweep_freed = 0;
+        self.merged = 0;
         while !self.objects.is_empty() {
             let keep = self.objects.len().saturating_sub(DRAIN_CHUNK);
             self.objects.truncate(keep);
@@ -1744,74 +1727,79 @@ impl Heap {
         if self.objects.is_empty() {
             self.objects = Vec::new();
             self.marks = Vec::new();
-            self.free = Vec::new();
+            self.free = Default::default();
             self.live_count = 0;
             return false;
         }
         true
     }
 
-    /// Drop the empty slots at the end of the object table and give the
-    /// spare capacity back (call between collections, from the host's
-    /// idle/trim path).
+    /// Drop the empty tail and give back all spare capacity (explicit
+    /// memory trim). The host uses `trim_step` between tasks.
     pub fn shrink_slots(&mut self) {
-        if self.phase != GcPhase::Idle || !self.swept.is_empty() || self.marking {
-            self.trim_pending = true;
-            return;
-        }
-        self.trim_pending = false;
-        while matches!(self.objects.last(), Some(None)) {
-            self.objects.pop();
-        }
-        let n = self.objects.len();
-        self.free.retain(|&i| (i as usize) < n);
-        self.free.shrink_to_fit();
-        self.swept = Vec::new();
-        self.grey = Vec::new();
-        self.weak = Vec::new();
-        self.objects.shrink_to_fit();
-        self.marks.truncate(n);
-        self.marks.shrink_to_fit();
+        self.trim_step(true, &mut GcBudget::unlimited());
     }
 
-    /// A trim was refused (a cycle was running) and is still owed: the host
-    /// retries it from its idle path.
+    /// A trim was interrupted or refused during a cycle.
     pub fn trim_pending(&self) -> bool {
         self.trim_pending
     }
 
-    /// Drop the empty slots at the end of the object table and give back
-    /// the capacity beyond an eighth over what is left (the table doubles
-    /// when it grows, so a load-time peak of garbage would otherwise set
-    /// its size for good). Call between collections, at an idle point.
-    /// Slot numbers never change, so object ids stay valid. Returns the
-    /// bytes of table capacity released.
+    /// Keep a little spare capacity after an ordinary collection.
+    /// Returns the bytes of table capacity released.
     pub fn trim_slots(&mut self) -> usize {
-        if self.phase != GcPhase::Idle || !self.swept.is_empty() || self.marking {
-            self.trim_pending = true;
-            return 0;
-        }
-        self.trim_pending = false;
         let before = self.objects.capacity();
+        self.trim_step(false, &mut GcBudget::unlimited());
+        before.saturating_sub(self.objects.capacity()) * SLOT_BYTES
+    }
+
+    /// Remove slots and their free-list entries together. If the program
+    /// fills a low hole or grows the table after a yield, the next call
+    /// checks the new tail. No object id moves.
+    pub(crate) fn trim_step(&mut self, exact: bool, budget: &mut GcBudget) -> bool {
+        self.trim_pending = true;
+        if self.phase != GcPhase::Idle || budget.exhausted() {
+            return false;
+        }
+        let mut removed = 0usize;
         while matches!(self.objects.last(), Some(None)) {
             self.objects.pop();
+            self.marks.truncate(self.objects.len());
+            let slot = self.free.pop_front();
+            debug_assert_eq!(slot, Some(self.objects.len() as u32));
+            removed += 1;
+            if removed % 16 == 0 && budget.spend(1) {
+                return false;
+            }
         }
         let n = self.objects.len();
-        // `free` is descending: the slots past the new end come first.
-        let cut = self.free.partition_point(|&i| i as usize >= n);
-        self.free.drain(..cut);
-        let keep = n + n / 8;
-        if self.objects.capacity() > keep + keep / 8 {
+        let keep = if exact { n } else { n + n / 8 };
+        let limit = if exact { n } else { keep + keep / 8 };
+        if self.objects.capacity() > limit {
             self.objects.shrink_to(keep);
+            if budget.exhausted() {
+                return false;
+            }
         }
-        self.marks.truncate(n);
-        if self.marks.capacity() > keep + keep / 8 {
+        if self.marks.capacity() > limit {
             self.marks.shrink_to(keep);
+            if budget.exhausted() {
+                return false;
+            }
         }
-        if self.free.capacity() > 2 * self.free.len() + 1024 {
+        if exact {
+            self.free.shrink_to_fit();
+            self.grey = Vec::new();
+            self.weak = Vec::new();
+            self.pending_roots = Vec::new();
+        } else if self.free.capacity() > 2 * self.free.len() + 1024 {
             self.free.shrink_to(self.free.len() + self.free.len() / 8);
         }
-        before.saturating_sub(self.objects.capacity()) * SLOT_BYTES
+        if exact || self.swept.capacity() > 2 * n + 1024 {
+            self.swept = Default::default();
+        }
+        self.trim_pending = false;
+        true
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1842,13 +1830,10 @@ impl Heap {
         if self.phase != GcPhase::Idle {
             self.finish_cycle();
         }
-        self.marks.clear();
-        // Exactly the table's length (a plain `resize` would double).
-        self.marks.reserve_exact(self.objects.len().saturating_sub(self.marks.capacity()));
+        // The previous sweep reset survivors and recorded every hole.
+        // Only slots appended since then need fresh mark bytes.
+        self.marks.reserve_exact(self.objects.len().saturating_sub(self.marks.len()));
         self.marks.resize(self.objects.len(), WHITE);
-        for &f in &self.free {
-            self.marks[f as usize] = FREE;
-        }
         self.grey.clear();
         debug_assert!(self.weak.is_empty() && self.ephemerons.is_empty());
         self.weak_walk = WeakWalk::default();
@@ -2078,8 +2063,42 @@ impl Heap {
         self.weak_realms.clear();
         self.sweep_at = 0;
         self.sweep_end = self.objects.len();
-        self.swept.clear();
+        debug_assert!(self.swept.is_empty() && self.sweep_freed == 0 && self.merged == 0);
         true
+    }
+
+    /// Old and newly freed slots are both descending. Merge their high
+    /// ends into the back of `swept`, leaving low old slots available to
+    /// allocations between slices. The merged suffix remains private
+    /// until the collection counter invalidates cached ids.
+    fn merge_step(&mut self, budget: &mut GcBudget) -> bool {
+        if self.swept.is_empty() {
+            return true;
+        }
+        if self.merged != 0 || !self.free.is_empty() {
+            while self.merged < self.swept.len() || !self.free.is_empty() {
+                let slot = if self.merged == self.swept.len() || self.free.front() > self.swept.front() {
+                    self.free.pop_front().unwrap()
+                } else {
+                    self.swept.pop_front().unwrap()
+                };
+                self.swept.push_back(slot);
+                self.merged += 1;
+                if self.merged % 16 == 0 && budget.spend(1) {
+                    return false;
+                }
+            }
+        }
+        std::mem::swap(&mut self.free, &mut self.swept);
+        self.merged = 0;
+        true
+    }
+
+    /// During sweeping, marks behind the cursor already belong to the
+    /// next cycle. An object appended past the snapshot survives as well.
+    #[inline]
+    fn unswept_white(&self, i: usize) -> bool {
+        (self.sweep_at..self.sweep_end).contains(&i) && self.marks[i] == WHITE
     }
 
     /// Sweep within `budget`: free unmarked objects, drop the entries of
@@ -2121,6 +2140,9 @@ impl Heap {
             // need their slot, even in a table with many empty slots.
             match self.marks[i] {
                 FREE | BLACK | BLACK_WEAK => {
+                    if self.marks[i] != FREE {
+                        self.marks[i] = WHITE;
+                    }
                     if budget.spend(1) {
                         return false;
                     }
@@ -2150,8 +2172,8 @@ impl Heap {
                 // Unfinished iterators that die end their iteration.
                 if let Some(Object { kind: ObjectKind::MapIterator { target, index, .. }, .. }) = &self.objects[i] {
                     let t = target.0 as usize;
-                    if *index != MAP_ITER_DONE && self.marks.get(t).is_some_and(|&m| m != WHITE) {
-                        if let Some(Object { kind: ObjectKind::Map(m) | ObjectKind::Set(m) | ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m), .. }) = self.objects[t].as_mut() {
+                    if *index != MAP_ITER_DONE && !self.unswept_white(t) {
+                        if let Some(Object { kind: ObjectKind::Map(m) | ObjectKind::Set(m) | ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m), .. }) = self.objects.get_mut(t).and_then(Option::as_mut) {
                             m.end_gc_iteration();
                         }
                     }
@@ -2166,20 +2188,20 @@ impl Heap {
                     o.props.recycle();
                 }
                 *slot = None;
-                self.swept.push(i as u32);
+                self.marks[i] = FREE;
+                self.swept.push_front(i as u32);
+                self.sweep_freed += 1;
             }
             if budget.spend(1) {
                 return false;
             }
         }
-        let freed = self.swept.len();
+        if budget.exhausted() || !self.merge_step(budget) {
+            return false;
+        }
+        let freed = std::mem::take(&mut self.sweep_freed);
         self.live_count -= freed;
         self.last_freed = freed;
-        // Reuse low slots first: `free` is kept in descending order, so that
-        // `pop` takes the lowest. The slots that stay used are then the
-        // low ones and the table's tail empties, where it can be trimmed
-        // (see [`Heap::trim_slots`]).
-        merge_free(&mut self.free, &mut self.swept);
         self.collections = self.collections.saturating_add(1);
         self.gc_cycles = self.gc_cycles.wrapping_add(1);
         self.phase = GcPhase::Idle;
@@ -2788,14 +2810,62 @@ mod slot_tests {
 
     #[test]
     fn merge_keeps_the_free_list_descending() {
-        let mut free = vec![90, 70, 50, 10];
-        let mut swept = vec![5, 60, 80, 95];
-        merge_free(&mut free, &mut swept);
-        assert_eq!(free, vec![95, 90, 80, 70, 60, 50, 10, 5]);
-        assert!(swept.is_empty());
-        let mut swept = vec![1, 2, 3];
-        merge_free(&mut free, &mut swept);
-        assert_eq!(free, vec![95, 90, 80, 70, 60, 50, 10, 5, 3, 2, 1]);
+        let mut heap = Heap::new();
+        heap.free = [90, 70, 50, 10].into();
+        heap.swept = [95, 80, 60, 5].into();
+        assert!(heap.merge_step(&mut GcBudget::unlimited()));
+        assert_eq!(heap.free.iter().copied().collect::<Vec<_>>(), vec![95, 90, 80, 70, 60, 50, 10, 5]);
+        assert!(heap.swept.is_empty());
+        heap.swept = [3, 2, 1].into();
+        assert!(heap.merge_step(&mut GcBudget::unlimited()));
+        assert_eq!(heap.free.iter().copied().collect::<Vec<_>>(), vec![95, 90, 80, 70, 60, 50, 10, 5, 3, 2, 1]);
+    }
+
+    #[test]
+    fn allocation_during_sweep_and_merge_never_reuses_a_new_hole() {
+        let mut heap = Heap::new();
+        let ids: Vec<_> = (0..96).map(|_| plain(&mut heap)).collect();
+        let odd: Vec<_> = ids.iter().skip(1).step_by(2).copied().collect();
+        assert_eq!(heap.collect(&odd), 48);
+        let generation = heap.collections;
+        heap.start_cycle(&[ids[1]]);
+        assert!(heap.mark_step(&mut GcBudget::unlimited()));
+        assert!(!heap.sweep_step(&mut GcBudget::units(4)));
+        assert!(heap.upgrade_weak(ids[1]).is_some());
+        assert!(heap.upgrade_weak(ids[5]).is_none());
+        // Two old holes behind the cursor, one ahead of it.
+        assert_eq!([plain(&mut heap), plain(&mut heap), plain(&mut heap)], [ids[0], ids[2], ids[4]]);
+        assert!(!heap.sweep_step(&mut GcBudget::units(92)));
+        assert!(!heap.sweep_step(&mut GcBudget::units(1)));
+        assert!(heap.merged > 0);
+        assert_eq!(heap.live_objects(), 4);
+        assert_eq!(heap.collections, generation);
+        assert_eq!(plain(&mut heap), ids[6]);
+        assert_eq!(heap.finish_cycle(), 47);
+        assert_eq!(heap.live_objects(), 5);
+        assert_ne!(heap.collections, generation);
+        assert_eq!(plain(&mut heap), ids[3]);
+        assert_eq!(heap.collect(&[]), 6);
+        for id in ids {
+            assert_eq!(plain(&mut heap), id);
+        }
+    }
+
+    #[test]
+    fn an_interrupted_trim_can_span_another_cycle() {
+        let mut heap = Heap::new();
+        let ids: Vec<_> = (0..96).map(|_| plain(&mut heap)).collect();
+        heap.collect(&[ids[0]]);
+        assert!(!heap.trim_step(true, &mut GcBudget::units(1)));
+        assert!(heap.trim_pending() && heap.len() < ids.len() && heap.len() > 2);
+        let fresh = plain(&mut heap);
+        assert_eq!(fresh, ids[1]);
+        heap.collect(&[fresh]);
+        while !heap.trim_step(true, &mut GcBudget::units(1)) {}
+        assert_eq!(heap.len(), 2);
+        assert_eq!(plain(&mut heap), ids[0]);
+        assert!(!heap.trim_pending());
+        assert_eq!(heap.collect(&[]), 2);
     }
 
     /// After a cycle the lowest free slots are reused first, the table's
@@ -2818,7 +2888,7 @@ mod slot_tests {
         assert!(heap.objects.capacity() <= (live_top + 1) * 3 / 2 + 1, "{} slots, capacity {}", heap.len(), heap.objects.capacity());
         assert!(released > 0);
         assert!(heap.free.iter().all(|&i| (i as usize) < heap.len()));
-        assert!(heap.free.windows(2).all(|w| w[0] > w[1]));
+        assert!(heap.free.iter().zip(heap.free.iter().skip(1)).all(|(a, b)| a > b));
         // The survivors are where they were, and allocation still works.
         for k in &keep {
             assert!(heap.objects[k.0 as usize].is_some());

@@ -2029,15 +2029,11 @@ impl Realm {
 
         if !self.gc_in_progress() {
             if self.gc_trim_pending || self.heap.trim_pending() {
-                if std::time::Instant::now() >= deadline {
+                if !self.heap.trim_step(self.gc_shrink_pending, &mut crate::heap::GcBudget::until(deadline)) {
                     return true;
                 }
                 self.gc_trim_pending = false;
-                if std::mem::take(&mut self.gc_shrink_pending) {
-                    self.heap.shrink_slots();
-                } else {
-                    self.heap.trim_slots();
-                }
+                self.gc_shrink_pending = false;
             }
             if self.compactor.is_some() {
                 if std::time::Instant::now() < deadline {
