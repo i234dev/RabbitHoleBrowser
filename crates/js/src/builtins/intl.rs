@@ -4,8 +4,8 @@
 //!
 //! Locale data is built in for English (US and other regions), Spanish,
 //! German, French, Italian, Portuguese, Dutch and East Asian numerics;
-//! other locales fall back to English conventions. The default locale is
-//! `en-US`.
+//! other locales fall back to English conventions. The default locale is the
+//! embedder's ([`set_default_locale`]), else `en-US`.
 
 use crate::value::V;
 use super::*;
@@ -56,9 +56,20 @@ pub struct Locale {
     pub full: String,
 }
 
+thread_local! {
+    static DEFAULT_LOCALE: std::cell::RefCell<Option<Locale>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The locale of this thread's realms where a script names none. A tag that
+/// is malformed or of a language without data leaves `en-US`.
+pub fn set_default_locale(tag: &str) {
+    let locale = Locale::parse(tag).filter(|l| is_available(&l.tag));
+    DEFAULT_LOCALE.with(|d| *d.borrow_mut() = locale);
+}
+
 impl Locale {
     pub fn default_locale() -> Locale {
-        Locale::parse("en-US").unwrap()
+        DEFAULT_LOCALE.with(|d| d.borrow().clone()).unwrap_or_else(|| Locale::parse("en-US").unwrap())
     }
 
     /// A structurally valid BCP 47 tag, canonicalized (UTS #35); None if

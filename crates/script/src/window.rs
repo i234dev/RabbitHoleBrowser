@@ -784,6 +784,8 @@ fn uad_high_entropy(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
 }
 
 fn make_navigator(realm: &mut Realm) -> ObjectId {
+    // Dates and numbers without a locale speak the language of `navigator.language`.
+    rabbithole_js::builtins::intl::set_default_locale(&accepted_languages()[0]);
     let p = define_class(realm, "Navigator", None, illegal_ctor);
     let o = realm.new_object_with_proto(Some(p));
     realm.define_accessor(o, "userAgent", Some(nav_user_agent), None, ACC);
