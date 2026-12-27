@@ -19,6 +19,8 @@ mod editing;
 mod control_input;
 mod permissions_policy;
 pub mod forms;
+mod form_state;
+pub use form_state::{bounded_form_state, SavedControl, SavedState, MAX_SAVED_CONTROLS, MAX_SAVED_ENTRY, MAX_SAVED_VALUE};
 pub mod frames;
 mod geometry;
 pub use permissions_policy::{delegated_features, feature_bit, own_features, FeatureSet, FrameContainer, ALL_FEATURES, MAX_ALLOW, MAX_PERMISSIONS_HEADER};
