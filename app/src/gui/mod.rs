@@ -3252,6 +3252,7 @@ impl App {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 let s = self.tabs[idx].embeds.root_state(s);
                 self.tabs[idx].state = s;
+                if !s.fullscreen { self.tabs[idx].fullscreen_ended(); }
                 self.sync_view(idx);
                 self.fit_visual(idx);
             }

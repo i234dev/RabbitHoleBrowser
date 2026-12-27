@@ -1136,6 +1136,7 @@ mod tests {
                 name: "n".into(),
                 noopener: true,
                 noreferrer: false,
+                activated: true,
             }),
             RpcCall::WindowInfo { id: 3 },
             RpcCall::WindowNavigate { source: 1, target: 2, url: url("https://a.example.test/"), replace: true },

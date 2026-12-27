@@ -3371,6 +3371,35 @@ mod frame_link_tests {
         s.finish();
     }
 
+    /// The page hears of the way out and of the next press in one turn.
+    fn a_busy_page_covers_the_window_again() {
+        let (port, _seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        let none = Modifiers::default();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/covers\nwait-load 20")), 0);
+        press(&mut s, 0, 0, none);
+        assert!(covers_it(&mut s));
+        assert_eq!(s.run_script("eval setTimeout(() => { const end = Date.now() + 2000; while (Date.now() < end); }, 50), 1\nwait 0.3"), 0);
+        assert!(s.app.escape_leaves_fullscreen(false) && !s.app.page_fullscreen);
+        press(&mut s, 0, 0, none);
+        assert!(covers_it(&mut s), "a new press");
+        assert!(s.app.escape_leaves_fullscreen(false) && !s.app.page_fullscreen);
+        assert!(!covered(&mut s, 1.0));
+        s.finish();
+    }
+
+    #[test]
+    fn a_new_press_covers_the_window_again_though_the_page_was_busy() {
+        a_busy_page_covers_the_window_again();
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn a_new_press_covers_the_window_again_in_a_page_of_another_process() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        a_busy_page_covers_the_window_again();
+    }
+
     #[test]
     fn the_user_leaves_fullscreen_whatever_the_page_does() {
         fullscreen_is_the_users();
@@ -3715,6 +3744,26 @@ mod web_compat_tests {
         // A window the page opens.
         script += &format!("open {a}/opener\nwait-load 20\nclick 50 50\nwait 1\nwait-eval location.pathname+'|'+document.referrer /p/popup|{a}/opener\n");
         assert_eq!(s.run_script(&script), 0);
+        s.finish();
+    }
+
+    #[test]
+    fn a_press_a_busy_page_hears_of_late_still_opens_its_window() {
+        let port = serve(&[
+            ("/opener", "<!doctype html><body style=margin:0><style>button{display:block;width:200px;height:100px}</style><button onclick=\"window.result=!!window.open('/p/popup')\">now</button><button onclick=\"setTimeout(()=>window.result=!!window.open('/p/popup'),6000)\">much later</button><button onclick=\"location.href='/auto'\">next page</button>"),
+            ("/auto", "<!doctype html><script>setTimeout(()=>window.result=!!window.open('/p/popup'),500)</script>"),
+        ]);
+        let mut s = Session::new(None, false).unwrap();
+        // The page is busy for longer than an activation lasts when the user presses.
+        let busy = "eval setTimeout(()=>{const t=performance.now();while(performance.now()-t<6500);},50),1";
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/opener\nwait-load 20\n{busy}\nwait 0.3\nclick 50 50\nwait-tabs 2\nexpect-eval location.pathname+result /openertrue")), 0);
+        assert!(s.app.popup_notice().is_none());
+        // One that waits that long after it heard of the press gets none.
+        assert_eq!(s.run_script("click 50 150\nwait-eval result false\nwait 0.3\nexpect-tabs 2"), 0);
+        assert_eq!(s.app.popup_notice().map(|n| n.text()).as_deref(), Some("Pop-up blocked"));
+        // Nor does the page the press led to.
+        assert_eq!(s.run_script("click 50 250\nwait-eval location.pathname+window.result /autofalse\nwait 0.3\nexpect-tabs 2"), 0);
+        assert_eq!(s.app.popup_notice().map(|n| n.text()).as_deref(), Some("Pop-up blocked"));
         s.finish();
     }
 
