@@ -46,6 +46,10 @@ const OVERSCAN_BEHIND: f32 = 0.25;
 const AHEAD_REPAINT_FRACTION: f32 = 0.5;
 /// A scroll direction is trusted for this long after the last scroll.
 const SCROLL_DIR_TTL: Duration = Duration::from_millis(500);
+/// With no scroll message for this long the videos on screen get their live layers again. A frame
+/// shows them only at the scroll it was painted at, so while the page moves nobody would see them,
+/// and what is painted around each one (its part on screen is another in every frame) is not cheap.
+const VIDEO_REST: Duration = Duration::from_millis(150);
 /// Velocity-aware margins (tiles on, as tiles in the frame; `RH_TILES_NO_AHEAD=1` / `debug.rabbithole.tno_ahead=1`
 /// restores the fixed margins above).
 ///
@@ -665,6 +669,8 @@ struct Worker {
     shown_from: Option<ShownFrom>,
     /// Consecutive paints that changed no pixel.
     quiet_paints: u32,
+    /// The last frame has no video layers because the page was scrolling (see [`VIDEO_REST`]).
+    videos_put_off: bool,
     /// The user has sent input to this renderer.
     interacted: bool,
     cache: Option<PaintCache>,
@@ -861,6 +867,7 @@ impl Worker {
             last_sent: None,
             shown_from: None,
             quiet_paints: 0,
+            videos_put_off: false,
             interacted: false,
             cache: None,
             image_sizes: Default::default(),
@@ -1360,6 +1367,10 @@ impl Worker {
         if self.ahead_on && self.scroll_dir != 0 && self.active && self.page.is_some() {
             // Come back when the scroll has ended, to prepaint the margins of a page at rest.
             let ms = SCROLL_DIR_TTL.saturating_sub(self.scroll_dir_at.elapsed()).as_secs_f64() * 1000.0 + 1.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
+        if self.videos_put_off && self.active {
+            let ms = VIDEO_REST.saturating_sub(self.scroll_dir_at.elapsed()).as_secs_f64() * 1000.0 + 1.0;
             wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
         }
         // A search has a change in skipped contents to read later.
@@ -2779,6 +2790,11 @@ impl Worker {
         self.ahead_level = REST_MARGIN;
     }
 
+    /// The page scrolls right now: the frame painted for this position is shown at another one.
+    fn scrolls_now(&self) -> bool {
+        self.scroll_dir != 0 && self.scroll_dir_at.elapsed() < VIDEO_REST
+    }
+
     /// Fold a scroll of `dy` css px into the velocity estimate and raise the margin ahead.
     fn update_velocity(&mut self, dy: f32) {
         let now = Instant::now();
@@ -2808,6 +2824,10 @@ impl Worker {
     /// The scroll ended (no message for [`SCROLL_DIR_TTL`]): go back to the margins of a page
     /// at rest, and repaint when the last frame has less margin than that.
     fn settle_scroll(&mut self) {
+        if self.videos_put_off && self.active && !self.scrolls_now() {
+            self.videos_put_off = false;
+            self.dirty = true;
+        }
         if self.scroll_dir == 0 || self.scroll_dir_at.elapsed() < SCROLL_DIR_TTL {
             return;
         }
@@ -4101,6 +4121,7 @@ impl Worker {
         };
         self.cache = Some(PaintCache { fixed_tail, fixed_split: split_kinds, fixed_scroll, clear, canvas: cache_canvas, origin, scale: s });
 
+        let put_off = transport && self.scrolls_now() && self.page.as_ref().is_some_and(|p| p.has_video_sources());
         let page = self.page.as_mut().expect("page");
         let mut buttons = Vec::new();
         collect_blocked_buttons(page, &mut buttons);
@@ -4117,7 +4138,10 @@ impl Worker {
         // The inspector, find bar and text edits are painted over the page
         // and would be covered by a video layer. A focus ring only matters
         // when it overlaps a video (a tapped control often keeps focus).
-        let video: Vec<VideoLayer> = if self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty() {
+        self.videos_put_off = put_off && page.hold_video_layers();
+        let video: Vec<VideoLayer> = if self.videos_put_off {
+            Vec::new()
+        } else if self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty() {
             let ring = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page).and_then(|n| page.rect_of(n)).map(|r| Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0));
             let planes_t = scrollstats::start();
             let planes = page.video_planes_in_raster(viewport, s, origin.1);

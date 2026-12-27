@@ -192,6 +192,31 @@ fn a_header_scrolled_away_is_there_when_the_page_comes_back() {
     }
 }
 
+/// While the page scrolls its frames have no live video layers (nobody would see them: they show at the
+/// scroll a frame was painted at); once it rests they are back.
+#[test]
+fn videos_get_their_layers_when_the_page_rests() {
+    let mut t = Tab::open(&page("video{display:block;width:320px;height:180px}", "<video id=v></video>"));
+    for phase in [1u8, 2, 3] {
+        t.h.send(ToContent::TestVideoFrame { id: "v".into(), in_frame: false, phase });
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert_eq!(t.drain(Duration::from_millis(700)).expect("a frame").video.len(), 1, "the video is a layer");
+    let mut moving = 0;
+    for i in 0..12 {
+        t.h.send(ToContent::Scroll { x: 0.0, y: 5.0 * i as f32 });
+        // (Something else changes too: every scroll is painted.)
+        t.h.send(ToContent::Eval(format!("document.body.style.color = 'rgb({i},0,0)'")));
+        while let Some((_, f)) = t.frame(Duration::from_millis(40), |_| true) {
+            assert!(i == 0 || f.video.is_empty() || f.scroll.1 == 0.0, "step {i}: a layer in the middle of a scroll");
+            moving += 1;
+        }
+    }
+    assert!(moving > 3, "{moving} frames during the scroll");
+    let last = t.drain(Duration::from_millis(900)).expect("a frame once the page rests");
+    assert_eq!((last.video.len(), last.scroll.1), (1, 55.0), "the layer is back");
+}
+
 /// Changes one after the other: what is painted ahead is the last of them.
 #[test]
 fn rows_painted_ahead_show_the_last_change() {
