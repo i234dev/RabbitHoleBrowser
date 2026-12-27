@@ -4285,6 +4285,8 @@ impl Worker {
                 all.push((self.tab_id, self.paint_stats));
             }
             pp.skipped = true;
+            // (What the browser has: the layers' steps are addressed to that frame.)
+            frame.seq = self.frame_seq;
             if let Some(far) = &self.far { far.end_paint(&frame, self.view.height as i32, self.layer_tiles.dropped(tile_layers.as_deref().unwrap_or_default()), None); }
             pp.total_us = paint_start.elapsed().as_micros() as u64;
             if pp_on { pp.emit(); }
