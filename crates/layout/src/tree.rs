@@ -2508,8 +2508,7 @@ impl LayoutTree {
     }
 
     fn node_at_with_scroll_opts(&self, x: f32, y: f32, page_scroll: (f32, f32), skip_hidden: bool) -> Option<NodeId> {
-        let mut fixed = Vec::new();
-        collect_fixed(&self.root, &mut fixed);
+        let mut fixed = self.fixed_boxes();
         // Later fixed boxes / higher z-index are on top.
         fixed.sort_by_key(|b| b.style.z_index.unwrap_or(0));
         let mut h = Hit {
@@ -2595,16 +2594,6 @@ impl LayoutTree {
         s.push_str(&format!("document {:.0}x{:.0}\n", self.width, self.height));
         self.root.dump_into(0, &mut s);
         s
-    }
-}
-
-fn collect_fixed<'a>(b: &'a LayoutBox, out: &mut Vec<&'a LayoutBox>) {
-    if b.fixed {
-        out.push(b);
-        return;
-    }
-    for c in &b.children {
-        collect_fixed(c, out);
     }
 }
 

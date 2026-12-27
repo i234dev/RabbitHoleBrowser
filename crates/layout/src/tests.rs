@@ -5549,3 +5549,30 @@ fn boxes_found_by_index_are_those_of_the_walk() {
         }
     }
 }
+
+#[test]
+fn the_fixed_boxes_are_looked_for_once_and_follow_a_scrolled_container() {
+    let fx = Fixture::new("<body style='margin:0'><div style='height:900px'></div><div id=s style='overflow:auto;height:100px;width:300px;position:relative'><p style='height:500px;margin:0'></p><i style='position:fixed;left:0;top:0;width:50px;height:50px'><u style='position:fixed;left:200px;top:0;width:50px;height:50px;display:block'></u></i></div><b style='position:fixed;left:0;top:0;width:50px;height:20px;z-index:2'></b></body>", "");
+    let mut tree = fx.layout();
+    let doc = &fx.doc;
+    let named = |t: &str| doc.find_element(t);
+    crate::box_index::FIXED_WALKS.with(|w| w.set(0));
+    for y in 0..100 {
+        // The box in front, then the one below it, then the page.
+        assert_eq!(tree.node_at_with_scroll(10.0, 10.0, (0.0, y as f32)), named("b"));
+        assert_eq!(tree.node_at_with_scroll(10.0, 30.0, (0.0, y as f32)), named("i"));
+        assert_eq!(tree.node_at_with_scroll(210.0, 10.0, (0.0, y as f32)), named("u"));
+    }
+    assert_eq!(crate::box_index::FIXED_WALKS.with(|w| w.get()), 1);
+    assert_eq!(tree.fixed_boxes().iter().map(|b| b.node).collect::<Vec<_>>(), [named("i"), named("b")]);
+    // Moved in place, the boxes are the same ones.
+    assert!(tree.set_scroll_offset(doc, doc.element_by_id("s").unwrap(), (0.0, 40.0)));
+    assert_eq!(tree.node_at_with_scroll(10.0, 30.0, (0.0, 0.0)), named("i"));
+    assert_eq!(fx.layout().fixed_boxes().len(), 2);
+    // The topmost element alone is the first of all those under the point.
+    let list = fx.display_list();
+    for i in 0..400 {
+        let (x, y) = ((i % 20) as f32 * 15.0, (i / 20) as f32 * 9.0);
+        assert_eq!(list.hits.hit_test(x, y, (0.0, 850.0)), list.hits.hit_test_all(x, y, (0.0, 850.0)).first().copied(), "at {x}, {y}");
+    }
+}
