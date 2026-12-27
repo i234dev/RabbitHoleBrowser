@@ -172,8 +172,14 @@ pub type CompileStringsHook = fn(&mut Realm, &str, &str) -> crate::interop::JsRe
 /// [`Realm::maybe_gc`]).
 pub const GC_MIN_BYTES: isize = 4 << 20;
 
+/// Counted as in use besides what is. Part of what a collection costs does
+/// not depend on the heap (shapes with no object left are made again, and the
+/// caches that knew them learn the new ones), so a page with little in use
+/// must not be collected that much more often than one with some more.
+const GC_HEAD_BYTES: isize = 3 << 20;
+
 /// The next collection starts after the thread's allocations grew by
-/// `in_use / GC_GROWTH_DIVISOR` (2 by default; small devices use a larger
+/// `(in_use + GC_HEAD_BYTES) / GC_GROWTH_DIVISOR` (2 by default; small devices use a larger
 /// divisor to collect sooner).
 static GC_GROWTH_DIVISOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
 
@@ -1782,7 +1788,7 @@ impl Realm {
         self.gc_trim_pending = true;
         self.gc_external_bytes = 0;
         self.gc_external_due = false;
-        self.gc_bytes_budget = (in_use / GC_GROWTH_DIVISOR.load(std::sync::atomic::Ordering::Relaxed).max(1) as isize).max(GC_MIN_BYTES);
+        self.gc_bytes_budget = ((in_use + GC_HEAD_BYTES) / GC_GROWTH_DIVISOR.load(std::sync::atomic::Ordering::Relaxed).max(1) as isize).max(GC_MIN_BYTES);
     }
 
     /// Count a collection that starts now by the trigger that is met
