@@ -6,6 +6,7 @@ use crate::env::with_env;
 use crate::host::*;
 use rabbithole_dom::NodeId;
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
+use rabbithole_media::audio::MediaReadAccess;
 use rabbithole_media::mse::{MseHandle, SourceBufferState};
 use rabbithole_media::player::{Player, PlayerSource, Status};
 use rabbithole_media::source::{ByteFetcher, FetchStream};
@@ -24,14 +25,14 @@ pub struct MediaState {
     pending: Vec<(NodeRef, &'static str)>,
     /// Web Audio voices.
     voices: HashMap<u32, rabbithole_media::AudioSink>,
-    /// Players that received a response script may not read.
-    unreadable: HashMap<u32, Arc<AtomicBool>>,
+    /// One decision per player for both video pixels and Web Audio.
+    access: HashMap<u32, Arc<MediaReadAccess>>,
     /// Players whose resource is not CORS-same-origin: their errors all
     /// read the same.
     opaque_errors: HashMap<u32, Arc<AtomicBool>>,
     /// The player of each video's last picture: its flag as it is now, for
     /// pictures of the same player are also shown without `mediaFrame`.
-    picture_flags: HashMap<NodeId, Arc<AtomicBool>>,
+    picture_flags: HashMap<NodeId, Arc<MediaReadAccess>>,
     /// Last video frame serial painted per player.
     frame_serials: HashMap<u32, u64>,
     /// What the page asked of each player (audibility).
@@ -142,14 +143,14 @@ impl MediaState {
     /// The video element at `node` now shows the player `id`'s pictures.
     fn note_picture(&mut self, node: NodeId, id: u32) {
         // (Without a flag nothing is known about the player: unreadable.)
-        let flag = self.unreadable.get(&id).cloned().unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+        let flag = self.access.get(&id).cloned().unwrap_or_default();
         self.picture_flags.insert(node, flag);
     }
 
     /// Whether the player whose picture `node` shows may be read; None when
     /// no player gave it a picture.
     fn picture_mark(&self, node: NodeId) -> Option<bool> {
-        self.picture_flags.get(&node).map(|u| !u.load(Ordering::Relaxed))
+        self.picture_flags.get(&node).map(|flag| flag.readable())
     }
 }
 
@@ -316,7 +317,7 @@ struct NetFetcher {
     /// The document's origin, and the element's CORS setting.
     origin: String,
     credentials: Option<bool>,
-    unreadable: Arc<AtomicBool>,
+    access: Arc<MediaReadAccess>,
     /// Set when what went wrong must not be told to the document.
     opaque_error: Arc<AtomicBool>,
 }
@@ -346,20 +347,29 @@ impl ByteFetcher for NetFetcher {
             }
         })));
         // (A refused CORS request is a network error.)
-        let (resp, urls) = self.fetcher.request_stream_with_url_list(&req).map_err(|e| {
+        let (resp, urls, kind) = self.fetcher.request_stream_with_tainting(&req).map_err(|e| {
             if is_cross(&req.url) || redirected_cross.load(Ordering::Relaxed) {
+                // (Nothing was delivered: what the player holds stays as
+                // readable as it was, and it asks again.)
                 self.opaque_error.store(true, Ordering::Relaxed);
             }
             // The page reads this text; the reason goes to the log.
             eprintln!("[media] {}: {e}", req.url);
             "Failed to load media".to_string()
         })?;
-        // HTML "origin-clean": one response of another origin without CORS
-        // approval, and the pictures cannot be read back.
-        let cross_origin = urls.iter().chain([&resp.url]).any(&is_cross);
-        // (The fetcher checked a CORS request; status 0 is an opaque answer.)
-        if cross_origin && !(self.credentials.is_some() && req.url.is_http() && resp.status != 0 && rabbithole_net::cors_enforced()) {
-            self.unreadable.store(true, Ordering::Relaxed);
+        // Check before handing even the first byte to the decoder. A
+        // credentialed or anonymous CORS fetch has already been checked on
+        // every hop. An opaque answer never grants sample or pixel access.
+        let cross_origin = is_cross(&req.url) || redirected_cross.load(Ordering::Relaxed)
+            || urls.iter().chain([&resp.url]).any(&is_cross);
+        use rabbithole_net::ResponseType;
+        let readable = resp.status != 0 && match kind {
+            ResponseType::Opaque | ResponseType::OpaqueRedirect => false,
+            ResponseType::Cors => self.credentials.is_some() && req.url.is_http() && rabbithole_net::cors_enforced(),
+            ResponseType::Basic | ResponseType::Default => !cross_origin,
+        };
+        self.access.response(readable);
+        if !readable {
             self.opaque_error.store(true, Ordering::Relaxed);
         }
         if resp.status >= 400 {
@@ -398,7 +408,7 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         Value::Undefined | Value::Null => None,
         value => Some(realm.to_string(value)?.to_rust_string().eq_ignore_ascii_case("use-credentials")),
     };
-    let unreadable = Arc::new(AtomicBool::new(false));
+    let access = Arc::new(MediaReadAccess::default());
     let opaque_error = Arc::new(AtomicBool::new(false));
     let source = if !matches!(ms, Value::Undefined | Value::Null) {
         let ms = realm.to_number(ms)? as u32;
@@ -425,13 +435,15 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
         let dest = if video_element { rabbithole_net::Destination::Video } else { rabbithole_net::Destination::Audio };
         let origin = with_env(|env| env.security_origin());
-        PlayerSource::Url { url, fetcher: Arc::new(NetFetcher { fetcher, referer, dest, origin, credentials, unreadable: unreadable.clone(), opaque_error: opaque_error.clone() }) as Arc<dyn ByteFetcher> }
+        PlayerSource::Url { url, fetcher: Arc::new(NetFetcher { fetcher, referer, dest, origin, credentials, access: access.clone(), opaque_error: opaque_error.clone() }) as Arc<dyn ByteFetcher> }
     };
+    // Blob bytes and MediaSource buffers already belong to this realm.
+    if !matches!(&source, PlayerSource::Url { .. }) { access.response(true); }
     let player = Player::for_element(source, video_element);
     let id = with_media(|m| {
         m.next += 1;
         m.players.insert(m.next, player);
-        m.unreadable.insert(m.next, unreadable);
+        m.access.insert(m.next, access);
         m.opaque_errors.insert(m.next, opaque_error);
         m.next
     });
@@ -443,7 +455,7 @@ fn media_destroy(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
     let p = with_media(|m| {
         m.frame_serials.remove(&id);
         m.flags.remove(&id);
-        m.unreadable.remove(&id);
+        m.access.remove(&id);
         m.opaque_errors.remove(&id);
         m.players.remove(&id)
     });
@@ -823,6 +835,34 @@ fn f32s(bytes: &[u8]) -> Vec<f32> {
     bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
+fn wa_element_route(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let id = id_arg(realm, args, 0)?;
+    let running = realm.to_boolean(&arg(args, 1));
+    let gain = num(realm, args, 2)? as f32;
+    let monitor_rate = num(realm, args, 3)? as u32;
+    with_media(|m| {
+        if let Some(player) = m.players.get(&id) {
+            let access = m.access.get(&id).cloned().unwrap_or_default();
+            player.route_element_audio(access, running, gain, monitor_rate);
+        }
+    });
+    Ok(Value::Undefined)
+}
+
+fn wa_element_spectrum(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let (bytes, _) = crate::fetch::body_bytes_from_value(realm, &arg(args, 0))?;
+    let bins = rabbithole_media::audio::element_spectrum(&f32s(&bytes));
+    Ok(crate::fetch::make_array_buffer(realm, bins.into_iter().flat_map(f32::to_le_bytes).collect()))
+}
+
+fn wa_element_samples(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let id = id_arg(realm, args, 0)?;
+    let count = num(realm, args, 1)? as usize;
+    let samples = with_media(|m| m.players.get(&id)?.element_audio_samples(count));
+    let Some(samples) = samples else { return Ok(Value::Null) };
+    Ok(crate::fetch::make_array_buffer(realm, samples.into_iter().flat_map(f32::to_le_bytes).collect()))
+}
+
 fn wa_voice_create(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
     let id = with_media(|m| {
         m.next += 1;
@@ -911,6 +951,9 @@ fn wa_decode(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
 }
 
 pub(crate) fn install(realm: &mut Realm, o: ObjectId) {
+    realm.define_method(o, "waElementRoute", 4, wa_element_route);
+    realm.define_method(o, "waElementSamples", 2, wa_element_samples);
+    realm.define_method(o, "waElementSpectrum", 1, wa_element_spectrum);
     realm.define_method(o, "waVoiceCreate", 0, wa_voice_create);
     realm.define_method(o, "waVoicePush", 6, wa_voice_push);
     realm.define_method(o, "waVoicePlay", 2, wa_voice_play);
@@ -986,7 +1029,7 @@ impl HostState {
     /// heard, so they do not keep a document from being throttled.
     pub fn media_audible(&self) -> bool {
         !self.media.voices.is_empty() || self.media.players.iter().any(|(id, p)| {
-            self.media.flags.get(id).is_some_and(|f| f.playing && !f.muted && f.volume > 0.0) && p.status().has_audio
+            self.media.flags.get(id).is_some_and(|f| f.playing && !f.muted && f.volume > 0.0) && p.status().has_audio && p.element_audio_audible()
         })
     }
 
@@ -1011,16 +1054,17 @@ mod tests {
     /// as it is now.
     #[test]
     fn a_response_after_the_last_picture_makes_the_video_unreadable() {
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(MediaReadAccess::default());
+        flag.response(true);
         let node: NodeId = 7;
         let mut m = MediaState::default();
-        m.unreadable.insert(1, flag.clone());
+        m.access.insert(1, flag.clone());
         m.note_picture(node, 1);
         assert_eq!(m.picture_mark(node), Some(true));
-        flag.store(true, Ordering::Relaxed);
+        flag.response(false);
         assert_eq!(m.picture_mark(node), Some(false));
         // (The player is destroyed; its picture stays on the element.)
-        m.unreadable.remove(&1);
+        m.access.remove(&1);
         assert_eq!(m.picture_mark(node), Some(false));
     }
 }

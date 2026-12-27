@@ -495,6 +495,19 @@ impl Player {
         self.shared.wake();
     }
 
+    /// Bind this player's one mixer input to its element's Web Audio graph.
+    pub fn route_element_audio(&self, access: Arc<crate::audio::MediaReadAccess>, running: bool, gain: f32, monitor_rate: u32) {
+        self.shared.sink.element_route(access, running, gain, monitor_rate);
+    }
+
+    pub fn element_audio_samples(&self, count: usize) -> Option<Vec<f32>> {
+        self.shared.sink.element_samples(count)
+    }
+
+    pub fn element_audio_audible(&self) -> bool {
+        self.shared.sink.element_audible()
+    }
+
     pub fn set_volume(&self, v: f64) {
         self.shared.sink.set_volume(v as f32);
     }
