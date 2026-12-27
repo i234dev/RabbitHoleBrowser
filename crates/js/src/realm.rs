@@ -1858,7 +1858,7 @@ impl Realm {
             self.reap_realms();
             let roots = self.gc_roots();
             self.prepare_weak_realms();
-            self.heap.start_cycle(&roots);
+            self.heap.start_snapshot(roots);
             self.gcx.cycle_start = t0;
             self.gcx.cycle_alloc = self.heap.allocated_total;
             self.gcx.cycle_bytes = crate::alloc::thread_bytes_in_use();
@@ -2692,6 +2692,24 @@ mod gc_pacing_tests {
         assert_eq!(r.heap.gc_cycles, start.wrapping_add(1));
         assert!(r.last_compaction().is_some());
         assert!(!r.gc_idle_pending());
+    }
+
+    #[test]
+    fn barrier_reaching_a_function_also_retains_its_weak_realm() {
+        let mut r = incremental();
+        let frame = r.create_realm();
+        let f = r.in_realm(frame, |r| r.new_native_function("f", 0, |_, _, _| Ok(Value::Undefined)));
+        let extra = r.new_object();
+        r.set_realm_weak(frame, vec![extra]);
+        r.extra_roots.push(Value::Object(f));
+        assert!(!r.gc_slice(GcBudget::units(1), false));
+        r.heap.barrier(f);
+        assert!(r.gc_slice(GcBudget::unlimited(), false));
+        assert!(!r.realm_collected(frame));
+        assert!(r.heap.try_get(extra).is_some());
+        r.extra_roots.pop();
+        r.gc();
+        assert!(r.realm_collected(frame));
     }
 
     #[test]

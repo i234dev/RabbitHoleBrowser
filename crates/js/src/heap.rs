@@ -1360,13 +1360,17 @@ pub struct Heap {
     pub(crate) marking: bool,
     phase: GcPhase,
     grey: Vec<u32>,
+    /// Snapshot roots, activated weak realms and values waiting on a key.
+    pending_roots: Vec<std::vec::IntoIter<ObjectId>>,
+    /// Grey object suspended inside a variable-length field.
+    tracing: Option<(u32, usize)>,
     /// Weak collections scanned by the marker (ephemeron pass).
     weak: Vec<u32>,
     /// Ephemeron values waiting for their (unmarked) key, by key, as of
     /// the last ephemeron pass: scanning the key shades them, so a chain
     /// key -> value -> key ... is marked in one pass instead of one link
     /// per pass.
-    ephemerons: std::collections::HashMap<u32, Vec<u32>, crate::value::FxBuild>,
+    ephemerons: std::collections::HashMap<u32, Vec<ObjectId>, crate::value::FxBuild>,
     /// Sweep position and end (the table length when marking finished).
     sweep_at: usize,
     sweep_end: usize,
@@ -1464,6 +1468,8 @@ impl Heap {
             marking: false,
             phase: GcPhase::Idle,
             grey: Vec::new(),
+            pending_roots: Vec::new(),
+            tracing: None,
             weak: Vec::new(),
             ephemerons: Default::default(),
             sweep_at: 0,
@@ -1608,21 +1614,16 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn barrier_slow(&mut self, i: usize) {
-        let Heap { objects, marks, grey, weak, .. } = self;
+        let Heap { objects, marks, grey, .. } = self;
         if marks[i] == BLACK_WEAK {
             return;
         }
         let Some(obj) = objects[i].as_ref() else { return };
-        visit_refs(obj, &mut |id| shade(marks, grey, id));
-        if is_weak_kind(&obj.kind) {
-            // Its entries wait for the ephemeron pass; values it is about
-            // to lose are shaded by `WeakMap.prototype.set` / `delete`
-            // (see `Heap::shade_value`).
-            marks[i] = BLACK_WEAK;
-            weak.push(i as u32);
-        } else {
-            marks[i] = BLACK;
-        }
+        // WeakMap.set and delete shade the previous entry separately.
+        // A paused scan has already protected its prefix.
+        let from = self.tracing.filter(|(id, _)| *id as usize == i).map_or(0, |(_, at)| at);
+        visit_refs_part(obj, &mut TraceWindow::new(from, usize::MAX), &mut |id| shade(marks, grey, id));
+        self.scanned(i);
     }
 
     /// While marking: keep `v` for this cycle. For values about to be
@@ -1666,6 +1667,8 @@ impl Heap {
         self.grey = Vec::new();
         self.weak = Vec::new();
         self.ephemerons = Default::default();
+        self.pending_roots = Vec::new();
+        self.tracing = None;
         self.swept = Vec::new();
         while !self.objects.is_empty() {
             let keep = self.objects.len().saturating_sub(DRAIN_CHUNK);
@@ -1764,6 +1767,19 @@ impl Heap {
     /// allocated from now on) survives it. Finishes a cycle in progress
     /// first.
     pub fn start_cycle(&mut self, roots: &[ObjectId]) {
+        self.begin_cycle();
+        for &id in roots {
+            shade(&mut self.marks, &mut self.grey, id);
+        }
+    }
+
+    /// The realm has already made an independent copy of the roots.
+    pub(crate) fn start_snapshot(&mut self, roots: Vec<ObjectId>) {
+        self.begin_cycle();
+        self.pending_roots.push(roots.into_iter());
+    }
+
+    fn begin_cycle(&mut self) {
         if self.phase != GcPhase::Idle {
             self.finish_cycle();
         }
@@ -1777,14 +1793,126 @@ impl Heap {
         self.grey.clear();
         self.weak.clear();
         self.ephemerons.clear();
-        for &r in roots {
-            if self.objects.get(r.0 as usize).is_some_and(|o| o.is_some()) {
-                shade(&mut self.marks, &mut self.grey, r);
-            }
-        }
+        debug_assert!(self.pending_roots.is_empty() && self.tracing.is_none());
         self.allocated_since_gc = 0;
         self.phase = GcPhase::Marking;
         self.marking = true;
+    }
+
+    /// Called once for every object the marker or the pre-write barrier
+    /// finishes. A function reached by the barrier also keeps its realm.
+    fn scanned(&mut self, i: usize) {
+        let obj = self.objects[i].as_ref().unwrap();
+        if !self.weak_realms.is_empty() {
+            let r = match &obj.kind {
+                ObjectKind::Function(c) => c.code.realm.get() as usize,
+                ObjectKind::Native(nf) => nf.realm as usize,
+                _ => usize::MAX,
+            };
+            if let Some(roots) = self.weak_realms.get_mut(r).and_then(Option::take) {
+                self.pending_roots.push(roots.into_iter());
+            }
+        }
+        if !self.ephemerons.is_empty() {
+            if let Some(values) = self.ephemerons.remove(&(i as u32)) {
+                self.pending_roots.push(values.into_iter());
+            }
+        }
+        if is_weak_kind(&obj.kind) {
+            self.marks[i] = BLACK_WEAK;
+            self.weak.push(i as u32);
+        } else {
+            self.marks[i] = BLACK;
+        }
+    }
+
+    /// The snapshot itself is atomic. Only its owned ids cross slices.
+    fn shade_roots(&mut self, budget: &mut GcBudget) -> bool {
+        while let Some(roots) = self.pending_roots.last_mut() {
+            let n = TRACE_PART.min(roots.len());
+            for id in roots.by_ref().take(n) {
+                shade(&mut self.marks, &mut self.grey, id);
+            }
+            if roots.len() == 0 {
+                self.pending_roots.pop();
+            }
+            let work = (n / 16).max(usize::from(!self.pending_roots.is_empty()));
+            if budget.spend(work) || (n == TRACE_PART && budget.exhausted()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn trace_grey(&mut self, i: usize, mut from: usize, budget: &mut GcBudget) -> bool {
+        // A pre-write barrier since the last slice traced the old contents
+        // in full. The saved position then has no meaning in the new ones.
+        if self.marks[i] != GREY {
+            return !budget.spend(1);
+        }
+        let Some(obj) = self.objects[i].as_ref() else {
+            self.marks[i] = BLACK;
+            return !budget.spend(1);
+        };
+        loop {
+            let mut part = TraceWindow::new(from, TRACE_PART);
+            let mut edges = 1usize;
+            visit_refs_part(obj, &mut part, &mut |id| {
+                edges += 1;
+                shade(&mut self.marks, &mut self.grey, id)
+            });
+            let work = 1 + edges.max(TRACE_PART - part.left) / 16;
+            if !part.more {
+                self.scanned(i);
+                return !budget.spend(work);
+            }
+            from += TRACE_PART;
+            if budget.spend(work) || budget.exhausted() {
+                self.tracing = Some((i as u32, from));
+                return false;
+            }
+        }
+    }
+
+    /// Keep a short prefetch queue. On a yield only the id and offset of
+    /// the partially traced object survive, plus the grey ids on the stack.
+    fn drain_grey(&mut self, budget: &mut GcBudget) -> bool {
+        if let Some((id, from)) = self.tracing.take() {
+            if !self.trace_grey(id as usize, from, budget) {
+                return false;
+            }
+        }
+        const QUEUE: usize = 16;
+        const QUEUE_PARTS: usize = 8;
+        let mut queue = [0u32; QUEUE];
+        let (mut head, mut len) = (0usize, 0usize);
+        loop {
+            while len < QUEUE {
+                let Some(j) = self.grey.pop() else { break };
+                let slot: *const Option<Object> = &self.objects[j as usize];
+                crate::alloc::prefetch(slot);
+                crate::alloc::prefetch((slot as *const u8).wrapping_add(64));
+                queue[(head + len) % QUEUE] = j;
+                len += 1;
+            }
+            if len == 0 {
+                return true;
+            }
+            if len > QUEUE_PARTS {
+                if let Some(o) = &self.objects[queue[(head + QUEUE_PARTS) % QUEUE] as usize] {
+                    o.prefetch_parts();
+                }
+            }
+            let i = queue[head] as usize;
+            head = (head + 1) % QUEUE;
+            len -= 1;
+            if !self.trace_grey(i, 0, budget) {
+                for k in 0..len {
+                    self.grey.push(queue[(head + k) % QUEUE]);
+                }
+                return false;
+            }
+        }
     }
 
     /// Mark within `budget`; `true` once marking is complete (the cycle
@@ -1796,86 +1924,12 @@ impl Heap {
         if budget.exhausted() {
             return false;
         }
-        // Objects taken from the grey stack wait in a short queue before
-        // being scanned: their slot is prefetched when they enter it and
-        // their parts (property storage, boxed kind) half-way through, so
-        // that the scan finds them loaded instead of missing the cache on
-        // each in turn.
-        const QUEUE: usize = 16;
-        const QUEUE_PARTS: usize = 8;
-        let mut queue = [0u32; QUEUE];
         loop {
-            {
-                let Heap { objects, marks, grey, weak, ephemerons, weak_realms, .. } = self;
-                let (mut head, mut len) = (0usize, 0usize);
-                loop {
-                    while len < QUEUE {
-                        let Some(j) = grey.pop() else { break };
-                        if marks[j as usize] != GREY {
-                            continue;
-                        }
-                        let slot: *const Option<Object> = &objects[j as usize];
-                        crate::alloc::prefetch(slot);
-                        crate::alloc::prefetch((slot as *const u8).wrapping_add(64));
-                        queue[(head + len) % QUEUE] = j;
-                        len += 1;
-                    }
-                    if len == 0 {
-                        break;
-                    }
-                    if len > QUEUE_PARTS {
-                        if let Some(o) = &objects[queue[(head + QUEUE_PARTS) % QUEUE] as usize] {
-                            o.prefetch_parts();
-                        }
-                    }
-                    let i = queue[head] as usize;
-                    head = (head + 1) % QUEUE;
-                    len -= 1;
-                    if marks[i] != GREY {
-                        continue;
-                    }
-                    if !ephemerons.is_empty() {
-                        if let Some(vs) = ephemerons.remove(&(i as u32)) {
-                            for v in vs {
-                                shade(marks, grey, ObjectId(v));
-                            }
-                        }
-                    }
-                    let Some(obj) = objects[i].as_ref() else {
-                        marks[i] = BLACK;
-                        continue;
-                    };
-                    let mut n = 1;
-                    visit_refs(obj, &mut |id| {
-                        n += 1;
-                        shade(marks, grey, id)
-                    });
-                    if !weak_realms.is_empty() {
-                        let r = match &obj.kind {
-                            ObjectKind::Function(c) => c.code.realm.get() as usize,
-                            ObjectKind::Native(nf) => nf.realm as usize,
-                            _ => usize::MAX,
-                        };
-                        if let Some(roots) = weak_realms.get_mut(r).and_then(Option::take) {
-                            for id in roots {
-                                shade(marks, grey, id);
-                            }
-                        }
-                    }
-                    if is_weak_kind(&obj.kind) {
-                        marks[i] = BLACK_WEAK;
-                        weak.push(i as u32);
-                    } else {
-                        marks[i] = BLACK;
-                    }
-                    if budget.spend(1 + n / 16) {
-                        // The queued objects are still grey: back to the stack.
-                        for k in 0..len {
-                            grey.push(queue[(head + k) % QUEUE]);
-                        }
-                        return false;
-                    }
-                }
+            if !self.shade_roots(budget) || !self.drain_grey(budget) {
+                return false;
+            }
+            if !self.pending_roots.is_empty() {
+                continue;
             }
             // WeakMap / WeakSet entries whose key is reachable keep their
             // value (which may make more keys reachable): repeat until
@@ -1890,7 +1944,7 @@ impl Heap {
                                 continue;
                             }
                             match k.as_object().map(|kid| (kid, marks.get(kid.0 as usize).copied())) {
-                                Some((kid, Some(WHITE))) => ephemerons.entry(kid.0).or_default().push(vid.0),
+                                Some((kid, Some(WHITE))) => ephemerons.entry(kid.0).or_default().push(vid),
                                 Some((_, None)) => {}
                                 _ => shade(marks, grey, vid),
                             }
@@ -2048,10 +2102,44 @@ impl Heap {
 
 }
 
+/// Number of backing slots between time checks inside a single object.
+/// Count holes and non-object values too, even if none of them call `f`.
+const TRACE_PART: usize = 256;
+
+/// A window on the concatenation of an object's variable-length fields.
+/// A resumed visit can skip entire earlier fields in constant time. Fixed
+/// edges (prototype, parent scope, etc.) may be shaded again harmlessly.
+struct TraceWindow {
+    skip: usize,
+    left: usize,
+    more: bool,
+}
+
+impl TraceWindow {
+    fn new(skip: usize, left: usize) -> Self {
+        Self { skip, left, more: false }
+    }
+
+    #[inline]
+    fn take(&mut self, len: usize) -> std::ops::Range<usize> {
+        let start = self.skip.min(len);
+        self.skip -= start;
+        let count = self.left.min(len - start);
+        self.left -= count;
+        self.more |= start + count < len;
+        start..start + count
+    }
+}
+
 /// Call `f` with every object directly referenced by `obj` (strong
 /// references: the entries of weak collections are left out).
 #[inline]
 pub fn visit_refs(obj: &Object, f: &mut impl FnMut(ObjectId)) {
+    visit_refs_part(obj, &mut TraceWindow::new(0, usize::MAX), f);
+}
+
+#[inline]
+fn visit_refs_part(obj: &Object, part: &mut TraceWindow, f: &mut impl FnMut(ObjectId)) {
     #[inline(always)]
     fn val(f: &mut impl FnMut(ObjectId), v: &Value) {
         if let Some(o) = v.as_object() {
@@ -2067,7 +2155,7 @@ pub fn visit_refs(obj: &Object, f: &mut impl FnMut(ObjectId)) {
     if let Some(p) = obj.proto {
         f(p);
     }
-    obj.props.for_each_value(|p| {
+    obj.props.visit_values(part.take(obj.props.value_slots()), |p| {
         val(f, &p.value);
         if let Some(o) = p.setter_object() {
             f(o);
@@ -2075,7 +2163,7 @@ pub fn visit_refs(obj: &Object, f: &mut impl FnMut(ObjectId)) {
     });
     match &obj.kind {
         ObjectKind::Array { elements, .. } => {
-            for v in elements {
+            for v in &elements[part.take(elements.len())] {
                 val(f, v);
             }
         }
@@ -2094,14 +2182,14 @@ pub fn visit_refs(obj: &Object, f: &mut impl FnMut(ObjectId)) {
             }
         }
         ObjectKind::Native(n) => {
-            for v in &n.captures {
+            for v in &n.captures[part.take(n.captures.len())] {
                 val(f, v);
             }
         }
         ObjectKind::Bound(b) => {
             f(b.target);
             val(f, &b.this);
-            for v in &b.args {
+            for v in &b.args[part.take(b.args.len())] {
                 val(f, v);
             }
         }
@@ -2109,12 +2197,12 @@ pub fn visit_refs(obj: &Object, f: &mut impl FnMut(ObjectId)) {
             if let Some(p) = s.parent {
                 f(p);
             }
-            for v in s.slots.iter() {
+            for v in &s.slots[part.take(s.slots.len())] {
                 val(f, v);
             }
         }
         ObjectKind::Map(m) | ObjectKind::Set(m) => {
-            for (k, v) in m.entries.iter().flatten() {
+            for (k, v) in m.entries[part.take(m.entries.len())].iter().flatten() {
                 val(f, k);
                 val(f, v);
             }
@@ -2124,19 +2212,21 @@ pub fn visit_refs(obj: &Object, f: &mut impl FnMut(ObjectId)) {
         ObjectKind::WeakMap(_) | ObjectKind::WeakSet(_) => {}
         ObjectKind::Generator(g) => {
             if let Some(fr) = &g.frame {
-                visit_frame(fr, f);
+                visit_frame_part(fr, part, f);
             }
             if let Some(p) = g.promise {
                 f(p);
             }
-            for (_, v, p) in &g.queue {
+            for (_, v, p) in g.queue.range(part.take(g.queue.len())) {
                 val(f, v);
                 f(*p);
             }
         }
         ObjectKind::Promise(p) => {
             val(f, &p.value);
-            for r in p.fulfill_reactions.iter().chain(p.reject_reactions.iter()) {
+            let fulfill = &p.fulfill_reactions[part.take(p.fulfill_reactions.len())];
+            let reject = &p.reject_reactions[part.take(p.reject_reactions.len())];
+            for r in fulfill.iter().chain(reject) {
                 opt(f, &r.handler);
                 if let Some((a, b, c)) = &r.capability {
                     val(f, a);
@@ -2164,7 +2254,9 @@ pub fn visit_refs(obj: &Object, f: &mut impl FnMut(ObjectId)) {
         ObjectKind::ModuleBinding { scope, .. } => f(*scope),
         ObjectKind::MappedArguments(m) => f(m.scope),
         ObjectKind::Slots(d) => {
-            for v in d.values.iter().chain(d.list.iter()) {
+            let values = &d.values[part.take(d.values.len())];
+            let list = &d.list[part.take(d.list.len())];
+            for v in values.iter().chain(list) {
                 val(f, v);
             }
         }
@@ -2174,6 +2266,10 @@ pub fn visit_refs(obj: &Object, f: &mut impl FnMut(ObjectId)) {
 
 /// Objects referenced by a suspended frame (see [`trace_frame`]).
 pub fn visit_frame(fr: &Frame, f: &mut impl FnMut(ObjectId)) {
+    visit_frame_part(fr, &mut TraceWindow::new(0, usize::MAX), f);
+}
+
+fn visit_frame_part(fr: &Frame, part: &mut TraceWindow, f: &mut impl FnMut(ObjectId)) {
     let mut val = |v: &Value| {
         if let Some(o) = v.as_object() {
             f(o);
@@ -2193,7 +2289,7 @@ pub fn visit_frame(fr: &Frame, f: &mut impl FnMut(ObjectId)) {
             val(&Value::Object(g));
         }
         val(&e.completion);
-        for v in &e.saved {
+        for v in &e.saved[part.take(e.saved.len())] {
             val(v);
         }
     }
@@ -2436,6 +2532,78 @@ mod slot_tests {
 
     fn plain(heap: &mut Heap) -> ObjectId {
         heap.alloc(Object::new(None, ObjectKind::Ordinary))
+    }
+
+    #[test]
+    fn roots_can_wait_across_a_mutation_and_an_allocation() {
+        let mut heap = Heap::new();
+        let last = plain(&mut heap);
+        let roots: Vec<_> = (0..TRACE_PART * 3).map(|_| plain(&mut heap)).collect();
+        let tail = *roots.last().unwrap();
+        heap.get_mut(tail).proto = Some(last);
+        heap.start_snapshot(roots);
+        assert!(!heap.mark_step(&mut GcBudget::units(1)));
+        assert_eq!(heap.marks[tail.0 as usize], WHITE);
+        heap.get_mut(tail).proto = None;
+        let fresh = plain(&mut heap);
+        heap.finish_cycle();
+        assert!(heap.try_get(tail).is_some());
+        assert!(heap.try_get(last).is_some());
+        assert!(heap.try_get(fresh).is_some());
+        heap.collect(&[tail]);
+        assert!(heap.try_get(last).is_none());
+        assert!(heap.try_get(fresh).is_none());
+    }
+
+    #[test]
+    fn a_paused_array_stays_grey_until_the_pre_write_barrier() {
+        let mut heap = Heap::new();
+        let first = plain(&mut heap);
+        let last = plain(&mut heap);
+        let mut elements = vec![Value::Undefined; TRACE_PART * 4];
+        elements[0] = Value::Object(first);
+        *elements.last_mut().unwrap() = Value::Object(last);
+        let array = heap.alloc(Object::new(None, ObjectKind::Array { length: elements.len() as u32, elements }));
+        heap.start_cycle(&[array]);
+        assert!(!heap.mark_step(&mut GcBudget::units(1)));
+        assert_eq!(heap.tracing, Some((array.0, TRACE_PART)));
+        assert_eq!(heap.marks[array.0 as usize], GREY);
+        assert_eq!(heap.marks[last.0 as usize], WHITE);
+        heap.get_mut(array).kind = ObjectKind::Ordinary;
+        assert_eq!(heap.marks[array.0 as usize], BLACK);
+        heap.finish_cycle();
+        assert!(heap.try_get(first).is_some());
+        assert!(heap.try_get(last).is_some());
+        assert_eq!(heap.collect(&[array]), 2);
+    }
+
+    #[test]
+    fn scan_resumes_across_dictionary_and_map_boundaries() {
+        use crate::value::PropertyKey;
+        let mut heap = Heap::new();
+        let setter = plain(&mut heap);
+        let key = plain(&mut heap);
+        let target = plain(&mut heap);
+        let mut entries = MapData::default();
+        for i in 0..TRACE_PART * 2 {
+            entries.set(Value::Number(i as f64), Value::Undefined);
+        }
+        entries.set(Value::Object(key), Value::Object(target));
+        let mut o = Object::new(None, ObjectKind::Map(Box::new(entries)));
+        for i in 0..TRACE_PART + 11 {
+            o.props.insert(PropertyKey::from(format!("v{i}").as_str()), Property::data(Value::Undefined, ALL));
+        }
+        o.props.insert(PropertyKey::from("set"), Property::accessor(None, Some(Value::Object(setter)), ALL));
+        let id = heap.alloc(o);
+        heap.start_cycle(&[id]);
+        for n in 1..=3 {
+            assert!(!heap.mark_step(&mut GcBudget::units(1)));
+            assert_eq!(heap.tracing, Some((id.0, TRACE_PART * n)));
+        }
+        heap.finish_cycle();
+        for edge in [setter, key, target] {
+            assert!(heap.try_get(edge).is_some());
+        }
     }
 
     #[test]

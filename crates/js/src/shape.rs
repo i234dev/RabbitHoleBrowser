@@ -1173,13 +1173,28 @@ impl PropertyMap {
         }
     }
 
+    /// Number of backing slots, including deleted dictionary entries. The
+    /// collector budgets these even when they have no value left to visit.
+    #[inline]
+    pub(crate) fn value_slots(&self) -> usize {
+        match self.repr.get(dict!(self)) {
+            Repr::Shaped(_) => self.values.len(),
+            Repr::Dict(d) => d.entries.len(),
+        }
+    }
+
     /// Visit every property value (insertion order).
     #[inline]
-    pub fn for_each_value(&self, mut f: impl FnMut(&Property)) {
+    pub fn for_each_value(&self, f: impl FnMut(&Property)) {
+        self.visit_values(0..self.value_slots(), f);
+    }
+
+    #[inline]
+    pub(crate) fn visit_values(&self, range: std::ops::Range<usize>, mut f: impl FnMut(&Property)) {
         match self.repr.get(dict!(self)) {
-            Repr::Shaped(_) => self.values.iter().for_each(f),
+            Repr::Shaped(_) => self.values[range].iter().for_each(f),
             Repr::Dict(d) => {
-                for (_, p) in d.entries.iter().flatten() {
+                for (_, p) in d.entries[range].iter().flatten() {
                     f(p);
                 }
             }
