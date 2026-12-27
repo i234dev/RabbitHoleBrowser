@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::thread::ThreadId;
 
 /// Tile frames of a tab that runs in this process.
-struct Tab { h: ContentHandle, rx: Received, id: u64, gens: HashMap<TileKey, u64>, frames: u32, props: Option<LayerProps>, _tiles: Tiles }
+struct Tab { h: ContentHandle, rx: Received, id: u64, gens: HashMap<TileKey, u64>, frames: u32, props: Option<LayerProps>, canvases: bool, _tiles: Tiles }
 
 /// The tiles stay on while the test runs. (Others switch them off for the whole program.)
 pub(in crate::gui) struct Tiles(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
@@ -67,7 +67,7 @@ impl Tab {
         let tiles = Tiles::on();
         let (sink, rx) = sink_raw();
         let id = unique_tab();
-        let mut t = Tab { h: spawn(id, &sink), rx, id, gens: HashMap::new(), frames: 0, props: None, _tiles: tiles };
+        let mut t = Tab { h: spawn(id, &sink), rx, id, gens: HashMap::new(), frames: 0, props: None, canvases: false, _tiles: tiles };
         if compositor { t.h.send(ToContent::Compositor(true)); }
         load(&t.h, html);
         t.frame(Duration::from_secs(20), |f| f.content.1 > 10_000.0).expect("the page");
@@ -75,7 +75,7 @@ impl Tab {
         t
     }
 
-    /// The next frame that satisfies `pred`. Of every frame: well formed, and no
+    /// The next frame that satisfies `pred`. Of every frame: tiles (or a canvas, with `canvases`), well formed, and no
     /// tile goes back to an older generation (the browser would end the renderer).
     fn frame(&mut self, time: Duration, mut pred: impl FnMut(&Frame) -> bool) -> Option<(Instant, Frame)> {
         let end = Instant::now() + time;
@@ -83,6 +83,11 @@ impl Tab {
             if let FromContent::LayerProps { props, .. } = &msg { self.props = Some(props[0].1); }
             let FromContent::Frame(f) = msg else { continue };
             if id != self.id { continue; }
+            if f.tiles.is_none() && self.canvases {
+                self.gens.clear();
+                if pred(&f) { return Some((at, f)); }
+                continue;
+            }
             let t = f.tiles.as_ref().expect("a tile frame");
             assert!(t.valid(), "a frame the browser refuses");
             for u in &t.updates {
@@ -202,6 +207,8 @@ fn a_sticky_box_painted_as_content_is_not_shown_where_it_would_have_moved() {
     let head = "#c{overflow:clip} #t{height:700px;background:#efe} #s{position:sticky;top:60px;height:100px;background:#fc8} #s i{position:sticky;top:70px;display:block;height:20px;background:#8cf}";
     let body = "<div id=c><div style='height:3200px;background:#ddd'></div><div id=t><div id=s><i></i></div></div></div>";
     let mut t = Tab::open(&page(head, body));
+    // (The page paints a canvas for the scrolls at which the box moves.)
+    t.canvases = true;
     // Up to there it is where it was painted.
     for (y, must) in [(2000.0f32, true), (3500.0, false), (3300.0, false)] {
         t.h.send(ToContent::Scroll { x: 0.0, y: 0.0 });
@@ -209,7 +216,7 @@ fn a_sticky_box_painted_as_content_is_not_shown_where_it_would_have_moved() {
         t.block(2500);
         std::thread::sleep(Duration::from_millis(200));
         t.h.send(ToContent::Scroll { x: 0.0, y });
-        let early = t.frame(Duration::from_millis(1500), |f| f.missing_px(600.0, y, 1.0) == 0.0);
+        let early = t.frame(Duration::from_millis(1500), |f| f.tiles.is_some() && f.missing_px(600.0, y, 1.0) == 0.0);
         assert!(early.is_some() || !must, "nothing painted at {y} during the script");
         let own = t.frame(Duration::from_secs(8), |f| f.scroll.1 == y);
         let own = t.drain(Duration::from_millis(700)).or(own.map(|o| o.1)).or(early.as_ref().map(|e| e.1.clone())).expect("the page's own frame");
