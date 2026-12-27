@@ -178,8 +178,12 @@ impl HostState {
             // (Which nodes these are on counts, too: read again.)
             if matches!(&*ty, "touchstart" | "touchmove" | "pointerdown") { return false; }
             l.touch.1 |= touch_type(&ty);
-            if blocking { *l.blocking.entry(ty.clone()).or_insert(0) += 1; }
-            *l.types.entry(ty).or_insert(0) += 1;
+            let more = |map: &mut HashMap<String, usize>| match map.get_mut(&ty) {
+                Some(n) => *n += 1,
+                None => { map.insert(ty.clone(), 1); }
+            };
+            if blocking { more(&mut l.blocking); }
+            more(&mut l.types);
             true
         });
     }
