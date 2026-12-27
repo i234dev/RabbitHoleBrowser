@@ -1292,6 +1292,12 @@ pub(crate) fn compute_element<'a>(
     out
 }
 
+#[cfg(test)]
+rabbithole_tls::thread_local! {
+    /// Rules checked against an element on this thread.
+    pub(crate) static RULES_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_element_shared<'a>(
     doc: &Document,
@@ -1323,6 +1329,8 @@ fn compute_element_shared<'a>(
                 continue;
             }
         }
+        #[cfg(test)]
+        RULES_TRIED.with(|n| n.set(n.get() + 1));
         if let Some(proximity) = r.match_proximity(doc, node, cx) {
             need_attrs |= r.uses_attr;
             rollback |= r.uses_rollback;
