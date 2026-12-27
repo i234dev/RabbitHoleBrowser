@@ -2819,7 +2819,9 @@ impl App {
             tab.restore_scroll = None;
         }
         let Some((x, y)) = tab.restore_scroll else { return };
-        if tab.scroll != (0.0, 0.0) {
+        // (The page's own move to the fragment of its address does not count.)
+        let to_fragment = tab.page_scroll == Some(tab.scroll) && tab.current_url.as_ref().is_some_and(|u| u.fragment.is_some());
+        if tab.scroll != (0.0, 0.0) && !to_fragment {
             memlog::log_line(&format!("restore scroll cancelled: scrolled to {:?}", tab.scroll));
             tab.restore_scroll = None;
             return;
@@ -3352,6 +3354,7 @@ impl App {
                 // no-op for the content thread when nothing else moved).
                 let tab = &mut self.tabs[idx];
                 tab.scroll = (x, y);
+                tab.page_scroll = Some((x, y));
                 tab.send(ToContent::Scroll { x, y });
                 if active {
                     self.scroll_anim = None;

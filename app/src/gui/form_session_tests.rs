@@ -27,7 +27,9 @@ fn serve() -> u16 {
                 "/moved" if again => Some("/form".to_string()),
                 _ => None,
             };
-            let body = match path.as_str() {
+            let body = match path.split('?').next().unwrap_or_default() {
+                "/long" => format!("<!doctype html><title>long</title><a href=/other style='position:fixed;top:0'>same site</a> <a href=http://localhost:{port}/other style='position:fixed;top:40px'>away site</a>\
+                     <div style=height:1000px></div><p id=mid>x</p><div style=height:3000px></div>"),
                 "/other" => "<!doctype html><title>other</title>other".to_string(),
                 "/favicon.ico" => String::new(),
                 _ => format!("<!doctype html><title>form</title><input id=q name=q><input id=p type=password name=p>\
@@ -134,4 +136,28 @@ fn form_entries_come_back_with_their_history_entry() {
 fn held_now(s: &Session, what: &str) -> bool {
     let want = rabbithole_engine::SavedState::Text(what.into());
     s.app.tabs.iter().any(|t| t.forms.entries().iter().any(|e| e.2.iter().any(|c| c.state == want)))
+}
+
+#[test]
+fn a_page_is_scrolled_to_where_it_was_when_its_entry_is_shown_again() {
+    let _host = TestHost::new(ProcessModel::Site, 12);
+    let port = serve();
+    let mut s = Session::new(None, false).unwrap();
+    s.app.options = GuiOptions { private: false, new_window: false, from_page: None };
+    let long = format!("http://127.0.0.1:{port}/long");
+    let there = "wait-eval scrollY 700";
+    let leave = |link: &str, host: &str| format!("click-text {link}\nwait-eval location.href http://{host}:{port}/other\nwait-eval scrollY 0\nback\nwait-eval location.pathname /long\n");
+    let to = |y: u32| format!("eval scrollTo(0,{y})\nwait-eval scrollY {y}\nwait 0.3\n");
+    ok(&mut s, &format!("open {long}\nwait-load 20\n{}", to(700)));
+    // From a page of the site, from one of another, and forward to it.
+    ok(&mut s, &(leave("same site", "127.0.0.1") + there));
+    ok(&mut s, &(leave("away site", "localhost") + there));
+    ok(&mut s, &format!("open {long}?second\nwait-load 20\nwait-eval scrollY 0\n{}back\nwait-eval location.search.length 0\n{there}\nforward\nwait-eval location.search ?second\nwait-eval scrollY 1500", to(1500)));
+    ok(&mut s, "reload\nwait 1\nwait-load 20\nwait-eval scrollY 1500");
+    // The place, not the fragment of the address.
+    ok(&mut s, &format!("open {long}#mid\nwait-load 20\nwait-eval scrollY>900 true\n{}{}{there}", to(700), leave("same site", "127.0.0.1")));
+    // A new visit starts at the top.
+    ok(&mut s, &format!("open {long}\nwait-load 20\nwait 1\nexpect-eval scrollY 0"));
+    assert_eq!(s.stats.crashes, 0);
+    s.finish();
 }

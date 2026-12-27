@@ -122,6 +122,8 @@ pub struct Tab {
     /// That is of a history entry gone back to: the page can say it scrolls
     /// itself.
     pub restores_entry: bool,
+    /// Where the page last scrolled itself to.
+    pub(super) page_scroll: Option<(f32, f32)>,
     /// What the user put in the forms of the history entries.
     pub forms: super::form_state::FormStates,
     /// Pages the UI generated (`LoadHtml`) that have not committed yet: their
@@ -294,6 +296,7 @@ impl Tab {
             discarded: false,
             restore_scroll: None,
             restores_entry: false,
+            page_scroll: None,
             forms: Default::default(),
             generated_docs: 0,
             shortcut_asked: false,
@@ -754,6 +757,7 @@ impl Tab {
         self.find.count = 0;
         self.find.current = 0;
         self.scroll = (0.0, 0.0);
+        self.page_scroll = None;
         self.clear_console();
         self.favicon = None;
         self.state = PageState::default();
