@@ -1774,6 +1774,7 @@ impl Engine {
         // Legacy pre-activation: checkboxes and radios change before the
         // click is dispatched and revert if it is cancelled.
         let mut saved: Vec<(NodeId, bool)> = Vec::new();
+        let mut indeterminate = None;
         if let (Some(a), true, ControlKind::Checkbox | ControlKind::Radio) = (act, is_input_or_button, kind) {
             saved.push((a, page.doc.is_checked(a)));
             if kind == ControlKind::Radio {
@@ -1788,6 +1789,10 @@ impl Engine {
                 }
             }
             page.toggle_control(a);
+            if kind == ControlKind::Checkbox && page.doc.attr(a, "data-rh-indeterminate").is_some() {
+                page.doc.set_state_attr(a, "data-rh-indeterminate", None);
+                indeterminate = Some(a);
+            }
             self.restyle(page);
             out.relayout = true;
         }
@@ -1800,6 +1805,9 @@ impl Engine {
         if !document.is_for(&page.doc) { return (ClickAction::None, out); }
         if prevented {
             if !saved.is_empty() {
+                if let Some(n) = indeterminate {
+                    page.doc.set_state_attr(n, "data-rh-indeterminate", Some(""));
+                }
                 for (n, checked) in saved {
                     page.doc.set_checked(n, Some(checked));
                 }

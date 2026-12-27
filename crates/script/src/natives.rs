@@ -1181,6 +1181,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "tokenList", 2, crate::element::reflected_token_list);
     realm.define_method(o, "formOwner", 1, crate::element::form_owner_native);
     realm.define_method(o, "setFormSubmissionValue", 3, crate::fetch::set_form_submission_value);
+    realm.define_method(o, "outputDefault", 2, crate::element::output_default);
     realm.define_method(o, "formControlDisabled", 1, crate::element::form_control_disabled);
     realm.define_method(o, "formElementsStamp", 1, crate::element::form_elements_stamp);
     realm.define_method(o, "selectOptionAtSet", 3, crate::element::select_option_at_set);
