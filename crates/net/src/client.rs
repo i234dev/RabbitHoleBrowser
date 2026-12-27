@@ -425,14 +425,7 @@ impl Client {
 
     fn acquire_slot(self: &Arc<Self>, key: &str, prio: Priority, timeout: Duration, cancel: Option<&CancelToken>) -> Result<SlotGuard, ClientError> {
         let l = &self.limiter;
-        let _wake = cancel.map(|token| {
-            let client = self.clone();
-            token.on_cancel(move || {
-                // Synchronize with the check before sleeping.
-                drop(client.limiter.st.lock().unwrap());
-                client.limiter.cv.notify_all();
-            })
-        });
+        let mut wake = None;
         let deadline = Instant::now() + timeout;
         let mut st = l.st.lock().unwrap();
         st.1 += 1;
@@ -461,6 +454,18 @@ impl Client {
                 drop(st);
                 l.cv.notify_all();
                 return Err(ClientError::Timeout);
+            }
+            if let Some(token) = cancel.filter(|_| wake.is_none()) {
+                // Only register for a real wait. The callback may run
+                // immediately, so release the lock and recheck afterwards.
+                drop(st);
+                let client = self.clone();
+                wake = Some(token.on_cancel(move || {
+                    drop(client.limiter.st.lock().unwrap());
+                    client.limiter.cv.notify_all();
+                }));
+                st = l.st.lock().unwrap();
+                continue;
             }
             st = l.cv.wait_timeout(st, deadline - now).unwrap().0;
         }
@@ -750,6 +755,7 @@ impl Client {
                         hook();
                     }
                 }
+                let mut wake = None;
                 let mut o = self.origins.lock().unwrap();
                 // The fast-path miss can precede another thread publishing
                 // h2 and clearing `connecting`. Recheck before claiming
@@ -759,6 +765,9 @@ impl Client {
                     continue;
                 }
                 loop {
+                    if req.cancel.is_some_and(CancelToken::is_cancelled) {
+                        return Err(ClientError::Io("request cancelled".into()));
+                    }
                     let info = o.entry(key.clone()).or_default();
                     if info.no_h2 || info.is_h1 {
                         break;
@@ -772,7 +781,17 @@ impl Client {
                     if now >= deadline {
                         return Err(ClientError::Timeout);
                     }
-                    o = self.origins_cv.wait_timeout(o, deadline - now).unwrap().0;
+                    if let Some(token) = req.cancel.filter(|_| wake.is_none()) {
+                        drop(o);
+                        let client = self.clone();
+                        wake = Some(token.on_cancel(move || {
+                            drop(client.origins.lock().unwrap());
+                            client.origins_cv.notify_all();
+                        }));
+                        o = self.origins.lock().unwrap();
+                    } else {
+                        o = self.origins_cv.wait_timeout(o, deadline - now).unwrap().0;
+                    }
                     if self.h2.lock().unwrap().get(&key).map(|c| c.is_usable()).unwrap_or(false) {
                         break;
                     }

@@ -196,3 +196,70 @@ fn aborting_then_leaving_a_page_ends_fetch_and_xhr_waits() {
     let gone: HashSet<_> = (0..2).map(|_| server.closed.recv_timeout(PROMPT).expect("old page still waiting")).collect();
     assert!(gone.contains("/fetch") && gone.contains("/xhr"), "{gone:?}");
 }
+
+#[test]
+fn cancelling_a_queued_http2_request_preserves_the_active_stream() {
+    use rabbithole_engine::net::h2::frame;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut cfg = config(view());
+    cfg.loader.fetcher = Fetcher::isolated();
+    cfg.loader.fetcher.timeout = Duration::from_secs(60);
+    cfg.loader.fetcher.set_h2_prior_knowledge(&origin);
+    let (fetcher, process) = bridge(&[KEY_127], &cfg);
+    let start = |path: &str| {
+        let token = CancelToken::new();
+        let mut req = Request::get(u(&format!("{origin}{path}"))).with_dest(Destination::Empty)
+            .from_client(Initiator::of(&u(&origin)));
+        req.cancel = Some(token.clone());
+        (token, fetcher.fetch_api_async(req))
+    };
+    let (ready, incoming) = channel();
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(START)).unwrap();
+        let mut preface = [0; 24];
+        socket.read_exact(&mut preface).unwrap();
+        assert_eq!(&preface, frame::PREFACE);
+        let settings = frame::settings_frame(&[(frame::SETTINGS_MAX_CONCURRENT_STREAMS, 1)]);
+        socket.write_all(&settings.to_bytes()).unwrap();
+        let (mut first, mut acknowledged) = (None, false);
+        while first.is_none() || !acknowledged {
+            let f = frame::Frame::read(&mut socket, 1 << 20).unwrap();
+            match f.kind {
+                frame::HEADERS => first = Some(f.stream),
+                frame::SETTINGS if f.has(frame::FLAG_ACK) => acknowledged = true,
+                frame::SETTINGS => socket.write_all(&frame::Frame::new(frame::SETTINGS, frame::FLAG_ACK, 0, vec![]).to_bytes()).unwrap(),
+                _ => {}
+            }
+        }
+        let _ = ready.send((first.unwrap(), socket));
+    });
+    let (held, first) = start("/hold");
+    let (id, mut socket) = incoming.recv_timeout(START).expect("one stream in use, limit acknowledged");
+    let (waiting, second) = start("/queued");
+    let deadline = Instant::now() + START;
+    loop {
+        let streams = lock(&process.streams);
+        if streams.len() == 2 && streams.values().all(|s| lock(&s.abort).is_some()) { break; }
+        drop(streams);
+        assert!(Instant::now() < deadline, "second wait never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    waiting.cancel();
+    assert!(second.recv_timeout(PROMPT).unwrap().is_err());
+    let deadline = Instant::now() + PROMPT;
+    while process.active.load(Ordering::SeqCst) != 1 {
+        assert!(Instant::now() < deadline, "the queued request still holds a broker slot");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Only the first request reached the wire. It can still receive a
+    // normal answer on that same stream (HPACK static index 8, 200 OK).
+    assert!(matches!(first.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    let mut reply = Vec::new();
+    frame::header_frames(id, &[0x88], true, 16384, None, &mut reply);
+    socket.write_all(&reply).unwrap();
+    assert_eq!(first.recv_timeout(PROMPT).unwrap().unwrap().response.status, 200);
+    drop(held);
+    wait_idle(&process);
+}
