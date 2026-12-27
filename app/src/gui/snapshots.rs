@@ -257,7 +257,12 @@ fn the_theme_follows_the_system_or_the_setting() {
 #[test]
 fn internal_pages_go_dark_by_themselves() {
     let _guard = lock();
-    for html in [pages::error_page("https://nowhere.invalid/", "I/O error: failed to lookup address information"), pages::text_page("https://example.com/", "text")] {
+    let row = |id: u64, state: &str, active: bool, failed: bool| pages::DownloadRow { id, url: "https://example.com/a.bin".into(), filename: "a.bin".into(), path: "/tmp/a.bin".into(), done: 400, total: Some(1000), state: state.into(), active, resumable: true, finished: !active && !failed, failed, paused: false, speed: active.then_some(1000) };
+    let rows = [row(1, "Downloading", true, false), row(2, "Finished", false, false), row(3, "Failed", false, true)];
+    for (name, html) in [
+        ("error", pages::error_page("https://nowhere.invalid/", "I/O error: failed to lookup address information")),
+        ("text", pages::text_page("https://example.com/", "text")),
+    ] {
         for (dark, expected) in [(false, "#f7fbfc"), (true, "#090f19")] {
             let mut engine = Engine::new_bundled_fonts_only();
             engine.set_prefers_dark(dark);
@@ -265,9 +270,17 @@ fn internal_pages_go_dark_by_themselves() {
             engine.flush_display_list(&mut page);
             let mut canvas = Canvas::new(400, 700);
             engine.render(&page, &mut canvas, 0.0, 0.0);
+            save_png(&canvas, &format!("{}-page-{name}.png", if dark { "dark" } else { "light" }));
             assert_eq!(format!("#{:06x}", canvas.data[400 * 690 + 3] & 0xff_ffff), expected);
         }
     }
+    // The list of downloads is made by the window, which knows the theme.
+    pages::set_dark(true);
+    let html = pages::downloads_page(&rows, "/home/user/Downloads", true);
+    pages::set_dark(false);
+    let canvas = render_html(&html, "about:downloads", 400, 700);
+    save_png(&canvas, "dark-page-downloads.png");
+    assert_eq!(canvas.data[400 * 690 + 3] & 0xff_ffff, 0x090f19);
 }
 
 #[test]
