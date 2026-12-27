@@ -3122,7 +3122,8 @@ fn input_select(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
     if control_selection_applies(n) {
         set_control_selection(realm, n, 0, usize::MAX, ControlDirection::None);
     }
-    Ok(Value::Undefined)
+    // Unlike the other selection setters, `select()` also focuses the field.
+    e_focus(realm, this, &[])
 }
 
 fn input_files(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

@@ -66,6 +66,19 @@ fn escape_clears_a_search_field_before_it_closes_its_dialog() {
     wait_eval(&h, &rx, "d.open", "false");
 }
 
+#[test]
+fn select_focuses_the_field_so_a_copy_button_copies() {
+    let (h, rx) = page("<input id=i value='the link' style='top:0'><input id=gone disabled value=x style='top:40px'>\
+        <button id=b style='top:80px;width:50px;height:30px'>b</button><script>watch(i,'focus select');\
+        b.onclick=()=>{L.push(document.execCommand('copy'));i.select();L.push(document.activeElement.id);L.push(document.execCommand('copy'))}</script>");
+    click(&h, 20.0, 95.0);
+    let (_, copied) = wait_for(&rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::Clipboard(_))).expect("the button copies");
+    assert!(matches!(copied, FromContent::Clipboard(text) if text == "the link"));
+    wait_eval(&h, &rx, "L.join(' ')", "true focus:i i true select:i");
+    assert_eq!(eval(&h, &rx, "gone.select();document.activeElement.id"), "i");
+    assert_eq!(eval(&h, &rx, "b.focus();i.setSelectionRange(0,1);document.activeElement.id"), "b");
+}
+
 fn wait_eval(h: &ContentHandle, rx: &Received, source: &str, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
