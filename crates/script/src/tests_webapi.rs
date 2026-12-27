@@ -2806,6 +2806,15 @@ fn chromium_family_surface() {
 }
 
 #[test]
+fn the_animations_of_an_svg_can_be_paused() {
+    let out = logs_of(
+        "<html><body><svg id=s></svg></body></html>",
+        "const s = document.getElementById('s'); const r = [s.animationsPaused()]; s.pauseAnimations(); r.push(s.animationsPaused()); s.unpauseAnimations(); r.push(s.animationsPaused()); console.log(r.join());",
+    );
+    assert_eq!(out[0], "false,true,false");
+}
+
+#[test]
 fn web_locks_reject_conflicting_options_before_touching_queue() {
     let out = logs_of(
         "<html><body></body></html>",
