@@ -2558,7 +2558,10 @@ mod frame_link_tests {
 
     /// Load `page`, do `case` and say everything that came of it.
     fn outcome(s: &mut Session, seen: &Seen, port: u16, page: &str, case: &str) -> String {
-        assert_eq!(s.run_script(&format!("open http://{page}\nwait-load 20\nwait 1.5")), 0);
+        seen.lock().unwrap().clear();
+        assert_eq!(s.run_script(&format!("open http://{page}\nwait-load 20")), 0);
+        asked(s, seen, "/child");
+        s.run_script("wait 1.5");
         seen.lock().unwrap().clear();
         let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
         let none = Modifiers::default();
@@ -2584,7 +2587,7 @@ mod frame_link_tests {
         let shut = ["/sandboxed", "/popups", "/nested"].iter().any(|p| page.ends_with(p));
         let opens = !shut && !matches!(case, "javascript" | "file" | "enter");
         let asks = opens && !matches!(case, "about-blank" | "about-history" | "data" | "blob");
-        s.pump_until(Duration::from_secs(20), |s| !opens || (s.app.tabs.len() > 1 && (!asks || !seen.lock().unwrap().is_empty())));
+        s.pump_until(LONG, |s| !opens || (s.app.tabs.len() > 1 && (!asks || !seen.lock().unwrap().is_empty())));
         s.run_script("wait 0.5");
         let mut requests = seen.lock().unwrap().clone();
         requests.sort();
@@ -2631,6 +2634,26 @@ mod frame_link_tests {
         s.finish();
     }
 
+    /// How long a busy machine may take to get somewhere.
+    const LONG: Duration = Duration::from_secs(30);
+
+    /// Wait until `state` is `want` and the page on screen has loaded.
+    fn reach<T: PartialEq + std::fmt::Debug>(s: &mut Session, state: impl Fn(&Session) -> T, want: T, what: &str) {
+        s.pump_until(LONG, |s| state(s) == want && s.app.tab().is_some_and(|t| !t.is_loading()));
+        assert_eq!(state(s), want, "{what}");
+    }
+
+    /// Wait until the server was asked for `path`.
+    fn asked(s: &mut Session, seen: &Seen, path: &str) {
+        let there = |_: &mut Session| seen.lock().unwrap().iter().any(|line| line.split(' ').next() == Some(path));
+        assert!(s.pump_until(LONG, there), "{path}: {:?}", seen.lock().unwrap());
+    }
+
+    /// Wait until the page has handled what it was sent: an answer comes after it.
+    fn handled(s: &mut Session) {
+        assert_eq!(s.eval("1 + 1").unwrap(), "2");
+    }
+
     /// The path shown and how many tabs there are.
     fn shown(s: &Session) -> (String, usize) {
         (s.app.tab().and_then(|t| t.current_url.as_ref()).map(|u| u.path.clone()).unwrap_or_default(), s.app.tabs.len())
@@ -2651,61 +2674,69 @@ mod frame_link_tests {
         s.run_script(&format!("eval setTimeout(() => {{ window.w = window.open('http://127.0.0.1:{port}/one'); w.focus() }}, 0)\nwait 1.5"));
         assert_eq!(shown(&s), late(2), "no press");
         // Late, but for a press: in front, and closing it goes back.
-        click(&mut s, 1, 0, none);
-        s.run_script("wait 1");
-        assert_eq!(shown(&s), one(3), "a late window");
+        press(&mut s, 1, 0, none);
+        reach(&mut s, shown, one(3), "a late window");
         s.run_script("close-tab");
         assert_eq!(shown(&s), late(2), "closed by the user");
-        click(&mut s, 0, 0, none);
-        assert_eq!(shown(&s), one(3), "a window");
+        press(&mut s, 0, 0, none);
+        reach(&mut s, shown, one(3), "a window");
         // The empty document it started with is no page to go back to.
         let history = |s: &Session| s.app.tab().map(|t| (t.index, t.history.len()));
         assert_eq!(history(&s), Some((0, 1)));
-        s.run_script("eval location.href = '/other'\nwait 1");
-        assert_eq!((shown(&s), history(&s)), (other(3), Some((1, 2))));
+        let both = |s: &Session| (shown(s), history(s));
+        s.run_script("eval location.href = '/other'");
+        reach(&mut s, both, (other(3), Some((1, 2))), "its second page");
         s.app.go_history(-1);
-        s.run_script("wait 1");
-        assert_eq!(shown(&s), one(3), "back to its first page");
-        s.run_script("eval setTimeout(() => window.close(), 0)\nwait 1");
-        assert_eq!(shown(&s), late(2), "closed by itself");
+        reach(&mut s, both, (one(3), Some((0, 2))), "back to its first page");
+        s.run_script("eval setTimeout(() => window.close(), 0)");
+        reach(&mut s, shown, late(2), "closed by itself");
         // Android's Back at the start of its history, while its opener is open.
-        click(&mut s, 0, 0, none);
+        press(&mut s, 0, 0, none);
+        reach(&mut s, shown, one(3), "a window to go back from");
         s.app.close_to_opener();
         assert_eq!(shown(&s), late(2), "Back");
         s.app.close_to_opener();
         assert_eq!(shown(&s), late(2), "a tab no page opened");
-        click(&mut s, 0, 0, none);
+        press(&mut s, 0, 0, none);
+        reach(&mut s, shown, one(3), "a window that loses its opener");
         s.app.close_tab_keep_app(0);
         s.app.close_to_opener();
         assert_eq!(shown(&s), one(2), "without its opener");
         s.run_script(&format!("open http://127.0.0.1:{port}/late\nwait-load 20"));
         // The user left the page meanwhile.
         press(&mut s, 1, 0, none);
-        s.run_script("wait 0.3\ntab 1\nwait 2.5");
-        assert_eq!(shown(&s), other(3), "a window from the background");
+        handled(&mut s);
+        s.run_script("tab 1");
+        reach(&mut s, shown, other(3), "a window from the background");
+        s.run_script("wait 1");
+        assert_eq!(shown(&s), other(3), "it stays there");
         s.run_script("tab 1\nclose-tab\ntab 0");
         press(&mut s, 3, 0, none);
-        s.run_script("wait 0.3\ntab 1\nwait 2.5");
+        handled(&mut s);
+        s.run_script("tab 1\nwait 2.5");
         assert_eq!(shown(&s), other(2), "a page in the background focuses itself");
         // Another tab by name: with the press in front, else not.
         s.run_script("tab 0");
-        click(&mut s, 0, 0, none);
-        s.run_script("tab 0");
-        click(&mut s, 2, 0, none);
-        s.run_script("wait 1");
-        assert_eq!(shown(&s), one(3), "focus");
+        press(&mut s, 0, 0, none);
+        reach(&mut s, shown, one(3), "the window to focus");
         s.run_script("tab 0");
         press(&mut s, 2, 0, none);
-        s.run_script("wait 0.3\ntab 2\nwait 2.5");
+        reach(&mut s, shown, one(3), "focus");
+        s.run_script("tab 0");
+        press(&mut s, 2, 0, none);
+        handled(&mut s);
+        s.run_script("tab 2\nwait 2.5");
         assert_eq!(shown(&s), other(3), "focus from the background");
         // One press, two windows.
         s.run_script(&format!("open http://127.0.0.1:{port}/two\nwait-load 20"));
-        click(&mut s, 0, 0, none);
+        press(&mut s, 0, 0, none);
+        reach(&mut s, shown, one(4), "one press");
+        s.run_script("wait 1");
         assert_eq!(shown(&s), one(4), "one press, one window");
         // The notice of the other waits for its page to be on screen.
         assert!(s.app.popup_notice().is_none());
         s.app.close_to_opener();
-        assert_eq!(s.app.popup_notice().map(|n| n.text()).as_deref(), Some("Pop-up blocked"));
+        reach(&mut s, |s| s.app.popup_notice().map(|n| n.text()), Some("Pop-up blocked".to_string()), "the notice");
         s.finish();
     }
 
@@ -2719,18 +2750,17 @@ mod frame_link_tests {
         let (one, other) = (at("/one"), at("/other"));
         // Nothing to open: the notice has no button.
         assert_eq!(s.eval("String(window.open()) + window.open('about:blank', 'new')").unwrap().trim_matches('\''), "nullnull");
-        s.run_script("wait 0.3");
         let bar = |s: &Session| s.app.popup_bar(s.app.chrome().page_area());
         let text = |s: &Session| s.app.popup_notice().map(|n| n.text());
-        assert_eq!(text(&s).as_deref(), Some("Pop-ups blocked (2)"));
+        let both = |s: &Session| (shown(s), text(s));
+        reach(&mut s, text, Some("Pop-ups blocked (2)".to_string()), "two");
         assert!(bar(&s).unwrap().1.is_none(), "no address to open");
         let tries = format!("(() => {{ const f = document.body.appendChild(document.createElement('iframe')); \
             const got = [window.open('{one}'), window.open('{other}', '_blank', 'noopener'), window.open('{other}', 'name'), f.contentWindow.open('{other}')]; \
             for (let i = 0; i < 300; i++) got.push(window.open('{other}')); \
             return got.every(w => w === null); }})()");
         assert_eq!(s.eval(&tries).unwrap(), "true");
-        s.run_script("wait 0.5");
-        assert_eq!((shown(&s), text(&s).as_deref()), (("/late".to_string(), 1), Some("Pop-ups blocked (99+)")));
+        reach(&mut s, both, (("/late".to_string(), 1), Some("Pop-ups blocked (99+)".to_string())), "more than are counted");
         // The button does nothing while it is new.
         let button = bar(&s).unwrap().1.unwrap();
         let (x, y) = (button.x + button.w / 2.0, button.y + button.h / 2.0);
@@ -2739,8 +2769,7 @@ mod frame_link_tests {
         s.app.age_popup_notice(Duration::from_secs(1));
         assert!(!s.app.press_popup_bar(x, y + 200.0, true), "the page's");
         assert!(s.app.press_popup_bar(x, y, true));
-        s.run_script("wait 1.5");
-        assert_eq!((shown(&s), text(&s)), (("/one".to_string(), 2), None));
+        reach(&mut s, both, (("/one".to_string(), 2), None), "the user opens the first");
         let log = seen.lock().unwrap().join("\n");
         assert!(log.contains(&format!("/one referer={}", at("/late"))) && log.contains("site=same-origin"), "a link of the page: {log}");
         assert!(!log.contains("/other"), "{log}");
@@ -2751,8 +2780,7 @@ mod frame_link_tests {
         assert_eq!((shown(&s), text(&s)), (("/late".to_string(), 1), None));
         s.run_script(&format!("open {}\nwait-load 20", at("/other")));
         assert_eq!(s.eval(&format!("String(window.open('{one}'))")).unwrap().trim_matches('\''), "null");
-        s.run_script("wait 0.3");
-        assert_eq!(text(&s).as_deref(), Some("Pop-up blocked"), "another document");
+        reach(&mut s, text, Some("Pop-up blocked".to_string()), "another document");
         // On the screen until it is painted without: asked for when its time
         // is up, and again if that redraw was lost.
         let painted = Instant::now();
@@ -2768,18 +2796,18 @@ mod frame_link_tests {
         // A window that is there may be sent elsewhere, but stays where it is.
         s.run_script("press");
         assert_eq!(s.eval(&format!("typeof (window.w = window.open('{one}', 'mine'))")).unwrap().trim_matches('\''), "object");
-        s.run_script("wait 1.5");
-        assert_eq!(shown(&s), ("/other".to_string(), 2));
+        reach(&mut s, shown, ("/other".to_string(), 2), "a window");
+        s.run_script("wait 1");
+        assert_eq!(shown(&s), ("/other".to_string(), 2), "it stays behind");
         assert_eq!(s.eval(&format!("window.open('{}', 'mine') === window.w", at("/page"))).unwrap(), "true");
-        s.run_script("wait 1.5");
+        asked(&mut s, &seen, "/page");
+        s.run_script("wait 1");
         assert_eq!(shown(&s), ("/other".to_string(), 2));
-        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/page ")));
         // A window some time after the press, as when a login is prepared.
         let later = |ms: u32| format!("(window.late = 'none', setTimeout(() => {{ window.late = String(window.open('{one}') !== null); }}, {ms}), 1)");
         press(&mut s, 9, 0, Modifiers::default());
         s.eval(&later(3000)).unwrap();
-        s.run_script("wait 5");
-        assert_eq!(shown(&s), ("/one".to_string(), 3));
+        reach(&mut s, shown, ("/one".to_string(), 3), "some time after the press");
         s.app.close_to_opener();
         assert_eq!((shown(&s), s.eval("window.late").unwrap().trim_matches('\'')), (("/other".to_string(), 2), "true"));
         // (Long after the document's first notice.)
@@ -2790,7 +2818,8 @@ mod frame_link_tests {
         s.run_script("tab 1\nwait 8");
         assert_eq!((s.app.tabs.len(), text(&s)), (2, None));
         s.run_script("tab 0");
-        assert_eq!((s.eval("window.late").unwrap().trim_matches('\''), text(&s).as_deref()), ("false", Some("Pop-up blocked")));
+        reach(&mut s, text, Some("Pop-up blocked".to_string()), "the notice of a page that was behind");
+        assert_eq!(s.eval("window.late").unwrap().trim_matches('\''), "false");
         s.finish();
     }
 
@@ -2845,6 +2874,11 @@ mod frame_link_tests {
         s.app.page_fullscreen
     }
 
+    /// Wait until the page covers the window.
+    fn covers_it(s: &mut Session) -> bool {
+        s.pump_until(LONG, |s| { s.app.sync_page_fullscreen(); s.app.page_fullscreen })
+    }
+
     /// The user leaves a page's fullscreen whatever the page does, and it
     /// takes a new press to cover the window again.
     fn fullscreen_is_the_users() {
@@ -2855,7 +2889,7 @@ mod frame_link_tests {
         assert!(!s.app.escape_leaves_fullscreen(false), "nothing to leave: the page gets the key");
         for back in [false, true] {
             press(&mut s, 0, 0, none);
-            assert!(covered(&mut s, 1.0), "a press");
+            assert!(covers_it(&mut s), "a press");
             if back { s.app.back_action() } else { assert!(s.app.escape_leaves_fullscreen(false)) }
             assert!(!s.app.page_fullscreen, "at once");
             assert!(!covered(&mut s, 1.0));
@@ -2869,7 +2903,7 @@ mod frame_link_tests {
         assert_eq!(s.eval("seen.splice(0).join() + (document.fullscreenElement === null)").unwrap().trim_matches('\''), "in,outtrue", "the page is told");
         // The page's script is in a loop.
         press(&mut s, 1, 0, none);
-        assert!(covered(&mut s, 0.4));
+        assert!(covers_it(&mut s));
         assert!(covered(&mut s, 0.8) && s.app.escape_leaves_fullscreen(false));
         assert!(!s.app.page_fullscreen, "at once, though the page is busy");
         assert!(!covered(&mut s, 1.0), "and it stays so");
@@ -2877,7 +2911,7 @@ mod frame_link_tests {
         assert_eq!(s.eval("seen.splice(0).join()").unwrap().trim_matches('\''), "in,out");
         // With a keyboard lock the page gets a tap of Escape; holding it leaves.
         press(&mut s, 2, 0, none);
-        assert!(covered(&mut s, 1.0));
+        assert!(covers_it(&mut s));
         assert!(!s.app.escape_leaves_fullscreen(false) && s.app.page_fullscreen);
         assert!(s.app.escape_leaves_fullscreen(true) && !s.app.page_fullscreen);
         s.finish();
@@ -2906,8 +2940,7 @@ mod frame_link_tests {
         assert_eq!(shown(&s), ("/late".to_string(), 3));
         s.app.modifiers = winit::keyboard::ModifiersState::SHIFT;
         s.app.follow_link(link, true);
-        s.run_script("wait 1");
-        assert_eq!(shown(&s), ("/one".to_string(), 4));
+        reach(&mut s, shown, ("/one".to_string(), 4), "in front");
         s.run_script("close-tab");
         assert_eq!(shown(&s), ("/late".to_string(), 3));
         s.finish();
@@ -2933,8 +2966,9 @@ mod frame_link_tests {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
         let mut s = Session::new(None, false).unwrap();
-        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/onload\nwait-load 20\nwait 3\nexpect-tabs 1")), 0);
-        assert_eq!(s.app.popup_notice().map(|n| n.text()).as_deref(), Some("Pop-up blocked"));
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/onload\nwait-load 20")), 0);
+        reach(&mut s, |s| s.app.popup_notice().map(|n| n.text()), Some("Pop-up blocked".to_string()), "a frame that opens a window");
+        assert_eq!(s.run_script("wait 1\nexpect-tabs 1"), 0);
         for case in ["blank", "ctrl", "window-open"] {
             for (page, tabs) in [("sandboxed", 1), ("popups", 1), ("nested", 1), ("escape", 2), ("nested-escape", 2)] {
                 let got = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/{page}"), case);
@@ -2950,7 +2984,9 @@ mod frame_link_tests {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
         let mut s = Session::new(None, false).unwrap();
-        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/listens\nwait-load 20\nwait 2")), 0);
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/listens\nwait-load 20")), 0);
+        asked(&mut s, &seen, "/listener");
+        s.run_script("wait 2");
         let mods = Modifiers::default();
         let touch = |s: &mut Session, seq, phase, y| s.app.send_active(ToContent::Touch { seq, phase, id: 1, x: 20.0, y, mods, cancelable: true });
         touch(&mut s, 1, TouchPhase::Start, 200.0);
@@ -2958,11 +2994,9 @@ mod frame_link_tests {
             touch(&mut s, seq, TouchPhase::Move, y);
         }
         touch(&mut s, 5, TouchPhase::End, 80.0);
-        s.run_script("wait 2");
+        for type_ in ["touchstart", "touchmove", "touchend"] { asked(&mut s, &seen, &format!("/saw-{type_}")); }
+        s.run_script("wait 1");
         let got = seen.lock().unwrap().join("\n");
-        for type_ in ["touchstart", "touchmove", "touchend"] {
-            assert!(got.contains(&format!("/saw-{type_}")), "the frame did not hear {type_}: {got}");
-        }
         assert_eq!(s.app.tabs.len(), 1, "a scroll: {got}");
         assert!(s.app.popup_notice().is_some_and(|n| n.text().starts_with("Pop-up")));
         // The touch events of a tap ask too: still one tab for its press.
@@ -2977,8 +3011,9 @@ mod frame_link_tests {
         for (seq, phase) in [(6, TouchPhase::Start), (7, TouchPhase::End)] {
             s.app.send_active(ToContent::Touch { seq, phase, id: 1, x: 20.0, y: 12.0, mods: Modifiers::default(), cancelable: true });
         }
-        click(s, 0, 0, Modifiers::default());
-        s.run_script("wait 2");
+        press(s, 0, 0, Modifiers::default());
+        s.pump_until(LONG, |s| s.app.tabs.len() > 1);
+        s.run_script("wait 1");
     }
 
     #[test]
@@ -2987,10 +3022,12 @@ mod frame_link_tests {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
         let mut s = Session::new(None, false).unwrap();
-        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/plain\nwait-load 20\nwait 2")), 0);
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/plain\nwait-load 20")), 0);
+        asked(&mut s, &seen, "/link");
+        s.run_script("wait 2");
         tap(&mut s);
         assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
-        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/tapped ")), "{:?}", seen.lock().unwrap());
+        asked(&mut s, &seen, "/tapped");
         s.finish();
     }
 
@@ -3000,11 +3037,14 @@ mod frame_link_tests {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
         let mut s = Session::new(None, false).unwrap();
-        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/twice\nwait-load 20\nwait 2")), 0);
-        click(&mut s, 0, 0, Modifiers::default());
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/twice\nwait-load 20")), 0);
+        asked(&mut s, &seen, "/two");
         s.run_script("wait 2");
+        press(&mut s, 0, 0, Modifiers::default());
+        asked(&mut s, &seen, "/went-on?true&true");
+        s.pump_until(LONG, |s| s.app.tabs.len() > 1);
+        s.run_script("wait 1");
         assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
-        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/went-on?true&true ")), "{:?}", seen.lock().unwrap());
         s.finish();
     }
 
@@ -3019,13 +3059,16 @@ mod frame_link_tests {
         let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
         let mut s = Session::new(None, false).unwrap();
         let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
-        assert_eq!(s.run_script(&format!("open {file}\nwait-load 20\nwait 2")), 0);
+        assert_eq!(s.run_script(&format!("open {file}\nwait-load 20")), 0);
+        asked(&mut s, &seen, "/web");
+        s.run_script("wait 2");
         for (row, mods) in [(0, Modifiers::default()), (1, ctrl), (2, Modifiers::default())] {
             click(&mut s, row, 0, mods);
             assert_eq!(s.app.tabs.len(), 1, "row {row}: {:?}", s.app.tabs.last().and_then(|t| t.current_url.as_ref()));
         }
         // The frame's clicks do arrive: a web link of it opens.
-        click(&mut s, 4, 0, Modifiers::default());
+        press(&mut s, 4, 0, Modifiers::default());
+        s.pump_until(LONG, |s| s.app.tabs.len() > 1);
         assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
         s.finish();
         let _ = std::fs::remove_dir_all(&dir);
