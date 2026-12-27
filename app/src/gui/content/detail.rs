@@ -88,7 +88,7 @@ pub(super) struct Detail {
     /// Numbers the tiles: the counter of all the layers of the tab.
     gen: Arc<AtomicU64>,
     ringed: bool,
-    /// Too much to paint for `window`: the page is only magnified there.
+    /// Too much to paint for a part of `window`: the page is only magnified there.
     refused: bool,
     /// The base layer of frames that come as one canvas, cut into tiles.
     cut: HashMap<(i32, i32), (u64, Arc<Vec<u32>>)>,
@@ -226,7 +226,11 @@ impl Detail {
         let missing: Vec<(i32, i32)> = (r0..=r1).flat_map(|r| (c0..=c1).map(move |c| (c, r))).filter(|k| !self.tiles.contains_key(k)).collect();
         self.refused = false;
         if !missing.is_empty() {
-            self.raster(input, scale, &missing);
+            let (alone, together, refused) = self.split(input, scale, missing);
+            self.refused = refused;
+            if !alone.is_empty() || together.is_some() {
+                self.raster(input, scale, &alone, together);
+            }
         }
         if damage.as_ref().is_none_or(|d| !d.is_empty()) || self.items.len() != input.list.items.len() {
             self.items = input.list.items.clone();
@@ -240,14 +244,16 @@ impl Detail {
         ((x0 - ox).div_euclid(TS), (x1 - ox - 1).div_euclid(TS), (y0 - oy).div_euclid(TS), (y1 - oy - 1).div_euclid(TS))
     }
 
-    /// How the `missing` tiles are painted when some of them meet a box that
-    /// filters what is below it, or a 3D group: each such tile takes all of
-    /// that, many times the pixels when zoomed. `None`: tile by tile all the
-    /// same; else all in one piece, or not at all (`Some(None)`) when that is
-    /// too much as well: the page is then only magnified.
-    fn whole(&self, input: &Input, scale: f32, missing: &[(i32, i32)]) -> Option<Option<TileRect>> {
+    /// How the `missing` tiles are painted: those that are painted one by one,
+    /// and those painted in one piece. A tile that meets a box that filters
+    /// what is below it, or a 3D group, takes all of that, many times the
+    /// pixels when zoomed: such tiles go together where that is less, and are
+    /// left out (the flag) where it is too much as well. The page is only
+    /// magnified there.
+    #[allow(clippy::type_complexity)]
+    fn split(&self, input: &Input, scale: f32, missing: Vec<(i32, i32)>) -> (Vec<(i32, i32)>, Option<(Vec<(i32, i32)>, TileRect)>, bool) {
         if !has_reach(&input.list.items) {
-            return None;
+            return (missing, None, false);
         }
         let reaches = reaches(&input.list.items, scale, (0.0, 0.0), input.scroll);
         let pixels = |r: &(i32, i32, u32, u32)| r.2 as u64 * r.3 as u64;
@@ -255,46 +261,50 @@ impl Detail {
             let r = (r.0, r.1, (r.2 - r.0) as u32, (r.3 - r.1) as u32);
             grown_window(r, &reaches).unwrap_or(r)
         };
-        let each: u64 = missing.iter().map(|k| pixels(&grown(self.rect_of(*k)))).sum();
-        let all = missing.iter().map(|k| self.rect_of(*k)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))?;
+        let (more, mut alone): (Vec<_>, Vec<_>) = missing.into_iter().partition(|k| pixels(&grown(self.rect_of(*k))) > TILE_PIXELS as u64);
+        let Some(all) = more.iter().map(|k| self.rect_of(*k)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))) else {
+            return (alone, None, false);
+        };
+        let each: u64 = more.iter().map(|k| pixels(&grown(self.rect_of(*k)))).sum();
         let all = grown(all);
         if each.min(pixels(&all)) > MAX_PIXELS {
-            return Some(None);
+            return (alone, None, true);
         }
-        (pixels(&all) < each).then_some(Some(TileRect::new(all.0, all.1, all.2, all.3)))
+        if pixels(&all) < each {
+            return (alone, Some((more, TileRect::new(all.0, all.1, all.2, all.3))), false);
+        }
+        alone.extend(more);
+        (alone, None, false)
     }
 
-    fn raster(&mut self, input: &Input, scale: f32, missing: &[(i32, i32)]) {
+    fn raster(&mut self, input: &Input, scale: f32, alone: &[(i32, i32)], together: Option<(Vec<(i32, i32)>, TileRect)>) {
         let sticky: Vec<usize> = input.list.sticky.iter().map(|p| p.item).collect();
         let index = ItemIndex::build_items(&input.list.items, &sticky);
         let view = TileView { scale, scroll: (0.0, 0.0), fixed_origin: input.scroll, background: input.background, layer_shift: None };
-        let jobs: Vec<TileJob> = missing.iter().map(|&k| {
+        let jobs: Vec<TileJob> = alone.iter().map(|&k| {
             let r = self.rect_of(k);
             TileJob { rect: TileRect::new(r.0, r.1, TILE_SIZE, TILE_SIZE), priority: Priority::Visible }
         }).collect();
         let pool = RasterPool::global();
         let here = |j: &TileJob| Arc::new(raster_tile_indexed(&input.list.items, &index, j.rect, &view, input.fonts).data);
-        let pixels: Vec<Arc<Vec<u32>>> = if let Some(whole) = self.whole(input, scale, missing) {
-            let Some(r) = whole else {
-                self.tiles.clear();
-                self.refused = true;
-                return;
-            };
-            let all = raster_tile_indexed(&input.list.items, &index, r, &view, input.fonts);
-            jobs.iter().map(|j| {
-                let (x, y) = ((j.rect.x - r.x) as usize, (j.rect.y - r.y) as usize);
-                let row = |n: usize| &all.data[(y + n) * r.w as usize + x..][..TILE_SIZE as usize];
-                Arc::new((0..TILE_SIZE as usize).flat_map(|n| row(n).iter().copied()).collect())
-            }).collect()
-        } else if pool.threads() > 0 && jobs.len() > 1 {
+        let mut painted: Vec<((i32, i32), Arc<Vec<u32>>)> = alone.iter().copied().zip(if pool.threads() > 0 && jobs.len() > 1 {
             let fast = rabbithole_engine::layout::paint::fast_images();
             let src = TileSource { items: &input.list.items, index: Some(&index), view, fast: fast.as_ref() };
             raster_tiles(pool, &src, input.fonts, &jobs).0.into_iter().zip(&jobs).map(|(d, j)| d.pixels.unwrap_or_else(|_| here(j))).collect()
         } else {
-            jobs.iter().map(here).collect()
-        };
+            jobs.iter().map(here).collect::<Vec<_>>()
+        }).collect();
+        if let Some((keys, r)) = together {
+            let all = raster_tile_indexed(&input.list.items, &index, r, &view, input.fonts);
+            painted.extend(keys.into_iter().map(|k| {
+                let at = self.rect_of(k);
+                let (x, y) = ((at.0 - r.x) as usize, (at.1 - r.y) as usize);
+                let row = |n: usize| &all.data[(y + n) * r.w as usize + x..][..TILE_SIZE as usize];
+                (k, Arc::new((0..TILE_SIZE as usize).flat_map(|n| row(n).iter().copied()).collect()))
+            }));
+        }
         let marked: Vec<_> = input.marks.rects.iter().map(|r| device(r, scale)).collect();
-        for (&key, mut px) in missing.iter().zip(pixels) {
+        for (key, mut px) in painted {
             let at = self.rect_of(key);
             if marked.iter().any(|m| overlap(at, *m)) {
                 let mut canvas = Canvas::from_pixels(TILE_SIZE, TILE_SIZE, px.to_vec());
@@ -494,6 +504,29 @@ mod tests {
         assert!(d.lacks(&seen.translate(0.0, 300.0), 5.0) && d.lacks(&seen, 2.0));
         paint(&mut d, &small, seen, 5.0, (0.0, 0.0), false, false);
         assert!(!d.is_empty(), "the box is smaller now");
+    }
+
+    /// A bar that blurs what is below it, a little above the screen: with the
+    /// tiles around the screen it is too much, and costs those next to it only.
+    #[test]
+    fn a_blurred_bar_does_not_take_the_sharp_text_away_from_it() {
+        let mut l = list((0..200).map(|i| rect(0.0, i as f32 * 20.0, 411.0, 10.0, RED)).collect());
+        l.items.extend([DisplayItem::PushFixed, DisplayItem::BackdropFilter { rect: Rect::new(0.0, 0.0, 411.4, 44.0), radii: [(0.0, 0.0); 4], filters: vec![rabbithole_engine::style::FilterOp::Blur(8.0)], svg: None }, DisplayItem::PopFixed]);
+        l.fixed_bounds = vec![Rect::new(0.0, 0.0, 411.4, 44.0)];
+        // (The screen of a phone, 1080 x 1858 px.)
+        let scroll = (0.0, 899.0);
+        for (zoom, x, y, ring) in [(2.795, 132.0, 88.2, false), (2.795, 132.0, 88.2, true), (5.0, 150.0, 50.0, false), (5.0, 150.0, 50.0, true)] {
+            let scale = 2.625 * zoom;
+            let seen = Rect::new(x, scroll.1 + y, 1080.0 / scale, 1858.0 / scale);
+            let mut d = Detail::default();
+            paint(&mut d, &l, seen, scale, scroll, ring, false);
+            let row = ((seen.bottom() - 30.0) / 20.0).floor() * 20.0;
+            assert_eq!((at(&d, seen.x + 40.0, row + 5.0), at(&d, seen.x + 40.0, row + 15.0)), (0xff0000, 0xffffff), "zoom {zoom}, ring {ring}");
+            let n = d.rastered;
+            assert!(!d.lacks(&seen, scale));
+            paint(&mut d, &l, seen, scale, scroll, ring, false);
+            assert_eq!(d.rastered, n, "what was left out is not tried again and again");
+        }
     }
 
     #[test]
