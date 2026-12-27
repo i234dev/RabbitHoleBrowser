@@ -71,6 +71,7 @@ pub fn check(array: &mut ArrayBackend, gl: &mut GlBackend) -> Result<(), String>
         pass.take_error().or(drawn.err().map(|e| format!("{e:?}")))
     };
     gl.set_target_framebuffer(before);
+    gl.textures_moved();
     // SAFETY: as above.
     let code = unsafe {
         let ctx = gl.context();

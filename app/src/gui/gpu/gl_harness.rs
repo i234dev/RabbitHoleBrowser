@@ -82,6 +82,7 @@ impl Gl {
         assert_eq!(error.is_some(), self.fails, "{error:?}");
         let submit_us = t0.elapsed().as_secs_f64() * 1e6;
         self.comp.backend_check().expect("no GL error");
+        assert!(self.comp.backend.clean(), "a GL call failed");
         let ctx = self.comp.backend.context();
         let mut bytes = vec![0u8; w * h * 4];
         unsafe {
@@ -458,7 +459,16 @@ fn gl_trial_blur() {
     let Some(mut gl) = gl_or_skip(TARGET, CacheConfig::default().capacity_slots) else { return };
     let page = frame(Some(tiled(&[base_spec((0, 0), (700, 1300))], 1.0, &plain)), vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
     let mut rep = Report(Vec::new());
+    // (A part of the window's picture that changes right after it reaches the screen.)
+    let ch = chrome(TARGET.0, TARGET.1);
+    let p = plan(&input(&page, page_area(), (0.0, 0.0), 1.0, TARGET), &SceneConfig::default());
+    let mut cache = TileCache::new(CacheConfig::default());
+    gl.render(&p, &mut cache, 1, &ch, UploadPlan::Full);
     assert_eq!(check(&mut gl.array, &mut gl.comp.backend), Ok(()));
+    let mut changed = chrome(TARGET.0, TARGET.1);
+    changed.data[..TARGET.0 as usize].fill(0x12_3456);
+    let row = gl.render(&p, &mut cache, 1, &changed, UploadPlan::Rect(crate::gui::present_damage::DRect { x: 0, y: 0, w: TARGET.0 as usize, h: 1 })).0;
+    assert!(row[..TARGET.0 as usize].iter().all(|&q| q == 0x12_3456), "{:06x}", row[0]);
     series(&mut gl, &mut rep, "a page after the trial", &page, page_area(), 1.0, &[(0.0, 33.0)], 0);
     for (broken, says) in [(1, "levels off"), (2, "a surface the test refuses")] {
         // (Another context: this one has its surfaces already.)
