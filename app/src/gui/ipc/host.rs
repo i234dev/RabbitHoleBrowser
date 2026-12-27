@@ -355,6 +355,19 @@ impl PreconnectRate {
     }
 }
 
+/// A preconnect takes a slot only while half of them are free: it is a hint,
+/// and requests need theirs.
+const PRECONNECT_SLOTS: usize = MAX_STREAMS / 2;
+
+/// A slot of the process, given back when dropped.
+struct HeldSlot(Arc<Process>);
+
+impl Drop for HeldSlot {
+    fn drop(&mut self) {
+        self.0.release_slot();
+    }
+}
+
 struct TabEntry {
     preconnects: Mutex<PreconnectRate>,
     embedded: Option<frame_gate::EmbeddedTab>,
@@ -712,8 +725,12 @@ impl Process {
 
     /// Take a slot for work that has no stream (a file read); false at the cap.
     fn take_slot(&self) -> bool {
+        self.take_slot_below(MAX_STREAMS)
+    }
+
+    fn take_slot_below(&self, cap: usize) -> bool {
         #[allow(deprecated)]
-        let taken = self.active.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_STREAMS).then_some(n + 1)).is_ok();
+        let taken = self.active.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < cap).then_some(n + 1)).is_ok();
         taken
     }
 
@@ -2261,7 +2278,7 @@ fn spawn_stream_thread(name: String, f: impl FnOnce() + Send + 'static) -> bool 
 
 /// `Preconnect`: the checks of a subresource request of that document, then
 /// the connection alone (the fetcher starts its own thread).
-fn preconnect(process: &Process, tab: u64, epoch: u64, url: Url, initiator: Initiator) {
+fn preconnect(process: &Arc<Process>, tab: u64, epoch: u64, url: Url, initiator: Initiator) {
     let Some(entry) = process.entry(tab, epoch) else { return };
     if !lock(&entry.preconnects).allow(Instant::now()) {
         return;
@@ -2274,9 +2291,13 @@ fn preconnect(process: &Process, tab: u64, epoch: u64, url: Url, initiator: Init
     if frame_gate::Boundary::install(process.scope(), &mut plan, false).is_err() {
         return process.refuse("network", "preconnect refused");
     }
+    if !process.take_slot_below(PRECONNECT_SLOTS) {
+        return;
+    }
+    let slot = HeldSlot(process.clone());
     let tab = TabEntryRef { entry, tab, epoch };
     let fetcher = process.fetcher_for(Some(&tab), plan.credentials);
-    (LocalNetworkBroker { fetcher }).preconnect(&plan.request.url, plan.request.client());
+    (LocalNetworkBroker { fetcher }).preconnect_holding(&plan.request.url, plan.request.client(), Box::new(slot));
 }
 
 /// `NetStart`: run the request on a thread of its own and stream the answer.
@@ -4406,6 +4427,41 @@ pub(crate) mod tests {
         }
         assert!(unknown.accept().is_err() && named.accept().is_err());
         assert!(lock(&process.refused).contains("network"));
+    }
+
+    /// A preconnect is one of the process's requests while it lasts, and there
+    /// is none when many are under way.
+    #[test]
+    fn a_preconnect_takes_a_slot_that_is_free() {
+        let listener = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.set_nonblocking(true).unwrap();
+            let url = u(&format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port()));
+            (l, url)
+        };
+        let ((first, to_first), (second, to_second)) = (listener(), listener());
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, _end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let _tab = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1/");
+        let page = Initiator::of(&u("http://127.0.0.1/"));
+        let held: Vec<HeldSlot> = (0..PRECONNECT_SLOTS).map(|_| {
+            assert!(process.take_slot());
+            HeldSlot(process.clone())
+        }).collect();
+        preconnect(&process, 1, 1, to_first, page.clone());
+        assert_eq!(process.active.load(Ordering::SeqCst), PRECONNECT_SLOTS);
+        drop(held);
+        preconnect(&process, 1, 1, to_second, page);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until("no connection", &|| second.accept().is_ok());
+        until("its slot was kept", &|| process.active.load(Ordering::SeqCst) == 0);
+        assert!(first.accept().is_err());
     }
 
     #[test]

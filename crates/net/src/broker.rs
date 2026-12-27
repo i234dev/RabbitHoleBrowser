@@ -111,6 +111,15 @@ pub struct LocalNetworkBroker {
     pub fetcher: Fetcher,
 }
 
+impl LocalNetworkBroker {
+    /// [`NetworkBroker::preconnect`]; `hold` is dropped when it has ended, or
+    /// at once if there is nothing to do.
+    pub fn preconnect_holding(&self, url: &Url, client: &crate::Initiator, hold: crate::client::Hold) {
+        let _browser = transport::browser_side();
+        self.fetcher.preconnect_now(url, client, hold);
+    }
+}
+
 impl NetworkBroker for LocalNetworkBroker {
     fn run(&self, req: &Request, cancellable: bool, redirect_check: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
         let _browser = transport::browser_side();
@@ -133,7 +142,6 @@ impl NetworkBroker for LocalNetworkBroker {
     }
 
     fn preconnect(&self, url: &Url, client: &crate::Initiator) {
-        let _browser = transport::browser_side();
-        self.fetcher.preconnect_now(url, client);
+        self.preconnect_holding(url, client, Box::new(()));
     }
 }

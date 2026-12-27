@@ -1317,12 +1317,12 @@ impl Fetcher {
                 broker.preconnect(url, client);
                 true
             }
-            None => self.preconnect_now(url, client),
+            None => self.preconnect_now(url, client, Box::new(())),
         })
     }
 
     /// Every rule a request of `client` to `url` would meet, then the pool.
-    pub(crate) fn preconnect_now(&self, url: &Url, client: &Initiator) -> bool {
+    pub(crate) fn preconnect_now(&self, url: &Url, client: &Initiator, hold: crate::client::Hold) -> bool {
         if !matches!(url.scheme.as_str(), "http" | "https") || url.host.is_empty() || url.port.is_some_and(crate::url::is_bad_port) {
             return false;
         }
@@ -1344,7 +1344,7 @@ impl Fetcher {
                 return false;
             }
         }
-        self.net.client.preconnect(url, self.timeout)
+        self.net.client.preconnect(url, self.timeout, hold)
     }
 
     /// The `Cookie` header for a request, from the broker if set, else the jar.
