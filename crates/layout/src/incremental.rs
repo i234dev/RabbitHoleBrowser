@@ -107,6 +107,9 @@ pub(crate) struct LayoutCache {
     pub shift: (f32, f32),
     /// The layout it was made in ([`next_pass`]).
     pub pass: u32,
+    /// Made in a flow broken into columns: only there do rows and lines
+    /// record where they can be broken.
+    pub in_columns: bool,
 }
 
 /// A number for each layout of a document.

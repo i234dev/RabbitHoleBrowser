@@ -356,6 +356,12 @@ impl ItemIndex {
     }
 
     /// Number of display items the index was built over.
+    /// Everything the items can paint, in their own coordinates; `None`: nothing, or no telling.
+    pub fn bounds(&self) -> Option<Rect> {
+        if self.units.iter().any(|u| u.infinite || u.fixed) { return None; }
+        self.units.iter().map(|u| u.rect).reduce(|a, b| a.union(&b))
+    }
+
     /// Do the items hold a backdrop filter or a 3D group?
     pub fn has_reach(&self) -> bool {
         self.reach

@@ -95,7 +95,8 @@ impl Gpu {
     fn scene_pass(&mut self, job: &SceneJob, full: (u32, u32)) -> Result<(), String> {
         if self.scene.is_none() {
             let cfg = cache_config();
-            let array = ArrayBackend::new(&self.comp.backend, cfg.capacity_slots as u32)?;
+            let mut array = ArrayBackend::new(&self.comp.backend, cfg.capacity_slots as u32)?;
+            super::blur::try_out(&mut array, &mut self.comp.backend);
             log(&format!("tile array ready: {} slices", cfg.capacity_slots));
             self.scene = Some(SceneGl { array, cache: TileCache::new(cfg) });
         }
@@ -104,8 +105,8 @@ impl Gpu {
         let mut pass = sc.array.frame(&self.comp.backend, full, (0, 0), window);
         let st = execute(&mut sc.cache, &job.plan, job.epoch, &mut pass).map_err(|e| format!("tile cache: {e:?}"))?;
         if let Some(e) = pass.take_error() {
+            // (This frame went out without its filtered boxes; the next plans leave them to the CPU.)
             super::blur::failed(&e);
-            return Err(e);
         }
         scrollstats::add(Stat::UiGpuUploads, st.uploads as u64);
         scrollstats::add(Stat::UiGpuUpBytes, st.upload_bytes as u64);

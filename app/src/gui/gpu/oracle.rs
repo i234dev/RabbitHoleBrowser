@@ -674,6 +674,24 @@ fn a_page_area_that_does_not_fit_is_refused_untouched() {
     assert_eq!(cache.stats.full, 1);
 }
 
+/// Tiles around the page area that are resident make room when the ones on screen need it.
+#[test]
+fn tiles_ahead_never_keep_the_page_out() {
+    let f = page(&|_, _| 1);
+    let small = Rect::new(0.0, 0.0, 700.0, 500.0);
+    let p = |scroll: f32| plan(&input(&f, small, (0.0, scroll), 1.0, TARGET), &SceneConfig { prefetch_px: 256 });
+    let steps: Vec<f32> = [0.0, 100.0, 200.0, 300.0, 700.0, 860.0, 500.0, 300.0, 1000.0, 90.0].to_vec();
+    let slots = steps.iter().map(|&y| p(y).needed.pinned()).max().unwrap();
+    let mut cache = TileCache::new(CacheConfig { capacity_slots: slots, prefetch_per_frame: 100 });
+    let mut be = Recorder::default();
+    for y in steps {
+        let p = p(y);
+        execute(&mut cache, &p, 1, &mut be).unwrap_or_else(|e| panic!("at {y}: {e:?}"));
+        assert!(p.needed.tiles.iter().filter(|t| t.visible).all(|t| cache.slot(&TexKey::Tile { tab: p.needed.tab, key: t.key }).is_some()), "at {y}");
+        assert!(cache.resident() <= slots);
+    }
+}
+
 #[test]
 fn prefetch_is_capped_per_frame_and_lowest_priority() {
     let cfg = CacheConfig { capacity_slots: 100, prefetch_per_frame: 2 };

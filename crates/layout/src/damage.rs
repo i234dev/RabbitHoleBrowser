@@ -466,6 +466,11 @@ pub fn diagnose(old: &DisplayList, new: &DisplayList, scroll: (f32, f32)) -> Str
 /// the repaint to the whole group on every decoded frame. URL filters
 /// and items with external paint state retain the conservative fallback.
 pub fn video_damage(old: &DisplayList, new: &DisplayList, scroll: (f32, f32)) -> Option<Vec<Rect>> {
+    video_items_damage(&old.items, &new.items, scroll)
+}
+
+/// [`video_damage`] between two runs of items.
+pub fn video_items_damage(old: &[DisplayItem], new: &[DisplayItem], scroll: (f32, f32)) -> Option<Vec<Rect>> {
     fn equal(a: &DisplayItem, b: &DisplayItem) -> bool {
         use DisplayItem as D;
         match (a, b) {
@@ -476,7 +481,7 @@ pub fn video_damage(old: &DisplayList, new: &DisplayList, scroll: (f32, f32)) ->
             _ => item_eq(a, b),
         }
     }
-    damage_by(&old.items, &new.items, scroll, equal)
+    damage_by(old, new, scroll, equal)
 }
 
 fn damage_by(a: &[DisplayItem], b: &[DisplayItem], scroll: (f32, f32), equal: impl Fn(&DisplayItem, &DisplayItem) -> bool) -> Option<Vec<Rect>> {

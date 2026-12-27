@@ -1704,6 +1704,27 @@ impl Engine {
         Some((rabbithole_layout::hold_groups_moved(&page.display_list.items, all, origin, None)?, list_changed))
     }
 
+    /// [`Engine::paint_damage_detail`] for an embedder whose canvas holds only the first items of the
+    /// list, `old` of the list it was painted from (`None`: all of them) and `new` of this one.
+    /// `None` also when the canvas looks the same with another number of items.
+    pub fn paint_damage_of_base(&self, page: &mut Page, origin: (f32, f32), old: Option<usize>, new: usize) -> Option<(Vec<rabbithole_gfx::Rect>, bool)> {
+        self.present(page);
+        let before = match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
+            (CanvasSync::Current(s), _) if s == origin => &page.display_list,
+            (CanvasSync::Stale(s), Some(prev)) if s == origin => prev,
+            _ => return None,
+        };
+        let before = &before.items[..];
+        let before = match old { Some(n) => before.get(..n)?, None => before };
+        let now = page.display_list.items.get(..new)?;
+        let list = if page.incr.video_frame_pending { rabbithole_layout::video_items_damage(before, now, origin) } else { rabbithole_layout::items_damage(before, now, origin) }?;
+        if list.is_empty() && before.len() != now.len() { return None; }
+        let list_changed = !list.is_empty();
+        let pictures = page.incr.animated_damage(&page.display_list, origin)?;
+        let all = rabbithole_layout::merge_damage(list.into_iter().chain(pictures).collect());
+        Some((rabbithole_layout::hold_groups_moved(now, all, origin, None)?, list_changed))
+    }
+
     /// Diagnostics (scroll statistics): why [`Engine::paint_damage_since`]
     /// may answer `None` for `origin`.
     pub fn paint_damage_diag(&self, page: &Page, origin: (f32, f32)) -> String {

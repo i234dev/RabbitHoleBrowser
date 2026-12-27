@@ -1378,6 +1378,33 @@ impl LayoutBox {
         }
     }
 
+    /// Forget the geometry of a box that a line clamp left without a place:
+    /// an empty box at `x`, `y`, whatever an earlier layout made of it.
+    pub(crate) fn unplace(&mut self, x: f32, y: f32) {
+        let at = Rect { x, y, w: 0.0, h: 0.0 };
+        self.extent.set(None);
+        self.rect = at;
+        self.content_rect = at;
+        self.static_pos = (x, y);
+        self.rel_applied = (0.0, 0.0);
+        self.rel_basis = None;
+        self.col_pieces = None;
+        self.col_rules = None;
+        self.column_groups = None;
+        self.wm_transform = None;
+        self.layout_cache = None;
+        self.contents_fp.set(None);
+        self.lines = Vec::new();
+        self.marker = None;
+        self.inline_overflow = None;
+        self.scroll_container = false;
+        (self.scroll_width, self.scroll_height) = (0.0, 0.0);
+        self.scroll_offset = (0.0, 0.0);
+        for c in &mut self.children {
+            c.unplace(x, y);
+        }
+    }
+
     /// Move a child along with its parent's contents. A fixed-position box
     /// whose containing block is not in the moved subtree (`inside`: a
     /// box of it contains fixed boxes) stays where its insets put it: it
@@ -1415,6 +1442,13 @@ impl LayoutBox {
         self.baseline_of(last, false)
     }
 
+    /// The baseline a box gives its parent. A relative offset does not move
+    /// it (CSS 2.1 §9.4.3), and only a box reused from the previous layout
+    /// carries one while its container is laid out.
+    fn baseline_in_parent(&self, last: bool, nested: bool) -> Option<f32> {
+        self.baseline_of(last, nested).map(|v| v - self.rel_applied.1)
+    }
+
     /// `nested`: asked on behalf of an ancestor of the box's parent.
     fn baseline_of(&self, last: bool, nested: bool) -> Option<f32> {
         // Layout containment suppresses the baselines (CSS Contain 2 §3.2):
@@ -1432,13 +1466,13 @@ impl LayoutBox {
             Formatting::Table if self.flex_baselines[set] != FLEX_BASELINE_UNSET && !(nested && self.edge_baselines) => return Some(self.rect.y + f32::from_bits(self.flex_baselines[set])),
             Formatting::TableWrapper => {
                 if let Some(table) = self.children.iter().find(|c| c.formatting == Formatting::Table) {
-                    return table.baseline_of(last, nested);
+                    return table.baseline_in_parent(last, nested);
                 }
             }
             Formatting::Flex | Formatting::Grid if self.flex_baselines[set] != FLEX_BASELINE_UNSET => {
                 // An item without a baseline has one synthesized from its
                 // border box's bottom edge.
-                return self.children.get(self.flex_baselines[set] as usize).map(|c| self.clamped_to_scroll_border_box(c.baseline_set(last).unwrap_or(self.synthesized_baseline_of(c))) + dy);
+                return self.children.get(self.flex_baselines[set] as usize).map(|c| self.clamped_to_scroll_border_box(c.baseline_in_parent(last, false).unwrap_or(self.synthesized_baseline_of(c))) + dy);
             }
             _ => {}
         }
@@ -1447,7 +1481,7 @@ impl LayoutBox {
         } else {
             let line = if last { self.lines.last() } else { self.lines.first() };
             line.map(|l| l.baseline).or_else(|| {
-                let of = |c: &LayoutBox| if c.is_in_flow() && !c.rendered_legend { c.baseline_of(last, true) } else { None };
+                let of = |c: &LayoutBox| if c.is_in_flow() && !c.rendered_legend { c.baseline_in_parent(last, true) } else { None };
                 if last { self.children.iter().rev().find_map(of) } else { self.children.iter().find_map(of) }
             })
         };
@@ -1482,7 +1516,7 @@ impl LayoutBox {
             }
             let column = c.rect.x - c.margin.left;
             if columns.iter().all(|x| (x - column).abs() > 0.5) {
-                if let Some(v) = c.baseline_set(last) {
+                if let Some(v) = c.baseline_in_parent(last, false) {
                     columns.push(column);
                     found = Some(found.map_or(v, |w| pick(w, v)));
                 }
@@ -1512,9 +1546,9 @@ impl LayoutBox {
     /// edge, or its middle in a vertical container (central baseline).
     pub(crate) fn synthesized_baseline_of(&self, c: &LayoutBox) -> f32 {
         if self.style.central_baseline() {
-            c.rect.y + c.rect.h / 2.0
+            c.rect.y + c.rect.h / 2.0 - c.rel_applied.1
         } else {
-            c.rect.bottom()
+            c.rect.bottom() - c.rel_applied.1
         }
     }
 
@@ -1527,7 +1561,7 @@ impl LayoutBox {
         let mut items = self.children.iter().filter(|c| c.is_in_flow());
         let item = if last { items.last() } else { items.next() };
         // (Orthogonal items keep the margin-box fallback of the container.)
-        item.filter(|c| !c.wm_wrapper).map(|c| c.rect.bottom())
+        item.filter(|c| !c.wm_wrapper).map(|c| c.rect.bottom() - c.rel_applied.1)
     }
 
     /// Visit every absolutely positioned descendant whose containing block is

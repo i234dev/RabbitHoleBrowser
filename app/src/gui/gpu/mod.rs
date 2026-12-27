@@ -19,6 +19,7 @@
 
 pub mod backend;
 pub mod blur;
+mod blur_check;
 pub mod compositor;
 pub mod gl;
 pub mod plan;
