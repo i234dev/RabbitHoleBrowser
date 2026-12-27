@@ -784,6 +784,56 @@ mod tests {
     use super::{frame_expectation, js_string, wheel_input};
 
     #[test]
+    fn only_the_acknowledged_load_can_finish_or_replace_the_page() {
+        use crate::gui::content::{ContentHandle, FromContent, ToContent};
+        use rabbithole_engine::net::{Request, Url};
+
+        let mut s = super::Session::new(None, false).unwrap();
+        let tab = s.app.tab_mut().unwrap();
+        let (id, epoch) = (tab.id, tab.content.as_ref().unwrap().epoch + 1);
+        let (handle, _inbox) = ContentHandle::detached(id, epoch, None);
+        let old = Url::parse("https://example.test/old").unwrap();
+        let next = Url::parse("https://example.test/next").unwrap();
+        for url in [&old, &next] {
+            handle.send(ToContent::Navigate { request: Request::get(url.clone()), push_history: true });
+        }
+        let started = std::time::Instant::now();
+        tab.content = Some(handle);
+        tab.loading = Some(next.clone());
+        tab.load_started = Some(started);
+        let current = tab.current_url.clone();
+        let history = tab.history.clone();
+        let send = |s: &mut super::Session, msg| s.on_message((id, epoch, msg));
+        let end = |load| FromContent::Loading { load, phase: None };
+
+        send(&mut s, FromContent::LoadSeen(2)); // cannot skip the first order
+        send(&mut s, end(2));
+        assert_eq!(s.app.tab().unwrap().loading.as_ref(), Some(&next));
+        send(&mut s, FromContent::LoadSeen(1));
+        send(&mut s, end(1)); // the next order is already on its way
+        assert_eq!(s.app.tab().unwrap().loading.as_ref(), Some(&next));
+        send(&mut s, FromContent::LoadSeen(2));
+        send(&mut s, FromContent::Loading { load: 2, phase: Some("Loading scripts") });
+        for load in [1, 3, u32::MAX] {
+            send(&mut s, FromContent::LoadSeen(load));
+            send(&mut s, end(load));
+            send(&mut s, FromContent::NoDocument { load });
+            send(&mut s, FromContent::Committed {
+                load, url: old.clone(), title: "late".into(), push_history: true, source: Default::default(), opaque: false,
+            });
+            let tab = s.app.tab().unwrap();
+            assert_eq!(tab.loading.as_ref(), Some(&next));
+            assert_eq!(tab.load_phase, Some("Loading scripts"));
+            assert_eq!(tab.load_started, Some(started));
+            assert_eq!(tab.current_url, current);
+            assert_eq!(tab.history, history);
+        }
+        send(&mut s, end(2));
+        assert!(!s.app.tab().unwrap().is_loading());
+        s.finish();
+    }
+
+    #[test]
     fn a_session_waits_for_a_slow_start_page() {
         use crate::gui::content::FromContent;
         let mut s = super::Session::new(None, false).unwrap();
@@ -793,9 +843,10 @@ mod tests {
         tab.loading = tab.current_url.clone();
         assert!(tab.is_loading());
         let (id, epoch) = (tab.id, tab.content.as_ref().unwrap().epoch);
+        let load = tab.content.as_ref().unwrap().seen_load();
         let page = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(1500));
-            sink(id, epoch, FromContent::Loading(None));
+            sink(id, epoch, FromContent::Loading { load, phase: None });
         });
         s.settle_start_page();
         assert!(!s.app.tab().unwrap().is_loading());
@@ -1318,7 +1369,8 @@ mod process_tests {
                     let to = (tab.id, tab.content.as_ref().unwrap().epoch);
                     let url = rabbithole_engine::net::Url::parse_absolute(&next).unwrap();
                     let source = crate::profile::EntrySource::of(&rabbithole_engine::net::Request::new("GET", url.clone()));
-                    s.on_message((to.0, to.1, FromContent::Committed { url, title: "stuck".into(), push_history: true, source, opaque: false }));
+                    let load = tab.content.as_ref().unwrap().seen_load();
+                    s.on_message((to.0, to.1, FromContent::Committed { load, url, title: "stuck".into(), push_history: true, source, opaque: false }));
                     assert_eq!(s.app.url_field.text, next);
                 }
                 let tab = s.app.tab().unwrap();
@@ -1521,9 +1573,9 @@ mod process_tests {
         #[test]
         fn a_view_asked_for_on_the_way_back_comes_after_the_page_on_show() {
             let _host = TestHost::new(ProcessModel::Site, 12);
-            for host in ["localhost", "127.0.0.1"] {
+            for (host, drop_picture) in [("localhost", false), ("127.0.0.1", false), ("127.0.0.1", true)] {
                 for view in ["reader", "text", "version", "reload"] {
-                    let why = format!("{view}, back to {host}");
+                    let why = format!("{view}, back to {host}, dropped picture {drop_picture}");
                     let (port, seen, release) = serve_holding();
                     let mut s = Session::new(None, false).unwrap();
                     // (The first visit is answered at once; the way back waits.)
@@ -1534,6 +1586,7 @@ mod process_tests {
                     let list = |s: &Session| s.app.tab().unwrap().history.iter().map(|u| u.path.rsplit('/').next().unwrap_or_default().to_string()).collect::<Vec<_>>();
                     let at = s.app.tab().unwrap().index;
                     assert_eq!(list(&s)[at - 1..], ["held", "start"], "{why}");
+                    if drop_picture { s.app.tabs[idx].drop_picture(); }
                     s.app.go_history_tab(idx, -1);
                     assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, &format!("GET {host}/held")) == 2), "{why}: not asked for");
                     match view {
@@ -1550,6 +1603,18 @@ mod process_tests {
                     assert!(shown(&s), "{why}: {:?}", s.app.tab().unwrap().current_url);
                     let end = if view == "reload" { vec!["held", "start"] } else { vec!["held", "start", view] };
                     assert_eq!((list(&s)[at - 1..].to_vec(), s.app.tab().unwrap().index), (end.iter().map(|e| e.to_string()).collect(), at - 2 + end.len()), "{why}");
+                    if view == "text" && drop_picture {
+                        s.app.navigate_tab(idx, "about:version", true);
+                        let version = |s: &Session| s.app.tab().unwrap().current_url.as_ref().is_some_and(|u| u.path == "version");
+                        assert!(s.pump_until(Duration::from_secs(10), |s| version(s)));
+                        let entries = list(&s);
+                        s.app.go_history_tab(idx, -1);
+                        assert!(s.pump_until(Duration::from_secs(10), |s| shown(s)));
+                        assert_eq!(list(&s), entries);
+                        s.app.go_history_tab(idx, 1);
+                        assert!(s.pump_until(Duration::from_secs(10), |s| version(s)));
+                        assert_eq!(list(&s), entries);
+                    }
                     s.finish();
                 }
             }

@@ -1382,7 +1382,8 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
                             binding.acknowledge(ticket);
                         }
                     }
-                    (entry.sink)(tab, epoch, FromContent::Loading(None));
+                    let load = lock(&entry.document).loads.seen();
+                    (entry.sink)(tab, epoch, FromContent::Loading { load, phase: None });
                     continue;
                 }
             }
@@ -1400,8 +1401,16 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
                 process.selection.select(&request.url);
             }
         }
-        nav::note_sent(&entry, &msg);
-        lock(&entry.document).sent(&msg);
+        {
+            let mut document = lock(&entry.document);
+            nav::note_sent(&entry, &msg);
+            if msg.context_load() {
+                if let Some(loads) = entry.binding.as_ref().and_then(|b| b.loads.as_ref()) {
+                    loads.context_sent(document.loads.sent());
+                }
+            }
+            document.sent(&msg);
+        }
         match &msg {
             ToContent::Navigate { request, .. } | ToContent::ContextNavigate { request, .. } => entry.begin_navigation(&request.url),
             ToContent::LoadHtml { url, .. } => entry.begin_navigation(url),
@@ -1627,7 +1636,10 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             // The browser's record, not the renderer's word, says who asks for
             // a load and where the document is.
             let scope = process.scope();
-            if let FromContent::Redirected { url, referrer_policy } = &msg {
+            // Check before consuming a request or changing the document, even
+            // when the UI has yet to read its own copy of the message.
+            if msg.reports_load() && !lock(&entry.document).accept_load(&msg) { return true; }
+            if let FromContent::Redirected { url, referrer_policy, .. } = &msg {
                 let Some(request) = nav::redirected(&entry, url, *referrer_policy, &scope) else {
                     process.refuse("redirect", "not of the navigation in flight");
                     return true;
@@ -1635,7 +1647,6 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 (entry.sink)(tab, epoch, request);
                 return true;
             }
-            if matches!(msg, FromContent::NoDocument) { lock(&entry.document).stayed(); }
             match &mut msg {
                 FromContent::Navigate { request, .. } | FromContent::OpenTab(request) => {
                     let mut rebuilt = match &entry.embedded {
@@ -6934,7 +6945,41 @@ pub(crate) mod tests {
 
     fn committed(url: &str, client: Initiator) -> FromContent {
         let source = crate::profile::EntrySource { client, referrer: None };
-        FromContent::Committed { url: u(url), title: String::new(), push_history: true, source, opaque: false }
+        FromContent::Committed { load: 0, url: u(url), title: String::new(), push_history: true, source, opaque: false }
+    }
+
+    #[test]
+    fn a_late_reply_cannot_spend_the_next_request() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (entry, rx) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
+        let raw = Raw::new(end);
+        let url = u("http://127.0.0.1:1/page");
+        for client in [Initiator::default(), Initiator::Browser] {
+            let request = Request::get(url.clone()).from_client(client);
+            lock(&entry.document).sent(&ToContent::Navigate { request, push_history: true });
+        }
+        let commit = |load| FromContent::Committed {
+            load, url: url.clone(), title: String::new(), push_history: true, source: Default::default(), opaque: false,
+        };
+        // Same address each time. The old commit and the report of a
+        // download must both leave the new request and its source alone.
+        for n in [2, 1] { from_tab(&raw, FromContent::LoadSeen(n)); }
+        from_tab(&raw, commit(1));
+        for n in [2, 3] { from_tab(&raw, FromContent::LoadSeen(n)); }
+        for load in [1, 3] {
+            from_tab(&raw, FromContent::NoDocument { load });
+            from_tab(&raw, commit(load));
+            from_tab(&raw, FromContent::Loading { load, phase: None });
+        }
+        from_tab(&raw, commit(2));
+        let next = || until(&rx, 10, FromContent::reports_load).expect("a load report");
+        assert!(matches!(next(), FromContent::LoadSeen(1)));
+        let FromContent::Committed { load: 1, source, .. } = next() else { panic!("no earlier document") };
+        assert_eq!(source.client, Initiator::default());
+        assert!(matches!(next(), FromContent::LoadSeen(2)));
+        let FromContent::Committed { load: 2, source, .. } = next() else { panic!("wrong load") };
+        assert_eq!(source.client, Initiator::Browser);
     }
 
     #[test]
@@ -6973,15 +7018,18 @@ pub(crate) mod tests {
         let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
         let (entry, rx) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
         let raw = Raw::new(end);
+        let sent = std::cell::Cell::new(0);
         let send = |msg: ToContent| {
             lock(&entry.document).sent(&msg);
             nav::note_sent(&entry, &msg);
+            sent.set(sent.get() + 1);
+            from_tab(&raw, FromContent::LoadSeen(sent.get()));
         };
         let load = |push_history| ToContent::Navigate { request: Request::get(u("http://127.0.0.1:1/auth")).from_client(Initiator::Browser), push_history };
         // The addresses `times` reports open.
         let reports = |to: &str, times: usize| {
             for _ in 0..times {
-                from_tab(&raw, FromContent::Redirected { url: u(to), referrer_policy: ReferrerPolicy::default() });
+                from_tab(&raw, FromContent::Redirected { load: sent.get(), url: u(to), referrer_policy: ReferrerPolicy::default() });
             }
             from_tab(&raw, FromContent::Dialog("still there".into()));
             std::iter::from_fn(|| until(&rx, 10, |m| matches!(m, FromContent::Navigate { .. } | FromContent::Dialog(_))))
@@ -6995,6 +7043,9 @@ pub(crate) mod tests {
         assert!(reports(there, 1).is_empty(), "nothing was sent");
         for push in [true, false] {
             send(load(push));
+            from_tab(&raw, FromContent::Redirected {
+                load: sent.get() - 1, url: u("http://localhost:1/old"), referrer_policy: ReferrerPolicy::default(),
+            });
             assert_eq!(reports(there, 3), [(there.to_string(), push, true)]);
         }
         send(load(true));

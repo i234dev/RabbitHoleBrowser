@@ -588,7 +588,7 @@ fn crash_page_paint_allows_recovery_from_a_later_failure() {
     assert_eq!(replacement.recovery_url.as_ref(), Some(&url));
     let epoch = replacement.epoch;
     app.on_content(None, id, epoch, FromContent::Committed {
-        url,
+        load: 0, url,
         title: "This tab crashed".into(),
         push_history: false, source: Default::default(), opaque: false,
     });
@@ -735,13 +735,13 @@ fn the_page_in_front_keeps_its_picture_while_the_app_is_hidden() {
     app.tabs[idx].zoom = 1.0;
     kept(&mut app);
     let epoch = app.tabs[idx].content.as_ref().unwrap().epoch;
-    app.on_content(None, id, epoch, FromContent::Committed { url: Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
+    app.on_content(None, id, epoch, FromContent::Committed { load: 0, url: Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
     assert!(app.tabs[idx].frame.as_ref().is_none_or(|f| f.pixel_bytes() == 0), "another page");
     // Hidden after the commit, before the new page has painted: the picture on
     // show is still the old page's and is not kept under the new address.
     let next = |app: &mut App, n: u32| {
         let epoch = app.tabs[idx].content.as_ref().unwrap().epoch;
-        app.on_content(None, id, epoch, FromContent::Committed { url: Url::parse(&format!("https://example.test/{n}")).unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
+        app.on_content(None, id, epoch, FromContent::Committed { load: 0, url: Url::parse(&format!("https://example.test/{n}")).unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
     };
     app.on_content(None, id, epoch, FromContent::Frame(page(1)));
     next(&mut app, 2);
@@ -799,7 +799,7 @@ fn no_picture_of_the_last_page_waits_under_the_address_of_the_next() {
                 let (id, epoch) = (app.tabs[idx].id, app.tabs[idx].content.as_ref().unwrap().epoch);
                 let area = app.chrome().page_area();
                 let size = (area.w as u32, area.h as u32);
-                let commit = |app: &mut App| app.on_content(None, id, epoch, FromContent::Committed { url: Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
+                let commit = |app: &mut App| app.on_content(None, id, epoch, FromContent::Committed { load: 0, url: Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
                 let shown = |app: &mut App, color: u32| {
                     app.paint(1200, 800);
                     app.canvas.data.chunks(1200).skip(area.y as usize).take(area.h as usize).flatten().filter(|p| **p == color).count()
