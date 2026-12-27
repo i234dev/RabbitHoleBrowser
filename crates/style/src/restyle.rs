@@ -21,6 +21,7 @@
 use crate::cascade::{compute_element, DeclCache, ElementOut, IndexedRule, MatchCtx, Matched, ScopeIndex, ShareCache, Vars};
 use crate::carousel::{self, CarouselStates, CarouselStyles, Origin};
 use crate::computed::*;
+use crate::vars::{Names, NodeNames};
 use crate::{FontFace, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use rabbithole_css::selector::{carousel_state as state, CarouselPart, Combinator, Compound, Pseudo, Selector, SelectorMatcher};
 use rabbithole_css::MatchState;
@@ -136,22 +137,38 @@ pub(crate) fn ancestor_hashes(sel: &Selector) -> [u32; 4] {
     out
 }
 
-/// Two maps of custom properties compared: kept with the answer, so that their addresses stay theirs.
-type Compared = (Rc<crate::cascade::Vars>, Rc<crate::cascade::Vars>, bool);
+/// The custom properties of an element are no longer `old`: what that is to the elements below.
+struct VarsChange {
+    old: Rc<crate::cascade::Vars>,
+    /// The names whose value changed (see [`crate::vars::Vars::changed_names`]).
+    names: Names,
+}
 
-/// `a == b`, where the elements under one whose custom properties changed ask about the same pair
-/// one after the other.
-fn same_vars(known: &mut Vec<Compared>, a: &Rc<crate::cascade::Vars>, b: &Rc<crate::cascade::Vars>) -> bool {
+/// Two maps of custom properties compared: kept with the answer, so that their addresses stay theirs.
+type Compared = (Rc<crate::cascade::Vars>, Rc<crate::cascade::Vars>, Option<Rc<VarsChange>>);
+
+/// The change from `old` to `new` (`None`: they are equal), where the elements under one whose
+/// custom properties changed ask about the same pair one after the other.
+fn vars_change(known: &mut Vec<Compared>, old: &Rc<crate::cascade::Vars>, new: &Rc<crate::cascade::Vars>) -> Option<Rc<VarsChange>> {
     const KEPT: usize = 8;
-    if let Some((_, _, same)) = known.iter().rev().find(|(x, y, _)| Rc::ptr_eq(x, a) && Rc::ptr_eq(y, b)) {
-        return *same;
+    if Rc::ptr_eq(old, new) {
+        return None;
     }
-    let same = **a == **b;
+    if let Some((.., change)) = known.iter().rev().find(|(x, y, _)| Rc::ptr_eq(x, old) && Rc::ptr_eq(y, new)) {
+        return change.clone();
+    }
+    let change = old.changed_names(new).map(|mut names| {
+        // One that does not inherit takes its initial value below: a map of their own.
+        if crate::registered::active().iter().any(|(name, r)| !r.inherits && { let mut one = Names::default(); one.add(name); one.meets(&names) }) {
+            names = Names::ALL;
+        }
+        Rc::new(VarsChange { old: old.clone(), names })
+    });
     if known.len() >= KEPT {
         known.remove(0);
     }
-    known.push((a.clone(), b.clone(), same));
-    same
+    known.push((old.clone(), new.clone(), change.clone()));
+    change
 }
 
 // ------------------------------------------------------------ invalidation
@@ -1512,6 +1529,8 @@ pub struct StyleEngine {
     vars_memo: Vec<Option<crate::cascade::VarsMemo>>,
     /// Element uses `inherit` on a non-inherited property.
     inherit_dep: Vec<bool>,
+    /// The custom properties the element's declarations name.
+    reads: NodeNames,
     /// Some value of the element (or of its pseudo-elements) was computed
     /// from its `sibling-index()` or `sibling-count()`.
     sibling_dep: Vec<bool>,
@@ -1691,6 +1710,8 @@ impl ElementVars {
 const P_ANY: u8 = 1;
 const P_INH: u8 = 2;
 const P_DISP: u8 = 4;
+/// Its custom properties: those that name one that changed are computed again.
+const P_VARS: u8 = 8;
 
 impl StyleEngine {
     /// Custom function values can depend on measured query containers.
@@ -1704,6 +1725,17 @@ impl StyleEngine {
     pub fn custom_property(&self, node: rabbithole_dom::NodeId, name: &str) -> Option<Vec<rabbithole_css::Token>> {
         let vars = self.vars.get(node)?.as_ref()?;
         crate::cascade::resolve_custom_property(name, vars)
+    }
+
+    /// (For the comparison with a full restyle.) The first of `nodes` whose custom properties, or
+    /// those of its pseudo-elements, are not the ones `full` has.
+    pub fn custom_properties_differ(&self, full: &StyleEngine, tree: &StyledTree, mut nodes: impl Iterator<Item = NodeId>) -> Option<NodeId> {
+        nodes.find(|&n| {
+            let of_pseudos = |e: &StyleEngine| e.pseudo_vars.get(&n).cloned().unwrap_or_default();
+            let (a, b) = (of_pseudos(self), of_pseudos(full));
+            tree.get(n).is_some() && (self.vars.get(n) != full.vars.get(n)
+                || a.len() != b.len() || !a.iter().zip(&b).all(|(x, y)| x.0 == y.0 && x.1 == y.1))
+        })
     }
 
     /// The custom properties in the computed style of an element or one of
@@ -1772,6 +1804,7 @@ impl StyleEngine {
             pseudo_vars: HashMap::new(),
             vars_memo: Vec::new(),
             inherit_dep: Vec::new(),
+            reads: NodeNames::default(),
             sibling_dep: Vec::new(),
             any_sibling_dep: false,
             need: Vec::new(),
@@ -1874,6 +1907,7 @@ impl StyleEngine {
         self.pseudo_vars.clear();
         self.vars_memo = (0..n).map(|_| None).collect();
         self.inherit_dep = vec![false; n];
+        self.reads.clear(n);
         self.sibling_dep = vec![false; n];
         self.any_sibling_dep = false;
         self.need = vec![0; n];
@@ -2087,6 +2121,7 @@ impl StyleEngine {
             self.vars.resize(n, None);
             self.vars_memo.resize_with(n, || None);
             self.inherit_dep.resize(n, false);
+            self.reads.grow(n);
             self.sibling_dep.resize(n, false);
         }
         self.need.clear();
@@ -2723,7 +2758,7 @@ impl StyleEngine {
     ) -> usize {
         let Some(html) = doc.html_element().or_else(|| doc.svg_root()) else { return 0 };
         enum Step {
-            Enter { node: NodeId, parent: Rc<ComputedStyle>, pvars: Rc<Vars>, root_fs: f32, force: bool, pchange: u8 },
+            Enter { node: NodeId, parent: Rc<ComputedStyle>, pvars: Rc<Vars>, root_fs: f32, force: bool, pchange: u8, pvchange: Option<Rc<VarsChange>> },
             Exit(NodeId),
         }
         let matcher = SelectorMatcher::new(doc, opts.state).with_class_filter();
@@ -2753,15 +2788,15 @@ impl StyleEngine {
         let root_parent = parent.and_then(|p| tree.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
         let pvars = parent.and_then(|p| self.vars.get(p)?.clone()).unwrap_or_else(Vars::empty);
         let root_fs = if start == html { 16.0 } else { tree.root_font_size };
-        let mut stack = vec![Step::Enter { node: start, parent: root_parent, pvars, root_fs, force: all, pchange: 0 }];
+        let mut stack = vec![Step::Enter { node: start, parent: root_parent, pvars, root_fs, force: all, pchange: 0, pvchange: None }];
         let mut recomputed = 0;
         while let Some(step) = stack.pop() {
-            let (node, parent, pvars, root_fs, force, pchange) = match step {
+            let (node, parent, pvars, root_fs, force, pchange, pvchange) = match step {
                 Step::Exit(n) => {
                     bloom.pop(doc, n);
                     continue;
                 }
-                Step::Enter { node, parent, pvars, root_fs, force, pchange } => (node, parent, pvars, root_fs, force, pchange),
+                Step::Enter { node, parent, pvars, root_fs, force, pchange, pvchange } => (node, parent, pvars, root_fs, force, pchange, pvchange),
             };
             if doc.element(node).is_none() {
                 continue;
@@ -2774,8 +2809,13 @@ impl StyleEngine {
                 || flags & N_SELF != 0
                 || old.is_none()
                 || pchange & (P_INH | P_DISP) != 0
-                || (pchange & P_ANY != 0 && self.inherit_dep[node]);
+                || (pchange & P_ANY != 0 && self.inherit_dep[node])
+                || pvchange.as_ref().is_some_and(|c| {
+                    // (With custom properties of its own, its map is a layer over the old one.)
+                    c.names.meets(&self.reads.get(node)) || !self.vars[node].as_ref().is_some_and(|v| Rc::ptr_eq(v, &c.old)) || self.pseudo_vars.contains_key(&node)
+                });
             let mut child_change = 0u8;
+            let mut vchange = None;
             let mut root_fs = root_fs;
             let (style, vars) = if recompute {
                 recomputed += 1;
@@ -2784,6 +2824,7 @@ impl StyleEngine {
                 let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: (!sampling).then_some(&bloom), style_source: Some(&so_far) };
                 let out: ElementOut = compute_element(doc, node, &parent, &pvars, root_fs, &cx, &mut decls, Some(&mut share), &mut candidates, &mut matched, Some(&mut self.vars_memo[node]));
                 self.inherit_dep[node] = out.inherit_dep;
+                self.reads.set(node, out.reads);
                 self.sibling_dep[node] = out.sibling_dep;
                 self.any_sibling_dep |= out.sibling_dep;
                 if node == html {
@@ -2825,13 +2866,17 @@ impl StyleEngine {
                     }
                 };
                 let vars = match &self.vars[node] {
-                    Some(v) if Rc::ptr_eq(v, &out.vars) || same_vars(&mut compared, v, &out.vars) => v.clone(),
-                    _ => {
-                        if let Some(v) = &self.vars[node] {
-                            child_change |= P_INH;
-                            // A style query reads the custom properties of any
-                            // ancestor, inherited or not.
-                            if self.index.has_style_queries {
+                    Some(v) => match pvchange.as_ref()
+                        .filter(|c| !Rc::ptr_eq(v, &out.vars) && v.changed_only_below(&out.vars, &c.old, &pvars, &c.names))
+                        .map(|c| Rc::new(VarsChange { old: v.clone(), names: c.names }))
+                        .or_else(|| vars_change(&mut compared, v, &out.vars))
+                    {
+                        None => v.clone(),
+                        Some(change) => {
+                            child_change |= P_VARS;
+                            // A container query reads the custom properties of
+                            // any ancestor, inherited or not.
+                            if self.index.query_names.meets(&change.names) {
                                 force = true;
                             }
                             if debug_enabled() && (node == html || Some(node) == doc.body()) {
@@ -2839,9 +2884,11 @@ impl StyleEngine {
                                 let differ: Vec<&std::rc::Rc<str>> = a.keys().chain(b.keys()).filter(|k| a.get(*k) != b.get(*k)).take(5).collect();
                                 eprintln!("[incr] custom properties of <{}> changed: {differ:?}", doc.tag(node).unwrap_or("?"));
                             }
+                            vchange = Some(change);
+                            out.vars
                         }
-                        out.vars
-                    }
+                    },
+                    None => out.vars,
                 };
                 self.vars[node] = Some(vars.clone());
                 if !out.pseudo_vars.is_empty() {
@@ -2888,6 +2935,12 @@ impl StyleEngine {
                 tree.styles[node] = Some(style.clone());
                 (style, vars)
             } else {
+                if pvchange.is_some() {
+                    // It names none of those that changed, but inherits them.
+                    self.vars[node] = Some(pvars.clone());
+                    child_change |= P_VARS;
+                    vchange = pvchange;
+                }
                 let vars = self.vars[node].clone().unwrap_or_else(|| pvars.clone());
                 let style = old.clone().expect("visible element has a style");
                 if node == html {
@@ -2934,7 +2987,7 @@ impl StyleEngine {
                 .filter(|&k| !only_marked || self.need[k] != 0 || tree.styles[k].is_none())
                 .collect();
             for &k in kids.iter().rev() {
-                stack.push(Step::Enter { node: k, parent: style.clone(), pvars: vars.clone(), root_fs, force, pchange: child_change });
+                stack.push(Step::Enter { node: k, parent: style.clone(), pvars: vars.clone(), root_fs, force, pchange: child_change, pvchange: vchange.clone() });
             }
         }
         self.decls = decls;
