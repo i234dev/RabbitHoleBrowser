@@ -23,6 +23,12 @@ pub(crate) fn embedding_headers(headers: &[(String, String)]) -> (Vec<(String, b
     (csp, (!xfo.is_empty()).then(|| xfo.join(", ")))
 }
 
+/// Whether a frame's response may not be shown under `ancestors`.
+pub(crate) fn refuses_embedding(url: &Url, headers: &[(String, String)], ancestors: &[String]) -> bool {
+    let (csp, xfo) = embedding_headers(headers);
+    url.is_http() && (!csp.is_empty() || xfo.is_some()) && frame_response_blocked(&csp, xfo.as_deref(), url, ancestors).0
+}
+
 /// Broker-side embedding check, before sending a response body or
 /// discovering any subresources in a child renderer.
 pub fn allows_embedded_headers(url: &Url, headers: &[(String, String)], ancestors: &[String]) -> bool {

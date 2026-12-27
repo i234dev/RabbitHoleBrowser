@@ -15,13 +15,13 @@ const PAGE: &str = "<!doctype html><script>var loaded = 0; function n(f) { var d
 <iframe id=none src='/none' onload='n(this)'></iframe><iframe id=same src='/same' onload='n(this)'></iframe>
 <iframe id=both src='/both' onload='n(this)'></iframe>";
 
-fn serve(reports: Arc<Mutex<Vec<String>>>) -> String {
+fn serve(reports: Arc<Mutex<Vec<String>>>, asked: Arc<Mutex<Vec<String>>>) -> String {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", server.local_addr().unwrap());
     std::thread::spawn(move || {
         for stream in server.incoming() {
             let Ok(mut stream) = stream else { break };
-            let reports = reports.clone();
+            let (reports, asked) = (reports.clone(), asked.clone());
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
@@ -29,6 +29,7 @@ fn serve(reports: Arc<Mutex<Vec<String>>>) -> String {
                     return;
                 }
                 let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
+                asked.lock().unwrap().push(path.clone());
                 let mut length = 0usize;
                 loop {
                     let mut h = String::new();
@@ -41,7 +42,7 @@ fn serve(reports: Arc<Mutex<Vec<String>>>) -> String {
                 }
                 let mut body = vec![0; length];
                 let _ = reader.read_exact(&mut body);
-                let framed = "<!doctype html><body>framed</body>";
+                let framed = format!("<!doctype html><link rel=stylesheet href='/style?{path}'><script src='/script?{path}'></script><body><img src='/image?{path}'>framed</body>");
                 let (extra, body) = match path.as_str() {
                     "/page" => ("", PAGE.to_string()),
                     "/deny" => ("X-Frame-Options: DENY\r\n", framed.to_string()),
@@ -66,7 +67,8 @@ fn serve(reports: Arc<Mutex<Vec<String>>>) -> String {
 #[test]
 fn framed_responses_obey_frame_ancestors_and_x_frame_options() {
     let reports = Arc::new(Mutex::new(Vec::new()));
-    let origin = serve(reports.clone());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let origin = serve(reports.clone(), asked.clone());
     let mut engine = Engine::new_bundled_fonts_only();
     engine.scripting = true;
     engine.loader.load_scripts = true;
@@ -87,6 +89,14 @@ fn framed_responses_obey_frame_ancestors_and_x_frame_options() {
     while reports.lock().unwrap().is_empty() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
+    // What is refused asks for nothing.
+    let asked = asked.lock().unwrap();
+    for kind in ["style", "script"] {
+        let mut of: Vec<&str> = asked.iter().filter_map(|p| p.strip_prefix(&format!("/{kind}?/"))).collect();
+        of.sort();
+        assert_eq!(of, ["both", "ok", "same"], "{kind}");
+    }
+    assert!(!asked.iter().any(|p| p.ends_with("?/deny") || p.ends_with("?/none")), "{asked:?}");
     let reports = reports.lock().unwrap();
     assert_eq!(reports.len(), 1);
     assert!(reports[0].contains("\"effective-directive\":\"frame-ancestors\"") && reports[0].contains("/none"), "{}", reports[0]);
