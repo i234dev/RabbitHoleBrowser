@@ -2456,3 +2456,29 @@ fn what_is_told_of_a_large_frame_has_a_limit() {
         }
     }
 }
+
+/// A page puts what its frame needs on the frame's window as soon as it has
+/// inserted it: the document stays when it is the one `src` asks for.
+#[test]
+fn a_blank_frame_keeps_its_window_until_its_src_changes() {
+    let (mut engine, _) = isolated(OWNER);
+    let mut page = engine.load_html("<body></body>", url(OWNER), VIEW);
+    let ticks = |page: &mut Page| for _ in 0..40 {
+        engine.tick(page);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    check(&engine, &mut page, r#"window.loads = [0, 0, 0]; window.f = ['', 'about:blank', 'javascript:void(0)'].map((src, i) => {
+        const f = document.createElement('iframe');
+        if (src) f.src = src;
+        f.onload = () => loads[i]++;
+        document.body.appendChild(f);
+        f.contentWindow.mark = f.mark = {};
+        return f;
+    }); true"#);
+    ticks(&mut page);
+    check(&engine, &mut page, "f.every(f => f.contentWindow.mark === f.mark)");
+    check(&engine, &mut page, "loads.join() === '1,1,1'");
+    engine.eval_in_page(&mut page, "f[1].src = 'about:blank'");
+    ticks(&mut page);
+    check(&engine, &mut page, "f[1].contentWindow.mark === undefined && loads[1] === 2");
+}
