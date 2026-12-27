@@ -2806,6 +2806,31 @@ fn chromium_family_surface() {
 }
 
 #[test]
+fn plugins_hold_their_mime_types_by_index_and_by_name() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const all = [];
+        for (let i = 0; i < navigator.plugins.length; i++) for (let j = 0; j < navigator.plugins[i].length; j++) all.push(navigator.plugins[i][j].type + '~' + navigator.plugins[i][j].suffixes);
+        console.log(all.length, all[0], all[1]);
+        const p = navigator.plugins[0];
+        console.log(p[0] === p.item(0), p['text/pdf'] === p[1], Object.keys(p).join(), p[2]);
+        "#,
+    );
+    assert_eq!(out[0], "10 application/pdf~pdf text/pdf~pdf");
+    assert_eq!(out[1], "true true 0,1 undefined");
+}
+
+#[test]
+fn the_animations_of_an_svg_can_be_paused() {
+    let out = logs_of(
+        "<html><body><svg id=s></svg></body></html>",
+        "const s = document.getElementById('s'); const r = [s.animationsPaused()]; s.pauseAnimations(); r.push(s.animationsPaused()); s.unpauseAnimations(); r.push(s.animationsPaused()); console.log(r.join());",
+    );
+    assert_eq!(out[0], "false,true,false");
+}
+
+#[test]
 fn web_locks_reject_conflicting_options_before_touching_queue() {
     let out = logs_of(
         "<html><body></body></html>",

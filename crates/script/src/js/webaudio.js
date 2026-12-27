@@ -130,18 +130,33 @@
   }
   /// Effective gain from `node` to the destination (product along the
   /// strongest path; 0 when not connected).
-  function pathGain(node, seen = new Set()) {
-    if (node instanceof AudioDestinationNode) return 1;
+  function pathGain(node, seen = new Set(), target = null, route = null) {
+    if (route && node instanceof AnalyserNode) route.monitor = true;
+    if (node === target) return 1;
+    if (node instanceof AudioDestinationNode) return target === null ? 1 : 0;
     if (seen.has(node)) return 0;
     seen.add(node);
     const own = node instanceof GainNode ? node[S].gain.value : 1;
     let best = 0;
-    for (const n of node[S].out) if (n instanceof AudioNode) best = Math.max(best, pathGain(n, seen));
+    for (const n of node[S].out) if (n instanceof AudioNode) {
+      const gain = pathGain(n, seen, target, route);
+      if (target === null) best = Math.max(best, gain);
+      else if (Math.abs(gain) > Math.abs(best)) best = gain;
+    }
     seen.delete(node);
     return own * best;
   }
+  function refreshElements(ctx) {
+    const state = ctx[S], running = state.state === 'running';
+    for (const source of state.elements) {
+      const route = { monitor: false };
+      const gain = running ? pathGain(source, new Set(), state.destination, route) : 0;
+      source[S].route.update(running, gain, route.monitor ? state.rate : 0);
+    }
+  }
   function refreshGains(ctx) {
     for (const v of ctx[S].voices) v.updateGain();
+    refreshElements(ctx);
   }
 
   class AudioDestinationNode extends AudioNode {
@@ -377,7 +392,7 @@
   N.installHandlers(BaseAudioContext.prototype, ['statechange']);
 
   function initContext(c, rate, state) {
-    defineProperty(c, S, { value: { rate, state, base: 0, since: performance.now(), voices: new Set(), nodes: new Set(), pumpTimer: 0, destination: null, processors: new Map() } });
+    defineProperty(c, S, { value: { rate, state, base: 0, since: performance.now(), voices: new Set(), nodes: new Set(), elements: new Set(), pumpTimer: 0, destination: null, processors: new Map() } });
     const d = Object.create(AudioDestinationNode.prototype);
     initNode(d, c, 1, 0);
     c[S].destination = d;
@@ -389,6 +404,7 @@
     s.since = performance.now();
     s.state = state;
     for (const v of s.voices) N.waVoicePlay(v.id, state === 'running');
+    refreshElements(c);
     queueMicrotask(() => c.dispatchEvent(new Event('statechange')));
   }
 
@@ -488,10 +504,56 @@
   };
   const param = (n, key, o, d, min, max) => { n[S][key] = newParam(n[S].ctx, num(o[key], d), min, max); };
 
+  // An analyser can have input without being wired to the destination.
+  // Read only players upstream of this node, with the gain to this point.
+  const FloatSamples = bindings.UniformFloats;
+  function elementSignal(analyser) {
+    const state = analyser[S], ctx = state.ctx[S];
+    if (ctx.state !== 'running') return null;
+    let mix = null;
+    for (const source of ctx.elements) {
+      const gain = pathGain(source, new Set(), analyser);
+      if (!gain) continue;
+      const buffer = source[S].route.samples(state.fftSize);
+      if (!buffer) continue;
+      const samples = new FloatSamples(buffer);
+      if (!mix) mix = new FloatSamples(state.fftSize);
+      for (let i = 0; i < samples.length; ++i) mix[i] += samples[i] * gain;
+    }
+    return mix;
+  }
+  function timeData(analyser, out, bytes) {
+    const samples = elementSignal(analyser), n = Math.min(out.length, analyser[S].fftSize);
+    if (!samples) { out.fill(bytes ? 128 : 0, 0, n); return; }
+    for (let i = 0; i < n; ++i) {
+      const x = samples[i];
+      out[i] = bytes ? Math.max(0, Math.min(255, Math.floor(128 * (1 + x)))) : x;
+    }
+  }
+  function frequencyData(analyser, out, bytes) {
+    const state = analyser[S], n = Math.min(out.length, state.fftSize / 2);
+    const samples = elementSignal(analyser);
+    if (!samples) {
+      state.spectrum = null;
+      out.fill(bytes ? 0 : -Infinity, 0, n);
+      return;
+    }
+    const bins = new FloatSamples(N.waElementSpectrum(samples));
+    const previous = state.spectrum, k = state.smoothing;
+    for (let i = 0; i < bins.length; ++i) {
+      bins[i] = (1 - k) * bins[i] + k * (previous ? previous[i] : 0);
+      if (i >= n) continue;
+      const db = 20 * Math.log10(bins[i]);
+      const scale = (db - state.minDecibels) / (state.maxDecibels - state.minDecibels);
+      out[i] = bytes ? Math.max(0, Math.min(255, Math.floor(255 * scale))) : db;
+    }
+    state.spectrum = bins;
+  }
+
   class AnalyserNode extends AudioNode {
     constructor(ctx, options) {
       const [n, o] = nodeOf(new.target, ctx, 'AnalyserNode', 1, 1, options, { channelCount: 2 });
-      Object.assign(n[S], { fftSize: 2048, minDecibels: -100, maxDecibels: -30, smoothing: 0.8 });
+      Object.assign(n[S], { fftSize: 2048, minDecibels: -100, maxDecibels: -30, smoothing: 0.8, spectrum: null });
       if (o.fftSize !== undefined) n.fftSize = o.fftSize;
       const min = num(o.minDecibels, -100), max = num(o.maxDecibels, -30);
       if (min >= max) throw domError("Failed to construct 'AnalyserNode': minDecibels must be less than maxDecibels.", 'IndexSizeError');
@@ -504,6 +566,7 @@
     set fftSize(v) {
       v = v >>> 0;
       if (v < 32 || v > 32768 || (v & (v - 1))) throw domError(`Failed to set the 'fftSize' property on 'AnalyserNode': The value provided (${v}) is not a power of two in the range [32, 32768].`, 'IndexSizeError');
+      if (v !== this[S].fftSize) this[S].spectrum = null;
       this[S].fftSize = v;
     }
     get frequencyBinCount() { return this[S].fftSize / 2; }
@@ -513,10 +576,10 @@
     set maxDecibels(v) { v = num(v); if (v <= this[S].minDecibels) throw domError('maxDecibels must be greater than minDecibels.', 'IndexSizeError'); this[S].maxDecibels = v; }
     get smoothingTimeConstant() { return this[S].smoothing; }
     set smoothingTimeConstant(v) { v = num(v); if (v < 0 || v > 1) throw domError(`The smoothing value provided (${v}) is outside the range [0, 1].`, 'IndexSizeError'); this[S].smoothing = v; }
-    getFloatFrequencyData(a) { a.fill(-Infinity, 0, Math.min(a.length, this.frequencyBinCount)); }
-    getByteFrequencyData(a) { a.fill(0, 0, Math.min(a.length, this.frequencyBinCount)); }
-    getFloatTimeDomainData(a) { a.fill(0, 0, Math.min(a.length, this.fftSize)); }
-    getByteTimeDomainData(a) { a.fill(128, 0, Math.min(a.length, this.fftSize)); }
+    getFloatFrequencyData(a) { frequencyData(this, a, false); }
+    getByteFrequencyData(a) { frequencyData(this, a, true); }
+    getFloatTimeDomainData(a) { timeData(this, a, false); }
+    getByteTimeDomainData(a) { timeData(this, a, true); }
   }
 
   const BIQUAD_TYPES = ['lowpass', 'highpass', 'bandpass', 'lowshelf', 'highshelf', 'peaking', 'notch', 'allpass'];
@@ -691,10 +754,15 @@
     constructor(ctx, options) {
       if (!(ctx instanceof AudioContext)) throw new TypeError("Failed to construct 'MediaElementAudioSourceNode': parameter 1 is not of type 'AudioContext'.");
       const o = dict(options, 'MediaElementAudioSourceNode');
-      if (!(o.mediaElement instanceof g.HTMLMediaElement)) throw new TypeError("Failed to construct 'MediaElementAudioSourceNode': required member mediaElement is not an HTMLMediaElement.");
+      const element = o.mediaElement;
+      if (!(element instanceof g.HTMLMediaElement)) throw new TypeError("Failed to construct 'MediaElementAudioSourceNode': required member mediaElement is not an HTMLMediaElement.");
       const n = Object.create(new.target.prototype);
+      const route = N.mediaAudioSource(element);
       initNode(n, ctx, 0, 1);
-      n[S].element = o.mediaElement;
+      n[S].element = element;
+      n[S].route = route;
+      ctx[S].elements.add(n);
+      refreshElements(ctx);
       return n;
     }
     get mediaElement() { return this[S].element; }

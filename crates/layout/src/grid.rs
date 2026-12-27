@@ -2394,6 +2394,11 @@ impl<'a> Layouter<'a> {
             .filter(|_| !pct(child.style.width));
         let (min,max)=match preferred {
             Some(w) if child.wm_wrapper&&!bb&&it.edges.pb_h==0. =>{let w=w+wrapped_padding_border(child,cbw);(w,w)},
+            // (A percentage maximum compresses a replaced item too, down to its minimum width.)
+            Some(w) if child.kind==BoxKind::Image&&!child.style.writing_mode.is_vertical()&&!child.style.min_width.is_intrinsic()&&crate::intrinsic::compressible_width(child.style.max_width)=>{
+                let floor=if pct(child.style.min_width) {0.} else {resolve_size(child.style.min_width,Some(cbw),bb,it.edges.pb_h).unwrap_or(0.)};
+                (floor,w.max(floor))
+            },
             Some(w)=>(w,w),
             _ if ratio_width.is_some()=>{let w=ratio_width.unwrap_or(0.);(w,w)},
             // A percentage of the (still indefinite) grid area behaves as auto.

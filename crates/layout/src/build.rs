@@ -1046,7 +1046,7 @@ impl<'a> Builder<'a> {
             if tag == "ruby" && children.iter().any(|c| c.kind == BoxKind::Inline && c.node.is_some_and(|n| doc.tag(n) == Some("rt"))) {
                 children = self.ruby_pairs(children, &style);
             }
-            let splits = children.iter().any(|c| matches!(c.kind, BoxKind::Block | BoxKind::Table) && c.flow.is_in_flow());
+            let splits = children.iter().any(LayoutBox::splits_inline);
             if !splits {
                 b.children = children;
                 b.formatting = Formatting::Inline;
@@ -1065,7 +1065,7 @@ impl<'a> Builder<'a> {
                 part
             };
             for c in children {
-                if matches!(c.kind, BoxKind::Block | BoxKind::Table) && c.flow.is_in_flow() {
+                if c.splits_inline() {
                     if !run.is_empty() || parts.is_empty() {
                         parts.push(make_inline(std::mem::take(&mut run)));
                     }
@@ -1251,15 +1251,7 @@ impl<'a> Builder<'a> {
         {
             return;
         }
-        let columns = self.doc().attr(node, "size").and_then(|s| {
-            let s = s.trim_start_matches([' ', '\t', '\r', '\n', '\x0c']);
-            let s = s.strip_prefix('+').unwrap_or(s);
-            let digits = s.bytes().take_while(u8::is_ascii_digit).count();
-            s[..digits].parse::<u32>().ok().filter(|&n| n > 0)
-        }).unwrap_or(20);
-        let fonts = self.ctx.fonts;
-        let font = fonts.select_family_stretch(&style.font_family_list, style.font_family, style.font_weight, style.is_italic(), style.font_stretch_percent());
-        let mut size = fonts.text_entry_width(font, style.font_size, columns);
+        let mut size = text_entry_width(self.ctx, node, style);
         if style.box_sizing == BoxSizing::BorderBox {
             size += if vertical { crate::block::vertical_extras(style) } else { crate::block::horizontal_extras(style, 0.0) };
         }
@@ -1277,7 +1269,7 @@ impl<'a> Builder<'a> {
     fn build_input(&self, node: NodeId, style: &Rc<ComputedStyle>) -> Vec<LayoutBox> {
         let doc = self.doc();
         let ty = input_type(doc, node);
-        if matches!(ty.as_str(), "text" | "search" | "tel" | "url" | "email" | "password") && !style.field_sizing_content() {
+        if is_text_entry(&ty) && !style.field_sizing_content() {
             self.size_text_entry(node, style);
         }
         let appearance_none = style.appearance == rabbithole_style::Appearance::None;
@@ -1916,6 +1908,24 @@ fn anonymous_style(parent: &ComputedStyle, display: Display) -> ComputedStyle {
 /// Width reserved for the drop-down arrow of a `<select>` (painted by the
 /// display list at the right of the content box).
 pub(crate) const SELECT_ARROW_WIDTH: f32 = 20.0;
+
+/// Whether an `<input>` of this type is a line of text `size` characters wide.
+pub(crate) fn is_text_entry(ty: &str) -> bool {
+    matches!(ty, "text" | "search" | "tel" | "url" | "email" | "password")
+}
+
+/// The content width of a text entry sized by its `size` attribute, whatever
+/// its value or placeholder.
+pub(crate) fn text_entry_width(ctx: &LayoutContext, node: NodeId, style: &ComputedStyle) -> f32 {
+    let columns = ctx.doc.attr(node, "size").and_then(|s| {
+        let s = s.trim_start_matches([' ', '\t', '\r', '\n', '\x0c']);
+        let s = s.strip_prefix('+').unwrap_or(s);
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        s[..digits].parse::<u32>().ok().filter(|&n| n > 0)
+    }).unwrap_or(20);
+    let font = ctx.fonts.select_family_stretch(&style.font_family_list, style.font_family, style.font_weight, style.is_italic(), style.font_stretch_percent());
+    ctx.fonts.text_entry_width(font, style.font_size, columns)
+}
 
 /// The `type` of an `<input>`, lower-cased (`text` when missing or
 /// unknown).

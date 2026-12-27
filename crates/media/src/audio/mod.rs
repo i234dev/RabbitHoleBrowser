@@ -14,6 +14,8 @@
 //! sink plays to a WAV file (used to verify decoding on machines without a
 //! sound card); [`stats`] counts and checksums the mixed samples.
 
+mod element;
+pub use element::{element_spectrum, MediaReadAccess};
 mod null;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod pulse;
@@ -279,6 +281,8 @@ struct SinkState {
     /// Gain applied at the end of the last mixed buffer (ramps to the
     /// target to avoid clicks).
     last_gain: f32,
+    /// Absent until a MediaElementAudioSourceNode takes over the output.
+    element: Option<Box<element::ElementRoute>>,
     /// No more audio will be pushed (end of stream).
     eos: bool,
     /// Media time heard now (mixed time minus device latency).
@@ -312,6 +316,7 @@ impl AudioSink {
                 muted: false,
                 speed: 1.0,
                 last_gain: 1.0,
+                element: None,
                 eos: false,
                 clock: 0.0,
                 floor: 0.0,
@@ -394,6 +399,7 @@ impl AudioSink {
     pub fn flush(&self, time: f64) {
         let mut st = self.st();
         st.queue.clear();
+        st.reset_monitor();
         st.pos = 0.0;
         st.queue_start = time;
         st.clock = time;
@@ -407,6 +413,7 @@ impl AudioSink {
         let mut st = self.st();
         st.playing = playing;
         if !playing {
+            st.reset_monitor();
             st.underrun = false;
         }
         drop(st);
@@ -416,11 +423,15 @@ impl AudioSink {
     }
 
     pub fn set_volume(&self, volume: f32) {
-        self.st().volume = volume.clamp(0.0, 1.0);
+        let mut st = self.st();
+        st.volume = volume.clamp(0.0, 1.0);
+        if st.volume == 0.0 { st.reset_monitor(); }
     }
 
     pub fn set_muted(&self, muted: bool) {
-        self.st().muted = muted;
+        let mut st = self.st();
+        st.muted = muted;
+        if muted { st.reset_monitor(); }
     }
 
     /// Playback rate (resampled: pitch follows the rate).
@@ -708,7 +719,20 @@ fn mix_sink(st: &mut SinkState, out: &mut [[f32; 2]], dev_rate: u32, latency: f6
         }
         return;
     }
-    let target_gain = if st.muted { 0.0 } else { st.volume };
+    let volume = if st.muted { 0.0 } else { st.volume };
+    // Only the ordinary device path ramps from the preceding block. A
+    // newly routed element or a denied response must never fade through
+    // the old direct gain, even for the first output sample.
+    let mut monitor = None;
+    let (from_gain, target_gain) = match &mut st.element {
+        None => (st.last_gain, volume),
+        Some(route) if route.allowed() => {
+            monitor = route.monitor.as_mut();
+            let gain = route.gain * volume;
+            (gain, gain)
+        }
+        Some(_) => (0.0, 0.0),
+    };
     let step = st.rate as f64 * st.speed / dev_rate as f64;
     let n = out.len();
     let mut produced = 0usize;
@@ -728,11 +752,19 @@ fn mix_sink(st: &mut SinkState, out: &mut [[f32; 2]], dev_rate: u32, latency: f6
             [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
         };
         let t = i as f32 / n as f32;
-        let g = st.last_gain + (target_gain - st.last_gain) * t;
-        o[0] += s[0] * g;
-        o[1] += s[1] * g;
+        let g = from_gain + (target_gain - from_gain) * t;
+        if let Some(history) = &mut monitor {
+            history.record(0.5 * (s[0] + s[1]) * volume, dev_rate);
+        }
+        if g != 0.0 {
+            o[0] += s[0] * g;
+            o[1] += s[1] * g;
+        }
         st.pos += step;
         produced += 1;
+    }
+    if let Some(history) = monitor {
+        for _ in produced..n { history.record(0.0, dev_rate); }
     }
     st.last_gain = target_gain;
     st.frames_mixed += produced as u64;

@@ -1526,7 +1526,7 @@ impl<'a> Layouter<'a> {
     /// one with a value of its own, not a button or a toggle. (Images keep
     /// their content size suggestion, §4.5 taking the smaller of it and
     /// the resolved size.)
-    fn compressible(&self, b: &LayoutBox) -> bool {
+    pub(crate) fn compressible(&self, b: &LayoutBox) -> bool {
         // (An orthogonal control is inside its writing-mode wrapper.)
         let b = if b.wm_wrapper { b.children.first().unwrap_or(b) } else { b };
         // (Sliders are widgets, known by their node only.)
