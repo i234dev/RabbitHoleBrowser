@@ -419,6 +419,7 @@ impl Encode for WindowOpenRequest {
         self.name.encode(w);
         self.noopener.encode(w);
         self.noreferrer.encode(w);
+        self.activated.encode(w);
     }
 }
 impl Decode for WindowOpenRequest {
@@ -432,6 +433,7 @@ impl Decode for WindowOpenRequest {
             name: String::decode(r)?,
             noopener: bool::decode(r)?,
             noreferrer: bool::decode(r)?,
+            activated: bool::decode(r)?,
         })
     }
 }

@@ -13,7 +13,8 @@ use super::tab::{is_passive_key, ACTIVATION};
 use super::{chrome, client_may_open, App};
 
 /// How long a followed link may take to ask for its tab: a page can be busy
-/// when the user clicks. (`window.open` has `ACTIVATION`.)
+/// when the user clicks. (`window.open` has `ACTIVATION`, from when the page
+/// heard of the press.)
 pub(super) const LINK_ACTIVATION: Duration = Duration::from_secs(30);
 /// How long the notice stays, from the first window it is about.
 pub(super) const NOTICE_LIFE: Duration = Duration::from_secs(8);
@@ -77,6 +78,12 @@ impl Presses {
 
     pub fn forget(&self) {
         *self.lock() = None;
+    }
+
+    /// The press was `by` earlier.
+    #[cfg(test)]
+    pub fn age(&self, by: Duration) {
+        if let Some(press) = self.lock().as_mut() { press.at -= by; }
     }
 }
 
