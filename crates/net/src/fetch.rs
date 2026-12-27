@@ -2012,8 +2012,16 @@ impl Fetcher {
     /// [`Fetcher::request_stream`] with the response's URL list
     /// (see [`Fetcher::request_with_url_list`]).
     pub fn request_stream_with_url_list(&self, req: &Request) -> Result<(StreamedResponse, Vec<Url>), FetchError> {
+        self.request_stream_with_tainting(req).map(|(response, urls, _)| (response, urls))
+    }
+
+    /// Keep the browser's response tainting when returning a playable stream.
+    /// A native media fetch may have a full body and HTTP status even when a
+    /// cross-origin hop makes its samples and pixels opaque to script.
+    pub fn request_stream_with_tainting(&self, req: &Request) -> Result<(StreamedResponse, Vec<Url>, ResponseType), FetchError> {
         if !req.url.is_http() {
             let r = self.fetch_local(req)?;
+            let kind = if r.opaque { ResponseType::Opaque } else { ResponseType::Basic };
             let len = r.body.len() as u64;
             return Ok((StreamedResponse {
                 url: r.url,
@@ -2024,7 +2032,7 @@ impl Fetcher {
                 content_length: Some(len),
                 reader: Box::new(std::io::Cursor::new(r.body)),
                 status_text: r.status_text,
-            }, vec![req.url.clone()]));
+            }, vec![req.url.clone()], kind));
         }
         self.check_robots(req)?;
         let id = self.log.as_ref().map(|l| l.begin(req));
@@ -2042,7 +2050,8 @@ impl Fetcher {
             l.finish(id, out.status, &content_type, out.content_length, None);
         }
         let url_list = std::mem::take(&mut out.url_list);
-        Ok((StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body, status_text: out.reason }, url_list))
+        let kind = if out.opaque { ResponseType::Opaque } else { out.kind };
+        Ok((StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body, status_text: out.reason }, url_list, kind))
     }
 
     /// Stream a URL to a file, reporting progress as (bytes so far, total

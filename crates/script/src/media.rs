@@ -347,7 +347,7 @@ impl ByteFetcher for NetFetcher {
             }
         })));
         // (A refused CORS request is a network error.)
-        let (resp, urls) = self.fetcher.request_stream_with_url_list(&req).map_err(|e| {
+        let (resp, urls, kind) = self.fetcher.request_stream_with_tainting(&req).map_err(|e| {
             if is_cross(&req.url) || redirected_cross.load(Ordering::Relaxed) {
                 self.access.response(false);
                 self.opaque_error.store(true, Ordering::Relaxed);
@@ -361,8 +361,12 @@ impl ByteFetcher for NetFetcher {
         // every hop. An opaque answer never grants sample or pixel access.
         let cross_origin = is_cross(&req.url) || redirected_cross.load(Ordering::Relaxed)
             || urls.iter().chain([&resp.url]).any(&is_cross);
-        let cors = self.credentials.is_some() && req.url.is_http() && rabbithole_net::cors_enforced();
-        let readable = resp.status != 0 && (!cross_origin || cors);
+        use rabbithole_net::ResponseType;
+        let readable = resp.status != 0 && match kind {
+            ResponseType::Opaque | ResponseType::OpaqueRedirect => false,
+            ResponseType::Cors => self.credentials.is_some() && req.url.is_http() && rabbithole_net::cors_enforced(),
+            ResponseType::Basic | ResponseType::Default => !cross_origin,
+        };
         self.access.response(readable);
         if !readable {
             self.opaque_error.store(true, Ordering::Relaxed);

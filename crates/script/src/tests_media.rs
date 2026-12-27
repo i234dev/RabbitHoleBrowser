@@ -226,7 +226,7 @@ fn element_audio_foreign_video_is_silent_from_the_start_and_rechecks_src() {
     impl NetworkBroker for MediaBroker {
         fn run(&self, req: &Request, _: bool, _: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
             let body = rabbithole_media::wav::encode(8000, 1, &vec![0.5; 64_000]);
-            let cors = req.mode == Some(RequestMode::Cors);
+            let cors = req.mode == Some(RequestMode::Cors) && req.url.path != "/requested-only.wav";
             let mut headers = vec![("content-type".into(), "audio/wav".into())];
             if cors { headers.push(("access-control-allow-origin".into(), "https://example.test".into())); }
             let mut url_list = vec![req.url.clone()];
@@ -235,11 +235,15 @@ fn element_audio_foreign_video_is_silent_from_the_start_and_rechecks_src() {
                 url_list.push(Url::parse("https://media.test/hop").unwrap());
                 url_list.push(req.url.clone());
             }
+            // The browser can retain the taint of an earlier hop even
+            // when only the final address is available to the renderer.
+            let opaque = req.url.path == "/opaque.wav";
+            if opaque { url_list.clear(); }
             Ok(BrokeredResponse {
                 url: req.url.clone(), status: 200, reason: None, headers,
                 content_length: Some(body.len() as u64),
-                kind: if cors { ResponseType::Cors } else { ResponseType::Default },
-                url_list, opaque: false, raw_head: None, body: Box::new(std::io::Cursor::new(body)), abort: None,
+                kind: if cors { ResponseType::Cors } else { ResponseType::Basic },
+                url_list, opaque, raw_head: None, body: Box::new(std::io::Cursor::new(body)), abort: None,
             })
         }
         fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("no file") }
@@ -272,11 +276,14 @@ fn element_audio_foreign_video_is_silent_from_the_start_and_rechecks_src() {
         ("https://media.test/no-permission.wav", false, false),
         ("https://example.test/direct.wav", false, true),
         ("https://example.test/redirect.wav", false, false),
+        ("https://example.test/opaque.wav", false, false),
+        ("https://media.test/requested-only.wav", true, false),
         ("https://media.test/allowed.wav", true, rabbithole_net::cors_enforced()),
     ] {
         let attr = if cors { "video.setAttribute('crossorigin', 'anonymous')" } else { "video.removeAttribute('crossorigin')" };
         run(&mut env, &mut host, &format!("video.pause(); {attr}; video.src = '{url}'; video.play();"));
-        let advanced = pump(&mut env, &mut host, 15.0, "video.currentTime > .06 || video.error", "video.currentTime > .06 && !video.error");
+        let playing = format!("video.currentSrc === '{url}' && video.currentTime > .06 && !video.error");
+        let advanced = pump(&mut env, &mut host, 15.0, &format!("({playing}) || video.error"), &playing);
         assert_eq!(advanced, "true", "the track actually played for {url}");
         assert_eq!(host.eval_for_console(&mut env, "silent()"), if audible { "false" } else { "true" }, "{url}");
         assert_eq!(host.state.borrow().media_audible(), audible, "{url}");
