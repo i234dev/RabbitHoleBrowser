@@ -708,7 +708,7 @@ impl<'a> Layouter<'a> {
                     it.cross_pos = container_cross - (container_cross - line_start - lc + offset) - outer;
                 }
             }
-            if in_columns && axis == Axis::Row && gap_cross + cross_spacing > 0.0
+            if in_columns && axis == Axis::Row && gap_cross + cross_spacing >= 0.0
                 && (if wrap_reverse { li + 1 < n_lines } else { li > 0 })
             {
                 // The gap is shared by the whole row. Attach it only
@@ -863,6 +863,7 @@ impl<'a> Layouter<'a> {
                     }
                 }
             }
+            crate::multicol::trim_margin_tails(b, &mut gaps);
             let mut columns = Vec::new();
             let mut rows = Vec::new();
             if (parallel && !gaps.is_empty()) || ((parallel || parallel_rows) && !crate::multicol::sliceable_flex(b)) {
@@ -2033,7 +2034,7 @@ fn flex_fraction_size(items: &[FlexFraction], use_max: bool) -> f32 {
 
 /// Is `c` an item in an orthogonal writing mode, whose lines run along the
 /// cross axis of a row?
-fn lines_run_across_row(c: &LayoutBox) -> bool {
+pub(crate) fn lines_run_across_row(c: &LayoutBox) -> bool {
     c.wm_wrapper && c.wm_kind != crate::tree::WmKind::Flip && c.children.first().is_some_and(|r| r.kind != BoxKind::Image)
 }
 

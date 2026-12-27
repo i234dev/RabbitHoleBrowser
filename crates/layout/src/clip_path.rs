@@ -146,14 +146,8 @@ pub fn geometry(b: &LayoutBox, cp: &ClipPath) -> Option<ClipGeometry> {
         ClipPath::Box(which) => {
             let (r, radii) = reference_box(b, *which);
             // Shaped corners (`corner-shape`) shape the box edges too.
-            let outer = box_radii(b);
-            if crate::background::shaped_corners(&b.style, outer) {
-                let path = if r != b.rect && matches!(which, ShapeBox::Padding | ShapeBox::HalfBorder | ShapeBox::Content | ShapeBox::Fill) {
-                    rabbithole_style::shapes::inset_corner_path(b.rect, outer, r, b.style.corner_shape)
-                } else {
-                    rabbithole_style::shapes::corner_shaped_path(r, radii, b.style.corner_shape)
-                };
-                return Some(ClipGeometry { path, rule: FillRule::NonZero, rounded: None });
+            if let Some(shaped) = crate::background::ShapedBox::new(&b.style, b.rect, box_radii(b)) {
+                return Some(ClipGeometry { path: shaped.edge(r), rule: FillRule::NonZero, rounded: None });
             }
             Some(ClipGeometry { path: rounded_rect_path(r, radii), rule: FillRule::NonZero, rounded: Some((r, radii)) })
         }
@@ -169,6 +163,19 @@ pub fn geometry(b: &LayoutBox, cp: &ClipPath) -> Option<ClipGeometry> {
         }
         ClipPath::Url(_) | ClipPath::Image(_) => None,
     }
+}
+
+/// The geometry of a `shape-outside`: as `clip-path`, but the edges from the
+/// border box outwards have corners of their own radii.
+pub(crate) fn float_geometry(b: &LayoutBox, cp: &ClipPath) -> Option<ClipGeometry> {
+    if let ClipPath::Box(which @ (ShapeBox::Margin | ShapeBox::Border)) = cp {
+        if crate::background::shaped_corners(&b.style, box_radii(b)) {
+            let (r, radii) = reference_box(b, *which);
+            let path = rabbithole_style::shapes::superellipse_path(r, radii, b.style.corner_shape);
+            return Some(ClipGeometry { path, rule: FillRule::NonZero, rounded: None });
+        }
+    }
+    geometry(b, cp)
 }
 
 /// Whether the point lies inside the flattened clip (hit testing).

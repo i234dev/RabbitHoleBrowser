@@ -5504,6 +5504,47 @@ fn a_thick_overline_grows_upwards() {
     assert!(thick.1 <= thin.1 + 1.0 && thick.0 < thin.0 - 30.0, "{thin:?} {thick:?}");
 }
 
+#[test]
+fn a_background_image_masked_by_the_text_does_not_fill_the_box() {
+    let fx = Fixture::new("<div style='width:200px;height:100px;background-image:url(x.png);background-clip:text'>b</div>", "");
+    let mut bgs: Bgs = HashMap::new();
+    bgs.insert("x.png".into(), fake_image(50, 50));
+    let images = HashMap::new();
+    let ctx = fx.ctx(&images, &bgs);
+    let list = build_display_list(&layout(&ctx), &ctx);
+    let drawn = list.items.iter().filter(|i| matches!(i, DisplayItem::Image { .. } | DisplayItem::ImageTiled { .. })).count();
+    assert_eq!(drawn, 1);
+}
+
+#[test]
+fn a_shaped_border_around_a_transparent_box_is_a_ring() {
+    let css = "html,body{margin:0} div{width:60px;height:60px;border:20px solid green;border-radius:20px;corner-shape:bevel}";
+    let pixel = |more: &str| {
+        let fx = Fixture::new(&format!("<div style='{more}'></div>"), css);
+        let mut canvas = Canvas::new(120, 120);
+        paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
+        (canvas.data[10 * 120 + 50], canvas.data[50 * 120 + 50])
+    };
+    let (border, inside) = pixel("");
+    assert_ne!(border, inside);
+    assert_eq!(pixel("background:red;background-clip:content-box;padding:0"), (border, 0xff0000));
+}
+
+/// The slanted edges of a border and of a background are equally smooth.
+#[test]
+fn a_shaped_border_that_fills_its_box_paints_like_a_background() {
+    let canvas = |style: &str| {
+        let fx = Fixture::new(&format!("<div style='border-radius:40px;corner-shape:bevel scoop;{style}'></div>"), "html,body{margin:0}");
+        let mut canvas = Canvas::new(100, 100);
+        paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
+        canvas.data
+    };
+    let (border, filled) = (canvas("width:0;height:0;border:40px solid green"), canvas("width:80px;height:80px;background:green"));
+    let channel = |p: u32, by: u32| (p >> by & 255) as i32;
+    let worst = border.iter().zip(filled.iter()).flat_map(|(a, b)| [0, 8, 16].map(|by| (channel(*a, by) - channel(*b, by)).abs())).max();
+    assert!(worst.is_some_and(|d| d <= 8), "{worst:?}");
+}
+
 /// Boxes and inline rectangles found through the index are those the walks find.
 #[test]
 fn boxes_found_by_index_are_those_of_the_walk() {

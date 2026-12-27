@@ -1397,6 +1397,8 @@ enum Phase {
 struct ClipEdge {
     rect: Rect,
     radii: Radii,
+    /// Its corners are not round (`corner-shape`): the box they come from.
+    shaped: Option<background::ShapedBox>,
 }
 
 /// A positioned / stacking descendant deferred to its stacking context.
@@ -1532,7 +1534,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             if clip_y { pr.h } else { self.bounds.h },
         );
         let rounded = b.col_pieces.is_none() && clip_x && clip_y;
-        ClipEdge { rect, radii: if rounded { radii } else { [(0.0, 0.0); 4] } }
+        let shaped = if rounded && !rect.is_empty() { background::ShapedBox::new(&b.style, b.rect, box_radii(b)) } else { None };
+        ClipEdge { rect, radii: if rounded { radii } else { [(0.0, 0.0); 4] }, shaped }
     }
 
     /// Push an overflow clip (paint + hit scope); returns the scope to
@@ -1628,7 +1631,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             let area = |x: &Rect| { let i = x.intersect(&r); i.w.max(0.0) * i.h.max(0.0) };
             let touched = clips.iter().filter(|c| area(c) > 0.0).fold(None::<Rect>, |u, c| Some(u.map_or(*c, |u| u.union(c))));
             if let (Some(rect), Some(slot)) = (touched.or_else(|| clips.first().copied()), d.clips.get_mut(at)) {
-                *slot = ClipEdge { rect, radii: [(0.0, 0.0); 4] };
+                *slot = ClipEdge { rect, radii: [(0.0, 0.0); 4], shaped: None };
             }
         }
     }
@@ -2276,6 +2279,15 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     }
 
     fn push_clip_edge(&mut self, e: &ClipEdge) {
+        if let Some(shaped) = &e.shaped {
+            let path = shaped.edge(e.rect);
+            let poly = rabbithole_gfx::path::flatten(&path, &rabbithole_gfx::IDENTITY, 0.1);
+            self.list.push(DisplayItem::PushClipPath { bounds: e.rect, clip: PaintClip::path(path, FillRule::NonZero, None), anchor: Point::new(shaped.border.x, shaped.border.y) });
+            let index = self.hits.shapes.len() as u32;
+            self.hits.shapes.push(HitClip::Path(poly, FillRule::NonZero));
+            self.push_scope(HitScope::Shape { index, bounds: e.rect });
+            return;
+        }
         if background::has_radii(&e.radii) {
             self.list.push(DisplayItem::PushClipRounded(e.rect, e.radii));
             self.hits.rounded_clips.record(self.hits.scopes.len(), e.rect, e.radii);
@@ -2959,7 +2971,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if style.visibility == Visibility::Hidden || empty || (!visible && !hit) {
             return;
         }
-        let mut shaped_radii = box_radii(b);
+        let mut shaped_radii = crate::background::box_radii_in(b, rect);
         if crate::widgets::native_rounding(b, self.ctx) {
             shaped_radii = [(2.0, 2.0); 4];
         }
@@ -2996,7 +3008,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let widget = crate::widgets::widget(b, self.ctx);
         // With `border-shape`, shadows follow the edges of the shaped border.
         let shape_geom = style.border_shape.as_deref().and_then(|s| Self::border_shape_geometry(b, s, &geom));
-        background::paint_box_shadows(self.list, shape_geom.as_ref().unwrap_or(&geom), &style.box_shadow, false);
+        let shaped_box = if style.box_shadow.is_empty() || style.border_shape.is_some() { None } else { background::ShapedBox::new(style, rect, shaped_radii) };
+        match &shaped_box {
+            Some(s) => s.paint_shadows(self.list, geom.padding, &style.box_shadow, false),
+            None => background::paint_box_shadows(self.list, shape_geom.as_ref().unwrap_or(&geom), &style.box_shadow, false),
+        }
         // `corner-shape`: the background and border are clipped to the
         // shape. `border-shape`: the background is, and the border follows.
         let mut shaped = self.push_border_shape(b, shaped_radii, true);
@@ -3004,10 +3020,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         // the whole shape, with the backgrounds over it inside its inner
         // edge (no background shows through the antialiased edges).
         let shaped_border = if shaped && style.has_visible_border() && style.border_image.is_none() { self.shaped_border(b, shaped_radii) } else { None };
-        let border_first = shaped_border.as_ref().is_some_and(|sb| sb.2.a == 255) && widget.is_none() && !skip_bg;
+        // (Only under a background that covers it: a color inside the
+        // padding box at least.)
+        let covered = || style.background_color.a == 255 && background::color_area(style) != rabbithole_style::BoxArea::ContentBox
+            && !style.background_layers.iter().any(|l| l.clip_text || l.clip_border_area);
+        let border_first = shaped_border.as_ref().is_some_and(|sb| sb.2.a == 255) && widget.is_none() && !skip_bg && covered();
         if let Some((_, inner, color)) = shaped_border.as_ref().filter(|_| border_first) {
             self.list.push(DisplayItem::Rect { rect, color: *color, radius: 0.0 });
-            self.list.push(DisplayItem::PushClipPath { bounds: rect, clip: PaintClip::path(Self::polygon_path(inner), FillRule::NonZero, None), anchor: Point::new(rect.x, rect.y) });
+            self.list.push(DisplayItem::PushClipPath { bounds: rect, clip: PaintClip::path(inner.clone(), FillRule::NonZero, None), anchor: Point::new(rect.x, rect.y) });
         }
         if let Some(crate::widgets::Widget::Replace(items)) = widget {
             // Native checkbox / radio / slider / progress / meter.
@@ -3059,7 +3079,16 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     // The border's painted shape (styles, widths, radii), opaque.
                     let bw = style.border_width;
                     let bs = style.border_style;
-                    vec![DisplayItem::Border { rect, widths: [bw.top, bw.right, bw.bottom, bw.left], colors: [Color::BLACK; 4], styles: [bs.top, bs.right, bs.bottom, bs.left], radii: geom.radii }]
+                    match background::ShapedBox::new(style, rect, shaped_radii).filter(|_| style.border_shape.is_none()) {
+                        Some(s) => {
+                            let mut ring = s.edge(rect);
+                            ring.extend(s.edge(geom.padding));
+                            let mut mask = DisplayList::default();
+                            s.clipped(&mut mask, rect, ring, FillRule::EvenOdd, |l| l.push(DisplayItem::Border { rect, widths: [bw.top, bw.right, bw.bottom, bw.left], colors: [Color::BLACK; 4], styles: [bs.top, bs.right, bs.bottom, bs.left], radii: [(0.0, 0.0); 4] }));
+                            mask.items
+                        }
+                        None => vec![DisplayItem::Border { rect, widths: [bw.top, bw.right, bw.bottom, bw.left], colors: [Color::BLACK; 4], styles: [bs.top, bs.right, bs.bottom, bs.left], radii: geom.radii }],
+                    }
                 };
                 self.list.push(DisplayItem::PushLayer(rect));
                 background::paint_backgrounds(self.list, &geom, &texty, self.ctx.background_images, vp);
@@ -3094,7 +3123,10 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if border_first {
             self.list.push(DisplayItem::PopClip);
         }
-        background::paint_box_shadows(self.list, shape_geom.as_ref().unwrap_or(&geom), &style.box_shadow, true);
+        match &shaped_box {
+            Some(s) => s.paint_shadows(self.list, geom.padding, &style.box_shadow, true),
+            None => background::paint_box_shadows(self.list, shape_geom.as_ref().unwrap_or(&geom), &style.box_shadow, true),
+        }
         if shaped && style.border_shape.is_some() {
             self.list.push(DisplayItem::PopClip);
             shaped = false;
@@ -3105,6 +3137,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         });
         if let Some(sb) = shaped_border.filter(|_| !border_image) {
             if !border_first {
+                // (The band has the outer edge itself: inside the clip to it
+                // that edge would be antialiased twice.)
+                if shaped {
+                    self.list.push(DisplayItem::PopClip);
+                    shaped = false;
+                }
                 self.paint_shaped_border(b, sb);
             }
         } else if let Some(shape) = style.border_shape.as_deref().filter(|_| !border_image) {
@@ -3210,36 +3248,52 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         for e in edges {
             let Some(row) = table.children.get(e.path.0).and_then(|c| match e.path.1 { Some(j) => c.children.get(j), None => Some(c) }) else { continue };
             let Some(cell) = row.children.get(e.path.2) else { continue };
-            let (c, t, w) = (cell.rect, table, e.width);
-            let x0 = if (c.x - t.content_rect.x).abs() < 0.5 { t.rect.x } else { c.x };
-            let x1 = if (c.right() - t.content_rect.right()).abs() < 0.5 { t.rect.right() } else { c.right() };
-            let (before, after) = e.join;
-            let (rect, widths) = match e.side {
-                0 => (Rect::new(x0 - before, c.y - w, x1 - x0 + before + after, w), [w, 0.0, 0.0, 0.0]),
-                1 => (Rect::new(c.right(), c.y - before, w, c.h + before + after), [0.0, w, 0.0, 0.0]),
-                2 => (Rect::new(x0 - before, c.bottom(), x1 - x0 + before + after, w), [0.0, 0.0, w, 0.0]),
-                _ => (Rect::new(c.x - w, c.y - before, w, c.h + before + after), [0.0, 0.0, 0.0, w]),
-            };
-            let clip = if let Some((part, index)) = e.gap_boundary {
-                let Some(row) = table.children.get(part).and_then(|part| match index { Some(index) => part.children.get(index), None => Some(part) }) else { continue };
-                let gap = match e.side {
-                    0 => Rect::new(rect.x, row.rect.y, rect.w, (c.y - row.rect.y).max(0.0)),
-                    _ => Rect::new(rect.x, c.bottom(), rect.w, (row.rect.bottom() - c.bottom()).max(0.0)),
+            let (t, w) = (table, e.width);
+            // A cell broken across columns has one rectangle in each.
+            let mut pieces = vec![cell.rect];
+            if let Some(p) = cell.col_pieces.as_deref() {
+                pieces = p.pieces.iter().map(|p| p.rect).collect();
+            }
+            for (k, &c) in pieces.iter().enumerate() {
+                if (e.side == 0 && k > 0) || (e.side == 2 && k + 1 < pieces.len()) {
+                    continue;
+                }
+                // (The table's own edges are those of its fragment here.)
+                let part = t.col_pieces.as_deref().and_then(|p| p.pieces.iter().find(|p| c.x >= p.rect.x - 0.5 && c.x < p.rect.right()));
+                let (outer, inner) = match part {
+                    Some(p) => (p.rect, Rect::new(t.content_rect.x + p.dx, 0.0, t.content_rect.w, 0.0)),
+                    None => (t.rect, t.content_rect),
                 };
-                Some(rect.intersect(&gap))
-            } else {
-                None
-            };
-            let visible = clip.unwrap_or(rect);
-            if visible.is_empty() || !self.visible(&visible) {
-                continue;
-            }
-            if let Some(clip) = clip {
-                self.list.push(DisplayItem::PushClip(clip));
-            }
-            self.list.push(DisplayItem::Border { rect, widths, colors: [e.color; 4], styles: [e.style; 4], radii: [(0.0, 0.0); 4] });
-            if clip.is_some() {
-                self.list.push(DisplayItem::PopClip);
+                let x0 = if (c.x - inner.x).abs() < 0.5 { outer.x } else { c.x };
+                let x1 = if (c.right() - inner.right()).abs() < 0.5 { outer.right() } else { c.right() };
+                let (before, after) = e.join;
+                let (rect, widths) = match e.side {
+                    0 => (Rect::new(x0 - before, c.y - w, x1 - x0 + before + after, w), [w, 0.0, 0.0, 0.0]),
+                    1 => (Rect::new(c.right(), c.y - before, w, c.h + before + after), [0.0, w, 0.0, 0.0]),
+                    2 => (Rect::new(x0 - before, c.bottom(), x1 - x0 + before + after, w), [0.0, 0.0, w, 0.0]),
+                    _ => (Rect::new(c.x - w, c.y - before, w, c.h + before + after), [0.0, 0.0, 0.0, w]),
+                };
+                let clip = if let Some((part, index)) = e.gap_boundary {
+                    let Some(row) = table.children.get(part).and_then(|part| match index { Some(index) => part.children.get(index), None => Some(part) }) else { continue };
+                    let gap = match e.side {
+                        0 => Rect::new(rect.x, row.rect.y, rect.w, (c.y - row.rect.y).max(0.0)),
+                        _ => Rect::new(rect.x, c.bottom(), rect.w, (row.rect.bottom() - c.bottom()).max(0.0)),
+                    };
+                    Some(rect.intersect(&gap))
+                } else {
+                    None
+                };
+                let visible = clip.unwrap_or(rect);
+                if visible.is_empty() || !self.visible(&visible) {
+                    continue;
+                }
+                if let Some(clip) = clip {
+                    self.list.push(DisplayItem::PushClip(clip));
+                }
+                self.list.push(DisplayItem::Border { rect, widths, colors: [e.color; 4], styles: [e.style; 4], radii: [(0.0, 0.0); 4] });
+                if clip.is_some() {
+                    self.list.push(DisplayItem::PopClip);
+                }
             }
         }
     }
@@ -3267,10 +3321,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     }
 
     /// A solid one-color border along shaped corners (`corner-shape`):
-    /// the shaped outer edge, that edge inset by the border widths (each
-    /// edge by the widths of the sides it faces), and the color. `None`
-    /// when the border is not of that kind.
-    fn shaped_border(&self, b: &LayoutBox, radii: Radii) -> Option<(Vec<PathSeg>, Vec<Point>, Color)> {
+    /// the shaped outer edge, that edge moved in by the border widths, and
+    /// the color. `None` when the border is not of that kind.
+    fn shaped_border(&self, b: &LayoutBox, radii: Radii) -> Option<(Vec<PathSeg>, Vec<PathSeg>, Color)> {
         let style = &b.style;
         if style.border_shape.is_some() || !style.corner_shape.iter().any(|c| *c != rabbithole_style::CornerShape::Round) || !background::has_radii(&radii) {
             return None;
@@ -3285,10 +3338,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             return None;
         }
         let widths = [0, 1, 2, 3].map(|i| if visible(i) { widths[i] } else { 0.0 });
-        let outer = rabbithole_style::shapes::corner_shaped_path(b.rect, radii, style.corner_shape);
-        let flat = rabbithole_gfx::path::flatten(&outer, &rabbithole_gfx::IDENTITY, 0.1);
-        let inner = rabbithole_style::shapes::inset_contour(&flat.contours.first()?.points, widths);
-        (inner.len() >= 3).then_some((outer, inner, colors[first]))
+        let shaped = background::ShapedBox { border: b.rect, radii, shapes: style.corner_shape };
+        // (No inner edge is left inside a border that fills the box.)
+        let inner = shaped.edge(Self::inside(b.rect, widths));
+        Some((shaped.edge(b.rect), inner, colors[first]))
+    }
+
+    fn inside(r: Rect, widths: [f32; 4]) -> Rect {
+        Rect::new(r.x + widths[3], r.y + widths[0], (r.w - widths[1] - widths[3]).max(0.0), (r.h - widths[0] - widths[2]).max(0.0))
     }
 
     fn polygon_path(points: &[Point]) -> Vec<PathSeg> {
@@ -3302,9 +3359,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     }
 
     /// Paint a [`Self::shaped_border`] as the band between its edges.
-    fn paint_shaped_border(&mut self, b: &LayoutBox, (outer, inner, color): (Vec<PathSeg>, Vec<Point>, Color)) {
+    fn paint_shaped_border(&mut self, b: &LayoutBox, (outer, inner, color): (Vec<PathSeg>, Vec<PathSeg>, Color)) {
         let mut ring = outer;
-        ring.extend(Self::polygon_path(&inner));
+        ring.extend(inner);
         self.list.push(DisplayItem::PushClipPath { bounds: b.rect, clip: PaintClip::path(ring, FillRule::EvenOdd, None), anchor: Point::new(b.rect.x, b.rect.y) });
         self.list.push(DisplayItem::Rect { rect: b.rect, color, radius: 0.0 });
         self.list.push(DisplayItem::PopClip);
@@ -3488,6 +3545,13 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
         let color = s.outline_color.unwrap_or(if s.outline_auto { s.accent_color.unwrap_or(s.color) } else { s.color });
         let radii = edge.map_or_else(|| box_radii(b), |e| e.1);
+        if let Some(shaped) = background::ShapedBox::new(s, rect, radii).filter(|_| s.border_shape.is_none()) {
+            let inner = Rect::new(r.x + w, r.y + w, (r.w - 2.0 * w).max(0.0), (r.h - 2.0 * w).max(0.0));
+            let mut ring = shaped.edge(r);
+            ring.extend(shaped.edge(inner));
+            shaped.clipped(self.list, r, ring, FillRule::EvenOdd, |l| l.push(DisplayItem::Rect { rect: r, color, radius: 0.0 }));
+            return;
+        }
         let g = |r: f32| (r + off + w).max(0.0);
         let grown: Radii = [(g(radii[0].0), g(radii[0].1)), (g(radii[1].0), g(radii[1].1)), (g(radii[2].0), g(radii[2].1)), (g(radii[3].0), g(radii[3].1))];
         let has_radius = radii.iter().any(|(h, v)| *h > 0.0 && *v > 0.0);
@@ -3844,8 +3908,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         );
         // Replaced content uses the curve of its overflow clip edge. The
         // rectangular intersection above only computes the sampled region.
-        let rounded = clip_x && clip_y && background::has_radii(&radii);
-        if rounded {
+        let shaped = if clip_x && clip_y && b.style.border_shape.is_none() { background::ShapedBox::new(&b.style, b.rect, box_radii(b)) } else { None };
+        let rounded = clip_x && clip_y && background::has_radii(&radii) || shaped.is_some();
+        if let Some(s) = shaped {
+            self.list.push(DisplayItem::PushClipPath { bounds: edge, clip: PaintClip::path(s.edge(edge), FillRule::NonZero, None), anchor: Point::new(b.rect.x, b.rect.y) });
+        } else if rounded {
             self.list.push(DisplayItem::PushClipRounded(edge, radii));
         }
         self.list.push(DisplayItem::Image {
@@ -4853,6 +4920,9 @@ fn split_masked_backgrounds(style: &rabbithole_style::ComputedStyle) -> (rabbith
     let text_color = style.background_layers.last().is_some_and(|l| masked(l));
     boxed.background_layers.retain(|l| !masked(l));
     texty.background_layers.retain(|l| masked(l));
+    // (The image of a box without layers: here either half may have none.)
+    boxed.background_image = None;
+    texty.background_image = None;
     for l in &mut texty.background_layers {
         l.clip = rabbithole_style::BoxArea::BorderBox;
     }

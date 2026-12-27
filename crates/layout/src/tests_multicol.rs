@@ -1617,3 +1617,86 @@ fn a_start_border_that_does_not_fit_moves_the_box_to_the_next_column() {
     let (mc, b) = (fx.rect(&tree, "mc"), fx.rect(&tree, "b"));
     assert!(close(b.y, mc.y) && close(b.x, mc.x + 50.0) && close(b.h, 50.0), "{b:?}");
 }
+
+#[test]
+fn column_fill_auto_without_a_height_fills_one_column() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:200px; column-fill:auto">
+        <div style="height:50px"></div><div id=b style="height:50px"></div></div>"#);
+    let tree = fx.layout();
+    assert!(close(fx.rect(&tree, "mc").h, 100.0), "{}", tree.dump());
+    let b = fx.rect(&tree, "b");
+    assert!(close(b.x, 0.0) && close(b.y, 50.0), "{b:?}");
+}
+
+#[test]
+fn margins_and_gaps_between_flex_and_grid_lines_end_with_the_column() {
+    for (display, item, peers) in [("flex;flex-wrap:wrap", "width:100px", 0), ("grid;grid-template-columns:1fr 1fr", "", 1), ("flex;flex-direction:column", "", 0)] {
+        let item = format!("height:90px; margin-bottom:10px; break-inside:avoid; {item}");
+        let peer = format!(r#"<div style="{item}"></div>"#).repeat(peers);
+        let fx = Fx::new(&format!(r#"<div style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
+            <div style="display:{display}; row-gap:6px"><div style="{item}"></div>{peer}<div id=b style="{item}"></div>{peer}</div></div>"#));
+        let tree = fx.layout();
+        let b = fx.rect(&tree, "b");
+        assert!(close(b.x, 100.0) && close(b.y, 0.0), "{display}: {b:?}\n{}", tree.dump());
+    }
+}
+
+#[test]
+fn the_margin_before_a_spanner_stays_in_the_columns_above_it() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:0; width:200px">
+        <div style="height:40px"></div><div style="height:40px; margin-bottom:10px"></div>
+        <div id=s style="column-span:all; height:10px; margin-top:12px"></div></div>"#);
+    let tree = fx.layout();
+    let s = fx.rect(&tree, "s");
+    // Columns of 45px (90px balanced), then the spanner's own margin.
+    assert!(close(s.y, 57.0), "{s:?}\n{}", tree.dump());
+}
+
+#[test]
+fn a_float_after_a_truncated_margin_starts_the_column() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
+        <div style="height:100px; margin-bottom:10px"></div><div id=f style="float:left; width:20px; height:20px"></div></div>"#);
+    let tree = fx.layout();
+    let f = fx.rect(&tree, "f");
+    assert!(close(f.x, 100.0) && close(f.y, 0.0), "{f:?}\n{}", tree.dump());
+}
+
+#[test]
+fn a_collapsed_border_table_with_cell_borders_breaks_between_rows() {
+    let (row, cell) = ("<tr style='break-inside:avoid'>", "padding:0; height:40px");
+    let fx = Fx::new(&format!(r#"<div style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
+        <table id=t style="border-collapse:collapse; width:100%">{row}<th style="{cell}"></th></tr>{row}<td style="{cell}; border-bottom:1px solid"></td></tr>
+        {row}<td id=c style="{cell}; border-bottom:1px solid"></td></tr></table></div>"#));
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "t").len(), 2, "{}", tree.dump());
+    assert!(close(fx.rect(&tree, "c").x, 100.0), "{}", tree.dump());
+}
+
+#[test]
+fn min_content_width_counts_every_column() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:10px; width:min-content">
+        <div style="width:100px; height:10px"></div><div style="column-span:all; height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert!(close(fx.rect(&tree, "mc").w, 210.0), "{}", tree.dump());
+}
+
+#[test]
+fn a_sliced_box_keeps_the_corners_of_the_whole_box() {
+    let fx = Fx::new(r#"<div style="columns:3; column-gap:0; width:600px; height:100px; column-fill:auto">
+        <div style="height:300px; border-radius:80px; background:green"></div></div>"#);
+    let (images, bgs, scrolls) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let ctx = LayoutContext {
+        doc: &fx.doc,
+        styles: &fx.styles,
+        fonts: &fx.fonts,
+        images: &images,
+        background_images: &bgs,
+        viewport_width: 800.0,
+        viewport_height: 600.0,
+        scroll_offsets: &scrolls,
+        page_scroll: (0.0, 0.0),
+    };
+    let list = format!("{:?}", crate::build_display_list(&layout(&ctx), &ctx).items);
+    // (By the height of a slice they would be 50px.)
+    assert!(list.contains("radius: 80.0"), "{list}");
+}

@@ -530,6 +530,17 @@ fn nested_groups_move_and_clip_inside_their_parent_group() {
     assert_eq!(px(50, 35), 0xffc0cb, "not at its own place");
 }
 
+#[test]
+fn nested_groups_are_clipped_by_the_shaped_corners_of_their_parent() {
+    let px = painted(&format!("<!doctype html><style>{HELD}
+        #p {{ position: absolute; left: 20px; top: 20px; width: 80px; height: 80px; border-radius: 40px 0 0 0; corner-shape: notch; view-transition-name: p; view-transition-group: contain }}
+        #c {{ width: 80px; height: 80px; background: rgb(255, 0, 0); view-transition-name: c }}
+        html::view-transition-group-children(p) {{ overflow: clip }}
+    </style><div id=p><div id=c></div></div>"), "");
+    assert_eq!(px(80, 80), 0xff0000);
+    assert_eq!(px(50, 50), 0xffc0cb, "inside the notch, where a round corner would show the child");
+}
+
 /// The color painted at (`x`, `y`) of the page as it would be presented.
 fn pixel(e: &Engine, page: &mut Page, x: u32, y: u32) -> [u8; 3] {
     let mut canvas = rabbithole_engine::gfx::Canvas::new(800, 600);

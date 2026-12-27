@@ -86,7 +86,10 @@ fn resolve(b: &LayoutBox, container: Option<&LayoutBox>, viewport: Rect) -> Opti
     }
     let mut ellipse = None;
     let outline = match p {
-        ClipPath::Box(_) => path::rounded_rect_path(rb,radii),
+        ClipPath::Box(_) => match container.and_then(|c| crate::background::ShapedBox::new(&c.style, c.rect, crate::background::box_radii(c))) {
+            Some(shaped) => shaped.edge(rb),
+            None => path::rounded_rect_path(rb,radii),
+        },
         ClipPath::Shape(shape,_) => {
             let mut rb = rb;
             let center = Point::new(rb.x+rb.w*0.5,rb.y+rb.h*0.5);

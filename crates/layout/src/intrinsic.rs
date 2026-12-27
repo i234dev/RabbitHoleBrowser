@@ -246,7 +246,7 @@ impl<'a> Layouter<'a> {
             let w = cis_w.unwrap_or(0.0);
             if style.multicol && cis_w.is_none() {
                 // Columns of nothing: their widths and gaps still count.
-                crate::multicol::intrinsic(&style, (0.0, 0.0))
+                crate::multicol::intrinsic(&style, (0.0, 0.0), false)
             } else if b.formatting == Formatting::Grid && cis_w.is_none() {
                 // The explicit tracks of an empty grid still have a size.
                 let children = std::mem::take(&mut b.children);
@@ -417,7 +417,7 @@ impl<'a> Layouter<'a> {
                 return r;
             }
             let r = self.intrinsic_flow(b, outer_h);
-            return crate::multicol::intrinsic(&b.style, r);
+            return crate::multicol::intrinsic(&b.style, r, crate::multicol::has_spanner(b));
         }
         self.intrinsic_flow(b, outer_h)
     }
