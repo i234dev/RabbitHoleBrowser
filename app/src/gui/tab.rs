@@ -107,6 +107,8 @@ pub struct Tab {
     /// The only history entry is the empty document a window opened by a
     /// script starts with: the first page takes its place.
     pub initial_blank: bool,
+    /// Servers that ask who the user is.
+    pub(super) sign_ins: super::auth::SignIns,
     /// The tab's content thread (None only in unit tests).
     pub content: Option<ContentHandle>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -283,6 +285,7 @@ impl Tab {
             page_asks: false,
             traversed_from: None,
             initial_blank: false,
+            sign_ins: Default::default(),
             content: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             embeds: Default::default(),

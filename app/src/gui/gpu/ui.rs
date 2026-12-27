@@ -186,7 +186,8 @@ impl App {
             no_embeds,
             no_placeholders,
             // The notice replaces the page: nothing of it is patched.
-            no_isolation_notice: tab.is_some_and(|t| t.isolation_notice.is_none()),
+            // So does a server's question.
+            no_isolation_notice: tab.is_some_and(|t| t.isolation_notice.is_none() && t.sign_ins.current().is_none()),
             no_button_press: overlays_patched || !press,
             no_notice_bars: overlays_patched || (self.hang_bar().is_none() && self.crash_bar().is_none()),
             no_toasts: overlays_patched || (self.toasts.is_empty() && self.popup_notice().is_none()),
@@ -271,7 +272,7 @@ impl App {
         let bar = self.page_scrollbar();
         let tab = self.tabs.get(self.active)?;
         let zoom = magnify.map(|m| (m, tab.frame.as_ref().and_then(|f| crate::gui::magnify::sharp(f, &m, tab.shown_scroll(), scale, &holes))));
-        let thumb = bar.map(|b| ThumbSpec { rect: b.thumb, color: pal().scroll_thumb });
+        let thumb = bar.map(|b| ThumbSpec { rect: b.thumb, color: crate::gui::chrome::scroll_thumb(tab.frame.as_ref().map(|f| f.background)) });
         let input = SceneInput { frame: tab.frame.as_ref(), scroll: tab.shown_scroll(), scale, area, target: (w, h), tab: tab.id, clear, thumb, patch: PatchInfo { rects: &set.rects, video_patched: set.video_ok }, zoom };
         let mut p = plan(&input, &SceneConfig::default());
         let capacity = cache_config().capacity_slots;

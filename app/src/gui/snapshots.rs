@@ -82,7 +82,7 @@ pub(super) fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
     }
 }
 
-fn tab(app: &mut App, title: &str, url: &str) -> usize {
+pub(super) fn tab(app: &mut App, title: &str, url: &str) -> usize {
     let id = app.next_tab_id;
     app.next_tab_id += 1;
     let mut t = Tab::new(id);
@@ -161,6 +161,113 @@ fn chrome_light_and_dark() {
     assert_eq!(px(&app.canvas, bar.right() - 5.0, 6.0), super::chrome::DARK.tab_bar_bg);
     app.settings.theme = crate::settings::ThemeChoice::Light;
     app.apply_theme();
+}
+
+/// Every bar, list and notice on a phone and on a desktop, over a dark page in
+/// the dark theme: none is left with a light surface.
+#[test]
+fn every_surface_is_dark_in_the_dark_theme() {
+    let _guard = lock();
+    let mut app = headless_app("dark-surfaces");
+    app.settings.theme = crate::settings::ThemeChoice::Dark;
+    app.apply_theme();
+    populate(&mut app);
+    app.tabs[2].frame.as_mut().unwrap().background = super::chrome::DARK.page_bg;
+    let mut wrong = Vec::new();
+    for mobile in [true, false] {
+        app.force_mobile = mobile;
+        let mut look = |app: &mut App, name: &str| {
+            app.paint(1200, 800);
+            save_png(&app.canvas, &format!("dark-{}-{name}.png", if mobile { "phone" } else { "desktop" }));
+            // (Text and icons are light: a small part of the window.)
+            let light = app.canvas.data.iter().filter(|&&p| { let c = Color::from_u32(p); c.r.min(c.g).min(c.b) > 0xa0 }).count();
+            if light * 100 > app.canvas.data.len() * 6 { wrong.push(format!("{name} (phone: {mobile}): {} %", light * 100 / app.canvas.data.len())); }
+        };
+        look(&mut app, "plain");
+        app.open_find();
+        let i = app.active;
+        app.tabs[i].find.field.set_text("theme");
+        look(&mut app, "find");
+        app.tabs[i].find.open = false;
+        let mut field = super::TextBuffer::default();
+        field.set_text("/home/user/Downloads/a.zip");
+        field.select_all();
+        let (reply, _answer) = std::sync::mpsc::channel();
+        app.save_prompt = Some(super::SavePrompt { url: "https://example.com/a.zip".into(), field, reply });
+        app.ui_focus = UiFocus::Prompt;
+        look(&mut app, "prompt");
+        app.save_prompt = None;
+        app.ui_focus = UiFocus::Page;
+        app.toasts = vec![("example.com says: a message".into(), std::time::Instant::now()), ("Downloaded a.zip".into(), std::time::Instant::now())];
+        app.crash_banner = Some("report".into());
+        look(&mut app, "notices");
+        app.toasts.clear();
+        app.crash_banner = None;
+        app.downloads.items.push(super::downloads::DownloadItem::new(1, "u".into(), "a.bin".into(), "/tmp/a.bin".into(), Some(1000), true, Default::default()));
+        app.downloads.get_mut(1).unwrap().done = 400;
+        look(&mut app, "download");
+        app.downloads.items.clear();
+        app.ui_focus = UiFocus::Url;
+        app.url_field.set_text("rust");
+        app.url_field.select_all();
+        app.suggestions = omnibox::suggest("rust", &app.history, &app.bookmarks, app.settings.search_engine, 8);
+        app.suggestion_sel = Some(1);
+        look(&mut app, "suggestions");
+        app.suggestions.clear();
+        app.ui_focus = UiFocus::Page;
+        app.open_tabs_menu();
+        look(&mut app, "tabs");
+        app.open_main_menu();
+        look(&mut app, "menu");
+        app.menu = None;
+        app.devtools_open = true;
+        look(&mut app, "devtools");
+        app.devtools_open = false;
+    }
+    app.settings.theme = crate::settings::ThemeChoice::Light;
+    app.apply_theme();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The system's mode counts while the setting says so.
+#[test]
+fn the_theme_follows_the_system_or_the_setting() {
+    use crate::settings::ThemeChoice::{Dark, Light, System};
+    let _guard = lock();
+    let mut app = headless_app("theme");
+    assert_eq!(app.settings.theme, System);
+    app.set_os_dark(true);
+    assert!(app.dark && app.content_settings().dark && pages::is_dark());
+    for (next, dark) in [(Light, false), (Dark, true), (System, true)] {
+        app.open_main_menu();
+        assert!(app.menu.as_ref().unwrap().items.iter().any(|i| i.label.starts_with("Theme: ")));
+        app.cycle_theme();
+        assert_eq!((app.settings.theme, app.dark), (next, dark));
+    }
+    app.change_setting("theme", "light");
+    app.set_os_dark(false);
+    app.set_os_dark(true);
+    assert!(!app.dark && app.os_dark, "the setting wins");
+    app.change_setting("theme", "system");
+    app.set_os_dark(false);
+    assert!(!app.dark && !pages::is_dark());
+}
+
+/// Pages made in a content process only know what their document prefers.
+#[test]
+fn internal_pages_go_dark_by_themselves() {
+    let _guard = lock();
+    for html in [pages::error_page("https://nowhere.invalid/", "I/O error: failed to lookup address information"), pages::text_page("https://example.com/", "text")] {
+        for (dark, expected) in [(false, "#f7fbfc"), (true, "#090f19")] {
+            let mut engine = Engine::new_bundled_fonts_only();
+            engine.set_prefers_dark(dark);
+            let mut page = engine.load_html(&html, Url::parse("about:blank").unwrap(), Viewport { width: 400.0, height: 700.0 });
+            engine.flush_display_list(&mut page);
+            let mut canvas = Canvas::new(400, 700);
+            engine.render(&page, &mut canvas, 0.0, 0.0);
+            assert_eq!(format!("#{:06x}", canvas.data[400 * 690 + 3] & 0xff_ffff), expected);
+        }
+    }
 }
 
 #[test]
@@ -588,7 +695,7 @@ fn crash_page_paint_allows_recovery_from_a_later_failure() {
     assert_eq!(replacement.recovery_url.as_ref(), Some(&url));
     let epoch = replacement.epoch;
     app.on_content(None, id, epoch, FromContent::Committed {
-        url,
+        load: 0, url,
         title: "This tab crashed".into(),
         push_history: false, source: Default::default(), opaque: false,
     });
@@ -792,13 +899,13 @@ fn the_page_in_front_keeps_its_picture_while_the_app_is_hidden() {
     app.tabs[idx].zoom = 1.0;
     kept(&mut app);
     let epoch = app.tabs[idx].content.as_ref().unwrap().epoch;
-    app.on_content(None, id, epoch, FromContent::Committed { url: Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
+    app.on_content(None, id, epoch, FromContent::Committed { load: 0, url: Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
     assert!(app.tabs[idx].frame.as_ref().is_none_or(|f| f.pixel_bytes() == 0), "another page");
     // Hidden after the commit, before the new page has painted: the picture on
     // show is still the old page's and is not kept under the new address.
     let next = |app: &mut App, n: u32| {
         let epoch = app.tabs[idx].content.as_ref().unwrap().epoch;
-        app.on_content(None, id, epoch, FromContent::Committed { url: Url::parse(&format!("https://example.test/{n}")).unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
+        app.on_content(None, id, epoch, FromContent::Committed { load: 0, url: Url::parse(&format!("https://example.test/{n}")).unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
     };
     app.on_content(None, id, epoch, FromContent::Frame(page(1)));
     next(&mut app, 2);
@@ -856,7 +963,7 @@ fn no_picture_of_the_last_page_waits_under_the_address_of_the_next() {
                 let (id, epoch) = (app.tabs[idx].id, app.tabs[idx].content.as_ref().unwrap().epoch);
                 let area = app.chrome().page_area();
                 let size = (area.w as u32, area.h as u32);
-                let commit = |app: &mut App| app.on_content(None, id, epoch, FromContent::Committed { url: Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
+                let commit = |app: &mut App| app.on_content(None, id, epoch, FromContent::Committed { load: 0, url: Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
                 let shown = |app: &mut App, color: u32| {
                     app.paint(1200, 800);
                     app.canvas.data.chunks(1200).skip(area.y as usize).take(area.h as usize).flatten().filter(|p| **p == color).count()

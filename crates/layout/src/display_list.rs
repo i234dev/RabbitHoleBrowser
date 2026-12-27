@@ -3611,7 +3611,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             return;
         }
         let bar = Rect::new(r.x, r.bottom() - h, r.w, h);
-        let (bg, fg, track) = if audio {
+        let (bg, fg, track) = if audio && b.style.color_scheme_dark {
+            (Color::rgb(41, 42, 45), Color::rgb(232, 234, 237), Color::rgb(95, 99, 104))
+        } else if audio {
             (Color::rgb(241, 243, 244), Color::rgb(32, 33, 36), Color::rgb(190, 190, 190))
         } else {
             (Color::rgba(0, 0, 0, 140), Color::rgb(255, 255, 255), Color::rgba(255, 255, 255, 110))

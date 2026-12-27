@@ -27,7 +27,7 @@
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   const S = Symbol('html');
-  const SD = Symbol('defaultValue'), SRV = Symbol('returnValue');
+  const SRV = Symbol('returnValue');
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const domError = (msg, name) => new g.DOMException(msg, name);
   // Define accessors / methods only where the native bindings lack them.
@@ -437,7 +437,7 @@
     if (!['input', 'textarea', 'select'].includes(name)) return f;
     const type = name === 'input' ? (el.type || 'text') : name;
     const value = el.value == null ? '' : String(el.value);
-    if (el.hasAttribute('required')) {
+    if (el.hasAttribute('required') && !['hidden', 'range', 'color', 'submit', 'image', 'reset', 'button'].includes(type)) {
       if (type === 'checkbox') f.valueMissing = !el.checked;
       else if (type === 'radio') {
         const nm = el.name;
@@ -888,14 +888,14 @@
   if (g.HTMLOutputElement) {
     const O = g.HTMLOutputElement;
     acc(O, 'type', function () { return 'output'; });
-    acc(O, 'defaultValue', function () { return this[SD] !== undefined ? this[SD] : this.textContent; }, function (v) {
+    acc(O, 'defaultValue', function () { return N.outputDefault(this) ?? this.textContent; }, function (v) {
       const value = String(v);
-      if (this[SD] === undefined) this.textContent = value;
-      else this[SD] = value;
+      if (N.outputDefault(this) === undefined) this.textContent = value;
+      else N.outputDefault(this, value);
     });
     acc(O, 'value', function () { return this.textContent; }, function (v) {
       const value = String(v);
-      if (this[SD] === undefined) this[SD] = this.textContent;
+      if (N.outputDefault(this) === undefined) N.outputDefault(this, this.textContent);
       this.textContent = value;
     });
     acc(O, 'form', function () { return formOwnerOf(this); });

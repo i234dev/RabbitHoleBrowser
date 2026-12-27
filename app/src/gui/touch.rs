@@ -129,6 +129,15 @@ impl Default for TouchPoint {
     }
 }
 
+/// Whether a tap may bring the keyboard up, looked at once it has acted: one
+/// in the page or into a field of the browser's own (`ui_field`). A field of the
+/// page keeps its focus while the browser's buttons are used, and the keyboard
+/// would shrink the window under the list or menu they open.
+#[cfg(any(test, target_os = "android"))]
+pub fn tap_raises_keyboard(on_page: bool, ui_field: bool, popup_open: bool) -> bool {
+    (on_page || ui_field) && !popup_open
+}
+
 /// Who a finger's gesture belongs to once it left the tap slop.
 #[cfg(any(test, target_os = "android"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1046,5 +1055,14 @@ mod tests {
         let s = [(0.016, 0.0, -900.0), (0.0, 0.0, -900.0)];
         let (_, vy) = fling_velocity(&s).unwrap();
         assert!((vy.abs() - FLING_MAX).abs() < 1.0, "{vy}");
+    }
+
+    #[test]
+    fn only_a_tap_in_the_page_or_a_field_brings_the_keyboard_up() {
+        assert!(tap_raises_keyboard(true, false, false), "a field of the page");
+        assert!(tap_raises_keyboard(false, true, false), "the address");
+        assert!(!tap_raises_keyboard(false, false, false), "a button of the browser");
+        assert!(!tap_raises_keyboard(false, false, true), "the button of the tab list");
+        assert!(!tap_raises_keyboard(false, true, true), "the same while the address is edited");
     }
 }

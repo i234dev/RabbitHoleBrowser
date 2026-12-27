@@ -433,7 +433,7 @@ impl App {
                     }
                     return;
                 }
-                self.click_tap(f.start, now, event_loop);
+                self.click_tap(f.start, now, f.on_page && !f.popup, event_loop);
             }
             TouchPhase::Cancelled => {
                 if !self.touch.finger.is_some_and(|f| f.id == touch.id) { return; }
@@ -451,15 +451,15 @@ impl App {
     }
 
     /// A tap: a full left click where the finger went down.
-    fn click_tap(&mut self, at: PhysicalPosition<f64>, now: Instant, event_loop: &ActiveEventLoop) {
+    fn click_tap(&mut self, at: PhysicalPosition<f64>, now: Instant, in_page: bool, event_loop: &ActiveEventLoop) {
         crash::event(format_args!("tap {:.0},{:.0}", at.x, at.y));
-        self.touch.tapped = Some(now);
         self.cursor = at;
         self.touch.clicking = true;
         self.handle_cursor_moved();
         self.handle_mouse_down(MouseButton::Left, event_loop);
         self.handle_mouse_up(MouseButton::Left, event_loop);
         self.touch.clicking = false;
+        self.touch.tapped = touch::tap_raises_keyboard(in_page, self.ui_focus != UiFocus::Page, self.popup_open()).then_some(now);
         self.clear_touch_hover();
         self.request_redraw();
     }
@@ -469,7 +469,7 @@ impl App {
     fn click_waiting_tap(&mut self, event_loop: &ActiveEventLoop) {
         let Some((at, pos, target)) = self.touch.waiting_tap.take() else { return };
         if target == self.press_target(pos) && !self.popup_open() {
-            self.click_tap(pos, at, event_loop);
+            self.click_tap(pos, at, true, event_loop); // (Only taps on the page wait.)
         } else {
             self.clear_touch_hover();
         }
@@ -926,6 +926,17 @@ extern "system" fn native_visible<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
+/// `MainActivity.nativeNight(boolean)`: the system's mode, when the activity
+/// starts and at each change.
+extern "system" fn native_night<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, night: bool) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        NIGHT.store(1 + u8::from(night), std::sync::atomic::Ordering::Relaxed);
+        wake(UserEvent::Task(Box::new(|app: &mut App| app.set_os_dark(night_mode()))));
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
 /// `MainActivity.nativeBack()`: the back gesture or key reached the activity.
 extern "system" fn native_back<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>) {
     env.with_env(|_env| -> jni::errors::Result<()> {
@@ -1038,6 +1049,7 @@ pub fn register_natives(app: &AndroidApp) -> bool {
                 NativeMethod::from_raw_parts(jni_str!("nativeIntent"), jni_str!("(Ljava/lang/String;)V"), native_intent as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeTrim"), jni_str!("(I)Z"), native_trim as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeVisible"), jni_str!("(Z)V"), native_visible as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativeNight"), jni_str!("(Z)V"), native_night as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeBack"), jni_str!("()V"), native_back as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeIsolationConfirmed"), jni_str!("()V"), native_isolation_confirmed as *mut c_void),
             ]
@@ -1138,6 +1150,19 @@ pub fn reveal_content() {
 /// whole screen.
 pub fn set_immersive(on: bool) {
     with_activity(|env, a| env.call_method(a, jni_str!("setImmersive"), jni_sig!("(Z)V"), &[JValue::Bool(on)]).map(|_| ()));
+}
+
+/// What `MainActivity.nativeNight` said last (the native configuration keeps
+/// the mode the activity started in): 0 nothing yet, 1 light, 2 dark.
+static NIGHT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The system's dark mode.
+pub fn night_mode() -> bool {
+    let said = NIGHT.load(std::sync::atomic::Ordering::Relaxed);
+    if said != 0 {
+        return said == 2;
+    }
+    app().is_some_and(|a| a.config().ui_mode_night() == winit::platform::android::activity::ndk::configuration::UiModeNight::Yes)
 }
 
 /// Dark system bar icons over a light chrome, light icons over a dark one,

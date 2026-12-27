@@ -488,7 +488,7 @@ fn side_sheet_signature(doc: &Document) -> u64 {
 
 /// Does a mutation possibly change the document's style sheets?
 fn touches_sheets(doc: &Document, m: &Mutation) -> bool {
-    let is_sheet = |n: NodeId| matches!(doc.tag(n), Some("style" | "link"));
+    let is_sheet = |n: NodeId| matches!(doc.tag(n), Some("style" | "link" | "meta"));
     let subtree_has_sheet = |n: NodeId| doc.element(n).is_some() && doc.descendants(n).any(is_sheet);
     match m {
         Mutation::Attr { node, .. } => is_sheet(*node),
@@ -652,6 +652,9 @@ impl Engine {
         let touched = log.overflow || log.entries.iter().any(|m| touches_sheets(&page.doc, m));
         // Stylesheets fetched in the background arrived.
         let arrived = std::mem::take(&mut page.resources.sheets_arrived);
+        if touched {
+            page.color_scheme_meta = crate::document_color_scheme(&page.doc);
+        }
         let mut sheets_changed = false;
         let mut rescan = std::mem::take(&mut page.cosmetic_rescan) && self.loader.cosmetic_filtering_applies(page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base));
         if rescan {

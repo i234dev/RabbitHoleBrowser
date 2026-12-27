@@ -759,13 +759,14 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "color-scheme" => {
-            // The user prefers light (see `prefers-color-scheme`): dark is used
-            // only where the page does not list light, in whatever order.
+            // The preferred scheme if the page lists it, else the one it
+            // lists, in whatever order. `normal` is the page's own.
             let kws: Vec<String> = comps.iter().filter_map(|c| values::ident(c)).collect();
             let valid = super::keyword_props::valid("color-scheme", comps, &|_| None) == Some(true);
             if valid {
                 super::keyword_props::apply("color-scheme", comps, style, &|_| None);
-                style.color_scheme_dark = kws.iter().any(|k| k == "dark") && !kws.iter().any(|k| k == "light");
+                let scheme = rabbithole_css::media::color_scheme();
+                style.color_scheme_dark = if kws.iter().any(|k| k == "normal") { scheme.page_dark } else { rabbithole_css::media::used_dark(kws.iter().map(String::as_str), scheme.prefers_dark) };
             }
         }
         "appearance" => {

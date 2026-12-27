@@ -74,9 +74,11 @@ fn event_tasks_run_their_listeners_with_the_collector_on() {
 }
 
 /// MutationObserver callbacks run from the host's notification job; they allocate and mutate the document.
+/// All of them run in one checkpoint, whose 30 s of processor time a whole collection at each of 400 objects of
+/// 12 callbacks used up on a busy machine: 100 are enough.
 fn observer_page(listeners: bool) -> String {
     let wire = if listeners {
-        "var mo = new MutationObserver(function (recs) { var t = []; for (var q = 0; q < 400; q++) t.push({ q: q, a: [q] }); keep.push(t[13]); out.push('mo:' + recs.length + ':' + t[399].q); \
+        "var mo = new MutationObserver(function (recs) { var t = []; for (var q = 0; q < 100; q++) t.push({ q: q, a: [q] }); keep.push(t[13]); out.push('mo:' + recs.length + ':' + t[99].q); \
          if (out.length < 12) document.getElementById('box').appendChild(document.createElement('b')); }); \
          mo.observe(document.getElementById('box'), { childList: true }); \
          for (var i = 0; i < 4; i++) document.getElementById('box').appendChild(document.createElement('i'));"

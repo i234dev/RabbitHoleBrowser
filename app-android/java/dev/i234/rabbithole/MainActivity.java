@@ -46,6 +46,8 @@ public class MainActivity extends RendererActivity {
 
     private static native void nativeVisible(boolean visible);
 
+    private static native void nativeNight(boolean night);
+
     private static native void nativeBack();
 
     private static native void nativeIsolationConfirmed();
@@ -185,7 +187,24 @@ public class MainActivity extends RendererActivity {
         } catch (UnsatisfiedLinkError e) {
             // Native side not registered yet: it starts in the foreground.
         }
+        tellNight(getResources().getConfiguration());
         super.onStart();
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        tellNight(config);
+    }
+
+    /** The system went to its light or dark mode (the activity stays). */
+    private static void tellNight(android.content.res.Configuration config) {
+        int mode = config.uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+        try {
+            nativeNight(mode == android.content.res.Configuration.UI_MODE_NIGHT_YES);
+        } catch (UnsatisfiedLinkError e) {
+            // Native side not registered yet: it reads the mode at its start.
+        }
     }
 
     @Override

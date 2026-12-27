@@ -23,11 +23,20 @@ impl H1Conn {
     }
 }
 
+/// The request target for a proxy. A user name and password in the URL are
+/// not the proxy's business.
+pub(crate) fn absolute_target(url: &Url) -> String {
+    let mut url = url.without_fragment();
+    url.username.clear();
+    url.password.clear();
+    url.to_string()
+}
+
 /// Serialize and send a request. `headers` must not contain Host,
 /// Content-Length or Connection.
 pub fn write_request(conn: &mut H1Conn, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&[u8]>, proxy_auth: Option<&str>) -> io::Result<()> {
     let target = if conn.via_proxy {
-        url.without_fragment().to_string()
+        absolute_target(url)
     } else {
         let mut t = if url.path.is_empty() { "/".to_string() } else { url.path.clone() };
         if let Some(q) = &url.query {

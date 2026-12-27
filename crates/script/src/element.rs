@@ -2924,6 +2924,8 @@ fn input_value_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     if tag == "select" {
         set_select_value(realm, n, &v);
     } else if tag == "textarea" || (tag == "input" && input_value_mode_is_value(n)) {
+        // A text area keeps its line breaks as LF.
+        let v = if tag == "textarea" && v.contains('\r') { v.replace("\r\n", "\n").replace('\r', "\n") } else { v };
         // "value" mode: set the dirty value (sanitized for the type); the
         // attribute is the default.
         let v = if tag == "input" {
@@ -3118,6 +3120,17 @@ pub(crate) fn form_control_disabled(realm: &mut Realm, _this: Value, args: &[Val
     Ok(Value::Bool(with_doc(node.doc, |doc| doc.form_control_disabled(node.node))))
 }
 
+/// `outputDefault(output[, value])`: the default value an `<output>` kept
+/// when its value was set; a form reset brings it back.
+pub(crate) fn output_default(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &arg(args, 0), "defaultValue")?;
+    if args.len() > 1 {
+        let value = arg_str(realm, args, 1)?;
+        with_doc(n.doc, |doc| doc.output_defaults.insert(n.node, value));
+    }
+    Ok(with_doc(n.doc, |doc| doc.output_defaults.get(&n.node).cloned()).map_or(Value::Undefined, |v| Value::str(&v)))
+}
+
 fn input_labels(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "labels")?;
     // The labels in the element's tree whose labeled control it is (null
@@ -3143,7 +3156,8 @@ fn input_select(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
     if control_selection_applies(n) {
         set_control_selection(realm, n, 0, usize::MAX, ControlDirection::None);
     }
-    Ok(Value::Undefined)
+    // Unlike the other selection setters, `select()` also focuses the field.
+    e_focus(realm, this, &[])
 }
 
 fn input_files(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -3746,6 +3760,13 @@ pub(crate) fn form_reset(realm: &mut Realm, this: Value, _: &[Value]) -> JsResul
             }
         }
     });
+    let outputs: Vec<(NodeId, String)> = with_doc(n.doc, |doc| {
+        let ids: Vec<NodeId> = doc.form_controls(n.node).filter(|&d| doc.is_element(d, "output")).collect();
+        ids.into_iter().filter_map(|d| Some((d, doc.output_defaults.remove(&d)?))).collect()
+    });
+    for (output, default) in outputs {
+        crate::node::set_text_content(realm, NodeRef { doc: n.doc, node: output }, &default);
+    }
     for c in controls {
         let cr = NodeRef { doc: n.doc, node: c };
         let tag = tag_of(cr).unwrap_or_default();

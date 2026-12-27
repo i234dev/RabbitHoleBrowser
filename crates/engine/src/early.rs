@@ -100,6 +100,17 @@ impl Loader {
     /// [`Fetcher::request_many_with_url_lists`], with the answers that are on
     /// their way already.
     pub(crate) fn request_many(&self, fetcher: &Fetcher, requests: &[Request], parallelism: usize) -> Vec<Answer> {
+        let held = |r: &Request| !self.blobs.is_empty() && self.blobs.contains_key(&r.url.to_string());
+        if !requests.iter().any(held) {
+            return self.request_from_network(fetcher, requests, parallelism);
+        }
+        // Object URLs are answered here; the rest go on side by side.
+        let others: Vec<Request> = requests.iter().filter(|r| !held(r)).cloned().collect();
+        let mut others = self.request_from_network(fetcher, &others, parallelism).into_iter();
+        requests.iter().map(|r| if held(r) { self.request_one(fetcher, r) } else { others.next().expect("one answer per request") }).collect()
+    }
+
+    fn request_from_network(&self, fetcher: &Fetcher, requests: &[Request], parallelism: usize) -> Vec<Answer> {
         let Some(early) = &self.early else { return fetcher.request_many_with_url_lists(requests, parallelism) };
         let mut coming: Vec<Option<Receiver<Answer>>> = requests.iter().map(|r| early.take(r)).collect();
         let rest: Vec<Request> = requests.iter().zip(&coming).filter(|(_, rx)| rx.is_none()).map(|(r, _)| r.clone()).collect();
@@ -112,6 +123,9 @@ impl Loader {
 
     /// [`Fetcher::request_with_url_list`], likewise.
     pub(crate) fn request_one(&self, fetcher: &Fetcher, request: &Request) -> Answer {
+        if let Some(response) = self.blobs.get(&request.url.to_string()) {
+            return Ok((response.clone(), vec![request.url.clone()]));
+        }
         match self.early.as_ref().and_then(|early| early.take(request)) {
             Some(rx) => answer(rx),
             None => fetcher.request_with_url_list(request),
@@ -243,7 +257,13 @@ impl Arriving {
 
     /// Whether a link with this `media` applies to the screen.
     fn media_matches(&self, media: Option<&str>) -> bool {
+        self.use_color_scheme();
         media.filter(|m| !m.trim().is_empty()).is_none_or(|m| parse_media_query(m).evaluate_dpr(&crate::media_env(self.viewport, self.loader.load_scripts), self.loader.device_pixel_ratio))
+    }
+
+    /// (This thread may have styled another page last.)
+    fn use_color_scheme(&self) {
+        rabbithole_css::media::set_color_scheme(rabbithole_css::media::ColorScheme::new(self.loader.prefers_dark, None));
     }
 
     fn base(&self) -> &Url {
@@ -272,6 +292,7 @@ impl Arriving {
     /// The request element `n` stands for, as its later owner will build it,
     /// and the largest answer that one takes.
     fn request_of(&mut self, n: NodeId) -> Option<(Request, usize)> {
+        self.use_color_scheme();
         let script = crate::plan_script(&self.doc, n, &self.url, &mut self.script_base);
         let el = self.doc.element(n)?;
         let attr = |name: &str| el.attr(name).map(str::trim).filter(|v| !v.is_empty());
@@ -462,6 +483,39 @@ mod tests {
     }
 
     const HTML: &str = "Content-Type: text/html; charset=utf-8\r\n";
+
+    #[test]
+    fn an_object_url_in_a_batch_leaves_the_others_side_by_side() {
+        // Neither is answered before both have been asked for.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Seen::default());
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let head = read_head(&mut stream);
+                    if head.is_empty() { return; }
+                    log.0.lock().unwrap().push(head);
+                    log.1.notify_all();
+                    let both = log.wait_for("/a.png") && log.wait_for("/b.png");
+                    let status = if both { "200 OK" } else { "503 Alone" };
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                });
+            }
+        });
+        let url = |u: String| Url::parse_absolute(&u).unwrap();
+        let blob = url(format!("blob:{origin}/1"));
+        let held = Response { url: blob.clone(), opaque: false, status: 200, content_type: "image/png".into(), charset: None, body: b"held".to_vec(), headers: Vec::new(), status_text: None };
+        let mut loader = loader();
+        loader.blobs = Arc::new([(blob.to_string(), held)].into_iter().collect());
+        let requests = [url(format!("{origin}/a.png")), blob, url(format!("{origin}/b.png"))].map(Request::get);
+        let answers: Vec<(u16, String)> = loader.request_many(&loader.fetcher, &requests, 8).into_iter().map(|a| a.map(|(r, _)| (r.status, r.url.path)).expect("answered")).collect();
+        assert_eq!(answers.iter().map(|a| a.0).collect::<Vec<_>>(), [200, 200, 200], "{answers:?}");
+        assert!(answers[0].1 == "/a.png" && answers[2].1 == "/b.png", "{answers:?}");
+    }
     const HEAD: &str = "<!doctype html><html><head><link rel=stylesheet href=a.css><script src=a.js></script><script async src=b.js></script>\
         <script defer src=c.js></script><script type=module src=d.js></script><link rel=preload as=style href=e.css><link rel=preload as=font crossorigin href=f.woff2>\
         <link rel=preload as=script href=g.js><link rel=preload as=image href=h.png></head><body><p>text</p>";

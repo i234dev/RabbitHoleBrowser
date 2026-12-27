@@ -41,7 +41,7 @@ pub(super) fn note_sent(entry: &TabEntry, msg: &ToContent) {
     let (url, push_history) = match msg {
         ToContent::Navigate { request, push_history } => (Some(request.url.clone()), *push_history),
         ToContent::ContextNavigate { request, replace, .. } => (Some(request.url.clone()), !*replace),
-        ToContent::LoadHtml { .. } | ToContent::Stop | ToContent::ShowReader { .. } | ToContent::ShowText | ToContent::TraverseSameDocument(_) => (None, false),
+        ToContent::LoadHtml { .. } | ToContent::Stop | ToContent::ShowReader { .. } | ToContent::ShowText { .. } | ToContent::TraverseSameDocument(_) => (None, false),
         _ => return,
     };
     let mut state = lock(&entry.nav);
@@ -56,7 +56,11 @@ pub(super) fn redirected(entry: &TabEntry, url: &Url, policy: ReferrerPolicy, sc
     if entry.embedded.is_some() {
         return None;
     }
-    let (issued, request) = lock(&entry.document).redirected(url, policy, scope)?;
+    // A new order can arrive between checking the report and taking its
+    // pending redirect. Hold the same locks in the same order as the sender.
+    let document = lock(&entry.document);
+    if document.loads.seen() != document.loads.sent() { return None; }
+    let (issued, request) = document.redirected(url, policy, scope)?;
     let (_, push_history) = lock(&entry.nav).pending.take_if(|(pending, _)| same_target(pending, &issued))?;
     Some(FromContent::Navigate { request, push_history })
 }

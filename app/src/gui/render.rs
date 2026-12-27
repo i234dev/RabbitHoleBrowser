@@ -360,7 +360,7 @@ impl App {
         // where the CPU order (page, thumb, overlays) must hold.
         if let Some(tab) = self.tabs.get(self.active).filter(|_| !gpu || (!patches.is_empty() && magnify.is_none())) {
             let (vp, visual) = (self.css_viewport(), tab.visual);
-            draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height / visual.scale, tab.scroll.1 + visual.y);
+            draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height / visual.scale, tab.scroll.1 + visual.y, chrome::scroll_thumb(tab.frame.as_ref().map(|f| f.background)));
         }
         if let Some(message) = self.tab().and_then(|tab| tab.isolation_notice) {
             // This state has no content process. Use only native chrome and
@@ -399,6 +399,7 @@ impl App {
         self.draw_devtools();
         self.draw_popup_bar(area);
         self.draw_toasts(area);
+        self.draw_sign_in();
         self.draw_status_bar();
         self.draw_stats(area);
         self.draw_perf_overlay(area);

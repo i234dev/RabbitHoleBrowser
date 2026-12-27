@@ -478,6 +478,10 @@ pub(crate) fn editing_store_clipboard(realm: &mut Realm, _this: Value, args: &[V
     let text = arg_str(realm, args, 0)?;
     let html = match arg(args, 1).v() { V::String(s) => Some(s.to_rust_string()), _ => None };
     let stored = (Value::str(&text), html.as_deref().map_or(Value::Null, Value::str));
+    let active = crate::element::has_transient_activation(realm, Value::Undefined, &[])?;
+    if realm.to_boolean(&active) {
+        with_env(|env| env.copy_to_system(&text));
+    }
     with_env(|env| env.write_edit_clipboard(text, html));
     // Tell the page's Clipboard (clipboardchange).
     let hook = state().borrow().factories.get("clipboardStored").cloned();
@@ -1181,6 +1185,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "tokenList", 2, crate::element::reflected_token_list);
     realm.define_method(o, "formOwner", 1, crate::element::form_owner_native);
     realm.define_method(o, "setFormSubmissionValue", 3, crate::fetch::set_form_submission_value);
+    realm.define_method(o, "outputDefault", 2, crate::element::output_default);
     realm.define_method(o, "formControlDisabled", 1, crate::element::form_control_disabled);
     realm.define_method(o, "formElementsStamp", 1, crate::element::form_elements_stamp);
     realm.define_method(o, "selectOptionAtSet", 3, crate::element::select_option_at_set);

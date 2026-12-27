@@ -166,20 +166,14 @@ fn loc_set(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     Ok(Value::Undefined)
 }
 
-fn scroll_to_fragment(frag: &str) {
-    let Some(target) = with_env(|env| env.doc().element_by_id(frag)) else { return };
-    if crate::element::hidden_contents(target) {
-        return;
-    }
-    with_env(|env| {
-        env.ensure_layout();
-        if let Some(r) = env.node_rect(target) {
-            let (scale, x, _) = env.visual_viewport();
-            let x = if scale > 1.0 { env.scroll().0 + x } else { 0.0 };
-            let (x, y) = env.show_from(x, r.y.max(0.0));
-            env.set_scroll(x, y);
-        }
-    });
+/// `popstate` of a fragment navigation: at once, while `:target` is still the
+/// old element (HTML "update document for history step application").
+fn fire_popstate_now(realm: &mut Realm) {
+    let id = crate::events::create_event(realm, "PopStateEvent", "popstate", &crate::EventInit::simple(false, false), true);
+    let event_root = realm.native_root(Value::Object(id));
+    realm.define_property(id, "state", Value::Null, ACC);
+    crate::events::dispatch_object(realm, TargetKey::Window, id, None);
+    realm.native_roots.truncate(event_root);
 }
 
 /// Queue `hashchange` (a task: listeners run after the script that changed
@@ -239,7 +233,9 @@ pub(crate) fn navigate_fragment(realm: &mut Realm, old_url: &str, new_url: &str,
         }
     }
     with_env(|env| env.history_url_changed(new_url));
-    if traversal {
+    if !traversal {
+        fire_popstate_now(realm);
+    } else {
         let id = crate::events::create_event(realm, "PopStateEvent", "popstate", &crate::EventInit::simple(false, false), true);
         let event_root = realm.native_root(Value::Object(id));
         let value = state().borrow().history_state.clone();
@@ -284,8 +280,10 @@ fn navigate_fragment_in_script(realm: &mut Realm, current: &Url, u: Url, replace
     record_url_change(realm, &new, replace, Value::Null);
     state().borrow_mut().location_override = Some(new.clone());
     with_env(|env| env.history_url_changed(&new));
-    if let Some(frag) = &u.fragment {
-        scroll_to_fragment(frag);
+    fire_popstate_now(realm);
+    // (A listener may have moved on: the target is where the URL is now.)
+    if let Some(frag) = current_url().fragment {
+        with_env(|env| env.indicate_fragment(&frag));
     }
     if current.fragment != u.fragment {
         fire_hashchange(realm, &old, &new);
@@ -800,6 +798,8 @@ fn uad_high_entropy(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
 }
 
 fn make_navigator(realm: &mut Realm) -> ObjectId {
+    // Dates and numbers without a locale speak the language of `navigator.language`.
+    rabbithole_js::builtins::intl::set_default_locale(&accepted_languages()[0]);
     let p = define_class(realm, "Navigator", None, illegal_ctor);
     let o = realm.new_object_with_proto(Some(p));
     realm.define_accessor(o, "userAgent", Some(nav_user_agent), None, ACC);

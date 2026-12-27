@@ -36,6 +36,7 @@ mod interact;
 mod double_tap;
 mod magnify;
 mod adblock_ui;
+pub(crate) mod auth;
 pub mod shortcut;
 pub mod loader;
 pub mod omnibox;
@@ -108,6 +109,8 @@ pub enum UiFocus {
     Console,
     /// The "save as" prompt bar.
     Prompt,
+    /// The question for a user name and password.
+    SignIn,
 }
 
 /// Devtools panels.
@@ -362,6 +365,14 @@ pub struct App {
     /// Pixels of the crash or hang notice bar, reused while it shows the same.
     pub(crate) notice_cache: render::ToolbarCache,
     pub(crate) ui_focus: UiFocus,
+    /// With the focus on a sign-in dialog (or where one was): what is typed
+    /// goes nowhere until the user presses (see `hold_keys`).
+    keys_held: bool,
+    /// A key or press of the user is being handled: what happens now is their
+    /// doing, not a page's.
+    by_hand: bool,
+    /// The last key written into the page.
+    page_key: Option<Instant>,
     pub(crate) url_field: TextBuffer,
     /// The URL field shows user-typed text (not the page URL).
     pub(crate) url_edited: bool,
@@ -520,13 +531,28 @@ fn reader_of(page: &Url, url: &Url) -> bool {
             .is_some_and(|source| source.scheme == "file" && source.without_fragment() == url.without_fragment())
 }
 
+/// Whether the system asks for dark colors. On Android it tells so before
+/// there is a window.
+fn os_prefers_dark(window: Option<&Window>) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let _ = window;
+        android::night_mode()
+    }
+    #[cfg(not(target_os = "android"))]
+    window.is_some_and(|w| w.theme() == Some(winit::window::Theme::Dark))
+}
+
 impl App {
     fn new(start_urls: Vec<String>, options: GuiOptions, profile: Profile, sink: Sink) -> App {
         let cookies = if options.private { Arc::new(Mutex::new(CookieJar::default())) } else { profile.load_cookies() };
         let mut engine = Engine::new();
         if options.private {
-            // Memory-only HTTP cache and connections of its own.
+            // Memory-only HTTP cache and connections of its own, and no host
+            // known from other windows.
             engine.loader.fetcher = rabbithole_engine::net::Fetcher::isolated();
+        } else {
+            engine.loader.fetcher.hsts = Arc::new(rabbithole_engine::net::HstsStore::load(&profile.hsts_path()));
         }
         engine.loader.fetcher.cookies = Some(cookies.clone());
         let settings = Settings::load(&profile.settings_path());
@@ -616,6 +642,9 @@ impl App {
             toolbar_cache: Default::default(),
             notice_cache: Default::default(),
             ui_focus: UiFocus::Page,
+            keys_held: false,
+            by_hand: false,
+            page_key: None,
             url_field: TextBuffer::default(),
             url_edited: false,
             url_inline: None,
@@ -661,7 +690,7 @@ impl App {
             page_orientation: content::OrientationLock::None,
             fullscreen_exit_sent: None,
             settings,
-            os_dark: false,
+            os_dark: os_prefers_dark(None),
             dark: false,
             devtools_open: false,
             panel: Panel::Console,
@@ -868,7 +897,7 @@ impl App {
     pub(crate) fn to_css(&self, pos: PhysicalPosition<f64>) -> Option<(f32, f32)> {
         let area = self.chrome().page_area();
         let (x, y) = (pos.x as f32, pos.y as f32);
-        if !area.contains(x, y) {
+        if !area.contains(x, y) || self.sign_in_covers(x, y) {
             return None;
         }
         let s = self.page_scale();
@@ -964,7 +993,7 @@ impl App {
         DownloadPrefs { dir: self.download_dir(), ask: self.settings.ask_download && !cfg!(target_os = "android"), next_id: self.next_download_id.clone() }
     }
 
-    fn content_settings(&self) -> ContentSettings {
+    pub(crate) fn content_settings(&self) -> ContentSettings {
         ContentSettings {
             javascript: self.settings.javascript,
             images: self.settings.images,
@@ -976,6 +1005,7 @@ impl App {
             ask_download: self.settings.ask_download,
             consent: ConsentPolicy { mode: self.settings.cookie_consent, sites: self.autocookies.sites.clone() },
             tiles: self.settings.tiled_rendering,
+            dark: self.dark,
         }
     }
 
@@ -1022,6 +1052,20 @@ impl App {
         self.request_redraw();
     }
 
+    /// The system went to its light or dark mode.
+    pub(crate) fn set_os_dark(&mut self, dark: bool) {
+        if std::mem::replace(&mut self.os_dark, dark) != dark && self.settings.theme == ThemeChoice::System {
+            self.change_setting("theme", "system");
+        }
+    }
+
+    /// The menu's entry for the theme.
+    pub(crate) fn cycle_theme(&mut self) {
+        let next = self.settings.theme.next();
+        self.change_setting("theme", next.id());
+        self.set_status(format!("Theme: {}", next.name()));
+    }
+
     /// Change one setting (settings page, menus); returns false for an
     /// invalid value.
     pub(crate) fn change_setting(&mut self, key: &str, value: &str) -> bool {
@@ -1030,12 +1074,14 @@ impl App {
         }
         self.settings.save(&self.profile.settings_path());
         self.apply_engine_settings();
+        if key == "theme" {
+            self.apply_theme();
+        }
         rabbithole_engine::tiles::set_setting(self.settings.tiled_rendering);
         gpu::set_setting(self.settings.gpu_compositing);
         self.broadcast_settings();
         match key {
             "theme" => {
-                self.apply_theme();
                 // Re-render open internal pages in the new colours.
                 for i in 0..self.tabs.len() {
                     let about = self.tabs[i].current_url.clone().filter(|u| u.scheme == "about" && u.path != "home" && u.path != "text");
@@ -1276,7 +1322,7 @@ impl App {
             self.activate_tab(insert_at);
         }
         self.navigate_tab(insert_at, &target, true);
-        if !background {
+        if !background && !self.keys_held {
             self.focus_url_field();
             if target != "about:home" {
                 self.ui_focus = UiFocus::Page;
@@ -1332,6 +1378,7 @@ impl App {
         if idx >= self.tabs.len() {
             return;
         }
+        let hold = !self.by_hand && self.on_login() && (self.keys_held || idx != self.active);
         self.scrollbar_drag = None;
         if idx != self.active {
             if self.rest_hidden_tabs { self.rest_tab(self.active); }
@@ -1354,6 +1401,7 @@ impl App {
         self.close_popups();
         self.ui_focus = UiFocus::Page;
         self.url_edited = false;
+        if hold { self.hold_keys(); } else { self.focus_sign_in(); }
         self.sync_url_field();
         self.update_title();
         self.apply_cursor();
@@ -1575,7 +1623,7 @@ impl App {
         let step = back_step(
             self.page_fullscreen,
             self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some(),
-            self.save_prompt.is_some(),
+            self.save_prompt.is_some() || self.sign_in().is_some(),
             self.ui_focus,
             self.tab().is_some_and(|t| t.index > 0),
             // On a desktop the key only goes through the history.
@@ -1594,6 +1642,7 @@ impl App {
                 self.close_popups();
                 self.request_redraw();
             }
+            BackStep::SavePrompt if self.sign_in().is_some() => self.answer_sign_in(false),
             BackStep::SavePrompt => self.answer_save_prompt(false),
             BackStep::CloseFind => self.close_find(),
             BackStep::FocusPage => {
@@ -1676,6 +1725,8 @@ impl App {
             return false;
         }
         self.scrollbar_drag = None;
+        // (Still held when the next tab is shown.)
+        if idx == self.active && !self.by_hand && self.on_login() { self.keys_held = true; }
         let opener = self.opener_of(idx).filter(|_| idx == self.active).map(|at| if at > idx { at - 1 } else { at });
         // Dropping the tab's handle shuts its content thread down.
         let tab = self.tabs.remove(idx);
@@ -1954,15 +2005,24 @@ impl App {
             self.show_internal(idx, &html, url, push_history);
             return;
         };
+        self.end_sign_ins(idx, auth::SignIns::reset);
         self.navigate_request(idx, Request::get(parsed).from_client(Initiator::Browser), push_history);
     }
 
     /// Navigate a tab with an arbitrary request (form submissions use
     /// POST). Internal schemes are handled here; documents load on the
     /// tab's content thread.
-    pub(crate) fn navigate_request(&mut self, idx: usize, req: Request, push_history: bool) {
+    pub(crate) fn navigate_request(&mut self, idx: usize, mut req: Request, push_history: bool) {
         if idx >= self.tabs.len() {
             return;
+        }
+        if req.url.is_http() {
+            // The browser keeps a password written in an address: no renderer,
+            // history entry or log gets it. And the process is chosen for the
+            // address that will really be asked.
+            let fetcher = &self.engine.loader.fetcher;
+            if let Some(secure) = fetcher.hsts.upgrade(&req.url) { req.url = secure; }
+            req.take_login();
         }
         self.wake_tab(idx, false);
         let url = req.url.clone();
@@ -2013,6 +2073,7 @@ impl App {
     }
 
     fn begin_tab_navigation(&mut self, idx: usize, url: Url, method: &str) {
+        self.end_sign_ins(idx, auth::SignIns::close);
         let tab = &mut self.tabs[idx];
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { tab.early = None; }
@@ -2031,7 +2092,7 @@ impl App {
         tab.inspector.network_scroll = 0;
         if idx == self.active {
             self.scrollbar_drag = None;
-            self.ui_focus = UiFocus::Page;
+            self.ui_focus = self.page_focus();
             self.url_edited = false;
             let address = self.tabs[idx].display_url();
             self.url_field.set_text(&address);
@@ -2128,7 +2189,7 @@ impl App {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 { t.early = None; }
                 t.asked_for(url, push_history);
-                t.send(ToContent::ShowText);
+                t.send(ToContent::ShowText { push_history });
             }
             return;
         }
@@ -2156,7 +2217,10 @@ impl App {
             "history" => {
                 let hp = self.profile.history_path();
                 match path.as_str() {
-                    "clear" => self.history.clear(&hp),
+                    "clear" => {
+                        self.history.clear(&hp);
+                        self.forget_hosts(None);
+                    }
                     "delete" => {
                         if let Some(u) = &raw_q {
                             self.history.remove_url(u, &hp);
@@ -2280,12 +2344,16 @@ impl App {
                 let msg = match path.as_str() {
                     "clear-history" => {
                         self.history.clear(&self.profile.history_path());
+                        self.forget_hosts(None);
                         "History cleared".to_string()
                     }
                     "clear-cookies" => {
                         if let Ok(mut jar) = self.cookies.lock() {
                             jar.clear();
                         }
+                        self.forget_hosts(None);
+                        self.engine.loader.fetcher.auth.clear();
+                        rabbithole_engine::net::transport::forget_proxy_logins();
                         let cleared = self.clear_profile_storage(None);
                         self.save_cookies();
                         match cleared {
@@ -2305,6 +2373,8 @@ impl App {
                         if let Ok(mut jar) = self.cookies.lock() {
                             jar.clear_host(&host);
                         }
+                        self.forget_hosts(Some(&host));
+                        self.engine.loader.fetcher.auth.clear_host(&host);
                         let cleared = self.clear_profile_storage(Some(&host));
                         self.zoom_levels.levels.remove(&host);
                         self.save_zoom();
@@ -2494,6 +2564,7 @@ impl App {
     }
 
     pub(crate) fn go_history(&mut self, delta: isize) {
+        if let Some(tab) = self.tab_mut() { tab.sign_ins.forgive(); }
         self.go_history_tab(self.active, delta);
     }
 
@@ -2517,7 +2588,11 @@ impl App {
         }
         let tab = &mut self.tabs[idx];
         let from = std::mem::replace(&mut tab.index, target);
-        if !same_document && tab.frame.is_some() { tab.traversed_from.get_or_insert(from); }
+        // The current entry is already on show before the first paint. Its
+        // picture can also have been dropped while the tab was hidden.
+        if !same_document && (tab.document != 0 || tab.frame.is_some()) {
+            tab.traversed_from.get_or_insert(from);
+        }
         if same_document {
             if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
             let tab = &mut self.tabs[idx];
@@ -2557,6 +2632,7 @@ impl App {
     }
 
     pub(crate) fn reload_tab(&mut self, idx: usize) {
+        self.end_sign_ins(idx, auth::SignIns::reset);
         let Some(tab) = self.tabs.get(idx) else { return };
         let recovering_url = tab.content.as_ref().and_then(|content| content.recovery_url.as_ref());
         if let Some(url) = tab.current_url.as_ref().or(recovering_url) {
@@ -2572,6 +2648,8 @@ impl App {
         if !tab.is_loading() {
             return;
         }
+        self.end_sign_ins(idx, auth::SignIns::close);
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
         // The browser's own request: the page has nothing to stop.
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if tab.early.take().is_some() {
@@ -2916,20 +2994,20 @@ impl App {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if let FromContent::Arrived(arrived) = msg { return self.on_arrived(tab_id, arrived); }
+        if let FromContent::SignIn(message) = msg { return self.on_sign_in(tab_id, epoch, message); }
         let Some(idx) = self.tab_index(tab_id) else { return };
-        if self.tabs[idx].content.as_ref().map(|c| c.epoch) != Some(epoch) {
-            return; // from a replaced content thread
-        }
-        if let FromContent::LoadSeen(n) = msg {
-            if let Some(content) = &self.tabs[idx].content { content.load_seen(n); }
-            return;
-        }
+        let Some(content) = self.tabs[idx].content.as_ref().filter(|c| c.epoch == epoch) else { return };
+        if !content.accept_load(&msg) || matches!(msg, FromContent::LoadSeen(_)) { return; }
         // The page on show goes on while the browser asks for the next one, but
         // the load the tab shows is not that page's.
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if let Some(early) = &self.tabs[idx].early {
+            // Nor does the page that is left take the next one's dialog from
+            // the user who is filling it in.
+            let writing = idx == self.active && self.login_begun();
             match &msg {
-                FromContent::Loading(_) | FromContent::Status(_) | FromContent::NoDocument => return,
+                FromContent::Navigate { .. } | FromContent::HistoryGo(_) | FromContent::ReloadEntry(_) if writing => return,
+                FromContent::Loading { .. } | FromContent::Status(_) | FromContent::NoDocument { .. } => return,
                 // What the user asked for only the user replaces.
                 FromContent::Navigate { request, .. } if !early.by_page && !request.user_activation => return,
                 FromContent::HistoryGo(_) | FromContent::ReloadEntry(_) if !early.by_page => return,
@@ -2938,13 +3016,8 @@ impl App {
                 _ => {}
             }
         }
-        // Nor is what the page said before it heard of that load.
-        if self.tabs[idx].content.as_ref().is_some_and(ContentHandle::behind) {
-            match &msg {
-                FromContent::Loading(_) | FromContent::NoDocument => return,
-                FromContent::Committed { .. } => return self.on_own_document(idx, tab_id, epoch, msg),
-                _ => {}
-            }
+        if matches!(msg, FromContent::Committed { .. }) && content.behind() {
+            return self.on_own_document(idx, tab_id, epoch, msg);
         }
         self.on_page_message(idx, tab_id, epoch, msg);
     }
@@ -3082,7 +3155,7 @@ impl App {
                     self.apply_restore_scroll(idx, false);
                 }
             }
-            FromContent::Committed { url, title, push_history, source, opaque } => {
+            FromContent::Committed { url, title, push_history, source, opaque, .. } => {
                 // The old picture may stay up: its touch areas are not the
                 // new document's.
                 if let Some(frame) = self.tabs[idx].frame.as_mut() {
@@ -3100,7 +3173,7 @@ impl App {
                     tab.forget_press();
                 }
             }
-            FromContent::Loading(phase) => {
+            FromContent::Loading { phase, .. } => {
                 let tab = &mut self.tabs[idx];
                 tab.load_phase = phase;
                 if phase.is_none() {
@@ -3148,7 +3221,11 @@ impl App {
                     self.request_redraw();
                 }
             }
-            FromContent::HistoryGo(delta) => self.go_history_tab(idx, delta as isize),
+            FromContent::HistoryGo(delta) => {
+                let unanswered = self.tabs[idx].sign_ins.unanswered();
+                self.go_history_tab(idx, delta as isize);
+                if let Some(idx) = self.tab_index(tab_id) { self.tabs[idx].sign_ins.script_went(unanswered); }
+            }
             FromContent::HistoryTraversed { delta, url } => {
                 if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
                 self.tabs[idx].own_history(|tab| tab.follow_traversal(delta as isize, url));
@@ -3215,8 +3292,10 @@ impl App {
                 self.request_redraw();
             }
             FromContent::ReloadEntry(url) => {
-                let tab = &self.tabs[idx];
+                let tab = &mut self.tabs[idx];
                 if tab.history.get(tab.index) == Some(&url) {
+                    let unanswered = tab.sign_ins.unanswered();
+                    tab.sign_ins.script_went(unanswered);
                     let request = tab.source_at(tab.index).request(url);
                     self.navigate_request(idx, request, false);
                 }
@@ -3234,7 +3313,7 @@ impl App {
                     return;
                 }
                 if active && self.tabs[idx].state.editing {
-                    self.ui_focus = UiFocus::Page;
+                    self.ui_focus = self.page_focus();
                 }
                 if request.url.scheme == "rabbithole" && *request.client() == Initiator::Browser {
                     self.wake_tab(idx, false);
@@ -3242,16 +3321,18 @@ impl App {
                     return;
                 }
                 self.tabs[idx].page_asks = true;
+                if request.user_activation { self.tabs[idx].sign_ins.forgive(); }
                 self.navigate_request(idx, request, push_history);
                 if let Some(idx) = self.tab_index(tab_id) { self.tabs[idx].page_asks = false; }
             }
             FromContent::OpenTab(request) => self.open_page_tab(idx, request),
             // (The browser's end of the channel makes a `Navigate` of it.)
             FromContent::Redirected { .. } => {}
-            FromContent::NoDocument => self.no_document(idx),
+            FromContent::NoDocument { .. } => self.no_document(idx),
             FromContent::LoadSeen(_) => {}
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::Arrived(_) => {}
+            FromContent::SignIn(_) => {}
             FromContent::PopupBlocked(_) => {
                 let blocked = self.browsing_contexts.take_blocked(tab_id);
                 self.popup_blocked(idx, blocked);
@@ -3291,8 +3372,9 @@ impl App {
                     self.go_history(delta);
                 }
             }
+            // (Neither menu comes over the browser's own question.)
             FromContent::ContextMenu { link, image, has_selection } => {
-                if active {
+                if active && self.sign_in().is_none() {
                     #[cfg(target_os = "android")]
                     if !self.accepts_page_popup() { return; }
                     let (x, y) = self.context_pos;
@@ -3300,7 +3382,7 @@ impl App {
                 }
             }
             FromContent::SelectDropdown { node, options, rect } => {
-                if active {
+                if active && self.sign_in().is_none() {
                     #[cfg(target_os = "android")]
                     if !self.accepts_page_popup() { return; }
                     self.open_select_dropdown(node, options, rect);
@@ -3459,7 +3541,7 @@ impl App {
                 if let Some(old) = self.save_prompt.replace(SavePrompt { url, field, reply }) {
                     let _ = old.reply.send(None);
                 }
-                self.ui_focus = UiFocus::Prompt;
+                if self.ui_focus != UiFocus::SignIn { self.ui_focus = UiFocus::Prompt; }
                 let i = self.active;
                 self.sync_view(i);
                 self.request_redraw();
@@ -3604,7 +3686,7 @@ impl App {
             None
         };
         let _ = p.reply.send(answer);
-        self.ui_focus = UiFocus::Page;
+        self.ui_focus = self.page_focus();
         let i = self.active;
         self.sync_view(i);
         self.request_redraw();
@@ -3827,7 +3909,7 @@ impl App {
         if self.devtools_open {
             self.show_panel(self.panel);
         } else {
-            self.ui_focus = UiFocus::Page;
+            self.ui_focus = self.page_focus();
             self.send_active(ToContent::InspectNode(None));
         }
         let i = self.active;
@@ -3853,7 +3935,7 @@ impl App {
     pub(crate) fn inspect_at(&mut self, x: f32, y: f32) {
         self.devtools_open = true;
         self.panel = Panel::Elements;
-        self.ui_focus = UiFocus::Page;
+        self.ui_focus = self.page_focus();
         let i = self.active;
         self.sync_view(i);
         if let Some(css) = self.to_css(PhysicalPosition::new(x as f64, y as f64)) {
@@ -3997,6 +4079,20 @@ impl App {
     fn save_cookies(&self) {
         if !self.options.private {
             self.profile.save_cookies(&self.cookies);
+            let _ = self.engine.loader.fetcher.hsts.sync(&self.profile.hsts_path());
+        }
+    }
+
+    /// Drop what is remembered of hosts that want HTTPS (all, or one site's):
+    /// it says where the user has been.
+    fn forget_hosts(&self, host: Option<&str>) {
+        let hsts = &self.engine.loader.fetcher.hsts;
+        match host {
+            Some(host) => hsts.clear_host(host),
+            None => hsts.clear(),
+        }
+        if !self.options.private {
+            let _ = hsts.sync(&self.profile.hsts_path());
         }
     }
 
@@ -4172,7 +4268,7 @@ fn keeps_toolbar(event: &UserEvent) -> bool {
     if matches!(msg, FromContent::RemoteFrames(_) | FromContent::RemoteMessage(_)) {
         return true;
     }
-    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hanging | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_) | FromContent::LoadSeen(_))
+    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hanging | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading { .. } | FromContent::LoadSeen(_))
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -4232,7 +4328,7 @@ impl ApplicationHandler<UserEvent> for App {
         // a text field is tapped instead.
         #[cfg(not(target_os = "android"))]
         window.set_ime_allowed(true);
-        self.os_dark = window.theme() == Some(winit::window::Theme::Dark);
+        self.set_os_dark(os_prefers_dark(Some(&window)));
         self.window = Some(window);
         #[cfg(target_os = "android")]
         self.presenter.cover(android::reveal_content);
@@ -4442,10 +4538,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.request_redraw();
             }
             WindowEvent::ThemeChanged(theme) => {
-                self.os_dark = theme == winit::window::Theme::Dark;
-                if self.settings.theme == ThemeChoice::System {
-                    self.change_setting("theme", "system");
-                }
+                self.set_os_dark(theme == winit::window::Theme::Dark);
             }
             WindowEvent::RedrawRequested => {
                 if !self.frame_ready() {
@@ -4466,7 +4559,9 @@ impl ApplicationHandler<UserEvent> for App {
                     android::normalize_key(&mut event);
                     event
                 };
-                self.handle_key(&event, event_loop)
+                self.by_hand = true;
+                self.handle_key(&event, event_loop);
+                self.by_hand = false;
             }
             WindowEvent::Ime(winit::event::Ime::Commit(text)) => self.handle_text_input(&text),
             WindowEvent::CursorMoved { position, .. } => {
@@ -4488,13 +4583,21 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => match state {
-                winit::event::ElementState::Pressed => self.handle_mouse_down(button, event_loop),
-                winit::event::ElementState::Released => self.handle_mouse_up(button, event_loop),
-            },
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.by_hand = true;
+                match state {
+                    winit::event::ElementState::Pressed => self.handle_mouse_down(button, event_loop),
+                    winit::event::ElementState::Released => self.handle_mouse_up(button, event_loop),
+                }
+                self.by_hand = false;
+            }
             WindowEvent::MouseWheel { delta, .. } => self.handle_wheel(delta),
             #[cfg(target_os = "android")]
-            WindowEvent::Touch(touch) => self.handle_touch(touch, event_loop),
+            WindowEvent::Touch(touch) => {
+                self.by_hand = true;
+                self.handle_touch(touch, event_loop);
+                self.by_hand = false;
+            }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             WindowEvent::Focused(true) => {
                 if let Some(tab) = self.tab() { tab.embeds.resume_input(); }
@@ -4571,7 +4674,7 @@ impl App {
                 w.set_fullscreen(if on { Some(Fullscreen::Borderless(None)) } else { None });
             }
         }
-        self.ui_focus = UiFocus::Page;
+        self.ui_focus = self.page_focus();
         self.toolbar_cache.invalidate();
         self.request_redraw();
     }
