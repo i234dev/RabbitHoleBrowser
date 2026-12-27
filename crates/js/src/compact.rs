@@ -35,6 +35,8 @@ use std::collections::HashMap;
 const MAX_DEDUP_UNITS: usize = 256;
 /// Most distinct strings the table remembers (bounds the pass's memory).
 const MAX_TABLE: usize = 1 << 21;
+/// Elements of one array, or entries of one map, between two looks at the budget.
+const PART: usize = 2048;
 
 /// What a compaction pass achieved.
 #[derive(Debug, Default, Clone, Copy)]
@@ -148,6 +150,10 @@ impl Heap {
 /// State of a pass in progress (kept by the realm between slices).
 pub struct Compactor {
     cursor: usize,
+    /// Elements (or entries) already walked of the object at `cursor`, when a slice ended inside
+    /// it. The program may have changed it since, or another object may have its slot: what is
+    /// skipped then stays as it is.
+    inside: usize,
     /// Also flush cold code (only when no frame runs at any slice).
     pub flush: bool,
     table: HashMap<u64, JsStr, FxBuild>,
@@ -168,8 +174,22 @@ impl Compactor {
         }
     }
     pub fn new() -> Compactor {
-        Compactor { cursor: 0, flush: false, table: HashMap::default(), stats: CompactStats::default() }
+        Compactor { cursor: 0, inside: 0, flush: false, table: HashMap::default(), stats: CompactStats::default() }
     }
+}
+
+/// The key of a text of `len` units in the table. Its low bits choose the place there, so they
+/// come from the hash (whose lowest bit is always set): with the length in them, all the texts of
+/// a length had one place, and an array of 70,000 of them took a third of a second.
+fn table_key(hash: u32, len: usize) -> u64 {
+    (len as u64) << 31 | (hash >> 1) as u64
+}
+
+/// The part of `len` elements to walk from `from` on, and whether it is the last one.
+fn part(from: usize, len: usize) -> (std::ops::Range<usize>, bool) {
+    let from = from.min(len);
+    let to = len.min(from + PART);
+    (from..to, to == len)
 }
 
 /// Make `v`, when it is a short flat string, the shared instance of its text.
@@ -180,7 +200,7 @@ fn share(table: &mut HashMap<u64, JsStr, FxBuild>, stats: &mut CompactStats, v: 
     };
     // Ropes that were not read yet are left alone (not flattened here).
     let Some(units) = s.census_units() else { return };
-    let key = ((s.hash32() as u64) << 32) | units.len() as u64;
+    let key = table_key(s.hash32(), units.len());
     if let Some(canon) = table.get_mut(&key) {
         if canon.bits() == s.bits() {
             return;
@@ -219,6 +239,7 @@ impl Heap {
         while c.cursor < self.objects.len() {
             let i = c.cursor;
             c.cursor += 1;
+            let from = std::mem::take(&mut c.inside);
             let Some(o) = self.objects[i].as_mut() else {
                 if budget.spend(1) {
                     return false;
@@ -226,18 +247,27 @@ impl Heap {
                 continue;
             };
             let Compactor { table, stats, flush, .. } = c;
-            stats.objects += 1;
-            let mut work = 1 + o.props.len() / 8;
-            o.props.compact_values(&mut |v| share(table, stats, v));
-            stats.props_bytes += o.props.trim_values();
+            let mut work = 1;
+            // Where to go on in this object, if there is more of it than one part.
+            let mut rest = None;
+            if from == 0 {
+                stats.objects += 1;
+                work += o.props.len() / 8;
+                o.props.compact_values(&mut |v| share(table, stats, v));
+                stats.props_bytes += o.props.trim_values();
+            }
             match &mut o.kind {
                 ObjectKind::Array { elements, .. } => {
-                    work += elements.len() / 8;
-                    for v in elements.iter_mut() {
+                    let (range, last) = part(from, elements.len());
+                    work += range.len() / 8;
+                    if !last {
+                        rest = Some(range.end);
+                    }
+                    for v in &mut elements[range] {
                         share(table, stats, v);
                     }
                     let (len, cap) = (elements.len(), elements.capacity());
-                    if cap > len + len / 2 && cap - len >= 4 {
+                    if last && cap > len + len / 2 && cap - len >= 4 {
                         elements.shrink_to_fit();
                         stats.array_bytes += (cap - elements.capacity()) * std::mem::size_of::<Value>();
                     }
@@ -256,13 +286,20 @@ impl Heap {
                     }
                 }
                 ObjectKind::Map(m) | ObjectKind::Set(m) => {
-                    work += m.entries.len() / 4;
-                    for (k, v) in m.entries.iter_mut().flatten() {
+                    let (range, last) = part(from, m.entries.len());
+                    work += range.len() / 4;
+                    if !last {
+                        rest = Some(range.end);
+                    }
+                    for (k, v) in m.entries[range].iter_mut().flatten() {
                         share(table, stats, k);
                         share(table, stats, v);
                     }
                 }
                 _ => {}
+            }
+            if let Some(at) = rest {
+                (c.cursor, c.inside) = (i, at);
             }
             if budget.spend(work) {
                 return false;
@@ -270,5 +307,70 @@ impl Heap {
         }
         c.stats.table_entries = c.table.len();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::BuildHasher;
+
+    /// Texts of the same length have places of their own in the table.
+    #[test]
+    fn texts_of_one_length_are_spread_over_the_table() {
+        let places: std::collections::HashSet<u64> = (0..20_000u32)
+            .map(|i| JsStr::from(format!("id-{i:08}").as_str()))
+            .map(|s| FxBuild::default().hash_one(table_key(s.hash32(), s.len())) & 0xffff)
+            .collect();
+        // (20,000 at random in 65,536 places: 17,200 different ones.)
+        assert!(places.len() > 10_000, "{} places", places.len());
+    }
+
+    /// Slices that ended inside an object, and what the pass did.
+    fn walk(realm: &mut crate::Realm, units: usize, between: &mut dyn FnMut(&mut crate::Realm, usize)) -> (usize, CompactStats) {
+        let mut c = Compactor::new();
+        let (mut slices, mut inside) = (0, 0);
+        while !realm.heap.compact_step(&mut c, &mut GcBudget::units(units)) {
+            slices += 1;
+            inside += (c.inside > 0) as usize;
+            between(realm, slices);
+        }
+        (inside, c.stats)
+    }
+
+    const MAKE: &str = "var list = [], map = new Map(); for (var i = 0; i < 50000; i++) { list.push('value ' + (i % 25000)); map.set(i, 'entry ' + (i % 10000)); }\
+        for (var i = 0; i < 50000; i++) { list[i].charCodeAt(0); map.get(i).charCodeAt(0); }";
+    const RIGHT: &str = "var bad = 0; for (var i = 0; i < 50000; i++) { if (list[i] !== 'value ' + (i % 25000)) bad++; if (map.get(i) !== 'entry ' + (i % 10000)) bad++; } bad";
+
+    /// A slice ends inside a large array or map, and the next one goes on there.
+    #[test]
+    fn a_large_object_is_walked_in_parts() {
+        let mut realm = crate::Realm::new();
+        realm.eval(MAKE, "make").unwrap();
+        let (inside, stats) = walk(&mut realm, 1, &mut |_, _| {});
+        assert!(inside >= 2 * (50_000 / PART), "{inside} slices ended inside an object");
+        assert!(inside >= 40, "a part is too large for a short slice: {inside}");
+        assert!(stats.strings_shared >= 25_000 + 40_000, "{stats:?}");
+        let v = realm.eval(RIGHT, "right").unwrap();
+        assert_eq!(realm.to_string(v).unwrap().to_rust_string(), "0");
+    }
+
+    /// The program changes the array between the slices that walk it, or drops it.
+    #[test]
+    fn a_large_object_changes_while_it_is_walked() {
+        for change in ["list.length = 10", "list.length = 0; list = null; map = null", "for (var i = 0; i < 9000; i++) list.push('more ' + i)", "list.splice(0, 30000)", "map.clear()"] {
+            let mut realm = crate::Realm::new();
+            realm.eval(MAKE, "make").unwrap();
+            let mut left = 6;
+            walk(&mut realm, 1, &mut |realm, slices| {
+                if slices % 9 == 0 && left > 0 {
+                    left -= 1;
+                    realm.eval(&format!("try {{ {change} }} catch (e) {{}} 0"), "change").unwrap();
+                    realm.gc();
+                }
+            });
+            let v = realm.eval("(list || []).every(function (s) { return typeof s == 'string' && / [0-9]+$/.test(s) })", "check").unwrap();
+            assert_eq!(realm.to_string(v).unwrap().to_rust_string(), "true", "{change}");
+        }
     }
 }
