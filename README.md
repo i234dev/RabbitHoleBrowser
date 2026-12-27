@@ -152,7 +152,7 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.83)
+## Status (v0.2.84)
 
 This release keeps the page on show when a link brings only a download, shows
 the page at once on returning to the Android app, and draws WebGL with less
