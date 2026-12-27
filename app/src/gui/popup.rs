@@ -175,7 +175,7 @@ impl App {
     #[cfg(any(test, target_os = "android"))]
     pub(super) fn over_page_bar(&self, x: f32, y: f32) -> bool {
         let bars = [self.hang_bar().map(|b| b.0), self.crash_bar().map(|b| b.0), self.popup_bar(self.chrome().page_area()).map(|b| b.0)];
-        bars.iter().flatten().any(|bar| bar.contains(x, y))
+        self.sign_in_covers(x, y) || bars.iter().flatten().any(|bar| bar.contains(x, y))
     }
 
     /// A press at (x, y) of the window: true when the notice takes it.

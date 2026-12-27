@@ -186,7 +186,8 @@ impl App {
             no_embeds,
             no_placeholders,
             // The notice replaces the page: nothing of it is patched.
-            no_isolation_notice: tab.is_some_and(|t| t.isolation_notice.is_none()),
+            // So does a server's question.
+            no_isolation_notice: tab.is_some_and(|t| t.isolation_notice.is_none() && t.sign_ins.current().is_none()),
             no_button_press: overlays_patched || !press,
             no_notice_bars: overlays_patched || (self.hang_bar().is_none() && self.crash_bar().is_none()),
             no_toasts: overlays_patched || (self.toasts.is_empty() && self.popup_notice().is_none()),

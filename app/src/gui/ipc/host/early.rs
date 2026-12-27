@@ -13,6 +13,7 @@
 //! start, whatever the page does meanwhile. No body is read here.
 
 use super::*;
+use crate::gui::auth::Asker;
 use rabbithole_engine::net::csp::RefusedForm;
 use rabbithole_engine::net::{BrokeredResponse, RedirectHandoff};
 
@@ -122,7 +123,7 @@ fn ask(mut request: Request, to: &ForTab, stop: &CancelToken, handoffs: &mut u8)
         if stop.is_cancelled() { return End::Nothing; }
         let asked = request.clone();
         request.cancel = Some(stop.clone());
-        let (result, next) = hop(request, to);
+        let (result, next) = hop(request, to, stop);
         if stop.is_cancelled() { drop(Open(Some(result))); return End::Nothing; }
         if let Some(next) = next {
             let Some(n) = sites::handoffs(*handoffs, true) else { return End::TooMany };
@@ -160,7 +161,7 @@ fn answer(mut request: Request, result: Result<BrokeredResponse, FetchError>) ->
 
 /// One site's part of the chain, by the rules of a process for that site. A
 /// redirect that leaves it gives the request for the next.
-fn hop(request: Request, to: &ForTab) -> (Result<BrokeredResponse, FetchError>, Option<Request>) {
+fn hop(request: Request, to: &ForTab, stop: &CancelToken) -> (Result<BrokeredResponse, FetchError>, Option<Request>) {
     let scope = Scope::new(vec![sites::key_for_url(&request.url)], true);
     let refused = |why: &str| (Err(FetchError::Other(format!("refused by the browser: {why}"))), None);
     let mut plan = match policy::plan_net(request, &scope) {
@@ -185,6 +186,10 @@ fn hop(request: Request, to: &ForTab) -> (Result<BrokeredResponse, FetchError>, 
     if !plan.credentials {
         fetcher.cookies = None;
         fetcher.cookie_broker = None;
+        fetcher.auth = Arc::default();
+    } else {
+        let stop = stop.clone();
+        fetcher.auth_prompt = Some(Arc::new(Asker { tab: to.tab, epoch: to.epoch, sink: to.sink.clone(), gone: Box::new(move || stop.is_cancelled()) }));
     }
     let result = LocalNetworkBroker { fetcher }.run(&plan.request, true, None);
     if let Some(next) = lock(&moved).take() {

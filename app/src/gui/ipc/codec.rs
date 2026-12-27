@@ -70,7 +70,7 @@ fn known(table: &'static [&'static str], s: &str) -> &'static str {
 pub fn crosses_process(msg: &FromContent) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     if matches!(msg, FromContent::Arrived(_)) { return false; }
-    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. } | FromContent::Hanging | FromContent::PopupBlocked(_))
+    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. } | FromContent::Hanging | FromContent::PopupBlocked(_) | FromContent::SignIn(_))
 }
 
 /// Enum with explicit tags: the encoder match is exhaustive.
@@ -1873,6 +1873,7 @@ impl Encode for FromContent {
             FromContent::ContextHandoff { .. } => unreachable!("browser-only context handoff"),
             FromContent::Hanging => unreachable!("the browser says this itself"),
             FromContent::PopupBlocked(_) => unreachable!("browser-only notice"),
+            FromContent::SignIn(_) => unreachable!("browser-only question"),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::Arrived(_) => unreachable!("browser-only answer"),
             FromContent::OpenTab(request) => { w.tag(14); request.encode(w); }
@@ -2084,7 +2085,7 @@ mod tests {
             F::PressRejected => 37, F::TouchAck { .. } => 38,
             F::LayerProps { .. } => 39,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::Arrived(_) => unreachable!("not a protocol variant"),
-            F::ContextHandoff { .. } | F::Hanging | F::PopupBlocked(_) => unreachable!("not a protocol variant"),
+            F::ContextHandoff { .. } | F::Hanging | F::PopupBlocked(_) | F::SignIn(_) => unreachable!("not a protocol variant"),
         }
     }
     const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 43 } else { 41 };

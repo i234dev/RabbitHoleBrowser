@@ -3,6 +3,7 @@
 //! cache (`cache`) and the connection layer (`client`: HTTP/2 + HTTP/1.1).
 
 use crate::access::AccessPolicy;
+use crate::auth::{AuthQuestion, Challenge, Credentials, Sent, Space};
 use crate::cache::{self, platform_cache_dir, CacheEntry, CacheMode, HttpCache, Lookup};
 use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
 use crate::broker::{BrokeredResponse, NetworkBroker};
@@ -449,16 +450,30 @@ pub struct Request {
     pub metadata_mode: Option<&'static str>,
     /// A navigation started by a user gesture (`Sec-Fetch-User: ?1`). The
     /// default is a navigation the browser itself started; a document's
-    /// own navigations carry whether it had transient user activation.
+    /// own navigations carry whether it had transient user activation. For
+    /// other requests false means: never ask the user for a password.
     pub user_activation: bool,
     /// A `navigator.sendBeacon()` request: Resource Timing reports it with
     /// the initiator type `beacon`.
     pub beacon: bool,
     /// Whether this request blocked rendering when it started (Resource Timing).
     pub render_blocking: bool,
+    /// The user name and password of the address of a navigation, and the
+    /// origin they are for. The browser's own: never sent to a renderer, and
+    /// gone with the navigation.
+    login: Option<(String, crate::Credentials)>,
 }
 
 impl Request {
+    /// Take the user name and password out of the address.
+    pub fn take_login(&mut self) {
+        if let Some(login) = Credentials::of_url(&self.url) {
+            self.login = Some((self.url.origin(), login));
+        }
+        self.url.username.clear();
+        self.url.password.clear();
+    }
+
     pub fn new(method: &str, url: Url) -> Request {
         Request {
             method: method.to_string(),
@@ -488,6 +503,7 @@ impl Request {
             user_activation: true,
             beacon: false,
             render_blocking: false,
+            login: None,
         }
     }
     /// Fetch Metadata names for destinations without a [`Destination`].
@@ -510,6 +526,7 @@ impl Request {
         let same_site_chain = self.navigation_redirect.as_ref().is_none_or(|c| c.same_site_chain) && context.same_site_chain && context.is_same_site(target);
         self.navigation_redirect = Some(NavigationRedirectContext { site: worse_site(site, fetch_site(client, target)), same_site_chain });
         self.url = target.clone();
+        self.login = None;
     }
 
     /// Who the request is made for: opaque while nothing has said.
@@ -669,6 +686,7 @@ impl From<ClientError> for FetchError {
             ClientError::Timeout => FetchError::Timeout,
             ClientError::Io(m) => FetchError::Io(m),
             ClientError::Blocked(m) => FetchError::Other(m),
+            ClientError::ProxyAuth(_) => FetchError::Io(crate::transport::PROXY_ASKS.into()),
         }
     }
 }
@@ -1108,6 +1126,20 @@ pub struct Fetcher {
     /// go through it and this fetcher never uses its own cookies, cache,
     /// connection pool, blocker or files. See [`crate::broker`].
     pub network_broker: Option<Arc<dyn NetworkBroker>>,
+    /// Hosts to be reached over HTTPS only (shared by clones). Not used with a
+    /// network broker, like the four below.
+    pub hsts: Arc<crate::HstsStore>,
+    /// Names and passwords given to servers (shared by clones).
+    pub auth: Arc<crate::AuthStore>,
+    /// Asks the user for a name and password (None: the server's refusal is
+    /// the answer).
+    pub auth_prompt: Option<Arc<dyn crate::AuthPrompt>>,
+    /// The page of the tab the requests are for, as the browser knows it
+    /// (None: go by the client of each request).
+    pub top_page: Option<Url>,
+    /// What is loaded is a part of a page, also when a request calls itself a
+    /// document (`<embed>` does).
+    pub framed: bool,
     /// `Accept-Language` value.
     pub accept_language: String,
     /// Block requests to known ad/tracker domains (subresources only).
@@ -1338,6 +1370,10 @@ impl Fetcher {
         if client.is_secure() && !crate::cookies::is_secure_url(url) {
             return false;
         }
+        // The address the request will be sent to, so that nothing is opened
+        // in clear to a host that wants HTTPS.
+        let secure = self.strict_socket(url, client);
+        let url = secure.as_ref().unwrap_or(url);
         if self.net.access().is_some_and(|access| access.check_url(url).is_err()) {
             return false;
         }
@@ -1399,6 +1435,11 @@ impl Default for Fetcher {
             cookies: None,
             cookie_broker: None,
             network_broker: None,
+            hsts: Arc::default(),
+            auth: Arc::default(),
+            auth_prompt: None,
+            top_page: None,
+            framed: false,
             accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
             block_trackers: true,
             blocked_requests: Arc::new(AtomicU64::new(0)),
@@ -1667,6 +1708,9 @@ struct Hop {
     content_length: Option<u64>,
     h1_framing: Option<Framing>,
     body_abort: Option<BodyAbort>,
+    /// The server's own answer just now: None from the cache, else its
+    /// `Strict-Transport-Security` (empty when it said nothing).
+    live: Option<String>,
 }
 
 /// Outcome of the redirect loop.
@@ -1738,6 +1782,103 @@ fn cors_disabled() -> bool {
 fn debug_net() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RH_DEBUG_NET").is_some())
+}
+
+/// How often one request may put a question to the user.
+const MAX_QUESTIONS: usize = 5;
+
+/// What one hop of a request does about a server that asks who the user is.
+struct SignIn<'a> {
+    fetcher: &'a Fetcher,
+    url: &'a Url,
+    method: &'a str,
+    /// Whose passwords these are; None: this request gets none.
+    partition: Option<String>,
+    /// The kind of request the user may be asked for (not one by CORS, nor
+    /// the document of a frame).
+    askable: bool,
+    by_cors: bool,
+    top_level: bool,
+    by_user: bool,
+    sent: Option<Sent>,
+    /// The user name and password in the URL, until they are tried.
+    own: Option<Credentials>,
+    renewed: u8,
+    questions: usize,
+}
+
+impl<'a> SignIn<'a> {
+    fn new(fetcher: &'a Fetcher, req: &'a Request, url: &'a Url, method: &'a str, by_cors: bool, login: Option<&(String, Credentials)>) -> SignIn<'a> {
+        let top_level = fetcher.is_page(req);
+        let client = req.client();
+        let partition = fetcher.login_partition(client, url, top_level);
+        // (Another site's page must not sign the user in with a guess.)
+        let own = Credentials::of_url(url).filter(|_| partition.is_some())
+            .or_else(|| login.filter(|(origin, _)| top_level && *origin == url.origin()).map(|(_, login)| login.clone()));
+        // What the request says itself goes before what is remembered.
+        let sent = partition.as_ref().filter(|_| !fetcher.auth.is_empty())
+            .and_then(|partition| fetcher.auth.ahead(partition, url, method, &crate::auth::target(url)))
+            .filter(|sent| own.as_ref().is_none_or(|own| *own == sent.credentials));
+        let askable = !by_cors && (top_level || !req.dest.is_navigation() && req.user_activation);
+        let by_user = top_level && (*client == Initiator::Browser || req.user_activation);
+        SignIn { fetcher, url, method, partition, askable, by_cors, top_level, by_user, sent, own, renewed: 0, questions: 0 }
+    }
+
+    fn header(&self) -> Option<String> {
+        self.sent.as_ref().map(|sent| sent.header.clone())
+    }
+
+    /// Whether the user may be asked: for the page itself and for what belongs
+    /// to its site.
+    fn may_ask(&self) -> bool {
+        self.askable && self.fetcher.auth_prompt.is_some() && self.partition.is_some()
+    }
+
+    /// The server refused: is there another answer to try?
+    fn answer(&mut self, headers: &[(String, String)]) -> bool {
+        let Some(challenge) = Challenge::best(headers, "www-authenticate") else { return false };
+        let Some(partition) = self.partition.clone() else { return false };
+        let (store, origin) = (&self.fetcher.auth, self.url.origin());
+        let space = Space { partition, origin: origin.clone(), realm: challenge.realm.clone() };
+        let (mut who, mut bad) = (None, None);
+        if let Some(sent) = self.sent.take().filter(|sent| sent.realm == space.realm) {
+            // An old nonce says nothing of the password.
+            if challenge.is_digest() && (challenge.stale || sent.ahead) && self.renewed < 2 {
+                self.renewed += 1;
+                who = Some(sent.credentials);
+            } else {
+                store.reject(&space, &sent.credentials);
+                bad = Some(sent.credentials);
+            }
+        }
+        // The refusal of a request by CORS is its answer (Fetch, HTTP-network-
+        // or-cache fetch): only an old nonce is replaced.
+        if who.is_none() && self.by_cors {
+            return false;
+        }
+        if who.is_none() {
+            who = self.own.take();
+        }
+        if who.is_none() {
+            let question = AuthQuestion {
+                host: origin,
+                proxy: false,
+                encrypted: crate::cookies::is_secure_url(self.url),
+                again: bad.is_some(),
+                navigation: self.top_level,
+                by_user: self.by_user,
+            };
+            if self.questions > MAX_QUESTIONS {
+                return false;
+            }
+            self.questions += 1;
+            let prompt = self.fetcher.auth_prompt.as_deref().filter(|_| self.may_ask() && self.questions <= MAX_QUESTIONS).map(|prompt| (prompt, &question));
+            who = store.find(&space, challenge.is_digest(), bad.as_ref(), prompt);
+        }
+        let Some(who) = who else { return false };
+        self.sent = Some(store.answer(&space, self.url, &challenge, who, self.method, &crate::auth::target(self.url)));
+        true
+    }
 }
 
 impl Fetcher {
@@ -2157,7 +2298,7 @@ impl Fetcher {
 
     /// One exchange with the HTTP cache in front of the network.
     #[allow(clippy::too_many_arguments)]
-    fn hop(&self, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool, fetch_cache_headers: bool, long_idle: bool, cancel: Option<&crate::client::CancelToken>) -> Result<Hop, FetchError> {
+    fn hop(&self, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool, fetch_cache_headers: bool, long_idle: bool, cancel: Option<&crate::client::CancelToken>, asker: Option<&Request>, signed_in: bool) -> Result<Hop, FetchError> {
         let key = url.without_fragment().to_string();
         // Test tool (`RH_NET_REPLAY`): serve from a recording, never the network.
         // `RH_NET_REPLAY_DELAY` makes it answer like a slow one.
@@ -2169,7 +2310,7 @@ impl Fetcher {
                         Some(net) => net.exchange(&url.origin(), url.scheme == "https", &r.headers, r.body),
                         None => Box::new(std::io::Cursor::new(r.body)),
                     };
-                    Ok(Hop { status: r.status, reason: Some(r.reason), headers: r.headers, body, content_length: Some(len), h1_framing: None, body_abort: None })
+                    Ok(Hop { status: r.status, reason: Some(r.reason), headers: r.headers, body, content_length: Some(len), h1_framing: None, body_abort: None, live: None })
                 }
                 None => Err(FetchError::Io(format!("replay: no recorded response for {method} {key}"))),
             };
@@ -2190,7 +2331,7 @@ impl Fetcher {
                 }
                 Lookup::StaleWhileRevalidate(e) if allow_swr => {
                     self.net.client.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
-                    self.revalidate_in_background(url, headers, priority);
+                    self.revalidate_in_background(url, headers, priority, signed_in);
                     return Ok(hop_from_entry(&e));
                 }
                 Lookup::StaleWhileRevalidate(e) => {
@@ -2227,12 +2368,9 @@ impl Fetcher {
         let t_req = cache::now_secs();
         let wire = WireRequest { method, url, headers: &send_headers, body: body.map(|b| b.data.as_slice()), priority, incremental, read_timeout: long_idle.then_some(self.idle_timeout.max(self.timeout)), cancel };
         let t0 = std::time::Instant::now();
-        let resp = if cancellable {
-            self.net.client.send_cancellable(&wire, self.timeout)?
-        } else {
-            self.net.client.send(&wire, self.timeout)?
-        };
+        let resp = self.send_through_proxy(&wire, cancellable, asker)?;
         let t_resp = cache::now_secs();
+        let live = Some(resp.headers.iter().find(|(k, _)| k == "strict-transport-security").map(|(_, v)| v.clone()).unwrap_or_default());
         if debug_net() {
             eprintln!("[net] {} {} {} -> {} in {:?}", resp.protocol, method, url, resp.status, t0.elapsed());
         }
@@ -2246,6 +2384,7 @@ impl Fetcher {
             let mut hop = hop_from_entry(&fresh);
             hop.headers.retain(|(k, _)| k != "set-cookie");
             hop.headers.extend(resp.headers.iter().filter(|(k, _)| k == "set-cookie").cloned());
+            hop.live = live;
             return Ok(hop);
         }
         // Unsafe methods invalidate stored responses for the URL.
@@ -2266,7 +2405,9 @@ impl Fetcher {
         let h1_framing = resp.h1_framing.filter(|_| !encoded);
         let decoded = if method == "HEAD" { resp.body } else { decode_content(&resp.headers, resp.body) };
         let body: Box<dyn Read + Send> = match &cache {
-            Some(c) if cache::storable_request(method, resp.status, headers, &resp.headers) => Box::new(CacheTee {
+            // What the user's password opened is not kept: the cache answers
+            // other sites too, and would write the password down for `Vary`.
+            Some(c) if !signed_in && cache::storable_request(method, resp.status, headers, &resp.headers) => Box::new(CacheTee {
                 inner: decoded,
                 buf: Some(Vec::new()),
                 cache: c.clone(),
@@ -2283,10 +2424,10 @@ impl Fetcher {
             Some(store) => Box::new(crate::rec::RecordTee::new(body, store, method, &url.without_fragment().to_string(), resp.status, &resp.reason, &resp.headers)),
             None => body,
         };
-        Ok(Hop { status: resp.status, reason: Some(resp.reason), headers: resp.headers, body, content_length, h1_framing, body_abort: resp.body_abort })
+        Ok(Hop { status: resp.status, reason: Some(resp.reason), headers: resp.headers, body, content_length, h1_framing, body_abort: resp.body_abort, live })
     }
 
-    fn revalidate_in_background(&self, url: &Url, headers: &[(String, RequestHeaderValue)], priority: Priority) {
+    fn revalidate_in_background(&self, url: &Url, headers: &[(String, RequestHeaderValue)], priority: Priority, signed_in: bool) {
         let key = url.without_fragment().to_string();
         if !self.net.revalidating.lock().unwrap().insert(key.clone()) {
             return;
@@ -2295,11 +2436,119 @@ impl Fetcher {
         let url = url.clone();
         let headers = headers.to_vec();
         std::thread::spawn(move || {
-            if let Ok(mut h) = me.hop("GET", &url, &headers, None, priority.min(Priority::Low), false, CacheMode::Default, false, false, false, false, None) {
+            if let Ok(mut h) = me.hop("GET", &url, &headers, None, priority.min(Priority::Low), false, CacheMode::Default, false, false, false, false, None, None, signed_in) {
                 let _ = std::io::copy(&mut h.body, &mut std::io::sink());
             }
             me.net.revalidating.lock().unwrap().remove(&key);
         });
+    }
+
+    /// Whether `req` loads the page of a tab.
+    fn is_page(&self, req: &Request) -> bool {
+        !self.framed && req.dest == Destination::Document && req.mode.is_none_or(|m| m == RequestMode::Navigate)
+    }
+
+    /// Whether a request of `client` to `url` stays within the site of the
+    /// page the user is on. What the browser remembers of a host is neither
+    /// used nor changed by others: it could tell them who the user is.
+    fn same_party(&self, client: &Initiator, url: &Url) -> bool {
+        let site = crate::url::site_of(&url.host);
+        let same = |page: &Url| crate::url::site_of(&page.host) == site;
+        match (&self.top_page, client.creator()) {
+            (Some(top), from) => same(top) && from.is_none_or(same),
+            (None, Some(from)) => same(from),
+            (None, None) => *client == Initiator::Browser,
+        }
+    }
+
+    /// The secure address for `url` when its host asked for no other (RFC 6797).
+    fn strict_transport(&self, req: &Request, url: &Url) -> Option<Url> {
+        if let Some(secure) = crate::hsts::upgrade_by_domain(url) {
+            return Some(secure);
+        }
+        let secure = self.hsts.upgrade(url)?;
+        (self.is_page(req) || self.same_party(req.client(), url)).then_some(secure)
+    }
+
+    /// The same for a WebSocket, or a connection made ahead of requests.
+    pub(crate) fn strict_socket(&self, url: &Url, client: &Initiator) -> Option<Url> {
+        crate::hsts::upgrade_by_domain(url).or_else(|| self.hsts.upgrade(url).filter(|_| self.same_party(client, url)))
+    }
+
+    /// The site (with its scheme) whose passwords a request may use and ask
+    /// for: its own, when the page of the tab and the client are of that site
+    /// too, by the rule that cookies have. None: another site is involved, or
+    /// a document of an opaque origin.
+    pub(crate) fn login_partition(&self, client: &Initiator, url: &Url, top_level: bool) -> Option<String> {
+        let own = crate::url::site_key(url);
+        let same = |page: &Url| crate::url::site_key(page) == own;
+        let within = top_level || self.top_page.as_ref().is_none_or(same) && client.client_url().as_ref().is_none_or(same);
+        within.then_some(own)
+    }
+
+    /// Send a request; when a proxy is in the way and asks who we are, answer
+    /// it. The user is asked for a navigation (`asker`) only.
+    fn send_through_proxy(&self, wire: &WireRequest, cancellable: bool, asker: Option<&Request>) -> Result<crate::client::WireResponse, FetchError> {
+        let mut bad: Option<Credentials> = None;
+        for attempt in 0..=MAX_QUESTIONS {
+            let result = if cancellable {
+                self.net.client.send_cancellable(wire, self.timeout)
+            } else {
+                self.net.client.send(wire, self.timeout)
+            };
+            // (Only a proxy may ask this. Its question about a plain request
+            // looks like an answer of the server.)
+            let headers = match &result {
+                Err(ClientError::ProxyAuth(headers)) => headers,
+                Ok(response) if response.status == 407 && wire.url.scheme == "http" => &response.headers,
+                _ => return Ok(result?),
+            };
+            let Some(proxy) = crate::transport::proxy_for(&wire.url.scheme, &wire.url.host) else { return Ok(result?) };
+            let (Some(challenge), Some(place)) = (Challenge::best(headers, "proxy-authenticate"), proxy.url()) else { return Ok(result?) };
+            let space = Space { partition: String::new(), origin: place.origin(), realm: challenge.realm.clone() };
+            let logins = crate::transport::proxy_logins();
+            let used = logins.ahead("", &place, "", "").filter(|sent| sent.realm == space.realm).map(|sent| sent.credentials);
+            // (The first time it may be known only since this was sent.)
+            let renew = attempt == 0 || challenge.stale;
+            // (Given for Digest, it does not go readable to whoever asks for
+            // Basic: that is another question to the user.)
+            let usable = logins.find(&space, challenge.is_digest(), None, None).is_some();
+            let who = match (used, proxy.auth.as_deref().and_then(Credentials::of_basic)) {
+                (Some(_), _) if !usable => None,
+                (Some(used), _) if renew => Some(used),
+                // From a plain request this may be the server's own 407: a part
+                // of a page, which asks nobody, does not undo the login.
+                (Some(_), _) if asker.is_none() && result.is_ok() => return Ok(result?),
+                (Some(used), _) => {
+                    logins.reject(&space, &used);
+                    bad = Some(used);
+                    None
+                }
+                // The environment's, for a proxy that wants Digest.
+                (None, Some(given)) if bad.is_none() && challenge.is_digest() => Some(given),
+                (None, given) => {
+                    bad = bad.or(given);
+                    None
+                }
+            };
+            let question = AuthQuestion {
+                host: format!("{}:{}", proxy.host, proxy.port),
+                proxy: true,
+                encrypted: crate::cookies::is_loopback_host(&proxy.host),
+                again: bad.is_some(),
+                navigation: true,
+                by_user: asker.is_some_and(|req| *req.client() == Initiator::Browser || req.user_activation),
+            };
+            let prompt = self.auth_prompt.as_deref().filter(|_| asker.is_some() && attempt < MAX_QUESTIONS).map(|prompt| (prompt, &question));
+            let gave_up = || wire.cancel.is_some_and(crate::client::CancelToken::is_cancelled);
+            if gave_up() { return Err(FetchError::Other("request cancelled".into())); }
+            let Some(who) = who.or_else(|| logins.find(&space, challenge.is_digest(), bad.as_ref(), prompt)) else { return Ok(result?) };
+            if gave_up() { return Err(FetchError::Other("request cancelled".into())); }
+            drop(result);
+            // (The target is another one each time: only the store counts.)
+            logins.answer(&space, &place, &challenge, who, "", "");
+        }
+        Err(FetchError::Io(crate::transport::PROXY_ASKS.into()))
     }
 
     /// CORS preflight for a non-simple cross-origin request.
@@ -2340,7 +2589,7 @@ impl Fetcher {
         h.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
         h.push(("Accept-Language".into(), self.accept_language.clone().into()));
         let cancel = req.cancel.as_ref();
-        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, cancel.is_some(), false, false, cancel)?;
+        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, cancel.is_some(), false, false, cancel, None, false)?;
         // The caller still awaits the actual request's head during preflight.
         let _drain = cancel.zip(hop.body_abort.take()).map(|(token, abort)| token.on_cancel(move || abort.cancel()));
         let _ = std::io::copy(&mut hop.body, &mut std::io::sink());
@@ -2365,22 +2614,6 @@ impl Fetcher {
     /// the actual opaque body until ORB can inspect it, here or in the broker.
     fn run_for_orb(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
         let mut out = self.run_hops(req, cancellable)?;
-        // A Basic challenge for the credentials of the request's own URL is
-        // answered once with them.
-        if out.status == 401
-            && !req.url.username.is_empty()
-            && req.url.is_http()
-            && out.url.origin() == req.url.origin()
-            && !req.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-            && out.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("www-authenticate") && value.trim_start().len() >= 5 && value.trim_start()[..5].eq_ignore_ascii_case("basic"))
-        {
-            let user = crate::url::percent_decode(&req.url.username);
-            let pass = crate::url::percent_decode(&req.url.password);
-            let credentials = crate::transport::base64_encode(format!("{user}:{pass}").as_bytes());
-            let retry = req.clone().with_header("Authorization", &format!("Basic {credentials}"));
-            drop(out);
-            out = self.run_hops(&retry, cancellable)?;
-        }
         if matches!(out.kind, ResponseType::Opaque | ResponseType::OpaqueRedirect) {
             out.content_length = None;
         }
@@ -2435,6 +2668,7 @@ impl Fetcher {
         let incremental = req.dest == Destination::Image || req.dest.is_navigation();
         let mut method = if api { req.method.clone() } else { req.method.to_ascii_uppercase() };
         let mut url = req.url.without_fragment();
+        let mut login = req.login.clone();
         let mut body = req.body.clone();
         let mut policy = req.referrer_policy;
         // Referrer state is destructive across redirects. Keep it separate
@@ -2466,12 +2700,45 @@ impl Fetcher {
                     *last = url.clone();
                 }
             }
+            let referer = referrer_source.as_ref().and_then(|r| cors::referrer_for(r, &url, policy));
+            referrer_source = referer.as_deref().and_then(Url::parse_absolute);
+            // Fetch puts this after mixed content and the referrer: neither
+            // gains from what the browser remembers of the host.
+            if let Some(secure) = self.strict_transport(req, &url) {
+                site = worse_site(site, fetch_site(client, &secure));
+                cookie_ctx.same_site_chain &= cookie_ctx.is_same_site(&secure);
+                // (The same host: what was meant for it still is.)
+                if let Some((origin, _)) = login.as_mut().filter(|(origin, _)| *origin == url.origin()) { *origin = secure.origin(); }
+                url = secure;
+                if let Some(last) = url_list.last_mut() {
+                    *last = url.clone();
+                }
+                // Another site for the browser, as if the server had sent the
+                // navigation there.
+                if let Some(handoff) = &req.redirect_handoff {
+                    let mut request = req.clone();
+                    request.method = method.clone();
+                    request.url = url.clone();
+                    request.url.fragment = req.url.fragment.clone();
+                    request.login = login.clone();
+                    request.body = body.clone();
+                    request.headers = author_headers.clone();
+                    request.referer = referrer_source.clone();
+                    request.referrer_policy = policy;
+                    request.navigation_redirect = Some(NavigationRedirectContext { site, same_site_chain: cookie_ctx.same_site_chain });
+                    request.redirect_check = None;
+                    request.redirect_handoff = None;
+                    // The next owner supplies its own cancellation.
+                    request.cancel = None;
+                    if (handoff.0)(&RedirectNext { status: 307, request }) {
+                        return Err(FetchError::Other(REDIRECT_HANDED_OFF.into()));
+                    }
+                }
+            }
             // Every hop, before the cache, cookies or the network.
             if let Some(access) = self.net.access() {
                 access.check_url(&url).map_err(FetchError::Other)?;
             }
-            let referer = referrer_source.as_ref().and_then(|r| cors::referrer_for(r, &url, policy));
-            referrer_source = referer.as_deref().and_then(Url::parse_absolute);
             let same_origin = origin_str.as_ref().map(|o| *o == url.origin()).unwrap_or(true);
             if api {
                 if tainting == ResponseType::Basic && same_origin && !tainted_origin {
@@ -2526,22 +2793,73 @@ impl Fetcher {
             } else {
                 None
             };
-            let cookie = if include_creds {
-                self.cookie_header(&url, &cookie_ctx)
-            } else {
-                None
-            };
             let metadata_site = sends_fetch_metadata(&url).then_some(site);
-            let headers = self.build_headers(req, &redirect_headers, metadata_site, origin_header, referer, body.as_ref(), cookie, include_creds);
-            let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some(), req.mode.is_some_and(|m| m != RequestMode::Navigate), req.cancel.as_ref())?;
-            if include_creds {
-                if self.cookie_broker.is_some() || self.cookies.is_some() {
+            // Who the request says it is belongs to the page when it set the
+            // header itself; else to the browser.
+            let own_header = |headers: &[(String, RequestHeaderValue)]| has_header(headers, "authorization");
+            let mut sign_in = (include_creds && !own_header(&author_headers) && !has_header(&self.headers, "authorization"))
+                .then(|| SignIn::new(self, req, &url, &method, tainting == ResponseType::Cors, login.as_ref()));
+            let mut cache_mode = req.cache;
+            let mut hop = loop {
+                let cookie = if include_creds {
+                    self.cookie_header(&url, &cookie_ctx)
+                } else {
+                    None
+                };
+                let mut headers = self.build_headers(req, &redirect_headers, metadata_site, origin_header.clone(), referer.clone(), body.as_ref(), cookie, include_creds);
+                if let Some(header) = sign_in.as_ref().and_then(SignIn::header) {
+                    headers.push(("Authorization".into(), header.into()));
+                }
+                let asker = self.is_page(req).then_some(req);
+                let signed_in = sign_in.as_ref().is_some_and(|s| s.sent.is_some());
+                let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, cache_mode, true, cancellable, req.mode.is_some(), req.mode.is_some_and(|m| m != RequestMode::Navigate), req.cancel.as_ref(), asker, signed_in)?;
+                if let Some(policy) = hop.live.as_deref().filter(|policy| !policy.is_empty()) {
+                    if self.is_page(req) || self.same_party(client, &url) {
+                        self.hsts.note(&url, policy);
+                    }
+                }
+                if include_creds && (self.cookie_broker.is_some() || self.cookies.is_some()) {
                     let set: Vec<String> = hop.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| native_response_value(v).into_owned()).collect();
                     if !set.is_empty() {
                         self.store_cookies(&url, &cookie_ctx, &set);
                     }
                 }
-            }
+                if hop.status != 401 {
+                    break hop;
+                }
+                let Some(sign_in) = sign_in.as_mut() else { break hop };
+                // The caller still awaits the final head while a refusal is
+                // read. Who gave the request up is asked nothing, and their
+                // password goes nowhere.
+                let reading = |hop: &Hop| req.cancel.as_ref().zip(hop.body_abort.clone()).map(|(token, abort)| token.on_cancel(move || abort.cancel()));
+                let wanted = || match &req.cancel {
+                    Some(token) if token.is_cancelled() => Err(FetchError::Other("request cancelled".into())),
+                    _ => Ok(()),
+                };
+                // The page of the server is kept while the user thinks: it is
+                // what they get when they say no.
+                if sign_in.may_ask() {
+                    let mut start = Vec::new();
+                    let guard = reading(&hop);
+                    let _ = hop.body.by_ref().take(1 << 20).read_to_end(&mut start);
+                    drop(guard);
+                    hop.body = Box::new(std::io::Cursor::new(start).chain(hop.body));
+                }
+                wanted()?;
+                let again = sign_in.answer(&hop.headers);
+                wanted()?;
+                if !again {
+                    break hop;
+                }
+                let guard = reading(&hop);
+                let _ = read_limited(&mut hop.body, 256 * 1024);
+                drop(guard);
+                wanted()?;
+                // A refusal the cache holds must not answer again.
+                if cache_mode == CacheMode::Default && (hop.live.is_none() || cache::storable_request(&method, hop.status, &headers, &hop.headers)) {
+                    cache_mode = CacheMode::Reload;
+                }
+            };
             if !resource_policy_allows(req, &hop.headers, &url) {
                 return Err(FetchError::Other(format!("{url} blocked by its Cross-Origin-Resource-Policy")));
             }
@@ -2598,7 +2916,16 @@ impl Fetcher {
                         if let Some(p) = ReferrerPolicy::from_headers(&hop.headers) {
                             policy = p;
                         }
-                        let next_full = next;
+                        let mut next_full = next;
+                        login = None;
+                        if top_level {
+                            // The process is chosen by where it really goes,
+                            // and never sees a password.
+                            if let Some(secure) = self.strict_transport(req, &next_full) { next_full = secure; }
+                            login = Credentials::of_url(&next_full).filter(|_| self.is_page(req)).map(|login| (next_full.origin(), login));
+                            next_full.username.clear();
+                            next_full.password.clear();
+                        }
                         let next = next_full.without_fragment();
                         if req.redirect_check.as_ref().is_some_and(|check| (check.0)(&next)) {
                             return Err(FetchError::Other(format!("redirect to {next} blocked by Content Security Policy")));
@@ -2619,6 +2946,7 @@ impl Fetcher {
                             let mut request = req.clone();
                             request.method = method.clone();
                             request.url = next_full;
+                            request.login = login.clone();
                             if request.url.fragment.is_none() {
                                 request.url.fragment = req.url.fragment.clone();
                             }
@@ -2944,7 +3272,7 @@ fn wire_validators(headers: Vec<(String, String)>) -> impl Iterator<Item = (Stri
 
 fn hop_from_entry(e: &CacheEntry) -> Hop {
     let len = e.body.len() as u64;
-    Hop { status: e.status, reason: None, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), h1_framing: None, body_abort: None }
+    Hop { status: e.status, reason: None, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), h1_framing: None, body_abort: None, live: None }
 }
 
 /// `AsRef<[u8]>` over shared bytes (cache bodies are not copied).

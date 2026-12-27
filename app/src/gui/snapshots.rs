@@ -82,7 +82,7 @@ fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
     }
 }
 
-fn tab(app: &mut App, title: &str, url: &str) -> usize {
+pub(super) fn tab(app: &mut App, title: &str, url: &str) -> usize {
     let id = app.next_tab_id;
     app.next_tab_id += 1;
     let mut t = Tab::new(id);

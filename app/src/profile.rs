@@ -44,6 +44,10 @@ impl Profile {
     pub fn cookies_path(&self) -> PathBuf {
         self.dir.join("cookies.txt")
     }
+    /// Hosts that asked for HTTPS only.
+    pub fn hsts_path(&self) -> PathBuf {
+        self.dir.join("hsts.txt")
+    }
     pub fn history_path(&self) -> PathBuf {
         self.dir.join("history.txt")
     }
