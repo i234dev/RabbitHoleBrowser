@@ -1080,7 +1080,7 @@ fn work_that_is_never_presented_is_given_to_the_driver() {
 
 #[test]
 fn a_context_learns_that_the_service_is_gone_without_asking() {
-    let (client, mut peer) = loopback::pair().unwrap();
+    let (client, mut peer) = crate::loopback::pair().unwrap();
     let thread = std::thread::spawn(move || {
         let budgets = Arc::new(Budgets::default());
         let mut factory = |c: &Create| c.context().ok();
