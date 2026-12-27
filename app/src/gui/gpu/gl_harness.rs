@@ -258,6 +258,22 @@ fn gl_harness() {
     let f = frame(Some(tiled(&specs, DPR, &plain)), page_layers(), o, DPR, (0.0, o.1));
     series(&mut gl, &mut rep, "tile layers + page layers", &f, area, DPR, &[(0.0, o.1 + 63.3)], 1);
 
+    // A zoomed page: magnified through a texture (a filter of the GPU's own
+    // precision), with sharp tiles over it (exact).
+    for (name, visual, scroll_y) in zoom_cases() {
+        let f = zoomed_frame(visual.scale, 240.0);
+        let (cpu, p) = zoomed(&f, visual, (0.0, scroll_y), chrome(TARGET.0, TARGET.1));
+        let (img, _, _) = gl.render(&p, &mut TileCache::new(CacheConfig::default()), 1, &chrome(TARGET.0, TARGET.1), UploadPlan::Full);
+        rep.add(format!("zoomed: {name}"), &img, &cpu.data, 4);
+    }
+
+    // Blurred boxes on a zoomed page.
+    for (name, f, area, visual, scroll) in zoomed_boxes() {
+        let (cpu, p) = zoomed_in(&f, area, visual, scroll, chrome(TARGET.0, TARGET.1));
+        let (img, _, _) = gl.render(&p, &mut TileCache::new(CacheConfig::default()), 1, &chrome(TARGET.0, TARGET.1), UploadPlan::Full);
+        rep.add(format!("zoomed box: {name}"), &img, &cpu.data, 5);
+    }
+
     // Animated layers: whole moves copy, the others resample; opacity fades.
     for (name, props, offset) in animated_cases() {
         let f = animated_frame(props, offset);

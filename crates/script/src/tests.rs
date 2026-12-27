@@ -40,6 +40,7 @@ pub(crate) struct MockEnv {
     pub(crate) doc: Document,
     pub(crate) url: Url,
     pub(crate) dirty: u32,
+    pub(crate) manual_scroll: bool,
     pub(crate) logs: Vec<(String, String)>,
     pub(crate) fetches: HashMap<String, (u16, String, String)>,
     /// Opt in to manual completion of background requests in module tests.
@@ -87,6 +88,7 @@ pub(crate) struct MockEnv {
 impl MockEnv {
     pub(crate) fn new(html: &str) -> MockEnv {
         MockEnv {
+            manual_scroll: false,
             doc: rabbithole_html::parse(html),
             url: Url::parse_absolute("https://example.test/dir/page.html?q=1#frag").unwrap(),
             dirty: 0,
@@ -221,6 +223,12 @@ impl HostEnv for MockEnv {
     }
     fn screen_size(&self) -> Option<(f32, f32)> {
         self.screen
+    }
+    fn manual_scroll_restoration(&self) -> bool {
+        self.manual_scroll
+    }
+    fn set_manual_scroll_restoration(&mut self, manual: bool) {
+        self.manual_scroll = manual;
     }
     fn scroll(&self) -> (f32, f32) {
         self.scroll

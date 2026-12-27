@@ -3877,6 +3877,68 @@ pub(crate) mod tests {
         assert_eq!(last, Some(true), "frames are still tile frames after 300 changes");
     }
 
+    /// While text is edited or searched for, the frames of a zoomed page come
+    /// as one canvas cut into tiles, then as the page's own tiles again: made
+    /// earlier, and still no number may go back for the browser.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_zoomed_page_survives_an_edited_field_and_a_search() {
+        let _env = ChildEnv::set(&[("RH_TILES", "1")]);
+        let (handle, rx) = start(config(ViewSize::new(600, 500, 1.0)));
+        load(&handle, &bands("#f00").replace("</body>", "<input id=i style='position:absolute;left:300px;top:40px'><p style='position:absolute;top:400px'>needle</p></body>"));
+        let red = Color::rgb(255, 0, 0).to_u32();
+        next_frame(&rx, 60, |f| f.tiles.is_some() && f.pixel(10, 5) == Some(red));
+        let detail = |f: &Frame| f.tiles.as_ref().is_some_and(|t| t.tree.layers.last().is_some_and(|l| matches!(l.kind, crate::gui::content::TileLayerKind::Detail { .. })));
+        let mut n = 0;
+        let mut paint = |script: &str, zoomed: bool| {
+            n += 20;
+            handle.send(ToContent::Eval(format!("document.getElementById('top').style.background='rgb({n},9,9)';{script}")));
+            let want = Color::rgb(n, 9, 9).to_u32();
+            next_frame(&rx, 30, |f| f.tiles.is_some() && f.pixel(10, 5) == Some(want) && detail(f) == zoomed);
+        };
+        for _ in 0..2 {
+            handle.send(ToContent::VisualViewport { scale: 3.0, x: 50.0, y: 20.0, pinching: false });
+            paint("", true);
+            paint("i.focus()", true);
+            paint("i.value+='x'", true);
+            paint("i.blur()", true);
+            handle.send(ToContent::Find("needle".into()));
+            paint("", true);
+            handle.send(ToContent::Find(String::new()));
+            paint("", true);
+            handle.send(ToContent::VisualViewport { scale: 1.0, x: 0.0, y: 0.0, pinching: false });
+            paint("", false);
+        }
+    }
+
+    /// The sharp picture is the last layer of the tree. When a layer before it
+    /// goes away it takes that one's place, with tiles made before the last
+    /// ones of the layer that was there.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_zoomed_page_survives_a_layer_that_goes_away() {
+        use crate::gui::content::TileLayerKind;
+        let _env = ChildEnv::set(&[("RH_TILES", "1")]);
+        let (handle, rx) = start(config(ViewSize::new(600, 500, 1.0)));
+        load(&handle, &bands("#f00").replace("</body>", "<div id=bar style='position:fixed;left:0;right:0;bottom:0;height:200px;background:linear-gradient(90deg,#0f0,#00f)'></div></body>"));
+        let layers = |f: &Frame| f.tiles.as_ref().map(|t| (t.tree.layers.len(), t.tree.layers.last().is_some_and(|l| matches!(l.kind, TileLayerKind::Detail { .. })))).unwrap_or_default();
+        let first = next_frame(&rx, 60, |f| layers(f) == (2, false));
+        settled(&rx, first);
+        handle.send(ToContent::VisualViewport { scale: 3.0, x: 0.0, y: 0.0, pinching: false });
+        let zoomed = next_frame(&rx, 30, |f| layers(f) == (3, true));
+        settled(&rx, zoomed);
+        // The bar is below what the zoomed screen shows: only its own tiles are made again.
+        handle.send(ToContent::Eval("bar.style.background='linear-gradient(90deg,#ff0,#00f)'".into()));
+        let changed = next_frame(&rx, 30, |f| layers(f) == (3, true));
+        let changed = settled(&rx, changed);
+        let numbers = |f: &Frame, layer: u16| f.tiles.as_ref().unwrap().updates.iter().filter(|u| u.key.layer == layer).map(|u| ((u.key.col, u.key.row), u.gen)).collect::<std::collections::HashMap<_, _>>();
+        let (bar, detail) = (numbers(&changed, 1), numbers(&changed, 2));
+        assert!(detail.iter().any(|(k, gen)| bar.get(k).is_some_and(|b| b > gen)), "a tile of the bar is newer than the sharp one in its place: {bar:?} {detail:?}");
+        handle.send(ToContent::Eval("bar.style.display='none'".into()));
+        next_frame(&rx, 30, |f| layers(f) == (2, true));
+        assert_eq!(eval(&handle, &rx, "1+1"), "2", "the page's process is still there");
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn without_tile_slots_frames_are_whole_canvases() {
@@ -3889,6 +3951,26 @@ pub(crate) mod tests {
         handle.send(ToContent::Eval("document.getElementById('top').style.background='#00f'".into()));
         let blue = Color::rgb(0, 0, 255).to_u32();
         next_frame(&rx, 30, |f| f.tiles.is_none() && f.pixel(10, 5) == Some(blue));
+    }
+
+    /// Tiles are numbered up to a limit: a longer page is shown further down too.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_window_past_the_last_tile_is_shown_as_a_canvas() {
+        const TALL: u32 = 1_100_000;
+        let _env = ChildEnv::set(&[("RH_TILES", "1")]);
+        let (handle, rx) = start(config(ViewSize::new(600, 500, 1.0)));
+        load(&handle, &format!("<!doctype html><body style='margin:0'><div style='height:{TALL}px'></div><div id=end style='height:4000px;background:#f00'></div></body>"));
+        next_frame(&rx, 60, |f| f.tiles.is_some());
+        handle.send(ToContent::Scroll { x: 0.0, y: TALL as f32 + 3500.0 });
+        let red = Color::rgb(255, 0, 0).to_u32();
+        next_frame(&rx, 60, |f| f.scroll.1 > TALL as f32 && f.tiles.is_none() && f.pixel(10, 5) == Some(red));
+        handle.send(ToContent::Eval("document.getElementById('end').style.background='#00f'".into()));
+        let blue = Color::rgb(0, 0, 255).to_u32();
+        next_frame(&rx, 30, |f| f.pixel(10, 5) == Some(blue));
+        // And tiles again at the top.
+        handle.send(ToContent::Scroll { x: 0.0, y: 0.0 });
+        next_frame(&rx, 30, |f| f.scroll.1 == 0.0 && f.tiles.is_some());
     }
 
     /// A renderer with the tiled rendering setting as given and `RH_TILES` as given

@@ -56,7 +56,12 @@ uniform sampler2DArray u_array;
 uniform sampler2D u_window;
 uniform sampler2D u_blur;
 uniform vec4 u_box;  // the blurred box: x, y, and device px to its texture's width and height
-uniform int u_mode; // 0 array texel, 1 array texel (alpha forced to 1), 2 colour, 3 window texel, 4 resampled animated cell, 5 the blurred box
+uniform sampler2D u_page;
+uniform vec2 u_target;
+uniform vec2 u_offset;
+// 0 array texel, 1 array texel (alpha forced to 1), 2 colour, 3 window texel, 4 resampled animated cell, 5 the blurred box,
+// 6 magnified page, 7 resampled opaque tile
+uniform int u_mode;
 flat in vec4 v_color;
 flat in int v_slot;
 flat in float v_fade;
@@ -71,6 +76,27 @@ void main() {
     if (u_mode == 5) {
         // (The texture repeats mirrored: so does what the blur read at the edges.)
         o_color = vec4(textureLod(u_blur, (v_px - u_box.xy) / u_box.zw, 0.0).rgb, 1.0) * v_fade;
+        return;
+    }
+    if (u_mode == 6) {
+        // v_x0: picture px per window px, then the picture px at window px v_x1.zw, held inside v_x2 (the page area).
+        vec2 p = clamp((v_px - v_x1.zw) * v_x0.x + v_x1.xy, v_x2.xy + 0.5, v_x2.zw - 0.5) + u_offset;
+        // (Drawn by this shader: right colours, the first row at the bottom.)
+        o_color = vec4(texture(u_page, vec2(p.x, u_target.y - p.y) / u_target).rgb, 1.0);
+        return;
+    }
+    if (u_mode == 7) {
+        // An opaque tile at another scale; past its edge its last pixels go on.
+        vec2 r = (v_px - v_x1.zw) * vec2(v_x0.x, v_x0.w) + v_x1.xy - 0.5;
+        vec2 f0 = floor(r);
+        vec2 tt = r - f0;
+        ivec2 i0 = clamp(ivec2(f0), ivec2(0), ivec2(255));
+        ivec2 i1 = clamp(ivec2(f0) + 1, ivec2(0), ivec2(255));
+        vec4 c00 = texelFetch(u_array, ivec3(i0, v_slot), 0);
+        vec4 c10 = texelFetch(u_array, ivec3(i1.x, i0.y, v_slot), 0);
+        vec4 c01 = texelFetch(u_array, ivec3(i0.x, i1.y, v_slot), 0);
+        vec4 c11 = texelFetch(u_array, ivec3(i1, v_slot), 0);
+        o_color = vec4(mix(mix(c00, c10, tt.x), mix(c01, c11, tt.x), tt.y).bgr, 1.0);
         return;
     }
     if (u_mode == 4) {
@@ -108,6 +134,9 @@ pub struct ArrayBackend {
     vbo: glow::Buffer,
     array: glow::Texture,
     window: glow::Texture,
+    /// What a zoomed page is drawn into before it is shown magnified: only
+    /// there while pages are zoomed.
+    page: Option<PageTarget>,
     slots: u32,
     capacity: u32,
     u_target: Option<glow::UniformLocation>,
@@ -126,9 +155,58 @@ pub struct ArrayBackend {
     pub binds: u32,
 }
 
+/// Set once when this driver cannot draw into a texture: zoomed pages are
+/// then left to the CPU.
+pub static NO_PAGE_TARGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A texture the size of the surface to draw into.
+struct PageTarget {
+    fbo: glow::Framebuffer,
+    texture: glow::Texture,
+    size: (u32, u32),
+}
+
+impl PageTarget {
+    /// `None` when the driver cannot draw into such a texture.
+    fn new(ctx: &glow::Context, size: (u32, u32)) -> Option<PageTarget> {
+        // SAFETY: the context is current on this thread; no client memory is read.
+        unsafe {
+            let texture = ctx.create_texture().ok()?;
+            ctx.active_texture(glow::TEXTURE0 + UNIT_PAGE);
+            ctx.bind_texture(glow::TEXTURE_2D, Some(texture));
+            for (name, value) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
+                ctx.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
+            }
+            ctx.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, size.0 as i32, size.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+            ctx.active_texture(glow::TEXTURE0);
+            let Ok(fbo) = ctx.create_framebuffer() else {
+                ctx.delete_texture(texture);
+                return None;
+            };
+            ctx.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            ctx.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+            let target = PageTarget { fbo, texture, size };
+            if ctx.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                target.delete(ctx);
+                return None;
+            }
+            Some(target)
+        }
+    }
+
+    fn delete(self, ctx: &glow::Context) {
+        // SAFETY: as above; nothing uses them any more.
+        unsafe {
+            ctx.delete_framebuffer(self.fbo);
+            ctx.delete_texture(self.texture);
+        }
+    }
+}
+
 /// Texture units of this backend (unit 0 stays the compositor's).
 const UNIT_ARRAY: u32 = 3;
 const UNIT_WINDOW: u32 = 4;
+const UNIT_PAGE: u32 = 6;
 
 /// Allocate the tile storage using the same limits and format on the
 /// first frame and on later resizes. Unit 0 belongs to the compositor.
@@ -191,6 +269,7 @@ impl ArrayBackend {
             ctx.uniform_1_i32(ctx.get_uniform_location(program, "u_array").as_ref(), UNIT_ARRAY as i32);
             ctx.uniform_1_i32(ctx.get_uniform_location(program, "u_window").as_ref(), UNIT_WINDOW as i32);
             ctx.uniform_1_i32(ctx.get_uniform_location(program, "u_blur").as_ref(), blur::UNIT as i32);
+            ctx.uniform_1_i32(ctx.get_uniform_location(program, "u_page").as_ref(), UNIT_PAGE as i32);
             let vao = ctx.create_vertex_array()?;
             let vbo = ctx.create_buffer()?;
             ctx.bind_vertex_array(Some(vao));
@@ -210,6 +289,7 @@ impl ArrayBackend {
                 vbo,
                 array,
                 window: array,
+                page: None,
                 slots: 0,
                 capacity: layers,
                 u_target: ctx.get_uniform_location(program, "u_target"),
@@ -334,7 +414,7 @@ impl SceneBackend for Pass<'_> {
         }
     }
 
-    fn begin(&mut self, target: (u32, u32), reads: bool) {
+    fn begin(&mut self, target: (u32, u32), reads: bool, page: bool) {
         self.be.target = target;
         self.be.origin = self.origin;
         let ctx = self.gl.context();
@@ -356,7 +436,26 @@ impl SceneBackend for Pass<'_> {
         } else if let Some(b) = self.be.blur.as_mut() {
             b.rest(ctx);
         }
+        // (The texture the blur reads is one to magnify, too.)
+        let own = page && !self.be.reads;
+        let size = self.surface;
+        if !own || self.be.page.as_ref().is_some_and(|p| p.size != size) {
+            if let Some(old) = self.be.page.take() {
+                old.delete(ctx);
+            }
+        }
+        if own && self.be.page.is_none() {
+            self.be.page = PageTarget::new(ctx, size);
+            if self.be.page.is_none() {
+                NO_PAGE_TARGET.store(true, std::sync::atomic::Ordering::Relaxed);
+                super::log("no page target: the CPU draws zoomed pages");
+            }
+        }
+        // SAFETY: the present thread owns the current context; the objects are this backend's.
         unsafe {
+            if !self.be.reads {
+                ctx.bind_framebuffer(glow::FRAMEBUFFER, self.be.page.as_ref().map(|p| p.fbo).or(self.gl.target_framebuffer()));
+            }
             self.program();
             ctx.disable(glow::SCISSOR_TEST);
             ctx.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
@@ -370,6 +469,32 @@ impl SceneBackend for Pass<'_> {
             }
             ctx.active_texture(glow::TEXTURE0);
         }
+    }
+
+    fn magnify(&mut self, m: &crate::gui::magnify::Magnify) {
+        let ctx = self.gl.context();
+        let read = self.be.blur.as_ref().filter(|_| std::mem::take(&mut self.be.reads)).and_then(Blur::scene);
+        let Some(texture) = read.or(self.be.page.as_ref().map(|p| p.texture)) else { return };
+        let (a, r) = (m.area, |v: i32| v as f32);
+        let mut data = vec![r(a.x), r(a.y), r(a.w), r(a.h)];
+        data.extend([0.0; 8]);
+        data.extend([1.0 / m.k, 0.0, 0.0, 0.0, r(a.x) + m.at.0, r(a.y) + m.at.1, r(a.x), r(a.y), r(a.x), r(a.y), r(a.right()), r(a.bottom())]);
+        // SAFETY: the byte view covers the floats just written; the context is current.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4);
+            ctx.bind_framebuffer(glow::FRAMEBUFFER, self.gl.target_framebuffer());
+            ctx.active_texture(glow::TEXTURE0 + UNIT_PAGE);
+            ctx.bind_texture(glow::TEXTURE_2D, Some(texture));
+            ctx.active_texture(glow::TEXTURE0);
+            ctx.disable(glow::BLEND);
+            ctx.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
+            for i in 0..ATTRIBS {
+                ctx.vertex_attrib_pointer_f32(i, 4, glow::FLOAT, false, (FLOATS_PER_INSTANCE * 4) as i32, (i * 16) as i32);
+            }
+            ctx.uniform_1_i32(self.be.u_mode.as_ref(), 6);
+            ctx.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, 1);
+        }
+        self.be.draws += 1;
     }
 
     fn draw(&mut self, b: &Batch) {
@@ -397,6 +522,7 @@ impl SceneBackend for Pass<'_> {
                 (Target::Window, _, _) => 3,
                 (Target::Backdrop(_), _, _) => 5,
                 (Target::Array, true, _) => 2,
+                (Target::Array, false, Blend::Opaque) if i.xf.is_some() => 7,
                 (Target::Array, false, _) if i.xf.is_some() => 4,
                 (Target::Array, false, Blend::Opaque) => 1,
                 (Target::Array, false, Blend::Over) => 0,

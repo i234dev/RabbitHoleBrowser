@@ -255,7 +255,7 @@ pub(super) struct TiledBase {
     /// Composite the tiles into the canvas `update` is given. Off when the
     /// tiles themselves are sent (`export`): the canvas is not touched.
     compose: bool,
-    /// The last generation given to a tile (shared with the tiles rastered away from the page's thread, see `far`).
+    /// The last generation given to a tile (shared with everything else that numbers tiles of the tab's frames).
     gen: Arc<AtomicU64>,
     pub totals: TileTotals,
 }

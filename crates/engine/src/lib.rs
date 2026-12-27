@@ -51,8 +51,10 @@ mod sizes;
 mod text;
 mod userscroll;
 mod view_transition;
+mod visual;
 
 pub use select::{SelectStart, TextRun};
+pub use visual::{ScreenAnchor, ZoomLimits};
 
 pub use forms::{ChosenFile, ControlKind};
 pub use pointer::{ClickAction, Modifiers};
@@ -3041,6 +3043,10 @@ pub struct Engine {
     pub(crate) prefers_dark: bool,
     /// The whole display in CSS pixels, when the embedder knows it (see [`Engine::set_screen_size`]).
     pub screen_size: Option<(f32, f32)>,
+    /// Heed the viewport meta of top documents (phones), and how many times
+    /// narrower than the screen the view is because the document asked for it
+    /// ([`ZoomLimits::layout`]). `None`: only the size of the view counts.
+    pub viewport_meta: Option<f32>,
     /// How `confirm()`/`prompt()` are answered on newly built pages
     /// (before their scripts run).
     pub dialog_policy: scripting::DialogPolicy,
@@ -3165,6 +3171,8 @@ pub struct Page {
     pub cosmetic_sheet: Option<Stylesheet>,
     /// Scroll position requested by scripts (consumed by the UI).
     pub requested_scroll: Option<(f32, f32)>,
+    /// `history.scrollRestoration` is `manual`.
+    pub manual_scroll_restoration: bool,
     /// A layout moved `page_scroll` to keep the scroll anchor in place
     /// (the embedder follows and clears it).
     pub scroll_anchored: bool,
@@ -3217,6 +3225,8 @@ pub struct Page {
     svg_filters: svg_filters::Cache,
     /// Hover / pressed-button state for pointer events.
     pub pointer: pointer::PointerState,
+    /// Pinch zoom (see [`visual`]).
+    pub(crate) visual: visual::VisualState,
     /// Incremental style/layout state (see [`incremental`]).
     pub incr: incremental::IncrementalState,
     /// Engine-wide id of this document's browsing context.
@@ -3358,6 +3368,7 @@ impl Engine {
             device_pixel_ratio: 1.0,
             prefers_dark: false,
             screen_size: None,
+            viewport_meta: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
             link_download: None,
@@ -3393,6 +3404,7 @@ impl Engine {
             device_pixel_ratio: 1.0,
             prefers_dark: false,
             screen_size: None,
+            viewport_meta: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
             link_download: None,
@@ -3759,6 +3771,7 @@ impl Engine {
             has_dynamic_rules,
             script: ScriptState::default(),
             requested_scroll: None,
+            manual_scroll_restoration: false,
             scroll_anchored: false,
             snap_layouts: 0,
             snap_root: None,
@@ -3784,6 +3797,7 @@ impl Engine {
             snap_changes: Vec::new(),
             snap_held: Vec::new(),
             pointer: pointer::PointerState::default(),
+            visual: Default::default(),
             sheet_signature: 0,
             prefers_dark: frame.as_ref().map_or(self.prefers_dark, |f| f.dark),
             color_scheme_meta: None,
@@ -3986,6 +4000,7 @@ impl Engine {
         if out.scroll_to.is_some() {
             page.requested_scroll = out.scroll_to;
         }
+        page.visual.moved = out.visual_to.or(page.visual.moved);
         self.shrink_oversized_images(page);
         // `<meta http-equiv="refresh" content="N; url=...">` (N <= 5 s is
         // followed right away; longer delays are left to the user).
@@ -5566,7 +5581,8 @@ impl Page {
     pub fn fragment_scroll(&self, fragment: &str) -> Option<f32> {
         let fragment = fragment.trim_start_matches('#');
         let id = rabbithole_net::percent_decode(fragment);
-        let max = (self.content_height() - self.viewport.height).max(0.0);
+        // (The screen can show the end of a zoomed page alone.)
+        let max = (self.content_height() - self.viewport.height / self.visual.state().0).max(0.0);
         if let Some(target) = self.indicated_node(fragment) {
             // Contents hidden by `content-visibility: hidden` cannot be
             // scrolled to (CSS Contain 2 §4).
@@ -5622,6 +5638,23 @@ impl Page {
             self.doc.descendants(Document::ROOT)
                 .find(|&n| self.doc.is_element(n, "a") && self.doc.attr(n, "name") == Some(id))
         })
+    }
+
+    /// The box of the innermost block under a viewport point (document
+    /// coordinates): what a double tap zooms to.
+    pub fn block_at_viewport(&self, x: f32, y: f32) -> Option<Rect> {
+        self.block_node_at_viewport(x, y).map(|(_, rect)| rect)
+    }
+
+    pub(crate) fn block_node_at_viewport(&self, x: f32, y: f32) -> Option<(NodeId, Rect)> {
+        let mut node = Some(self.node_at_viewport(x, y)?);
+        while let Some(n) = node {
+            if let Some((_, rect)) = self.layout.box_in_document(&self.doc, n).filter(|(b, _)| !b.is_inline_level()) {
+                return Some((n, rect));
+            }
+            node = self.doc.flat_parent(n);
+        }
+        None
     }
 
     /// Border-box rect of an element (document coordinates); climbs to a

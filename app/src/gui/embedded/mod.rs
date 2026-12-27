@@ -8,6 +8,7 @@ mod input;
 mod placeholder;
 mod ports;
 mod route;
+pub(super) mod sharp;
 mod view;
 
 pub(super) use controls::Select;
@@ -112,6 +113,9 @@ struct Document {
     view: ViewSize,
     scroll: (f32, f32),
     frame: Option<Frame>,
+    /// The zoom, and the part on screen (viewport CSS px), it was asked to
+    /// paint a sharp picture for.
+    sharpened: Option<(f32, rabbithole_engine::gfx::Rect)>,
     state: PageState,
     revision: u64,
     handoffs: u8,
@@ -575,7 +579,7 @@ impl Tree {
         let _ = binding;
         let old = self.nodes[pos].document.replace(Document {
             handle, view, url: None, state: PageState::default(), scroll: (0.0, 0.0),
-            frame: None, revision: 0, handoffs, retry: (request.method == "GET").then(|| request.clone()),
+            frame: None, sharpened: None, revision: 0, handoffs, retry: (request.method == "GET").then(|| request.clone()),
             touched: Default::default(), first_url: None, started: Instant::now(),
         });
         let current = self.nodes[pos].route().unwrap();
@@ -1060,7 +1064,11 @@ impl Tree {
                     app.touch_ack(seq, prevented, touch_action, listening);
                 }
                 #[cfg(not(target_os = "android"))]
-                let _ = (seq, prevented, touch_action, listening);
+                if active && self.accepts_touch_ack(Some(sender)) {
+                    app.touch_answers.push((seq, prevented, touch_action));
+                }
+                #[cfg(not(target_os = "android"))]
+                let _ = listening;
                 return;
             }
             FromContent::SelectDropdown { node, options, rect } if active => {
@@ -1256,7 +1264,7 @@ impl Tree {
             forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
         };
         let document = Document {
-            handle, url: Some(url.clone()), view: ViewSize::new(300, 200, 1.0), scroll: (0.0, 0.0), frame: None,
+            handle, url: Some(url.clone()), view: ViewSize::new(300, 200, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: None,
             state: PageState::default(), revision: 0, handoffs: 0, retry: None, touched: std::cell::Cell::new(false),
             first_url: Some(url), started: Instant::now(),
         };

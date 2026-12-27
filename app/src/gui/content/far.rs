@@ -181,6 +181,21 @@ fn movable(frame: &Frame) -> bool {
     frame.tiles.is_some() && frame.layers.iter().all(|l| l.motion == LayerMotion::Fixed)
 }
 
+/// Without the sharp picture of a zoomed screen: it is on a grid of its own, for the place
+/// it was painted at. The page's thread paints another one.
+fn without_detail(mut frame: Frame) -> Frame {
+    if let Some(t) = frame.tiles.as_mut() {
+        if let Some(id) = t.tree.layers.last().filter(|l| matches!(l.kind, TileLayerKind::Detail { .. })).map(|l| l.id) {
+            let mut tree = (*t.tree).clone();
+            tree.layers.pop();
+            let mut updates = std::mem::take(&mut t.updates);
+            updates.retain(|u| u.key.layer != id);
+            *t = TiledFrame::new(Arc::new(tree), updates);
+        }
+    }
+    frame
+}
+
 impl Far {
     /// The page's thread starts to change its tiles: nothing is sent from here
     /// until [`Far::end_paint`]. Lets go of the last frame's pixels (a tile nobody
@@ -207,15 +222,17 @@ impl Far {
         lock(&self.state).sent
     }
 
-    /// The paint is over. `frame` is what the browser has (or gets from `send`).
-    pub fn end_paint(&self, frame: &Frame, view_rows: i32, let_go: Vec<TileKey>, send: Option<Box<dyn FnOnce() + '_>>) {
+    /// The paint is over. `frame` is what the browser has (or gets from `send`); `whole`: its base was
+    /// painted as one canvas, with what the tiles do not hold.
+    pub fn end_paint(&self, frame: &Frame, whole: bool, view_rows: i32, let_go: Vec<TileKey>, send: Option<Box<dyn FnOnce() + '_>>) {
         let mut st = lock(&self.state);
-        st.current = movable(frame).then(|| Current {
+        let last = (!whole && movable(frame)).then(|| without_detail(frame.clone()));
+        st.current = last.map(|frame| Current {
             painted: frame.tiles.iter().flat_map(|t| &t.updates).filter(|u| !matches!(u.data, TileData::Unchanged)).map(|u| (u.key, u.clone())).collect(),
             rows: frame.tiles.as_ref().map_or((0, 0), |t| { let g = t.tree.layers[0].grid(); (g.2, g.3) }),
             let_go: let_go.into_iter().collect(),
             empty: HashSet::new(),
-            frame: frame.clone(), view: view_rows, page: (frame.content.1 * frame.scale).ceil() as i32,
+            view: view_rows, page: (frame.content.1 * frame.scale).ceil() as i32, frame,
         });
         if let Some(send) = send {
             send();

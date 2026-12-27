@@ -38,7 +38,7 @@ pub(super) fn picture() -> ScenePlan {
         backdrops.push(PlanBackdrop { dest: IRect::new(at.0, at.1, w as i32, h as i32), blur, live: Arc::new(live), at, scale: 1.0 });
         quads.push(solid(0x80_80_80, (at.0 + 20, at.1 + 10, 6, 6)));
     }
-    ScenePlan { target: SIZE, area, quads, needed: Needed::default(), backdrops, cpu: None, stats: PlanStats::default() }
+    ScenePlan { target: SIZE, area, quads, needed: Needed::default(), backdrops, cpu: None, stats: PlanStats::default(), zoom: None }
 }
 
 /// Does this driver blur as it should? (`array`: the frame's own; nothing of the window changes.)

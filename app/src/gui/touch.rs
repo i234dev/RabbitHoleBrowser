@@ -54,16 +54,20 @@ pub fn touch_route(over_popup: bool, over_container: bool) -> TouchRoute {
 }
 
 /// `touch-action` as it travels in `FromContent::TouchAck`: the pans the
-/// page allows at the touch point (the engine's pinch and double-tap bits
-/// play no part in who owns a one-finger gesture).
+/// page allows at the touch point, and zooming.
 pub const TOUCH_ACTION_PAN_X: u8 = 1;
 pub const TOUCH_ACTION_PAN_Y: u8 = 2;
-/// `touch-action: auto`: any pan.
-pub const TOUCH_ACTION_AUTO: u8 = TOUCH_ACTION_PAN_X | TOUCH_ACTION_PAN_Y;
+/// Two fingers may zoom.
+pub const TOUCH_ACTION_PINCH: u8 = 4;
+/// A double tap may zoom.
+pub const TOUCH_ACTION_DOUBLE_TAP: u8 = 8;
+/// `touch-action: auto`: any pan, and zoom.
+pub const TOUCH_ACTION_AUTO: u8 = TOUCH_ACTION_PAN_X | TOUCH_ACTION_PAN_Y | TOUCH_ACTION_PINCH | TOUCH_ACTION_DOUBLE_TAP;
 
 /// The wire bits of an engine `touch-action`.
 pub fn action_bits(action: rabbithole_engine::TouchAction) -> u8 {
-    (if action.allows_pan(false) { TOUCH_ACTION_PAN_X } else { 0 }) | (if action.allows_pan(true) { TOUCH_ACTION_PAN_Y } else { 0 })
+    (if action.allows_pan(false) { TOUCH_ACTION_PAN_X } else { 0 }) | (if action.allows_pan(true) { TOUCH_ACTION_PAN_Y } else { 0 }) | (if action.contains(rabbithole_engine::TouchAction::PINCH) { TOUCH_ACTION_PINCH } else { 0 })
+        | (if action.contains(rabbithole_engine::TouchAction::DOUBLE_TAP) { TOUCH_ACTION_DOUBLE_TAP } else { 0 })
 }
 
 /// Does `touch-action` (wire bits) allow a pan along the vertical or
@@ -155,6 +159,20 @@ pub enum Verdict {
     Decided(Owner),
 }
 
+/// What one finger's document says to a pinch.
+#[cfg(any(test, target_os = "android"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinchAnswer {
+    /// Its answers are awaited.
+    Wait,
+    /// The browser may zoom.
+    Allowed,
+    /// `touch-action` forbids it (the finger may still pan).
+    Forbidden,
+    /// A listener cancelled its events: the page keeps the finger.
+    Prevented,
+}
+
 /// The touch events of one finger: which cancelable messages the page
 /// answered, and who owns the gesture. No I/O: `android.rs` sends the
 /// messages and feeds back the acks.
@@ -184,7 +202,9 @@ pub struct Gesture {
     /// `touch-action` bits from the answer to `touchstart`.
     action: Option<u8>,
     pointer_cancelled: bool,
-    /// The pans forbidden by what the frame on screen said at finger down
+    /// Where the finger went down (CSS px).
+    down: Option<(f32, f32)>,
+    /// What is forbidden by what the frame on screen said at finger down
     /// (`declare`), as the allowed bits missing from `TOUCH_ACTION_AUTO`.
     forbidden: u8,
     /// The frame did not know all of `touch-action`: the page is waited for
@@ -205,11 +225,57 @@ impl Gesture {
         Gesture { next_seq: seq, ..Default::default() }
     }
 
+    /// Two fingers take their numbers from one row.
+    pub fn continue_at(&mut self, seq: u32) {
+        self.next_seq = seq;
+    }
+
+    /// Is message `seq` one of this finger's that waits for an answer?
+    pub fn awaits(&self, seq: u32) -> bool {
+        self.unacked.iter().any(|&(s, _)| s == seq)
+    }
+
+    /// May two fingers, one of them this one, zoom? Asked once they moved
+    /// enough, with what [`Gesture::verdict`] takes and as patient; it
+    /// decides nothing.
+    pub fn pinch_answer(&mut self, now: std::time::Instant, flags: (bool, bool), force: bool, busy: Option<std::time::Duration>) -> PinchAnswer {
+        if self.owner == Owner::Page || (self.owner == Owner::Undecided && self.prevented) {
+            return PinchAnswer::Prevented;
+        }
+        if self.action.is_some_and(|a| a & TOUCH_ACTION_PINCH == 0) {
+            return PinchAnswer::Forbidden;
+        }
+        if self.owner == Owner::Undecided && self.wait(now, flags, force, busy).is_some() {
+            return PinchAnswer::Wait;
+        }
+        if self.action.is_none() && self.forbidden & TOUCH_ACTION_PINCH != 0 {
+            return PinchAnswer::Forbidden;
+        }
+        PinchAnswer::Allowed
+    }
+
+    /// May a double tap with this finger zoom, as far as the page has said?
+    pub fn double_taps(&self) -> bool {
+        !self.prevented && self.action.is_none_or(|a| a & TOUCH_ACTION_DOUBLE_TAP != 0)
+    }
+
+    /// Decided together with another finger.
+    pub fn give_to(&mut self, owner: Owner) {
+        self.owner = owner;
+    }
+
     /// What the frame on screen says of `touch-action` where the finger
-    /// went down. It decides when the page's own answer is not in.
-    pub fn declare(&mut self, point: TouchPoint) {
+    /// went down (`down`, CSS px). It decides when the page's own answer
+    /// is not in.
+    pub fn declare(&mut self, down: (f32, f32), point: TouchPoint) {
+        self.down = Some(down);
         self.forbidden = TOUCH_ACTION_AUTO & !point.action;
         self.patient = point.unknown;
+    }
+
+    /// Where the finger went down (CSS px).
+    pub fn down(&self) -> Option<(f32, f32)> {
+        self.down
     }
 
     /// The number the next message would get.
@@ -290,8 +356,8 @@ impl Gesture {
     /// movement so far), when an answer arrives and when the deadline
     /// passes. `blocking`: a listener or `touch-action` of the page covers
     /// the finger, by what is known now. `may_add`: listeners where the
-    /// finger is may add a blocking one as they hear it go down. `force`: decide with what there is (the finger
-    /// lifted). `busy`: how long the thread of the page that got the finger
+    /// finger is may add a blocking one as they hear it go down. `force`:
+    /// decide with what there is (the finger lifted). `busy`: how long the thread of the page that got the finger
     /// has been in its current task, if it is known to be in one.
     pub fn verdict(&mut self, now: std::time::Instant, (blocking, may_add): (bool, bool), vertical: bool, force: bool, busy: Option<std::time::Duration>) -> Verdict {
         if self.owner != Owner::Undecided {
@@ -303,6 +369,15 @@ impl Gesture {
             self.owner = Owner::Page;
             return Verdict::Decided(Owner::Page);
         }
+        match self.wait(now, (blocking, may_add), force, busy) {
+            Some(until) => Verdict::Wait(until),
+            None => self.pan(vertical),
+        }
+    }
+
+    /// Until when the page's answers are waited for; `None`: no (longer).
+    /// (Arguments: see `verdict`.)
+    fn wait(&mut self, now: std::time::Instant, (blocking, may_add): (bool, bool), force: bool, busy: Option<std::time::Duration>) -> Option<std::time::Instant> {
         let since = match &self.waiting {
             Some((since, _)) => *since,
             None => {
@@ -310,7 +385,7 @@ impl Gesture {
                 let stuck = busy.is_some_and(|b| b > TOUCH_BUSY)
                     || self.unacked.iter().any(|&(_, sent)| now.saturating_duration_since(sent) > TOUCH_BUSY);
                 if stuck && !self.patient {
-                    return self.pan(vertical);
+                    return None;
                 }
                 self.stuck = stuck;
                 self.waiting = Some((now, self.unacked.iter().map(|&(s, _)| s).collect()));
@@ -328,10 +403,10 @@ impl Gesture {
         });
         let limit = if self.stuck || !(blocking || self.listening) { TOUCH_ACK_SHORT } else { TOUCH_ACK_TIMEOUT };
         if answered || force || now.saturating_duration_since(since) >= limit {
-            return self.pan(vertical);
+            return None;
         }
         self.until = Some(since + limit);
-        Verdict::Wait(since + limit)
+        Some(since + limit)
     }
 
     /// The page is not waited for any longer: the browser pans, unless the
@@ -703,7 +778,7 @@ mod tests {
         let decide = |action: u8, vertical: bool| {
             let mut g = Gesture::default();
             g.start(t);
-            g.declare(point(action, false));
+            g.declare((0.0, 0.0), point(action, false));
             g.verdict(t, (true, true), vertical, false, busy)
         };
         assert_eq!(decide(0, true), Verdict::Decided(Owner::Page));
@@ -713,13 +788,13 @@ mod tests {
         // Nor does the timeout or a lifted finger drop it.
         let mut g = Gesture::default();
         g.start(t);
-        g.declare(point(0, false));
+        g.declare((0.0, 0.0), point(0, false));
         assert!(matches!(g.verdict(t, (true, true), true, false, None), Verdict::Wait(_)));
         assert_eq!(g.verdict(ms(t, 200), (true, true), true, false, None), Verdict::Decided(Owner::Page));
         // The page's own answer is the exact one.
         let mut g = Gesture::default();
         let start = g.start(t);
-        g.declare(point(0, false));
+        g.declare((0.0, 0.0), point(0, false));
         g.ack(start, false, AUTO, false);
         assert_eq!(g.verdict(t, (true, true), true, false, busy), Verdict::Decided(Owner::Browser));
     }
@@ -729,14 +804,52 @@ mod tests {
         let t = Instant::now();
         let mut g = Gesture::default();
         g.start(t);
-        g.declare(point(AUTO, true));
+        g.declare((0.0, 0.0), point(AUTO, true));
         assert_eq!(g.verdict(t, (true, true), true, false, Some(Duration::from_secs(3))), Verdict::Wait(ms(t, 50)));
         assert_eq!(g.verdict(ms(t, 50), (true, true), true, false, None), Verdict::Decided(Owner::Browser));
         // One that is not stuck has the whole time.
         let mut g = Gesture::default();
         g.start(t);
-        g.declare(point(AUTO, true));
+        g.declare((0.0, 0.0), point(AUTO, true));
         assert_eq!(g.verdict(t, (true, true), true, false, None), Verdict::Wait(ms(t, 200)));
+    }
+
+    #[test]
+    fn two_fingers_wait_no_longer_than_one() {
+        let t = Instant::now();
+        let ask = |action: u8, unknown: bool, flags, busy| {
+            let mut g = Gesture::default();
+            g.start(t);
+            g.declare((0.0, 0.0), point(action, unknown));
+            g.pinch_answer(t, flags, false, busy)
+        };
+        let busy = Some(Duration::from_secs(3));
+        // Nothing listens, or the page cannot answer: they zoom at once.
+        assert_eq!(ask(AUTO, false, (false, false), None), PinchAnswer::Allowed);
+        assert_eq!(ask(AUTO, false, (true, true), busy), PinchAnswer::Allowed);
+        assert_eq!(ask(AUTO, false, (true, true), None), PinchAnswer::Wait);
+        // What the frame says of `touch-action` holds without the page, unless it cannot say it all.
+        assert_eq!(ask(TOUCH_ACTION_PAN_X | TOUCH_ACTION_PAN_Y, false, (false, false), None), PinchAnswer::Forbidden);
+        assert_eq!(ask(0, false, (true, true), busy), PinchAnswer::Forbidden);
+        assert_eq!(ask(TOUCH_ACTION_PINCH, false, (true, true), busy), PinchAnswer::Allowed);
+        assert_eq!(ask(AUTO, true, (true, true), busy), PinchAnswer::Wait);
+        // The page's own answers are the exact ones.
+        let mut g = Gesture::default();
+        let start = g.start(t);
+        g.declare((0.0, 0.0), point(0, false));
+        g.ack(start, false, AUTO, false);
+        assert_eq!(g.pinch_answer(t, (true, true), false, None), PinchAnswer::Allowed);
+        let (m, _) = g.moved(t, true, true).unwrap();
+        assert!(g.awaits(m));
+        g.ack(m, true, AUTO, false);
+        assert_eq!(g.pinch_answer(t, (true, true), false, busy), PinchAnswer::Prevented);
+        // A listener the page added when the finger went down counts too.
+        let mut g = Gesture::default();
+        let start = g.start(t);
+        g.ack(start, false, AUTO, true);
+        let _ = g.moved(t, false, true);
+        assert_eq!(g.pinch_answer(t, (false, true), false, None), PinchAnswer::Wait);
+        assert_eq!(g.pinch_answer(ms(t, 200), (false, true), false, None), PinchAnswer::Allowed);
     }
 
     #[test]

@@ -3,8 +3,10 @@
 //! to the compatibility mouse events of a tap (see
 //! `PointerState::touch_compat` in the pointer module).
 //!
-//! One finger is tracked (`touch` calls for another id are ignored while a
-//! sequence is active). The embedder decides who owns the gesture: it calls
+//! Every finger that is down is tracked, each with its own pointer, capture
+//! and hover; the compatibility mouse events belong to the primary one (the
+//! finger that went down when no other was). The embedder decides who owns
+//! the gesture: it calls
 //! [`Engine::touch_pointer_cancel`] when the browser takes it (pan/scroll),
 //! after which touch events continue but pointer events stop.
 
@@ -95,8 +97,9 @@ impl std::ops::BitOr for TouchAction {
 /// The most areas a frame carries (see [`TouchAreas::add`]).
 pub const MAX_TOUCH_AREAS: usize = 64;
 
-/// `TouchArea::action`: the pans `touch-action` allows.
-const PANS: u8 = TouchAction::PAN_X.0 | TouchAction::PAN_Y.0;
+/// What `TouchArea::action` tells: the pans and the pinch zoom `touch-action`
+/// allows. (The double tap is left to the page's own answer.)
+const PLACED: u8 = TouchAction::PAN_X.0 | TouchAction::PAN_Y.0 | TouchAction::PINCH.0;
 
 /// A box where a finger needs more than the browser's own answer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -106,7 +109,7 @@ pub struct TouchArea {
     pub fixed: bool,
     /// A listener that may cancel the touch hears a finger here.
     pub listener: bool,
-    /// The pans `touch-action` allows here (`TouchAction` bits).
+    /// The pans and the pinch zoom `touch-action` allows here (`TouchAction` bits).
     pub action: u8,
     /// Some `touch-action` in this box could not be placed: only the page
     /// knows it.
@@ -119,7 +122,7 @@ pub struct TouchArea {
 pub struct TouchAreas {
     /// A listener that may cancel can be anywhere.
     pub everywhere: bool,
-    /// The pans `touch-action` allows everywhere (that of the root or body).
+    /// The same everywhere (that of the root or body).
     pub action: u8,
     /// Some `touch-action` could not be placed: only the page knows it.
     pub action_unknown: bool,
@@ -142,7 +145,7 @@ impl Default for TouchAreas {
 
 impl TouchAreas {
     pub fn nowhere() -> TouchAreas {
-        TouchAreas { everywhere: false, action: PANS, action_unknown: false, areas: Vec::new(), starts: Vec::new(), start_everywhere: false }
+        TouchAreas { everywhere: false, action: PLACED, action_unknown: false, areas: Vec::new(), starts: Vec::new(), start_everywhere: false }
     }
 
     fn at(&self, css: (f32, f32), scroll: (f32, f32)) -> impl Iterator<Item = &TouchArea> {
@@ -197,7 +200,7 @@ impl TouchAreas {
     /// Listeners can no longer be placed.
     fn listen_everywhere(&mut self) {
         self.everywhere = true;
-        self.areas.retain(|a| a.action != PANS || a.unknown);
+        self.areas.retain(|a| a.action != PLACED || a.unknown);
         self.areas.iter_mut().for_each(|a| a.listener = false);
     }
 
@@ -206,7 +209,7 @@ impl TouchAreas {
     fn add(&mut self, mut area: TouchArea) {
         area.listener &= !self.everywhere;
         let r = area.rect;
-        if (!area.listener && area.action == PANS && !area.unknown) || r.w <= 0.0 || r.h <= 0.0 {
+        if (!area.listener && area.action == PLACED && !area.unknown) || r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
         if ![r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) {
@@ -223,7 +226,7 @@ impl TouchAreas {
                 self.listen_everywhere();
                 area.listener = false;
             }
-            if area.action == PANS && !area.unknown {
+            if area.action == PLACED && !area.unknown {
                 return;
             }
             if self.areas.len() >= MAX_TOUCH_AREAS {
@@ -239,7 +242,7 @@ impl TouchAreas {
         if area.listener {
             self.listen_everywhere();
         }
-        self.action_unknown |= area.unknown || area.action != PANS;
+        self.action_unknown |= area.unknown || area.action != PLACED;
     }
 }
 
@@ -278,7 +281,7 @@ struct Reach {
 
 impl Default for Reach {
     fn default() -> Reach {
-        Reach { listener: false, starts: false, action: PANS, unknown: false, unplaceable: false }
+        Reach { listener: false, starts: false, action: PLACED, unknown: false, unplaceable: false }
     }
 }
 
@@ -292,7 +295,7 @@ fn moves(s: &ComputedStyle) -> bool {
 fn declared_pans(page: &Page, node: NodeId) -> u8 {
     page.styles.get(node)
         .and_then(|s| rabbithole_style::props::keyword_props::declared(s, "touch-action"))
-        .map_or(PANS, |v| TouchAction::parse(v).0 & PANS)
+        .map_or(PLACED, |v| TouchAction::parse(v).0 & PLACED)
 }
 
 struct AreaWalk<'a> {
@@ -374,7 +377,7 @@ impl AreaWalk<'_> {
                 // forbidden to the rest, so there the page is asked. What the clip itself
                 // allows is in its own area.
                 let unknown = reach.unknown || reach.action != place.action;
-                self.out.add(TouchArea { action: PANS, unknown, ..area(clip) });
+                self.out.add(TouchArea { action: PLACED, unknown, ..area(clip) });
                 if place.escapes {
                     self.out.add(area(rect));
                 }
@@ -390,7 +393,7 @@ impl AreaWalk<'_> {
             }
             // What the clip itself allows is in its own area.
             let unknown = reach.unknown || reach.action != place.action;
-            self.out.add(TouchArea { rect: clip, fixed: place.fixed, listener: reach.listener, action: PANS, unknown });
+            self.out.add(TouchArea { rect: clip, fixed: place.fixed, listener: reach.listener, action: PLACED, unknown });
             return;
         }
         if reach.starts {
@@ -444,7 +447,7 @@ impl AreaWalk<'_> {
             place.scroller = Some(b.rect);
             place.contains = b.style.establishes_abs_containing_block();
             place.moved |= inherited.is_none_or(|r| r.unplaceable);
-            place.action = inherited.map_or(PANS, |r| r.action);
+            place.action = inherited.map_or(PLACED, |r| r.action);
         }
         for c in &b.children {
             self.walk(c, place);
@@ -460,7 +463,7 @@ fn areas_of(page: &Page, anywhere: bool, mut nodes: Vec<NodeId>, mut starts: Vec
     let root = [Some(Document::ROOT), doc.html_element(), doc.body()];
     let declared: Vec<NodeId> = if uses_touch_action_in(page) {
         page.styles.styles.iter().enumerate()
-            .filter(|(_, s)| s.as_ref().and_then(|s| rabbithole_style::props::keyword_props::declared(s, "touch-action")).is_some_and(|v| TouchAction::parse(v).0 & PANS != PANS))
+            .filter(|(_, s)| s.as_ref().and_then(|s| rabbithole_style::props::keyword_props::declared(s, "touch-action")).is_some_and(|v| TouchAction::parse(v).0 & PLACED != PLACED))
             .map(|(n, _)| n).collect()
     } else {
         Vec::new()
@@ -496,7 +499,7 @@ fn areas_of(page: &Page, anywhere: bool, mut nodes: Vec<NodeId>, mut starts: Vec
         if hidden && start {
             walk.out.start_anywhere();
         } else if hidden {
-            walk.out.lose(TouchArea { rect: Rect::new(0.0, 0.0, 0.0, 0.0), fixed: false, listener, action: if listener { PANS } else { declared_pans(page, n) }, unknown: false });
+            walk.out.lose(TouchArea { rect: Rect::new(0.0, 0.0, 0.0, 0.0), fixed: false, listener, action: if listener { PLACED } else { declared_pans(page, n) }, unknown: false });
         }
     }
     if !nodes.is_empty() || !declared.is_empty() || !walk.starts.is_empty() || !walk.unknown.is_empty() {
@@ -528,16 +531,22 @@ pub struct TouchResult {
 }
 
 #[derive(Debug, Clone)]
-struct TouchSeq {
+pub(crate) struct TouchSeq {
     id: u32,
     pointer_id: i32,
+    /// No other finger was down when this one went down (`isPrimary`).
+    primary: bool,
+    /// The finger's pointer capture, current and requested, while another
+    /// finger's is in the page (see [`TouchState::resident`]).
+    capture: Option<NodeId>,
+    pub(crate) pending: Option<NodeId>,
     /// The touchstart target: every touch event of the sequence goes there.
     target: NodeId,
     last: (f32, f32),
     touch_action: TouchAction,
     /// In-process iframe owner handling the whole sequence.
     frame: Option<NodeId>,
-    pointer_cancelled: bool,
+    pub(crate) pointer_cancelled: bool,
     /// `pointerup` was dispatched: later pointer events report no buttons.
     released: bool,
     start_prevented: bool,
@@ -549,7 +558,11 @@ struct TouchSeq {
 /// Touch state kept per page.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TouchState {
-    seq: Option<TouchSeq>,
+    /// The fingers that are down, in the order they went down.
+    fingers: Vec<TouchSeq>,
+    /// The finger whose capture is in `PointerState::capture` and the
+    /// document's pending capture: the last one that stepped.
+    resident: Option<u32>,
     /// 1: swallow the next compatibility press, 2: swallow its release.
     pub(crate) swallow: u8,
     /// `pointerdown` of the last sequence was cancelled: its compatibility
@@ -562,11 +575,54 @@ pub(crate) struct TouchState {
 impl TouchState {
     /// Is `id` the pointerId of a touch pointer that can still be captured?
     pub(crate) fn pointer_active(&self, id: i32) -> bool {
-        self.seq.as_ref().is_some_and(|s| s.pointer_id == id && !s.pointer_cancelled)
+        self.finger(id).is_some_and(|s| !s.pointer_cancelled)
     }
 
     pub(crate) fn pointer_active_any(&self) -> bool {
-        self.seq.as_ref().is_some_and(|s| !s.pointer_cancelled)
+        self.fingers.iter().any(|s| !s.pointer_cancelled)
+    }
+
+    fn finger(&self, pointer_id: i32) -> Option<&TouchSeq> {
+        self.fingers.iter().find(|s| s.pointer_id == pointer_id)
+    }
+
+    fn finger_mut(&mut self, pointer_id: i32) -> Option<&mut TouchSeq> {
+        self.fingers.iter_mut().find(|s| s.pointer_id == pointer_id)
+    }
+
+    /// The finger with this pointerId when its capture is stored with it,
+    /// not in the page.
+    pub(crate) fn parked(&mut self, pointer_id: i32) -> Option<&mut TouchSeq> {
+        let resident = self.resident;
+        self.finger_mut(pointer_id).filter(|s| resident != Some(s.id))
+    }
+}
+
+/// Put finger `id`'s capture in the page, storing the previous finger's.
+fn reside(page: &mut Page, id: u32) {
+    let resident = page.pointer.touch.resident;
+    if resident == Some(id) {
+        return;
+    }
+    let (capture, pending) = (page.pointer.capture, page.doc.pending_pointer_capture());
+    let fingers = &mut page.pointer.touch.fingers;
+    if let Some(old) = fingers.iter_mut().find(|s| resident == Some(s.id)) {
+        old.capture = capture;
+        old.pending = pending;
+    }
+    let Some((capture, pending)) = fingers.iter().find(|s| s.id == id).map(|s| (s.capture, s.pending)) else { return };
+    page.pointer.touch.resident = Some(id);
+    page.pointer.capture = capture;
+    page.doc.set_pending_pointer_capture(pending);
+}
+
+/// Forget finger `id` and its capture.
+fn lift(page: &mut Page, id: u32) {
+    page.pointer.touch.fingers.retain(|s| s.id != id);
+    if page.pointer.touch.resident == Some(id) {
+        page.pointer.touch.resident = None;
+        page.pointer.capture = None;
+        page.doc.set_pending_pointer_capture(None);
     }
 }
 
@@ -623,6 +679,7 @@ fn hears_start(page: &Page) -> bool {
 #[derive(Clone, Copy)]
 struct Ptr {
     pointer_id: i32,
+    primary: bool,
     x: f32,
     y: f32,
     m: Modifiers,
@@ -647,7 +704,7 @@ impl Ptr {
                 meta: self.m.meta,
                 pointer_id: self.pointer_id,
                 pointer_type: "touch",
-                primary: true,
+                primary: self.primary,
                 pressure: if down { 0.5 } else { 0.0 },
                 width: CONTACT_SIZE,
                 height: CONTACT_SIZE,
@@ -665,14 +722,14 @@ impl Engine {
     /// `prevented`: a cancelable touch event of this step was cancelled.
     #[allow(clippy::too_many_arguments)]
     pub fn touch(&self, page: &mut Page, phase: TouchPhase, id: u32, x: f32, y: f32, m: Modifiers, cancelable: bool) -> TouchResult {
-        self.touch_step(page, phase, id, x, y, m, cancelable, false)
+        self.touch_step(page, phase, id, x, y, m, cancelable, None)
     }
 
     /// The browser started panning: `pointercancel`, `pointerout`,
     /// `pointerleave` and `lostpointercapture` for finger `id`. Touch events
     /// continue (non-cancelable moves, then the end via [`Engine::touch`]).
     pub fn touch_pointer_cancel(&self, page: &mut Page, id: u32, m: Modifiers) -> ScriptOutcome {
-        let Some(seq) = page.pointer.touch.seq.as_mut().filter(|s| s.id == id && !s.pointer_cancelled) else {
+        let Some(seq) = page.pointer.touch.fingers.iter_mut().find(|s| s.id == id && !s.pointer_cancelled) else {
             return ScriptOutcome::default();
         };
         if let Some(node) = seq.frame {
@@ -680,8 +737,10 @@ impl Engine {
             let r = self.touch_in_frame(page, node, move |child| TouchResult { outcome: self.touch_pointer_cancel(child, id, m), ..TouchResult::default() });
             return r.map(|r| r.outcome).unwrap_or_default();
         }
+        let pointer_id = seq.pointer_id;
+        reside(page, id);
         let mut out = ScriptOutcome::default();
-        self.cancel_touch_pointer(page, &mut out, m);
+        self.cancel_touch_pointer(page, &mut out, pointer_id, m);
         out
     }
 
@@ -717,14 +776,14 @@ impl Engine {
         })
     }
 
-    /// Does a listener that may cancel hear the events of the finger that is
+    /// Does a listener that may cancel hear the events of finger `id`, which is
     /// down? Asked after a step of its sequence, so that one the page added
     /// in that step counts.
-    pub fn touch_listening(&self, page: &Page) -> bool {
-        let Some(seq) = page.pointer.touch.seq.as_ref() else { return false };
+    pub fn touch_listening(&self, page: &Page, id: u32) -> bool {
+        let Some(seq) = page.pointer.touch.fingers.iter().find(|s| s.id == id) else { return false };
         if let Some(node) = seq.frame {
             let child = page.frames.get(node).and_then(|c| c.page.as_deref());
-            return child.is_none_or(|child| self.touch_listening(child));
+            return child.is_none_or(|child| self.touch_listening(child, id));
         }
         let Some(host) = page.script.host.as_ref() else { return false };
         let (anywhere, nodes, _) = host.touch_targets();
@@ -747,17 +806,21 @@ impl Engine {
         false
     }
 
+    /// `parent`: set for the page of an in-process frame, to whether the
+    /// finger is primary in the whole page.
     #[allow(clippy::too_many_arguments)]
-    fn touch_step(&self, page: &mut Page, phase: TouchPhase, id: u32, x: f32, y: f32, m: Modifiers, cancelable: bool, nested: bool) -> TouchResult {
+    fn touch_step(&self, page: &mut Page, phase: TouchPhase, id: u32, x: f32, y: f32, m: Modifiers, cancelable: bool, parent: Option<bool>) -> TouchResult {
+        let nested = parent.is_some();
         match phase {
-            TouchPhase::Start => self.touch_start(page, id, x, y, m, cancelable, nested),
+            TouchPhase::Start => self.touch_start(page, id, x, y, m, cancelable, parent),
             _ => {
-                let Some(seq) = page.pointer.touch.seq.clone().filter(|s| s.id == id) else {
+                let Some(seq) = page.pointer.touch.fingers.iter().find(|s| s.id == id).cloned() else {
                     return TouchResult::default();
                 };
                 if let Some(node) = seq.frame {
                     return self.touch_frame_step(page, phase, node, &seq, x, y, m, cancelable, nested);
                 }
+                reside(page, id);
                 match phase {
                     TouchPhase::Move => self.touch_move(page, seq, x, y, m, cancelable),
                     TouchPhase::End => self.touch_end(page, seq, x, y, m, nested),
@@ -770,16 +833,20 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn touch_frame_step(&self, page: &mut Page, phase: TouchPhase, node: NodeId, seq: &TouchSeq, x: f32, y: f32, m: Modifiers, cancelable: bool, nested: bool) -> TouchResult {
         let id = seq.id;
+        let primary = seq.primary;
         let (cx, cy) = page.frame_viewport_point(node, x, y).unwrap_or((x, y));
-        let r = self.touch_in_frame(page, node, move |child| self.touch_step(child, phase, id, cx, cy, m, cancelable, true));
+        if let Some(s) = page.pointer.touch.finger_mut(seq.pointer_id) {
+            s.last = (x, y);
+        }
+        let r = self.touch_in_frame(page, node, move |child| self.touch_step(child, phase, id, cx, cy, m, cancelable, Some(primary)));
         let mut r = r.unwrap_or_default();
         r.target = Some(node);
         r.touch_action = seq.touch_action;
         if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
-            if !nested {
+            if !nested && primary {
                 page.pointer.touch.swallow = u8::from(phase == TouchPhase::End && !seq.pointer_cancelled && (seq.start_prevented || r.prevented));
             }
-            page.pointer.touch.seq = None;
+            lift(page, id);
         }
         r
     }
@@ -806,24 +873,34 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn touch_start(&self, page: &mut Page, id: u32, x: f32, y: f32, m: Modifiers, cancelable: bool, nested: bool) -> TouchResult {
-        // A new sequence replaces a stale one (a lost end/cancel).
-        if page.pointer.touch.seq.take().is_some() {
-            page.pointer.capture = None;
-            page.doc.set_pending_pointer_capture(None);
+    fn touch_start(&self, page: &mut Page, id: u32, x: f32, y: f32, m: Modifiers, cancelable: bool, parent: Option<bool>) -> TouchResult {
+        // A new sequence replaces a stale one of the same finger (a lost
+        // end/cancel), and fingers of a document that is gone.
+        lift(page, id);
+        let doc = &page.doc;
+        page.pointer.touch.fingers.retain(|s| s.document.is_for(doc));
+        let primary = parent.unwrap_or(page.pointer.touch.fingers.is_empty());
+        if primary {
+            // A frame's page may still hold a finger whose end was lost.
+            while let Some(old) = page.pointer.touch.fingers.first().map(|s| s.id) {
+                lift(page, old);
+            }
+            if parent.is_none() {
+                page.pointer.touch.swallow = 0;
+                page.pointer.touch.pointerdown_prevented = false;
+            }
+            page.pointer.touch.last_pointer_id = 2 + id as i32;
         }
-        if !nested {
-            page.pointer.touch.swallow = 0;
-            page.pointer.touch.pointerdown_prevented = false;
-        }
-        page.pointer.touch.last_pointer_id = 2 + id as i32;
         if let Some((node, cx, cy)) = page.frame_at_viewport(x, y) {
-            let framed = self.touch_in_frame(page, node, move |child| self.touch_step(child, TouchPhase::Start, id, cx, cy, m, cancelable, true));
+            let framed = self.touch_in_frame(page, node, move |child| self.touch_step(child, TouchPhase::Start, id, cx, cy, m, cancelable, Some(primary)));
             if let Some(mut r) = framed {
                 let action = r.touch_action & effective_touch_action(page, node);
-                page.pointer.touch.seq = Some(TouchSeq {
+                page.pointer.touch.fingers.push(TouchSeq {
                     id,
                     pointer_id: 2 + id as i32,
+                    primary,
+                    capture: None,
+                    pending: None,
                     target: node,
                     last: (x, y),
                     touch_action: action,
@@ -847,6 +924,9 @@ impl Engine {
         let seq = TouchSeq {
             id,
             pointer_id: 2 + id as i32,
+            primary,
+            capture: None,
+            pending: None,
             target,
             last: (x, y),
             touch_action,
@@ -857,10 +937,10 @@ impl Engine {
             hover: None,
             document: document.clone(),
         };
-        page.pointer.touch.seq = Some(seq);
-        page.pointer.capture = None;
+        page.pointer.touch.fingers.push(seq);
+        reside(page, id);
         let mut out = ScriptOutcome::default();
-        let ptr = Ptr { pointer_id: 2 + id as i32, x, y, m };
+        let ptr = Ptr { pointer_id: 2 + id as i32, primary, x, y, m };
         self.touch_hover(page, &mut out, Some(target), ptr);
         if !document.is_for(&page.doc) {
             return TouchResult { target: Some(target), touch_action, outcome: out, ..TouchResult::default() };
@@ -871,13 +951,15 @@ impl Engine {
         page.doc.set_pending_pointer_capture(Some(target));
         if page.doc.is_connected(target) {
             let cancelled = self.dispatch_into(page, &mut out, target, "pointerdown", ptr.init("pointerdown", true));
-            page.pointer.touch.pointerdown_prevented = cancelled;
+            if primary {
+                page.pointer.touch.pointerdown_prevented = cancelled;
+            }
         }
         if !document.is_for(&page.doc) {
             return TouchResult { target: Some(target), touch_action, outcome: out, ..TouchResult::default() };
         }
         let prevented = self.dispatch_touch(page, &mut out, target, "touchstart", cancelable, &seq_point(id, target, x, y, true), m);
-        if let Some(seq) = page.pointer.touch.seq.as_mut() {
+        if let Some(seq) = page.pointer.touch.finger_mut(ptr.pointer_id) {
             seq.start_prevented = prevented;
         }
         TouchResult { target: Some(target), prevented, touch_action, outcome: out }
@@ -886,11 +968,11 @@ impl Engine {
     fn touch_move(&self, page: &mut Page, mut seq: TouchSeq, x: f32, y: f32, m: Modifiers, cancelable: bool) -> TouchResult {
         let mut out = ScriptOutcome::default();
         seq.last = (x, y);
-        if let Some(s) = page.pointer.touch.seq.as_mut() {
+        if let Some(s) = page.pointer.touch.finger_mut(seq.pointer_id) {
             s.last = (x, y);
         }
         let document = seq.document.clone();
-        let ptr = Ptr { pointer_id: seq.pointer_id, x, y, m };
+        let ptr = Ptr { pointer_id: seq.pointer_id, primary: seq.primary, x, y, m };
         if !seq.pointer_cancelled {
             self.touch_update_capture(page, &mut out, ptr);
             if !document.is_for(&page.doc) {
@@ -898,7 +980,7 @@ impl Engine {
             }
             let target = page.pointer.capture.filter(|&t| page.doc.is_connected(t)).or_else(|| pointer_target(page, x, y));
             self.touch_hover(page, &mut out, target, ptr);
-            let hover = page.pointer.touch.seq.as_ref().and_then(|s| s.hover);
+            let hover = page.pointer.touch.finger(seq.pointer_id).and_then(|s| s.hover);
             if let Some(t) = hover.filter(|_| document.is_for(&page.doc)) {
                 self.dispatch_into(page, &mut out, t, "pointermove", ptr.init("pointermove", true));
             }
@@ -913,7 +995,7 @@ impl Engine {
     fn touch_end(&self, page: &mut Page, seq: TouchSeq, x: f32, y: f32, m: Modifiers, nested: bool) -> TouchResult {
         let mut out = ScriptOutcome::default();
         let document = seq.document.clone();
-        let ptr = Ptr { pointer_id: seq.pointer_id, x, y, m };
+        let ptr = Ptr { pointer_id: seq.pointer_id, primary: seq.primary, x, y, m };
         if !seq.pointer_cancelled {
             self.touch_update_capture(page, &mut out, ptr);
             if document.is_for(&page.doc) {
@@ -921,12 +1003,12 @@ impl Engine {
                 if page.pointer.capture.is_none() {
                     self.touch_hover(page, &mut out, target, ptr);
                 }
-                let up = page.pointer.touch.seq.as_ref().and_then(|s| s.hover).or(target);
+                let up = page.pointer.touch.finger(seq.pointer_id).and_then(|s| s.hover).or(target);
                 let up = page.pointer.capture.filter(|&t| page.doc.is_connected(t)).or(up);
                 if let Some(t) = up.filter(|&t| page.doc.is_connected(t)) {
                     self.dispatch_into(page, &mut out, t, "pointerup", ptr.init("pointerup", false));
                 }
-                if let Some(s) = page.pointer.touch.seq.as_mut() {
+                if let Some(s) = page.pointer.touch.finger_mut(seq.pointer_id) {
                     s.released = true;
                 }
             }
@@ -936,49 +1018,45 @@ impl Engine {
             }
         }
         if !document.is_for(&page.doc) {
-            page.pointer.touch.seq = None;
+            page.pointer.touch.fingers.retain(|s| s.id != seq.id);
             return TouchResult { target: Some(seq.target), touch_action: seq.touch_action, outcome: out, ..TouchResult::default() };
         }
         let cancelable = !seq.pointer_cancelled;
         let prevented = self.dispatch_touch(page, &mut out, seq.target, "touchend", cancelable, &seq_point(seq.id, seq.target, x, y, false), m);
         let prevented = prevented && cancelable;
-        if !nested {
+        if !nested && seq.primary {
             page.pointer.touch.swallow = u8::from(!seq.pointer_cancelled && (seq.start_prevented || prevented));
         }
-        page.pointer.touch.seq = None;
-        page.pointer.capture = None;
-        page.doc.set_pending_pointer_capture(None);
+        lift(page, seq.id);
         TouchResult { target: Some(seq.target), prevented, touch_action: seq.touch_action, outcome: out }
     }
 
     fn touch_cancel(&self, page: &mut Page, seq: TouchSeq, x: f32, y: f32, m: Modifiers, nested: bool) -> TouchResult {
         let mut out = ScriptOutcome::default();
         if !seq.pointer_cancelled {
-            self.cancel_touch_pointer(page, &mut out, m);
+            self.cancel_touch_pointer(page, &mut out, seq.pointer_id, m);
         }
         if seq.document.is_for(&page.doc) {
             self.dispatch_touch(page, &mut out, seq.target, "touchcancel", false, &seq_point(seq.id, seq.target, x, y, false), m);
         }
-        if !nested {
+        if !nested && seq.primary {
             page.pointer.touch.swallow = 0;
         }
-        page.pointer.touch.seq = None;
-        page.pointer.capture = None;
-        page.doc.set_pending_pointer_capture(None);
+        lift(page, seq.id);
         TouchResult { target: Some(seq.target), touch_action: seq.touch_action, outcome: out, ..TouchResult::default() }
     }
 
     /// `pointercancel`, `pointerout`, `pointerleave`, `lostpointercapture`.
-    fn cancel_touch_pointer(&self, page: &mut Page, out: &mut ScriptOutcome, m: Modifiers) {
-        let Some(seq) = page.pointer.touch.seq.clone() else { return };
+    fn cancel_touch_pointer(&self, page: &mut Page, out: &mut ScriptOutcome, pointer_id: i32, m: Modifiers) {
+        let Some(seq) = page.pointer.touch.finger(pointer_id).cloned() else { return };
         let document = seq.document.clone();
-        let ptr = Ptr { pointer_id: seq.pointer_id, x: seq.last.0, y: seq.last.1, m };
+        let ptr = Ptr { pointer_id, primary: seq.primary, x: seq.last.0, y: seq.last.1, m };
         self.touch_update_capture(page, out, ptr);
         if !document.is_for(&page.doc) {
             return;
         }
         let at = page.pointer.capture.filter(|&t| page.doc.is_connected(t))
-            .or_else(|| page.pointer.touch.seq.as_ref().and_then(|s| s.hover).filter(|&t| page.doc.is_connected(t)))
+            .or_else(|| page.pointer.touch.finger(pointer_id).and_then(|s| s.hover).filter(|&t| page.doc.is_connected(t)))
             .or(Some(seq.target).filter(|&t| page.doc.is_connected(t)));
         if let Some(t) = at {
             self.dispatch_into(page, out, t, "pointercancel", ptr.init("pointercancel", false));
@@ -986,7 +1064,7 @@ impl Engine {
         if !document.is_for(&page.doc) {
             return;
         }
-        if let Some(s) = page.pointer.touch.seq.as_mut() {
+        if let Some(s) = page.pointer.touch.finger_mut(pointer_id) {
             s.pointer_cancelled = true;
         }
         self.touch_hover(page, out, None, ptr);
@@ -1010,7 +1088,7 @@ impl Engine {
             return;
         }
         let document = page.doc.weak_identity();
-        let down = page.pointer.touch.seq.as_ref().is_some_and(|s| !s.pointer_cancelled && !s.released);
+        let down = page.pointer.touch.finger(ptr.pointer_id).is_some_and(|s| !s.pointer_cancelled && !s.released);
         if let Some(target) = previous {
             let target = if page.doc.is_connected(target) { target } else { Document::ROOT };
             self.dispatch_into(page, out, target, "lostpointercapture", ptr.init("lostpointercapture", down));
@@ -1039,8 +1117,8 @@ impl Engine {
 
     /// Boundary events of the touch pointer moving to `target`.
     fn touch_hover(&self, page: &mut Page, out: &mut ScriptOutcome, target: Option<NodeId>, ptr: Ptr) {
-        let down = page.pointer.touch.seq.as_ref().is_some_and(|s| !s.pointer_cancelled && !s.released);
-        let old = page.pointer.touch.seq.as_ref().and_then(|s| s.hover).filter(|&o| page.doc.is_connected(o));
+        let down = page.pointer.touch.finger(ptr.pointer_id).is_some_and(|s| !s.pointer_cancelled && !s.released);
+        let old = page.pointer.touch.finger(ptr.pointer_id).and_then(|s| s.hover).filter(|&o| page.doc.is_connected(o));
         if old == target {
             return;
         }
@@ -1052,7 +1130,7 @@ impl Engine {
                 self.dispatch_into(page, out, n, "pointerleave", ptr.init("pointerleave", down));
             }
         }
-        if let Some(s) = page.pointer.touch.seq.as_mut() {
+        if let Some(s) = page.pointer.touch.finger_mut(ptr.pointer_id) {
             s.hover = target;
         }
         if let Some(t) = target {
@@ -1068,11 +1146,16 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_touch(&self, page: &mut Page, out: &mut ScriptOutcome, target: NodeId, ty: &str, cancelable: bool, point: &TouchPoint, m: Modifiers) -> bool {
         let lifted = matches!(ty, "touchend" | "touchcancel");
-        let list = vec![point.clone()];
+        // The fingers down in this document, in the order they went down;
+        // those of its frames belong to the frames' documents.
+        let touches: Vec<TouchPoint> = page.pointer.touch.fingers.iter()
+            .filter(|f| f.frame.is_none() && f.document.is_for(&page.doc) && !(lifted && f.id == point.id))
+            .map(|f| if f.id == point.id { point.clone() } else { seq_point(f.id, f.target, f.last.0, f.last.1, true) })
+            .collect();
         let detail = TouchDetail {
-            touches: if lifted { Vec::new() } else { list.clone() },
-            target_touches: if lifted { Vec::new() } else { list.clone() },
-            changed_touches: list,
+            target_touches: touches.iter().filter(|t| t.target == target).cloned().collect(),
+            touches,
+            changed_touches: vec![point.clone()],
             ctrl: m.ctrl,
             shift: m.shift,
             alt: m.alt,

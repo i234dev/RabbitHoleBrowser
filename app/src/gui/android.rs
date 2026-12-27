@@ -16,6 +16,7 @@ use winit::platform::android::activity::AndroidApp;
 
 use super::content::{ToContent, TouchPhase as Phase};
 use super::crash;
+use super::double_tap::{SLOP, TIMEOUT};
 use super::touch::{self, fling_step, fling_velocity, touch_route, Gesture, Owner, TouchRoute, Verdict};
 use super::{App, UiFocus};
 
@@ -48,7 +49,7 @@ pub fn normalize_key(event: &mut KeyEvent) {
 }
 
 /// Drag distance (logical px) before a touch becomes a scroll.
-const TOUCH_SLOP: f32 = 8.0;
+pub(super) const TOUCH_SLOP: f32 = 8.0;
 /// Holding still this long opens the context menu.
 const LONG_PRESS: Duration = Duration::from_millis(550);
 /// Release velocity from the recent drag samples (see `touch::fling_velocity`).
@@ -59,40 +60,47 @@ fn release_velocity(samples: &[(Instant, f32, f32)], now: Instant) -> Option<(f3
 
 /// One finger on the screen.
 #[derive(Debug, Clone, Copy)]
-struct Finger {
-    id: u64,
+pub(super) struct Finger {
+    pub(super) id: u64,
     /// Where it went down (window-relative, inset applied).
-    start: PhysicalPosition<f64>,
-    last: PhysicalPosition<f64>,
-    down_at: Instant,
-    dragging: bool,
+    pub(super) start: PhysicalPosition<f64>,
+    pub(super) last: PhysicalPosition<f64>,
+    pub(super) down_at: Instant,
+    pub(super) dragging: bool,
     /// The touch started over the page (drags scroll it).
-    on_page: bool,
+    pub(super) on_page: bool,
     /// A menu was open on touch-down. It owns this gesture even outside
     /// the page viewport or when the finger subsequently leaves the menu.
-    popup: bool,
+    pub(super) popup: bool,
     /// A long press already fired (the release does nothing).
-    consumed: bool,
+    pub(super) consumed: bool,
     /// The page sees this finger (`ToContent::Touch`): it went down on the
     /// page, not on a popup, and the pixels under it are current.
-    touching: bool,
+    pub(super) touching: bool,
     /// The finger left the tap slop (the decision may still be pending).
-    crossed: bool,
+    pub(super) crossed: bool,
     /// Dominant axis of the movement at the slop crossing.
-    vertical: bool,
+    pub(super) vertical: bool,
     /// The page owns the gesture: no scrolling, flings or long press.
-    page_owned: bool,
+    pub(super) page_owned: bool,
     /// The latest position (the held movement is applied from it).
-    pos: PhysicalPosition<f64>,
+    pub(super) pos: PhysicalPosition<f64>,
+    /// Another finger was down with it: its release is no tap, and holding
+    /// it no long press.
+    pub(super) paired: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct TouchState {
     /// One native window measurement for the current batch of events.
     window: std::cell::Cell<Option<WindowGeometry>>,
-    finger: Option<Finger>,
+    pub(super) finger: Option<Finger>,
     /// The touch events of the finger (see `touch::Gesture`).
-    gesture: Option<Gesture>,
+    pub(super) gesture: Option<Gesture>,
+    /// A second finger on the page (see `two_fingers.rs`).
+    pub(super) second: Option<super::two_fingers::Second>,
+    /// When a pinch became the drag of the finger that stayed.
+    pub(super) unpaired_at: Option<Instant>,
     /// Sequence number of the next gesture's first message: answers from an
     /// earlier gesture never match a later one.
     next_seq: u32,
@@ -101,18 +109,23 @@ pub struct TouchState {
     /// A page press started on a flattened frame waiting for a repaint.
     stale_press: bool,
     /// Top document and remote worker/point under the original finger.
-    press_target: Option<(u64, u64, (u64, i32, i32))>,
+    pub(super) press_target: Option<(u64, u64, (u64, i32, i32))>,
+    /// A tap on a page where a double tap zooms, not a click yet: when, where
+    /// and its press target.
+    waiting_tap: Option<(Instant, PhysicalPosition<f64>, Option<(u64, u64, (u64, i32, i32))>)>,
+    /// The finger that is down may be the second of two taps.
+    second_tap: bool,
     /// Recent drag samples (time, dx, dy) for the fling velocity.
-    samples: Vec<(Instant, f32, f32)>,
+    pub(super) samples: Vec<(Instant, f32, f32)>,
     /// Active fling: velocity (physical px/s) and last tick.
-    fling: Option<((f32, f32), Instant)>,
+    pub(super) fling: Option<((f32, f32), Instant)>,
     /// The page scroll position the current drag or fling drives (CSS
     /// px), or None when `route` is not the page. Kept here rather than
     /// derived from the tab: the content thread echoes positions that lag
     /// behind a fast finger.
-    page_pos: Option<(f32, f32)>,
+    pub(super) page_pos: Option<(f32, f32)>,
     /// Where the current drag or fling scrolls.
-    route: TouchRoute,
+    pub(super) route: TouchRoute,
     /// The soft keyboard is shown.
     keyboard: bool,
     /// Last lab binding shown by the native controls (id, on the fixture).
@@ -177,6 +190,7 @@ impl App {
     }
 
     pub(crate) fn cancel_touch(&mut self) {
+        self.cancel_second();
         if let Some(f) = self.touch.finger.filter(|f| f.touching && !f.consumed) {
             self.finish_touch(Phase::Cancel, f.id, f.pos);
         }
@@ -186,6 +200,8 @@ impl App {
         self.touch.page_pos = None;
         self.touch.samples.clear();
         self.touch.tapped = None;
+        self.touch.waiting_tap = None;
+        self.stop_zoom();
     }
 
     pub(crate) fn dismiss_resized_popup(&mut self) {
@@ -225,7 +241,7 @@ impl App {
 
     /// Clear the page's `:hover` and link hint (the finger lifted or the
     /// touch turned into a scroll).
-    fn clear_touch_hover(&mut self) {
+    pub(super) fn clear_touch_hover(&mut self) {
         let mods = self.pointer_modifiers();
         self.send_active(ToContent::PointerLeave { mods });
         if self.tab_mut().is_some_and(|tab| tab.hover_link.take().is_some()) {
@@ -237,12 +253,28 @@ impl App {
         let (ox, oy) = self.inset_origin();
         let pos = PhysicalPosition::new(touch.location.x - ox, touch.location.y - oy);
         let now = Instant::now();
+        if self.two_fingers(touch, pos, now, event_loop) {
+            return;
+        }
         match touch.phase {
             TouchPhase::Started => {
                 if self.touch.finger.is_some() {
-                    return; // second finger: ignored (no pinch zoom yet)
+                    return; // A third finger, or one beside a menu's.
+                }
+                self.touch.unpaired_at = None;
+                self.stop_zoom();
+                self.touch.second_tap = false;
+                if let Some((_, first, _)) = self.touch.waiting_tap {
+                    let near = (SLOP * self.ui_scale()) as f64;
+                    if (pos.x - first.x).hypot(pos.y - first.y) < near {
+                        self.touch.waiting_tap = None;
+                        self.touch.second_tap = true;
+                    } else {
+                        self.click_waiting_tap(event_loop);
+                    }
                 }
                 self.touch.fling = None;
+                self.touch.page_pos = None; // (That of the last gesture, on another page perhaps.)
                 self.touch.samples.clear();
                 self.scroll_anim = None;
                 let popup = self.popup_open();
@@ -253,22 +285,12 @@ impl App {
                 let touching = on_page && !popup && !self.touch.stale_press && self.touch.press_target.is_some();
                 self.touch.finger = Some(Finger {
                     id: touch.id, start: pos, last: pos, down_at: now, dragging: false, on_page, popup, consumed: false,
-                    touching, crossed: false, vertical: true, page_owned: false, pos,
+                    touching, crossed: false, vertical: true, page_owned: false, pos, paired: false,
                 });
                 self.touch.gesture = None;
                 if touching {
                     // The page sees the finger go down before anything else.
-                    let mut g = Gesture::starting_at(self.touch.next_seq);
-                    let seq = g.start(now);
-                    let css = self.to_css(pos).unwrap_or_default();
-                    if !self.send_touch(Phase::Start, seq, touch.id, css, true) {
-                        g.dropped(seq);
-                    }
-                    if let Some(tab) = self.tab() {
-                        g.declare(tab.embeds.touch_point(tab.frame.as_ref(), css, tab.scroll));
-                    }
-                    self.touch.next_seq = g.next_seq();
-                    self.touch.gesture = Some(g);
+                    self.touch.gesture = Some(self.start_touch(touch.id, pos));
                 }
                 self.cursor = pos;
                 self.handle_cursor_moved();
@@ -343,6 +365,7 @@ impl App {
                 }
                 self.touch.finger = None;
                 crash::event(format_args!("touch up {:.0},{:.0} dragging={}", pos.x, pos.y, f.dragging));
+                let double_taps = self.touch.gesture.as_ref().is_none_or(|g| g.double_taps());
                 if f.touching && !f.consumed {
                     self.finish_touch(Phase::End, touch.id, pos);
                 }
@@ -380,7 +403,10 @@ impl App {
                 if f.dragging {
                     crash::event(format_args!("drag end {:.0},{:.0} route={}", pos.x, pos.y, self.touch.route.name()));
                     self.clear_touch_hover();
-                    if f.on_page {
+                    // (Two fingers never lift together: what the second one
+                    // does right after the first is no flick.)
+                    let unpaired = self.touch.unpaired_at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(150));
+                    if f.on_page && !unpaired {
                         if let Some(v) = release_velocity(&self.touch.samples, now) {
                             crash::event(format_args!("fling start v={:.0},{:.0} route={}", v.0, v.1, self.touch.route.name()));
                             self.touch.fling = Some((v, now));
@@ -391,21 +417,23 @@ impl App {
                     self.touch.samples.clear();
                     return;
                 }
-                if f.on_page && self.touch.press_target != self.press_target(f.start) {
+                if f.paired || f.on_page && self.touch.press_target != self.press_target(f.start) {
                     self.clear_touch_hover();
                     return;
                 }
-                // A tap: a full left click where the finger went down.
-                crash::event(format_args!("tap {:.0},{:.0}", f.start.x, f.start.y));
-                self.cursor = f.start;
-                self.touch.clicking = true;
-                self.handle_cursor_moved();
-                self.handle_mouse_down(MouseButton::Left, event_loop);
-                self.handle_mouse_up(MouseButton::Left, event_loop);
-                self.touch.clicking = false;
-                self.touch.tapped = touch::tap_raises_keyboard(f.on_page && !f.popup, self.ui_focus != UiFocus::Page, self.popup_open()).then_some(now);
-                self.clear_touch_hover();
-                self.request_redraw();
+                if f.on_page && double_taps && self.double_tap_zooms() {
+                    if self.touch.second_tap {
+                        crash::event(format_args!("double tap {:.0},{:.0}", f.start.x, f.start.y));
+                        self.clear_touch_hover();
+                        if let Some((x, y)) = self.to_css(f.start) {
+                            self.double_tap(x, y);
+                        }
+                    } else {
+                        self.touch.waiting_tap = Some((now, f.start, self.touch.press_target));
+                    }
+                    return;
+                }
+                self.click_tap(f.start, now, f.on_page && !f.popup, event_loop);
             }
             TouchPhase::Cancelled => {
                 if !self.touch.finger.is_some_and(|f| f.id == touch.id) { return; }
@@ -422,6 +450,31 @@ impl App {
         }
     }
 
+    /// A tap: a full left click where the finger went down.
+    fn click_tap(&mut self, at: PhysicalPosition<f64>, now: Instant, in_page: bool, event_loop: &ActiveEventLoop) {
+        crash::event(format_args!("tap {:.0},{:.0}", at.x, at.y));
+        self.cursor = at;
+        self.touch.clicking = true;
+        self.handle_cursor_moved();
+        self.handle_mouse_down(MouseButton::Left, event_loop);
+        self.handle_mouse_up(MouseButton::Left, event_loop);
+        self.touch.clicking = false;
+        self.touch.tapped = touch::tap_raises_keyboard(in_page, self.ui_focus != UiFocus::Page, self.popup_open()).then_some(now);
+        self.clear_touch_hover();
+        self.request_redraw();
+    }
+
+    /// No second tap came: the first one is a click, if what it was on is
+    /// still there.
+    fn click_waiting_tap(&mut self, event_loop: &ActiveEventLoop) {
+        let Some((at, pos, target)) = self.touch.waiting_tap.take() else { return };
+        if target == self.press_target(pos) && !self.popup_open() {
+            self.click_tap(pos, at, true, event_loop); // (Only taps on the page wait.)
+        } else {
+            self.clear_touch_hover();
+        }
+    }
+
     /// Send one finger event to the page and whether it reached a renderer
     /// that will answer it (placeholders and blocked frames take nothing).
     fn send_touch(&mut self, phase: Phase, seq: u32, id: u64, css: (f32, f32), cancelable: bool) -> bool {
@@ -431,21 +484,46 @@ impl App {
         tab.embeds.touch_delivered()
     }
 
-    /// The page's touch state for the finger that is down: (a listener may
-    /// cancel, any listener).
-    fn touch_flags(&self) -> (bool, bool) {
-        let asks = self.touch_point().asks;
+    /// Tell the page that a finger went down, before anything else is.
+    pub(super) fn start_touch(&mut self, id: u64, pos: PhysicalPosition<f64>) -> Gesture {
+        let mut g = Gesture::starting_at(self.touch.next_seq);
+        let seq = g.start(Instant::now());
+        self.touch.next_seq = g.next_seq();
+        let css = self.to_css(pos).unwrap_or_default();
+        if !self.send_touch(Phase::Start, seq, id, css, true) {
+            g.dropped(seq);
+        }
+        if let Some(tab) = self.tab() {
+            g.declare(css, tab.embeds.touch_point(tab.frame.as_ref(), css, tab.scroll));
+        }
+        g
+    }
+
+    /// How long the thread of the page that got the fingers has been in its task.
+    pub(super) fn touch_busy(&self) -> Option<std::time::Duration> {
+        self.tab().and_then(|tab| tab.embeds.touch_busy(tab.content.as_ref()))
+    }
+
+    /// The page's touch state for a finger that went down at `down` (CSS px):
+    /// (a listener may cancel, any listener).
+    pub(super) fn touch_flags(&self, down: Option<(f32, f32)>) -> (bool, bool) {
         self.tab().map_or((false, false), |tab| {
             let (blocking, listeners) = tab.embeds.touch_flags(tab.state);
-            (blocking && asks, listeners)
+            (blocking && self.touch_point(down).asks, listeners)
         })
     }
 
-    /// What the frame says now of where the finger went down (asked again
+    /// What a decision about a finger that went down at `down` waits for:
+    /// (a listener may cancel, one there may add a listener that does).
+    pub(super) fn wait_flags(&self, down: Option<(f32, f32)>) -> (bool, bool) {
+        let (blocking, listeners) = self.touch_flags(down);
+        (blocking, listeners && self.touch_point(down).adds)
+    }
+
+    /// What the frame says now of where a finger went down (asked again
     /// each time: a frame with new areas may have come).
-    fn touch_point(&self) -> touch::TouchPoint {
-        let at = self.touch.finger.and_then(|f| self.to_css(f.start));
-        match (at, self.tab()) {
+    fn touch_point(&self, down: Option<(f32, f32)>) -> touch::TouchPoint {
+        match (down, self.tab()) {
             (Some(at), Some(tab)) => tab.embeds.touch_point(tab.frame.as_ref(), at, tab.scroll),
             _ => Default::default(),
         }
@@ -455,18 +533,31 @@ impl App {
     /// and awaited; the page's own gesture gets every move, a browser pan
     /// only reports to listeners.
     fn send_touch_move(&mut self, id: u64, pos: PhysicalPosition<f64>) {
-        let (blocking, listeners) = self.touch_flags();
-        let Some((seq, cancelable)) = self.touch.gesture.as_mut().and_then(|g| g.moved(Instant::now(), blocking, listeners)) else { return };
+        let Some(mut g) = self.touch.gesture.take() else { return };
+        self.report_move(&mut g, id, pos);
+        self.touch.gesture = Some(g);
+    }
+
+    pub(super) fn report_move(&mut self, g: &mut Gesture, id: u64, pos: PhysicalPosition<f64>) {
+        let (blocking, listeners) = self.touch_flags(g.down());
+        g.continue_at(self.touch.next_seq);
+        let Some((seq, cancelable)) = g.moved(Instant::now(), blocking, listeners) else { return };
+        self.touch.next_seq = g.next_seq();
         let css = self.to_css_clamped(pos);
         if !self.send_touch(Phase::Move, seq, id, css, cancelable) {
-            if let Some(g) = self.touch.gesture.as_mut() { g.dropped(seq); }
+            g.dropped(seq);
         }
-        self.touch.next_seq = self.touch.gesture.as_ref().map_or(self.touch.next_seq, |g| g.next_seq());
     }
 
     /// The finger lifted or was cancelled: end the page's touch sequence.
-    fn finish_touch(&mut self, phase: Phase, id: u64, pos: PhysicalPosition<f64>) {
-        let Some(mut g) = self.touch.gesture.take() else { return };
+    pub(super) fn finish_touch(&mut self, phase: Phase, id: u64, pos: PhysicalPosition<f64>) {
+        if let Some(g) = self.touch.gesture.take() {
+            self.end_touch(g, phase, id, pos);
+        }
+    }
+
+    pub(super) fn end_touch(&mut self, mut g: Gesture, phase: Phase, id: u64, pos: PhysicalPosition<f64>) {
+        g.continue_at(self.touch.next_seq);
         let seq = g.plain();
         self.touch.next_seq = g.next_seq();
         // The page may still cancel until the browser took the gesture.
@@ -477,19 +568,25 @@ impl App {
 
     /// The page answered a cancelable touch message of this finger.
     pub(crate) fn touch_ack(&mut self, seq: u32, prevented: bool, touch_action: u8, listening: bool) {
+        if self.second_ack(seq, prevented, touch_action, listening) {
+            return;
+        }
         let Some(g) = self.touch.gesture.as_mut() else { return };
         g.ack(seq, prevented, touch_action, listening);
+        self.settle_pinch(Instant::now(), false);
         self.settle_gesture(Instant::now(), false);
     }
 
     /// Decide who owns the gesture of a finger that left the slop, when it
     /// can be decided (see `Gesture::verdict`): the page keeps it, or the
     /// browser pans from where the finger went down.
-    fn settle_gesture(&mut self, now: Instant, force: bool) {
+    pub(super) fn settle_gesture(&mut self, now: Instant, force: bool) {
         let Some(mut f) = self.touch.finger.filter(|f| f.touching && f.crossed && !f.dragging && !f.page_owned) else { return };
-        let (blocking, listeners) = self.touch_flags();
-        let flags = (blocking, listeners && self.touch_point().adds);
-        let busy = self.tab().and_then(|tab| tab.embeds.touch_busy(tab.content.as_ref()));
+        if self.pinch_pending() {
+            return; // What two fingers do comes first.
+        }
+        let flags = self.wait_flags(self.touch.gesture.as_ref().and_then(|g| g.down()));
+        let busy = self.touch_busy();
         let Some(verdict) = self.touch.gesture.as_mut().map(|g| g.verdict(now, flags, f.vertical, force, busy)) else { return };
         match verdict {
             Verdict::Wait(_) => {}
@@ -506,6 +603,7 @@ impl App {
                     let mods = self.pointer_modifiers();
                     self.send_active(ToContent::TouchPointerCancel { id: f.id as u32, mods });
                 }
+                self.take_second();
                 f.dragging = true;
                 self.touch.finger = Some(f);
                 self.start_drag_route(f.start, f.on_page, f.popup, f.vertical);
@@ -551,15 +649,8 @@ impl App {
             }
             return;
         };
-        let s = self.page_scale();
-        let vp = self.css_viewport();
-        let Some(tab) = self.tab() else { return };
-        let (mx, my) = (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height));
-        // A viewport locked with `overflow: hidden` does not follow the finger.
-        let (lx, ly) = (tab.state.scroll_lock_x, tab.state.scroll_lock_y);
-        let next = (if lx { x } else { (x - dx / s).clamp(tab.min_scroll_x(), mx.max(0.0)) }, if ly { y } else { (y - dy / s).clamp(0.0, my.max(0.0)) });
-        self.touch.page_pos = Some(next);
-        self.set_scroll(next.0, next.1);
+        let s = self.page_scale() * self.visual().scale;
+        self.touch.page_pos = Some(self.pan_viewports((x, y), -dx / s, -dy / s));
     }
 
     /// A drag or fling step over an inner scroll container: scrolled on
@@ -567,7 +658,7 @@ impl App {
     /// the content thread hands the step back to scroll the page.
     fn touch_scroll_at(&mut self, at: PhysicalPosition<f64>, dx: f32, dy: f32) {
         let Some(css) = self.to_css(at) else { return };
-        let s = self.page_scale();
+        let s = self.page_scale() * self.visual().scale;
         self.scroll_anim = None;
         self.send_active(ToContent::TouchScroll { x: css.0, y: css.1, dx: -dx / s, dy: -dy / s });
     }
@@ -588,12 +679,7 @@ impl App {
         let Some(scroll) = self.touch.page_pos.or(self.tab().map(|t| t.scroll)) else { return false };
         self.scroll_anim = None;
         self.touch.route = TouchRoute::Page;
-        let (x, y) = (scroll.0 + dx, scroll.1 + dy);
-        let vp = self.css_viewport();
-        let Some(tab) = self.tab() else { return false };
-        let next = (x.clamp(tab.min_scroll_x(), tab.max_scroll_x(vp.width).max(0.0)), y.clamp(0.0, tab.max_scroll(vp.height).max(0.0)));
-        self.touch.page_pos = Some(next);
-        self.set_scroll(next.0, next.1);
+        self.touch.page_pos = Some(self.pan_viewports(scroll, dx, dy));
         crash::event(format_args!("touch chained to page"));
         true
     }
@@ -635,19 +721,26 @@ impl App {
                     // A menu or sheet: stops when it closed or hit an end.
                     !(self.popup_open() && self.drag_popup_moved(at, -my))
                 } else {
-                    let before = self.touch.page_pos;
+                    let before = (self.touch.page_pos, self.visual());
                     self.drag_by(at, mx, my);
                     // Stop at the page edges.
-                    before.is_some() && before == self.touch.page_pos
+                    before.0.is_some() && before == (self.touch.page_pos, self.visual())
                 };
                 self.touch.fling = if stuck { None } else { next.map(|n| (n, now)) };
             }
         }
+        if self.touch.finger.is_none() && self.touch.waiting_tap.is_some_and(|t| now >= t.0 + TIMEOUT) {
+            self.click_waiting_tap(event_loop);
+        }
         // The page's answers did not come in time: the browser pans.
         if self.touch.gesture.as_ref().and_then(|g| g.deadline()).is_some_and(|d| now >= d) {
+            self.settle_pinch(now, false);
             self.settle_gesture(now, false);
         }
-        if let Some(mut f) = self.touch.finger {
+        if self.pinch_deadline().is_some_and(|d| now >= d) {
+            self.settle_pinch(now, true);
+        }
+        if let Some(mut f) = self.touch.finger.filter(|f| !f.paired) {
             let prevented = self.touch.gesture.as_ref().is_some_and(|g| g.start_prevented());
             if !f.popup && !f.crossed && !f.consumed && !prevented && now.duration_since(f.down_at) >= LONG_PRESS {
                 f.consumed = true;
@@ -725,7 +818,11 @@ impl App {
         let persist = super::crash_native::persist_due();
         let touch = if self.touch.fling.is_some() {
             Some(Instant::now() + Duration::from_millis(8))
-        } else if let Some(f) = self.touch.finger.filter(|f| !f.popup && !f.crossed && !f.consumed) {
+        } else if let Some((at, ..)) = self.touch.waiting_tap.filter(|_| self.touch.finger.is_none()) {
+            Some(at + TIMEOUT)
+        } else if let Some(d) = self.pinch_deadline() {
+            Some(d)
+        } else if let Some(f) = self.touch.finger.filter(|f| !f.popup && !f.crossed && !f.consumed && !f.paired) {
             Some(f.down_at + LONG_PRESS)
         } else if self.touch.finger.is_some_and(|f| f.touching && f.crossed && !f.dragging && !f.page_owned) {
             // Waiting for the page's answers: the timeout.

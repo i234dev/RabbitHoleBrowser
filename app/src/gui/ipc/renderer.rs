@@ -1682,6 +1682,9 @@ struct TabCtx {
     /// Stops the tab's scripts when the tab is closed.
     stop: rabbithole_js::StopSignal,
     last_busy: AtomicU64,
+    /// The browser said that the tab is out of view.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    hidden: std::sync::atomic::AtomicBool,
     /// The last task reported again because the tab hangs in it.
     last_hang: AtomicU64,
     video: Arc<VideoState>,
@@ -1776,7 +1779,7 @@ impl Proc {
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
         let stop = rabbithole_js::StopSignal::default();
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::new(BUFFER_FRAME), #[cfg(target_os = "macos")] tile_credits: FrameCredits::new(super::protocol::BUFFER_TILES), busy: busy.clone(), stop: stop.clone(), last_busy: AtomicU64::new(0), last_hang: AtomicU64::new(0), video: VideoState::new(), #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] unders: Mutex::default() });
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::new(BUFFER_FRAME), #[cfg(target_os = "macos")] tile_credits: FrameCredits::new(super::protocol::BUFFER_TILES), busy: busy.clone(), stop: stop.clone(), last_busy: AtomicU64::new(0), hidden: Default::default(), last_hang: AtomicU64::new(0), video: VideoState::new(), #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] unders: Mutex::default() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
@@ -1810,6 +1813,17 @@ impl Proc {
         self.out.send(&ToBrowser::Unloaded { tab, epoch });
     }
 
+    /// The tabs of a process share what it may hold: two hidden ones that kept
+    /// all their tile slots left none to the tab on screen, whose frames then
+    /// came as canvases.
+    #[cfg(target_os = "android")]
+    fn retire_tiles(&self, ctx: &TabCtx, tab: u64, epoch: u64) {
+        let mut tiles = lock(&ctx.tiles);
+        for buffer in tiles.retire_idle() {
+            self.out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: super::protocol::BUFFER_TILES, stream: 0, buffer });
+        }
+    }
+
     fn to_tab(&self, tab: u64, epoch: u64, msg: ToContent) {
         let ctx = lock(&self.tabs).get(&(tab, epoch)).cloned();
         if let Some(ctx) = ctx {
@@ -1823,7 +1837,10 @@ impl Proc {
                 for buffer in pool.trim_memory() {
                     self.out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer });
                 }
+                drop(pool);
+                self.retire_tiles(&ctx, tab, epoch);
             }
+            if let ToContent::SetActive(active) = msg { ctx.hidden.store(!active, Ordering::Relaxed); }
             if matches!(msg, ToContent::Shutdown) {
                 ctx.stop.stop_after(crate::gui::content::CLOSE_GRACE);
             }
@@ -1881,7 +1898,8 @@ fn queue_shared_frame(out: &Out, pool: &Mutex<Pool>, reserved: u32, payload: Vec
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame, video: Option<&VideoInfo>) -> bool {
     use super::tile_pool::{max_grants, Need, GRANT_BYTES};
-    let Some(tiles) = &frame.tiles else { return false };
+    // (What the browser would end this process for goes out as a canvas: a window too far down a page.)
+    let Some(tiles) = frame.tiles.as_ref().filter(|t| crate::gui::content::tiles::tree_valid(&t.tree)) else { return false };
     let prepared = loop {
         let need = match lock(&ctx.tiles).prepare(tiles) {
             Ok(p) => break p,
@@ -1927,7 +1945,8 @@ fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame,
 /// nothing was sent (no credit, too many changes): the caller sends the canvas.
 #[cfg(target_os = "macos")]
 fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame, video: Option<&VideoInfo>) -> bool {
-    let Some(tiles) = &frame.tiles else { return false };
+    // (What the browser would end this process for goes out as a canvas: a window too far down a page.)
+    let Some(tiles) = frame.tiles.as_ref().filter(|t| crate::gui::content::tiles::tree_valid(&t.tree)) else { return false };
     let prepared = match lock(&ctx.tiles).prepare_chunked(tiles, &mut |bytes| ctx.tile_credits.acquire(out, tab, epoch, bytes)) {
         Ok(p) => p,
         Err(_) => return false,
@@ -2318,6 +2337,9 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
                 #[cfg(not(target_os = "macos"))]
                 if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
                     lock(&ctx.tiles).release(buffer, &slots);
+                    // (A frame was on its way when the tab was hidden.)
+                    #[cfg(target_os = "android")]
+                    if crate::lab::isolated_browser() && ctx.hidden.load(Ordering::Relaxed) { proc.retire_tiles(ctx, tab, epoch); }
                 }
                 #[cfg(target_os = "macos")]
                 let _ = (tab, epoch, buffer, slots);

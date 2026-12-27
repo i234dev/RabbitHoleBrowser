@@ -239,11 +239,11 @@ pub trait HostEnv {
     /// contact in progress) in this document or a bridged frame?
     fn pointer_active(&mut self, _frame: Option<u64>, id: i32) -> bool { id == 1 }
     /// The mouse's requested capture target in this document or a bridged frame.
-    fn pending_pointer_capture(&mut self, _frame: Option<u64>) -> Option<NodeId> { None }
+    fn pending_pointer_capture(&mut self, _frame: Option<u64>, _id: i32) -> Option<NodeId> { None }
     /// Set a capture target in the document receiving the active press.
-    fn set_pointer_capture(&mut self, _frame: Option<u64>, _node: NodeId) {}
+    fn set_pointer_capture(&mut self, _frame: Option<u64>, _id: i32, _node: NodeId) {}
     /// Clear a capture request when the caller owns it.
-    fn release_pointer_capture(&mut self, _frame: Option<u64>, _node: NodeId) {}
+    fn release_pointer_capture(&mut self, _frame: Option<u64>, _id: i32, _node: NodeId) {}
     /// `getClientRects()` boxes of a node (document coordinates): by
     /// default its border box alone.
     fn node_client_rects(&mut self, node: NodeId) -> Vec<Rect> {
@@ -333,6 +333,32 @@ pub trait HostEnv {
     /// the embedder knows it; `None` = the viewport stands for the screen.
     fn screen_size(&self) -> Option<(f32, f32)> {
         None
+    }
+    /// `history.scrollRestoration` is `manual`: the embedder leaves the scroll
+    /// alone when it comes back to this document.
+    fn manual_scroll_restoration(&self) -> bool {
+        false
+    }
+    fn set_manual_scroll_restoration(&mut self, _manual: bool) {}
+    /// `innerWidth` and `innerHeight`, not rounded.
+    fn inner_size(&mut self) -> (f32, f32) {
+        self.fresh_viewport()
+    }
+    /// How much larger than one of the screen a CSS pixel is because the page
+    /// asked for a narrow layout: a part of `visualViewport.scale`.
+    fn layout_zoom(&self) -> f32 {
+        1.0
+    }
+    /// The visual viewport of a pinch zoom: its scale and its offset inside
+    /// the layout viewport. Only the top document's ever differs from this.
+    fn visual_viewport(&self) -> (f32, f32, f32) {
+        (1.0, 0.0, 0.0)
+    }
+    /// The screen shall show the document from (`x`, `y`) on: a zoomed page
+    /// moves its visual viewport over the layout viewport first. Returns
+    /// where the page itself has to scroll for the rest.
+    fn show_from(&mut self, x: f32, y: f32) -> (f32, f32) {
+        (x, y)
     }
     fn scroll(&self) -> (f32, f32);
     /// The scroll position after bringing layout up to date, with the
