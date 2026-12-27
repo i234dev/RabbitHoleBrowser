@@ -49,7 +49,7 @@ impl DocumentState {
             ToContent::Navigate { request, .. } | ToContent::ContextNavigate { request, .. } if request.url.scheme != "javascript" => request.clone(),
             ToContent::LoadHtml { url, .. } => own(url.clone()),
             // Documents the renderer writes itself when asked to.
-            ToContent::ShowText => own(crate::gui::about_page("text")),
+            ToContent::ShowText { .. } => own(crate::gui::about_page("text")),
             ToContent::ShowReader { source, client, .. } => match Url::parse(&crate::gui::reader_page::address(source)) {
                 Some(url) => Request::get(url).from_client(client.clone()),
                 None => return,

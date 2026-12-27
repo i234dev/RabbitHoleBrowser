@@ -256,6 +256,22 @@ fn first_frame_and_commit_for_html() {
 }
 
 #[test]
+fn returning_to_the_text_view_commits_in_its_own_entry() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<p>text</p>");
+    let commit = || wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Committed { .. })).expect("commit").1;
+    commit();
+    for push in [false, true] {
+        h.send(ToContent::ShowText { push_history: push });
+        let FromContent::Committed { url, push_history, source, .. } = commit() else { unreachable!() };
+        assert_eq!(url, crate::gui::about_page("text"));
+        assert_eq!(push_history, push);
+        assert_eq!(source, EntrySource::default());
+    }
+}
+
+#[test]
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 fn remote_frame_placement_precedes_each_matching_raster() {
     use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, FetchError, NetworkBroker, RedirectCheck, Response};

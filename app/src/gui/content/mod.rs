@@ -281,7 +281,7 @@ pub enum ToContent {
     Eval(String),
     JavascriptUrl(Url),
     /// Show the page's readable text (about:text).
-    ShowText,
+    ShowText { push_history: bool },
     /// Read the manifest and icon links ("Add to home screen").
     ShortcutLinks,
     /// Show the reader view (about:reader?url=source) of the page at `source`.
@@ -602,7 +602,7 @@ struct Loads {
 impl ToContent {
     /// Does this message start or end a load?
     pub(super) fn is_load(&self) -> bool {
-        matches!(self, ToContent::Navigate { .. } | ToContent::LoadHtml { .. } | ToContent::ShowReader { .. } | ToContent::ShowText | ToContent::Stop)
+        matches!(self, ToContent::Navigate { .. } | ToContent::LoadHtml { .. } | ToContent::ShowReader { .. } | ToContent::ShowText { .. } | ToContent::Stop)
     }
 }
 
@@ -970,10 +970,10 @@ mod load_tests {
     fn a_page_is_behind_until_it_has_read_the_last_load() {
         let (h, _) = ContentHandle::detached(1, 1, None);
         assert!(!h.behind());
-        h.send_to(ToContent::ShowText, Some(4));
+        h.send_to(ToContent::ShowText { push_history: false }, Some(4));
         h.send(ToContent::TrimMemory);
         h.send(ToContent::Stop);
-        h.send_to(ToContent::ShowText, Some(2));
+        h.send_to(ToContent::ShowText { push_history: false }, Some(2));
         // (A page says what it likes.)
         for (seen, entry) in [(9, None), (1, Some(4)), (9, Some(4)), (2, None), (1, None), (3, Some(2))] {
             assert!(h.behind());

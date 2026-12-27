@@ -1521,9 +1521,9 @@ mod process_tests {
         #[test]
         fn a_view_asked_for_on_the_way_back_comes_after_the_page_on_show() {
             let _host = TestHost::new(ProcessModel::Site, 12);
-            for host in ["localhost", "127.0.0.1"] {
+            for (host, drop_picture) in [("localhost", false), ("127.0.0.1", false), ("127.0.0.1", true)] {
                 for view in ["reader", "text", "version", "reload"] {
-                    let why = format!("{view}, back to {host}");
+                    let why = format!("{view}, back to {host}, dropped picture {drop_picture}");
                     let (port, seen, release) = serve_holding();
                     let mut s = Session::new(None, false).unwrap();
                     // (The first visit is answered at once; the way back waits.)
@@ -1534,6 +1534,7 @@ mod process_tests {
                     let list = |s: &Session| s.app.tab().unwrap().history.iter().map(|u| u.path.rsplit('/').next().unwrap_or_default().to_string()).collect::<Vec<_>>();
                     let at = s.app.tab().unwrap().index;
                     assert_eq!(list(&s)[at - 1..], ["held", "start"], "{why}");
+                    if drop_picture { s.app.tabs[idx].drop_picture(); }
                     s.app.go_history_tab(idx, -1);
                     assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, &format!("GET {host}/held")) == 2), "{why}: not asked for");
                     match view {
@@ -1550,6 +1551,18 @@ mod process_tests {
                     assert!(shown(&s), "{why}: {:?}", s.app.tab().unwrap().current_url);
                     let end = if view == "reload" { vec!["held", "start"] } else { vec!["held", "start", view] };
                     assert_eq!((list(&s)[at - 1..].to_vec(), s.app.tab().unwrap().index), (end.iter().map(|e| e.to_string()).collect(), at - 2 + end.len()), "{why}");
+                    if view == "text" && drop_picture {
+                        s.app.navigate_tab(idx, "about:version", true);
+                        let version = |s: &Session| s.app.tab().unwrap().current_url.as_ref().is_some_and(|u| u.path == "version");
+                        assert!(s.pump_until(Duration::from_secs(10), version));
+                        let entries = list(&s);
+                        s.app.go_history_tab(idx, -1);
+                        assert!(s.pump_until(Duration::from_secs(10), shown));
+                        assert_eq!(list(&s), entries);
+                        s.app.go_history_tab(idx, 1);
+                        assert!(s.pump_until(Duration::from_secs(10), version));
+                        assert_eq!(list(&s), entries);
+                    }
                     s.finish();
                 }
             }

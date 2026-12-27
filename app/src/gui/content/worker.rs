@@ -1818,14 +1818,15 @@ impl Worker {
                     self.send(FromContent::ShortcutLinks(links));
                 }
             }
-            ToContent::ShowText => {
+            ToContent::ShowText { push_history } => {
                 let (u, t) = self.page.as_ref().map(|p| (p.url.to_string(), p.text())).unwrap_or_default();
                 let html = pages::text_page(&u, &t);
                 self.generation += 1;
                 self.service_worker_navigation = None;
                 self.navigation_client = None;
                 self.pending = None;
-                self.show_html(&html, crate::gui::about_page("text"), true);
+                self.committing = EntrySource::default();
+                self.show_html(&html, crate::gui::about_page("text"), push_history);
             }
             ToContent::ShowReader { source, push_history, client } => self.show_reader(source, push_history, client),
             ToContent::Settings(s) => self.apply_settings(s),

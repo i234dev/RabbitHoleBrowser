@@ -41,7 +41,7 @@ pub(super) fn note_sent(entry: &TabEntry, msg: &ToContent) {
     let (url, push_history) = match msg {
         ToContent::Navigate { request, push_history } => (Some(request.url.clone()), *push_history),
         ToContent::ContextNavigate { request, replace, .. } => (Some(request.url.clone()), !*replace),
-        ToContent::LoadHtml { .. } | ToContent::Stop | ToContent::ShowReader { .. } | ToContent::ShowText | ToContent::TraverseSameDocument(_) => (None, false),
+        ToContent::LoadHtml { .. } | ToContent::Stop | ToContent::ShowReader { .. } | ToContent::ShowText { .. } | ToContent::TraverseSameDocument(_) => (None, false),
         _ => return,
     };
     let mut state = lock(&entry.nav);

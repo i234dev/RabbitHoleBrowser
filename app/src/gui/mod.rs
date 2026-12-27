@@ -2069,7 +2069,7 @@ impl App {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 { t.early = None; }
                 t.asked_for(url, push_history);
-                t.send(ToContent::ShowText);
+                t.send(ToContent::ShowText { push_history });
             }
             return;
         }
@@ -2456,7 +2456,11 @@ impl App {
         }
         let tab = &mut self.tabs[idx];
         let from = std::mem::replace(&mut tab.index, target);
-        if !same_document && tab.frame.is_some() { tab.traversed_from.get_or_insert(from); }
+        // The current entry is already on show before the first paint. Its
+        // picture can also have been dropped while the tab was hidden.
+        if !same_document && (tab.document != 0 || tab.frame.is_some()) {
+            tab.traversed_from.get_or_insert(from);
+        }
         if same_document {
             if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
             let tab = &mut self.tabs[idx];

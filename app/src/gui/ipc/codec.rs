@@ -1672,7 +1672,7 @@ impl Encode for ToContent {
             ToContent::CopySelection => w.tag(24),
             ToContent::Eval(text) => { w.tag(25); text.encode(w); }
             ToContent::JavascriptUrl(url) => { w.tag(26); url.encode(w); }
-            ToContent::ShowText => w.tag(27),
+            ToContent::ShowText { push_history } => { w.tag(27); push_history.encode(w); }
             ToContent::ShortcutLinks => w.tag(28),
             ToContent::ShowReader { source, push_history, client } => { w.tag(29); source.encode(w); push_history.encode(w); client.encode(w); }
             ToContent::Settings(settings) => { w.tag(30); settings.encode(w); }
@@ -1792,7 +1792,7 @@ impl Decode for ToContent {
             24 => ToContent::CopySelection,
             25 => ToContent::Eval(String::decode(r)?),
             26 => ToContent::JavascriptUrl(Url::decode(r)?),
-            27 => ToContent::ShowText,
+            27 => ToContent::ShowText { push_history: bool::decode(r)? },
             28 => ToContent::ShortcutLinks,
             29 => ToContent::ShowReader { source: Url::decode(r)?, push_history: bool::decode(r)?, client: Decode::decode(r)? },
             30 => ToContent::Settings(ContentSettings::decode(r)?),
@@ -2044,7 +2044,7 @@ mod tests {
             T::PointerLeave { .. } => 13, T::PointerDown { .. } => 14, T::PointerUp { .. } => 15, T::Wheel { .. } => 16,
             T::TouchScroll { .. } => 17, T::Key(_) => 18, T::Text(_) => 19, T::Find(_) => 20, T::FindStep(_) => 21,
             T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::Eval(_) => 25,
-            T::JavascriptUrl(_) => 26, T::ShowText => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
+            T::JavascriptUrl(_) => 26, T::ShowText { .. } => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::ForgetStorage => 49, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
@@ -2128,7 +2128,7 @@ mod tests {
             T::CopySelection,
             T::Eval("1+1".into()),
             T::JavascriptUrl(url("javascript:void(0)")),
-            T::ShowText, T::ShortcutLinks,
+            T::ShowText { push_history: false }, T::ShortcutLinks,
             T::ShowReader { source: url("https://example.test/article"), push_history: true, client: rabbithole_engine::net::Initiator::Browser },
             T::Settings(settings()),
             T::PrintPdf("/tmp/out.pdf".into()),
