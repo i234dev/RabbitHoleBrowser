@@ -1657,6 +1657,9 @@ impl Worker {
                     // (So are the scripts still to come.)
                     if navigating || self.page.as_ref().is_some_and(Page::waits_for_script) { self.running_scripts = None; }
                     self.awaiting_scripts = false;
+                    if self.running_scripts.is_none() {
+                        if let Some(page) = self.page.as_mut() { self.engine.stop_page_scripts(page); }
+                    }
                     self.load_phase = None;
                     self.send(FromContent::Loading(None));
                     self.send(FromContent::Status("Stopped".into()));

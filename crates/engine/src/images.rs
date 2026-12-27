@@ -1253,13 +1253,13 @@ impl Page {
     /// run: until then the page has no handler for the event, or not even
     /// the function its `onload` attribute calls.
     fn holds_image_event(&self, node: NodeId) -> bool {
-        self.parser_not_at(node)
+        self.script.before_scripts || self.parser_not_at(node)
     }
 
     /// Whether a parser that ran the scripts would not have come to `node` yet:
     /// it is of the document's source, after a script still to run that blocks.
     pub(crate) fn parser_not_at(&self, node: NodeId) -> bool {
-        self.script.before_scripts || self.script.parser_waits_at.is_some_and(|(script, nodes)| node > script && node < nodes)
+        self.script.parser_waits_at.is_some_and(|(script, nodes)| node > script && node < nodes)
     }
 
     /// The page's favicon, once loaded.

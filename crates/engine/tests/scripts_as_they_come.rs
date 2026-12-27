@@ -130,3 +130,39 @@ fn a_frame_runs_after_the_scripts_before_it() {
     engine.script_arrived(&mut page, here(&planned[2], "ran.push('b')"));
     until(&mut page, "ran.join() === 'a,ready,b' && document.readyState === 'complete'");
 }
+
+/// Only a script that is still to run holds a frame: not one that never will,
+/// nor a page whose load nobody goes on with.
+#[test]
+fn a_frame_does_not_wait_for_scripts_that_will_not_run() {
+    const FRAME: &str = "<iframe srcdoc='<p>text</p>'></iframe>";
+    let appears = |engine: &Engine, page: &mut rabbithole_engine::Page| {
+        let start = std::time::Instant::now();
+        while page.frames.children.first().is_none_or(|f| f.page.is_none()) && start.elapsed() < Duration::from_secs(5) {
+            engine.tick(page);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        page.frames.children.first().is_some_and(|f| f.page.is_some())
+    };
+    let build = |engine: &Engine, html: &str| engine.build_page_unscripted(loader().load_html(html, Url::parse_absolute("http://a.test/").unwrap(), VIEW), VIEW);
+    let engine = Engine::new_bundled_fonts_only();
+    // Built, and never told to run its scripts.
+    for before in ["", "<p onclick='1'>text</p>", "<script type=module src=m.js></script><script defer src=d.js></script>"] {
+        assert!(appears(&engine, &mut build(&engine, &format!("{before}{FRAME}"))), "{before}");
+    }
+    // The load is stopped while a script is still to come.
+    let mut page = build(&engine, &format!("<script src=a.js></script>{FRAME}"));
+    engine.start_page_load_scripts(&mut page);
+    assert!(page.waits_for_script());
+    for _ in 0..20 {
+        engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(page.frames.children[0].page.is_none());
+    engine.stop_page_scripts(&mut page);
+    assert!(appears(&engine, &mut page), "after the load was stopped");
+    // Scripts are off.
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = false;
+    assert!(appears(&engine, &mut build(&engine, &format!("<script src=a.js></script><script>1</script>{FRAME}"))), "without scripts");
+}
