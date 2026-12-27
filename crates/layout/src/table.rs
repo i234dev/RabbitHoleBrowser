@@ -1207,6 +1207,9 @@ impl<'a> Layouter<'a> {
             row.content_rect = row.rect;
             row.margin = Edges::all(0.0);
             row.rel_applied = (0.0, 0.0);
+            row.col_pieces = None;
+            // (Its cells were placed, and their contents aligned.)
+            row.contents_fp.set(None);
             if self.in_column_flow || row.column_groups.is_some() {
                 crate::multicol::record_cell_flows(row, self.in_column_flow);
             }
@@ -1247,6 +1250,8 @@ impl<'a> Layouter<'a> {
                 grp.content_rect = grp.rect;
                 grp.margin = Edges::all(0.0);
                 grp.rel_applied = (0.0, 0.0);
+                grp.col_pieces = None;
+                grp.contents_fp.set(None);
             } else if b.children[i].kind == BoxKind::TableRow {
                 cursor = b.children[i].rect.bottom();
             }
@@ -1290,6 +1295,7 @@ impl<'a> Layouter<'a> {
             bx.rect = r;
             bx.content_rect = r;
             bx.rel_applied = (0.0, 0.0);
+            bx.col_pieces = None;
         }
         if g.cells.iter().any(|c| cell_ref(b, c).style.border_shape.is_some()) {
             fold_part_backgrounds(b, &g);
@@ -1430,7 +1436,7 @@ impl<'a> Layouter<'a> {
             return Vec::new();
         }
         let vertical = table.style.layout_transposed.then_some(table.style.writing_mode);
-        let orig = |b: &LayoutBox| self.cascaded_table_border_style(b, vertical);
+        let orig = |b: &LayoutBox| cascaded_table_border_style(self.ctx, b, vertical);
         let table_style = orig(table);
         let cells: Vec<_> = grid.cells.iter().map(|cell| {
             let cell = cell_ref(table, cell);
@@ -1447,90 +1453,94 @@ impl<'a> Layouter<'a> {
         borders.segments()
     }
 
-    fn cascaded_table_border_style(&self, b: &LayoutBox, vertical: Option<rabbithole_style::WritingMode>) -> Rc<ComputedStyle> {
-        if b.pseudo.is_none() {
-            if let Some(style) = b.node.and_then(|n| self.ctx.styles.get(n)) {
-                return match vertical {
-                    Some(wm) => Rc::new(crate::wm::transposed_as(style, wm)),
-                    None => style.clone(),
-                };
-            }
-        }
-        b.style.clone()
-    }
-
-    /// Resolve collapsed borders (CSS 2.1 §17.6.2): every cell gets half of
-    /// each winning border (style and color of the winner), the table gets
-    /// the outer halves and no padding.
     pub(crate) fn resolve_collapsed_borders(&mut self, table: &mut LayoutBox) {
-        let projection = match table.table_paint.take().as_deref_mut() {
-            Some(TablePaint::CollapsedBorders { projected, .. }) => projected.take(),
-            _ => None,
-        };
-        let g = build_grid(table, self.ctx.doc);
-        let vertical = table.style.layout_transposed.then_some(table.style.writing_mode);
-        let orig = |b: &LayoutBox| self.cascaded_table_border_style(b, vertical);
-        let tstyle = orig(table);
-        let nrows = g.rows.len();
-        let ncols = g.ncols;
-        if nrows == 0 || ncols == 0 {
-            let mut s = (*tstyle).clone();
-            s.padding = Edges::all(Length::ZERO);
-            if nrows != 0 {
-                // A zero-column row grid has no cell edges with which to
-                // share or paint the table border.
-                s.border_width = Edges::all(0.0);
-                s.border_style = Edges::all(BorderStyle::None);
-            }
-            table.style = Rc::new(s);
-            return;
-        }
-        let cell_styles: Vec<Rc<ComputedStyle>> = g.cells.iter().map(|c| orig(cell_ref(table, c))).collect();
-        let new_cells = collapsed_border_winners(table, &g, &tstyle, &cell_styles, &orig);
-        // Table sizing uses the outer halves and cell sizing uses the
-        // inner halves. Additional segment painting is planned separately.
-        let mut tb: [BorderCandidate; 4] = [(0.0, BorderStyle::None, Color::TRANSPARENT, 0); 4];
-        let mut tw = [0.0f32; 4];
-        for (i, c) in g.cells.iter().enumerate() {
-            let [top, right, bottom, left] = new_cells[i];
-            let mut s = (*cell_styles[i]).clone();
-            let last_col = c.col + c.colspan - 1;
-            let last_row = c.row + c.rowspan - 1;
-            s.border_width = Edges { top: later_border_half(top.0), right: earlier_border_half(right.0), bottom: earlier_border_half(bottom.0), left: later_border_half(left.0) };
-            s.border_style = Edges { top: top.1, right: right.1, bottom: bottom.1, left: left.1 };
-            s.border_color = Edges { top: top.2, right: right.2, bottom: bottom.2, left: left.2 };
-            if c.row == 0 && earlier_border_half(top.0) >= tw[0] {
-                tw[0] = earlier_border_half(top.0);
-                tb[0] = top;
-            }
-            if last_col + 1 == ncols && later_border_half(right.0) >= tw[1] {
-                tw[1] = later_border_half(right.0);
-                tb[1] = right;
-            }
-            if last_row + 1 == nrows && later_border_half(bottom.0) >= tw[2] {
-                tw[2] = later_border_half(bottom.0);
-                tb[2] = bottom;
-            }
-            if c.col == 0 && earlier_border_half(left.0) >= tw[3] {
-                tw[3] = earlier_border_half(left.0);
-                tb[3] = left;
-            }
-            cell_mut(table, c).style = Rc::new(s);
-        }
-        let (segmented, edges) = collapsed_border_segments(table, &g, &new_cells, tw, tb);
-        table.table_paint = if projection.is_none() && edges.is_empty() && !segmented.iter().any(|s| *s) {
-            None
-        } else {
-            Some(Box::new(TablePaint::CollapsedBorders { edges, projected: projection }))
-        };
-        let mut ts = (*tstyle).clone();
-        ts.padding = Edges::all(Length::ZERO);
-        ts.border_width = Edges { top: tw[0], right: tw[1], bottom: tw[2], left: tw[3] };
-        let style_of = |side: usize| if segmented[side] { BorderStyle::None } else { tb[side].1 };
-        ts.border_style = Edges { top: style_of(0), right: style_of(1), bottom: style_of(2), left: style_of(3) };
-        ts.border_color = Edges { top: tb[0].2, right: tb[1].2, bottom: tb[2].2, left: tb[3].2 };
-        table.style = Rc::new(ts);
+        resolve_collapsed_borders(self.ctx, table);
     }
+}
+
+fn cascaded_table_border_style(ctx: &crate::LayoutContext, b: &LayoutBox, vertical: Option<rabbithole_style::WritingMode>) -> Rc<ComputedStyle> {
+    if b.pseudo.is_none() {
+        if let Some(style) = b.node.and_then(|n| ctx.styles.get(n)) {
+            return match vertical {
+                Some(wm) => Rc::new(crate::wm::transposed_as(style, wm)),
+                None => style.clone(),
+            };
+        }
+    }
+    b.style.clone()
+}
+
+/// Resolve collapsed borders (CSS 2.1 §17.6.2): every cell gets half of
+/// each winning border (style and color of the winner), the table gets
+/// the outer halves and no padding.
+pub(crate) fn resolve_collapsed_borders(ctx: &crate::LayoutContext, table: &mut LayoutBox) {
+    let projection = match table.table_paint.take().as_deref_mut() {
+        Some(TablePaint::CollapsedBorders { projected, .. }) => projected.take(),
+        _ => None,
+    };
+    let g = build_grid(table, ctx.doc);
+    let vertical = table.style.layout_transposed.then_some(table.style.writing_mode);
+    let orig = |b: &LayoutBox| cascaded_table_border_style(ctx, b, vertical);
+    let tstyle = orig(table);
+    let nrows = g.rows.len();
+    let ncols = g.ncols;
+    if nrows == 0 || ncols == 0 {
+        let mut s = (*tstyle).clone();
+        s.padding = Edges::all(Length::ZERO);
+        if nrows != 0 {
+            // A zero-column row grid has no cell edges with which to
+            // share or paint the table border.
+            s.border_width = Edges::all(0.0);
+            s.border_style = Edges::all(BorderStyle::None);
+        }
+        table.style = Rc::new(s);
+        return;
+    }
+    let cell_styles: Vec<Rc<ComputedStyle>> = g.cells.iter().map(|c| orig(cell_ref(table, c))).collect();
+    let new_cells = collapsed_border_winners(table, &g, &tstyle, &cell_styles, &orig);
+    // Table sizing uses the outer halves and cell sizing uses the
+    // inner halves. Additional segment painting is planned separately.
+    let mut tb: [BorderCandidate; 4] = [(0.0, BorderStyle::None, Color::TRANSPARENT, 0); 4];
+    let mut tw = [0.0f32; 4];
+    for (i, c) in g.cells.iter().enumerate() {
+        let [top, right, bottom, left] = new_cells[i];
+        let mut s = (*cell_styles[i]).clone();
+        let last_col = c.col + c.colspan - 1;
+        let last_row = c.row + c.rowspan - 1;
+        s.border_width = Edges { top: later_border_half(top.0), right: earlier_border_half(right.0), bottom: earlier_border_half(bottom.0), left: later_border_half(left.0) };
+        s.border_style = Edges { top: top.1, right: right.1, bottom: bottom.1, left: left.1 };
+        s.border_color = Edges { top: top.2, right: right.2, bottom: bottom.2, left: left.2 };
+        if c.row == 0 && earlier_border_half(top.0) >= tw[0] {
+            tw[0] = earlier_border_half(top.0);
+            tb[0] = top;
+        }
+        if last_col + 1 == ncols && later_border_half(right.0) >= tw[1] {
+            tw[1] = later_border_half(right.0);
+            tb[1] = right;
+        }
+        if last_row + 1 == nrows && later_border_half(bottom.0) >= tw[2] {
+            tw[2] = later_border_half(bottom.0);
+            tb[2] = bottom;
+        }
+        if c.col == 0 && earlier_border_half(left.0) >= tw[3] {
+            tw[3] = earlier_border_half(left.0);
+            tb[3] = left;
+        }
+        cell_mut(table, c).style = Rc::new(s);
+    }
+    let (segmented, edges) = collapsed_border_segments(table, &g, &new_cells, tw, tb);
+    table.table_paint = if projection.is_none() && edges.is_empty() && !segmented.iter().any(|s| *s) {
+        None
+    } else {
+        Some(Box::new(TablePaint::CollapsedBorders { edges, projected: projection }))
+    };
+    let mut ts = (*tstyle).clone();
+    ts.padding = Edges::all(Length::ZERO);
+    ts.border_width = Edges { top: tw[0], right: tw[1], bottom: tw[2], left: tw[3] };
+    let style_of = |side: usize| if segmented[side] { BorderStyle::None } else { tb[side].1 };
+    ts.border_style = Edges { top: style_of(0), right: style_of(1), bottom: style_of(2), left: style_of(3) };
+    ts.border_color = Edges { top: tb[0].2, right: tb[1].2, bottom: tb[2].2, left: tb[3].2 };
+    table.style = Rc::new(ts);
 }
 
 // Collapsed border candidate: width, style, color, and origin rank.
@@ -1780,7 +1790,8 @@ impl VisibleTableBorders<'_> {
                 let along = (left - join(c, 0), right + join(c + 1, 1));
                 let winner = horizontal[r][c];
                 if let (Some(before), Some(after)) = (before, after) {
-                    if after > before {
+                    // (A sum of heights can miss the next row by a rounding.)
+                    if after > before + 0.01 {
                         let first = VisibleSeam { paint: [winner.paint[0], false], ..winner };
                         let second = VisibleSeam { paint: [false, winner.paint[1]], ..winner };
                         segments.extend(first.segment(true, before, along));
