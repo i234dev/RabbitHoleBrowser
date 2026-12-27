@@ -227,7 +227,7 @@ pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Lim
             return Err("ERROR: 0:1: multiple fragment outputs require explicit locations".into());
         }
     }
-    let program = codegen::generate(&module)?;
+    let program = codegen::generate(&module, front::stage_cells(limits))?;
     let used = used_vars(&module);
     let interface = module
         .interface

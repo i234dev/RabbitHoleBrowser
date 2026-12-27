@@ -79,9 +79,22 @@ const MAX_NESTING: u32 = 512;
 const MAX_STRUCT_NESTING: u32 = 4;
 
 /// These limits apply before folding or lowering, on both execution paths.
-/// The stage image includes built-ins, parameters, return slots and temporaries.
 const MAX_VALUE_CELLS: usize = 16_384;
-pub(super) const MAX_STAGE_CELLS: usize = 65_536;
+/// The whole stage: variables, built-ins, parameters, return slots, literals and
+/// temporaries. A driver may put them on the stack of every thread of the GPU.
+const MAX_DRIVER_CELLS: usize = 65_536;
+/// Drawn in software there is one image (2 MB) for each of our threads. Long
+/// plain shaders need it: every expression has its place.
+pub(super) const MAX_SOFTWARE_CELLS: usize = 524_288;
+
+/// Cells a stage may have on the path `limits` is for.
+pub(super) fn stage_cells(limits: &Limits) -> usize {
+    if limits.for_translation {
+        MAX_DRIVER_CELLS
+    } else {
+        MAX_SOFTWARE_CELLS
+    }
+}
 
 fn value_cells(ty: &Type, line: u32) -> R<usize> {
     if ty.array == Some(0) || (ty.is_array() && matches!(ty.base, Base::Void)) {
@@ -299,7 +312,7 @@ impl<'a> Front<'a> {
     }
     fn reserve_slot(&mut self, ty: &Type, line: u32) -> R<()> {
         let cells = value_cells(ty, line)?.max(1);
-        if cells > MAX_STAGE_CELLS - self.declared_cells {
+        if cells > stage_cells(self.limits) - self.declared_cells {
             return err(line, "shader stage exceeds the cell limit");
         }
         self.declared_cells += cells;

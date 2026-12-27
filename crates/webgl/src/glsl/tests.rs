@@ -23,7 +23,7 @@ fn storage_limits_apply_before_lowering_on_both_paths() {
         let limits = Limits { for_translation, ..Limits::default() };
         let build = |body: &str| compile(&es3(body), false, 300, &limits);
         let c = build("void main(){ mat4 a[1024]; o = a[0][0]; }").unwrap();
-        assert!(c.program.init.len() <= front::MAX_STAGE_CELLS);
+        assert!(c.program.init.len() <= front::stage_cells(&limits));
         for body in [
             "void main(){ mat4 a[1025]; }",
             "struct A { float a[8192]; }; struct B { A b[2]; float c; }; void main(){}",
@@ -31,13 +31,21 @@ fn storage_limits_apply_before_lowering_on_both_paths() {
             "void f(vec4 a[4097]); void main(){}",
             "float[16385] f(); void main(){}",
             "struct A { float f[8193]; }; void main(){ A x; A a[] = A[](x,x); }",
-            "void main(){ float a[16384], b[16384], c[16384], d[16384]; }",
-            // The declarations fit, but the array-valued temporaries do not.
-            "void main(){ float a[16384], b[16384]; bool k; k ? a : b; k ? b : a; }",
         ] {
             let error = build(body).unwrap_err();
             assert!(error.contains("cell limit"), "{body} -> {error}");
         }
+        // The whole stage: what a driver gets has the lower limit.
+        let arrays = |n: usize| format!("void main(){{ {} }}", (0..n).map(|i| format!("float a{i}[16384];")).collect::<String>());
+        // The declarations fit, but the array-valued temporaries do not.
+        let temporaries = |n: usize| format!("void main(){{ float a[16384], b[16384]; bool k; {} }}", "k ? a : b;".repeat(n));
+        let (fits, over) = if for_translation { (3, 4) } else { (31, 32) };
+        for body in [arrays(over), temporaries(over - 2)] {
+            let error = build(&body).unwrap_err();
+            assert!(error.contains("cell limit"), "{over} -> {error}");
+        }
+        build(&arrays(fits)).unwrap();
+        build(&temporaries(fits - 2)).unwrap();
         for body in [
             "struct S { float x[]; }; void main(){}",
             "uniform U { float x; } u[]; void main(){}",
@@ -45,6 +53,20 @@ fn storage_limits_apply_before_lowering_on_both_paths() {
             "void f(float x[]); void main(){}",
         ] {
             assert!(build(body).is_err(), "{body}");
+        }
+    }
+}
+
+#[test]
+fn long_plain_shaders_and_large_arrays_compile_as_in_chrome() {
+    // All of these compile in Chrome 159.
+    let locals: String = (0..8000).map(|i| format!("vec4 v{i} = u * {}.; c += v{i};\n", i % 7)).collect();
+    let matrices: String = (0..4000).map(|i| format!("mat4 v{i} = mat4(u.x + {}.); c += v{i}[1];\n", i % 7)).collect();
+    let arrays: String = (0..64).map(|i| format!("vec4 a{i}[1024]; a{i}[int(u.x)] = u; c += a{i}[int(u.y)];\n")).collect();
+    for body in [locals, matrices, arrays] {
+        let source = es3(&format!("uniform vec4 u; void main(){{ vec4 c = u; {body} o = c; }}"));
+        if let Err(error) = compile(&source, false, 300, &Limits::default()) {
+            panic!("{error}");
         }
     }
 }

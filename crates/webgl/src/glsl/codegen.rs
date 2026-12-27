@@ -1,7 +1,7 @@
 //! Lowers the typed tree to [`ir::Program`].
 use super::ast::*;
 use super::builtins::Builtin;
-use super::front::{Module, MAX_STAGE_CELLS};
+use super::front::{Module, MAX_SOFTWARE_CELLS};
 use super::ir::*;
 use super::types::{Base, Scalar, Type};
 
@@ -35,10 +35,12 @@ pub(crate) struct Gen<'a> {
     literals: std::collections::HashMap<usize, Addr>,
     /// Per-component scalar kinds stored in comparison instructions.
     comparison_cells: usize,
+    /// Cells the stage may have.
+    most: usize,
 }
 
-pub(crate) fn generate(m: &Module) -> R<Program> {
-    let mut g = Gen::new(&m.vars, &m.funcs)?;
+pub(crate) fn generate(m: &Module, most: usize) -> R<Program> {
+    let mut g = Gen::new(&m.vars, &m.funcs, most)?;
     // Prelude: global initializers, then main; Halt ends the invocation.
     let entry = g.code.len() as u32;
     for s in &m.globals {
@@ -69,7 +71,7 @@ pub(crate) fn generate(m: &Module) -> R<Program> {
 
 /// Compiles a single constant expression; the result is at the returned address.
 pub(crate) fn generate_expr(vars: &[Var], e: &Expr) -> R<(Program, Addr)> {
-    let mut g = Gen::new(vars, &[])?;
+    let mut g = Gen::new(vars, &[], MAX_SOFTWARE_CELLS)?;
     let a = g.expr(e)?;
     g.code.push(Op::Halt);
     Ok((Program { code: g.code, init: g.mem, entry: 0, var_addr: g.var_addr, temps: g.temps }, a))
@@ -93,7 +95,7 @@ fn cell_kinds(t: &Type, out: &mut Vec<Scalar>) {
 }
 
 impl<'a> Gen<'a> {
-    fn new(vars: &'a [Var], funcs: &'a [Function]) -> R<Self> {
+    fn new(vars: &'a [Var], funcs: &'a [Function], most: usize) -> R<Self> {
         let mut g = Gen {
             vars,
             funcs,
@@ -109,6 +111,7 @@ impl<'a> Gen<'a> {
             temps: 0,
             literals: Default::default(),
             comparison_cells: 0,
+            most,
         };
         for v in vars {
             let a = g.alloc(v.ty.cells().max(1))?;
@@ -127,7 +130,7 @@ impl<'a> Gen<'a> {
 
     fn alloc(&mut self, n: usize) -> R<Addr> {
         let a = self.mem.len();
-        if n > MAX_STAGE_CELLS - a {
+        if n > self.most - a {
             return Err("shader stage exceeds the cell limit");
         }
         self.mem.try_reserve(n).map_err(|_| "could not allocate shader memory")?;
@@ -541,7 +544,7 @@ impl<'a> Gen<'a> {
             }
             Eq | Ne => {
                 let n = ta.cells();
-                if n > MAX_STAGE_CELLS - self.comparison_cells {
+                if n > self.most - self.comparison_cells {
                     return Err("shader comparisons exceed the cell limit");
                 }
                 self.comparison_cells += n;
