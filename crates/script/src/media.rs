@@ -349,7 +349,8 @@ impl ByteFetcher for NetFetcher {
         // (A refused CORS request is a network error.)
         let (resp, urls, kind) = self.fetcher.request_stream_with_tainting(&req).map_err(|e| {
             if is_cross(&req.url) || redirected_cross.load(Ordering::Relaxed) {
-                self.access.response(false);
+                // (Nothing was delivered: what the player holds stays as
+                // readable as it was, and it asks again.)
                 self.opaque_error.store(true, Ordering::Relaxed);
             }
             // The page reads this text; the reason goes to the log.

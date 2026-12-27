@@ -163,6 +163,57 @@ fn media_source_append_end_of_stream_and_play() {
     assert!(out.ends_with("ended|1.00|1,1'"), "{out}");
 }
 
+/// The player asks again after a connection that broke: the failed request
+/// in between gave no samples, so it must not silence those allowed by CORS.
+#[test]
+fn element_audio_survives_a_failed_request_of_an_allowed_resource() {
+    use rabbithole_net::{BrokeredResponse, BrokeredSocket, FetchError, Fetcher, Initiator, NetworkBroker, RedirectCheck, Request, Response, ResponseType, Url};
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { Err(std::io::ErrorKind::ConnectionReset.into()) }
+    }
+    struct Flaky(std::sync::Arc<AtomicUsize>);
+    impl NetworkBroker for Flaky {
+        fn run(&self, req: &Request, _: bool, _: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n == 1 { return Err(FetchError::Io("reset".into())); }
+            let bytes = rabbithole_media::wav::encode(8000, 1, &vec![0.5; 64_000]);
+            let length = bytes.len() as u64;
+            let body: Box<dyn Read + Send> = if n == 0 { Box::new(std::io::Cursor::new(bytes[..8000].to_vec()).chain(Broken)) } else { Box::new(std::io::Cursor::new(bytes)) };
+            Ok(BrokeredResponse {
+                url: req.url.clone(), status: 200, reason: None,
+                headers: vec![("content-type".into(), "audio/wav".into())],
+                content_length: Some(length), kind: ResponseType::Cors, url_list: vec![req.url.clone()],
+                opaque: false, raw_head: None, body, abort: None,
+            })
+        }
+        fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("no file") }
+        fn websocket_connect(&self, _: &Url, _: &[String], _: &Initiator) -> Result<BrokeredSocket, String> { panic!("no socket") }
+    }
+    if !rabbithole_net::cors_enforced() { return; }
+    null_audio();
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let (mut env, mut host) = setup("<button>Play</button><audio crossorigin></audio>");
+    let mut fetcher = Fetcher::isolated();
+    fetcher.network_broker = Some(std::sync::Arc::new(Flaky(requests.clone())));
+    env.net = Some(fetcher);
+    let button = env.doc.find_element("button").unwrap();
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    run(&mut env, &mut host, r#"
+        window.track = document.querySelector('audio');
+        window.ctx = new AudioContext();
+        ctx.createMediaElementSource(track).connect(ctx.destination);
+        track.src = 'https://media.test/flaky.wav';
+        track.play();
+    "#);
+    let out = pump(&mut env, &mut host, 20.0, "track.currentTime > 1 || track.error", "track.currentTime > 1 && !track.error");
+    assert_eq!(out, "true");
+    assert!(requests.load(Ordering::SeqCst) > 2);
+    assert!(host.state.borrow().media_audible());
+}
+
 #[test]
 fn element_audio_only_reaches_the_device_along_a_running_graph() {
     null_audio();
