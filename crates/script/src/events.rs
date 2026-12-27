@@ -2069,6 +2069,7 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
     let window_error = key == TargetKey::Window && ty == "error";
     // `<body onload=...>` & co. are the window's handlers (HTML: "Window-
     // reflecting body element event handler set").
+    let reflects_window = key == TargetKey::Window;
     let key = match key {
         TargetKey::Window
             if matches!(
@@ -2104,12 +2105,26 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
         state().borrow_mut().inline_handlers.insert((n, ty.to_string()), Value::Null);
         return None;
     }
-    let src = if window_error {
-        format!("(function(event, source, lineno, colno, error) {{\n{body}\n}})")
+    let compiled = if reflects_window {
+        let params = if window_error { "event, source, lineno, colno, error" } else { "event" };
+        realm.eval(&format!("(function({params}) {{\n{body}\n}})"), "inline-handler")
     } else {
-        format!("(function(event) {{\n{body}\n}})")
+        // The scope of an element's handler: the document, the element's
+        // form and the element (HTML §8.1.8.1, "getting the current value of
+        // the event handler"), so `onload="media = 'all'"` is the element's.
+        // (`arguments`: no name of ours is left for the handler to see.)
+        let element = wrap(realm, n);
+        let custom = element.as_object().is_some_and(|o| crate::shadow::instance_is_form_associated(realm, o));
+        let form = with_doc(n.doc, |doc| {
+            (custom || doc.is_listed_form_control(n.node) || doc.is_element(n.node, "img")).then(|| doc.reflected_form_owner(n.node)).flatten()
+        });
+        let mut scopes = vec![wrap(realm, NodeRef { doc: n.doc, node: Document::ROOT })];
+        scopes.extend(form.map(|node| wrap(realm, NodeRef { doc: n.doc, node })));
+        scopes.push(element);
+        let with: String = (0..scopes.len()).map(|i| format!("with(arguments[{i}])")).collect();
+        realm.eval(&format!("(function(){{{with}return function(event) {{\n{body}\n}}}})"), "inline-handler").and_then(|make| realm.call(make, Value::Undefined, &scopes))
     };
-    match realm.eval(&src, "inline-handler") {
+    match compiled {
         Ok(f) => {
             root_listener(realm, key, &f);
             state().borrow_mut().inline_handlers.insert((n, ty.to_string()), f.clone());
