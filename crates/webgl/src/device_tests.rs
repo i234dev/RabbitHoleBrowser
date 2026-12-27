@@ -343,6 +343,19 @@ impl Pair {
         soft
     }
 
+    /// generateMipmap, but for the float images of WebGL 1: software takes them
+    /// and a device does not, which
+    /// `mipmaps_check_the_base_format_before_defining_levels` checks.
+    fn mipmap(&mut self, target: u32) {
+        let base = self.soft.bound_texture(target).ok().and_then(|(id, _)| {
+            let t = self.soft.textures.get(&id)?;
+            Some(t.level(0, t.base_level)?.fmt)
+        });
+        if self.webgl2 || !base.is_some_and(|f| f.float && f.filterable) {
+            let _ = self.both("mipmap", |c| c.generate_mipmap(target));
+        }
+    }
+
     fn make_program(&mut self) {
         let choice = if self.webgl2 { self.rng.below(SHADERS.len()) } else { self.rng.lean(&[0, 1, 6, 2], 2) };
         let (vs, fs) = SHADERS[choice];
@@ -457,7 +470,7 @@ impl Pair {
             }
         }
         if self.rng.chance(30) {
-            let _ = self.both("mipmap", |c| c.generate_mipmap(target));
+            self.mipmap(target);
         }
     }
     fn make_framebuffer(&mut self) {
@@ -731,7 +744,7 @@ impl Pair {
                 }
                 7 => drop(self.both("texParameter", |c| c.tex_parameter_i(target, pname, value))),
                 8 => drop(self.both("getTexParameter", |c| (c.texture_parameter_value(target, pname), c.texture_dimensions(t)))),
-                9 => drop(self.both("mipmap", |c| c.generate_mipmap(target))),
+                9 => self.mipmap(target),
                 10 => {
                     let internal = self.rng.pick(&STORAGE);
                     drop(self.both("texStorage", |c| c.tex_storage(target, level.saturating_add(1), internal, cw, cw, 2)))
