@@ -252,6 +252,29 @@ pub(crate) fn is_dark(style: Option<&Rc<rabbithole_style::ComputedStyle>>) -> bo
     style.is_some_and(|s| s.color_scheme_dark)
 }
 
+impl Page {
+    /// What the document is styled for now.
+    pub(crate) fn color_scheme(&self) -> rabbithole_css::media::ColorScheme {
+        rabbithole_css::media::ColorScheme::new(self.prefers_dark, self.color_scheme_meta.as_deref())
+    }
+
+    /// Takes effect on the next restyle. Scripts hear of it with the next
+    /// `resize` steps.
+    pub(crate) fn set_prefers_dark(&mut self, dark: bool) {
+        self.script.media_changed |= self.prefers_dark != dark && self.script.host.is_some();
+        self.prefers_dark = dark;
+    }
+}
+
+impl Engine {
+    /// The preference the document of the frame `node` sees: the used color
+    /// scheme of its element (CSS Color Adjustment 1 §2.3). A window has no
+    /// element around it.
+    fn frame_prefers_dark(&self, page: &Page, node: NodeId, popup: bool) -> bool {
+        if popup { self.prefers_dark } else { is_dark(page.styles.get(node)) }
+    }
+}
+
 /// How the picture of a frame's document is made.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Backdrop {
@@ -1997,6 +2020,7 @@ impl Engine {
                 };
                 Some(self.frame_preflight(page, node, sandbox, target))
             } else { None };
+            let dark = self.frame_prefers_dark(page, node, page.frames.children[i].popup);
             let c = &mut page.frames.children[i];
             if c.pending.is_none() && !c.stale && c.remote_policy_tightened(sandbox) {
                 // Revoke the old renderer without replaying its request.
@@ -2013,12 +2037,13 @@ impl Engine {
                 let viewport = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
                 let visibility_changed = p.frame_hidden != hidden;
                 let resized = size.is_some() && p.viewport != viewport;
-                if p.script.dom_dirty || p.incr.fonts_changed(&p.fonts) || resized || visibility_changed || p.incr.dpr_differs(self.device_pixel_ratio) {
+                if p.script.dom_dirty || p.incr.fonts_changed(&p.fonts) || resized || visibility_changed || p.incr.dpr_differs(self.device_pixel_ratio) || p.prefers_dark != dark {
                     p.script.dom_dirty = false;
                     if resized {
                         p.note_viewport_change();
                         p.viewport = viewport;
                     }
+                    p.set_prefers_dark(dark);
                     p.frame_hidden = hidden;
                     self.restyle(p);
                     if visibility_changed && !hidden && self.sync_images(p) {
@@ -2336,7 +2361,7 @@ impl Engine {
         let origin_sandboxed = !escapes && DocumentSandbox::for_frame(page, node).opaque_origin;
         let hidden = !popup && (page.frame_hidden || rect.is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), file_origin: page.file_origin, scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), file_origin: page.file_origin, scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, dark: self.frame_prefers_dark(page, node, popup), ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -3017,7 +3042,7 @@ impl Engine {
         let origin_sandboxed = !escapes && (sandbox.opaque || DocumentSandbox::for_frame(page, node).opaque_origin);
         let hidden = !popup && (page.frame_hidden || page.frame_content_rect(node).is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, takes_creator_origin, origin_sandboxed), file_origin: takes_creator_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, ancestor_origins, inherited_policy: if takes_creator_origin { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, takes_creator_origin, origin_sandboxed), file_origin: takes_creator_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, dark: self.frame_prefers_dark(page, node, popup), ancestor_origins, inherited_policy: if takes_creator_origin { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
@@ -3724,6 +3749,8 @@ pub(crate) struct FrameContext {
     /// `rabbithole_script::SANDBOX_*` bits.
     pub sandbox_flags: u32,
     pub hidden: bool,
+    /// See [`Page::prefers_dark`].
+    pub dark: bool,
     /// Ancestor origins, nearest first.
     pub ancestor_origins: Vec<String>,
     pub inherited_policy: Option<Box<InheritedPolicy>>,

@@ -810,7 +810,8 @@ impl App {
             self.autoplay_menu_item(),
             MenuItem::new(&format!("Cookie dialogs: {}", self.settings.cookie_consent.label()), Action::CycleCookieConsent).key("click to change").sep(),
             MenuItem::new("Handled cookie dialogs…", Action::AutoCookies),
-            MenuItem::new("Settings", Action::Settings).key("Ctrl+,").sep(),
+            MenuItem::new(&format!("Theme: {}", self.settings.theme.name()), Action::CycleTheme).key("click to change").sep(),
+            MenuItem::new("Settings", Action::Settings).key("Ctrl+,"),
             MenuItem::new("About RabbitHole", Action::About),
             MenuItem::new("Quit", Action::Quit).key("Ctrl+Q").sep(),
         ];
@@ -1065,6 +1066,11 @@ impl App {
             Action::Bookmarks => self.navigate_tab(idx, "about:bookmarks", true),
             Action::History => self.navigate_tab(idx, "about:history", true),
             Action::Downloads => self.navigate_tab(idx, "about:downloads", true),
+            Action::CycleTheme => {
+                let next = self.settings.theme.next();
+                self.change_setting("theme", next.id());
+                self.set_status(format!("Theme: {}", next.name()));
+            }
             Action::Settings => self.navigate_tab(idx, "about:settings", true),
             Action::About => self.navigate_tab(idx, "about:version", true),
             Action::ZoomIn => self.set_zoom(self.tab().map(|t| t.zoom).unwrap_or(1.0) + 0.1),

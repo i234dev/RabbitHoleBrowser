@@ -258,7 +258,7 @@ impl App {
         let set = self.patch_set(area, area_px, scale, &overlays);
         let clear = self.gpu_clearances(set.embeds_ok, set.overlays_ok);
         let tab = self.tabs.get(self.active)?;
-        let thumb = PageScrollbar::new(area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1).map(|b| ThumbSpec { rect: b.thumb, color: pal().scroll_thumb });
+        let thumb = PageScrollbar::new(area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1).map(|b| ThumbSpec { rect: b.thumb, color: crate::gui::chrome::scroll_thumb(tab.frame.as_ref().map(|f| f.background)) });
         let input = SceneInput { frame: tab.frame.as_ref(), scroll: tab.shown_scroll(), scale, area, target: (w, h), tab: tab.id, clear, thumb, patch: PatchInfo { rects: &set.rects, video_patched: set.video_ok } };
         let mut p = plan(&input, &SceneConfig::default());
         let capacity = cache_config().capacity_slots;

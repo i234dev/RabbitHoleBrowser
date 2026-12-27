@@ -243,7 +243,13 @@ impl Arriving {
 
     /// Whether a link with this `media` applies to the screen.
     fn media_matches(&self, media: Option<&str>) -> bool {
+        self.use_color_scheme();
         media.filter(|m| !m.trim().is_empty()).is_none_or(|m| parse_media_query(m).evaluate_dpr(&crate::media_env(self.viewport, self.loader.load_scripts), self.loader.device_pixel_ratio))
+    }
+
+    /// (This thread may have styled another page last.)
+    fn use_color_scheme(&self) {
+        rabbithole_css::media::set_color_scheme(rabbithole_css::media::ColorScheme::new(self.loader.prefers_dark, None));
     }
 
     fn base(&self) -> &Url {
@@ -272,6 +278,7 @@ impl Arriving {
     /// The request element `n` stands for, as its later owner will build it,
     /// and the largest answer that one takes.
     fn request_of(&mut self, n: NodeId) -> Option<(Request, usize)> {
+        self.use_color_scheme();
         let script = crate::plan_script(&self.doc, n, &self.url, &mut self.script_base);
         let el = self.doc.element(n)?;
         let attr = |name: &str| el.attr(name).map(str::trim).filter(|v| !v.is_empty());

@@ -1043,6 +1043,12 @@ pub fn set_immersive(on: bool) {
     with_activity(|env, a| env.call_method(a, jni_str!("setImmersive"), jni_sig!("(Z)V"), &[JValue::Bool(on)]).map(|_| ()));
 }
 
+/// The system's dark mode (`uiMode`; the activity handles its changes, so
+/// this follows while the app runs).
+pub fn night_mode() -> bool {
+    app().is_some_and(|a| a.config().ui_mode_night() == winit::platform::android::activity::ndk::configuration::UiModeNight::Yes)
+}
+
 /// Dark system bar icons over a light chrome, light icons over a dark one,
 /// and a navigation bar in the colour of the bottom toolbar. Follows the
 /// chrome theme (which may differ from the system theme).

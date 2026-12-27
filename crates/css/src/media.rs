@@ -180,6 +180,49 @@ pub fn device_pixel_ratio() -> f32 {
     DEVICE_PIXEL_RATIO.with(|d| d.get())
 }
 
+rabbithole_tls::thread_local! {
+    static COLOR_SCHEME: std::cell::Cell<ColorScheme> = const { std::cell::Cell::new(ColorScheme { prefers_dark: false, page_dark: false }) };
+}
+
+/// The color scheme a document is styled with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ColorScheme {
+    /// The reader prefers dark (`prefers-color-scheme`). For an embedded
+    /// document this is the used scheme of the element that embeds it.
+    pub prefers_dark: bool,
+    /// What `color-scheme: normal` means in the document: dark when its
+    /// `<meta name=color-scheme>` leads there.
+    pub page_dark: bool,
+}
+
+impl ColorScheme {
+    pub fn new(prefers_dark: bool, meta: Option<&str>) -> ColorScheme {
+        ColorScheme { prefers_dark, page_dark: meta.is_some_and(|names| used_dark(names.split_ascii_whitespace(), prefers_dark)) }
+    }
+}
+
+/// Whether an element supporting the schemes `names` uses the dark one: when
+/// it is preferred, or the only one of the two there is.
+pub fn used_dark<'a>(names: impl Iterator<Item = &'a str>, prefers_dark: bool) -> bool {
+    let (mut light, mut dark) = (false, false);
+    for name in names {
+        light |= name.eq_ignore_ascii_case("light");
+        dark |= name.eq_ignore_ascii_case("dark");
+    }
+    dark && (prefers_dark || !light)
+}
+
+/// Set the scheme of the document whose rules are evaluated next. Light by
+/// default.
+pub fn set_color_scheme(scheme: ColorScheme) {
+    COLOR_SCHEME.with(|s| s.set(scheme));
+}
+
+/// See [`set_color_scheme`].
+pub fn color_scheme() -> ColorScheme {
+    COLOR_SCHEME.with(|s| s.get())
+}
+
 /// The size of the screen the page is on (`device-width`, `device-height`
 /// and `device-aspect-ratio`), set by the embedder from the top-level
 /// viewport. Frames share it; without it the viewport stands for the
@@ -242,7 +285,7 @@ fn feature_info(name: &str) -> Option<FeatureInfo> {
         "display-state" => d(&["fullscreen", "maximized", "minimized", "normal"], "normal"),
         "navigation-controls" => d(&["none", "back-button"], "none"),
         "resizable" => d(&["true", "false"], "true"),
-        "prefers-color-scheme" => d(&["light", "dark"], "light"),
+        "prefers-color-scheme" => d(&["light", "dark"], if color_scheme().prefers_dark { "dark" } else { "light" }),
         "prefers-reduced-motion" | "prefers-reduced-data" | "prefers-reduced-transparency" => d(&["no-preference", "reduce"], "no-preference"),
         "prefers-contrast" => d(&["no-preference", "more", "less", "custom"], "no-preference"),
         "forced-colors" => d(&["none", "active"], "none"),

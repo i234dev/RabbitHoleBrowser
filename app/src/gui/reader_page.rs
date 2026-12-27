@@ -73,10 +73,10 @@ const CSS_DARK: &str =
     "--bg:#1b1c1e;--fg:#dcdcdc;--muted:#9a9a9a;--link:#8ab4f8;--rule:#38393c;--code:#27282b;";
 
 fn shell(title: &str, body: &str) -> String {
-    let vars = if is_dark() { CSS_DARK } else { CSS_LIGHT };
+    let vars = if is_dark() { format!(":root{{{CSS_DARK}}}") } else { format!(":root{{{CSS_LIGHT}}}@media (prefers-color-scheme:dark){{:root{{{CSS_DARK}}}}}") };
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>\
-:root{{{vars}}}\
+{vars}\
 body{{margin:0;background:var(--bg);color:var(--fg);font-family:Georgia,'Times New Roman',serif;font-size:19px;line-height:1.6}}\
 .reader{{max-width:38em;margin:0 auto;padding:28px 18px 64px 18px}}\
 .reader a{{color:var(--link);text-decoration:underline}}\

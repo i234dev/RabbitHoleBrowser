@@ -549,7 +549,8 @@ impl Tree {
         if idx == app.active && !sites::can_start_frame(tab, epoch, &site, self.partition) {
             app.make_room_for_frame(tab, epoch, &site, self.partition);
         }
-        let config = bucket.config(app, site, embedding, view);
+        let mut config = bucket.config(app, site, embedding, view);
+        config.settings.dark = self.nodes[pos].spec.dark;
         let handle = ContentHandle::spawn(tab, epoch, config, app.sink.clone());
         let Some(binding) = handle.binding_id() else {
             let full = handle.admission_rejected();
@@ -693,7 +694,11 @@ impl Tree {
                 spec.interactive = frame.interactive;
                 spec.warped = frame.warped;
                 spec.fullscreen = frame.fullscreen;
+                let dark = (spec.dark != frame.dark).then_some(frame.dark);
                 spec.dark = frame.dark;
+                if let (Some(dark), Some(doc)) = (dark, self.nodes[pos].document.as_ref()) {
+                    doc.handle.send(ToContent::Theme(dark));
+                }
                 self.resize(app, idx, pos, hidden);
                 if pos < self.nodes.len() { self.sync_fullscreen(app, idx, pos); }
                 continue;

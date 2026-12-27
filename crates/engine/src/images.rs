@@ -802,7 +802,7 @@ pub struct ImageState {
     /// Elements left with a broken placeholder because image loading was
     /// off; they are requested for real when it is turned on.
     skipped: HashSet<NodeId>,
-    environment: Option<(Viewport, f32)>,
+    environment: Option<(Viewport, f32, bool)>,
     /// Includes queued URLs so restyles share the request and load waits for it.
     in_flight: HashSet<String>,
     queue: Arc<Mutex<ImageQueue>>,
@@ -1408,6 +1408,25 @@ impl Engine {
         self.loader.device_pixel_ratio = dpr;
     }
 
+    /// Whether the reader prefers dark pages (`prefers-color-scheme`,
+    /// `color-scheme`). [`Engine::update_color_scheme`] takes it to a page
+    /// that is already there.
+    pub fn set_prefers_dark(&mut self, dark: bool) {
+        self.prefers_dark = dark;
+        self.loader.prefers_dark = dark;
+    }
+
+    /// Style `page` for the preference in force. Frames follow the scheme of
+    /// their elements. Returns whether it changed.
+    pub fn update_color_scheme(&self, page: &mut Page) -> bool {
+        if page.prefers_dark == self.prefers_dark {
+            return false;
+        }
+        page.set_prefers_dark(self.prefers_dark);
+        self.restyle(page);
+        true
+    }
+
     /// The whole display in CSS pixels (`screen.width`, `device-width`), or
     /// `None` when unknown (the page viewport stands for it). Takes effect
     /// on the next restyle.
@@ -1428,9 +1447,10 @@ impl Engine {
         page.image_state.clock.get_or_insert(self.start);
         page.image_state.last_sync_scroll = page.page_scroll;
         let vp = page.viewport;
+        rabbithole_css::media::set_color_scheme(page.color_scheme());
         let dpr = self.device_pixel_ratio;
         let scripting = self.scripting;
-        let environment = (vp, dpr);
+        let environment = (vp, dpr, page.prefers_dark);
         let environment_changed = page.image_state.environment.replace(environment).is_some_and(|previous| previous != environment);
         let epoch = page.doc.epoch();
         let dom_changed = page.image_state.synced_epoch.replace(epoch) != Some(epoch);

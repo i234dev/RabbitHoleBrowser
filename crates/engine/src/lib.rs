@@ -508,6 +508,8 @@ pub struct Loader {
     pub max_fonts: usize,
     /// Device pixels per CSS pixel (picks `srcset` candidates).
     pub device_pixel_ratio: f32,
+    /// The reader prefers dark pages (picks sources with a `media`).
+    pub prefers_dark: bool,
     /// Page whose subresources are being fetched (referer / Sec-Fetch-Site).
     pub initiator: Option<Url>,
     /// The Resource Timing records of the document the requests are for.
@@ -765,6 +767,17 @@ fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSe
 /// with the legacy keywords).
 fn document_referrer_policy(doc: &Document) -> Option<rabbithole_net::ReferrerPolicy> {
     doc.descendants(Document::ROOT).filter_map(|n| meta_referrer_policy(doc, n)).last()
+}
+
+/// The schemes of the first `<meta name="color-scheme">` whose content is
+/// valid (HTML §4.2.5.1).
+fn document_color_scheme(doc: &Document) -> Option<String> {
+    let ident = |s: &str| s.starts_with(|c: char| c.is_alphabetic() || c == '-' || c == '_') && s.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+    doc.descendants(Document::ROOT)
+        .filter(|&n| doc.is_element(n, "meta") && doc.attr(n, "name").is_some_and(|v| v.trim().eq_ignore_ascii_case("color-scheme")))
+        .filter_map(|n| doc.attr(n, "content"))
+        .find(|v| !v.trim().is_empty() && v.split_ascii_whitespace().all(ident))
+        .map(str::to_string)
 }
 
 /// The policy element `n` gives its document.
@@ -1233,6 +1246,7 @@ impl Default for Loader {
             max_background_images: 40,
             max_fonts: 24,
             device_pixel_ratio: 1.0,
+            prefers_dark: false,
             initiator: None,
             timings: None,
             origin: None,
@@ -1512,6 +1526,7 @@ impl Loader {
         let t = std::time::Instant::now();
         let mut style_refusals = Vec::new();
         rabbithole_css::media::set_device_pixel_ratio(self.device_pixel_ratio);
+        rabbithole_css::media::set_color_scheme(rabbithole_css::media::ColorScheme::new(self.prefers_dark, None));
         let env = media_env(viewport, self.load_scripts);
         let mut late_sheets = Vec::new();
         let wait = if self.defer_scripts { Wait::InUse(&mut late_sheets) } else { Wait::All };
@@ -1905,6 +1920,7 @@ impl Loader {
     /// the cache, so that collecting them later does not wait for the
     /// network. Runs on a background thread.
     pub(crate) fn fetch_css_with_imports(&self, urls: &[CssRequest], env: MediaEnv) {
+        rabbithole_css::media::set_color_scheme(rabbithole_css::media::ColorScheme::new(self.prefers_dark, None));
         let mut level = urls.to_vec();
         for _ in 0..MAX_IMPORT_DEPTH {
             if level.is_empty() {
@@ -2980,6 +2996,8 @@ pub struct Engine {
     pub start: std::time::Instant,
     /// Device pixels per CSS pixel (see [`Engine::set_device_pixel_ratio`]).
     pub device_pixel_ratio: f32,
+    /// The reader prefers dark pages (see [`Engine::set_prefers_dark`]).
+    pub(crate) prefers_dark: bool,
     /// The whole display in CSS pixels, when the embedder knows it (see [`Engine::set_screen_size`]).
     pub screen_size: Option<(f32, f32)>,
     /// How `confirm()`/`prompt()` are answered on newly built pages
@@ -3090,6 +3108,10 @@ pub struct Page {
     pub script: ScriptState,
     /// Hash of the document's stylesheet sources (to detect changes).
     pub sheet_signature: u64,
+    /// The reader prefers dark. In a frame: its element's used scheme is dark.
+    pub prefers_dark: bool,
+    /// The schemes the document's `<meta name=color-scheme>` lists.
+    pub(crate) color_scheme_meta: Option<String>,
     /// Collect the sheets once more at the next flush (the cosmetic filter
     /// sheet depends on the classes and ids present after scripts ran: set
     /// when the `load` event fires).
@@ -3289,6 +3311,7 @@ impl Engine {
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
+            prefers_dark: false,
             screen_size: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
@@ -3323,6 +3346,7 @@ impl Engine {
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
+            prefers_dark: false,
             screen_size: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
@@ -3713,6 +3737,8 @@ impl Engine {
             snap_held: Vec::new(),
             pointer: pointer::PointerState::default(),
             sheet_signature: 0,
+            prefers_dark: frame.as_ref().map_or(self.prefers_dark, |f| f.dark),
+            color_scheme_meta: None,
             cosmetic_rescan: false,
             cosmetic_sheet: None,
             image_state: images::ImageState::default(),
@@ -3792,6 +3818,7 @@ impl Engine {
         }
         page.script.dialog_policy = self.dialog_policy.clone();
         page.sheet_signature = stylesheet_signature(&page.doc);
+        page.color_scheme_meta = document_color_scheme(&page.doc);
         page.resources.progressive = self.loader.defer_scripts && page.frame_depth == 0;
         let mut late_sheets = std::mem::take(&mut loaded.late_sheets);
         self.apply_load_time_style_policy(&mut page, style_refusals, &mut late_sheets);
@@ -4396,6 +4423,53 @@ fn empty_layout() -> LayoutTree {
     LayoutTree::empty()
 }
 
+/// `SvgTree::parse_view` for a document that sees the preference `dark`.
+fn parse_svg(text: &str, viewport: Option<(f32, f32)>, fragment: Option<&str>, dark: bool) -> Option<rabbithole_svg::SvgTree> {
+    let before = rabbithole_css::media::color_scheme();
+    rabbithole_css::media::set_color_scheme(rabbithole_css::media::ColorScheme::new(dark, None));
+    let tree = rabbithole_svg::SvgTree::parse_view(text, viewport, fragment);
+    rabbithole_css::media::set_color_scheme(before);
+    tree
+}
+
+/// An SVG document as an image, for elements of one color scheme.
+fn svg_image(text: &Arc<str>, fragment: &Option<String>, dark: bool) -> Option<Image> {
+    let tree = parse_svg(text, None, fragment.as_deref(), dark)?;
+    let (w, h) = tree.resolve_size(None, None);
+    let scale = if w.max(h) < 512.0 { 2.0 } else { 1.0 };
+    let (pw, ph) = ((w * scale).round().clamp(1.0, 2048.0) as u32, (h * scale).round().clamp(1.0, 2048.0) as u32);
+    rabbithole_tls::thread_local! {
+        static SVG_FONTS: FontContext = FontContext::new();
+    }
+    let mut img = SVG_FONTS.with(|fonts| tree.rasterize(fonts, pw, ph)).with_natural_size(w.round().max(1.0) as u32, h.round().max(1.0) as u32);
+    let (iw, ih, viewbox) = tree.intrinsic_size();
+    // A zero `width` or `height` is a natural dimension of zero; a
+    // zero height follows the width through the `viewBox` ratio.
+    let zero = tree.zero_size();
+    if zero.0 || zero.1 {
+        let nw = if zero.0 { 0.0 } else { img.natural_width as f32 };
+        let nh = match viewbox.filter(|v| v.w > 0.0 && v.h > 0.0) {
+            _ if !zero.1 => img.natural_height as f32,
+            Some(v) if !zero.0 => nw * v.h / v.w,
+            _ => 0.0,
+        };
+        (img.natural_width, img.natural_height) = (nw.round() as u32, nh.round() as u32);
+    }
+    img.no_ratio = viewbox.is_none() && !(iw.is_some() && ih.is_some());
+    // Natural dimensions (CSS Images 3 §4.1 / SVG 2 §8.2): each of
+    // width and height when given in absolute units; the ratio from
+    // both of them, else from the viewBox.
+    let ratio = match (iw, ih) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+        (Some(_), Some(_)) => None,
+        _ => viewbox.filter(|v| v.w > 0.0 && v.h > 0.0).map(|v| v.w / v.h),
+    };
+    let mut vector = rabbithole_gfx::image::Vector::new(iw, ih, ratio, Box::new(SvgImageRender { text: text.clone(), fragment: fragment.clone(), dark }));
+    vector.zero_size = tree.zero_size();
+    img.vector = Some(Arc::new(vector));
+    Some(img)
+}
+
 /// Decode a raster image, or rasterize an SVG document at its intrinsic
 /// size (×2 for crispness when scaled, capped at 2048 px).
 fn decode_image(bytes: &[u8], content_type: &str, path: &str, fragment: Option<&str>) -> Option<Image> {
@@ -4403,41 +4477,15 @@ fn decode_image(bytes: &[u8], content_type: &str, path: &str, fragment: Option<&
         || path.to_ascii_lowercase().ends_with(".svg")
         || (bytes.len() > 5 && bytes.iter().take(512).any(|&b| b == b'<') && std::str::from_utf8(&bytes[..bytes.len().min(2048)]).map(|s| s.contains("<svg")).unwrap_or(false));
     if looks_svg {
-        let text = decode_text(bytes, None);
+        let text: Arc<str> = decode_text(bytes, None).into();
         let fragment = fragment.map(str::to_string);
-        let tree = rabbithole_svg::SvgTree::parse_view(&text, None, fragment.as_deref())?;
-        let (w, h) = tree.resolve_size(None, None);
-        let scale = if w.max(h) < 512.0 { 2.0 } else { 1.0 };
-        let (pw, ph) = ((w * scale).round().clamp(1.0, 2048.0) as u32, (h * scale).round().clamp(1.0, 2048.0) as u32);
-        rabbithole_tls::thread_local! {
-            static SVG_FONTS: FontContext = FontContext::new();
+        let mut img = svg_image(&text, &fragment, false)?;
+        if text.contains("prefers-color-scheme") {
+            let dark = svg_image(&text, &fragment, true).map(Arc::new);
+            if let Some(vector) = img.vector.as_mut().and_then(Arc::get_mut) {
+                vector.dark = dark;
+            }
         }
-        let mut img = SVG_FONTS.with(|fonts| tree.rasterize(fonts, pw, ph)).with_natural_size(w.round().max(1.0) as u32, h.round().max(1.0) as u32);
-        let (iw, ih, viewbox) = tree.intrinsic_size();
-        // A zero `width` or `height` is a natural dimension of zero; a
-        // zero height follows the width through the `viewBox` ratio.
-        let zero = tree.zero_size();
-        if zero.0 || zero.1 {
-            let nw = if zero.0 { 0.0 } else { img.natural_width as f32 };
-            let nh = match viewbox.filter(|v| v.w > 0.0 && v.h > 0.0) {
-                _ if !zero.1 => img.natural_height as f32,
-                Some(v) if !zero.0 => nw * v.h / v.w,
-                _ => 0.0,
-            };
-            (img.natural_width, img.natural_height) = (nw.round() as u32, nh.round() as u32);
-        }
-        img.no_ratio = viewbox.is_none() && !(iw.is_some() && ih.is_some());
-        // Natural dimensions (CSS Images 3 §4.1 / SVG 2 §8.2): each of
-        // width and height when given in absolute units; the ratio from
-        // both of them, else from the viewBox.
-        let ratio = match (iw, ih) {
-            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
-            (Some(_), Some(_)) => None,
-            _ => viewbox.filter(|v| v.w > 0.0 && v.h > 0.0).map(|v| v.w / v.h),
-        };
-        let mut vector = rabbithole_gfx::image::Vector::new(iw, ih, ratio, Box::new(SvgImageRender { text, fragment }));
-        vector.zero_size = tree.zero_size();
-        img.vector = Some(Arc::new(vector));
         return Some(img);
     }
     Image::decode(bytes)
@@ -4446,9 +4494,10 @@ fn decode_image(bytes: &[u8], content_type: &str, path: &str, fragment: Option<&
 /// Renders an SVG image document at concrete sizes (re-parsed per new
 /// size; renderings are cached by the image).
 struct SvgImageRender {
-    text: String,
+    text: Arc<str>,
     /// The `<view>` shown (URL fragment).
     fragment: Option<String>,
+    dark: bool,
 }
 
 impl rabbithole_gfx::image::VectorRender for SvgImageRender {
@@ -4456,7 +4505,7 @@ impl rabbithole_gfx::image::VectorRender for SvgImageRender {
         rabbithole_tls::thread_local! {
             static SVG_FONTS: FontContext = FontContext::new();
         }
-        let tree = rabbithole_svg::SvgTree::parse_view(&self.text, Some((w, h)), self.fragment.as_deref())?;
+        let tree = parse_svg(&self.text, Some((w, h)), self.fragment.as_deref(), self.dark)?;
         Some(SVG_FONTS.with(|fonts| tree.rasterize_viewport(fonts, w, h, scale)))
     }
 }
@@ -4659,6 +4708,7 @@ fn page_media_env(page: &Page, scripting: bool, dpr: f32) -> MediaEnv {
     if page.frame_depth == 0 {
         rabbithole_css::media::set_device_size(Some(MEDIA_SCREEN.with(|s| s.get()).unwrap_or((page.viewport.width, page.viewport.height))));
     }
+    rabbithole_css::media::set_color_scheme(page.color_scheme());
     let mut env = media_env(page.viewport, scripting);
     if page.frame_depth > 0 {
         // A frame's viewport is clamped to 1px; a collapsed frame is 0.

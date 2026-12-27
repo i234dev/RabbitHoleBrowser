@@ -497,6 +497,18 @@ fn reader_of(page: &Url, url: &Url) -> bool {
             .is_some_and(|source| source.scheme == "file" && source.without_fragment() == url.without_fragment())
 }
 
+/// Whether the system asks for dark colors. On Android it tells so before
+/// there is a window.
+fn os_prefers_dark(window: Option<&Window>) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let _ = window;
+        android::night_mode()
+    }
+    #[cfg(not(target_os = "android"))]
+    window.is_some_and(|w| w.theme() == Some(winit::window::Theme::Dark))
+}
+
 impl App {
     fn new(start_urls: Vec<String>, options: GuiOptions, profile: Profile, sink: Sink) -> App {
         let cookies = if options.private { Arc::new(Mutex::new(CookieJar::default())) } else { profile.load_cookies() };
@@ -629,7 +641,7 @@ impl App {
             page_orientation: content::OrientationLock::None,
             fullscreen_exit_sent: None,
             settings,
-            os_dark: false,
+            os_dark: os_prefers_dark(None),
             dark: false,
             devtools_open: false,
             panel: Panel::Console,
@@ -931,6 +943,7 @@ impl App {
             ask_download: self.settings.ask_download,
             consent: ConsentPolicy { mode: self.settings.cookie_consent, sites: self.autocookies.sites.clone() },
             tiles: self.settings.tiled_rendering,
+            dark: self.dark,
         }
     }
 
@@ -977,6 +990,13 @@ impl App {
         self.request_redraw();
     }
 
+    /// The system went to its light or dark mode.
+    pub(crate) fn set_os_dark(&mut self, dark: bool) {
+        if std::mem::replace(&mut self.os_dark, dark) != dark && self.settings.theme == ThemeChoice::System {
+            self.change_setting("theme", "system");
+        }
+    }
+
     /// Change one setting (settings page, menus); returns false for an
     /// invalid value.
     pub(crate) fn change_setting(&mut self, key: &str, value: &str) -> bool {
@@ -985,12 +1005,14 @@ impl App {
         }
         self.settings.save(&self.profile.settings_path());
         self.apply_engine_settings();
+        if key == "theme" {
+            self.apply_theme();
+        }
         rabbithole_engine::tiles::set_setting(self.settings.tiled_rendering);
         gpu::set_setting(self.settings.gpu_compositing);
         self.broadcast_settings();
         match key {
             "theme" => {
-                self.apply_theme();
                 // Re-render open internal pages in the new colours.
                 for i in 0..self.tabs.len() {
                     let about = self.tabs[i].current_url.clone().filter(|u| u.scheme == "about" && u.path != "home" && u.path != "text");
@@ -4146,7 +4168,7 @@ impl ApplicationHandler<UserEvent> for App {
         // a text field is tapped instead.
         #[cfg(not(target_os = "android"))]
         window.set_ime_allowed(true);
-        self.os_dark = window.theme() == Some(winit::window::Theme::Dark);
+        self.set_os_dark(os_prefers_dark(Some(&window)));
         self.window = Some(window);
         #[cfg(target_os = "android")]
         self.presenter.cover(android::reveal_content);
@@ -4299,6 +4321,8 @@ impl ApplicationHandler<UserEvent> for App {
             self.save_session();
         }
         #[cfg(target_os = "android")]
+        self.set_os_dark(android::night_mode());
+        #[cfg(target_os = "android")]
         self.tick_touch(event_loop);
         if self.hang_bar_outdated() {
             self.request_redraw();
@@ -4354,10 +4378,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.request_redraw();
             }
             WindowEvent::ThemeChanged(theme) => {
-                self.os_dark = theme == winit::window::Theme::Dark;
-                if self.settings.theme == ThemeChoice::System {
-                    self.change_setting("theme", "system");
-                }
+                self.set_os_dark(theme == winit::window::Theme::Dark);
             }
             WindowEvent::RedrawRequested => {
                 if !self.frame_ready() {
