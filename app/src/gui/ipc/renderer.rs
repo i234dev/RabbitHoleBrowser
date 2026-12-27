@@ -1877,7 +1877,8 @@ fn queue_shared_frame(out: &Out, pool: &Mutex<Pool>, reserved: u32, payload: Vec
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame, video: Option<&VideoInfo>) -> bool {
     use super::tile_pool::{max_grants, Need, GRANT_BYTES};
-    let Some(tiles) = &frame.tiles else { return false };
+    // (What the browser would end this process for goes out as a canvas: a window too far down a page.)
+    let Some(tiles) = frame.tiles.as_ref().filter(|t| crate::gui::content::tiles::tree_valid(&t.tree)) else { return false };
     let prepared = loop {
         let need = match lock(&ctx.tiles).prepare(tiles) {
             Ok(p) => break p,
@@ -1923,7 +1924,8 @@ fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame,
 /// nothing was sent (no credit, too many changes): the caller sends the canvas.
 #[cfg(target_os = "macos")]
 fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame, video: Option<&VideoInfo>) -> bool {
-    let Some(tiles) = &frame.tiles else { return false };
+    // (What the browser would end this process for goes out as a canvas: a window too far down a page.)
+    let Some(tiles) = frame.tiles.as_ref().filter(|t| crate::gui::content::tiles::tree_valid(&t.tree)) else { return false };
     let prepared = match lock(&ctx.tiles).prepare_chunked(tiles, &mut |bytes| ctx.tile_credits.acquire(out, tab, epoch, bytes)) {
         Ok(p) => p,
         Err(_) => return false,

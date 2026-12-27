@@ -3852,6 +3852,26 @@ pub(crate) mod tests {
         next_frame(&rx, 30, |f| f.tiles.is_none() && f.pixel(10, 5) == Some(blue));
     }
 
+    /// Tiles are numbered up to a limit: a longer page is shown further down too.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_window_past_the_last_tile_is_shown_as_a_canvas() {
+        const TALL: u32 = 1_100_000;
+        let _env = ChildEnv::set(&[("RH_TILES", "1")]);
+        let (handle, rx) = start(config(ViewSize::new(600, 500, 1.0)));
+        load(&handle, &format!("<!doctype html><body style='margin:0'><div style='height:{TALL}px'></div><div id=end style='height:4000px;background:#f00'></div></body>"));
+        next_frame(&rx, 60, |f| f.tiles.is_some());
+        handle.send(ToContent::Scroll { x: 0.0, y: TALL as f32 + 3500.0 });
+        let red = Color::rgb(255, 0, 0).to_u32();
+        next_frame(&rx, 60, |f| f.scroll.1 > TALL as f32 && f.tiles.is_none() && f.pixel(10, 5) == Some(red));
+        handle.send(ToContent::Eval("document.getElementById('end').style.background='#00f'".into()));
+        let blue = Color::rgb(0, 0, 255).to_u32();
+        next_frame(&rx, 30, |f| f.pixel(10, 5) == Some(blue));
+        // And tiles again at the top.
+        handle.send(ToContent::Scroll { x: 0.0, y: 0.0 });
+        next_frame(&rx, 30, |f| f.scroll.1 == 0.0 && f.tiles.is_some());
+    }
+
     /// A renderer with the tiled rendering setting as given and `RH_TILES` as given
     /// (empty: not set): are its frames tile frames (`true`) or canvases (`false`)?
     #[cfg(any(target_os = "linux", target_os = "macos"))]
