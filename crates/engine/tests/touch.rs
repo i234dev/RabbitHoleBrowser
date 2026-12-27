@@ -776,6 +776,128 @@ fn visual_viewport_reports_the_zoom_and_only_its_own_events() {
     assert_eq!(eval(&e, &mut p, "log.join()"), "vv resize 1,vv scroll 1");
 }
 
+fn phone_response(e: &mut Engine, mime: &str, body: &str) -> rabbithole_engine::LoadedPage {
+    use rabbithole_engine::{net::Response, PhoneViewport};
+    e.viewport_meta = Some(1.0);
+    e.set_device_pixel_ratio(2.5);
+    e.set_screen_size(Some((360.0, 720.0)));
+    e.loader.load_images = false;
+    let mut loader = e.loader.clone();
+    let phone = PhoneViewport { width: 900, height: 1600, device_scale: 2.5, screen: e.screen_size };
+    loader.phone_viewport = Some(phone);
+    loader.load_response(Response {
+        url: Url::parse("https://example.test/page").unwrap(),
+        opaque: false, status: 200, content_type: mime.into(), charset: None,
+        body: body.as_bytes().to_vec(), headers: Vec::new(), status_text: None,
+    }, phone.layout(false, 1.0).viewport)
+}
+
+const PHONE_AREA: Viewport = Viewport { width: 360.0, height: 640.0 };
+
+fn phone_page(e: &mut Engine, body: &str) -> Page {
+    let loaded = phone_response(e, "text/html", &format!("<!doctype html>{body}"));
+    e.build_page(loaded, PHONE_AREA)
+}
+
+#[test]
+fn desktop_layout_is_used_for_discovery_css_the_first_script_and_pinch() {
+    let mut e = engine();
+    let mut p = phone_page(&mut e, r#"
+        <style>#probe{width:3px}@media (width:980px) and (device-width:360px){#probe{width:50vw}}</style>
+        <div id=probe></div><script>
+        window.readSize = () => [innerWidth,innerHeight,document.documentElement.clientWidth,
+          window.visualViewport.width, Math.round(visualViewport.scale*980),
+          devicePixelRatio, screen.width, screen.height, matchMedia('(width:980px)').matches,
+          document.getElementById('probe').offsetWidth].join();
+        window.first = readSize();
+        </script>"#);
+    assert!(p.wide_viewport());
+    assert_eq!(p.viewport.width, 980.0);
+    assert_eq!(eval(&e, &mut p, "first"), "980,1742,980,980,360,2.5,360,720,true,490");
+    e.set_visual_viewport(&mut p, 2.0, 100.0, 50.0);
+    assert_eq!(eval(&e, &mut p, "readSize()"), "980,1742,980,490,720,2.5,360,720,true,490");
+    let loaded = phone_response(&mut e, "text/html; charset=utf-8", "<p>text");
+    assert_eq!(loaded.viewport.width, 980.0);
+}
+
+#[test]
+fn late_viewport_tags_are_read_in_tree_order_even_within_one_script() {
+    let mut e = engine();
+    let mut p = phone_page(&mut e, r#"<style>div{width:100vw}</style><div id=box></div>"#);
+    let read = r#"
+        window.size = () => [innerWidth,Math.round(visualViewport.scale*980),
+            matchMedia('(width:980px)').matches,document.getElementById('box').offsetWidth].join();
+        window.m = document.createElement('meta');
+        m.name='VIEWPORT'; m.content='width=device-width'; size()
+    "#;
+    let wide = "980,360,true,980";
+    let narrow = "360,980,false,360";
+    assert_eq!(eval(&e, &mut p, read), wide, "detached");
+    assert_eq!(eval(&e, &mut p, "document.head.appendChild(m); size()"), narrow);
+    assert_eq!(eval(&e, &mut p, "m.content='initial-scale=2'; size()"), "180,1960,false,180");
+    assert_eq!(eval(&e, &mut p, "window.n=m.cloneNode(true); n.content='width=600'; document.body.appendChild(n); size()"), narrow);
+    assert_eq!(eval(&e, &mut p, "document.head.insertBefore(n,m); size()"), "180,1960,false,180");
+    assert_eq!(eval(&e, &mut p, "m.name='other'; size()"), narrow);
+    assert_eq!(eval(&e, &mut p, "n.remove(); size()"), wide);
+    assert!(p.wide_viewport());
+}
+
+#[test]
+fn only_missing_viewport_tags_select_the_wide_default() {
+    let mut e = engine();
+    for (meta, width) in [
+        ("<meta name=viewport>", 360.0),
+        ("<meta name=Viewport content=''>", 360.0),
+        ("<meta name=viewport content='unknown=1'>", 360.0),
+        ("<meta name=viewport content='width=600,initial-scale=2'>", 360.0),
+        ("<meta name=viewport content='initial-scale=0.5'>", 360.0),
+        ("<meta name=viewport content='initial-scale=2'>", 180.0),
+        ("<meta name=viewport content='width=device-width'>", 360.0),
+        ("<meta name=description content='viewport'>", 980.0),
+        ("<template><meta name=viewport></template>", 980.0),
+    ] {
+        let p = phone_page(&mut e, &format!("{meta}<p>text"));
+        assert_eq!(p.viewport.width, width, "{meta}");
+        assert_eq!(p.wide_viewport(), width == 980.0, "{meta}");
+    }
+}
+
+#[test]
+fn other_media_internal_documents_and_desktop_keep_their_own_viewport() {
+    let mut e = engine();
+    for mime in ["text/plain", "application/json", "image/png", "image/svg+xml"] {
+        let loaded = phone_response(&mut e, mime, "<svg/>");
+        assert_eq!(loaded.viewport, PHONE_AREA, "{mime}");
+        let p = e.build_page_unscripted(loaded, PHONE_AREA);
+        assert!(p.phone_layout().is_none(), "{mime}");
+        assert_eq!(p.viewport, PHONE_AREA);
+    }
+    for address in ["about:home", "about:blank", "about:reader", "https://example.test/error"] {
+        let p = e.load_html("<p>generated", Url::parse(address).unwrap(), PHONE_AREA);
+        assert!(p.phone_layout().is_none());
+        assert_eq!(p.viewport, PHONE_AREA);
+    }
+    let loaded = phone_response(&mut e, "text/html", "<p>page");
+    e.viewport_meta = None;
+    let mut p = e.build_page(loaded, PHONE_AREA);
+    assert!(!p.wide_viewport());
+    assert_eq!(eval(&e, &mut p, "innerWidth+' '+visualViewport.scale"), "360 1");
+}
+
+#[test]
+fn a_phone_frame_measures_its_box_and_ignores_its_own_viewport_meta() {
+    let mut e = engine();
+    let mut p = phone_page(&mut e, r#"<iframe id=child style="border:0;width:300px;height:120px"
+        srcdoc="<meta name=viewport content='initial-scale=2'><script>window.size=()=>[innerWidth,visualViewport.scale,devicePixelRatio].join()</script>"></iframe>"#);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while p.frames_loading() && std::time::Instant::now() < deadline {
+        e.tick(&mut p);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    e.set_visual_viewport(&mut p, 3.0, 40.0, 50.0);
+    assert_eq!(eval(&e, &mut p, "innerWidth+' '+child.contentWindow.size()"), "980 300,1,2.5");
+}
+
 #[test]
 fn a_subframe_sees_no_pinch_zoom() {
     let mut e = engine();

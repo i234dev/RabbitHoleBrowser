@@ -166,6 +166,12 @@ impl Arriving {
         let mut doc = Document::new();
         doc.allow_declarative_shadow_roots = true;
         let policies = crate::frames::embedding_headers(headers).0.iter().flat_map(|(value, report_only)| csp::parse_header(value, url, *report_only)).collect();
+        let viewport = if let Some(phone) = loader.phone_viewport {
+            rabbithole_css::media::set_device_size(Some(phone.screen_css()));
+            phone.layout(true, 1.0).viewport
+        } else {
+            viewport
+        };
         Arriving { loader, early, url: url.clone(), viewport, text: Some(TextStream::new(charset)), parser, doc, seen: 0, base: None, script_base: Default::default(), policies, connected: Default::default() }
     }
 
@@ -212,6 +218,13 @@ impl Arriving {
         let named: Vec<NodeId> = new.filter(|&n| {
             self.doc.element(n).is_some_and(|el| matches!(el.tag.as_str(), "base" | "meta" | "link" | "script" | "img")) && self.doc.tree_root(n) == Document::ROOT
         }).collect();
+        // Use the layout known so far for media-dependent early requests.
+        // Re-evaluate the complete document for the final discovery pass.
+        if let Some(phone) = self.loader.phone_viewport {
+            if named.iter().any(|&n| crate::visual::viewport_tag(&self.doc, n)) {
+                self.viewport = phone.for_document(&self.doc).viewport;
+            }
+        }
         // The rules first: they hold for all that came with them.
         for &n in &named {
             self.look_at_rules(n);

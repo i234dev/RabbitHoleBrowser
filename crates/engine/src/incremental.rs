@@ -619,6 +619,9 @@ impl Engine {
     /// and dynamic state, restyling only what changed. Layout is marked
     /// dirty (see [`Engine::flush_layout`]).
     pub fn flush_style(&self, page: &mut Page) {
+        if page.visual.phone.is_some() {
+            page.viewport = page.layout_viewport();
+        }
         page.incr.unrendered.get_mut().clear();
         page.incr.unrendered_chains.get_mut().clear();
         *page.incr.sheet_scan.get_mut() = Default::default();

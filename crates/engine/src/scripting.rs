@@ -1910,7 +1910,8 @@ impl HostEnv for EngineEnv<'_> {
         Some((width, self.page.content_height().max(vp.height)))
     }
     fn viewport(&self) -> (f32, f32) {
-        (self.page.viewport.width, self.page.viewport.height)
+        let vp = self.page.layout_viewport();
+        (vp.width, vp.height)
     }
     fn device_pixel_ratio(&self) -> f32 {
         self.engine.device_pixel_ratio
@@ -1919,11 +1920,11 @@ impl HostEnv for EngineEnv<'_> {
         self.page.color_scheme()
     }
     fn screen_size(&self) -> Option<(f32, f32)> {
-        self.engine.screen_size
+        self.engine.screen_size.or_else(|| self.page.visual.phone.map(crate::PhoneViewport::screen_css))
     }
     fn fresh_viewport(&mut self) -> (f32, f32) {
         self.sync_frame_viewport();
-        (self.page.viewport.width, self.page.viewport.height)
+        self.viewport()
     }
     fn manual_scroll_restoration(&self) -> bool {
         self.page.manual_scroll_restoration
@@ -1936,6 +1937,9 @@ impl HostEnv for EngineEnv<'_> {
         self.engine.inner_size(self.page, size)
     }
     fn layout_zoom(&self) -> f32 {
+        if let Some(layout) = self.page.phone_layout() {
+            return layout.zoom;
+        }
         let top = self.engine.frames.borrow().parent(self.page.frame_id).is_none();
         self.engine.viewport_meta.filter(|_| top).unwrap_or(1.0)
     }

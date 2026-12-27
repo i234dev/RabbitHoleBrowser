@@ -56,7 +56,7 @@ mod view_transition;
 mod visual;
 
 pub use select::{SelectStart, TextRun};
-pub use visual::{ScreenAnchor, ZoomLimits};
+pub use visual::{PhoneLayout, PhoneViewport, ScreenAnchor, ZoomLimits};
 
 pub use forms::{ChosenFile, ControlKind};
 pub use pointer::{ClickAction, Modifiers};
@@ -514,6 +514,9 @@ pub struct Loader {
     pub max_fonts: usize,
     /// The address of the page's icon, in the batch that loads it.
     pub(crate) icon: Option<Url>,
+    /// Set on the loader of a top-level phone navigation, so resource
+    /// discovery can use the layout selected by the parsed HTML.
+    pub phone_viewport: Option<PhoneViewport>,
     /// Device pixels per CSS pixel (picks `srcset` candidates).
     pub device_pixel_ratio: f32,
     /// The reader prefers dark pages (picks sources with a `media`).
@@ -1159,6 +1162,8 @@ pub struct LoadedPage {
     pub scripts: Vec<ScriptSource>,
     /// Viewport used for media queries while discovering resources.
     pub viewport: Viewport,
+    /// Only actual HTML responses, excluding the HTML wrappers for other media.
+    phone_viewport: Option<PhoneViewport>,
     /// The response's `Referrer-Policy` header, if any.
     pub referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
     /// `document.referrer`: what the document's request sent.
@@ -1191,6 +1196,11 @@ pub struct LoadedPage {
 }
 
 impl LoadedPage {
+    /// A phone can turn while this document is loading.
+    pub fn resize_phone(&mut self, phone: Option<PhoneViewport>) {
+        self.phone_viewport = self.phone_viewport.and(phone);
+    }
+
     /// The referrer of a document whose response no redirect loop wrote
     /// (`data:`, `blob:`, a service worker's): what `req` would send.
     pub fn set_referrer_of(&mut self, req: &Request) {
@@ -1265,6 +1275,7 @@ impl Default for Loader {
             max_background_images: 40,
             max_fonts: 24,
             icon: None,
+            phone_viewport: None,
             device_pixel_ratio: 1.0,
             prefers_dark: false,
             initiator: None,
@@ -1396,6 +1407,12 @@ impl Loader {
         let essence = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         let xml = matches!(essence.as_str(), "application/xhtml+xml" | "image/svg+xml") || (self.xml_documents && (essence == "text/xml" || essence == "application/xml" || (essence.ends_with("+xml") && essence.starts_with("application/"))))
             || (matches!(essence.as_str(), "text/xml" | "application/xml") && xml_root_is_xhtml(&resp.body));
+        let phone = self.phone_viewport.filter(|_| url.scheme != "about"
+            && matches!(essence.as_str(), "" | "text/html" | "application/xhtml+xml"));
+        if let Some(view) = phone {
+            rabbithole_css::media::set_device_size(Some(view.screen_css()));
+        }
+        let layout = |doc: &Document| phone.map_or(viewport, |v| v.for_document(doc).viewport);
         let mut page = if xml {
             let (text, encoding) = rabbithole_net::decode_text_with_encoding(&resp.body, resp.charset.as_deref());
             // Bytes invalid in the document's encoding are a fatal error.
@@ -1406,6 +1423,7 @@ impl Loader {
             };
             doc.content_type = essence.clone();
             doc.character_set = encoding.to_string();
+            let viewport = layout(&doc);
             self.load_document(doc, url, viewport)
         } else if ct.starts_with("text/html") || ct.starts_with("application/xhtml") || ct.is_empty() {
             let (mut doc, encoding) = parsed.unwrap_or_else(|| {
@@ -1413,6 +1431,7 @@ impl Loader {
                 (rabbithole_html::parse_with_scripting(&html, self.load_scripts), encoding)
             });
             doc.character_set = encoding.to_string();
+            let viewport = layout(&doc);
             self.load_document(doc, url, viewport)
         } else if ct.starts_with("image/") {
             let html = format!(
@@ -1437,6 +1456,7 @@ impl Loader {
             );
             self.load_html(&html, url, viewport)
         };
+        page.phone_viewport = phone;
         page.status = resp.status;
         page.referrer = resp.header(rabbithole_net::SENT_REFERRER).unwrap_or_default().to_string();
         page.referrer_policy = rabbithole_net::ReferrerPolicy::from_headers(&resp.headers);
@@ -1656,6 +1676,7 @@ impl Loader {
             fonts,
             scripts,
             viewport,
+            phone_viewport: None,
             referrer_policy: None,
             csp_headers: Vec::new(),
             style_refusals,
@@ -3056,9 +3077,9 @@ pub struct Engine {
     pub(crate) prefers_dark: bool,
     /// The whole display in CSS pixels, when the embedder knows it (see [`Engine::set_screen_size`]).
     pub screen_size: Option<(f32, f32)>,
-    /// Heed the viewport meta of top documents (phones), and how many times
-    /// narrower than the screen the view is because the document asked for it
-    /// ([`ZoomLimits::layout`]). `None`: only the size of the view counts.
+    /// Heed the viewport meta of top documents (phones). The value is the
+    /// layout scale supplied by the embedder. Phone HTML navigations compute
+    /// it from the document and [`PhoneViewport`]. `None` uses the given size.
     pub viewport_meta: Option<f32>,
     /// How `confirm()`/`prompt()` are answered on newly built pages
     /// (before their scripts run).
@@ -3757,6 +3778,7 @@ impl Engine {
         let referrer_policy = document_referrer_policy(&loaded.doc).or(loaded.referrer_policy).unwrap_or_default();
         let style_refusals = std::mem::take(&mut loaded.style_refusals);
         let file_origin = loaded.url.scheme == "file" || frame.as_ref().is_some_and(|f| f.file_origin);
+        let phone = loaded.phone_viewport.filter(|_| self.viewport_meta.is_some() && frame.is_none() && !self.has_remote_parent());
         let mut page = Page {
             live: LivePage::new(),
             local_files: loaded.local_files && !frame.as_ref().is_some_and(|f| f.origin_sandboxed),
@@ -3817,7 +3839,7 @@ impl Engine {
             snap_changes: Vec::new(),
             snap_held: Vec::new(),
             pointer: pointer::PointerState::default(),
-            visual: Default::default(),
+            visual: visual::VisualState::new(phone),
             sheet_signature: 0,
             prefers_dark: frame.as_ref().map_or(self.prefers_dark, |f| f.dark),
             color_scheme_meta: None,
@@ -3898,6 +3920,7 @@ impl Engine {
                 context.host.document_changed(context.id, page.url.clone(), frames::serialize_origin(&frames::page_origin(&page)));
             }
         }
+        page.viewport = page.layout_viewport();
         page.script.dialog_policy = self.dialog_policy.clone();
         page.sheet_signature = stylesheet_signature(&page.doc);
         page.color_scheme_meta = document_color_scheme(&page.doc);
@@ -4794,7 +4817,8 @@ fn page_media_env(page: &Page, scripting: bool, dpr: f32) -> MediaEnv {
     // Every frame depth shares the display's pixel ratio (`resolution`).
     rabbithole_css::media::set_device_pixel_ratio(dpr);
     if page.frame_depth == 0 {
-        rabbithole_css::media::set_device_size(Some(MEDIA_SCREEN.with(|s| s.get()).unwrap_or((page.viewport.width, page.viewport.height))));
+        let screen = MEDIA_SCREEN.with(|s| s.get()).or_else(|| page.visual.phone.map(PhoneViewport::screen_css));
+        rabbithole_css::media::set_device_size(Some(screen.unwrap_or((page.viewport.width, page.viewport.height))));
     }
     rabbithole_css::media::set_color_scheme(page.color_scheme());
     let mut env = media_env(page.viewport, scripting);
