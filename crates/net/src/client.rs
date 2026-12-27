@@ -120,6 +120,18 @@ impl CancelToken {
         }
     }
 
+    /// Mark the request immediately. Closing a transport may wait for its
+    /// writer, so a tab being torn down need not do that on the UI thread.
+    pub fn cancel_in_background(&self) {
+        if self.0.cancelled.swap(true, Ordering::SeqCst) { return; }
+        if self.0.action.lock().unwrap().is_some() {
+            let token = self.clone();
+            if std::thread::Builder::new().spawn(move || token.cancel()).is_err() {
+                self.cancel();
+            }
+        }
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.0.cancelled.load(Ordering::SeqCst)
     }
@@ -903,6 +915,11 @@ impl Client {
         };
         if let Some(token) = req.cancel {
             token.disarm();
+            // A cancellation that took the socket just before disarm can
+            // still shut it down. Never put that connection in the pool.
+            if token.is_cancelled() {
+                return Err(ClientError::Io("request cancelled".into()));
+            }
         }
         self.stats.h1_requests.fetch_add(1, Ordering::Relaxed);
         let framing = h1::framing(req.method, &head);

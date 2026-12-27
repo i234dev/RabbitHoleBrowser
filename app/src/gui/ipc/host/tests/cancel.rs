@@ -110,3 +110,89 @@ fn an_already_cancelled_request_never_starts() {
     wait_idle(&process);
     assert!(server.arrived.try_recv().is_err());
 }
+
+#[test]
+fn closing_one_tab_only_ends_its_ordinary_requests() {
+    let server = Silent::new();
+    let (cfg, _jar) = cfg_with_jar();
+    let host = Host::new(ProcessModel::Site, 2);
+    let (process, end) = rig(&[KEY_127], true, &cfg);
+    let _a = rig_tab(&process, 98, 1, &cfg, &server.origin);
+    let _b = rig_tab(&process, 99, 1, &cfg, &server.origin);
+    let (net, rpc) = renderer::connect_for_tests(end);
+    let a = renderer::tab_fetcher_for_tests(&net, &rpc, 98, 1);
+    let b = renderer::tab_fetcher_for_tests(&net, &rpc, 99, 1);
+    let first = a.fetch_api_async(server.request("/one"));
+    let other = b.fetch_api_async(server.request("/other"));
+    let stop = CancelToken::new();
+    let mut keep = server.request("/keep");
+    keep.keepalive = true;
+    keep.cancel = Some(stop.clone());
+    let last = a.fetch_api_async(keep);
+    for _ in 0..3 { server.arrived.recv_timeout(START).expect("all started"); }
+
+    // No renderer-side cancellation. The browser has to end the wait.
+    assert!(!host.finish_tab(&process, 98, 1));
+    assert_eq!(server.closed.recv_timeout(PROMPT).unwrap(), "/one");
+    assert!(first.recv_timeout(PROMPT).expect("renderer still waiting").is_err());
+    assert!(matches!(other.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    assert!(host.finish_tab(&process, 99, 1));
+    assert_eq!(server.closed.recv_timeout(PROMPT).unwrap(), "/other");
+    assert!(other.recv_timeout(PROMPT).expect("last tab still waiting").is_err());
+    assert!(matches!(last.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    stop.cancel();
+    assert_eq!(server.closed.recv_timeout(PROMPT).unwrap(), "/keep");
+    wait_idle(&process);
+}
+
+#[test]
+fn abandoning_an_early_navigation_releases_its_connection() {
+    let server = Silent::new();
+    let (cfg, _jar) = cfg_with_jar();
+    let to = early::ForTab {
+        tab: 1, epoch: 1, home: None, handoffs: 0,
+        fetcher: cfg.loader.fetcher, settings: cfg.settings, next_download_id: cfg.next_download_id, sink: sink().0,
+    };
+    let ticket = early::start(server.request("/early"), true, false, to).unwrap();
+    server.arrived.recv_timeout(START).expect("navigation started");
+    drop(ticket);
+    assert_eq!(server.closed.recv_timeout(PROMPT).unwrap(), "/early");
+}
+
+#[test]
+fn stopping_or_replacing_a_navigation_ends_the_head_wait() {
+    let server = Silent::new();
+    let host = TestHost::new(ProcessModel::Site, 2);
+    let (handle, rx) = host.spawn(1, 1, Some(KEY_127));
+    navigate(&handle, &format!("{}/stop", server.origin));
+    server.arrived.recv_timeout(START).expect("navigation started");
+    handle.send(ToContent::Stop);
+    assert_eq!(server.closed.recv_timeout(PROMPT).unwrap(), "/stop");
+    navigate(&handle, &format!("{}/replace", server.origin));
+    server.arrived.recv_timeout(START).expect("second navigation started");
+    handle.send(ToContent::LoadHtml { html: "<body>next</body>".into(), url: u(&server.origin), push_history: true });
+    assert_eq!(server.closed.recv_timeout(PROMPT).unwrap(), "/replace");
+    assert!(has_frame(&rx));
+}
+
+#[test]
+fn aborting_then_leaving_a_page_ends_fetch_and_xhr_waits() {
+    let server = Silent::new();
+    let host = TestHost::new(ProcessModel::Site, 2);
+    let (handle, rx) = host.spawn(1, 1, Some(KEY_127));
+    let show = |html: &str| handle.send(ToContent::LoadHtml { html: html.into(), url: u(&server.origin), push_history: true });
+    show(r#"<!doctype html><body>first<script>
+        window.control = new AbortController();
+        fetch('/abort', { signal: control.signal }).catch(() => {});
+        fetch('/fetch');
+        window.xhr = new XMLHttpRequest();
+        xhr.open('GET', '/xhr');
+        xhr.send();
+    </script></body>"#);
+    for _ in 0..3 { server.arrived.recv_timeout(START).expect("page request started"); }
+    eval(&handle, &rx, "window.control.abort()");
+    assert_eq!(server.closed.recv_timeout(PROMPT).unwrap(), "/abort");
+    show("<!doctype html><body>second</body>");
+    let gone: HashSet<_> = (0..2).map(|_| server.closed.recv_timeout(PROMPT).expect("old page still waiting")).collect();
+    assert!(gone.contains("/fetch") && gone.contains("/xhr"), "{gone:?}");
+}

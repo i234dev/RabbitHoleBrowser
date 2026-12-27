@@ -439,6 +439,8 @@ pub struct Request {
     pub redirect_handoff: Option<RedirectHandoff>,
     /// Abandons the request while it waits for its response head.
     pub cancel: Option<crate::client::CancelToken>,
+    /// Fetch keepalive. The document may go away before the response comes.
+    pub keepalive: bool,
     /// Fetch Metadata names for a request whose destination `dest` cannot
     /// say (`track`, `embed`, `object`, `json`, `text`, `report`,
     /// `serviceworker`, ...): the `Sec-Fetch-Dest` value, and a
@@ -480,6 +482,7 @@ impl Request {
             form_action: None,
             redirect_handoff: None,
             cancel: None,
+            keepalive: false,
             metadata_dest: None,
             metadata_mode: None,
             user_activation: true,
@@ -2420,6 +2423,9 @@ impl Fetcher {
             self.blocked_requests.fetch_add(1, Ordering::Relaxed);
             return Err(FetchError::Blocked(req.url.host.clone()));
         }
+        // Redirect bodies may have to be abandoned while the caller still
+        // awaits the final head, even for a buffered request.
+        let cancellable = cancellable || req.cancel.is_some();
         let api = req.mode.is_some_and(|m| m != RequestMode::Navigate) && !cors_disabled();
         let mode = req.mode.unwrap_or(RequestMode::Navigate);
         let client = req.client();
@@ -2527,7 +2533,7 @@ impl Fetcher {
             };
             let metadata_site = sends_fetch_metadata(&url).then_some(site);
             let headers = self.build_headers(req, &redirect_headers, metadata_site, origin_header, referer, body.as_ref(), cookie, include_creds);
-            let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable || req.cancel.is_some(), req.mode.is_some(), req.mode.is_some_and(|m| m != RequestMode::Navigate), req.cancel.as_ref())?;
+            let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some(), req.mode.is_some_and(|m| m != RequestMode::Navigate), req.cancel.as_ref())?;
             if include_creds {
                 if self.cookie_broker.is_some() || self.cookies.is_some() {
                     let set: Vec<String> = hop.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| native_response_value(v).into_owned()).collect();
@@ -2623,6 +2629,8 @@ impl Fetcher {
                             request.navigation_redirect = Some(NavigationRedirectContext { site, same_site_chain: cookie_ctx.same_site_chain });
                             request.redirect_check = None;
                             request.redirect_handoff = None;
+                            // The next owner supplies its own cancellation.
+                            request.cancel = None;
                             if (handoff.0)(&RedirectNext { status: hop.status, request }) {
                                 return Err(FetchError::Other(REDIRECT_HANDED_OFF.into()));
                             }

@@ -73,11 +73,11 @@ pub(crate) struct Early {
     pub by_page: bool,
     /// The process the answer will be shown in, if it was started already.
     pub ahead: Option<super::ahead::Ahead>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: CancelToken,
 }
 
 impl Drop for Early {
-    fn drop(&mut self) { self.cancelled.store(true, Ordering::SeqCst); }
+    fn drop(&mut self) { self.cancelled.cancel_in_background(); }
 }
 
 /// What the browser knows of the tab a navigation is for.
@@ -99,19 +99,19 @@ pub(crate) struct ForTab {
 pub(crate) fn start(request: Request, push_history: bool, by_page: bool, to: ForTab) -> Option<Early> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled = CancelToken::new();
     let stop = cancelled.clone();
     let run = move || {
         let mut handoffs = to.handoffs;
         let end = ask(request, &to, &stop, &mut handoffs);
-        if !stop.load(Ordering::SeqCst) {
+        if !stop.is_cancelled() {
             (to.sink)(to.tab, to.epoch, FromContent::Arrived(Arrived { token, end, handoffs }));
         }
     };
     spawn_stream_thread("rabbithole-early".into(), run).then_some(Early { token, push_history, by_page, ahead: None, cancelled })
 }
 
-fn ask(mut request: Request, to: &ForTab, stop: &AtomicBool, handoffs: &mut u8) -> End {
+fn ask(mut request: Request, to: &ForTab, stop: &CancelToken, handoffs: &mut u8) -> End {
     let source = crate::profile::EntrySource::of(&request);
     request.dest = rabbithole_engine::net::Destination::Document;
     // (A redirect that a service worker gave has not been judged.)
@@ -119,9 +119,11 @@ fn ask(mut request: Request, to: &ForTab, stop: &AtomicBool, handoffs: &mut u8) 
         return End::Refused(form);
     }
     loop {
+        if stop.is_cancelled() { return End::Nothing; }
         let asked = request.clone();
+        request.cancel = Some(stop.clone());
         let (result, next) = hop(request, to);
-        if stop.load(Ordering::SeqCst) { drop(Open(Some(result))); return End::Nothing; }
+        if stop.is_cancelled() { drop(Open(Some(result))); return End::Nothing; }
         if let Some(next) = next {
             let Some(n) = sites::handoffs(*handoffs, true) else { return End::TooMany };
             *handoffs = n;

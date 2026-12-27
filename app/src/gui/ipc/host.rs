@@ -601,7 +601,10 @@ struct NetStream {
     ws_queued: AtomicUsize,
     /// The tab the request belongs to, when the renderer named one the
     /// process has.
-    tab: Mutex<Option<Arc<TabEntryRef>>>,
+    tab: Option<Arc<TabEntryRef>>,
+    /// HTTP requests normally end with their tab. Keepalive and beacon
+    /// requests can outlive it. WebSockets have their own close protocol.
+    cancel_on_close: bool,
 }
 
 /// A tab of the process, by id.
@@ -621,8 +624,8 @@ struct NetState {
 }
 
 impl NetStream {
-    fn new() -> NetStream {
-        NetStream { state: Mutex::new(NetState::default()), cv: Condvar::new(), abort: Mutex::new(None), ws_tx: Mutex::new(None), ws_queued: AtomicUsize::new(0), tab: Mutex::new(None) }
+    fn new(tab: Option<Arc<TabEntryRef>>, cancel_on_close: bool) -> NetStream {
+        NetStream { state: Mutex::new(NetState::default()), cv: Condvar::new(), abort: Mutex::new(None), ws_tx: Mutex::new(None), ws_queued: AtomicUsize::new(0), tab, cancel_on_close }
     }
 
     /// Stop the stream: wake its thread and abort the transfer.
@@ -698,12 +701,18 @@ impl Process {
     }
 
     /// Take a stream slot; None at the cap or for an id in use.
-    fn open_stream(&self, id: u64) -> Option<Arc<NetStream>> {
+    fn open_stream(&self, id: u64, nav: Option<(u64, u64)>, cancel_on_close: bool) -> Option<Arc<NetStream>> {
         let mut streams = lock(&self.streams);
         if streams.contains_key(&id) || !self.take_slot() {
             return None;
         }
-        let stream = Arc::new(NetStream::new());
+        // Publish the owner together with the stream. Closing a tab drops
+        // the tabs lock before looking here, so it cannot miss this stream.
+        let tab = match nav {
+            Some((tab, epoch)) => self.entry(tab, epoch).map(|entry| Arc::new(TabEntryRef { entry, tab, epoch })),
+            None => self.take_net_tab(id),
+        };
+        let stream = Arc::new(NetStream::new(tab, cancel_on_close));
         streams.insert(id, stream.clone());
         Some(stream)
     }
@@ -714,10 +723,23 @@ impl Process {
         }
     }
 
-    /// `closing` was set: the threads that wait for the renderer end.
+    /// Other tabs may be using the same process, even the same connection.
+    fn cancel_tab_requests(&self, tab: u64, epoch: u64) {
+        let streams: Vec<_> = lock(&self.streams).values().filter(|s| {
+            s.cancel_on_close && s.tab.as_ref().is_some_and(|t| (t.tab, t.epoch) == (tab, epoch))
+        }).cloned().collect();
+        for stream in streams { stream.cancel(); }
+    }
+
+    /// The last tab closed, or the renderer is gone. A request still
+    /// awaiting a response cannot rely on the renderer to send NetCancel.
     fn wake_streams(&self) {
         let streams: Vec<_> = lock(&self.streams).values().cloned().collect();
         for stream in streams {
+            if stream.cancel_on_close {
+                stream.cancel();
+                continue;
+            }
             // (One that has just read `closing` is asleep once this is free.)
             drop(lock(&stream.state));
             stream.cv.notify_all();
@@ -1069,6 +1091,8 @@ impl Host {
         drop(procs);
         if last {
             process.wake_streams();
+        } else {
+            process.cancel_tab_requests(tab, epoch);
         }
         last
     }
@@ -2329,14 +2353,14 @@ fn start_net(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, h
     if crate::lab::fixture(&req.url) && nav.is_some() {
         log::info!("isolation id={} broker request {id} for lab site={} navigation={nav:?}", process.pid, req.url.host);
     }
-    let Some(stream) = process.open_stream(id) else {
+    // Only Fetch keepalive and beacons can outlive the tab. Apply the
+    // request size limit here as well as in the document.
+    let keepalive = nav.is_none() && req.keepalive && req.dest == rabbithole_engine::net::Destination::Empty
+        && req.body.as_ref().is_none_or(|b| b.data.len() <= 64 * 1024);
+    let Some(stream) = process.open_stream(id, nav, !keepalive) else {
         process.refuse("network", "too many requests in flight or a reused id");
         process.send(&ToRenderer::NetHead { id, result: Err(FetchError::Other("too many requests in flight".into())) });
         return;
-    };
-    *lock(&stream.tab) = match nav {
-        Some((tab, epoch)) => process.entry(tab, epoch).map(|entry| Arc::new(TabEntryRef { entry, tab, epoch })),
-        None => process.take_net_tab(id),
     };
     let worker = process.clone();
     let runner = stream.clone();
@@ -2344,12 +2368,14 @@ fn start_net(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, h
         let head_sent = std::cell::Cell::new(false);
         let finished = std::cell::Cell::new(false);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| net_run(&worker, id, req, cancellable, has_check, nav, &runner, &head_sent, &finished)));
-        if outcome.is_err() && !finished.get() {
-            // A bug in the fetch: tell the renderer instead of leaving it waiting.
+        if !finished.get() {
+            // The browser may have cancelled while the renderer was still
+            // waiting. A renderer that already dropped this id ignores it.
+            let why = if outcome.is_err() { "internal error" } else { "request cancelled" };
             if head_sent.get() {
-                worker.send(&ToRenderer::NetEnd { id, error: Some("internal error".into()) });
+                worker.send(&ToRenderer::NetEnd { id, error: Some(why.into()) });
             } else {
-                worker.send(&ToRenderer::NetHead { id, result: Err(FetchError::Other("internal error".into())) });
+                worker.send(&ToRenderer::NetHead { id, result: Err(FetchError::Other(why.into())) });
             }
         }
         worker.close_stream(id);
@@ -2461,7 +2487,10 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         process.send(&ToRenderer::NetHead { id, result: Err(e) });
     };
-    let tab = lock(&stream.tab).clone();
+    if stream.cancel_on_close && process.closing.load(Ordering::SeqCst) {
+        return fail(FetchError::Other("tab closed".into()));
+    }
+    let tab = stream.tab.clone();
     let req = match frame_gate::authorized_request(process, tab.as_deref(), nav.is_some(), req) {
         Ok(request) => request,
         Err(e) => return fail(e),
@@ -2545,7 +2574,6 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         if let Some(abort) = response.abort {
             abort();
         }
-        finished.set(true);
         return;
     }
     if !guard.allows_chain(&response.url, &response.url_list) {
@@ -2566,7 +2594,6 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         if let Some(abort) = lock(&stream.abort).take() {
             abort();
         }
-        finished.set(true);
         return;
     }
     if !response::cors_allows(&plan.request, &response) {
@@ -2580,7 +2607,6 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     // Admission and parsing may have outlived their initiating document.
     if lock(&stream.state).cancelled || process.closing.load(Ordering::SeqCst) {
         if let Some(abort) = lock(&stream.abort).take() { abort(); }
-        finished.set(true);
         return;
     }
     if let Err(e) = check {
@@ -2634,18 +2660,15 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         if response.kind == ResponseType::Opaque && cancellable && lock(&stream.abort).is_some() {
             let _ = io::copy(&mut response.body.take(opaque_limit), &mut io::sink());
         }
+        if lock(&stream.state).cancelled { return; }
         finished.set(true);
-        if !lock(&stream.state).cancelled {
-            process.send(&ToRenderer::NetEnd { id, error: None });
-        }
+        process.send(&ToRenderer::NetEnd { id, error: None });
         return;
     }
     let mut body = response.body;
     let mut buf = vec![0u8; NET_CHUNK];
     let error = loop {
         if !wait_window(process, stream) {
-            // Cancelled or closing: nobody waits for the end.
-            finished.set(true);
             return;
         }
         match body.read(&mut buf) {
@@ -2656,7 +2679,6 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
             }
             Err(e) => {
                 if lock(&stream.state).cancelled {
-                    finished.set(true);
                     return;
                 }
                 break Some(e.to_string());
@@ -2669,12 +2691,11 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
 
 /// `WsConnect`: the handshake and the socket pump on threads of their own.
 fn start_websocket(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, initiator: Initiator) {
-    let Some(stream) = process.open_stream(id) else {
+    let Some(stream) = process.open_stream(id, None, false) else {
         process.refuse("websocket", "too many streams in flight or a reused id");
         process.send(&ToRenderer::WsOpen { id, result: Err("too many connections in flight".into()) });
         return;
     };
-    *lock(&stream.tab) = process.take_net_tab(id);
     let worker = process.clone();
     let runner = stream.clone();
     let started = spawn_stream_thread(format!("rabbithole-ws-{id}"), move || {
@@ -2708,7 +2729,7 @@ fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, ini
         process.refuse("websocket", "invalid handshake or origin");
         return fail("handshake refused by the browser".into());
     }
-    let tab = lock(&stream.tab).clone();
+    let tab = stream.tab.clone();
     let fetcher = process.fetcher_for(tab.as_deref(), credentials);
     let socket = match (LocalNetworkBroker { fetcher }).websocket_connect(&url, &protocols, &initiator) {
         Ok(socket) => socket,
