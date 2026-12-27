@@ -40,6 +40,8 @@ pub(crate) struct BoxLookup {
     /// Boxes looked at by walks so far.
     walked: Cell<usize>,
     index: OnceCell<Index>,
+    /// The paths to the `position: fixed` boxes that are in no other one.
+    fixed: OnceCell<Vec<Vec<u32>>>,
 }
 
 impl Index {
@@ -134,11 +136,41 @@ impl LayoutTree {
         path
     }
 
+    /// The `position: fixed` boxes that are in no other one, in tree order. Every point asked
+    /// about looks at them first: the tree is walked for them once per layout.
+    pub(crate) fn fixed_boxes(&self) -> Vec<&LayoutBox> {
+        fn add(b: &LayoutBox, path: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
+            if b.fixed {
+                out.push(path.clone());
+                return;
+            }
+            for (i, c) in b.children.iter().enumerate() {
+                path.push(i as u32);
+                add(c, path, out);
+                path.pop();
+            }
+        }
+        let paths = self.lookup.fixed.get_or_init(|| {
+            #[cfg(test)]
+            FIXED_WALKS.with(|w| w.set(w.get() + 1));
+            let mut out = Vec::new();
+            add(&self.root, &mut Vec::new(), &mut out);
+            out
+        });
+        paths.iter().map(|path| path.iter().fold(&self.root, |b, &i| &b.children[i as usize])).collect()
+    }
+
     /// Make the index now (tests).
     #[cfg(test)]
     pub(crate) fn index_boxes(&self, doc: &Document) {
         self.lookup.walked.set(doc.nodes.len() + 1);
     }
+}
+
+#[cfg(test)]
+rabbithole_tls::thread_local! {
+    /// Walks for the fixed boxes on this thread.
+    pub(crate) static FIXED_WALKS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The path to the box of `node`, descending only into anonymous boxes and

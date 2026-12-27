@@ -1766,7 +1766,7 @@ impl LayoutTree {
         fn walk(b: &LayoutBox) -> bool {
             if b.fixed
                 || b.style.position == rabbithole_style::Position::Sticky
-                || b.style.background_layers.iter().any(|l| l.fixed)
+                || b.style.background_layers.iter().any(LayoutTree::follows_viewport)
                 || b.user_scrollable()
                 || b.scroll_container && b.scroll_offset != (0.0, 0.0)
             {
@@ -1786,11 +1786,17 @@ impl LayoutTree {
     /// needs a rebuild (fixed backgrounds).
     pub fn depends_on_page_scroll(&self) -> bool {
         fn walk(b: &LayoutBox) -> bool {
-            b.style.background_layers.iter().any(|l| l.fixed)
-                || b.items.iter().any(|item| matches!(item, InlineItem::Open { style, .. } if style.background_layers.iter().any(|l| l.fixed)))
+            b.style.background_layers.iter().any(LayoutTree::follows_viewport)
+                || b.items.iter().any(|item| matches!(item, InlineItem::Open { style, .. } if style.background_layers.iter().any(LayoutTree::follows_viewport)))
                 || b.children.iter().any(walk)
         }
         *self.scroll_backgrounds.get_or_init(|| walk(&self.root))
+    }
+
+    /// Is the picture of this background layer placed by the viewport? (`background-attachment: fixed`
+    /// without a picture, as forum software gives the body, places nothing: the colour is the box's.)
+    fn follows_viewport(layer: &rabbithole_style::BackgroundLayer) -> bool {
+        layer.fixed && !matches!(layer.image, rabbithole_style::BackgroundImage::None)
     }
 
     /// Border-box union of the line fragments of an element that lives in
@@ -2521,8 +2527,7 @@ impl LayoutTree {
     }
 
     fn node_at_with_scroll_opts(&self, x: f32, y: f32, page_scroll: (f32, f32), skip_hidden: bool) -> Option<NodeId> {
-        let mut fixed = Vec::new();
-        collect_fixed(&self.root, &mut fixed);
+        let mut fixed = self.fixed_boxes();
         // Later fixed boxes / higher z-index are on top.
         fixed.sort_by_key(|b| b.style.z_index.unwrap_or(0));
         let mut h = Hit {
@@ -2608,16 +2613,6 @@ impl LayoutTree {
         s.push_str(&format!("document {:.0}x{:.0}\n", self.width, self.height));
         self.root.dump_into(0, &mut s);
         s
-    }
-}
-
-fn collect_fixed<'a>(b: &'a LayoutBox, out: &mut Vec<&'a LayoutBox>) {
-    if b.fixed {
-        out.push(b);
-        return;
-    }
-    for c in &b.children {
-        collect_fixed(c, out);
     }
 }
 

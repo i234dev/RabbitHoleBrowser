@@ -1333,6 +1333,32 @@ impl Canvas {
         }
     }
 
+    /// [`Canvas::draw_sampled_image`] for an image of one colour and no mask: all the pixels of a
+    /// row inside `d` get the same blend. (The place of a frame of another process is one, as
+    /// big as the viewport, painted twice for each step of a scroll.)
+    fn draw_one_color(&mut self, [r, g, bl, a]: [f32; 4], d: Rect, b: Bounds, op: f32) {
+        // The columns covered whole; one at each side may not be.
+        let covered = |px: i32| span_coverage(px as f32, d.x, d.right());
+        let (mut x0, mut x1) = (b.x0, b.x1);
+        while x0 < x1 && covered(x0) < 1.0 { x0 += 1; }
+        while x1 > x0 && covered(x1 - 1) < 1.0 { x1 -= 1; }
+        for py in b.y0..b.y1 {
+            let cy = span_coverage(py as f32, d.y, d.bottom());
+            let alpha = |cx: f32| (a * op * cx * cy + 0.5) as u32;
+            let start = py as usize * self.width as usize;
+            for px in (b.x0..x0).chain(x1..b.x1) {
+                let dst = &mut self.data[start + px as usize];
+                *dst = blend_image(*dst, [r, g, bl], alpha(covered(px)));
+            }
+            let row = &mut self.data[start + x0 as usize..start + x1 as usize];
+            match alpha(1.0) {
+                0 => {}
+                whole @ 255.. => row.fill(blend_image(0, [r, g, bl], whole)),
+                part => row.iter_mut().for_each(|dst| *dst = blend_image(*dst, [r, g, bl], part)),
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_sampled_image(&mut self, image: crate::canvas::Samples<'_>, src: Rect, d: Rect,
         b: Bounds, smooth: bool, op: f32, mask: Option<&Mask>, reusable: bool) {
@@ -1358,6 +1384,10 @@ impl Canvas {
         // Every filter returns the colour of a single-colour image (a
         // placeholder pixel stretched over a box): sample it once.
         let uniform = uniform_color(image);
+        if let Some(color) = uniform.filter(|_| mask.is_none() && image_fast_enabled()) {
+            self.draw_one_color(color, d, b, op);
+            return;
+        }
         let columns = if uniform.is_none() && smooth && downscale && sx <= 3.0 && sy <= 3.0 && b.y1 - b.y0 >= 4 {
             prepare_columns()
         } else {
@@ -1396,6 +1426,8 @@ impl Canvas {
             }).collect()
         });
         let mut record = key.as_ref().filter(|_| SampleReuse::wants(area)).map(|_| Vec::with_capacity(area));
+        #[cfg(test)]
+        PIXELS_SAMPLED.with(|n| n.set(n.get() + area));
         for py in b.y0..b.y1 {
             let drow = py as usize * w;
             let v0 = src.y + (py as f32 - d.y) * sy;
@@ -2132,6 +2164,12 @@ pub static FAST_BILINEAR_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// Test hook: force the per-pixel path.
 #[doc(hidden)]
 pub static IMAGE_FAST_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+rabbithole_tls::thread_local! {
+    /// Pixels of images filtered one by one on this thread.
+    pub(crate) static PIXELS_SAMPLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn uniform_color(image: crate::canvas::Samples<'_>) -> Option<[f32; 4]> {
     let px = image.pixels;

@@ -36,7 +36,7 @@ use rabbithole_engine::layout::paint::pool::{Priority, RasterPool};
 use rabbithole_engine::layout::paint::{
     MAX_LIVE_PIXELS,
     live_parts, live_sticky, live_sticky_box, LiveBackdrop,
-    raster_tile_indexed, sticky_shift, LayerMotion, LayerTile, PageLayer, TileRect, TileRef, TileView, TILE_SIZE,
+    layer_tile_is_blank, raster_tile_indexed, sticky_shift, LayerMotion, LayerTile, PageLayer, TileRect, TileRef, TileView, TILE_SIZE,
 };
 use rabbithole_engine::layout::DisplayList;
 use rabbithole_engine::layout::{items_damage, AnimatedRun, DisplayItem, ItemIndex, LayerKind, ScrollerSpan, StickyPatch};
@@ -99,6 +99,57 @@ impl Declined {
         self.0[i].1 -= 1;
         if self.0[i].1 == 0 { self.0.remove(i); }
         true
+    }
+}
+
+#[cfg(test)]
+mod far_scroller_tests {
+    use super::*;
+    use rabbithole_engine::gfx::Color;
+
+    #[test]
+    fn a_scroller_outside_the_canvas_does_not_make_the_others_raster_again() {
+        let rect = |r: Rect| DisplayItem::Rect { rect: r, color: Color::rgb(200, 10, 10), radius: 0.0 };
+        // A header, a scroller at 3000 px and what follows it.
+        let clip = Rect::new(0.0, 3000.0, 300.0, 200.0);
+        let page = |scrolled: f32| (
+            vec![
+                rect(Rect::new(10.0, 10.0, 200.0, 40.0)),
+                DisplayItem::PushClip(clip),
+                rect(Rect::new(20.0 - scrolled, 3020.0, 900.0, 100.0)),
+                DisplayItem::PopClip,
+                rect(Rect::new(10.0, 3300.0, 200.0, 40.0)),
+            ],
+            [ScrollerSpan { id: 7, item: 1, end: 3, clip, offset: (scrolled, 0.0) }],
+        );
+        let fonts = FontContext::new();
+        let mut layers = TiledLayers::new(Default::default());
+        layers.scrollers = true;
+        let paint = |layers: &mut TiledLayers, scrolled: f32, y: i32| {
+            let (items, scrollers) = page(scrolled);
+            let runs = [(LayerKind::Scroll, 0..items.len())];
+            let mut work = LayerWork::default();
+            let frames = layers.update(&LayerInput {
+                items: &items, sticky: &[], runs: &runs, fonts: &fonts, font_generation: (0, 0), scale: 1.0, viewport_dev: (400, 600),
+                canvas: Window { origin: (0, y), size: (400, 1000) }, scrollers: &scrollers, animated: None, content: (400.0, 5000.0), min_scroll_x: 0.0,
+                page_scroll: (0.0, y as f32), viewport_css: (400.0, 600.0), backdrops: false, gpu: false, cpu_parts: Vec::new(),
+            }, &mut work);
+            (work.rastered + work.empty, work.reused, frames.iter().any(|f| layers.runs[f.run].scroller.is_some()))
+        };
+        let first = paint(&mut layers, 0.0, 0);
+        assert!(first.0 > 0 && !first.2, "{first:?}");
+        assert_eq!(paint(&mut layers, 0.0, 0), (0, first.0, false), "the same page again");
+        // Scrolled by a script while nobody sees it.
+        assert_eq!(paint(&mut layers, 40.0, 0), (0, first.0, false));
+        // In the canvas it is rastered as it is now, and gone from it again it leaves nothing.
+        let mut new = TiledLayers::new(Default::default());
+        new.scrollers = true;
+        let shown = paint(&mut layers, 40.0, 2800);
+        assert!(shown.2);
+        assert_eq!(shown.0 + shown.1, paint(&mut new, 40.0, 2800).0);
+        assert_eq!(paint(&mut layers, 40.0, 2800).0, 0);
+        assert!(!paint(&mut layers, 40.0, 0).2);
+        assert!(paint(&mut layers, 40.0, 2800).2);
     }
 }
 
@@ -274,7 +325,9 @@ struct Run {
     page_layer: Option<(Arc<PageLayer>, PageKey)>,
     /// Tiles of this run were rastered since `page_layer` was made.
     version: u64,
-    /// A scroller cut out of a plan run (its items hold the scroller's contents).
+    /// Is it a scroller cut out of a plan run?
+    cut: bool,
+    /// That scroller (its items hold its contents); none while it is outside the canvas.
     scroller: Option<ScrollerRun>,
     /// A fixed run that reads what is below it: what it read, and what it gave.
     backdrop: Option<(Vec<u32>, PageLayer)>,
@@ -629,15 +682,16 @@ impl TiledLayers {
             }
         }
         self.live = live;
-        // Runs are matched by position and kind; any other plan starts over.
-        let same_plan = self.runs.len() == pieces.len() && self.runs.iter().zip(&pieces).all(|(r, p)| r.kind == p.kind && r.scroller.is_some() == p.scroller.is_some());
+        // Runs are matched by position and kind; any other plan starts over. (A scroller far from
+        // the viewport is in the plan too: with one, no paint kept a tile of the last.)
+        let same_plan = self.runs.len() == pieces.len() && self.runs.iter().zip(&pieces).all(|(r, p)| r.kind == p.kind && r.cut == p.scroller.is_some());
         if !same_plan {
             self.runs.clear();
         }
         let mut frames = Vec::with_capacity(pieces.len());
         for (i, piece) in pieces.into_iter().enumerate() {
             if self.runs.len() <= i {
-                self.runs.push(Run { kind: piece.kind, key: RunKey { kind: 255, width: 0, scale: 0.0, fonts: (0, 0) }, items: Arc::default(), index: None, tiles: HashMap::new(), base: None, page_layer: None, version: 0, scroller: None, backdrop: None, live: None, whole: false, filtered: None });
+                self.runs.push(Run { kind: piece.kind, key: RunKey { kind: 255, width: 0, scale: 0.0, fonts: (0, 0) }, items: Arc::default(), index: None, tiles: HashMap::new(), base: None, page_layer: None, version: 0, cut: piece.scroller.is_some(), scroller: None, backdrop: None, live: None, whole: false, filtered: None });
             }
             self.runs[i].live = piece.live;
             let f = match piece.scroller {
@@ -896,6 +950,8 @@ impl TiledLayers {
             run.items = Arc::default();
             run.index = None;
             run.scroller = None;
+            run.page_layer = None;
+            run.version += 1;
             return None;
         }
         let key = RunKey { kind: 3, width: 0, scale: s, fonts: input.font_generation };
@@ -1315,9 +1371,19 @@ fn patch_tiles(run: &mut Run, regions: &[Rect], size: (u32, u32), area: Rect, px
     changed
 }
 
-/// Raster `jobs` of a layer's run: in the raster pool when there is more
-/// than one tile and the pool has threads, else here.
+/// Raster `jobs` of a layer's run. A tile that nothing is drawn in comes without pixels: a run can
+/// be the size of the page and hold one small box, and making and reading a megabyte of nothing for
+/// each of the others took longer than the painting.
 fn raster(items: &[DisplayItem], index: &ItemIndex, fonts: &FontContext, view: &TileView, jobs: &[TileJob]) -> Vec<Arc<Vec<u32>>> {
+    let blank: Vec<bool> = jobs.iter().map(|j| layer_tile_is_blank(index, j.rect, view)).collect();
+    let drawn: Vec<TileJob> = jobs.iter().zip(&blank).filter(|(_, b)| !**b).map(|(j, _)| *j).collect();
+    let mut pixels = if drawn.is_empty() { Vec::new() } else { raster_drawn(items, index, fonts, view, &drawn) }.into_iter();
+    blank.iter().map(|b| if *b { Arc::default() } else { pixels.next().expect("a tile for each job") }).collect()
+}
+
+/// [`raster`] of tiles something may be drawn in: in the raster pool when there is more
+/// than one and the pool has threads, else here.
+fn raster_drawn(items: &[DisplayItem], index: &ItemIndex, fonts: &FontContext, view: &TileView, jobs: &[TileJob]) -> Vec<Arc<Vec<u32>>> {
     let pool = RasterPool::global();
     let here = |j: &TileJob| Arc::new(raster_tile_indexed(items, index, j.rect, view, fonts).data);
     if pool.threads() > 0 && jobs.len() > 1 && rabbithole_engine::tiles::feature("POOL") {
@@ -1379,4 +1445,30 @@ pub(super) fn scrollers_on() -> bool {
         _ => {}
     }
     rabbithole_engine::tiles::feature("SCROLLERS")
+}
+
+#[cfg(test)]
+mod raster_tests {
+    use super::*;
+
+    #[test]
+    fn tiles_with_nothing_in_them_come_without_pixels() {
+        use rabbithole_engine::gfx::Color;
+        // A small box at the bottom of a run as tall as six tiles (and one at a tile's edge).
+        let rect = |x: f32, y: f32| DisplayItem::Rect { rect: Rect::new(x, y, 20.0, 10.0), color: Color::rgb(200, 0, 0), radius: 0.0 };
+        let ts = TILE_SIZE as f32;
+        let items = [rect(30.0, 5.0 * ts + 40.0), rect(30.0, 2.0 * ts - 5.0)];
+        let index = ItemIndex::build_items(&items, &[]);
+        let fonts = FontContext::new();
+        let view = TileView::layer(1.0, (0.0, 0.0));
+        let jobs: Vec<TileJob> = (0..6).map(|row| TileJob { rect: TileRect::new(0, row * TS, TILE_SIZE, TILE_SIZE), priority: Priority::Fixed }).collect();
+        let done = raster(&items, &index, &fonts, &view, &jobs);
+        assert_eq!(done.iter().map(|p| p.is_empty()).collect::<Vec<_>>(), [true, false, false, true, true, false]);
+        for (px, job) in done.into_iter().zip(&jobs) {
+            // What the whole raster says of the tile.
+            let whole = LayerTile::classify(raster_tile_indexed(&items, &index, job.rect, &view, &fonts).data);
+            assert_eq!(LayerTile::classify(Arc::unwrap_or_clone(px)), whole);
+            assert_eq!(whole == LayerTile::Empty, layer_tile_is_blank(&index, job.rect, &view));
+        }
+    }
 }
