@@ -5,8 +5,8 @@
 use super::{FromContent, Overlays, Worker};
 use crate::gui::content::detail::{self, Detail, Marks};
 use crate::gui::content::tiles::SCALES;
-use crate::gui::content::Frame;
-use crate::gui::visual::Visual;
+use crate::gui::content::{Frame, ViewSize};
+use crate::gui::visual::{SavedVisual, Visual};
 use rabbithole_engine::dom::NodeId;
 use rabbithole_engine::gfx::{Canvas, Rect};
 use std::hash::{Hash, Hasher};
@@ -46,6 +46,19 @@ impl Zoom {
     pub fn reset(&mut self) {
         self.detail.clear();
         *self = Zoom { detail: std::mem::take(&mut self.detail), frame: self.frame, ..Zoom::default() };
+    }
+
+    /// Use the same fit as the UI before the page handles the resize.
+    /// The UI still sends its final gesture and offset, including any
+    /// adjustment for the anchor in the new layout.
+    pub fn refit(&mut self, page: &mut rabbithole_engine::Page, old: ViewSize, view: ViewSize, min: f32, max: f32) {
+        let fitted = SavedVisual::new(self.visual, Some(old)).in_view(view, (min, view.relative_max(max)))
+            .clamped((view.viewport.width, view.viewport.height));
+        if fitted != self.visual {
+            self.visual = fitted;
+            self.asked = true;
+            page.refit_visual(fitted.scale, fitted.x, fitted.y);
+        }
     }
 
     /// Is a sharp picture wanted?

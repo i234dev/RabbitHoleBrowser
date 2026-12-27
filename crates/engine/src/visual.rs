@@ -163,10 +163,13 @@ impl Page {
         self.phone_layout().map_or(self.viewport, |layout| layout.viewport)
     }
 
-    /// What the user has before them, to find it again in a layout of another
-    /// width (the phone is turned). `None` on a page that is not zoomed.
+    /// What lies at the top edge of a zoomed screen or a fitted page
+    /// whose reading text can change size when the phone turns.
     pub fn screen_anchor(&self) -> Option<ScreenAnchor> {
-        let (scale, x, y) = self.visual.zoomed?;
+        if self.visual.zoomed.is_none() && !self.wide_viewport() {
+            return None;
+        }
+        let (scale, x, y) = self.visual.state();
         let (x, y) = (x + self.viewport.width / scale / 2.0, y);
         let (node, rect) = self.block_node_at_viewport(x, y)?;
         let part = |at: f32, start: f32, size: f32| if size > 0.0 { ((at - start) / size).clamp(0.0, 1.0) } else { 0.0 };
@@ -177,11 +180,20 @@ impl Page {
     /// Show the same place again: moves the visual viewport and returns where
     /// the page has to scroll for the rest.
     pub fn show_anchor(&mut self, anchor: ScreenAnchor) -> Option<(f32, f32)> {
-        let scale = self.visual.zoomed?.0;
+        let scale = self.visual.state().0;
         let (_, rect) = self.layout.box_in_document(&self.doc, anchor.node)?;
         let x = rect.x + rect.w * anchor.at.0 - self.viewport.width / scale / 2.0;
         let y = rect.y + rect.h * anchor.at.1;
         Some(self.show_from(x.max(0.0), y.max(0.0)))
+    }
+
+    /// Set the relative gesture scale during a layout resize, before the
+    /// anchor and window resize event. The latter already notifies the
+    /// visual viewport. Its scroll event waits for the UI's offset.
+    pub fn refit_visual(&mut self, scale: f32, x: f32, y: f32) {
+        if scale.is_finite() && scale >= 1.0 && x.is_finite() && y.is_finite() {
+            self.visual.zoomed = (scale > 1.0).then_some((scale, x, y));
+        }
     }
 
     /// Where a script, or [`Page::show_anchor`], moved the visual viewport.

@@ -1,8 +1,7 @@
-//! Double-tap zoom. Chrome has it only on pages wider than the screen whose
-//! viewport meta does not say they are made for phones: a double tap fits the block under it to the screen, but never past the size
-//! text has unzoomed (a little past it when there was no zoom at all), and
-//! the next one zooms out again. On such a page every tap waits to be sure it
-//! is not the first of two (`android.rs`).
+//! A double tap fits a text block to the screen, up to its natural size.
+//! A second tap shows the whole layout again. This applies to reduced pages
+//! even when their content fits within 980 CSS px, and also to pages that
+//! overflow and have no phone viewport. Only those pages wait for two taps.
 
 use super::content::ToContent;
 use super::visual::Visual;
@@ -54,13 +53,12 @@ impl ZoomAnim {
     }
 }
 
-/// Where a double tap on document point `tap` leads. `block`: the block under
-/// it; `last`: the scale the last double tap led to; `page`: the size of the
-/// document.
-fn target(now: Shown, tap: Point, block: Option<Rect>, last: Option<f32>, (min, max): (f32, f32), vp: Point, page: Point) -> Shown {
+/// Choose a scale relative to the fitted layout. `base` is the reduction
+/// already applied to the page. A normal page starts at one.
+fn target(now: Shown, tap: Point, block: Option<Rect>, last: Option<f32>, (min, max): (f32, f32), vp: Point, page: Point, base: f32) -> Shown {
     let fit = block.filter(|b| b.w > 0.0 && b.h > 0.0).map(|b| {
         // Five px of screen beside it, or two, as far as the page goes.
-        let margin = |px: f32| (px * b.w / vp.0).floor();
+        let margin = |px: f32| (px * b.w / (vp.0 * base)).floor();
         let (mut left, mut right) = (margin(5.0), margin(5.0));
         if left > b.x {
             left = b.x.max(0.0);
@@ -71,7 +69,7 @@ fn target(now: Shown, tap: Point, block: Option<Rect>, last: Option<f32>, (min, 
             right = room;
             left = left.min(right.max(margin(2.0)));
         }
-        let mut scale = (vp.0 / (b.w + left + right)).min(1.0);
+        let mut scale = (vp.0 / (b.w + left + right)).min(1.0 / base);
         if now.scale < min * LEGIBLE {
             scale = scale.max(min * LEGIBLE);
         }
@@ -101,8 +99,9 @@ fn target(now: Shown, tap: Point, block: Option<Rect>, last: Option<f32>, (min, 
 impl App {
     /// Does a double tap zoom the active tab's page?
     pub(crate) fn double_tap_zooms(&self) -> bool {
-        let vp = self.css_viewport();
-        self.tab().is_some_and(|t| t.state.double_tap && t.can_pinch() && t.content_size().0 > vp.width + 0.15)
+        let view = self.view_for(self.active);
+        self.tab().is_some_and(|t| t.state.double_tap && t.can_pinch()
+            && (view.viewport_meta.is_some_and(|zoom| zoom < 1.0) || t.content_size().0 > view.viewport.width + 0.15))
     }
 
     /// A double tap at a point of the layout viewport (CSS px): the page says
@@ -116,7 +115,8 @@ impl App {
 
     /// The page's answer (document CSS px).
     pub(crate) fn double_tap_block(&mut self, idx: usize, block: Option<Rect>) {
-        let vp = self.css_viewport();
+        let view = self.view_for(self.active);
+        let (vp, base) = (view.viewport, view.viewport_meta.unwrap_or(1.0).min(1.0));
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         let Some(tap) = tab.double_tapped.take() else { return };
         if idx != self.active || !self.double_tap_zooms() {
@@ -125,7 +125,7 @@ impl App {
         let tab = &mut self.tabs[idx];
         let from = Shown { scale: tab.visual.scale, corner: (tab.scroll.0 + tab.visual.x, tab.scroll.1 + tab.visual.y) };
         let block = block.filter(|b| [b.x, b.y, b.w, b.h].iter().all(|v| v.is_finite()));
-        let to = target(from, tap, block, tab.double_tap_scale, tab.zoom_limits(), (vp.width, vp.height), tab.content_size());
+        let to = target(from, tap, block, tab.double_tap_scale, tab.zoom_limits(), (vp.width, vp.height), tab.content_size(), base);
         tab.double_tap_scale = Some(to.scale);
         tab.zoomed_by_hand = true;
         self.scroll_anim = None;
@@ -174,11 +174,11 @@ mod tests {
     fn a_double_tap_zooms_in_on_the_block_and_the_next_one_out() {
         let block = Some(Rect::new(400.0, 1000.0, 200.0, 100.0));
         let now = Shown { scale: 1.0, corner: (300.0, 800.0) };
-        let to = target(now, (450.0, 1050.0), block, None, LIMITS, VP, PAGE);
+        let to = target(now, (450.0, 1050.0), block, None, LIMITS, VP, PAGE, 1.0);
         assert_eq!(to.scale, 1.2);
         // The block is in the middle of the screen (300 x 533 CSS px now).
         assert!((to.corner.0 - 350.0).abs() < 1.0 && (to.corner.1 - (1050.0 - 640.0 / 2.4)).abs() < 1.0, "{to:?}");
-        let out = target(to, (450.0, 1050.0), block, Some(1.2), LIMITS, VP, PAGE);
+        let out = target(to, (450.0, 1050.0), block, Some(1.2), LIMITS, VP, PAGE, 1.0);
         assert_eq!(out.scale, 1.0);
         // The tapped point stays under the finger.
         let at = |s: Shown| ((450.0 - s.corner.0) * s.scale, (1050.0 - s.corner.1) * s.scale);
@@ -189,13 +189,31 @@ mod tests {
     fn a_page_zoomed_far_in_goes_back_to_legible_text() {
         let block = Some(Rect::new(0.0, 1000.0, 200.0, 2000.0));
         let now = Shown { scale: 4.0, corner: (20.0, 1500.0) };
-        let to = target(now, (50.0, 1550.0), block, None, LIMITS, VP, PAGE);
+        let to = target(now, (50.0, 1550.0), block, None, LIMITS, VP, PAGE, 1.0);
         assert_eq!((to.scale, to.corner.0), (1.0, 0.0));
         assert_eq!(to.corner.1, 1550.0 - 320.0, "a block taller than the screen: the tap is in the middle");
         // Nothing there: out.
-        assert_eq!(target(now, (50.0, 1550.0), None, None, LIMITS, VP, PAGE).scale, 1.0);
+        assert_eq!(target(now, (50.0, 1550.0), None, None, LIMITS, VP, PAGE, 1.0).scale, 1.0);
         // The page's own limits hold.
-        assert_eq!(target(Shown { scale: 2.0, ..now }, (50.0, 1550.0), block, None, (2.0, 5.0), VP, PAGE).scale, 2.4);
+        assert_eq!(target(Shown { scale: 2.0, ..now }, (50.0, 1550.0), block, None, (2.0, 5.0), VP, PAGE, 1.0).scale, 2.4);
+    }
+
+    #[test]
+    fn tap_fits_a_column_on_a_reduced_page_and_tapping_again_shows_everything() {
+        let page = (980.0, 4000.0);
+        let vp = (980.0, 1742.0);
+        let base = 360.0 / 980.0;
+        let now = Shown { scale: 1.0, corner: (0.0, 0.0) };
+        let tap = (720.0, 1120.0);
+        let column = Some(Rect::new(500.0, 990.0, 460.0, 400.0));
+        let to = target(now, tap, column, None, LIMITS, vp, page, base);
+        assert!(to.scale > 2.0 && to.scale < 2.14);
+        assert!(to.corner.0 < 500.0 && to.corner.0 + vp.0 / to.scale > 960.0);
+        let out = target(to, tap, column, Some(to.scale), LIMITS, vp, page, base);
+        assert_eq!((out.scale, out.corner.0), (1.0, 0.0));
+        let small = Some(Rect::new(640.0, 990.0, 150.0, 400.0));
+        let to = target(now, tap, small, None, LIMITS, vp, page, base);
+        assert!((to.scale * base - 1.0).abs() < 1e-5);
     }
 
     #[test]

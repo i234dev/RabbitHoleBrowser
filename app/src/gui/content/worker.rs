@@ -2832,7 +2832,6 @@ impl Worker {
         if view == self.view {
             return;
         }
-        #[cfg(target_os = "android")]
         let before = self.view;
         #[cfg(target_os = "android")]
         let field = self.edit.as_ref().map(|edit| edit.node).filter(|&node| {
@@ -2859,6 +2858,10 @@ impl Worker {
         if page.viewport != view.viewport || scale_changed || layout_scale_changed || (screen_changed && page.phone_layout().is_some()) {
             let turned = page.viewport.width != view.viewport.width || layout_scale_changed;
             let anchor = page.screen_anchor().filter(|a| turned && !in_fixed(page, a.node));
+            if layout_scale_changed && (before.viewport_meta.is_some_and(|s| s < 1.0) || view.viewport_meta.is_some_and(|s| s < 1.0)) {
+                let limits = self.engine.pinch_zoom_limits(page);
+                self.zoom.refit(page, before, view, limits.min, limits.max);
+            }
             self.engine.relayout(page, view.viewport);
             self.engine.flush_display_list(page);
             self.adopt_anchor_scroll();

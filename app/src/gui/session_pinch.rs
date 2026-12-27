@@ -164,7 +164,13 @@ mod tests {
         std::thread::spawn(move || {
             for conn in server.incoming() {
                 let Ok(mut c) = conn else { return };
-                let _ = c.read(&mut [0; 4096]);
+                let mut request = [0; 4096];
+                let _ = c.read(&mut request);
+                let page = if request.starts_with(b"GET /phone ") {
+                    "<!doctype html><meta name=viewport content='width=device-width'><title>phone</title>"
+                } else {
+                    page.as_str()
+                };
                 let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
             }
         });
@@ -576,6 +582,65 @@ mod tests {
         set(&mut s, "m.content='width=600'", 360.0, 1.0);
         set(&mut s, "m.remove()", 980.0, 360.0 / 980.0);
         assert_eq!(ask(&mut s, "sizes.join()"), "360,180,360,980");
+        s.finish();
+    }
+
+    #[test]
+    fn double_tap_can_read_a_column_without_horizontal_overflow() {
+        let mut s = open_at("<style>body{margin:0;height:3000px}#column{width:440px;margin:auto;height:1500px}</style>
+            <div id=column>text</div>", 360, 800);
+        assert!(s.app.tab().unwrap().content_size().0 <= 980.1);
+        assert!(s.app.double_tap_zooms());
+        s.double_tap("490 160").unwrap();
+        let zoom = s.app.visual().scale;
+        assert!(zoom > 2.0 && zoom < 2.3, "{zoom}");
+        s.double_tap("490 160").unwrap();
+        assert_eq!(s.app.visual(), Default::default());
+        assert_eq!(ask(&mut s, "Math.round(visualViewport.scale*980)"), "360");
+        s.finish();
+    }
+
+    #[test]
+    fn a_fitted_phone_page_keeps_user_zoom_across_turns_reload_and_history() {
+        let mut s = open_at("<style>body{margin:0}main{height:6000px}</style><main>page</main>", 360, 800);
+        let turn = |s: &mut Session, w, h| {
+            s.app.windowless_size = winit::dpi::PhysicalSize::new(w, h);
+            s.app.sync_view(0);
+            s.pump(Duration::from_millis(500));
+        };
+        turn(&mut s, 640, 480);
+        assert_eq!(ask(&mut s, "[innerWidth,Math.round(visualViewport.scale*980)].join()"), "980,640");
+        assert_eq!(s.app.visual(), Default::default());
+        turn(&mut s, 360, 800);
+        s.pinch("490 220 3").unwrap();
+        s.pan("0 2400").unwrap();
+        let position = |s: &mut Session| {
+            let at = ask(s, "[innerWidth,visualViewport.scale,visualViewport.offsetLeft+visualViewport.width/2,visualViewport.pageTop].join(' ')");
+            let values: Vec<f32> = at.split_whitespace().map(|n| n.parse().unwrap()).collect();
+            assert_eq!(values[0], 980.0);
+            assert!((values[1] - s.app.visual().scale * s.app.page_scale()).abs() < 1e-4);
+            (values[1], values[2], values[3])
+        };
+        let left = position(&mut s);
+        assert!(left.0 > 1.0 && left.2 > 500.0);
+        let same = |s: &mut Session| {
+            let at = position(s);
+            assert!((left.0 - at.0).abs() < 1e-4 && (left.1 - at.1).abs() < 1.0 && (left.2 - at.2).abs() < 2.0, "{left:?} -> {at:?}");
+        };
+        turn(&mut s, 640, 480);
+        same(&mut s);
+        s.command("reload").unwrap();
+        s.command("wait-load").unwrap();
+        same(&mut s);
+        ask(&mut s, "location.href='/phone'");
+        s.pump(Duration::from_millis(300));
+        s.command("wait-load").unwrap();
+        assert_eq!(ask(&mut s, "innerWidth+' '+visualViewport.scale"), "640 1");
+        assert!(!s.app.double_tap_zooms());
+        turn(&mut s, 360, 800);
+        s.command("back").unwrap();
+        s.command("wait-load").unwrap();
+        same(&mut s);
         s.finish();
     }
 

@@ -129,6 +129,12 @@ impl ViewSize {
         self.with_phone_layout(self.phone_area().layout(false, zoom))
     }
 
+    /// How far a relative gesture can zoom in from the reduced picture.
+    /// The compositor accepts at most ten times the base raster scale.
+    pub fn relative_max(self, max: f32) -> f32 {
+        (max / self.viewport_meta.unwrap_or(1.0).min(1.0)).min(10.0)
+    }
+
     pub fn with_wide_viewport(self) -> ViewSize {
         self.with_phone_layout(self.phone_area().layout(true, 1.0))
     }

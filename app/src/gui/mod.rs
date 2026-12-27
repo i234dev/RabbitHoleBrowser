@@ -888,13 +888,23 @@ impl App {
                     let y = content::embedded_keyboard_scroll(old, view, tab.scroll.1, hit_y)?;
                     Some((tab.scroll.0, y))
                 });
-            tab.view = Some(view);
+            let before = tab.view.replace(view);
+            if before.is_some_and(|old| old.viewport.width != view.viewport.width || old.viewport_meta != view.viewport_meta) {
+                tab.double_tapped = None;
+                tab.double_tap_scale = None;
+                if idx == self.active && self.zoom_anim.is_some() {
+                    self.zoom_anim = None;
+                    tab.pinching = false;
+                    let visual::Visual { scale, x, y } = tab.visual;
+                    tab.send(ToContent::VisualViewport { scale, x, y, pinching: false });
+                }
+            }
             tab.send(ToContent::Resize(view));
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             self.with_embeds(idx, |tree, app| tree.sync_scale(app, idx));
             #[cfg(target_os = "android")]
             if let Some((x, y)) = reveal { self.set_scroll(x, y); }
-            self.fit_visual(idx);
+            self.fit_visual(idx, before);
         }
     }
 
@@ -2533,6 +2543,7 @@ impl App {
         }
         if idx == self.active {
             self.scroll_anim = None;
+            self.zoom_anim = None;
         }
         self.sync_view(idx);
         if !self.options.private && !url_str.starts_with("about:") {
@@ -3258,7 +3269,7 @@ impl App {
                 let s = self.tabs[idx].embeds.root_state(s);
                 self.tabs[idx].state = s;
                 self.sync_view(idx);
-                self.fit_visual(idx);
+                self.fit_visual(idx, None);
             }
             FromContent::Reveal(rect) => self.reveal_on_screen(idx, rect),
             FromContent::VisualTo { x, y } => self.move_visual(idx, x, y),
