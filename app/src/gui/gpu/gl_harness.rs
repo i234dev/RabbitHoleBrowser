@@ -29,6 +29,8 @@ struct Gl {
     fbo: glow::Framebuffer,
     size: (u32, u32),
     description: String,
+    /// The blur of the next frames is expected to fail.
+    fails: bool,
     _ctx: host::Offscreen,
 }
 
@@ -61,7 +63,7 @@ impl Gl {
         };
         backend.set_target_framebuffer(Some(fbo));
         let array = ArrayBackend::new(&backend, slots as u32)?;
-        Ok(Gl { array, comp: Compositor::new(backend), fbo, size, description, _ctx: ctx })
+        Ok(Gl { array, comp: Compositor::new(backend), fbo, size, description, fails: false, _ctx: ctx })
     }
 
     /// Draw `plan` like the presenter does (the window texture, then the
@@ -76,7 +78,8 @@ impl Gl {
         let win = self.comp.texture_id(WINDOW_TEXTURE).map(|id| self.comp.backend.raw_texture(id));
         let mut pass = self.array.frame(&self.comp.backend, self.size, (0, 0), win);
         let stats = execute(cache, plan, epoch, &mut pass).expect("fits");
-        assert_eq!(pass.take_error(), None);
+        let error = pass.take_error();
+        assert_eq!(error.is_some(), self.fails, "{error:?}");
         let submit_us = t0.elapsed().as_secs_f64() * 1e6;
         self.comp.backend_check().expect("no GL error");
         let ctx = self.comp.backend.context();
@@ -445,6 +448,42 @@ fn gl_live_boxes() {
         let plain = frame(Some(tiled(&[base_spec((0, 0), (700, 1300))], 1.0, &plain)), vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
         series(&mut gl, &mut rep, "a page without boxes after it", &plain, area, 1.0, &[(0.0, 33.0)], 0);
     }
+}
+
+/// The trial blur: a driver that blurs well passes and leaves nothing behind; one that blurs wrong
+/// or cannot is found out, and a frame it fails in still shows all but the box.
+#[test]
+fn gl_trial_blur() {
+    use super::super::{blur::BROKEN, blur_check::check};
+    let Some(mut gl) = gl_or_skip(TARGET, CacheConfig::default().capacity_slots) else { return };
+    let page = frame(Some(tiled(&[base_spec((0, 0), (700, 1300))], 1.0, &plain)), vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
+    let mut rep = Report(Vec::new());
+    assert_eq!(check(&mut gl.array, &mut gl.comp.backend), Ok(()));
+    series(&mut gl, &mut rep, "a page after the trial", &page, page_area(), 1.0, &[(0.0, 33.0)], 0);
+    for (broken, says) in [(1, "levels off"), (2, "a surface the test refuses")] {
+        // (Another context: this one has its surfaces already.)
+        if broken == 2 { gl = Gl::new(TARGET, CacheConfig::default().capacity_slots).expect("second context"); }
+        BROKEN.set(broken);
+        let got = check(&mut gl.array, &mut gl.comp.backend);
+        BROKEN.set(0);
+        assert!(got.as_ref().is_err_and(|e| e.contains(says)), "{broken}: {got:?}");
+        assert_eq!(gl.comp.backend.target_framebuffer(), Some(gl.fbo));
+        series(&mut gl, &mut rep, "a page after a failed trial", &page, page_area(), 1.0, &[(0.0, 33.0)], 0);
+    }
+    // In a frame: what is below the box and beside it is drawn, the box is left out.
+    let (_, f, scrolls, area) = super::live_boxes().into_iter().next().unwrap();
+    let p = plan(&input(&f, area, scrolls[0], DPR, TARGET), &SceneConfig::default());
+    assert!(!p.backdrops.is_empty());
+    let mut without = p.clone();
+    without.quads.retain(|q| !matches!(q.source, super::super::scene::Source::Backdrop(_)));
+    let mut be = soft(chrome(TARGET.0, TARGET.1));
+    execute(&mut TileCache::new(CacheConfig::default()), &without, 1, &mut be).unwrap();
+    BROKEN.set(2);
+    let ch = chrome(TARGET.0, TARGET.1);
+    gl.fails = true;
+    let (img, ..) = gl.render(&p, &mut TileCache::new(CacheConfig::default()), 1, &ch, UploadPlan::Full);
+    BROKEN.set(0);
+    rep.add("a frame whose blur failed".into(), &img, &be.out, 1);
 }
 
 /// Children and video composed in patches, uploaded as the window texture,
