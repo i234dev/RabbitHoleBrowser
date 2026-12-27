@@ -3371,6 +3371,35 @@ mod frame_link_tests {
         s.finish();
     }
 
+    /// The page hears of the way out and of the next press in one turn.
+    fn a_busy_page_covers_the_window_again() {
+        let (port, _seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        let none = Modifiers::default();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/covers\nwait-load 20")), 0);
+        press(&mut s, 0, 0, none);
+        assert!(covers_it(&mut s));
+        assert_eq!(s.run_script("eval setTimeout(() => { const end = Date.now() + 2000; while (Date.now() < end); }, 50), 1\nwait 0.3"), 0);
+        assert!(s.app.escape_leaves_fullscreen(false) && !s.app.page_fullscreen);
+        press(&mut s, 0, 0, none);
+        assert!(covers_it(&mut s), "a new press");
+        assert!(s.app.escape_leaves_fullscreen(false) && !s.app.page_fullscreen);
+        assert!(!covered(&mut s, 1.0));
+        s.finish();
+    }
+
+    #[test]
+    fn a_new_press_covers_the_window_again_though_the_page_was_busy() {
+        a_busy_page_covers_the_window_again();
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn a_new_press_covers_the_window_again_in_a_page_of_another_process() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        a_busy_page_covers_the_window_again();
+    }
+
     #[test]
     fn the_user_leaves_fullscreen_whatever_the_page_does() {
         fullscreen_is_the_users();
