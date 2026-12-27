@@ -1109,6 +1109,10 @@ fn near(a: u32, b: u32, tolerance: u32) -> bool { a.abs_diff(b) <= tolerance }
 
 /// K + T * marker must be the owner's normal pixel, everywhere in the matte.
 fn assert_matte_matches_paint(page: &Page, m: &RemoteMatte, scale: f32, scroll: (f32, f32), w: u32, h: u32) {
+    assert_matte_matches_paint_within(2, page, m, scale, scroll, w, h);
+}
+
+fn assert_matte_matches_paint_within(most: u32, page: &Page, m: &RemoteMatte, scale: f32, scroll: (f32, f32), w: u32, h: u32) {
     let cv = composed(page, scale, scroll, w, h);
     let (ox, oy) = placement(page, m.id, scale, scroll);
     let marker = remote_frame_color(m.id);
@@ -1120,7 +1124,7 @@ fn assert_matte_matches_paint(page: &Page, m: &RemoteMatte, scale: f32, scroll: 
             let (k, t) = matte_at(m, x - ox, y - oy);
             for (c, s) in [16u32, 8, 0].into_iter().enumerate() {
                 let expected = (k[c] + (t[c] * ((marker >> s) & 255) + 127) / 255).min(255);
-                assert!(near((d >> s) & 255, expected, 2), "pixel ({x},{y}) channel {c}: painted {:#x}, K {} T {} marker {:#x}", (d >> s) & 255, k[c], t[c], (marker >> s) & 255);
+                assert!(near((d >> s) & 255, expected, most), "pixel ({x},{y}) channel {c}: painted {:#x}, K {} T {} marker {:#x}", (d >> s) & 255, k[c], t[c], (marker >> s) & 255);
             }
             checked += 1;
         }
@@ -1999,7 +2003,11 @@ fn dimmers_at_every_depth_multiply_and_line_up_at_device_scales() {
         let (k, t) = matte_at(&found[0], (50. * dpr) as i32, (40. * dpr) as i32);
         // .8 three times.
         assert!(k.iter().all(|&v| v <= 3) && t.iter().all(|&v| near(v, 131, 4)), "dpr {dpr}: {k:?} {t:?}");
-        assert_matte_matches_paint(&page, &found[0], dpr, (0., 0.), w, h);
+        // Each document's picture has one alpha for its three channels, taken
+        // from the green one. On an edge between two pixels the rounding of three
+        // pictures adds up, by the marker's color, which is another in each run:
+        // 3 is the most for every pair of a green and another channel there is.
+        assert_matte_matches_paint_within(3, &page, &found[0], dpr, (0., 0.), w, h);
         assert_eq!(found, page.remote_frame_mattes_raster(dpr, (0., 0.), (w, h)), "dpr {dpr}");
     }
 }

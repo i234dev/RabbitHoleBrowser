@@ -3929,6 +3929,16 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
             }
         }
     }
+    // Zero, or what is no number, takes the border away (HTML §15.4.3).
+    if tag == "iframe" {
+        if let Some(v) = el.attr("frameborder") {
+            let v = v.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+            let digits = v.strip_prefix(['-', '+']).unwrap_or(v);
+            if !digits.starts_with(|c: char| c.is_ascii_digit()) || digits.bytes().take_while(u8::is_ascii_digit).all(|d| d == b'0') {
+                css.push_str("border-width:0;");
+            }
+        }
+    }
     if let Some(c) = el.attr("bgcolor") {
         css.push_str(&format!("background-color:{};", legacy_color(c)));
     }

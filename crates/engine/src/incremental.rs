@@ -875,6 +875,13 @@ impl Engine {
         let uses_unloaded = std::mem::take(&mut page.incr.uses_unloaded_family);
         self.load_added_fonts(page, uses_unloaded);
         page.background = canvas_background(&page.doc, &page.styles);
+        // A page of its own of the dark color scheme lies on a dark canvas (its
+        // list paints a translucent background over it). What a frame's
+        // document lies on is its embedder's to say.
+        if page.background.a < 255 && page.frame_depth == 0 && !self.embedded && !self.has_remote_parent() && crate::frames::is_dark(page.doc.html_element().and_then(|html| page.styles.get(html))) {
+            let [r, g, b] = crate::DARK_CANVAS;
+            page.background = rabbithole_gfx::Color::rgb(r, g, b);
+        }
         // Inline SVGs whose content changed are rasterized again: when the
         // root itself changed (its size may have), right away for layout;
         // otherwise the raster is only redone when the page is presented.

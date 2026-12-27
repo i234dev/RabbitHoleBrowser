@@ -2959,6 +2959,9 @@ pub struct Engine {
     /// contexts of the opening page (same-origin scripting, `opener`,
     /// named targets) instead of handing the URL to the embedder.
     pub aux_windows: bool,
+    /// The root document lies in a frame of a page elsewhere, which says what
+    /// it is seen on, with or without a parent set by `set_remote_parent`.
+    pub embedded: bool,
     /// Echo `console.*` output and script errors to stderr.
     pub console_to_stderr: bool,
     /// Origin-scoped `localStorage` shared by all pages (and by engines on
@@ -3273,6 +3276,7 @@ impl Engine {
             scripting: true,
             shared_frame_agents: shared_frame_agents_enabled(),
             aux_windows: false,
+            embedded: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),
@@ -3305,6 +3309,7 @@ impl Engine {
             scripting: true,
             shared_frame_agents: shared_frame_agents_enabled(),
             aux_windows: false,
+            embedded: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             session_storage: Arc::new(Mutex::new(LocalStorage::session(Default::default()))),

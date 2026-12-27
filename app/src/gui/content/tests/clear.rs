@@ -166,6 +166,21 @@ fn the_color_scheme_of_a_clear_document_goes_with_its_frames() {
     assert_clear(&f, false, "light");
 }
 
+/// On its own a dark page lies on a dark canvas; embedded it says nothing of it.
+#[test]
+fn a_dark_page_without_a_background_is_dark_on_its_own() {
+    for (background, own) in [("none", 0x121212), ("rgba(0,128,0,.5)", 0x094909)] {
+        let html = format!("<!doctype html><html style='color-scheme:dark;background:{background}'><body style='height:3000px'>");
+        let mut top = Tab::new(&html, false);
+        for y in [0.0, 300.0, 1500.0] {
+            let f = top.scroll(y);
+            assert_eq!(f.backdrop, Backdrop::Opaque);
+            assert!(shown(&f, y).iter().all(|&p| p & 0x00ff_ffff == own), "{background} at {y}");
+        }
+        assert_clear(&Tab::new(&html, true).last, true, background);
+    }
+}
+
 #[test]
 fn an_opaque_embedded_document_is_painted_as_before() {
     for html in [document("html{background:#fed}", ""), document("body{background:#123}", "<div style='position:fixed;top:0;width:100px;height:30px;background:red'></div>")] {
