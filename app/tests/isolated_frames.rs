@@ -2393,9 +2393,15 @@ wait-eval visualViewport.scale 1
 click 60 196
 expect-list open
 key Escape
+eval document.getElementById('meta').content = 'width=device-width,initial-scale=2'
+wait-eval visualViewport.scale 2
+click 60 196
+expect-list open
+wait-eval visualViewport.scale 1
+key Escape
 eval document.getElementById('meta').content = 'width=device-width,minimum-scale=2'
 wait-eval visualViewport.scale 2
-click 120 392
+click 60 196
 expect-list closed
 expect-eval window.reported ready"#;
     let (report, _, _) = loopback_session(script, 12, |_| {});
