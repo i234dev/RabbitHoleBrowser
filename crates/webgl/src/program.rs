@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use crate::glsl::ast::{Precision, Storage};
 use crate::glsl::types::{Base, SamplerDim, Scalar, Type};
 use crate::glsl::{self, Compiled, Interface};
-use crate::{gl, ActiveInfo, MAX_VERTEX_ATTRIBS};
+use crate::{gl, ActiveInfo, MAX_UNIFORM_BUFFER_BINDINGS, MAX_VERTEX_ATTRIBS};
+
+const MAX_STAGE_BLOCKS: u32 = 12;
+const MAX_UNIFORM_BLOCK_SIZE: u64 = 16_384;
 
 /// One active uniform: a non-struct, non-array-of-struct leaf, possibly an array of basic type.
 #[derive(Clone, Debug)]
@@ -67,7 +70,7 @@ pub(crate) fn feedback_layout(e: &Executable, names: &[String]) -> Result<Vec<Fe
 }
 
 /// One member leaf of a uniform block with its std140 placement.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BlockMember {
     /// Reported name (`Block.member` with an instance name, else `member`; arrays end in `[0]`).
     pub name: String,
@@ -115,6 +118,8 @@ impl Memory {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Executable {
+    /// Driver source accepted at link, shared across uniform block rebindings.
+    pub emitted: Option<std::sync::Arc<glsl::emit::Emitted>>,
     pub vertex: Compiled,
     pub fragment: Compiled,
     pub attributes: Vec<Attribute>,
@@ -387,30 +392,35 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
         }
     }
     let mut blocks: Vec<UniformBlock> = Vec::new();
+    let mut combined = 0;
     for (stage, c) in [(0, &vertex), (1, &fragment)] {
-        for b in &c.blocks {
+        let mut count = 0;
+        for b in c.blocks.iter().filter(|b| b.used) {
+            // An array consumes one block per element in every stage using it.
+            let instances = b.ty.array.unwrap_or(1);
+            if instances == 0 || instances > MAX_STAGE_BLOCKS - count || instances > MAX_UNIFORM_BUFFER_BINDINGS - combined {
+                return Err("too many active uniform blocks".into());
+            }
+            count += instances;
+            combined += instances;
+            let (members, data_size) = std140_block(b)?;
             if let Some(existing) = blocks.iter_mut().find(|x| x.name == b.name) {
-                if layout_signature(b) != existing.members.iter().map(|m| (m.name.clone(), m.ty.clone())).collect::<Vec<_>>() {
+                if instances != existing.instances || data_size != existing.data_size || members != existing.members {
                     return Err(format!("uniform block '{}' differs between the shaders", b.name));
                 }
-                if stage == 1 && b.used { existing.fs = Some(b.addr) }
+                existing.fs = Some(b.addr);
                 continue;
             }
-            let (members, data_size) = std140_block(b);
-            let instances = b.ty.array.unwrap_or(1);
             let block = UniformBlock {
                 name: b.name.clone(),
                 members,
                 data_size,
                 binding: 0,
-                vs: (stage == 0 && b.used).then_some(b.addr),
-                fs: (stage == 1 && b.used).then_some(b.addr),
+                vs: (stage == 0).then_some(b.addr),
+                fs: (stage == 1).then_some(b.addr),
                 cells: b.ty.cells() as u32,
                 instances,
             };
-            if !b.used {
-                continue;
-            }
             blocks.push(block);
         }
     }
@@ -521,6 +531,7 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
     let position = b(&vertex, "gl_Position").unwrap_or(0);
     let point_size = bu(&vertex, "gl_PointSize");
     let mut executable = Executable {
+        emitted: None,
         independent_vertices: false,
         position,
         point_size,
@@ -628,28 +639,25 @@ impl Executable {
     }
 }
 
-fn layout_signature(b: &crate::glsl::BlockInfo) -> Vec<(String, Type)> {
-    std140_block(b).0.into_iter().map(|m| (m.name, m.ty)).collect()
-}
-
-fn round(x: u32, a: u32) -> u32 {
-    x.div_ceil(a) * a
+fn round(x: u64, a: u64) -> u64 {
+    x.div_ceil(a).saturating_mul(a)
 }
 
 /// std140 base alignment and size of a type (GLES 3.0 §2.12.6.4).
-fn std140(t: &Type, row_major: bool) -> (u32, u32) {
+/// Compute the padded size in wide arithmetic before flattening any array.
+fn std140(t: &Type, row_major: bool) -> (u64, u64) {
     if let Some(n) = t.array {
         let (a, s) = std140(&t.element(), row_major);
         let stride = round(s, 16.max(a));
-        return (round(a, 16), stride * n);
+        return (round(a, 16), stride.saturating_mul(u64::from(n)));
     }
     match &t.base {
         Base::Vector(_, 1) => (4, 4),
         Base::Vector(_, 2) => (8, 8),
-        Base::Vector(_, n) => (16, 4 * *n as u32),
+        Base::Vector(_, n) => (16, 4 * u64::from(*n)),
         Base::Matrix(c, r) => {
-            let (vectors, _) = if row_major { (*r, *c) } else { (*c, *r) };
-            (16, 16 * vectors as u32)
+            let vectors = if row_major { *r } else { *c };
+            (16, 16 * u64::from(vectors))
         }
         Base::Struct(s) => {
             let mut off = 0;
@@ -657,7 +665,7 @@ fn std140(t: &Type, row_major: bool) -> (u32, u32) {
             for (_, f) in &s.fields {
                 let (a, sz) = std140(f, row_major);
                 align = align.max(a);
-                off = round(off, a) + sz;
+                off = round(off, a).saturating_add(sz);
             }
             (round(align, 16), round(off, 16))
         }
@@ -666,33 +674,37 @@ fn std140(t: &Type, row_major: bool) -> (u32, u32) {
 }
 
 /// Flattens a block into member leaves with offsets and cell positions.
-fn std140_block(b: &crate::glsl::BlockInfo) -> (Vec<BlockMember>, u32) {
-    let element = b.ty.element();
-    let Base::Struct(s) = &element.base else { return (Vec::new(), 0) };
+fn std140_block(b: &crate::glsl::BlockInfo) -> Result<(Vec<BlockMember>, u32), String> {
+    let Base::Struct(s) = &b.ty.base else { return Err("invalid uniform block".into()) };
     let mut out = Vec::new();
-    let mut off = 0u32;
+    let mut off = 0u64;
     let mut cell = 0u32;
     let prefix = |f: &str| match &b.instance { Some(_) => format!("{}.{f}", b.name), None => f.to_string() };
     for (k, (f, t)) in s.fields.iter().enumerate() {
         let rm = b.row_major.get(k).copied().unwrap_or(false);
         let (a, size) = std140(t, rm);
         off = round(off, a);
+        let end = off.saturating_add(size);
+        if end > MAX_UNIFORM_BLOCK_SIZE {
+            return Err(format!("uniform block '{}' exceeds MAX_UNIFORM_BLOCK_SIZE", b.name));
+        }
         leaves140(&prefix(f), t, off, cell, rm, &mut out);
-        off += size;
+        off = end;
         cell += t.cells() as u32;
     }
-    let (_, total) = std140(&element, false);
-    (out, total.max(round(off, 16)))
+    // The limit is a multiple of the final block alignment.
+    Ok((out, round(off, 16) as u32))
 }
 
-fn leaves140(name: &str, t: &Type, offset: u32, cell: u32, row_major: bool, out: &mut Vec<BlockMember>) {
+// Every leaf, stride and byte offset fits in its already checked member.
+fn leaves140(name: &str, t: &Type, offset: u64, cell: u32, row_major: bool, out: &mut Vec<BlockMember>) {
     match (&t.base, t.array) {
         (Base::Struct(_), Some(n)) => {
             let (a, size) = std140(&t.element(), row_major);
-            let stride = round(size / 1.max(1), 16.max(a));
+            let stride = round(size, 16.max(a));
             let cells = t.element().cells() as u32;
             for i in 0..n {
-                leaves140(&format!("{name}[{i}]"), &t.element(), offset + i * stride, cell + i * cells, row_major, out);
+                leaves140(&format!("{name}[{i}]"), &t.element(), offset + u64::from(i) * stride, cell + i * cells, row_major, out);
             }
         }
         (Base::Struct(s), None) => {
@@ -715,10 +727,10 @@ fn leaves140(name: &str, t: &Type, offset: u32, cell: u32, row_major: bool, out:
                 name: if n.is_some() { format!("{name}[0]") } else { name.to_string() },
                 ty: elem,
                 size: n.unwrap_or(1),
-                offset,
-                array_stride,
+                offset: offset as u32,
+                array_stride: array_stride as u32,
                 matrix_stride,
-                row_major: row_major && t.is_matrix() || row_major && t.element().is_matrix(),
+                row_major: row_major && matrix_stride != 0,
                 cell,
             });
         }

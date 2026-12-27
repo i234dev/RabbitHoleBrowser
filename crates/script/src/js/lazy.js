@@ -12,7 +12,7 @@
     mapGet: uncurry(Map.prototype.get), mapSet: uncurry(Map.prototype.set),
     mapForEach: uncurry(Map.prototype.forEach), setForEach: uncurry(Set.prototype.forEach),
     structuredCopy: g.structuredClone,
-    g, N, Event, EventTarget, DOMException, Symbol, WeakMap, Map, Set,
+    g, N, Event, EventTarget, DOMException, Symbol, WeakMap, WeakRef: g.WeakRef, Map, Set,
     defineProperty, getOwnPropertyDescriptor, entries: Object.entries, ownKeys: Reflect.ownKeys,
     setTimeout, clearTimeout, queueMicrotask, HTMLCanvasElementC: g.HTMLCanvasElement,
     HTMLImageElementC: g.HTMLImageElement, HTMLVideoElementC: g.HTMLVideoElement,

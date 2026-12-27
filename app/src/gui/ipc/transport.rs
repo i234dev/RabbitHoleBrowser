@@ -66,24 +66,7 @@ fn invalid(msg: &'static str) -> io::Error {
 impl Channel {
     /// Wraps a connected stream socket.
     pub fn from_stream(stream: UnixStream) -> io::Result<Channel> {
-        // A dead peer must give EPIPE, not SIGPIPE (Linux uses MSG_NOSIGNAL per call).
-        #[cfg(target_os = "macos")]
-        {
-            let one: libc::c_int = 1;
-            // SAFETY: valid fd and a pointer to a c_int of the stated size.
-            let r = unsafe {
-                libc::setsockopt(
-                    stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_NOSIGPIPE,
-                    &one as *const _ as *const libc::c_void,
-                    mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            if r != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
+        no_sigpipe(&stream)?;
         let recv = stream.try_clone()?;
         Ok(Channel { send: stream, sending: Mutex::new(()), recv: Mutex::new(recv) })
     }
@@ -295,10 +278,85 @@ fn recv_some(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
+/// A dead peer must give EPIPE, not SIGPIPE (Linux uses MSG_NOSIGNAL per call).
+pub(super) fn no_sigpipe(stream: &UnixStream) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let one: libc::c_int = 1;
+        // SAFETY: valid fd and a pointer to a c_int of the stated size.
+        let r = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                &one as *const _ as *const libc::c_void,
+                mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = stream;
+    Ok(())
+}
+
+/// Sends what fits of `first` and then `rest` without waiting (`WouldBlock`:
+/// nothing did), with a descriptor on the first byte if given.
+pub(super) fn send_now(stream: &UnixStream, first: &[u8], rest: &[u8], fd: Option<BorrowedFd<'_>>) -> io::Result<usize> {
+    let mut iov = [
+        libc::iovec { iov_base: first.as_ptr() as *mut libc::c_void, iov_len: first.len() },
+        libc::iovec { iov_base: rest.as_ptr() as *mut libc::c_void, iov_len: rest.len() },
+    ];
+    let mut control = [0u64; 4];
+    // SAFETY: zeroed msghdr is a valid "empty" value; fields set below.
+    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+    msg.msg_iov = iov.as_mut_ptr();
+    msg.msg_iovlen = 2 as _;
+    if let Some(fd) = fd {
+        let data_len = mem::size_of::<RawFd>() as libc::c_uint;
+        // SAFETY: CMSG_* compute sizes and places inside `control`, which is
+        // aligned and larger than one descriptor needs on every platform.
+        unsafe {
+            let space = libc::CMSG_SPACE(data_len) as usize;
+            debug_assert!(space <= mem::size_of_val(&control));
+            msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+            msg.msg_controllen = space as _;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(data_len) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(cmsg) as *mut RawFd, fd.as_raw_fd());
+        }
+    }
+    loop {
+        // SAFETY: msg points at live buffers for the duration of the call.
+        let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, SEND_FLAGS | libc::MSG_DONTWAIT) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// Reads what is there into `buf` without waiting (`WouldBlock`: nothing),
+/// with the descriptors that came with it.
+pub(super) fn recv_now(stream: &UnixStream, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
+    recvmsg_with(stream.as_raw_fd(), buf, fds, RECV_FLAGS | libc::MSG_DONTWAIT)
+}
+
+fn recvmsg_into(fd: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
+    recvmsg_with(fd, buf, fds, RECV_FLAGS)
+}
+
 /// `recvmsg` into `buf`, appending received descriptors to `fds` (extras
 /// beyond [`MAX_FDS`] are closed). Truncated ancillary data is an error; the
 /// descriptors that did arrive are closed when `fds` is dropped.
-fn recvmsg_into(fd: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
+fn recvmsg_with(fd: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>, flags: libc::c_int) -> io::Result<usize> {
     let mut control = [0u64; 16];
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut libc::c_void, iov_len: buf.len() };
     // SAFETY: zeroed msghdr is valid; fields set below.
@@ -310,7 +368,7 @@ fn recvmsg_into(fd: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result
     msg.msg_controllen = unsafe { libc::CMSG_SPACE((MAX_FDS * mem::size_of::<RawFd>()) as libc::c_uint) } as _;
     let n = loop {
         // SAFETY: msg points at live buffers for the duration of the call.
-        let n = unsafe { libc::recvmsg(fd, &mut msg, RECV_FLAGS) };
+        let n = unsafe { libc::recvmsg(fd, &mut msg, flags) };
         if n >= 0 {
             break n as usize;
         }

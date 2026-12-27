@@ -1415,3 +1415,44 @@ fn webgl_discard_clears_the_buffer_but_keeps_the_presented_surface() {
     "#);
     assert_eq!(out, ["0,0,0,0", "255,0,0,255"]);
 }
+
+#[test]
+fn a_canvas_resized_between_calls_is_new_at_the_next_call() {
+    let (mut env, mut host) = setup("<!doctype html><canvas id=c width=4 height=4></canvas>");
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+Object.prototype[4] = 9; Object.prototype[5] = 9;
+const c = document.getElementById('c'), gl = c.getContext('webgl', { preserveDrawingBuffer: true });
+const pixel = new Uint8Array(4), read = (x, y) => { gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel); return Array.from(pixel).join(); };
+const fill = () => { gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); };
+fill(); console.log(read(3, 3));
+c.width = 8; fill(); console.log(read(7, 3), gl.drawingBufferWidth);
+c.setAttribute('height', '6'); console.log(read(7, 3)); fill(); console.log(read(7, 5));
+c.removeAttribute('width'); fill(); console.log(read(299, 5), gl.drawingBufferWidth);
+fill(); c.width = 5; c.width = 300; console.log(read(1, 1));
+console.log(gl.getError());
+delete Object.prototype[4]; delete Object.prototype[5];
+"#,
+    );
+    assert_eq!(out, ["255,0,0,255", "255,0,0,255 8", "0,0,0,0", "255,0,0,255", "255,0,0,255 300", "0,0,0,0", "0"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
+fn an_offscreen_canvas_resized_between_calls_is_new_at_the_next_call() {
+    let (mut env, mut host) = setup("<!doctype html><body></body>");
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+const c = new OffscreenCanvas(4, 4), gl = c.getContext('webgl', { preserveDrawingBuffer: true });
+const pixel = new Uint8Array(4), read = (x, y) => { gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel); return Array.from(pixel).join(); };
+gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); console.log(read(3, 3));
+c.width = 8; console.log(read(1, 1)); gl.clear(gl.COLOR_BUFFER_BIT); console.log(read(7, 3), gl.getError());
+"#,
+    );
+    assert_eq!(out, ["255,0,0,255", "0,0,0,0", "255,0,0,255 0"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}

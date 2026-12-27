@@ -2389,6 +2389,7 @@ dependencies = [
  "rabbithole-net",
  "rabbithole-sandbox",
  "rabbithole-tls",
+ "rabbithole-webgl",
  "serde",
  "serde_json",
  "softbuffer",
@@ -2432,6 +2433,7 @@ dependencies = [
  "rabbithole-js",
  "rabbithole-net",
  "rabbithole-tls",
+ "rabbithole-webgl",
  "serde_json",
  "softbuffer",
  "winit",
@@ -2666,6 +2668,7 @@ dependencies = [
 name = "rabbithole-webgl"
 version = "0.2.83"
 dependencies = [
+ "glow",
  "rabbithole-tls",
 ]
 

@@ -28,6 +28,7 @@ rabbithole-net.workspace = true
 rabbithole-agent.workspace = true
 rabbithole-js.workspace = true
 rabbithole-tls.workspace = true
+rabbithole-webgl = { workspace = true, features = ["gles"] }
 winit = { version = "0.30", features = ["android-native-activity"] }
 softbuffer = "0.4"
 glow = "0.16"

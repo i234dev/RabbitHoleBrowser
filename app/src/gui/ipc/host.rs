@@ -1116,6 +1116,12 @@ impl Host {
     }
 }
 
+/// Whether this browser is a private window's.
+#[cfg(target_os = "android")]
+pub(super) fn private_session() -> bool {
+    CONFIG.get().is_some_and(|h| h.private)
+}
+
 /// What the browser keeps of a tab started with `config`.
 fn tab_entry(config: &ContentConfig, sink: Sink, busy: Arc<AtomicU64>) -> Arc<TabEntry> {
     let binding = config.window_context.clone();
@@ -1239,6 +1245,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         avc: super::avc::capability(),
         #[cfg(target_os = "android")]
         media_stats: rabbithole_engine::script::perf::stats_enabled(),
+        #[cfg(target_os = "android")]
+        webgl_gpu: super::gpu_process::offered(),
     });
     // The font catalog (one scan in the browser, shared by every renderer).
     if config.system_fonts {
@@ -1907,6 +1915,22 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             #[cfg(not(target_os = "android"))]
             {
                 let _ = request;
+                return false;
+            }
+        }
+        ToBrowser::GpuOpen { id, lost } => {
+            #[cfg(target_os = "android")]
+            {
+                if !fds.is_empty() || !super::gpu_process::offered() {
+                    return false;
+                }
+                let fd = super::gpu_process::open(process.pid, process.key.as_deref().unwrap_or_default(), lost);
+                send_granted(process, id, 0, fd);
+            }
+            // Nobody else is told that it may ask.
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = (id, lost);
                 return false;
             }
         }
