@@ -71,7 +71,9 @@ struct Current {
     painted: HashMap<TileKey, TileUpdate>,
     /// Tile rows of that frame: a layer's tile it lacks there holds nothing, unless it was let go of.
     rows: (i32, i32),
-    let_go: HashSet<TileKey>,
+    let_go: Vec<TileKey>,
+    /// Is `painted` filled? (Most frames are never looked at here.)
+    ready: bool,
     /// Tiles of layers found empty here.
     empty: HashSet<TileKey>,
     /// Height of the viewport, device px.
@@ -81,6 +83,13 @@ struct Current {
     /// Scrolls of the page (device px) at which the sticky boxes painted into the layers that
     /// move with the base are where they were painted.
     still: (i32, i32),
+}
+
+impl Current {
+    fn prepare(&mut self) {
+        if std::mem::replace(&mut self.ready, true) { return; }
+        self.painted = self.frame.tiles.iter().flat_map(|t| &t.updates).filter(|u| !matches!(u.data, TileData::Unchanged)).map(|u| (u.key, u.clone())).collect();
+    }
 }
 
 #[derive(Default)]
@@ -119,6 +128,14 @@ pub(super) struct Far {
     wake: Condvar,
     /// Why rows on screen were last left without pixels (scroll stats).
     said: Mutex<&'static str>,
+    #[cfg(test)]
+    looks: AtomicU64,
+}
+
+/// How many times the helper of a tab has looked for something to paint.
+#[cfg(test)]
+pub(super) fn looks(tab: u64) -> u64 {
+    lock(&TABS).iter().filter(|(k, _)| k.0 == tab).map(|(_, f)| f.looks.load(Ordering::SeqCst)).sum()
 }
 
 static TABS: Mutex<Vec<((u64, u64), Arc<Far>)>> = Mutex::new(Vec::new());
@@ -167,7 +184,7 @@ pub(super) fn start(tab: u64, epoch: u64, busy: Arc<AtomicU64>, sink: Sink, gene
     if !super::tiled::transport_on() || !rabbithole_engine::tiles::feature("FAR") {
         return None;
     }
-    let far = Arc::new(Far { tab, epoch, busy, sink, generations, state: Mutex::default(), mail: Mutex::default(), wake: Condvar::new(), said: Mutex::new("") });
+    let far = Arc::new(Far { tab, epoch, busy, sink, generations, state: Mutex::default(), mail: Mutex::default(), wake: Condvar::new(), said: Mutex::new(""), #[cfg(test)] looks: AtomicU64::new(0) });
     let run = far.clone();
     std::thread::Builder::new().name("rabbithole-far".into()).spawn(move || run.run()).ok()?;
     lock(&TABS).push(((tab, epoch), far.clone()));
@@ -231,9 +248,9 @@ impl Far {
         let mut st = lock(&self.state);
         let last = (!whole && movable(frame)).then(|| without_detail(frame.clone()));
         st.current = last.map(|frame| Current {
-            painted: frame.tiles.iter().flat_map(|t| &t.updates).filter(|u| !matches!(u.data, TileData::Unchanged)).map(|u| (u.key, u.clone())).collect(),
+            painted: HashMap::new(), ready: false,
             rows: frame.tiles.as_ref().map_or((0, 0), |t| { let g = t.tree.layers[0].grid(); (g.2, g.3) }),
-            let_go: let_go.into_iter().collect(),
+            let_go,
             empty: HashSet::new(),
             view: view_rows, page: (frame.content.1 * frame.scale).ceil() as i32,
             still: ((still.0 * frame.scale).ceil() as i32, (still.1 * frame.scale).floor() as i32), frame,
@@ -247,9 +264,17 @@ impl Far {
         drop(st);
         let mut mail = lock(&self.mail);
         mail.stopped = false;
-        // (The UI may have moved on while this was painted.)
-        mail.fresh = true;
-        self.wake.notify_one();
+        // The UI may have moved on while this was painted, or while nothing was sent from here.
+        // Where nobody scrolls there is nothing to look for: the next scroll wakes the helper.
+        if mail.scroll != frame.scroll || mail.scrolled.is_some_and(|at| at.elapsed() < SCROLLING) {
+            mail.fresh = true;
+            self.wake.notify_one();
+        }
+    }
+
+    /// Has the UI scrolled a moment ago?
+    pub fn scrolling(&self) -> bool {
+        lock(&self.mail).scrolled.is_some_and(|at| at.elapsed() < SCROLLING)
     }
 
     /// What the base's tiles are rastered from now on.
@@ -319,10 +344,13 @@ impl Far {
     }
 
     fn step(&self, scroll: (f32, f32), dir: i32, moving: bool) -> Step {
+        #[cfg(test)]
+        self.looks.fetch_add(1, Ordering::SeqCst);
         let since = self.busy.load(Ordering::SeqCst);
         let busy = since != 0;
         let (stamp, source, plan) = {
-            let st = lock(&self.state);
+            let mut st = lock(&self.state);
+            if !st.painting { if let Some(cur) = st.current.as_mut() { cur.prepare(); } }
             if st.painting { self.say(&st, scroll.1, "painting"); return Step::Wait { busy: true }; }
             let (Some(cur), Some(source)) = (&st.current, &st.source) else {
                 self.say(&st, scroll.1, if st.current.is_none() { "no frame to move" } else { "no list" });

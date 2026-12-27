@@ -392,3 +392,53 @@ fn the_tiles_cannot_be_taken_twice_by_one_test() {
     drop(tiles);
     drop(Tiles::on());
 }
+
+/// A page that changes while nobody scrolls it costs the helper nothing. A scroll is seen again.
+#[test]
+fn a_paint_without_a_scroll_does_not_wake_the_helper() {
+    use super::super::far::looks;
+    let mut t = Tab::open(&page("", "<p id=n>0</p>"));
+    let before = looks(t.id);
+    for i in 1..=20 {
+        t.h.send(ToContent::Eval(format!("n.textContent = {i}; n.style.background = 'rgb({i},0,0)'")));
+        t.frame(Duration::from_secs(5), |_| true).expect("a frame of the change");
+    }
+    t.drain(Duration::from_millis(300));
+    assert_eq!(looks(t.id) - before, 0, "looks after 20 paints");
+    // The first scroll comes during a script.
+    t.block(2500);
+    std::thread::sleep(Duration::from_millis(200));
+    t.h.send(ToContent::Scroll { x: 0.0, y: 5000.0 });
+    let (_, f) = t.frame(Duration::from_secs(2), |f| f.missing_px(600.0, 5000.0, 1.0) == 0.0).expect("painted during the script");
+    assert!(looks(t.id) > before && f.scroll.1 != 5000.0, "not from the helper");
+}
+
+/// A scroll told while the helper is stopped (the view changed) is looked at once the page has painted.
+#[test]
+fn a_scroll_told_while_the_helper_is_stopped_is_not_forgotten() {
+    use super::super::far;
+    let mut t = Tab::open(&page("", ""));
+    t.h.send(ToContent::Scroll { x: 0.0, y: 100.0 });
+    let frame = t.drain(Duration::from_millis(700)).expect("a frame");
+    drop(t);
+    let _tiles = Tiles::on();
+    let tab = unique_tab();
+    let helper = far::start(tab, 1, Arc::default(), Arc::new(|_, _, _| {}), Arc::default()).expect("the helper");
+    let end_paint = || {
+        helper.begin_paint();
+        helper.end_paint(&frame, false, 600, (0.0, f32::MAX), Vec::new(), None);
+        std::thread::sleep(Duration::from_millis(250));
+        far::looks(tab)
+    };
+    helper.moved(frame.scroll);
+    assert_eq!(end_paint(), 0, "nobody scrolled");
+    far::note(tab, 1, &ToContent::Resize(ViewSize::new(800, 600, 1.0)));
+    far::note(tab, 1, &ToContent::Scroll { x: 0.0, y: frame.scroll.1 + 400.0 });
+    // (Also when it is no longer a scroll of a moment ago.)
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(far::looks(tab), 0, "stopped");
+    let looked = end_paint();
+    assert!(looked > 0, "the scroll was forgotten");
+    helper.moved(frame.scroll);
+    assert_eq!(end_paint(), looked, "the page is where the UI has it");
+}
