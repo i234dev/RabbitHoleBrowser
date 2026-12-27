@@ -1705,10 +1705,18 @@ fn state_chains(doc: &Document, state: &MatchState) -> [Vec<NodeId>; 3] {
 
 /// What the root element inherits from: the initial values, in the color
 /// scheme of the document.
-fn root_parent_style() -> ComputedStyle {
-    let dark = rabbithole_css::media::color_scheme().page_dark;
-    let initial = ComputedStyle::initial();
-    ComputedStyle { color_scheme_dark: dark, color: if dark { Color::rgb(255, 255, 255) } else { initial.color }, ..initial }
+fn root_parent_style() -> Rc<ComputedStyle> {
+    rabbithole_tls::thread_local! {
+        // (Large, and asked for with every restyle: one for each scheme.)
+        static STYLES: [Rc<ComputedStyle>; 2] = [false, true].map(|dark| {
+            let mut style = ComputedStyle::initial();
+            if dark {
+                (style.color_scheme_dark, style.color) = (true, Color::rgb(255, 255, 255));
+            }
+            Rc::new(style)
+        });
+    }
+    STYLES.with(|styles| styles[usize::from(rabbithole_css::media::color_scheme().page_dark)].clone())
 }
 
 fn env_eq(a: &MediaEnv, b: &MediaEnv) -> bool {
@@ -2843,7 +2851,7 @@ impl StyleEngine {
         let shared_frame = sampling && self.sample_frame;
         let mut share = if shared_frame { std::mem::take(&mut self.sample_share) } else if sampling { ShareCache::default() } else { std::mem::take(&mut self.share) };
         let parent = doc.flat_parent(start);
-        let root_parent = parent.and_then(|p| tree.get(p).cloned()).unwrap_or_else(|| Rc::new(root_parent_style()));
+        let root_parent = parent.and_then(|p| tree.get(p).cloned()).unwrap_or_else(root_parent_style);
         let pvars = parent.and_then(|p| self.vars.get(p)?.clone()).unwrap_or_else(Vars::empty);
         let root_fs = if start == html { 16.0 } else { tree.root_font_size };
         crate::values::set_root_style(tree.styles.get(html).cloned().flatten());
@@ -3108,7 +3116,7 @@ impl StyleEngine {
         let mut out: Vec<(NodeId, Rc<ComputedStyle>)> = chain[i + 1..].iter().rev().map(|&n| (n, tree.get(n).cloned().expect("stored style"))).collect();
         let (mut parent, mut vars, mut root_fs) = match chain.get(i + 1).and_then(|&n| stored(n)) {
             Some((st, v)) => (st, v, tree.root_font_size),
-            None => (Rc::new(root_parent_style()), Vars::empty(), 16.0),
+            None => (root_parent_style(), Vars::empty(), 16.0),
         };
         let mut candidates = Vec::new();
         let mut matched: Vec<Matched> = Vec::new();
@@ -3206,7 +3214,7 @@ impl StyleEngine {
         let mut decls = DeclCache::default();
         let (mut parent, mut vars, mut root_fs) = match start {
             Some((st, v)) => (st, v, tree.map(|t| t.root_font_size).unwrap_or(16.0)),
-            None => (Rc::new(root_parent_style()), Vars::empty(), 16.0),
+            None => (root_parent_style(), Vars::empty(), 16.0),
         };
         let matcher = SelectorMatcher::new(doc, opts.state).with_class_filter();
         // What the ancestors have, as in a restyle: without it each rule for such an element
@@ -3368,7 +3376,7 @@ impl StyleEngine {
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far), own_asked: None };
         let empty_vars: Rc<Vars> = Vars::empty();
-        let initial = Rc::new(root_parent_style());
+        let initial = root_parent_style();
         let mut chain = Vec::new();
         let mut cur = Some(node);
         while let Some(n) = cur {
@@ -3683,7 +3691,7 @@ impl StyleEngine {
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far), own_asked: None };
         let empty_vars: Rc<Vars> = Vars::empty();
-        let initial = Rc::new(root_parent_style());
+        let initial = root_parent_style();
         // A highlight shared by many siblings needs only one immutable
         // style. Try the parent and the last match without indexing or
         // retaining an unbounded set of previous values.
