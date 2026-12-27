@@ -16,7 +16,7 @@ pub const UA_CSS: &str = r#"
 [hidden], area, base, basefont, datalist, head, link, meta, noembed, noframes,
 param, rp, script, style, template, title, dialog:not([open]) { display: none; }
 slot { display: contents; }
-input[type=hidden i] { display: none; }
+input[type=hidden i] { display: none !important; }
 
 /* ---- the page ---- */
 html { display: block; color: CanvasText; }
@@ -123,7 +123,6 @@ input { border: 1px solid #767676; padding: 2px 3px; background-color: Field; cu
 input[type=search i] { box-sizing: border-box; }
 input[type=date i], input[type=week i], input[type=time i], input[type=month i],
 input[type=datetime-local i], input[type=number i] { inline-size: 11em; }
-input[type=hidden i] { display: none; }
 input[type=checkbox i], input[type=radio i] {
   box-sizing: border-box; width: 13px; height: 13px; padding: 0; border: none;
   background-color: transparent; margin: 3px 3px 3px 4px; cursor: default; overflow: visible;
