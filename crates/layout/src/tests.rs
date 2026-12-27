@@ -131,9 +131,10 @@ fn sticky_boxes_are_still_where_the_scroll_does_not_move_them() {
     let before = list.sticky_places(&marked);
     list.update_page_scroll((0.0, 1500.0), view);
     let (first, last) = list.still_range(0.0, (1500.0, 1600.0), 5000.0, view, &marked);
-    assert!((900.0..=900.1).contains(&first) && last == 5000.0, "{first} to {last}");
+    // (The box in the box has 80 px more to go once the outer one is at its end.)
+    assert!((980.0..=980.1).contains(&first) && last == 5000.0, "{first} to {last}");
     let after = list.sticky_places(&marked);
-    assert_eq!(before.iter().zip(&after).map(|(a, b)| (a.0 == b.0, b.1.1 - a.1.1)).collect::<Vec<_>>(), [(true, 0.0), (true, 400.0), (true, 400.0)]);
+    assert_eq!(before.iter().zip(&after).map(|(a, b)| (a.0 == b.0, b.1.1 - a.1.1)).collect::<Vec<_>>(), [(true, 0.0), (true, 400.0), (true, 480.0)]);
     // Between two scrolls of the range the list is the same.
     let items = |list: &crate::DisplayList| format!("{:?}", list.items);
     list.update_page_scroll((0.0, 0.0), view);
