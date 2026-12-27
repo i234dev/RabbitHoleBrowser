@@ -170,6 +170,28 @@ fn rows_in_a_layer_above_a_fixed_box_are_painted_too() {
     }
 }
 
+/// A header that sticks only until its box ends has gone away with the page: when the page comes back to
+/// the top during a script, the header is there, with what it blurs too.
+#[test]
+fn a_header_scrolled_away_is_there_when_the_page_comes_back() {
+    for effect in ["", "backdrop-filter:blur(6px);"] {
+        let head = format!("#w{{height:900px;background:#fff}} #h{{position:sticky;top:0;height:120px;z-index:3;background:rgba(0,0,255,.5);{effect}}}");
+        let mut t = Tab::open(&page(&head, "<div id=w><div id=h></div></div>"));
+        for (away, wait) in [(1500.0, 300), (9000.0, 700)] {
+            t.h.send(ToContent::Scroll { x: 0.0, y: away });
+            t.drain(Duration::from_millis(wait)).expect("the page further down");
+            t.block(1500);
+            std::thread::sleep(Duration::from_millis(200));
+            t.h.send(ToContent::Scroll { x: 0.0, y: 0.0 });
+            let (_, f) = t.frame(Duration::from_secs(1), |f| f.missing_px(600.0, 0.0, 1.0) == 0.0).expect("painted during the script");
+            let px = shown(&f, 0.0);
+            assert_eq!(px[60 * 800 + 400], 0x7f_7fff, "{effect} from {away}: the header");
+            assert_eq!(px[300 * 800 + 400], 0xff_ffff, "{effect} from {away}: the page below it");
+            t.drain(Duration::from_millis(2200));
+        }
+    }
+}
+
 /// Changes one after the other: what is painted ahead is the last of them.
 #[test]
 fn rows_painted_ahead_show_the_last_change() {
