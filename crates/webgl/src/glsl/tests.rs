@@ -340,3 +340,16 @@ fn a_long_constant_is_kept_once_and_its_use_in_constants_is_limited() {
     let error = folds(8_000).unwrap_err();
     assert!(error.contains("could not be evaluated"), "{error}");
 }
+
+#[test]
+fn the_short_way_to_the_size_of_a_type_agrees_with_the_checked_one() {
+    use types::{Scalar, Type};
+    let vectors = (1..=4).map(|n| Type::vector(Scalar::Float, n));
+    let matrices = (2..=4).flat_map(|c| (2..=4).map(move |r| Type::matrix(c, r)));
+    for plain in vectors.chain(matrices).chain([Type::VOID]) {
+        for array in [None, Some(1), Some(7), Some(u32::MAX)] {
+            let t = Type { array, ..plain.clone() };
+            assert_eq!(Some(t.cells()), t.checked_cells(), "{t:?}");
+        }
+    }
+}

@@ -136,9 +136,15 @@ impl Type {
         one.checked_mul(self.array.unwrap_or(1) as usize)
     }
     /// Size of a validated type. Overflow can never make a type look small.
+    /// Built-in functions ask this for every argument while a shader runs, and
+    /// those are plain vectors and matrices.
     #[inline]
     pub fn cells(&self) -> usize {
-        self.checked_cells().unwrap_or(usize::MAX)
+        match (&self.array, &self.base) {
+            (None, Base::Vector(_, n)) => *n as usize,
+            (None, Base::Matrix(c, r)) => *c as usize * *r as usize,
+            _ => self.checked_cells().unwrap_or(usize::MAX),
+        }
     }
     /// Whether this type (or any member) is a sampler, which restricts its use.
     pub fn contains_sampler(&self) -> bool {
