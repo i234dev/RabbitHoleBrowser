@@ -77,7 +77,7 @@
     let s = states.get(el);
     if (!s) {
       s = {
-        id: 0, gen: 0, ms: null, networkState: NETWORK_EMPTY, readyState: HAVE_NOTHING, paused: true, ended: false, seeking: false,
+        id: 0, gen: 0, ms: null, webAudio: null, networkState: NETWORK_EMPTY, readyState: HAVE_NOTHING, paused: true, ended: false, seeking: false,
         error: null, currentSrc: '', time: 0, duration: NaN, defaultStart: 0, rate: 1, defaultRate: 1, volume: 1, muted: null,
         pending: [], autoplaying: true, seekSerial: 0, seekTarget: 0, lastTimeupdate: 0, lastProgress: 0, waiting: false,
         loadeddata: false, played: [], playStart: null, sources: null, srcIdx: 0, deferred: false, width: 0, height: 0, status: null,
@@ -506,6 +506,30 @@
     rejectPlay(el, s, 'NotSupportedError', 'The element has no supported sources.');
   }
 
+  // The graph owns the element's output for its lifetime, across load(),
+  // source fallback and player replacement. Keep the player id private.
+  function routeAudio(s) {
+    const route = s.webAudio;
+    if (s.id && route) N.waElementRoute(s.id, route.running, route.gain, route.monitorRate);
+  }
+  N.mediaAudioSource = function (element) {
+    const s = st(element);
+    if (s.webAudio) throw domError('This media element already has a source node.', 'InvalidStateError');
+    const route = s.webAudio = { __proto__: null, running: false, gain: 0, monitorRate: 0 };
+    // Taking over a playing element cuts its direct output immediately.
+    routeAudio(s);
+    return {
+      __proto__: null,
+      update(running, gain, monitorRate) {
+        route.running = running;
+        route.gain = gain;
+        route.monitorRate = monitorRate;
+        routeAudio(s);
+      },
+      samples(count) { return s.id ? N.waElementSamples(s.id, count) : null; },
+    };
+  };
+
   function startFetch(el, s, url, object) {
     s.currentSrc = url;
     const ms = object instanceof MediaSource ? object : (url && blobSources.get(url)) || null;
@@ -539,6 +563,8 @@
       s.id = id;
     }
     debug(`load ${url || '(object)'} -> player ${s.id}`);
+    // Route the new player before any path can start it.
+    routeAudio(s);
     N.mediaVolume(s.id, s.volume, isMuted(el, s) ? 1 : 0);
     N.mediaRate(s.id, s.rate);
     // play() may have run before the resource was selected.
