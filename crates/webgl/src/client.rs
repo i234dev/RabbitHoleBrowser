@@ -58,6 +58,14 @@ struct Connection {
     now: Clock,
 }
 
+/// How long to wait for a picture.
+#[derive(Clone, Copy, Debug)]
+pub enum Patience {
+    /// As long as the service gives signs of life.
+    Full,
+    Until(Instant),
+}
+
 /// A picture nobody waited for.
 enum Late {
     Asked,
@@ -182,23 +190,29 @@ impl Connection {
         Ok(seq)
     }
 
-    /// The picture of [`Connection::ask_late`]; None: not here yet (never with
-    /// `wait`).
-    fn collect(&mut self, seq: u32, wait: bool) -> Result<Option<Answered>, Lost> {
+    /// The picture of [`Connection::ask_late`], waited for as long as
+    /// `patience` says; None: not here yet.
+    fn collect(&mut self, seq: u32, patience: Patience) -> Result<Option<Answered>, Lost> {
         if let Some(why) = self.dead {
             return Err(why);
         }
-        if matches!(self.late.get(&seq), Some(Late::Asked)) {
-            self.drain()?;
-        }
-        match self.late.remove(&seq) {
-            Some(Late::Here(answered)) => Ok(Some(answered)),
-            Some(Late::Asked) if wait => self.wait(seq).map(Some),
-            Some(Late::Asked) => {
-                self.late.insert(seq, Late::Asked);
-                Ok(None)
+        let end = match patience {
+            Patience::Full => None,
+            Patience::Until(end) => Some(end),
+        };
+        loop {
+            match self.late.remove(&seq) {
+                Some(Late::Here(answered)) => return Ok(Some(answered)),
+                Some(Late::Asked) => {}
+                _ => return Err(self.die(Lost::Refused)),
             }
-            _ => Err(self.die(Lost::Refused)),
+            let Some(end) = end else { return self.wait(seq).map(Some) };
+            self.late.insert(seq, Late::Asked);
+            match self.transport.receive(MAX_TO_CLIENT, Some(end)) {
+                Ok(received) => self.unasked(received)?,
+                Err(TransportError::Timeout) => return Ok(None),
+                Err(error) => return Err(self.failed(error)),
+            }
         }
     }
 
@@ -528,6 +542,20 @@ impl Remote {
     /// so that the page makes its next frame meanwhile. The one before must
     /// have been collected.
     pub fn present_late(&self, context: &mut Context) -> DeviceResult {
+        self.ask_late(context, |ctx, seq| ToService::Present { ctx, seq, want_picture: true })?;
+        if !self.preserve {
+            context.present_drawing_buffer();
+        }
+        Ok(())
+    }
+
+    /// Asks for the picture of a frame that was presented without, and that
+    /// nothing was drawn after. It is had from [`Remote::collect`] too.
+    pub fn picture_late(&self, context: &Context) -> DeviceResult {
+        self.ask_late(context, |ctx, seq| ToService::Picture { ctx, seq })
+    }
+
+    fn ask_late(&self, context: &Context, question: impl FnOnce(u32, u32) -> ToService<'static>) -> DeviceResult {
         self.stream.flush()?;
         let (ctx, len) = (self.stream.id, picture_len(context));
         let mut flight = lock(&self.stream.flight);
@@ -535,12 +563,9 @@ impl Remote {
             return Err(self.stream.lose(Lost::Refused));
         }
         let seq = lock(&self.stream.client.connection)
-            .ask_late(|seq| ToService::Present { ctx, seq, want_picture: true })
+            .ask_late(|seq| question(ctx, seq))
             .map_err(|why| self.stream.lose(why))?;
         *flight = Some((seq, len));
-        if !self.preserve {
-            context.present_drawing_buffer();
-        }
         Ok(())
     }
 
@@ -550,13 +575,13 @@ impl Remote {
     }
 
     /// The picture of [`Remote::present_late`], with the size the buffer had
-    /// then. None: there is none, or without `wait` it is not here yet.
-    pub fn collect(&self, wait: bool) -> DeviceResult<Option<Vec<u8>>> {
+    /// then. None: there is none, or it is not here yet.
+    pub fn collect(&self, patience: Patience) -> DeviceResult<Option<Vec<u8>>> {
         self.stream.alive()?;
         let mut flight = lock(&self.stream.flight);
         let Some((seq, len)) = *flight else { return Ok(None) };
         let mut c = lock(&self.stream.client.connection);
-        let Some(answered) = c.collect(seq, wait).map_err(|why| self.stream.lose(why))? else { return Ok(None) };
+        let Some(answered) = c.collect(seq, patience).map_err(|why| self.stream.lose(why))? else { return Ok(None) };
         *flight = None;
         self.stream.unpack(&mut c, answered, len).map(Some)
     }

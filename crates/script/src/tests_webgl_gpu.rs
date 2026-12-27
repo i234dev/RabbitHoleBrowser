@@ -340,6 +340,64 @@ fn a_page_reads_the_frame_it_drew_while_the_picture_is_on_its_way() {
 }
 
 #[test]
+fn a_slow_gpu_holds_the_animation_and_not_the_page() {
+    crate::webgl::SOON.set(std::time::Duration::ZERO);
+    for preserve in [false, true] {
+        for read in [false, true] {
+            let (client, _) = gpu(Budgets::default());
+            let mut page = Page::new(Some(&client));
+            page.run(&format!("window.gl = scene('c', {{ preserveDrawingBuffer: {preserve} }}); window.timers = 0; setInterval(() => timers++, 4)"));
+            animate(&mut page, 30);
+            let mut drawn = 0;
+            for turn in 0.. {
+                page.tick();
+                if read {
+                    assert_eq!(page.run("console.log(n === 0 || seen('c') === n + ',0,0,255' || n + ': ' + seen('c'))"), ["true"], "{preserve}");
+                }
+                drawn = page.run("console.log(n)")[0].parse().unwrap();
+                if drawn == 30 {
+                    break;
+                }
+                assert!(turn < 5000, "stuck at {drawn}");
+            }
+            assert_eq!((drawn, page.red_after_waiting()), (30, 30), "{preserve} {read}");
+            assert_eq!(page.run("console.log(timers > 30, gl.getError(), gl.isContextLost())"), ["true 0 false"]);
+        }
+    }
+}
+
+/// Holds the service up while somebody has the lock, as a busy driver does.
+struct Gate(Arc<std::sync::Mutex<()>>);
+impl service::Watchdog for Gate {
+    fn begin(&self) {
+        drop(self.0.lock());
+    }
+    fn progress(&self) {}
+    fn end(&self) {}
+}
+
+#[test]
+fn animation_frames_wait_for_a_picture_that_is_late() {
+    crate::webgl::SOON.set(std::time::Duration::ZERO);
+    let (client, peer) = rabbithole_webgl::loopback::pair().unwrap();
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let factory = Box::new(|create: &rabbithole_webgl::trace::Create| create.context().ok());
+    service::spawn(Box::new(peer), factory, Arc::new(Budgets::default()), Arc::new(Gate(gate.clone()))).unwrap();
+    let client = Client::new(Box::new(client));
+    let mut page = Page::new(Some(&client));
+    page.run("window.gl = scene('c'); window.timers = 0; setInterval(() => timers++, 4)");
+    let closed = gate.lock().unwrap();
+    animate(&mut page, 10);
+    for _ in 0..5 {
+        page.tick();
+    }
+    let out = page.run("console.log(n, timers >= 10)");
+    assert_eq!(out, ["2 true"], "one on its way, one behind it, and the timers run");
+    drop(closed);
+    assert_eq!(page.red_after_waiting(), 10);
+}
+
+#[test]
 fn a_canvas_resized_or_dropped_with_a_picture_on_its_way() {
     let (client, budgets) = gpu(Budgets::default());
     let mut page = Page::new(Some(&client));
