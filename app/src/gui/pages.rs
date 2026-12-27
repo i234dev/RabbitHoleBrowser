@@ -752,6 +752,8 @@ pub enum ErrorKind {
     Tls,
     Offline,
     Refused,
+    /// The connection was cut, before or during the answer.
+    Dropped,
     Timeout,
     Blocked,
     Http(u16),
@@ -772,6 +774,11 @@ pub fn classify_error(error: &str) -> ErrorKind {
         ErrorKind::Crashed
     } else if let Some(code) = e.strip_prefix("http error ").and_then(|c| c.trim().parse().ok()) {
         ErrorKind::Http(code)
+    } else if ["connection closed", "connection reset", "connection was forcibly closed", "connection aborted", "broken pipe", "os error 104", "os error 54", "os error 10054", "os error 10053"].iter().any(|cut| e.contains(cut)) {
+        // Also during the TLS handshake: a cut says nothing of the certificate.
+        ErrorKind::Dropped
+    } else if e.contains("handshake") && (e.contains("timed out") || e.contains("os error 10060")) {
+        ErrorKind::Timeout
     } else if e.contains("certificate") || e.contains("tls") || e.contains("handshake") || e.contains("alert") || e.contains("ssl") {
         ErrorKind::Tls
     } else if e.contains("network is unreachable") || e.contains("unreachable network") || e.contains("os error 10051") || e.contains("os error 101") || e.contains("temporary failure in name resolution") || e.contains("no route to host") {
@@ -809,6 +816,7 @@ pub fn error_page(url: &str, error: &str) -> String {
         ),
         ErrorKind::Offline => ("⌁", "You’re offline".into(), "The network is unreachable. RabbitHole will load the page when you retry with a working connection.".into(), &["Check cables, Wi‑Fi or mobile data.", "Check proxy or VPN settings."]),
         ErrorKind::Refused => ("✕", "This site can’t be reached".into(), format!("<b>{host}</b> refused to connect."), &["The server may be down or not accepting connections on this port."]),
+        ErrorKind::Dropped => ("✕", "The connection was interrupted".into(), format!("The connection to <b>{host}</b> was cut before the page arrived."), &["Check your network connection and try again.", "Check proxy, firewall or VPN settings."]),
         ErrorKind::Timeout => ("◷", "This site took too long to respond".into(), format!("<b>{host}</b> did not answer in time."), &["The server may be overloaded; try again in a moment.", "Check your network connection."]),
         ErrorKind::Blocked => ("⛔", "Blocked by the tracker blocker".into(), format!("<b>{host}</b> is on the list of known ad and tracking domains, so RabbitHole did not contact it."), &["You can turn off ad and tracker blocking in Settings."]),
         ErrorKind::Http(code) if code >= 500 => ("!", format!("Server error ({code})"), format!("<b>{host}</b> had a problem answering this request."), &["This is a problem with the site, not with your connection. Try again later."]),
@@ -1038,6 +1046,11 @@ mod tests {
         assert_eq!(classify_error("I/O error: Network is unreachable (os error 101)"), ErrorKind::Offline);
         assert_eq!(classify_error("I/O error: Connection refused (os error 111)"), ErrorKind::Refused);
         assert_eq!(classify_error("request timed out"), ErrorKind::Timeout);
+        for cut in ["connection closed during the TLS handshake", "Connection reset by peer (os error 104)", "Broken pipe (os error 32)"] {
+            assert_eq!(classify_error(&format!("I/O error: TLS handshake with a.test: {cut}")), ErrorKind::Dropped, "{cut}");
+        }
+        assert_eq!(classify_error("TLS handshake with a.test: connection timed out"), ErrorKind::Timeout);
+        assert_eq!(classify_error("TLS handshake with a.test: received fatal alert: HandshakeFailure"), ErrorKind::Tls);
         assert_eq!(classify_error("blocked ad/tracker host: ads.example"), ErrorKind::Blocked);
         assert_eq!(classify_error("HTTP error 404"), ErrorKind::Http(404));
         assert_eq!(classify_error("HTTP error 503"), ErrorKind::Http(503));
