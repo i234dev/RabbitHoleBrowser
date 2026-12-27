@@ -42,7 +42,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySe
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use rabbithole_engine::net::{AbortHandle, Initiator, CookieBroker, FetchError, Fetcher, LocalCookieBroker, LocalNetworkBroker, NetworkBroker, RedirectCheck, Request, Url};
+use rabbithole_engine::net::{AbortHandle, CancelToken, Initiator, CookieBroker, FetchError, Fetcher, LocalCookieBroker, LocalNetworkBroker, NetworkBroker, RedirectCheck, Request, Url};
 use rabbithole_engine::script::WindowHost;
 use rabbithole_engine::{FileStorageBroker, IdbChange, Loader, LocalStorage, StorageBroker};
 
@@ -606,7 +606,10 @@ struct NetStream {
     ws_queued: AtomicUsize,
     /// The tab the request belongs to, when the renderer named one the
     /// process has.
-    tab: Mutex<Option<Arc<TabEntryRef>>>,
+    tab: Option<Arc<TabEntryRef>>,
+    /// HTTP requests normally end with their tab. Keepalive and beacon
+    /// requests can outlive it. WebSockets have their own close protocol.
+    cancel_on_close: bool,
 }
 
 /// A tab of the process, by id.
@@ -626,18 +629,30 @@ struct NetState {
 }
 
 impl NetStream {
-    fn new() -> NetStream {
-        NetStream { state: Mutex::new(NetState::default()), cv: Condvar::new(), abort: Mutex::new(None), ws_tx: Mutex::new(None), ws_queued: AtomicUsize::new(0), tab: Mutex::new(None) }
+    fn new(tab: Option<Arc<TabEntryRef>>, cancel_on_close: bool) -> NetStream {
+        NetStream { state: Mutex::new(NetState::default()), cv: Condvar::new(), abort: Mutex::new(None), ws_tx: Mutex::new(None), ws_queued: AtomicUsize::new(0), tab, cancel_on_close }
     }
 
     /// Stop the stream: wake its thread and abort the transfer.
     fn cancel(&self) {
+        // Aborting may block on the transfer's own locks.
+        self.cancel_with(|abort| spawn_stream_thread("rabbithole-net-abort".into(), abort));
+    }
+
+    /// `apart` runs the abort on another thread, or says that it cannot: then it runs on this one.
+    fn cancel_with(&self, apart: impl FnOnce(AbortHandle) -> bool) {
         lock(&self.state).cancelled = true;
         self.cv.notify_all();
         lock(&self.ws_tx).take();
-        if let Some(abort) = lock(&self.abort).take() {
-            // Aborting may block on the transfer's own locks.
-            std::thread::spawn(abort);
+        let abort = lock(&self.abort).take();
+        if let Some(abort) = abort {
+            let abort = Arc::new(Mutex::new(Some(abort)));
+            let run = |abort: &Mutex<Option<AbortHandle>>| {
+                let abort = lock(abort).take();
+                if let Some(abort) = abort { abort(); }
+            };
+            let there = abort.clone();
+            if !apart(Box::new(move || run(&there))) { run(&abort); }
         }
     }
 }
@@ -703,12 +718,18 @@ impl Process {
     }
 
     /// Take a stream slot; None at the cap or for an id in use.
-    fn open_stream(&self, id: u64) -> Option<Arc<NetStream>> {
+    fn open_stream(&self, id: u64, nav: Option<(u64, u64)>, cancel_on_close: bool) -> Option<Arc<NetStream>> {
         let mut streams = lock(&self.streams);
         if streams.contains_key(&id) || !self.take_slot() {
             return None;
         }
-        let stream = Arc::new(NetStream::new());
+        // Publish the owner together with the stream. Closing a tab drops
+        // the tabs lock before looking here, so it cannot miss this stream.
+        let tab = match nav {
+            Some((tab, epoch)) => self.entry(tab, epoch).map(|entry| Arc::new(TabEntryRef { entry, tab, epoch })),
+            None => self.take_net_tab(id),
+        };
+        let stream = Arc::new(NetStream::new(tab, cancel_on_close));
         streams.insert(id, stream.clone());
         Some(stream)
     }
@@ -719,10 +740,23 @@ impl Process {
         }
     }
 
-    /// `closing` was set: the threads that wait for the renderer end.
+    /// Other tabs may be using the same process, even the same connection.
+    fn cancel_tab_requests(&self, tab: u64, epoch: u64) {
+        let streams: Vec<_> = lock(&self.streams).values().filter(|s| {
+            s.cancel_on_close && s.tab.as_ref().is_some_and(|t| (t.tab, t.epoch) == (tab, epoch))
+        }).cloned().collect();
+        for stream in streams { stream.cancel(); }
+    }
+
+    /// The last tab closed, or the renderer is gone. A request still
+    /// awaiting a response cannot rely on the renderer to send NetCancel.
     fn wake_streams(&self) {
         let streams: Vec<_> = lock(&self.streams).values().cloned().collect();
         for stream in streams {
+            if stream.cancel_on_close {
+                stream.cancel();
+                continue;
+            }
             // (One that has just read `closing` is asleep once this is free.)
             drop(lock(&stream.state));
             stream.cv.notify_all();
@@ -1098,6 +1132,8 @@ impl Host {
         drop(procs);
         if last {
             process.wake_streams();
+        } else {
+            process.cancel_tab_requests(tab, epoch);
         }
         last
     }
@@ -1411,7 +1447,8 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
                             binding.acknowledge(ticket);
                         }
                     }
-                    (entry.sink)(tab, epoch, FromContent::Loading(None));
+                    let load = lock(&entry.document).loads.seen();
+                    (entry.sink)(tab, epoch, FromContent::Loading { load, phase: None });
                     continue;
                 }
             }
@@ -1429,8 +1466,16 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
                 process.selection.select(&request.url);
             }
         }
-        nav::note_sent(&entry, &msg);
-        lock(&entry.document).sent(&msg);
+        {
+            let mut document = lock(&entry.document);
+            nav::note_sent(&entry, &msg);
+            if msg.context_load() {
+                if let Some(loads) = entry.binding.as_ref().and_then(|b| b.loads.as_ref()) {
+                    loads.context_sent(document.loads.sent());
+                }
+            }
+            document.sent(&msg);
+        }
         match &msg {
             ToContent::Navigate { request, .. } | ToContent::ContextNavigate { request, .. } => entry.begin_navigation(&request.url),
             ToContent::LoadHtml { url, .. } => entry.begin_navigation(url),
@@ -1656,7 +1701,10 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             // The browser's record, not the renderer's word, says who asks for
             // a load and where the document is.
             let scope = process.scope();
-            if let FromContent::Redirected { url, referrer_policy } = &msg {
+            // Check before consuming a request or changing the document, even
+            // when the UI has yet to read its own copy of the message.
+            if msg.reports_load() && !lock(&entry.document).accept_load(&msg) { return true; }
+            if let FromContent::Redirected { url, referrer_policy, .. } = &msg {
                 let Some(request) = nav::redirected(&entry, url, *referrer_policy, &scope) else {
                     process.refuse("redirect", "not of the navigation in flight");
                     return true;
@@ -1664,7 +1712,6 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 (entry.sink)(tab, epoch, request);
                 return true;
             }
-            if matches!(msg, FromContent::NoDocument) { lock(&entry.document).stayed(); }
             match &mut msg {
                 FromContent::Navigate { request, .. } | FromContent::OpenTab(request) => {
                     let mut rebuilt = match &entry.embedded {
@@ -2358,14 +2405,14 @@ fn start_net(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, h
     if crate::lab::fixture(&req.url) && nav.is_some() {
         log::info!("isolation id={} broker request {id} for lab site={} navigation={nav:?}", process.pid, req.url.host);
     }
-    let Some(stream) = process.open_stream(id) else {
+    // Only Fetch keepalive and beacons can outlive the tab. Apply the
+    // request size limit here as well as in the document.
+    let keepalive = nav.is_none() && req.keepalive && req.dest == rabbithole_engine::net::Destination::Empty
+        && req.body.as_ref().is_none_or(|b| b.data.len() <= 64 * 1024);
+    let Some(stream) = process.open_stream(id, nav, !keepalive) else {
         process.refuse("network", "too many requests in flight or a reused id");
         process.send(&ToRenderer::NetHead { id, result: Err(FetchError::Other("too many requests in flight".into())) });
         return;
-    };
-    *lock(&stream.tab) = match nav {
-        Some((tab, epoch)) => process.entry(tab, epoch).map(|entry| Arc::new(TabEntryRef { entry, tab, epoch })),
-        None => process.take_net_tab(id),
     };
     let worker = process.clone();
     let runner = stream.clone();
@@ -2373,12 +2420,14 @@ fn start_net(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, h
         let head_sent = std::cell::Cell::new(false);
         let finished = std::cell::Cell::new(false);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| net_run(&worker, id, req, cancellable, has_check, nav, &runner, &head_sent, &finished)));
-        if outcome.is_err() && !finished.get() {
-            // A bug in the fetch: tell the renderer instead of leaving it waiting.
+        if !finished.get() {
+            // The browser may have cancelled while the renderer was still
+            // waiting. A renderer that already dropped this id ignores it.
+            let why = if outcome.is_err() { "internal error" } else { "request cancelled" };
             if head_sent.get() {
-                worker.send(&ToRenderer::NetEnd { id, error: Some("internal error".into()) });
+                worker.send(&ToRenderer::NetEnd { id, error: Some(why.into()) });
             } else {
-                worker.send(&ToRenderer::NetHead { id, result: Err(FetchError::Other("internal error".into())) });
+                worker.send(&ToRenderer::NetHead { id, result: Err(FetchError::Other(why.into())) });
             }
         }
         worker.close_stream(id);
@@ -2490,7 +2539,10 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         process.send(&ToRenderer::NetHead { id, result: Err(e) });
     };
-    let tab = lock(&stream.tab).clone();
+    if stream.cancel_on_close && process.closing.load(Ordering::SeqCst) {
+        return fail(FetchError::Other("tab closed".into()));
+    }
+    let tab = stream.tab.clone();
     let req = match frame_gate::authorized_request(process, tab.as_deref(), nav.is_some(), req) {
         Ok(request) => request,
         Err(e) => return fail(e),
@@ -2543,7 +2595,20 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     let opaque_limit = (fetcher.max_body as u64).saturating_add(1);
     // (The browser may have the answer already: see `early`.)
     let offered = nav.and_then(|(tab, epoch)| early::take((process.pid, tab, epoch), &plan.request));
-    let mut response = match offered.unwrap_or_else(|| (LocalNetworkBroker { fetcher }).run(&plan.request, cancellable, check.as_ref())) {
+    let mut response = match offered.unwrap_or_else(|| {
+        // Only the stream id crosses IPC. The browser owns the transport's
+        // token and arms it before a connection or response can be awaited.
+        let token = CancelToken::new();
+        plan.request.cancel = Some(token.clone());
+        *lock(&stream.abort) = Some(Box::new(move || token.cancel()));
+        // NetCancel may already have run while the request was being checked.
+        if lock(&stream.state).cancelled {
+            return Err(FetchError::Other("request cancelled".into()));
+        }
+        let response = (LocalNetworkBroker { fetcher }).run(&plan.request, cancellable, check.as_ref());
+        lock(&stream.abort).take();
+        response
+    }) {
         Ok(response) => response,
         Err(e) => {
             if let (FetchError::Blocked(_), Some(t)) = (&e, &tab) {
@@ -2561,7 +2626,6 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         if let Some(abort) = response.abort {
             abort();
         }
-        finished.set(true);
         return;
     }
     if !guard.allows_chain(&response.url, &response.url_list) {
@@ -2582,7 +2646,6 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         if let Some(abort) = lock(&stream.abort).take() {
             abort();
         }
-        finished.set(true);
         return;
     }
     if !response::cors_allows(&plan.request, &response) {
@@ -2596,7 +2659,6 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     // Admission and parsing may have outlived their initiating document.
     if lock(&stream.state).cancelled || process.closing.load(Ordering::SeqCst) {
         if let Some(abort) = lock(&stream.abort).take() { abort(); }
-        finished.set(true);
         return;
     }
     if let Err(e) = check {
@@ -2650,18 +2712,15 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         if response.kind == ResponseType::Opaque && cancellable && lock(&stream.abort).is_some() {
             let _ = io::copy(&mut response.body.take(opaque_limit), &mut io::sink());
         }
+        if lock(&stream.state).cancelled { return; }
         finished.set(true);
-        if !lock(&stream.state).cancelled {
-            process.send(&ToRenderer::NetEnd { id, error: None });
-        }
+        process.send(&ToRenderer::NetEnd { id, error: None });
         return;
     }
     let mut body = response.body;
     let mut buf = vec![0u8; NET_CHUNK];
     let error = loop {
         if !wait_window(process, stream) {
-            // Cancelled or closing: nobody waits for the end.
-            finished.set(true);
             return;
         }
         match body.read(&mut buf) {
@@ -2672,7 +2731,6 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
             }
             Err(e) => {
                 if lock(&stream.state).cancelled {
-                    finished.set(true);
                     return;
                 }
                 break Some(e.to_string());
@@ -2685,12 +2743,11 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
 
 /// `WsConnect`: the handshake and the socket pump on threads of their own.
 fn start_websocket(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, initiator: Initiator) {
-    let Some(stream) = process.open_stream(id) else {
+    let Some(stream) = process.open_stream(id, None, false) else {
         process.refuse("websocket", "too many streams in flight or a reused id");
         process.send(&ToRenderer::WsOpen { id, result: Err("too many connections in flight".into()) });
         return;
     };
-    *lock(&stream.tab) = process.take_net_tab(id);
     let worker = process.clone();
     let runner = stream.clone();
     let started = spawn_stream_thread(format!("rabbithole-ws-{id}"), move || {
@@ -2724,7 +2781,7 @@ fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, ini
         process.refuse("websocket", "invalid handshake or origin");
         return fail("handshake refused by the browser".into());
     }
-    let tab = lock(&stream.tab).clone();
+    let tab = stream.tab.clone();
     let fetcher = process.fetcher_for(tab.as_deref(), credentials);
     let socket = match (LocalNetworkBroker { fetcher }).websocket_connect(&url, &protocols, &initiator) {
         Ok(socket) => socket,
@@ -3013,6 +3070,7 @@ fn run_window_call(process: &Process, scope: &Scope, entry: &TabEntry, binding: 
 // exercises its Binder bootstrap through the device lab instead.
 #[cfg(all(test, unix, not(target_os = "android")))]
 pub(crate) mod tests {
+    mod cancel;
     mod response;
 
     use super::*;
@@ -4748,6 +4806,21 @@ pub(crate) mod tests {
         // No check: the redirect is followed in the browser.
         req.redirect_check = None;
         assert_eq!(renderer_fetcher.request(&req).unwrap().body, b"final");
+    }
+
+    #[test]
+    fn a_stream_is_aborted_here_when_no_thread_can_be_made() {
+        for made in [false, true] {
+            let stream = NetStream::new(None, true);
+            let (tx, rx) = channel();
+            *lock(&stream.abort) = Some(Box::new(move || tx.send(std::thread::current().id()).unwrap()));
+            stream.cancel_with(|abort| made && spawn_stream_thread("test-abort".into(), abort));
+            // (Once: the sender goes with the abort.)
+            let ran: Vec<_> = rx.iter().collect();
+            assert_eq!(ran.len(), 1, "a thread: {made}");
+            assert_eq!(ran[0] == std::thread::current().id(), !made);
+            assert!(lock(&stream.state).cancelled && lock(&stream.abort).is_none());
+        }
     }
 
     #[test]
@@ -6963,7 +7036,41 @@ pub(crate) mod tests {
 
     fn committed(url: &str, client: Initiator) -> FromContent {
         let source = crate::profile::EntrySource { client, referrer: None };
-        FromContent::Committed { url: u(url), title: String::new(), push_history: true, source, opaque: false }
+        FromContent::Committed { load: 0, url: u(url), title: String::new(), push_history: true, source, opaque: false }
+    }
+
+    #[test]
+    fn a_late_reply_cannot_spend_the_next_request() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (entry, rx) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
+        let raw = Raw::new(end);
+        let url = u("http://127.0.0.1:1/page");
+        for client in [Initiator::default(), Initiator::Browser] {
+            let request = Request::get(url.clone()).from_client(client);
+            lock(&entry.document).sent(&ToContent::Navigate { request, push_history: true });
+        }
+        let commit = |load| FromContent::Committed {
+            load, url: url.clone(), title: String::new(), push_history: true, source: Default::default(), opaque: false,
+        };
+        // Same address each time. The old commit and the report of a
+        // download must both leave the new request and its source alone.
+        for n in [2, 1] { from_tab(&raw, FromContent::LoadSeen(n)); }
+        from_tab(&raw, commit(1));
+        for n in [2, 3] { from_tab(&raw, FromContent::LoadSeen(n)); }
+        for load in [1, 3] {
+            from_tab(&raw, FromContent::NoDocument { load });
+            from_tab(&raw, commit(load));
+            from_tab(&raw, FromContent::Loading { load, phase: None });
+        }
+        from_tab(&raw, commit(2));
+        let next = || until(&rx, 10, FromContent::reports_load).expect("a load report");
+        assert!(matches!(next(), FromContent::LoadSeen(1)));
+        let FromContent::Committed { load: 1, source, .. } = next() else { panic!("no earlier document") };
+        assert_eq!(source.client, Initiator::default());
+        assert!(matches!(next(), FromContent::LoadSeen(2)));
+        let FromContent::Committed { load: 2, source, .. } = next() else { panic!("wrong load") };
+        assert_eq!(source.client, Initiator::Browser);
     }
 
     #[test]
@@ -7002,15 +7109,18 @@ pub(crate) mod tests {
         let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
         let (entry, rx) = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1:1/");
         let raw = Raw::new(end);
+        let sent = std::cell::Cell::new(0);
         let send = |msg: ToContent| {
             lock(&entry.document).sent(&msg);
             nav::note_sent(&entry, &msg);
+            sent.set(sent.get() + 1);
+            from_tab(&raw, FromContent::LoadSeen(sent.get()));
         };
         let load = |push_history| ToContent::Navigate { request: Request::get(u("http://127.0.0.1:1/auth")).from_client(Initiator::Browser), push_history };
         // The addresses `times` reports open.
         let reports = |to: &str, times: usize| {
             for _ in 0..times {
-                from_tab(&raw, FromContent::Redirected { url: u(to), referrer_policy: ReferrerPolicy::default() });
+                from_tab(&raw, FromContent::Redirected { load: sent.get(), url: u(to), referrer_policy: ReferrerPolicy::default() });
             }
             from_tab(&raw, FromContent::Dialog("still there".into()));
             std::iter::from_fn(|| until(&rx, 10, |m| matches!(m, FromContent::Navigate { .. } | FromContent::Dialog(_))))
@@ -7024,6 +7134,9 @@ pub(crate) mod tests {
         assert!(reports(there, 1).is_empty(), "nothing was sent");
         for push in [true, false] {
             send(load(push));
+            from_tab(&raw, FromContent::Redirected {
+                load: sent.get() - 1, url: u("http://localhost:1/old"), referrer_policy: ReferrerPolicy::default(),
+            });
             assert_eq!(reports(there, 3), [(there.to_string(), push, true)]);
         }
         send(load(true));

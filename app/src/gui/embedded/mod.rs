@@ -1013,6 +1013,7 @@ impl Tree {
     fn event(&mut self, app: &mut App, idx: usize, sender: Route, msg: FromContent) {
         let Some(pos) = self.position(sender) else { return };
         let Some(doc) = self.nodes[pos].document.as_mut() else { return };
+        if !doc.handle.accept_load(&msg) { return; }
         let active = idx == app.active && !app.in_background;
         match msg {
             FromContent::RemoteFrames(snapshot) => self.snapshot(app, idx, sender, snapshot),
@@ -1030,7 +1031,7 @@ impl Tree {
                 #[cfg(target_os = "android")]
                 log::info!("isolation embedded committed tab={} epoch={}", sender.tab, sender.epoch);
             }
-            FromContent::Loading(None) => {
+            FromContent::Loading { phase: None, .. } => {
                 if doc.url.is_some() {
                     self.complete(app, idx, pos);
                     self.nodes[pos].restoring = false;

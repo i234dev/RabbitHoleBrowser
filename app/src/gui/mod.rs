@@ -2080,7 +2080,7 @@ impl App {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 { t.early = None; }
                 t.asked_for(url, push_history);
-                t.send(ToContent::ShowText);
+                t.send(ToContent::ShowText { push_history });
             }
             return;
         }
@@ -2467,7 +2467,11 @@ impl App {
         }
         let tab = &mut self.tabs[idx];
         let from = std::mem::replace(&mut tab.index, target);
-        if !same_document && tab.frame.is_some() { tab.traversed_from.get_or_insert(from); }
+        // The current entry is already on show before the first paint. Its
+        // picture can also have been dropped while the tab was hidden.
+        if !same_document && (tab.document != 0 || tab.frame.is_some()) {
+            tab.traversed_from.get_or_insert(from);
+        }
         if same_document {
             if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
             let tab = &mut self.tabs[idx];
@@ -2860,19 +2864,14 @@ impl App {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if let FromContent::Arrived(arrived) = msg { return self.on_arrived(tab_id, arrived); }
         let Some(idx) = self.tab_index(tab_id) else { return };
-        if self.tabs[idx].content.as_ref().map(|c| c.epoch) != Some(epoch) {
-            return; // from a replaced content thread
-        }
-        if let FromContent::LoadSeen(n) = msg {
-            if let Some(content) = &self.tabs[idx].content { content.load_seen(n); }
-            return;
-        }
+        let Some(content) = self.tabs[idx].content.as_ref().filter(|c| c.epoch == epoch) else { return };
+        if !content.accept_load(&msg) || matches!(msg, FromContent::LoadSeen(_)) { return; }
         // The page on show goes on while the browser asks for the next one, but
         // the load the tab shows is not that page's.
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if let Some(early) = &self.tabs[idx].early {
             match &msg {
-                FromContent::Loading(_) | FromContent::Status(_) | FromContent::NoDocument => return,
+                FromContent::Loading { .. } | FromContent::Status(_) | FromContent::NoDocument { .. } => return,
                 // What the user asked for only the user replaces.
                 FromContent::Navigate { request, .. } if !early.by_page && !request.user_activation => return,
                 FromContent::HistoryGo(_) | FromContent::ReloadEntry(_) if !early.by_page => return,
@@ -2881,13 +2880,8 @@ impl App {
                 _ => {}
             }
         }
-        // Nor is what the page said before it heard of that load.
-        if self.tabs[idx].content.as_ref().is_some_and(ContentHandle::behind) {
-            match &msg {
-                FromContent::Loading(_) | FromContent::NoDocument => return,
-                FromContent::Committed { .. } => return self.on_own_document(idx, tab_id, epoch, msg),
-                _ => {}
-            }
+        if matches!(msg, FromContent::Committed { .. }) && content.behind() {
+            return self.on_own_document(idx, tab_id, epoch, msg);
         }
         self.on_page_message(idx, tab_id, epoch, msg);
     }
@@ -3027,7 +3021,7 @@ impl App {
                     self.apply_restore_scroll(idx, false);
                 }
             }
-            FromContent::Committed { url, title, push_history, source, opaque } => {
+            FromContent::Committed { url, title, push_history, source, opaque, .. } => {
                 // The old picture may stay up: its touch areas are not the
                 // new document's.
                 if let Some(frame) = self.tabs[idx].frame.as_mut() {
@@ -3045,7 +3039,7 @@ impl App {
                     tab.forget_press();
                 }
             }
-            FromContent::Loading(phase) => {
+            FromContent::Loading { phase, .. } => {
                 let tab = &mut self.tabs[idx];
                 tab.load_phase = phase;
                 if phase.is_none() {
@@ -3181,7 +3175,7 @@ impl App {
             FromContent::OpenTab(request) => self.open_page_tab(idx, request),
             // (The browser's end of the channel makes a `Navigate` of it.)
             FromContent::Redirected { .. } => {}
-            FromContent::NoDocument => self.no_document(idx),
+            FromContent::NoDocument { .. } => self.no_document(idx),
             FromContent::LoadSeen(_) => {}
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::Arrived(_) => {}
@@ -4105,7 +4099,7 @@ fn keeps_toolbar(event: &UserEvent) -> bool {
     if matches!(msg, FromContent::RemoteFrames(_) | FromContent::RemoteMessage(_)) {
         return true;
     }
-    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hanging | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_) | FromContent::LoadSeen(_))
+    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hanging | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading { .. } | FromContent::LoadSeen(_))
 }
 
 impl ApplicationHandler<UserEvent> for App {

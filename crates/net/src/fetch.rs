@@ -439,6 +439,8 @@ pub struct Request {
     pub redirect_handoff: Option<RedirectHandoff>,
     /// Abandons the request while it waits for its response head.
     pub cancel: Option<crate::client::CancelToken>,
+    /// Fetch keepalive. The document may go away before the response comes.
+    pub keepalive: bool,
     /// Fetch Metadata names for a request whose destination `dest` cannot
     /// say (`track`, `embed`, `object`, `json`, `text`, `report`,
     /// `serviceworker`, ...): the `Sec-Fetch-Dest` value, and a
@@ -480,6 +482,7 @@ impl Request {
             form_action: None,
             redirect_handoff: None,
             cancel: None,
+            keepalive: false,
             metadata_dest: None,
             metadata_mode: None,
             user_activation: true,
@@ -2336,8 +2339,12 @@ impl Fetcher {
         }
         h.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
         h.push(("Accept-Language".into(), self.accept_language.clone().into()));
-        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, false, false, false, None)?;
+        let cancel = req.cancel.as_ref();
+        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, cancel.is_some(), false, false, cancel)?;
+        // The caller still awaits the actual request's head during preflight.
+        let _drain = cancel.zip(hop.body_abort.take()).map(|(token, abort)| token.on_cancel(move || abort.cancel()));
         let _ = std::io::copy(&mut hop.body, &mut std::io::sink());
+        if cancel.is_some_and(crate::client::CancelToken::is_cancelled) { return Err(FetchError::Other("request cancelled".into())); }
         let r = cors::check_preflight(hop.status, &hop.headers, origin, include_creds, method, unsafe_headers).map_err(FetchError::Cors)?;
         self.net.preflight.put(origin, url, include_creds, r);
         Ok(())
@@ -2416,6 +2423,9 @@ impl Fetcher {
             self.blocked_requests.fetch_add(1, Ordering::Relaxed);
             return Err(FetchError::Blocked(req.url.host.clone()));
         }
+        // Redirect bodies may have to be abandoned while the caller still
+        // awaits the final head, even for a buffered request.
+        let cancellable = cancellable || req.cancel.is_some();
         let api = req.mode.is_some_and(|m| m != RequestMode::Navigate) && !cors_disabled();
         let mode = req.mode.unwrap_or(RequestMode::Navigate);
         let client = req.client();
@@ -2569,8 +2579,13 @@ impl Fetcher {
                         {
                             return Err(FetchError::Cors("Redirect URL contains credentials".into()));
                         }
-                        // Drain the redirect body so the connection is reused.
+                        // The caller still awaits the final head during this drain.
+                        let drain = req.cancel.as_ref().zip(hop.body_abort.take()).map(|(token, abort)| token.on_cancel(move || abort.cancel()));
                         let _ = read_limited(&mut hop.body, 256 * 1024);
+                        drop(drain);
+                        if req.cancel.as_ref().is_some_and(crate::client::CancelToken::is_cancelled) {
+                            return Err(FetchError::Other("request cancelled".into()));
+                        }
                         if hop.status == 303 && method != "GET" && method != "HEAD" || ((hop.status == 301 || hop.status == 302) && method == "POST") {
                             method = "GET".into();
                             body = None;
@@ -2614,6 +2629,8 @@ impl Fetcher {
                             request.navigation_redirect = Some(NavigationRedirectContext { site, same_site_chain: cookie_ctx.same_site_chain });
                             request.redirect_check = None;
                             request.redirect_handoff = None;
+                            // The next owner supplies its own cancellation.
+                            request.cancel = None;
                             if (handoff.0)(&RedirectNext { status: hop.status, request }) {
                                 return Err(FetchError::Other(REDIRECT_HANDED_OFF.into()));
                             }

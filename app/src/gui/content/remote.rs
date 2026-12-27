@@ -111,7 +111,7 @@ impl Worker {
         self.navigation_client = None;
         self.awaiting_scripts = false;
         self.load_phase = None;
-        self.send(FromContent::Loading(None));
+        self.send(FromContent::Loading { load: self.loads, phase: None });
     }
 
     pub(super) fn sync_remote_frames(&mut self) {
