@@ -21,7 +21,7 @@ fn frame(id: u64) -> RemoteFrame {
         ancestors: vec![PARENT.into(), TOP.into()],
         scripts_disabled: true,
         forms_disabled: false,
-        origin_sandboxed: false, popups_disabled: false,
+        origin_sandboxed: false, sandbox_flags: 0, popups_disabled: false,
         frame_policy: Vec::new(),
         containers: Vec::new(),
         fullscreen: false,
@@ -327,7 +327,7 @@ fn ancestry_keeps_the_browser_known_suffix_and_the_owner() {
         name: "búsqueda".into(),
         partition: 9,
         ancestors: chain,
-        origin_sandboxed: true,
+        origin_sandboxed: true, sandbox_flags: rabbithole_engine::script::SANDBOX_NO_MODALS,
         scripts_disabled: false,
         forms_disabled: true, popups_disabled: false,
         frame_policy: Vec::new(),
@@ -337,6 +337,7 @@ fn ancestry_keeps_the_browser_known_suffix_and_the_owner() {
     let decoded = from_bytes::<Embedding>(&data).unwrap();
     assert_eq!(decoded.partition, 9);
     assert!(decoded.origin_sandboxed);
+    assert_eq!(decoded.sandbox_flags, params.sandbox_flags);
     assert_eq!(decoded.name, "búsqueda");
     let mut large = frame(3);
     large.name = "x".repeat(MAX_NAME + 1);

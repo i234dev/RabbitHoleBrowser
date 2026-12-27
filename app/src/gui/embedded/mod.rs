@@ -88,6 +88,7 @@ impl Resources {
         fetcher.observer = None;
         // As its cookies: what the user gave on the page around it is not its.
         fetcher.auth = Arc::default();
+        fetcher.auth_prompt = None;
         ContentConfig {
             window_context: None,
             loader,
@@ -519,7 +520,7 @@ impl Tree {
             self.stop(app, idx, pos);
             return;
         };
-        if !self.resources.contains_key(&site) && self.resources.len() >= MAX_PARTITIONS {
+        if !spec.origin_sandboxed && !self.resources.contains_key(&site) && self.resources.len() >= MAX_PARTITIONS {
             skipped(&self.nodes[pos], "partitions");
             self.stop(app, idx, pos);
             return;
@@ -541,6 +542,7 @@ impl Tree {
             partition: self.partition,
             ancestors: spec.ancestors.clone(),
             origin_sandboxed: spec.origin_sandboxed,
+            sandbox_flags: spec.sandbox_flags,
             scripts_disabled: spec.scripts_disabled,
             forms_disabled: spec.forms_disabled,
             popups_disabled: spec.popups_disabled,
@@ -550,13 +552,20 @@ impl Tree {
         // Keep the number of live frame documents within the budget: release
         // the farthest frames the user has not touched before starting this one.
         self.enforce_budget(app, idx, Some(pos), 1);
-        let bucket = self.resources.entry(site.clone())
-            .or_insert_with(|| Resources::new(app.settings.block_third_party_cookies));
-        // The visible page may take the pool share of background pages.
-        if idx == app.active && !sites::can_start_frame(tab, epoch, &site, self.partition) {
-            app.make_room_for_frame(tab, epoch, &site, self.partition);
+        // Match Host::start. Only ordinary documents can join a renderer.
+        let key = if embedding.origin_sandboxed { sites::OPAQUE } else { site.as_str() };
+        if idx == app.active && !sites::can_start_frame(tab, epoch, key, self.partition) {
+            app.make_room_for_frame(tab, epoch, key, self.partition);
         }
-        let mut config = bucket.config(app, site, embedding, view);
+        let mut config = if embedding.origin_sandboxed {
+            // The one document owns the resources. Nothing is retained in
+            // the tree for a second frame, reload or redirect handoff.
+            Resources::new(true).config(app, site, embedding, view)
+        } else {
+            self.resources.entry(site.clone())
+                .or_insert_with(|| Resources::new(app.settings.block_third_party_cookies))
+                .config(app, site, embedding, view)
+        };
         config.settings.dark = self.nodes[pos].spec.dark;
         let handle = ContentHandle::spawn(tab, epoch, config, app.sink.clone());
         let Some(binding) = handle.binding_id() else {
@@ -631,14 +640,15 @@ impl Tree {
     /// Accept changes only from a live, committed owner. The inherited
     /// suffix of the ancestor chain is the browser's own record.
     fn snapshot(&mut self, app: &mut App, idx: usize, owner: Route, snapshot: Snapshot) {
-        let (url, inherited, scripts_disabled, forms_disabled, popups_disabled) = if owner.tab & CHILD != 0 {
+        let (url, inherited, scripts_disabled, forms_disabled, popups_disabled, sandbox_flags) = if owner.tab & CHILD != 0 {
             let Some(pos) = self.position(owner) else { return };
             let node = &mut self.nodes[pos];
             let Some(document) = &mut node.document else { return };
             let Some(url) = &document.url else { return };
             if snapshot.revision <= document.revision { return; }
             document.revision = snapshot.revision;
-            (url.clone(), node.spec.ancestors.clone(), node.spec.scripts_disabled, node.spec.forms_disabled, node.spec.popups_disabled)
+            (url.clone(), node.spec.ancestors.clone(), node.spec.scripts_disabled, node.spec.forms_disabled,
+                node.spec.popups_disabled, node.spec.sandbox_flags)
         } else {
             let Some(url) = app.tabs[idx].current_url.clone() else { return };
             if !embedding::clean_url(&url) || snapshot.revision <= self.root_revision
@@ -647,7 +657,7 @@ impl Tree {
             }
             self.root_revision = snapshot.revision;
             if self.partition == 0 { self.partition = next_epoch(app); }
-            (url, Vec::new(), false, false, false)
+            (url, Vec::new(), false, false, false, 0)
         };
         self.display.invalidate();
         for pos in 0..self.nodes.len() {
@@ -679,7 +689,9 @@ impl Tree {
             };
             frame.scripts_disabled |= scripts_disabled;
             frame.forms_disabled |= forms_disabled;
-            frame.popups_disabled |= popups_disabled;
+            frame.sandbox_flags |= sandbox_flags;
+            let block_tabs = rabbithole_engine::script::SANDBOX_KEEP_IN_POPUPS | rabbithole_engine::script::SANDBOX_NO_POPUPS;
+            frame.popups_disabled |= popups_disabled || frame.sandbox_flags & block_tabs != 0;
             // A warped frame's clip is the bounding box of its transformed box: it is
             // bounded by the owner's area when composing, and pixels still need the marker.
             if !frame.warped { frame.clip = frame.clip.intersect(&frame.rect); }
@@ -688,6 +700,7 @@ impl Tree {
                 let spec = &mut self.nodes[pos].spec;
                 // A request, policy or owner change needs a fresh navigation.
                 if !frame.placement_only || spec.name != frame.name || spec.ancestors != frame.ancestors || spec.scripts_disabled != frame.scripts_disabled
+                    || spec.origin_sandboxed != frame.origin_sandboxed || spec.sandbox_flags != frame.sandbox_flags
                     || spec.forms_disabled != frame.forms_disabled || spec.popups_disabled != frame.popups_disabled || spec.request.url != frame.request.url
                     || spec.request.method != frame.request.method || spec.frame_policy != frame.frame_policy {
                     self.stop(app, idx, pos);
@@ -1262,7 +1275,7 @@ impl Tree {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: false, anchor: RemoteAnchor::Document,
             rect, clip: rect, interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
+            forms_disabled: false, origin_sandboxed: false, sandbox_flags: 0, popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
         };
         let document = Document {
             handle, url: Some(url.clone()), view: ViewSize::new(300, 200, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: None,
@@ -1329,7 +1342,7 @@ mod tests {
         let mut app = crate::gui::snapshots::headless_app("frame-stores");
         let idx = crate::gui::snapshots::tab(&mut app, "A", "https://a.test/");
         let embedding = Embedding {
-            name: String::new(), partition: 9, ancestors: vec!["https://a.test".into()], origin_sandboxed: false, scripts_disabled: false, forms_disabled: false,
+            name: String::new(), partition: 9, ancestors: vec!["https://a.test".into()], origin_sandboxed: false, sandbox_flags: 0, scripts_disabled: false, forms_disabled: false,
             popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
         };
         let config = Resources::new(false).config(&app, "https://b.test".into(), embedding, app.view_for(idx));
@@ -1536,7 +1549,7 @@ mod tests {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url)), placement_only: true, anchor, rect, clip: rect,
             interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
+            forms_disabled: false, origin_sandboxed: false, sandbox_flags: 0, popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
         };
         Node { owner, spec, delegation: Default::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
     }

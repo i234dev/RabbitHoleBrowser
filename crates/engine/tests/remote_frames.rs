@@ -434,6 +434,46 @@ fn remote_frames_check_embedding_policy_and_keep_sandbox_flags_across_navigation
 }
 
 #[test]
+fn opaque_frame_root_can_run_scripts_without_a_site_origin_or_storage() {
+    for site in [CHILD, OWNER] {
+        let (mut child, _) = isolated(site);
+        let ordinary = child.loader.load_html("<body>ordinary", url(site), VIEW);
+        child.set_remote_parent(vec![OWNER.into()], false, true);
+        child.disable_remote_forms();
+        child.restrict_remote_sandbox(rabbithole_engine::script::SANDBOX_NO_MODALS);
+        assert!(!child.allows_remote_response(&ordinary));
+        let mut response = child.loader.load_html("<body>isolated", url(site), VIEW);
+        assert!(child.allows_remote_response(&response));
+        response.x_frame_options = Some("DENY".into());
+        assert!(!child.allows_remote_response(&response));
+        let mut page = child.load_html(r#"<form action="/next"></form><script>
+            var ran = self.origin;
+            function denied(f) {
+                try { f(); return false } catch (e) { return e.name === 'SecurityError' }
+            }
+        </script>"#, url(site), VIEW);
+        assert_eq!(page.client().origin().as_deref(), Some("null"));
+        check(&child, &mut page, r#"ran === 'null' && parent !== self && top === parent &&
+            denied(() => document.cookie) && denied(() => {document.cookie = 'sample=1'}) &&
+            denied(() => localStorage) && denied(() => sessionStorage) &&
+            denied(() => indexedDB.open('sample')) && denied(() => {document.domain = 'test'})"#);
+        let (_, outcome) = child.eval_with_outcome(&mut page, "document.querySelector('form').submit(); window.open('/new','_blank')");
+        assert!(outcome.navigation.is_none() && outcome.new_windows.is_empty());
+    }
+}
+
+#[test]
+fn opaque_frame_root_still_needs_script_permission() {
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(vec![OWNER.into()], true, true);
+    let response = child.loader.load_html("<script>document.title='ran'</script>", url(CHILD), VIEW);
+    assert!(child.allows_remote_response(&response));
+    let page = child.load_html("<title>initial</title><script>document.title='ran'</script>", url(CHILD), VIEW);
+    assert_eq!(page.title, "initial");
+    assert_eq!(page.client().origin().as_deref(), Some("null"));
+}
+
+#[test]
 fn remote_frames_handoff_named_form_post_and_apply_owner_policy() {
     let (mut owner, broker) = isolated(OWNER);
     let mut page = owner.load_html(r#"<iframe name="dest" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>

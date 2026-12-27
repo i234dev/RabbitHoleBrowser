@@ -19,7 +19,7 @@ fn tab() -> EmbeddedTab {
         name: String::new(),
         partition: 13,
         ancestors: vec![SITE.into(), OUTER.into()],
-        origin_sandboxed: false,
+        origin_sandboxed: false, sandbox_flags: 0,
         scripts_disabled: false,
         forms_disabled: false, popups_disabled: false,
         frame_policy: Vec::new(),
@@ -385,6 +385,32 @@ fn respond(tab: &EmbeddedTab, to: &str, headers: &[(String, String)]) -> Feature
     expect(tab, &request);
     tab.authorized(&request).unwrap();
     tab.approve(&request.url, headers).unwrap()
+}
+
+#[test]
+fn opaque_frames_apply_response_policies_without_claiming_the_url_origin() {
+    let sandbox = [("Content-Security-Policy".into(), "sandbox allow-scripts".into())];
+    let regular = tab();
+    let request = frame_get(CHILD);
+    expect(&regular, &request);
+    regular.authorized(&request).unwrap();
+    assert!(regular.approve(&request.url, &sandbox).is_err());
+    let mut child = delegating(owner(None), "camera https://child.test", false);
+    child.params.origin_sandboxed = true;
+    child.params.delegation.containers[0].declared_origin = "null".into();
+    let granted = respond(&child, CHILD, &sandbox);
+    assert!(!has(granted, "camera"));
+    assert!(child.take_commit(&request.url));
+    assert!(!child.take_commit(&request.url));
+    for (name, value) in [
+        ("Content-Security-Policy", "frame-ancestors 'none'"),
+        ("X-Frame-Options", "DENY"),
+    ] {
+        expect(&child, &request);
+        child.authorized(&request).unwrap();
+        assert!(child.approve(&request.url, &[(name.into(), value.into())]).is_err());
+        assert!(!child.take_commit(&request.url));
+    }
 }
 
 #[test]

@@ -25,6 +25,7 @@ pub struct Embedding {
     pub ancestors: Vec<String>,
     /// A unique document origin and a renderer with no site storage grant.
     pub origin_sandboxed: bool,
+    pub sandbox_flags: u32,
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
     /// The child must know, so that its `window.open` answers null.
@@ -95,6 +96,7 @@ impl Encode for Embedding {
         self.ancestors.encode(w);
         self.name.encode(w);
         self.origin_sandboxed.encode(w);
+        self.sandbox_flags.encode(w);
         self.scripts_disabled.encode(w);
         self.forms_disabled.encode(w);
         self.popups_disabled.encode(w);
@@ -107,7 +109,7 @@ impl Decode for Embedding {
         if partition == 0 { return Err(WireError::Invalid("remote partition")); }
         Ok(Self {
             partition, ancestors: read_ancestors(r)?, name: read_text(r, MAX_NAME)?,
-            origin_sandboxed: bool::decode(r)?,
+            origin_sandboxed: bool::decode(r)?, sandbox_flags: r.u32()?,
             scripts_disabled: bool::decode(r)?, forms_disabled: bool::decode(r)?,
             popups_disabled: bool::decode(r)?, frame_policy: Vec::new(), delegation: Delegation::default(),
         })
@@ -356,6 +358,7 @@ impl Encode for Snapshot {
             frame.forms_disabled.encode(w);
             frame.popups_disabled.encode(w);
             frame.origin_sandboxed.encode(w);
+            frame.sandbox_flags.encode(w);
             frame.frame_policy.encode(w);
             frame.fullscreen.encode(w);
             frame.dark.encode(w);
@@ -431,6 +434,7 @@ impl Decode for Snapshot {
             let forms_disabled = bool::decode(r)?;
             let popups_disabled = bool::decode(r)?;
             let origin_sandboxed = bool::decode(r)?;
+            let sandbox_flags = r.u32()?;
             let count = r.len(8)?;
             if count > 16 { return Err(WireError::Invalid("remote frame policies")); }
             let frame_policy = (0..count).map(|_| read_text(r, 4096)).collect::<Result<Vec<_>, _>>()?;
@@ -439,7 +443,7 @@ impl Decode for Snapshot {
             let count = r.len(3)?;
             if count > ancestors.len() { return Err(WireError::Invalid("remote frame containers")); }
             let containers = (0..count).map(|_| read_container(r)).collect::<Result<Vec<_>, _>>()?;
-            let frame = RemoteFrame { id, name, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, warped, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, popups_disabled, frame_policy, containers, fullscreen, dark };
+            let frame = RemoteFrame { id, name, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, warped, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, sandbox_flags, popups_disabled, frame_policy, containers, fullscreen, dark };
             if descriptor_size(&frame).is_none() { return Err(WireError::Invalid("invalid remote frame")); }
             frames.push(frame);
         }

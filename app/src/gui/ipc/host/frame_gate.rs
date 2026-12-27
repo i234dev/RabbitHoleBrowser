@@ -147,10 +147,11 @@ impl EmbeddedTab {
     /// browser's record of the owner and its report of the frame elements.
     fn delegate(&self, url: &Url, headers: &[(String, String)]) -> FeatureSet {
         let delegation = &self.params.delegation;
+        let origin = if self.origin_sandboxed() { "null".to_owned() } else { url.origin() };
         let granted = rabbithole_engine::delegated_features(delegation.owner.granted, delegation.owner.header.as_deref(),
-            &delegation.containers, &self.params.ancestors, &url.origin());
+            &delegation.containers, &self.params.ancestors, &origin);
         let header = policy_header(headers);
-        let own = rabbithole_engine::own_features(granted, header.as_deref(), &url.origin());
+        let own = rabbithole_engine::own_features(granted, header.as_deref(), &origin);
         let fullscreen = rabbithole_engine::feature_bit("fullscreen").is_some_and(|(bit, _)| own & bit != 0);
         self.fullscreen.store(fullscreen, Ordering::Relaxed);
         *lock(&self.document) = Sender { granted, header };
@@ -160,7 +161,7 @@ impl EmbeddedTab {
     fn approve(&self, url: &Url, headers: &[(String, String)]) -> Result<FeatureSet, FetchError> {
         let valid = embedding::clean_url(url)
             && rabbithole_engine::allows_frame_target(&self.params.frame_policy, &self.params.ancestors[0], url, true)
-            && rabbithole_engine::allows_embedded_headers(url, headers, &self.params.ancestors);
+            && rabbithole_engine::allows_frame_response(url, headers, &self.params.ancestors, self.origin_sandboxed());
         let mut grant = lock(&self.grant);
         if !matches!(&*grant, Grant::Fetching) { return Err(denied()); }
         if !valid {

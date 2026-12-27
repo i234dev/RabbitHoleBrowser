@@ -1113,7 +1113,7 @@ mod tests {
             let spec = RemoteFrame {
                 name: String::new(), id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: true,
                 anchor: RemoteAnchor::Document, rect: area, clip: area, interactive: true, warped: false, ancestors: Vec::new(),
-                frame_policy: Vec::new(), scripts_disabled: false, forms_disabled: false, origin_sandboxed: false,
+                frame_policy: Vec::new(), scripts_disabled: false, forms_disabled: false, origin_sandboxed: false, sandbox_flags: 0,
                 popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
             };
             let document = Document {
