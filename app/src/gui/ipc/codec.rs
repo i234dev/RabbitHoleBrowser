@@ -2330,10 +2330,11 @@ mod tests {
             F::LayerProps { seq: 9, props: vec![(1, LayerProps { transform: [1.0, 0.5, -0.5, 1.0, 3.0, 4.0], opacity: 0.25 }), (3, LayerProps::IDENTITY)] },
             F::ReloadEntry(url("https://a.test/entry")),
             F::Redirected { url: url("https://other.test/back?code=1#top"), referrer_policy: ReferrerPolicy::Origin },
-            F::NoDocument, F::LoadSeen(3),
+            F::NoDocument,
             F::Reveal(Rect::new(10.0, 2000.5, 30.0, 12.0)),
             F::BlockAt(Some(Rect::new(1.0, 2.0, 3.0, 4.0))),
             F::VisualTo { x: 12.5, y: 300.0 },
+            F::LoadSeen(3),
         ]
     }
 
