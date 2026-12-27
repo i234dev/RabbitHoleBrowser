@@ -402,6 +402,12 @@ impl Tab {
         self.cover == Cover::Granted
     }
 
+    /// The page has no fullscreen element any more: the next one asks anew,
+    /// also when it comes before the window looks at the state again.
+    pub fn fullscreen_ended(&mut self) {
+        self.cover = Cover::None;
+    }
+
     /// Did the page that covers the window ask for the keyboard?
     pub fn keyboard_locked(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
