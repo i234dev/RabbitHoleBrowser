@@ -1719,7 +1719,8 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
     let default_action = default_action_for(realm, key, &ty);
     // Synthetic clicks: the activation target and its legacy
     // pre-activation behavior (checkboxes / radios change first).
-    let activation = if is_synthetic_click(realm, eid) { pre_activation(&path, bubbles) } else { None };
+    let synthetic_click = is_synthetic_click(realm, eid);
+    let activation = if synthetic_click { pre_activation(&path, bubbles) } else { None };
     // The event object and the path's targets are only held by this Rust
     // frame between listener calls: keep them alive across GCs that
     // listeners trigger.
@@ -1816,6 +1817,7 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
     let default_prevented = d.default_prevented;
     if d.has_input_ranges { let _ = input_ranges(realm, eid, &[]); }
     finish_dispatch_targets(realm, eid, clear_targets, final_related);
+    let activation = if synthetic_click && !default_prevented { link_after_click(&path, bubbles, activation) } else { activation };
     if let Some(pre) = activation {
         let target = match key {
             TargetKey::Node(n) => Some(n),
@@ -2457,6 +2459,22 @@ fn pre_activation(path: &[EventPathEntry], bubbles: bool) -> Option<PreActivatio
         _ => {}
     }
     Some(pre)
+}
+
+/// The activation once the listeners have run: a link on the path that has an
+/// address now, though it may have got it from a listener, unless another
+/// element before it has the click.
+fn link_after_click(path: &[EventPathEntry], bubbles: bool, before: Option<PreActivation>) -> Option<PreActivation> {
+    for entry in path.iter().take(if bubbles { path.len() } else { 1 }) {
+        let TargetKey::Node(node) = entry.key else { continue };
+        if with_doc(node.doc, |doc| activation_of(doc, node.node)) == Some(Activation::Link) {
+            return Some(PreActivation { node, kind: Activation::Link, was_checked: false, group_checked: Vec::new() });
+        }
+        if before.as_ref().is_some_and(|b| b.node == node && b.kind != Activation::Link) {
+            break;
+        }
+    }
+    before
 }
 
 pub(crate) fn popover_action(realm: &mut Realm, n: NodeRef, dismiss: bool, restore_focus: bool) -> bool {

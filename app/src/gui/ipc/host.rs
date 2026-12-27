@@ -3008,6 +3008,63 @@ pub(crate) mod tests {
         std::process::exit(code);
     }
 
+    /// Not a test by itself: the browser that
+    /// `renderers_end_when_the_browser_is_killed` kills. It says which
+    /// renderer it has once the page is as that test wants it.
+    #[test]
+    #[cfg(not(any(windows, target_os = "android")))]
+    fn killed_browser_entry() {
+        let Ok(page) = std::env::var("RH_IPC_TEST_KILLED_BROWSER") else { return };
+        let (handle, rx) = start(config(view()));
+        load(&handle, "<p>page");
+        assert_eq!(eval(&handle, &rx, "document.title = 'here'; document.title"), "'here'");
+        if page == "busy" {
+            handle.send(ToContent::Eval("document.title = 'busy'; for (;;) {}".into()));
+            // (Its own answer can never come: give the script time to begin.)
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        // On the error stream: the harness writes on the other one.
+        eprintln!("\nrenderer {}", handle.renderer_pid().unwrap());
+        loop {
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    #[cfg(not(any(windows, target_os = "android")))]
+    fn renderers_end_when_the_browser_is_killed() {
+        use std::io::BufRead;
+        for page in ["quiet", "busy"] {
+            let mut browser = Command::new(std::env::current_exe().unwrap())
+                .args(["gui::ipc::host::tests::killed_browser_entry", "--exact", "--nocapture", "--test-threads=1"])
+                .env("RH_IPC_TEST_KILLED_BROWSER", page)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut said = String::new();
+            // (Kept open: the renderer has the other end too.)
+            let mut errors = std::io::BufReader::new(browser.stderr.take().unwrap()).lines().map_while(Result::ok);
+            let renderer = errors.find_map(|line| {
+                said += &line;
+                said.push('\n');
+                line.strip_prefix("renderer ").and_then(|pid| pid.parse::<u32>().ok())
+            });
+            let alive = renderer.is_some_and(|pid| !gone(pid, 1));
+            // SIGKILL: the browser can do nothing about its renderers.
+            let _ = browser.kill();
+            let _ = browser.wait();
+            let renderer = renderer.unwrap_or_else(|| panic!("{page}: no renderer: {said}"));
+            assert!(alive, "{page}: the renderer was there before");
+            let ended = gone(renderer, 10);
+            if !ended {
+                // SAFETY: a process of this test, seen alive just now.
+                unsafe { libc::kill(renderer as i32, libc::SIGKILL) };
+            }
+            assert!(ended, "{page}: the renderer outlived its browser");
+        }
+    }
+
     /// Connections the probe listener of these tests accepted: renderers
     /// must never make one (see `renderer_child_entry`).
     static PROBE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);

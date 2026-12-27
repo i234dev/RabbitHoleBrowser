@@ -415,8 +415,10 @@ inbound handles. Control payloads are limited to 64 MiB. macOS sends pixel
 fragments of up to 64 KiB under a separate message kind.
 
 On Unix, the child inherits the socket on fd 3. Linux sets
-`PR_SET_PDEATHSIG(SIGKILL)`. Windows uses a local pipe and a job object.
-Renderers exit on channel EOF. A disposable response parser uses a separate
+`PR_SET_PDEATHSIG(SIGKILL)`, which follows the thread that started the child.
+On macOS a thread of the child watches the browser process with `kqueue` and
+ends the child when it is gone. Windows uses a local pipe and a job object.
+Renderers also exit on channel EOF. A disposable response parser uses a separate
 channel with its own first message and no tab protocol.
 
 ### Serialization
