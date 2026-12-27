@@ -110,6 +110,8 @@ fn documents() -> Vec<(&'static str, String)> {
     ]
 }
 
+/// For the whole process: whoever switches holds `SWITCH`, and so does every
+/// test whose pictures depend on it.
 fn switch_tiles(on: Option<bool>) {
     rabbithole_engine::tiles::set_test_override(on);
     super::super::tiled_layers::set_layers_test_override(on);
@@ -150,6 +152,7 @@ fn the_tiled_layers_of_a_clear_document_over_white_show_it_as_today() {
 
 #[test]
 fn a_translucent_background_is_in_the_layers_exactly_once() {
+    let _lock = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     let tab = Tab::new("<!doctype html><html style='background:rgba(0,0,255,0.5)'><body></body></html>", true);
     let f = &tab.last;
     assert_clear(f, false, "translucent");
@@ -160,6 +163,7 @@ fn a_translucent_background_is_in_the_layers_exactly_once() {
 
 #[test]
 fn the_color_scheme_of_a_clear_document_goes_with_its_frames() {
+    let _lock = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     let mut tab = Tab::new("<!doctype html><html style='color-scheme:dark'><body><p>dark</p></body></html>", true);
     assert_clear(&tab.last, true, "dark");
     let f = tab.send(ToContent::Eval("document.documentElement.style.colorScheme='light'".into()));
@@ -169,6 +173,7 @@ fn the_color_scheme_of_a_clear_document_goes_with_its_frames() {
 /// On its own a dark page lies on a dark canvas; embedded it says nothing of it.
 #[test]
 fn a_dark_page_without_a_background_is_dark_on_its_own() {
+    let _lock = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     for (background, own) in [("none", 0x121212), ("rgba(0,128,0,.5)", 0x094909)] {
         let html = format!("<!doctype html><html style='color-scheme:dark;background:{background}'><body style='height:3000px'>");
         let mut top = Tab::new(&html, false);
@@ -183,6 +188,7 @@ fn a_dark_page_without_a_background_is_dark_on_its_own() {
 
 #[test]
 fn an_opaque_embedded_document_is_painted_as_before() {
+    let _lock = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     for html in [document("html{background:#fed}", ""), document("body{background:#123}", "<div style='position:fixed;top:0;width:100px;height:30px;background:red'></div>")] {
         let mut top = Tab::new(&html, false);
         let mut embedded = Tab::new(&html, true);
@@ -200,6 +206,7 @@ const EFFECT: &str = "position:fixed;top:20px;left:20px;width:200px;height:60px;
 
 #[test]
 fn effects_that_read_below_keep_a_frame_opaque() {
+    let _lock = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     for (page, style) in [("", "backdrop-filter:blur(4px)"), ("html{background:rgba(0,0,255,0.3)}", "backdrop-filter:blur(4px)"), ("html{background:rgba(0,0,255,0.3)}", "mix-blend-mode:multiply")] {
         let html = document(page, &format!("<div style='{EFFECT};{style}'></div>"));
         let top = Tab::new(&html, false);
@@ -228,6 +235,7 @@ fn blending_in_a_document_without_a_background_leaves_it_clear() {
 
 #[test]
 fn a_background_that_comes_and_goes_changes_what_the_frame_is() {
+    let _lock = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     let html = document("", "<div style='position:fixed;top:0;width:200px;height:30px;background:rgba(200,0,0,0.6)'></div>");
     let mut top = Tab::new(&html, false);
     let mut embedded = Tab::new(&html, true);
