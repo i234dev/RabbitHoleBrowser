@@ -419,20 +419,20 @@ pub(crate) static PARTIAL_PAINTS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static TEST_LOOP_TURNS: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
-/// The sleeps a tab's loop asked for, as (from, to) in ms since 1970, of the tabs a test lists here (tests: how
-/// long the browser waited by its own choice, whatever the machine added).
+/// The sleeps a tab's loop asked for, as (from, to), of the tabs a test lists here (tests: how long the browser
+/// waited by its own choice, whatever the machine added). Never by the time of day: a machine that sets its
+/// clock would move a sleep over the script that ran after it.
 #[cfg(test)]
-pub(crate) static TEST_SLEEPS: std::sync::Mutex<Vec<(u64, Vec<(f64, f64)>)>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static TEST_SLEEPS: std::sync::Mutex<Vec<(u64, Vec<(Instant, Instant)>)>> = std::sync::Mutex::new(Vec::new());
 
 /// Notes one sleep for [`TEST_SLEEPS`] when it ends.
 #[cfg(test)]
-struct Asleep { tab: u64, asked: Option<Duration>, from: f64, at: Instant }
+struct Asleep { tab: u64, asked: Option<Duration>, at: Instant }
 
 #[cfg(test)]
 impl Asleep {
     fn new(tab: u64, asked: Option<Duration>) -> Asleep {
-        let from = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
-        Asleep { tab, asked, from, at: Instant::now() }
+        Asleep { tab, asked, at: Instant::now() }
     }
 }
 
@@ -441,9 +441,9 @@ impl Drop for Asleep {
     fn drop(&mut self) {
         let slept = self.at.elapsed();
         // (Woken late, the rest was not asked for.)
-        let ms = self.asked.map_or(slept, |d| d.min(slept)).as_secs_f64() * 1000.0;
+        let to = self.at + self.asked.map_or(slept, |d| d.min(slept));
         let mut all = TEST_SLEEPS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = all.iter_mut().find(|e| e.0 == self.tab) { e.1.push((self.from, self.from + ms)); }
+        if let Some(e) = all.iter_mut().find(|e| e.0 == self.tab) { e.1.push((self.at, to)); }
     }
 }
 

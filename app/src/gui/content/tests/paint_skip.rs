@@ -389,6 +389,22 @@ fn eval(h: &ContentHandle, rx: &Received, tab: u64, js: &str) -> String {
     }
 }
 
+/// The moment the page's `performance.now()` counts from, to a few milliseconds: the page is asked until an
+/// answer comes that fast.
+fn page_clock(h: &ContentHandle, rx: &Received, tab: u64) -> Instant {
+    let start = Instant::now();
+    let mut best: Option<(Duration, Instant)> = None;
+    while best.is_none_or(|b| b.0 > Duration::from_millis(5)) && start.elapsed() < Duration::from_secs(10) {
+        let asked = Instant::now();
+        let now: f64 = eval(h, rx, tab, "performance.now()").parse().expect("performance.now()");
+        let took = asked.elapsed();
+        if best.is_none_or(|b| took < b.0) { best = Some((took, asked + took / 2 - Duration::from_secs_f64(now / 1000.0))); }
+    }
+    let (took, origin) = best.unwrap();
+    assert!(took <= Duration::from_millis(50), "the page took {took:?} at best to tell its time");
+    origin
+}
+
 /// While nothing visible changes the animation steps are throttled, but events, `finished`,
 /// `getAnimations()` and `currentTime` stay correct and on time. Late is what the browser slept, by its own
 /// choice, past the time: what a busy machine or a busy script adds is not its doing.
@@ -409,7 +425,7 @@ fn throttled_animation(tab: u64, busy: u32) {
         <div style='height:3000px'></div><script>var log=[],m=document.getElementById('m'),t0=0;\
         function stamp(t,x){log.push(t+':'+Math.round(performance.now()-t0)+(x===undefined?'':':'+x))}\
         ['animationstart','animationiteration','animationend'].forEach(function(n){m.addEventListener(n,function(e){stamp(n,e.elapsedTime)})});\
-        setTimeout(function(){t0=performance.now();log.push('epoch:'+Date.now());m.classList.add('go');var a=m.getAnimations();stamp('count',a.length);\
+        setTimeout(function(){t0=performance.now();log.push('epoch:'+Math.round(t0));m.classList.add('go');var a=m.getAnimations();stamp('count',a.length);\
           a[0].finished.then(function(){stamp('finished')});\
           setTimeout(function(){var b=m.getAnimations();stamp('mid',b.length+'/'+Math.round(b[0].currentTime));\
             stamp('startTime',Math.round(b[0].startTime-t0))},BUSY+400);\
@@ -427,6 +443,7 @@ fn throttled_animation(tab: u64, busy: u32) {
         if log.contains("after:") || read.elapsed() > Duration::from_secs(30) { break log; }
         std::thread::sleep(Duration::from_millis(50));
     };
+    let origin = page_clock(&h, &rx, tab);
     let sleeps = {
         let mut all = super::super::worker::TEST_SLEEPS.lock().unwrap();
         let at = all.iter().position(|e| e.0 == tab).unwrap();
@@ -441,9 +458,10 @@ fn throttled_animation(tab: u64, busy: u32) {
     };
     // Of the time between two moments of the log, what the content thread slept because it asked to.
     let epoch = field("epoch").first().map_or(0, |e| e.0) as f64;
+    let since = |at: Instant| at.checked_duration_since(origin).map_or_else(|| -(origin - at).as_secs_f64(), |d| d.as_secs_f64()) * 1000.0;
     let slept = |from: i64, to: i64| -> i64 {
         let (from, to) = (epoch + from as f64, epoch + to as f64);
-        sleeps.iter().map(|s| (s.1.min(to) - s.0.max(from)).max(0.0)).sum::<f64>() as i64
+        sleeps.iter().map(|s| (since(s.1).min(to) - since(s.0).max(from)).max(0.0)).sum::<f64>() as i64
     };
     assert!(epoch > 0.0 && slept(0, 2000) > 0, "the sleeps were noted: {log}");
     assert_eq!(field("count").first().map(|c| c.1.clone()), Some("1".into()), "getAnimations() right after starting: {log}");
