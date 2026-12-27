@@ -56,7 +56,11 @@ pub(super) fn redirected(entry: &TabEntry, url: &Url, policy: ReferrerPolicy, sc
     if entry.embedded.is_some() {
         return None;
     }
-    let (issued, request) = lock(&entry.document).redirected(url, policy, scope)?;
+    // A new order can arrive between checking the report and taking its
+    // pending redirect. Hold the same locks in the same order as the sender.
+    let document = lock(&entry.document);
+    if document.loads.seen() != document.loads.sent() { return None; }
+    let (issued, request) = document.redirected(url, policy, scope)?;
     let (_, push_history) = lock(&entry.nav).pending.take_if(|(pending, _)| same_target(pending, &issued))?;
     Some(FromContent::Navigate { request, push_history })
 }

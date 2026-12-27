@@ -789,7 +789,7 @@ fn page_is_painted_before_slow_scripts_arrive() {
     assert!(painted.duration_since(start) < Duration::from_millis(2800), "first paint took {:?}", painted.duration_since(start));
     assert!(titled.duration_since(start) >= Duration::from_millis(2900), "script ran before it arrived?");
     assert!(painted < titled);
-    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Loading(None))).expect("load finished");
+    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Loading { load: 1, phase: None })).expect("load finished");
 }
 
 #[test]
@@ -802,7 +802,7 @@ fn stop_cancels_a_pending_load() {
     h.send(ToContent::Navigate { request: Request::get(url(&format!("{base}/hang"))), push_history: true });
     std::thread::sleep(Duration::from_millis(100));
     h.send(ToContent::Stop);
-    wait_for(&rx, 1, Duration::from_secs(5), |m| matches!(m, FromContent::Loading(None))).expect("stopped");
+    wait_for(&rx, 1, Duration::from_secs(5), |m| matches!(m, FromContent::Loading { load: 3, phase: None })).expect("stopped");
     // The late response is ignored.
     assert!(wait_for(&rx, 1, Duration::from_secs(6), |m| matches!(m, FromContent::Committed { .. })).is_none());
 }

@@ -443,9 +443,9 @@ pub enum FromContent {
     TouchAck { seq: u32, prevented: bool, touch_action: u8, listening: bool },
     /// A new document replaced the old one (first paint follows). `opaque`:
     /// its origin is, whatever its address (a sandboxed response).
-    Committed { url: Url, title: String, push_history: bool, source: EntrySource, opaque: bool },
+    Committed { load: u32, url: Url, title: String, push_history: bool, source: EntrySource, opaque: bool },
     /// Load progress after the commit (None = finished).
-    Loading(Option<&'static str>),
+    Loading { load: u32, phase: Option<&'static str> },
     /// The page has read the message that starts or ends a load with this
     /// number (see [`Loads`]). What it sent before is of an earlier load.
     LoadSeen(u32),
@@ -476,10 +476,10 @@ pub enum FromContent {
     /// A service worker answered the navigation the browser sent with a
     /// redirect to `url`, a site this process is not for. The browser makes
     /// the request for it (a renderer sends this, and the UI never sees it).
-    Redirected { url: Url, referrer_policy: rabbithole_engine::net::ReferrerPolicy },
+    Redirected { load: u32, url: Url, referrer_policy: rabbithole_engine::net::ReferrerPolicy },
     /// The navigation ended without a document (a download, or a response
     /// without content): what the tab showed stays.
-    NoDocument,
+    NoDocument { load: u32 },
     /// A navigation the browser asked for itself has its answer (never sent by
     /// a renderer).
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -586,28 +586,95 @@ pub(crate) fn now_ms() -> u64 {
     clock().elapsed().as_millis() as u64 + 1
 }
 
-/// The UI side of a tab's content thread.
-/// The loads the browser told a page to start or to end, counted from 1 at
-/// both ends of its channel: until the page has seen the last one, what it
-/// says of its loading, and the document it shows, are of an earlier one.
+/// Orders on one (tab, epoch) channel are counted at both ends. Zero
+/// initially belongs to the page before the first order. Only the browser's
+/// own count of orders sent can advance the window of accepted replies.
 #[derive(Default)]
-struct Loads {
+pub(in crate::gui) struct LoadSequence {
     sent: u32,
     seen: u32,
-    /// The history entry each load sent goes back or forward to, if it does,
-    /// from `seen` on.
-    entries: std::collections::VecDeque<Option<usize>>,
 }
 
-impl ToContent {
-    /// Does this message start or end a load?
-    pub(super) fn is_load(&self) -> bool {
-        matches!(self, ToContent::Navigate { .. } | ToContent::LoadHtml { .. } | ToContent::ShowReader { .. } | ToContent::ShowText { .. } | ToContent::Stop)
+impl LoadSequence {
+    pub(in crate::gui) fn issue(&mut self) {
+        self.sent = self.sent.wrapping_add(1);
+    }
+
+    pub(in crate::gui) fn seen(&self) -> u32 { self.seen }
+    pub(in crate::gui) fn sent(&self) -> u32 { self.sent }
+
+    fn behind(&self) -> bool { self.seen != self.sent }
+
+    pub(in crate::gui) fn accept(&mut self, msg: &FromContent) -> bool {
+        match msg {
+            FromContent::LoadSeen(n) => {
+                let next = self.seen.wrapping_add(1);
+                if !self.behind() || *n != next { return false; }
+                self.seen = next;
+                true
+            }
+            // A document already installed when the next order was sent is
+            // still on show until the page reads that order. The UI keeps
+            // waiting for the new load when it handles this document.
+            FromContent::Committed { load, .. } => *load == self.seen,
+            FromContent::Loading { load, .. } | FromContent::NoDocument { load }
+            | FromContent::Redirected { load, .. } => *load == self.seen && !self.behind(),
+            _ => true,
+        }
     }
 }
 
+impl FromContent {
+    pub(in crate::gui) fn reports_load(&self) -> bool {
+        matches!(self, Self::LoadSeen(_) | Self::Committed { .. } | Self::Loading { .. }
+            | Self::NoDocument { .. } | Self::Redirected { .. })
+    }
+}
+
+#[derive(Default)]
+struct Loads {
+    sequence: LoadSequence,
+    /// The history entry of the last order read and those still on the way.
+    entry: Option<usize>,
+    entries: std::collections::VecDeque<Option<usize>>,
+}
+
+/// Shared only within the browser. A window can navigate another one
+/// directly through its registry, without going through ContentHandle.
+#[derive(Clone, Default)]
+pub(super) struct LoadQueue(Arc<Mutex<Loads>>);
+
+impl LoadQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Loads> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Count a context navigation only on the channel that actually gets it,
+    /// after the browser has settled any process change. More UI orders may
+    /// already be queued behind the command in that inbox.
+    pub(super) fn context_sent(&self, before: u32) {
+        let mut loads = self.lock();
+        let ahead = before.wrapping_sub(loads.sequence.seen()) as usize;
+        if ahead > loads.entries.len() { return; }
+        loads.entries.insert(ahead, None);
+        loads.sequence.issue();
+    }
+}
+
+impl ToContent {
+    pub(super) fn context_load(&self) -> bool {
+        matches!(self, ToContent::ContextNavigate { request, .. } if request.url.scheme != "javascript")
+    }
+
+    /// Does this message start or end a load?
+    pub(super) fn is_load(&self) -> bool {
+        self.context_load() || matches!(self, ToContent::Navigate { .. } | ToContent::LoadHtml { .. } | ToContent::ShowReader { .. } | ToContent::ShowText { .. } | ToContent::Stop)
+    }
+}
+
+/// The UI side of a tab's content thread.
 pub struct ContentHandle {
-    loads: std::sync::Mutex<Loads>,
+    loads: LoadQueue,
     #[allow(dead_code)]
     pub tab_id: u64,
     /// Distinguishes this thread's messages from those of a replaced one.
@@ -681,6 +748,7 @@ impl ContentHandle {
         }
         let (tx, rx) = channel();
         let window_context = config.window_context.clone();
+        let loads = window_context.as_ref().and_then(|b| b.loads.clone()).unwrap_or_default();
         let site = config.site.clone();
         if let Some(registry) = window_context.as_ref().and_then(|b| b.registry().map(|r| (r, b))) { registry.0.attach(registry.1.id, tab_id, epoch, tx.clone(), false); }
         let failed_sink = sink.clone();
@@ -695,13 +763,14 @@ impl ContentHandle {
             if let Some(binding) = &window_context { binding.renderer_gone(); }
             failed_sink(tab_id, epoch, FromContent::Crashed(format!("Could not start content thread: {e}")));
         }
-        ContentHandle { loads: Default::default(), tab_id, epoch, recovery_url: None, tx, busy, stop, window_context, renderer_pid: None, site, admission_rejected: false }
+        ContentHandle { loads, tab_id, epoch, recovery_url: None, tx, busy, stop, window_context, renderer_pid: None, site, admission_rejected: false }
     }
 
     /// The tab's content runs in a renderer process.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn spawn_remote(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink) -> ContentHandle {
         let window_context = config.window_context.clone();
+        let loads = window_context.as_ref().and_then(|b| b.loads.clone()).unwrap_or_default();
         let site = config.site.clone();
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
@@ -732,7 +801,7 @@ impl ContentHandle {
                 None
             }
         };
-        ContentHandle { loads: Default::default(), tab_id, epoch, recovery_url: None, tx, busy, stop: StopSignal::default(), window_context, renderer_pid: pid, site, admission_rejected }
+        ContentHandle { loads, tab_id, epoch, recovery_url: None, tx, busy, stop: StopSignal::default(), window_context, renderer_pid: pid, site, admission_rejected }
     }
 
     pub fn context_id(&self) -> Option<u64> { self.window_context.as_ref().map(|binding| binding.id) }
@@ -789,41 +858,35 @@ impl ContentHandle {
 
     /// Send; a load of the history entry `entry`, if of one.
     pub(super) fn send_to(&self, msg: ToContent, entry: Option<usize>) {
-        if msg.is_load() {
-            let mut loads = self.loads();
-            loads.sent = loads.sent.wrapping_add(1);
+        far::note(self.tab_id, self.epoch, &msg);
+        // Keep the order of the inbox and that of the entries identical.
+        let mut loads = (msg.is_load() && !msg.context_load()).then(|| self.loads.lock());
+        if let Some(loads) = &mut loads {
+            loads.sequence.issue();
             loads.entries.push_back(entry);
         }
-        far::note(self.tab_id, self.epoch, &msg);
         let _ = self.tx.send(Inbox::Ui(msg));
     }
 
-    fn loads(&self) -> std::sync::MutexGuard<'_, Loads> {
-        self.loads.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The page has read load `n`.
-    pub(super) fn load_seen(&self, n: u32) {
-        let mut loads = self.loads();
-        let new = n.wrapping_sub(loads.seen);
-        // (Only what was sent, and in order, whatever the page says.)
-        if new == 0 || new > loads.sent.wrapping_sub(loads.seen) { return; }
-        // (The entry of the load seen last stays in front.)
-        let gone = if loads.seen == 0 { new - 1 } else { new };
-        loads.entries.drain(..gone as usize);
-        loads.seen = n;
+    /// Apply acknowledgements in order and ignore reports for other loads.
+    pub(super) fn accept_load(&self, msg: &FromContent) -> bool {
+        if !msg.reports_load() { return true; }
+        let mut loads = self.loads.lock();
+        if !loads.sequence.accept(msg) { return false; }
+        if matches!(msg, FromContent::LoadSeen(_)) {
+            loads.entry = loads.entries.pop_front().flatten();
+        }
+        true
     }
 
     /// Is the page still to read the last load it was sent?
     pub(super) fn behind(&self) -> bool {
-        let loads = self.loads();
-        loads.seen != loads.sent
+        self.loads.lock().sequence.behind()
     }
 
     /// The history entry that the load the page read last goes to.
     pub(super) fn entry_seen(&self) -> Option<usize> {
-        let loads = self.loads();
-        if loads.seen == 0 { None } else { loads.entries.front().copied().flatten() }
+        self.loads.lock().entry
     }
 
     /// How long the thread has been busy with its current task (None when
@@ -869,6 +932,8 @@ impl Drop for StandInRenderers {
 
 #[cfg(test)]
 impl ContentHandle {
+    pub(in crate::gui) fn seen_load(&self) -> u32 { self.loads.lock().sequence.seen() }
+
     /// Busy since `since`, 0 for idle.
     pub(in crate::gui) fn set_busy(&self, since: u64) { self.busy.store(since, Ordering::Relaxed); }
 
@@ -967,6 +1032,35 @@ mod load_tests {
     use super::*;
 
     #[test]
+    fn another_windows_load_keeps_its_place_between_queued_traversals() {
+        let (h, _inbox) = ContentHandle::detached(1, 1, None);
+        h.send_to(ToContent::ShowText { push_history: false }, Some(4));
+        h.send_to(ToContent::ShowText { push_history: false }, Some(2));
+        h.loads.context_sent(1);
+        for (n, entry) in [(1, Some(4)), (2, None), (3, Some(2))] {
+            assert!(h.accept_load(&FromContent::LoadSeen(n)));
+            assert_eq!(h.entry_seen(), entry);
+        }
+        assert!(!h.behind());
+    }
+
+    #[test]
+    fn load_numbers_wrap_in_order_with_their_history_entries() {
+        let (h, _inbox) = ContentHandle::detached(1, 1, None);
+        h.loads.lock().sequence = LoadSequence { sent: u32::MAX, seen: u32::MAX };
+        h.send_to(ToContent::ShowText { push_history: false }, Some(4));
+        h.send(ToContent::Stop);
+        assert!(!h.accept_load(&FromContent::LoadSeen(1)));
+        assert!(h.accept_load(&FromContent::LoadSeen(0)));
+        assert_eq!(h.entry_seen(), Some(4));
+        assert!(h.accept_load(&FromContent::LoadSeen(1)));
+        assert_eq!(h.entry_seen(), None);
+        assert!(!h.accept_load(&FromContent::LoadSeen(2)));
+        assert!(!h.accept_load(&FromContent::Loading { load: 0, phase: None }));
+        assert!(h.accept_load(&FromContent::Loading { load: 1, phase: None }));
+    }
+
+    #[test]
     fn a_page_is_behind_until_it_has_read_the_last_load() {
         let (h, _) = ContentHandle::detached(1, 1, None);
         assert!(!h.behind());
@@ -975,9 +1069,9 @@ mod load_tests {
         h.send(ToContent::Stop);
         h.send_to(ToContent::ShowText { push_history: false }, Some(2));
         // (A page says what it likes.)
-        for (seen, entry) in [(9, None), (1, Some(4)), (9, Some(4)), (2, None), (1, None), (3, Some(2))] {
+        for (seen, entry) in [(9, None), (3, None), (1, Some(4)), (3, Some(4)), (2, None), (1, None), (3, Some(2))] {
             assert!(h.behind());
-            h.load_seen(seen);
+            h.accept_load(&FromContent::LoadSeen(seen));
             assert_eq!(h.entry_seen(), entry, "after {seen}");
         }
         assert!(!h.behind());

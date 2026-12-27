@@ -597,6 +597,9 @@ struct Worker {
     load_phase: Option<&'static str>,
     /// Messages read that start or end a load (see `ContentHandle`).
     loads: u32,
+    /// Order whose progress the installed document reports. The next
+    /// navigation can be pending while the old page finishes its scripts.
+    document_load: u32,
     view: ViewSize,
     active: bool,
     /// Offscreen embedded document (see `ToContent::Throttle`).
@@ -824,6 +827,7 @@ impl Worker {
             tick_deferred: false,
             load_phase: None,
             loads: 0,
+            document_load: 0,
             view,
             active: false,
             throttled: false,
@@ -1511,7 +1515,7 @@ impl Worker {
         if matches!(self.load_phase, Some("Loading images" | "Loading")) && self.remaining_load_phase().is_none() {
             self.load_phase = None;
             // (The loading line is the navigation's now.)
-            if !self.navigating() { self.send(FromContent::Loading(None)); }
+            if !self.navigating() { self.send(FromContent::Loading { load: self.document_load, phase: None }); }
         }
         if self.active && self.scale_anim_until.is_some_and(|t| Instant::now() >= t) {
             self.dirty = true;
@@ -1554,6 +1558,13 @@ impl Worker {
 
     fn handle(&mut self, msg: ToContent) {
         if msg.is_load() {
+            // In this process the worker reads the registry's own channel.
+            // Across IPC the browser's forwarder counts the order instead.
+            if msg.context_load() {
+                if let Some(loads) = self.config.window_context.as_ref().and_then(|b| b.loads.as_ref()) {
+                    loads.context_sent(self.loads);
+                }
+            }
             self.loads = self.loads.wrapping_add(1);
             self.send(FromContent::LoadSeen(self.loads));
         }
@@ -1628,7 +1639,7 @@ impl Worker {
                     if request.url.scheme == "javascript" {
                         if javascript_origin.is_some() && binding.allow_javascript(ticket) { self.handle(ToContent::JavascriptUrl(request.url)); }
                     }
-                    else { self.send(FromContent::Loading(Some("Loading"))); self.navigate(request, !replace); }
+                    else { self.send(FromContent::Loading { load: self.loads, phase: Some("Loading") }); self.navigate(request, !replace); }
                 }
             }
             ToContent::ContextMessage { id, ticket, message } => {
@@ -1649,6 +1660,7 @@ impl Worker {
             }
             ToContent::TraverseSameDocument(url) => self.traverse_same_document(url),
             ToContent::Stop => {
+                self.document_load = self.loads;
                 self.service_worker_navigation = None;
                 self.navigation_client = None;
                 let navigating = self.pending.take().is_some();
@@ -1662,7 +1674,7 @@ impl Worker {
                         if let Some(page) = self.page.as_mut() { self.engine.stop_page_scripts(page); }
                     }
                     self.load_phase = None;
-                    self.send(FromContent::Loading(None));
+                    self.send(FromContent::Loading { load: self.document_load, phase: None });
                     self.send(FromContent::Status("Stopped".into()));
                 }
             }
@@ -2091,7 +2103,7 @@ impl Worker {
                 let console = navigation.take_console();
                 if !console.is_empty() { self.send(FromContent::Console(console)); }
                 self.pending = None;
-                self.send(FromContent::Redirected { url, referrer_policy });
+                self.send(FromContent::Redirected { load: self.loads, url, referrer_policy });
             }
             std::task::Poll::Ready(Ok(result)) => {
                 let console = navigation.take_console();
@@ -2124,6 +2136,14 @@ impl Worker {
             },
             move |d| sink(tab_id, epoch, FromContent::Download(d)),
         );
+    }
+
+    /// The new order kept the page. Its remaining work now belongs to that
+    /// order, including any script sources still on the way.
+    fn stay_on_page(&mut self) {
+        self.document_load = self.loads;
+        self.send(FromContent::NoDocument { load: self.loads });
+        self.send(FromContent::Loading { load: self.document_load, phase: self.load_phase });
     }
 
     fn on_load(&mut self, generation: u64, result: LoadResult) {
@@ -2165,9 +2185,7 @@ impl Worker {
                 }
                 self.navigation_client = None;
                 let url = self.pending.take().map(|(u, _)| u.to_string()).unwrap_or_default();
-                self.send(FromContent::NoDocument);
-                // The page goes on where it was.
-                self.send(FromContent::Loading(self.load_phase));
+                self.stay_on_page();
                 if matches!(outcome, LoadOutcome::Download) { self.send(FromContent::Status(format!("Downloading {url}"))); }
             }
             LoadResult::Loaded(Err(e)) if e.contains(loader::MOVED_MARKER) => {
@@ -2180,8 +2198,7 @@ impl Worker {
             LoadResult::Loaded(Err(e)) if self.config.embedding.is_none() && RefusedForm::parse(&e).is_some() => {
                 self.navigation_client = None;
                 self.pending = None;
-                self.send(FromContent::NoDocument);
-                self.send(FromContent::Loading(self.load_phase));
+                self.stay_on_page();
                 if let Some(form) = RefusedForm::parse(&e) { self.form_refused(&form); }
             }
             LoadResult::Loaded(Err(e)) => {
@@ -2201,7 +2218,7 @@ impl Worker {
                 }
                 self.awaiting_scripts = false;
                 self.load_phase = Some("Running scripts");
-                if !self.navigating() { self.send(FromContent::Loading(self.load_phase)); }
+                if !self.navigating() { self.send(FromContent::Loading { load: self.document_load, phase: self.load_phase }); }
                 let Some(page) = self.page.as_mut() else { return };
                 page.scripts = scripts;
                 self.engine.start_page_load_scripts(page);
@@ -2259,7 +2276,7 @@ impl Worker {
         self.dirty = true;
         self.update_title();
         self.load_phase = self.remaining_load_phase();
-        self.send(FromContent::Loading(self.load_phase));
+        self.send(FromContent::Loading { load: self.document_load, phase: self.load_phase });
         if self.scroll == (0.0, 0.0) {
             if let Some(f) = self.page.as_ref().and_then(|p| p.url.fragment.clone()) {
                 self.scroll_to_fragment(&f);
@@ -2276,7 +2293,7 @@ impl Worker {
         self.install(page, push_history);
         let out = self.take_load_outcome();
         self.update_title();
-        self.send(FromContent::Loading(None));
+        self.send(FromContent::Loading { load: self.document_load, phase: None });
         self.apply_outcome(out);
     }
 
@@ -2435,6 +2452,7 @@ impl Worker {
             page
         };
         self.document_generation = self.generation;
+        self.document_load = self.loads;
         self.running_scripts = None;
         // The old page's settle is moot; the new load asks again.
         self.settle_pending = None;
@@ -2471,7 +2489,7 @@ impl Worker {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.remote.reset();
-        self.send(FromContent::Committed { url: page.url.clone(), title, push_history, source: self.committing.clone(), opaque: matches!(page.client(), rabbithole_engine::net::Initiator::Opaque(_)) });
+        self.send(FromContent::Committed { load: self.document_load, url: page.url.clone(), title, push_history, source: self.committing.clone(), opaque: matches!(page.client(), rabbithole_engine::net::Initiator::Opaque(_)) });
         self.send(FromContent::Hover { cursor: "default", link: None });
         let fragment = page.url.fragment.clone();
         self.consent = self.consent_choice(&page).map(|c| ConsentDriver::new(c, Instant::now()));

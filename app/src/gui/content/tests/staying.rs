@@ -62,12 +62,12 @@ fn only_a_new_document_makes_the_page_leave() {
     let (sink, rx) = sink();
     let h = spawn(1, &sink);
     go(&h, &format!("{base}/"));
-    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Loading(None))).expect("loaded");
-    for path in ["/none", "/reset", "/file"] {
+    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Loading { load: 1, phase: None })).expect("loaded");
+    for (n, path) in [(2, "/none"), (3, "/reset"), (4, "/file")] {
         go(&h, &format!("{base}{path}"));
-        let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::NoDocument | FromContent::Committed { .. })).expect("an end");
-        assert!(matches!(m, FromContent::NoDocument), "{path}: {m:?}");
-        wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Loading(None))).expect("the line ends");
+        let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::NoDocument { .. } | FromContent::Committed { .. })).expect("an end");
+        assert!(matches!(m, FromContent::NoDocument { load } if load == n), "{path}: {m:?}");
+        wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Loading { load, phase: None } if *load == n)).expect("the line ends");
         assert_eq!(eval(&h, &rx, "document.title"), "first", "{path}");
     }
     assert_eq!(eval(&h, &rx, "localStorage.log"), "bbb");
@@ -78,7 +78,7 @@ fn only_a_new_document_makes_the_page_leave() {
     assert!(eval_number(&h, &rx, "beats") > before, "the page stopped");
     assert_eq!(eval(&h, &rx, "localStorage.log"), "bbbb");
     release.send(()).unwrap();
-    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Committed { .. })).expect("the next page");
+    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Committed { load: 5, .. })).expect("the next page");
     assert_eq!(eval(&h, &rx, "localStorage.log"), "bbbbpu");
 }
 
@@ -92,9 +92,9 @@ fn a_page_that_stays_finishes_its_load() {
     go(&h, &format!("{base}/scripts"));
     wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Committed { .. })).expect("commit");
     go(&h, &format!("{base}/none"));
-    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::NoDocument)).expect("no document");
+    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::NoDocument { load: 2 })).expect("no document");
     release.send(()).unwrap();
     let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Title(_))).expect("its script runs");
     assert!(matches!(m, FromContent::Title(ref t) if t == "scripted"), "{m:?}");
-    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Loading(None))).expect("loaded");
+    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Loading { load: 2, phase: None })).expect("loaded");
 }

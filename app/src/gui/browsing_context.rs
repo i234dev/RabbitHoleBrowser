@@ -52,6 +52,8 @@ enum Backend {
 #[derive(Clone)]
 pub struct WindowBinding {
     backend: Backend,
+    /// Shared with the handle for this epoch in the browser only.
+    pub(super) loads: Option<super::content::LoadQueue>,
     pub id: u64,
     pub initial_blank: bool,
     tab: u64,
@@ -60,7 +62,7 @@ pub struct WindowBinding {
 impl WindowBinding {
     /// A binding whose context owner lives in another process.
     pub fn remote(backend: Arc<dyn ContextBackend>, id: u64, initial_blank: bool, tab: u64, epoch: u64) -> WindowBinding {
-        WindowBinding { backend: Backend::Remote(backend), id, initial_blank, tab, epoch }
+        WindowBinding { loads: None, backend: Backend::Remote(backend), id, initial_blank, tab, epoch }
     }
     /// The registry, when it is in this process (the browser side).
     pub fn registry(&self) -> Option<&Arc<BrowsingContexts>> {
@@ -130,12 +132,12 @@ impl BrowsingContexts {
         let mut s=self.state.lock().unwrap();
         if let Some((&id,r))=s.records.iter_mut().find(|(_,r)|!r.info.closed&&r.owner.is_some_and(|(owner,_)|owner==tab)) {
             r.owner=Some((tab,epoch));r.route=None;r.ready=false;
-            return WindowBinding{backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch};
+            return WindowBinding{loads:Some(Default::default()),backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch};
         }
         if s.records.len()>4096{s.records.retain(|_,r|!r.info.closed||r.owner.is_some()||!r.pending.is_empty()||r.creation_notified);}
         s.next+=1;let id=s.next;let key=self.opaque(&mut s);
         s.records.insert(id,Record { prepared:None, info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,file_origin:false,opener:None,closed:false,name:String::new() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,focus_asked_by:None,creation_notified:false,front:false,pending:BTreeMap::new(),pending_bytes:0 });
-        WindowBinding { backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch }
+        WindowBinding { loads:Some(Default::default()),backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch }
     }
     /// UI adopts an already reserved popup, never a second context identity.
     pub fn popup_binding(self: &Arc<Self>, id:u64, tab:u64, epoch:u64) -> Option<WindowBinding> {
@@ -143,7 +145,7 @@ impl BrowsingContexts {
         if r.info.closed || !r.script_opened || r.owner.is_some() { return None; }
         r.owner=Some((tab,epoch));
         if let Some(seed)=s.seeds.remove(&id){s.sessions.insert(tab,Arc::new(Mutex::new(seed)));}
-        Some(WindowBinding {backend:Backend::Local(self.clone()),id,initial_blank:true,tab,epoch})
+        Some(WindowBinding {loads:Some(Default::default()),backend:Backend::Local(self.clone()),id,initial_blank:true,tab,epoch})
     }
     /// The `sessionStorage` of `tab`, created empty when it has none.
     pub fn session(&self,tab:u64)->Session{

@@ -10,9 +10,14 @@ use rabbithole_engine::net::{CacheMode, Destination, Initiator, ReferrerPolicy};
 
 #[derive(Default)]
 pub(super) struct DocumentState {
+    /// Counted here as orders leave for the renderer, independently of the UI.
+    pub(super) loads: crate::gui::content::LoadSequence,
     /// The committed document's URL, as the browser accepted it.
     committed: Option<Url>,
-    /// The load the browser last sent the tab and has not seen commit.
+    /// Orders waiting for their acknowledgements, including Stop. An earlier
+    /// document may still commit in the meantime, even to the same URL.
+    pending: std::collections::VecDeque<Option<Box<Request>>>,
+    /// The load the tab last read and has not seen commit.
     issued: Option<Request>,
     /// The top-level request the browser ran for the tab since.
     loading: Option<Request>,
@@ -44,43 +49,55 @@ fn form_body(request: &Request) -> bool {
 impl DocumentState {
     /// A message the browser sends the tab.
     pub(super) fn sent(&mut self, msg: &ToContent) {
-        let own = |url: Url| Request::get(url).from_client(Initiator::Browser);
-        let issued = match msg {
-            ToContent::Navigate { request, .. } | ToContent::ContextNavigate { request, .. } if request.url.scheme != "javascript" => request.clone(),
-            ToContent::LoadHtml { url, .. } => own(url.clone()),
-            // Documents the renderer writes itself when asked to.
-            ToContent::ShowText { .. } => own(crate::gui::about_page("text")),
-            ToContent::ShowReader { source, client, .. } => match Url::parse(&crate::gui::reader_page::address(source)) {
-                Some(url) => Request::get(url).from_client(client.clone()),
-                None => return,
-            },
+        if msg.is_load() {
+            let own = |url: Url| Request::get(url).from_client(Initiator::Browser);
+            let request = match msg {
+                ToContent::Navigate { request, .. } | ToContent::ContextNavigate { request, .. }
+                    if request.url.scheme != "javascript" => Some(request.clone()),
+                ToContent::LoadHtml { url, .. } => Some(own(url.clone())),
+                ToContent::ShowText { .. } => Some(own(crate::gui::about_page("text"))),
+                ToContent::ShowReader { source, client, .. } => Url::parse(&crate::gui::reader_page::address(source))
+                    .map(|url| Request::get(url).from_client(client.clone())),
+                _ => None,
+            };
+            self.pending.push_back(request.map(Box::new));
+            self.loads.issue();
+            return;
+        }
+        match msg {
             // A new tab takes a press: a finger may be scrolling (a tap sends
             // PointerDown too), and a long press sends the right button.
             ToContent::PointerDown { button: 0 | 1, .. } => {
                 self.input = Some(Instant::now());
                 self.tab_input = self.input;
-                return;
             }
             ToContent::Key(KeyInput { pressed: true, key, .. }) if !is_passive_key(key) => {
                 self.input = Some(Instant::now());
                 self.tab_input = self.input;
-                return;
             }
             // The click comes with the release, however long the button was held.
             ToContent::PointerUp { .. } if self.tab_input.is_some() => {
                 self.input = Some(Instant::now());
                 self.tab_input = self.input;
-                return;
             }
             ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::Touch { .. } | ToContent::SelectOption { .. } => {
                 self.input = Some(Instant::now());
-                return;
             }
-            _ => return,
-        };
-        self.issued = Some(issued);
-        self.loading = None;
-        self.delivered = None;
+            _ => {}
+        }
+    }
+
+    /// Keep the request with its own order until the page reads it. Only a
+    /// consecutive acknowledgement of an order we sent may consume a slot.
+    pub(super) fn accept_load(&mut self, msg: &FromContent) -> bool {
+        if !self.loads.accept(msg) { return false; }
+        if matches!(msg, FromContent::LoadSeen(_)) {
+            self.stayed();
+            self.issued = self.pending.pop_front().flatten().map(|r| *r);
+        } else if matches!(msg, FromContent::NoDocument { .. }) {
+            self.stayed();
+        }
+        true
     }
 
     /// Spend the input a new tab needs.
@@ -324,15 +341,22 @@ impl DocumentState {
 mod tests {
     use super::*;
 
+    impl DocumentState {
+        fn read_order(&mut self, msg: &ToContent) {
+            self.sent(msg);
+            assert!(self.accept_load(&FromContent::LoadSeen(self.loads.sent())));
+        }
+    }
+
     #[test]
     fn a_load_without_a_document_leaves_no_claim_to_its_address() {
         let url = |s: &str| Url::parse_absolute(s).unwrap();
         let scope = Scope::new(vec!["https://a.test".into()], true);
         let mut state = DocumentState::default();
         let go = |to: &str| ToContent::Navigate { request: Request::get(url(to)).from_client(Initiator::Browser), push_history: true };
-        state.sent(&go("https://a.test/page"));
+        state.read_order(&go("https://a.test/page"));
         assert!(state.commit(&url("https://a.test/page"), false, &scope).is_some());
-        state.sent(&go("https://b.test/file"));
+        state.read_order(&go("https://b.test/file"));
         assert!(state.may_show(&url("https://b.test/file"), &scope));
         state.stayed();
         assert!(!state.may_show(&url("https://b.test/file"), &scope));
@@ -346,7 +370,7 @@ mod tests {
         for (keys, page, browser) in [("internal:", "about:bookmarks", true), ("https://a.test", "about:reader?x", false)] {
             let scope = Scope::new(vec![keys.into()], true);
             let mut state = DocumentState::default();
-            state.sent(&ToContent::LoadHtml { url: url(page), html: String::new(), push_history: true });
+            state.read_order(&ToContent::LoadHtml { url: url(page), html: String::new(), push_history: true });
             assert!(state.commit(&url(page), false, &scope).is_some(), "{page}");
             assert_eq!(*state.rebuild(&target, &scope).client() == Initiator::Browser, browser, "{page}");
         }
@@ -361,7 +385,7 @@ mod tests {
         let (here, next) = (url("https://login.test/auth?x"), url("https://app.test/back"));
         let sent = |request: Request| {
             let mut state = DocumentState::default();
-            state.sent(&ToContent::Navigate { request, push_history: true });
+            state.read_order(&ToContent::Navigate { request, push_history: true });
             state
         };
         let app = url("https://app.test/page?secret");
@@ -387,7 +411,7 @@ mod tests {
         let url = |s: &str| Url::parse_absolute(s).unwrap();
         let scope = Scope::new(vec!["https://a.test".into()], true);
         let mut state = DocumentState::default();
-        state.sent(&ToContent::Navigate { request: Request::get(url("https://a.test/typed")).from_client(Initiator::Browser), push_history: true });
+        state.read_order(&ToContent::Navigate { request: Request::get(url("https://a.test/typed")).from_client(Initiator::Browser), push_history: true });
         state.commit(&url("https://a.test/other"), false, &scope).expect("own site");
         assert_eq!(state.commit(&url("https://a.test/typed"), false, &scope).expect("issued").client, Initiator::Browser);
     }
@@ -407,7 +431,7 @@ mod tests {
             (policy("default-src 'self'"), true, true),
         ] {
             let mut state = DocumentState::default();
-            state.sent(&ToContent::Navigate { request: Request::get(page.clone()).from_client(Initiator::Browser), push_history: true });
+            state.read_order(&ToContent::Navigate { request: Request::get(page.clone()).from_client(Initiator::Browser), push_history: true });
             state.delivered(&page, rabbithole_engine::response_is_opaque(&headers, &page));
             state.commit(&page, claimed, &elsewhere).expect("issued");
             assert_eq!(state.opaque, opaque, "{headers:?}");
@@ -422,7 +446,7 @@ mod tests {
                 }
             }
             // The next document is judged by its own response.
-            state.sent(&ToContent::Navigate { request: Request::get(page.clone()).from_client(Initiator::Browser), push_history: true });
+            state.read_order(&ToContent::Navigate { request: Request::get(page.clone()).from_client(Initiator::Browser), push_history: true });
             state.delivered(&page, false);
             state.commit(&page, false, &elsewhere).expect("issued");
             assert!(!state.opaque);
@@ -475,7 +499,7 @@ mod tests {
             let source = Url::parse_absolute("https://a.test/article").unwrap();
             let shown = Url::parse(&crate::gui::reader_page::address(&source)).unwrap();
             let mut state = DocumentState::default();
-            state.sent(&ToContent::ShowReader { source, push_history: true, client: client.clone() });
+            state.read_order(&ToContent::ShowReader { source, push_history: true, client: client.clone() });
             assert_eq!(state.commit(&shown, false, &scope).expect("issued").client, client);
         }
     }
@@ -488,7 +512,7 @@ mod tests {
         let sent = || {
             let mut state = DocumentState::default();
             let shown = Url::parse(&crate::gui::reader_page::address(&source)).unwrap();
-            state.sent(&ToContent::Navigate { request: Request::get(shown).from_client(Initiator::Browser), push_history: true });
+            state.read_order(&ToContent::Navigate { request: Request::get(shown).from_client(Initiator::Browser), push_history: true });
             state
         };
         let article = Request::get(source.clone());

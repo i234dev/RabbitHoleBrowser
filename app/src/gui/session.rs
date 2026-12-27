@@ -784,6 +784,56 @@ mod tests {
     use super::{frame_expectation, js_string, wheel_input};
 
     #[test]
+    fn only_the_acknowledged_load_can_finish_or_replace_the_page() {
+        use crate::gui::content::{ContentHandle, FromContent, ToContent};
+        use rabbithole_engine::net::{Request, Url};
+
+        let mut s = super::Session::new(None, false).unwrap();
+        let tab = s.app.tab_mut().unwrap();
+        let (id, epoch) = (tab.id, tab.content.as_ref().unwrap().epoch + 1);
+        let (handle, _inbox) = ContentHandle::detached(id, epoch, None);
+        let old = Url::parse("https://example.test/old").unwrap();
+        let next = Url::parse("https://example.test/next").unwrap();
+        for url in [&old, &next] {
+            handle.send(ToContent::Navigate { request: Request::get(url.clone()), push_history: true });
+        }
+        let started = std::time::Instant::now();
+        tab.content = Some(handle);
+        tab.loading = Some(next.clone());
+        tab.load_started = Some(started);
+        let current = tab.current_url.clone();
+        let history = tab.history.clone();
+        let send = |s: &mut super::Session, msg| s.on_message((id, epoch, msg));
+        let end = |load| FromContent::Loading { load, phase: None };
+
+        send(&mut s, FromContent::LoadSeen(2)); // cannot skip the first order
+        send(&mut s, end(2));
+        assert_eq!(s.app.tab().unwrap().loading.as_ref(), Some(&next));
+        send(&mut s, FromContent::LoadSeen(1));
+        send(&mut s, end(1)); // the next order is already on its way
+        assert_eq!(s.app.tab().unwrap().loading.as_ref(), Some(&next));
+        send(&mut s, FromContent::LoadSeen(2));
+        send(&mut s, FromContent::Loading { load: 2, phase: Some("Loading scripts") });
+        for load in [1, 3, u32::MAX] {
+            send(&mut s, FromContent::LoadSeen(load));
+            send(&mut s, end(load));
+            send(&mut s, FromContent::NoDocument { load });
+            send(&mut s, FromContent::Committed {
+                load, url: old.clone(), title: "late".into(), push_history: true, source: Default::default(), opaque: false,
+            });
+            let tab = s.app.tab().unwrap();
+            assert_eq!(tab.loading.as_ref(), Some(&next));
+            assert_eq!(tab.load_phase, Some("Loading scripts"));
+            assert_eq!(tab.load_started, Some(started));
+            assert_eq!(tab.current_url, current);
+            assert_eq!(tab.history, history);
+        }
+        send(&mut s, end(2));
+        assert!(!s.app.tab().unwrap().is_loading());
+        s.finish();
+    }
+
+    #[test]
     fn a_session_waits_for_a_slow_start_page() {
         use crate::gui::content::FromContent;
         let mut s = super::Session::new(None, false).unwrap();
@@ -793,9 +843,10 @@ mod tests {
         tab.loading = tab.current_url.clone();
         assert!(tab.is_loading());
         let (id, epoch) = (tab.id, tab.content.as_ref().unwrap().epoch);
+        let load = tab.content.as_ref().unwrap().seen_load();
         let page = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(1500));
-            sink(id, epoch, FromContent::Loading(None));
+            sink(id, epoch, FromContent::Loading { load, phase: None });
         });
         s.settle_start_page();
         assert!(!s.app.tab().unwrap().is_loading());
@@ -1318,7 +1369,8 @@ mod process_tests {
                     let to = (tab.id, tab.content.as_ref().unwrap().epoch);
                     let url = rabbithole_engine::net::Url::parse_absolute(&next).unwrap();
                     let source = crate::profile::EntrySource::of(&rabbithole_engine::net::Request::new("GET", url.clone()));
-                    s.on_message((to.0, to.1, FromContent::Committed { url, title: "stuck".into(), push_history: true, source, opaque: false }));
+                    let load = tab.content.as_ref().unwrap().seen_load();
+                    s.on_message((to.0, to.1, FromContent::Committed { load, url, title: "stuck".into(), push_history: true, source, opaque: false }));
                     assert_eq!(s.app.url_field.text, next);
                 }
                 let tab = s.app.tab().unwrap();

@@ -134,7 +134,7 @@ impl BenchPage {
             self.app.on_embedded(tab, epoch, msg);
             return None;
         }
-        if tab != 1 || self.handle().epoch != epoch {
+        if tab != 1 || self.handle().epoch != epoch || !self.handle().accept_load(&msg) {
             return None;
         }
         match msg {
@@ -280,7 +280,7 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
                 FromContent::Committed { .. } => {
                     committed.get_or_insert(t.duration_since(start));
                 }
-                FromContent::Loading(None) => {
+                FromContent::Loading { phase: None, .. } => {
                     done.get_or_insert(t.duration_since(start));
                 }
                 FromContent::ScrollTo { y, .. } => scroll = y,
