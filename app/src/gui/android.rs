@@ -397,13 +397,13 @@ impl App {
                 }
                 // A tap: a full left click where the finger went down.
                 crash::event(format_args!("tap {:.0},{:.0}", f.start.x, f.start.y));
-                self.touch.tapped = Some(now);
                 self.cursor = f.start;
                 self.touch.clicking = true;
                 self.handle_cursor_moved();
                 self.handle_mouse_down(MouseButton::Left, event_loop);
                 self.handle_mouse_up(MouseButton::Left, event_loop);
                 self.touch.clicking = false;
+                self.touch.tapped = touch::tap_raises_keyboard(f.on_page && !f.popup, self.ui_focus != UiFocus::Page, self.popup_open()).then_some(now);
                 self.clear_touch_hover();
                 self.request_redraw();
             }
