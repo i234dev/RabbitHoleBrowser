@@ -540,6 +540,7 @@ impl Tree {
             name: spec.name.clone(),
             partition: self.partition,
             ancestors: spec.ancestors.clone(),
+            origin_sandboxed: spec.origin_sandboxed,
             scripts_disabled: spec.scripts_disabled,
             forms_disabled: spec.forms_disabled,
             popups_disabled: spec.popups_disabled,
@@ -1328,7 +1329,7 @@ mod tests {
         let mut app = crate::gui::snapshots::headless_app("frame-stores");
         let idx = crate::gui::snapshots::tab(&mut app, "A", "https://a.test/");
         let embedding = Embedding {
-            name: String::new(), partition: 9, ancestors: vec!["https://a.test".into()], scripts_disabled: false, forms_disabled: false,
+            name: String::new(), partition: 9, ancestors: vec!["https://a.test".into()], origin_sandboxed: false, scripts_disabled: false, forms_disabled: false,
             popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
         };
         let config = Resources::new(false).config(&app, "https://b.test".into(), embedding, app.view_for(idx));

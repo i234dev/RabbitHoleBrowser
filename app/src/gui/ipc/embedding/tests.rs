@@ -327,6 +327,7 @@ fn ancestry_keeps_the_browser_known_suffix_and_the_owner() {
         name: "búsqueda".into(),
         partition: 9,
         ancestors: chain,
+        origin_sandboxed: true,
         scripts_disabled: false,
         forms_disabled: true, popups_disabled: false,
         frame_policy: Vec::new(),
@@ -335,6 +336,7 @@ fn ancestry_keeps_the_browser_known_suffix_and_the_owner() {
     let data = to_bytes(&params);
     let decoded = from_bytes::<Embedding>(&data).unwrap();
     assert_eq!(decoded.partition, 9);
+    assert!(decoded.origin_sandboxed);
     assert_eq!(decoded.name, "búsqueda");
     let mut large = frame(3);
     large.name = "x".repeat(MAX_NAME + 1);

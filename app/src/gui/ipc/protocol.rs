@@ -1112,6 +1112,7 @@ mod tests {
             window: None, site: Some("https://child.test".into()),
             embedding: Some(Embedding {
                 name: "child".into(), partition: 3, ancestors: vec!["https://parent.test".into()],
+                origin_sandboxed: false,
                 scripts_disabled: true, forms_disabled: false, popups_disabled: true, frame_policy: vec!["frame-src 'self'".into()], delegation: Default::default(),
             }),
         };

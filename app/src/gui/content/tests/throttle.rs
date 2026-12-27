@@ -12,6 +12,7 @@ fn embedded_config() -> ContentConfig {
         name: String::new(),
         partition: 0,
         ancestors: vec!["https://parent.test".to_string()],
+        origin_sandboxed: false,
         scripts_disabled: false,
         forms_disabled: false, popups_disabled: false,
         frame_policy: Vec::new(),

@@ -23,6 +23,8 @@ pub struct Embedding {
     pub name: String,
     pub partition: u64,
     pub ancestors: Vec<String>,
+    /// A unique document origin and a renderer with no site storage grant.
+    pub origin_sandboxed: bool,
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
     /// The child must know, so that its `window.open` answers null.
@@ -92,6 +94,7 @@ impl Encode for Embedding {
         self.partition.encode(w);
         self.ancestors.encode(w);
         self.name.encode(w);
+        self.origin_sandboxed.encode(w);
         self.scripts_disabled.encode(w);
         self.forms_disabled.encode(w);
         self.popups_disabled.encode(w);
@@ -104,6 +107,7 @@ impl Decode for Embedding {
         if partition == 0 { return Err(WireError::Invalid("remote partition")); }
         Ok(Self {
             partition, ancestors: read_ancestors(r)?, name: read_text(r, MAX_NAME)?,
+            origin_sandboxed: bool::decode(r)?,
             scripts_disabled: bool::decode(r)?, forms_disabled: bool::decode(r)?,
             popups_disabled: bool::decode(r)?, frame_policy: Vec::new(), delegation: Delegation::default(),
         })

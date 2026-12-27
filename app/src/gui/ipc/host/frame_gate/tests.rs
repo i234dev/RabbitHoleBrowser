@@ -19,6 +19,7 @@ fn tab() -> EmbeddedTab {
         name: String::new(),
         partition: 13,
         ancestors: vec![SITE.into(), OUTER.into()],
+        origin_sandboxed: false,
         scripts_disabled: false,
         forms_disabled: false, popups_disabled: false,
         frame_policy: Vec::new(),
@@ -224,6 +225,39 @@ fn forged_initiator_and_headers_cannot_change_opaque_response_classification() {
     assert!(orb::applies(&meta));
     let body = std::io::Cursor::new(b"<!doctype html><title>Fixture</title>".as_slice());
     assert!(matches!(orb::gate(&meta, Box::new(body), false), Err(orb::GateError::Blocked(_))));
+}
+
+#[test]
+fn opaque_frame_requests_keep_no_site_authority() {
+    let scope = Scope::opaque_frame(SITE.into());
+    let mut nav = plan_net(frame_post().from_client(Initiator::of(&url(OUTER))), &scope).unwrap();
+    nav.request.redirect_handoff = Some(RedirectHandoff(Arc::new(|_| false)));
+    assert!(Boundary::install(scope.clone(), &mut nav, false).is_err());
+    let boundary = Boundary::install(scope.clone(), &mut nav, true).unwrap();
+    assert!(boundary.allows_chain(&url(CHILD), &[url(SITE)]));
+    assert!(!boundary.allows_chain(&url(CHILD), &[url(FOREIGN)]));
+    assert!(matches!(nav.request.client(), Initiator::Opaque(Some(u)) if u.origin() == OUTER));
+    assert!(!nav.credentials);
+
+    let mut fetch = Request::get(url(CHILD)).with_dest(Destination::Empty)
+        .with_mode(RequestMode::Cors, CredentialsMode::Include).from_client(Initiator::of(&url(CHILD)));
+    fetch.headers = vec![("Cookie".into(), "fixture=1".into()), ("Authorization".into(), "fixture".into()),
+        ("Origin".into(), SITE.into()), ("Proxy-Authorization".into(), "fixture".into())];
+    let mut plan = plan_net(fetch, &scope).unwrap();
+    Boundary::install(scope.clone(), &mut plan, false).unwrap();
+    assert!(!plan.credentials && plan.request.headers.is_empty());
+    assert_eq!(plan.request.credentials, CredentialsMode::Omit);
+    assert_eq!(plan.request.client().origin().as_deref(), Some("null"));
+    assert_eq!(plan.request.client().creator().unwrap().origin(), SITE);
+    let redirect = plan.request.redirect_handoff.unwrap();
+    assert!(!(redirect.0)(&RedirectNext { status: 302, request: frame_get(FOREIGN) }));
+    assert!((redirect.0)(&RedirectNext { status: 302, request: frame_get("https://user@child.test/") }));
+
+    let socket = url("wss://other.test/channel");
+    let (client, credentials) = crate::gui::ipc::policy::plan_websocket(&socket, &[], &Initiator::Browser, &scope).unwrap();
+    assert!(!credentials && matches!(client, Initiator::Opaque(_)));
+    assert!(socket_allowed(&scope, &socket, &[], &client));
+    assert!(!socket_allowed(&scope, &socket, &[], &Initiator::of(&url(SITE))));
 }
 
 #[test]

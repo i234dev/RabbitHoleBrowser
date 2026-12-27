@@ -94,6 +94,10 @@ impl EmbeddedTab {
         Self { params, grant: Mutex::default(), document: Mutex::default(), fullscreen: AtomicBool::new(false) }
     }
 
+    pub(super) fn origin_sandboxed(&self) -> bool {
+        self.params.origin_sandboxed
+    }
+
     pub(super) fn top(&self) -> Option<Url> {
         self.params.ancestors.last().and_then(|origin| embedding::origin_url(origin))
     }
@@ -209,7 +213,8 @@ pub(super) fn clean_transport(plan: &mut NetPlan) -> Result<(), FetchError> {
 pub(super) fn socket_allowed(scope: &Scope, url: &Url, protocols: &[String], client: &Initiator) -> bool {
     url.username.is_empty() && url.password.is_empty() && url.fragment.is_none() && !url.opaque_path
         && protocols.iter().all(|protocol| is_http_token(protocol))
-        && client.creator().is_some_and(|origin| embedding::clean_url(origin) && scope.hosts(origin))
+        && (!scope.is_opaque_frame() || matches!(client, Initiator::Opaque(_)))
+        && client.creator().is_some_and(|origin| embedding::clean_url(origin) && scope.allows_navigation(origin))
 }
 
 pub(super) struct Boundary {
@@ -230,8 +235,13 @@ impl Boundary {
         let req = &mut plan.request;
         let navigation = req.dest.is_navigation();
         let moved = Arc::new(Mutex::new(None));
+        if !navigation && req.mode == Some(RequestMode::Navigate) { return Err(denied()); }
         if navigation {
-            if !scope.hosts(&req.url) || (main && req.dest == Destination::IFrame && req.redirect_handoff.is_none()) {
+            // An opaque document cannot load a second local document.
+            // Every real navigation goes back through the browser's tree.
+            if (scope.is_opaque_frame() && (!main || req.dest != Destination::IFrame))
+                || !scope.allows_navigation(&req.url)
+                || (main && req.dest == Destination::IFrame && req.redirect_handoff.is_none()) {
                 return Err(denied());
             }
             if req.redirect_handoff.is_none() {
@@ -249,8 +259,11 @@ impl Boundary {
                     true
                 })));
             }
+        } else if scope.is_opaque_frame() {
+            // plan_net has already set the opaque client and removed the
+            // referrer. Keep user information out of redirect URLs as well.
+            req.redirect_handoff = Some(RedirectHandoff(Arc::new(|next| !embedding::clean_url(&next.request.url))));
         } else {
-            if req.mode == Some(RequestMode::Navigate) { return Err(denied()); }
             // A foreign, forged initiator must not turn a cross-site response
             // into a same-origin one for either CORS or ORB.
             let valid = |url: &Url| embedding::clean_url(url) && scope.hosts(url);
@@ -276,7 +289,7 @@ impl Boundary {
 
     pub(super) fn allows_chain(&self, final_url: &Url, chain: &[Url]) -> bool {
         !self.navigation || std::iter::once(final_url).chain(chain.iter())
-            .all(|url| embedding::clean_url(url) && self.scope.hosts(url))
+            .all(|url| embedding::clean_url(url) && self.scope.allows_navigation(url))
     }
 
     /// For the main response of an embedded document, its features.
@@ -285,7 +298,7 @@ impl Boundary {
         match &entry.embedded {
             Some(child) => {
                 let features = child.approve(url, headers)?;
-                lock(&entry.document).delivered(url, rabbithole_engine::response_is_opaque(headers, url));
+                lock(&entry.document).delivered(url, child.origin_sandboxed() || rabbithole_engine::response_is_opaque(headers, url));
                 Ok(Some(features))
             }
             None => {

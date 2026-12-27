@@ -508,6 +508,9 @@ struct Process {
     selection: LocalSelection,
     /// Embedded workers can only join a process from the same top document.
     partition: Option<u64>,
+    /// An opaque frame has no reusable key. Only its document navigation
+    /// is bound to this site, including while the renderer is starting.
+    frame_site: Option<String>,
     channel: Arc<Channel>,
     /// Messages to the renderer; None stops the writer thread.
     out: Sender<Option<Vec<u8>>>,
@@ -655,6 +658,7 @@ impl NetStream {
 impl Process {
     /// The site policy's view of this process.
     fn scope(&self) -> Scope {
+        if let Some(site) = &self.frame_site { return Scope::opaque_frame(site.clone()); }
         Scope::new(self.key.iter().filter(|k| !sites::is_opaque(k)).cloned().collect(), self.restrict)
     }
 
@@ -696,7 +700,8 @@ impl Process {
                 if self.partition.is_some() { fetcher.top_page = Url::parse_absolute("about:blank"); }
             }
         }
-        if !credentials {
+        if !credentials || self.frame_site.is_some() {
+            fetcher.auth_prompt = None;
             fetcher.cookies = None;
             fetcher.cookie_broker = None;
             fetcher.auth = Arc::default();
@@ -998,18 +1003,24 @@ impl Host {
     }
 
     fn start(self: &Arc<Self>, tab: u64, epoch: u64, config: ContentConfig, sink: Sink, rx: Receiver<Inbox>, busy: Arc<AtomicU64>) -> io::Result<u32> {
-        let key = config.site.clone();
         let partition = config.embedding.as_ref().map(|e| e.partition);
         if partition.is_some() && (config.window_context.is_some() || partition == Some(0)
-            || !key.as_ref().is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"))) {
+            || !config.site.as_ref().is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"))) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid embedded context"));
         }
+        // OPAQUE never joins a renderer, even another opaque frame of
+        // this tree. Keep the tree partition for the replacement budget.
+        let key = if config.embedding.as_ref().is_some_and(|e| e.origin_sandboxed) {
+            Some(sites::OPAQUE.to_owned())
+        } else {
+            config.site.clone()
+        };
         let entry = tab_entry(&config, sink, busy);
         let start_msg = ToRenderer::StartTab {
             tab,
             epoch,
             settings: frame_gate::settings_for_site(config.settings.clone(), key.as_deref()),
-            site: key.clone(),
+            site: config.site.clone(),
             embedding: config.embedding.clone(),
             view: config.view,
             system_fonts: config.system_fonts,
@@ -1187,11 +1198,14 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     let (monitor, events) = std::sync::mpsc::channel();
     #[cfg(windows)]
     let (result, status) = std::sync::mpsc::channel();
+    let frame_site = config.embedding.as_ref().filter(|e| e.origin_sandboxed).and_then(|_| config.site.clone());
+    let jar = config.loader.fetcher.cookies.as_ref().filter(|_| frame_site.is_none());
     let process = Arc::new(Process {
         selection: LocalSelection::default(),
+        frame_site,
         partition: config.embedding.as_ref().map(|e| e.partition),
         channel: channel.clone(),
-        cookie_lease: CookieLease::new(config.loader.fetcher.cookies.as_ref(), &out),
+        cookie_lease: CookieLease::new(jar, &out),
         out,
         #[cfg(unix)]
         child: Mutex::new(Some(child)),
@@ -1204,7 +1218,7 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         first_frame: AtomicBool::new(false),
         exited: AtomicBool::new(false),
         tabs: Mutex::new(HashMap::from([((tab, epoch), entry)])),
-        cookies: config.loader.fetcher.cookies.clone().map(LocalCookieBroker),
+        cookies: jar.cloned().map(LocalCookieBroker),
         pid,
         key,
         retiring: AtomicBool::new(false),
@@ -1708,8 +1722,8 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 }
                 FromContent::Committed { url, source, opaque, .. } => {
                     let mut document = lock(&entry.document);
-                    if entry.embedded.is_some() {
-                        document.committed_embedded(url, *opaque);
+                    if let Some(frame) = &entry.embedded {
+                        document.committed_embedded(url, frame.origin_sandboxed() || *opaque);
                         *opaque = document.opaque;
                     } else if let Some(known) = document.commit(url, *opaque, &scope) {
                         *source = known;
@@ -2612,7 +2626,8 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     });
     let opaque_limit = (fetcher.max_body as u64).saturating_add(1);
     // (The browser may have the answer already: see `early`.)
-    let offered = nav.and_then(|(tab, epoch)| early::take((process.pid, tab, epoch), &plan.request));
+    let offered = nav.filter(|_| process.partition.is_none())
+        .and_then(|(tab, epoch)| early::take((process.pid, tab, epoch), &plan.request));
     let mut response = match offered.unwrap_or_else(|| {
         // Only the stream id crosses IPC. The browser owns the transport's
         // token and arms it before a connection or response can be awaited.
@@ -2666,7 +2681,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         }
         return;
     }
-    if !response::cors_allows(&plan.request, &response) {
+    if !response::cors_allows(&plan.request, &response, process.frame_site.is_some()) {
         if let Some(abort) = lock(&stream.abort).take() {
             abort();
         }
@@ -4222,6 +4237,7 @@ pub(crate) mod tests {
         let process = Arc::new(Process {
             selection: LocalSelection::default(),
             partition: None,
+            frame_site: None,
             channel: channel.clone(),
             cookie_lease: CookieLease::new(cfg.loader.fetcher.cookies.as_ref(), &out),
             out,
@@ -7356,6 +7372,7 @@ pub(crate) mod tests {
         let (sink, rx) = sink();
         let params = crate::gui::ipc::embedding::Embedding {
             name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
+            origin_sandboxed: false,
             scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
         };
         let entry = add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
@@ -7399,6 +7416,7 @@ pub(crate) mod tests {
         let (sink, rx) = sink();
         let params = crate::gui::ipc::embedding::Embedding {
             name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
+            origin_sandboxed: false,
             scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
         };
         let entry = add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
@@ -7607,6 +7625,7 @@ pub(crate) mod tests {
         let (sink, states) = sink();
         let params = crate::gui::ipc::embedding::Embedding {
             name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
+            origin_sandboxed: false,
             scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
         };
         add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));

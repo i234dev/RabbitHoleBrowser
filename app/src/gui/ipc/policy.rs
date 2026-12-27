@@ -56,13 +56,37 @@ pub const MAX_WS_MESSAGE: usize = 1024 * 1024;
 pub struct Scope {
     /// Site keys hosted by the process (never opaque ones).
     pub keys: Vec<String>,
+    /// Navigation-only site of a credentialless iframe. Never in `keys`.
+    frame_site: Option<String>,
     /// False only for a test fixture with no site policy.
     pub restrict: bool,
 }
 
 impl Scope {
     pub fn new(keys: Vec<String>, restrict: bool) -> Scope {
-        Scope { keys, restrict }
+        Scope { keys, restrict, frame_site: None }
+    }
+
+    pub fn opaque_frame(site: String) -> Self {
+        Self { keys: Vec::new(), restrict: true, frame_site: Some(site) }
+    }
+
+    pub fn is_opaque_frame(&self) -> bool {
+        self.frame_site.is_some()
+    }
+
+    fn frame_client(&self) -> Option<net::Initiator> {
+        let site = self.frame_site.as_ref()?;
+        Some(net::Initiator::Opaque(Url::parse_absolute(&format!("{site}/"))))
+    }
+
+    /// The browser-issued document may follow same-site redirects. This
+    /// does not grant the process any of that site's origins.
+    pub fn allows_navigation(&self, url: &Url) -> bool {
+        match &self.frame_site {
+            Some(site) => url.is_http() && site_key(url) == *site,
+            None => self.hosts(url),
+        }
     }
 
     /// Does the process host the site of `url`?
@@ -179,6 +203,21 @@ pub fn plan_net(mut req: Request, scope: &Scope) -> Result<NetPlan, Refusal> {
     if !scope.restrict {
         return Ok(NetPlan { request: req, credentials: true });
     }
+    if let Some(client) = scope.frame_client() {
+        // Only a browser-issued iframe load can be a navigation here.
+        // Keep its creator for mixed content. Attribute all other traffic,
+        // even requests without a tab, to the renderer's fixed site.
+        if req.dest.is_navigation() {
+            let creator = req.client().creator().cloned();
+            req.set_client(net::Initiator::Opaque(creator));
+        } else {
+            req.referer = None;
+            req.set_client(client);
+        }
+        req.credentials = CredentialsMode::Omit;
+        req.cache = CacheMode::NoStore;
+        return Ok(NetPlan { request: req, credentials: false });
+    }
     // A navigation to a site of the process: the initiator only matters for
     // SameSite decisions, which the browser makes itself.
     if req.dest.is_navigation() && scope.hosts(&req.url) {
@@ -224,6 +263,9 @@ pub fn plan_websocket(url: &Url, protocols: &[String], client: &net::Initiator, 
     }
     if !scope.restrict {
         return Ok((client.clone(), true));
+    }
+    if let Some(client) = scope.frame_client() {
+        return Ok((client, false));
     }
     Ok(match classify(client, scope) {
         Party::Own => (client.clone(), true),
@@ -297,6 +339,38 @@ mod tests {
         let mut r = Request::get(u(url)).with_dest(dest);
         if let Some(initiator) = initiator { r.set_client(net::Initiator::of(&u(initiator))); }
         r
+    }
+
+    #[test]
+    fn opaque_frames_have_only_a_navigation_site() {
+        let own = "https://a.test";
+        let s = Scope::opaque_frame(own.into());
+        assert!(s.allows_navigation(&u("https://cdn.a.test/next")));
+        assert!(!s.allows_navigation(&u("https://b.test/next")));
+        assert!(!s.hosts(&u(own)));
+        assert!(!allow_cookie_url(&u(own), &s));
+        assert!(!allow_storage_origin(own, &s));
+        assert!(!allow_document_origin(own, &s));
+        assert!(allow_document_origin("null", &s));
+        assert!(!allow_file(&s));
+        for (dest, initiator) in [
+            (Destination::IFrame, Some("https://parent.test")),
+            (Destination::Script, None),
+            (Destination::Empty, Some(own)),
+            (Destination::Image, Some("http://b.test")),
+        ] {
+            let mut r = req("https://a.test/page", dest, initiator);
+            if dest == Destination::Empty {
+                r = r.with_mode(RequestMode::Cors, CredentialsMode::Include);
+            }
+            let plan = plan_net(r, &s).unwrap();
+            assert!(!plan.credentials);
+            assert_eq!(plan.request.credentials, CredentialsMode::Omit);
+            assert_eq!(plan.request.cache, CacheMode::NoStore);
+            assert_eq!(plan.request.client().origin().as_deref(), Some("null"));
+            let creator = if dest.is_navigation() { "https://parent.test" } else { own };
+            assert_eq!(plan.request.client().creator().unwrap().origin(), creator);
+        }
     }
 
     #[test]
