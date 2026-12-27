@@ -1076,7 +1076,7 @@ impl<'a> Layouter<'a> {
         let balance = (cstyle.text_wrap_style == 1 || pretty) && cstyle.white_space.wraps();
         // (Trial layouts place the block's own floats again each time.)
         let floats_before = (balance && items.iter().any(|it| matches!(it, InlineItem::Float(_)))).then(|| bfc.snapshot());
-        // Groups whose words the plain layout had to cut.
+        // Groups whose words the plain layout had to cut or move down.
         let mut plain_cuts = 0u64;
         let mut wrap_limits: Vec<Option<f32>> = Vec::new();
         let mut passes = if balance { 14 } else { 0 };
@@ -1545,7 +1545,8 @@ struct InlineLayout<'l, 'a> {
     /// Per group: line count and widest line content (trailing hanging
     /// spaces and justification excluded).
     group_stats: Vec<(usize, f32, bool)>,
-    /// Groups (a bit each) where a word was cut to fit a line.
+    /// Groups (a bit each) where a word was cut to fit a line, or made its
+    /// line move below a float.
     cuts: u64,
     /// See [`open_parents`].
     parent_open: Vec<Option<usize>>,
@@ -2153,6 +2154,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             if self.lines.is_empty() && !is_tail && wraps && policy != BreakPolicy::Anywhere && !self.cur.has_content && self.cur.frags.is_empty() && self.cur.right - self.cur.left < self.content_w - 0.01 {
                 if let Some(ny) = self.bfc.next_y(self.cur.y) {
                     let (l, r) = self.bfc.inline_available(ny, self.strut_h().max(1.0), self.content_x, self.content_w);
+                    self.cuts |= 1 << self.group.min(63);
                     self.cur.y = ny;
                     self.narrow_line(l, r);
                     continue;

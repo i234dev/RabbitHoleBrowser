@@ -27,7 +27,7 @@ struct Named {
     classes: Vec<String>,
     /// The name of the group this one nests in.
     parent: Option<String>,
-    /// The element's `border-width`s and used `border-radius`es.
+    /// The element's `border-width`s, used `border-radius`es and corner shapes.
     frame: Frame,
     copied: Vec<(&'static str, &'static str)>,
 }
@@ -37,6 +37,7 @@ struct Named {
 struct Frame {
     widths: [f32; 4],
     radius: String,
+    shapes: [rabbithole_style::CornerShape; 4],
 }
 
 /// An element captured in the old state.
@@ -223,6 +224,7 @@ impl Named {
         if let (false, Some(style), Some(rect)) = (backdrop, page.styles.get(node), page.layout_rect_of(node)) {
             let w = style.border_width;
             frame.widths = [w.top, w.right, w.bottom, w.left];
+            frame.shapes = style.corner_shape;
             let r = &style.border_radii;
             let h: Vec<String> = r.iter().map(|c| format!("{}px", c.0.resolve_or_zero(rect.w))).collect();
             let v: Vec<String> = r.iter().map(|c| format!("{}px", c.1.resolve_or_zero(rect.h))).collect();
@@ -501,7 +503,7 @@ impl Engine {
                 parent: g.parent,
                 children_box: groups.iter().any(|c| c.parent == Some(i)).then(|| {
                     let frame = g.new.as_ref().map(|n| &n.frame).or_else(|| g.old.as_ref().map(|o| &o.frame)).cloned().unwrap_or_default();
-                    (frame.widths, frame.radius)
+                    (frame.widths, frame.radius, frame.shapes)
                 }),
                 name: g.name.clone(),
                 group_classes: g.new.as_ref().map(|n| n.classes.clone()).or_else(|| g.old.as_ref().map(|o| o.classes.clone())).unwrap_or_default(),

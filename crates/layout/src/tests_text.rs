@@ -515,3 +515,14 @@ fn text_balanced_beside_a_float_of_another_block_keeps_its_line_count() {
     assert!(lines("") >= 2);
     assert_eq!(lines("text-wrap:balance"), lines(""));
 }
+
+#[test]
+fn balanced_text_that_fits_beside_a_float_does_not_move_below_it() {
+    let rect = |wrap: &str| {
+        let fx = Fx::new(&format!("<div style='float:left;font:20px/1 monospace;width:15ch;height:150px'></div><div id=d style='font:20px/1 monospace;width:28ch;{wrap}'>Lorem ipsum dolor sit amet consectetur adipisicing elit.</div>"));
+        let tree = fx.layout();
+        let d = fx.block(&tree, "d");
+        (d.rect.h, d.lines.first().map(|l| l.rect.y))
+    };
+    assert_eq!(rect("text-wrap:balance"), rect(""));
+}

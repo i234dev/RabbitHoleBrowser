@@ -3103,6 +3103,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         });
         if let Some(sb) = shaped_border.filter(|_| !border_image) {
             if !border_first {
+                // (The band has the outer edge itself: inside the clip to it
+                // that edge would be antialiased twice.)
+                if shaped {
+                    self.list.push(DisplayItem::PopClip);
+                    shaped = false;
+                }
                 self.paint_shaped_border(b, sb);
             }
         } else if let Some(shape) = style.border_shape.as_deref().filter(|_| !border_image) {

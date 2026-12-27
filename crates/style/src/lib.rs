@@ -103,9 +103,9 @@ pub struct VtGroupSpec {
     /// View Transitions 2 §nested view transition groups).
     pub parent: Option<usize>,
     /// For a group others nest in: the `border-width` (top, right, bottom,
-    /// left) and the `border-radius` of its element, which the box holding
-    /// the nested groups takes.
-    pub children_box: Option<([f32; 4], String)>,
+    /// left), the `border-radius` and the `corner-shape` of its element, which
+    /// the box holding the nested groups takes.
+    pub children_box: Option<([f32; 4], String, [CornerShape; 4])>,
     /// Properties of its element the group takes (`writing-mode`,
     /// `direction`, `text-orientation`): CSS View Transitions 1
     /// §capture the image.
