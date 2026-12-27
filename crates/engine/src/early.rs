@@ -229,9 +229,16 @@ impl Arriving {
         if !self.media_matches(el.attr("media")) {
             return;
         }
-        if let Some(url) = el.attr("href").and_then(|href| self.base().join(href)) {
+        if let Some(url) = el.attr("href").and_then(|href| self.base().join(href)).filter(|url| self.may_be_asked(url)) {
             self.loader.fetcher.preconnect(&url, &self.loader.font_client(), &self.connected);
         }
+    }
+
+    /// Whether the document's policies leave anything it could ask `url`'s
+    /// host for. (By host: the path of a source says nothing here.)
+    fn may_be_asked(&self, url: &Url) -> bool {
+        const KINDS: [&str; 10] = ["connect-src", "font-src", "frame-src", "img-src", "manifest-src", "media-src", "object-src", "script-src-elem", "style-src-elem", "worker-src"];
+        KINDS.iter().any(|kind| csp::check_url(&self.policies, kind, url, true).iter().all(|v| v.report_only))
     }
 
     /// Whether a link with this `media` applies to the screen.
@@ -567,6 +574,24 @@ mod tests {
         arriving.push(html.as_bytes());
         let started = format!("{:?}", arriving.connected);
         assert_eq!([0, 1, 2].map(|n| started.contains(&hosts[n].local_addr().unwrap().to_string())), [false, true, true], "{started}");
+    }
+
+    /// No connection to a host that the document's policies close to all.
+    #[test]
+    fn a_host_that_no_request_may_go_to_is_not_connected_to() {
+        let host = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", host.local_addr().unwrap());
+        for (policy, connected) in [
+            ("default-src 'none'".to_string(), false),
+            (format!("default-src 'none'; font-src {origin}/fonts/"), true),
+            ("script-src 'none'".to_string(), true),
+        ] {
+            let loader = loader();
+            let url = Url::parse_absolute("http://127.0.0.1:1/doc").unwrap();
+            let mut arriving = Arriving::new(&loader.bound_to_response(&[], &url), &[], &url, Some("utf-8"), VIEW);
+            arriving.push(format!("<!doctype html><meta http-equiv=Content-Security-Policy content=\"{policy}\"><link rel=preconnect href={origin}>").as_bytes());
+            assert_eq!(format!("{:?}", arriving.connected).contains(&origin), connected, "{policy}");
+        }
     }
 
     /// An answer is for the same request only, and for one taker.
