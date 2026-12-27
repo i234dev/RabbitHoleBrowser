@@ -82,10 +82,11 @@ impl LiveBackdrop {
             && self.cover.iter().try_fold(0u64, |n, r| (r.0 > 0).then_some(n + r.0 as u64)) == Some(self.w as u64 * self.h as u64)
     }
 
-    /// Device pixels a picture of the box takes: the box, and the margin its blur reads.
+    /// Device pixels a picture of the box takes: the box, and the margin its blur reads; more
+    /// than once for a long list of filters.
     pub fn pixels(&self, scale: f32) -> u64 {
         match self.one_blur() {
-            Some((sigma, ..)) if sigma * scale >= QUICK_BLUR => self.w as u64 * self.h as u64,
+            Some((sigma, ..)) if sigma * scale >= QUICK_BLUR => self.w as u64 * self.h as u64 * filter_rounds(&self.filters),
             _ => filtered_pixels(&self.filters, (self.w as usize, self.h as usize), scale),
         }
     }
@@ -448,6 +449,12 @@ mod tests {
         assert_eq!(b(vec![FilterOp::Blur(4000.0)], 1, 2400).pixels(1.0), 2400);
         assert_eq!(b(vec![FilterOp::Blur(1.0)], 10, 20).pixels(1.0), 16 * 26);
         assert_eq!(filtered_pixels(&[FilterOp::Blur(4000.0), FilterOp::Opacity(0.99)], (1, 2400), 1.0), 4801 * 7200);
+        // Many filters are as much work as a larger box.
+        for (n, times) in [(0, 1), (3, 1), (4, 2), (15, 4)] {
+            let after = |first| std::iter::once(first).chain(vec![FilterOp::Invert(1.0); n]).collect::<Vec<_>>();
+            assert_eq!(b(after(FilterOp::Invert(1.0)), 10, 20).pixels(1.0), 200 * times, "{n} more");
+            assert_eq!(b(after(FilterOp::Blur(9.0)), 10, 20).pixels(1.0), 200 * times, "a blur and {n} more");
+        }
         for no in [vec![FilterOp::Blur(2.0); 2], vec![FilterOp::Blur(2.0), FilterOp::Opacity(0.9)], vec![FilterOp::Blur(-1.0)], vec![FilterOp::Blur(10001.0)], vec![FilterOp::HueRotate(f32::NAN)]] {
             assert!(!filters_live(&no), "{no:?}");
         }
