@@ -16,6 +16,7 @@ mod content_visibility;
 mod cosmetic;
 pub mod diff;
 mod editing;
+mod control_input;
 mod permissions_policy;
 pub mod forms;
 pub mod frames;
@@ -55,6 +56,7 @@ pub use select::{SelectStart, TextRun};
 
 pub use forms::{ChosenFile, ControlKind};
 pub use pointer::{ClickAction, Modifiers};
+pub use control_input::ControlKey;
 pub use touch::{TouchAction, TouchArea, TouchAreas, TouchPhase, TouchResult, MAX_TOUCH_AREAS};
 pub use rabbithole_net::{Body, Request, StreamedResponse};
 
@@ -545,6 +547,9 @@ pub struct Loader {
     /// Of the document of a frame, while it is requested: the origins of its
     /// ancestors. A response they may not embed asks for nothing.
     pub(crate) embedded_in: Vec<String>,
+    /// The object URLs a batch of images asks for, read from their page's
+    /// store when they were asked for (workers cannot reach it).
+    pub(crate) blobs: Arc<HashMap<String, Response>>,
     /// Parse `text/xml` / `application/xml` responses as XML documents
     /// (frames do; top-level views show XML sources as text).
     /// `application/xhtml+xml` and `image/svg+xml` are always XML.
@@ -1152,6 +1157,8 @@ pub struct LoadedPage {
     pub viewport: Viewport,
     /// The response's `Referrer-Policy` header, if any.
     pub referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
+    /// `document.referrer`: what the document's request sent.
+    pub referrer: String,
     /// The response's `Content-Security-Policy` (false) and
     /// `Content-Security-Policy-Report-Only` (true) header values.
     pub csp_headers: Vec<(String, bool)>,
@@ -1180,6 +1187,12 @@ pub struct LoadedPage {
 }
 
 impl LoadedPage {
+    /// The referrer of a document whose response no redirect loop wrote
+    /// (`data:`, `blob:`, a service worker's): what `req` would send.
+    pub fn set_referrer_of(&mut self, req: &Request) {
+        self.referrer = req.referer.as_ref().and_then(|from| rabbithole_net::cors::referrer_for(from, &req.url, req.referrer_policy)).unwrap_or_default();
+    }
+
     /// `loader` for requests made in this document's name after loading
     /// (deferred script downloads).
     pub fn bind_loader(&self, loader: &Loader) -> Loader {
@@ -1261,6 +1274,7 @@ impl Default for Loader {
             defer_offscreen_images: images::image_defer_default(),
             defer_scripts: false,
             embedded_in: Vec::new(),
+            blobs: Arc::default(),
             xml_documents: false,
             early: None,
             caches: Arc::new(Mutex::new(Caches::default())),
@@ -1344,8 +1358,12 @@ impl Loader {
             && !matches!(req.dest, Destination::Frame | Destination::IFrame) {
             return Err(EngineError::Fetch(format!("HTTP {}", resp.status)));
         }
+        let sent = resp.header(rabbithole_net::SENT_REFERRER).is_some();
         let mut page = bound.load_response_bound(resp, viewport, arriving.and_then(early::Arriving::finish));
         inherit_fragment(&mut page.url, &req.url);
+        if !sent {
+            page.set_referrer_of(req);
+        }
         Ok(Loaded::Page(page))
     }
 
@@ -1416,6 +1434,7 @@ impl Loader {
             self.load_html(&html, url, viewport)
         };
         page.status = resp.status;
+        page.referrer = resp.header(rabbithole_net::SENT_REFERRER).unwrap_or_default().to_string();
         page.referrer_policy = rabbithole_net::ReferrerPolicy::from_headers(&resp.headers);
         (page.csp_headers, page.x_frame_options) = frames::embedding_headers(&resp.headers);
         let policies: Vec<&str> = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("permissions-policy")).map(|(_, v)| v.as_str()).collect();
@@ -1639,6 +1658,7 @@ impl Loader {
             x_frame_options: None,
             permissions_policy: None,
             reporting_endpoints: Vec::new(),
+            referrer: String::new(),
             resource_timings: ResourceTimings::default(),
             early: self.early.clone(),
             request_policy: (self.referrer_policy, self.element_referrer_policies.clone()),
@@ -3068,6 +3088,8 @@ pub struct Page {
     /// The document's referrer policy (`Referrer-Policy` header, then
     /// `<meta name=referrer>`), for the navigations it starts.
     pub referrer_policy: rabbithole_net::ReferrerPolicy,
+    /// `document.referrer`.
+    pub(crate) referrer: String,
     /// Content Security Policy header values of the document's response
     /// (`true`: report-only).
     pub csp_headers: Vec<(String, bool)>,
@@ -3692,6 +3714,7 @@ impl Engine {
             csp_headers: loaded.csp_headers,
             permissions_policy: loaded.permissions_policy,
             reporting_endpoints: loaded.reporting_endpoints,
+            referrer: loaded.referrer,
             resource_timings: loaded.resource_timings,
             early: loaded.early,
             fonts,
@@ -3845,6 +3868,9 @@ impl Engine {
         page.cosmetic_sheet = self.loader.cosmetic_sheet(&page.doc, Some(&origin));
         if let Some(sheet) = page.cosmetic_sheet.clone() {
             page.sheets.push(sheet);
+        }
+        if let Some(fragment) = page.url.fragment.clone() {
+            page.set_target(Some(&fragment));
         }
         self.restyle(&mut page);
         page
@@ -5511,10 +5537,10 @@ impl Page {
     /// top of the document for an empty fragment or `top`. Clamped to the
     /// scrollable range. `None` when the fragment names nothing.
     pub fn fragment_scroll(&self, fragment: &str) -> Option<f32> {
-        let id = fragment.trim_start_matches('#');
-        let id = rabbithole_net::percent_decode(id);
+        let fragment = fragment.trim_start_matches('#');
+        let id = rabbithole_net::percent_decode(fragment);
         let max = (self.content_height() - self.viewport.height).max(0.0);
-        if let Some(target) = self.anchor_node(&id) {
+        if let Some(target) = self.indicated_node(fragment) {
             // Contents hidden by `content-visibility: hidden` cannot be
             // scrolled to (CSS Contain 2 §4).
             if self.hidden_contents(target) {
@@ -5546,6 +5572,19 @@ impl Page {
             return Some(Rect::new(0.0, 0.0, 0.0, 0.0));
         }
         self.anchor_node(id).and_then(|node| self.rect_of(node))
+    }
+
+    /// The element a URL's fragment names: as written, then percent-decoded.
+    pub(crate) fn indicated_node(&self, fragment: &str) -> Option<NodeId> {
+        self.anchor_node(fragment).or_else(|| self.anchor_node(&rabbithole_net::percent_decode(fragment)))
+    }
+
+    /// Make the element `fragment` names the `:target`; true when that changed.
+    pub(crate) fn set_target(&mut self, fragment: Option<&str>) -> bool {
+        let id = fragment.and_then(|f| self.indicated_node(f)).and_then(|n| self.doc.attr(n, "id")).map(str::to_owned);
+        let changed = self.state.target_id != id;
+        self.state.target_id = id;
+        changed
     }
 
     pub(crate) fn anchor_node(&self, id: &str) -> Option<NodeId> {

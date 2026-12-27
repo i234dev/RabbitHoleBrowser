@@ -797,7 +797,11 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
         let mut s = registry.0.borrow_mut();
         s.fetches.iter_mut().filter(|(_, f)| f.worker == worker && f.dispatched).filter_map(|(&id, f)| {
             let result = match f.preload.as_ref()?.try_recv() {
-                Ok(result) => result,
+                Ok(result) => result.map(|mut response| {
+                    // The loader's note, not a header of the server's.
+                    response.headers.retain(|(name, _)| name != rabbithole_net::SENT_REFERRER);
+                    response
+                }),
                 Err(std::sync::mpsc::TryRecvError::Empty) => return None,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("Navigation preload failed".into()),
             };

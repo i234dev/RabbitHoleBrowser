@@ -86,6 +86,13 @@ pub trait HostEnv {
     fn doc(&mut self) -> &mut Document;
     fn document_url(&self) -> Url;
     fn referrer_policy(&self) -> rabbithole_net::ReferrerPolicy { Default::default() }
+    /// A fragment navigation arrived: its element becomes `:target` and is
+    /// scrolled to.
+    fn indicate_fragment(&mut self, _fragment: &str) {}
+    /// `document.referrer` of this document.
+    fn document_referrer(&self) -> String { String::new() }
+    /// `document.referrer` of the document in frame `id`.
+    fn frame_referrer(&mut self, _id: u64) -> Option<String> { None }
     /// The document response's Content-Security-Policy header values
     /// (`true`: report-only).
     fn csp_headers(&self) -> Vec<(String, bool)> { Vec::new() }
@@ -255,6 +262,9 @@ pub trait HostEnv {
     }
     /// Update the embedder's in-memory editing clipboard.
     fn write_edit_clipboard(&mut self, _text: String, _html: Option<String>) {}
+    /// A script copied `text` with the user's activation: the clipboard of
+    /// the system takes it too.
+    fn copy_to_system(&mut self, _text: &str) {}
     /// The embedder's in-memory editing clipboard: plain text and HTML.
     fn read_edit_clipboard(&mut self) -> Option<(String, Option<String>)> { None }
     fn author_white_space(&mut self, _frame: Option<u64>, _node: NodeId) -> bool { false }

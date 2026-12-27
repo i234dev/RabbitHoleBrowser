@@ -3534,3 +3534,122 @@ mod reader_original_tests {
         check();
     }
 }
+
+#[cfg(test)]
+mod web_compat_tests {
+    use super::Session;
+    use std::io::{Read, Write};
+
+    /// `/p/*` keeps the `Referer` it got in `window.sent`; `/to?URL` redirects
+    /// there; `/np?URL` does so forbidding the referrer.
+    fn serve(pages: &'static [(&'static str, &'static str)]) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 { return; }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let get = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let (status, extra, body) = if let Some(to) = path.strip_prefix("/to?") {
+                        ("302 Found", format!("Location: {to}\r\n"), String::new())
+                    } else if let Some(to) = path.strip_prefix("/np?") {
+                        ("302 Found", format!("Location: {to}\r\nReferrer-Policy: no-referrer\r\n"), String::new())
+                    } else if path.contains(".svg") {
+                        ("200 OK", String::new(), "<svg xmlns='http://www.w3.org/2000/svg' width='30' height='15'/>".to_string())
+                    } else {
+                        let page = pages.iter().find(|p| p.0 == path).map(|p| p.1.replace("@PORT@", &port.to_string()));
+                        let page = page.unwrap_or_else(|| format!("<!doctype html><body><p id=part>page</p><script>window.sent = '{}';</script>", get("referer")));
+                        ("200 OK", String::new(), page)
+                    };
+                    let kind = if path.contains(".svg") { "image/svg+xml" } else { "text/html; charset=utf-8" };
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\n{extra}Content-Type: {kind}\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn document_referrer_is_what_the_request_sent() {
+        let port = serve(&[
+            ("/opener", "<!doctype html><body style=margin:0><button style='width:200px;height:100px' onclick=\"window.open('/p/popup')\">open</button>"),
+            ("/message", "<!doctype html><script>parent.postMessage(document.referrer, '*')</script>"),
+        ]);
+        let (a, b) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
+        let mut s = Session::new(None, false).unwrap();
+        // `[path, header, document.referrer]` of the page that has arrived.
+        let at = |path: &str, referrer: &str| format!("wait-eval location.pathname+'|'+window.sent+'|'+document.referrer {path}|{referrer}|{referrer}\n");
+        let go = |url: &str| format!("eval setTimeout(()=>location.href='{url}'),0\n");
+        let mut script = format!("open {a}/p/start\nwait-load 20\n{}", at("/p/start", ""));
+        script += &(go("/p/next") + &at("/p/next", &format!("{a}/p/start")));
+        // To another site, its process, and back.
+        script += &(go(&format!("{b}/p/cross")) + &at("/p/cross", &format!("{a}/")));
+        script += &(go(&format!("{a}/p/again")) + &at("/p/again", &format!("{b}/")));
+        // Across a redirect, and one that forbids it.
+        script += &(go(&format!("{b}/to?{a}/p/red")) + &at("/p/red", &format!("{a}/")));
+        script += &("reload\nwait-load 20\n".to_string() + &at("/p/red", &format!("{a}/")));
+        script += &(go("/p/on") + &at("/p/on", &format!("{a}/p/red")));
+        script += &format!("back\nwait-load 20\n{}", at("/p/red", &format!("{a}/")));
+        script += &(go(&format!("{b}/np?{a}/p/forbidden")) + &at("/p/forbidden", ""));
+        script += "eval setTimeout(()=>{const l=document.createElement('a');l.href='/p/noreferrer';l.rel='noreferrer';document.body.appendChild(l);l.click()}),0\n";
+        script += &at("/p/noreferrer", "");
+        // Frames: of the site, blank, srcdoc and of another site.
+        script += &format!("open {a}/p/frames\nwait-load 20\n");
+        script += "eval window.got={},['/p/own',null,'doc','other'].forEach((u,i)=>{const f=document.createElement('iframe');if(u=='doc')f.srcdoc='x';else if(u=='other'){addEventListener('message',e=>got[3]=e.data);f.src='";
+        script += &format!("{b}/message'}}else if(u)f.src=u;f.onload=()=>{{if(i<3)got[i]=f.contentDocument.referrer}};document.body.appendChild(f)}}),1\n");
+        script += &format!("wait-eval [got[0],got[1],got[2],got[3]].join('|') {a}/p/frames|{a}/p/frames|{a}/|{a}/\n");
+        // A window the page opens.
+        script += &format!("open {a}/opener\nwait-load 20\nclick 50 50\nwait 1\nwait-eval location.pathname+'|'+document.referrer /p/popup|{a}/opener\n");
+        assert_eq!(s.run_script(&script), 0);
+        s.finish();
+    }
+
+    #[test]
+    fn a_fragment_navigation_targets_its_element_and_fires_popstate() {
+        let port = serve(&[("/t", "<!doctype html><style>:target{color:rgb(255,0,0)}</style><a href='#según' style='display:block;width:200px;height:100px'>go</a><a id=a2 href='#a%20b'>b</a><div style=height:1500px></div><p id=one>1</p><p id='según'>2</p><p id='a b'>3</p><div style=height:2000px></div><script>window.log=[];const at=()=>{const t=document.querySelector(':target');return t?t.id.replace(' ','_')+(getComputedStyle(t).color=='rgb(255,0,0)'||getComputedStyle(t).color=='rgb(255, 0, 0)'?'':'!'):'-'};addEventListener('popstate',()=>log.push('pop,'+at()));addEventListener('hashchange',()=>log.push('hash,'+at()));</script>")]);
+        let mut s = Session::new(None, false).unwrap();
+        // What is the target now, then the events since the last look.
+        let step = |does: &str, state: &str| format!("eval setTimeout(()=>{{{does}}}),0\nwait-eval at()+'/'+log.join(';') {state}\neval log.length=0\n");
+        let mut script = format!("open http://127.0.0.1:{port}/t#one\nwait-load 20\nwait-eval at()+'/'+log.join(';') one/\nwait-eval scrollY>1000 true\n");
+        // A click of the user's, on a name that is not ASCII.
+        script += "eval scrollTo(0,0)\nclick 20 20\nwait-eval at()+'/'+log.join(';') según/pop,one;hash,según\nwait-eval scrollY>1000 true\neval log.length=0\n";
+        script += &step("a2.click()", "a_b/pop,según;hash,a_b");
+        script += &step("history.pushState(1,'','#other')", "a_b/");
+        script += &step("location.hash='one'", "one/pop,a_b;hash,one");
+        script += &step("location.hash='nowhere'", "-/pop,one;hash,-");
+        script += "back\nwait-eval at()+'/'+(log.length>1) one/true\n";
+        assert_eq!(s.run_script(&script), 0);
+        s.finish();
+    }
+
+    #[test]
+    fn images_load_from_object_urls_of_the_pages_origin() {
+        let port = serve(&[
+            ("/blob", "<!doctype html><body><script>window.log=[];const load=(url,tag,i=new Image())=>new Promise(r=>{i.onload=()=>r(tag+'='+i.naturalWidth);i.onerror=()=>r(tag+'=error');i.src=url});(async()=>{const c=document.createElement('canvas');c.width=40;c.height=20;const blob=await new Promise(r=>c.toBlob(r));const url=()=>URL.createObjectURL(blob);log.push(await load(url(),'new'));const i=document.body.appendChild(document.createElement('img'));log.push(await load(url(),'img',i));c.getContext('2d').drawImage(i,0,0);log.push('read='+(c.toDataURL().length>30));const s=document.body.appendChild(document.createElement('img'));await new Promise(r=>{s.onload=s.onerror=r;s.srcset=url()+' 1x'});log.push('srcset='+s.naturalWidth);const u=url(),started=load(u,'kept');setTimeout(()=>URL.revokeObjectURL(u));log.push(await started);const dead=url();URL.revokeObjectURL(dead);log.push(await load(dead,'revoked'));const other=await new Promise(r=>{addEventListener('message',e=>r(e.data));const f=document.body.appendChild(document.createElement('iframe'));f.src='http://localhost:'+location.port+'/maker'});log.push(await load(other,'foreign'));const d=document.body.appendChild(document.createElement('div'));d.style.cssText='width:40px;height:20px;background:url('+url()+')';log.push('done')})()</script>"),
+            ("/maker", "<!doctype html><script>const c=document.createElement('canvas');c.toBlob(b=>parent.postMessage(URL.createObjectURL(b),'*'))</script>"),
+        ]);
+        let mut s = Session::new(None, false).unwrap();
+        let script = format!("open http://127.0.0.1:{port}/blob\nwait-load 20\nwait-eval log.join(';') new=40;img=40;read=true;srcset=40;kept=40;revoked=error;foreign=error;done\n");
+        assert_eq!(s.run_script(&script), 0);
+        s.finish();
+    }
+
+    #[test]
+    fn hidden_and_cached_images_load_and_an_empty_src_fails() {
+        let port = serve(&[
+            ("/img", "<!doctype html><body><div style=display:none><img id=h src=a.svg><img id=l loading=lazy src=a.svg?lazy></div><img id=v src=a.svg?seen><img id=e src=''><script>window.log=[];for(const i of document.images){i.onload=()=>log.push(i.id+'+');i.onerror=()=>log.push(i.id+'-')}const state=()=>[h.complete,h.naturalWidth,l.complete,l.naturalWidth,log.sort()].join();const cached=()=>{const n=new Image();n.src='a.svg?seen';return n.complete+','+n.naturalWidth};const empty=()=>{const n=new Image();n.onerror=()=>log.push('n-');n.src='';}</script>"),
+        ]);
+        let mut s = Session::new(None, false).unwrap();
+        let script = format!("open http://127.0.0.1:{port}/img\nwait-load 20\nwait-eval state() true,30,false,0,e-,h+,v+\nexpect-eval cached() true,30\neval log.length=0,empty()\nwait-eval log.join() n-\n");
+        assert_eq!(s.run_script(&script), 0);
+        s.finish();
+    }
+}

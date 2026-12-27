@@ -19,7 +19,7 @@ use rabbithole_engine::net::{CancelToken, Request, Url};
 use rabbithole_engine::script::EventInit;
 use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypress, key_init, plain_init};
 use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
-use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
+use rabbithole_engine::{ClickAction, ControlKey, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
 
 use super::frame::{Backdrop, Frame, Pixels, VideoLayer};
 use super::tiled;
@@ -1493,6 +1493,9 @@ impl Worker {
     /// Send what changed: console lines, state, title, favicon, progress
     /// and a new frame.
     fn flush(&mut self) {
+        if let Some(text) = self.engine.take_script_copy() {
+            self.send(FromContent::Clipboard(text));
+        }
         let Some(page) = self.page.as_mut() else { return };
         let (scroll_lock_x, scroll_lock_y) = self.engine.viewport_scroll_lock(page);
         let lines = page.take_console();
@@ -4875,7 +4878,7 @@ impl Worker {
         }
         // A drag-selection release still gets pointerup/mouseup, no click.
         if p.dragged {
-            if let Some(page) = self.page.as_mut() {
+            if let Some(page) = self.page.as_mut().filter(|page| !page.slider_held()) {
                 page.pointer.down = None;
             }
         }
@@ -4884,6 +4887,7 @@ impl Worker {
                 page.pointer.down = None;
                 page.state.active = None;
             }
+            self.page_op(|engine, page| ((), engine.cancel_slider(page)));
             return;
         }
         let Some(up) = self.page_op(|engine, page| {
@@ -5034,6 +5038,14 @@ impl Worker {
 
     fn begin_edit(&mut self, node: NodeId) {
         let Some(page) = self.page.as_mut() else { return };
+        // A slider takes the focus but no typing.
+        if page.is_slider(node) {
+            let out = self.engine.focus_element(page, Some(node));
+            self.focus = Some(node);
+            self.dirty = true;
+            self.apply_outcome(out);
+            return;
+        }
         let text = page.control_text(node);
         let max_len = page.max_length(node);
         // Focus (with focus/focusin events) unless the press already did.
@@ -5084,7 +5096,7 @@ impl Worker {
         }
         let editable = focused.filter(|&n| {
             matches!(page.control_kind(n), ControlKind::Text | ControlKind::Password | ControlKind::TextArea)
-                && page.doc.attr(n, "disabled").is_none()
+                && page.doc.attr(n, "disabled").is_none() && !page.is_slider(n)
         });
         if editing.is_some() {
             // Focus already left the control: commit it (change) without
@@ -5333,9 +5345,16 @@ impl Worker {
             self.apply_outcome(out);
             return;
         }
+        // A search field with text takes Escape first: it is cleared.
+        if k.key == "Escape" && self.clear_search() {
+            return;
+        }
         // Escape closes the topmost modal dialog (after its `cancel`).
         if k.key == "Escape" && self.page_op(|engine, page| engine.cancel_modal(page).map_or((false, ScriptOutcome::default()), |o| (true, o))).unwrap_or(false) {
             self.dirty = true;
+            return;
+        }
+        if self.control_default(k) {
             return;
         }
         if self.edit.is_some() {
@@ -5361,7 +5380,6 @@ impl Worker {
                     self.submit_form(node, None);
                 }
             }
-            "Escape" => self.end_edit(),
             "Tab" => self.focus_next(!shift),
             "Backspace" => self.edit_control(ControlAction::Backspace(ctrl), if ctrl { "deleteWordBackward" } else { "deleteContentBackward" }, None),
             "Delete" => self.edit_control(ControlAction::Delete(ctrl), if ctrl { "deleteWordForward" } else { "deleteContentForward" }, None),
@@ -5405,6 +5423,42 @@ impl Worker {
             }
         }
         self.dirty = true;
+    }
+
+    /// Sliders, number fields, radio buttons and drop-downs act on keys.
+    fn control_default(&mut self, k: &KeyInput) -> bool {
+        let Some(node) = self.edit.as_ref().map(|e| e.node).or(self.focus) else { return false };
+        let Some(page) = self.page.as_mut() else { return false };
+        match self.engine.control_key_default(page, node, &k.key, k.mods) {
+            None => return false,
+            Some(ControlKey::OpenList) => self.open_select_dropdown(node),
+            Some(ControlKey::Done(out)) => {
+                self.apply_outcome(out);
+                self.sync_edit_from_page();
+                // `change` has been reported: not again on blur.
+                if let Some(edit) = self.edit.as_mut() {
+                    edit.initial = edit.buf.text.clone();
+                }
+                self.dirty = true;
+            }
+        }
+        true
+    }
+
+    fn clear_search(&mut self) -> bool {
+        self.sync_edit_from_page();
+        let Some(node) = self.edit.as_ref().filter(|e| !e.buf.text.is_empty()).map(|e| e.node) else { return false };
+        let search = self.page.as_ref().is_some_and(|p| p.doc.attr(node, "type").is_some_and(|t| t.eq_ignore_ascii_case("search")));
+        if !search || !self.control_is_mutable(node) {
+            return false;
+        }
+        let edit = self.edit.as_mut().expect("the field just read");
+        edit.buf.set_text("");
+        // A later blur has nothing to report with `change`.
+        edit.initial.clear();
+        self.commit_edit("", None);
+        self.dispatch_to(node, "search", plain_init(false));
+        true
     }
 
     /// Keyboard scrolling (the engine picks the scroll target: focused
@@ -5451,13 +5505,6 @@ impl Worker {
                         _ => {}
                     }
                 }
-            }
-            "Escape" => {
-                if self.has_selection() {
-                    self.change_selection(|page| page.doc.clear_selection());
-                }
-                self.focus = None;
-                self.dirty = true;
             }
             key if ctrl && key.eq_ignore_ascii_case("c") => {
                 if let Some(text) = self.selection_text() {

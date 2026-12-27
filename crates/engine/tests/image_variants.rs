@@ -391,3 +391,39 @@ fn reattaching_a_density_view_ignores_a_replacement_at_the_same_url() {
     assert!(!Arc::ptr_eq(&page.images[&a].rgba, &page.images[&b].rgba));
     assert_eq!((page.image_info(a).natural_width, page.image_info(b).natural_width), (W / 2, W));
 }
+
+/// 40 pictures in a `display: none` block, as the app loads them.
+fn hidden_gallery(w: u32, h: u32) -> (usize, Engine, Page) {
+    let mut bytes = Vec::new();
+    image::RgbaImage::new(w, h).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+    let images: String = (0..40).map(|i| format!("<img src='/big.png?{i}'>")).collect();
+    let origin = serve(format!("<!doctype html><div style='display:none'>{images}</div>"), bytes.clone(), None);
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.defer_offscreen_images = false;
+    engine.loader.prefetch_images = false;
+    let vp = Viewport { width: 412.0, height: 800.0 };
+    let loaded = engine.loader.load(&format!("{origin}/"), vp).expect("page loads");
+    let page = engine.build_page(loaded, vp);
+    (bytes.len(), engine, page)
+}
+
+#[test]
+fn pictures_that_are_not_displayed_keep_only_their_encoded_bytes() {
+    for (w, h) in [(W, H), (400, 300)] {
+        let large = w >= 512 && h >= 512;
+        let (encoded, engine, mut page) = hidden_gallery(w, h);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !(page.images.len() == 40 && page.images_in_flight() == 0 && (!large || page.images.values().all(|i| i.width <= 16))) {
+            assert!(Instant::now() < deadline, "{w}x{h}: {} images, widths {:?}", page.images.len(), page.images.values().map(|i| i.width).collect::<Vec<_>>());
+            engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let kept = page.memory_report().image_bytes;
+        eprintln!("40 hidden {w}x{h}: {kept} image bytes held by the page ({} encoded), cache {:?}", if large { 40 * encoded } else { 0 }, engine.loader.image_cache_stats());
+        if large {
+            assert!(kept < 40 * (encoded + 16 * 16 * 4), "{kept}");
+            assert!(engine.loader.image_cache_stats().1 < 40 * (encoded + 16 * 16 * 4), "{:?}", engine.loader.image_cache_stats());
+        }
+    }
+}

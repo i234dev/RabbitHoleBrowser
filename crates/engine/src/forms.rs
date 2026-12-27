@@ -424,6 +424,14 @@ impl Page {
     /// and checkedness are dropped, so the `value` / `checked` attributes
     /// (the defaults) apply again.
     pub fn reset_form(&mut self, form: NodeId) {
+        let outputs: Vec<NodeId> = self.doc.form_controls(form).filter(|&n| self.doc.is_element(n, "output")).collect();
+        for n in outputs {
+            if let Some(default) = self.doc.output_defaults.remove(&n) {
+                self.doc.clear_children(n);
+                let text = self.doc.create_text(&default);
+                self.doc.append_child(n, text);
+            }
+        }
         let controls: Vec<NodeId> = self.doc.form_controls(form).filter(|&n| is_control(&self.doc, n)).collect();
         for n in controls {
             match control_kind(&self.doc, n) {
