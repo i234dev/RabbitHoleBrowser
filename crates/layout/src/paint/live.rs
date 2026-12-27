@@ -250,7 +250,7 @@ pub fn live_parts(items: &[DisplayItem], size: (u32, u32), scale: f32, fonts: &d
             }
             continue;
         };
-        if !group[..at].iter().all(is_scope) || !apart(group, at) { return None; }
+        if !group[..at].iter().all(is_scope) { return None; }
         let backdrop = live_box(group, at, Some(size), (1, (0.0, 0.0)), scale, fonts)?.map(|((x, y), b)| LiveBackdrop { x: x as u32, y: y as u32, ..b });
         let mut over = group.to_vec();
         over.remove(at);
@@ -304,7 +304,7 @@ pub fn live_sticky(items: &[DisplayItem]) -> Option<usize> {
     }
     let at = effect?;
     let still = |item: &DisplayItem| is_scope(item) && match item { D::PushTransform(m) => only_moves(m), _ => true };
-    (items[..at].iter().all(still) && apart(items, at)).then_some(at)
+    items[..at].iter().all(still).then_some(at)
 }
 
 /// Does the box of `items[at]` look the same when it is drawn first and the rest of `items` over
@@ -406,14 +406,32 @@ fn live_box(group: &[DisplayItem], at: usize, size: Option<(u32, u32)>, (depth, 
             _ => {}
         }
     }
-    let mut c = Canvas::new(w, h);
-    c.data.fill(0);
-    c.origin = (x, y);
-    c.push_surface_transform([scale, 0.0, 0.0, scale, by.0, by.1]);
-    paint_items(&only, &mut c, fonts, 0.0, 0.0, Rect::new(-1e7, -1e7, 2e7, 2e7), (0.0, 0.0));
-    c.pop_transform();
-    // (A shape with more runs than one may have is shown in fewer steps.)
-    let cover = [1u32, 17, 51, 255].into_iter().find_map(|step| cover_runs(c.data.iter().map(|p| (((p & 0xff) + step / 2) / step * step).min(255) as u8)))?;
+    let paint = |items: &[D], ground: u32| {
+        let mut c = Canvas::new(w, h);
+        c.data.fill(ground);
+        c.origin = (x, y);
+        c.push_surface_transform([scale, 0.0, 0.0, scale, by.0, by.1]);
+        paint_items(items, &mut c, fonts, 0.0, 0.0, Rect::new(-1e7, -1e7, 2e7, 2e7), (0.0, 0.0));
+        c.pop_transform();
+        c.data
+    };
+    let mut shows: Vec<u8> = paint(&only, 0).into_iter().map(|p| p as u8).collect();
+    let joined = !apart(group, at);
+    if joined {
+        // What the group paints over the box hides it before the group fades: of the box shows
+        // what lets the two, drawn one after the other, give what the group gives.
+        let over: Vec<D> = group.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, item)| item.clone()).collect();
+        let (black, white) = (paint(&over, 0), paint(&over, 0xff_ffff));
+        for (v, (b, w)) in shows.iter_mut().zip(black.iter().zip(&white)) {
+            let clear = (w & 0xff).saturating_sub(b & 0xff);
+            let left = (*v as u32 + clear).saturating_sub(255);
+            // (One or two levels are the rounding of the paints.)
+            *v = if left <= 2 { 0 } else { ((left * 255 + clear / 2) / clear).min(255) as u8 };
+        }
+    }
+    // (A shape with more runs than one may have is shown in fewer steps; a shade, only in fine ones.)
+    let steps: &[u32] = if joined { &[1, 17] } else { &[1, 17, 51, 255] };
+    let cover = steps.iter().find_map(|step| cover_runs(shows.iter().map(|&p| ((p as u32 + step / 2) / step * step).min(255) as u8)))?;
     if cover.iter().all(|r| r.1 == 0) { return Some(None); }
     Some(Some(((x, y), LiveBackdrop { x: 0, y: 0, w, h, filters: filters.clone(), cover })))
 }

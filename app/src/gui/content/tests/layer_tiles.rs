@@ -414,6 +414,9 @@ fn a_fill_over_a_filtered_box_hides_it_in_a_translucent_group() {
         ("opacity:.5".into(), filled, false, (0, 0, 128)),
         ("background:blue".into(), "", true, (0, 0, 255)),
         ("opacity:.5".into(), "", true, (128, 128, 128)),
+        // (Half of the box shows through the fill, and half of both through the group.)
+        ("background:rgba(0,0,255,.5);opacity:.5".into(), "", true, (64, 64, 128)),
+        (format!("background:rgba(0,0,255,.5);{mask}"), "", true, (64, 64, 128)),
     ];
     for (i, (fx, inner, live, want)) in cases.iter().enumerate() {
         let steps = &[Step::Scroll(100.0)];
