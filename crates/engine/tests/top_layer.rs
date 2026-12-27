@@ -1031,6 +1031,16 @@ fn opening_a_dialog_hides_unrelated_popovers_and_preserves_its_ancestor() {
     })()"#),"true|false|false|true|InvalidStateError");
 }
 
+#[test]
+fn an_element_in_fullscreen_matches_modal() {
+    let mut e = engine();
+    let url = Url::parse("https://example.test/").unwrap();
+    let mut page = e.load_html(r#"<!doctype html><div id="d">x</div>"#, url, Viewport { width: 800.0, height: 600.0 });
+    let d = page.doc.element_by_id("d").expect("element");
+    page.doc.set_fullscreen(d, true);
+    assert_eq!(eval(&e, &mut page, "document.getElementById('d').matches(':modal')"), "true");
+}
+
 /// What script reads of a `::backdrop` does not depend on the top layer: the
 /// rules that match every element apply too, though none is tried for the
 /// elements of the page.

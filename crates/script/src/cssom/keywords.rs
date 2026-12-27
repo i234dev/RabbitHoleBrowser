@@ -101,9 +101,13 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "user-select" => kebab(s.user_select),
         "flex-wrap" => match s.flex_wrap {
             FlexWrap::NoWrap => "nowrap".into(),
+            // (`balance` implies `wrap`, which is left out.)
+            FlexWrap::Wrap if s.flex_wrap_balance => "balance".into(),
             FlexWrap::Wrap => "wrap".into(),
+            FlexWrap::WrapReverse if s.flex_wrap_balance => "wrap-reverse balance".into(),
             FlexWrap::WrapReverse => "wrap-reverse".into(),
         },
+        "flex-line-count" => s.flex_line_count.unwrap_or(1).to_string(),
         "list-style-position" => if s.list_style_position == ListStylePosition::Inside { "inside" } else { "outside" }.into(),
         "text-overflow" => match &s.text_overflow {
             TextOverflow::Clip => "clip".into(),

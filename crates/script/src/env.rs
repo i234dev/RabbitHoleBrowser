@@ -285,6 +285,11 @@ pub trait HostEnv {
     /// Used margins and paddings (top, right, bottom, left) of a node's
     /// box after layout, for resolved values of percentages.
     fn used_box_edges(&mut self, _node: NodeId) -> Option<([f32; 4], [f32; 4])> { None }
+    /// The space classic scrollbars take (none unless that internal
+    /// setting is on): in the element's box as (vertical bar width,
+    /// horizontal bar height), and `Document::ROOT` asks the same of the
+    /// viewport's.
+    fn scrollbar_space(&mut self, _node: NodeId) -> (f32, f32) { (0.0, 0.0) }
     /// Scroll state of an element's box (after layout): (scroll offset,
     /// scroll size). `None` = no box / not supported.
     fn element_scroll(&mut self, _node: NodeId) -> Option<((f32, f32), (f32, f32))> {

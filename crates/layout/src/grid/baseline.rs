@@ -13,7 +13,7 @@ use super::{fixed_span, span_size, GridItem, Contribution, Track, TrackList};
 use super::subgrid::SharedBaseline;
 use crate::block::{Cb, Layouter, WidthMode};
 use crate::float::Bfc;
-use crate::tree::{FragmentKind, LayoutBox};
+use crate::tree::{FragmentKind, InlineItem, LayoutBox};
 use rabbithole_gfx::Rect;
 use rabbithole_style::{AlignFlags, ComputedStyle, ItemAlign, WritingMode};
 
@@ -49,17 +49,29 @@ pub(super) fn participates(it: &GridItem, rows: bool) -> bool {
     (if rows { it.align } else { it.justify }) == ItemAlign::Baseline && !auto
 }
 
-/// Whether `child`, baseline-aligned in the column axis, is sized against
-/// the intrinsic or flexible columns it spans (a percentage width): the
-/// cyclic dependency excludes it from baseline alignment, and it uses its
-/// fallback alignment (§10.6). (Rows are sized before such percentages
-/// resolve against them: a percentage height takes part.)
+/// Whether the box has in-flow contents that can give it a baseline.
+fn has_contents(b: &LayoutBox) -> bool {
+    !b.wm_wrapper
+        && !b.style.contain_layout
+        && (b.items.iter().any(|i| match i {
+            InlineItem::Text { text, .. } => !text.trim().is_empty(),
+            InlineItem::Atomic(_) => true,
+            _ => false,
+        }) || b.children.iter().any(|c| c.is_in_flow() && has_contents(c)))
+}
+
+/// Whether `child`, baseline-aligned in the axis, is sized against the
+/// intrinsic or flexible tracks it spans (a percentage width or height):
+/// the cyclic dependency excludes it from baseline alignment, and it uses
+/// its fallback alignment (§10.6). The baseline of a box with contents does
+/// not move with a percentage height: only one synthesized from the box's
+/// edges makes the rows depend on it.
 fn cyclic(child: &LayoutBox, it: &GridItem, tracks: &[Track], rows: bool) -> bool {
-    if rows {
+    let size = if rows { child.style.height } else { child.style.width };
+    if !matches!(size, rabbithole_style::Length::Percent(_) | rabbithole_style::Length::Calc(..) | rabbithole_style::Length::Math(_)) {
         return false;
     }
-    let size = child.style.width;
-    if !matches!(size, rabbithole_style::Length::Percent(_) | rabbithole_style::Length::Calc(..) | rabbithole_style::Length::Math(_)) {
+    if rows && has_contents(child) {
         return false;
     }
     let (a, b) = if rows { it.area.row } else { it.area.col };
@@ -85,7 +97,7 @@ fn baseline_glyphs(b: &LayoutBox, baseline: f32) -> Option<Rect> {
 
 /// The first (last) baseline of `b` in its own coordinate space. Vertical
 /// text keeps its central baseline.
-fn line_baseline(b: &LayoutBox, last: bool) -> Option<f32> {
+pub(crate) fn line_baseline(b: &LayoutBox, last: bool) -> Option<f32> {
     let baseline = if last { b.last_baseline() } else { b.first_baseline() }?;
     let style = &b.style;
     if !style.writing_mode.is_vertical() {
@@ -94,6 +106,26 @@ fn line_baseline(b: &LayoutBox, last: bool) -> Option<f32> {
     let Some(glyphs) = baseline_glyphs(b, baseline) else { return Some(baseline) };
     let center = glyphs.y + glyphs.h / 2.0;
     Some(if style.central_baseline() { center } else { baseline })
+}
+
+/// Whether the vertical item `child` is laid out in the logical space of its
+/// vertical `container` although its block flow runs against it: its lines
+/// are in reverse order there, the first one last.
+pub(crate) fn runs_against(container: &ComputedStyle, child: &LayoutBox) -> bool {
+    let rightward = |m: WritingMode| matches!(m, WritingMode::VerticalLr | WritingMode::SidewaysLr);
+    !child.wm_wrapper && container.writing_mode.is_vertical() && child.style.writing_mode.is_vertical() && rightward(container.writing_mode) != rightward(child.style.writing_mode)
+}
+
+/// The first (last) line baseline of a box whose block flow runs against
+/// its container's: it is laid out mirrored inside a wrapper, so the line
+/// is found there and mapped back.
+fn flipped_baseline(child: &LayoutBox, last: bool) -> Option<f32> {
+    if child.wm_kind != crate::tree::WmKind::Flip || !child.wm_wrapper {
+        return None;
+    }
+    let (m, inner) = (child.wm_transform?, child.children.first()?);
+    let line = if last { inner.last_baseline() } else { inner.first_baseline() }?;
+    Some(m[3] * line + m[5])
 }
 
 /// The baseline of a laid-out item in the axis, measured from the
@@ -116,12 +148,11 @@ pub(super) fn measure(container: &ComputedStyle, child: &LayoutBox, it: &GridIte
         } else {
             r.bottom()
         };
-        // A vertical item whose block flow runs against its vertical
-        // container's is laid out in the container's logical space, its
-        // lines in reverse order: its first line is the last one there.
-        let rightward = |m: WritingMode| matches!(m, WritingMode::VerticalLr | WritingMode::SidewaysLr);
-        let reversed = !child.wm_wrapper && container.writing_mode.is_vertical() && child.style.writing_mode.is_vertical() && rightward(container.writing_mode) != rightward(child.style.writing_mode);
-        let pos = if child.wm_wrapper { under } else { line_baseline(child, last != reversed).unwrap_or(under) };
+        let reversed = runs_against(container, child);
+        // (So are those of a box laid out reversed in its own space.)
+        let flipped = flipped_baseline(child, last);
+        let reversed = reversed || flipped.is_some();
+        let pos = flipped.unwrap_or_else(|| if child.wm_wrapper { under } else { line_baseline(child, last != reversed).unwrap_or(under) });
         (r.y - m.top, r.h + m.top + m.bottom, pos, !reversed)
     } else {
         // Items parallel to the container synthesize their baseline from

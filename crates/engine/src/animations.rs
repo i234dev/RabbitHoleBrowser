@@ -3634,10 +3634,19 @@ struct FrameContext {
     base: ComputedStyle,
     parent: Rc<ComputedStyle>,
     registrations: Option<rabbithole_style::registered::Registry>,
+    /// What `rem`, `rlh` and viewport units resolve against.
+    root: (f32, (f32, f32)),
 }
 
 impl FrameContext {
+    fn root_of(page: &Page) -> (f32, (f32, f32)) {
+        (page.styles.root_font_size, (page.viewport.width, page.viewport.height))
+    }
+
     fn matches(&self, page: &Page, base: &ComputedStyle, parent: Option<&Rc<ComputedStyle>>) -> bool {
+        if self.root != Self::root_of(page) {
+            return false;
+        }
         let registrations = page.incr.style_engine().map(|s| s.registrations());
         parent.map_or(true, |p| Rc::ptr_eq(p, &self.parent) || **p == *self.parent)
             && self.base == *base
@@ -3649,14 +3658,24 @@ impl FrameContext {
 }
 
 /// Whether a keyframe declaration computes differently with the style around
-/// it: custom properties, `currentcolor`, CSS-wide keywords and `var()`.
+/// it: custom properties, `currentcolor`, CSS-wide keywords, `var()` and
+/// relative units.
 fn context_dependent(d: &rabbithole_css::Declaration) -> bool {
     use rabbithole_css::Token;
     d.name.starts_with("--") || d.value.iter().any(|t| match t {
-        Token::Ident(i) => ["currentcolor", "inherit", "unset", "revert", "revert-layer"].iter().any(|k| i.eq_ignore_ascii_case(k)),
+        Token::Ident(i) => ["currentcolor", "inherit", "unset", "revert", "revert-layer", "revert-rule"].iter().any(|k| i.eq_ignore_ascii_case(k)),
         Token::Function(f) => f.eq_ignore_ascii_case("var"),
+        Token::Dimension(_, unit) => relative_unit(unit),
         _ => false,
     })
+}
+
+/// A font- or viewport-relative length unit (container units are followed
+/// with their container).
+fn relative_unit(unit: &str) -> bool {
+    let unit = unit.to_ascii_lowercase();
+    let font = unit.strip_prefix('r').unwrap_or(&unit);
+    matches!(font, "em" | "ex" | "ch" | "cap" | "ic" | "lh") || ["vw", "vh", "vmin", "vmax", "vi", "vb"].iter().any(|v| unit.ends_with(v))
 }
 
 /// Where an animation's current time lies relative to its active interval.
@@ -4208,6 +4227,14 @@ impl Engine {
                 self.cancel_effects(page, node, true);
             }
         }
+        // A `::backdrop` whose element left the top layer is gone: showing
+        // the element again starts its animations anew.
+        let closed: Vec<NodeId> = page.anim.animations.iter().map(|a| a.node)
+            .filter(|&n| matches!(key_pseudo(n), Some(rabbithole_css::PseudoElement::Backdrop)) && !page.doc.top_layer.contains(&key_node(n)))
+            .collect();
+        for node in closed {
+            self.cancel_effects(page, node, true);
+        }
         for (node, old, new) in changes {
             match &new {
                 Some(s) if !s.transitions.is_empty() => {
@@ -4220,7 +4247,10 @@ impl Engine {
             // `display: none` (or no box) cancels transitions and animations.
             let new = match new {
                 // (Unless `display` itself transitions: allow-discrete.)
-                Some(s) if !s.display.is_none() || s.transitions.iter().any(|t| t.property.trim().eq_ignore_ascii_case("display")) => s,
+                Some(s) if !s.display.is_none() || s.transitions.iter().any(|t| {
+                    let property = t.property.trim();
+                    property.eq_ignore_ascii_case("display") || t.allow_discrete && property.eq_ignore_ascii_case("all")
+                }) => s,
                 _ => {
                     if page.anim.has_effects(node) {
                         self.cancel_effects(page, node, true);
@@ -4228,7 +4258,14 @@ impl Engine {
                     continue;
                 }
             };
-            let before = page.anim.base.get(&node).cloned().or(old.clone());
+            let mut before = page.anim.base.get(&node).cloned().or(old.clone());
+            // An element that was not rendered transitions from its
+            // `@starting-style`.
+            if !new.transitions.is_empty() && before.as_ref().is_none_or(|b| b.display.is_none()) {
+                if let Some(start) = self.starting_style(page, node) {
+                    before = Some(start);
+                }
+            }
             // A recomputation that only dropped our overlay is not a change.
             if let Some(b) = &before {
                 if Rc::ptr_eq(b, &new) || **b == *new {
@@ -4281,6 +4318,14 @@ impl Engine {
         if page.anim.active() {
             page.anim.next_due = Some(now);
         }
+    }
+
+    fn starting_style(&self, page: &Page, key: NodeId) -> Option<Rc<ComputedStyle>> {
+        let engine = page.incr.style_engine().filter(|engine| engine.has_starting_style())?;
+        let _units = rabbithole_style::values::scope_unit_fonts_shared(&page.fonts, rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+        let base_url = page.base_url.to_string();
+        let opts = rabbithole_style::StyleOptions { state: &page.state, resolve_url: &crate::resolve_url, document_base: &base_url };
+        engine.starting_style(&page.doc, &opts, &page.styles, key_node(key), rabbithole_script::key_pseudo(key))
     }
 
     fn sync_transitions(&self, page: &mut Page, node: NodeId, before: &ComputedStyle, after: &ComputedStyle, now: f64) {
@@ -4657,6 +4702,7 @@ impl Engine {
                 base: after.clone(),
                 parent: parent.clone(),
                 registrations: page.incr.style_engine().map(|s| s.registrations().clone()),
+                root: FrameContext::root_of(page),
             }));
             if let Some(i) = existing.filter(|_| refresh) {
                 let a = &mut page.anim.animations[i];

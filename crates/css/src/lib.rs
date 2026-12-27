@@ -8,6 +8,7 @@ pub mod position_try;
 pub mod selector;
 pub mod supports;
 pub mod tokenizer;
+pub mod tree_counting;
 
 pub use selector::{matches, matches_with, MatchState, PseudoElement, Selector, Specificity};
 pub use media::{parse_media_query, parse_media_tokens, FeatureTest, MediaAlternative, MediaCondition, MediaFeature, MediaOp, MediaPrefix, MediaQuery, MediaValue};
@@ -122,6 +123,8 @@ pub const RULE_USES_ROLLBACK: u8 = 2;
 /// Some declaration calls a CSS custom function (or `if()`, evaluated the
 /// same way).
 pub const RULE_USES_CUSTOM_FUNCTION: u8 = 4;
+/// The rule is inside `@starting-style`.
+pub const RULE_STARTING_STYLE: u8 = 8;
 
 /// Whether a value calls a custom function or `ident()` / `if()` / `inherit()`, which
 /// evaluate against the element at computed-value time. (An `if()` with
@@ -190,6 +193,17 @@ pub fn value_rollback_keyword(value: &[Token]) -> Option<Rollback> {
         [Token::Ident(s)] if s.eq_ignore_ascii_case("revert") => Some(Rollback::Origin),
         [Token::Ident(s)] if s.eq_ignore_ascii_case("revert-rule") => Some(Rollback::Rule),
         _ => None,
+    }
+}
+
+fn mark_starting(rules: &mut [Rule]) {
+    for rule in rules {
+        match rule {
+            // (A rule without selectors records a layer.)
+            Rule::Style(r) if !r.selectors.is_empty() => r.flags |= RULE_STARTING_STYLE,
+            Rule::Media { rules, .. } | Rule::Supports { rules, .. } => mark_starting(rules),
+            _ => {}
+        }
     }
 }
 
@@ -979,6 +993,15 @@ impl<'a> Parser<'a> {
                                         assign_container(&mut inner_rules, &q);
                                         rules.extend(inner_rules);
                                     }
+                                }
+                                // (Its style rules hold only for the style an
+                                // element transitions from; other at-rules in
+                                // it apply as usual.)
+                                "starting-style" if prelude.iter().all(|t| matches!(t, Token::Whitespace)) => {
+                                    let mut sub = self.subparser(inner);
+                                    let mut inner_rules = if let Some(p) = &parent { sub.parse_style_body(p.clone(), depth + 1) } else { sub.parse_rule_context(false, None, depth + 1) };
+                                    mark_starting(&mut inner_rules);
+                                    rules.extend(inner_rules);
                                 }
                                 "scope" => {
                                     if let Some(scope) = self.scope_bounds(prelude, parent.as_ref()) {

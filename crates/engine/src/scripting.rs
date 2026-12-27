@@ -1826,6 +1826,17 @@ impl HostEnv for EngineEnv<'_> {
         let (b, _) = self.page.layout.box_in_document(&self.page.doc, node)?;
         Some(crate::geometry::box_edges(b))
     }
+    fn scrollbar_space(&mut self, node: NodeId) -> (f32, f32) {
+        if !rabbithole_layout::classic_scrollbars() {
+            return (0.0, 0.0);
+        }
+        self.ensure_layout();
+        if node == rabbithole_dom::Document::ROOT {
+            return self.page.layout.root.scrollbar_space().1;
+        }
+        let edges = self.page.layout.box_in_document(&self.page.doc, node).map(|(b, _)| b.scrollbar_space().0);
+        edges.map_or((0.0, 0.0), |[t, r, b, l]| (l + r, t + b))
+    }
     fn element_scroll(&mut self, node: NodeId) -> Option<((f32, f32), (f32, f32))> {
         self.ensure_layout();
         self.engine.element_scroll(self.page, node)
@@ -1932,6 +1943,9 @@ impl HostEnv for EngineEnv<'_> {
     fn scroll_settled(&mut self) -> (f32, f32) {
         self.ensure_layout();
         self.engine.settle_scroll_anchoring(self.page);
+        if crate::snap::root_snap_type(self.page) != self.page.snap_root {
+            self.engine.resnap_after_layout(self.page);
+        }
         self.page.page_scroll
     }
     fn set_scroll(&mut self, x: f32, y: f32) {
@@ -2922,14 +2936,16 @@ impl HostEnv for EngineEnv<'_> {
             registry.update_focus(self.page.frame_id, node, update);
             if registry.document_has_focus(self.page.frame_id) { node } else { None }
         };
+        let visible = node.map(|n| self.page.focus_should_be_visible(n)).unwrap_or(false);
         if self.page.state.focused != node {
             self.page.doc.break_edit_group();
             self.page.pointer.sequential_focus_start = None;
-            self.page.script.dom_dirty |= self.page.has_dynamic_rules;
+            // (A focus ring comes from the user agent's own rules.)
+            self.page.script.dom_dirty |= self.page.has_dynamic_rules || visible || self.page.state.focus_visible;
         }
         self.page.doc.focus_editing_host(node);
         self.page.state.focused = node;
-        self.page.state.focus_visible = node.map(|n| self.page.focus_should_be_visible(n)).unwrap_or(false);
+        self.page.state.focus_visible = visible;
     }
 }
 
@@ -3940,7 +3956,13 @@ impl Engine {
         if first && !media_changed {
             return ScriptOutcome::default();
         }
-        self.dispatch_window_event(page, if first { "rh-mediachange" } else { "resize" })
+        if first {
+            return self.dispatch_window_event(page, "rh-mediachange");
+        }
+        let mut out = self.dispatch_window_event(page, "resize");
+        // Media queries are evaluated after the resize steps (HTML §8.1.7.3).
+        out.merge(self.dispatch_window_event(page, "rh-mediachange"));
+        out
     }
 
     fn fire_scroll_events(&self, page: &mut Page) -> ScriptOutcome {
@@ -4191,6 +4213,11 @@ impl Engine {
             }
         }
         self.sync_frames(page);
+        // (After the events: `popstate` still sees the old `:target`.)
+        let retargeted = page.set_target(url.fragment.as_deref());
+        if retargeted && page.has_dynamic_rules {
+            self.restyle(page);
+        }
         if let Some(y) = self.fragment_scroll(page, url.fragment.as_deref().unwrap_or("")) {
             self.set_instant_page_scroll(page, 0.0, y);
         }

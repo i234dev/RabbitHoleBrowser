@@ -357,7 +357,12 @@ fn compute_item(name: &str, typed: bool, value: &[Token], ctx: &LengthContext) -
                 let node = crate::color_calc::parse_tree(c)?.simplify_in(true);
                 match node {
                     crate::color_calc::Calc::Pct(p) => vec![Token::Percentage(p as f32)],
-                    _ => value.to_vec(),
+                    // Font units inside `atan2()` and the like need the
+                    // element's units to reduce.
+                    _ => match values::calc_percentage(c) {
+                        Some(p) => vec![Token::Percentage(p as f32)],
+                        None => value.to_vec(),
+                    },
                 }
             }
         },

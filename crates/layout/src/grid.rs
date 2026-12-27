@@ -26,6 +26,7 @@ mod pass;
 mod item_measure;
 mod traversal;
 mod baseline;
+pub(crate) use baseline::{line_baseline, runs_against};
 pub(crate) mod subgrid;
 #[cfg(test)]
 mod tests;
@@ -358,7 +359,8 @@ fn expand_tracks_for(style: &ComputedStyle, rows: bool, list: &[TrackListItem], 
         return expand_tracks(list, avail, gap);
     }
     let pb = |style: &ComputedStyle, rows: bool| {
-        let pad = crate::block::resolve_edges(&style.padding, 0.0);
+        // (Percentage paddings are of the containing block's width.)
+        let pad = crate::block::resolve_edges(&style.padding, cb.0.unwrap_or(0.0));
         let bw = style.border_width;
         if rows { pad.top + pad.bottom + bw.top + bw.bottom } else { pad.left + pad.right + bw.left + bw.right }
     };
@@ -1240,8 +1242,15 @@ pub(crate) fn sized_against_containing_block(b: &LayoutBox) -> bool {
     b.formatting == crate::tree::Formatting::Grid
         && !b.style.grid_lanes
         && (b.style.min_height.has_percent() || b.style.max_height.has_percent()
-            || ((b.style.min_width.has_percent() || b.style.max_width.has_percent())
+            || ((b.style.min_width.has_percent() || b.style.max_width.has_percent() || percent_padding_in_size(&b.style))
                 && b.style.grid_template_columns.iter().chain(b.style.grid_template_rows.iter()).any(|t| matches!(t, TrackListItem::Repeat { count: None, .. }))))
+}
+
+/// A `border-box` size includes the padding: a percentage one needs the
+/// containing block's width to give the content box.
+fn percent_padding_in_size(style: &ComputedStyle) -> bool {
+    let p = &style.padding;
+    style.box_sizing == BoxSizing::BorderBox && [p.top, p.right, p.bottom, p.left].iter().any(|l| l.has_percent())
 }
 
 /// The content distribution of an axis as laid out left to right (or top to
@@ -1850,9 +1859,14 @@ impl<'a> Layouter<'a> {
                 if c.flow != Flow::Absolute {
                     continue;
                 }
+                // `self-start` / `self-end` follow the item's own writing
+                // mode on each axis (Align 3 §6.1).
+                let own = if c.wm_wrapper { c.children.first().map_or(&c.style, |r| &r.style) } else { &c.style };
+                let own_far = |horizontal: bool| crate::block::self_start_is_far(style.writing_mode, own.writing_mode, own.direction == rabbithole_style::Direction::Rtl, horizontal);
+                let vertical = style.writing_mode.is_vertical();
                 let factor = (
-                    static_align_factor(c.style.justify_self, c.style.justify_self_flags, style.justify_items, style.justify_items_flags, rtl, c.style.direction == rabbithole_style::Direction::Rtl),
-                    static_align_factor(c.style.align_self, c.style.align_self_flags, style.align_items, style.align_items_flags, false, false),
+                    static_align_factor(c.style.justify_self, c.style.justify_self_flags, style.justify_items, style.justify_items_flags, rtl, own_far(!vertical)),
+                    static_align_factor(c.style.align_self, c.style.align_self_flags, style.align_items, style.align_items_flags, false, own_far(vertical)),
                 );
                 // With the grid as containing block, auto lines are the
                 // padding edges (§9.1); otherwise the static position is

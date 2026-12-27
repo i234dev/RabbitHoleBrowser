@@ -38,6 +38,18 @@ pub(super) fn supports_ordinary_item(mut child:&LayoutBox)->bool {
 }
 
 impl<'a> Layouter<'a> {
+    /// The min-content outer height of an orthogonal item of automatic
+    /// height. That height is its inline size: its min-content contribution
+    /// to the rows is its min-content inline size, not the height it takes
+    /// at the column's width.
+    pub(super) fn orthogonal_min_height(&mut self,child:&mut LayoutBox,margins:f32)->Option<f32> {
+        if !child.wm_wrapper||child.wm_kind==crate::tree::WmKind::Flip {return None;}
+        let inner=child.children.first_mut().filter(|inner|inner.style.width.is_auto()&&inner.kind!=BoxKind::Image)?;
+        let s=&inner.style;
+        let edges=s.padding.left.resolve_or_zero(0.)+s.padding.right.resolve_or_zero(0.)+s.border_width.left+s.border_width.right;
+        Some(self.intrinsic(inner).0+edges+margins)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn measure_ordinary_item(&mut self,child:&mut LayoutBox,item:&GridItem,axis:GridAxis,kind:OperationKind,space:ItemSpace,old_reference:f32)->OrdinaryItemMeasurement {
         let _probe = self.grid_publication.probe_grid();
@@ -73,7 +85,9 @@ impl<'a> Layouter<'a> {
             }
             GridAxis::Rows=>{
                 let measured=self.estimate_item(child,item,space,axis,kind,old_reference);
-                (measured.outer_block,measured.outer_block,measured.outer_block,(item.align==ItemAlign::Baseline).then_some(measured.baseline))
+                let margins=ItemEdges::new(&child.style,old_reference).margin_sum(Axis::Column);
+                let low=self.orthogonal_min_height(child,margins).map_or(measured.outer_block,|low|low.min(measured.outer_block));
+                (low,measured.outer_block,low,(item.align==ItemAlign::Baseline).then_some(measured.baseline))
             }
         };
         assert!(minimum.is_finite()&&maximum.is_finite()&&true_min_content.is_finite(),"Non-finite ordinary Grid contribution");

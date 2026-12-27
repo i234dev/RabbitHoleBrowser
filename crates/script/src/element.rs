@@ -1638,10 +1638,11 @@ fn client_size(n: NodeRef) -> (f32, f32) {
     }
     let (bw, bh) = if n.doc == 0 {
         with_env(|env| {
+            let bars = env.scrollbar_space(n.node);
             env.computed_style(n.node)
                 // A table's box is its wrapper: it has no border of its own.
                 .filter(|s| !matches!(s.display, rabbithole_style::Display::Table | rabbithole_style::Display::InlineTable))
-                .map(|s| (s.border_width.left + s.border_width.right, s.border_width.top + s.border_width.bottom))
+                .map(|s| (s.border_width.left + s.border_width.right + bars.0, s.border_width.top + s.border_width.bottom + bars.1))
                 .unwrap_or((0.0, 0.0))
         })
     } else {
@@ -1723,7 +1724,10 @@ fn e_client_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
 fn client_length(n: NodeRef, vertical: bool) -> f64 {
     let pick = |(w, h): (f32, f32)| if vertical { h } else { w };
     if is_viewport_client(n) {
-        return pick(with_env(|env| env.viewport())).round() as f64;
+        return pick(with_env(|env| {
+            let ((w, h), bars) = (env.viewport(), env.scrollbar_space(Document::ROOT));
+            (w - bars.0, h - bars.1)
+        })).round() as f64;
     }
     let size = pick(client_size(n));
     if size == 0.0 || is_plain_inline_box(n) {

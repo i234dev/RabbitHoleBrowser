@@ -417,6 +417,39 @@ fn layout_reuse_skips_clean_subtrees() {
     assert_eq!(page.incr.stats.layout_incremental, n.layout_incremental);
 }
 
+#[test]
+fn reuse_across_a_wide_list_with_changes_in_light_and_shadow_trees() {
+    let list = "<section><p>one</p></section>".repeat(64);
+    let (engine, mut page) = load(&format!(
+        "<!doctype html><main>{list}<section><div id=deep>a</div></section>{list}<div id=host></div></main>"
+    ));
+    let deep = id(&page, "deep");
+    let host = id(&page, "host");
+    let root = page.doc.attach_shadow(host);
+    let span = page.doc.create_element("span", vec![]);
+    let shadow_text = page.doc.create_text("b");
+    page.doc.append_child(span, shadow_text);
+    page.doc.append_child(root, span);
+    check(&engine, &mut page, "attach shadow tree");
+    let full = page.incr.stats.layout_full;
+
+    let old = page.doc.first_child(deep).unwrap();
+    page.doc.detach(old);
+    let text = page.doc.create_text("two");
+    page.doc.append_child(deep, text);
+    check(&engine, &mut page, "replace text in the middle");
+    let item = page.doc.create_element("div", vec![]);
+    let child = page.doc.create_text("three");
+    page.doc.append_child(item, child);
+    page.doc.append_child(deep, item);
+    check(&engine, &mut page, "add a block after inline content");
+    page.doc.detach(item);
+    check(&engine, &mut page, "remove the block");
+    page.doc.set_text(shadow_text, "four");
+    check(&engine, &mut page, "change shadow text at the end");
+    assert_eq!(page.incr.stats.layout_full, full);
+}
+
 /// `:has()` in compounds that style other elements than the subject
 /// (descendants, following siblings): only subjects whose `:has()` result
 /// flipped restyle those, after the first evaluation without full restyles.

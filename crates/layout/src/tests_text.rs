@@ -190,6 +190,109 @@ fn balanced_groups_between_forced_breaks() {
     assert!((w(&ls[0]) - w(&ls[1])).abs() <= 40.0, "{ls:?}");
 }
 
+fn line_texts(b: &LayoutBox) -> Vec<String> {
+    lines(b).iter().map(|l| l.iter().map(|f| f.0.as_str()).collect::<String>().trim().to_owned()).collect()
+}
+
+#[test]
+fn balancing_does_not_cut_words_to_narrow_the_lines() {
+    let fx = Fx::new("<div id=d style='width:15ch;overflow-wrap:break-word;text-wrap:balance'>CONTROLLING YOUR BU</div>");
+    let t = fx.layout();
+    assert_eq!(line_texts(fx.block(&t, "d")), ["CONTROLLING", "YOUR BU"]);
+}
+
+#[test]
+fn text_beside_a_float_is_balanced() {
+    let fx = Fx::new("<div id=d style='width:23.5ch;text-wrap:balance'><div style='float:left;width:8ch;height:40px'></div>abc de fg hij klm nop qrst uvw xyz!</div>");
+    let t = fx.layout();
+    assert_eq!(line_texts(fx.block(&t, "d")), ["abc de fg", "hij klm", "nop qrst uvw xyz!"]);
+}
+
+#[test]
+fn text_box_trim_reaches_the_first_line_past_the_start_of_a_split_inline() {
+    let fx = Fx::new("<div id=d style='font:20px/40px monospace;text-box-trim:trim-both;text-box-edge:text'><span><div>A</div></span></div><div id=c style='font:20px/40px monospace'>A</div>");
+    let t = fx.layout();
+    let (d, plain) = (fx.block(&t, "d").rect.h, fx.block(&t, "c").rect.h);
+    assert!(d < plain - 10.0, "{d} {plain}");
+}
+
+#[test]
+fn hyphenation_honours_the_character_limits() {
+    let fx = Fx::new("<div id=a lang=en style='width:1ch;hyphens:auto;hyphenate-character:\"-\";hyphenate-limit-chars:auto 2 4'>example</div><div id=b lang=en style='width:1ch;hyphens:auto;hyphenate-limit-chars:8'>example</div>");
+    let t = fx.layout();
+    assert_eq!(line_texts(fx.block(&t, "a")), ["ex-", "ample"]);
+    assert_eq!(line_texts(fx.block(&t, "b")), ["example"]);
+}
+
+#[test]
+fn a_hyphenation_point_whose_hyphen_does_not_fit_is_not_used() {
+    let fx = Fx::new("<div id=d style='width:5.5ch'>im&shy;ple&shy;men</div>");
+    let t = fx.layout();
+    assert_eq!(line_texts(fx.block(&t, "d")), ["im\u{2010}", "ple\u{2010}", "men"]);
+}
+
+#[test]
+fn word_spacing_widens_no_break_spaces_when_painted() {
+    let fx = Fx::new("<div id=d style='word-spacing:10px'>a&nbsp;b</div>");
+    let t = fx.layout();
+    let spacing: Vec<f32> = fx.block(&t, "d").lines[0].fragments.iter().filter_map(|f| match &f.kind {
+        FragmentKind::Text { word_spacing, .. } => Some(*word_spacing),
+        _ => None,
+    }).collect();
+    assert_eq!(spacing, [10.0]);
+}
+
+#[test]
+fn the_common_ancestor_decides_a_break_between_two_elements() {
+    let fx = Fx::new("<div id=d style='width:1em'>\u{53e3}<span style='white-space:pre'>\u{53e3}</span></div><div id=b style='width:40px;word-break:break-all'>abc<span style='white-space:nowrap'>xyz</span></div>");
+    let t = fx.layout();
+    assert_eq!(line_texts(fx.block(&t, "d")), ["\u{53e3}", "\u{53e3}"]);
+    assert_eq!(line_texts(fx.block(&t, "b")), ["abc", "xyz"]);
+}
+
+#[test]
+fn a_right_to_left_plaintext_line_aligns_by_its_own_direction() {
+    let fx = Fx::new("<div id=d style='width:200px;unicode-bidi:plaintext;text-align:end'>ab<br>\u{5d0}\u{5d1}</div>");
+    let t = fx.layout();
+    let ls = lines(fx.block(&t, "d"));
+    assert!((ls[0].last().unwrap().1.right() - 200.0).abs() < 0.5, "{ls:?}");
+    assert!(ls[1].iter().map(|f| f.1.x).fold(f32::MAX, f32::min).abs() < 0.5, "{ls:?}");
+}
+
+#[test]
+fn a_mixed_run_of_preserved_and_ideographic_spaces_hangs() {
+    let fx = Fx::new("<div id=d style='width:2.5em;white-space:pre-wrap'>\u{3042}\u{3042}<span>\u{3000}\u{3000} \u{3000} \u{3000}</span>\u{3042}\u{3042}</div>");
+    let t = fx.layout();
+    assert_eq!(fx.block(&t, "d").lines.len(), 2);
+}
+
+#[test]
+fn a_forced_break_ends_the_bidi_paragraph() {
+    let fx = Fx::new("<div id=d style='direction:rtl;width:300px'>abc.<br>x</div>");
+    let t = fx.layout();
+    let mut first = lines(fx.block(&t, "d")).remove(0);
+    first.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    // (A mark tells the shaper that the full stop runs right to left.)
+    assert_eq!(first.iter().map(|f| f.0.trim_start_matches('\u{202e}')).collect::<String>(), ".abc");
+}
+
+#[test]
+fn a_text_area_keeps_the_spaces_of_its_value() {
+    let fx = Fx::new("<textarea id=d style='white-space:normal;width:300px'>a\nb</textarea>");
+    let t = fx.layout();
+    assert_eq!(fx.block(&t, "d").children.first().map_or(0, |c| c.lines.len()).max(fx.block(&t, "d").lines.len()), 2);
+}
+
+#[test]
+fn preserved_spaces_hang_at_the_end_of_right_to_left_lines() {
+    let fx = Fx::new("<div id=d style='direction:rtl;width:3ch;white-space:pre-wrap'>XXX   X</div>");
+    let t = fx.layout();
+    let ls = lines(fx.block(&t, "d"));
+    let right = |l: &[(String, Rect)]| l.iter().map(|f| f.1.right()).fold(0.0, f32::max);
+    assert!((right(&ls[0]) - right(&ls[1])).abs() < 0.5, "{ls:?}");
+    assert_eq!(ls[0].iter().map(|f| f.0.as_str()).collect::<String>(), "XXX");
+}
+
 #[test]
 fn letter_spacing_is_not_applied_at_the_line_end() {
     let fx = Fx::new("<div id=d style='letter-spacing:10px;width:300px;text-align:right'>ab</div>");
