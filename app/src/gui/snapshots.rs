@@ -1195,6 +1195,8 @@ fn a_download_asks_for_a_redraw_only_when_what_shows_of_it_changes() {
 /// ends the redraws of a busy page.
 #[test]
 fn the_not_responding_bar_is_drawn_over_once_the_page_answers() {
+    // (Tests of the dark theme change the colours of every window.)
+    let _guard = lock();
     let mut app = headless_app("hang-bar");
     let id = app.next_tab_id;
     app.next_tab_id += 1;
