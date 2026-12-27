@@ -621,6 +621,8 @@ struct Worker {
     settle_pending: Option<SettlePending>,
     /// When a page that was hidden goes to rest (see `rest`).
     rest_due: Option<Instant>,
+    /// Its images are at rest until the first paint after it is shown again.
+    resting: bool,
     /// When the last document was committed, until its first frame is sent
     /// (Android memory diagnostics).
     #[cfg(target_os = "android")]
@@ -844,6 +846,7 @@ impl Worker {
             asked_scrolls: Default::default(),
             settle_pending: None,
             rest_due: None,
+            resting: false,
             #[cfg(target_os = "android")]
             commit_at: None,
             last_input: Instant::now(),
@@ -1705,7 +1708,6 @@ impl Worker {
                     self.dirty = true;
                 }
                 self.rest_due = (!active && release_hidden_raster_on(self.tab_id)).then(|| Instant::now() + REST_AFTER);
-                if let Some(page) = self.page.as_mut().filter(|_| active) { self.engine.rest_images(page, false); }
                 // The Android browser already owns a snapshot of the last
                 // frame. Keep the document alive, but not a second raster
                 // cache (paint canvas, tile pool, layer tiles) in each hidden
@@ -2380,6 +2382,7 @@ impl Worker {
         self.rest_due = None;
         let Some(page) = self.page.as_mut() else { return };
         self.engine.rest_images(page, true);
+        self.resting = true;
         self.request_settle();
     }
 
@@ -4369,6 +4372,11 @@ impl Worker {
                 far.end_paint(&frame, self.view.height as i32, self.layer_tiles.dropped(tile_layers.as_deref().unwrap_or_default()), Some(Box::new(move || sink(tab, epoch, FromContent::Frame(out)))));
             }
             None => self.send(FromContent::Frame(frame)),
+        }
+        // What the screen shows kept its pixels: the others are decoded
+        // after this frame, not beside it.
+        if self.active && std::mem::take(&mut self.resting) {
+            if let Some(page) = self.page.as_mut() { self.engine.rest_images(page, false); }
         }
         pp.send_us = pp_send_t.elapsed().as_micros() as u64;
         pp.total_us = paint_start.elapsed().as_micros() as u64;
