@@ -69,12 +69,64 @@ pub fn scan_system_fonts() -> Vec<SystemFace> {
     static SCAN: std::sync::OnceLock<Vec<SystemFace>> = std::sync::OnceLock::new();
     SCAN.get_or_init(|| {
         let mut out = Vec::new();
-        for d in font_directories() {
+        let directories = font_directories();
+        #[cfg(target_os = "linux")]
+        let answers = ask_fontconfig(&directories);
+        for d in directories {
             scan_dir(&d, 0, &mut out);
         }
+        #[cfg(target_os = "linux")]
+        add_generic_aliases(&mut out, answers);
         out
     })
     .clone()
+}
+
+/// What fontconfig answers for the generic families, asked while the
+/// directories are scanned: (generic, font file, family). Nothing where no
+/// directory can be read: a sandboxed process.
+#[cfg(target_os = "linux")]
+fn ask_fontconfig(directories: &[PathBuf]) -> std::sync::mpsc::Receiver<(&'static str, String, String)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if !crate::font::bundled_generics() && directories.iter().any(|d| std::fs::read_dir(d).is_ok()) {
+        for generic in ["sans-serif", "serif", "monospace", "system-ui"] {
+            let tx = tx.clone();
+            let _ = std::thread::Builder::new().name("fontconfig".into()).spawn(move || {
+                let out = std::process::Command::new("fc-match")
+                    .args(["-f", "%{file}\n%{family[0]}", generic])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output();
+                let Ok(out) = out else { return };
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some((file, family)) = text.split_once('\n') {
+                    let _ = tx.send((generic, file.to_string(), family.trim().to_string()));
+                }
+            });
+        }
+    }
+    rx
+}
+
+/// Register the faces of each family fontconfig chose under the name
+/// `.generic <keyword>` too, which the candidate lists look up first. An
+/// answer that takes long (fontconfig building its cache) is not waited for.
+#[cfg(target_os = "linux")]
+fn add_generic_aliases(faces: &mut Vec<SystemFace>, answers: std::sync::mpsc::Receiver<(&'static str, String, String)>) {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    let scanned = faces.len();
+    while let Ok((generic, file, family)) = answers.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+        faces.extend(aliased_faces(&faces[..scanned], generic, &file, &family));
+    }
+}
+
+/// The faces of the family `file` belongs to (else of `family`), renamed.
+#[cfg(any(target_os = "linux", test))]
+fn aliased_faces(faces: &[SystemFace], generic: &str, file: &str, family: &str) -> Vec<SystemFace> {
+    let family = faces.iter().find(|f| f.path == Path::new(file)).map_or(family, |f| &f.family);
+    faces.iter().filter(|f| f.family.eq_ignore_ascii_case(family))
+        .map(|f| SystemFace { family: format!(".generic {generic}"), ..f.clone() })
+        .collect()
 }
 
 fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<SystemFace>) {
@@ -150,4 +202,24 @@ fn read_range(f: &mut File, off: u64, len: usize) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; len];
     f.read_exact(&mut buf).ok()?;
     Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_generic_alias_takes_every_face_of_the_chosen_family() {
+        let face = |path: &str, family: &str, weight| SystemFace {
+            path: path.into(), index: 0, family: family.into(), full_name: format!("{family} {weight}"), weight, italic: false,
+        };
+        let faces = [face("/f/a.ttf", "Alpha", 400), face("/f/b.ttf", "Beta", 400), face("/f/bb.ttf", "Beta", 700)];
+        let got = |file, family| -> Vec<(String, u16)> {
+            aliased_faces(&faces, "serif", file, family).into_iter().map(|f| (f.family, f.weight)).collect()
+        };
+        let beta = vec![(".generic serif".to_string(), 400), (".generic serif".to_string(), 700)];
+        assert_eq!(got("/f/b.ttf", "Other name"), beta);
+        assert_eq!(got("/elsewhere/b.ttf", "beta"), beta);
+        assert!(got("/elsewhere/c.ttf", "Gamma").is_empty());
+    }
 }

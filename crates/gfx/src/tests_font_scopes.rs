@@ -133,3 +133,25 @@ fn selection_revisions_track_local_and_late_host_bindings() {
     assert_ne!(updated.0, local.0);
     assert_eq!(updated.1, local.1);
 }
+
+#[test]
+fn a_page_with_system_generics_draws_generic_families_with_the_host_fonts() {
+    let host = FontContext::new();
+    let first = |keyword| crate::font_ext::first_generic_candidate(keyword).unwrap();
+    let sans = host.add_font_data(first("sans-serif"), 400, false, MONO).unwrap();
+    // Without system fonts, as in the test runners, the switch does nothing.
+    let page = host.document_scope();
+    page.use_system_generics();
+    let bundled = page.select_bundled(Family::Sans, 400, false);
+    assert_eq!(page.select(Family::Sans, 400, false), bundled);
+    host.system_loaded.set(true);
+    let page = host.document_scope();
+    page.use_system_generics();
+    assert_eq!(page.select(Family::Sans, 400, false), sans);
+    assert_eq!(page.select_family(&["Missing".into()], Family::Sans, 400, false), sans);
+    // A generic family the host has no font for, and the browser's own pages.
+    assert_eq!(page.select(Family::Mono, 400, false), page.select_bundled(Family::Mono, 400, false));
+    let own = host.document_scope();
+    assert_eq!(own.select(Family::Sans, 400, false), bundled);
+    assert_ne!(own.selection_generation(), page.selection_generation());
+}

@@ -276,6 +276,7 @@ pub fn short_url(u: &str) -> String {
 impl Agent {
     pub fn new(cfg: Config) -> Agent {
         let mut engine = if cfg.system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
+        engine.system_generics = cfg.system_fonts;
         engine.scripting = cfg.javascript;
         // An agent reads the whole page.
         engine.render_skipped_contents = true;

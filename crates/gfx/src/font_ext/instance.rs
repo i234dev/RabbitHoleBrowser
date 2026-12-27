@@ -3,7 +3,7 @@
 //! `glyf` font at the axis values its `@font-face` descriptors select
 //! (font services serve one variable file for every weight of a family).
 
-use super::sfnt::{find_table, table_directory};
+use super::sfnt::{find_table, rd16, rd32, table_directory};
 use rustybuzz::ttf_parser::{self, GlyphId, OutlineBuilder, Tag};
 
 /// Tables whose data no longer applies once the outlines are instanced:
@@ -123,6 +123,36 @@ pub fn has_axis(sfnt: &[u8], tag: &[u8; 4]) -> bool {
 /// is not a variable `glyf` font, or when the axes select its default
 /// instance.
 pub fn instantiate(sfnt: &[u8], axes: &[([u8; 4], f32)]) -> Option<Vec<u8>> {
+    instantiate_tracked(sfnt, axes, 0)
+}
+
+/// What the `trak` table of `sfnt` adds to every advance at `size` in normal
+/// tracking (font units; 0 without such a table).
+pub(crate) fn tracking(sfnt: &[u8], size: f32) -> i16 {
+    let at = |d: &[u8]| -> Option<i16> {
+        let horizontal = rd16(d, 6)? as usize;
+        let (tracks, sizes) = (rd16(d, horizontal)? as usize, rd16(d, horizontal + 2)? as usize);
+        let size_table = rd32(d, horizontal + 4)? as usize;
+        let normal = (0..tracks).map(|i| horizontal + 8 + i * 8).find(|&o| rd32(d, o) == Some(0))?;
+        let values = rd16(d, normal + 6)? as usize;
+        let point = |i: usize| Some((rd32(d, size_table + i * 4)? as i32 as f32 / 65536.0, rd16(d, values + i * 2)? as i16 as f32));
+        let mut below = point(0)?;
+        for i in 0..sizes {
+            let above = point(i)?;
+            if above.0 >= size {
+                let part = if above.0 > below.0 { ((size - below.0) / (above.0 - below.0)).clamp(0.0, 1.0) } else { 0.0 };
+                return Some((below.1 + (above.1 - below.1) * part).round() as i16);
+            }
+            below = above;
+        }
+        Some(below.1 as i16)
+    };
+    let dir = table_directory(sfnt, 0).unwrap_or_default();
+    find_table(&dir, b"trak").and_then(|t| sfnt.get(t.offset as usize..(t.offset as usize).checked_add(t.length as usize)?)).and_then(at).unwrap_or(0)
+}
+
+/// [`instantiate`], with `tracking` added to the advances.
+pub(crate) fn instantiate_tracked(sfnt: &[u8], axes: &[([u8; 4], f32)], tracking: i16) -> Option<Vec<u8>> {
     let dir = table_directory(sfnt, 0)?;
     find_table(&dir, b"fvar")?;
     find_table(&dir, b"glyf")?;
@@ -161,7 +191,10 @@ pub fn instantiate(sfnt: &[u8], axes: &[([u8; 4], f32)]) -> Option<Vec<u8>> {
         let (data, bbox) = encode_glyph(&rounded);
         loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
         glyf.extend_from_slice(&data);
-        let advance = face.glyph_hor_advance(GlyphId(gid)).unwrap_or(0);
+        let advance = match face.glyph_hor_advance(GlyphId(gid)).unwrap_or(0) {
+            0 => 0,
+            a => a.saturating_add_signed(tracking),
+        };
         max_advance = max_advance.max(advance);
         hmtx.extend_from_slice(&advance.to_be_bytes());
         hmtx.extend_from_slice(&bbox[0].to_be_bytes());
@@ -361,6 +394,40 @@ mod tests {
             let moved = 200 / tuples * tuples;
             assert_eq!(bar_metrics(&bold), (300 + moved, 200 + moved as i16), "{tuples} tuples");
         }
+    }
+
+    #[test]
+    fn an_instance_of_a_font_file_is_named_by_the_index_of_the_face() {
+        use crate::shaping::{instance_index, shared_face_bytes};
+        let path = std::env::temp_dir().join(format!("rh-instance-{}.ttf", std::process::id()));
+        std::fs::write(&path, variable_bar_font()).unwrap();
+        let metrics = |index: u32| bar_metrics(&shared_face_bytes(&path, index).unwrap());
+        assert_eq!(metrics(instance_index(0, 900)), (500, 400));
+        // The weight the file already has: its own data.
+        assert_eq!(metrics(instance_index(0, 400)), metrics(0));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tracking_follows_the_normal_track_of_the_font() {
+        // Tracks -1 and 0, sizes 10 and 20 px.
+        let mut trak = vec![0, 1, 0, 0, 0, 0, 0, 12, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 36];
+        for (track, values) in [(-65536i32, 44u16), (0, 48)] {
+            trak.extend_from_slice(&track.to_be_bytes());
+            trak.extend_from_slice(&[0, 0]);
+            trak.extend_from_slice(&values.to_be_bytes());
+        }
+        for size in [10u32 << 16, 20 << 16] {
+            trak.extend_from_slice(&size.to_be_bytes());
+        }
+        for v in [-90i16, -90, 40, -20] {
+            trak.extend_from_slice(&v.to_be_bytes());
+        }
+        let font = crate::font_ext::sfnt::build_sfnt(0x00010000, &[(*b"trak", &trak)]);
+        assert_eq!([5.0, 10.0, 15.0, 20.0, 40.0].map(|size| tracking(&font, size)), [40, 40, 10, -20, -20]);
+        let variable = variable_bar_font();
+        assert_eq!(tracking(&variable, 15.0), 0);
+        assert_eq!(bar_metrics(&instantiate_tracked(&variable, &[(*b"wght", 900.0)], -30).unwrap()), (470, 400));
     }
 }
 
