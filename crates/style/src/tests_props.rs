@@ -2907,3 +2907,30 @@ fn the_generic_family_of_a_list_is_the_first_generic_keyword() {
     assert_eq!(of("Unknown"), (Family::Default, names(&["Unknown"])));
     assert_eq!(of("'serif'"), (Family::Serif, names(&["\"serif\""])));
 }
+
+/// The style of an element that is not rendered checks only the rules whose ancestors it has,
+/// and is the one it gets when it is rendered.
+#[test]
+fn rules_for_other_ancestors_are_not_checked_for_unrendered_elements() {
+    use crate::restyle::{ChainStyles, StyleEngine};
+    let mut css = String::from("#menu.on .t,.seen > ul .t{color:green}.none .t{color:blue}ul:hover .t{top:9px}.t{margin:1px}html .on b{width:7px}");
+    for i in 0..300 {
+        css.push_str(&format!(".page{i} .t{{width:{i}px}}#page{i} > .box .t{{height:{i}px}}"));
+    }
+    let doc = rabbithole_html::parse("<div class=seen><div id=menu class=on><ul class=page7><li><b class=t></b></li></ul></div></div>");
+    let (menu, target) = (doc.element_by_id("menu").unwrap(), doc.find_element("b").unwrap());
+    let state = MatchState::default();
+    let opts = StyleOptions { state: &state, resolve_url: &|_, s| Some(s.to_string()), document_base: "" };
+    let shown = StyleEngine::new(&[parse_stylesheet(&css)], &env()).full(&doc, &[parse_stylesheet(&css)], &opts).get(target).unwrap().clone();
+    css.push_str("#menu{display:none}");
+    let sheets = [parse_stylesheet(&css)];
+    let mut engine = StyleEngine::new(&sheets, &env());
+    let tree = engine.full(&doc, &sheets, &opts);
+    assert!(tree.get(menu).is_some() && tree.get(target).is_none());
+    crate::cascade::RULES_TRIED.with(|n| n.set(0));
+    let style = engine.unrendered_style(&doc, &opts, &tree, target, &mut ChainStyles::default()).unwrap();
+    let tried = crate::cascade::RULES_TRIED.with(|n| n.get());
+    assert!(tried < 300, "{tried} rules checked of 606 and the browser's own");
+    assert_eq!((style.color, &style.width, &style.margin), (shown.color, &shown.width, &shown.margin));
+    assert_eq!(style.color, Color::rgb(0, 128, 0));
+}
