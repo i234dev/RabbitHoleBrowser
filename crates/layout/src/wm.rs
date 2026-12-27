@@ -447,8 +447,11 @@ fn prepare_children(b: &mut LayoutBox, cache: &mut Cache) -> bool {
             let c = std::mem::replace(&mut b.children[i], LayoutBox::new(BoxKind::Block, None, b.style.clone()));
             b.children[i] = wrap(c, cache, false, WritingMode::HorizontalTb);
             has_orthogonal_flow = true;
-        } else if !vertical {
-            has_orthogonal_flow |= prepare_children(&mut b.children[i], cache);
+        } else if !vertical && !c.all_horizontal {
+            let c = &mut b.children[i];
+            let found = prepare_children(c, cache);
+            c.all_horizontal = !found;
+            has_orthogonal_flow |= found;
         }
     }
     has_orthogonal_flow

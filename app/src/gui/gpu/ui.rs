@@ -300,7 +300,7 @@ impl App {
                 let embeds = tab.embeds.patch_rects(frame, area, tab.shown_scroll(), scale);
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
                 let embeds: Vec<rabbithole_engine::gfx::Rect> = { let _ = tab; Vec::new() };
-                (embeds, frame.video_rects(area, tab.shown_scroll(), scale))
+                (embeds, { let mut own = frame.video_rects(area, tab.shown_scroll(), scale); own.extend(frame.backdrop_rects(area)); own })
             }
             None => return set,
         };

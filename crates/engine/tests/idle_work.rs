@@ -83,6 +83,27 @@ fn observed_elements_in_a_closed_menu_cost_no_styles() {
     assert_eq!(page.incr.unrendered_styles(), before, "styles of unrendered elements computed");
 }
 
+/// Measuring a closed menu takes no styles, and asking for the styles of its
+/// items computes each of its elements once, not every item's way up.
+#[test]
+fn elements_of_a_closed_menu_share_the_styles_above_them() {
+    let items: String = (0..40).map(|i| format!("<li><a class=t>i{i}</a></li>")).collect();
+    let (engine, mut page) = load(&format!(
+        "<!doctype html><style>#menu {{ display: none }} ul {{ --pad: 3px; font-size: 20px }} .t {{ padding: var(--pad); width: 2em }}</style>
+        <body><div id=menu><div><section><ul>{items}</ul></section></div></div></body>"
+    ));
+    let before = page.incr.unrendered_styles();
+    let sizes = "JSON.stringify([...document.querySelectorAll('.t')].reduce((s, e) => s + e.offsetWidth + e.offsetHeight + e.offsetLeft + e.offsetTop + e.clientWidth + e.clientHeight + e.scrollWidth + e.scrollHeight, 0))";
+    assert_eq!(engine.eval_in_page(&mut page, sizes), "'0'");
+    assert_eq!(page.incr.unrendered_styles(), before, "styles computed for lengths of zero");
+    let styles = "[...new Set([...document.querySelectorAll('.t')].map(e => { const s = getComputedStyle(e); return s.width + ' ' + s.paddingTop + ' ' + s.display }))].join()";
+    assert_eq!(engine.eval_in_page(&mut page, styles), "'40px 3px inline'");
+    // The two boxes, the list, its 40 items and their links.
+    assert_eq!(page.incr.unrendered_styles() - before, 83);
+    // What changes above them is seen.
+    assert_eq!(engine.eval_in_page(&mut page, &format!("document.querySelector('ul').style.cssText = '--pad: 5px; font-size: 10px'; {styles}")), "'20px 5px inline'");
+}
+
 /// Observers measure their targets again when boxes or styles may have
 /// changed, not after every change of the document.
 #[test]

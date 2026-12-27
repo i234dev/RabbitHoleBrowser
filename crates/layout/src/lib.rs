@@ -17,6 +17,7 @@ pub const MASK_IMAGE_KEY_PREFIX: &str = " ";
 mod background;
 mod border_image;
 mod block;
+mod box_index;
 mod motion;
 mod build;
 pub mod carousel;

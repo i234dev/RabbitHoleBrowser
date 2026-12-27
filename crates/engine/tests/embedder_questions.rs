@@ -101,7 +101,14 @@ fn a_page_whose_listeners_stay_is_not_read_again() {
     assert_eq!(reads(&p), before, "the listeners of the whole page were read again");
     let _ = e.eval_in_page(&mut p, "a.addEventListener('touchstart', () => {}); 1");
     assert_ne!(answers(&e, &p), first);
-    assert_eq!(reads(&p), before + 1);
+    // (Nor when listeners come and go one by one; only the last touch listener leaving is looked for.)
+    for i in 0..50 {
+        let _ = e.eval_in_page(&mut p, &format!("var g{i} = () => {{}}; for (const t of ['click', 'load', 'wheel', 'x{i}']) a.addEventListener(t, g{i}, {{passive: {}}}); a.onkeydown = g{i}; 1", i % 2 == 0));
+        assert!(p.script.host.as_ref().unwrap().any_listener_for(&format!("x{i}")) && p.script.host.as_ref().unwrap().any_blocking_listener_for("wheel"));
+        let _ = e.eval_in_page(&mut p, &format!("for (const t of ['click', 'load', 'wheel', 'x{i}']) a.removeEventListener(t, g{i}); 1"));
+        assert!(!p.script.host.as_ref().unwrap().any_listener_for(&format!("x{i}")) && p.script.host.as_ref().unwrap().any_listener_for("wheel"));
+    }
+    assert!(reads(&p) <= before + 1, "{} reads for listeners that come and go", reads(&p) - before);
 }
 
 fn scan(b: &rabbithole_engine::layout::LayoutBox, node: usize) -> Option<rabbithole_engine::gfx::Rect> {

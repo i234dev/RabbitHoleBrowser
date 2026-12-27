@@ -2,7 +2,8 @@
 //! Child frames are never sent back to a parent renderer.
 
 use super::placeholder::{Hole, Key, PLACEHOLDERS};
-use super::{Frame, Route, Tree, CHILD};
+use super::{Frame, Node, Route, Tree, CHILD, MAX_TREE_PIXELS};
+use crate::gui::content::Backdrop;
 use crate::gui::frame_surface::{placement, Surface};
 use rabbithole_engine::gfx::{Canvas, Rect};
 
@@ -18,6 +19,8 @@ pub(super) struct Placement {
     /// The frame is drawn rotated, scaled or skewed: the map from device px
     /// relative to `origin` to the child's box (see `RemoteMatte::xform`).
     pub(super) warp: Option<[f32; 6]>,
+    /// The frame's owner shows through it.
+    clear: bool,
 }
 
 #[derive(Default)]
@@ -29,6 +32,9 @@ pub(super) struct Display {
     surface: Surface,
     layers: Vec<Placement>,
     holes: Vec<Hole>,
+    /// Boxes that show the page for want of a picture, and who owns each: the
+    /// token its pixels have, and the owner's.
+    empty: Vec<(u8, u8)>,
     scratch: Scratch,
 }
 
@@ -42,6 +48,9 @@ struct ChildView {
     visible: Rect,
     scroll: (f32, f32),
     scale: f32,
+    /// For a frame its owner shows through: the owner's frame, its scroll and
+    /// where the child lies on it.
+    under: Option<(Route, u64, (f32, f32), (i32, i32))>,
 }
 
 #[derive(Default)]
@@ -80,6 +89,7 @@ impl Display {
         self.valid = false;
         self.layers.clear();
         self.holes.clear();
+        self.empty.clear();
     }
 
     pub(super) fn holes(&self) -> &[Hole] { &self.holes }
@@ -116,7 +126,7 @@ impl Display {
             let mut child = Canvas::new(side, side);
             child.data.fill(u32::from(token) + 1);
             assert!(display.surface.put(&mut page, &child, (0.0, 0.0), area, u32::from(token), token - 1, token));
-            display.layers.push(Placement { route, origin: (0.0, 0.0), clip: area, scroll: (0.0, 0.0), interactive: true, revision: 0, token, warp });
+            display.layers.push(Placement { route, origin: (0.0, 0.0), clip: area, scroll: (0.0, 0.0), interactive: true, revision: 0, token, warp, clear: false });
         }
         display
     }
@@ -171,7 +181,9 @@ impl Display {
 
     pub(super) fn hit(&self, x: f32, y: f32, scroll: (f32, f32)) -> Option<Placement> {
         if !self.valid || self.scroll != scroll { return None; }
-        let token = self.surface.hit(self.area.x + x * self.scale, self.area.y + y * self.scale)?;
+        let mut token = self.surface.hit(self.area.x + x * self.scale, self.area.y + y * self.scale)?;
+        // (An owner comes before its frames.)
+        while let Some(&(_, owner)) = self.empty.iter().find(|e| e.0 == token) { token = owner; }
         if token == 0 { return None; }
         self.layers.iter().find(|p| p.token == token).copied()
     }
@@ -190,6 +202,59 @@ fn placement_scroll(frame: &Frame, scroll: (f32, f32)) -> (f32, f32) {
 
 #[cfg(not(target_os = "android"))]
 fn placement_scroll(_frame: &Frame, scroll: (f32, f32)) -> (f32, f32) { scroll }
+
+/// Most device pixels of a box that shows the page while its document has no
+/// picture: what a document may have.
+const MAX_EMPTY_PIXELS: u64 = MAX_TREE_PIXELS;
+
+/// Whether the owner may show through `frame`, the last one of the document in
+/// the frame `spec`: it has no background of its own, and its color scheme is
+/// that of the frame's element (CSS Color Adjustment 1). Only the browser
+/// knows both; neither process is told.
+pub(super) fn shown_clear(spec: &rabbithole_engine::RemoteFrame, frame: &Frame) -> Option<()> {
+    (frame.backdrop == Backdrop::Clear { dark: spec.dark }).then_some(())
+}
+
+/// The documents already composed, for what lies under the next one.
+struct Owner<'a> {
+    nodes: &'a [Node],
+    layers: &'a [Placement],
+    root: &'a Frame,
+    area: Rect,
+    scroll: (f32, f32),
+    scale: f32,
+}
+
+impl Owner<'_> {
+    /// Paint into `dst`, whose corner lies at `corner` of the window, what the
+    /// document at `owner` (its frame `frame`) shows under one of its frames.
+    fn paint_under(&self, dst: &mut Canvas, owner: Placement, frame: &Frame, corner: (i32, i32), clip: Rect, under: &rabbithole_engine::RemoteUnder) {
+        if owner.token == 0 {
+            frame.present_under(dst, self.area, clip, corner, self.scroll, self.scale, true, under);
+            return;
+        }
+        // (The scratch canvas keeps the pixels of the child before: never leave them.)
+        let node = &self.nodes[owner.token as usize - 1];
+        let through = owner.clear.then(|| {
+            let (at, above) = if node.owner.tab & CHILD == 0 { (None, self.root) } else {
+                let at = self.layers.iter().find(|p| p.route == node.owner).copied()?;
+                (Some(at), self.nodes[at.token as usize - 1].document.as_ref()?.frame.as_ref()?)
+            };
+            Some((at, above, above.unders.iter().find(|u| u.id == node.spec.id)?))
+        }).flatten();
+        if let Some((at, above, patch)) = through {
+            let at = at.unwrap_or(Placement { token: 0, ..owner });
+            self.paint_under(dst, at, above, corner, clip, patch);
+        }
+        let Some(doc) = node.document.as_ref() else {
+            dst.fill_rect(clip, rabbithole_engine::gfx::Color::WHITE);
+            return;
+        };
+        let area = Rect::new(0.0, 0.0, doc.view.width as f32, doc.view.height as f32);
+        let from = (corner.0 - owner.origin.0.round() as i32, corner.1 - owner.origin.1.round() as i32);
+        frame.present_under(dst, area, clip, from, doc.scroll, self.scale, through.is_none(), under);
+    }
+}
 
 impl Tree {
     pub(in crate::gui) fn present(&mut self, root: &Frame, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) {
@@ -211,10 +276,9 @@ impl Tree {
         // that have already been replaced by another document.
         for (index, node) in self.nodes.iter().enumerate() {
             if node.spec.clip.is_empty() { continue; }
-            let Some(doc) = node.document.as_ref() else { continue };
-            let Some(frame) = doc.frame.as_ref() else { continue };
-            let raster = doc.view.scale;
-            if (frame.scale - raster).abs() >= 0.001 || (doc.view.device_scale - scale).abs() >= 0.001 { continue; }
+            // The document and its picture for the box it has now.
+            let ready = node.document.as_ref().and_then(|doc| Some((doc, doc.frame.as_ref()?)))
+                .filter(|(doc, frame)| (frame.scale - doc.view.scale).abs() < 0.001 && (doc.view.device_scale - scale).abs() < 0.001);
             let parent = if node.owner.tab & CHILD != 0 {
                 // A frame is placed by moving it from its owner's corner. Inside a
                 // rotated, scaled or skewed owner that would draw it, and give it
@@ -224,7 +288,7 @@ impl Tree {
             } else {
                 Placement {
                     route: node.owner, origin: (area.x, area.y), clip: area,
-                    scroll: display.scroll, interactive: true, revision: root.remote_revision, token: 0, warp: None,
+                    scroll: display.scroll, interactive: true, revision: root.remote_revision, token: 0, warp: None, clear: false,
                 }
             };
             let (expected, owner_frame) = if parent.token == 0 {
@@ -241,6 +305,30 @@ impl Tree {
             let clip = clip.intersect(&area);
             if clip.is_empty() { continue; }
 
+            // The matte, if any, says how the owner combined the frame with its own layers.
+            let matte = owner_frame.mattes.iter().find(|m| m.id == node.spec.id);
+            let warp = matte.and_then(|m| m.xform);
+            let marker = rabbithole_engine::remote_frame_color(node.spec.id);
+            let corner = (x.round() as i32, y.round() as i32);
+            let patch = owner_frame.unders.iter().find(|u| u.id == node.spec.id).filter(|_| warp.is_none() && !node.spec.warped);
+            let Some((doc, frame)) = ready else {
+                // Nothing to show yet: the page shows through, as through an
+                // empty document. The box stays the owner's.
+                let Some(patch) = patch else { continue };
+                let size = ((node.spec.rect.w * scale).round().max(1.0) as u32, (node.spec.rect.h * scale).round().max(1.0) as u32);
+                if u64::from(size.0) * u64::from(size.1) > MAX_EMPTY_PIXELS { continue; }
+                let (nodes, layers) = (&self.nodes, &display.layers);
+                let scratch = display.scratch.pixels(size, None, |dst| {
+                    let visible = Rect::new((clip.x - x).floor() - 1.0, (clip.y - y).floor() - 1.0, clip.w.ceil() + 3.0, clip.h.ceil() + 3.0);
+                    let visible = visible.intersect(&Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32));
+                    Owner { nodes, layers, root, area, scroll, scale }.paint_under(dst, parent, owner_frame, corner, visible, patch);
+                });
+                let token = (index + 1) as u8;
+                let (_, composed) = display.surface.put_composed(dst, scratch, size, (x, y), clip, marker, parent.token, token, matte, false);
+                if composed { display.empty.push((token, parent.token)); }
+                continue;
+            };
+            let raster = doc.view.scale;
             let (w, h) = (doc.view.width, doc.view.height);
             let route = Route::of(&doc.handle);
             // Paint just the source pixels needed for the device clip.
@@ -249,9 +337,6 @@ impl Tree {
                 ((node.spec.rect.w * scale).round().max(1.0) as u32, (node.spec.rect.h * scale).round().max(1.0) as u32)
             };
             let (sx, sy) = (w as f32 / target.0 as f32, h as f32 / target.1 as f32);
-            // The matte, if any, says how the owner combined the frame with its own layers.
-            let matte = owner_frame.mattes.iter().find(|m| m.id == node.spec.id);
-            let warp = matte.and_then(|m| m.xform);
             // Turned, and the owner sent no map for it: moving it into place would misplace it.
             if node.spec.warped && warp.is_none() { continue; }
             // A warped frame is sampled anywhere in its box.
@@ -259,13 +344,37 @@ impl Tree {
                 Rect::new(((clip.x - x) * sx).floor() - 1.0, ((clip.y - y) * sy).floor() - 1.0,
                     (clip.w * sx).ceil() + 3.0, (clip.h * sy).ceil() + 3.0)
             };
+            // What the owner painted under a frame without a background: the frame is
+            // painted over that instead of its own opaque base. (At another raster scale,
+            // turned, or until the owner tells, it shows opaque.)
+            let under = shown_clear(&node.spec, frame).filter(|_| target == (w, h) && raster == scale).and(patch);
+            let scroll_of_owner = if parent.token == 0 { scroll } else {
+                self.nodes[parent.token as usize - 1].document.as_ref().map_or((0.0, 0.0), |d| d.scroll)
+            };
             // A video can advance without a new frame from the renderer.
-            let view = frame.video.is_empty().then_some(ChildView { route, seq: frame.seq, visible, scroll: doc.scroll, scale: raster });
+            let still = frame.video.is_empty() && (under.is_none() || !parent.clear && owner_frame.is_still());
+            let view = still.then(|| ChildView {
+                route, seq: frame.seq, visible, scroll: doc.scroll, scale: raster,
+                under: under.map(|_| (node.owner, owner_frame.seq, scroll_of_owner, corner)),
+            });
+            let (nodes, layers) = (&self.nodes, &display.layers);
             let scratch = display.scratch.pixels((w, h), view, |dst| {
-                frame.present_within(dst, Rect::new(0.0, 0.0, w as f32, h as f32), visible, doc.scroll, raster);
+                let whole = Rect::new(0.0, 0.0, w as f32, h as f32);
+                match under {
+                    Some(under) => {
+                        Owner { nodes, layers, root, area, scroll, scale }.paint_under(dst, parent, owner_frame, corner, visible.intersect(&whole), under);
+                        frame.present_over(dst, whole, visible, doc.scroll, raster);
+                    }
+                    // Its own scheme's canvas, which the element does not have.
+                    None if frame.backdrop == Backdrop::Clear { dark: true } => {
+                        let [r, g, b] = rabbithole_engine::DARK_CANVAS;
+                        dst.fill_rect(whole, rabbithole_engine::gfx::Color::rgb(r, g, b));
+                        frame.present_over(dst, whole, visible, doc.scroll, raster);
+                    }
+                    None => { frame.present_within(dst, whole, visible, doc.scroll, raster); }
+                }
             });
             let token = (index + 1) as u8;
-            let marker = rabbithole_engine::remote_frame_color(node.spec.id);
             // Under the owner's own translucent layers the marker is not intact:
             // the owner's matte says what it became. Only documents with
             // children of their own need the per-pixel record for them.
@@ -278,7 +387,7 @@ impl Tree {
                 display.layers.push(Placement {
                     route, origin: (x, y), clip,
                     scroll: placement_scroll(frame, doc.scroll), revision: frame.remote_revision,
-                    interactive: node.spec.interactive && parent.interactive && owned, token, warp,
+                    interactive: node.spec.interactive && parent.interactive && owned, token, warp, clear: under.is_some(),
                 });
             }
         }
@@ -297,7 +406,7 @@ impl Tree {
         let scroll = placement_scroll(root, scroll);
         let baked_at = (!root.has_moving_layers()).then_some(root.scroll);
         for node in &self.nodes {
-            if node.owner.tab & CHILD != 0 || node.spec.clip.is_empty() || node.document.as_ref().is_none_or(|d| d.frame.is_none()) { continue; }
+            if node.owner.tab & CHILD != 0 || node.spec.clip.is_empty() || node.document.as_ref().is_none_or(|d| d.frame.is_none()) && !root.unders.iter().any(|u| u.id == node.spec.id) { continue; }
             let (_, clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor, (area.x, area.y), scroll, area, scale, baked_at);
             let clip = clip.intersect(&area);
             if !clip.is_empty() { out.push(clip); }
@@ -336,6 +445,9 @@ impl Tree {
 }
 
 #[cfg(test)]
+mod clear_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::gui::embedded::{placeholder::Kind, Route};
@@ -345,7 +457,7 @@ mod tests {
         let mut d = Display::default();
         let route = Route { tab: 1, epoch: 2 };
         let visible = Rect::new(0.0, 0.0, 4.0, 3.0);
-        let first = ChildView { route, seq: 5, visible, scroll: (0.0, 0.0), scale: 1.0 };
+        let first = ChildView { route, seq: 5, visible, scroll: (0.0, 0.0), scale: 1.0, under: None };
         let size = (4, 3);
         let fill = |n| move |c: &mut Canvas| c.data.fill(n);
         d.scratch.pixels(size, Some(first), fill(1));
@@ -377,7 +489,7 @@ mod tests {
         let mut dst = Canvas::new(3, 1);
         let clip = Rect::new(0.0, 0.0, 3.0, 1.0);
         let view = ChildView {
-            route: Route { tab: 4, epoch: 7 }, seq: 3, visible: clip, scroll: (0.0, 0.0), scale: 1.0,
+            route: Route { tab: 4, epoch: 7 }, seq: 3, visible: clip, scroll: (0.0, 0.0), scale: 1.0, under: None,
         };
         for parent in [[1, 1, 1], [1, 2, 1]] {
             dst.data.copy_from_slice(&parent);

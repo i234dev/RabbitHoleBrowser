@@ -224,6 +224,11 @@ mod tests {
     /// advance at wght 400; at wght 900 its right edge and advance grow by
     /// 200 units.
     pub(crate) fn variable_bar_font() -> Vec<u8> {
+        variable_bar_font_with(1)
+    }
+
+    /// The same change split among `tuples` variations.
+    fn variable_bar_font_with(tuples: u16) -> Vec<u8> {
         let mut head = vec![0u8; 54];
         head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
         head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
@@ -273,22 +278,27 @@ mod tests {
         }
         fvar.extend_from_slice(&0u16.to_be_bytes());
         fvar.extend_from_slice(&256u16.to_be_bytes());
-        // gvar: glyph 1 has one tuple peaking at wght max: points 2 and 3
+        // gvar: the tuples of glyph 1 peak at wght max, where points 2 and 3
         // and the right phantom point move 200 units right.
+        let step = 200 / tuples as i16;
         let mut data = Vec::new();
         data.push(0); // all points
         data.push(0x40 | 7); // 8 x deltas as words
-        for d in [0i16, 0, 200, 200, 0, 200, 0, 0] {
+        for d in [0i16, 0, step, step, 0, step, 0, 0] {
             data.extend_from_slice(&d.to_be_bytes());
         }
         data.push(0x80 | 7); // 8 zero y deltas
         let mut var = Vec::new();
-        var.extend_from_slice(&1u16.to_be_bytes()); // one tuple
-        var.extend_from_slice(&10u16.to_be_bytes()); // data offset
-        var.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        var.extend_from_slice(&(0x8000u16 | 0x2000).to_be_bytes()); // embedded peak, private points
-        var.extend_from_slice(&0x4000u16.to_be_bytes()); // peak 1.0
-        var.extend_from_slice(&data);
+        var.extend_from_slice(&tuples.to_be_bytes());
+        var.extend_from_slice(&(4 + 6 * tuples).to_be_bytes()); // data offset
+        for _ in 0..tuples {
+            var.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            var.extend_from_slice(&(0x8000u16 | 0x2000).to_be_bytes()); // embedded peak, private points
+            var.extend_from_slice(&0x4000u16.to_be_bytes()); // peak 1.0
+        }
+        for _ in 0..tuples {
+            var.extend_from_slice(&data);
+        }
         while var.len() % 2 != 0 {
             var.push(0);
         }
@@ -339,6 +349,18 @@ mod tests {
         assert!(instantiate(&font, &[(*b"wdth", 75.0)]).is_none());
         let sans = include_bytes!("../../../../assets/fonts/DejaVuSans.ttf");
         assert!(instantiate(sans, &[(*b"wght", 700.0)]).is_none());
+    }
+
+    /// Fonts with several axes give a glyph more variations than fit in the
+    /// parser's fixed list: their glyphs must not come out empty.
+    #[test]
+    fn glyphs_with_many_variations_keep_their_outline() {
+        for tuples in [32, 33, 40, 100] {
+            let font = variable_bar_font_with(tuples);
+            let bold = instantiate(&font, &[(*b"wght", 900.0)]).unwrap();
+            let moved = 200 / tuples * tuples;
+            assert_eq!(bar_metrics(&bold), (300 + moved, 200 + moved as i16), "{tuples} tuples");
+        }
     }
 }
 

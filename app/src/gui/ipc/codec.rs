@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use rabbithole_engine::consent::{Choice, ConsentOutcome};
 use rabbithole_engine::gfx::{Color, Image, Rect};
-use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoGroupFilter, VideoPlane, MAX_GROUP_FILTERS, MAX_VIDEO_BACKDROPS};
+use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoGroupFilter, VideoPlane, LiveBackdrop, MAX_COVER_RUNS, MAX_LIVE_FILTERS, MAX_GROUP_FILTERS, MAX_VIDEO_BACKDROPS};
 use rabbithole_engine::layout::{display_list::StickyAnchor, StickyPatch};
 use rabbithole_engine::net::{Initiator,
     Body, CacheMode, CredentialsMode, Destination, NavigationRedirectContext, NetEvent, Priority, RedirectMode, ReferrerPolicy,
@@ -43,7 +43,7 @@ use rabbithole_engine::{Modifiers, Viewport};
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
 use crate::autocookies::{ConsentMode, ConsentPolicy, ConsentEvent, SiteRule};
 use crate::gui::browsing_context::BlankOrigin;
-use crate::gui::content::{ContentSettings, DomRow, Frame, FromContent, KeyInput, NodeDetails, PageState, Pixels, ToContent, TouchPhase, ViewSize};
+use crate::gui::content::{Backdrop, ContentSettings, DomRow, Frame, FromContent, KeyInput, NodeDetails, PageState, Pixels, ToContent, TouchPhase, ViewSize};
 use crate::gui::shortcut::{IconCandidate, PageLinks};
 
 #[cfg(any(test, target_os = "android"))]
@@ -936,6 +936,103 @@ fn decode_mattes(r: &mut Reader) -> Result<Vec<rabbithole_engine::RemoteMatte>, 
     Ok(out)
 }
 
+fn encode_backdrop(b: Backdrop, w: &mut Writer) {
+    w.u8(match b {
+        Backdrop::Opaque => 0,
+        Backdrop::Clear { dark: false } => 1,
+        Backdrop::Clear { dark: true } => 2,
+    });
+}
+
+fn decode_frame_backdrop(r: &mut Reader) -> Result<Backdrop, WireError> {
+    match r.u8()? {
+        0 => Ok(Backdrop::Opaque),
+        1 => Ok(Backdrop::Clear { dark: false }),
+        2 => Ok(Backdrop::Clear { dark: true }),
+        _ => Err(WireError::Invalid("frame backdrop")),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn encode_unders(unders: &[rabbithole_engine::RemoteUnder], w: &mut Writer) {
+    w.len(unders.len());
+    for u in unders {
+        u.id.encode(w);
+        w.u32(u32::from(u.layer));
+        w.len(u.pieces.len());
+        for p in &u.pieces {
+            p.stamp.encode(w);
+            w.u32(p.offset.0 as u32);
+            w.u32(p.offset.1 as u32);
+            w.u32(p.width);
+            w.u32(p.height);
+        }
+    }
+}
+
+/// What lies under the frames, in pieces named by their stamps: the pixels of
+/// each came before in a message of its own ([`encode_under_pixels`]) and are
+/// left empty here. The limits are those the page's side keeps to.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn decode_unders(r: &mut Reader) -> Result<Vec<rabbithole_engine::RemoteUnder>, WireError> {
+    use rabbithole_engine::{RemoteUnder, UnderPiece, MAX_UNDER_FRAMES, MAX_UNDER_PIECES, UNDER_PIECE};
+    let n = r.len(8 + 4 + 8)?;
+    if n > MAX_UNDER_FRAMES { return Err(WireError::Length(n as u64)); }
+    let mut left = MAX_UNDER_PIECES;
+    let mut out = Vec::with_capacity(n);
+    let mut seen = std::collections::HashSet::with_capacity(n);
+    for _ in 0..n {
+        let id = u64::decode(r)?;
+        if !seen.insert(id) { return Err(WireError::Invalid("duplicate under")); }
+        let layer = u16::try_from(r.u32()?).map_err(|_| WireError::Invalid("under layer"))?;
+        let count = r.len(8 + 8 + 8)?;
+        if count > left { return Err(WireError::Length(count as u64)); }
+        left -= count;
+        let mut pieces = Vec::with_capacity(count);
+        for _ in 0..count {
+            let stamp = u64::decode(r)?;
+            let offset = (r.u32()? as i32, r.u32()? as i32);
+            let (width, height) = (r.u32()?, r.u32()?);
+            // (A piece may stand out of its window on each side.)
+            let near = |v: i32| (-(UNDER_PIECE as i32)..=MAX_DIMENSION as i32).contains(&v);
+            if !(1..=UNDER_PIECE).contains(&width) || !(1..=UNDER_PIECE).contains(&height) || !near(offset.0) || !near(offset.1) {
+                return Err(WireError::Invalid("under placement"));
+            }
+            pieces.push(UnderPiece { stamp, offset, width, height, pixels: Default::default() });
+        }
+        out.push(RemoteUnder { id, layer, pieces });
+    }
+    Ok(out)
+}
+
+/// A patch names a layer the frame can have: a tile frame has more layers than
+/// bands (its tile layers).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn check_unders(unders: &[rabbithole_engine::RemoteUnder], layers: usize, (width, height): (u32, u32)) -> Result<(), WireError> {
+    let layers = layers + if width == 0 || height == 0 { MAX_LAYERS } else { 0 };
+    if unders.iter().any(|u| usize::from(u.layer) > layers) { return Err(WireError::Invalid("under layer")); }
+    Ok(())
+}
+
+/// The pixels of one piece of what lies under a frame.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+pub(super) fn encode_under_pixels(pixels: &rabbithole_engine::MattePixels, w: &mut Writer) {
+    w.u32(pixels.len() as u32);
+    encode_runs(pixels, w);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+pub(super) fn decode_under_pixels(r: &mut Reader) -> Result<rabbithole_engine::MattePixels, WireError> {
+    let area = r.u32()?;
+    let most = rabbithole_engine::UNDER_PIECE * rabbithole_engine::UNDER_PIECE;
+    if area == 0 || area > most { return Err(WireError::Invalid("under size")); }
+    let pixels = decode_runs(r, u64::from(area), &mut (most as usize * 8), "under pixels")?;
+    // Premultiplied.
+    let sound = |p: u32| { let a = p >> 24; (p >> 16 & 0xff) <= a && (p >> 8 & 0xff) <= a && (p & 0xff) <= a };
+    if !pixels.runs().iter().all(|&(_, p)| sound(p)) { return Err(WireError::Invalid("under alpha")); }
+    Ok(pixels)
+}
+
 /// Encode a frame. With `pixels == false` the canvas pixels are left out
 /// (only its size is written): the transport delivers them through shared
 /// memory and hands them to [`decode_frame`]. `video` and `raster_timing`
@@ -954,10 +1051,12 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
         frame.remote_revision.encode(w);
         encode_mattes(&frame.mattes, w);
     }
+    encode_backdrop(frame.backdrop, w);
     frame.content.encode(w);
     frame.min_scroll_x.encode(w);
     frame.background.encode(w);
     frame.scroll_containers.as_slice().encode(w);
+    encode_touch_areas(&frame.touch_areas, w);
     frame.blocked_buttons.as_slice().encode(w);
     #[cfg(target_os = "android")]
     mode.write_layers(&frame.layers, w);
@@ -966,6 +1065,8 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
         w.len(frame.layers.len());
         for layer in &frame.layers { layer.encode(w); }
     }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    encode_unders(&frame.unders, w);
     w.u32(frame.canvas.width);
     w.u32(frame.canvas.height);
     pixels.encode(w);
@@ -1000,10 +1101,12 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     let mode = mobile::Mode::decode(r)?;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     let (remote_revision, mattes) = (u64::decode(r)?, decode_mattes(r)?);
+    let backdrop = decode_frame_backdrop(r)?;
     let content = <(f32, f32)>::decode(r)?;
     let min_scroll_x = Frame::sanitize_min_scroll_x(f32::decode(r)?);
     let background = Color::decode(r)?;
     let scroll_containers = Vec::<(Rect, bool, bool, bool)>::decode(r)?;
+    let touch_areas = decode_touch_areas(r)?;
     let blocked_buttons = Vec::<(Rect, bool)>::decode(r)?;
     #[cfg(target_os = "android")]
     let layers = mode.read_layers(r)?;
@@ -1015,8 +1118,12 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         for _ in 0..n { layers.push(Arc::new(PageLayer::decode(r)?)); }
         layers
     };
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    let unders = decode_unders(r)?;
     let (width, height) = (r.u32()?, r.u32()?);
     if width > MAX_DIMENSION || height > MAX_DIMENSION { return Err(WireError::Invalid("frame size")); }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    check_unders(&unders, layers.len(), (width, height))?;
     let canvas = if bool::decode(r)? {
         if !inline { return Err(WireError::Invalid("inline pixels in credited frame")); }
         let data = r.u32_vec()?;
@@ -1036,8 +1143,64 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         remote_revision,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         mattes: Arc::new(mattes),
-        seq, video: Vec::new(), layers, raster_timing: None, canvas, tiles: None, origin, scale, scroll, content, min_scroll_x, background, scroll_containers: Arc::new(scroll_containers), blocked_buttons: Arc::new(blocked_buttons),
+        backdrop,
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        unders: Arc::new(unders),
+        seq, video: Vec::new(), layers, raster_timing: None, canvas, tiles: None, origin, scale, scroll, content, min_scroll_x, background, scroll_containers: Arc::new(scroll_containers), touch_areas: Arc::new(touch_areas), blocked_buttons: Arc::new(blocked_buttons),
     })
+}
+
+/// The areas a touch can be cancelled in or `touch-action` forbids a pan:
+/// at most `MAX_TOUCH_AREAS`, all of them numbers.
+fn encode_touch_areas(t: &rabbithole_engine::TouchAreas, w: &mut Writer) {
+    t.everywhere.encode(w);
+    t.action.encode(w);
+    t.action_unknown.encode(w);
+    w.len(t.areas.len());
+    for a in &t.areas {
+        a.rect.encode(w);
+        a.fixed.encode(w);
+        a.listener.encode(w);
+        a.action.encode(w);
+        a.unknown.encode(w);
+    }
+    t.start_everywhere.encode(w);
+    w.len(t.starts.len());
+    for (rect, fixed) in &t.starts {
+        rect.encode(w);
+        fixed.encode(w);
+    }
+}
+
+fn decode_touch_areas(r: &mut Reader) -> Result<rabbithole_engine::TouchAreas, WireError> {
+    let pans = |r: &mut Reader| -> Result<u8, WireError> {
+        let bits = u8::decode(r)?;
+        if bits > crate::gui::touch::TOUCH_ACTION_AUTO { return Err(WireError::Invalid("touch action")); }
+        Ok(bits)
+    };
+    let everywhere = bool::decode(r)?;
+    let action = pans(r)?;
+    let action_unknown = bool::decode(r)?;
+    // Each area takes four floats and four bytes.
+    let n = r.len(20)?;
+    if n > rabbithole_engine::MAX_TOUCH_AREAS { return Err(WireError::Invalid("touch areas")); }
+    let mut areas = Vec::with_capacity(n);
+    for _ in 0..n {
+        let rect = Rect::decode(r)?;
+        if ![rect.x, rect.y, rect.w, rect.h].iter().all(|v| v.is_finite()) { return Err(WireError::Invalid("touch area")); }
+        let (fixed, listener) = (bool::decode(r)?, bool::decode(r)?);
+        areas.push(rabbithole_engine::TouchArea { rect, fixed, listener, action: pans(r)?, unknown: bool::decode(r)? });
+    }
+    let start_everywhere = bool::decode(r)?;
+    let n = r.len(17)?;
+    if n > rabbithole_engine::MAX_TOUCH_AREAS { return Err(WireError::Invalid("touch areas")); }
+    let mut starts = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (rect, fixed) = <(Rect, bool)>::decode(r)?;
+        if ![rect.x, rect.y, rect.w, rect.h].iter().all(|v| v.is_finite()) { return Err(WireError::Invalid("touch area")); }
+        starts.push((rect, fixed));
+    }
+    Ok(rabbithole_engine::TouchAreas { everywhere, action, action_unknown, areas, starts, start_everywhere })
 }
 
 // ------------------------------------------------------------------- tiles
@@ -1074,7 +1237,7 @@ pub struct WireTile {
 /// Bytes a tile takes at least on the wire (layer, column, row, generation, tag).
 const WIRE_TILE_MIN: usize = 2 + 4 + 4 + 8 + 1 + 1;
 /// Bytes a layer takes on the wire.
-const WIRE_LAYER_BYTES: usize = 2 + 1 + 8 + 8 + 8 + 1 + 1 + 1;
+const WIRE_LAYER_BYTES: usize = 2 + 1 + 8 + 8 + 8 + 1 + 1 + 1 + 1;
 
 /// Write the tile part of a tile frame: the layer tree and one entry per tile.
 pub fn encode_tiles(tree: &LayerTree, tiles: &[WireTile], w: &mut Writer) {
@@ -1094,6 +1257,17 @@ pub fn encode_tiles(tree: &LayerTree, tiles: &[WireTile], w: &mut Writer) {
                 w.u8(1);
                 for v in p.transform { v.encode(w); }
                 p.opacity.encode(w);
+            }
+        }
+        match &l.backdrop {
+            None => w.u8(0),
+            Some(b) => {
+                w.u8(1);
+                for v in [b.x, b.y, b.w, b.h] { w.u32(v); }
+                w.len(b.filters.len());
+                for f in &b.filters { encode_plain_filter(f, w); }
+                w.len(b.cover.len());
+                for &(n, v) in &b.cover { w.u32(n); w.u8(v); }
             }
         }
         match &l.sticky {
@@ -1161,6 +1335,21 @@ pub fn decode_tiles(r: &mut Reader) -> Result<(LayerTree, Vec<WireTile>), WireEr
             }
             t => return Err(WireError::Tag("LayerProps", t as u32)),
         };
+        let backdrop = match r.u8()? {
+            0 => None,
+            1 => {
+                let (x, y, w, h) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                let n = r.len(5)?;
+                if n > MAX_LIVE_FILTERS { return Err(WireError::Length(n as u64)); }
+                let filters = (0..n).map(|_| decode_plain_filter(r)).collect::<Result<Vec<_>, _>>()?;
+                let n = r.len(5)?;
+                if n > MAX_COVER_RUNS { return Err(WireError::Length(n as u64)); }
+                let mut cover = Vec::with_capacity(n);
+                for _ in 0..n { cover.push((r.u32()?, r.u8()?)); }
+                Some(Arc::new(LiveBackdrop { x, y, w, h, filters, cover }))
+            }
+            t => return Err(WireError::Tag("LiveBackdrop", t as u32)),
+        };
         let sticky = match r.u8()? {
             0 => None,
             1 => {
@@ -1170,7 +1359,7 @@ pub fn decode_tiles(r: &mut Reader) -> Result<(LayerTree, Vec<WireTile>), WireEr
             }
             t => return Err(WireError::Tag("StickyAnchor", t as u32)),
         };
-        layers.push(LayerInfo { id, kind, origin_dev, size_dev, offset_dev, opaque, sticky, props });
+        layers.push(LayerInfo { id, kind, origin_dev, size_dev, offset_dev, opaque, sticky, props, backdrop });
     }
     let tree = LayerTree { layers, scale, background };
     if !tree_valid(&tree) { return Err(WireError::Invalid("tile layer tree")); }
@@ -1308,6 +1497,30 @@ impl Encode for VideoInfo {
     }
 }
 
+/// A filter function of one number.
+fn decode_plain_filter(r: &mut Reader) -> Result<FilterOp, WireError> {
+    let tag = r.u8()?;
+    let v = f32::decode(r)?;
+    if !v.is_finite() || v.abs() > 1e4 { return Err(WireError::Invalid("backdrop filter")); }
+    Ok(match tag {
+        0 => FilterOp::Blur(v), 1 => FilterOp::Brightness(v), 2 => FilterOp::Contrast(v), 3 => FilterOp::Grayscale(v),
+        4 => FilterOp::Sepia(v), 5 => FilterOp::Saturate(v), 6 => FilterOp::HueRotate(v), 7 => FilterOp::Invert(v),
+        8 => FilterOp::Opacity(v), _ => return Err(WireError::Invalid("backdrop filter tag")),
+    })
+}
+
+fn encode_plain_filter(f: &FilterOp, w: &mut Writer) {
+    let (tag, v) = match f {
+        FilterOp::Blur(v) => (0u8, *v), FilterOp::Brightness(v) => (1, *v), FilterOp::Contrast(v) => (2, *v), FilterOp::Grayscale(v) => (3, *v),
+        FilterOp::Sepia(v) => (4, *v), FilterOp::Saturate(v) => (5, *v), FilterOp::HueRotate(v) => (6, *v), FilterOp::Invert(v) => (7, *v),
+        FilterOp::Opacity(v) => (8, *v),
+        // (Never carried: the receiver refuses the tag.)
+        FilterOp::DropShadow { .. } | FilterOp::Url(_) => (255, 0.0),
+    };
+    w.u8(tag);
+    v.encode(w);
+}
+
 fn decode_backdrop(r: &mut Reader) -> Result<VideoBackdrop, WireError> {
     let rect = sane_rect(Rect::decode(r)?)?;
     let mut radii = [(0.0f32, 0.0f32); 4];
@@ -1320,14 +1533,7 @@ fn decode_backdrop(r: &mut Reader) -> Result<VideoBackdrop, WireError> {
     if n > 16 { return Err(WireError::Length(n as u64)); }
     let mut filters = Vec::with_capacity(n);
     for _ in 0..n {
-        let tag = r.u8()?;
-        let v = f32::decode(r)?;
-        if !v.is_finite() || v.abs() > 1e4 { return Err(WireError::Invalid("backdrop filter")); }
-        filters.push(match tag {
-            0 => FilterOp::Blur(v), 1 => FilterOp::Brightness(v), 2 => FilterOp::Contrast(v), 3 => FilterOp::Grayscale(v),
-            4 => FilterOp::Sepia(v), 5 => FilterOp::Saturate(v), 6 => FilterOp::HueRotate(v), 7 => FilterOp::Invert(v),
-            8 => FilterOp::Opacity(v), _ => return Err(WireError::Invalid("backdrop filter tag")),
-        });
+        filters.push(decode_plain_filter(r)?);
     }
     Ok(VideoBackdrop { rect, radii, filters })
 }
@@ -1412,6 +1618,7 @@ impl Decode for VideoInfo {
 }
 
 // --------------------------------------------------------------- messages
+
 
 impl Encode for ToContent {
     fn encode(&self, w: &mut Writer) {
@@ -1684,6 +1891,7 @@ impl Encode for FromContent {
             FromContent::OpenTab(request) => { w.tag(14); request.encode(w); }
             FromContent::Redirected { url, referrer_policy } => { w.tag(41); url.encode(w); referrer_policy.encode(w); }
             FromContent::NoDocument => w.tag(42),
+            FromContent::LoadSeen(n) => { w.tag(47); n.encode(w); }
             FromContent::OpenContext(id) => { w.tag(15); id.encode(w); }
             FromContent::FocusContext(id) => { w.tag(16); id.encode(w); }
             FromContent::CloseContext(id) => { w.tag(17); id.encode(w); }
@@ -1704,7 +1912,7 @@ impl Encode for FromContent {
             FromContent::Consent(event) => { w.tag(32); event.encode(w); }
             FromContent::Crashed(text) => { w.tag(33); text.encode(w); }
             FromContent::PressRejected => w.tag(37),
-            FromContent::TouchAck { seq, prevented, touch_action } => { w.tag(38); seq.encode(w); prevented.encode(w); touch_action.encode(w); }
+            FromContent::TouchAck { seq, prevented, touch_action, listening } => { w.tag(38); seq.encode(w); prevented.encode(w); touch_action.encode(w); listening.encode(w); }
             FromContent::LayerProps { seq, props } => {
                 w.tag(39);
                 seq.encode(w);
@@ -1771,7 +1979,7 @@ impl FromContent {
             32 => FromContent::Consent(ConsentEvent::decode(r)?),
             33 => FromContent::Crashed(String::decode(r)?),
             37 => FromContent::PressRejected,
-            38 => FromContent::TouchAck { seq: u32::decode(r)?, prevented: bool::decode(r)?, touch_action: u8::decode(r)? },
+            38 => FromContent::TouchAck { seq: u32::decode(r)?, prevented: bool::decode(r)?, touch_action: u8::decode(r)?, listening: bool::decode(r)? },
             39 => {
                 let seq = u64::decode(r)?;
                 let n = r.len(2 + 7 * 4)?;
@@ -1791,6 +1999,7 @@ impl FromContent {
             40 => FromContent::ReloadEntry(Url::decode(r)?),
             41 => FromContent::Redirected { url: Url::decode(r)?, referrer_policy: ReferrerPolicy::decode(r)? },
             42 => FromContent::NoDocument,
+            47 => FromContent::LoadSeen(u32::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1882,6 +2091,7 @@ mod tests {
             F::FindResult { .. } => 26, F::Download(_) => 27, F::Network(_) => 28, F::DomTree(_) => 29,
             F::ElementsHtml(_) => 30, F::NodeDetails(_) => 31, F::Consent(_) => 32, F::Crashed(_) => 33,
             F::ShortcutLinks(_) => 34, F::ReloadEntry(_) => 40, F::Redirected { .. } => 41, F::NoDocument => 42,
+            F::LoadSeen(_) => LOAD_SEEN,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
@@ -1891,6 +2101,8 @@ mod tests {
         }
     }
     const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 43 } else { 41 };
+    /// (Its tag; those before it from `FROM_COUNT` on are not taken yet.)
+    const LOAD_SEEN: usize = 47;
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message() -> rabbithole_engine::RemoteMessage {
@@ -2003,6 +2215,9 @@ mod tests {
             remote_revision: 17,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             mattes: Arc::new(vec![matte(5), matte(9)]),
+            backdrop: Backdrop::Clear { dark: true },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            unders: Arc::new(vec![under(5, 0), under(9, 2)]),
             video: Vec::new(),
             layers: vec![
                 Arc::new(layer(LayerMotion::Fixed)),
@@ -2020,6 +2235,14 @@ mod tests {
             remote_revision: 0,
             scroll_containers: Arc::new(vec![(Rect::new(1.0, 2.0, 3.0, 4.0), true, false, true), (Rect::new(0.0, 0.0, 9.0, 9.0), false, true, false)]),
             blocked_buttons: Arc::new(vec![(Rect::new(10.0, 20.0, 48.0, 48.0), false), (Rect::new(5.0, 6.0, 30.0, 30.0), true)]),
+            touch_areas: Arc::new(rabbithole_engine::TouchAreas {
+                everywhere: false, action: 2, action_unknown: true,
+                areas: vec![
+                    rabbithole_engine::TouchArea { rect: Rect::new(1.0, 2.0, 3.0, 4.0), fixed: false, listener: true, action: 3, unknown: true },
+                    rabbithole_engine::TouchArea { rect: Rect::new(0.0, 5.0, 9.0, 9.0), fixed: true, listener: false, action: 0, unknown: false },
+                ],
+                starts: vec![(Rect::new(4.0, 3.0, 2.0, 1.0), true)], start_everywhere: true,
+            }),
         }
     }
 
@@ -2081,11 +2304,11 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             F::RemoteMessage(remote_message()),
             F::PressRejected,
-            F::TouchAck { seq: 7, prevented: true, touch_action: 5 },
+            F::TouchAck { seq: 7, prevented: true, touch_action: 2, listening: true },
             F::LayerProps { seq: 9, props: vec![(1, LayerProps { transform: [1.0, 0.5, -0.5, 1.0, 3.0, 4.0], opacity: 0.25 }), (3, LayerProps::IDENTITY)] },
             F::ReloadEntry(url("https://a.test/entry")),
             F::Redirected { url: url("https://other.test/back?code=1#top"), referrer_policy: ReferrerPolicy::Origin },
-            F::NoDocument,
+            F::NoDocument, F::LoadSeen(3),
         ]
     }
 
@@ -2097,9 +2320,13 @@ mod tests {
         assert_eq!(a.remote_revision, b.remote_revision);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         assert_eq!(*a.mattes, *b.mattes);
+        assert_eq!(a.backdrop, b.backdrop);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        assert_eq!(*a.unders, *b.unders);
         assert_eq!((a.origin, a.scale, a.scroll, a.content, a.min_scroll_x, a.background), (b.origin, b.scale, b.scroll, b.content, b.min_scroll_x, b.background));
         assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data[..]), (b.canvas.width, b.canvas.height, &b.canvas.data[..]));
         assert_eq!(*a.scroll_containers, *b.scroll_containers);
+        assert_eq!(*a.touch_areas, *b.touch_areas);
         assert_eq!(*a.blocked_buttons, *b.blocked_buttons);
         assert_eq!(a.layers.len(), b.layers.len());
         for (x, y) in a.layers.iter().zip(&b.layers) {
@@ -2220,12 +2447,85 @@ mod tests {
         assert!(decode(&[7, 7], 6).is_err(), "one run past the end");
     }
 
+    /// Fits the 3 x 2 canvas of [`frame`].
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn under(id: u64, layer: u16) -> rabbithole_engine::RemoteUnder {
+        let piece = |stamp, x| rabbithole_engine::UnderPiece { stamp, offset: (x, -1), width: 2, height: 2, pixels: Default::default() };
+        rabbithole_engine::RemoteUnder { id, layer, pieces: vec![piece(7, 1), piece(8, 3)] }
+    }
+
+    /// A frame message carrying `unders` (three layers, a 3 x 2 canvas).
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn under_frame(unders: Vec<rabbithole_engine::RemoteUnder>) -> Result<Frame, WireError> {
+        let mut f = frame();
+        f.unders = Arc::new(unders);
+        let mut w = Writer::new();
+        encode_frame(&f, &mut w, true);
+        decode_frame(&mut Reader::new(&w.buf), None)
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn frame_backdrop_and_unders_round_trip_and_are_validated() {
+        for backdrop in [Backdrop::Opaque, Backdrop::Clear { dark: false }, Backdrop::Clear { dark: true }] {
+            let mut f = frame();
+            f.backdrop = backdrop;
+            let mut w = Writer::new();
+            encode_frame(&f, &mut w, true);
+            assert_eq!(decode_frame(&mut Reader::new(&w.buf), None).unwrap().backdrop, backdrop);
+        }
+        let mut w = Writer::new();
+        w.u8(3);
+        assert!(decode_frame_backdrop(&mut Reader::new(&w.buf)).is_err());
+        let ok = under_frame(vec![under(5, 0), under(9, 3)]).unwrap();
+        assert_eq!(*ok.unders, vec![under(5, 0), under(9, 3)]);
+        assert!(under_frame(Vec::new()).unwrap().unders.is_empty());
+        use rabbithole_engine::{RemoteUnder, UnderPiece, MAX_UNDER_FRAMES, MAX_UNDER_PIECES, UNDER_PIECE};
+        let of = |u: &RemoteUnder| u.pieces[0].clone();
+        let reject = |u: RemoteUnder| assert!(under_frame(vec![u.clone()]).is_err(), "{u:?}");
+        for offset in [(-(UNDER_PIECE as i32) - 1, 0), (0, MAX_DIMENSION as i32 + 1), (i32::MIN, 0), (0, i32::MAX)] {
+            reject(RemoteUnder { pieces: vec![UnderPiece { offset, ..of(&under(5, 0)) }], ..under(5, 0) });
+        }
+        for (width, height) in [(0, 1), (1, 0), (UNDER_PIECE + 1, 1), (1, UNDER_PIECE + 1), (u32::MAX, u32::MAX)] {
+            reject(RemoteUnder { pieces: vec![UnderPiece { width, height, ..of(&under(5, 0)) }], ..under(5, 0) });
+        }
+        // A layer the frame does not have.
+        reject(under(5, 4));
+        // Duplicate ids, and more frames or pieces than the page's side sends.
+        assert!(under_frame(vec![under(5, 0), under(5, 1)]).is_err());
+        let few = |i| RemoteUnder { id: i, layer: 0, pieces: Vec::new() };
+        assert!(under_frame((0..MAX_UNDER_FRAMES as u64).map(few).collect()).is_ok());
+        assert!(under_frame((0..=MAX_UNDER_FRAMES as u64).map(few).collect()).is_err());
+        let many = |n| vec![RemoteUnder { pieces: vec![of(&under(5, 0)); n], ..under(5, 0) }];
+        assert!(under_frame(many(MAX_UNDER_PIECES)).is_ok());
+        assert!(under_frame(many(MAX_UNDER_PIECES + 1)).is_err());
+        // The pixels: their number, and no colour above its alpha.
+        let pixels = |p: Vec<u32>| {
+            let mut w = Writer::new();
+            encode_under_pixels(&p.into(), &mut w);
+            for cut in 0..w.buf.len().min(64) { assert!(decode_under_pixels(&mut Reader::new(&w.buf[..cut])).is_err()); }
+            decode_under_pixels(&mut Reader::new(&w.buf))
+        };
+        assert_eq!(pixels(vec![0xff00_0001, 0x8040_2010, 0]).unwrap(), vec![0xff00_0001, 0x8040_2010, 0].into());
+        let side = UNDER_PIECE as usize;
+        assert!(pixels((0..side * side).map(|i| 0xff00_0000 | i as u32).collect()).is_ok(), "no two pixels alike");
+        assert!(pixels(vec![0; side * side + 1]).is_err());
+        assert!(pixels(Vec::new()).is_err());
+        for p in [0x1020_0000, 0x1000_2000, 0x1000_0020] { assert!(pixels(vec![p; 4]).is_err()); }
+        // Truncated input never panics.
+        let mut f = frame();
+        f.unders = Arc::new(vec![under(5, 0)]);
+        let mut w = Writer::new();
+        encode_frame(&f, &mut w, true);
+        for cut in 0..w.buf.len() { assert!(decode_frame(&mut Reader::new(&w.buf[..cut]), None).is_err()); }
+    }
+
     #[test]
     fn samples_cover_every_variant_once() {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
         assert_eq!(to, (0..TO_COUNT).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
-        assert_eq!(from, (0..FROM_COUNT).collect::<Vec<_>>());
+        assert_eq!(from, (0..FROM_COUNT).chain([LOAD_SEEN]).collect::<Vec<_>>());
     }
 
     #[test]
@@ -2520,6 +2820,40 @@ mod tests {
         eprintln!("mutations: {ok} decoded, {err} rejected");
     }
 
+    /// The renderer is not trusted with the touch areas of a frame.
+    #[test]
+    fn hostile_touch_areas_are_rejected() {
+        use rabbithole_engine::{TouchArea, TouchAreas, MAX_TOUCH_AREAS};
+        let decode = |action: u8, areas: Vec<TouchArea>| {
+            let mut f = frame();
+            f.touch_areas = Arc::new(TouchAreas { action, areas, ..TouchAreas::nowhere() });
+            let mut w = Writer::new();
+            encode_frame(&f, &mut w, true);
+            decode_frame(&mut Reader::new(&w.buf), None).map(|f| f.touch_areas)
+        };
+        let one = TouchArea { rect: Rect::new(0.0, 0.0, 5.0, 5.0), fixed: false, listener: true, action: 3, unknown: false };
+        assert_eq!(decode(3, vec![one; MAX_TOUCH_AREAS]).unwrap().areas.len(), MAX_TOUCH_AREAS);
+        assert!(decode(3, vec![one; MAX_TOUCH_AREAS + 1]).is_err());
+        assert!(decode(4, Vec::new()).is_err());
+        let starts = |starts: Vec<(Rect, bool)>| {
+            let mut f = frame();
+            f.touch_areas = Arc::new(TouchAreas { starts, ..TouchAreas::nowhere() });
+            let mut w = Writer::new();
+            encode_frame(&f, &mut w, true);
+            decode_frame(&mut Reader::new(&w.buf), None).map(|f| f.touch_areas)
+        };
+        let box_ = (Rect::new(0.0, 0.0, 5.0, 5.0), false);
+        assert_eq!(starts(vec![box_; MAX_TOUCH_AREAS]).unwrap().starts.len(), MAX_TOUCH_AREAS);
+        assert!(starts(vec![box_; MAX_TOUCH_AREAS + 1]).is_err());
+        assert!(starts(vec![(Rect { x: f32::NAN, y: 0.0, w: 1.0, h: 1.0 }, false)]).is_err());
+        assert!(decode(3, vec![TouchArea { action: 4, ..one }]).is_err());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for rect in [Rect { x: bad, y: 0.0, w: 1.0, h: 1.0 }, Rect { x: 0.0, y: bad, w: 1.0, h: 1.0 }, Rect { x: 0.0, y: 0.0, w: bad, h: 1.0 }, Rect { x: 0.0, y: 0.0, w: 1.0, h: bad }] {
+                assert!(decode(3, vec![TouchArea { rect, ..one }]).is_err(), "{rect:?}");
+            }
+        }
+    }
+
     #[test]
     fn hostile_lengths_are_rejected() {
         let hostile = |tag: u32, prefix: &[u8], len: u64, trailing: usize| {
@@ -2657,8 +2991,8 @@ mod tests {
     #[test]
     fn animated_layers_carry_their_properties_and_hostile_ones_are_refused() {
         use crate::gui::content::tiles::{LayerInfo, LayerProps, LayerTree, TileLayerKind};
-        let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: true, sticky: None, props: None };
-        let anim = |id: u16, props: Option<LayerProps>| LayerInfo { id, kind: TileLayerKind::Animated, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: false, sticky: None, props };
+        let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None };
+        let anim = |id: u16, props: Option<LayerProps>| LayerInfo { id, kind: TileLayerKind::Animated, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: false, sticky: None, props, backdrop: None };
         let p = LayerProps { transform: [0.5, 0.25, -0.25, 0.5, 31.5, -8.0], opacity: 0.4 };
         let tree = LayerTree { layers: vec![base.clone(), anim(1, Some(p)), anim(2, Some(LayerProps::IDENTITY))], scale: 2.0, background: Color::WHITE };
         let mut w = Writer::new();
@@ -2684,6 +3018,42 @@ mod tests {
         assert!(FromContent::decode(&mut Reader::new(&msg(vec![(1, LayerProps { transform: LayerProps::IDENTITY.transform, opacity: -0.1 })]))).is_err());
     }
 
+    #[test]
+    fn boxes_the_compositor_filters_round_trip_and_hostile_ones_are_refused() {
+        use crate::gui::content::tiles::{LayerInfo, LayerTree, TileLayerKind};
+        let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None };
+        let good = LiveBackdrop { x: 10, y: 200, w: 100, h: 50, filters: vec![FilterOp::Blur(2.0), FilterOp::Saturate(1.5)], cover: vec![(100, 0), (4800, 255), (100, 7)] };
+        let layer = |b: LiveBackdrop| LayerInfo { id: 1, kind: TileLayerKind::Fixed, origin_dev: (0, 0), size_dev: (300, 300), offset_dev: (0, 0), opaque: false, sticky: None, props: None, backdrop: Some(Arc::new(b)) };
+        let read = |l: LayerInfo| {
+            let tree = LayerTree { layers: vec![base.clone(), l], scale: 2.0, background: Color::WHITE };
+            let mut w = Writer::new();
+            encode_tiles(&tree, &[], &mut w);
+            (decode_tiles(&mut Reader::new(&w.buf)).map(|t| t.0), tree)
+        };
+        let (got, tree) = read(layer(good.clone()));
+        assert_eq!(got.unwrap(), tree);
+        let refused: [(&str, LiveBackdrop); 9] = [
+            ("wider than the layer", LiveBackdrop { x: 250, ..good.clone() }),
+            ("a corner that overflows", LiveBackdrop { y: u32::MAX, ..good.clone() }),
+            ("no width", LiveBackdrop { w: 0, cover: Vec::new(), ..good.clone() }),
+            ("too little coverage", LiveBackdrop { cover: vec![(4999, 255)], ..good.clone() }),
+            ("too much coverage", LiveBackdrop { cover: vec![(u32::MAX, 255), (5000, 255)], ..good.clone() }),
+            ("an empty run", LiveBackdrop { cover: vec![(5000, 255), (0, 1)], ..good.clone() }),
+            ("a number that is not one", LiveBackdrop { filters: vec![FilterOp::Blur(f32::NAN)], ..good.clone() }),
+            ("a filter of another kind", LiveBackdrop { filters: vec![FilterOp::DropShadow { x: 0.0, y: 0.0, blur: 1.0, color: Color::BLACK, current: false }], ..good.clone() }),
+            ("too many filters", LiveBackdrop { filters: vec![FilterOp::Invert(1.0); MAX_LIVE_FILTERS + 1], ..good.clone() }),
+        ];
+        for (what, b) in refused { assert!(read(layer(b)).0.is_err(), "{what}"); }
+        assert!(read(LayerInfo { kind: TileLayerKind::Scroller, ..layer(good.clone()) }).0.is_err(), "on a layer that moves");
+        // Painted at the edge of a window, or wholly out of it, nothing goes wrong.
+        let mut dst = rabbithole_engine::gfx::Canvas::new(64, 48);
+        for at in [(0, 0), (-60, -210), (40, -180), (1000, 1000), (-1000, -1000)] {
+            let all = Rect::new(0.0, 0.0, 64.0, 48.0);
+            good.paint(&mut dst, at, all, all, 2.0);
+            good.paint(&mut dst, at, all, Rect::new(-5.0, 20.5, 9000.0, 3.0), 2.0);
+        }
+    }
+
     fn enc_tiles(tree: &crate::gui::content::tiles::LayerTree, tiles: &[WireTile]) -> Vec<u8> {
         let mut w = Writer::new();
         encode_tiles(tree, tiles, &mut w);
@@ -2694,7 +3064,7 @@ mod tests {
     fn tile_sections_round_trip_and_hostile_ones_are_refused() {
         use crate::gui::content::tiles::{LayerInfo, LayerTree, TileKey, TileLayerKind};
         let tree = LayerTree {
-            layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (-5, 300), size_dev: (700, 600), offset_dev: (0, 0), opaque: true, sticky: None, props: None }],
+            layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (-5, 300), size_dev: (700, 600), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }],
             scale: 2.625,
             background: Color::rgb(1, 2, 3),
         };

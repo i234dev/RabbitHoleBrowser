@@ -30,6 +30,7 @@ rabbithole-unicode = { path = "crates/unicode" }
 rabbithole-adblock = { path = "crates/adblock" }
 rabbithole-tls = { path = "crates/tls" }
 rabbithole-sandbox = { path = "crates/sandbox" }
+rabbithole-wptserve = { path = "crates/wptserve" }
 
 [profile.release]
 opt-level = 3

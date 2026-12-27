@@ -311,3 +311,23 @@ fn scroll_promises_settle_when_the_scroll_ends_or_is_interrupted() {
         try { box.scroll(1); } catch (x) { log.push(x.name); } 0");
     assert_eq!(run_until(&e, &mut page, "log.sort().join()", "TypeError,cut:true:20"), "TypeError,cut:true:20");
 }
+
+/// A tab strip scrolled to an active tab that does not exist computes NaN:
+/// that is position 0, not a box without a place.
+#[test]
+fn positions_that_are_not_finite_scroll_to_zero() {
+    let (e, mut page) = load(PAGE);
+    let js = r#"(() => {
+      const box = document.getElementById('box'), out = [];
+      const at = () => out.push(box.scrollLeft + ',' + box.scrollTop + ',' + document.getElementById('inner').getBoundingClientRect().left);
+      const start = () => { box.scrollLeft = 50; box.scrollTop = 60; };
+      start(); box.scrollLeft = NaN; at();
+      start(); box.scrollTop = Infinity; at();
+      start(); box.scrollTo({ left: undefined - 1 }); at();
+      start(); box.scrollTo(NaN, -Infinity); at();
+      start(); box.scrollBy(NaN, 5); at();
+      scrollTo(0, 100); scrollTo(NaN, NaN); out.push(scrollX + ',' + scrollY);
+      return out.join(' ');
+    })()"#;
+    assert_eq!(eval(&e, &mut page, js), "0,60,0 50,0,-50 0,60,0 0,0,0 50,65,-50 0,0");
+}

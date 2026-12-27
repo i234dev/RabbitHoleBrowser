@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::access::AccessPolicy;
@@ -213,8 +213,8 @@ pub(crate) fn refusal(e: &io::Error) -> Option<String> {
     e.get_ref().and_then(|inner| inner.downcast_ref::<Refused>()).map(|r| r.0.clone())
 }
 
-/// Open a TCP connection, trying each address in turn (IPv4 and IPv6
-/// interleaved, so a broken family does not cost the whole timeout).
+/// Open a TCP connection, racing the addresses (IPv4 and IPv6 interleaved,
+/// started [`ATTEMPT_DELAY`] apart: a broken one costs that, not its timeout).
 pub fn tcp_connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     tcp_connect_with(host, port, timeout, None)
 }
@@ -223,8 +223,26 @@ pub fn tcp_connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpSt
 /// the very address passed to `connect`, so neither DNS rebinding nor an
 /// unusual spelling of the host can get past it.
 fn tcp_connect_with(host: &str, port: u16, timeout: Duration, access: Option<&AccessPolicy>) -> io::Result<TcpStream> {
+    // Here, on the caller's thread: the threads of the race only connect.
     check_direct_network()?;
-    let mut addrs = resolve(host, port)?;
+    let ordered = attempt_order(host, resolve(host, port)?, access)?;
+    let per_try = if ordered.len() > 1 { timeout.min(Duration::from_secs(4)).max(Duration::from_millis(500)) } else { timeout };
+    let connected = race(&ordered, ATTEMPT_DELAY, per_try, timeout.max(per_try), |addr, limit| TcpStream::connect_timeout(&addr, limit));
+    match connected {
+        Ok(s) => {
+            let _ = s.set_nodelay(true);
+            Ok(s)
+        }
+        Err(e) => {
+            forget_dns(host, port);
+            Err(e)
+        }
+    }
+}
+
+/// The addresses to try: those `access` allows, the two families taking turns,
+/// the one the resolver put first leading.
+fn attempt_order(host: &str, mut addrs: Vec<SocketAddr>, access: Option<&AccessPolicy>) -> io::Result<Vec<SocketAddr>> {
     if let Some(access) = access {
         addrs.retain(|a| access.check_addr(*a));
         if addrs.is_empty() {
@@ -243,19 +261,69 @@ fn tcp_connect_with(host: &str, port: u16, timeout: Duration, access: Option<&Ac
             ordered.push(*x);
         }
     }
-    let per_try = if ordered.len() > 1 { timeout.min(Duration::from_secs(4)).max(Duration::from_millis(500)) } else { timeout };
+    Ok(ordered)
+}
+
+/// How long an attempt runs alone before the next one starts (RFC 8305).
+const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// `connect` to `addrs` as RFC 8305 says: in order, the next one `delay` after
+/// the last or as soon as one fails, the first success winning. No attempt
+/// gets more than `per_try` nor runs past `limit` from now. One that loses
+/// ends by its own timeout and what it opened is dropped. The error is that of
+/// the last failure.
+fn race<T: Send + 'static>(
+    addrs: &[SocketAddr],
+    delay: Duration,
+    per_try: Duration,
+    limit: Duration,
+    connect: impl Fn(SocketAddr, Duration) -> io::Result<T> + Send + Sync + 'static,
+) -> io::Result<T> {
+    if let [only] = addrs {
+        return connect(*only, per_try);
+    }
+    let connect = Arc::new(connect);
+    let (tx, rx) = mpsc::channel();
+    let deadline = Instant::now() + limit;
+    let mut waiting = addrs.iter().copied().peekable();
+    let mut running = 0usize;
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
-    for addr in ordered {
-        match TcpStream::connect_timeout(&addr, per_try) {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                return Ok(s);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Some(addr) = waiting.next_if(|_| !left.is_zero()) {
+            let (tx, attempt, timeout) = (tx.clone(), connect.clone(), per_try.min(left));
+            let started = std::thread::Builder::new().name("rabbithole-connect".into()).spawn(move || {
+                // Nobody listens once another attempt won: the socket closes here.
+                let _ = tx.send(attempt(addr, timeout));
+            });
+            match started {
+                Ok(_) => running += 1,
+                // No thread to be had: this one in turn, as without a race.
+                Err(_) => match connect(addr, timeout) {
+                    Ok(won) => return Ok(won),
+                    Err(e) => {
+                        last = e;
+                        continue;
+                    }
+                },
             }
-            Err(e) => last = e,
+        }
+        if running == 0 {
+            return Err(last);
+        }
+        // With all started there is only the end to wait for (each attempt is
+        // bounded by it; the margin lets its own error arrive).
+        let wait = if waiting.peek().is_some() && !left.is_zero() { delay } else { left + Duration::from_millis(100) };
+        match rx.recv_timeout(wait) {
+            Ok(Ok(won)) => return Ok(won),
+            Ok(Err(e)) => {
+                running -= 1;
+                last = e;
+            }
+            Err(_) if Instant::now() >= deadline => return Err(io::Error::new(io::ErrorKind::TimedOut, "connection timed out")),
+            Err(_) => {}
         }
     }
-    forget_dns(host, port);
-    Err(last)
 }
 
 // ---------------------------------------------------------------- proxy
@@ -711,6 +779,83 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
+    }
+
+    fn addr(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn families_take_turns_and_a_refused_address_is_never_tried() {
+        let [a, b, c, d] = ["[2001:db8::1]:80", "[2001:db8::2]:80", "192.0.2.1:80", "192.0.2.2:80"].map(addr);
+        assert_eq!(attempt_order("h", vec![a, b, c, d], None).unwrap(), [a, c, b, d]);
+        assert_eq!(attempt_order("h", vec![c, d, a], None).unwrap(), [c, a, d]);
+        let public = addr("127.0.0.1:8001");
+        let policy = AccessPolicy::new(false, false, Vec::new()).with_test_public(vec![public]);
+        let found = vec![addr("10.0.0.1:80"), public, addr("[::1]:80")];
+        assert_eq!(attempt_order("h", found, Some(&policy)).unwrap(), [public]);
+        let e = attempt_order("h", vec![addr("10.0.0.1:80")], Some(&policy)).unwrap_err();
+        assert!(refusal(&e).is_some(), "{e}");
+    }
+
+    #[test]
+    fn a_hanging_address_is_passed_after_the_delay_not_after_its_timeout() {
+        let (hanging, good) = (addr("192.0.2.1:80"), addr("192.0.2.2:80"));
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let started = Instant::now();
+        // A sequential connect would sit on the first until `held` gave up and
+        // only then start the second, so the release below would find nobody.
+        let won = race(&[hanging, good], ATTEMPT_DELAY, Duration::from_secs(20), Duration::from_secs(20), move |a, _| {
+            if a == hanging {
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "hung"));
+            }
+            Ok(a)
+        });
+        assert_eq!(won.unwrap(), good);
+        assert!(started.elapsed() >= ATTEMPT_DELAY);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        release.send(()).expect("the first attempt is still waiting");
+    }
+
+    #[test]
+    fn a_failure_starts_the_next_address_at_once() {
+        let addrs = ["192.0.2.1:80", "192.0.2.2:80", "192.0.2.3:80"].map(addr);
+        let tried = Arc::new(Mutex::new(Vec::new()));
+        let seen = tried.clone();
+        let started = Instant::now();
+        // With a delay this long only the failures can start the others.
+        let long = Duration::from_secs(20);
+        let e = race::<()>(&addrs, long, long, long, move |a, _| {
+            seen.lock().unwrap().push(a);
+            Err(io::Error::new(io::ErrorKind::ConnectionRefused, format!("refused {a}")))
+        })
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(*tried.lock().unwrap(), addrs);
+        assert_eq!(e.to_string(), "refused 192.0.2.3:80");
+    }
+
+    #[test]
+    fn the_race_ends_with_its_time() {
+        let addrs = ["192.0.2.1:80", "192.0.2.2:80", "192.0.2.3:80"].map(addr);
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let seen = given.clone();
+        let limit = Duration::from_millis(600);
+        let started = Instant::now();
+        let e = race::<()>(&addrs, ATTEMPT_DELAY, limit, limit, move |_, timeout| {
+            seen.lock().unwrap().push(timeout);
+            std::thread::sleep(timeout);
+            Err(io::Error::new(io::ErrorKind::TimedOut, "connection timed out"))
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        // In turn they would take three times as long.
+        assert!(started.elapsed() < limit * 2);
+        // The later ones were given only what was left.
+        let given = given.lock().unwrap();
+        assert!(given.iter().all(|t| *t <= limit) && given[1..].iter().all(|t| *t < limit), "{given:?}");
     }
 
     #[test]

@@ -70,9 +70,11 @@ pub enum LoadOutcome {
 pub enum LoadResult {
     /// The document (with stylesheets and fonts), a download or an error.
     Loaded(Result<LoadOutcome, String>),
-    /// The page's scripts with their sources, fetched after the document
-    /// was delivered (only when the loader defers scripts).
+    /// The page's scripts, the external ones still to come (only when the
+    /// loader defers scripts).
     Scripts(Vec<ScriptSource>),
+    /// One of them with its source. The async ones the page fetches itself.
+    Script(Box<ScriptSource>),
 }
 
 /// Pause / cancel switches of a running download.
@@ -168,9 +170,9 @@ fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEv
         Err(e) => (Err(e.to_string()), None),
     };
     deliver(LoadResult::Loaded(outcome));
-    if let Some((page_url, mut scripts, loader)) = deferred {
-        loader.fetch_non_async_script_sources(&page_url, &mut scripts);
-        deliver(LoadResult::Scripts(scripts));
+    if let Some((page_url, scripts, loader)) = deferred {
+        deliver(LoadResult::Scripts(scripts.clone()));
+        loader.fetch_scripts_as_they_come(&page_url, &scripts, |script| deliver(LoadResult::Script(Box::new(script))));
     }
     if let Some(stream) = download {
         if let Some(hook) = &job.download_hook {

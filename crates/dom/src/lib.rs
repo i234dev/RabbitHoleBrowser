@@ -526,6 +526,8 @@ pub struct Document {
     explicit_command_targets: HashMap<NodeId, NodeId>,
     /// Elements by attribute value and class, for queries.
     lookup: index::LookupIndex,
+    /// Every `<iframe>`, `<frame>` and `<object>` ever made here, wherever it is now.
+    frame_like: Vec<NodeId>,
 }
 
 /// A CSS-connected `FontFace`: its descriptors serialized as CSS and its
@@ -665,6 +667,7 @@ impl Document {
             explicit_popover_targets: HashMap::new(),
             explicit_command_targets: HashMap::new(),
             lookup: index::LookupIndex::default(),
+            frame_like: Vec::new(),
         }
     }
 
@@ -847,11 +850,27 @@ impl Document {
                 self.lookup.add_element(id, el, false);
             }
         }
+        self.note_frame_like(id);
         self.note_created_disclosure(id);
         if matches!(self.autofocus, DocumentAutofocus::Absent) && self.has_autofocus_attribute(id) {
             self.autofocus = DocumentAutofocus::Candidates(Vec::new());
         }
         id
+    }
+
+    fn note_frame_like(&mut self, id: NodeId) {
+        if matches!(&self.nodes[id].data, NodeData::Element(el) if matches!(el.tag.as_str(), "iframe" | "frame" | "object")) {
+            self.frame_like.push(id);
+        }
+    }
+
+    /// The `<iframe>`, `<frame>` and `<object>` elements in the tree of `root`, in tree order.
+    /// (Pages have few, and are asked for them after every change.)
+    pub fn frame_like_elements(&self, root: NodeId) -> Vec<NodeId> {
+        let mut found = self.frame_like.clone();
+        self.retain_descendants_in_order(root, &mut found);
+        debug_assert_eq!(found, self.descendants(root).filter(|&n| matches!(self.tag(n), Some("iframe" | "frame" | "object"))).collect::<Vec<_>>());
+        found
     }
 
     pub fn create_element(&mut self, tag: &str, attrs: Vec<(String, String)>) -> NodeId {
@@ -1857,6 +1876,7 @@ impl Document {
             self.custom_element_is.insert(copy, is);
         }
         self.nodes[copy].data = std::mem::replace(&mut other.nodes[root].data, NodeData::Comment(String::new().into()));
+        self.note_frame_like(copy);
         self.note_created_disclosure(copy);
         self.copy_parsed_details_toggle(other, root, copy);
         if self.lookup.active() {
@@ -2454,6 +2474,13 @@ impl Document {
 
     /// The slot a slottable is assigned to (its parent must be a shadow
     /// host whose shadow tree has a matching slot).
+    /// Is the flat-tree parent `slot` of `id` a slot of a closed shadow
+    /// tree (`assignedSlot` does not tell of it)?
+    pub fn in_closed_slot(&self, id: NodeId, slot: NodeId) -> bool {
+        self.nodes[id].parent != Some(slot)
+            && self.containing_shadow_root(slot).is_some_and(|root| self.containing_shadow_root(id) != Some(root) && !self.shadow_info.get(&root).is_some_and(|i| i.open))
+    }
+
     pub fn assigned_slot(&self, id: NodeId) -> Option<NodeId> {
         let parent = self.nodes[id].parent?;
         let root = self.shadow_root(parent)?;

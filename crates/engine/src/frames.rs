@@ -28,6 +28,8 @@ use std::sync::Arc;
 
 mod remote;
 mod matte;
+mod under;
+pub use under::{RemoteUnder, UnderCanvas, UnderItems, UnderPiece, UnderRun, MAX_UNDER_BYTES, MAX_UNDER_FRAMES, MAX_UNDER_PIECES, UNDER_PIECE};
 pub use remote::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
 pub(crate) use remote::{embedding_headers, FrameIsolation, InheritedPolicy};
 
@@ -241,13 +243,12 @@ enum PendingFrameDocument {
     Fetching { response: FrameFetch, since: std::time::Instant, next: std::time::Instant, look: rabbithole_net::wake::Look },
 }
 
-/// Whether the page shows where its frame's document `child` paints nothing.
-/// It does unless the document has a background of its own, or another color
-/// scheme than the frame's element (CSS Color Adjustment 1: then its canvas is
-/// opaque).
-fn shows_through(element: Option<&Rc<rabbithole_style::ComputedStyle>>, child: &Page) -> bool {
-    let dark = |style: Option<&Rc<rabbithole_style::ComputedStyle>>| style.is_some_and(|s| s.color_scheme_dark);
-    child.background.a < 255 && dark(element) == dark(child.doc.html_element().and_then(|html| child.styles.get(html)))
+/// `Canvas` in the dark color scheme.
+pub const DARK_CANVAS: [u8; 3] = [18, 18, 18];
+
+/// Whether the style of an element uses the dark color scheme.
+fn is_dark(style: Option<&Rc<rabbithole_style::ComputedStyle>>) -> bool {
+    style.is_some_and(|s| s.color_scheme_dark)
 }
 
 /// How the picture of a frame's document is made.
@@ -258,9 +259,8 @@ pub(crate) enum Backdrop {
     /// The same but for the pixels at its edges, which are as in `Clear`: the
     /// page may blend those with what is around the frame.
     Rimmed(Color),
-    /// The page shows where the document paints nothing (see
-    /// [`shows_through`]): painted over white and over black, and what differs
-    /// between the two is transparent.
+    /// The page shows where the document paints nothing: painted over white
+    /// and over black, and what differs between the two is transparent.
     Clear,
 }
 
@@ -271,8 +271,13 @@ impl Backdrop {
     /// picture is `image`, in the page that paints `list` at `scale`. Without
     /// a list it is not looked for a color.
     fn of(element: Option<&Rc<rabbithole_style::ComputedStyle>>, child: &Page, image: Option<&Arc<Image>>, list: Option<&rabbithole_layout::DisplayList>, scale: f32) -> Backdrop {
-        if !shows_through(element, child) {
-            return Backdrop::WHITE;
+        if child.background.a == 255 { return Backdrop::WHITE; }
+        // A document of another color scheme than the element's is opaque, on
+        // the canvas of its own scheme (CSS Color Adjustment 1).
+        let dark = is_dark(child.doc.html_element().and_then(|html| child.styles.get(html)));
+        if is_dark(element) != dark {
+            let [r, g, b] = DARK_CANVAS;
+            return if dark { Backdrop::Solid(Color::rgb(r, g, b)) } else { Backdrop::WHITE };
         }
         // The element's own background is all that shows: the document can be
         // painted over it at once.
@@ -618,6 +623,9 @@ pub struct Frames {
     matte_index: Option<((u64, u64), rabbithole_layout::ItemIndex)>,
     /// Regions of the display list rastered for mattes so far (tests and benchmarks).
     matte_rasters: u64,
+    /// The last `remote_frame_unders` answers, and how many were rastered.
+    under_cache: under::UnderCache,
+    under_rasters: u64,
     /// Rasters of local children with their remote frame painted black or white, for nested mattes.
     nested_stand_ins: Vec<(matte::StandInKey, Arc<Image>)>,
 }
@@ -1608,11 +1616,23 @@ impl Page {
         self.frames.children.iter().any(|c| c.pending.is_some() || c.remote_loading() || c.page.as_ref().map(|p| p.script.waiting_for_load || p.script.frame_load_pending || p.script.frame_initial_load_pending || p.frames_loading()).unwrap_or(false))
     }
 
+    /// Whether the document of `frame` has to wait. It is requested as soon as
+    /// the text of this one is there, but a parser creates the element only
+    /// after the blocking scripts before it have run: until then nobody
+    /// listens to what its scripts say. (A service worker's answer is still
+    /// gone after.)
+    fn holds_frame(&self, frame: &ChildFrame) -> bool {
+        !frame.popup && self.parser_not_at(frame.node)
+            && matches!(&frame.pending, Some(PendingFrameDocument::Fetching { response, .. }) if !matches!(response, FrameFetch::ServiceWorker { .. }))
+    }
+
     pub(crate) fn frames_next_due(&self) -> Option<f64> {
         let mut due: Option<f64> = None;
         let ms = |at: std::time::Instant| self.image_state.clock.map(|origin| at.saturating_duration_since(origin).as_secs_f64() * 1000.0).unwrap_or(0.0);
         for c in &self.frames.children {
             let d = match &c.pending {
+                // (The scripts it waits for wake the page.)
+                Some(_) if self.holds_frame(c) => None,
                 Some(PendingFrameDocument::Fetching { response: FrameFetch::ServiceWorker { navigation, .. }, next, .. }) => Some(navigation.next_due(ms(std::time::Instant::now())).max(ms(*next))),
                 Some(PendingFrameDocument::Fetching { next, look, .. }) => look.stale().then(|| ms(*next)),
                 Some(_) => Some(0.0),
@@ -1824,7 +1844,7 @@ impl Engine {
                 // of the old one.
                 let roots = std::iter::once(Document::ROOT).chain(page.doc.connected_shadow_roots());
                 roots
-                    .flat_map(|r| page.doc.descendants(r))
+                    .flat_map(|r| page.doc.frame_like_elements(r))
                     .filter(|&n| (matches!(page.doc.tag(n), Some("iframe" | "frame")) || rabbithole_layout::object_shows_document(&page.doc, n) || (self.scripting && rabbithole_layout::object_has_script_document(&page.doc, n))) && !(self.scripting && crate::in_noscript(&page.doc, n)))
                     .take(MAX_FRAMES_PER_PAGE)
                     .collect()
@@ -2744,6 +2764,9 @@ impl Engine {
     }
 
     fn advance_frame_navigation(&self, page: &mut Page, i: usize, out: &mut ScriptOutcome) -> bool {
+        if page.holds_frame(&page.frames.children[i]) {
+            return false;
+        }
         let page_client = page.client();
         let frame = &mut page.frames.children[i];
         match frame.pending.as_mut() {

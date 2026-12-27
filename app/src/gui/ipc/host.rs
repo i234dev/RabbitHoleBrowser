@@ -298,7 +298,65 @@ impl Drop for Lease {
     }
 }
 
+/// The pixels of what lies under the tab's frames of other processes, by
+/// stamp: those its last frame named, and those that came since.
+#[derive(Default)]
+struct UnderStore {
+    pieces: HashMap<u64, rabbithole_engine::MattePixels>,
+    bytes: usize,
+}
+
+impl UnderStore {
+    /// A renderer that keeps to the limits has two frames' worth here at most:
+    /// what goes past that is not kept.
+    fn put(&mut self, stamp: u64, pixels: rabbithole_engine::MattePixels) {
+        let more = pixels.wire_bytes();
+        if self.bytes + more > 2 * rabbithole_engine::MAX_UNDER_BYTES || self.pieces.len() >= 2 * rabbithole_engine::MAX_UNDER_PIECES { return; }
+        self.bytes += more;
+        if let Some(old) = self.pieces.insert(stamp, pixels) { self.bytes -= old.wire_bytes(); }
+    }
+
+    /// Give the pieces a frame names their pixels and forget the others. One
+    /// that is not here, or of another size, is left out.
+    fn fill(&mut self, unders: &mut Arc<Vec<rabbithole_engine::RemoteUnder>>) {
+        if unders.is_empty() && self.pieces.is_empty() { return; }
+        let mut named = HashMap::new();
+        for under in Arc::make_mut(unders) {
+            under.pieces.retain_mut(|piece| {
+                let Some(pixels) = self.pieces.get(&piece.stamp).filter(|p| p.len() == piece.width as usize * piece.height as usize) else { return false };
+                piece.pixels = pixels.clone();
+                named.insert(piece.stamp, pixels.clone());
+                true
+            });
+        }
+        self.bytes = named.values().map(|p| p.wire_bytes()).sum();
+        self.pieces = named;
+    }
+}
+
+/// Most preconnects of one tab in [`PRECONNECT_WINDOW`]: its renderer's own
+/// limit per document is not to be trusted.
+const MAX_PRECONNECTS: u32 = 24;
+const PRECONNECT_WINDOW: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct PreconnectRate {
+    since: Option<Instant>,
+    count: u32,
+}
+
+impl PreconnectRate {
+    fn allow(&mut self, now: Instant) -> bool {
+        if self.since.is_none_or(|since| now.duration_since(since) >= PRECONNECT_WINDOW) {
+            *self = PreconnectRate { since: Some(now), count: 0 };
+        }
+        self.count = self.count.saturating_add(1);
+        self.count <= MAX_PRECONNECTS
+    }
+}
+
 struct TabEntry {
+    preconnects: Mutex<PreconnectRate>,
     embedded: Option<frame_gate::EmbeddedTab>,
     sink: Sink,
     binding: Option<WindowBinding>,
@@ -309,6 +367,7 @@ struct TabEntry {
     next_download_id: Arc<AtomicU64>,
     settings: Mutex<ContentSettings>,
     busy: Arc<AtomicU64>,
+    unders: Mutex<UnderStore>,
     /// Frame buffers the browser created for this tab (read-only mappings),
     /// by id, until the renderer frees them.
     #[cfg(any(target_os = "linux", target_os = "android", windows))]
@@ -400,9 +459,10 @@ impl LocalSelection {
     }
 }
 
-/// Questions for `document.cookie` answered in this process.
+/// Questions for `document.cookie` answered in this process: who asked, each
+/// time (tests run side by side and each counts its own documents).
 #[cfg(test)]
-static COOKIE_READS: AtomicUsize = AtomicUsize::new(0);
+static COOKIE_READS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The renderer's right to use an answer to `document.cookie` again. The
 /// jar's change ends it: the message goes into the same queue as the
@@ -894,6 +954,7 @@ impl Host {
             settings: Mutex::new(config.settings.clone()),
             busy,
             buffers: Mutex::new(Vec::new()),
+            unders: Mutex::default(),
                         tiles: Default::default(),
             #[cfg(target_os = "macos")]
             tile_credits: Mutex::new(Vec::new()),
@@ -904,6 +965,7 @@ impl Host {
             top: Mutex::new(None),
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
+            preconnects: Default::default(),
             last_state: Mutex::new(PageState::default()),
             policy: Mutex::default(),
         });
@@ -1597,8 +1659,9 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                     };
                     (entry.sink)(tab, epoch, FromContent::RemoteFrames(snapshot));
                 }
-                FromContent::Frame(frame) => {
+                FromContent::Frame(mut frame) => {
                     if sane(&frame) {
+                        lock(&entry.unders).fill(&mut frame.unders);
                         #[cfg(target_os = "android")]
                         if !process.first_frame.swap(true, Ordering::Relaxed) {
                             log::info!("isolation id={} tab={tab} epoch={epoch} first inline frame", process.pid);
@@ -1690,10 +1753,15 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                     if !process.first_frame.swap(true, Ordering::Relaxed) {
                         log::info!("isolation id={} tab={tab} epoch={epoch} first shared frame grant={buffer} bytes={len}", process.pid);
                     }
+                    lock(&entry.unders).fill(&mut frame.unders);
                     frame.video = video.into_iter().map(|info| VideoLayer::remote(info.plane, info.size, entry.videos.get_or_create(info.stream).remote.clone())).collect();
                     (entry.sink)(tab, epoch, FromContent::Frame(frame));
                 }
             }
+        }
+        ToBrowser::UnderPiece { tab, epoch, stamp, pixels } => {
+            if !fds.is_empty() { return false; }
+            if let Some(entry) = process.entry(tab, epoch) { lock(&entry.unders).put(stamp, pixels); }
         }
         ToBrowser::TileFrame { tab, epoch, meta } => {
             if !fds.is_empty() {
@@ -1860,6 +1928,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 tabs.insert(id, (tab, epoch));
             }
         }
+        ToBrowser::Preconnect { tab, epoch, url, initiator } => preconnect(process, tab, epoch, url, initiator),
         ToBrowser::NetStart { id, req, cancellable, has_redirect_check } => start_net(process, id, req, cancellable, has_redirect_check, None),
         ToBrowser::NetStartNav { id, tab, epoch, req, cancellable, has_redirect_check } => start_net(process, id, req, cancellable, has_redirect_check, Some((tab, epoch))),
         ToBrowser::NetAck { id, bytes } => {
@@ -2149,6 +2218,7 @@ fn on_tile_frame(process: &Arc<Process>, entry: &Arc<TabEntry>, tab: u64, epoch:
         let _ = process.out.send(Some(to_bytes(&ToRenderer::ResyncTiles { tab, epoch })));
     }
     frame.tiles = Some(tiles);
+    lock(&entry.unders).fill(&mut frame.unders);
     frame.video = video.into_iter().map(|info| VideoLayer::remote(info.plane, info.size, entry.videos.get_or_create(info.stream).remote.clone())).collect();
     (entry.sink)(tab, epoch, FromContent::Frame(frame));
     true
@@ -2211,6 +2281,26 @@ fn start_download(process: &Process, entry: &TabEntry, tab: u64, epoch: u64, req
 /// Run `f` on a named thread; false when the thread could not start.
 fn spawn_stream_thread(name: String, f: impl FnOnce() + Send + 'static) -> bool {
     std::thread::Builder::new().name(name).spawn(f).is_ok()
+}
+
+/// `Preconnect`: the checks of a subresource request of that document, then
+/// the connection alone (the fetcher starts its own thread).
+fn preconnect(process: &Process, tab: u64, epoch: u64, url: Url, initiator: Initiator) {
+    let Some(entry) = process.entry(tab, epoch) else { return };
+    if !lock(&entry.preconnects).allow(Instant::now()) {
+        return;
+    }
+    let req = Request::get(url.without_fragment()).with_dest(rabbithole_engine::net::Destination::Empty).from_client(initiator);
+    let mut plan = match policy::plan_net(req, &process.scope()) {
+        Ok(plan) => plan,
+        Err(policy::Refusal(why)) => return process.refuse("network", why),
+    };
+    if frame_gate::Boundary::install(process.scope(), &mut plan, false).is_err() {
+        return process.refuse("network", "preconnect refused");
+    }
+    let tab = TabEntryRef { entry, tab, epoch };
+    let fetcher = process.fetcher_for(Some(&tab), plan.credentials);
+    (LocalNetworkBroker { fetcher }).preconnect(&plan.request.url, plan.request.client());
 }
 
 /// `NetStart`: run the request on a thread of its own and stream the answer.
@@ -2716,7 +2806,7 @@ fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcR
                 return RpcReply::Cookies { text: String::new(), lasts: Some(0) };
             }
             #[cfg(test)]
-            COOKIE_READS.fetch_add(1, Ordering::SeqCst);
+            lock(&COOKIE_READS).push(url.to_string());
             // Held from before the read: a change after it is told.
             if let Some(lease) = &process.cookie_lease {
                 lease.held.store(true, Ordering::SeqCst);
@@ -3383,9 +3473,12 @@ pub(crate) mod tests {
 
     /// The page threads of a renderer (their names are cut to 15 bytes).
     #[cfg(target_os = "linux")]
-    fn page_threads(pid: u32) -> usize {
+    fn page_threads(pid: u32) -> usize { threads_named(pid, "rabbithole-tab-") }
+
+    #[cfg(target_os = "linux")]
+    fn threads_named(pid: u32, start: &str) -> usize {
         std::fs::read_dir(format!("/proc/{pid}/task")).unwrap()
-            .filter(|t| std::fs::read_to_string(t.as_ref().unwrap().path().join("comm")).is_ok_and(|name| name.starts_with("rabbithole-tab-")))
+            .filter(|t| std::fs::read_to_string(t.as_ref().unwrap().path().join("comm")).is_ok_and(|name| name.starts_with(start)))
             .count()
     }
 
@@ -3395,11 +3488,12 @@ pub(crate) mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn the_endless_script_of_a_closed_tab_is_stopped_in_a_shared_process() {
-        // Draws large enough for the raster threads, which both tabs use.
-        let draws = |n: &str| format!("{{ const gl = document.createElement('canvas').getContext('webgl'); gl.canvas.width = gl.canvas.height = 512; gl.viewport(0, 0, 512, 512);
+        // Draws large enough for the raster threads, which both tabs use: its pixels and the length of the
+        // shader's code decide that, while the time of a draw goes with `turns`.
+        let draws = |n: &str, turns: u32| format!("{{ const gl = document.createElement('canvas').getContext('webgl'); gl.canvas.width = gl.canvas.height = 1024; gl.viewport(0, 0, 1024, 1024);
             const p = gl.createProgram();
             for (const [kind, source] of [[gl.VERTEX_SHADER, 'attribute vec2 a; varying vec2 v; void main() {{ v = a; gl_Position = vec4(a, 0.0, 1.0); }}'],
-                [gl.FRAGMENT_SHADER, 'precision mediump float; varying vec2 v; void main() {{ float x = v.y; for (int i = 0; i < 40; i++) x = sin(x * 3.0 + v.x); gl_FragColor = vec4(1.0, x * 0.001, 0.0, 1.0); }}']]) {{
+                [gl.FRAGMENT_SHADER, 'precision mediump float; varying vec2 v; void main() {{ float x = v.y; for (int i = 0; i < {turns}; i++) x = sin(x * 3.0 + v.x); gl_FragColor = vec4(1.0, x * 0.001, 0.0, 1.0); }}']]) {{
                 const s = gl.createShader(kind); gl.shaderSource(s, source); gl.compileShader(s); gl.attachShader(p, s); }}
             gl.linkProgram(p); gl.useProgram(p); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
             gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
@@ -3407,7 +3501,7 @@ pub(crate) mod tests {
             const px = new Uint8Array(4);
             for (let i = 0; i < {n}; i++) {{ gl.drawArrays(gl.TRIANGLES, 0, 3); gl.readPixels(9, 9, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); }}
             'red ' + px[0] }}");
-        let endless_draws = draws("Infinity");
+        let endless_draws = draws("Infinity", 10);
         for endless in ["for (;;) {}", "for (;;) { try { for (;;) {} } catch (e) {} }", "const f = () => Promise.resolve().then(f); f()", "for (;;) localStorage.setItem('k', String(Math.random()))", &endless_draws] {
             let t = TestHost::new(ProcessModel::Site, 12);
             let (h1, rx1) = t.spawn(1, 1, Some(A));
@@ -3433,7 +3527,8 @@ pub(crate) mod tests {
             }
             let closed = Instant::now();
             drop(h1);
-            assert!(eval(&h2, &rx2, "{ const t = Date.now(); let n = 0; while (Date.now() - t < 7000) n++; 'went on ' + (n > 0) }").contains("went on true"), "{endless}");
+            let went_on = eval(&h2, &rx2, "{ const t = Date.now(); let n = 0; while (Date.now() - t < 7000) n++; 'went on ' + (n > 0) }");
+            assert!(went_on.contains("went on true"), "{endless}: {went_on}");
             while page_threads(pid) != 1 {
                 assert!(closed.elapsed() < Duration::from_secs(20), "the thread of the closed tab goes on: {endless}");
                 std::thread::sleep(Duration::from_millis(20));
@@ -3441,7 +3536,10 @@ pub(crate) mod tests {
             assert!(eval(&h2, &rx2, "'left ' + localStorage.getItem('left')").contains("left yes"), "{endless}");
             // Nothing the tabs share is left locked or missing.
             assert!(eval(&h2, &rx2, "localStorage.setItem('k', 'mine'); 'k ' + localStorage.getItem('k')").contains("k mine"), "{endless}");
-            assert!(eval(&h2, &rx2, &draws("3")).contains("red 255"), "{endless}");
+            // (A script of the console has ten seconds of processor time.)
+            let drawn = eval(&h2, &rx2, &draws("3", 2));
+            assert!(drawn.contains("red 255"), "{endless}: {drawn}");
+            assert!(threads_named(pid, "webgl-raster") > 0, "{endless}: the draws used the raster threads");
             assert!(!gone(pid, 1), "the process survives");
         }
     }
@@ -3763,6 +3861,8 @@ pub(crate) mod tests {
         let mut frame = Frame {
             remote_revision: 0,
             mattes: Default::default(),
+            backdrop: Default::default(),
+            unders: Default::default(),
             seq: 1,
             video: Vec::new(),
             layers: Vec::new(),
@@ -3778,7 +3878,7 @@ pub(crate) mod tests {
             hold_scroll: false,
             #[cfg(target_os = "android")]
             remote_revision: 0,
-            scroll_containers: Arc::new(Vec::new()),
+            scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(),
             blocked_buttons: Arc::new(Vec::new()),
         };
         assert!(sane(&frame));
@@ -4303,6 +4403,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_preconnect_needs_a_tab_of_the_process_and_an_address_a_request_could_have() {
+        let listener = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.set_nonblocking(true).unwrap();
+            let url = u(&format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port()));
+            (l, url)
+        };
+        let ((unknown, to_unknown), (named, to_named), (good, to_good)) = (listener(), listener(), listener());
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let _tab = rig_tab(&process, 1, 1, &cfg, "http://127.0.0.1/");
+        let raw = Raw::new(end);
+        let page = Initiator::of(&u("http://127.0.0.1/"));
+        let mut with_login = to_named.clone();
+        with_login.username = "a".into();
+        raw.send(&ToBrowser::Preconnect { tab: 9, epoch: 1, url: to_unknown, initiator: page.clone() });
+        raw.send(&ToBrowser::Preconnect { tab: 1, epoch: 1, url: with_login, initiator: page.clone() });
+        raw.send(&ToBrowser::Preconnect { tab: 1, epoch: 1, url: to_good, initiator: page });
+        // Messages are served in order: the good one arriving means the others
+        // were judged.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while good.accept().is_err() {
+            assert!(Instant::now() < deadline, "no connection");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(unknown.accept().is_err() && named.accept().is_err());
+        assert!(lock(&process.refused).contains("network"));
+    }
+
+    #[test]
+    fn preconnects_of_a_tab_are_limited_in_time() {
+        let mut rate = PreconnectRate::default();
+        let now = Instant::now();
+        assert!((0..MAX_PRECONNECTS).all(|_| rate.allow(now)));
+        assert!(!rate.allow(now));
+        assert!(rate.allow(now + PRECONNECT_WINDOW));
+    }
+
+    #[test]
     fn a_big_body_streams_under_a_window_and_arrives_whole() {
         const SIZE: usize = 8 * 1024 * 1024;
         let port = serve_conn(|_head, mut stream| {
@@ -4348,6 +4487,43 @@ pub(crate) mod tests {
         }
         assert_eq!(data.len(), SIZE);
         assert!(data.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8), "the body arrived intact and in order");
+    }
+
+    /// A renderer that sends pieces without end, or a frame that names others
+    /// than it sent, costs the browser no more than two frames' worth.
+    #[test]
+    fn hostile_under_pieces_are_bounded_and_wrong_ones_left_out() {
+        use rabbithole_engine::{MatteBuilder, MattePixels, RemoteUnder, UnderPiece, MAX_UNDER_BYTES, MAX_UNDER_PIECES, UNDER_PIECE};
+        let area = UNDER_PIECE * UNDER_PIECE;
+        let pixels = |area: u32, runs: u32| -> MattePixels {
+            let mut b = MatteBuilder::default();
+            for i in 0..runs { b.push(0xff00_0000 | i, if i + 1 == runs { area - i } else { 1 }); }
+            b.finish()
+        };
+        // No two pixels alike: the byte limit is reached first.
+        let noise = pixels(area, area);
+        let mut store = UnderStore::default();
+        for stamp in 0..2000 { store.put(stamp, noise.clone()); }
+        assert_eq!(store.pieces.len(), 2 * MAX_UNDER_BYTES / noise.wire_bytes());
+        assert_eq!(store.bytes, store.pieces.len() * noise.wire_bytes());
+        // Flat ones: the count.
+        let mut store = UnderStore::default();
+        for stamp in 0..20_000 { store.put(stamp, pixels(area, 1)); }
+        assert_eq!(store.pieces.len(), 2 * MAX_UNDER_PIECES);
+        // The same stamp again does not count twice.
+        let mut store = UnderStore::default();
+        for _ in 0..3 { store.put(7, noise.clone()); }
+        store.put(8, pixels(12, 3));
+        assert_eq!(store.bytes, noise.wire_bytes() + 3 * 8);
+        // One never sent, one of another size, and two good ones.
+        let piece = |stamp, width, height| UnderPiece { stamp, offset: (0, 0), width, height, pixels: MattePixels::default() };
+        let mut unders = Arc::new(vec![RemoteUnder { id: 1, layer: 0, pieces: vec![piece(99, 4, 3), piece(7, 4, 3), piece(8, 4, 3), piece(8, 6, 2)] }]);
+        store.fill(&mut unders);
+        assert_eq!(unders[0].pieces.iter().map(|p| (p.stamp, p.width, p.pixels.len())).collect::<Vec<_>>(), [(8, 4, 12), (8, 6, 12)]);
+        // What the frame did not name is gone, and its bytes with it.
+        assert_eq!((store.pieces.len(), store.bytes), (1, 3 * 8));
+        store.fill(&mut Arc::default());
+        assert_eq!((store.pieces.len(), store.bytes), (0, 0));
     }
 
     #[test]
@@ -4687,12 +4863,13 @@ pub(crate) mod tests {
         navigate(&handle, &home);
         eval_until(&handle, &rx, "document.readyState", "complete");
         eval(&handle, &rx, "document.cookie='a=0; path=/'; window.has = (c) => document.cookie.split('; ').includes(c); 1");
-        let before = COOKIE_READS.load(Ordering::SeqCst);
+        // (The other tests of this process read cookies too: only this server's documents count.)
+        let reads = || lock(&COOKIE_READS).iter().filter(|url| url.starts_with(&home)).count();
+        let before = reads();
         let same = eval(&handle, &rx, "(() => { const s = new Set(); let i = 0; for (; i < 2000; i++) s.add(document.cookie); return [...s].join('|') + ' of ' + i })()");
         assert!(same.contains("a=0 of 2000"), "{same}");
-        // (Other tests of this process may read as well: a few times.)
-        let asked = COOKIE_READS.load(Ordering::SeqCst) - before;
-        assert!(asked < 50, "2000 reads asked the browser {asked} times");
+        let asked = reads() - before;
+        assert!((1..50).contains(&asked), "2000 reads asked the browser {asked} times");
 
         let own = eval(&handle, &rx, "(() => { let bad = 0; for (let i = 0; i < 300; i++) { document.cookie = 'a=' + i + '; path=/'; if (!has('a=' + i)) bad++; if (!has('a=' + i)) bad++; } return 'behind ' + bad })()");
         assert!(own.contains("behind 0"), "own writes: {own}");
@@ -4738,11 +4915,12 @@ pub(crate) mod tests {
         assert!(cleared.contains("left:;"), "{cleared}");
 
         // A cookie that runs out goes without a word, and not before its time.
-        eval(&handle, &rx, "window.has = (c) => document.cookie.split('; ').includes(c); document.cookie='short=1; max-age=2; path=/'; window.__s = 'waits'; window.t0 = performance.now(); (function look() { if (!has('short=1')) window.__s = 'gone after ' + Math.floor((performance.now() - t0) / 100) / 10; else setTimeout(look, 5) })(); 1");
+        eval(&handle, &rx, "window.has = (c) => document.cookie.split('; ').includes(c); window.__s = 'waits'; window.t0 = performance.now(); document.cookie='short=1; max-age=2; path=/'; window.t1 = performance.now(); (function look() { const at = performance.now(); if (!has('short=1')) window.__s = 'gone after ' + Math.floor((performance.now() - t0) / 100) / 10; else if (at - t1 > 3500) window.__s = 'there ' + Math.floor((at - t1) / 100) / 10 + ' s after it was set'; else setTimeout(look, 5) })(); 1");
         eval_until(&handle, &rx, "window.__s == 'waits' ? '' : 'over'", "over");
         let gone = eval(&handle, &rx, "window.__s");
         let secs: f64 = gone.trim_matches(|c: char| c == '\'' || c == '"').trim_start_matches("gone after ").parse().unwrap_or(-1.0);
-        assert!((0.9..3.5).contains(&secs), "{gone}");
+        // (No read that began 3.5 s after the cookie was set found it, however rarely this machine read.)
+        assert!(secs >= 0.9, "{gone}");
     }
 
     /// A cookie that changed before a WebSocket or a service worker sent word
@@ -5055,6 +5233,7 @@ pub(crate) mod tests {
             settings: Mutex::new(ContentSettings::new(true, true, false)),
             busy: Arc::new(AtomicU64::new(0)),
             buffers: Mutex::new(Vec::new()),
+            unders: Mutex::default(),
                         tiles: Default::default(),
             #[cfg(target_os = "macos")]
             tile_credits: Mutex::new(Vec::new()),
@@ -5065,6 +5244,7 @@ pub(crate) mod tests {
             top: Mutex::new(None),
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
+            preconnects: Default::default(),
             last_state: Mutex::new(PageState::default()),
             policy: Mutex::default(),
         });
@@ -5177,6 +5357,8 @@ pub(crate) mod tests {
         let frame = Frame {
             remote_revision: 0,
             mattes: Default::default(),
+            backdrop: Default::default(),
+            unders: Default::default(),
             seq: 1,
             video: Vec::new(),
             layers: Vec::new(),
@@ -5188,10 +5370,10 @@ pub(crate) mod tests {
             scroll: (0.0, 0.0),
             content: (512.0, 256.0), min_scroll_x: 0.0,
             background: Color::WHITE,
-            scroll_containers: Arc::new(Vec::new()),
+            scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(),
             blocked_buttons: Arc::new(Vec::new()),
         };
-        let tree = LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (512, 256), offset_dev: (0, 0), opaque: true, sticky: None, props: None }], scale: 1.0, background: Color::WHITE };
+        let tree = LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (512, 256), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }], scale: 1.0, background: Color::WHITE };
         let mut w = super::super::wire::Writer::new();
         super::super::codec::encode_frame(&frame, &mut w, false);
         w.u8(0);
@@ -5721,6 +5903,9 @@ pub(crate) mod tests {
                 format!("<!doctype html><body><audio id=a loop src=\"/f/tone.ogg\"></audio><script>document.getElementById('a').play();{HANG}</script></body>")
             } else if path == "/busy/graph" {
                 format!("<!doctype html><body><script>var c=new AudioContext(),o=c.createOscillator();o.connect(c.destination);o.start();{HANG}</script></body>")
+            } else if path == "/busy/slow-graph" {
+                // Seconds of work before the sound, as making it takes on a busy machine: reported as a hang too.
+                format!("<!doctype html><body><script>for(var e=performance.now()+4000;performance.now()<e;);var c=new AudioContext(),o=c.createOscillator();o.connect(c.destination);o.start();{HANG}</script></body>")
             } else if let Some(file) = path.strip_prefix("/video/") {
                 format!("<!doctype html><body style=\"margin:0;background:#fff\"><video id=v width=128 height=96 muted loop src=\"/f/{file}\"></video><script>var v=document.getElementById('v');v.muted=true;v.play();</script></body>")
             } else if let Some(file) = path.strip_prefix("/audio/") {
@@ -5808,23 +5993,42 @@ pub(crate) mod tests {
         let _one = AUDIO_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let _env = ChildEnv::set(&[("RH_AUTOPLAY", "1")]);
         let port = media_server();
-        for kind in ["element", "graph"] {
+        for kind in ["element", "graph", "slow-graph"] {
             let capture = rabbithole_engine::script::media_audio::install_capture();
             let t = TestHost::new(ProcessModel::Site, 12);
             let (handle, rx) = t.spawn(1, 1, Some(KEY_127));
             navigate(&handle, &format!("http://127.0.0.1:{port}/busy/{kind}"));
             assert!(until(&rx, 60, |m| matches!(m, FromContent::Hanging)).is_some(), "{kind}: the page hangs");
-            assert!(capture.non_silent().0 > 2000, "{kind}: it was heard: {:?}", capture.non_silent());
+            // (The report may have been for the script that starts the sound.)
+            let hung = Instant::now();
+            while capture.non_silent().0 <= 2000 {
+                assert!(hung.elapsed() < Duration::from_secs(30), "{kind}: it was heard: {:?}", capture.non_silent());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // In the endless script now: one busy spell since the sound that is long enough to be reported.
+            let mut spell = (handle.busy_since(), Instant::now());
+            while spell.0.is_none() || spell.1.elapsed() < crate::gui::HANG_AFTER {
+                assert!(hung.elapsed() < Duration::from_secs(60), "{kind}: the page hangs once it is heard");
+                std::thread::sleep(Duration::from_millis(5));
+                let now = handle.busy_since();
+                if now != spell.0 { spell = (now, Instant::now()); }
+            }
             let (opened, closed) = capture.opened_closed();
             assert!(closed < opened, "{kind}: the device is open: {opened}/{closed}");
+            let pid = pid_of(&handle);
+            let process = lock(&t.host.procs).iter().find(|p| p.pid == pid).cloned().expect("the renderer");
+            // Stopped, the renderer can neither end its script nor say a word: what silences it is the browser
+            // as the tab leaves, and that comes before the browser gives the process up.
+            // SAFETY: SIGSTOP to the renderer child this test started.
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGSTOP) }, 0);
             let left = Instant::now();
             drop(handle);
             while { let (opened, closed) = capture.opened_closed(); closed < opened } {
                 assert!(left.elapsed() < Duration::from_secs(30), "{kind}: the device stays open");
                 std::thread::sleep(Duration::from_millis(5));
             }
+            assert!(!process.shutting_down.load(Ordering::SeqCst), "{kind}: heard until the renderer was given up, {:?}", left.elapsed());
             eprintln!("{kind}: silent after {:?}", left.elapsed());
-            assert!(left.elapsed() < Duration::from_secs(2), "{kind}: heard for {:?} more", left.elapsed());
         }
     }
 
@@ -6592,6 +6796,7 @@ pub(crate) mod tests {
             settings: Mutex::new(cfg.settings.clone()),
             busy: Arc::new(AtomicU64::new(0)),
             buffers: Mutex::new(Vec::new()),
+            unders: Mutex::default(),
                         tiles: Default::default(),
             #[cfg(target_os = "macos")]
             tile_credits: Mutex::new(Vec::new()),
@@ -6602,6 +6807,7 @@ pub(crate) mod tests {
             top: Mutex::new(None),
             blocked: Arc::new(AtomicU64::new(0)),
             blocked_base: AtomicU64::new(0),
+            preconnects: Default::default(),
             last_state: Mutex::new(PageState::default()),
             policy: Mutex::default(),
         });

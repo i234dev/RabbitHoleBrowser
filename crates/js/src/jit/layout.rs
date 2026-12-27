@@ -789,3 +789,193 @@ pub(crate) fn call_layout() -> Option<CallLayout> {
         }
     })
 }
+
+
+/// Offsets for native element access of typed arrays: the view's record,
+/// its buffer's record and the bytes. Probed like [`Layout`]; `None` keeps
+/// these accesses in helpers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TypedLayout {
+    /// In an object table entry: the variant tag values of
+    /// `ObjectKind::TypedArray` and `ObjectKind::ArrayBuffer` (byte or niche
+    /// word at `Layout::scope_tag`) and the word holding their boxes.
+    pub ta_tag: u64,
+    pub ab_tag: u64,
+    pub ta_box: i32,
+    pub ab_box: i32,
+    /// In `TypedArrayData`: the element kind (a byte with the enum's own
+    /// numbers), the buffer's id, the byte offset, and the fixed length
+    /// (`Option<usize>`: value word, tag word, the tag of `Some`).
+    pub t_kind: i32,
+    pub t_buffer: i32,
+    pub t_offset: i32,
+    pub t_len: i32,
+    pub t_len_tag: i32,
+    pub t_len_some: u32,
+    /// In `ArrayBufferData`: the `Rc` of the bytes and `immutable` (a byte);
+    /// from the address in that `Rc`, the bytes' pointer and length.
+    pub b_bytes: i32,
+    pub b_immutable: i32,
+    pub v_ptr: i32,
+    pub v_len: i32,
+}
+
+fn typed_probe() -> Result<TypedLayout, u32> {
+    use crate::heap::{ArrayBufferData, TypedArrayData, TypedArrayKind};
+    let l = get().ok_or(200u32)?;
+    let i32_of = |x: usize| i32::try_from(x).map_err(|_| 201u32);
+    let w = std::mem::size_of::<usize>();
+    if w != 8 || std::mem::size_of::<TypedArrayKind>() != 1 || std::mem::size_of::<Option<usize>>() != 16 || std::mem::size_of::<bool>() != 1 {
+        return Err(202);
+    }
+    // SAFETY: `Option<usize>` is two words (checked above); the tag word is
+    // read as its low half, the only part a 32-bit tag is sure to write.
+    let words = |o: Option<usize>| -> [u64; 2] { unsafe { std::mem::transmute::<Option<usize>, [u64; 2]>(o) } };
+    let (a, b) = (words(Some(0x1234_5678_9abc)), words(Some(0x0fed_cba9_8765)));
+    let vw = (0..2).find(|&i| a[i] == 0x1234_5678_9abc && b[i] == 0x0fed_cba9_8765).ok_or(203u32)?;
+    let tw = 1 - vw;
+    let some = a[tw] as u32;
+    if b[tw] as u32 != some || words(None)[tw] as u32 == some {
+        return Err(204);
+    }
+    let kind = std::mem::offset_of!(Object, kind);
+    let ksize = std::mem::size_of::<ObjectKind>();
+    let tag_at = l.scope_tag as usize;
+    // Entry address, tag value and the offset of the word equal to `boxed`.
+    let look = |e: &Option<Object>, boxed: usize| -> Result<(u64, usize), u32> {
+        let base = e as *const Option<Object> as usize;
+        let k = e.as_ref().ok_or(205u32)? as *const Object as usize - base + kind;
+        // SAFETY: words and a byte within the live entry.
+        let word = |o: usize| unsafe { std::ptr::read_unaligned((base + o) as *const usize) };
+        let tag = if l.tag_niche { word(tag_at) as u64 } else { unsafe { std::ptr::read((base + tag_at) as *const u8) as u64 } };
+        let at = (0..=ksize - w).step_by(w).map(|i| k + i).find(|&o| word(o) == boxed).ok_or(206u32)?;
+        if (at..at + w).contains(&tag_at) {
+            return Err(207);
+        }
+        Ok((tag, at))
+    };
+    let t = Box::new(TypedArrayData { kind: TypedArrayKind::Float32, buffer: ObjectId(0x0102_0304), byte_offset: 24, fixed_length: Some(5) });
+    let taddr = &*t as *const TypedArrayData as usize;
+    let te = Some(Object::new(None, ObjectKind::TypedArray(t)));
+    let (ta_tag, ta_box) = look(&te, taddr)?;
+    let mut bytes = Vec::with_capacity(96);
+    bytes.resize(48, 7u8);
+    let ab = ArrayBufferData::new(bytes);
+    let baddr = &*ab as *const ArrayBufferData as usize;
+    let vaddr = ab.bytes.as_ptr() as usize;
+    let (bptr, blen) = (ab.bytes.borrow().as_ptr() as usize, ab.bytes.borrow().len());
+    let be = Some(Object::new(None, ObjectKind::ArrayBuffer(ab)));
+    let (ab_tag, ab_box) = look(&be, baddr)?;
+    let tl = TypedLayout {
+        ta_tag,
+        ab_tag,
+        ta_box: i32_of(ta_box)?,
+        ab_box: i32_of(ab_box)?,
+        t_kind: i32_of(std::mem::offset_of!(TypedArrayData, kind))?,
+        t_buffer: i32_of(std::mem::offset_of!(TypedArrayData, buffer))?,
+        t_offset: i32_of(std::mem::offset_of!(TypedArrayData, byte_offset))?,
+        t_len: i32_of(std::mem::offset_of!(TypedArrayData, fixed_length) + vw * w)?,
+        t_len_tag: i32_of(std::mem::offset_of!(TypedArrayData, fixed_length) + tw * w)?,
+        t_len_some: some,
+        b_bytes: i32_of(std::mem::offset_of!(ArrayBufferData, bytes))?,
+        b_immutable: i32_of(std::mem::offset_of!(ArrayBufferData, immutable))?,
+        v_ptr: 0,
+        v_len: 0,
+    };
+    // Every other kind has another tag there.
+    let tag_of = |k: ObjectKind| -> u64 {
+        let e = Some(Object::new(None, k));
+        let base = &e as *const Option<Object> as usize;
+        // SAFETY: within the live entry.
+        unsafe { if l.tag_niche { std::ptr::read_unaligned((base + tag_at) as *const usize) as u64 } else { std::ptr::read((base + tag_at) as *const u8) as u64 } }
+    };
+    let view = || Box::new(TypedArrayData { kind: TypedArrayKind::Uint8, buffer: ObjectId(1), byte_offset: 0, fixed_length: None });
+    let others = [
+        l.scope_tag_value,
+        tag_of(ObjectKind::Ordinary),
+        tag_of(ObjectKind::DataView(view())),
+        tag_of(ObjectKind::Error),
+        tag_of(ObjectKind::Arguments),
+        tag_of(ObjectKind::Number(1.5)),
+        tag_of(ObjectKind::Array { elements: Vec::new(), length: 0 }),
+    ];
+    if ta_tag == ab_tag || others.iter().any(|&o| o == ta_tag || o == ab_tag) || (l.tag_niche && (ta_tag >> 63 == 0 || ab_tag >> 63 == 0)) {
+        return Err(208);
+    }
+    // The bytes, from the word of the `Rc`.
+    let (vp, vl) = vec_words::<u8>(Vec::new(), 7).ok_or(209u32)?;
+    // SAFETY: the `Rc` word and the vector's words of the live buffer.
+    let tl = unsafe {
+        let rc = std::ptr::read((baddr + tl.b_bytes as usize) as *const usize);
+        let adj = vaddr.checked_sub(rc).filter(|&d| d <= 64).ok_or(210u32)?;
+        let tl = TypedLayout { v_ptr: i32_of(adj + vp * w)?, v_len: i32_of(adj + vl * w)?, ..tl };
+        if std::ptr::read((rc + tl.v_ptr as usize) as *const usize) != bptr || std::ptr::read((rc + tl.v_len as usize) as *const usize) != blen {
+            return Err(211);
+        }
+        // The view's fields as native code reads them.
+        let rd32 = |o: i32| std::ptr::read((taddr + o as usize) as *const u32);
+        if std::ptr::read((taddr + tl.t_kind as usize) as *const u8) != TypedArrayKind::Float32 as u8
+            || rd32(tl.t_buffer) != 0x0102_0304
+            || std::ptr::read((taddr + tl.t_offset as usize) as *const usize) != 24
+            || std::ptr::read((taddr + tl.t_len as usize) as *const usize) != 5
+            || rd32(tl.t_len_tag) != some
+        {
+            return Err(212);
+        }
+        tl
+    };
+    drop((te, be));
+    Ok(tl)
+}
+
+/// Base-2 logarithm of the element size of each `TypedArrayKind`, two bits
+/// per kind in the enum's order (for native code).
+pub(crate) const TYPED_SHIFTS: u32 = {
+    use crate::heap::TypedArrayKind::*;
+    let mut t = 0u32;
+    let one = [Int16 as u32, Uint16 as u32, Float16 as u32];
+    let two = [Int32 as u32, Uint32 as u32, Float32 as u32];
+    let three = [Float64 as u32, BigInt64 as u32, BigUint64 as u32];
+    let mut i = 0;
+    while i < 3 {
+        t |= 1 << (one[i] * 2) | 2 << (two[i] * 2) | 3 << (three[i] * 2);
+        i += 1;
+    }
+    t
+};
+
+/// The probed typed array layout (`None`: helpers;
+/// `RABBITHOLE_JIT_NO_INLINE_TYPED` turns it off).
+pub(crate) fn typed_layout() -> Option<TypedLayout> {
+    static L: std::sync::OnceLock<Option<TypedLayout>> = std::sync::OnceLock::new();
+    *L.get_or_init(|| {
+        if std::env::var_os("RABBITHOLE_JIT_NO_INLINE_TYPED").is_some() {
+            return None;
+        }
+        match typed_probe() {
+            Ok(l) => Some(l),
+            Err(step) => {
+                if super::options().trace {
+                    eprintln!("[jit] typed array layout probe failed at step {step}: element access through helpers");
+                }
+                None
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod typed_tests {
+    #[test]
+    fn typed_layout_probe_succeeds() {
+        assert!(super::typed_probe().is_ok(), "{:?}", super::typed_probe().err());
+    }
+
+    #[test]
+    fn shifts_are_the_element_sizes() {
+        use crate::heap::TypedArrayKind::*;
+        for k in [Int8, Uint8, Uint8Clamped, Int16, Uint16, Int32, Uint32, Float32, Float64, BigInt64, BigUint64, Float16] {
+            assert_eq!(1usize << (super::TYPED_SHIFTS >> (k as u32 * 2) & 3), k.element_size(), "{k:?}");
+        }
+    }
+}

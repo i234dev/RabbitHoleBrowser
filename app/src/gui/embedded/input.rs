@@ -4,8 +4,10 @@
 
 use super::placeholder::{Key, PLACEHOLDERS};
 use super::view::Placement;
-use super::{App, ContentHandle, Document, PageState, Route, ToContent, Tree};
+use super::{App, ContentHandle, Document, Frame, PageState, Route, ToContent, Tree};
 use crate::gui::content::{KeyInput, TouchPhase};
+#[cfg(any(test, target_os = "android"))]
+use crate::gui::touch::TouchPoint;
 use rabbithole_engine::dom::NodeId;
 use rabbithole_engine::gfx::Rect;
 use rabbithole_engine::Modifiers;
@@ -362,6 +364,35 @@ impl Tree {
             Some(Target::Child(route)) => self.document(route).map_or((false, false), |d| (d.state.touch_blocking, d.state.touch_listeners)),
             _ => (root.touch_blocking, root.touch_listeners),
         }
+    }
+
+    /// How long the thread of the document that took the current sequence has
+    /// been in its task (`root`: the top document's handle). None when it is
+    /// idle, or the child cannot be asked: then the answer is waited for.
+    #[cfg(any(test, target_os = "android"))]
+    pub(in crate::gui) fn touch_busy(&self, root: Option<&ContentHandle>) -> Option<std::time::Duration> {
+        match self.input.touch.get() {
+            Some(Target::Child(route)) => self.document(route).and_then(|d| d.handle.busy_for()),
+            _ => root.and_then(ContentHandle::busy_for),
+        }
+    }
+
+    /// What the frame of the document that took the finger says of the point
+    /// `css` where it went down: whether it may be asked there, the pans its
+    /// `touch-action` allows and whether that is all of it. Without a frame
+    /// (`root`: the top document's and its scroll offset) nothing is known.
+    #[cfg(any(test, target_os = "android"))]
+    pub(in crate::gui) fn touch_point(&self, root: Option<&Frame>, css: Point, scroll: Point) -> TouchPoint {
+        let read = |f: &Frame, css: Point, scroll: Point| {
+            let t = &f.touch_areas;
+            let (action, unknown) = (t.action_at(css, scroll), t.unknown_at(css, scroll));
+            TouchPoint { asks: unknown || action != crate::gui::touch::TOUCH_ACTION_AUTO || t.listens_at(css, scroll), action, unknown, adds: t.may_add_at(css, scroll) }
+        };
+        match self.input.touch.get() {
+            Some(Target::Child(route)) => self.at(route, css.0, css.1)
+                .and_then(|(doc, x, y)| doc.frame.as_ref().map(|f| read(f, (x, y), doc.scroll))),
+            _ => root.map(|f| read(f, css, scroll)),
+        }.unwrap_or_default()
     }
 
     /// May an answer from the root document count for the current sequence?
@@ -1024,13 +1055,17 @@ mod tests {
             remote_revision: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             mattes: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            backdrop: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            unders: Default::default(),
             #[cfg(target_os = "android")]
             hold_scroll: false,
             #[cfg(target_os = "android")]
             remote_revision: 0,
             seq: 1, canvas: Arc::new(Pixels::from_slice(1, 1, &[0])), tiles: None, origin: (0.0, 0.0), scale: 1.0,
             scroll: (0.0, 0.0), content, min_scroll_x: 0.0, background: Color::WHITE, layers: Vec::new(), video: Vec::new(),
-            raster_timing: None, scroll_containers: Arc::new(containers), blocked_buttons: Arc::default(),
+            raster_timing: None, scroll_containers: Arc::new(containers), touch_areas: Default::default(), blocked_buttons: Arc::default(),
         }
     }
 
@@ -1052,7 +1087,7 @@ mod tests {
                 name: String::new(), id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: true,
                 anchor: RemoteAnchor::Document, rect: area, clip: area, interactive: true, warped: false, ancestors: Vec::new(),
                 frame_policy: Vec::new(), scripts_disabled: false, forms_disabled: false, origin_sandboxed: false,
-                popups_disabled: false, containers: Vec::new(), fullscreen: false,
+                popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
             };
             let document = Document {
                 handle, url: Some(url), view: ViewSize::new(300, 300, 1.0), scroll: (0.0, 0.0), frame: Some(frame(content, Vec::new())),

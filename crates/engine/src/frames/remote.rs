@@ -288,6 +288,9 @@ pub struct RemoteFrame {
     pub containers: Vec<FrameContainer>,
     /// The frame element is fullscreen in the owner.
     pub fullscreen: bool,
+    /// The element's used color scheme is dark: a document of another scheme
+    /// is not seen through (CSS Color Adjustment 1).
+    pub dark: bool,
 }
 
 /// The child addresses an ancestor with (0, 0). In an ancestor's renderer,
@@ -984,6 +987,7 @@ impl Page {
                         & (rabbithole_script::SANDBOX_NO_POPUPS | rabbithole_script::SANDBOX_KEEP_IN_POPUPS) != 0,
                     containers: self.frame_containers(frame.node, outer),
                     fullscreen: self.doc.is_fullscreen(frame.node),
+                    dark: self.styles.get(frame.node).is_some_and(|s| s.color_scheme_dark),
                 });
             } else if let Some(local) = &frame.page {
                 // Only the renderer root's scroll is controlled by the

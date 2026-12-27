@@ -316,8 +316,10 @@ fn random(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> 
     let v = RNG.with(|r| {
         let mut s = r.get();
         if s == 0 {
-            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9E3779B97F4A7C15);
-            s = t ^ 0x9E3779B97F4A7C15 | 1;
+            // Random keys of the system, not the clock: pages that start in
+            // the same microsecond would make the same numbers.
+            use std::hash::{BuildHasher, Hasher};
+            s = std::collections::hash_map::RandomState::new().build_hasher().finish() | 1;
         }
         // xorshift64*
         s ^= s >> 12;

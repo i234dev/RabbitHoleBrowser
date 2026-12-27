@@ -11,6 +11,8 @@
 //!   concatenation, bit operations, NaN / -0 / huge values) checked the
 //!   same way; the seed of each failure is printed so it can be replayed
 //!   with `--fuzz 1 --seed S --show`.
+//! * `--results`: one line per program with what the interpreter gives,
+//!   to compare the interpreters of two builds.
 //! * `--perf`: the interpreter micro-benchmarks as a corpus.
 #[global_allocator]
 static ALLOC: rabbithole_js::alloc::RhAlloc = rabbithole_js::alloc::RhAlloc;
@@ -46,8 +48,12 @@ fn run_mode(src: &str, jit: Option<u32>) -> String {
 }
 
 /// Err(report) when a mode differs; Ok(true) when the program threw.
-fn diff(src: &str) -> Result<bool, String> {
+fn diff(src: &str, results: bool) -> Result<bool, String> {
     let vm = run_mode(src, None);
+    if results {
+        println!("{}", vm.replace('\n', "\\n"));
+        return Ok(vm.starts_with("error"));
+    }
     for t in [0, 2] {
         let j = run_mode(src, Some(t));
         if j != vm {
@@ -104,6 +110,9 @@ fn expr(r: &mut Rng, vars: &[&str], depth: u32) -> String {
 fn stmt(r: &mut Rng, vars: &[&str], depth: u32, out: &mut String, ind: usize) {
     let pad = " ".repeat(ind);
     let v = r.pick(vars);
+    if r.below(5) == 0 {
+        return feature(r, vars, depth, out, ind);
+    }
     match r.below(if depth == 0 { 4 } else { 9 }) {
         // `clip` keeps strings short (doubling a string in a loop would
         // otherwise exhaust memory before the length limit).
@@ -138,6 +147,58 @@ fn stmt(r: &mut Rng, vars: &[&str], depth: u32, out: &mut String, ind: usize) {
     }
 }
 
+const TYPED: &[&str] = &["i8", "u8", "uc", "i16", "u16", "i32", "u32", "f32", "f64", "i64", "short"];
+const ITERABLES: &[&str] = &["arr", "[a, b, c]", "[1, , 3]", "[]", "'xyz'", "new Set([1, a])", "new Map([[1, typeof b]])", "gen(a)", "own", "i32", "arr.entries()", "s", "null", "bad", "[[1, 2], ['q', 3]]"];
+
+/// Typed arrays, iteration, patterns, classes, callbacks of built-ins,
+/// generators and async functions.
+fn feature(r: &mut Rng, vars: &[&str], depth: u32, out: &mut String, ind: usize) {
+    let pad = " ".repeat(ind);
+    let (v, w) = (r.pick(vars), r.pick(vars));
+    let e = expr(r, vars, 2);
+    let e2 = expr(r, vars, 1);
+    let i = match r.below(4) {
+        0 => r.pick(&["0", "1", "7", "8", "-1", "1.5", "'2'", "-0", "NaN", "4294967296"]).to_string(),
+        1 => format!("({e2})"),
+        _ => format!("(({e2}) & 7)"),
+    };
+    let t = r.pick(TYPED);
+    let kind = r.below(if depth == 0 { 9 } else { 14 });
+    match kind {
+        0 | 1 => out.push_str(&format!("{pad}{t}[{i}] = {e};\n")),
+        2 | 3 => out.push_str(&format!("{pad}{v} = clip(big64({t}[{i}]));\n")),
+        4 => out.push_str(&format!("{pad}[{v}, {w} = {e}, ...{}] = {};\n", r.pick(&["rest", "rest.x", "[rest]"]), r.pick(ITERABLES))),
+        5 => out.push_str(&format!("{pad}{v} = clip(new {}({e}, {e2}).m({w}));\n", r.pick(&["C0", "C1", "C2", "C3", "C4", "F0"]))),
+        6 => {
+            let call = r.pick(&["map((x, i) => clip(x + i))", "filter(function (x) { return x > 1; })", "sort((x, y) => x - y)", "some(x => x === a)", "every(h)", "find(x => x == b)"]);
+            out.push_str(&format!("{pad}{v} = clip(String([{e}, {w}, 3, 1].{call}));\n"));
+        }
+        7 => out.push_str(&format!("{pad}{v} = clip([a, {e}, 4].{}((p, x) => clip(p + x), {e2}));\n", r.pick(&["reduce", "reduceRight"]))),
+        8 => out.push_str(&format!("{pad}later({e}, {w});\n")),
+        9..=11 => {
+            // (Each pass counts: what a body appends to the array in use
+            // ends all the same.)
+            out.push_str(&format!("{pad}var turns{depth} = 0; for ({} of {}) {{\n{pad}  if (++turns{depth} > 9) break;\n{pad}  log(big64({v}));\n", if r.below(2) == 0 { "const q".to_string() } else { v.to_string() }, r.pick(ITERABLES)));
+            stmt(r, vars, depth - 1, out, ind + 2);
+            match r.below(6) {
+                0 => out.push_str(&format!("{pad}  if ({e2}) continue;\n")),
+                1 => out.push_str(&format!("{pad}  if ({e2}) break;\n")),
+                2 => out.push_str(&format!("{pad}  if (arr.length < 9) arr.push({w});\n")),
+                3 => out.push_str(&format!("{pad}  arr.length = 2;\n")),
+                4 => out.push_str(&format!("{pad}  tamper(({e2}) & 3);\n")),
+                _ => out.push_str(&format!("{pad}  if ({e2}) return {w};\n")),
+            }
+            out.push_str(&format!("{pad}}}\n"));
+        }
+        12 => {
+            out.push_str(&format!("{pad}try {{\n{pad}  var it = gen({e}); {v} = it.next().value; {w} = it.{}({e2}).value;\n", r.pick(&["next", "return", "throw"])));
+            stmt(r, vars, depth - 1, out, ind + 2);
+            out.push_str(&format!("{pad}}} catch (e) {{ log(typeof e); }}\n"));
+        }
+        _ => out.push_str(&format!("{pad}for (let k = 0; k < 12; k++) {{ {t}[k] = {t}[k + 1] + {e}; {v} = clip(big64({t}[(k * 3) & 7])); }}\n")),
+    }
+}
+
 fn program(seed: u64) -> String {
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let vars = ["a", "b", "c", "d", "s"];
@@ -146,7 +207,23 @@ fn program(seed: u64) -> String {
          var calls = 0;\nvar o = { valueOf() { calls++; return 3; }, toString() { return 'O'; } };\n\
          var obj2 = { get g() { calls += 2; return 5; } };\nvar arr = [1, 'x', 3];\nvar big = 9007199254740993;\n\
          function h(x, y) { calls++; if (typeof x === 'string') return clip(x + y); return (x * 2) - y; }\n\
-         function clip(x) { return typeof x === 'string' && x.length > 40 ? x.slice(0, 40) : x; }\n",
+         function clip(x) { return typeof x === 'string' && x.length > 40 ? x.slice(0, 40) : x; }\n\
+         function big64(x) { return typeof x === 'bigint' ? Number(x) : typeof x === 'object' && x ? 'obj' : x; }\n\
+         var i8 = new Int8Array(8), u8 = new Uint8Array(8), uc = new Uint8ClampedArray(8), i16 = new Int16Array(8), u16 = new Uint16Array(8), i32 = new Int32Array(8);\n\
+         var u32 = new Uint32Array(8), f32 = new Float32Array(8), f64 = new Float64Array(8), i64 = new BigInt64Array(8), short = new Int16Array(u8.buffer, 2, 3), rest = [];\n\
+         var own = { [Symbol.iterator]() { let n = 0; return { next() { calls++; return { value: n, done: n++ > 3 }; }, return() { calls += 100; return {}; } }; } };\n\
+         var bad = { [Symbol.iterator]() { return { next: 1 }; } };\n\
+         function* gen(x) { try { const y = yield x; log(big64(y)); yield* [y, 2]; yield h(x, y); } finally { calls += 10; } }\n\
+         async function later(x, y) { try { const z = await x; console.log(String(big64(z))); await null; if (y) throw y; } catch (e) { console.log('caught', typeof e); } }\n\
+         class C0 { f = calls; constructor(x, y) { this.x = x; this.y = y; } m(z) { return clip(this.x + z); } get p() { return this.y; } }\n\
+         class C1 extends C0 { constructor(x, y) { super(y, x); this.z = new.target.name; } m(z) { return clip(super.m(z) + this.z); } }\n\
+         class C2 extends C1 { g = this.x; }\n\
+         class C3 extends C0 { constructor(x, y) { if (x) super(x, y); if (y === 7) return { m() { return 'other'; } }; } }\n\
+         function F0(x, y) { this.x = y; if (x === 2) return obj2; } F0.prototype.m = function (z) { return h(this.x, z); }; obj2.m = h;\n\
+         class C4 extends F0 { #k = 4; constructor(...r) { super(...r); } m(z) { return this.#k + big64(super.m(z)); } }\n\
+         var AI = Object.getPrototypeOf([][Symbol.iterator]()), realNext = AI.next, realIter = Array.prototype[Symbol.iterator], tampered = 0;\n\
+         function tamper(k) { if (tampered++ > 5) return; if (k === 1) AI.next = function () { calls++; return realNext.call(this); }; else if (k === 2) AI.next = realNext;\n\
+           else if (k === 3) Array.prototype[Symbol.iterator] = function () { calls++; return realIter.call(this); }; else Array.prototype[Symbol.iterator] = realIter; }\n",
     );
     for f in 0..3 {
         src.push_str(&format!("function f{f}(a, b) {{\n  var c = {}, d = {}, s = {};\n", expr(&mut r, &["a", "b"], 2), r.pick(ATOMS), r.pick(ATOMS)));
@@ -185,6 +262,7 @@ fn main() {
     let mut seed = 1u64;
     let mut show = false;
     let mut perf = false;
+    let mut results = false;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -199,6 +277,7 @@ fn main() {
             }
             "--show" => show = true,
             "--perf" => perf = true,
+            "--results" => results = true,
             f => files.push(f.to_string()),
         }
         i += 1;
@@ -208,7 +287,7 @@ fn main() {
     let threw = std::cell::Cell::new(0u64);
     let check = |name: &str, src: &str| {
         total.set(total.get() + 1);
-        match diff(src) {
+        match diff(src, results) {
             Err(d) => {
                 failures.set(failures.get() + 1);
                 println!("DIFF {name}\n{d}");

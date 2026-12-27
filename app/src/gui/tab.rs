@@ -225,6 +225,23 @@ pub struct Tab {
     pub consent: Option<(crate::autocookies::ConsentEvent, std::time::Instant)>,
 }
 
+/// What a tab waits for, kept while its page gives way to another document
+/// (see [`Tab::begin_own_document`]).
+pub struct Waiting {
+    /// The history entry it goes to.
+    to: Option<usize>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    early: Option<super::ipc::host::early::Early>,
+    loading: Option<Url>,
+    load_phase: Option<&'static str>,
+    load_started: Option<Instant>,
+    by_page: bool,
+    nav_not_replayable: bool,
+    initial_get: Option<Url>,
+    retry_push: bool,
+    handoffs: u8,
+}
+
 impl Tab {
     pub fn new(id: u64) -> Tab {
         Tab {
@@ -303,7 +320,7 @@ impl Tab {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.embeds.route(&msg, self.scroll, self.content.as_ref()) { return; }
         if let Some(c) = &self.content {
-            c.send(msg);
+            c.send_to(msg, self.traversed_from.map(|_| self.index));
         }
     }
 
@@ -533,6 +550,49 @@ impl Tab {
         if let Some(from) = self.traversed_from.take() {
             self.index = from.min(self.history.len().saturating_sub(1));
         }
+    }
+
+    /// `url` is asked for in this tab. On the way to another history entry
+    /// that ends the way there, unless `url` is what that entry shows.
+    pub fn asked_for(&mut self, url: &Url, push_history: bool) {
+        if push_history || self.history.get(self.index) != Some(url) { self.forget_traversal(); }
+    }
+
+    /// The page on show gives way to a document or an error of its own while
+    /// the tab waits for something else. `entry` is the history entry that document
+    /// was asked for from, if it was.
+    pub fn begin_own_document(&mut self, entry: Option<usize>) -> Waiting {
+        let from = self.traversed_from.take();
+        let to = from.map(|_| self.index);
+        let last = self.history.len().saturating_sub(1);
+        self.index = entry.or(from).unwrap_or(self.index).min(last);
+        Waiting {
+            to,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            early: self.early.take(),
+            loading: self.loading.take(),
+            load_phase: self.load_phase,
+            load_started: self.load_started,
+            by_page: self.by_page,
+            nav_not_replayable: self.nav_not_replayable,
+            initial_get: self.initial_get.take(),
+            retry_push: self.retry_push,
+            handoffs: self.handoffs,
+        }
+    }
+
+    /// The tab goes on waiting. True when the entry it was going to is gone
+    /// from the list.
+    pub fn end_own_document(&mut self, waiting: Waiting) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        { self.early = waiting.early; }
+        (self.loading, self.load_phase, self.load_started) = (waiting.loading, waiting.load_phase, waiting.load_started);
+        (self.by_page, self.nav_not_replayable, self.handoffs) = (waiting.by_page, waiting.nav_not_replayable, waiting.handoffs);
+        (self.initial_get, self.retry_push) = (waiting.initial_get, waiting.retry_push);
+        let Some(to) = waiting.to else { return false };
+        if to >= self.history.len() { return true; }
+        if to != self.index { self.traversed_from = Some(std::mem::replace(&mut self.index, to)); }
+        false
     }
 
     /// The page on show changes its own history (`change`) while another entry

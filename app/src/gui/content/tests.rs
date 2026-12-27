@@ -14,9 +14,11 @@ use rabbithole_engine::net::{Request, Url};
 
 mod animated_idle;
 mod backdrop_scroll;
+mod clear;
 mod consent;
 mod vertical_scroll;
 mod editing;
+mod far;
 mod feeds;
 mod fixed_reuse;
 mod focus;
@@ -37,8 +39,10 @@ mod spa;
 mod staying;
 mod throttle;
 mod touch;
+mod touch_areas;
 mod tiled_base;
 mod tiled_transport;
+mod translucent_canvas;
 mod layer_tiles;
 mod fixed_patch;
 mod hidden_release;
@@ -151,6 +155,11 @@ const IDLE_LIMIT: Duration = Duration::from_secs(60);
 /// animations never end is never idle: pass `timers` false to wait for the
 /// rest only, between two of their steps.
 fn frames_until(h: &ContentHandle, rx: &Received, tab: u64, timers: bool) -> Vec<Frame> {
+    frames_until_only(h, rx, tab, timers, "")
+}
+
+/// [`frames_until`], or until `fine` is all that is left to be done.
+fn frames_until_only(h: &ContentHandle, rx: &Received, tab: u64, timers: bool, fine: &str) -> Vec<Frame> {
     let (reply, idle) = std::sync::mpsc::channel();
     h.send(ToContent::TestIdle { reply, timers });
     let deadline = Instant::now() + IDLE_LIMIT;
@@ -161,7 +170,7 @@ fn frames_until(h: &ContentHandle, rx: &Received, tab: u64, timers: bool) -> Vec
             Ok(Ok(())) => true,
             Ok(Err(what)) => {
                 left = what;
-                false
+                what == fine
             }
             Err(RecvTimeoutError::Timeout) => false,
             Err(RecvTimeoutError::Disconnected) => panic!("tab {tab}: the content thread ended while a test waited for it ({left})"),
@@ -1290,9 +1299,17 @@ fn partial_fixed_backdrop_stays_in_place_and_lets_the_page_scroll_around_it() {
     let page = BACKDROP_PAGE.replace("#cmp{position:fixed;inset:0;", "#cmp{position:fixed;left:200px;top:150px;width:400px;height:300px;");
     load(&h, &page);
     let (_, FromContent::Frame(first)) = wait_for(&rx, 1, Duration::from_secs(10), is_frame).unwrap() else { unreachable!() };
-    assert_eq!(motions(&first), ["fixed"]);
+    // (A flattened frame: the header, a still of what the overlay blurs, and the overlay over it.)
+    assert!(!motions(&first).is_empty() && motions(&first).iter().all(|m| *m == "fixed"));
     let rows = 560 * 800;
-    assert_eq!(mismatches(&shown(&first, 0.0, 800, 600, 1.0)[..rows], &reference_paint(&page, &first)[..rows]), 0);
+    let (got, want) = (shown(&first, 0.0, 800, 600, 1.0), reference_paint(&page, &first));
+    let far = |a: u32, b: u32| [0, 8, 16].map(|s| (a >> s & 255).abs_diff(b >> s & 255)).into_iter().max().unwrap();
+    for (i, (&a, &b)) in got[..rows].iter().zip(&want).enumerate() {
+        let (x, y) = (i % 800, i / 800);
+        // (The overlay's color is blended by itself: rounded once more.)
+        let inside = (200..600).contains(&x) && (150..450).contains(&y);
+        assert!(far(a, b) <= if inside { 1 } else { 0 }, "at {x},{y}: {a:x} for {b:x}");
+    }
     let overlay = |px: &[u32]| -> Vec<u32> { (150..450).flat_map(|y| px[y * 800 + 200..y * 800 + 600].to_vec()).collect() };
     let speculative = shown(&first, 33.0, 800, 600, 1.0);
     // The overlay keeps its snapshot while the page beside it scrolls.

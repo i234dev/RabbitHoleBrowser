@@ -97,14 +97,23 @@ pub struct ScriptState {
     /// [`Engine::run_page_scripts_for`]).
     pub(crate) pending_scripts: Option<std::collections::VecDeque<crate::ScriptSource>>,
     async_scripts: Option<Box<AsyncScriptLoads>>,
+    /// The next load-time script is a module, and what it imports is on its way.
+    graph_waits: bool,
     /// Answers given to `confirm()` / `prompt()`.
     pub dialog_policy: DialogPolicy,
     /// `<link>` elements whose `load`/`error` event was queued, with the
     /// resource URL it was for (a new `href` fires again).
     pub link_loads: HashMap<NodeId, String>,
+    /// For the links of `link_loads`: a hash of what their key there was made from (attributes,
+    /// base URL, origin). While it is the same the URL is not resolved again.
+    pub(crate) link_sources: HashMap<NodeId, u64>,
     /// State of the document when [`Engine::queue_link_events`] last found
     /// nothing waiting, and whether it saw an image preload.
     pub(crate) links_seen: Option<(u64, bool)>,
+    /// The same when only sheets still on their way were left: their keys in the sheet cache.
+    pub(crate) links_wait: Option<(u64, bool, Vec<String>)>,
+    /// How often [`Engine::queue_link_events`] went through the document, for tests.
+    pub link_scans: u64,
     /// The fetched sheet of each loaded stylesheet link, by cache key: held
     /// for CSSOM while the shared cache is trimmed.
     linked_sheets: HashMap<NodeId, (String, std::sync::Arc<crate::CssSheet>)>,
@@ -262,7 +271,7 @@ impl ScriptState {
 
 struct AsyncScriptFetch {
     scripts: Vec<ScriptSource>,
-    response: Receiver<Result<Response, FetchError>>,
+    response: Receiver<crate::early::Answer>,
 }
 
 /// Async scripts share a fetch per URL and fallback encoding.
@@ -273,6 +282,10 @@ struct AsyncScriptLoads {
     queued: VecDeque<(Url, Vec<ScriptSource>)>,
     in_flight: Vec<AsyncScriptFetch>,
     ready: VecDeque<ScriptSource>,
+    /// Modules whose imports are on their way.
+    waiting: Vec<ScriptSource>,
+    /// Another script ran before all of `waiting` were looked at.
+    recheck: bool,
     next_poll: f64,
     look: rabbithole_net::wake::Look,
 }
@@ -285,6 +298,8 @@ impl AsyncScriptLoads {
             queued: VecDeque::new(),
             in_flight: Vec::new(),
             ready: VecDeque::new(),
+            waiting: Vec::new(),
+            recheck: false,
             next_poll: 0.0,
             look: Default::default(),
         };
@@ -312,6 +327,8 @@ impl AsyncScriptLoads {
             // Grouped by what the request depends on: any of them will do.
             let response = self.loader.fetch_async_script(url, &self.initiator, &scripts[0]);
             self.in_flight.push(AsyncScriptFetch { scripts, response });
+            // (An early request may have its answer already.)
+            self.look.again();
         }
     }
 
@@ -329,6 +346,7 @@ impl AsyncScriptLoads {
                 Err(TryRecvError::Disconnected) => Err(FetchError::Other("async script download interrupted".to_owned())),
             };
             let origin = self.loader.document_origin(&self.initiator);
+            let result = result.map(|(response, _)| response);
             for mut script in fetch.scripts.drain(..) {
                 script.finish_fetch(&result, &origin);
                 ready.push_back(script);
@@ -339,14 +357,17 @@ impl AsyncScriptLoads {
     }
 
     fn is_empty(&self) -> bool {
-        self.queued.is_empty() && self.in_flight.is_empty() && self.ready.is_empty()
+        self.queued.is_empty() && self.in_flight.is_empty() && self.ready.is_empty() && self.waiting.is_empty()
     }
 
     fn next_due(&self) -> Option<f64> {
         if !self.ready.is_empty() {
             return Some(0.0);
         }
-        self.look.stale().then_some(self.next_poll)
+        if self.recheck {
+            return Some(0.0);
+        }
+        (!self.in_flight.is_empty() && self.look.stale()).then_some(self.next_poll)
     }
 }
 
@@ -2986,6 +3007,7 @@ impl Engine {
             page.script.async_scripts = AsyncScriptLoads::new(asyncs, self.loader.bound_to(page)).map(Box::new);
         }
         page.script.pending_scripts = Some(classic.into_iter().chain(deferred).collect());
+        page.script.graph_waits = false;
         true
     }
 
@@ -3061,12 +3083,28 @@ impl Engine {
         None
     }
 
+    /// The load was stopped: no more of its scripts run, and nothing waits for
+    /// them any longer.
+    pub fn stop_page_scripts(&self, page: &mut Page) {
+        page.script.parser_waits_at = None;
+    }
+
     /// Are load-time scripts still waiting to run?
     pub fn page_scripts_pending(&self, page: &Page) -> bool {
         page.script.pending_scripts.is_some()
     }
 
-    /// Run queued load-time scripts until `slice` has passed (at least one;
+    /// A load-time script that [`Page::waits_for_script`] may be about has
+    /// its source, or failed.
+    pub fn script_arrived(&self, page: &mut Page, script: ScriptSource) {
+        let queued = page.script.pending_scripts.iter_mut().flatten().find(|s| s.node == script.node && s.is_coming());
+        if let Some(place) = queued {
+            *place = script;
+        }
+    }
+
+    /// Run queued load-time scripts until `slice` has passed or the next one
+    /// is still to come, a module's imports included ([`Engine::script_arrived`]; at least one;
     /// `None`: all of them). The event loop can paint and handle input
     /// between slices, as a parser yielding between scripts would. Returns
     /// the outcome once the last classic or deferred script ran and
@@ -3084,7 +3122,17 @@ impl Engine {
             // 2 s per MB for scripts; forced layout and synchronous loads
             // do not count), so a runaway script is stopped without failing
             // the scripts after it.
-            while let Some(s) = queue.pop_front() {
+            env.page.script.graph_waits = false;
+            loop {
+                // The next in order is not here: what came after it waits.
+                if slice.is_some() && queue.front().is_some_and(ScriptSource::is_coming) {
+                    break;
+                }
+                if slice.is_some() && Self::module_graph_coming(&mut host, &mut env, &mut queue) {
+                    env.page.script.graph_waits = true;
+                    break;
+                }
+                let Some(s) = queue.pop_front() else { break };
                 let blocking = s.runs_during_parse();
                 Self::run_load_time_script(&mut host, &mut env, s);
                 if blocking {
@@ -3120,8 +3168,77 @@ impl Engine {
         }
     }
 
+    /// What a script is called: an inline one after its document.
+    fn script_name(script: &ScriptSource, page: &Page) -> String {
+        script.url.as_ref().map(|u| u.to_string()).unwrap_or_else(|| format!("{}#inline", page.url))
+    }
+
+    /// Content Security Policy (script-src-elem) for parser-inserted scripts,
+    /// asked once: a blocked external script fails, a blocked inline one does
+    /// not run.
+    fn prepare_script(host: &mut ScriptHost, env: &mut EngineEnv<'_>, script: &mut ScriptSource) {
+        if std::mem::replace(&mut script.prepared, true) {
+            return;
+        }
+        if !script.failed && script.node != Document::ROOT && host.csp_blocks_script(env, script.node, script.url.as_ref(), &script.source) {
+            if script.url.is_some() {
+                script.failed = true;
+            } else {
+                script.source.clear();
+            }
+        }
+    }
+
+    /// What the imports of a script that may run depend on.
+    fn note_script(host: &mut ScriptHost, page: &Page, script: &ScriptSource, name: &str) {
+        if script.node != Document::ROOT {
+            host.note_script_nonce(name, script.node, &page.doc);
+        }
+        if script.is_module && script.url.is_some() && script.cors == Some(true) {
+            host.include_module_credentials(name);
+        }
+    }
+
+    /// Whether module script `script`, which is here itself, waits for a module
+    /// it imports. The first call requests them.
+    fn waits_for_imports(host: &mut ScriptHost, env: &mut EngineEnv<'_>, script: &mut ScriptSource) -> bool {
+        if !script.is_module || script.failed || script.node == Document::ROOT {
+            return false;
+        }
+        Self::prepare_script(host, env, script);
+        if script.failed || script.source.is_empty() {
+            return false;
+        }
+        let name = Self::script_name(script, env.page);
+        Self::note_script(host, env.page, script, &name);
+        host.module_graph_coming(env, script.node, &script.source, &name, script.url.is_some())
+    }
+
+    /// Whether the first of `queue` is a module script that waits for what it
+    /// imports. The modules after it get theirs meanwhile.
+    fn module_graph_coming(host: &mut ScriptHost, env: &mut EngineEnv<'_>, queue: &mut VecDeque<ScriptSource>) -> bool {
+        if queue.front().is_none_or(|s| !s.is_module) {
+            return false;
+        }
+        let mut waits = queue.iter_mut().filter(|s| !s.is_coming()).map(|s| Self::waits_for_imports(host, env, s));
+        let first = waits.next().unwrap_or(false);
+        waits.for_each(drop);
+        first
+    }
+
+    /// Look whether the next load-time script has its imports now.
+    fn poll_script_graph(&self, page: &mut Page) {
+        let Some(mut host) = page.script.host.take() else { return };
+        let mut queue = page.script.pending_scripts.take();
+        let waits = queue.as_mut().is_some_and(|queue| Self::module_graph_coming(&mut host, &mut EngineEnv { engine: self, page }, queue));
+        host.realm().set_deadline(None);
+        page.script.pending_scripts = queue;
+        page.script.graph_waits = waits;
+        page.script.host = Some(host);
+    }
+
     fn run_load_time_script(host: &mut ScriptHost, env: &mut EngineEnv<'_>, script: ScriptSource) {
-        let name = script.url.as_ref().map(|u| u.to_string()).unwrap_or_else(|| format!("{}#inline", env.page.url));
+        let name = Self::script_name(&script, env.page);
         let debug = std::env::var_os("RH_DEBUG_SCRIPTS").is_some();
         if debug {
             eprintln!("[script] start {name} ({} bytes)", script.source.len());
@@ -3131,41 +3248,34 @@ impl Engine {
         if async_document.is_some() {
             host.set_running_async_script(true);
         }
-        if script.is_module && async_document.is_some() {
+        if script.is_module {
             host.mark_script_ran(script.node);
             host.set_current_script(None);
         } else {
             host.set_current_script(Some(script.node));
         }
-        // Content Security Policy (script-src-elem) for parser-inserted
-        // scripts: a blocked external script fails, a blocked inline one
-        // does not run.
         let mut script = script;
-        if !script.failed && script.node != Document::ROOT && host.csp_blocks_script(env, script.node, script.url.as_ref(), &script.source) {
-            if script.url.is_some() {
-                script.failed = true;
-            } else {
-                script.source.clear();
-            }
-        }
+        Self::prepare_script(host, env, &mut script);
         if !script.failed {
+            Self::note_script(host, env.page, &script, &name);
             if script.node != Document::ROOT {
-                host.note_script_nonce(&name, script.node, &env.page.doc);
                 if script.url.is_none() {
                     if let Some(text) = rabbithole_script::js::srcshare::share_large(&script.source) {
                         env.page.doc.share_script_text(script.node, text);
                     }
                 }
             }
-            if script.is_module && script.url.is_some() {
-                if script.cors == Some(true) {
-                    host.include_module_credentials(&name);
-                }
-                let _ = host.run_external_module(env, &script.source, &name);
-            } else if !script.is_module && script.opaque {
+            if script.is_module {
+                let _ = host.run_module_element(env, script.node, &script.source, &name, script.url.is_some());
+            } else if script.opaque {
                 let _ = host.run_muted_script(env, &script.source, &name);
             } else {
-                let _ = host.run_script(env, &script.source, &name, script.is_module);
+                let _ = host.run_script(env, &script.source, &name, false);
+            }
+            // The checkpoint that ends a classic script still has it as
+            // `document.currentScript` (HTML, "execute the script element").
+            if !script.is_module {
+                host.run_jobs(env);
             }
         }
         host.set_current_script(None);
@@ -3189,7 +3299,7 @@ impl Engine {
     }
 
     fn tick_async_scripts(&self, page: &mut Page) -> ScriptOutcome {
-        if page.script.pending_scripts.is_some() || page.script.host.is_none() {
+        if (page.script.pending_scripts.is_some() && !page.waits_for_script()) || page.script.host.is_none() {
             return ScriptOutcome::default();
         }
         if page.script.async_scripts.is_none() {
@@ -3198,8 +3308,31 @@ impl Engine {
         let Some(loads) = page.script.async_scripts.as_mut() else { return ScriptOutcome::default() };
         let now = self.start.elapsed().as_secs_f64() * 1000.0;
         loads.poll(now);
-        let Some(script) = loads.ready.pop_front() else { return ScriptOutcome::default() };
+        let mut candidates = std::mem::take(&mut loads.waiting);
+        candidates.extend(loads.ready.pop_front());
+        if candidates.is_empty() {
+            return ScriptOutcome::default();
+        }
         let mut host = page.script.host.take().expect("checked above");
+        // The first that has its imports runs; the others wait for theirs.
+        let mut next = None;
+        let mut waiting = Vec::new();
+        for mut script in candidates {
+            if next.is_some() || Self::waits_for_imports(&mut host, &mut EngineEnv { engine: self, page }, &mut script) {
+                waiting.push(script);
+            } else {
+                next = Some(script);
+            }
+        }
+        if let Some(loads) = page.script.async_scripts.as_mut() {
+            loads.recheck = next.is_some() && !waiting.is_empty();
+            loads.waiting = waiting;
+        }
+        let Some(script) = next else {
+            host.realm().set_deadline(None);
+            page.script.host = Some(host);
+            return ScriptOutcome::default();
+        };
         Self::run_load_time_script(&mut host, &mut EngineEnv { engine: self, page }, script);
         host.realm().set_deadline(None);
         page.script.host = Some(host);
@@ -3285,6 +3418,9 @@ impl Engine {
     fn finish_window_load(&self, page: &mut Page) -> ScriptOutcome {
         page.script.load_complete = true;
         page.cosmetic_rescan = true;
+        if let Some(early) = page.early.take() {
+            early.clear();
+        }
         let Some(mut host) = page.script.host.take() else {
             page.resources.background = true;
             return ScriptOutcome::default();
@@ -3408,7 +3544,6 @@ impl Engine {
         self.deliver_resource_timings(page);
         // Images first: install finished background loads, fire their
         // events and advance animations.
-        let install_start = std::time::Instant::now();
         let mut images_changed = self.poll_images(page);
         let installed = images_changed;
         // Stylesheets and web fonts that arrived (or font block periods
@@ -3424,7 +3559,7 @@ impl Engine {
         if installed {
             use std::sync::atomic::Ordering::Relaxed;
             crate::IMAGE_INSTALLS.fetch_add(1, Relaxed);
-            crate::IMAGE_INSTALL_US.fetch_add(install_start.elapsed().as_micros() as u64, Relaxed);
+            crate::IMAGE_INSTALL_US.fetch_add(tick_start.elapsed().as_micros() as u64, Relaxed);
         }
         // Events queued by fetches finished now, or by sources installed
         // straight from the cache during an earlier restyle.
@@ -3471,6 +3606,9 @@ impl Engine {
         out.merge(anim_out);
         out.merge(scroll_anim_out);
         if console_deadline.is_none_or(|deadline| std::time::Instant::now() < deadline) {
+            if page.script.graph_waits {
+                self.poll_script_graph(page);
+            }
             if page.script.async_scripts.is_some() {
                 out.merge(self.tick_async_scripts(page));
             }
@@ -3621,10 +3759,26 @@ impl Engine {
             page.image_state.preloads_dirty |= image_preload;
             return;
         }
+        if let Some((_, image_preload, keys)) = page.script.links_wait.as_ref().filter(|w| w.0 == seen) {
+            let caches = self.loader.caches.lock().unwrap();
+            if !keys.iter().any(|k| caches.css.contains_key(k)) {
+                page.image_state.preloads_dirty |= *image_preload;
+                return;
+            }
+        }
         page.script.links_seen = None;
+        page.script.links_wait = None;
+        page.script.link_scans += 1;
         let mut image_preload = false;
-        let mut waiting = false;
-        let mut found: Vec<(NodeId, String, bool)> = Vec::new();
+        let mut waiting = Vec::new();
+        let mut found: Vec<(NodeId, String, bool, u64)> = Vec::new();
+        let context = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            page.base_url.to_string().hash(&mut h);
+            crate::frames::page_origin(page).hash(&mut h);
+            h.finish()
+        };
         let mut style_events: Vec<NodeId> = Vec::new();
         for root in roots {
             for n in page.doc.descendants(root) {
@@ -3664,13 +3818,23 @@ impl Engine {
                     continue;
                 }
                 let Some(href) = el.attr("href").map(str::trim).filter(|h| !h.is_empty()) else { continue };
+                let source = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (context, href, sheet, el.attr("crossorigin")).hash(&mut h);
+                    h.finish()
+                };
+                if page.script.link_sources.get(&n) == Some(&source) {
+                    continue;
+                }
                 let Some(url) = page.base_url.join(href) else { continue };
                 let cors = sheet.then(|| crate::link_cors(&url, el.attr("crossorigin"))).flatten();
                 let key = crate::page_css_key(page, &url, cors);
                 if page.script.link_loads.get(&n) == Some(&key) {
+                    page.script.link_sources.insert(n, source);
                     continue;
                 }
-                found.push((n, key, sheet));
+                found.push((n, key, sheet, source));
             }
         }
         // A `<style>` element refused by Content Security Policy fires
@@ -3690,7 +3854,7 @@ impl Engine {
             return;
         }
         let caches = self.loader.caches.lock().unwrap();
-        for (n, key, sheet) in found {
+        for (n, key, sheet, source) in found {
             let ev = if sheet && self.loader.load_stylesheets {
                 if !page.doc.blocked_sheets.is_empty() && page.doc.blocked_sheets.contains(&n) {
                     // Refused by Content Security Policy or integrity.
@@ -3706,17 +3870,20 @@ impl Engine {
                     if entry.failed { "error" } else { "load" }
                 } else {
                     // Not fetched (yet): the next flush that collects it fires.
-                    waiting = true;
+                    waiting.push(key);
                     continue;
                 }
             } else {
                 "load"
             };
             page.script.link_loads.insert(n, key);
+            page.script.link_sources.insert(n, source);
             page.script.link_events.push((n, ev));
         }
-        if !waiting {
+        if waiting.is_empty() {
             page.script.links_seen = Some((seen, image_preload));
+        } else {
+            page.script.links_wait = Some((seen, image_preload, waiting));
         }
     }
 
@@ -4247,7 +4414,8 @@ impl Engine {
         }
         // A canvas drew something to show, or one drawn out of sight can now
         // be seen.
-        if page.parked_canvas_shown() | std::mem::take(&mut page.incr.canvas_drawn) {
+        // (Or a script scrolled an element and changed nothing else.)
+        if page.parked_canvas_shown() | std::mem::take(&mut page.incr.canvas_drawn) | std::mem::take(&mut page.incr.element_moved) {
             out.relayout = true;
         }
         if self.sync_selection(page) {
@@ -4270,8 +4438,19 @@ impl Engine {
 }
 
 impl Page {
+    /// Whether the load-time scripts go on only when the next one arrives.
+    pub fn waits_for_script(&self) -> bool {
+        self.script.graph_waits || self.script.pending_scripts.as_ref().and_then(|queue| queue.front()).is_some_and(ScriptSource::is_coming)
+    }
+
+    /// Whether a script that runs before `DOMContentLoaded` is not here yet.
+    pub(crate) fn has_scripts_to_come(&self) -> bool {
+        self.script.before_scripts || self.script.graph_waits || self.script.pending_scripts.iter().flatten().any(ScriptSource::is_coming)
+    }
+
     fn has_load_delaying_resource(&self) -> bool {
-        self.script.async_scripts.is_some() || self.has_load_delaying_frame() || self.has_load_delaying_image()
+        self.script.async_scripts.is_some() || self.script.host.as_ref().is_some_and(|h| h.inserted_modules_wait()) || self.has_load_delaying_frame() || self.has_load_delaying_image() || !self.resources.first_paint.is_empty()
+            || (self.resources.progressive && !self.script.load_complete && self.resources.in_flight())
     }
 
     /// The document's current URL: where scripts moved it (`pushState`,
@@ -4466,10 +4645,15 @@ impl Page {
             due = Some(0.0);
         }
         if self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
-            || self.script.load_held || self.script.focus_fixup_pending.is_some() || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
+            || self.script.load_held || self.script.focus_fixup_pending.is_some()
+            // (Whatever else took in the last module: the script can run.)
+            || (self.script.graph_waits && self.script.host.as_ref().is_some_and(|h| !h.modules_coming()))
+            // (A script asking `document.fonts` may have taken in the last
+            // font `load` waited for.)
+            || ((self.resources.holds_load || self.resources.progressive) && self.script.waiting_for_load && !self.has_load_delaying_resource()) || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
             due = Some(0.0);
         }
-        if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).and_then(AsyncScriptLoads::next_due) {
+        if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none() || self.waits_for_script()).and_then(AsyncScriptLoads::next_due) {
             due = Some(due.map_or(async_due, |d| d.min(async_due)));
         }
         // Cross-frame mail is routed by the top document's tick: only that

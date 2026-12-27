@@ -114,7 +114,8 @@ pub fn paginate(list: &DisplayList, fonts: &FontContext, css_width: f32, content
         let h = (h_css * scale).ceil().max(1.0) as u32;
         let mut canvas = Canvas::new(w, h);
         canvas.clear(Color::WHITE);
-        if background.a > 0 {
+        // (The list paints a translucent one.)
+        if background.a == 255 {
             canvas.fill_rect(rabbithole_engine::gfx::Rect::new(0.0, 0.0, w as f32, h as f32), background);
         }
         canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);

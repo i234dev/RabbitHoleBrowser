@@ -103,6 +103,7 @@ pub struct PointerState {
     compat_over: Option<NodeId>,
     pub(crate) touch: crate::touch::TouchState,
     pub(crate) touch_action_cache: std::cell::Cell<Option<(u64, bool)>>,
+    pub(crate) touch_areas_cache: crate::touch::TouchAreasCache,
 }
 
 impl PointerState {

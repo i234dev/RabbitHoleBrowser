@@ -192,6 +192,7 @@ impl<'a, 'f> Resolver<'a, 'f> {
                 self.charge_path(path.len())?;
                 ClipShape::Path(path.into(), m, rule)
             }
+            Kind::Use { sheet: Some(_), .. } => return None,
             Kind::Use { href, x, y, .. } => {
                 let &target = self.tree.ids.get(href)?;
                 // Only a direct reference to a graphics shape is valid.

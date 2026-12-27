@@ -889,6 +889,11 @@ impl FontContext {
             .map(|(i, p)| UnitGlyph { glyph: i.glyph_id.min(u16::MAX as u32 - 1) as u16, cluster: i.cluster, x_advance: p.x_advance, x_offset: p.x_offset, y_offset: p.y_offset })
             .collect();
         let run = Arc::new(UnitRun { glyphs, upem: face.units_per_em() as f32 });
+        // (A word of many lines is asked for by every start and every rest of
+        // it: kept, they would take the square of its length.)
+        if text.len() > 1024 {
+            return Some(run);
+        }
         let mut cache = self.shaping.cache.borrow_mut();
         if self.shaping.cache_len.get() > 60_000 {
             cache.clear();

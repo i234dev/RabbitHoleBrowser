@@ -116,7 +116,7 @@ fn tiled(specs: &[LayerSpec], scale: f32, what: &dyn Fn(usize, i32, i32) -> (u64
     let layers: Vec<LayerInfo> = specs
         .iter()
         .enumerate()
-        .map(|(i, s)| LayerInfo { id: i as u16, kind: s.kind, origin_dev: s.origin, size_dev: s.size, offset_dev: s.offset, opaque: i == 0, sticky: s.sticky, props: s.props })
+        .map(|(i, s)| LayerInfo { id: i as u16, kind: s.kind, origin_dev: s.origin, size_dev: s.size, offset_dev: s.offset, opaque: i == 0, sticky: s.sticky, props: s.props, backdrop: None })
         .collect();
     let tree = Arc::new(LayerTree { layers, scale, background: Color::WHITE });
     let mut updates = Vec::new();
@@ -164,9 +164,12 @@ fn frame(tiles: Option<TiledFrame>, layers: Vec<Arc<PageLayer>>, origin: (f32, f
         remote_revision: 0,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         mattes: Default::default(),
+        backdrop: Default::default(),
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        unders: Default::default(),
         content: (700.0, 5000.0), min_scroll_x: 0.0,
         background: Color::rgb(0xf4, 0xe9, 0xd8),
-        scroll_containers: Arc::new(Vec::new()),
+        scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(),
         blocked_buttons: Arc::new(Vec::new()),
     }
 }

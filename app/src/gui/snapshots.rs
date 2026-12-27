@@ -63,6 +63,9 @@ fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
         remote_revision: 0,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         mattes: Default::default(),
+        backdrop: Default::default(),
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        unders: Default::default(),
         seq: 1,
         canvas: Arc::new(super::content::Pixels::from_canvas(canvas)),
         tiles: None,
@@ -75,7 +78,7 @@ fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
         hold_scroll: false,
         #[cfg(target_os = "android")]
         remote_revision: 0,
-        layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), blocked_buttons: Arc::new(Vec::new()),
+        layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(), blocked_buttons: Arc::new(Vec::new()),
     }
 }
 
@@ -524,7 +527,7 @@ fn a_tile_frame_is_taken_by_the_tab_and_painted_like_the_same_frame_as_a_canvas(
     let id = app.tabs[idx].id;
     let epoch = app.tabs[idx].content.as_ref().unwrap().epoch;
     let (w, h) = (700u32, 500u32);
-    let tree = Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None }], scale: 1.0, background: Color::WHITE });
+    let tree = Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }], scale: 1.0, background: Color::WHITE });
     let tiled = |gens: [u64; 6]| {
         let mut updates = Vec::new();
         for r in 0..2 {
@@ -778,7 +781,7 @@ fn no_picture_of_the_last_page_waits_under_the_address_of_the_next() {
         f.background = Color::rgb(0x65, 0x43, 0x21);
         if tiles {
             f.canvas = Arc::new(Pixels::default());
-            let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None };
+            let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None };
             let at = (0..h.div_ceil(256)).flat_map(|row| (0..w.div_ceil(256)).map(move |col| (col, row)));
             let updates = at.map(|(col, row)| TileUpdate { key: TileKey { layer: 0, col: col as _, row: row as _ }, gen: 1, data: TileData::Solid(PAGE), patch: None }).collect();
             f.tiles = Some(TiledFrame::new(Arc::new(LayerTree { layers: vec![base], scale: 1.0, background: Color::WHITE }), updates));

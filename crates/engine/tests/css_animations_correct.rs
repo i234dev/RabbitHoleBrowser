@@ -826,3 +826,28 @@ fn text_size_adjust_interpolates_and_color_scheme_flips() {
     );
     assert_eq!(logs(&mut p), vec!["57% auto dark auto"]);
 }
+
+#[test]
+fn elements_below_inherit_the_animated_color_and_visibility() {
+    let out = held(
+        "@keyframes c { to { color: rgb(100, 0, 0) } } @keyframes v { from, to { visibility: visible } }
+        #c { color: rgb(0, 0, 0); animation: c 100s linear -50s paused } #v { visibility: hidden; animation-name: v } .own { color: rgb(1, 2, 3) }",
+        "<div class=t id=c><div><p id=deep>x </p><b id=edge style='border-bottom: 1px solid'>y</b></div><p class=own id=own>z</p></div>
+        <div class=t id=v><p id=seen>x</p></div>",
+        "const all = () => console.log([cs('c', 'color'), cs('deep', 'color'), cs('edge', 'borderBottomColor'), cs('own', 'color'), cs('seen', 'visibility')].join('|'));
+        all();
+        const a = $('c').getAnimations()[0];
+        a.currentTime = 100000; all(); // over, and nothing fills
+        a.currentTime = 25000; all(); // 75 s in, with the delay
+        $('deep').textContent = 'new'; $('deep').append(document.createElement('i')); all(); console.log(getComputedStyle($('deep').lastChild).color);
+        a.cancel(); $('v').style.animation = 'none'; console.log([cs('c', 'color'), cs('deep', 'color'), cs('seen', 'visibility')].join('|'));",
+    );
+    assert_eq!(out, vec![
+        "rgb(50, 0, 0)|rgb(50, 0, 0)|rgb(50, 0, 0)|rgb(1, 2, 3)|visible",
+        "rgb(0, 0, 0)|rgb(0, 0, 0)|rgb(0, 0, 0)|rgb(1, 2, 3)|visible",
+        "rgb(75, 0, 0)|rgb(75, 0, 0)|rgb(75, 0, 0)|rgb(1, 2, 3)|visible",
+        "rgb(75, 0, 0)|rgb(75, 0, 0)|rgb(75, 0, 0)|rgb(1, 2, 3)|visible",
+        "rgb(75, 0, 0)",
+        "rgb(0, 0, 0)|rgb(0, 0, 0)|hidden",
+    ]);
+}

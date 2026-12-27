@@ -2261,7 +2261,7 @@ pub struct SelectorMatcher<'d, 's> {
     /// The document cannot change while the matcher borrows it. Only
     /// matchers that style many elements use it (see
     /// [`SelectorMatcher::with_class_filter`]).
-    class_bits: Option<RefCell<HashMap<NodeId, u64, BuildNodeHasher>>>,
+    class_bits: Option<RefCell<HashMap<NodeId, ClassNames, BuildNodeHasher>>>,
     /// Inside `:not()` / `:has()`: every link counts as unvisited, so
     /// these cannot reveal the history (Selectors 4 §10.2).
     unvisited: Cell<bool>,
@@ -2299,13 +2299,55 @@ impl std::hash::Hasher for NodeHasher {
     }
 }
 
-/// The filter bit of a class name.
-fn class_bit(name: &str) -> u64 {
+fn class_hash(name: &str) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     for b in name.bytes() {
         h = (h ^ b as u32).wrapping_mul(0x0100_0193);
     }
-    1u64 << (h % 63)
+    h
+}
+
+/// The filter bit of a class name.
+fn class_bit(name: &str) -> u64 {
+    1u64 << (class_hash(name) % 63)
+}
+
+/// The class names of an element, for the checks of many selectors.
+struct ClassNames {
+    /// One bit per name (see [`class_bit`]).
+    bits: u64,
+    /// Hash and place in the attribute of each name, by hash, when they are more than
+    /// [`ClassNames::FEW`]: pages with a class per declaration put dozens on an element, the
+    /// filter has all its bits set then, and each rule read the whole attribute.
+    sorted: Box<[(u32, u32, u32)]>,
+}
+
+impl ClassNames {
+    const FEW: usize = 6;
+
+    fn new(attr: &str) -> ClassNames {
+        let mut bits = CLASS_BITS_DONE;
+        let mut names = Vec::new();
+        for c in attr.split_ascii_whitespace() {
+            let h = class_hash(c);
+            bits |= 1u64 << (h % 63);
+            names.push((h, (c.as_ptr() as usize - attr.as_ptr() as usize) as u32, c.len() as u32));
+        }
+        if names.len() <= Self::FEW || attr.len() > u32::MAX as usize {
+            names = Vec::new();
+        }
+        names.sort_unstable();
+        ClassNames { bits, sorted: names.into() }
+    }
+
+    fn has(&self, attr: &str, name: &str) -> bool {
+        if self.sorted.is_empty() {
+            return attr.split_ascii_whitespace().any(|x| x == name);
+        }
+        let h = class_hash(name);
+        let at = self.sorted.partition_point(|t| t.0 < h);
+        self.sorted[at..].iter().take_while(|t| t.0 == h).any(|t| attr.as_bytes()[t.1 as usize..(t.1 + t.2) as usize] == *name.as_bytes())
+    }
 }
 
 const CLASS_BITS_DONE: u64 = 1 << 63;
@@ -2326,11 +2368,16 @@ impl<'d, 's> SelectorMatcher<'d, 's> {
         self
     }
 
-    /// The class filter of `node` (whose `class` attribute is `classes`),
-    /// or all bits when the matcher keeps none.
-    fn class_filter(&self, node: NodeId, classes: &str) -> u64 {
-        let Some(cache) = &self.class_bits else { return u64::MAX };
-        *cache.borrow_mut().entry(node).or_insert_with(|| classes.split_ascii_whitespace().fold(CLASS_BITS_DONE, |bits, c| bits | class_bit(c)))
+    /// Does `node`, whose `class` attribute is `attr`, have every class of `c`?
+    fn has_classes(&self, node: NodeId, attr: &str, c: &Compound) -> bool {
+        let Some(cache) = &self.class_bits else {
+            return c.classes.iter().all(|cls| attr.split_ascii_whitespace().any(|x| x == &**cls));
+        };
+        let mut cache = cache.borrow_mut();
+        let names = cache.entry(node).or_insert_with(|| ClassNames::new(attr));
+        // Most checks fail: the filter rejects them without scanning.
+        let want = c.class_bits();
+        names.bits & want == want && c.classes.iter().all(|cls| names.has(attr, cls))
     }
 
     pub fn matches(&self, selector: &'s Selector, node: NodeId) -> bool {
@@ -2760,16 +2807,8 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Some(v) => v,
             None => return false,
         };
-        // Most checks fail: the filter rejects them without scanning.
-        let filter = matcher.class_filter(node, class_attr);
-        let want = c.class_bits();
-        if filter & want != want {
+        if !matcher.has_classes(node, class_attr, c) {
             return false;
-        }
-        for cls in &c.classes {
-            if !class_attr.split_ascii_whitespace().any(|x| x == &**cls) {
-                return false;
-            }
         }
     }
     for a in &c.attrs {
@@ -4028,5 +4067,25 @@ mod strict_pseudo_tests {
         ] {
             assert!(!parses(text), "{text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod class_names_tests {
+    use super::*;
+
+    #[test]
+    fn names_are_found_among_few_and_many() {
+        for n in [0usize, 1, 5, 6, 7, 40, 300] {
+            let attr: String = (0..n).map(|i| format!("{}c{i}_{}", ["", " ", "\t\n"][i % 3], i * 7)).collect::<Vec<_>>().join(" ");
+            let names = ClassNames::new(&attr);
+            for i in 0..n + 3 {
+                for name in [format!("c{i}_{}", i * 7), format!("c{i}_"), format!("C{i}_{}", i * 7), String::new()] {
+                    assert_eq!(names.has(&attr, &name), attr.split_ascii_whitespace().any(|x| x == name), "{n} {name:?}");
+                }
+            }
+        }
+        let twice = ClassNames::new("a b c d e f g a b");
+        assert!(twice.has("a b c d e f g a b", "a") && !twice.has("a b c d e f g a b", "h"));
     }
 }

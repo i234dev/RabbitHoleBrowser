@@ -841,6 +841,14 @@ impl NetworkBroker for RemoteNetworkBroker {
         }
     }
 
+    fn preconnect(&self, url: &Url, client: &rabbithole_engine::net::Initiator) {
+        // The browser attributes it to a tab; without one there is no page to
+        // be exempt from anything, and nothing is asked.
+        if let Some((tab, epoch)) = self.tab {
+            self.net.out.send(&ToBrowser::Preconnect { tab, epoch, url: url.clone(), initiator: client.clone() });
+        }
+    }
+
     fn websocket_connect(&self, url: &Url, protocols: &[String], client: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
         let id = self.net.next_id();
         let socket = Arc::new(Socket { state: Mutex::new(SocketState::default()), cv: Condvar::new() });
@@ -1662,6 +1670,9 @@ struct TabCtx {
     /// The last task reported again because the tab hangs in it.
     last_hang: AtomicU64,
     video: Arc<VideoState>,
+    /// The pieces of what lies under remote frames that the browser has.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    unders: Mutex<std::collections::HashSet<u64>>,
 }
 
 /// What every tab of this process shares, built when the Hello arrives.
@@ -1750,7 +1761,7 @@ impl Proc {
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
         let stop = rabbithole_js::StopSignal::default();
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::new(BUFFER_FRAME), #[cfg(target_os = "macos")] tile_credits: FrameCredits::new(super::protocol::BUFFER_TILES), busy: busy.clone(), stop: stop.clone(), last_busy: AtomicU64::new(0), last_hang: AtomicU64::new(0), video: VideoState::new() });
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::new(BUFFER_FRAME), #[cfg(target_os = "macos")] tile_credits: FrameCredits::new(super::protocol::BUFFER_TILES), busy: busy.clone(), stop: stop.clone(), last_busy: AtomicU64::new(0), last_hang: AtomicU64::new(0), video: VideoState::new(), #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] unders: Mutex::default() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
@@ -1801,6 +1812,7 @@ impl Proc {
             if matches!(msg, ToContent::Shutdown) {
                 ctx.stop.stop_after(crate::gui::content::CLOSE_GRACE);
             }
+            crate::gui::content::far::note(tab, epoch, &msg);
             let _ = ctx.inbox.send(Inbox::Ui(msg));
         } else if matches!(msg, ToContent::Shutdown) {
             // Its thread ended before: nothing is left to wait for.
@@ -1936,8 +1948,22 @@ fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame,
     sent
 }
 
+/// The pixels of the pieces `unders` names that the browser lacks. `sent`: those
+/// it keeps, which are the ones the last frame named and these.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn send_unders(out: &Out, sent: &mut std::collections::HashSet<u64>, tab: u64, epoch: u64, unders: &[rabbithole_engine::RemoteUnder]) {
+    if unders.is_empty() && sent.is_empty() { return; }
+    let pieces = || unders.iter().flat_map(|u| &u.pieces);
+    for piece in pieces().filter(|p| !sent.contains(&p.stamp)) {
+        out.send(&ToBrowser::UnderPiece { tab, epoch, stamp: piece.stamp, pixels: piece.pixels.clone() });
+    }
+    *sent = pieces().map(|p| p.stamp).collect();
+}
+
 /// Reserve the frame storage before handing the result to the writer.
 fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    send_unders(out, &mut lock(&ctx.unders), tab, epoch, &frame.unders);
     // The browser composites the video: it gets the plane with the frame and
     // the pictures through the video pump.
     // One layer at most (see `run`); the engine paints any other video.

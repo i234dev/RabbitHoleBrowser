@@ -3491,7 +3491,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // lines of ruby bases and annotations are not line ends.
         if let Some(PF { kind: PFKind::Text { item, .. }, w, .. }) = self.cur.frags.last_mut().filter(|_| !self.cstyle.line_height_tight) {
             let ls = item_style(self.items, self.cstyle, *item).letter_spacing;
-            if ls != 0.0 && *item != MARKER_ITEM {
+            // (A negative one stays, as in the intrinsic widths and in other
+            // browsers: without it the text would pass the width it gives a box.)
+            if ls > 0.0 && *item != MARKER_ITEM {
                 *w -= ls;
                 self.cur.x -= ls;
             }

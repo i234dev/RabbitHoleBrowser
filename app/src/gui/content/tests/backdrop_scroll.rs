@@ -120,13 +120,14 @@ fn page_and_bar_change_together(tiles: bool, tab: u64) {
     eprintln!("page and bar changing: full {} partial {}", after.full - before.full, after.partial - before.partial);
     assert!(after.partial + after.full >= before.partial + before.full + 6, "the page changed several times");
     assert!(after.full - before.full <= 1, "{} full paints while only a box and the bar changed", after.full - before.full);
-    rabbithole_engine::tiles::set_test_override(None);
+    // (Painted the same way: a compositor's own blur is not the paint's to the last level.)
     let (h2, rx2) = spawn_with(tab + 1000, &html);
     h2.send(ToContent::Scroll { x: 0.0, y: 300.0 });
     settle(&h2, &rx2, tab + 1000);
     h2.send(ToContent::Eval("go(11)".into()));
     let want = settle(&h2, &rx2, tab + 1000).expect("fresh frame");
     let bad = mismatches(&present(&frame, (0.0, 300.0), DEV1), &present(&want, (0.0, 300.0), DEV1));
+    rabbithole_engine::tiles::set_test_override(None);
     assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint");
 }
 
@@ -233,13 +234,13 @@ fn a_blurred_bar_follows_a_moving_picture_under_it() {
         rabbithole_engine::tiles::set_test_override(Some(tiles));
         let tab = 32_031 + n as u64 * 4 + if tiles { 0 } else { 2 };
         let html = page(bar, "").replace("<script>", &format!("{under}<script>"));
-        // (The page is never idle.)
         let (sink, rx) = sink();
         let h = spawn(tab, &sink);
         load(&h, &html);
         wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
-        let warm = Instant::now() + Duration::from_millis(1000);
-        while wait_for(&rx, tab, warm.saturating_duration_since(Instant::now()), is_frame).is_some() {}
+        // Between two steps of the picture, once it is loaded and every tile in view is in: what comes after is
+        // finished. (The tiles of the margins wait for a pause that this page need not have.)
+        frames_until_only(&h, &rx, tab, false, "margin tiles not started");
         let mut seen: Vec<(Vec<u32>, usize)> = Vec::new();
         // For a while, and on a slow machine until each picture has come round again.
         let (least, end) = (Instant::now() + Duration::from_millis(1500), Instant::now() + Duration::from_secs(30));

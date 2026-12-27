@@ -90,6 +90,10 @@ pub trait NetworkBroker: Send + Sync {
     /// the document URL. Blocks until the handshake finished; the error is
     /// the message for the script's `error` event.
     fn websocket_connect(&self, url: &Url, protocols: &[String], client: &crate::Initiator) -> Result<BrokeredSocket, String>;
+
+    /// Connect ahead of the requests of a document of `client` (see
+    /// [`Fetcher::preconnect`]). Only a hint: by default nothing happens.
+    fn preconnect(&self, _url: &Url, _client: &crate::Initiator) {}
 }
 
 impl std::fmt::Debug for dyn NetworkBroker {
@@ -126,5 +130,10 @@ impl NetworkBroker for LocalNetworkBroker {
     fn websocket_connect(&self, url: &Url, protocols: &[String], client: &crate::Initiator) -> Result<BrokeredSocket, String> {
         let _browser = transport::browser_side();
         crate::websocket::connect_raw(&self.fetcher, url, protocols, client)
+    }
+
+    fn preconnect(&self, url: &Url, client: &crate::Initiator) {
+        let _browser = transport::browser_side();
+        self.fetcher.preconnect_now(url, client);
     }
 }

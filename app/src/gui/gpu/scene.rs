@@ -263,7 +263,8 @@ pub struct Facts {
     /// The tree has an animated layer without usable properties.
     pub animated: bool,
     /// `frame.video` is non-empty and `Frame::present` would composite it
-    /// (the scroll and the zoom are the ones the frame was painted for).
+    /// (the scroll and the zoom are the ones the frame was painted for), or a
+    /// box of the frame filters what is shown below it.
     pub video_now: bool,
 }
 
@@ -766,7 +767,7 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
         tiled: tiles.is_some(),
         tree_ok: tiles.is_some_and(|t| tree_valid(&t.tree)),
         animated: tiles.is_some_and(|t| t.tree.layers.iter().any(|l| l.kind == TileLayerKind::Animated && !l.props.is_some_and(|p| p.valid()))),
-        video_now: !inp.patch.video_patched && frame.is_some_and(|f| !f.video.is_empty() && inp.scroll == f.scroll && inp.scale == f.scale),
+        video_now: !inp.patch.video_patched && frame.is_some_and(|f| !f.video.is_empty() && inp.scroll == f.scroll && inp.scale == f.scale || !f.backdrop_rects(inp.area).is_empty()),
     };
     if let Some(reason) = cpu_reason(&facts, &inp.clear) {
         return ScenePlan::cpu(inp.target, area, reason);

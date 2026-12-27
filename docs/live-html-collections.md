@@ -24,8 +24,9 @@ With no DOM change in between the cost is one epoch comparison.
   `while (c.length) c[0].remove()` is correct; `c[0]` alone after a mutation
   is not. The JS engine's indexed host hook (`IndexedHostHook`) has no access to
   the realm, so it cannot create node wrappers during a read.
-- Repeated calls with the same arguments return distinct objects.
-- `document.getElementsByName` (NodeList) and the other collections
-  (`forms`, `options`, `rows`, ...) are still snapshots.
+- Repeated calls with the same arguments return distinct objects, except
+  `document.getElementsByName` (a NodeList, live in the same way), which
+  keeps the lists of up to 64 names per document.
+- `options`, `rows` and similar collections are still snapshots.
 - A document whose Document object is replaced (`document.open`) restarts its
   epoch counter; a collection created before that is not guaranteed to refresh.

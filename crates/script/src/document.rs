@@ -231,22 +231,37 @@ fn d_get_element_by_id(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
     Ok(wrap_opt(realm, d, n))
 }
 
+/// Names whose lists a document keeps at once.
+const MAX_NAME_LISTS: usize = 64;
+
+/// The same live NodeList for the same name while the document keeps it.
+/// The lists hang from a private object of the document (so the collector
+/// sees them); it starts over when full, as any string can be asked for
+/// (every global name a script looks up in vain comes here as well).
 fn d_get_elements_by_name(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
     let name = arg_str(realm, args, 0)?;
-    // (Every global name a script asks for in vain comes here as well.)
-    let found: Vec<NodeRef> = with_doc(d, |doc| {
-        let nodes: Vec<NodeId> = match doc.attr_candidates("name", &name).map(<[NodeId]>::to_vec) {
-            Some(mut nodes) => {
-                nodes.retain(|&n| doc.attr(n, "name") == Some(name.as_str()));
-                doc.retain_descendants_in_order(Document::ROOT, &mut nodes);
-                nodes
+    let key = rabbithole_js::PropertyKey::str(&name);
+    let object = this.as_object();
+    let slot = rabbithole_js::PropertyKey::from(state().borrow().name_lists);
+    let holder = object.and_then(|o| realm.get_own_property(o, &slot)).and_then(|p| p.value.as_object());
+    if let Some(list) = holder.and_then(|h| realm.get_own_property(h, &key)).and_then(|p| p.value.as_object()) {
+        node::refresh_collection(realm, list);
+        return Ok(Value::Object(list));
+    }
+    let list = node::live_html_collection(realm, NodeRef { doc: d, node: Document::ROOT }, node::CollectionQuery::Name(name));
+    if let Some(o) = object {
+        let holder = match holder.filter(|&h| realm.obj(h).props.len() < MAX_NAME_LISTS) {
+            Some(holder) => holder,
+            None => {
+                let holder = realm.new_object_with_proto(None);
+                realm.define_property(o, slot, Value::Object(holder), 0);
+                holder
             }
-            None => doc.descendants(Document::ROOT).filter(|&n| doc.attr(n, "name") == Some(name.as_str())).collect(),
         };
-        nodes.into_iter().map(|n| NodeRef { doc: d, node: n }).collect()
-    });
-    Ok(node::node_list(realm, found))
+        realm.define_property(holder, key, list.clone(), 0);
+    }
+    Ok(list)
 }
 
 /// One of the collections the document keeps: the same live object at each

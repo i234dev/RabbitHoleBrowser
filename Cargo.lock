@@ -2470,6 +2470,7 @@ dependencies = [
  "rabbithole-svg",
  "rabbithole-tls",
  "rabbithole-webgl",
+ "rabbithole-wptserve",
  "serde_json",
 ]
 
@@ -2487,6 +2488,7 @@ dependencies = [
  "rabbithole-tls",
  "rav1d",
  "rustybuzz",
+ "ttf-parser",
 ]
 
 [[package]]
@@ -2677,8 +2679,13 @@ version = "0.2.83"
 dependencies = [
  "libc",
  "rabbithole-engine",
+ "rabbithole-wptserve",
  "serde_json",
 ]
+
+[[package]]
+name = "rabbithole-wptserve"
+version = "0.2.83"
 
 [[package]]
 name = "rand"

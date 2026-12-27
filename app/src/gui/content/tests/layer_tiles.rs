@@ -243,3 +243,137 @@ fn layers_over_the_pixel_budget_are_painted_as_bands_with_the_same_pixels() {
     let within = run(1582, WRAPPER_PAGE, DEV1, Mode::Wire, steps);
     assert!(within[0].frame.tiles.as_ref().is_some_and(|t| t.tree.layers.len() > 1));
 }
+
+/// A big fixed box, a fixed box that blurs what is below it over all of them, and rows between.
+const BACKDROP_PAGE: &str = "<!doctype html><style>body{margin:0;background:#def} p{height:40px;margin:0;font:20px sans-serif} p:nth-child(3n){background:#fc8} #big{position:fixed;left:10%;right:10%;top:30%;bottom:0;background:#fff;border:3px solid #246} #chat{position:fixed;left:20px;bottom:20px;width:120px;height:60px;border-radius:30px;background:rgba(255,255,255,.4);backdrop-filter:blur(8px);border:1px solid #088} #top{position:relative;z-index:1;background:#8f8}</style><div id=c></div><div id=big>a dialog</div><p id=top>above the dialog</p><div id=chat>chat</div><script>let h='';for(let i=0;i<200;i++)h+='<p>line '+i+' of the page</p>';c.innerHTML=h</script>";
+
+#[test]
+fn a_box_that_blurs_what_is_below_it_travels_as_tiles_with_the_same_pixels() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let steps = &[
+        Step::Scroll(130.0),
+        Step::Scroll(2000.0),
+        Step::Eval("document.getElementById('big').style.background='#ace'"),
+        Step::Eval("document.getElementById('chat').textContent='!'"),
+        Step::Eval("document.getElementById('c').style.color='#c00'"),
+        Step::Scroll(300.0),
+    ];
+    for dev in [DEV1, DEV2] {
+        let bands = run(1590, BACKDROP_PAGE, dev, Mode::Bands, steps);
+        let tiles = run(1591, BACKDROP_PAGE, dev, Mode::Wire, steps);
+        for (i, (a, b)) in bands.iter().zip(&tiles).enumerate() {
+            let t = b.frame.tiles.as_ref().expect("a tile frame");
+            assert!(t.valid() && t.tree.layers.len() > 1 && b.frame.layers.is_empty(), "step {i}: all of it is tiles");
+            // The compositor's own blur is a quick one: near inside the box, the same outside.
+            let chat = device_box((20.0, dev.1 as f32 / dev.2 - 82.0, 122.0, 62.0), dev);
+            let (inside, outside) = apart(&a.px, &b.px, dev, &[chat]);
+            assert_eq!(outside, (0, 0), "step {i}: {}", diff(&a.px, &b.px, dev.0));
+            assert!(inside.0 <= 6, "step {i}: {} levels of difference in the blurred box", inside.0);
+        }
+    }
+}
+
+type DeviceBox = (u32, u32, u32, u32);
+
+/// A box of CSS px (x, y, w, h) in whole device px (left, top, right, bottom).
+fn device_box(b: (f32, f32, f32, f32), dev: Dev) -> DeviceBox {
+    ((b.0 * dev.2).floor() as u32, (b.1 * dev.2).floor() as u32, ((b.0 + b.2) * dev.2).ceil() as u32, ((b.1 + b.3) * dev.2).ceil() as u32)
+}
+
+/// [`max_delta`] of the pixels inside any of `boxes` and of those outside all of them.
+fn apart(a: &[u32], b: &[u32], dev: Dev, boxes: &[DeviceBox]) -> ((u32, usize), (u32, usize)) {
+    let (mut ain, mut bin, mut aout, mut bout) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (i, (&p, &q)) in a.iter().zip(b).enumerate() {
+        let (x, y) = (i as u32 % dev.0, i as u32 / dev.0);
+        let (pp, qq) = if boxes.iter().any(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3) { (&mut ain, &mut bin) } else { (&mut aout, &mut bout) };
+        pp.push(p & 0xff_ffff);
+        qq.push(q & 0xff_ffff);
+    }
+    (max_delta(&ain, &bin), max_delta(&aout, &bout))
+}
+
+/// A band as wide as the page that blurs what is below it, more and more towards the bottom, and
+/// a round box over it, each `FX`; the page moves under them before its thread paints again.
+const BAND_PAGE: &str = "<!doctype html><style>body{margin:0;background:#fff} p{height:40px;margin:0;font:20px sans-serif} p:nth-child(3n){background:#035;color:#fff} #band{position:fixed;left:0;right:0;bottom:0;height:100px;-webkit-mask-image:linear-gradient(to top,#000,transparent);mask-image:linear-gradient(to top,#000,transparent);FX1} #pill{position:fixed;left:60px;bottom:26px;width:140px;height:40px;border-radius:20px;background:rgba(255,255,255,.5);FX2}</style><div id=c></div><div id=band></div><div id=pill></div><script>let h='';for(let i=0;i<200;i++)h+='<p>line '+i+' of the page, some words more</p>';c.innerHTML=h</script>";
+
+#[test]
+fn a_blurred_box_shows_what_is_below_it_at_the_scroll_shown() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let blurred = BAND_PAGE.replace("FX1", "backdrop-filter:blur(2px)").replace("FX2", "backdrop-filter:blur(5px)");
+    let plain = BAND_PAGE.replace("FX1", "").replace("FX2", "");
+    for dev in [DEV1, DEV2] {
+        let vh = dev.1 as f32 / dev.2;
+        let (from, moves) = (800.0, [0.0, 3.0, -17.0, 61.0, -140.0]);
+        let steps: Vec<Step> = std::iter::once(Step::Scroll(from)).chain(moves.iter().map(|d| Step::Scroll(from + d))).collect();
+        let tiles = run(1594, &blurred, dev, Mode::Wire, &steps);
+        let bare = run(1595, &plain, dev, Mode::Wire, &steps);
+        let (held, bare_held) = (&tiles[1].frame, &bare[1].frame);
+        assert_eq!(held.tiles.as_ref().map(|t| t.tree.layers.iter().filter(|l| l.backdrop.is_some()).count()), Some(2), "both boxes are the compositor's");
+        let band = device_box((0.0, vh - 100.0, dev.0 as f32 / dev.2, 100.0), dev);
+        for (k, d) in moves.iter().enumerate() {
+            let scroll = (0.0, from + d);
+            // The frame of the first scroll, shown at another: outside, the page as it is without the filters.
+            let (got, page) = (present(held, scroll, dev), present(bare_held, scroll, dev));
+            let (inside, outside) = apart(&got, &page, dev, &[band]);
+            assert_eq!(outside, (0, 0), "moved {d}: {}", diff(&got, &page, dev.0));
+            assert!(inside.1 > 1000, "moved {d}: nothing is blurred");
+            // Inside, what a frame painted at that scroll shows.
+            let fresh = &tiles[k + 2];
+            assert_eq!(fresh.frame.scroll, scroll);
+            assert_eq!(got, fresh.px, "moved {d}: {}", diff(&got, &fresh.px, dev.0));
+            // A page area cut or moved by the toolbar: the same page, and the same outside the box.
+            for (top, height) in [(0.0, dev.1 as f32 - 57.0), (31.0, dev.1 as f32 - 31.0)] {
+                let area = Rect::new(0.0, top, dev.0 as f32, height);
+                let shown = |f: &Frame| { let mut c = Canvas::new(dev.0, dev.1); c.data.fill(0x123456); f.present(&mut c, area, scroll, dev.2); c.data };
+                let moved = (band.0, band.1 + top as u32, band.2, (band.3 + top as u32).min((top + height) as u32));
+                let (a, b) = (shown(held), shown(bare_held));
+                let (_, outside) = apart(&a, &b, dev, &[moved]);
+                assert_eq!(outside, (0, 0), "moved {d}, area {area:?}: {}", diff(&a, &b, dev.0));
+            }
+            // Drawn in parts, it is the same picture.
+            let area = Rect::new(0.0, 0.0, dev.0 as f32, dev.1 as f32);
+            let mut parts = Canvas::from_pixels(dev.0, dev.1, page.clone());
+            held.present_patches(&mut parts, area, &held.backdrop_rects(area), scroll, dev.2);
+            assert_eq!(parts.data, got, "moved {d}: patches: {}", diff(&parts.data, &got, dev.0));
+        }
+    }
+}
+
+#[test]
+fn a_round_blurred_box_leaves_its_corners_alone() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let blurred = BAND_PAGE.replace("FX1", "display:none").replace("FX2", "backdrop-filter:blur(5px)");
+    let plain = BAND_PAGE.replace("FX1", "display:none").replace("FX2", "");
+    let steps = &[Step::Scroll(800.0)];
+    let (a, b) = (run(1596, &blurred, DEV2, Mode::Wire, steps), run(1597, &plain, DEV2, Mode::Wire, steps));
+    let pill = device_box((60.0, DEV2.1 as f32 / DEV2.2 - 66.0, 140.0, 40.0), DEV2);
+    // (Half the radius times 1 - 1/sqrt 2: the square of a corner no pixel of the round box reaches.)
+    let cut = (20.0f32 * DEV2.2 * 0.25) as u32;
+    let (x, y) = ((pill.0 + 1, pill.2 - 1), (pill.1 + 1, pill.3 - 1));
+    let corners = [(x.0, y.0, x.0 + cut, y.0 + cut), (x.1 - cut, y.0, x.1, y.0 + cut), (x.0, y.1 - cut, x.0 + cut, y.1), (x.1 - cut, y.1 - cut, x.1, y.1)];
+    for scroll in [800.0, 797.0, 860.0] {
+        let (p, q) = (present(&a[1].frame, (0.0, scroll), DEV2), present(&b[1].frame, (0.0, scroll), DEV2));
+        assert_eq!(apart(&p, &q, DEV2, &corners).0, (0, 0), "corners at {scroll}");
+        assert!(apart(&p, &q, DEV2, &[pill]).0.1 > 1000, "blurred at {scroll}");
+    }
+}
+
+#[test]
+fn layers_far_from_the_viewport_make_room_and_come_back() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    // Text in every tile of a layer above a fixed box.
+    let html = "<!doctype html><style>body{margin:0} #f{position:fixed;top:0;left:0;width:90px;height:40px;background:#fa0} #c{position:relative;z-index:1;font:16px/20px sans-serif;margin-left:100px}</style><div id=f>x</div><div id=c></div><script>let h='';for(let i=0;i<400;i++)h+='<div>'+('line '+i+' ').repeat(9)+'</div>';c.innerHTML=h</script>";
+    let steps = &[Step::Scroll(300.0), Step::Scroll(900.0), Step::Scroll(3000.0), Step::Scroll(2600.0), Step::Scroll(0.0)];
+    let all = run(1592, html, DEV2, Mode::Wire, steps);
+    let held = |s: &Shot| s.frame.tiles.as_ref().map_or(0, |t| t.updates.iter().filter(|u| u.key.layer > 0 && matches!(u.data, crate::gui::content::tiles::TileData::Pixels(_))).count());
+    // Two rows of tiles too few for the widest margin.
+    let room = all.iter().map(held).max().unwrap() - 2 * (DEV2.0 as usize).div_ceil(256);
+    super::super::tiled_layers::set_pixel_limit_test_override(Some(room * crate::gui::content::tiles::TILE_BYTES));
+    let some = run(1593, html, DEV2, Mode::Wire, steps);
+    super::super::tiled_layers::set_pixel_limit_test_override(None);
+    for (i, (a, b)) in all.iter().zip(&some).enumerate() {
+        assert_eq!(a.px, b.px, "step {i}: {}", diff(&a.px, &b.px, DEV2.0));
+        assert!(b.frame.tiles.as_ref().is_some_and(|t| t.tree.layers.len() > 1), "step {i}: still tiles");
+        assert!(held(b) <= room, "step {i}: {} tiles held, room for {room}", held(b));
+    }
+}

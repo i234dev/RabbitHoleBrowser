@@ -17,6 +17,8 @@ pub use prepass::prepare_raster_fonts;
 pub use solid::{SolidBand, SolidBudget};
 mod tile;
 mod reach;
+mod live;
+pub use live::{filters_live, live_parts, LiveBackdrop, MAX_COVER_RUNS, MAX_LIVE_FILTERS};
 pub use reach::{census, has_reach, needs_whole_paint_base, reaches, Reach, ReachKind, MAX_REACH_AREA};
 pub mod pool;
 pub mod parallel;
@@ -105,6 +107,77 @@ pub fn video_plane_in_raster(list: &DisplayList, target: &std::sync::Arc<rabbith
 /// Like [`video_plane_in_raster`], naming the reason when the video cannot be a layer.
 pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithole_gfx::Image>,
     viewport: Rect, scale: f32, fonts: &dyn TextRaster, background: Color, canvas_y: f32) -> Result<VideoPlane, &'static str> {
+    video_plane_kept(list, target, viewport, scale, fonts, background, canvas_y, (0, 0), &mut None)
+}
+
+/// What was painted for a plane from the items around the video, kept for the next one.
+pub struct PlaneRasters {
+    key: PlaneKey,
+    /// The items that can reach the video, in order, and whether each comes before it.
+    items: Vec<(bool, DisplayItem)>,
+    foreground: Option<std::sync::Arc<RasterForeground>>,
+    inner: Option<std::sync::Arc<RasterForeground>>,
+    edges: std::sync::Arc<[(u32, u32, u32)]>,
+    clipped: std::sync::Arc<[ClippedPixel]>,
+}
+
+#[derive(Clone, PartialEq)]
+struct PlaneKey {
+    fonts: (u64, u64),
+    scale: f32,
+    background: Color,
+    clip: Rect,
+    /// The picture's box against the device pixels of the clip.
+    dest: Rect,
+    device_clip: Rect,
+    /// Where the viewport is, when an item that can reach the video is fixed to it.
+    fixed: Option<(f32, f32)>,
+}
+
+/// The items of `items` that can reach `clip` (and the clips and transforms around them), and
+/// whether any of them that draws is fixed to the viewport.
+fn items_near(items: &[&DisplayItem], target: usize, viewport: Rect, clip: Rect) -> (Vec<(bool, DisplayItem)>, bool) {
+    use DisplayItem as D;
+    let (mut out, mut fixed, mut depth) = (Vec::new(), false, 0usize);
+    let mut origin: Option<Aff> = Some((1.0, 1.0, 0.0, 0.0));
+    let mut origins = Vec::new();
+    for (i, &item) in items.iter().enumerate() {
+        if i == target { continue; }
+        let mut marker = true;
+        match item {
+            D::PushTransform(m) => {
+                origins.push(origin);
+                let simple = m.iter().all(|v| v.is_finite()) && m[1] == 0.0 && m[2] == 0.0 && m[0] > 0.0 && m[3] > 0.0;
+                origin = origin.filter(|_| simple).map(|(sx, sy, tx, ty)| (sx * m[0], sy * m[3], sx * m[4] + tx, sy * m[5] + ty));
+            }
+            D::PushFixed => {
+                origins.push(origin);
+                origin = origin.map(|_| (1.0, 1.0, viewport.x, viewport.y));
+                depth += 1;
+            }
+            D::PopFixed => { origin = origins.pop().flatten(); depth = depth.saturating_sub(1); }
+            D::PopTransform => origin = origins.pop().flatten(),
+            D::PushClip(_) | D::PushClipRounded(..) | D::PushClipPath { .. } | D::PopClip | D::PushLayer(_) | D::PopLayer(_) | D::LayerBlend(_) => {}
+            _ => marker = false,
+        }
+        if !marker {
+            let near = match (origin, crate::damage::item_bounds(item)) {
+                (Some(a), Some(b)) => !map_rect(a, b).intersect(&Rect::new(clip.x - tile::CULL_MARGIN, clip.y - tile::CULL_MARGIN, clip.w + 2.0 * tile::CULL_MARGIN, clip.h + 2.0 * tile::CULL_MARGIN)).is_empty(),
+                _ => true,
+            };
+            if !near { continue; }
+            fixed |= depth > 0;
+        }
+        out.push((i < target, item.clone()));
+    }
+    (out, fixed)
+}
+
+/// Like [`video_plane_checked`], using again what `kept` holds from the last call when the items
+/// that can reach the video are the same (`font_key`: changes with what the fonts draw).
+#[allow(clippy::too_many_arguments)]
+pub fn video_plane_kept(list: &DisplayList, target: &std::sync::Arc<rabbithole_gfx::Image>,
+    viewport: Rect, scale: f32, fonts: &dyn TextRaster, background: Color, canvas_y: f32, font_key: (u64, u64), kept: &mut Option<PlaneRasters>) -> Result<VideoPlane, &'static str> {
     use DisplayItem as D;
     macro_rules! fallback {
         ($reason:expr, $index:expr) => {{
@@ -258,10 +331,9 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                 // Include ink conservatively if a simple translated bounding
                 // box is unavailable (glyph overhang, a rotated control).
                 if let Some(a) = origin {
-                    if !matches!(item, D::Text { .. }) {
-                        if let Some(bounds) = crate::damage::item_bounds(item) {
-                            if map_rect(a, bounds).intersect(&clip).intersect(&v.clip).is_empty() { continue; }
-                        }
+                    // (The bounds of a text are generous: they hold its overhanging ink.)
+                    if let Some(bounds) = crate::damage::item_bounds(item) {
+                        if map_rect(a, bounds).intersect(&clip).intersect(&v.clip).is_empty() { continue; }
                     }
                 }
                 if let D::BackdropFilter { rect, radii, filters, svg } = item {
@@ -345,7 +417,17 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
         }
         fallback!("no-top-level-image", list.items.len())
     };
-    if !foreground_items.is_empty() {
+    let device_dest = Rect::new((plane.dest.x - viewport.x) * scale, (plane.dest.y - raster_y) * scale,
+        plane.dest.w * scale, plane.dest.h * scale);
+    let (near_items, any_fixed) = items_near(&items, target_index, viewport, plane.clip);
+    let key = PlaneKey { fonts: font_key, scale, background, clip: plane.clip, dest: device_dest.translate(-plane.device_clip.x, -plane.device_clip.y),
+        device_clip: Rect::new(0.0, 0.0, plane.device_clip.w, plane.device_clip.h), fixed: any_fixed.then_some((viewport.x, viewport.y)) };
+    let same = kept.as_ref().is_some_and(|k| k.key == key && k.items.len() == near_items.len()
+        && k.items.iter().zip(&near_items).all(|(a, b)| a.0 == b.0 && DisplayList::same_fixed_items(std::slice::from_ref(&a.1), std::slice::from_ref(&b.1))));
+    if !same { *kept = None; }
+    if let Some(k) = kept.as_ref() {
+        plane.foreground = k.foreground.clone();
+    } else if !foreground_items.is_empty() {
         plane.foreground = RasterForeground::raster(&items, target_index, &foreground_items, plane.clip, viewport, scale, fonts).ok_or("foreground-unrenderable")?;
     }
     if let Some((_, _, filters)) = split {
@@ -353,18 +435,28 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
         // video covers only partly mixes in the group's own content below
         // it and the page, which a filter on the group handles differently.
         if masked { fallback!("video-filter-clip", target_index) }
-        let inner = if inner_items.is_empty() { None } else {
+        let inner = if let Some(k) = kept.as_ref() { k.inner.clone() } else if inner_items.is_empty() { None } else {
             RasterForeground::raster(&items, target_index, &inner_items, plane.clip, viewport, scale, fonts).ok_or("foreground-unrenderable")?
         };
         plane.group = Some(std::sync::Arc::new(VideoGroupFilter { filters: filters.to_vec(), inner }));
     }
-    let device_dest = Rect::new((plane.dest.x - viewport.x) * scale, (plane.dest.y - raster_y) * scale,
-        plane.dest.w * scale, plane.dest.h * scale);
     if [device_dest.x, device_dest.y, device_dest.right(), device_dest.bottom()].iter().any(|v| v.fract() != 0.0) {
         if split.is_some() { fallback!("video-filter-edges", target_index) }
-        plane.capture_edges(&items, target_index, viewport, scale, fonts, background, device_dest);
+        match kept.as_ref() {
+            Some(k) => plane.edges = k.edges.clone(),
+            None => plane.capture_edges(&items, target_index, viewport, scale, fonts, background, device_dest),
+        }
     }
-    if masked { plane.capture_clip_mask(&items, target_index, viewport, scale, fonts, background); }
+    if masked {
+        match kept.as_ref() {
+            Some(k) => plane.clipped = k.clipped.clone(),
+            None => plane.capture_clip_mask(&items, target_index, viewport, scale, fonts, background),
+        }
+    }
+    if kept.is_none() {
+        *kept = Some(PlaneRasters { key, items: near_items, foreground: plane.foreground.clone(), inner: plane.group.as_ref().and_then(|g| g.inner.clone()),
+            edges: plane.edges.clone(), clipped: plane.clipped.clone() });
+    }
     // A box over a pixel the clip leaves partly uncovered would filter the
     // restored mix instead of the page.
     for b in &backdrops {
@@ -375,6 +467,12 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
     }
     plane.backdrops = backdrops.into();
     Ok(plane)
+}
+
+/// The items that can reach the part `clip` of the page, drawn with that part at the origin (the
+/// margin of a tile: glyph ink overhangs its layout bounds).
+fn near(clip: Rect) -> Rect {
+    Rect::new(-tile::CULL_MARGIN, -tile::CULL_MARGIN, clip.w + 2.0 * tile::CULL_MARGIN, clip.h + 2.0 * tile::CULL_MARGIN)
 }
 
 /// Blend `video` over `page` with `coverage` 0..=254 (premultiplied-free RGB).
@@ -398,7 +496,7 @@ impl VideoPlane {
         let (w, h) = (clip.w as u32, clip.h as u32);
         if w == 0 || h == 0 { return; }
         let fixed = (viewport.x - self.clip.x, viewport.y - self.clip.y);
-        let view = Rect::new(-1e7, -1e7, 2e7, 2e7);
+        let view = near(self.clip);
         let setup = |canvas: &mut Canvas| {
             canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
             State::nested(-self.clip.x, -self.clip.y, fixed, gfx_ext_available())
@@ -532,7 +630,7 @@ impl VideoPlane {
         canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
         let fixed = (viewport.x - self.clip.x, viewport.y - self.clip.y);
         let mut state = State::nested(-self.clip.x, -self.clip.y, fixed, gfx_ext_available());
-        let view = Rect::new(-1e7, -1e7, 2e7, 2e7);
+        let view = near(self.clip);
         for item in list[..target].iter().copied() { paint_item(item, &mut canvas, fonts, &mut state, view); }
         self.edges = coords.into_iter().map(|(x, y)| (x, y, canvas.data[(y * w + x) as usize])).collect();
     }
@@ -651,9 +749,7 @@ impl RasterForeground {
             canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
             let fixed = (viewport.x - clip.x, viewport.y - clip.y);
             let mut state = State::nested(-clip.x, -clip.y, fixed, gfx_ext_available());
-            // Use a conservative culling region. The device canvas itself
-            // clips pixels; glyph ink may overhang its layout bounds.
-            let view = Rect::new(-1e7, -1e7, 2e7, 2e7);
+            let view = near(clip);
             let mut draws = foreground.iter().copied().peekable();
             for (i, &item) in list.iter().enumerate() {
                 let geometry = matches!(item, D::PushClip(_) | D::PushClipRounded(..) |
@@ -1018,7 +1114,7 @@ impl PageLayer {
 
     /// Where the effects of a [`PageLayer::fixed_backdrop`] run draw, in
     /// device pixels: the whole viewport when that is not known.
-    fn fixed_backdrop_regions(items: &[DisplayItem], w: u32, h: u32, scale: f32) -> Vec<Rect> {
+    pub fn fixed_backdrop_regions(items: &[DisplayItem], w: u32, h: u32, scale: f32) -> Vec<Rect> {
         let full = Rect::new(0.0, 0.0, w as f32, h as f32);
         match backdrop_regions(items) {
             Some(regions) => regions.into_iter().map(|r| Rect::new(r.x * scale, r.y * scale, r.w * scale, r.h * scale).intersect(&full)).filter(|r| !r.is_empty()).collect(),
@@ -1039,6 +1135,56 @@ impl PageLayer {
             }
         }
         out
+    }
+
+    /// The pixels (premultiplied ARGB, row-major) that `items` paint in the
+    /// `w`x`h` device px from (`x`, `y`) of the canvas a layer with `motion`
+    /// is painted on: that of the page at `origin`, or the viewport for a
+    /// fixed layer. `below` is the opaque colour under them, if there is one.
+    /// The same pixels as in the whole layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn region(items: &[DisplayItem], (x, y): (i32, i32), (w, h): (u32, u32), scale: f32, fonts: &dyn TextRaster, origin: (f32, f32), fixed_origin: (f32, f32), motion: LayerMotion, below: Option<[Color; 2]>) -> Vec<u32> {
+        let (origin, fixed_origin) = if motion == LayerMotion::Fixed { ((0.0, 0.0), (0.0, 0.0)) } else { (origin, fixed_origin) };
+        let shift = sticky_shift(motion, origin, scale);
+        let view = Rect::new((x as f32 - shift.0) / scale - 2.0, (y as f32 - shift.1) / scale - 2.0, w as f32 / scale + 4.0, h as f32 / scale + 4.0);
+        let render = |fills: &[Color]| {
+            let mut canvas = Canvas::new(w, h);
+            for &fill in fills { canvas.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), fill); }
+            canvas.origin = (x, y);
+            canvas.push_surface_transform([scale, 0.0, 0.0, scale, shift.0, shift.1]);
+            paint_items(items, &mut canvas, fonts, origin.0, origin.1, view, fixed_origin);
+            canvas.pop_transform();
+            canvas.data
+        };
+        match below {
+            Some(fills) => render(&fills).into_iter().map(|p| p | 0xff00_0000).collect(),
+            None => RasterForeground::from_backdrops(w, render(&[Color::BLACK]), render(&[Color::WHITE])).0.pixels,
+        }
+    }
+
+    /// What the effects of a [`PageLayer::fixed_backdrop`] run give over `below`: the part of the
+    /// viewport painted (whole device px) and its pixels. Only what lies in `regions` (the
+    /// [`PageLayer::fixed_backdrop_regions`]) belongs to the layer, opaque; the rest of the
+    /// layer does not depend on what is below. `None`: the effects cover the viewport.
+    pub fn fixed_backdrop_effects(items: &[DisplayItem], regions: &[Rect], scale: f32, fonts: &dyn TextRaster, below: &Canvas) -> Option<(Rect, Vec<u32>)> {
+        let full = Rect::new(0.0, 0.0, below.width as f32, below.height as f32);
+        if regions.is_empty() || regions.iter().any(|r| r.x <= 0.0 && r.y <= 0.0 && r.right() >= full.w && r.bottom() >= full.h) {
+            return None;
+        }
+        let drawn = regions.iter().skip(1).fold(regions[0], |a, r| a.union(r));
+        // (Two pixels more: the effects snap their boxes to device pixels.)
+        let area = Rect::new(drawn.x.floor() - 2.0, drawn.y.floor() - 2.0, drawn.w.ceil() + 5.0, drawn.h.ceil() + 5.0).intersect(&full);
+        let (x0, y0, w, h) = (area.x as usize, area.y as usize, area.w as usize, area.h as usize);
+        let mut page = Canvas::new(w as u32, h as u32);
+        for y in 0..h {
+            let from = (y0 + y) * below.width as usize + x0;
+            page.data[y * w..(y + 1) * w].copy_from_slice(&below.data[from..from + w]);
+        }
+        page.origin = (x0 as i32, y0 as i32);
+        page.push_surface_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        paint_items(items, &mut page, fonts, 0.0, 0.0, full, (0.0, 0.0));
+        page.pop_transform();
+        Some((area, page.data))
     }
 
     /// Viewport-fixed items that read the pixels below them, painted over
@@ -2446,11 +2592,23 @@ fn backdrop_filter(rect: Rect, radii: Radii, filters: &[rabbithole_style::Filter
         return;
     }
     let Some((x0, y0, w, h)) = device_bounds(canvas, local) else { return };
+    let scale = device_scale(&canvas.transform());
+    let urls = svg.map(|(u, fonts)| (u, fonts, rabbithole_style::multiply_matrix(canvas.transform(), [1.0, 0.0, 0.0, 1.0, dx, dy])));
+    let rgba = filtered_box(canvas, (x0 as usize, y0 as usize, w, h), filters, urls, scale);
+    canvas.push_clip_rounded(local, radii);
+    draw_device_pixels(canvas, rgba, x0, y0, w, h);
+    canvas.pop_clip();
+}
+
+/// What `filters` give for the box (`x0`, `y0`, `w`, `h`, device px) of `canvas`, over what it
+/// holds there: opaque RGBA. `svg`: the `url()` filters, the fonts their text needs and the
+/// map from layout coordinates to `canvas`; without it `url()` entries are skipped.
+fn filtered_box(canvas: &Canvas, (x0, y0, w, h): (usize, usize, usize, usize), filters: &[rabbithole_style::FilterOp], svg: Option<(&crate::filter::UrlFilters, &dyn TextRaster, Matrix)>, scale: f32) -> Vec<u8> {
     // The filter input is the backdrop within the border box; blurs see
     // it extended by mirroring at the box edges (no bleeding in from
     // outside).
     // Mirroring repeats the box beyond its size: no need for more margin.
-    let e = (crate::filter::spread(filters) * device_scale(&canvas.transform())).ceil().min(w.max(h) as f32) as i32;
+    let e = (crate::filter::spread(filters) * scale).ceil().min(w.max(h) as f32) as i32;
     let (pw, ph) = (w + 2 * e as usize, h + 2 * e as usize);
     let mirror = |i: i32, n: usize| -> usize {
         let n = n as i32;
@@ -2460,26 +2618,25 @@ fn backdrop_filter(rect: Rect, radii: Radii, filters: &[rabbithole_style::Filter
     let cw = canvas.width as usize;
     let mut data = Vec::with_capacity(pw * ph);
     for py in 0..ph {
-        let y = y0 as usize + mirror(py as i32 - e, h);
-        let start = y * cw + x0 as usize;
+        let y = y0 + mirror(py as i32 - e, h);
+        let start = y * cw + x0;
         let row = &canvas.data[start..start + w];
         data.extend((-e..0).map(|x| row[mirror(x, w)]));
         data.extend_from_slice(row);
         data.extend((0..e).map(|x| row[mirror(x + w as i32, w)]));
     }
-    let scale = device_scale(&canvas.transform());
     // A wide single blur: the reduced copy, enlarged and composited over the backdrop in one pass.
     let fast = match filters {
         [rabbithole_style::FilterOp::Blur(sigma)] => rabbithole_svg::filter::css::reduced_backdrop_over(&data, pw, ph, e as usize, sigma * scale),
         _ => None,
     };
-    let rgba = if let Some(rgba) = fast { rgba } else {
+    if let Some(rgba) = fast { return rgba; }
+    {
         let mut px = crate::filter::from_opaque(&data, pw, ph);
         match svg {
-            Some((u, fonts)) => {
+            Some((u, fonts, lm)) => {
                 // Layout coordinates → buffer pixels.
-                let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -((x0 - e) as f32), -((y0 - e) as f32)], canvas.transform());
-                let lm = rabbithole_style::multiply_matrix(m, [1.0, 0.0, 0.0, 1.0, dx, dy]);
+                let lm = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32 - e as f32), -(y0 as f32 - e as f32)], lm);
                 px = u.apply(filters, px, &lm, scale, fonts);
             }
             None => crate::filter::apply(&mut px, filters, scale),
@@ -2501,10 +2658,7 @@ fn backdrop_filter(rect: Rect, radii: Radii, filters: &[rabbithole_style::Filter
             }
         }
         rgba
-    };
-    canvas.push_clip_rounded(local, radii);
-    draw_device_pixels(canvas, rgba, x0, y0, w, h);
-    canvas.pop_clip();
+    }
 }
 
 pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn TextRaster, st: &mut State, device_view: Rect) {
@@ -3460,6 +3614,49 @@ mod video_plane_tests {
     const SCALES: [f32; 4] = [1.0, 1.5, 2.0, 2.75];
 
     #[test]
+    fn a_plane_from_kept_rasters_is_the_one_painted_afresh() {
+        use DisplayItem as D;
+        let fonts = FontContext::new();
+        let image = pattern(0);
+        // A rounded video at a fractional place with ink over it, a fixed box, and content far below.
+        let scene = |under: Color, over: f32, fixed: f32, far: f32, extra: bool| plane_scene(image.clone(), Rect::new(10.3, 200.6, 100.0, 70.0), |list, v| {
+            list.items.push(D::Rect { rect: Rect::new(0.0, 190.0, 120.0, 100.0), color: under, radius: 0.0 });
+            if extra { list.items.push(D::Rect { rect: Rect::new(0.0, 5000.0, 9.0, 9.0), color: Color::BLACK, radius: 0.0 }); }
+            list.items.push(D::PushClipRounded(Rect::new(10.3, 200.6, 100.0, 70.0), [(9.0, 9.0); 4]));
+            list.items.push(v);
+            list.items.push(D::PopClip);
+            list.items.push(D::Rect { rect: Rect::new(over, 220.0, 20.0, 10.0), color: Color::rgba(200, 30, 30, 170), radius: 3.0 });
+            list.items.push(D::PushFixed);
+            list.items.push(D::Rect { rect: Rect::new(fixed, 60.0, 15.0, 12.0), color: Color::rgb(1, 200, 3), radius: 0.0 });
+            list.items.push(D::PopFixed);
+            list.items.push(D::Rect { rect: Rect::new(0.0, far, 50.0, 50.0), color: Color::rgb(9, 9, 9), radius: 0.0 });
+        });
+        let (a, b) = (Color::rgb(240, 200, 10), Color::rgb(20, 90, 200));
+        let mut reused = 0;
+        for scale in [1.0, 2.625] {
+            let mut kept = None;
+            let mut last: Option<VideoPlane> = None;
+            for (list, y) in [
+                (scene(a, 30.0, 40.0, 900.0, false), 180.0), (scene(a, 30.0, 40.0, 950.0, false), 180.0), (scene(a, 30.0, 40.0, 950.0, true), 180.0),
+                (scene(b, 30.0, 40.0, 950.0, true), 180.0), (scene(b, 31.0, 40.0, 950.0, true), 180.0), (scene(b, 31.0, 48.0, 950.0, true), 180.0),
+                (scene(b, 31.0, 48.0, 950.0, true), 171.0), (scene(b, 31.0, 48.0, 950.0, true), 215.0), (scene(b, 31.0, 48.0, 260.0, true), 215.0),
+            ] {
+                let view = Rect::new(0.0, y, 120.0, 90.0);
+                let fresh = video_plane_checked(&list, &image, view, scale, &fonts, Color::WHITE, y).expect("a plane");
+                let got = video_plane_kept(&list, &image, view, scale, &fonts, Color::WHITE, y, (0, 0), &mut kept).expect("a plane");
+                let ink = |p: &VideoPlane| p.foreground.as_ref().map(|f| f.pixels.clone());
+                assert!(ink(&fresh).is_some() && ink(&got) == ink(&fresh), "foreground at {y}, scale {scale}");
+                assert!(got.edges == fresh.edges && got.clipped == fresh.clipped && !got.clipped.is_empty(), "edges and clip at {y}, scale {scale}");
+                assert_eq!((got.dest, got.clip, got.device_clip), (fresh.dest, fresh.clip, fresh.device_clip));
+                let same = |l: &VideoPlane| Arc::ptr_eq(l.foreground.as_ref().unwrap(), got.foreground.as_ref().unwrap());
+                reused += last.as_ref().is_some_and(same) as u32;
+                last = Some(got);
+            }
+        }
+        assert_eq!(reused, 4, "content far from the video leaves what was painted as it is");
+    }
+
+    #[test]
     fn filtered_groups_over_the_video_keep_the_layer() {
         use rabbithole_style::FilterOp;
         let video = Rect::new(10.0, 8.0, 100.0, 70.0);
@@ -3873,6 +4070,20 @@ mod item_profile_tests {
                 };
                 let again = shown(PageLayer::fixed_backdrop(items, w, h, scale, &fonts, &three, Some(&old)));
                 let new = shown(PageLayer::fixed_backdrop(items, w, h, scale, &fonts, &three, None));
+                // And only what the effects draw, on a surface of its size.
+                let regions = PageLayer::fixed_backdrop_regions(items, w, h, scale);
+                let effects = PageLayer::fixed_backdrop_effects(items, &regions, scale, &fonts, &three);
+                assert_eq!(effects.is_some(), *bounded, "{name} at {scale}: effects alone");
+                if let Some((area, px)) = effects {
+                    for r in &regions {
+                        for y in r.y.floor() as u32..(r.bottom().ceil() as u32).min(h) {
+                            for x in r.x.floor() as u32..(r.right().ceil() as u32).min(w) {
+                                let got = px[((y - area.y as u32) * area.w as u32 + x - area.x as u32) as usize];
+                                assert_eq!(got & 0xff_ffff, new[(y * w + x) as usize] & 0xff_ffff, "{name} at {scale}: the effects alone at {x},{y}");
+                            }
+                        }
+                    }
+                }
                 three.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
                 paint_items(items, &mut three, &fonts, 0.0, 0.0, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
                 three.pop_transform();
@@ -3880,7 +4091,6 @@ mod item_profile_tests {
                 assert_eq!(differ(&again, &new), 0, "{name} at {scale}: painted over an earlier layer");
                 // The same where the effects draw; elsewhere translucent boxes merged in the layer
                 // are rounded once more than on the page.
-                let regions = PageLayer::fixed_backdrop_regions(items, w, h, scale);
                 for (i, (a, b)) in new.iter().zip(&three.data).enumerate() {
                     let (x, y) = ((i as u32 % w) as f32, (i as u32 / w) as f32);
                     let inside = regions.iter().any(|r| x >= r.x.floor() && x < r.right().ceil() && y >= r.y.floor() && y < r.bottom().ceil());
