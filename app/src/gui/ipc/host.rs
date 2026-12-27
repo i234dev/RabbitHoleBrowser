@@ -630,12 +630,24 @@ impl NetStream {
 
     /// Stop the stream: wake its thread and abort the transfer.
     fn cancel(&self) {
+        // Aborting may block on the transfer's own locks.
+        self.cancel_with(|abort| spawn_stream_thread("rabbithole-net-abort".into(), abort));
+    }
+
+    /// `apart` runs the abort on another thread, or says that it cannot: then it runs on this one.
+    fn cancel_with(&self, apart: impl FnOnce(AbortHandle) -> bool) {
         lock(&self.state).cancelled = true;
         self.cv.notify_all();
         lock(&self.ws_tx).take();
-        if let Some(abort) = lock(&self.abort).take() {
-            // Aborting may block on the transfer's own locks.
-            std::thread::spawn(abort);
+        let abort = lock(&self.abort).take();
+        if let Some(abort) = abort {
+            let abort = Arc::new(Mutex::new(Some(abort)));
+            let run = |abort: &Mutex<Option<AbortHandle>>| {
+                let abort = lock(abort).take();
+                if let Some(abort) = abort { abort(); }
+            };
+            let there = abort.clone();
+            if !apart(Box::new(move || run(&there))) { run(&abort); }
         }
     }
 }
@@ -4754,6 +4766,21 @@ pub(crate) mod tests {
         // No check: the redirect is followed in the browser.
         req.redirect_check = None;
         assert_eq!(renderer_fetcher.request(&req).unwrap().body, b"final");
+    }
+
+    #[test]
+    fn a_stream_is_aborted_here_when_no_thread_can_be_made() {
+        for made in [false, true] {
+            let stream = NetStream::new(None, true);
+            let (tx, rx) = channel();
+            *lock(&stream.abort) = Some(Box::new(move || tx.send(std::thread::current().id()).unwrap()));
+            stream.cancel_with(|abort| made && spawn_stream_thread("test-abort".into(), abort));
+            // (Once: the sender goes with the abort.)
+            let ran: Vec<_> = rx.iter().collect();
+            assert_eq!(ran.len(), 1, "a thread: {made}");
+            assert_eq!(ran[0] == std::thread::current().id(), !made);
+            assert!(lock(&stream.state).cancelled && lock(&stream.abort).is_none());
+        }
     }
 
     #[test]
