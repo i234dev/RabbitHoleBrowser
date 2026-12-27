@@ -36,7 +36,7 @@ use rabbithole_engine::layout::paint::pool::{Priority, RasterPool};
 use rabbithole_engine::layout::paint::{
     MAX_LIVE_PIXELS,
     live_parts, live_sticky, live_sticky_box, LiveBackdrop,
-    raster_tile_indexed, sticky_shift, LayerMotion, LayerTile, PageLayer, TileRect, TileRef, TileView, TILE_SIZE,
+    layer_tile_is_blank, raster_tile_indexed, sticky_shift, LayerMotion, LayerTile, PageLayer, TileRect, TileRef, TileView, TILE_SIZE,
 };
 use rabbithole_engine::layout::DisplayList;
 use rabbithole_engine::layout::{items_damage, AnimatedRun, DisplayItem, ItemIndex, LayerKind, ScrollerSpan, StickyPatch};
@@ -1233,9 +1233,19 @@ fn patch_tiles(run: &mut Run, regions: &[Rect], size: (u32, u32), area: Rect, px
     changed
 }
 
-/// Raster `jobs` of a layer's run: in the raster pool when there is more
-/// than one tile and the pool has threads, else here.
+/// Raster `jobs` of a layer's run. A tile that nothing is drawn in comes without pixels: a run can
+/// be the size of the page and hold one small box, and making and reading a megabyte of nothing for
+/// each of the others took longer than the painting.
 fn raster(items: &[DisplayItem], index: &ItemIndex, fonts: &FontContext, view: &TileView, jobs: &[TileJob]) -> Vec<Arc<Vec<u32>>> {
+    let blank: Vec<bool> = jobs.iter().map(|j| layer_tile_is_blank(index, j.rect, view)).collect();
+    let drawn: Vec<TileJob> = jobs.iter().zip(&blank).filter(|(_, b)| !**b).map(|(j, _)| *j).collect();
+    let mut pixels = if drawn.is_empty() { Vec::new() } else { raster_drawn(items, index, fonts, view, &drawn) }.into_iter();
+    blank.iter().map(|b| if *b { Arc::default() } else { pixels.next().expect("a tile for each job") }).collect()
+}
+
+/// [`raster`] of tiles something may be drawn in: in the raster pool when there is more
+/// than one and the pool has threads, else here.
+fn raster_drawn(items: &[DisplayItem], index: &ItemIndex, fonts: &FontContext, view: &TileView, jobs: &[TileJob]) -> Vec<Arc<Vec<u32>>> {
     let pool = RasterPool::global();
     let here = |j: &TileJob| Arc::new(raster_tile_indexed(items, index, j.rect, view, fonts).data);
     if pool.threads() > 0 && jobs.len() > 1 && rabbithole_engine::tiles::feature("POOL") {
@@ -1297,4 +1307,30 @@ pub(super) fn scrollers_on() -> bool {
         _ => {}
     }
     rabbithole_engine::tiles::feature("SCROLLERS")
+}
+
+#[cfg(test)]
+mod raster_tests {
+    use super::*;
+
+    #[test]
+    fn tiles_with_nothing_in_them_come_without_pixels() {
+        use rabbithole_engine::gfx::Color;
+        // A small box at the bottom of a run as tall as six tiles (and one at a tile's edge).
+        let rect = |x: f32, y: f32| DisplayItem::Rect { rect: Rect::new(x, y, 20.0, 10.0), color: Color::rgb(200, 0, 0), radius: 0.0 };
+        let ts = TILE_SIZE as f32;
+        let items = [rect(30.0, 5.0 * ts + 40.0), rect(30.0, 2.0 * ts - 5.0)];
+        let index = ItemIndex::build_items(&items, &[]);
+        let fonts = FontContext::new();
+        let view = TileView::layer(1.0, (0.0, 0.0));
+        let jobs: Vec<TileJob> = (0..6).map(|row| TileJob { rect: TileRect::new(0, row * TS, TILE_SIZE, TILE_SIZE), priority: Priority::Fixed }).collect();
+        let done = raster(&items, &index, &fonts, &view, &jobs);
+        assert_eq!(done.iter().map(|p| p.is_empty()).collect::<Vec<_>>(), [true, false, false, true, true, false]);
+        for (px, job) in done.into_iter().zip(&jobs) {
+            // What the whole raster says of the tile.
+            let whole = LayerTile::classify(raster_tile_indexed(&items, &index, job.rect, &view, &fonts).data);
+            assert_eq!(LayerTile::classify(Arc::unwrap_or_clone(px)), whole);
+            assert_eq!(whole == LayerTile::Empty, layer_tile_is_blank(&index, job.rect, &view));
+        }
+    }
 }
