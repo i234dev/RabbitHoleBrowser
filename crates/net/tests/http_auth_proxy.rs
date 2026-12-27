@@ -38,6 +38,17 @@ fn a_proxy_is_answered_and_its_password_goes_to_it_alone() {
             let Some(first) = lines.first().cloned() else { continue };
             let header = |name: &str| lines.iter().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
             let login = header("proxy-authorization");
+            // (Somebody on the way, or a proxy, that wants one kind or the other.)
+            if let Some(kind) = ["Digest realm=\"d\", nonce=\"n\", qop=\"auth\"", "Basic realm=\"d\""].into_iter().find(|kind| first.contains(&format!("/{}-only", kind.split(' ').next().unwrap().to_ascii_lowercase()))) {
+                let ok = login.as_deref().is_some_and(|login| login.starts_with(&kind[..5]));
+                log.lock().unwrap().push((first, login, false));
+                let _ = stream.write_all(if ok {
+                    "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 2\r\nConnection: close\r\n\r\nin".to_string()
+                } else {
+                    format!("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: {kind}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                }.as_bytes());
+                continue;
+            }
             // (A server behind it that sends such an answer itself.)
             let ok = login.as_deref() == Some(&accepted) && !first.contains("/refuses");
             log.lock().unwrap().push((first.clone(), login, header("authorization").is_some()));
@@ -83,8 +94,31 @@ fn a_proxy_is_answered_and_its_password_goes_to_it_alone() {
     // has no password in it.
     let _ = f.request(&typed("https://site.example/"));
     assert!(user.1.lock().unwrap().is_empty());
+    let log_in = seen.clone();
     let seen = seen.lock().unwrap();
     assert!(seen.iter().all(|(line, _, own)| !line.contains("mine") && !own), "{seen:?}");
     let last = seen.iter().rfind(|(line, _, _)| line.starts_with("CONNECT")).unwrap();
     assert_eq!((last.0.as_str(), last.1.as_deref()), ("CONNECT site.example:443 HTTP/1.1", Some(right.as_str())));
+    drop(seen);
+
+    // Given for Digest, the password is not sent readable to whoever asks for
+    // Basic: a picture gets the refusal, for a page the user is asked.
+    log_in.lock().unwrap().clear();
+    user.0.lock().unwrap().push(Credentials::new("ann", "digest-only"));
+    assert_eq!(f.request(&typed("http://site.example/digest-only")).unwrap().status, 200);
+    assert_eq!(user.1.lock().unwrap().len(), 1);
+    let picture = typed("http://site.example/basic-only").with_dest(Destination::Image);
+    assert!(matches!(f.request(&picture), Err(rabbithole_net::FetchError::Http(407))));
+    assert_eq!(user.1.lock().unwrap().len(), 1);
+    assert!(matches!(f.request(&typed("http://site.example/basic-only")), Err(rabbithole_net::FetchError::Http(407))));
+    let asked = std::mem::take(&mut *user.1.lock().unwrap());
+    assert_eq!(asked.iter().map(|q| (q.proxy, q.again)).collect::<Vec<_>>(), [(true, false); 2]);
+    let readable = |login: &Option<String>| login.as_deref().is_some_and(|login| login.starts_with("Basic") && login != right);
+    assert!(!log_in.lock().unwrap().iter().any(|(_, login, _)| readable(login)), "{:?}", log_in.lock().unwrap());
+    // The refused question took nothing away.
+    assert_eq!(f.request(&typed("http://site.example/digest-only")).unwrap().status, 200);
+    assert!(user.1.lock().unwrap().is_empty());
+    // Asked for Basic and given, it goes.
+    user.0.lock().unwrap().push(Credentials::new("ann", "digest-only"));
+    assert_eq!(f.request(&typed("http://site.example/basic-only")).unwrap().status, 200);
 }

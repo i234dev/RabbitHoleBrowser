@@ -1302,7 +1302,7 @@ impl App {
         if idx >= self.tabs.len() {
             return;
         }
-        let hold = !self.by_hand && self.writing_login() && (self.keys_held || idx != self.active);
+        let hold = !self.by_hand && self.on_login() && (self.keys_held || idx != self.active);
         self.scrollbar_drag = None;
         if idx != self.active {
             if let Some(old) = self.tabs.get_mut(self.active) {
@@ -1641,7 +1641,7 @@ impl App {
         }
         self.scrollbar_drag = None;
         // (Still held when the next tab is shown.)
-        if idx == self.active && !self.by_hand && self.writing_login() { self.keys_held = true; }
+        if idx == self.active && !self.by_hand && self.on_login() { self.keys_held = true; }
         let opener = self.opener_of(idx).filter(|_| idx == self.active).map(|at| if at > idx { at - 1 } else { at });
         // Dropping the tab's handle shuts its content thread down.
         let tab = self.tabs.remove(idx);
@@ -2907,7 +2907,7 @@ impl App {
         if let Some(early) = &self.tabs[idx].early {
             // Nor does the page that is left take the next one's dialog from
             // the user who is filling it in.
-            let writing = idx == self.active && self.writing_login() && !self.keys_held;
+            let writing = idx == self.active && self.login_begun();
             match &msg {
                 FromContent::Navigate { .. } | FromContent::HistoryGo(_) | FromContent::ReloadEntry(_) if writing => return,
                 FromContent::Loading { .. } | FromContent::Status(_) | FromContent::NoDocument { .. } => return,

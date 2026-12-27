@@ -2510,7 +2510,11 @@ impl Fetcher {
             let used = logins.ahead("", &place, "", "").filter(|sent| sent.realm == space.realm).map(|sent| sent.credentials);
             // (The first time it may be known only since this was sent.)
             let renew = attempt == 0 || challenge.stale;
+            // (Given for Digest, it does not go readable to whoever asks for
+            // Basic: that is another question to the user.)
+            let usable = logins.find(&space, challenge.is_digest(), None, None).is_some();
             let who = match (used, proxy.auth.as_deref().and_then(Credentials::of_basic)) {
+                (Some(_), _) if !usable => None,
                 (Some(used), _) if renew => Some(used),
                 // From a plain request this may be the server's own 407: a part
                 // of a page, which asks nobody, does not undo the login.

@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 /// Bounds of what a server may make us remember.
 const MAX_ENTRIES: usize = 200;
+/// Of these, what the pages of one site may fill.
+const MAX_ENTRIES_OF_SITE: usize = 20;
 const MAX_PATHS: usize = 10;
 const MAX_CHALLENGE: usize = 16 * 1024;
 /// How long a request waits for the answer given to another one.
@@ -345,6 +347,18 @@ struct State {
     refusals: HashMap<(Space, u64), u64>,
 }
 
+impl State {
+    /// Keep `entry`, whose space has no other. A site makes room among its own.
+    fn keep(&mut self, entry: Entry) {
+        let same = |e: &Entry| e.space.partition == entry.space.partition;
+        if self.entries.iter().filter(|e| same(e)).count() >= MAX_ENTRIES_OF_SITE {
+            if let Some(at) = self.entries.iter().position(same) { self.entries.remove(at); }
+        }
+        if self.entries.len() >= MAX_ENTRIES { self.entries.remove(0); }
+        self.entries.push(entry);
+    }
+}
+
 /// The passwords of one profile's session, shared by its fetchers.
 #[derive(Default)]
 pub struct AuthStore {
@@ -422,8 +436,7 @@ impl AuthStore {
             entry.paths.push(path);
         }
         let header = challenge.answer(&who, method, target, entry.count, &cnonce());
-        if state.entries.len() >= MAX_ENTRIES { state.entries.remove(0); }
-        state.entries.push(entry);
+        state.keep(entry);
         Sent { header, realm: space.realm.clone(), credentials: who, ahead: false }
     }
 
@@ -465,7 +478,7 @@ impl AuthStore {
             let mut state = self.state();
             state.entries.retain(|e| e.space != *space);
             let challenge = Challenge { realm: space.realm.clone(), digest: None, stale: false };
-            state.entries.push(Entry { space: space.clone(), challenge, credentials: who.clone(), digest, count: 0, paths: Vec::new() });
+            state.keep(Entry { space: space.clone(), challenge, credentials: who.clone(), digest, count: 0, paths: Vec::new() });
         }
         answer
     }
@@ -622,6 +635,24 @@ mod tests {
             clear(&store);
             assert_eq!(ahead("https://a.test", "https://a.test/in/side/"), None);
         }
+    }
+
+    #[test]
+    fn a_site_cannot_push_out_the_passwords_of_another() {
+        let store = AuthStore::default();
+        let url = u("https://a.test/");
+        let space = |partition: &str, realm: String| Space { partition: partition.into(), origin: "https://a.test".into(), realm };
+        let basic = |realm: &str| Challenge { realm: realm.into(), digest: None, stale: false };
+        store.answer(&space("https://a.test", "r".into()), &url, &basic("r"), who("u", "p"), "GET", "/");
+        for i in 0..MAX_ENTRIES {
+            let realm = format!("r{i}");
+            store.answer(&space("https://e.test", realm.clone()), &url, &basic(&realm), who("x", "y"), "GET", "/");
+        }
+        let known = |partition: &str, realm: &str| store.find(&space(partition, realm.into()), false, None, None).is_some();
+        assert!(known("https://a.test", "r"));
+        // Its own oldest went.
+        assert!(known("https://e.test", "r199") && known("https://e.test", "r180") && !known("https://e.test", "r179"));
+        assert_eq!(store.state().entries.len(), 1 + MAX_ENTRIES_OF_SITE);
     }
 
     #[test]

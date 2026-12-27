@@ -266,8 +266,8 @@ impl App {
                 if idx == self.active && self.ui_focus == UiFocus::Page && typing { return self.hold_keys(); }
             }
             SignIn::Gone(token) => {
-                let writing = idx == self.active && self.writing_login();
-                if self.tabs[idx].sign_ins.withdraw(token) && writing { return self.hold_keys(); }
+                let here = idx == self.active && self.on_login();
+                if self.tabs[idx].sign_ins.withdraw(token) && here { return self.hold_keys(); }
             }
         }
         if idx == self.active {
@@ -275,19 +275,24 @@ impl App {
         }
     }
 
-    /// Is the user writing a name or password (or were they, when the dialog
-    /// was taken away)?
-    pub(super) fn writing_login(&self) -> bool {
-        self.ui_focus == UiFocus::SignIn && (self.keys_held || self.sign_in().is_some_and(Dialog::written))
+    /// Has a dialog the keyboard (or had one, when it was taken away)? What
+    /// comes next is a name or password, even if no letter of it is there yet.
+    pub(super) fn on_login(&self) -> bool {
+        self.ui_focus == UiFocus::SignIn && (self.keys_held || self.sign_in().is_some())
     }
 
-    /// Change the questions of a tab. Unless the user did it, the rest of a
-    /// password they are writing goes nowhere.
+    /// Is there something in the dialog the user writes in?
+    pub(super) fn login_begun(&self) -> bool {
+        self.ui_focus == UiFocus::SignIn && !self.keys_held && self.sign_in().is_some_and(Dialog::written)
+    }
+
+    /// Change the questions of a tab. Unless the user did it, the password
+    /// they are writing, or about to, goes nowhere.
     pub(super) fn end_sign_ins(&mut self, idx: usize, end: impl FnOnce(&mut SignIns)) {
-        let writing = idx == self.active && self.writing_login() && !self.by_hand;
+        let here = idx == self.active && self.on_login() && !self.by_hand;
         if let Some(tab) = self.tabs.get_mut(idx) { end(&mut tab.sign_ins); }
         if idx != self.active { return; }
-        if writing { self.hold_keys(); } else { self.focus_sign_in(); }
+        if here { self.hold_keys(); } else { self.focus_sign_in(); }
     }
 
     /// The dialog went away under the user's hands, or came up under them:
@@ -609,12 +614,19 @@ mod tests {
         app.free_keys();
         assert_eq!(app.ui_focus, UiFocus::Page, "a press gives the keyboard back");
         assert!(!sent().iter().any(|m| matches!(m, crate::gui::content::ToContent::Text(_))));
-        // Untouched, it leaves the keyboard to the page.
-        app.ui_focus = UiFocus::Page;
+        // Nor the first letter, which comes just too late.
         let _third = ask(&mut app, idx, question("https://a.test"));
         let message = gone(&app);
         app.on_sign_in(id, 1, message);
-        assert_eq!(app.ui_focus, UiFocus::Page);
+        app.handle_text_input("a");
+        assert!(!sent().iter().any(|m| matches!(m, crate::gui::content::ToContent::Text(_))));
+        // It leaves the keyboard where it was if that is not the dialog.
+        app.free_keys();
+        let _fourth = ask(&mut app, idx, question("https://a.test"));
+        app.ui_focus = UiFocus::Url;
+        let message = gone(&app);
+        app.on_sign_in(id, 1, message);
+        assert!(app.ui_focus == UiFocus::Url && !app.keys_held);
     }
 
     /// A tab whose page can be written to, and what was sent to it.
@@ -631,15 +643,17 @@ mod tests {
     #[test]
     fn no_way_to_take_a_dialog_away_gives_the_page_what_is_being_typed() {
         let _guard = lock();
-        for way in ["closed", "covered", "moved", "history"] {
+        for (way, begun) in ["closed", "covered", "moved", "history"].into_iter().flat_map(|way| [(way, true), (way, false)]) {
             let mut app = headless_app("auth-ways");
             let (evil, _, evil_heard) = heard(&mut app, "evil");
             let (bank, _, bank_heard) = heard(&mut app, "bank");
             app.active = bank;
             app.tabs[bank].return_to = Some(app.tabs[evil].id);
             let _answer = ask(&mut app, bank, question("https://bank.test"));
-            app.sign_in_switch(Some(true));
-            app.handle_text_input("hus");
+            if begun {
+                app.sign_in_switch(Some(true));
+                app.handle_text_input("hus");
+            }
             match way {
                 "closed" => { app.close_tab_keep_app(bank); }
                 "covered" => app.activate_tab(evil),
@@ -647,12 +661,12 @@ mod tests {
                 _ => app.end_sign_ins(bank, SignIns::reset),
             }
             app.handle_text_input("h1");
-            assert!(!evil_heard() && !bank_heard(), "{way}");
+            assert!(!evil_heard() && !bank_heard(), "{way} {begun}");
             // The page asks at once for a login of its own: not that either.
             let active = app.active;
             let _mine = ask(&mut app, active, question("https://evil.test"));
             app.handle_text_input("h2");
-            assert!(!app.sign_in().unwrap().written(), "{way}");
+            assert!(!app.sign_in().unwrap().written(), "{way} {begun}");
             app.free_keys();
             app.handle_text_input("x");
             assert!(app.sign_in().unwrap().written(), "{way}");
