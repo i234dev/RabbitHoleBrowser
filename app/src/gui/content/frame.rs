@@ -669,6 +669,12 @@ impl Frame {
         self.video.is_empty() && self.tiles.as_ref().is_none_or(|t| t.tree.layers.iter().all(|l| l.kind != super::tiles::TileLayerKind::Animated))
     }
 
+    /// Whether no layer reads what is below it.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    pub(crate) fn filters_nothing(&self) -> bool {
+        self.tiles.as_ref().is_none_or(|t| t.tree.layers.iter().all(|l| l.backdrop.is_none()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn present_layers(&self, dst: &mut Canvas, area: Rect, clip: Rect, corner: (i32, i32), scroll: (f32, f32), scale: f32, base: bool, under: Option<&rabbithole_engine::RemoteUnder>) {
         // Every position is worked out in the window and then moved, so that
