@@ -114,5 +114,7 @@ mod tests {
         p.uniform_offset_alignment = 512;
         p.reset_status = false;
         assert_eq!(p.shortfalls().len(), 4);
+        (p.reset_status, p.robust_context) = (true, false);
+        assert_eq!(p.shortfalls().len(), 4);
     }
 }
