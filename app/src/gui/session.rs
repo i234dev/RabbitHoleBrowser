@@ -1606,13 +1606,13 @@ mod process_tests {
                     if view == "text" && drop_picture {
                         s.app.navigate_tab(idx, "about:version", true);
                         let version = |s: &Session| s.app.tab().unwrap().current_url.as_ref().is_some_and(|u| u.path == "version");
-                        assert!(s.pump_until(Duration::from_secs(10), version));
+                        assert!(s.pump_until(Duration::from_secs(10), |s| version(s)));
                         let entries = list(&s);
                         s.app.go_history_tab(idx, -1);
-                        assert!(s.pump_until(Duration::from_secs(10), shown));
+                        assert!(s.pump_until(Duration::from_secs(10), |s| shown(s)));
                         assert_eq!(list(&s), entries);
                         s.app.go_history_tab(idx, 1);
-                        assert!(s.pump_until(Duration::from_secs(10), version));
+                        assert!(s.pump_until(Duration::from_secs(10), |s| version(s)));
                         assert_eq!(list(&s), entries);
                     }
                     s.finish();
