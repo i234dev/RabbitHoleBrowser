@@ -1034,6 +1034,22 @@ impl PropertyMap {
         }
     }
 
+    /// Drop backing keys and values of a dead dictionary together. A
+    /// sparse hash index must also be empty before a large table drops.
+    #[inline]
+    pub(crate) fn release_part(&mut self, count: usize) -> bool {
+        let ReprMut::Dict(d) = self.repr.get_mut(dict!(self)) else { return false };
+        if d.entries.is_empty() || (d.entries.len() <= count && d.index.capacity() <= count * 2) {
+            return false;
+        }
+        let Dict { entries, index, .. } = &mut **d;
+        let keep = entries.len().saturating_sub(count);
+        for (key, _) in entries.drain(keep..).flatten() {
+            index.remove(&key);
+        }
+        true
+    }
+
     /// Give the storage of a dead object back for reuse (the map is left
     /// empty).
     pub fn recycle(&mut self) {

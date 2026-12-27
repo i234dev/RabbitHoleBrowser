@@ -1270,6 +1270,51 @@ fn class_name_of(tag: u16) -> Option<&'static str> {
     CLASS_NAMES.read().unwrap_or_else(|e| e.into_inner()).get(tag as usize - 1).copied()
 }
 
+/// Do not let a single dead array, dictionary or map run all its value
+/// destructors in one step. The dead object is detached before yielding.
+const DROP_PART: usize = 128;
+
+impl Object {
+    fn release_payload(&mut self, budget: &mut GcBudget) -> bool {
+        #[inline]
+        fn release<T>(values: &mut Vec<T>) -> bool {
+            if values.len() <= DROP_PART {
+                return false;
+            }
+            values.truncate(values.len() - DROP_PART);
+            true
+        }
+
+        loop {
+            let more = self.props.release_part(DROP_PART) || match &mut self.kind {
+                ObjectKind::Array { elements, .. } => release(elements),
+                ObjectKind::Native(n) => release(&mut n.captures),
+                ObjectKind::Bound(b) => release(&mut b.args),
+                ObjectKind::Map(m) | ObjectKind::Set(m) | ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m) => release(&mut m.entries),
+                ObjectKind::Generator(g) => {
+                    if g.queue.len() > DROP_PART {
+                        g.queue.truncate(g.queue.len() - DROP_PART);
+                        true
+                    } else {
+                        g.frame.as_mut().and_then(|fr| fr.extra.as_mut()).is_some_and(|e| release(&mut e.saved))
+                    }
+                }
+                ObjectKind::Promise(p) => release(&mut p.fulfill_reactions) || release(&mut p.reject_reactions),
+                ObjectKind::Slots(d) => release(&mut d.values) || release(&mut d.list),
+                ObjectKind::ForInIterator(it) => release(&mut it.keys),
+                _ => false,
+            };
+            if !more {
+                self.props.recycle();
+                return true;
+            }
+            if budget.spend(DROP_PART / 8) || budget.exhausted() {
+                return false;
+            }
+        }
+    }
+}
+
 /// State of a `for-in` enumeration.
 #[derive(Debug)]
 pub struct ForInState {
@@ -1438,6 +1483,8 @@ pub struct Heap {
     swept: std::collections::VecDeque<u32>,
     sweep_freed: usize,
     merged: usize,
+    /// At most one dead object with values still to release.
+    dropping: Option<Box<Object>>,
     pub allocated_since_gc: usize,
     pub live_count: usize,
     /// Objects allocated since the heap was made (pacing).
@@ -1511,6 +1558,7 @@ impl Heap {
             swept: Default::default(),
             sweep_freed: 0,
             merged: 0,
+            dropping: None,
             allocated_since_gc: 0,
             live_count: 0,
             allocated_total: 0,
@@ -1706,7 +1754,15 @@ impl Heap {
         self.phase = GcPhase::Idle;
         self.grey = Vec::new();
         self.weak = Vec::new();
-        self.ephemerons = Default::default();
+        let mut budget = GcBudget::until(deadline);
+        if !self.resume_drop(&mut budget) {
+            return true;
+        }
+        while self.ephemerons.pop_first().is_some() {
+            if budget.spend(1) {
+                return true;
+            }
+        }
         self.pending_roots = Vec::new();
         self.tracing = None;
         self.swept = Default::default();
@@ -2101,6 +2157,19 @@ impl Heap {
         (self.sweep_at..self.sweep_end).contains(&i) && self.marks[i] == WHITE
     }
 
+    fn resume_drop(&mut self, budget: &mut GcBudget) -> bool {
+        if let Some(dead) = self.dropping.as_mut() {
+            if !dead.release_payload(budget) {
+                return false;
+            }
+            self.dropping = None;
+            if budget.exhausted() {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Sweep within `budget`: free unmarked objects, drop the entries of
     /// weak collections whose keys died. `true` once the cycle is done.
     pub fn sweep_step(&mut self, budget: &mut GcBudget) -> bool {
@@ -2115,6 +2184,9 @@ impl Heap {
         let debug = std::env::var_os("RH_DEBUG_GC").is_some();
         #[cfg(feature = "jit")]
         let _defer = crate::jit::DeferCode::begin();
+        if !self.resume_drop(budget) {
+            return false;
+        }
         // Unreached keys can no longer wake up. Drop pending lists in
         // small batches before visiting weak entries with the final colours.
         while self.ephemerons.pop_first().is_some() {
@@ -2184,13 +2256,14 @@ impl Heap {
                     let keys: Vec<String> = o.props.iter().take(6).map(|(k, _)| format!("{k:?}")).collect();
                     FREED_INFO.with(|m| m.borrow_mut().insert(i as u32, format!("{} {:?} props={:?}", o.kind.name(), o.class_name(), keys)));
                 }
-                if let Some(o) = slot.as_mut() {
-                    o.props.recycle();
-                }
-                *slot = None;
                 self.marks[i] = FREE;
                 self.swept.push_front(i as u32);
                 self.sweep_freed += 1;
+                if !slot.as_mut().unwrap().release_payload(budget) {
+                    self.dropping = slot.take().map(Box::new);
+                    return false;
+                }
+                *slot = None;
             }
             if budget.spend(1) {
                 return false;
@@ -2806,6 +2879,37 @@ mod slot_tests {
         for (i, &id) in keys.iter().enumerate() {
             assert_eq!(m.has(&Value::Object(id)), i % 5 == 0);
         }
+    }
+
+    #[test]
+    fn large_dead_payload_yields_without_leaving_a_recoverable_slot() {
+        use crate::value::PropertyKey;
+        let mut heap = Heap::new();
+        let size = DROP_PART * 4;
+        let mut obj = Object::new(None, ObjectKind::Array {
+            length: size as u32,
+            elements: vec![Value::str("element"); size],
+        });
+        for i in 0..size {
+            obj.props.insert(PropertyKey::from(format!("v{i}").as_str()), Property::data(Value::str("field"), ALL));
+        }
+        let dead = heap.alloc(obj);
+        heap.start_cycle(&[]);
+        assert!(heap.mark_step(&mut GcBudget::unlimited()));
+        assert!(!heap.sweep_step(&mut GcBudget::units(1)));
+        assert!(heap.dropping.is_some());
+        assert_eq!(heap.live_objects(), 0);
+        assert!(heap.upgrade_weak(dead).is_none());
+        let next = plain(&mut heap);
+        assert_ne!(next, dead);
+        let mut steps = 0;
+        while !heap.sweep_step(&mut GcBudget::units(1)) {
+            steps += 1;
+        }
+        assert!(steps >= 5);
+        assert!(heap.dropping.is_none());
+        assert!(heap.try_get(next).is_some());
+        assert_eq!(plain(&mut heap), dead);
     }
 
     #[test]
