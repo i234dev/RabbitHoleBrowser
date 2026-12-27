@@ -61,8 +61,8 @@
   // (The native reads a missing argument as undefined, so the usual few are
   // passed as they are: this runs for every call of a page.)
   function call(s, command, a, b, c, d) {
-    // The native looks at the size of a <canvas> itself.
-    if (!s.surface.el) syncSize(s);
+    // (The native looks at the size of the <canvas> itself if it can.)
+    if (s.polls) syncSize(s);
     if (s.lost) return { error: GL.CONTEXT_LOST_WEBGL, value: null };
     const owner = s.surface.owner;
     let list, result;
@@ -72,7 +72,8 @@
       for (let i = 1; i < arguments.length; ++i) list[i] = arguments[i];
       result = invoke(N.webglCall, N, list);
     } else result = N.webglCall(owner, command, a, b, c, d);
-    if (result === true) {
+    if (typeof result === 'boolean') {
+      s.polls = !result;
       syncSize(s);
       if (s.lost) return { error: GL.CONTEXT_LOST_WEBGL, value: null };
       result = list ? invoke(N.webglCall, N, list) : N.webglCall(owner, command, a, b, c, d);

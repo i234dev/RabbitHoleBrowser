@@ -42,13 +42,6 @@ pub(crate) struct WebGlStore {
 }
 
 impl WebGlStore {
-    /// webgl.js looks at the canvas, whose size is `size`.
-    pub(crate) fn note_size(&mut self, id: u32, size: Option<(u32, u32)>) {
-        if let Some(record) = self.contexts.get_mut(&id) {
-            record.seen_size = size;
-        }
-    }
-
     /// Bytes of drawing buffers the contexts hold in this process.
     #[cfg(test)]
     pub(crate) fn drawing_buffer_bytes(&self) -> usize {
@@ -143,7 +136,8 @@ pub(crate) struct DrawingContext {
     dirty: bool,
     /// Rasterising only when someone can see it (see [`Visibility`]).
     visibility: Visibility,
-    /// The size of the `<canvas>` when webgl.js last looked at it.
+    /// The size of the `<canvas>` at the last command. None: not known here (an
+    /// OffscreenCanvas, or one adopted into the document of another realm).
     seen_size: Option<(u32, u32)>,
     /// The last animation frame that presented, and how many in a row did.
     streak: (u64, u32),
@@ -495,7 +489,8 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
                 preserve,
                 dirty: false,
                 visibility: Visibility::default(),
-                seen_size: None,
+                // (No canvas has it: the first command looks.)
+                seen_size: Some((u32::MAX, u32::MAX)),
                 streak: (0, 0),
                 unshown: false,
                 held: false,
@@ -866,13 +861,17 @@ fn parse(realm: &mut Realm, op: &str, args: &[Value]) -> JsResult<Option<Command
     }))
 }
 
-/// `webglCall(canvas, command, ...)`: undefined, `{ error, value }`, or true
-/// when nothing was run because the canvas has a size webgl.js has not seen.
+/// `webglCall(canvas, command, ...)`: undefined or `{ error, value }`. Or
+/// nothing was run, because webgl.js has to look at the canvas first: true, its
+/// size changed; false, its size is not known here from now on.
 fn command(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     let size = canvas2d::canvas_size(realm, &arg(args, 0));
-    if size.is_some() && canvas2d::store_unsynced(|store| store.webgl.contexts.get(&id).is_some_and(|record| record.seen_size != size)) {
-        return Ok(Value::Bool(true));
+    let changed = canvas2d::store_unsynced(|store| {
+        store.webgl.contexts.get_mut(&id).is_some_and(|record| std::mem::replace(&mut record.seen_size, size) != size)
+    });
+    if changed {
+        return Ok(Value::Bool(size.is_some()));
     }
     let op = arg_str(realm, args, 1)?;
     let Some(command) = parse(realm, &op, args)? else {

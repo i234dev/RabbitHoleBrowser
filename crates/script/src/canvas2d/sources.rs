@@ -567,11 +567,7 @@ fn attach(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 /// Returns its generation, which changes with every reset.
 fn sync(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(id) = canvas_of(realm, &arg(args, 0)) else { return Err(realm.throw_type_error("canvas surface is gone")) };
-    let size = canvas_size(realm, &arg(args, 0));
-    Ok(Value::Number(store_unsynced(|st| {
-        st.webgl.note_size(id, size);
-        st.surfaces.get(&id).map_or(0, |s| s.generation)
-    }) as f64))
+    Ok(Value::Number(store_unsynced(|st| st.surfaces.get(&id).map_or(0, |s| s.generation)) as f64))
 }
 
 /// `canvasResize(canvas[, w, h])`: a new, clean, transparent bitmap.
