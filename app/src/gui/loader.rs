@@ -148,7 +148,14 @@ fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEv
                 Ok(Loaded::Download(StreamedResponse { url: response.url, status: response.status, content_type: response.content_type, charset: response.charset, headers: response.headers, status_text: response.status_text, content_length: Some(length), reader: Box::new(std::io::Cursor::new(response.body)) }))
             } else if response.status >= 400 && response.body.is_empty() {
                 Err(rabbithole_engine::EngineError::Fetch(format!("HTTP {}", response.status)))
-            } else { Ok(Loaded::Page(job.loader.load_response(response, job.viewport))) }
+            } else {
+                let noted = response.header(rabbithole_engine::net::SENT_REFERRER).is_some();
+                let mut page = job.loader.load_response(response, job.viewport);
+                if !noted {
+                    page.set_referrer_of(&job.request);
+                }
+                Ok(Loaded::Page(page))
+            }
         },
         None => {
             let _top_level = TopLevelGuard::set();

@@ -14,8 +14,15 @@ use rabbithole_style::{
 use std::collections::HashMap;
 
 /// The pixels an image shows for `style`: without its EXIF orientation
-/// under `image-orientation: none`.
+/// under `image-orientation: none`, and a vector image in the color scheme
+/// of the element.
 pub(crate) fn oriented(img: &Arc<Image>, style: &ComputedStyle) -> Arc<Image> {
+    if style.color_scheme_dark {
+        if let Some(dark) = img.vector.as_ref().and_then(|v| v.dark.as_ref()) {
+            let natural = (img.natural_width, img.natural_height);
+            return if natural == (dark.natural_width, dark.natural_height) { dark.clone() } else { Arc::new((**dark).clone().with_natural_size(natural.0, natural.1)) };
+        }
+    }
     match (&img.unoriented, style.image_orientation_none) {
         (Some(raw), true) => raw.clone(),
         _ => img.clone(),

@@ -16,6 +16,7 @@ use super::chrome::{field_shift, Action, FieldView, Menu, MenuItem, PageScrollba
 use super::content::{KeyInput, ToContent, ViewSize};
 use super::crash;
 use super::external;
+use super::input::TextBuffer;
 use super::omnibox;
 use super::tabstrip::{self, TabDrag};
 use super::{App, MouseDown, Panel, UiFocus};
@@ -259,6 +260,7 @@ impl App {
     }
 
     pub(crate) fn handle_mouse_down(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        self.free_keys();
         let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
         let chrome = self.chrome();
 
@@ -504,6 +506,10 @@ impl App {
             return;
         }
 
+        if self.press_sign_in(x, y, button == MouseButton::Left) {
+            return;
+        }
+
         // Devtools pane.
         if chrome.devtools_open && chrome.devtools_pane().contains(x, y) {
             self.blur_url_field();
@@ -562,7 +568,7 @@ impl App {
         #[cfg(target_os = "android")]
         if self.page_press_blocked() { return; }
         self.blur_url_field();
-        if matches!(self.ui_focus, UiFocus::Console | UiFocus::Find | UiFocus::Prompt) {
+        if matches!(self.ui_focus, UiFocus::Console | UiFocus::Find | UiFocus::Prompt | UiFocus::SignIn) {
             self.ui_focus = UiFocus::Page;
         }
         let Some(css) = self.to_css(self.cursor) else { return };
@@ -810,7 +816,8 @@ impl App {
             self.autoplay_menu_item(),
             MenuItem::new(&format!("Cookie dialogs: {}", self.settings.cookie_consent.label()), Action::CycleCookieConsent).key("click to change").sep(),
             MenuItem::new("Handled cookie dialogs…", Action::AutoCookies),
-            MenuItem::new("Settings", Action::Settings).key("Ctrl+,").sep(),
+            MenuItem::new(&format!("Theme: {}", self.settings.theme.name()), Action::CycleTheme).key("click to change").sep(),
+            MenuItem::new("Settings", Action::Settings).key("Ctrl+,"),
             MenuItem::new("About RabbitHole", Action::About),
             MenuItem::new("Quit", Action::Quit).key("Ctrl+Q").sep(),
         ];
@@ -819,15 +826,22 @@ impl App {
                 // On Android the entry sits after "Open with…" instead.
                 items.retain(|i| i.action != Action::OpenInDefaultBrowser);
             }
+            // On a phone the end of the menu is a long way down.
+            if let Some(at) = items.iter().position(|i| i.action == Action::CycleTheme) {
+                let theme = items.remove(at);
+                items.insert(4, theme.sep());
+                if let Some(history) = items.iter_mut().find(|i| i.action == Action::History) { history.separator_before = false; }
+                if let Some(next) = items.iter_mut().find(|i| i.action == Action::Settings) { next.separator_before = true; }
+            }
             let label = if self.is_bookmarked() { "Remove bookmark" } else { "Bookmark this page" };
-            items.insert(5, MenuItem::new(label, Action::ToggleBookmark));
+            items.insert(6, MenuItem::new(label, Action::ToggleBookmark));
             if cfg!(target_os = "android") {
-                items.insert(6, MenuItem::new("Share…", Action::SharePage));
-                items.insert(7, MenuItem::new("Open with…", Action::OpenWith));
-                items.insert(8, MenuItem::new("Open in default browser", Action::OpenInDefaultBrowser).disabled(!page_external));
-                items.insert(9, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
-                // A private window is a second process, which Android has not.
-                items.retain(|i| i.action != Action::NewPrivateWindow);
+                items.insert(7, MenuItem::new("Share…", Action::SharePage));
+                items.insert(8, MenuItem::new("Open with…", Action::OpenWith));
+                items.insert(9, MenuItem::new("Open in default browser", Action::OpenInDefaultBrowser).disabled(!page_external));
+                items.insert(10, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
+                // Another window is a second process, which Android has not.
+                items.retain(|i| !matches!(i.action, Action::NewWindow | Action::NewPrivateWindow));
             }
         }
         let m = if chrome.mobile {
@@ -1065,6 +1079,7 @@ impl App {
             Action::Bookmarks => self.navigate_tab(idx, "about:bookmarks", true),
             Action::History => self.navigate_tab(idx, "about:history", true),
             Action::Downloads => self.navigate_tab(idx, "about:downloads", true),
+            Action::CycleTheme => self.cycle_theme(),
             Action::Settings => self.navigate_tab(idx, "about:settings", true),
             Action::About => self.navigate_tab(idx, "about:version", true),
             Action::ZoomIn => self.set_zoom(self.tab().map(|t| t.zoom).unwrap_or(1.0) + 0.1),
@@ -1226,6 +1241,7 @@ impl App {
             }
             return;
         }
+        if page_focus { self.page_key = Some(Instant::now()); }
         let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
         let alt = self.modifiers.alt_key();
         let shift = self.modifiers.shift_key();
@@ -1399,6 +1415,7 @@ impl App {
             UiFocus::Find => self.handle_find_key(event, ctrl, shift),
             UiFocus::Console => self.handle_console_key(event, ctrl, shift),
             UiFocus::Prompt => self.handle_prompt_key(event, ctrl, shift),
+            UiFocus::SignIn => self.handle_sign_in_key(event, ctrl, shift),
             UiFocus::Page => {
                 if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
                     self.status = None;
@@ -1450,7 +1467,17 @@ impl App {
                     p.field.insert(text, None);
                 }
             }
-            UiFocus::Page => self.send_active(ToContent::Text(text.to_string())),
+            UiFocus::SignIn if self.keys_held => {}
+            UiFocus::SignIn => {
+                let text: String = text.chars().filter(|c| !c.is_control()).collect();
+                if let Some(d) = self.sign_in_dialog() {
+                    d.field().insert(&text, None);
+                }
+            }
+            UiFocus::Page => {
+                self.page_key = Some(Instant::now());
+                self.send_active(ToContent::Text(text.to_string()));
+            }
         }
         self.request_redraw();
     }
@@ -1664,31 +1691,23 @@ impl App {
         }
         let clip = if ctrl && matches!(&event.logical_key, Key::Character(c) if c.to_lowercase() == "v") { self.clipboard_get() } else { None };
         let Some(p) = self.save_prompt.as_mut() else { return };
-        let f = &mut p.field;
+        edit_key(&mut p.field, event, ctrl, shift, clip.map(|text| single_line(&text)));
+        self.request_redraw();
+    }
+
+    fn handle_sign_in_key(&mut self, event: &KeyEvent, ctrl: bool, shift: bool) {
+        if self.keys_held { return; }
         match &event.logical_key {
-            Key::Named(NamedKey::Backspace) => f.backspace(ctrl),
-            Key::Named(NamedKey::Delete) => f.delete(ctrl),
-            Key::Named(NamedKey::ArrowLeft) => f.move_left(shift, ctrl),
-            Key::Named(NamedKey::ArrowRight) => f.move_right(shift, ctrl),
-            Key::Named(NamedKey::Home) => f.home(shift),
-            Key::Named(NamedKey::End) => f.end(shift),
-            Key::Named(NamedKey::Space) => f.insert(" ", None),
-            Key::Character(c) if ctrl => match c.to_lowercase().as_str() {
-                "a" => f.select_all(),
-                "v" => {
-                    if let Some(t) = clip {
-                        f.insert(&single_line(&t), None);
-                    }
-                }
-                _ => {}
-            },
-            _ => {
-                if let Some(text) = event.text.as_ref() {
-                    if !ctrl && !text.chars().any(|c| c.is_control()) {
-                        f.insert(text, None);
-                    }
-                }
-            }
+            Key::Named(NamedKey::Enter) if event.repeat => return,
+            Key::Named(NamedKey::Enter) => return self.sign_in_enter(),
+            Key::Named(NamedKey::Escape) => return self.answer_sign_in(false),
+            Key::Named(NamedKey::Tab | NamedKey::ArrowUp | NamedKey::ArrowDown) => return self.sign_in_switch(None),
+            _ => {}
+        }
+        let clip = if ctrl && matches!(&event.logical_key, Key::Character(c) if c.to_lowercase() == "v") { self.clipboard_get() } else { None };
+        if let Some(d) = self.sign_in_dialog() {
+            // (The spaces of a password count.)
+            edit_key(d.field(), event, ctrl, shift, clip.map(|text| text.chars().filter(|c| !c.is_control()).collect()));
         }
         self.request_redraw();
     }
@@ -1716,7 +1735,7 @@ impl App {
             tab.find.count = 0;
             tab.send(ToContent::FindClose);
         }
-        self.ui_focus = UiFocus::Page;
+        self.ui_focus = self.page_focus();
         let i = self.active;
         self.sync_view(i);
         self.request_redraw();
@@ -1740,6 +1759,35 @@ impl App {
             return self.open_find();
         }
         self.send_active(ToContent::FindStep(delta));
+    }
+}
+
+/// One key in a field of the browser's own prompts. `clip`: the clipboard, for a paste.
+fn edit_key(f: &mut TextBuffer, event: &KeyEvent, ctrl: bool, shift: bool, clip: Option<String>) {
+    match &event.logical_key {
+        Key::Named(NamedKey::Backspace) => f.backspace(ctrl),
+        Key::Named(NamedKey::Delete) => f.delete(ctrl),
+        Key::Named(NamedKey::ArrowLeft) => f.move_left(shift, ctrl),
+        Key::Named(NamedKey::ArrowRight) => f.move_right(shift, ctrl),
+        Key::Named(NamedKey::Home) => f.home(shift),
+        Key::Named(NamedKey::End) => f.end(shift),
+        Key::Named(NamedKey::Space) => f.insert(" ", None),
+        Key::Character(c) if ctrl => match c.to_lowercase().as_str() {
+            "a" => f.select_all(),
+            "v" => {
+                if let Some(t) = clip {
+                    f.insert(&t, None);
+                }
+            }
+            _ => {}
+        },
+        _ => {
+            if let Some(text) = event.text.as_ref() {
+                if !ctrl && !text.chars().any(|c| c.is_control()) {
+                    f.insert(text, None);
+                }
+            }
+        }
     }
 }
 
@@ -2007,8 +2055,8 @@ pub(crate) fn link_menu_items(l: &Url, android: bool) -> Vec<MenuItem> {
         MenuItem::new("Copy link address", Action::CopyLink(l.clone())),
     ];
     if android {
-        // A private window is a second process, which Android has not.
-        items.retain(|i| !matches!(i.action, Action::OpenLinkInWindow(_, true)));
+        // Another window, private or not, is a second process, which Android has not.
+        items.retain(|i| !matches!(i.action, Action::OpenLinkInWindow(..)));
         items.push(MenuItem::new("Share link…", Action::ShareLink(l.clone())));
     }
     items
@@ -2029,7 +2077,9 @@ mod link_menu_tests {
             assert_eq!(items[1].label, "Open link in new tab");
             assert!(items[1].separator_before && !items[1].prominent);
             assert_eq!(items.iter().any(|i| i.label == "Share link…"), android);
-            assert_eq!(items.iter().any(|i| i.label == "Open link in private window"), !android);
+            for window in ["Open link in new window", "Open link in private window"] {
+                assert_eq!(items.iter().any(|i| i.label == window), !android, "{window}");
+            }
             assert_eq!(items.iter().filter(|i| i.prominent).count(), 1);
         }
     }

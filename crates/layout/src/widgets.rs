@@ -21,6 +21,37 @@ const BORDER: Color = Color::rgb(118, 118, 118);
 const TRACK: Color = Color::rgb(239, 239, 239);
 const TRACK_BORDER: Color = Color::rgb(178, 178, 178);
 
+/// The greys of the native controls in a color scheme.
+#[derive(Clone, Copy)]
+struct Greys {
+    dark: bool,
+    border: Color,
+    /// Inside an empty box.
+    field: Color,
+    track: Color,
+    track_border: Color,
+}
+
+const LIGHT: Greys = Greys { dark: false, border: BORDER, field: Color::WHITE, track: TRACK, track_border: TRACK_BORDER };
+const DARK: Greys = Greys { dark: true, border: Color::rgb(133, 133, 133), field: Color::rgb(59, 59, 59), track: Color::rgb(59, 59, 59), track_border: Color::rgb(133, 133, 133) };
+
+impl Greys {
+    fn of(style: &rabbithole_style::ComputedStyle) -> Greys {
+        if style.color_scheme_dark { DARK } else { LIGHT }
+    }
+
+    /// `c` blended towards the page for a disabled control.
+    fn faded(&self, c: Color) -> Color {
+        let page = if self.dark { 18.0 } else { 255.0 };
+        let mix = |v: u8| (v as f32 * 0.45 + page * 0.55).round() as u8;
+        Color::rgba(mix(c.r), mix(c.g), mix(c.b), c.a)
+    }
+
+    fn field(&self, off: bool) -> Color {
+        if off { self.field.with_alpha(128) } else { self.field }
+    }
+}
+
 /// How a control is painted.
 pub(crate) enum Widget {
     /// Instead of the CSS background and border.
@@ -66,12 +97,6 @@ fn on_color(bg: Color) -> Color {
     }
 }
 
-/// Blend `c` towards white for disabled controls.
-fn faded(c: Color) -> Color {
-    let mix = |v: u8| (v as f32 * 0.45 + 255.0 * 0.55).round() as u8;
-    Color::rgba(mix(c.r), mix(c.g), mix(c.b), c.a)
-}
-
 fn rect(r: Rect, color: Color, radius: f32) -> DisplayItem {
     DisplayItem::Rect { rect: r, color, radius }
 }
@@ -109,12 +134,15 @@ pub(crate) fn native_rounding(b: &LayoutBox, ctx: &LayoutContext) -> bool {
     if s.appearance == Appearance::None || devolved || s.border_radius > 0.0 || s.border_width.top != 1.0 || s.border_width.left != 1.0 {
         return false;
     }
-    let ua_border = [BORDER, Color::rgb(79, 79, 79), Color::rgb(141, 141, 141), Color::rgba(118, 118, 118, 77)];
+    let ua_border = [BORDER, Color::rgb(79, 79, 79), Color::rgb(141, 141, 141), Color::rgba(118, 118, 118, 77),
+        // (The dark scheme's.)
+        Color::rgb(107, 107, 107), Color::rgb(176, 176, 176)];
     if !ua_border.contains(&s.border_color.top) || s.border_color.top != s.border_color.left || s.border_style.top != BorderStyle::Solid {
         return false;
     }
     let bg = s.background_color;
-    let ua_bg = [Color::WHITE, TRACK, Color::rgb(229, 229, 229), Color::rgb(245, 245, 245), Color::rgba(239, 239, 239, 77)];
+    let ua_bg = [Color::WHITE, TRACK, Color::rgb(229, 229, 229), Color::rgb(245, 245, 245), Color::rgba(239, 239, 239, 77),
+        Color::rgb(59, 59, 59), Color::rgb(107, 107, 107), Color::rgb(123, 123, 123), Color::rgb(97, 97, 97)];
     // (Layers without an image, from `background-position` & co., change
     // nothing.)
     if !ua_bg.contains(&bg) || s.background_image.is_some() || s.background_layers.iter().any(|l| !matches!(l.image, rabbithole_style::BackgroundImage::None)) {
@@ -142,6 +170,7 @@ pub(crate) fn widget(b: &LayoutBox, ctx: &LayoutContext) -> Option<Widget> {
     let style = &b.style;
     let accent = style.accent_color.filter(|c| c.a > 0).map(|c| c.with_alpha(255)).unwrap_or(ACCENT);
     let off = disabled(doc, node);
+    let look = Greys::of(style);
     let r = b.rect;
     // Values grow from the inline-start side (CSS Writing Modes 4 §2.1):
     // the right in `direction: rtl` (vertical boxes are painted in their
@@ -160,9 +189,9 @@ pub(crate) fn widget(b: &LayoutBox, ctx: &LayoutContext) -> Option<Widget> {
         "input" => {
             let ty = input_type(doc, node);
             match ty.as_str() {
-                "checkbox" if auto => Some(Widget::Replace(checkbox(r, doc, node, accent, off))),
-                "radio" if auto => Some(Widget::Replace(radio(r, doc.is_checked(node), accent, off))),
-                "range" if auto => Some(Widget::Overlay(range(b, doc, node, accent, off, rtl))),
+                "checkbox" if auto => Some(Widget::Replace(checkbox(r, doc, node, accent, off, look))),
+                "radio" if auto => Some(Widget::Replace(radio(r, doc.is_checked(node), accent, off, look))),
+                "range" if auto => Some(Widget::Overlay(range(b, doc, node, accent, off, rtl, look))),
                 "range" => Some(Widget::Overlay(css_thumb(b, doc, node, ctx.styles.pseudo(node, rabbithole_css::PseudoElement::Marker).map(|s| &**s), accent, rtl))),
                 "color" if auto => Some(Widget::Overlay(color_well(b, doc, node))),
                 "date" | "datetime-local" | "month" | "week" | "time" if auto => Some(Widget::Overlay(calendar_icon(b, &ty, style.color))),
@@ -174,17 +203,17 @@ pub(crate) fn widget(b: &LayoutBox, ctx: &LayoutContext) -> Option<Widget> {
             if listbox {
                 return None;
             }
-            Some(Widget::Overlay(select_arrow(b, if off { faded(style.color) } else { style.color })))
+            Some(Widget::Overlay(select_arrow(b, if off { look.faded(style.color) } else { style.color })))
         }
         "textarea" if style.resize != rabbithole_style::Resize::None => Some(Widget::Overlay(resize_grip(b))),
-        "progress" if auto => Some(Widget::Replace(progress(r, doc, node, accent, rtl))),
+        "progress" if auto => Some(Widget::Replace(progress(r, doc, node, accent, rtl, look))),
         "progress" => Some(Widget::Overlay(css_progress(b, doc, node, ctx.styles.pseudo(node, rabbithole_css::PseudoElement::Marker).map(|s| &**s), rtl))),
-        "meter" if auto => Some(Widget::Replace(meter(r, doc, node, rtl))),
+        "meter" if auto => Some(Widget::Replace(meter(r, doc, node, rtl, look))),
         _ => None,
     }
 }
 
-fn checkbox(r: Rect, doc: &Document, node: NodeId, accent: Color, off: bool) -> Vec<DisplayItem> {
+fn checkbox(r: Rect, doc: &Document, node: NodeId, accent: Color, off: bool, look: Greys) -> Vec<DisplayItem> {
     let checked = doc.is_checked(node);
     let mixed = doc.attr(node, "data-rh-indeterminate").is_some();
     let s = r.w.min(r.h);
@@ -192,7 +221,7 @@ fn checkbox(r: Rect, doc: &Document, node: NodeId, accent: Color, off: bool) -> 
     let radius = (s * 2.0 / 13.0).max(1.0);
     let mut out = Vec::new();
     if checked || mixed {
-        let fill = if off { faded(BORDER) } else { accent };
+        let fill = if off { look.faded(look.border) } else { accent };
         out.push(rect(b, fill, radius));
         let mark = on_color(fill);
         let w = (s * 0.16).max(1.5);
@@ -208,26 +237,26 @@ fn checkbox(r: Rect, doc: &Document, node: NodeId, accent: Color, off: bool) -> 
             out.push(line(x1, y1, x2, y2, w, mark));
         }
     } else {
-        out.push(rect(b, if off { Color::rgba(255, 255, 255, 128) } else { Color::WHITE }, radius));
-        out.push(ring(b, 1.0, if off { faded(BORDER) } else { BORDER }, radius));
+        out.push(rect(b, look.field(off), radius));
+        out.push(ring(b, 1.0, if off { look.faded(look.border) } else { look.border }, radius));
     }
     out
 }
 
-fn radio(r: Rect, checked: bool, accent: Color, off: bool) -> Vec<DisplayItem> {
+fn radio(r: Rect, checked: bool, accent: Color, off: bool, look: Greys) -> Vec<DisplayItem> {
     let s = r.w.min(r.h);
     let b = centered_square(r, s);
     let mut out = Vec::new();
     if checked {
-        let c = if off { faded(BORDER) } else { accent };
-        out.push(rect(b, Color::WHITE, s / 2.0));
+        let c = if off { look.faded(look.border) } else { accent };
+        out.push(rect(b, look.field, s / 2.0));
         let w = (s * 0.1).max(1.0);
         out.push(ring(b, w, c, s / 2.0));
         let dot = s * 0.54;
         out.push(rect(centered_square(b, dot), c, dot / 2.0));
     } else {
-        out.push(rect(b, if off { Color::rgba(255, 255, 255, 128) } else { Color::WHITE }, s / 2.0));
-        out.push(ring(b, 1.0, if off { faded(BORDER) } else { BORDER }, s / 2.0));
+        out.push(rect(b, look.field(off), s / 2.0));
+        out.push(ring(b, 1.0, if off { look.faded(look.border) } else { look.border }, s / 2.0));
     }
     out
 }
@@ -236,7 +265,7 @@ fn num_attr(doc: &Document, node: NodeId, name: &str) -> Option<f32> {
     doc.attr(node, name).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite())
 }
 
-fn range(b: &LayoutBox, doc: &Document, node: NodeId, accent: Color, off: bool, rtl: bool) -> Vec<DisplayItem> {
+fn range(b: &LayoutBox, doc: &Document, node: NodeId, accent: Color, off: bool, rtl: bool, look: Greys) -> Vec<DisplayItem> {
     let min = num_attr(doc, node, "min").unwrap_or(0.0);
     let max = num_attr(doc, node, "max").unwrap_or(100.0).max(min);
     let value = doc.control_value(node).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(min + (max - min) / 2.0);
@@ -246,13 +275,13 @@ fn range(b: &LayoutBox, doc: &Document, node: NodeId, accent: Color, off: bool, 
     let vertical = c.h > c.w * 1.5;
     let thumb = 16.0f32.min(if vertical { c.w } else { c.h }).max(8.0);
     let track_h = (thumb / 2.0).max(4.0);
-    let fill = if off { faded(BORDER) } else { accent };
+    let fill = if off { look.faded(look.border) } else { accent };
     let mut out = Vec::new();
     if vertical {
         let cx = c.x + c.w / 2.0;
         let track = Rect::new(cx - track_h / 2.0, c.y + thumb / 2.0 - track_h / 2.0, track_h, (c.h - thumb + track_h).max(0.0));
-        out.push(rect(track, TRACK, track_h / 2.0));
-        out.push(ring(track, 1.0, TRACK_BORDER, track_h / 2.0));
+        out.push(rect(track, look.track, track_h / 2.0));
+        out.push(ring(track, 1.0, look.track_border, track_h / 2.0));
         let ty = c.bottom() - thumb / 2.0 - t * (c.h - thumb);
         let filled = Rect::new(track.x, ty, track.w, track.bottom() - ty);
         out.push(rect(filled, fill, track_h / 2.0));
@@ -260,8 +289,8 @@ fn range(b: &LayoutBox, doc: &Document, node: NodeId, accent: Color, off: bool, 
     } else {
         let cy = c.y + c.h / 2.0;
         let track = Rect::new(c.x + thumb / 2.0 - track_h / 2.0, cy - track_h / 2.0, (c.w - thumb + track_h).max(0.0), track_h);
-        out.push(rect(track, TRACK, track_h / 2.0));
-        out.push(ring(track, 1.0, TRACK_BORDER, track_h / 2.0));
+        out.push(rect(track, look.track, track_h / 2.0));
+        out.push(ring(track, 1.0, look.track_border, track_h / 2.0));
         let tx = c.x + thumb / 2.0 + t * (c.w - thumb);
         let filled = if rtl { Rect::new(tx, track.y, track.right() - tx, track.h) } else { Rect::new(track.x, track.y, tx - track.x, track.h) };
         out.push(rect(filled, fill, track_h / 2.0));
@@ -343,11 +372,11 @@ fn css_progress(b: &LayoutBox, doc: &Document, node: NodeId, value_style: Option
     out
 }
 
-fn progress(r: Rect, doc: &Document, node: NodeId, accent: Color, rtl: bool) -> Vec<DisplayItem> {
+fn progress(r: Rect, doc: &Document, node: NodeId, accent: Color, rtl: bool, look: Greys) -> Vec<DisplayItem> {
     let max = num_attr(doc, node, "max").filter(|m| *m > 0.0).unwrap_or(1.0);
     let value = num_attr(doc, node, "value").map(|v| v.clamp(0.0, max));
     let radius = (r.h / 2.0).min(4.0);
-    let mut out = vec![rect(r, TRACK, radius), ring(r, 1.0, TRACK_BORDER, radius)];
+    let mut out = vec![rect(r, look.track, radius), ring(r, 1.0, look.track_border, radius)];
     match value {
         Some(v) => {
             let w = r.w * v / max;
@@ -369,7 +398,7 @@ fn progress(r: Rect, doc: &Document, node: NodeId, accent: Color, rtl: bool) -> 
     out
 }
 
-fn meter(r: Rect, doc: &Document, node: NodeId, rtl: bool) -> Vec<DisplayItem> {
+fn meter(r: Rect, doc: &Document, node: NodeId, rtl: bool, look: Greys) -> Vec<DisplayItem> {
     let min = num_attr(doc, node, "min").unwrap_or(0.0);
     let max = num_attr(doc, node, "max").unwrap_or(1.0).max(min);
     let value = num_attr(doc, node, "value").unwrap_or(0.0).clamp(min, max);
@@ -387,7 +416,7 @@ fn meter(r: Rect, doc: &Document, node: NodeId, rtl: bool) -> Vec<DisplayItem> {
         Color::rgb(216, 59, 1)
     };
     let radius = (r.h / 2.0).min(4.0);
-    let mut out = vec![rect(r, TRACK, radius), ring(r, 1.0, TRACK_BORDER, radius)];
+    let mut out = vec![rect(r, look.track, radius), ring(r, 1.0, look.track_border, radius)];
     let w = if max > min { r.w * (value - min) / (max - min) } else { 0.0 };
     if w > 0.0 {
         out.push(DisplayItem::PushClipRounded(r, [(radius, radius); 4]));

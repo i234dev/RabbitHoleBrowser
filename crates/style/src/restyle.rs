@@ -1539,6 +1539,8 @@ pub struct StyleEngine {
     env: MediaEnv,
     /// The device pixel ratio the media rules were evaluated at.
     dpr: f32,
+    /// The color scheme the document was styled for.
+    scheme: rabbithole_css::media::ColorScheme,
     /// Custom properties per element (inherited by children).
     vars: Vec<Option<Rc<Vars>>>,
     /// Pseudo-elements with custom properties other than the element's.
@@ -1701,6 +1703,12 @@ fn state_chains(doc: &Document, state: &MatchState) -> [Vec<NodeId>; 3] {
     [state_chain(doc, state.hovered), state_chain(doc, state.active), state_chain(doc, state.focused)]
 }
 
+/// What the root element inherits from: the initial values, in the color
+/// scheme of the document.
+fn root_parent_style() -> ComputedStyle {
+    ComputedStyle { color_scheme_dark: rabbithole_css::media::color_scheme().page_dark, ..ComputedStyle::initial() }
+}
+
 fn env_eq(a: &MediaEnv, b: &MediaEnv) -> bool {
     a.width == b.width && a.height == b.height && a.screen == b.screen && a.scripting == b.scripting
 }
@@ -1823,6 +1831,7 @@ impl StyleEngine {
             has_cache: HashMap::new(),
             env: *env,
             dpr: rabbithole_css::media::device_pixel_ratio(),
+            scheme: rabbithole_css::media::color_scheme(),
             vars: Vec::new(),
             pseudo_vars: HashMap::new(),
             vars_memo: Vec::new(),
@@ -1862,9 +1871,9 @@ impl StyleEngine {
     }
 
     /// Does this engine match the given media environment (and the current
-    /// device pixel ratio)?
+    /// device pixel ratio and color scheme)?
     pub fn env_matches(&self, env: &MediaEnv) -> bool {
-        env_eq(&self.env, env) && self.dpr == rabbithole_css::media::device_pixel_ratio()
+        env_eq(&self.env, env) && self.dpr == rabbithole_css::media::device_pixel_ratio() && self.scheme == rabbithole_css::media::color_scheme()
     }
 
     /// Dynamic state the current styles were computed with.
@@ -2832,7 +2841,7 @@ impl StyleEngine {
         let shared_frame = sampling && self.sample_frame;
         let mut share = if shared_frame { std::mem::take(&mut self.sample_share) } else if sampling { ShareCache::default() } else { std::mem::take(&mut self.share) };
         let parent = doc.flat_parent(start);
-        let root_parent = parent.and_then(|p| tree.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+        let root_parent = parent.and_then(|p| tree.get(p).cloned()).unwrap_or_else(|| Rc::new(root_parent_style()));
         let pvars = parent.and_then(|p| self.vars.get(p)?.clone()).unwrap_or_else(Vars::empty);
         let root_fs = if start == html { 16.0 } else { tree.root_font_size };
         crate::values::set_root_style(tree.styles.get(html).cloned().flatten());
@@ -3097,7 +3106,7 @@ impl StyleEngine {
         let mut out: Vec<(NodeId, Rc<ComputedStyle>)> = chain[i + 1..].iter().rev().map(|&n| (n, tree.get(n).cloned().expect("stored style"))).collect();
         let (mut parent, mut vars, mut root_fs) = match chain.get(i + 1).and_then(|&n| stored(n)) {
             Some((st, v)) => (st, v, tree.root_font_size),
-            None => (Rc::new(ComputedStyle::initial()), Vars::empty(), 16.0),
+            None => (Rc::new(root_parent_style()), Vars::empty(), 16.0),
         };
         let mut candidates = Vec::new();
         let mut matched: Vec<Matched> = Vec::new();
@@ -3195,7 +3204,7 @@ impl StyleEngine {
         let mut decls = DeclCache::default();
         let (mut parent, mut vars, mut root_fs) = match start {
             Some((st, v)) => (st, v, tree.map(|t| t.root_font_size).unwrap_or(16.0)),
-            None => (Rc::new(ComputedStyle::initial()), Vars::empty(), 16.0),
+            None => (Rc::new(root_parent_style()), Vars::empty(), 16.0),
         };
         let matcher = SelectorMatcher::new(doc, opts.state);
         // The styles of the chain, for the style queries of what follows.
@@ -3346,7 +3355,7 @@ impl StyleEngine {
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far), own_asked: None };
         let empty_vars: Rc<Vars> = Vars::empty();
-        let initial = Rc::new(ComputedStyle::initial());
+        let initial = Rc::new(root_parent_style());
         let mut chain = Vec::new();
         let mut cur = Some(node);
         while let Some(n) = cur {
@@ -3670,7 +3679,7 @@ impl StyleEngine {
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far), own_asked: None };
         let empty_vars: Rc<Vars> = Vars::empty();
-        let initial = Rc::new(ComputedStyle::initial());
+        let initial = Rc::new(root_parent_style());
         // A highlight shared by many siblings needs only one immutable
         // style. Try the parent and the last match without indexing or
         // retaining an unbounded set of previous values.

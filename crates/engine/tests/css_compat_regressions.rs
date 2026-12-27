@@ -3881,6 +3881,13 @@ fn background_blend_mode_and_square_insets_animate() {
 }
 
 #[test]
+fn a_hidden_input_stays_hidden_whatever_the_page_declares() {
+    let (e, mut page) = load("<!doctype html><style>input { display: block; }</style><input type=hidden id=h><input type=HIDDEN id=i style='display: inline !important'><input id=t>");
+    let js = "['h', 'i', 't'].map(id => getComputedStyle(document.getElementById(id)).display + document.getElementById(id).offsetHeight).join().replace(/[1-9]\\d*$/, '+')";
+    assert_eq!(eval(&e, &mut page, js), "none0,none0,block+");
+}
+
+#[test]
 fn computed_shorthands_of_pseudo_elements_combine_their_longhands() {
     let (e, mut page) = load(
         "<!doctype html><style>#t::before { content: 'x'; background: url(\"data:,\") no-repeat blue; margin: 4px; padding: 2px 3px; border-style: solid; }</style><div id=t>a</div>",

@@ -478,6 +478,8 @@ pub struct Document {
     /// Current values of form controls changed by the user or a script
     /// (HTML "dirty value"); the `value` attribute stays the default value.
     pub control_values: HashMap<NodeId, String>,
+    /// The default of each `<output>` whose value was set.
+    pub output_defaults: HashMap<NodeId, String>,
     image_submit_coordinates: HashMap<NodeId, (i32, i32)>,
     /// Caret/selection state, independent of live DOM Range boundaries.
     pub control_selections: HashMap<NodeId, ControlSelection>,
@@ -646,6 +648,7 @@ impl Document {
             selection_generation: 0,
             custom_highlights: Vec::new(),
             control_values: HashMap::new(),
+            output_defaults: HashMap::new(),
             image_submit_coordinates: HashMap::new(),
             control_selections: HashMap::new(),
             checkedness: HashMap::new(),

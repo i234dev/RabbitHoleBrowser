@@ -85,6 +85,8 @@ impl Resources {
         fetcher.log = None;
         fetcher.timing = None;
         fetcher.observer = None;
+        // As its cookies: what the user gave on the page around it is not its.
+        fetcher.auth = Arc::default();
         ContentConfig {
             window_context: None,
             loader,
@@ -307,29 +309,27 @@ fn root_view(app: &App, idx: usize) -> ViewSize {
     app.tabs[idx].view.unwrap_or_else(|| app.view_for(idx))
 }
 
-fn frame_view(frame: &RemoteFrame, root: ViewSize) -> Option<ViewSize> {
+/// The view of a frame's document, painted with at most `limit` pixels.
+fn frame_view(frame: &RemoteFrame, root: ViewSize, limit: u64) -> Option<ViewSize> {
     let scale = root.scale;
     let (w, h) = ((frame.rect.w * scale).round(), (frame.rect.h * scale).round());
     if !(0.1..=16.0).contains(&scale) || !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
         return None;
     }
     let mut view = ViewSize::new(w as u32, h as u32, scale);
-    if w <= 4096.0 && h <= 4096.0 && pixels(view) <= MAX_VIEW_PIXELS {
+    if w <= 4096.0 && h <= 4096.0 && pixels(view) <= limit {
         return Some(view);
     }
 
-    // A viewport-sized dialog can exceed the surface limit on a dense
-    // display. Only allow the fallback for a box that fits the window.
+    // A dialog on a dense display, a long list of comments: too large to be
+    // painted sharp, so with fewer pixels rather than not at all.
     // Preserve the logical viewport and the device scale across resizes.
-    if view.width > root.width || view.height > root.height {
-        return None;
-    }
-    let ratio = (MAX_VIEW_PIXELS as f64 / pixels(view) as f64).sqrt()
+    let ratio = (limit as f64 / pixels(view) as f64).sqrt()
         .min(4096.0 / f64::from(view.width.max(view.height)));
     view.width = ((f64::from(view.width) * ratio) as u32).max(1);
     view.height = ((f64::from(view.height) * ratio) as u32).max(1);
     view.scale *= ratio as f32;
-    (view.scale >= 0.1 && pixels(view) <= MAX_VIEW_PIXELS).then_some(view)
+    (view.scale >= 0.1 && pixels(view) <= limit).then_some(view)
 }
 
 impl Tree {
@@ -485,19 +485,18 @@ impl Tree {
             .find(|&o| o != OrientationLock::None).unwrap_or_default()
     }
 
-    fn fits(&self, pos: usize, view: ViewSize) -> bool {
-        // One frame covering the window is not dropped for what it covers.
-        if self.covering() == Some(pos) { return pixels(view) <= MAX_TREE_PIXELS; }
-        let mut total = pixels(view);
-        let mut count = 1;
-        for (index, node) in self.nodes.iter().enumerate() {
-            if index == pos { continue; }
-            if let Some(doc) = &node.document {
-                total += pixels(doc.view);
+    /// The view of the document in `pos`, in the pixels the others leave.
+    fn view_of(&self, pos: usize, root: ViewSize) -> Option<ViewSize> {
+        let (mut left, mut count) = (MAX_TREE_PIXELS, 1);
+        // One frame covering the window does not give way to what it covers.
+        if self.covering() != Some(pos) {
+            for doc in self.nodes.iter().enumerate().filter(|(index, _)| *index != pos).filter_map(|(_, node)| node.document.as_ref()) {
+                left = left.saturating_sub(pixels(doc.view));
                 count += 1;
             }
         }
-        total <= MAX_TREE_PIXELS && count <= MAX_DOCUMENTS
+        if count > MAX_DOCUMENTS { return None; }
+        frame_view(&self.nodes[pos].spec, root, left.min(MAX_VIEW_PIXELS))
     }
 
     fn launch(&mut self, app: &mut App, idx: usize, pos: usize, request: Request, handoffs: u8) {
@@ -511,7 +510,7 @@ impl Tree {
             self.stop(app, idx, pos);
             return;
         }
-        let Some(view) = frame_view(spec, root_view(app, idx)).filter(|v| self.fits(pos, *v)) else {
+        let Some(view) = self.view_of(pos, root_view(app, idx)) else {
             skipped(&self.nodes[pos], "size");
             self.stop(app, idx, pos);
             return;
@@ -552,7 +551,8 @@ impl Tree {
         if idx == app.active && !sites::can_start_frame(tab, epoch, &site, self.partition) {
             app.make_room_for_frame(tab, epoch, &site, self.partition);
         }
-        let config = bucket.config(app, site, embedding, view);
+        let mut config = bucket.config(app, site, embedding, view);
+        config.settings.dark = self.nodes[pos].spec.dark;
         let handle = ContentHandle::spawn(tab, epoch, config, app.sink.clone());
         let Some(binding) = handle.binding_id() else {
             let full = handle.admission_rejected();
@@ -591,7 +591,7 @@ impl Tree {
 
     fn resize(&mut self, app: &App, idx: usize, pos: usize, prev_hidden: bool) {
         if self.nodes[pos].document.is_none() { return; }
-        let Some(view) = frame_view(&self.nodes[pos].spec, root_view(app, idx)).filter(|v| self.fits(pos, *v)) else {
+        let Some(view) = self.view_of(pos, root_view(app, idx)) else {
             self.stop(app, idx, pos);
             return;
         };
@@ -696,7 +696,11 @@ impl Tree {
                 spec.interactive = frame.interactive;
                 spec.warped = frame.warped;
                 spec.fullscreen = frame.fullscreen;
+                let dark = (spec.dark != frame.dark).then_some(frame.dark);
                 spec.dark = frame.dark;
+                if let (Some(dark), Some(doc)) = (dark, self.nodes[pos].document.as_ref()) {
+                    doc.handle.send(ToContent::Theme(dark));
+                }
                 self.resize(app, idx, pos, hidden);
                 if pos < self.nodes.len() { self.sync_fullscreen(app, idx, pos); }
                 continue;
@@ -997,6 +1001,7 @@ impl Tree {
     fn event(&mut self, app: &mut App, idx: usize, sender: Route, msg: FromContent) {
         let Some(pos) = self.position(sender) else { return };
         let Some(doc) = self.nodes[pos].document.as_mut() else { return };
+        if !doc.handle.accept_load(&msg) { return; }
         let active = idx == app.active && !app.in_background;
         match msg {
             FromContent::RemoteFrames(snapshot) => self.snapshot(app, idx, sender, snapshot),
@@ -1014,7 +1019,7 @@ impl Tree {
                 #[cfg(target_os = "android")]
                 log::info!("isolation embedded committed tab={} epoch={}", sender.tab, sender.epoch);
             }
-            FromContent::Loading(None) => {
+            FromContent::Loading { phase: None, .. } => {
                 if doc.url.is_some() {
                     self.complete(app, idx, pos);
                     self.nodes[pos].restoring = false;
@@ -1311,6 +1316,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_frame_of_another_site_has_no_store_of_the_pages() {
+        let mut app = crate::gui::snapshots::headless_app("frame-stores");
+        let idx = crate::gui::snapshots::tab(&mut app, "A", "https://a.test/");
+        let embedding = Embedding {
+            name: String::new(), partition: 9, ancestors: vec!["https://a.test".into()], scripts_disabled: false, forms_disabled: false,
+            popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+        };
+        let config = Resources::new(false).config(&app, "https://b.test".into(), embedding, app.view_for(idx));
+        let (page, frame) = (&app.engine.loader.fetcher, &config.loader.fetcher);
+        assert!(!Arc::ptr_eq(&page.auth, &frame.auth));
+        assert!(!Arc::ptr_eq(page.cookies.as_ref().unwrap(), frame.cookies.as_ref().unwrap()));
+    }
+
+    #[test]
     fn fullscreen_follows_the_document_up_and_the_owner_down() {
         use Fullscreen::{Asked, Leaving, Shown};
         let none = Fullscreen::None;
@@ -1379,7 +1398,7 @@ mod tests {
     #[test]
     fn only_the_frame_the_browser_covers_the_window_for_leaves_the_pixel_budget() {
         use rabbithole_engine::{gfx::Rect, RemoteAnchor};
-        let large = ViewSize::new(2048, 1536, 1.0);
+        let large = ViewSize::new(2048, 1536, 2.0);
         let mut covering = Covering::new("fs-budget");
         for _ in 0..2 {
             let mut node = node_at(Route { tab: 1, epoch: 2 }, Rect::new(0.0, 0.0, 1024.0, 768.0), RemoteAnchor::Document);
@@ -1387,12 +1406,17 @@ mod tests {
             node.spec.fullscreen = true;
             covering.tree.nodes.push(node);
         }
-        covering.tree.nodes[0].document.as_mut().unwrap().view = large;
-        assert!(!covering.tree.fits(1, ViewSize::new(2048, 1537, 1.0)), "a report is not the browser's state");
+        covering.tree.nodes[0].document.as_mut().unwrap().view = ViewSize::new(2048, 2560, 1.0);
+        let root = ViewSize::new(1200, 800, 2.0);
+        let less = covering.tree.view_of(1, root).unwrap();
+        assert!(less.scale < 2.0 && pixels(less) <= MAX_TREE_PIXELS - 2048 * 2560, "a report is not the browser's state");
+        assert_eq!(less.viewport, large.viewport);
         covering.tree.nodes[1].fullscreen = Fullscreen::Asked;
         covering.tree.nodes[2].fullscreen = Fullscreen::Shown;
-        assert!(covering.tree.fits(1, ViewSize::new(2048, 1537, 1.0)));
-        assert!(!covering.tree.fits(2, ViewSize::new(2048, 1537, 1.0)), "one frame at a time");
+        assert_eq!(covering.tree.view_of(1, root), Some(large));
+        assert_eq!(covering.tree.view_of(2, root), Some(less), "one frame at a time");
+        covering.tree.nodes[0].document.as_mut().unwrap().view = ViewSize::new(2048, 3072, 1.0);
+        assert_eq!(covering.tree.view_of(2, root), None, "nothing is left");
     }
 
     #[test]
@@ -1514,21 +1538,21 @@ mod tests {
         let root = Route { tab: 1, epoch: 2 };
         let node = node_at(root, Rect::new(0.0, 0.0, 1440.0, 800.0), RemoteAnchor::Viewport);
         let display = ViewSize::new(2880, 1600, 2.0);
-        let view = frame_view(&node.spec, display).expect("a full viewport must remain usable");
+        let view = frame_view(&node.spec, display, MAX_VIEW_PIXELS).expect("a full viewport must remain usable");
         assert!(pixels(view) <= MAX_VIEW_PIXELS);
         assert_eq!((view.viewport.width, view.viewport.height), (1440.0, 800.0));
         assert_eq!(view.device_scale, 2.0);
         assert!(view.scale < view.device_scale);
         assert!(view.width <= 4096 && view.height <= 4096);
-        // An oversized document cannot obtain this exception off screen.
-        assert!(frame_view(&node.spec, ViewSize::new(2400, 1400, 2.0)).is_none());
+        // Nor is one that reaches beyond the window left out.
+        assert_eq!(frame_view(&node.spec, ViewSize::new(2400, 1400, 2.0), MAX_VIEW_PIXELS), Some(view));
         let ordinary = ViewSize::new(1440, 800, 1.0);
-        assert_eq!(frame_view(&node.spec, ordinary), Some(ordinary));
+        assert_eq!(frame_view(&node.spec, ordinary, MAX_VIEW_PIXELS), Some(ordinary));
 
         for (w, h, scale) in [(2400, 1400, 2.0), (3024, 1764, 2.0), (3840, 2160, 1.0), (5120, 2880, 2.0)] {
             let display = ViewSize::new(w, h, scale);
             let rect = Rect::new(0.0, 0.0, display.viewport.width, display.viewport.height);
-            let child = frame_view(&node_at(root, rect, RemoteAnchor::Viewport).spec, display).unwrap();
+            let child = frame_view(&node_at(root, rect, RemoteAnchor::Viewport).spec, display, MAX_VIEW_PIXELS).unwrap();
             assert!(pixels(child) <= MAX_VIEW_PIXELS && child.width <= 4096 && child.height <= 4096);
             assert_eq!(child.viewport, display.viewport);
             assert_eq!(child.device_scale, display.device_scale);
@@ -1542,7 +1566,7 @@ mod tests {
         let mut display = ViewSize::new(6144, 2048, 2.0);
         let view = |w, h, v| {
             let frame = node_at(root, Rect::new(0.0, 0.0, w, h), RemoteAnchor::Document);
-            frame_view(&frame.spec, v)
+            frame_view(&frame.spec, v, MAX_VIEW_PIXELS)
         };
         // One surface fits exactly. The next row needs a smaller raster.
         assert_eq!(view(1024.0, 768.0, display), Some(ViewSize::new(2048, 1536, 2.0)));
@@ -1550,7 +1574,6 @@ mod tests {
         let strip = view(3072.0, 25.0, display).unwrap();
         assert_eq!(strip.width, 4096);
         assert!(strip.height > 0 && pixels(strip) <= MAX_VIEW_PIXELS);
-        assert!(view(3072.5, 25.0, display).is_none());
         for v in [f32::NAN, f32::INFINITY, -1.0, f32::MAX] {
             assert!(view(v, 20.0, display).is_none());
             assert!(view(20.0, v, display).is_none());

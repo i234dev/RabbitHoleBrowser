@@ -15,11 +15,11 @@ use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, 
 use rabbithole_engine::net::csp::RefusedForm;
 use rabbithole_engine::net::wake::NetworkSignal;
 use rabbithole_engine::net::Initiator;
-use rabbithole_engine::net::{Request, Url};
+use rabbithole_engine::net::{CancelToken, Request, Url};
 use rabbithole_engine::script::EventInit;
 use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypress, key_init, plain_init};
 use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
-use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
+use rabbithole_engine::{ClickAction, ControlKey, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
 
 use super::frame::{Backdrop, Frame, Pixels, VideoLayer};
 use super::tiled;
@@ -553,6 +553,18 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
 #[path = "remote.rs"]
 mod remote;
 
+/// Stopping, replacing or dropping a pending navigation must also wake
+/// the loader while it is waiting for its response.
+struct PendingNavigation {
+    url: Url,
+    push_history: bool,
+    cancel: CancelToken,
+}
+
+impl Drop for PendingNavigation {
+    fn drop(&mut self) { self.cancel.cancel_in_background(); }
+}
+
 struct Worker {
     /// Tests: who waits for the tab to be idle (see `ToContent::TestIdle`).
     #[cfg(test)]
@@ -578,8 +590,7 @@ struct Worker {
     page: Option<Page>,
     /// Incremented per navigation; stale load results are dropped.
     generation: u64,
-    /// Load in flight: request URL and whether it adds a history entry.
-    pending: Option<(Url, bool)>,
+    pending: Option<PendingNavigation>,
     /// Local realm operation; it is never sent to a loader/network thread.
     service_worker_navigation: Option<rabbithole_engine::PendingServiceWorkerNavigation>,
     /// Who started the navigation a service worker is answering.
@@ -601,6 +612,9 @@ struct Worker {
     load_phase: Option<&'static str>,
     /// Messages read that start or end a load (see `ContentHandle`).
     loads: u32,
+    /// Order whose progress the installed document reports. The next
+    /// navigation can be pending while the old page finishes its scripts.
+    document_load: u32,
     view: ViewSize,
     active: bool,
     /// Offscreen embedded document (see `ToContent::Throttle`).
@@ -785,6 +799,7 @@ impl Worker {
         }
         engine.set_device_pixel_ratio(config.view.device_scale);
         engine.set_screen_size(config.view.screen_css());
+        engine.set_prefers_dark(config.settings.dark);
         let network = {
             let tx = std::sync::Mutex::new(tx.clone());
             NetworkSignal::new(move || {
@@ -832,6 +847,7 @@ impl Worker {
             tick_deferred: false,
             load_phase: None,
             loads: 0,
+            document_load: 0,
             view,
             active: false,
             throttled: false,
@@ -1477,6 +1493,9 @@ impl Worker {
     /// Send what changed: console lines, state, title, favicon, progress
     /// and a new frame.
     fn flush(&mut self) {
+        if let Some(text) = self.engine.take_script_copy() {
+            self.send(FromContent::Clipboard(text));
+        }
         let Some(page) = self.page.as_mut() else { return };
         let (scroll_lock_x, scroll_lock_y) = self.engine.viewport_scroll_lock(page);
         let lines = page.take_console();
@@ -1525,7 +1544,7 @@ impl Worker {
         if matches!(self.load_phase, Some("Loading images" | "Loading")) && self.remaining_load_phase().is_none() {
             self.load_phase = None;
             // (The loading line is the navigation's now.)
-            if !self.navigating() { self.send(FromContent::Loading(None)); }
+            if !self.navigating() { self.send(FromContent::Loading { load: self.document_load, phase: None }); }
         }
         if self.active && self.scale_anim_until.is_some_and(|t| Instant::now() >= t) {
             self.dirty = true;
@@ -1568,6 +1587,13 @@ impl Worker {
 
     fn handle(&mut self, msg: ToContent) {
         if msg.is_load() {
+            // In this process the worker reads the registry's own channel.
+            // Across IPC the browser's forwarder counts the order instead.
+            if msg.context_load() {
+                if let Some(loads) = self.config.window_context.as_ref().and_then(|b| b.loads.as_ref()) {
+                    loads.context_sent(self.loads);
+                }
+            }
             self.loads = self.loads.wrapping_add(1);
             self.send(FromContent::LoadSeen(self.loads));
         }
@@ -1642,7 +1668,7 @@ impl Worker {
                     if request.url.scheme == "javascript" {
                         if javascript_origin.is_some() && binding.allow_javascript(ticket) { self.handle(ToContent::JavascriptUrl(request.url)); }
                     }
-                    else { self.send(FromContent::Loading(Some("Loading"))); self.navigate(request, !replace); }
+                    else { self.send(FromContent::Loading { load: self.loads, phase: Some("Loading") }); self.navigate(request, !replace); }
                 }
             }
             ToContent::ContextMessage { id, ticket, message } => {
@@ -1663,6 +1689,7 @@ impl Worker {
             }
             ToContent::TraverseSameDocument(url) => self.traverse_same_document(url),
             ToContent::Stop => {
+                self.document_load = self.loads;
                 self.service_worker_navigation = None;
                 self.navigation_client = None;
                 let navigating = self.pending.take().is_some();
@@ -1676,7 +1703,7 @@ impl Worker {
                         if let Some(page) = self.page.as_mut() { self.engine.stop_page_scripts(page); }
                     }
                     self.load_phase = None;
-                    self.send(FromContent::Loading(None));
+                    self.send(FromContent::Loading { load: self.document_load, phase: None });
                     self.send(FromContent::Status("Stopped".into()));
                 }
             }
@@ -1832,17 +1859,19 @@ impl Worker {
                     self.send(FromContent::ShortcutLinks(links));
                 }
             }
-            ToContent::ShowText => {
+            ToContent::ShowText { push_history } => {
                 let (u, t) = self.page.as_ref().map(|p| (p.url.to_string(), p.text())).unwrap_or_default();
                 let html = pages::text_page(&u, &t);
                 self.generation += 1;
                 self.service_worker_navigation = None;
                 self.navigation_client = None;
                 self.pending = None;
-                self.show_html(&html, crate::gui::about_page("text"), true);
+                self.committing = EntrySource::default();
+                self.show_html(&html, crate::gui::about_page("text"), push_history);
             }
             ToContent::ShowReader { source, push_history, client } => self.show_reader(source, push_history, client),
             ToContent::Settings(s) => self.apply_settings(s),
+            ToContent::Theme(dark) => self.apply_theme(dark),
             ToContent::PrintPdf(path) => self.print_pdf(path),
             ToContent::InspectTree => self.send_dom_tree(),
             ToContent::CopyElements => {
@@ -1892,11 +1921,32 @@ impl Worker {
         }
     }
 
+    fn embedded(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        return self.config.embedding.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+        false
+    }
+
+    /// The page on screen takes the new preference at once.
+    fn apply_theme(&mut self, dark: bool) {
+        self.engine.set_prefers_dark(dark);
+        let Some(page) = self.page.as_mut() else { return };
+        if self.engine.update_color_scheme(page) {
+            self.engine.flush_display_list(page);
+            self.adopt_anchor_scroll();
+            self.dirty = true;
+        }
+    }
+
     fn apply_settings(&mut self, s: ContentSettings) {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let s = if self.config.embedding.as_ref().is_some_and(|e| e.scripts_disabled) {
             ContentSettings { javascript: false, ..s }
         } else { s };
+        if !self.embedded() {
+            self.apply_theme(s.dark);
+        }
         rabbithole_engine::tiles::set_setting(s.tiles);
         self.engine.scripting = s.javascript;
         self.engine.loader.load_scripts = s.javascript;
@@ -1904,7 +1954,7 @@ impl Worker {
         self.engine.loader.fetcher.accept_language = s.accept_language.clone();
         let policy_changed = s.consent != self.config.settings.consent;
         self.config.settings = s;
-        let current = self.page.as_ref().map(|p| p.url.clone()).or_else(|| self.pending.as_ref().map(|(u, _)| u.clone()));
+        let current = self.page.as_ref().map(|p| p.url.clone()).or_else(|| self.pending.as_ref().map(|nav| nav.url.clone()));
         match current {
             Some(url) => {
                 let base = self.blocked_base;
@@ -2038,6 +2088,7 @@ impl Worker {
     fn set_blocking_for(&mut self, url: &Url) {
         let s = &self.config.settings;
         let blocking = crate::profile::blocking_for(s.block_trackers, &s.adblock_allowed, url);
+        self.engine.loader.fetcher.top_page = Some(url.clone());
         // Images fetched under other rules (the other blocking state, or the
         // start-up fallback list) must not be reused by this page.
         let ready = blocking && rabbithole_engine::net::blocker::engine_ready();
@@ -2052,7 +2103,7 @@ impl Worker {
         rabbithole_engine::script::set_autoplay_allowed(autoplay);
     }
 
-    fn navigate(&mut self, request: Request, push_history: bool) {
+    fn navigate(&mut self, mut request: Request, push_history: bool) {
         self.set_blocking_for(&request.url);
         // Tell the old page it is going away.
         if let Some(page) = self.page.as_mut() {
@@ -2065,7 +2116,9 @@ impl Worker {
         self.generation += 1;
         self.service_worker_navigation = None;
         self.navigation_client = None;
-        self.pending = Some((request.url.clone(), push_history));
+        let cancel = CancelToken::new();
+        request.cancel = Some(cancel.clone());
+        self.pending = Some(PendingNavigation { url: request.url.clone(), push_history, cancel });
         self.committing = EntrySource::of(&request);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.config.embedding.is_some() {
@@ -2104,7 +2157,7 @@ impl Worker {
                 let console = navigation.take_console();
                 if !console.is_empty() { self.send(FromContent::Console(console)); }
                 self.pending = None;
-                self.send(FromContent::Redirected { url, referrer_policy });
+                self.send(FromContent::Redirected { load: self.loads, url, referrer_policy });
             }
             std::task::Poll::Ready(Ok(result)) => {
                 let console = navigation.take_console();
@@ -2139,6 +2192,14 @@ impl Worker {
         );
     }
 
+    /// The new order kept the page. Its remaining work now belongs to that
+    /// order, including any script sources still on the way.
+    fn stay_on_page(&mut self) {
+        self.document_load = self.loads;
+        self.send(FromContent::NoDocument { load: self.loads });
+        self.send(FromContent::Loading { load: self.document_load, phase: self.load_phase });
+    }
+
     fn on_load(&mut self, generation: u64, result: LoadResult) {
         let current = if matches!(result, LoadResult::Scripts(_) | LoadResult::Script(_)) { self.document_generation } else { self.generation };
         if generation != current {
@@ -2151,7 +2212,7 @@ impl Worker {
                     self.reject_embedding();
                     return;
                 }
-                let push = self.pending.take().map(|(_, p)| p).unwrap_or(true);
+                let push = self.pending.take().map(|nav| nav.push_history).unwrap_or(true);
                 self.leave_page();
                 let t = Instant::now();
                 let mut page = self.engine.build_page_unscripted(*loaded, self.view.viewport);
@@ -2167,7 +2228,7 @@ impl Worker {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             LoadResult::Loaded(Ok(LoadOutcome::NoContent)) if self.config.embedding.is_some() => {
                 // (The frame's process has nothing else to show.)
-                let (url, push) = self.pending.take().unwrap_or_else(|| (crate::gui::about_url(), true));
+                let (url, push) = self.pending.take().map(|nav| (nav.url.clone(), nav.push_history)).unwrap_or_else(|| (crate::gui::about_url(), true));
                 self.show_html("<!doctype html>", url, push);
             }
             LoadResult::Loaded(Ok(outcome @ (LoadOutcome::Download | LoadOutcome::NoContent))) => {
@@ -2177,10 +2238,8 @@ impl Worker {
                     return;
                 }
                 self.navigation_client = None;
-                let url = self.pending.take().map(|(u, _)| u.to_string()).unwrap_or_default();
-                self.send(FromContent::NoDocument);
-                // The page goes on where it was.
-                self.send(FromContent::Loading(self.load_phase));
+                let url = self.pending.take().map(|nav| nav.url.to_string()).unwrap_or_default();
+                self.stay_on_page();
                 if matches!(outcome, LoadOutcome::Download) { self.send(FromContent::Status(format!("Downloading {url}"))); }
             }
             LoadResult::Loaded(Err(e)) if e.contains(loader::MOVED_MARKER) => {
@@ -2193,8 +2252,7 @@ impl Worker {
             LoadResult::Loaded(Err(e)) if self.config.embedding.is_none() && RefusedForm::parse(&e).is_some() => {
                 self.navigation_client = None;
                 self.pending = None;
-                self.send(FromContent::NoDocument);
-                self.send(FromContent::Loading(self.load_phase));
+                self.stay_on_page();
                 if let Some(form) = RefusedForm::parse(&e) { self.form_refused(&form); }
             }
             LoadResult::Loaded(Err(e)) => {
@@ -2204,7 +2262,7 @@ impl Worker {
                     return;
                 }
                 self.navigation_client = None;
-                let (url, push) = self.pending.take().unwrap_or_else(|| (crate::gui::about_url(), true));
+                let (url, push) = self.pending.take().map(|nav| (nav.url.clone(), nav.push_history)).unwrap_or_else(|| (crate::gui::about_url(), true));
                 let html = pages::error_page(&url.to_string(), &e);
                 self.show_html(&html, url, push);
             }
@@ -2214,7 +2272,7 @@ impl Worker {
                 }
                 self.awaiting_scripts = false;
                 self.load_phase = Some("Running scripts");
-                if !self.navigating() { self.send(FromContent::Loading(self.load_phase)); }
+                if !self.navigating() { self.send(FromContent::Loading { load: self.document_load, phase: self.load_phase }); }
                 let Some(page) = self.page.as_mut() else { return };
                 page.scripts = scripts;
                 self.engine.start_page_load_scripts(page);
@@ -2272,7 +2330,7 @@ impl Worker {
         self.dirty = true;
         self.update_title();
         self.load_phase = self.remaining_load_phase();
-        self.send(FromContent::Loading(self.load_phase));
+        self.send(FromContent::Loading { load: self.document_load, phase: self.load_phase });
         if self.scroll == (0.0, 0.0) {
             if let Some(f) = self.page.as_ref().and_then(|p| p.url.fragment.clone()) {
                 self.scroll_to_fragment(&f);
@@ -2289,7 +2347,7 @@ impl Worker {
         self.install(page, push_history);
         let out = self.take_load_outcome();
         self.update_title();
-        self.send(FromContent::Loading(None));
+        self.send(FromContent::Loading { load: self.document_load, phase: None });
         self.apply_outcome(out);
     }
 
@@ -2448,6 +2506,7 @@ impl Worker {
             page
         };
         self.document_generation = self.generation;
+        self.document_load = self.loads;
         self.running_scripts = None;
         // The old page's settle is moot; the new load asks again.
         self.settle_pending = None;
@@ -2484,7 +2543,7 @@ impl Worker {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.remote.reset();
-        self.send(FromContent::Committed { url: page.url.clone(), title, push_history, source: self.committing.clone(), opaque: matches!(page.client(), rabbithole_engine::net::Initiator::Opaque(_)) });
+        self.send(FromContent::Committed { load: self.document_load, url: page.url.clone(), title, push_history, source: self.committing.clone(), opaque: matches!(page.client(), rabbithole_engine::net::Initiator::Opaque(_)) });
         self.send(FromContent::Hover { cursor: "default", link: None });
         let fragment = page.url.fragment.clone();
         self.consent = self.consent_choice(&page).map(|c| ConsentDriver::new(c, Instant::now()));
@@ -4474,7 +4533,12 @@ impl Worker {
         // The selection inside the text control being edited (document
         // selections are painted with the page).
         if let Some((edit, (a, b))) = self.edit.as_ref().and_then(|e| e.buf.selection().map(|r| (e, r))) {
-            if let Some(screen) = page.rect_of(edit.node).and_then(|r| place(Some(edit.node), r)) {
+            if page.control_kind(edit.node) == ControlKind::TextArea {
+                let shown = page.rect_of(edit.node).unwrap_or_default();
+                for r in page.textarea_selection(&page.fonts, edit.node, a, b) {
+                    if let Some(r) = place(Some(edit.node), r.intersect(&shown)) { canvas.fill_rect(r, SELECTION); }
+                }
+            } else if let Some(screen) = page.rect_of(edit.node).and_then(|r| place(Some(edit.node), r)) {
                 let x0 = page.caret_x(&page.fonts, edit.node, a).unwrap_or(0.0);
                 let x1 = page.caret_x(&page.fonts, edit.node, b).unwrap_or(x0);
                 let pad = (3.0 * s).min(screen.h / 4.0);
@@ -4494,12 +4558,19 @@ impl Worker {
             }
         }
         if let Some(edit) = &self.edit {
-            if let Some(screen) = page.rect_of(edit.node).and_then(|r| place(Some(edit.node), r)) {
-                let rel = page.caret_x(&page.fonts, edit.node, edit.buf.caret).unwrap_or(4.0);
-                let cx = screen.x + rel * s;
-                let pad = (3.0 * s).min(screen.h / 4.0);
+            let area = page.rect_of(edit.node);
+            if let Some(screen) = area.and_then(|r| place(Some(edit.node), r)) {
                 canvas.stroke_rect(screen, [1.5; 4], [ACCENT; 4], [0; 4], 2.0);
-                canvas.fill_rect(Rect::new(cx, screen.y + pad, (1.0 * s).max(1.0), (screen.h - 2.0 * pad).max(2.0)), TEXT);
+                if page.control_kind(edit.node) == ControlKind::TextArea {
+                    let caret = page.textarea_caret(&page.fonts, edit.node, edit.buf.caret).map(|c| Rect { w: 1.0, ..c }.intersect(&area.unwrap_or_default()));
+                    if let Some(c) = caret.filter(|c| !c.is_empty()).and_then(|c| place(Some(edit.node), c)) {
+                        canvas.fill_rect(Rect { w: s.max(1.0), ..c }, TEXT);
+                    }
+                } else {
+                    let rel = page.caret_x(&page.fonts, edit.node, edit.buf.caret).unwrap_or(4.0);
+                    let pad = (3.0 * s).min(screen.h / 4.0);
+                    canvas.fill_rect(Rect::new(screen.x + rel * s, screen.y + pad, (1.0 * s).max(1.0), (screen.h - 2.0 * pad).max(2.0)), TEXT);
+                }
             }
         }
     }
@@ -4807,7 +4878,7 @@ impl Worker {
         }
         // A drag-selection release still gets pointerup/mouseup, no click.
         if p.dragged {
-            if let Some(page) = self.page.as_mut() {
+            if let Some(page) = self.page.as_mut().filter(|page| !page.slider_held()) {
                 page.pointer.down = None;
             }
         }
@@ -4816,6 +4887,7 @@ impl Worker {
                 page.pointer.down = None;
                 page.state.active = None;
             }
+            self.page_op(|engine, page| ((), engine.cancel_slider(page)));
             return;
         }
         let Some(up) = self.page_op(|engine, page| {
@@ -4966,6 +5038,14 @@ impl Worker {
 
     fn begin_edit(&mut self, node: NodeId) {
         let Some(page) = self.page.as_mut() else { return };
+        // A slider takes the focus but no typing.
+        if page.is_slider(node) {
+            let out = self.engine.focus_element(page, Some(node));
+            self.focus = Some(node);
+            self.dirty = true;
+            self.apply_outcome(out);
+            return;
+        }
         let text = page.control_text(node);
         let max_len = page.max_length(node);
         // Focus (with focus/focusin events) unless the press already did.
@@ -5016,7 +5096,7 @@ impl Worker {
         }
         let editable = focused.filter(|&n| {
             matches!(page.control_kind(n), ControlKind::Text | ControlKind::Password | ControlKind::TextArea)
-                && page.doc.attr(n, "disabled").is_none()
+                && page.doc.attr(n, "disabled").is_none() && !page.is_slider(n)
         });
         if editing.is_some() {
             // Focus already left the control: commit it (change) without
@@ -5129,7 +5209,11 @@ impl Worker {
         let rel_x = doc.0 - rect.x;
         let mut best = text.len();
         let mut best_d = f32::MAX;
-        for (i, _) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        let area = page.control_kind(control) == ControlKind::TextArea;
+        if area {
+            best = page.textarea_index_at(&page.fonts, control, doc.0, doc.1);
+        }
+        for (i, _) in text.char_indices().chain(std::iter::once((text.len(), ' '))).filter(|_| !area) {
             if let Some(cx) = page.caret_x(&page.fonts, control, i) {
                 let d = (cx - rel_x).abs();
                 if d < best_d {
@@ -5261,9 +5345,16 @@ impl Worker {
             self.apply_outcome(out);
             return;
         }
+        // A search field with text takes Escape first: it is cleared.
+        if k.key == "Escape" && self.clear_search() {
+            return;
+        }
         // Escape closes the topmost modal dialog (after its `cancel`).
         if k.key == "Escape" && self.page_op(|engine, page| engine.cancel_modal(page).map_or((false, ScriptOutcome::default()), |o| (true, o))).unwrap_or(false) {
             self.dirty = true;
+            return;
+        }
+        if self.control_default(k) {
             return;
         }
         if self.edit.is_some() {
@@ -5289,12 +5380,22 @@ impl Worker {
                     self.submit_form(node, None);
                 }
             }
-            "Escape" => self.end_edit(),
             "Tab" => self.focus_next(!shift),
             "Backspace" => self.edit_control(ControlAction::Backspace(ctrl), if ctrl { "deleteWordBackward" } else { "deleteContentBackward" }, None),
             "Delete" => self.edit_control(ControlAction::Delete(ctrl), if ctrl { "deleteWordForward" } else { "deleteContentForward" }, None),
             "ArrowLeft" => { self.edit.as_mut().unwrap().buf.move_left(shift, ctrl); self.publish_edit_selection(); }
             "ArrowRight" => { self.edit.as_mut().unwrap().buf.move_right(shift, ctrl); self.publish_edit_selection(); }
+            "ArrowUp" | "ArrowDown" | "Home" | "End" if kind == ControlKind::TextArea && !ctrl => {
+                let at = self.edit.as_ref().unwrap().buf.caret;
+                let to = match k.key.as_str() {
+                    "ArrowUp" => page.textarea_line_step(&page.fonts, node, at, -1),
+                    "ArrowDown" => page.textarea_line_step(&page.fonts, node, at, 1),
+                    "Home" => page.textarea_line_ends(node, at).0,
+                    _ => page.textarea_line_ends(node, at).1,
+                };
+                self.edit.as_mut().unwrap().buf.set_caret(to, shift);
+                self.publish_edit_selection();
+            }
             "Home" => { self.edit.as_mut().unwrap().buf.home(shift); self.publish_edit_selection(); }
             "End" => { self.edit.as_mut().unwrap().buf.end(shift); self.publish_edit_selection(); }
             " " if !ctrl => self.edit_control(ControlAction::Insert(" "), "insertText", Some(" ")),
@@ -5322,6 +5423,42 @@ impl Worker {
             }
         }
         self.dirty = true;
+    }
+
+    /// Sliders, number fields, radio buttons and drop-downs act on keys.
+    fn control_default(&mut self, k: &KeyInput) -> bool {
+        let Some(node) = self.edit.as_ref().map(|e| e.node).or(self.focus) else { return false };
+        let Some(page) = self.page.as_mut() else { return false };
+        match self.engine.control_key_default(page, node, &k.key, k.mods) {
+            None => return false,
+            Some(ControlKey::OpenList) => self.open_select_dropdown(node),
+            Some(ControlKey::Done(out)) => {
+                self.apply_outcome(out);
+                self.sync_edit_from_page();
+                // `change` has been reported: not again on blur.
+                if let Some(edit) = self.edit.as_mut() {
+                    edit.initial = edit.buf.text.clone();
+                }
+                self.dirty = true;
+            }
+        }
+        true
+    }
+
+    fn clear_search(&mut self) -> bool {
+        self.sync_edit_from_page();
+        let Some(node) = self.edit.as_ref().filter(|e| !e.buf.text.is_empty()).map(|e| e.node) else { return false };
+        let search = self.page.as_ref().is_some_and(|p| p.doc.attr(node, "type").is_some_and(|t| t.eq_ignore_ascii_case("search")));
+        if !search || !self.control_is_mutable(node) {
+            return false;
+        }
+        let edit = self.edit.as_mut().expect("the field just read");
+        edit.buf.set_text("");
+        // A later blur has nothing to report with `change`.
+        edit.initial.clear();
+        self.commit_edit("", None);
+        self.dispatch_to(node, "search", plain_init(false));
+        true
     }
 
     /// Keyboard scrolling (the engine picks the scroll target: focused
@@ -5368,13 +5505,6 @@ impl Worker {
                         _ => {}
                     }
                 }
-            }
-            "Escape" => {
-                if self.has_selection() {
-                    self.change_selection(|page| page.doc.clear_selection());
-                }
-                self.focus = None;
-                self.dirty = true;
             }
             key if ctrl && key.eq_ignore_ascii_case("c") => {
                 if let Some(text) = self.selection_text() {
