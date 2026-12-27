@@ -296,6 +296,13 @@ fn reusable_kind(b: &LayoutBox) -> bool {
 }
 
 fn dismantle(b: LayoutBox, map: &mut HashMap<NodeId, LayoutBox>) {
+    // A change deep in a list opens every ancestor, including the list.
+    // Growing the table in steps would rehash the siblings and move whole
+    // LayoutBoxes each time. Count only boxes we can actually put in it
+    // (a long run of anonymous boxes may contribute none).
+    if b.children.len() > map.capacity() - map.len() {
+        map.reserve(b.children.iter().filter(|c| reusable_kind(c)).count());
+    }
     for c in b.children {
         if reusable_kind(&c) {
             let n = c.node.expect("element box");
