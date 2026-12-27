@@ -17,6 +17,7 @@ NETWORK_PERMISSIONS = {
     ("android.permission.ACCESS_NETWORK_STATE", None),
 }
 BROWSER_PERMISSIONS = NETWORK_PERMISSIONS | {
+    ("android.permission.READ_EXTERNAL_STORAGE", "28"),
     ("android.permission.WRITE_EXTERNAL_STORAGE", "28"),
     ("android.permission.POST_NOTIFICATIONS", None),
 }
