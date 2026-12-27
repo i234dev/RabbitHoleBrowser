@@ -1046,7 +1046,7 @@ impl<'a> Builder<'a> {
             if tag == "ruby" && children.iter().any(|c| c.kind == BoxKind::Inline && c.node.is_some_and(|n| doc.tag(n) == Some("rt"))) {
                 children = self.ruby_pairs(children, &style);
             }
-            let splits = children.iter().any(|c| matches!(c.kind, BoxKind::Block | BoxKind::Table) && c.flow.is_in_flow());
+            let splits = children.iter().any(LayoutBox::splits_inline);
             if !splits {
                 b.children = children;
                 b.formatting = Formatting::Inline;
@@ -1065,7 +1065,7 @@ impl<'a> Builder<'a> {
                 part
             };
             for c in children {
-                if matches!(c.kind, BoxKind::Block | BoxKind::Table) && c.flow.is_in_flow() {
+                if c.splits_inline() {
                     if !run.is_empty() || parts.is_empty() {
                         parts.push(make_inline(std::mem::take(&mut run)));
                     }
