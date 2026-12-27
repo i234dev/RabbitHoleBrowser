@@ -143,3 +143,64 @@ fn kept_layouts_are_those_from_scratch_under_random_changes() {
         }
     }
 }
+
+/// The smallest pages found for each fault the random test showed. The
+/// elements to change are marked `data-t0`, `data-t1`...
+#[test]
+fn small_pages_that_once_differed_from_a_full_layout() {
+    enum Change {
+        Class(&'static str),
+        Body(&'static str),
+        Text(&'static str),
+        Detach,
+        Scroll(f32),
+    }
+    use Change::*;
+    const LONG: &str = "a longer run of words that wraps in a narrow place";
+    let cases: [(&str, &str, &[Change]); 9] = [
+        ("collapsed borders of a flex item", "<body><div class=row><table class=collapse data-t0><tr><td>a", &[Body("overflow: auto")]),
+        ("offset of a grid item in its container's baseline",
+            "<body style='width: 400px'><table><tr><td><div><div data-t0></div><div class=igrid><b class=up>a</b></div></div></table>", &[Text("two words")]),
+        ("a box hidden by a line clamp",
+            "<body><table><tr><td><div data-t0>a</div></table><div class=clampy>LONG<div class=ib>a</div></div>", &[Body("width: 160px")]),
+        ("an absolute box after a line clamp",
+            "<body><table data-t0></table><div><div class='clampy big'><div class=cont>LONG</div><div class=out></div></div></div>", &[Body("width: 250px")]),
+        ("a percentage offset in a cell with another height",
+            "<body style='width: 400px'><table class=collapse><tr><td rowspan=2><td rowspan=2><tr><td><td class=tall colspan=2><div class='up ib'></div><div><table><tr><td></table></div><tr><td colspan=2><td><td class=thick data-t0></table>",
+            &[Class("rel")]),
+        ("an empty box moved to the next column",
+            "<body style='width: 400px'><table><tr><td rowspan=2 data-t0></table><div class=columns><table><tr><td>LONG<td class=third rowspan=2><tr><td rowspan=2><td rowspan=2>unbreakablewordofsomelength<div class=center><div>LONG</div><div class=grid>LONG</div><div></div></div></table></div>",
+            &[Body("width: 160px")]),
+        ("an absolute box laid out again inside kept ones",
+            "<body><table><tr><td rowspan=2><div class=cq></div></table><div class=col data-t0><div class=out><div class=cont><div class=up></div></div><div class=side><div>a</div></div></div></div>", &[Scroll(55.0)]),
+        ("the cells of a row moved",
+            "<body><div class=row><div><div><table><tr><td colspan=2 data-t2><td class=tall></table></div><div data-t1>a</div></div><div class=cont><table><tr data-t0><td rowspan=2>a</table></div></div>",
+            &[Class("gone"), Detach, Text(LONG)]),
+        ("borders around a collapsed row",
+            "<body style='width: 400px'><table><tr><td><div class='pct mb'></div><tr><td colspan=2><div><div class=mb>a</div><div class=center data-t0></div></div></table><div><table class=collapse><tr><td><tr class=gone><tr><td>LONG<td>LONG<td>two words<tr><td><td class=thick colspan=2>unbreakablewordofsomelength</table></div>",
+            &[Class("out inset")]),
+    ];
+    for (what, body, changes) in cases {
+        for doctype in ["", "<!doctype html>"] {
+            let (engine, mut page) = load(&format!("{doctype}<style>{CSS}</style>{}", body.replace("LONG", LONG)));
+            let root = page.doc.body().unwrap();
+            for (i, change) in changes.iter().enumerate() {
+                let el = page.doc.descendants(root).find(|&n| page.doc.attr(n, &format!("data-t{i}")).is_some()).unwrap();
+                match change {
+                    Class(c) => page.doc.set_attr(el, "class", Some(c)),
+                    Body(s) => page.doc.set_attr(root, "style", Some(s)),
+                    Text(t) => {
+                        let t = page.doc.create_text(t);
+                        page.doc.append_child(el, t);
+                    }
+                    Detach => page.doc.detach(el),
+                    Scroll(y) => engine.set_page_scroll(&mut page, 0.0, *y),
+                }
+                engine.restyle(&mut page);
+                if let Err(e) = engine.check_incremental(&mut page) {
+                    panic!("{what} (change {i}, {}): {e}", if doctype.is_empty() { "quirks" } else { "standards" });
+                }
+            }
+        }
+    }
+}
