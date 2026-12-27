@@ -1105,12 +1105,10 @@ pub(crate) fn add_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: Valu
     {
         let st = state();
         let mut st = st.borrow_mut();
-        let list = st.listeners.entry(key).or_default();
-        if list.iter().any(|l| l.ty == ty && l.capture == capture && realm.strict_equals(&l.callback, &cb)) {
+        if st.listeners.get(&key).is_some_and(|list| list.iter().any(|l| l.ty == ty && l.capture == capture && realm.strict_equals(&l.callback, &cb))) {
             return;
         }
-        list.push(Listener { ty: ty.to_string(), callback: cb.clone(), capture, once, passive, signal, removed: Rc::new(std::cell::Cell::new(false)), is_handler: false, builtin: false });
-        *st.listener_counts.entry((key, ty.to_string())).or_insert(0) += 1;
+        st.push_listener(key, Listener { ty: ty.to_string(), callback: cb.clone(), capture, once, passive, signal, removed: Rc::new(std::cell::Cell::new(false)), is_handler: false, builtin: false });
     }
     root_listener(realm, key, &cb);
     if let Some(sig) = signal {
@@ -1190,20 +1188,11 @@ pub(crate) fn remove_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: &
     let removed_cb = {
         let st = state();
         let mut st = st.borrow_mut();
-        let Some(list) = st.listeners.get_mut(&key) else { return };
+        let Some(list) = st.listeners.get(&key) else { return };
         let pos = list.iter().position(|l| l.ty == ty && l.capture == capture && realm.strict_equals(&l.callback, cb));
         match pos {
             Some(p) => {
-                let l = list.remove(p);
-                l.removed.set(true);
-                if let std::collections::hash_map::Entry::Occupied(mut count) = st.listener_counts.entry((key, ty.to_string())) {
-                    if *count.get() <= 1 {
-                        count.remove();
-                    } else {
-                        *count.get_mut() -= 1;
-                    }
-                }
-                Some(l.callback)
+                Some(st.take_listener(key, p).callback)
             }
             None => None,
         }
@@ -1730,7 +1719,8 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
     let default_action = default_action_for(realm, key, &ty);
     // Synthetic clicks: the activation target and its legacy
     // pre-activation behavior (checkboxes / radios change first).
-    let activation = if is_synthetic_click(realm, eid) { pre_activation(&path, bubbles) } else { None };
+    let synthetic_click = is_synthetic_click(realm, eid);
+    let activation = if synthetic_click { pre_activation(&path, bubbles) } else { None };
     // The event object and the path's targets are only held by this Rust
     // frame between listener calls: keep them alive across GCs that
     // listeners trigger.
@@ -1827,6 +1817,7 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
     let default_prevented = d.default_prevented;
     if d.has_input_ranges { let _ = input_ranges(realm, eid, &[]); }
     finish_dispatch_targets(realm, eid, clear_targets, final_related);
+    let activation = if synthetic_click && !default_prevented { link_after_click(&path, bubbles, activation) } else { activation };
     if let Some(pre) = activation {
         let target = match key {
             TargetKey::Node(n) => Some(n),
@@ -2204,10 +2195,8 @@ fn handler_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
         if let Some(key) = target_key(realm, &this) {
             let st = state();
             let mut st = st.borrow_mut();
-            let list = st.listeners.entry(key).or_default();
-            if !list.iter().any(|l| l.is_handler && l.ty == spec.ty) {
-                list.push(Listener { ty: spec.ty.to_string(), callback: Value::Null, capture: false, once: false, passive: false, signal: None, removed: Rc::new(std::cell::Cell::new(false)), is_handler: true, builtin: false });
-                *st.listener_counts.entry((key, spec.ty.to_string())).or_insert(0) += 1;
+            if !st.listeners.get(&key).is_some_and(|list| list.iter().any(|l| l.is_handler && l.ty == spec.ty)) {
+                st.push_listener(key, Listener { ty: spec.ty.to_string(), callback: Value::Null, capture: false, once: false, passive: false, signal: None, removed: Rc::new(std::cell::Cell::new(false)), is_handler: true, builtin: false });
             }
         }
     }
@@ -2470,6 +2459,22 @@ fn pre_activation(path: &[EventPathEntry], bubbles: bool) -> Option<PreActivatio
         _ => {}
     }
     Some(pre)
+}
+
+/// The activation once the listeners have run: a link on the path that has an
+/// address now, though it may have got it from a listener, unless another
+/// element before it has the click.
+fn link_after_click(path: &[EventPathEntry], bubbles: bool, before: Option<PreActivation>) -> Option<PreActivation> {
+    for entry in path.iter().take(if bubbles { path.len() } else { 1 }) {
+        let TargetKey::Node(node) = entry.key else { continue };
+        if with_doc(node.doc, |doc| activation_of(doc, node.node)) == Some(Activation::Link) {
+            return Some(PreActivation { node, kind: Activation::Link, was_checked: false, group_checked: Vec::new() });
+        }
+        if before.as_ref().is_some_and(|b| b.node == node && b.kind != Activation::Link) {
+            break;
+        }
+    }
+    before
 }
 
 pub(crate) fn popover_action(realm: &mut Realm, n: NodeRef, dismiss: bool, restore_focus: bool) -> bool {

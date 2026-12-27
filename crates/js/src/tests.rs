@@ -1626,6 +1626,18 @@ fn watchdog_interrupts_infinite_loops() {
 }
 
 #[test]
+fn a_timeout_in_a_then_getter_stops_the_caller_of_await_soon() {
+    let mut realm = crate::Realm::new();
+    realm.eval("var n = 0; function inc() { n++ } async function f() { await { get then() { for (;;); } } }", "t.js").unwrap();
+    realm.set_deadline(Some(std::time::Instant::now() + std::time::Duration::from_millis(100)));
+    assert!(realm.eval("f(); for (let i = 0; i < 100000; i++) inc();", "t.js").is_err());
+    assert!(realm.timed_out());
+    realm.set_deadline(None);
+    let n = realm.eval("n", "t.js").unwrap().as_number().unwrap();
+    assert!(n <= 2.0, "{n} more calls");
+}
+
+#[test]
 fn watchdog_abort_count_survives_task_resets_and_counts_each_abort_once() {
     let mut realm = crate::Realm::new();
     let expired = || Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
@@ -2613,4 +2625,25 @@ fn an_object_is_given_a_slot_only_once() {
     assert_eq!(realm.set_slot(obj, Box::new(2u32)), None);
     assert_eq!(realm.slot(obj), Some(holder));
     assert_eq!(realm.host_data::<u32>(holder), Some(&1));
+}
+
+/// Two processes that first asked in the same microsecond had one sequence.
+#[test]
+fn pages_that_start_together_have_random_numbers_of_their_own() {
+    let start = std::sync::Arc::new(std::sync::Barrier::new(16));
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..50 {
+        let threads: Vec<_> = (0..16).map(|_| {
+            let start = start.clone();
+            std::thread::spawn(move || {
+                let mut realm = Realm::new();
+                start.wait();
+                let Ok(Ok(number)) = realm.eval("Math.random()", "test.js").map(|first| realm.to_number(first)) else { panic!("no number") };
+                number.to_bits()
+            })
+        }).collect();
+        for thread in threads {
+            assert!(seen.insert(thread.join().unwrap()), "a number twice");
+        }
+    }
 }

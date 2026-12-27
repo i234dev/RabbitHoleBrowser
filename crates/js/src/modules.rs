@@ -120,6 +120,11 @@ pub type ModuleLoader = Box<dyn FnMut(&mut Realm, &str, &str) -> Result<ModuleId
 /// Host hook called once per module when its `import.meta` object is
 /// created (after `url` is set), e.g. to add `resolve`.
 pub type ImportMetaHook = Box<dyn FnMut(&mut Realm, ModuleId, ObjectId)>;
+/// Asked before an `import()` loads its module graph, with the importing
+/// script's URL, the module request and the job that does it. `true`: the host
+/// calls the job again (it is asked again then) once it has what is missing,
+/// so that loading does not wait for the network on this thread.
+pub type ImportWaiter = fn(&mut Realm, &str, &str, Value) -> bool;
 
 /// A Source Text Module Record (or a synthetic one for JSON/CSS modules).
 pub struct ModuleRecord {
@@ -308,6 +313,7 @@ pub struct ModuleRegistry {
     records: Vec<ModuleRecord>,
     loader: Option<ModuleLoader>,
     meta_hook: Option<ImportMetaHook>,
+    import_waiter: Option<ImportWaiter>,
     /// Nesting depth of loads performed on behalf of `import()`.
     dynamic_loads: u32,
     /// Source of `[[AsyncEvaluationOrder]]` values.
@@ -471,6 +477,11 @@ impl Realm {
     /// Install the host module loader used for static and dynamic imports.
     pub fn set_module_loader(&mut self, loader: ModuleLoader) {
         self.modules.loader = Some(loader);
+    }
+
+    /// Install the hook that may put an `import()` off (see [`ImportWaiter`]).
+    pub fn set_import_waiter(&mut self, waiter: ImportWaiter) {
+        self.modules.import_waiter = Some(waiter);
     }
 
     /// Install a hook that decorates `import.meta` objects.
@@ -1176,6 +1187,12 @@ impl Realm {
     /// Cycles can resolve to this record as soon as linking starts.
     pub fn run_compiled_module(&mut self, id: ModuleId) -> JsResult<Value> {
         self.link_module(id)?;
+        self.run_linked_module(id)
+    }
+
+    /// The second half of [`Realm::run_compiled_module`], after
+    /// [`Realm::link_module`].
+    pub fn run_linked_module(&mut self, id: ModuleId) -> JsResult<Value> {
         let p = self.evaluate_module(id)?;
         if let V::Object(pid) = p.v() {
             let (state, value) = match &self.obj(pid).kind {
@@ -1321,6 +1338,14 @@ fn dynamic_import_job(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsRes
     let specifier = capture(realm, 1).as_str().map(|s| s.to_rust_string()).unwrap_or_default();
     let referrer = capture(realm, 2).as_str().map(|s| s.to_rust_string()).unwrap_or_default();
     let deferred = capture(realm, 3).truthy();
+    if let (Some(waiter), Some(job)) = (realm.modules.import_waiter, realm.current_native()) {
+        realm.modules.dynamic_loads += 1;
+        let waits = waiter(realm, &referrer, &specifier, Value::Object(job));
+        realm.modules.dynamic_loads -= 1;
+        if waits {
+            return Ok(Value::Undefined);
+        }
+    }
     let loaded = realm.dynamic_import_load(&referrer, &specifier);
     if let Err(error) = loaded.and_then(|id| realm.dynamic_import_evaluate(promise, id, deferred)) {
         realm.reject_promise(promise, error);

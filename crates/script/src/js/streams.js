@@ -19,6 +19,8 @@
   const { apply } = Reflect;
   const hasOwn = Object.prototype.hasOwnProperty;
   const objToString = Object.prototype.toString;
+  // (Zones and polyfills replace the global one after this ran.)
+  const Promise = g.Promise;
   const PThen = Promise.prototype.then;
   const PResolve = Promise.resolve;
   const PReject = Promise.reject;

@@ -65,3 +65,24 @@ fn canvas_font_setter_preserves_previous_value_for_invalid_shorthands() {
     "#);
     assert_eq!(out, ["true true"]);
 }
+
+/// The stored font is parsed again to draw: names with a generic keyword in
+/// them, as the usual emoji lists have, must survive that.
+#[test]
+fn canvas_fonts_whose_names_contain_generic_keywords_can_be_drawn() {
+    let (mut env, mut host) = crate::tests::setup("<canvas id=c></canvas>");
+    let out = crate::tests::run(&mut env, &mut host, r#"
+        const context = document.getElementById('c').getContext('2d');
+        const out = [];
+        for (const family of ['"Apple Color Emoji", "Segoe UI Emoji"', 'Segoe UI Emoji', '"Emoji One"', '"Serif"', '"default font"', 'system-ui, "Noto Color Emoji", sans-serif']) {
+            context.font = '20px ' + family;
+            const font = context.font;
+            context.fillText('x', 5, 20);
+            context.font = '10px serif';
+            context.font = font;
+            out.push(context.font === font && font.startsWith('20px'));
+        }
+        console.log(out.join());
+    "#);
+    assert_eq!(out, ["true,true,true,true,true,true"]);
+}

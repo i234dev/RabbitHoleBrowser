@@ -90,6 +90,10 @@ enum Stub {
     /// entry for (shape, `key`), when it holds an own or prototype record,
     /// becomes the record (`x1`, kind in `x9`) at `checked`.
     MegaGet { from: Label, checked: Label, absent: Label, miss: Label, l: super::layout::Layout, key: u64 },
+    /// `GetElemR` / `SetElemR` whose receiver (`x0` = its entry, `x8` =
+    /// realm) is not an array: a typed array element through the function's
+    /// shared access code, or `slow`.
+    Typed { from: Label, k: u16, dst: Result<u16, u16>, slow: Label, resume: Label },
     /// `CallR` through `h_call` (packed static operands in `args`).
     Call { from: Label, pc: usize, args: u64 },
     /// `ReturnR` through `h_return` (never continues in line).
@@ -120,6 +124,11 @@ struct Gen<'a> {
     lay: Option<super::layout::Layout>,
     /// Frame and closure layout for native calls and returns.
     cl: Option<super::layout::CallLayout>,
+    /// Typed array layout, and the function's shared code that loads and
+    /// stores their elements (bound when some instruction uses it).
+    ty: Option<super::layout::TypedLayout>,
+    typed_load: Option<Label>,
+    typed_store: Option<Label>,
     /// Number cache: (slot, register, last use).
     cache: Vec<(u16, u8, u32)>,
     stamp: u32,
@@ -1034,9 +1043,9 @@ impl Gen<'_> {
     }
 
     /// `GetElemR` (`Ok(dst)`) / `SetElemR` (`Err(src)`) of an array
-    /// element in range that is not a hole, with an integer index, inline;
-    /// anything else (typed arrays, strings, appends, holes) through the
-    /// helpers.
+    /// element in range that is not a hole, with an integer index, inline,
+    /// and of a typed array out of line ([`Gen::typed_access`]); anything
+    /// else (strings, appends, holes) through the helpers.
     fn elem(&mut self, pc: usize, o: u16, k: u16, dst: Result<u16, u16>) {
         let next = self.lbl(pc + 1);
         let (h, name) = match dst {
@@ -1055,7 +1064,14 @@ impl Gen<'_> {
             self.barrier_check(X8, X2, X9, slow);
         }
         self.is_kind(&l, false);
-        self.a.b_cond(NE, slow);
+        let other = if self.ty.is_some() {
+            let from = self.a.label();
+            self.stubs.push(Stub::Typed { from, k, dst, slow, resume: next });
+            from
+        } else {
+            slow
+        };
+        self.a.b_cond(NE, other);
         // x9 = the index: a number with an exact 64-bit integer value
         // (negative ones fail the unsigned bounds check).
         let ri = match self.cached(k) {
@@ -1096,6 +1112,153 @@ impl Gen<'_> {
                 self.release_if_counted(X8);
             }
         }
+    }
+
+    /// Flags for `ne` = the variant tag of the entry at `x0` is not `tag`
+    /// (`x1` clobbered).
+    fn has_tag(&mut self, l: &super::layout::Layout, tag: u64) {
+        if l.tag_niche {
+            self.a.mov_imm(X1, tag);
+            self.cmp_x_mem(X1, X0, l.scope_tag);
+        } else {
+            self.a.ldb(X1, X0, l.scope_tag);
+            self.cmp_w(X1, tag as u32);
+        }
+    }
+
+    /// The function's shared code for a typed array element: `x0` = the
+    /// receiver's entry, `x8` = realm, `x9` = the index (any 64-bit value),
+    /// `x10` = where to return, `d0` = the element (a load's result, never
+    /// a NaN in the tag space; a store's value). Returns `w11` = 0, or 1
+    /// when nothing was done and the helper must decide: not a typed array
+    /// of numbers with a fixed length, out of range, or an immutable buffer
+    /// on a store. View and buffer are read and checked at every access
+    /// (a buffer can be detached or resized by any call in between).
+    /// Clobbers `x0`..`x9`, `x16`, `x17`.
+    fn typed_access(&mut self, load: bool) {
+        use crate::heap::TypedArrayKind as K;
+        use rabbithole_jit::aarch64::Op as A;
+        let (Some(l), Some(t)) = (self.lay, self.ty) else { unreachable!("typed access without a layout") };
+        let (fail, done, canon) = (self.a.label(), self.a.label(), self.a.label());
+        self.has_tag(&l, t.ta_tag);
+        self.a.b_cond(NE, fail);
+        self.a.ldx(X1, X0, t.ta_box);
+        // x3 = the length in elements; the index is below it
+        self.cmp_mem_w_imm(X1, t.t_len_tag, t.t_len_some);
+        self.a.b_cond(NE, fail);
+        self.a.ldx(X3, X1, t.t_len);
+        self.a.cmp(X9, X3);
+        self.a.b_cond(HS, fail);
+        // w2 = kind, x4 = byte offset, x0 = the buffer's entry
+        self.a.ldb(X2, X1, t.t_kind);
+        self.a.ldx(X4, X1, t.t_offset);
+        self.a.ldw(X5, X1, t.t_buffer);
+        self.object_at(&l, X0, X5, fail);
+        self.has_tag(&l, t.ab_tag);
+        self.a.b_cond(NE, fail);
+        self.a.ldx(X5, X0, t.ab_box);
+        if !load {
+            self.a.ldb(T, X5, t.b_immutable);
+            self.a.tbz(true, T, 0, fail);
+        }
+        self.a.ldx(X5, X5, t.b_bytes);
+        // w6 = log2 of the element size
+        self.a.mov_imm32(X6, super::layout::TYPED_SHIFTS);
+        self.a.lsl_imm(W::W32, X7, X2, 1);
+        self.a.shift_reg(W::W32, Shift::Lsr, X6, X6, X7);
+        self.a.logic_imm(W::W32, A::And, X6, X6, 3);
+        // the whole view lies within the buffer's current bytes
+        self.a.shift_reg(W::X64, Shift::Lsl, X3, X3, X6);
+        self.a.rrr(A::Add, X3, X3, X4);
+        self.cmp_x_mem(X3, X5, t.v_len);
+        self.a.b_cond(HI, fail);
+        // x5 = the element's address
+        self.a.shift_reg(W::X64, Shift::Lsl, X9, X9, X6);
+        self.a.ldx(X5, X5, t.v_ptr);
+        self.a.rrr(A::Add, X5, X5, X4);
+        self.a.rrr(A::Add, X5, X5, X9);
+        for k in [K::Float32, K::Float64, K::Uint8, K::Uint8Clamped, K::Uint16, K::Int32, K::Uint32, K::Int16, K::Int8] {
+            let next = self.a.label();
+            self.cmp_w(X2, k as u32);
+            self.a.b_cond(NE, next);
+            match (k, load) {
+                (K::Float32, true) => {
+                    self.a.ldw(X1, X5, 0);
+                    self.a.fmov_sw(D0, X1);
+                    self.a.fcvt_ds(D0, D0);
+                    self.a.b(canon);
+                }
+                (K::Float64, true) => {
+                    self.a.ldr(Sz::D, D0, X5, 0);
+                    self.a.b(canon);
+                }
+                (K::Uint32, true) => {
+                    self.a.ldw(X1, X5, 0);
+                    self.a.ucvtf_w(D0, X1);
+                    self.a.b(done);
+                }
+                (_, true) => {
+                    match k {
+                        K::Uint8 | K::Uint8Clamped => self.a.ldb(X1, X5, 0),
+                        K::Uint16 => self.a.ldr(Sz::H, X1, X5, 0),
+                        K::Int32 => self.a.ldw(X1, X5, 0),
+                        K::Int16 => {
+                            self.a.ldr(Sz::H, X1, X5, 0);
+                            self.a.lsl_imm(W::W32, X1, X1, 16);
+                            self.a.asr_imm(W::W32, X1, X1, 16);
+                        }
+                        _ => {
+                            self.a.ldb(X1, X5, 0);
+                            self.a.lsl_imm(W::W32, X1, X1, 24);
+                            self.a.asr_imm(W::W32, X1, X1, 24);
+                        }
+                    }
+                    self.a.scvtf_w(D0, X1);
+                    self.a.b(done);
+                }
+                (K::Float32, false) => {
+                    self.a.fcvt_sd(D0, D0);
+                    self.a.fmov_ws(X1, D0);
+                    self.a.stw(X1, X5, 0);
+                    self.a.b(done);
+                }
+                (K::Float64, false) => {
+                    self.a.str(Sz::D, D0, X5, 0);
+                    self.a.b(done);
+                }
+                (K::Uint8Clamped, false) => {
+                    self.a.fcvtnu_w(X1, D0);
+                    self.a.mov_imm32(X3, 255);
+                    self.a.cmp_w(X1, X3);
+                    self.a.csel(W::W32, X1, X3, X1, HI);
+                    self.a.stb(X1, X5, 0);
+                    self.a.b(done);
+                }
+                (_, false) => {
+                    self.to_int32(X1, D0, fail);
+                    match k {
+                        K::Uint8 | K::Int8 => self.a.stb(X1, X5, 0),
+                        K::Uint16 | K::Int16 => self.a.str(Sz::H, X1, X5, 0),
+                        _ => self.a.stw(X1, X5, 0),
+                    }
+                    self.a.b(done);
+                }
+            }
+            self.a.bind(next);
+        }
+        // BigInt and half-precision elements.
+        self.a.bind(fail);
+        self.a.mov_imm32(X11, 1);
+        self.a.br(X10);
+        // any NaN becomes the canonical one
+        self.a.bind(canon);
+        self.a.fcmp(D0, D0);
+        self.a.b_cond(VC, done);
+        self.a.mov_imm(T, CANON_NAN);
+        self.a.fmov_dx(D0, T);
+        self.a.bind(done);
+        self.a.mov_imm32(X11, 0);
+        self.a.br(X10);
     }
 
     /// `GetPropR` through the site's cache: own data properties and data
@@ -1390,7 +1553,9 @@ impl Gen<'_> {
         self.a.alu(W::W32, A::Adds, X3, X3, T, Shift::Lsl, 0);
         self.a.b_cond(HS, slow);
         self.a.ldx(X4, X8, c.vs_len);
+        // (two slots to spare: clearing writes in pairs)
         self.a.rrr(A::Add, X2, X4, X3);
+        self.a.add_imm(X2, X2, 2);
         self.cmp_x_mem(X2, X8, c.vs_cap);
         self.a.b_cond(HI, slow);
         self.a.mov_imm(T, u32::MAX as u64);
@@ -1415,17 +1580,16 @@ impl Gen<'_> {
         }
         self.a.bind(moved);
         // x1 = min(parameters, argc): the remaining slots are undefined
-        let (fill, filled) = (self.a.label(), self.a.label());
+        let fill = self.a.label();
         self.a.mov_imm32(T, argc as u32);
         self.a.cmp(X1, T);
         self.a.csel(W::X64, X1, X1, T, LS);
+        self.a.alu(W::X64, A::Add, X9, X0, X1, Shift::Lsl, 3);
+        self.a.alu(W::X64, A::Add, X12, X0, X3, Shift::Lsl, 3);
         self.a.bind(fill);
-        self.a.cmp(X1, X3);
-        self.a.b_cond(HS, filled);
-        self.a.ls_idx(false, Sz::X, TAGMIN, X0, X1, true);
-        self.a.add_imm(X1, X1, 1);
-        self.a.b(fill);
-        self.a.bind(filled);
+        self.a.stp_post(TAGMIN, TAGMIN, X9, 16);
+        self.a.cmp(X9, X12);
+        self.a.b_cond(LO, fill);
         self.a.rrr(A::Add, X1, X4, X3);
         self.a.stx(X1, X8, c.vs_len);
         // the frame
@@ -1449,13 +1613,12 @@ impl Gen<'_> {
         self.count_switch(&c);
         // the callee's context; enter its code at instruction 0
         self.a.stx(X0, CTX, CTX_SLOTS);
-        self.a.ldx(X1, X10, c.fc_consts);
-        self.a.stx(X1, CTX, CTX_CONSTS);
+        self.a.mov(SLOTS, X0);
+        self.a.ldx(CONSTS, X10, c.fc_consts);
+        self.a.stx(CONSTS, CTX, CTX_CONSTS);
         self.a.stx(X10, CTX, CTX_CODE);
-        self.a.stw(XZR, CTX, CTX_PC);
         self.a.ldx(X0, X10, c.fc_entry);
-        self.a.add_imm(X0, X0, INNER_ENTRY as i64);
-        self.a.mov_imm32(X1, 0);
+        self.a.add_imm(X0, X0, START_ENTRY as i64);
         self.a.br(X0);
     }
 
@@ -1524,10 +1687,22 @@ impl Gen<'_> {
         self.a.ldx(X0, X8, c.vs_ptr);
         self.a.alu(W::X64, A::Add, X4, X0, X4, Shift::Lsl, 3);
         self.a.alu(W::X64, A::Add, X3, X0, X3, Shift::Lsl, 3);
-        let (top, done, last) = (self.a.label(), self.a.label(), self.a.label());
+        // (in pairs while neither is counted, after an odd first one)
+        let (top, one, pair, done, last) = (self.a.label(), self.a.label(), self.a.label(), self.a.label(), self.a.label());
         self.a.bind(top);
+        self.a.rrr(A::Sub, X0, X3, X4);
+        self.a.tbz(true, X0, 3, one);
+        self.a.bind(pair);
         self.a.cmp(X4, X3);
         self.a.b_cond(HS, done);
+        self.a.ldp(X0, X1, X4, 0);
+        self.a.cmp(X0, RCMIN);
+        self.a.b_cond(HS, one);
+        self.a.cmp(X1, RCMIN);
+        self.a.b_cond(HS, one);
+        self.a.add_imm(X4, X4, 16);
+        self.a.b(pair);
+        self.a.bind(one);
         self.a.ldx(X0, X4, 0);
         self.a.add_imm(X4, X4, 8);
         self.a.cmp(X0, RCMIN);
@@ -2048,6 +2223,39 @@ impl Gen<'_> {
                 self.a.b_cond(NE, miss);
                 self.a.b(absent);
             }
+            Stub::Typed { from, k, dst, slow, resume } => {
+                self.a.bind(from);
+                self.lds(X1, k);
+                self.a.cmp(X1, TAGMIN);
+                self.a.b_cond(HS, slow);
+                self.a.fmov_dx(D0, X1);
+                self.a.fcvtzs(X9, D0);
+                self.a.scvtf(D1, X9);
+                self.a.fcmp(D0, D1);
+                self.a.b_cond(NE, slow);
+                let known = if dst.is_ok() { self.typed_load } else { self.typed_store };
+                let sub = known.unwrap_or_else(|| self.a.label());
+                if dst.is_ok() {
+                    self.typed_load = Some(sub);
+                } else {
+                    self.typed_store = Some(sub);
+                }
+                if let Err(v) = dst {
+                    self.lds(X1, v);
+                    self.a.cmp(X1, TAGMIN);
+                    self.a.b_cond(HS, slow);
+                    self.a.fmov_dx(D0, X1);
+                }
+                let back = self.a.label();
+                self.a.adr(X10, back);
+                self.a.b(sub);
+                self.a.bind(back);
+                self.a.cbz(W::W32, true, X11, slow);
+                if let Ok(d) = dst {
+                    self.store_d(D0, d, slow);
+                }
+                self.a.b(resume);
+            }
             Stub::Call { from, pc, args } => {
                 self.a.bind(from);
                 self.a.mov_imm(X2, args);
@@ -2175,6 +2383,11 @@ fn jscvt() -> bool {
 /// function's code.
 pub(super) const INNER_ENTRY: usize = 48;
 
+/// Offset of the entry at instruction 0 for a native caller that has set
+/// `ctx`, `x20` and `x23` for the function (the other fixed registers hold
+/// in all native code).
+const START_ENTRY: usize = 112;
+
 /// Frame of every compiled function: `fp`/`lr` and the callee-saved
 /// registers it uses (16-byte aligned).
 const FRAME: i32 = 128;
@@ -2256,6 +2469,11 @@ fn assemble(code: &FunctionCode, dump: bool, far: bool) -> Result<(Vec<u8>, Opti
     a.ldrsw_idx(X17, X16, X1);
     a.rrr(rabbithole_jit::aarch64::Op::Add, X16, X16, X17);
     a.br(X16);
+    assert!(a.pos() <= START_ENTRY, "dispatch size");
+    while a.pos() < START_ENTRY {
+        a.nop();
+    }
+    a.b(labels[0]);
     // Entry table (data in the code, never executed): offset of each
     // instruction from the table.
     a.bind(table);
@@ -2267,7 +2485,7 @@ fn assemble(code: &FunctionCode, dump: bool, far: bool) -> Result<(Vec<u8>, Opti
     let rc = super::rc_inline();
     let lay = if rc { super::layout::get() } else { None };
     let cl = if lay.is_some() { super::layout::call_layout() } else { None };
-    let mut g = Gen { a, code, labels, stubs: Vec::new(), status, rc, lay, cl, cache: Vec::new(), stamp: 0, pinned: 0, produced: None };
+    let mut g = Gen { a, code, labels, stubs: Vec::new(), status, rc, lay, cl, ty: if lay.is_some() { super::layout::typed_layout() } else { None }, typed_load: None, typed_store: None, cache: Vec::new(), stamp: 0, pinned: 0, produced: None };
     for (pc, op) in code.ops.iter().enumerate() {
         let carry = cache_flows_into(op);
         if !carry {
@@ -2322,6 +2540,7 @@ fn assemble(code: &FunctionCode, dump: bool, far: bool) -> Result<(Vec<u8>, Opti
                 Stub::Release { .. } => "stub release".to_string(),
                 Stub::ProtoGet { .. } => "stub proto-get".to_string(),
                 Stub::MegaGet { .. } => "stub mega-get".to_string(),
+                Stub::Typed { .. } => "stub typed array".to_string(),
                 Stub::Call { pc, .. } => format!("stub h_call {pc}"),
                 Stub::Return { .. } => "stub h_return".to_string(),
                 Stub::Canon { .. } => "stub canonical NaN".to_string(),
@@ -2331,6 +2550,13 @@ fn assemble(code: &FunctionCode, dump: bool, far: bool) -> Result<(Vec<u8>, Opti
         }
         g.emit_stub(s);
     }
+    }
+    for (sub, load) in [(g.typed_load, true), (g.typed_store, false)] {
+        if let Some(sub) = sub {
+            g.a.comment(|| if load { "typed array load".into() } else { "typed array store".into() });
+            g.a.bind(sub);
+            g.typed_access(load);
+        }
     }
     let mut a = g.a;
     // Non-zero status: an address is the new last frame's native code

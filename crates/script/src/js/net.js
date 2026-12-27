@@ -10,6 +10,8 @@
   const g = globalThis;
   const N = g.__rhNative;
   const cloneCodec = g.__rhClone;
+  // (Bodies stay readable where a page or a worker's sandbox removes it.)
+  const InstalledStream = g.ReadableStream;
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -32,7 +34,7 @@
   method(Blob, 'bytes', function () { return this.arrayBuffer().then((b) => new Uint8Array(b)); });
   method(Blob, 'stream', function () {
     const blob = this;
-    return new g.ReadableStream({ type: 'bytes', start(c) { return blob.arrayBuffer().then((b) => { if (b.byteLength) c.enqueue(new Uint8Array(b)); c.close(); }); } });
+    return new InstalledStream({ type: 'bytes', start(c) { return blob.arrayBuffer().then((b) => { if (b.byteLength) c.enqueue(new Uint8Array(b)); c.close(); }); } });
   }, true);
   method(Blob, 'textStream', function () { return this.stream().pipeThrough(new g.TextDecoderStream()); });
 
@@ -271,7 +273,7 @@
   }
   function makeLiveBody(response) {
     const state = liveBodyState(response);
-    return new g.ReadableStream({
+    return new InstalledStream({
       type: 'bytes',
       start(controller) {
         state.controller = controller;
@@ -348,7 +350,7 @@
   function transferRequestBody(stream) {
     const reader = acquireBodyReader(stream);
     let cancelled = false;
-    return new g.ReadableStream({
+    return new InstalledStream({
       type: g.__rhStreams.isByteStream(stream) ? 'bytes' : undefined,
       async pull(controller) {
         const { value, done } = await readBodyChunk(reader);
@@ -485,7 +487,7 @@
         }
         const self = this;
         const consumed = N.fetchBodyUsed(this);
-        const stream = new g.ReadableStream({
+        const stream = new InstalledStream({
           type: 'bytes',
           start(c) { if (consumed) c.close(); },
           pull(c) {

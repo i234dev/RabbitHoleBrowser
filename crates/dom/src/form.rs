@@ -104,6 +104,14 @@ impl Document {
         if id.is_empty() {
             return None;
         }
+        if let Some(known) = self.known_attr_candidates("id", id) {
+            let mut found = known.iter().copied().filter(|&n| self.form_attribute(n, "id") == Some(id) && (n == root || self.is_ancestor(root, n)));
+            let first = found.next();
+            // (Which of several comes first is seen in the tree.)
+            if found.all(|n| Some(n) == first) {
+                return first;
+            }
+        }
         self.descendants(root).find(|&node| self.form_attribute(node, "id") == Some(id))
     }
 

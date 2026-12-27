@@ -19,9 +19,12 @@ use crate::LayoutContext;
 use rabbithole_dom::NodeId;
 use rabbithole_style::ComputedStyle;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use rabbithole_gfx::fxhash::{FxBuildHasher, FxHashMap};
+use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::rc::Rc;
+
+type FxHashSet = HashSet<NodeId, FxBuildHasher>;
 
 pub(crate) fn debug_timing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -39,6 +42,7 @@ pub fn take_cache_stats() -> (usize, usize, usize) {
 }
 
 rabbithole_tls::thread_local! {
+    static PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static BUILD_STATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static STATS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
@@ -97,6 +101,23 @@ pub(crate) struct LayoutCache {
     /// The width change from laying out the contents (e.g. overflowing
     /// table columns expand it and collapsed columns shrink it).
     pub grown_w: f32,
+    /// How far the contents were moved inside the box after they were laid
+    /// out (a table cell's `vertical-align`, `align-content`): undone before
+    /// they are used again, and then worked out anew.
+    pub shift: (f32, f32),
+    /// The layout it was made in ([`next_pass`]).
+    pub pass: u32,
+    /// Made in a flow broken into columns: only there do rows and lines
+    /// record where they can be broken.
+    pub in_columns: bool,
+}
+
+/// A number for each layout of a document.
+pub(crate) fn next_pass() -> u32 {
+    PASS.with(|p| {
+        p.set(p.get().wrapping_add(1));
+        p.get()
+    })
 }
 
 /// A fast non-cryptographic hasher for fingerprints (multiply-rotate).
@@ -249,40 +270,86 @@ pub(crate) fn contents_fingerprint(b: &LayoutBox, ox: f32, oy: f32) -> u64 {
 
 /// Old boxes available for reuse while building the new tree.
 pub(crate) struct Reuse {
-    map: RefCell<HashMap<NodeId, LayoutBox>>,
+    kept: RefCell<Kept>,
     /// Dirty elements and all their ancestors.
-    tainted: HashSet<NodeId>,
+    tainted: FxHashSet,
     /// The previous tree used counters: record counter state for reuse.
     pub(crate) uses_counters: bool,
+}
+
+/// The old boxes on offer, each still in its parent's list: a box is large,
+/// and a table holding them by value copied every sibling of an opened box
+/// several times on each layout.
+#[derive(Default)]
+struct Kept {
+    /// List and position of the box of an element.
+    at: FxHashMap<NodeId, (u32, u32)>,
+    lists: Vec<Vec<Option<LayoutBox>>>,
+}
+
+impl Kept {
+    fn slot(&mut self, node: NodeId) -> Option<&mut Option<LayoutBox>> {
+        let (list, i) = self.at.remove(&node)?;
+        self.lists.get_mut(list as usize)?.get_mut(i as usize)
+    }
+
+    /// Offer the children of `b`, or those of a child that has no element
+    /// of its own to be found by.
+    fn dismantle(&mut self, b: LayoutBox) {
+        if b.children.is_empty() {
+            return;
+        }
+        let list = self.lists.len();
+        self.lists.push(Vec::new());
+        // (Same size: the list keeps its allocation.)
+        let mut boxes: Vec<Option<LayoutBox>> = b.children.into_iter().map(Some).collect();
+        for (i, slot) in boxes.iter_mut().enumerate() {
+            match slot.as_ref().filter(|c| reusable_kind(c)).and_then(|c| c.node) {
+                Some(n) => {
+                    self.at.insert(n, (list as u32, i as u32));
+                }
+                None => {
+                    if let Some(c) = slot.take() {
+                        self.dismantle(c);
+                    }
+                }
+            }
+        }
+        self.lists[list] = boxes;
+    }
 }
 
 impl Reuse {
     /// The old box of `node` if it can be reused as is; otherwise its
     /// children become available individually.
     pub(crate) fn take(&self, node: NodeId, style: &Rc<ComputedStyle>) -> Option<LayoutBox> {
-        let mut map = self.map.borrow_mut();
-        let old = map.remove(&node)?;
+        let mut kept = self.kept.borrow_mut();
+        let slot = kept.slot(node)?;
         // Vertical subtrees are rebuilt (their boxes are transposed and
         // wrapped after building).
-        if !self.tainted.contains(&node) && !style.writing_mode.is_vertical() && old.built_from.as_ref().is_some_and(|s| Rc::ptr_eq(s, style)) {
-            return Some(old);
+        if !self.tainted.contains(&node)
+            && !style.writing_mode.is_vertical()
+            && slot.as_ref().and_then(|old| old.built_from.as_ref()).is_some_and(|s| Rc::ptr_eq(s, style))
+        {
+            return slot.take();
         }
-        dismantle(old, &mut map);
+        let old = slot.take()?;
+        kept.dismantle(old);
         None
     }
 
     /// A box taken with [`Reuse::take`] that turned out not reusable after
     /// all: make its children available.
     pub(crate) fn give_back(&self, b: LayoutBox) {
-        dismantle(b, &mut self.map.borrow_mut());
+        self.kept.borrow_mut().dismantle(b);
     }
 
     /// Make the children of `node`'s old box available (the node itself is
     /// rebuilt).
     pub(crate) fn open(&self, node: NodeId) {
-        let mut map = self.map.borrow_mut();
-        if let Some(old) = map.remove(&node) {
-            dismantle(old, &mut map);
+        let mut kept = self.kept.borrow_mut();
+        if let Some(old) = kept.slot(node).and_then(Option::take) {
+            kept.dismantle(old);
         }
     }
 }
@@ -293,17 +360,6 @@ fn reusable_kind(b: &LayoutBox) -> bool {
         && b.pseudo.is_none()
         && b.built_from.is_some()
         && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock | BoxKind::Image | BoxKind::Table | BoxKind::TableRow | BoxKind::TableCell)
-}
-
-fn dismantle(b: LayoutBox, map: &mut HashMap<NodeId, LayoutBox>) {
-    for c in b.children {
-        if reusable_kind(&c) {
-            let n = c.node.expect("element box");
-            map.insert(n, c);
-        } else {
-            dismantle(c, map);
-        }
-    }
 }
 
 /// Lay out the document reusing what `damage` says is still valid in
@@ -321,7 +377,7 @@ pub fn layout_incremental(prev: LayoutTree, ctx: &LayoutContext, damage: &Layout
     if damage.dirty.is_empty() {
         return prev;
     }
-    let mut tainted = HashSet::new();
+    let mut tainted = FxHashSet::default();
     // Anchored boxes hold the style of their fallback option or resolved
     // anchor functions, or are hidden: the first pass starts from the
     // elements' own styles, as a layout from scratch does.
@@ -335,9 +391,10 @@ pub fn layout_incremental(prev: LayoutTree, ctx: &LayoutContext, damage: &Layout
             cur = doc.box_parent(c);
         }
     }
-    let mut map = HashMap::new();
-    map.insert(html.expect("html"), prev.root);
-    let reuse = Reuse { map: RefCell::new(map), tainted, uses_counters: prev.uses_counters };
+    let mut kept = Kept::default();
+    kept.at.insert(html.expect("html"), (0, 0));
+    kept.lists.push(vec![Some(prev.root)]);
+    let reuse = Reuse { kept: RefCell::new(kept), tainted, uses_counters: prev.uses_counters };
     let mut layouter = Layouter::new(ctx);
     layouter.layout_document_with(Some(&reuse))
 }

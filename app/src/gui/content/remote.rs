@@ -25,6 +25,7 @@ struct Placement {
     frame_policy: Vec<String>,
     containers: Vec<rabbithole_engine::FrameContainer>,
     fullscreen: bool,
+    dark: bool,
 }
 
 impl From<&RemoteFrame> for Placement {
@@ -33,7 +34,7 @@ impl From<&RemoteFrame> for Placement {
             id: frame.id, navigation: frame.navigation, rect: frame.rect, clip: frame.clip, anchor: frame.anchor,
             interactive: frame.interactive, warped: frame.warped, scripts_disabled: frame.scripts_disabled,
             forms_disabled: frame.forms_disabled, popups_disabled: frame.popups_disabled, ancestors: frame.ancestors.clone(), frame_policy: frame.frame_policy.clone(),
-            containers: frame.containers.clone(), fullscreen: frame.fullscreen,
+            containers: frame.containers.clone(), fullscreen: frame.fullscreen, dark: frame.dark,
         }
     }
 }
@@ -58,6 +59,7 @@ impl State {
     }
 
     pub(super) fn configure(engine: &mut Engine, config: &ContentConfig) -> Self {
+        engine.embedded = config.embedding.is_some();
         #[cfg(target_os = "android")]
         {
             if !crate::lab::isolated() { return Self::default(); }

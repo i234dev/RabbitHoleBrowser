@@ -321,7 +321,17 @@
     return value + quote + ')'.repeat(paren);
   }
   const pageDescriptor = (kind, name) => kind === 'page' && (name === 'size' || name === 'page-orientation');
-  function parseDecls(text, allowed, validate = false, kind = null) {
+  // The declarations of a quirks mode document's sheets take the unitless
+  // length quirk; those of constructed sheets never do.
+  function quirkySheet(sheet) {
+    while (sheet && sheet[S].ownerRule) sheet = sheet[S].ownerRule[S].sheet;
+    if (!sheet) return false;
+    const st = sheet[S];
+    if (st.quirks === undefined) st.quirks = !st.constructed && !!st.owner && N.cssomQuirks(st.owner);
+    return st.quirks;
+  }
+  const quirkyRule = (rule) => !!rule && quirkySheet(rule[S].sheet);
+  function parseDecls(text, allowed, validate = false, kind = null, quirks = false) {
     if (allowed === functionDescriptors) {
       const byName = new Map();
       for (const entry of N.cssomFunctionDeclarations(text)) byName.set(entry[0], entry);
@@ -344,6 +354,7 @@
       if (m) { important = true; value = value.slice(0, m.index).trim(); }
       if (!name.startsWith('--')) name = name.toLowerCase();
       else value = closeAtEof(value);
+      if (quirks && !kind) value = N.cssomQuirkyValue(name, value);
       if (kind === 'palette') {
         if (important) return;
         value = paletteDescriptor(name, value);
@@ -476,11 +487,12 @@
   function makeDecl(rule, text, allowed, parsed = null, kind = null) {
     // Parsed on first use: most rules are only serialized back.
     const st = { raw: text || '', parsed, rule };
-    Object.defineProperty(st, 'decls', { get() { if (!this.parsed) this.parsed = parseDecls(this.raw, allowed, false, kind); return this.parsed; }, set(v) { this.parsed = v; } });
+    Object.defineProperty(st, 'decls', { get() { if (!this.parsed) this.parsed = parseDecls(this.raw, allowed, false, kind, quirkyRule(this.rule)); return this.parsed; }, set(v) { this.parsed = v; } });
     const changed = () => { if (st.rule) touch(st.rule); };
     const get = (p) => declarationValue(st.decls, kind === 'face' && p === 'font-width' ? 'font-stretch' : p)[1];
     const set = (p, v, imp) => {
       v = v === null ? '' : `${v}`.trim();
+      if (v && !kind && quirkyRule(st.rule)) v = N.cssomQuirkyValue(p, v);
       if (kind === 'face') {
         if (imp) return;
         if (v) { v = N.cssomFontFaceDescriptor(p, v); if (v === null) return; }
@@ -516,7 +528,7 @@
       removeProperty: (p) => { p = String(p).toLowerCase(); const old = get(p); st.decls = dropDeclaration(st.decls,p); changed(); return old; },
       item: (i) => (st.decls[i >>> 0] || [''])[0],
       cssText,
-      setCssText(v) { st.decls = parseDecls(v === null ? '' : String(v), allowed, false, kind); changed(); },
+      setCssText(v) { st.decls = parseDecls(v === null ? '' : String(v), allowed, false, kind, quirkyRule(st.rule)); changed(); },
       length: () => st.decls.length,
       parentRule: () => st.rule || null,
     };
@@ -1537,7 +1549,7 @@
       if (!N.cssomValidSelector(prelude, relative || (insideStyle && !!styleAncestor(parent, true)), namespaces, !insideStyle && !relative)) return null;
       const nested = block.includes('{') ? parseNestedBody(block, r, true) : null;
       const declarations = nested ? nested.leading : block;
-      if (insideStyle || nested) r[S].style = makeDecl(r, declarations, undefined, parseDecls(declarations));
+      if (insideStyle || nested) r[S].style = makeDecl(r, declarations, undefined, parseDecls(declarations, undefined, false, null, quirkySheet(sheet)));
       else lazyStyle(r, declarations);
       if (nested) r[S].children = nested.children;
       r[S].text = () => {
@@ -1555,7 +1567,7 @@
   }
 
   function makeNestedDeclarations(text, parent, validate = false) {
-    const declarations = parseDecls(text, undefined, validate);
+    const declarations = parseDecls(text, undefined, validate, null, quirkyRule(parent));
     if (!declarations.length) return null;
     const rule = newRule(CSSNestedDeclarations, 0, { sheet: parent[S].sheet, parentRule: parent });
     rule[S].style = makeDecl(rule, '', undefined, declarations);

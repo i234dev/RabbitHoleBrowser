@@ -303,6 +303,7 @@ fn for_each_impl(realm: &mut Realm, id: ObjectId, args: &[Value], is_set: bool) 
         let d = realm.describe_for_error(&cb);
         return realm.type_error(&format!("{} is not a function", d));
     }
+    let mut cb = crate::vm::Callback::new(cb);
     let this_arg = arg(args, 1);
     // Entry positions stay put during the loop.
     data_mut(realm, id).iteration_started();
@@ -313,7 +314,7 @@ fn for_each_impl(realm: &mut Realm, id: ObjectId, args: &[Value], is_set: bool) 
         realm.test_collect_here(6);
         if let Some((k, v)) = entry_at(realm, id, i) {
             let args = if is_set { [k.clone(), k, Value::Object(id)] } else { [v, k, Value::Object(id)] };
-            if let Err(e) = realm.call(cb.clone(), this_arg.clone(), &args) {
+            if let Err(e) = realm.call_back(&mut cb, &this_arg, &args) {
                 result = Err(e);
                 break;
             }

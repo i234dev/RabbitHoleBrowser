@@ -645,7 +645,8 @@ impl Page {
             let (x0, y0, w, h) = (region.x as i32, region.y as i32, region.w as u32, region.h as u32);
             if canvas.width != w || canvas.height != h { canvas.resize(w, h); }
             canvas.clear(rabbithole_gfx::Color::WHITE);
-            if background.a > 0 { canvas.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background); }
+            // (The items paint a translucent one.)
+            if background.a == 255 { canvas.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background); }
             canvas.push_transform([scale, 0.0, 0.0, scale, -(x0 as f32) + nudge, -(y0 as f32) + nudge]);
             // paint_items culls with a view that is a superset of the area in user
             // space (CSS px less scroll) and of the canvas in device px.
@@ -752,7 +753,7 @@ impl Page {
 
     /// The remote frames in this page and in its local children that can get a
     /// matte: id, placeholder and the local children leading to each.
-    fn remote_markers(&self, path: &mut Vec<usize>, out: &mut Vec<(u64, Arc<Image>, Vec<usize>)>) {
+    pub(super) fn remote_markers(&self, path: &mut Vec<usize>, out: &mut Vec<(u64, Arc<Image>, Vec<usize>)>) {
         for (i, f) in self.frames.children.iter().enumerate() {
             if !self.doc.is_connected(f.node) { continue; }
             if wanted(f) {
@@ -768,7 +769,7 @@ impl Page {
 
     /// What the nested mattes depend on beyond this page's own list: each
     /// local child's raster, scroll and display list.
-    fn nested_stamp(&self) -> u64 {
+    pub(super) fn nested_stamp(&self) -> u64 {
         let mut h = 0u64;
         for f in self.frames.children.iter().filter(|f| nested_host(f)) {
             h = (h.rotate_left(7) ^ tree_stamp(f)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -859,7 +860,7 @@ fn stand_in_raster(c: &mut ChildFrame, shown: &Arc<Image>, path: &[usize], marke
 }
 
 /// Whether the list draws a picture that can change behind an unchanged list.
-fn list_animated(items: &[DisplayItem]) -> bool {
+pub(super) fn list_animated(items: &[DisplayItem]) -> bool {
     items.iter().any(|item| match item {
         DisplayItem::Image { image, .. } | DisplayItem::ImageTiled { image, .. } => image.is_animated() || image.video_frame,
         DisplayItem::Filtered { items, .. } | DisplayItem::Blended { items, .. } | DisplayItem::Isolated { items, .. } => list_animated(items),

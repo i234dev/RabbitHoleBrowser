@@ -76,7 +76,8 @@ impl Gpu {
             sc.array.resize(&self.comp.backend, &mut sc.cache, cfg.capacity_slots)?;
             sc.last_scene = Instant::now();
         } else {
-            let array = ArrayBackend::new(&self.comp.backend, cfg.capacity_slots as u32)?;
+            let mut array = ArrayBackend::new(&self.comp.backend, cfg.capacity_slots as u32)?;
+            super::blur::try_out(&mut array, &mut self.comp.backend);
             log(&format!("tile array ready: {} slices", cfg.capacity_slots));
             self.scene = Some(SceneGl { array, cache: TileCache::new(cfg), last_scene: Instant::now() });
         }
@@ -84,6 +85,10 @@ impl Gpu {
         let sc = self.scene.as_mut().expect("created above");
         let mut pass = sc.array.frame(&self.comp.backend, (inp.full.0 as u32, inp.full.1 as u32), (inp.origin.0 as i32, inp.origin.1 as i32), window);
         let st = execute(&mut sc.cache, &job.plan, job.epoch, &mut pass).map_err(|e| format!("tile cache: {e:?}"))?;
+        if let Some(e) = pass.take_error() {
+            // (This frame went out without its filtered boxes; the next plans leave them to the CPU.)
+            super::blur::failed(&e);
+        }
         scrollstats::add(Stat::UiGpuUploads, st.uploads as u64);
         scrollstats::add(Stat::UiGpuUpBytes, st.upload_bytes as u64);
         scrollstats::add(Stat::UiGpuPartUp, st.part_uploads as u64);

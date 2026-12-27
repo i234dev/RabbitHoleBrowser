@@ -21,10 +21,12 @@ use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypr
 use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
 use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
 
-use super::frame::{Frame, Pixels, VideoLayer};
+use super::frame::{Backdrop, Frame, Pixels, VideoLayer};
 use super::tiled;
 use super::tiled_layers;
 use rabbithole_engine::layout::paint::{paint_items, paint_items_region, LayerMotion, PageLayer};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+use rabbithole_engine::{UnderCanvas, UnderItems, UnderRun};
 use super::{now_ms, ContentConfig, ContentSettings, DomRow, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, TouchPhase as ToContentTouch, ViewSize};
 use crate::gui::chrome::{ACCENT, FIND_CURRENT, FIND_MATCH, SELECTION, TEXT};
 use crate::gui::input::TextBuffer;
@@ -44,6 +46,10 @@ const OVERSCAN_BEHIND: f32 = 0.25;
 const AHEAD_REPAINT_FRACTION: f32 = 0.5;
 /// A scroll direction is trusted for this long after the last scroll.
 const SCROLL_DIR_TTL: Duration = Duration::from_millis(500);
+/// With no scroll message for this long the videos on screen get their live layers again. A frame
+/// shows them only at the scroll it was painted at, so while the page moves nobody would see them,
+/// and what is painted around each one (its part on screen is another in every frame) is not cheap.
+const VIDEO_REST: Duration = Duration::from_millis(150);
 /// Velocity-aware margins (tiles on, as tiles in the frame; `RH_TILES_NO_AHEAD=1` / `debug.rabbithole.tno_ahead=1`
 /// restores the fixed margins above).
 ///
@@ -69,6 +75,10 @@ const REST_KEEP: f32 = 0.9;
 const VEL_MIN_DT: Duration = Duration::from_millis(4);
 const VEL_MAX_DT: Duration = SCROLL_DIR_TTL;
 const VEL_ALPHA: f32 = 0.4;
+/// Viewports each way that [`super::far`] can paint without this thread.
+const FAR_REACH: f32 = 20.0;
+/// Preparing that costs at most one part in this many of the thread's time.
+const FAR_REST: u32 = 25;
 
 /// Largest margin ahead, in viewport heights. A tile row of the A50 (1080 px
 /// wide: five 256 px tiles) is 1.3 MB, a viewport 2100 px = 9 rows: with
@@ -251,6 +261,8 @@ struct PaintCache {
     /// that gained or lost items (a fixed bar's contents changing) leaves the base pixels valid.
     fixed_split: Option<(usize, Vec<LayerKind>)>,
     fixed_scroll: Option<(f32, f32)>,
+    /// Painted for a document whose every item is in the layers.
+    clear: bool,
     canvas: CacheCanvas,
     origin: (f32, f32),
     scale: f32,
@@ -350,6 +362,9 @@ pub(crate) struct PaintStats {
     pub backdrop_rasters: u64,
     /// Paints whose frame equalled the one already sent, so none was sent.
     pub skipped: u64,
+    /// Of those, paints that ended before any raster work: the page still painted the list of
+    /// the last frame.
+    pub unchanged: u64,
     /// Paints made while animation steps were throttled (the paint before it saw no change).
     pub throttled: u64,
     /// Paints that drew some images with the quicker animated scaling.
@@ -404,6 +419,34 @@ pub(crate) static PARTIAL_PAINTS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static TEST_LOOP_TURNS: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
+/// The sleeps a tab's loop asked for, as (from, to) in ms since 1970, of the tabs a test lists here (tests: how
+/// long the browser waited by its own choice, whatever the machine added).
+#[cfg(test)]
+pub(crate) static TEST_SLEEPS: std::sync::Mutex<Vec<(u64, Vec<(f64, f64)>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes one sleep for [`TEST_SLEEPS`] when it ends.
+#[cfg(test)]
+struct Asleep { tab: u64, asked: Option<Duration>, from: f64, at: Instant }
+
+#[cfg(test)]
+impl Asleep {
+    fn new(tab: u64, asked: Option<Duration>) -> Asleep {
+        let from = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
+        Asleep { tab, asked, from, at: Instant::now() }
+    }
+}
+
+#[cfg(test)]
+impl Drop for Asleep {
+    fn drop(&mut self) {
+        let slept = self.at.elapsed();
+        // (Woken late, the rest was not asked for.)
+        let ms = self.asked.map_or(slept, |d| d.min(slept)).as_secs_f64() * 1000.0;
+        let mut all = TEST_SLEEPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = all.iter_mut().find(|e| e.0 == self.tab) { e.1.push((self.from, self.from + ms)); }
+    }
+}
+
 /// Whether a tab that is hidden releases its raster memory: on the isolated
 /// Android browser (it keeps a snapshot of the last frame and copies every
 /// tile it takes). Elsewhere the browser may still show the renderer's shared
@@ -444,10 +487,35 @@ struct LastSent {
     remote_revision: u64,
     /// The owner's mattes: a different matte is a different frame even when every pixel is equal.
     mattes: Arc<Vec<rabbithole_engine::RemoteMatte>>,
+    backdrop: Backdrop,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    unders: Arc<Vec<rabbithole_engine::RemoteUnder>>,
     containers: Arc<Vec<super::frame::ScrollContainer>>,
     /// The tiles of the frame: the store's generation counter, the window's
     /// device origin and size.
-    tiles: Option<(u64, u64, (i32, i32), (u32, u32), Vec<((i32, i32), (u32, u32), Option<super::tiles::LayerProps>)>)>,
+    tiles: Option<(u64, u64, (i32, i32), (u32, u32), Vec<((i32, i32), (u32, u32), Option<super::tiles::LayerProps>, Option<Arc<rabbithole_engine::layout::paint::LiveBackdrop>>)>)>,
+}
+
+/// What the last frame was made from besides the display list, to know before a paint
+/// that it would make the same frame (see [`Worker::frame_still_shows`]).
+struct ShownFrom {
+    size: (u32, u32),
+    viewport: (f32, f32),
+    scale: f32,
+    scroll: (f32, f32),
+    margins: (f32, f32),
+    scroll_dir: i32,
+    fonts: (u64, u64),
+    remote_revision: u64,
+    content: (f32, f32),
+    min_scroll_x: f32,
+    background: Color,
+    /// Has fixed or sticky boxes; is laid out for the scroll position.
+    fixed: (bool, bool),
+    containers: Arc<Vec<super::frame::ScrollContainer>>,
+    buttons: Arc<Vec<(Rect, bool)>>,
+    /// [`rabbithole_engine::IncrementalState::generation`] the last three were read at.
+    generation: u64,
 }
 
 /// What the last frame covered.
@@ -493,6 +561,15 @@ struct Worker {
     remote: remote::State,
     tab_id: u64,
     epoch: u64,
+    /// Paints rows the UI scrolls to while this thread is busy.
+    far: Option<super::far::Handle>,
+    /// The rows `far` can paint, and when it may be given another state of the page.
+    far_rows: Option<(i32, i32)>,
+    far_due: Instant,
+    /// The state of the page as last painted, when `far` has not been given it yet.
+    far_next: Option<FarNext>,
+    /// Generation of the layers' tiles in what it was given.
+    far_layers: u64,
     sink: Sink,
     tx: Sender<Inbox>,
     busy: Arc<AtomicU64>,
@@ -522,6 +599,8 @@ struct Worker {
     tick_deferred: bool,
     /// Load phase after the commit (None: finished).
     load_phase: Option<&'static str>,
+    /// Messages read that start or end a load (see `ContentHandle`).
+    loads: u32,
     view: ViewSize,
     active: bool,
     /// Offscreen embedded document (see `ToContent::Throttle`).
@@ -585,8 +664,13 @@ struct Worker {
     blocked_buttons: Vec<(NodeId, Rect)>,
     painted: Option<Painted>,
     last_sent: Option<LastSent>,
+    /// Set with `last_sent` when that frame showed the page alone (no highlight, caret or
+    /// ring, no video, no picture drawn in a hurry).
+    shown_from: Option<ShownFrom>,
     /// Consecutive paints that changed no pixel.
     quiet_paints: u32,
+    /// The last frame has no video layers because the page was scrolling (see [`VIDEO_REST`]).
+    videos_put_off: bool,
     /// The user has sent input to this renderer.
     interacted: bool,
     cache: Option<PaintCache>,
@@ -623,6 +707,8 @@ struct Worker {
     over_budget: Option<OverBudget>,
     backdrop_cache: Vec<CachedBackdrop>,
     fixed_trace: Option<&'static str>,
+    /// Why the last paint had layers that are no tiles.
+    painted_whole: Option<String>,
     paint_stats: PaintStats,
     /// Node outlined for the devtools Elements view.
     inspect: Option<NodeId>,
@@ -638,11 +724,29 @@ struct Worker {
     /// Was the full filter engine ready at the last top-level navigation?
     blocker_ready: bool,
     sent_favicon: usize,
+    /// The touch areas of the last frame painted (see `Frame::touch_areas`).
+    sent_touch_areas: Arc<rabbithole_engine::TouchAreas>,
     /// Handles the cookie-consent dialog of the current page.
     consent: Option<ConsentDriver>,
     /// Recent successful consent clicks per host (reload-loop guard).
     consent_recent: Vec<(String, Instant)>,
     quit: bool,
+}
+
+/// What [`super::far`] is given of a paint, once there is time.
+struct FarNext {
+    /// The display list painted, by its place in memory and its length.
+    items: (usize, usize),
+    base_end: usize,
+    /// Device rows of the page to prepare fonts for.
+    rows: (i32, i32),
+    /// Generation of the layers' tiles.
+    layers: u64,
+    x: i32,
+    width: u32,
+    scale: f32,
+    background: Color,
+    frames: Vec<tiled_layers::RunFrame>,
 }
 
 impl Worker {
@@ -653,6 +757,7 @@ impl Worker {
         // The tiles switches below are read once per tab: give them this tab's setting first.
         rabbithole_engine::tiles::set_setting(config.settings.tiles);
         let mut engine = if config.system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
+        engine.system_generics = config.system_fonts;
         engine.window_context = config.window_context.as_ref().map(|binding| binding.context());
         engine.loader = config.loader.clone();
         let downloads = tx.clone();
@@ -694,7 +799,15 @@ impl Worker {
         tiles.set_waker(move || {
             let _ = wake_tx.lock().unwrap_or_else(|e| e.into_inner()).send(Inbox::TilesReady);
         });
+        // (One counter: a number names one content of a tile, whoever painted it.)
+        let layer_tiles = tiled_layers::TiledLayers::new(tiles.generations());
+        let far = super::far::start(tab_id, epoch, busy.clone(), sink.clone(), tiles.generations());
         let mut w = Worker {
+            far,
+            far_rows: None,
+            far_due: Instant::now(),
+            far_next: None,
+            far_layers: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote: remote::State::configure(&mut engine, &config),
             tab_id,
@@ -718,6 +831,7 @@ impl Worker {
             running_scripts: None,
             tick_deferred: false,
             load_phase: None,
+            loads: 0,
             view,
             active: false,
             throttled: false,
@@ -753,7 +867,9 @@ impl Worker {
             blocked_buttons: Vec::new(),
             painted: None,
             last_sent: None,
+            shown_from: None,
             quiet_paints: 0,
+            videos_put_off: false,
             interacted: false,
             cache: None,
             image_sizes: Default::default(),
@@ -767,7 +883,7 @@ impl Worker {
             tiled_base: tiled::base_on(),
             tile_transport: tiled::transport_on(),
             tiled_layers_on: tiled_layers::layers_on(),
-            layer_tiles: tiled_layers::TiledLayers::new(),
+            layer_tiles,
             compositor: fake_compositor(),
             anim_follow: None,
             layer_cache: Vec::new(),
@@ -775,6 +891,7 @@ impl Worker {
             over_budget: None,
             backdrop_cache: Vec::new(),
             fixed_trace: None,
+            painted_whole: None,
             paint_stats: PaintStats::default(),
             inspect: None,
             sent_hover: ("default", None),
@@ -785,6 +902,7 @@ impl Worker {
             blocked_base: 0,
             blocker_ready: false,
             sent_favicon: 0,
+            sent_touch_areas: Default::default(),
             consent: None,
             consent_recent: Vec::new(),
             quit: false,
@@ -810,7 +928,11 @@ impl Worker {
         loop {
             #[cfg(test)]
             { let mut t = TEST_LOOP_TURNS.lock().unwrap(); match t.iter_mut().find(|e| e.0 == self.tab_id) { Some(e) => e.1 += 1, None => t.push((self.tab_id, 1)) } }
-            self.busy.store(0, Ordering::Relaxed);
+            self.busy.store(0, Ordering::SeqCst);
+            // The browser shows another window of the page than this thread sent, painted from a state that may be old.
+            // (Nothing more is sent from there now that this thread is idle.)
+            if self.far.as_ref().is_some_and(|f| f.sent()) { self.dirty = true; }
+            self.publish_far();
             self.pool_return();
             let wake = self.sleep_time();
             // Idle: garbage collector work in short steps, messages first.
@@ -832,6 +954,8 @@ impl Worker {
                     Err(TryRecvError::Disconnected) => return,
                 }
             } else {
+                #[cfg(test)]
+                let _asleep = Asleep::new(self.tab_id, wake);
                 match wake {
                 Some(d) => match rx.recv_timeout(d) {
                     // (What arrived is due now, or a little later when more came just before it.)
@@ -989,6 +1113,11 @@ impl Worker {
 
     #[cfg(test)]
     fn answer_idle_waiters(&mut self) {
+        // (Work of the loop itself, not of a turn: no turn would follow to answer again.)
+        if !self.idle_waiters.is_empty() {
+            self.far_due = Instant::now();
+            self.publish_far();
+        }
         for (reply, timers) in std::mem::take(&mut self.idle_waiters) {
             let left = self.not_idle(timers);
             if reply.send(left.map_or(Ok(()), Err)).is_ok() && left.is_some() {
@@ -1189,7 +1318,8 @@ impl Worker {
     fn sleep_time(&self) -> Option<Duration> {
         let wait = self.next_wakeup();
         let rest = if self.network.arrivals() != self.network_seen { NETWORK_BATCH } else { NETWORK_REST };
-        if wait.is_some_and(|d| d <= rest) {
+        // (A script of the load that waits for its modules goes on at once.)
+        if wait.is_some_and(|d| d <= rest) && !self.page.as_ref().is_some_and(Page::waits_for_script) {
             return wait;
         }
         // From here on a result sends a message. One that came before it is
@@ -1242,9 +1372,17 @@ impl Worker {
             let ms = SCROLL_DIR_TTL.saturating_sub(self.scroll_dir_at.elapsed()).as_secs_f64() * 1000.0 + 1.0;
             wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
         }
+        if self.videos_put_off && self.active {
+            let ms = VIDEO_REST.saturating_sub(self.scroll_dir_at.elapsed()).as_secs_f64() * 1000.0 + 1.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
         // A search has a change in skipped contents to read later.
         if let Some(d) = self.page.as_ref().filter(|_| !self.find.query.is_empty()).and_then(|p| p.find_retry_in()) {
             let ms = d.as_secs_f64() * 1000.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
+        if self.far_next.is_some() && self.active && !self.dirty {
+            let ms = self.far_due.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
         }
         if self.scroll_event_pending {
@@ -1409,6 +1547,13 @@ impl Worker {
             self.sync_remote_frames();
         }
         self.settle_scroll();
+        // A listener added or removed changes no pixel: the frame with the
+        // new touch areas still has to go out.
+        if !self.dirty && self.active && self.painted.is_some()
+            && self.page.as_ref().is_some_and(|p| self.engine.touch_areas(p) != self.sent_touch_areas)
+        {
+            (self.dirty, self.last_sent, self.anim_follow) = (true, None, None);
+        }
         if self.dirty && self.active && self.page.is_some() {
             self.tiles_wake = false;
             self.paint();
@@ -1422,6 +1567,10 @@ impl Worker {
     // ------------------------------------------------------------ messages
 
     fn handle(&mut self, msg: ToContent) {
+        if msg.is_load() {
+            self.loads = self.loads.wrapping_add(1);
+            self.send(FromContent::LoadSeen(self.loads));
+        }
         // Whatever the UI asked, it gets a fresh frame for the next paint.
         self.last_sent = None;
         // (A pointer that moves without changing the page leaves its animated layers to the compositor.)
@@ -1520,8 +1669,12 @@ impl Worker {
                 if navigating || self.awaiting_scripts || self.load_phase.is_some() {
                     self.generation += 1;
                     // (What a navigation held back is stopped with it.)
-                    if navigating { self.running_scripts = None; }
+                    // (So are the scripts still to come.)
+                    if navigating || self.page.as_ref().is_some_and(Page::waits_for_script) { self.running_scripts = None; }
                     self.awaiting_scripts = false;
+                    if self.running_scripts.is_none() {
+                        if let Some(page) = self.page.as_mut() { self.engine.stop_page_scripts(page); }
+                    }
                     self.load_phase = None;
                     self.send(FromContent::Loading(None));
                     self.send(FromContent::Status("Stopped".into()));
@@ -1987,7 +2140,7 @@ impl Worker {
     }
 
     fn on_load(&mut self, generation: u64, result: LoadResult) {
-        let current = if matches!(result, LoadResult::Scripts(_)) { self.document_generation } else { self.generation };
+        let current = if matches!(result, LoadResult::Scripts(_) | LoadResult::Script(_)) { self.document_generation } else { self.generation };
         if generation != current {
             return; // stale (stopped or superseded)
         }
@@ -2068,6 +2221,13 @@ impl Worker {
                 self.running_scripts = Some(Instant::now());
                 self.continue_scripts();
             }
+            LoadResult::Script(script) => {
+                // (None: the load was stopped.)
+                if self.running_scripts.is_none() { return; }
+                let Some(page) = self.page.as_mut() else { return };
+                self.engine.script_arrived(page, *script);
+                // The loop runs it, if its turn has come.
+            }
         }
     }
 
@@ -2077,9 +2237,9 @@ impl Worker {
     }
 
     /// Load-time scripts are to run now: not those of a page that is about to
-    /// be left, unless it stays after all.
+    /// be left, unless it stays after all, and not while the next is to come.
     fn load_scripts_due(&self) -> bool {
-        self.running_scripts.is_some() && !self.navigating()
+        self.running_scripts.is_some() && !self.navigating() && !self.page.as_ref().is_some_and(Page::waits_for_script)
     }
 
     /// Another document takes the place of this one.
@@ -2176,6 +2336,7 @@ impl Worker {
     }
 
     fn drop_paint_cache(&mut self) {
+        self.forget_far();
         self.anim_follow = None;
         self.reset_scale_tracking();
         self.cache = None;
@@ -2183,6 +2344,35 @@ impl Worker {
         self.backdrop_cache.clear();
         self.painted = None;
         self.dirty = true;
+    }
+
+    fn forget_far(&mut self) {
+        self.far_rows = None;
+        self.far_next = None;
+        self.far_due = Instant::now();
+        if let Some(far) = &self.far { far.clear(); }
+    }
+
+    /// Give `far` the page as it was last painted.
+    fn publish_far(&mut self) {
+        if self.far_next.is_none() || self.dirty || Instant::now() < self.far_due { return; }
+        let (Some(next), Some(page), Some(far)) = (self.far_next.take(), self.page.as_ref(), self.far.as_ref()) else { return };
+        let list = &page.display_list;
+        // (Another list: the paint that shows it leaves its own state.)
+        if next.items != (list.items.as_ptr() as usize, list.items.len()) { return; }
+        let t = Instant::now();
+        let sticky: Vec<usize> = list.sticky.iter().map(|p| p.item).filter(|&i| i < next.base_end).collect();
+        let source = super::far::Source {
+            source: self.tiles.far_source(&list.items[..next.base_end], &sticky, &page.fonts, (next.scale, next.background), (next.x, next.width), next.rows),
+            layers: self.layer_tiles.far_sources(&next.frames, next.scale, &page.fonts, rabbithole_engine::layout::paint::TileRect::new(next.x, next.rows.0, next.width, (next.rows.1 - next.rows.0).max(1) as u32)),
+            kinds: next.frames.iter().map(|f| f.kind).collect(),
+            rows: next.rows,
+        };
+        far.publish(source);
+        self.far_rows = Some(next.rows);
+        self.far_layers = next.layers;
+        // A page that changes all the time gives this a small part of its time.
+        self.far_due = Instant::now() + t.elapsed() * FAR_REST;
     }
 
     /// Free what can be rebuilt: paint caches, shared images no page holds,
@@ -2269,6 +2459,8 @@ impl Worker {
         self.scroll = (0.0, 0.0);
         self.scrolled_containers.clear();
         self.asked_scrolls.clear();
+        self.forget_far();
+        if let Some(far) = &self.far { far.moved((0.0, 0.0)); }
         self.painted = None;
         self.reset_scale_tracking();
         self.cache = None;
@@ -2567,6 +2759,7 @@ impl Worker {
             self.asked_scrolls.pop_front();
         }
         self.asked_scrolls.push_back((x, y));
+        if let Some(far) = &self.far { far.moved((x, y)); }
         self.send(FromContent::ScrollTo { x, y });
     }
 
@@ -2600,6 +2793,11 @@ impl Worker {
         self.ahead_level = REST_MARGIN;
     }
 
+    /// The page scrolls right now: the frame painted for this position is shown at another one.
+    fn scrolls_now(&self) -> bool {
+        self.scroll_dir != 0 && self.scroll_dir_at.elapsed() < VIDEO_REST
+    }
+
     /// Fold a scroll of `dy` css px into the velocity estimate and raise the margin ahead.
     fn update_velocity(&mut self, dy: f32) {
         let now = Instant::now();
@@ -2629,6 +2827,10 @@ impl Worker {
     /// The scroll ended (no message for [`SCROLL_DIR_TTL`]): go back to the margins of a page
     /// at rest, and repaint when the last frame has less margin than that.
     fn settle_scroll(&mut self) {
+        if self.videos_put_off && self.active && !self.scrolls_now() {
+            self.videos_put_off = false;
+            self.dirty = true;
+        }
         if self.scroll_dir == 0 || self.scroll_dir_at.elapsed() < SCROLL_DIR_TTL {
             return;
         }
@@ -2662,7 +2864,7 @@ impl Worker {
     /// Does the last frame still show the viewport at the current scroll?
     fn needs_repaint_at_scroll(&self) -> bool {
         let Some(p) = &self.painted else { return true };
-        if p.scroll_dependent || (p.scale - self.view.scale).abs() > 1e-4 || p.scroll.0 != self.scroll.0 {
+        if p.scroll_dependent || tiled::is_still(self.tab_id) || (p.scale - self.view.scale).abs() > 1e-4 || p.scroll.0 != self.scroll.0 {
             return true;
         }
         let vh = self.view.viewport.height;
@@ -2814,7 +3016,92 @@ impl Worker {
             if let Some(f) = self.anim_follow.as_mut() {
                 f.props = now;
             }
-            self.send(FromContent::LayerProps { seq, props: changed });
+            let send = |props| self.send(FromContent::LayerProps { seq, props });
+            match &self.far {
+                Some(far) => far.layer_props(seq, changed, send),
+                None => send(changed),
+            }
+        }
+        true
+    }
+
+    /// Would painting now make the frame the UI already has? Asked before any raster work, with
+    /// everything a frame is made from: the display list (the very items of the last paint, those
+    /// of fixed and sticky layers included, or others whose changes lie outside all that is painted), the view, the scroll, the tiles still to come and what
+    /// travels beside the pixels. Scripts that restyle something nobody sees, many times a
+    /// second, otherwise cost a whole paint each time.
+    fn frame_still_shows(&mut self) -> bool {
+        if skip_send_off() || early_skip_off() || self.last_sent.is_none() || self.cache.is_none() || self.painted.is_none() {
+            return false;
+        }
+        let margins = self.margins();
+        let dir = if self.scroll_dir_at.elapsed() < SCROLL_DIR_TTL && !self.legacy_scroll && !legacy_scroll_paint() { self.scroll_dir as i32 } else { 0 };
+        // (Tiles of the margin that came, or are due, are taken in by a paint.)
+        if self.fast_images_active || self.scale_anim_until.is_some() || self.tiles.pending() > 0 || self.tiles.retry_in().is_some()
+            || self.inspect.is_some() || self.edit.is_some() || !self.find.query.is_empty() {
+            return false;
+        }
+        let Some(page) = self.page.as_mut() else { return false };
+        let Some(was) = self.shown_from.as_mut() else { return false };
+        let vp = self.view.viewport;
+        if was.size != (self.view.width, self.view.height) || was.viewport != (vp.width, vp.height) || was.scale != self.view.scale
+            || was.scroll != self.scroll || was.margins != margins || was.scroll_dir != dir || was.fonts != page.fonts.selection_generation()
+            || was.background != page.background || was.content != (page.content_width(), page.content_height())
+            || was.min_scroll_x != page.viewport_scroll_end().0.min(0.0)
+            // (A compositor may have moved the animated layers on since the frame.)
+            || (self.compositor && !page.display_list.animated.is_empty())
+            || page.has_video_sources() || page.frames_video_pending() || Self::ring_node(self.focus, None, page).is_some() {
+            return false;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if was.remote_revision != self.remote.revision {
+            return false;
+        }
+        if !self.engine.painted_list_still_shows(page) {
+            // (Where a list changed costs a comparison that the paint makes again: it is asked
+            // only when the paint before this one found nothing to do.)
+            if self.quiet_paints == 0 {
+                return false;
+            }
+            let (Some(painted), Some(cache)) = (&self.painted, &self.cache) else { return false };
+            let view = Rect::new(self.scroll.0, self.scroll.1, vp.width, vp.height);
+            if !self.engine.changes_are_unseen(page, painted.covered, view, cache.fixed_tail.unwrap_or(0)) {
+                return false;
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.remote.has_children() {
+            let mattes = page.remote_frame_mattes(self.view.scale, self.scroll, (self.view.width, self.view.height));
+            if self.last_sent.as_ref().is_none_or(|l| *l.mattes != mattes) {
+                return false;
+            }
+        }
+        // The list is the same; the boxes behind it may not be.
+        let generation = page.incr.generation();
+        if was.generation != generation {
+            if was.fixed != (page.layout.has_sticky_or_fixed(), page.layout.depends_on_page_scroll()) {
+                return false;
+            }
+            let mut containers = Vec::new();
+            collect_scroll_containers(&page.layout.root, false, &mut containers);
+            collect_frame_containers(page, (0.0, 0.0), None, &mut containers);
+            let mut buttons = Vec::new();
+            collect_blocked_buttons(page, &mut buttons);
+            if *was.containers != containers || !was.buttons.iter().copied().eq(buttons.iter().map(|(_, r, s)| (*r, *s))) {
+                return false;
+            }
+            self.blocked_buttons = buttons.iter().map(|(n, r, _)| (*n, *r)).collect();
+            was.generation = generation;
+        } else if !page.frame_pages().is_empty() || !was.buttons.is_empty() {
+            // (A child document scrolls, and a video starts, without a layout of this one.)
+            let mut containers = Vec::new();
+            collect_scroll_containers(&page.layout.root, false, &mut containers);
+            collect_frame_containers(page, (0.0, 0.0), None, &mut containers);
+            let mut buttons = Vec::new();
+            collect_blocked_buttons(page, &mut buttons);
+            if *was.containers != containers || !was.buttons.iter().copied().eq(buttons.iter().map(|(_, r, s)| (*r, *s))) {
+                return false;
+            }
         }
         true
     }
@@ -2885,6 +3172,30 @@ impl Worker {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.sync_remote_frames();
         self.dirty = false;
+        if video_paint.is_none() && self.frame_still_shows() {
+            self.quiet_paints = self.quiet_paints.saturating_add(1);
+            if let Some(page) = self.page.as_mut() {
+                if page.anim.throttle_ms > 0.0 { self.paint_stats.throttled += 1; }
+                page.anim.throttle_ms = if self.quiet_paints >= 2 && !anim_throttle_off() { ANIM_QUIET_MS } else { 0.0 };
+            }
+            self.paint_stats.skipped += 1;
+            self.paint_stats.unchanged += 1;
+            self.paint_stats.nanos += paint_start.elapsed().as_nanos() as u64;
+            #[cfg(test)]
+            {
+                let mut all = TEST_PAINT_STATS.lock().unwrap();
+                all.retain(|e| e.0 != self.tab_id);
+                all.push((self.tab_id, self.paint_stats));
+            }
+            if pp_on {
+                pp.reason = "unchanged";
+                pp.skipped = true;
+                pp.partial = true;
+                pp.total_us = paint_start.elapsed().as_micros() as u64;
+                pp.emit();
+            }
+            return;
+        }
         let margins_now = self.margins();
         let page = self.page.as_mut().expect("page");
         let present_end = video_paint.map(|_| Instant::now());
@@ -2918,6 +3229,25 @@ impl Worker {
         // (`RH_NO_PAGE_LAYERS` paints a single canvas, for comparisons.)
         let layered = (!page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none()) || !page.display_list.animated.is_empty())
             && !no_page_layers();
+        // An embedded document without an opaque background sends every pixel
+        // in premultiplied layers, over a canvas that holds nothing of it: the
+        // browser can then put it over what its owner painted there. It
+        // depends on the document alone. One whose effects read the pixels
+        // below them (backdrop-filter, blend modes) is sent opaque, painted as
+        // always: in layers of their own they would read only the document's
+        // pixels, not the white the frame is seen on today.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let embedded = self.config.embedding.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+        let embedded = false;
+        let clear = embedded && page.background.a < 255 && !reads_below(&page.display_list.items);
+        if self.cache.as_ref().is_some_and(|c| c.clear != clear) {
+            self.cache = None;
+            self.layer_cache.clear();
+            self.backdrop_cache.clear();
+            self.tiles.reset();
+            self.layer_tiles.reset();
+        }
         let plan_t = scrollstats::start();
         // Layers that are tiles cost no raster per run and frame: such a page may be cut finer.
         let plan_limit = if self.tiled_layers_on && self.tiled_base { tiled_layers::MAX_PIECES } else { LayerPlan::MAX_LAYERS };
@@ -2946,15 +3276,17 @@ impl Worker {
                 // plan the layer tiles decline is staged (and flattened when it does not fit).
                 let tiled = self.tiled_layers_on && self.tiled_base && scroll_free && whole_origin && !nested_sticky
                     && layers_are_scroll_free(&page.display_list, &plan)
-                    && !plan.layers.iter().any(|l| matches!(l.0, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_)))
-                    && self.layer_tiles.would_take(&tiled_layer_input(page, &plan.layers, s, (w, self.view.height), (w, h), origin, None));
+                    && self.layer_tiles.would_take(&tiled_layers::LayerInput {
+                        backdrops: self.tile_transport && backdrop_tiles() && !tiled::needs_whole_paint_base(&page.display_list.items[..plan.base]),
+                        ..tiled_layer_input(page, &plan.layers, s, (w, self.view.height), (w, h), origin, None)
+                    });
                 if !tiled {
                     staged = stage_mobile_layers(&page.display_list, &plan, self.view, &page.fonts, &self.layer_cache, &mut self.paint_stats, &mut self.over_budget)?;
                 }
             }
             Ok(plan)
         });
-        let independent = plan.as_ref().is_ok_and(|p| layers_are_scroll_free(&page.display_list, p));
+        let mut independent = plan.as_ref().is_ok_and(|p| layers_are_scroll_free(&page.display_list, p));
         // A marker baked into a moving clip cannot move independently of
         // that clip. Use one raster in that case, so the browser can apply
         // the painted scroll offset to all its children's anchors.
@@ -2985,12 +3317,22 @@ impl Worker {
         // that has a backdrop layer cannot have tiles for them, so they join the base tiles instead.
         #[cfg(target_os = "android")]
         let plan = plan.map(|p| if self.tiled_layers_on && self.tiled_base && crate::lab::isolated() { fold_leading_scroll_layers(p) } else { p });
+        let has_page_fixed = !page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none());
+        // Nothing stays in the base of a clear document, with or without a plan.
+        let plan = if clear {
+            let plan = layers_only(plan, page.display_list.items.len(), plan_limit);
+            // (The whole list in one scrolling layer: a fixed box in it may be
+            // inside a group, where the runs are not looked for.)
+            independent = layers_are_scroll_free(&page.display_list, &plan) && !(has_page_fixed && plan.layers.iter().all(|l| l.0 == LayerKind::Scroll));
+            Some(plan)
+        } else {
+            plan
+        };
         let plan_is_some = plan.is_some();
         // Can pixels of the previous frame be shifted and reused when the
         // page scrolls? Not with fixed backgrounds (the list is rebuilt per
         // scroll position) or fixed / sticky content outside its own layer
         // (it would be painted for one scroll position inside the canvas).
-        let has_page_fixed = !page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none());
         let reusable = scroll_free && match &plan {
             Some(_) => independent,
             None => !has_page_fixed,
@@ -3013,7 +3355,10 @@ impl Worker {
         let base_end = fixed_split.unwrap_or(page.display_list.items.len());
         let fixed_origin = (sx - origin.0, sy - origin.1);
         let raster_view = Rect::new(0.0, 0.0, w as f32, h as f32);
-        let background = page.background;
+        // As it shows; the list paints a translucent one itself. What the base
+        // of a clear document is filled with over white: nothing.
+        let background = if clear { Color::TRANSPARENT } else { over_white(page.background) };
+        let list_paints_it = page.background.a < 255;
         // Without reusable pixels the damage is relative to the viewport.
         let fixed_scroll = (fixed && !reusable).then_some(self.scroll);
         // Damage is relative to the viewport when fixed items are present.
@@ -3023,6 +3368,10 @@ impl Worker {
         // With fixed/sticky items only reuse pixels for an unmoved viewport.
         // `partial`: the cached pixels brought up to date; `spare`: a
         // canvas of the right size to repaint fully.
+        if let Some(far) = &self.far {
+            // Frames of its own have gone out: the last one sent from here is not what is shown.
+            if far.begin_paint() { self.last_sent = None; }
+        }
         let base_t = scrollstats::start();
         let pp_base_t = Instant::now();
         if pp_items { rabbithole_engine::layout::paint::start_item_profile(); }
@@ -3053,11 +3402,24 @@ impl Worker {
         let mut old_origin = None;
         // The plan's runs from tiles: each is a transparent layer with its own tile grid.
         let mut tile_layers: Option<Vec<tiled_layers::RunFrame>> = None;
-        if let Some(p) = plan.as_ref().filter(|_| self.tiled_layers_on && self.tiled_base && reusable && !backdrop && !nested_sticky && whole_origin) {
+        if let Some(p) = plan.as_ref().filter(|_| self.tiled_layers_on && self.tiled_base && reusable && !nested_sticky && whole_origin) {
             // The base must come as tiles too, or the frame cannot carry layers a compositor moves.
             let animated = (want_layers && !tiled::needs_whole_paint_base(&page.display_list.items[..base_end])).then_some(&page.display_list.animated[..]);
-            let input = tiled_layer_input(page, &p.layers, s, (w, self.view.height), (w, h), origin, animated);
-            if self.layer_tiles.check(&input).is_ok() {
+            let mut input = tiled_layer_input(page, &p.layers, s, (w, self.view.height), (w, h), origin, animated);
+            input.backdrops = self.tile_transport && backdrop_tiles() && !tiled::needs_whole_paint_base(&page.display_list.items[..base_end]);
+            // The base and the layers share the slots of the tab.
+            #[cfg(target_os = "android")]
+            {
+                // (Not what the base holds: its margins make room below. And that says nothing when
+                // content has just moved between it and the layers.)
+                let base = if self.layer_tiles.same_shape(&p.layers) { self.tiles.bytes().min(tiled::shown_bytes(w, self.view.height)) } else { 0 };
+                self.layer_tiles.set_limit(tiled_layers::share_pixels(base));
+            }
+            let fits = self.layer_tiles.check(&input);
+            if let (Err(why), true) = (&fits, scrollstats::on()) {
+                scrollstats::trace(&format!("layer tiles declined: {why:?}; {}", rabbithole_engine::layout::paint::census(&page.display_list.items[base_end..])));
+            }
+            if fits.is_ok() {
                 let mut work = tiled_layers::LayerWork::default();
                 let frames = self.layer_tiles.update(&input, &mut work);
                 self.paint_stats.layer_tiles_rastered += work.rastered as u64;
@@ -3068,6 +3430,9 @@ impl Worker {
                 scrollstats::add(Stat::TilesRastered, work.rastered as u64);
                 scrollstats::add(Stat::TilesReused, work.reused as u64);
                 scrollstats::add(Stat::TileRasterUs, work.raster_ns / 1000);
+                if scrollstats::on() {
+                    scrollstats::trace(&format!("layers hold {} KiB of {} KiB, the base {} KiB", self.layer_tiles.pixel_bytes() >> 10, self.layer_tiles.limit() >> 10, self.tiles.bytes() >> 10));
+                }
                 // Holding more pixels than the budget allows: the layers are painted the old way for a while.
                 if self.layer_tiles.over_budget() {
                     if scrollstats::on() { scrollstats::trace("layer tiles over budget"); }
@@ -3075,6 +3440,19 @@ impl Worker {
                     tile_layers = Some(frames);
                 }
             }
+        }
+        #[cfg(target_os = "android")]
+        if layered && self.active {
+            // (Such a page scrolls at the pace of its thread: said once each time it starts.)
+            let why = match (&tile_layers, &plan) {
+                (Some(_), _) => None,
+                (None, None) => Some(format!("no plan: {}", self.fixed_trace.unwrap_or_default())),
+                (None, Some(p)) => Some(format!("tiles={} free={reusable} nested={nested_sticky} whole={whole_origin} layers={}", self.tiled_layers_on && self.tiled_base, p.layers.len())),
+            };
+            if why.is_some() != self.painted_whole.is_some() {
+                crate::gui::memlog::log_line(&format!("layers without tiles: {} (held {} KiB, limit {} KiB, base {} KiB)", why.as_deref().unwrap_or("no longer"), self.layer_tiles.pixel_bytes() >> 10, self.layer_tiles.limit() >> 10, self.tiles.bytes() >> 10));
+            }
+            self.painted_whole = why;
         }
         if tile_layers.is_none() {
             self.layer_tiles.reset();
@@ -3095,12 +3473,16 @@ impl Worker {
         // Android merges the rows of content above sticky boxes into the base's pixels, which
         // tiles do not hold: a page with such layers as bands is sent as a canvas (layers that
         // are tiles travel in the frame and need no merge).
-        let merges_into_base = cfg!(target_os = "android") && tile_layers.is_none() && plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| matches!(l.0, LayerKind::Scroll | LayerKind::Animated(_))));
+        let merges_into_base = cfg!(target_os = "android") && !clear && tile_layers.is_none() && plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| matches!(l.0, LayerKind::Scroll | LayerKind::Animated(_))));
         // (A backdrop layer reads only the rows under it: those are composed from the tiles below,
         // and the layer travels beside them.)
         let transport = tiled_ok && self.tile_transport && (backdrop_tiles() || !backdrop) && (plan.is_some() || overlays_idle) && !merges_into_base;
+        // Where a compositor filters what is below every such layer, the frame is good at any scroll
+        // its window covers.
+        let filtered_live = transport && tile_layers.as_ref().is_some_and(|frames| !frames.iter().any(|f| self.layer_tiles.reads_below(f)));
+        let scroll_dependent = scroll_dependent && !(reusable && filtered_live);
         if scrollstats::on() && !transport {
-            scrollstats::trace(&format!("notransport reusable={reusable} tiled_base={} base_end={} tl={} whole_origin={} whole_paint={} tt={} bd={backdrop} plan={} idle={overlays_idle} merges={merges_into_base} legacy={} over={}", self.tiled_base, base_end, tile_layers.is_some(), whole_origin, tiled::needs_whole_paint(&page.display_list.items[..base_end]), self.tile_transport, plan.is_some(), self.legacy_scroll, self.layer_tiles.over_budget()));
+            scrollstats::trace(&format!("notransport nested_sticky={nested_sticky} want_tiles={} reusable={reusable} tiled_base={} base_end={} tl={} whole_origin={} whole_paint={} tt={} bd={backdrop} plan={} idle={overlays_idle} merges={merges_into_base} legacy={} over={}", self.tiled_layers_on, self.tiled_base, base_end, tile_layers.is_some(), whole_origin, tiled::needs_whole_paint(&page.display_list.items[..base_end]), self.tile_transport, plan.is_some(), self.legacy_scroll, self.layer_tiles.over_budget()));
         }
         // (tiles, device origin of the window): what the frame carries.
         let mut exported: Option<(Vec<super::tiles::TileUpdate>, (i32, i32))> = None;
@@ -3120,12 +3502,16 @@ impl Worker {
                 // Tiles that travel as tiles keep their pixels when the window changes its height (the
                 // margins change with the speed of the scroll); a canvas must keep its size to be reused.
                 let same_size = if transport { c.canvas.tiled_size().is_some_and(|(cw, ch)| cw == w && (ch == h || self.ahead_on)) } else { c.canvas.width() == w && c.canvas.height() == h };
-                let same = same_kinds(&c) && c.fixed_scroll == fixed_scroll && (c.scale - s).abs() < 1e-4
+                let kinds = same_kinds(&c);
+                let same = (kinds || (transport && !no_split_reuse())) && c.fixed_scroll == fixed_scroll && (c.scale - s).abs() < 1e-4
                     && same_size && c.origin.0 == origin.0
                     && self.tiles.canvas_origin().is_some_and(|o| o == ((c.origin.0 * s).round() as i32, (c.origin.1 * s).round() as i32));
                 if same {
                     let dy = (dev_origin.1 - (c.origin.1 * s).round() as i32) as i64;
-                    damage = self.engine.paint_damage_detail(page, c.origin).map(|(d, changed)| {
+                    // Another plan: what was in the base may be in a layer now and the other way round (a header
+                    // that turns sticky). The base is then compared with what the base was.
+                    let was = if kinds { self.engine.paint_damage_detail(page, c.origin) } else { self.engine.paint_damage_of_base(page, c.origin, c.fixed_split.as_ref().map(|k| k.0), base_end) };
+                    damage = was.map(|(d, changed)| {
                         list_changed = changed;
                         d.into_iter().map(|r| Rect::new(r.x + c.origin.0, r.y + c.origin.1, r.w, r.h)).collect::<Vec<_>>()
                     });
@@ -3158,6 +3544,7 @@ impl Worker {
                 origin: dev_origin,
                 size: (w, h),
                 background,
+                list_paints_it,
                 damage: if reuse.is_some() { damage } else { None },
                 focus_row: ((sy + vp.height / 2.0) * s) as i32,
                 view_rows: ((sy * s).floor() as i32, ((sy + vp.height) * s).ceil() as i32),
@@ -3169,12 +3556,32 @@ impl Worker {
                 let (mt, mb) = margins_now;
                 let vh_dev = vp.height * s;
                 let protect = (input.view_rows.0 - (mt * vh_dev) as i32, input.view_rows.1 + (mb * vh_dev) as i32);
-                self.tiles.set_limits(tiled::budget_for((w, h)), Some(protect));
+                let base_budget = tiled::budget_for((w, h));
+                #[cfg(target_os = "android")]
+                let base_budget = if tile_layers.is_some() { base_budget.min(tiled_layers::SLOT_PIXELS.saturating_sub(self.layer_tiles.pixel_bytes())) } else { base_budget };
+                self.tiles.set_limits(base_budget, Some(protect));
             }
             let canvas = if transport { Canvas::new(1, 1) } else { canvas.filter(|c| c.width == w && c.height == h).unwrap_or_else(|| Canvas::new(w, h)) };
+            let list_changed_now = input.damage.is_none() || (input.list_changed && input.damage.as_ref().is_some_and(|d| !d.is_empty()));
             let out = self.tiles.update(canvas, reuse, &input);
             if transport {
                 exported = Some((self.tiles.export(dev_origin, (w, h)), dev_origin));
+                if self.far.is_some() && content_h > vp.height {
+                    // What the rows a long fling can reach are painted from, prepared once this thread has nothing else to do.
+                    let reach = (vp.height * s * FAR_REACH) as i32;
+                    let page_rows = (content_h * s).ceil() as i32 + tiled::TILE as i32;
+                    let rows = ((input.view_rows.0 - reach).max(0).div_euclid(tiled::TILE as i32) * tiled::TILE as i32, (input.view_rows.1 + reach).min(page_rows));
+                    // Again when the page changed or the scroll nears their end.
+                    let known = self.far_rows.is_some_and(|(a, b)| rows.0 >= a - reach / 2 && rows.1 <= b + reach / 2);
+                    let layers = tile_layers.as_ref().map_or(0, |_| self.layer_tiles.generation());
+                    let same = known && self.far_next.is_none() && !list_changed_now && layers == self.far_layers;
+                    self.far_next = (!same).then(|| FarNext {
+                        items: (page.display_list.items.as_ptr() as usize, page.display_list.items.len()),
+                        base_end, rows, layers,
+                        x: input.origin.0, width: w, scale: s, background: input.background,
+                        frames: tile_layers.clone().unwrap_or_default(),
+                    });
+                }
             }
             scrollstats::add(Stat::TilesRastered, out.work.rastered as u64);
             scrollstats::add(Stat::TilesReused, out.work.reused as u64);
@@ -3274,7 +3681,7 @@ impl Worker {
                         for r in &regions {
                             cv.push_clip(*r);
                             cv.fill_rect(*r, Color::WHITE);
-                            if background.a > 0 {
+                            if !list_paints_it {
                                 cv.fill_rect(*r, background);
                             }
                             cv.pop_clip();
@@ -3321,7 +3728,7 @@ impl Worker {
             None => {
                 let mut cv = spare.unwrap_or_else(|| Canvas::new(w, h));
                 cv.clear(Color::WHITE);
-                if background.a > 0 {
+                if !list_paints_it {
                     cv.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background);
                 }
                 // Fixed content (interleaved in stacking order) is painted
@@ -3380,18 +3787,28 @@ impl Worker {
         let mut layers = Vec::new();
         let mut cache = Vec::new();
         let mut backdrops = std::mem::take(&mut self.backdrop_cache);
+        // Which items went into which layer of the frame (counted from the base), for
+        // what lies under its remote frames.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let unders_due = self.remote.has_children();
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let mut under_runs = if unders_due { vec![UnderRun { items: UnderItems::Range(0..base_end), layer: 0, motion: LayerMotion::Scroll }] } else { Vec::new() };
         if let Some(frames) = &tile_layers {
             // Tiled layers: bands over the canvas, or tiles in the frame.
             if !transport {
                 for f in frames.iter() {
                     if let Some(l) = self.layer_tiles.page_layer(f) {
                         layers.push(l);
+                        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                        if let (true, Some(p)) = (unders_due, &plan) {
+                            under_runs.extend(self.layer_tiles.under_items(f, &p.layers).map(|items| UnderRun { items, layer: layers.len() as u16, motion: f.motion }));
+                        }
                     }
                 }
             }
         }
         // With the base as tiles, the rows a backdrop layer reads come from them (no canvas exists).
-        let below_tiles = (transport && backdrop).then(|| {
+        let below_tiles = (transport && backdrop && tile_layers.is_none()).then(|| {
             let (updates, dev_origin) = exported.as_ref().expect("exported tiles");
             super::tiles::TiledFrame::new(tile_tree(*dev_origin, (w, h), s, background), updates.clone())
         });
@@ -3565,7 +3982,11 @@ impl Worker {
                 if let Some(t) = trace_t {
                     trace_layer(kind, how, items.len(), t.elapsed(), rabbithole_engine::layout::paint::take_item_profile());
                 }
-                if !layer.is_empty() { layers.push(layer.clone()); }
+                if !layer.is_empty() {
+                    layers.push(layer.clone());
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                    if unders_due { under_runs.push(UnderRun { items: UnderItems::Range(range.clone()), layer: layers.len() as u16, motion }); }
+                }
                 cache.push(CachedLayer { kind, motion, key, items: items.to_vec(), layer });
             }
         }
@@ -3576,6 +3997,7 @@ impl Worker {
         let tail_t = scrollstats::start();
         let raster_end = video_paint.map(|_| Instant::now());
         self.engine.mark_painted(page, damage_origin);
+        if let Some(ms) = tail_t.map(|t| t.elapsed().as_secs_f64() * 1000.0).filter(|&ms| ms > 4.0) { scrollstats::trace(&format!("mark painted ms={ms:.1}")); }
         page.incr.video_frame_pending = false;
         // UI highlights and carets go above the page's own layers. A frame with
         // any of them, or with layers merged or flattened into its pixels, is
@@ -3621,7 +4043,7 @@ impl Worker {
         #[cfg(target_os = "android")]
         let mut merged = false;
         #[cfg(target_os = "android")]
-        let frame_pixels = if share_base && !defer_copy && plan.is_some() && frame_pixels.is_none() && scroll_rows_can_merge(&layers, nested_sticky) {
+        let frame_pixels = if !clear && share_base && !defer_copy && plan.is_some() && frame_pixels.is_none() && scroll_rows_can_merge(&layers, nested_sticky) {
             // Merging paints into the frame's pixels: they need their own copy.
             // (Not when every scrolling layer lies above a layer that can draw
             // anywhere, such as a fixed header: nothing would be merged.)
@@ -3632,7 +4054,7 @@ impl Worker {
         };
         #[cfg(target_os = "android")]
         let frame_pixels = match frame_pixels {
-            Some(Pixels { width, height, data: super::frame::PixelData::Owned(data) }) if layers.iter().any(|l| l.motion == LayerMotion::Scroll) => {
+            Some(Pixels { width, height, data: super::frame::PixelData::Owned(data) }) if !clear && layers.iter().any(|l| l.motion == LayerMotion::Scroll) => {
                 merged = true;
                 pure_frame = false;
                 let t = scrollstats::start();
@@ -3692,6 +4114,22 @@ impl Worker {
         // only a flattened frame (or one without layers) is held.
         #[cfg(target_os = "android")]
         let hold_scroll = crate::lab::isolated() && has_page_fixed && (no_layers || flattened) && scroll_dependent;
+        // The bands of a clear document travel inside the frame message, which
+        // is bounded: past the bound, they are flattened and sent opaque.
+        let oversized = clear && exported.is_none() && layers.iter().map(|l| l.approx_bytes()).sum::<usize>() > CLEAR_LAYER_BYTES;
+        let (frame_pixels, scroll_dependent) = if oversized {
+            pure_frame = false;
+            let mut canvas = canvas_below(&cv, fixed_origin, s, (sx, sy), &layers);
+            let moving = layers.iter().any(|l| l.motion != LayerMotion::Scroll);
+            layers.clear();
+            (Some(Pixels::from_canvas(&mut canvas)), scroll_dependent || moving)
+        } else {
+            (frame_pixels, scroll_dependent)
+        };
+        #[cfg(target_os = "android")]
+        let whole = !flattened && !oversized;
+        #[cfg(not(target_os = "android"))]
+        let whole = !oversized;
         let mut cache_canvas = std::mem::replace(&mut cv, Canvas::new(1, 1));
         // The frame and the cache hold one buffer; the next paint takes it back
         // once the frame is gone.
@@ -3701,8 +4139,9 @@ impl Worker {
             None if transport => CacheCanvas::Tiled { width: w, height: h },
             None => CacheCanvas::Own(cache_canvas),
         };
-        self.cache = Some(PaintCache { fixed_tail, fixed_split: split_kinds, fixed_scroll, canvas: cache_canvas, origin, scale: s });
+        self.cache = Some(PaintCache { fixed_tail, fixed_split: split_kinds, fixed_scroll, clear, canvas: cache_canvas, origin, scale: s });
 
+        let put_off = transport && self.scrolls_now() && self.page.as_ref().is_some_and(|p| p.has_video_sources());
         let page = self.page.as_mut().expect("page");
         let mut buttons = Vec::new();
         collect_blocked_buttons(page, &mut buttons);
@@ -3711,15 +4150,24 @@ impl Worker {
         let mut containers = Vec::new();
         collect_scroll_containers(&page.layout.root, false, &mut containers);
         collect_frame_containers(page, (0.0, 0.0), None, &mut containers);
+        let touch_areas = self.engine.touch_areas(page);
+        self.sent_touch_areas = touch_areas.clone();
         let covered = Rect::new(origin.0, origin.1, w as f32 / s, h as f32 / s);
         self.frame_seq += 1;
         let viewport = Rect::new(sx, sy, vp.width, vp.height);
         // The inspector, find bar and text edits are painted over the page
         // and would be covered by a video layer. A focus ring only matters
         // when it overlaps a video (a tapped control often keeps focus).
-        let video: Vec<VideoLayer> = if self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty() {
+        self.videos_put_off = put_off && page.hold_video_layers();
+        let video: Vec<VideoLayer> = if self.videos_put_off {
+            Vec::new()
+        } else if self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty() {
             let ring = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page).and_then(|n| page.rect_of(n)).map(|r| Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0));
+            let planes_t = scrollstats::start();
             let planes = page.video_planes_in_raster(viewport, s, origin.1);
+            if let Some(ms) = planes_t.map(|t| t.elapsed().as_secs_f64() * 1000.0).filter(|&ms| ms > 4.0) {
+                scrollstats::trace(&format!("video planes={} ms={ms:.1} clips={:?}", planes.len(), planes.iter().map(|p| p.0.device_clip()).collect::<Vec<_>>()));
+            }
             // A fixed element reports page coordinates of the scrolled view.
             let covered_by_ring = ring.is_some_and(|r| planes.iter().any(|(p, _, _)|
                 !r.intersect(&p.clip).is_empty() || !r.translate(sx, sy).intersect(&p.clip).is_empty()));
@@ -3759,9 +4207,42 @@ impl Worker {
         } else {
             Arc::default()
         };
+        // What lies under the remote frames inside their own layers, for those without a background.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let unders = if unders_due {
+            if let (true, Some(frames), Some(p)) = (transport, &tile_layers, &plan) {
+                under_runs.extend(frames.iter().enumerate().filter_map(|(i, f)| {
+                    self.layer_tiles.under_items(f, &p.layers).map(|items| UnderRun { items, layer: i as u16 + 1, motion: f.motion })
+                }));
+            }
+            #[cfg(target_os = "android")]
+            if flattened {
+                // Everything went into the base, at the painted scroll.
+                under_runs = vec![UnderRun { items: UnderItems::Range(0..page.display_list.items.len()), layer: 0, motion: LayerMotion::Scroll }];
+            } else if merged {
+                // Rows of some layers went into the base: which ones is not known here.
+                under_runs.clear();
+            }
+            // The bands went into one canvas.
+            if oversized { under_runs.clear(); }
+            let canvas = UnderCanvas { scale: s, scroll: (sx, sy), origin, size: (w, h), viewport: (self.view.width, self.view.height), fill: if list_paints_it { Color::TRANSPARENT } else { background } };
+            Arc::new(page.remote_frame_unders(canvas, &under_runs))
+        } else {
+            Arc::default()
+        };
         let mut frame = Frame {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             mattes,
+            // A frame with a video is sent opaque: its picture is composited
+            // over the layers against an opaque page.
+            backdrop: if clear && whole && video.is_empty() {
+                let dark = page.doc.html_element().and_then(|html| page.styles.get(html)).is_some_and(|s| s.color_scheme_dark);
+                Backdrop::Clear { dark }
+            } else {
+                Backdrop::Opaque
+            },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            unders,
             #[cfg(target_os = "android")]
             hold_scroll,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -3772,7 +4253,7 @@ impl Worker {
             seq: self.frame_seq,
             canvas,
             tiles: exported.take().map(|(mut updates, dev_origin)| {
-                let mut infos = vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None }];
+                let mut infos = vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }];
                 for (i, f) in tile_layers.iter().flatten().enumerate() {
                     infos.push(self.layer_tiles.info(f, i as u16 + 1));
                     updates.extend(self.layer_tiles.updates(f, i as u16 + 1));
@@ -3780,7 +4261,7 @@ impl Worker {
                 super::tiles::TiledFrame::new(Arc::new(super::tiles::LayerTree {
                     layers: infos,
                     scale: s,
-                    background: if page.background.a > 0 { page.background } else { Color::WHITE },
+                    background: if background.a > 0 { background } else { Color::WHITE },
                 }), updates)
             }),
             origin,
@@ -3788,10 +4269,27 @@ impl Worker {
             scroll: (sx, sy),
             content: (page.content_width(), page.content_height()),
             min_scroll_x: page.viewport_scroll_end().0.min(0.0),
-            background: if page.background.a > 0 { page.background } else { Color::WHITE },
+            background: if background.a > 0 { background } else { Color::WHITE },
             scroll_containers: Arc::new(containers),
+            touch_areas,
             blocked_buttons: Arc::new(blocked_buttons),
         };
+        // Layers that read what is below them, from the frame's own tiles.
+        for (i, f) in tile_layers.iter().flatten().enumerate() {
+            if !self.layer_tiles.reads_below(f) { continue; }
+            let bd_t = Instant::now();
+            let id = i + 1;
+            if self.layer_tiles.fill_backdrop(f, s, &page.fonts, |rects| frame.compose_below(id, f.window.size, rects)) {
+                self.paint_stats.backdrop_rasters += 1;
+            }
+            if let Some(t) = frame.tiles.as_mut() {
+                let mut updates = std::mem::take(&mut t.updates);
+                updates.retain(|u| u.key.layer as usize != id);
+                updates.extend(self.layer_tiles.updates(f, id as u16));
+                *t = super::tiles::TiledFrame::new(t.tree.clone(), updates);
+            }
+            pp.backdrop_us += bd_t.elapsed().as_micros() as u64;
+        }
         self.paint_stats.nanos += paint_start.elapsed().as_nanos() as u64;
         #[cfg(test)]
         {
@@ -3809,13 +4307,17 @@ impl Worker {
             layers: frame.layers.clone(),
             origin: frame.origin, scale: frame.scale, scroll: frame.scroll, content: frame.content, background: frame.background,
             remote_revision: frame_remote_revision(&frame), mattes: frame_mattes(&frame), containers: frame.scroll_containers.clone(),
-            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev, l.props)).collect())),
+            backdrop: frame.backdrop,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            unders: frame.unders.clone(),
+            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev, l.props, l.backdrop.clone())).collect())),
         };
         let same_as_sent = pure_frame && no_pixel_damage && partial_paint && (plan_is_some || defer_copy || transport) && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
             && !skip_send_off()
             && self.last_sent.as_ref().is_some_and(|l| l.layers.len() == sig.layers.len() && l.layers.iter().zip(&sig.layers).all(|(a, b)| Arc::ptr_eq(a, b)) && l.tiles == sig.tiles && l.origin == sig.origin && l.scale == sig.scale && l.scroll == sig.scroll
                 && l.content == sig.content && l.background == sig.background && l.remote_revision == sig.remote_revision
                 && (Arc::ptr_eq(&l.mattes, &sig.mattes) || *l.mattes == *sig.mattes)
+                && l.backdrop == sig.backdrop && same_unders(l, &sig)
                 && (Arc::ptr_eq(&l.containers, &sig.containers) || *l.containers == *sig.containers));
         if same_as_sent {
             self.frame_seq -= 1;
@@ -3827,6 +4329,9 @@ impl Worker {
                 all.push((self.tab_id, self.paint_stats));
             }
             pp.skipped = true;
+            // (What the browser has: the layers' steps are addressed to that frame.)
+            frame.seq = self.frame_seq;
+            if let Some(far) = &self.far { far.end_paint(&frame, self.view.height as i32, self.layer_tiles.dropped(tile_layers.as_deref().unwrap_or_default()), None); }
             pp.total_us = paint_start.elapsed().as_micros() as u64;
             if pp_on { pp.emit(); }
             return;
@@ -3847,6 +4352,23 @@ impl Worker {
             }
         }
         self.last_sent = Some(sig);
+        self.shown_from = (overlays_idle && !self.fast_images_active && frame.video.is_empty() && frame.raster_timing.is_none()).then(|| ShownFrom {
+            size: (self.view.width, self.view.height),
+            viewport: (vp.width, vp.height),
+            scale: s,
+            scroll: (sx, sy),
+            margins: margins_now,
+            scroll_dir: dir as i32,
+            fonts: page.fonts.selection_generation(),
+            remote_revision: frame_remote_revision(&frame),
+            content: frame.content,
+            min_scroll_x: frame.min_scroll_x,
+            background: page.background,
+            fixed: (fixed, page.layout.depends_on_page_scroll()),
+            containers: frame.scroll_containers.clone(),
+            buttons: frame.blocked_buttons.clone(),
+            generation: page.incr.generation(),
+        });
         // A frame whose animated layers a compositor moves: later ticks may follow it with properties alone.
         self.anim_follow = None;
         if want_layers && !page.display_list.animated.is_empty() {
@@ -3859,8 +4381,15 @@ impl Worker {
                 self.anim_follow = Some(AnimFollow { seq: frame.seq, layers, props, scroll: (sx, sy), scale: s, size: (self.view.width, self.view.height), remote_revision: frame_remote_revision(&frame) });
             }
         }
+        tiled::note_still(self.tab_id, false);
         let pp_send_t = Instant::now();
-        self.send(FromContent::Frame(frame));
+        match &self.far {
+            Some(far) => {
+                let (sink, tab, epoch, out) = (&self.sink, self.tab_id, self.epoch, frame.clone());
+                far.end_paint(&frame, self.view.height as i32, self.layer_tiles.dropped(tile_layers.as_deref().unwrap_or_default()), Some(Box::new(move || sink(tab, epoch, FromContent::Frame(out)))));
+            }
+            None => self.send(FromContent::Frame(frame)),
+        }
         pp.send_us = pp_send_t.elapsed().as_micros() as u64;
         pp.total_us = paint_start.elapsed().as_micros() as u64;
         if pp_on { pp.emit(); }
@@ -4114,11 +4643,11 @@ impl Worker {
         let result = self.page_op(|engine, page| {
             let mut r = engine.touch(page, engine_phase, id, x, y, mods, cancelable);
             let out = std::mem::take(&mut r.outcome);
-            ((r.prevented, crate::gui::touch::action_bits(r.touch_action)), out)
+            ((r.prevented, crate::gui::touch::action_bits(r.touch_action), answer && engine.touch_listening(page)), out)
         });
         if answer {
-            let (prevented, touch_action) = result.unwrap_or((false, crate::gui::touch::TOUCH_ACTION_AUTO));
-            self.send(FromContent::TouchAck { seq, prevented, touch_action });
+            let (prevented, touch_action, listening) = result.unwrap_or((false, crate::gui::touch::TOUCH_ACTION_AUTO, false));
+            self.send(FromContent::TouchAck { seq, prevented, touch_action, listening });
         }
     }
 
@@ -4910,9 +5439,15 @@ enum Overlays {
 const FLATTENED_CACHE_BYTES: usize = 64 << 20;
 
 /// The layer tree of a frame whose base layer is tiles: the base layer's window.
+/// A page's background as it shows on white (or none).
+fn over_white(c: Color) -> Color {
+    let mix = |v: u8| ((v as u32 * c.a as u32 + 255 * (255 - c.a as u32) + 127) / 255) as u8;
+    if c.a == 0 { c } else { Color { r: mix(c.r), g: mix(c.g), b: mix(c.b), a: 255 } }
+}
+
 fn tile_tree(dev_origin: (i32, i32), size: (u32, u32), scale: f32, background: Color) -> Arc<super::tiles::LayerTree> {
     Arc::new(super::tiles::LayerTree {
-        layers: vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None, props: None }],
+        layers: vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }],
         scale,
         background,
     })
@@ -4936,7 +5471,33 @@ fn tiled_layer_input<'a>(page: &'a Page, runs: &'a [(LayerKind, std::ops::Range<
         min_scroll_x: page.viewport_scroll_end().0.min(0.0),
         page_scroll: page.page_scroll,
         viewport_css: (page.viewport.width, page.viewport.height),
+        backdrops: false,
     }
+}
+
+/// Most raster bytes the layers of a clear document may put in its frame.
+const CLEAR_LAYER_BYTES: usize = 48 << 20;
+
+/// Does anything of the list read the pixels below it in other layers?
+/// (A group paints its items apart: what they read stays inside it.)
+fn reads_below(items: &[DisplayItem]) -> bool {
+    items.iter().any(|item| matches!(item, DisplayItem::BackdropFilter { .. } | DisplayItem::LayerBlend(_) | DisplayItem::Blended { .. })
+        || matches!(item, DisplayItem::Transform3d(g) if g.blend != 0))
+}
+
+/// `plan` with every item of a list of `items` in its layers and none in the
+/// base: what was the base becomes the first, scrolling, layer. Without a plan,
+/// or without room for one more layer (`limit`), the whole list is one.
+fn layers_only(plan: Option<LayerPlan>, items: usize, limit: usize) -> LayerPlan {
+    if let Some(mut plan) = plan {
+        if plan.base == 0 { return plan; }
+        if plan.layers.len() < limit {
+            plan.layers.insert(0, (LayerKind::Scroll, 0..plan.base));
+            plan.base = 0;
+            return plan;
+        }
+    }
+    LayerPlan { base: 0, layers: vec![(LayerKind::Scroll, 0..items)] }
 }
 
 /// Does a sticky box sit inside another one? Its own travel then adds to
@@ -5823,13 +6384,15 @@ fn collect_blocked_buttons(page: &Page, out: &mut Vec<(NodeId, Rect, bool)>) {
     if page.doc.media_ui.values().all(|u| !u.blocked) {
         return;
     }
-    fn walk(b: &LayoutBox, fixed: bool, page: &Page, out: &mut Vec<(NodeId, Rect, bool)>) {
+    // (Few: looked through for each box, where a hash of every box's node cost far more.)
+    let blocked: Vec<NodeId> = page.doc.media_ui.iter().filter(|(_, u)| u.blocked).map(|(n, _)| *n).collect();
+    fn walk(b: &LayoutBox, fixed: bool, page: &Page, blocked: &[NodeId], out: &mut Vec<(NodeId, Rect, bool)>) {
         if out.len() >= BLOCKED_BUTTONS_MAX {
             return;
         }
         let fixed = fixed || b.fixed;
-        if let Some(n) = b.node.filter(|_| !fixed) {
-            if let Some(u) = page.doc.media_ui.get(&n).filter(|u| u.blocked) {
+        if let Some(n) = b.node.filter(|n| !fixed && blocked.contains(n)) {
+            if let Some(u) = page.doc.media_ui.get(&n) {
                 if page.doc.attr(n, "controls").is_none() {
                     if let Some(target) = page.video_button_target(n) {
                         let (sx, sy) = page.page_scroll;
@@ -5843,10 +6406,10 @@ fn collect_blocked_buttons(page: &Page, out: &mut Vec<(NodeId, Rect, bool)>) {
             }
         }
         for c in &b.children {
-            walk(c, fixed, page, out);
+            walk(c, fixed, page, blocked, out);
         }
     }
-    walk(&page.layout.root, false, page, out);
+    walk(&page.layout.root, false, page, &blocked, out);
 }
 
 /// The most play buttons a frame lists (the host accepts 64).
@@ -5857,13 +6420,13 @@ fn collect_scroll_containers(b: &LayoutBox, fixed: bool, out: &mut Vec<super::fr
     if out.len() >= 256 {
         return;
     }
-    b.visit_user_scroll_containers(|info, in_fixed| {
+    b.visit_user_scroll_containers(|info, in_fixed, seen| {
         let (x, y) = info.user_axes;
         let pr = info.viewport;
         let can_x = x && overflows(info.content_width, pr.w);
         let can_y = y && overflows(info.content_height, pr.h);
         if can_x || can_y {
-            out.push((pr, fixed || in_fixed, can_x, can_y));
+            out.push((seen, fixed || in_fixed, can_x, can_y));
         }
         out.len() < 256
     });
@@ -6159,10 +6722,21 @@ fn no_damage_off() -> bool {
     *OFF.get_or_init(|| std::env::var_os("RH_NO_DAMAGE_LAYER_REUSE").is_some())
 }
 
+/// `RH_NO_EARLY_SKIP=1`: a paint of an unchanged page does its work and finds out at the end.
+fn early_skip_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("RH_NO_EARLY_SKIP").is_some())
+}
+
 fn skip_send_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("RH_NO_SKIP_SEND").is_some())
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn same_unders(a: &LastSent, b: &LastSent) -> bool { Arc::ptr_eq(&a.unders, &b.unders) || *a.unders == *b.unders }
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+fn same_unders(_: &LastSent, _: &LastSent) -> bool { true }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 fn frame_remote_revision(f: &Frame) -> u64 { f.remote_revision }

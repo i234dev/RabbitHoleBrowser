@@ -2332,7 +2332,7 @@ fn cssom_style_sheet_edits_reach_the_engine() {
         console.log(c.cssRules.length, c.cssRules[0].name, c.cssRules[0].findRule('to').keyText, c.cssRules[1].style.getPropertyValue('color'));
         "#,
     );
-    assert_eq!(out, vec!["true 1 p red 1", "2 true (min-width: 10px) .a { margin: 0; }", "2 k 100% green"]);
+    assert_eq!(out, vec!["true 1 p red 1", "2 true (min-width: 10px) .a { margin: 0px; }", "2 k 100% green"]);
     let style = env.doc.element_by_id("s").unwrap();
     let (_, text) = env.doc.sheet_overrides.get(&style).cloned().expect("sheet override");
     assert!(text.contains("p { color: blue; }") && text.contains("@media (min-width: 10px)"), "{text}");
@@ -3433,6 +3433,155 @@ fn canvas_coordinates_are_converted_like_any_number() {
             "TypeError: Failed to execute 'arc' on 'CanvasRenderingContext2D': 5 arguments required, but only 3 present.",
         ]
     );
+}
+
+/// A shadow of any blur and offset is drawn or left out; the shape is there.
+#[test]
+fn canvas_shadows_of_any_size_leave_the_shape() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=20 height=20></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        ctx.shadowColor = 'red';
+        const px = (x, y) => ctx.getImageData(x, y, 1, 1).data[3];
+        const seen = new Set();
+        for (const blur of [0, 1000, 1.43e9, 1.44e9, 2e9, 1e300]) for (const offset of [0, 3e9, -3e9, 1e300, -1e300]) for (const width of [4, 5]) {
+            ctx.clearRect(0, 0, 20, 20);
+            ctx.shadowBlur = blur; ctx.shadowOffsetX = ctx.shadowOffsetY = offset;
+            ctx.fillRect(1, 1, width, 4); ctx.font = '10px serif'; ctx.fillText('x', 12, 12);
+            seen.add(px(2, 2));
+        }
+        ctx.clearRect(0, 0, 20, 20); ctx.shadowBlur = 0; ctx.shadowOffsetX = 10; ctx.shadowOffsetY = 0;
+        ctx.fillRect(1, 1, 4, 4);
+        console.log([...seen].join(), px(12, 2), px(8, 2));
+        "#,
+    );
+    assert_eq!(out, ["255 255 0"]);
+}
+
+/// Text drawn with a line of any width takes no longer than the canvas is big.
+#[test]
+fn canvas_text_is_stroked_with_a_line_of_any_width() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=200 height=60></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        ctx.font = '40px serif';
+        for (const [width, scale] of [[400, 1], [1e6, 1], [1e300, 1], [1, 1000]]) {
+            ctx.clearRect(0, 0, 200, 60); ctx.save();
+            ctx.lineWidth = width; ctx.scale(scale, scale); ctx.strokeText('Hello', 10 / scale, 50 / scale);
+            ctx.restore();
+            console.log(scale > 1 || ctx.getImageData(0, 0, 200, 60).data.some((v) => v));
+        }
+        "#,
+    );
+    assert_eq!(out, ["true", "true", "true", "true"]);
+}
+
+/// The radii of a rounded rectangle are converted before the state is read.
+#[test]
+fn canvas_round_rect_converts_its_radii_first() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=40 height=20></canvas></body></html>",
+        r#"
+        const c = document.getElementById('c'), ctx = c.getContext('2d');
+        const px = (x, y) => ctx.getImageData(x, y, 1, 1).data[3];
+        ctx.beginPath(); ctx.roundRect(0, 0, 10, 10, { get x() { ctx.translate(20, 0); return 1; }, y: 1 }); ctx.fill();
+        console.log(px(5, 5), px(25, 5));
+        ctx.beginPath(); ctx.roundRect(0, 0, 10, 10, [{ get y() { c.width = 40; return 1; } }]); ctx.fill();
+        console.log(px(5, 5), px(25, 5));
+        const log = [];
+        ctx.roundRect({ valueOf() { log.push('x'); return NaN; } }, 0, 1, 1, [{ get x() { log.push('rx'); return -1; }, get y() { log.push('ry'); return 1; } }, 1, 1, 1, 1]);
+        console.log(log.join());
+        for (const radii of [[], [1, 1, 1, 1, 1], [-1, NaN], [{ x: -1 }], [1, NaN, -1]]) {
+            try { ctx.roundRect(0, 0, 1, 1, radii); console.log('drawn'); } catch (e) { console.log(e.name); }
+        }
+        "#,
+    );
+    assert_eq!(out, ["0 255", "255 0", "x,rx,ry", "RangeError", "RangeError", "RangeError", "RangeError", "drawn"]);
+}
+
+/// What the paths no one holds take is given back before one is refused, and
+/// a path that is held is refused past the limit.
+#[test]
+fn canvas_paths_that_are_garbage_leave_room_for_others() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const big = () => { const p = new Path2D(); p.rect(0, 0, 1, 1); while (true) { try { p.addPath(p); } catch (e) { return [p, e.name]; } } };
+        const doubled = (n) => { const p = new Path2D(); p.rect(0, 0, 1, 1); for (let i = 0; i < n; i++) p.addPath(p); return p; };
+        console.log(big()[1]);
+        for (let i = 0; i < 40; i++) doubled(17);
+        console.log('loop');
+        [2, 1].sort(() => { for (let i = 0; i < 12; i++) doubled(17); new Path2D().lineTo(1, 1); return 0; });
+        console.log('sort');
+        let kept = [], refused = '';
+        try { for (let i = 0; i < 100; i++) kept.push(doubled(17)); } catch (e) { refused = e.name; }
+        console.log(refused, kept.length > 4);
+        kept = null;
+        doubled(17);
+        console.log('again');
+        "#,
+    );
+    assert_eq!(out, ["RangeError", "loop", "sort", "RangeError true", "again"]);
+}
+
+/// The last point of a path stays where it was drawn when the transform
+/// changes, and is that of the path added last.
+#[test]
+fn canvas_paths_go_on_from_the_last_point_recorded() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=200 height=100></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        const drawn = (f) => { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, 200, 100); ctx.beginPath(); f(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.stroke(); return ctx.getImageData(0, 0, 200, 100).data.join(); };
+        const plain = drawn(() => { ctx.moveTo(0, 50); ctx.arcTo(100, 0, 150, 0, 20); });
+        console.log(drawn(() => { ctx.moveTo(0, 50); ctx.translate(100, 0); ctx.arcTo(0, 0, 50, 0, 20); }) === plain);
+        console.log(drawn(() => { ctx.scale(2, 2); ctx.moveTo(0, 25); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.arcTo(100, 0, 150, 0, 20); }) === plain);
+        // (No way back through this one.)
+        console.log(drawn(() => { ctx.moveTo(40, 50); ctx.scale(0, 1); ctx.arcTo(100, 0, 150, 0, 20); }) === drawn(() => { ctx.moveTo(40, 50); ctx.lineTo(0, 0); }));
+        const make = (closed) => { const p = new Path2D(); p.moveTo(10, 10); p.lineTo(60, 10); p.quadraticCurveTo(70, 10, 70, 30); if (closed) p.closePath(); return p; };
+        let q = make(false);
+        const added = (m, f) => drawn(() => { const p = new Path2D(); p.addPath(q, m); f(p); ctx.stroke(p); });
+        const parts = (f, closed = false) => drawn(() => { const p = make(closed); f(p); ctx.stroke(p); });
+        console.log(added(undefined, (p) => p.lineTo(20, 80)) === parts((p) => { p.moveTo(70, 30); p.lineTo(20, 80); }));
+        console.log(added(undefined, (p) => p.closePath()) === parts(() => {}));
+        q = make(true);
+        console.log(added(undefined, (p) => p.lineTo(20, 80)) === parts((p) => { p.moveTo(10, 10); p.lineTo(20, 80); }, true));
+        console.log(added({ e: 30 }, (p) => p.lineTo(20, 80)) !== parts((p) => { p.moveTo(10, 10); p.lineTo(20, 80); }, true), added({ e: 30 }, (p) => p.lineTo(20, 80)) !== added({ e: 30 }, () => {}));
+        console.log(added(undefined, (p) => p.addPath(new Path2D())) === parts(() => {}, true));
+        "#,
+    );
+    assert_eq!(out, ["true", "true", "true", "true", "true", "true", "true true", "true"]);
+}
+
+/// A subpath that is a single point has nothing to stroke, whatever the caps.
+#[test]
+fn canvas_strokes_leave_out_subpaths_without_a_line() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=60 height=60></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        const shapes = {
+            point: (p) => p.moveTo(30, 30), closed: (p) => { p.moveTo(30, 30); p.closePath(); }, line: (p) => { p.moveTo(30, 30); p.lineTo(30, 30); },
+            rect: (p) => p.rect(30, 30, 0, 0), arc: (p) => p.arc(30, 30, 0, 0, 7), after: (p) => { p.moveTo(30, 30); p.closePath(); p.lineTo(40, 30); },
+            both: (p) => { p.moveTo(30, 30); p.lineTo(30, 30); p.moveTo(5, 55); p.lineTo(55, 55); p.moveTo(30, 30); },
+        };
+        ctx.lineWidth = 12;
+        for (const [name, shape] of Object.entries(shapes)) {
+            const seen = [];
+            for (const cap of ['butt', 'round', 'square']) {
+                ctx.clearRect(0, 0, 60, 60); ctx.lineCap = cap; ctx.beginPath(); shape(ctx); ctx.stroke();
+                seen.push(ctx.getImageData(27, 30, 1, 1).data[3], ctx.isPointInStroke(28, 30), ctx.getImageData(30, 55, 1, 1).data[3]);
+            }
+            console.log(name, seen.join());
+        }
+        "#,
+    );
+    let none = "0,false,0,0,false,0,0,false,0";
+    let mut want: Vec<String> = ["point", "closed", "line", "rect", "arc"].iter().map(|n| format!("{n} {none}")).collect();
+    want.extend(["after 0,true,0,255,true,0,255,true,0".to_string(), "both 0,false,255,0,false,255,0,false,255".to_string()]);
+    assert_eq!(out, want);
 }
 
 /// Every part of the state comes back as it was saved, whatever changed since,
@@ -7134,4 +7283,34 @@ fn typed_om_untyped_values_and_color_interfaces() {
             typeof Object.getOwnPropertyDescriptor(CSSColor.prototype, 'channels').set);
     "#);
     assert_eq!(out, ["CSSStyleValue CSSKeywordValue CSSStyleValue CSSStyleValue CSSStyleValue CSSUnitValue CSSKeywordValue", "0 3 2 get h function"]);
+}
+
+/// Zone libraries replace `Promise` and sandboxes delete `ReadableStream`:
+/// the streams of bodies keep the ones they were built with.
+#[test]
+fn bodies_stream_after_the_page_replaces_their_globals() {
+    let logs = logs_of("<body></body>", r#"
+        const Native = Promise;
+        globalThis.Promise = class Zone { constructor(f) { this.p = new Native(f); } then(a, b) { return this.p.then(a, b); }
+            static resolve(v) { return new Zone((r) => r(v)); } static reject(e) { return new Zone((_, r) => r(e)); } };
+        delete globalThis.ReadableStream;
+        (async () => {
+            const read = async (stream) => { let n = 0; const r = stream.getReader(); for (;;) { const { done, value } = await r.read(); if (done) return n; n += value.length; } };
+            console.log(typeof ReadableStream, await read(new Blob(['abc']).stream()), await read(new Response('hello').body));
+        })().catch((e) => console.log(String(e)));
+    "#);
+    assert_eq!(logs, ["undefined 3 5"]);
+}
+
+/// HTML's timer initialization steps call the handler with the global object
+/// as `this`, which a strict function sees.
+#[test]
+fn timer_callbacks_have_the_window_as_this() {
+    let logs = logs_of("<body></body>", r#"'use strict';
+        class Banner { static adjust(v) { this.bannerHeight = v; console.log(this === window, bannerHeight); } }
+        setTimeout(Banner.adjust, 0, 40);
+        const id = setInterval(function () { clearInterval(id); console.log(this === window); }, 1);
+        queueMicrotask(function () { console.log(this); });
+    "#);
+    assert_eq!(logs, ["undefined", "true 40", "true"]);
 }

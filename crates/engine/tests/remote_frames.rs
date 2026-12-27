@@ -1,6 +1,6 @@
 //! Runtime opt-in only. A fake network broker records every actual request.
 //! No external site, process launcher or platform-specific sandbox needed.
-use rabbithole_engine::{remote_frame_color, Engine, Page, RemoteAnchor, RemoteFrame, RemoteMessage, Viewport, REMOTE_FRAME_REDIRECT};
+use rabbithole_engine::{remote_frame_color, Engine, Page, RemoteAnchor, RemoteFrame, RemoteMessage, RemoteUnder, UnderCanvas, Viewport, REMOTE_FRAME_REDIRECT};
 use rabbithole_engine::gfx::Canvas;
 use rabbithole_engine::net::{
     BrokeredResponse, BrokeredSocket, Destination, FetchError, NetworkBroker, RedirectCheck,
@@ -1073,7 +1073,7 @@ fn matte_page(view: Viewport, body: &str) -> (Engine, Page, RemoteFrame) {
 fn composed(page: &Page, scale: f32, scroll: (f32, f32), w: u32, h: u32) -> Canvas {
     let mut cv = Canvas::new(w, h);
     cv.clear(Color::WHITE);
-    if page.background.a > 0 { cv.fill_rect(Rect::new(0., 0., w as f32, h as f32), page.background); }
+    if page.background.a == 255 { cv.fill_rect(Rect::new(0., 0., w as f32, h as f32), page.background); }
     cv.push_transform([scale, 0., 0., scale, 0., 0.]);
     rabbithole_engine::layout::paint::paint_items_region(&page.display_list.items, &mut cv, &page.fonts, scroll.0, scroll.1,
         Rect::new(0., 0., w as f32 / scale, h as f32 / scale), (0., 0.));
@@ -1109,6 +1109,10 @@ fn near(a: u32, b: u32, tolerance: u32) -> bool { a.abs_diff(b) <= tolerance }
 
 /// K + T * marker must be the owner's normal pixel, everywhere in the matte.
 fn assert_matte_matches_paint(page: &Page, m: &RemoteMatte, scale: f32, scroll: (f32, f32), w: u32, h: u32) {
+    assert_matte_matches_paint_within(2, page, m, scale, scroll, w, h);
+}
+
+fn assert_matte_matches_paint_within(most: u32, page: &Page, m: &RemoteMatte, scale: f32, scroll: (f32, f32), w: u32, h: u32) {
     let cv = composed(page, scale, scroll, w, h);
     let (ox, oy) = placement(page, m.id, scale, scroll);
     let marker = remote_frame_color(m.id);
@@ -1120,7 +1124,7 @@ fn assert_matte_matches_paint(page: &Page, m: &RemoteMatte, scale: f32, scroll: 
             let (k, t) = matte_at(m, x - ox, y - oy);
             for (c, s) in [16u32, 8, 0].into_iter().enumerate() {
                 let expected = (k[c] + (t[c] * ((marker >> s) & 255) + 127) / 255).min(255);
-                assert!(near((d >> s) & 255, expected, 2), "pixel ({x},{y}) channel {c}: painted {:#x}, K {} T {} marker {:#x}", (d >> s) & 255, k[c], t[c], (marker >> s) & 255);
+                assert!(near((d >> s) & 255, expected, most), "pixel ({x},{y}) channel {c}: painted {:#x}, K {} T {} marker {:#x}", (d >> s) & 255, k[c], t[c], (marker >> s) & 255);
             }
             checked += 1;
         }
@@ -1171,6 +1175,23 @@ fn a_frame_in_an_opacity_group_is_reported_and_composed_with_that_opacity() {
     assert!(t.iter().all(|&v| near(v, 128, 2)) && k.iter().all(|&v| near(v, 127, 2)), "{k:?} {t:?}");
     assert_eq!(found[0].id, frame.id);
     assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+}
+
+/// A translucent canvas background is one of the items: painted under them as
+/// well, the matte would not be of the page the browser shows, which then puts
+/// nothing of the frame in its place.
+#[test]
+fn a_frame_in_an_opacity_group_over_a_translucent_canvas_background_is_composed() {
+    for on in ["html", "body"] {
+        let (engine, mut page, _) = matte_page(VIEW, &format!(r#"<style>{on}{{background:rgba(255,0,0,.5)}}</style><div style="opacity:.5"><iframe src="https://child.test/a"></iframe></div>"#));
+        assert_eq!(page.background.a, 128, "{on}");
+        let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+        assert_eq!(found.len(), 1, "{on}");
+        assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+        let (shown, compared) = (composed(&page, 1., (0., 0.), 420, 260), &mut Canvas::new(420, 260));
+        engine.render(&page, compared, 0., 0.);
+        assert!(shown.data == compared.data, "{on}: the page is painted otherwise");
+    }
 }
 
 #[test]
@@ -1982,7 +2003,11 @@ fn dimmers_at_every_depth_multiply_and_line_up_at_device_scales() {
         let (k, t) = matte_at(&found[0], (50. * dpr) as i32, (40. * dpr) as i32);
         // .8 three times.
         assert!(k.iter().all(|&v| v <= 3) && t.iter().all(|&v| near(v, 131, 4)), "dpr {dpr}: {k:?} {t:?}");
-        assert_matte_matches_paint(&page, &found[0], dpr, (0., 0.), w, h);
+        // Each document's picture has one alpha for its three channels, taken
+        // from the green one. On an edge between two pixels the rounding of three
+        // pictures adds up, by the marker's color, which is another in each run:
+        // 3 is the most for every pair of a green and another channel there is.
+        assert_matte_matches_paint_within(3, &page, &found[0], dpr, (0., 0.), w, h);
         assert_eq!(found, page.remote_frame_mattes_raster(dpr, (0., 0.), (w, h)), "dpr {dpr}");
     }
 }
@@ -2266,5 +2291,168 @@ fn a_frame_below_a_sandboxed_root_does_not_navigate_the_root() {
         let out = engine.tick(&mut page);
         assert!(out.navigation.is_none(), "{:?}", out.navigation.map(|n| n.request.url.to_string()));
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The pieces of what is under a frame, put together.
+struct Whole { offset: (i32, i32), width: u32, height: u32, pixels: Vec<u32> }
+
+fn whole(u: &RemoteUnder) -> Whole {
+    let left = u.pieces.iter().map(|p| p.offset.0).min().unwrap();
+    let top = u.pieces.iter().map(|p| p.offset.1).min().unwrap();
+    let width = (u.pieces.iter().map(|p| p.offset.0 + p.width as i32).max().unwrap() - left) as u32;
+    let height = (u.pieces.iter().map(|p| p.offset.1 + p.height as i32).max().unwrap() - top) as u32;
+    let mut pixels = vec![0; (width * height) as usize];
+    let mut filled = 0;
+    for p in &u.pieces {
+        assert_eq!(p.pixels.len(), (p.width * p.height) as usize);
+        for y in 0..p.height { for x in 0..p.width {
+            let at = ((p.offset.1 - top) as u32 + y) * width + (p.offset.0 - left) as u32 + x;
+            pixels[at as usize] = p.pixels[(y * p.width + x) as usize];
+            filled += 1;
+        } }
+    }
+    assert_eq!(filled, pixels.len(), "the pieces cover their box once");
+    Whole { offset: (left, top), width, height, pixels }
+}
+
+/// A frame that paints nothing shows what the page without the frame shows:
+/// what is under it, through everything the page puts above it.
+fn assert_unders_restore_the_page(body: &str, scale: f32, scrolls: &[f32]) {
+    use rabbithole_engine::layout::paint::LayerMotion;
+    use rabbithole_engine::{UnderItems, UnderRun};
+    let view = Viewport { width: 420., height: 260. };
+    let (w, h) = ((view.width * scale) as u32, (view.height * scale) as u32);
+    let (owner, mut page, frame) = matte_page(view, body);
+    let (mut bare_owner, _) = isolated(OWNER);
+    let bare_html = format!("<style>{MATTE_CSS} iframe{{visibility:hidden}}</style>{body}");
+    let mut bare = bare_owner.load_html(&bare_html, url(OWNER), view);
+    for &scroll in scrolls {
+        for (engine, page) in [(&owner, &mut page), (&bare_owner, &mut bare)] {
+            engine.set_page_scroll(page, 0., scroll);
+            engine.flush_display_list(page);
+            engine.present(page);
+        }
+        let runs = [UnderRun { items: UnderItems::Range(0..page.display_list.items.len()), layer: 0, motion: LayerMotion::Scroll }];
+        let canvas = UnderCanvas { scale, scroll: (0., scroll), origin: (0., scroll), size: (w, h), viewport: (w, h), fill: page.background };
+        let unders = page.remote_frame_unders(canvas, &runs);
+        assert_eq!(unders.len(), 1, "scroll {scroll}: {body}");
+        assert_eq!((unders[0].id, unders[0].layer), (frame.id, 0));
+        let u = whole(&unders[0]);
+        let matte = mattes(&mut page, scale, (0., scroll), w, h).into_iter().next();
+        let (want, now) = (composed(&bare, scale, (0., scroll), w, h), composed(&page, scale, (0., scroll), w, h));
+        let (ox, oy) = placement(&page, frame.id, scale, (0., scroll));
+        let marker = remote_frame_color(frame.id);
+        let (mut seen, mut through) = (0, 0);
+        for j in 0..u.height as i32 {
+            for i in 0..u.width as i32 {
+                let (x, y) = (u.offset.0 + i, u.offset.1 + j);
+                if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 { continue; }
+                let at = (y * w as i32 + x) as usize;
+                let under = u.pixels[(j * u.width as i32 + i) as usize];
+                assert_eq!(under >> 24, 255);
+                let (k, t) = match &matte {
+                    Some(m) if x - ox >= m.offset.0 && y - oy >= m.offset.1 && x - ox < m.offset.0 + m.width as i32 && y - oy < m.offset.1 + m.height as i32 => matte_at(m, x - ox, y - oy),
+                    _ if now.data[at] & 0xff_ffff == marker => ([0; 3], [255; 3]),
+                    _ => continue,
+                };
+                through += u32::from(t != [255; 3] && t != [0; 3]);
+                for (c, s) in [16u32, 8, 0].into_iter().enumerate() {
+                    let got = (k[c] + (t[c] * ((under >> s) & 255) + 127) / 255).min(255);
+                    assert!(near(got, (want.data[at] >> s) & 255, 3), "({x},{y}) channel {c}: {got} for {}, K {} T {} at scroll {scroll}: {body}", (want.data[at] >> s) & 255, k[c], t[c]);
+                }
+                seen += 1;
+            }
+        }
+        assert!(seen > 0, "{body}");
+        assert!(matte.is_none() || through > 0 || !body.contains("rgba"), "{body}");
+        // Nothing changed: nothing is painted again.
+        let rasters = page.under_rasters();
+        assert_eq!(page.remote_frame_unders(canvas, &runs), unders);
+        assert_eq!(page.under_rasters(), rasters);
+    }
+}
+
+#[test]
+fn what_is_under_a_frame_restores_the_page_without_it() {
+    const F: &str = r#"<iframe src="https://child.test/a"></iframe>"#;
+    let page = "<style>body{background:linear-gradient(#fd8,#8df);height:900px}p{font:20px sans-serif;position:absolute;left:10px;top:20px}</style><p>Words under the frame, on more than one line of text.</p>";
+    for body in [
+        format!("{page}<div style='position:relative'>{F}</div>"),
+        // In front of it, half covering it.
+        format!("{page}<div style='position:relative'>{F}</div><div style='position:absolute;left:0;top:30px;width:300px;height:40px;background:rgba(0,40,0,.5)'></div>"),
+        // Groups, a rounded clip and a mask apply to the frame and leave what is under it.
+        format!("{page}<div style='position:relative;opacity:.4'><p>In the group</p>{F}</div>"),
+        format!("{page}<div style='position:relative;width:200px;height:100px;border-radius:30px;overflow:hidden;background:#cfc'>{F}</div>"),
+        format!("{page}<div style='position:relative;width:200px;-webkit-mask-image:linear-gradient(#000,transparent);mask-image:linear-gradient(#000,transparent)'>{F}</div>"),
+        format!("{page}<div style='position:absolute;left:33.3px;top:41.7px'>{F}</div>"),
+    ] {
+        for scale in [1., 2.625] { assert_unders_restore_the_page(&body, scale, &[0., 25.5]); }
+    }
+}
+
+#[test]
+fn a_frame_under_a_blend_mode_a_filter_or_a_rotation_has_no_answer() {
+    use rabbithole_engine::layout::paint::LayerMotion;
+    use rabbithole_engine::{UnderItems, UnderRun};
+    for style in ["mix-blend-mode:multiply", "filter:blur(2px)", "transform:rotate(9deg)"] {
+        let (_owner, mut page, _) = matte_page(VIEW, &format!(r#"<div style="{style}"><iframe src="https://child.test/a"></iframe></div>"#));
+        let runs = [UnderRun { items: UnderItems::Range(0..page.display_list.items.len()), layer: 0, motion: LayerMotion::Scroll }];
+        let canvas = UnderCanvas { scale: 1., scroll: (0., 0.), origin: (0., 0.), size: (420, 260), viewport: (420, 260), fill: page.background };
+        assert_eq!(page.remote_frame_unders(canvas, &runs), [], "{style}");
+    }
+}
+
+/// What is under the frames of `page`, all of it in one layer.
+fn unders_of(page: &mut Page, size: (u32, u32), origin: f32, scroll: f32) -> Vec<RemoteUnder> {
+    use rabbithole_engine::layout::paint::LayerMotion;
+    use rabbithole_engine::{UnderItems, UnderRun};
+    let runs = [UnderRun { items: UnderItems::Range(0..page.display_list.items.len()), layer: 0, motion: LayerMotion::Scroll }];
+    let canvas = UnderCanvas { scale: 1., scroll: (0., scroll), origin: (0., origin), size, viewport: (size.0, 260), fill: page.background };
+    page.remote_frame_unders(canvas, &runs)
+}
+
+#[test]
+fn only_what_changes_under_a_frame_is_painted_again() {
+    let (engine, mut page, _) = matte_page(VIEW, r#"<style>body{margin:0;height:3000px}iframe{position:absolute;left:0;top:0;width:400px;height:600px;border:0}div{position:absolute;width:20px;height:20px;background:#f00}</style>
+        <div id=far style="left:0;top:2000px"></div><div id=near style="left:300px;top:10px"></div><iframe src="https://child.test/a"></iframe>"#);
+    let size = (420, 700);
+    let set = |page: &mut Page, js: &str| { engine.eval_in_page(page, js); engine.flush_display_list(page); };
+    let first = unders_of(&mut page, size, 0., 0.);
+    // 400 x 600 and the margin: two columns, three rows.
+    assert_eq!((first[0].pieces.len(), page.under_rasters()), (6, 6));
+    set(&mut page, "document.getElementById('far').style.background='#00f'");
+    assert_eq!(unders_of(&mut page, size, 0., 0.), first, "a change elsewhere on the page");
+    // The canvas moves: the same pieces, at other places in it.
+    let moved = unders_of(&mut page, size, 40., 60.);
+    assert_eq!(page.under_rasters(), 6);
+    assert!(moved[0].pieces.iter().zip(&first[0].pieces).all(|(a, b)| a.stamp == b.stamp && a.offset == (b.offset.0, b.offset.1 - 40)));
+    set(&mut page, "document.getElementById('near').style.background='#00f'");
+    let after = unders_of(&mut page, size, 0., 0.);
+    assert_eq!(page.under_rasters(), 7, "one piece");
+    let (w, before) = (whole(&after[0]), whole(&first[0]));
+    let at = |w: &Whole, x: i32, y: i32| w.pixels[((y - w.offset.1) as u32 * w.width + (x - w.offset.0) as u32) as usize];
+    assert_eq!((at(&before, 310, 20), at(&w, 310, 20)), (0xffff_0000, 0xff00_00ff));
+}
+
+/// A frame larger than the limits, on a page no two neighbour pixels of which are alike.
+#[test]
+fn what_is_told_of_a_large_frame_has_a_limit() {
+    use rabbithole_engine::{MAX_UNDER_BYTES, MAX_UNDER_PIECES};
+    let page = |background: &str| matte_page(Viewport { width: 3840., height: 2000. }, &format!(r#"<style>body{{margin:0;height:9000px;background:{background}}}iframe{{position:absolute;left:0;top:0;width:3840px;height:6000px;border:0}}</style><iframe src="https://child.test/a"></iframe>"#));
+    let size = (3840, 5000);
+    let bytes = |u: &RemoteUnder| u.pieces.iter().map(|p| p.pixels.wire_bytes()).sum::<usize>();
+    let (_plain_owner, mut plain, _) = page("#fff");
+    let all = unders_of(&mut plain, size, 0., 2000.);
+    assert_eq!(all[0].pieces.len(), 16 * 20, "all of what the canvas shows");
+    assert!(bytes(&all[0]) < 10_000);
+    let (_noisy_owner, mut noisy, _) = page("repeating-linear-gradient(90deg,#000 0 1px,#fff 1px 2px)");
+    let some = unders_of(&mut noisy, size, 0., 2000.);
+    assert!(bytes(&some[0]) <= MAX_UNDER_BYTES && bytes(&some[0]) > MAX_UNDER_BYTES / 2 && some[0].pieces.len() <= MAX_UNDER_PIECES);
+    // What is near the viewport (from 2000 to 2260 here) is there.
+    for x in (0..3840).step_by(256) {
+        for y in [2000, 2130, 2259] {
+            assert!(some[0].pieces.iter().any(|p| (p.offset.0..p.offset.0 + p.width as i32).contains(&x) && (p.offset.1..p.offset.1 + p.height as i32).contains(&y)), "({x},{y})");
+        }
     }
 }

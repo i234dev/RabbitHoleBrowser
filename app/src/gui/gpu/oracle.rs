@@ -37,9 +37,10 @@ impl SceneBackend for Recorder {
         self.uploads.push((slot, w, h));
         self.rects.push((slot, x, y, w, h));
     }
-    fn begin(&mut self, _: (u32, u32)) {
+    fn begin(&mut self, _: (u32, u32), _: bool) {
         self.batches.clear();
     }
+    fn backdrop(&mut self, _: u16, _: &PlanBackdrop) {}
     fn draw(&mut self, b: &Batch) {
         self.batches.push((b.target, b.blend, b.instances.len()));
     }
@@ -116,7 +117,7 @@ fn tiled(specs: &[LayerSpec], scale: f32, what: &dyn Fn(usize, i32, i32) -> (u64
     let layers: Vec<LayerInfo> = specs
         .iter()
         .enumerate()
-        .map(|(i, s)| LayerInfo { id: i as u16, kind: s.kind, origin_dev: s.origin, size_dev: s.size, offset_dev: s.offset, opaque: i == 0, sticky: s.sticky, props: s.props })
+        .map(|(i, s)| LayerInfo { id: i as u16, kind: s.kind, origin_dev: s.origin, size_dev: s.size, offset_dev: s.offset, opaque: i == 0, sticky: s.sticky, props: s.props, backdrop: None })
         .collect();
     let tree = Arc::new(LayerTree { layers, scale, background: Color::WHITE });
     let mut updates = Vec::new();
@@ -164,9 +165,12 @@ fn frame(tiles: Option<TiledFrame>, layers: Vec<Arc<PageLayer>>, origin: (f32, f
         remote_revision: 0,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         mattes: Default::default(),
+        backdrop: Default::default(),
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        unders: Default::default(),
         content: (700.0, 5000.0), min_scroll_x: 0.0,
         background: Color::rgb(0xf4, 0xe9, 0xd8),
-        scroll_containers: Arc::new(Vec::new()),
+        scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(),
         blocked_buttons: Arc::new(Vec::new()),
     }
 }
@@ -281,6 +285,83 @@ fn tile_layers_fixed_sticky_and_scrolling() {
     }
     // A zoom the page has not repainted for: the old scale places everything.
     check(&f, page_area(), (0.0, o.1 + 20.0), 3.0, TARGET);
+}
+
+/// Pages with a box that filters what is below it: (name, frame, scrolls, page area).
+fn live_boxes() -> Vec<(&'static str, Frame, Vec<(f32, f32)>, Rect)> {
+    use rabbithole_engine::layout::paint::LiveBackdrop;
+    use rabbithole_engine::style::FilterOp as F;
+    let o = origin_for((0, 600));
+    let specs = [
+        base_spec((0, 600), (700, 1300)),
+        // Something of its own below the box, that does not move with the page.
+        LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None, props: None },
+        LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 900), offset: (0, 0), sticky: None, props: None },
+    ];
+    // Bars of plain colors with hard edges; the layer over the box is mostly clear.
+    let look = |l: usize, c: i32, r: i32| match l {
+        0 => (1, Tile::Solid([0x00_20_30_40, 0x00_f0_e0_d0, 0x00_c0_20_30, 0x00_10_90_50, 0x00_ff_ff_ff][(c * 2 + r * 3).rem_euclid(5) as usize])),
+        1 => (1, if c == 1 { Tile::Solid(0x80_40_20_10) } else { Tile::Absent }),
+        _ => (1, if (c, r) == (0, 2) { Tile::Solid(0xff_ff_ff_ff) } else { Tile::Solid(0x40_00_00_00) }),
+    };
+    let round = {
+        let mut cover = Vec::new();
+        for y in 0..200u32 {
+            let cut = 20u32.saturating_sub(y.min(199 - y));
+            if cut == 0 { cover.push((400, 255)); } else { cover.extend([(cut, 0), (2, 90), (396 - 2 * cut, 255), (2, 90), (cut, 0)]); }
+        }
+        cover
+    };
+    let boxed = |x, y, w, h, filters: Vec<F>, cover: Option<Vec<(u32, u8)>>| LiveBackdrop { x, y, w, h, filters, cover: cover.unwrap_or(vec![(w * h, 255)]) };
+    let scrolls: Vec<_> = [0.0, 0.4, 37.3, 97.77].iter().map(|dy| (0.0, o.1 + dy)).collect();
+    [
+        ("the whole page", boxed(0, 0, 700, 900, vec![F::Blur(2.0)], None)),
+        ("the whole page, wide", boxed(0, 0, 700, 900, vec![F::Saturate(1.8), F::Blur(20.0)], None)),
+        ("narrow", boxed(0, 0, 700, 61, vec![F::Blur(0.6), F::Brightness(0.7)], None)),
+        ("round corners", boxed(101, 333, 400, 200, vec![F::Blur(4.0)], Some(round))),
+    ].into_iter().map(|(name, live)| {
+        assert!(live.valid((700, 900)), "{name}");
+        let mut t = tiled(&specs, DPR, &look);
+        let mut tree = (*t.tree).clone();
+        tree.layers[2].backdrop = Some(Arc::new(live));
+        t.tree = Arc::new(tree);
+        (name, frame(Some(t), vec![], o, DPR, (0.0, o.1)), scrolls.clone(), Rect::new(0.0, 0.0, 700.0, 900.0))
+    }).chain(std::iter::once_with(|| {
+        // Part of the box lies outside the page area.
+        let mut t = tiled(&specs, DPR, &look);
+        let mut tree = (*t.tree).clone();
+        tree.layers[2].backdrop = Some(Arc::new(boxed(0, 0, 700, 900, vec![F::Blur(3.0)], None)));
+        t.tree = Arc::new(tree);
+        ("cut by the page area", frame(Some(t), vec![], o, DPR, (0.0, o.1)), scrolls.clone(), Rect::new(0.0, 40.0, 700.0, 800.0))
+    })).collect()
+}
+
+#[test]
+fn boxes_that_filter_what_is_below_them_are_drawn_from_the_plan() {
+    for (name, f, scrolls, area) in live_boxes() {
+        for scroll in scrolls {
+            let mut cpu = chrome(TARGET.0, TARGET.1);
+            f.present(&mut cpu, area, scroll, DPR);
+            let p = plan(&input(&f, area, scroll, DPR, TARGET), &SceneConfig::default());
+            assert_eq!((p.cpu, p.backdrops.len()), (None, 1), "{name}");
+            let mut be = soft(chrome(TARGET.0, TARGET.1));
+            execute(&mut TileCache::new(CacheConfig::default()), &p, 1, &mut be).expect("fits");
+            // (Round corners are mixed in shares of 255 here and of 256 there.)
+            let far = be.out.iter().zip(&cpu.data).map(|(a, b)| (0..3).map(|k| (a >> (8 * k) & 255).abs_diff(b >> (8 * k) & 255)).max().unwrap()).max().unwrap();
+            assert!(far <= 1, "{name} at {scroll:?}: {far}");
+        }
+    }
+}
+
+#[test]
+fn a_box_the_cpu_composes_is_left_to_the_patch() {
+    let (_, f, scrolls, area) = live_boxes().remove(3);
+    let r = f.backdrop_rects(area, scrolls[0], DPR);
+    let mut inp = input(&f, area, scrolls[0], DPR, TARGET);
+    let patches = irects(&r);
+    inp.patch = PatchInfo { rects: &patches, video_patched: true };
+    let p = plan(&inp, &SceneConfig::default());
+    assert_eq!((p.cpu, p.backdrops.len(), p.stats.patch_quads), (None, 0, 1));
 }
 
 #[test]
@@ -591,6 +672,24 @@ fn a_page_area_that_does_not_fit_is_refused_untouched() {
     assert!(be.uploads.is_empty());
     assert_eq!(cache.resident(), 0);
     assert_eq!(cache.stats.full, 1);
+}
+
+/// Tiles around the page area that are resident make room when the ones on screen need it.
+#[test]
+fn tiles_ahead_never_keep_the_page_out() {
+    let f = page(&|_, _| 1);
+    let small = Rect::new(0.0, 0.0, 700.0, 500.0);
+    let p = |scroll: f32| plan(&input(&f, small, (0.0, scroll), 1.0, TARGET), &SceneConfig { prefetch_px: 256 });
+    let steps: Vec<f32> = [0.0, 100.0, 200.0, 300.0, 700.0, 860.0, 500.0, 300.0, 1000.0, 90.0].to_vec();
+    let slots = steps.iter().map(|&y| p(y).needed.pinned()).max().unwrap();
+    let mut cache = TileCache::new(CacheConfig { capacity_slots: slots, prefetch_per_frame: 100 });
+    let mut be = Recorder::default();
+    for y in steps {
+        let p = p(y);
+        execute(&mut cache, &p, 1, &mut be).unwrap_or_else(|e| panic!("at {y}: {e:?}"));
+        assert!(p.needed.tiles.iter().filter(|t| t.visible).all(|t| cache.slot(&TexKey::Tile { tab: p.needed.tab, key: t.key }).is_some()), "at {y}");
+        assert!(cache.resident() <= slots);
+    }
 }
 
 #[test]

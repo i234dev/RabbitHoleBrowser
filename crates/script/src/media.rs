@@ -972,7 +972,7 @@ impl HostState {
         // A hidden tab keeps its timers batched while a request is out (the
         // network is polled separately); an embedded frame waits for it.
         let net_idle = self.hidden || (self.pending_fetches.is_empty() && self.pending_fetch_reads.is_empty()
-            && self.pending_script_fetches.is_empty());
+            && self.pending_script_fetches.is_empty() && !self.modules.waiting());
         self.throttled && self.ready_state == "complete" && !self.media_audible() && net_idle && self.sockets_idle()
     }
 

@@ -8,7 +8,7 @@ fn element_action_origins_use_the_first_nonempty_client_rect_clipped_to_the_view
     engine.loader.load_scripts = true;
     let markup = format!(
         "<!doctype html><script>window.test_driver_internal = {{}};\n{}</script>",
-        include_str!("../src/testdriver-vendor.js"),
+        include_str!("../../wptserve/src/testdriver-vendor.js"),
     );
     let mut page = engine.load_html(
         &markup,

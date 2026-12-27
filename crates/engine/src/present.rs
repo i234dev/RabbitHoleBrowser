@@ -222,6 +222,8 @@ pub(crate) struct VideoSource {
     node: NodeId,
     reader: rabbithole_script::VideoReader,
     geometry: Option<VideoGeometry>,
+    /// What was painted around the video for its last plane.
+    rasters: Option<rabbithole_layout::paint::PlaneRasters>,
     timing: Option<rabbithole_script::FrameTiming>,
     /// The last frame handed to the embedder carries a layer for this video,
     /// so it shows new pictures without a page repaint.
@@ -277,7 +279,7 @@ impl Page {
             }
             source.reader = reader;
         } else {
-            self.video_sources.push(VideoSource { node, reader, geometry: None, timing: None, layered: None, resync: false });
+            self.video_sources.push(VideoSource { node, reader, geometry: None, rasters: None, timing: None, layered: None, resync: false });
         }
     }
 
@@ -383,6 +385,22 @@ impl Page {
         self.clear_frame_video_layers();
     }
 
+    /// The frame being delivered has no layers for the videos of the page, and another with them
+    /// follows shortly: until then they keep the picture the page has, instead of being copied into
+    /// it one by one. (Not a video that the page always paints itself.) False when there is none.
+    pub fn hold_video_layers(&mut self) -> bool {
+        let mut any = false;
+        for source in &mut self.video_sources {
+            let Some(image) = self.images.get(&source.node).filter(|i| i.video_frame) else { continue };
+            let layered = source.layered.is_some() || source.geometry.as_ref().is_some_and(|g| g.reject.is_none_or(|r| r == "outside-viewport"));
+            if layered {
+                source.layered = Some((image.width, image.height));
+                any = true;
+            }
+        }
+        any
+    }
+
     /// Cache both eligible and obstructed geometry across picture-only
     /// replacements. Layout, display list rebuilds, scrolling and zoom
     /// invalidate it. Inner scroll translations rebuild the display list.
@@ -449,7 +467,7 @@ impl Page {
                 Some(g) if g.generation == generation && g.viewport == viewport && g.canvas_y == canvas_y && g.scale == scale && g.size == size => (g.plane.clone(), g.reject),
                 _ => {
                     let (plane, reject) = if allow {
-                        match rabbithole_layout::paint::video_plane_checked(&self.display_list, image, viewport, scale, &self.fonts, self.background, canvas_y) {
+                        match rabbithole_layout::paint::video_plane_kept(&self.display_list, image, viewport, scale, &self.fonts, self.background, canvas_y, self.fonts.selection_generation(), &mut source.rasters) {
                             Ok(plane) => (Some(plane), None),
                             Err(reason) => (None, Some(reason)),
                         }
@@ -485,7 +503,7 @@ impl Page {
         self.video_sources.iter().any(|s| s.resync) || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.has_video_resync()))
     }
 
-    pub(crate) fn has_video_sources(&self) -> bool {
+    pub fn has_video_sources(&self) -> bool {
         !self.video_sources.is_empty() || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.has_video_sources()))
     }
 }
@@ -563,13 +581,24 @@ impl Engine {
             match page.incr.present_area {
                 None => self.raster_svgs(page, |_| true),
                 Some(area) => {
-                    // Placeholders outside the painted area stay pending.
+                    // Placeholders outside the painted area stay pending. (Where they are is asked
+                    // again only when the page, its scroll positions or the area changed.)
+                    let nodes = page.incr.pending_svgs.iter().fold(page.incr.pending_svgs.len() as u64, |h, p| (h.rotate_left(5) ^ p.node as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95));
+                    let key = (page.incr.generation(), page.pointer.scroll_gen, area, page.page_scroll, nodes);
+                    if page.incr.svgs_far == Some(key) {
+                        return self.present_rest(page, all_canvases);
+                    }
                     let near: std::collections::HashSet<NodeId> = page.incr.pending_svgs.iter()
                         .filter(|p| page.layout.near_scrollports(&page.doc, p.node, area, 0.0, page.page_scroll)).map(|p| p.node).collect();
+                    page.incr.svgs_far = near.is_empty().then_some(key);
                     self.raster_svgs(page, |p| near.contains(&p.node));
                 }
             }
         }
+        self.present_rest(page, all_canvases);
+    }
+
+    fn present_rest(&self, page: &mut Page, all_canvases: bool) {
         if !page.incr.pending_canvases.is_empty() {
             self.take_canvases(page, all_canvases);
         }
@@ -651,6 +680,7 @@ impl Engine {
             swaps.push((p.placeholder, img));
         }
         page.incr.pending_svgs = keep;
+        self.start_used_documents(page);
         if !swaps.is_empty() { page.invalidate_video_foreground(); }
         self.install_rasters(page, &swaps);
     }

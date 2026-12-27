@@ -5489,3 +5489,63 @@ fn a_shaped_border_around_a_transparent_box_is_a_ring() {
     assert_ne!(border, inside);
     assert_eq!(pixel("background:red;background-clip:content-box;padding:0"), (border, 0xff0000));
 }
+
+/// Boxes and inline rectangles found through the index are those the walks find.
+#[test]
+fn boxes_found_by_index_are_those_of_the_walk() {
+    let mut seed = 0x2545_F491u32;
+    let mut next = |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % n
+    };
+    fn grow(next: &mut impl FnMut(u32) -> u32, depth: u32, out: &mut String) {
+        for _ in 0..1 + next(4) {
+            let class = ["", "f", "a", "x", "h", "t", "g", "ib", "r", "c", "v", "p"][next(12) as usize];
+            let tag = ["div", "span", "b", "p", "table", "li"][next(6) as usize];
+            out.push_str(&format!("<{tag} class='{class}'>"));
+            if next(3) > 0 {
+                out.push_str("some words that wrap ");
+            }
+            if depth > 0 && tag != "p" {
+                if tag == "table" {
+                    out.push_str("<tr><td>");
+                    grow(next, depth - 1, out);
+                    out.push_str("</td><td>cell</td></tr>");
+                } else {
+                    grow(next, depth - 1, out);
+                }
+            }
+            out.push_str(&format!("</{tag}>"));
+        }
+    }
+    let css = ".f{float:left;width:30%} .a{position:absolute;left:5px} .x{position:fixed} .h{display:none} .t{transform:rotate(5deg)} .g{display:grid} .ib{display:inline-block}
+        .r{position:relative;top:3px} .c{display:contents} .v{writing-mode:vertical-rl} .p::before{content:'before'} .p::after{content:'';display:block;height:4px}
+        p::first-letter{font-size:20px} body{column-count:auto}";
+    for round in 0..60 {
+        let mut html = String::from("<body>");
+        grow(&mut next, 4, &mut html);
+        let fx = Fixture::new(&html, css);
+        let t = fx.layout();
+        let nodes = fx.doc.nodes.len();
+        let walked: Vec<_> = (0..nodes + 2).map(|n| crate::box_index::walk_path(&t.root, &fx.doc, n, &mut 0)).collect();
+        t.index_boxes(&fx.doc);
+        for (n, path) in walked.iter().enumerate() {
+            assert_eq!(&t.box_path(&fx.doc, n), path, "round {round}, node {n} of {html}");
+        }
+        // A change that is not laid out (the index then asks the document).
+        let mut doc = fx.doc.clone();
+        let body = doc.body().unwrap();
+        doc.set_attr(body, "data-a", Some("1"));
+        assert_ne!(doc.epoch(), fx.doc.epoch());
+        for (n, path) in walked.iter().enumerate() {
+            assert_eq!(&t.box_path(&doc, n), path, "round {round}, node {n} of {html} after a change");
+        }
+        let all = t.inline_rect_index(&fx.doc);
+        for n in (0..nodes).filter(|&n| walked[n].is_none()) {
+            let part = t.line_container(&fx.doc, n).and_then(|c| t.inline_rects_of_container(&fx.doc, c).get(&n).copied());
+            assert_eq!(part, all.get(&n).copied(), "round {round}, inline {n} of {html}");
+        }
+    }
+}

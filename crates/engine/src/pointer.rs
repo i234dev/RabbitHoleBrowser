@@ -103,6 +103,7 @@ pub struct PointerState {
     compat_over: Option<NodeId>,
     pub(crate) touch: crate::touch::TouchState,
     pub(crate) touch_action_cache: std::cell::Cell<Option<(u64, bool)>>,
+    pub(crate) touch_areas_cache: crate::touch::TouchAreasCache,
 }
 
 impl PointerState {
@@ -730,6 +731,22 @@ fn activation_element(doc: &Document, target: NodeId) -> Option<NodeId> {
                 }
             }
             _ => {}
+        }
+    }
+    None
+}
+
+/// The link a click follows once its listeners have run: they may have given
+/// one its address, or taken it. Only the elements the click went through
+/// count, and a button or label (`act`) before the link keeps the click.
+fn link_after_click(doc: &Document, path: &[NodeId], act: Option<NodeId>) -> Option<NodeId> {
+    let link = |n: NodeId| matches!(doc.tag(n), Some("a" | "area"));
+    for &n in path {
+        if link(n) && doc.attr(n, "href").is_some() {
+            return Some(n);
+        }
+        if act == Some(n) && !link(n) {
+            break;
         }
     }
     None
@@ -1739,6 +1756,7 @@ impl Engine {
             out.relayout = true;
         }
         *dispatched = true;
+        let path = chain(&page.doc, target);
         let prevented = self.dispatch_into(page, &mut out, target, "click", counted_mouse(x, y, BUTTON_PRIMARY, m, count));
         out.default_prevented = prevented;
         // Do not apply old activation nodes or roll back their checked state
@@ -1762,6 +1780,7 @@ impl Engine {
             out.relayout = true;
             return (ClickAction::None, out);
         }
+        let act = if default_summary { act } else { link_after_click(&page.doc, &path, act).or(act) };
         let Some(a) = act else { return (ClickAction::None, out) };
         if !page.doc.is_connected(a) {
             return (ClickAction::None, out);
@@ -1807,7 +1826,8 @@ impl Engine {
             "label" => {
                 // Clicks on interactive content inside the label are theirs.
                 let inner_interactive = chain(&page.doc, target).into_iter().take_while(|&n| n != a).any(|n| {
-                    matches!(page.doc.tag(n), Some("a" | "button" | "input" | "select" | "textarea"))
+                    matches!(page.doc.tag(n), Some("button" | "input" | "select" | "textarea"))
+                        || page.doc.tag(n) == Some("a") && page.doc.attr(n, "href").is_some()
                 });
                 match labeled_control(&page.doc, a) {
                     Some(c) if !inner_interactive && c != target && depth < 2 => {

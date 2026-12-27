@@ -150,3 +150,36 @@ fn output_is_listed_on_about_media() {
     assert!(text.contains("audio output: "), "{text}");
     drop(sink);
 }
+
+/// With nothing to play the output closes, and it opens again at every moment
+/// of closing. (The mixer is one for the process: other tests may play now.)
+#[test]
+fn the_output_closes_while_nothing_plays() {
+    null_env();
+    let sink = AudioSink::new();
+    sink.flush(0.0);
+    sink.push(0.0, 48_000, 2, &vec![0.25; 48_000 * 2 * 20]);
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let t0 = Instant::now();
+        while !done() {
+            assert!(t0.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let plays = || {
+        let (frames, clock) = (sink.frames_mixed(), sink.clock());
+        sink.set_playing(true);
+        wait("the sink plays", &|| sink.frames_mixed() > frames && sink.clock() > clock);
+        sink.set_playing(false);
+    };
+    plays();
+    wait("the output closes", &|| !mixer().lock().running);
+    let clock = sink.clock();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(sink.clock(), clock, "the clock stands still");
+    plays();
+    for round in 0..20u64 {
+        std::thread::sleep(OUTPUT_REST - Duration::from_millis(10) + Duration::from_millis(round));
+        plays();
+    }
+}

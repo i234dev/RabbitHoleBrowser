@@ -17,7 +17,7 @@ use super::sprites;
 use crate::gui::content::tiles::{tree_valid, PatchStep, TileData, TileLayerKind, TILE_PIXELS};
 use crate::gui::content::{clip_ints, Frame, TileBuf, TileKey};
 use rabbithole_engine::gfx::{Color, Rect};
-use rabbithole_engine::layout::paint::{PageLayer, TILE_SIZE};
+use rabbithole_engine::layout::paint::{LiveBackdrop, LiveBlur, PageLayer, TILE_SIZE};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -145,6 +145,8 @@ pub enum Source {
     /// or the entire page on a CPU frame. The quad reads the same window
     /// position.
     Window,
+    /// What is drawn before it, blurred for box `n` of [`ScenePlan::backdrops`].
+    Backdrop(u16),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,7 +265,8 @@ pub struct Facts {
     /// The tree has an animated layer without usable properties.
     pub animated: bool,
     /// `frame.video` is non-empty and `Frame::present` would composite it
-    /// (the scroll and the zoom are the ones the frame was painted for).
+    /// (the scroll and the zoom are the ones the frame was painted for), or a
+    /// box of the frame filters what is shown below it.
     pub video_now: bool,
 }
 
@@ -407,6 +410,18 @@ pub struct PlanStats {
     pub patch_quads: u32,
 }
 
+/// A box that shows what is below it filtered (see [`Source::Backdrop`]).
+#[derive(Clone)]
+pub struct PlanBackdrop {
+    /// The part of it in the page area: what the blur reads.
+    pub dest: IRect,
+    pub blur: LiveBlur,
+    /// The box, where its layer's corner lies and the scale, for the CPU.
+    pub live: Arc<LiveBackdrop>,
+    pub at: (i32, i32),
+    pub scale: f32,
+}
+
 #[derive(Clone)]
 pub struct ScenePlan {
     pub target: (u32, u32),
@@ -415,6 +430,7 @@ pub struct ScenePlan {
     /// In paint order. When `cpu` is set: one opaque window quad.
     pub quads: Vec<Quad>,
     pub needed: Needed,
+    pub backdrops: Vec<PlanBackdrop>,
     /// `Some`: the CPU composes the page area (it must run `Frame::present`
     /// into the window canvas) and the window texture shows it.
     pub cpu: Option<CpuReason>,
@@ -431,7 +447,7 @@ impl ScenePlan {
     fn cpu(target: (u32, u32), area: IRect, reason: CpuReason) -> ScenePlan {
         let full = IRect::new(0, 0, target.0 as i32, target.1 as i32);
         let quads = if full.is_empty() { Vec::new() } else { vec![window_quad(full)] };
-        ScenePlan { target, area, quads, needed: Needed::default(), cpu: Some(reason), stats: PlanStats::default() }
+        ScenePlan { target, area, quads, needed: Needed::default(), backdrops: Vec::new(), cpu: Some(reason), stats: PlanStats::default() }
     }
 }
 
@@ -487,6 +503,7 @@ struct Builder {
     seen_pieces: HashSet<(usize, u32, u16, u16)>,
     seen_sprites: HashSet<sprites::SpriteKey>,
     seen_cells: HashSet<TexKey>,
+    backdrops: Vec<PlanBackdrop>,
 }
 
 impl Builder {
@@ -560,6 +577,24 @@ impl Builder {
                 }
             }
         }
+    }
+
+    /// What is below the box, filtered, where the box shows it.
+    fn backdrop(&mut self, live: &Arc<LiveBackdrop>, at: (i32, i32), blur: LiveBlur, scale: f32) {
+        let whole = whole_px(live.rect(at));
+        let dest = whole.intersect(&self.area);
+        if dest.is_empty() {
+            return;
+        }
+        let source = Source::Backdrop(self.backdrops.len() as u16);
+        for &(x, y, w, h, c) in &blur.cover {
+            let r = IRect::new(whole.x + x as i32, whole.y + y as i32, w as i32, h as i32);
+            let first = self.quads.len();
+            if self.push(source, r, (r.x, r.y), dest, if c == 255 { Blend::Opaque } else { Blend::Over }) {
+                self.quads[first].opacity = c as f32 / 255.0;
+            }
+        }
+        self.backdrops.push(PlanBackdrop { dest, blur, live: live.clone(), at, scale });
     }
 
     /// One `PageLayer` placed with its corner at `at`, clipped like
@@ -747,6 +782,19 @@ impl Builder {
     }
 }
 
+fn whole_px(r: Rect) -> IRect {
+    IRect::new(r.x as i32, r.y as i32, r.w as i32, r.h as i32)
+}
+
+/// The blur the GPU makes of what is below a box shown in `r` of a page area; `None`: the CPU does.
+pub fn gpu_blur(live: &LiveBackdrop, r: Rect, area: Rect, scale: f32) -> Option<LiveBlur> {
+    let seen = r.intersect(&area);
+    if !super::blur::enabled() || seen.is_empty() {
+        return None;
+    }
+    live.gpu_blur((seen.w.min(seen.h) as u32).max(1), scale)
+}
+
 /// Plan the window frame. Never fails: a frame the GPU may not draw comes
 /// back as a CPU plan (`cpu` set).
 pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
@@ -766,7 +814,7 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
         tiled: tiles.is_some(),
         tree_ok: tiles.is_some_and(|t| tree_valid(&t.tree)),
         animated: tiles.is_some_and(|t| t.tree.layers.iter().any(|l| l.kind == TileLayerKind::Animated && !l.props.is_some_and(|p| p.valid()))),
-        video_now: !inp.patch.video_patched && frame.is_some_and(|f| !f.video.is_empty() && inp.scroll == f.scroll && inp.scale == f.scale),
+        video_now: !inp.patch.video_patched && frame.is_some_and(|f| !f.video.is_empty() && inp.scroll == f.scroll && inp.scale == f.scale || f.cpu_backdrop_rects(inp.area, inp.scroll, inp.scale).iter().any(|r| !r.is_empty())),
     };
     if let Some(reason) = cpu_reason(&facts, &inp.clear) {
         return ScenePlan::cpu(inp.target, area, reason);
@@ -783,6 +831,7 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
         seen_pieces: HashSet::new(),
         seen_sprites: HashSet::new(),
         seen_cells: HashSet::new(),
+        backdrops: Vec::new(),
     };
     let target_rect = IRect::new(0, 0, w as i32, h as i32);
     // What the CPU painted outside the page area: chrome.
@@ -823,6 +872,15 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
             continue;
         }
         let at = frame.tile_layer_origin(info, inp.area, base, painted, inp.scroll, s);
+        if let Some(live) = &info.backdrop {
+            // (One the CPU composes is drawn over it all, from the window texture.)
+            let r = live.rect(at);
+            let px = whole_px(r).intersect(&area);
+            let patched = inp.patch.rects.iter().any(|p| p.intersect(&px) == px);
+            if let Some(blur) = gpu_blur(live, r, inp.area, s).filter(|_| !patched) {
+                b.backdrop(live, at, blur, s);
+            }
+        }
         b.tiles(frame, i, at, Blend::Over);
     }
     let (canvas, painted) = ((base.0 as f32, base.1 as f32), (painted.0 as f32, painted.1 as f32));
@@ -844,5 +902,5 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
             b.stats.patch_quads += 1;
         }
     }
-    ScenePlan { target: inp.target, area, quads: b.quads, needed: b.needed, cpu: None, stats: b.stats }
+    ScenePlan { target: inp.target, area, quads: b.quads, needed: b.needed, backdrops: b.backdrops, cpu: None, stats: b.stats }
 }

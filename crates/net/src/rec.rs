@@ -18,11 +18,15 @@
 //!
 //! Both are off unless the variable is set; when off the cost is one
 //! `OnceLock` read per exchange.
+//!
+//! `RH_NET_REPLAY_DELAY="<round trip ms>/<Mbit per s>"` (replay only) puts a
+//! virtual network in front of the recording, see [`Network`].
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// A recorded exchange.
 #[derive(Debug, Clone, PartialEq)]
@@ -278,6 +282,226 @@ pub(crate) fn replayer() -> Option<&'static Store> {
     S.get_or_init(|| std::env::var_os("RH_NET_REPLAY").filter(|v| !v.is_empty()).map(|d| Store::for_replay(Path::new(&d)))).as_ref()
 }
 
+/// Time for the virtual network; tests inject their own.
+pub(crate) trait Clock: Send + Sync {
+    /// Time since a fixed origin.
+    fn now(&self) -> Duration;
+    fn sleep(&self, d: Duration);
+}
+
+struct WallClock(Instant);
+
+impl Clock for WallClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+/// Bytes are handed to the reader in pieces of this size (an HTTP/2 frame).
+const PIECE: f64 = 16384.0;
+
+/// One response body on the link: bytes on the wire and how many arrived.
+struct Flow {
+    id: u64,
+    start: f64,
+    len: f64,
+    got: f64,
+}
+
+/// The state of the link and of the connections; times in seconds.
+#[derive(Default)]
+struct Link {
+    at: f64,
+    last_id: u64,
+    flows: Vec<Flow>,
+    /// Per origin: when its connection is ready for requests.
+    ready: HashMap<String, f64>,
+}
+
+impl Link {
+    /// A request at `now`: the id of its body and when its first byte comes.
+    /// The first one to an origin connects (TCP, and TLS 1.3 when `secure`),
+    /// one round trip each; requests that arrive meanwhile wait for that.
+    /// Connections then stay open, without a limit of requests (as HTTP/2).
+    fn request(&mut self, now: f64, rtt: f64, origin: &str, secure: bool, len: usize) -> (u64, f64) {
+        let ready = *self.ready.entry(origin.to_string()).or_insert(now + rtt * if secure { 2.0 } else { 1.0 });
+        let first = ready.max(now) + rtt;
+        self.last_id += 1;
+        self.flows.push(Flow { id: self.last_id, start: first, len: len as f64, got: 0.0 });
+        (self.last_id, first)
+    }
+
+    /// The transfers running now: their number, the fewest bytes one still
+    /// needs, and when the next one begins.
+    fn running(&self) -> (usize, f64, f64) {
+        let (mut n, mut left, mut next) = (0, f64::INFINITY, f64::INFINITY);
+        for f in &self.flows {
+            if f.start > self.at {
+                next = next.min(f.start);
+            } else if f.got < f.len {
+                n += 1;
+                left = left.min(f.len - f.got);
+            }
+        }
+        (n, left, next)
+    }
+
+    /// Let the bytes arrive up to `to`. All running transfers get the same
+    /// share of `rate` (bytes per second) whatever their priority. Bytes
+    /// arrive whether or not somebody reads them, as into a socket buffer.
+    fn advance(&mut self, to: f64, rate: f64) {
+        while self.at < to {
+            let (n, left, next) = self.running();
+            if n == 0 {
+                self.at = next.min(to);
+                continue;
+            }
+            let each = rate / n as f64;
+            let end = to.min(next).min(self.at + left / each);
+            let got = (end - self.at) * each;
+            let at = self.at;
+            for f in self.flows.iter_mut().filter(|f| f.start <= at && f.got < f.len) {
+                f.got += got;
+                if f.len - f.got < 0.5 {
+                    f.got = f.len;
+                }
+            }
+            self.at = end;
+        }
+    }
+}
+
+/// A slow network in front of the replay: a round trip per request, two more
+/// for a new https connection (one for http), and one bandwidth shared fairly
+/// by all bodies. Not modelled: name lookup, slow start, uploads, header
+/// bytes, the six connections of HTTP/1.1.
+pub(crate) struct Network {
+    rtt: f64,
+    rate: f64,
+    clock: Box<dyn Clock>,
+    link: Mutex<Link>,
+}
+
+impl Network {
+    /// From `"<round trip ms>/<Mbit per s>"`, such as `150/10`.
+    fn parse(spec: &str, clock: Box<dyn Clock>) -> Option<Network> {
+        let (ms, mbit) = spec.split_once('/')?;
+        let (ms, mbit): (f64, f64) = (ms.trim().parse().ok()?, mbit.trim().parse().ok()?);
+        if !(ms >= 0.0 && ms <= 60_000.0 && mbit > 0.0 && mbit.is_finite()) {
+            return None;
+        }
+        Some(Network { rtt: ms / 1000.0, rate: mbit * 125_000.0, clock, link: Mutex::new(Link::default()) })
+    }
+
+    /// The link, brought up to the present.
+    fn link(&self) -> std::sync::MutexGuard<'_, Link> {
+        let mut link = self.link.lock().unwrap();
+        link.advance(self.clock.now().as_secs_f64(), self.rate);
+        link
+    }
+
+    /// Send a request whose recorded answer is `headers` and `body`: waits
+    /// until the first byte and returns the body as it arrives.
+    pub(crate) fn exchange(self: &Arc<Self>, origin: &str, secure: bool, headers: &[(String, String)], body: Vec<u8>) -> Box<dyn Read + Send> {
+        // Sized before the request is timed: compressing is not the network.
+        let wire = wire_len(headers, &body);
+        let (id, first) = {
+            let mut link = self.link();
+            let now = link.at;
+            link.request(now, self.rtt, origin, secure, wire)
+        };
+        let head = Duration::from_secs_f64(first).saturating_sub(self.clock.now());
+        self.clock.sleep(head);
+        Box::new(Arriving { net: self.clone(), id, body, pos: 0 })
+    }
+}
+
+/// The bytes a body took on the wire. The recording holds it decoded: for a
+/// compressed one that is the length the server declared, else what gzip
+/// makes of it.
+fn wire_len(headers: &[(String, String)], body: &[u8]) -> usize {
+    fn value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
+    }
+    if value(headers, "content-encoding").is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("identity")) {
+        return body.len();
+    }
+    let declared = value(headers, "content-length").and_then(|v| v.parse::<usize>().ok());
+    let packed = declared.or_else(|| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(body).ok()?;
+        Some(gz.finish().ok()?.len())
+    });
+    packed.unwrap_or(body.len()).min(body.len())
+}
+
+/// A body coming through the virtual network.
+struct Arriving {
+    net: Arc<Network>,
+    id: u64,
+    body: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for Arriving {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() || self.pos == self.body.len() {
+            return Ok(0);
+        }
+        loop {
+            let wait = {
+                let link = self.net.link();
+                let Some(f) = link.flows.iter().find(|f| f.id == self.id) else { return Ok(0) };
+                let done = f.got >= f.len;
+                // Whole pieces only, until the last one.
+                let whole = (f.got / PIECE).floor() * PIECE;
+                let end = if done { self.body.len() } else { (self.body.len() as f64 * whole / f.len) as usize };
+                if end > self.pos {
+                    let n = out.len().min(end - self.pos);
+                    out[..n].copy_from_slice(&self.body[self.pos..self.pos + n]);
+                    self.pos += n;
+                    return Ok(n);
+                }
+                // Until the piece is here, or the shares change before that.
+                let (n, left, next) = link.running();
+                let need = (whole + PIECE).min(f.len) - f.got;
+                let flowing = if n == 0 { f64::INFINITY } else { need.min(left) * n as f64 / self.net.rate };
+                flowing.min(next - link.at)
+            };
+            // The extra microsecond is over a byte: rounding cannot stall.
+            let wait = if wait.is_finite() { wait.max(0.0) } else { 0.0 };
+            self.net.clock.sleep(Duration::from_secs_f64(wait) + Duration::from_micros(1));
+        }
+    }
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        // A dropped body frees its share of the link.
+        if let Ok(mut link) = self.net.link.lock() {
+            link.advance(self.net.clock.now().as_secs_f64(), self.net.rate);
+            link.flows.retain(|f| f.id != self.id);
+        }
+    }
+}
+
+/// The virtual network (`RH_NET_REPLAY_DELAY`).
+pub(crate) fn network() -> Option<&'static Arc<Network>> {
+    static S: OnceLock<Option<Arc<Network>>> = OnceLock::new();
+    S.get_or_init(|| {
+        let spec = std::env::var("RH_NET_REPLAY_DELAY").ok().filter(|v| !v.is_empty())?;
+        let net = Network::parse(&spec, Box::new(WallClock(Instant::now())));
+        if net.is_none() {
+            eprintln!("RH_NET_REPLAY_DELAY: expected <round trip ms>/<Mbit per s>, got {spec:?}");
+        }
+        net.map(Arc::new)
+    })
+    .as_ref()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +557,89 @@ mod tests {
         assert_eq!(got.body, b"hello world");
         assert_eq!(got.headers[0].0, "content-type");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clock that only moves when somebody sleeps.
+    #[derive(Clone, Default)]
+    struct FakeClock(Arc<Mutex<Duration>>);
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Duration {
+            *self.0.lock().unwrap()
+        }
+        fn sleep(&self, d: Duration) {
+            *self.0.lock().unwrap() += d;
+        }
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn virtual_network_charges_round_trips_per_connection() {
+        let mut link = Link::default();
+        let rtt = 0.1;
+        // A new https origin: TCP, TLS, request.
+        assert!(close(link.request(0.0, rtt, "https://a.test", true, 1).1, 0.3));
+        // While it connects, another request waits for the connection.
+        assert!(close(link.request(0.05, rtt, "https://a.test", true, 1).1, 0.3));
+        // Then one round trip.
+        assert!(close(link.request(1.0, rtt, "https://a.test", true, 1).1, 1.1));
+        assert!(close(link.request(1.0, rtt, "http://b.test", false, 1).1, 1.2));
+    }
+
+    #[test]
+    fn virtual_network_shares_the_bandwidth_fairly() {
+        let mut link = Link::default();
+        // No round trips, 1000 bytes per second.
+        link.request(0.0, 0.0, "https://a.test", true, 1000);
+        link.request(0.0, 0.0, "https://b.test", true, 500);
+        let got = |l: &Link| l.flows.iter().map(|f| f.got).collect::<Vec<_>>();
+        link.advance(0.5, 1000.0);
+        assert!(close(got(&link)[0], 250.0) && close(got(&link)[1], 250.0));
+        // The short one is done at 1 s, the long one then has the link alone.
+        link.advance(1.25, 1000.0);
+        assert!(close(got(&link)[0], 750.0) && close(got(&link)[1], 500.0));
+        // A later one takes half from its first byte on.
+        link.request(1.25, 0.0, "https://a.test", true, 1000);
+        link.advance(1.75, 1000.0);
+        assert!(close(got(&link)[0], 1000.0) && close(got(&link)[2], 250.0));
+    }
+
+    #[test]
+    fn virtual_network_body_arrives_in_pieces() {
+        let clock = FakeClock::default();
+        let net = Arc::new(Network::parse("100/8", Box::new(clock.clone())).unwrap());
+        // 8 Mbit/s: 1 000 000 bytes per second.
+        let body: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+        let mut r = net.exchange("https://a.test", true, &[], body.clone());
+        assert!(close(clock.now().as_secs_f64(), 0.3));
+        let (mut got, mut buf) = (Vec::new(), vec![0u8; 1 << 20]);
+        let n = r.read(&mut buf).unwrap();
+        assert_eq!(n, PIECE as usize);
+        assert!(close(clock.now().as_secs_f64(), 0.3 + PIECE / 1e6));
+        got.extend_from_slice(&buf[..n]);
+        r.read_to_end(&mut got).unwrap();
+        assert_eq!(got, body);
+        assert!(close(clock.now().as_secs_f64(), 0.4));
+        // Bytes keep arriving while nobody reads.
+        let mut r = net.exchange("https://a.test", true, &[], body.clone());
+        clock.sleep(Duration::from_secs(1));
+        let t = clock.now();
+        assert_eq!(r.read(&mut buf).unwrap(), body.len());
+        assert_eq!(clock.now(), t);
+    }
+
+    #[test]
+    fn virtual_network_spec_and_wire_size() {
+        let parse = |s| Network::parse(s, Box::new(FakeClock::default()));
+        assert!(parse("150/10").is_some_and(|n| close(n.rtt, 0.15) && close(n.rate, 1_250_000.0)));
+        assert!(parse("150").is_none() && parse("150/0").is_none() && parse("-1/10").is_none());
+        let h = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let body = vec![b'a'; 10_000];
+        assert_eq!(wire_len(&h(&[("content-length", "7")]), &body), 10_000);
+        assert_eq!(wire_len(&h(&[("content-encoding", "br"), ("content-length", "700")]), &body), 700);
+        assert!(wire_len(&h(&[("content-encoding", "gzip")]), &body) < 200);
     }
 }

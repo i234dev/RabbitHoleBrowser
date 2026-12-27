@@ -260,7 +260,7 @@ impl App {
     /// is nothing to keep or no room for the new process yet.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub(super) fn ask_early(&mut self, idx: usize, req: &Request, push: bool) -> bool {
-        use super::ipc::host::early;
+        use super::ipc::host::{ahead, early};
         let Some(tab) = self.tabs.get(idx) else { return false };
         let shows = tab.frame.is_some() && tab.leaving.is_none() && !tab.discarded && tab.isolation_notice.is_none();
         let Some(content) = tab.content.as_ref().filter(|_| shows && req.url.is_http()) else { return false };
@@ -281,7 +281,14 @@ impl App {
         // A load of the page's own site that has no document yet is over.
         let other = !redirect && tab.early.is_none() && tab.loading.is_some();
         let by_page = tab.by_page;
-        let Some(asked) = early::start(req.clone(), push, by_page, to) else { return false };
+        let (tab_id, view) = (tab.id, self.view_for(idx));
+        let Some(mut asked) = early::start(req.clone(), push, by_page, to) else { return false };
+        // (Before a request this one replaces gives up its process: it may be the same.)
+        // Not for a page that goes elsewhere by itself: it could do so all the time.
+        if (!by_page || req.user_activation) && ahead::worth(&req.url) {
+            asked.ahead = ahead::start(key, self.content_config(tab_id, view, None, None));
+        }
+        let Some(tab) = self.tabs.get(idx) else { return false };
         if other { tab.send(ToContent::Stop); }
         let tab = &mut self.tabs[idx];
         tab.handoffs = handoffs;
@@ -414,6 +421,8 @@ impl App {
             return false;
         }
         let tab = &mut self.tabs[idx];
+        // (Of an earlier load than the one the tab waits for.)
+        let late = tab.content.as_ref().is_some_and(ContentHandle::behind);
         let generated = tab.generated_docs > 0;
         tab.generated_docs = tab.generated_docs.saturating_sub(1);
         // Never turn a claimed local commit into a browser-initiated retry
@@ -421,7 +430,8 @@ impl App {
         if url.scheme == "file" && (tab.content.as_ref().and_then(ContentHandle::site) != Some(sites::FILE)
             || !tab.loading.as_ref().or(tab.current_url.as_ref()).is_some_and(|requested| {
                 requested.without_fragment() == url.without_fragment()
-            })) {
+            }) && !(late && tab.content.as_ref().is_some_and(|c| c.permits_file(url)))) {
+            if late { return true; }
             self.stop_site_navigation(idx, Notice::WrongSite, None, false);
             return true;
         }
@@ -430,6 +440,8 @@ impl App {
             tab.redirect_swapped = false;
             return false;
         };
+        // (To load it again would end the load the tab waits for.)
+        if late { return true; }
         if tab.nav_not_replayable || tab.redirect_swapped {
             self.stop_site_navigation(idx, Notice::WrongSite, None, false);
             return true;

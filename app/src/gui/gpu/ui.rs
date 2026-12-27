@@ -300,12 +300,18 @@ impl App {
                 let embeds = tab.embeds.patch_rects(frame, area, tab.shown_scroll(), scale);
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
                 let embeds: Vec<rabbithole_engine::gfx::Rect> = { let _ = tab; Vec::new() };
-                (embeds, frame.video_rects(area, tab.shown_scroll(), scale))
+                (embeds, { let mut own = frame.video_rects(area, tab.shown_scroll(), scale); own.extend(frame.cpu_backdrop_rects(area, tab.shown_scroll(), scale)); own })
             }
             None => return set,
         };
         let (en, vn, on) = (embeds.len(), video.len(), overlay_px.len());
-        let all = patch::merge(embeds.into_iter().chain(video).map(|r| patch::pixels_of(r, area_px)).chain(overlay_px).collect());
+        let mut all = patch::merge(embeds.into_iter().chain(video).map(|r| patch::pixels_of(r, area_px)).chain(overlay_px).collect());
+        // A box the GPU blurs is composed by the CPU when any of it is: it shows what is below.
+        let mut boxes: Vec<IRect> = self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (t, f))).map_or(Vec::new(), |(t, f)| f.backdrop_rects(area, t.shown_scroll(), scale).into_iter().map(|r| patch::pixels_of(r, area_px)).collect());
+        while let Some(i) = boxes.iter().position(|b| all.iter().any(|r| r.intersects(b))) {
+            all.push(boxes.swap_remove(i));
+            all = patch::merge(all);
+        }
         // A child frame without a pixel in view needs no patch (and a child
         // that has none yet leaves its marker, as on the CPU).
         if patches_enabled() && patch::within_budget(&all, area_px) {

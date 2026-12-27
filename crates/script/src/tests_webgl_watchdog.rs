@@ -132,9 +132,14 @@ fn measurable() -> Option<std::sync::MutexGuard<'static, ()>> {
 fn parallel_draws_do_not_use_up_the_task_budget() {
     let Some(_one) = measurable() else { return };
     let mut page = Page::new("window.preserve = true;");
+    let (draws, _) = page.draws_lasting(Duration::from_millis(1600));
+    // What the draws cost this thread, held against how long they last this very time.
+    let start = std::time::Instant::now();
+    let used = page.task(&format!("for (let i = 0; i < {draws}; i++) paint(10);"));
+    let took = start.elapsed();
+    assert!(used < took / 8, "{draws} draws lasting {took:?} cost the thread {used:?}");
     // Draws lasting far longer than the budget: were the tab thread shading
     // its share of them, it would run out.
-    let (draws, took) = page.draws_lasting(Duration::from_millis(1600));
     page.host.realm().set_task_budget(Some(took / 8));
     // (The short loop after the draws lets the watchdog look once more. A long
     // one would use the budget up by itself when every step of it collects.)
@@ -197,9 +202,10 @@ fn a_deferred_frame_replayed_in_a_task_does_not_use_up_its_budget() {
     let mut page = deferred_frame(draws);
     let rasters = rabbithole_webgl::default_framebuffer_rasters();
     let start = std::time::Instant::now();
-    page.task("log.push(seen());");
+    let used = page.task("log.push(seen());");
     let took = start.elapsed();
     assert!(rabbithole_webgl::default_framebuffer_rasters() > rasters + draws as u64 / 2, "the frame was not deferred");
+    assert!(used < took / 8, "a replay lasting {took:?} cost the thread {used:?}");
     let mut page = deferred_frame(draws);
     page.host.realm().set_task_budget(Some(took / 8));
     page.task("log.push(seen()); for (let i = 0; i < 1000; i++) {} log.push('done');");
@@ -215,11 +221,29 @@ fn a_deferred_frame_replayed_in_a_task_does_not_use_up_its_budget() {
 /// hundreds of them to use it up.
 const BUDGET: Duration = Duration::from_millis(20);
 
-/// What a stopped task may have been counted: the budget, the grace period
-/// (as long as the budget) and the work until the engine next looks.
-const AT_MOST: Duration = Duration::from_millis(600);
+/// Jumps and calls between two looks of the engine at the watchdog (its
+/// `TICK_INTERVAL`). No body below goes round its loop more often than this
+/// between two of them.
+const LOOK: u32 = 1024;
+
+/// What a task stopped with `budget` may have been counted: the budget and the
+/// grace period (as long as the budget), as much as [`BUDGET`] twice again for
+/// the steps of the clocks, and the work until the engine next looks.
+fn at_most(budget: Duration, look: Duration) -> Duration {
+    budget * 2 + BUDGET * 2 + look
+}
 
 impl Page {
+    /// The CPU time this thread spends on `times` runs of `unit` on this
+    /// machine, in this run, with a budget they cannot use up.
+    fn cost(&mut self, times: u32, unit: &str) -> Duration {
+        self.host.realm().set_task_budget(Some(Duration::from_secs(3600)));
+        let used = self.task(&format!("for (let i = 0; i < {times}; i++) {{ {unit} }}"));
+        assert!(!self.timed_out(), "{:?}", self.env.errors());
+        self.host.realm().set_task_budget(Some(Duration::from_secs(30)));
+        used
+    }
+
     /// Runs `step` with `budget` and returns the CPU time it was counted.
     fn counted(&mut self, budget: Duration) -> Duration {
         self.host.realm().set_task_budget(Some(budget));
@@ -229,13 +253,14 @@ impl Page {
     }
 
     fn check_stopped(&mut self, body: &str) {
+        let limit = at_most(BUDGET, self.cost(LOOK, "paint(10);"));
         self.env.logs.clear();
         run(&mut self.env, &mut self.host, &format!("setTimeout(() => {{ {body} }}, 0)"));
         let start = std::time::Instant::now();
         let counted = self.counted(BUDGET);
         println!("BOUND {body}: {} draws, counted {counted:?}, {:?}", self.eval("n"), start.elapsed());
         assert!(self.timed_out(), "{body}: {:?}", self.env.errors());
-        assert!(counted >= BUDGET / 2 && counted <= AT_MOST, "{body}: counted {counted:?}");
+        assert!(counted >= BUDGET / 2 && counted <= limit, "{body}: counted {counted:?} of at most {limit:?}");
     }
 }
 
@@ -299,8 +324,10 @@ fn vertices_shaded_by_the_workers_count_and_pixels_do_not() {
 
 /// An out-of-sight canvas in its fourth and later animation frames, where
 /// draws wait to be rasterised; `body` runs in one of those frames. Returns
-/// the draws it made and how many of them were rasterised.
-fn in_a_deferred_frame(budget: Duration, setup: &str, body: &str) -> (u64, u64) {
+/// the draws it made and how many of them were rasterised. `unit` is one turn of
+/// the loop of `body`, for [`Page::cost`].
+fn in_a_deferred_frame(budget: Duration, setup: &str, body: &str, unit: &str) -> (u64, u64) {
+    let look = low().cost(LOOK, unit);
     let mut page = low();
     page.task("window.go = null; const tick = () => { if (go) { const f = go; go = null; f(); } else gl.drawArrays(gl.TRIANGLES, 0, 3); requestAnimationFrame(tick); }; requestAnimationFrame(tick);");
     for _ in 0..6 {
@@ -313,7 +340,7 @@ fn in_a_deferred_frame(budget: Duration, setup: &str, body: &str) -> (u64, u64) 
     let counted = page.counted(budget);
     let rasterised = rabbithole_webgl::default_framebuffer_rasters() - rasters;
     assert!(page.timed_out(), "{body}: {:?}", page.env.errors());
-    assert!(counted <= budget * 2 + AT_MOST, "{body}: counted {counted:?}");
+    assert!(counted <= at_most(budget, look), "{body}: counted {counted:?} of at most {:?}", at_most(budget, look));
     let drawn: u64 = page.eval("n").parse().unwrap();
     println!("BOUND deferred {body}: {drawn} draws, {rasterised} rasterised, counted {counted:?}, {:?}", start.elapsed());
     (drawn, rasterised)
@@ -323,8 +350,11 @@ fn in_a_deferred_frame(budget: Duration, setup: &str, body: &str) -> (u64, u64) 
 fn a_loop_of_deferred_draws_is_stopped_and_its_list_stays_bounded() {
     let Some(_one) = measurable() else { return };
     // (A tiny viewport: thousands of replays have to stay quick.)
-    // (And a longer budget: the list has to fill up.)
-    let (drawn, rasterised) = in_a_deferred_frame(Duration::from_secs(4), "gl.viewport(0, 0, 4, 4);", "for (;;) { gl.drawArrays(gl.TRIANGLES, 0, 3); n++; }");
+    // (And a longer budget: the list has to fill up. It is what eight lists of
+    // draws cost here, so a slow machine gets as far as a fast one.)
+    let draw = "gl.drawArrays(gl.TRIANGLES, 0, 3);";
+    let budget = low().cost(8 * 2048, &format!("gl.viewport(0, 0, 4, 4); {draw}")).max(BUDGET);
+    let (drawn, rasterised) = in_a_deferred_frame(budget, "gl.viewport(0, 0, 4, 4);", &format!("for (;;) {{ {draw} n++; }}"), &format!("gl.viewport(0, 0, 4, 4); {draw}"));
     // (2048 is the most commands that can wait.)
     assert!(drawn > 2048 && rasterised > 0, "the list never filled: {drawn} draws, {rasterised} rasterised");
     // (The draw the stop interrupted may be rasterised and not counted.)
@@ -334,5 +364,25 @@ fn a_loop_of_deferred_draws_is_stopped_and_its_list_stays_bounded() {
 #[test]
 fn a_loop_of_deferred_draws_and_readbacks_is_stopped() {
     let Some(_one) = measurable() else { return };
-    in_a_deferred_frame(BUDGET, "", "for (;;) { gl.drawArrays(gl.TRIANGLES, 0, 3); seen(); n++; }");
+    let turn = "gl.drawArrays(gl.TRIANGLES, 0, 3); seen();";
+    in_a_deferred_frame(BUDGET, "", &format!("for (;;) {{ {turn} n++; }}"), turn);
+}
+
+/// The threads that shade give way to the browser's own: with several pages
+/// drawing all the time the phone still answers.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_threads_that_shade_give_way() {
+    // (Field 19 of `stat`, after the name in parentheses, is the nice value.)
+    let nice = |stat: String| stat.rsplit(')').next().unwrap().split_whitespace().nth(16).unwrap().parse::<i32>().unwrap();
+    let own = || nice(std::fs::read_to_string("/proc/thread-self/stat").unwrap());
+    let before = own();
+    let mut page = Page::new("");
+    run(&mut page.env, &mut page.host, "paint(1); pixel()");
+    let threads: Vec<(String, i32)> = std::fs::read_dir("/proc/self/task").unwrap().flatten()
+        .filter_map(|t| Some((std::fs::read_to_string(t.path().join("comm")).ok()?.trim().to_string(), nice(std::fs::read_to_string(t.path().join("stat")).ok()?))))
+        .collect();
+    let shading: Vec<i32> = threads.iter().filter(|t| t.0 == "webgl-raster").map(|t| t.1).collect();
+    assert!(!shading.is_empty() && shading.iter().all(|&n| n >= rabbithole_js::realm::YIELDING), "{threads:?}");
+    assert_eq!(own(), before, "the page's own thread");
 }

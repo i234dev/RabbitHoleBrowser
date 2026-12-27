@@ -16,6 +16,10 @@ pub enum Family {
     Sans,
     Serif,
     Mono,
+    /// The interface font of the system: `system-ui`, `ui-sans-serif`.
+    System,
+    /// No family was asked for, or none of the ones asked for exists.
+    Default,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -291,6 +295,33 @@ pub struct ShapedRun {
 }
 
 impl ShapedRun {
+    /// Where the last of the glyphs [`ShapedRun::position`] gives, without
+    /// letter spacing, ends: the same sums, in the same order.
+    pub(crate) fn width(&self, size: f32) -> f32 {
+        let mut x = 0.0f32;
+        for seg in &self.segs {
+            match seg {
+                RunSeg::Special { tab, .. } => x += tab.map_or(0.0, |(space, upem)| (size / upem) * space * 4.0),
+                RunSeg::Units { run, .. } => {
+                    let scale = size / run.upem.max(1.0);
+                    for g in &run.glyphs {
+                        x += g.x_advance as f32 * scale;
+                    }
+                }
+                RunSeg::Plain { upem, glyphs, .. } => {
+                    let scale = size / upem;
+                    for g in glyphs {
+                        if let Some(k) = g.kern {
+                            x += k * scale;
+                        }
+                        x += scale * g.adv;
+                    }
+                }
+            }
+        }
+        x
+    }
+
     /// The glyphs at `size` with `letter_spacing` after each glyph. The
     /// float operations are those `shape` always did.
     pub fn position(&self, size: f32, letter_spacing: f32) -> Vec<ShapedGlyph> {
@@ -359,8 +390,8 @@ pub struct FontContext {
     pub(crate) store: Arc<crate::glyph_store::GlyphStore>,
     /// (primary face, char) → face that has the char (None = nowhere)
     fallback_cache: RefCell<HashMap<(usize, char), Option<usize>>>,
-    /// Android: (base generation, (generic, weight, italic) → the host's
-    /// face for the generic keyword).
+    /// (base generation, (generic, weight, italic) → the host's face for the
+    /// generic keyword).
     #[allow(clippy::type_complexity)]
     pub(crate) host_generic: RefCell<(u64, HashMap<(Family, u16, bool), FontId>)>,
     /// Font → (font selection generation, its first available face, that
@@ -372,6 +403,9 @@ pub struct FontContext {
     /// printable ASCII it renders itself as its first available face).
     cover_last: Cell<Option<(usize, (u64, u64), u128)>>,
     pub(crate) system_loaded: Rc<Cell<bool>>,
+    /// This view takes generic families from the host (see
+    /// [`FontContext::use_system_generics`]).
+    system_generics: Cell<bool>,
     /// OpenType shaping state (face data, shaped-run cache).
     pub(crate) shaping: Rc<crate::shaping::ShapingState>,
     /// Face → outline data for grid-fitted rasterization (None: rasterize
@@ -381,6 +415,12 @@ pub struct FontContext {
     /// `font-display` block period: text asking for them first is laid out
     /// with the fallback but painted invisible.
     blocked: RefCell<Vec<String>>,
+}
+
+/// `RH_BUNDLED_GENERICS`: generic families keep the bundled fonts.
+pub(crate) fn bundled_generics() -> bool {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| std::env::var_os("RH_BUNDLED_GENERICS").is_some())
 }
 
 impl Default for FontContext {
@@ -687,6 +727,7 @@ impl FontContext {
             line_last: Cell::new(None),
             cover_last: Cell::new(None),
             system_loaded: Rc::new(Cell::new(false)),
+            system_generics: Cell::new(false),
             shaping: Default::default(),
             hint_faces: Rc::new(RefCell::new(HashMap::new())),
             blocked: RefCell::new(Vec::new()),
@@ -749,6 +790,7 @@ impl FontContext {
             line_last: Cell::new(None),
             cover_last: Cell::new(None),
             system_loaded: self.system_loaded.clone(),
+            system_generics: Cell::new(false),
             shaping: self.shaping.clone(),
             hint_faces: self.hint_faces.clone(),
             blocked: RefCell::new(Vec::new()),
@@ -853,10 +895,23 @@ impl FontContext {
     /// On Android the system's generic family (Roboto, Noto Serif, Droid
     /// Sans Mono) comes first; elsewhere this is [`FontContext::select_bundled`].
     pub fn select(&self, family: Family, weight: u16, italic: bool) -> FontId {
-        if cfg!(target_os = "android") {
+        if cfg!(target_os = "android") || self.system_generics.get() {
             return self.select_host_generic(family, weight, italic);
         }
         self.select_bundled(family, weight, italic)
+    }
+
+    /// Give the pages of this document view the host's fonts for generic
+    /// families, as other browsers do; the bundled ones stay for the
+    /// browser's own pages and as the last resort. Nothing changes in a
+    /// context without system fonts, which test runners use, or with
+    /// `RH_BUNDLED_GENERICS` set. (Android always takes the host's.)
+    pub fn use_system_generics(&self) {
+        if self.system_loaded.get() && !bundled_generics() {
+            self.system_generics.set(true);
+            // (Caches keyed by revision may serve views of both kinds.)
+            self.local_generation.set(self.local_generation.get() | 1 << 63);
+        }
     }
 
     /// The brand interface face (Inter) for the browser chrome and about:
@@ -876,7 +931,7 @@ impl FontContext {
     pub fn select_bundled(&self, family: Family, weight: u16, italic: bool) -> FontId {
         let bold = weight >= 600;
         let idx = match family {
-            Family::Sans => match (bold, italic) {
+            Family::Sans | Family::System | Family::Default => match (bold, italic) {
                 (false, false) => SANS,
                 (true, false) => SANS_BOLD,
                 (false, true) => SANS_ITALIC,
@@ -1033,14 +1088,15 @@ impl FontContext {
         out
     }
 
-    /// The printable ASCII characters face `idx` renders itself.
+    /// The printable ASCII characters (space included) face `idx` renders
+    /// itself.
     fn ascii_cover(&self, idx: usize) -> u128 {
         if let Some(&c) = self.shaping.ascii_cover.borrow().get(&idx) {
             return c;
         }
         let face = self.face(idx);
         let mut cover = 0u128;
-        for b in 0x21u8..0x7F {
+        for b in 0x20u8..0x7F {
             if self.covers(idx, b as u32) && face.metrics.lookup_glyph_index(b as char) != 0 {
                 cover |= 1u128 << b;
             }
@@ -1051,10 +1107,8 @@ impl FontContext {
 
     /// Width of `text` at `size`, including kerning and fallback.
     pub fn measure(&self, font: FontId, size: f32, text: &str) -> f32 {
-        self.shape(font, size, text, 0.0)
-            .last()
-            .map(|g| g.x + g.advance)
-            .unwrap_or(0.0)
+        let (forced, skip) = bidi_override_prefix(text);
+        self.shape_run(font, &text[skip..], crate::ShapeFeatures::default(), forced).width(size)
     }
 
     /// Does the `unicode-range` of face `idx` include `ch`?
@@ -1212,7 +1266,7 @@ impl FontContext {
         let bundled_pref: Vec<usize> = match generic {
             Family::Serif => vec![SERIF, SERIF_BOLD],
             Family::Mono => vec![MONO],
-            Family::Sans => vec![SANS, SANS_BOLD, SANS_ITALIC, SANS_BOLD_ITALIC],
+            Family::Sans | Family::System | Family::Default => vec![SANS, SANS_BOLD, SANS_ITALIC, SANS_BOLD_ITALIC],
         };
         for idx in bundled_pref.into_iter().chain(FALLBACK_ORDER) {
             if idx != primary && has(idx) {
@@ -1280,6 +1334,16 @@ impl FontContext {
     pub(crate) fn shape_run(&self, font: FontId, text: &str, features: crate::ShapeFeatures, forced: Option<bool>) -> ShapedRun {
         let primary = self.resolve_index(font.0);
         let primary_face = self.face(primary);
+        // Plain text whose characters are all in the face itself (nearly
+        // every word) is one run of it: no look at each character.
+        if forced.is_none() && !text.is_empty() {
+            let cover = self.ascii_cover(primary);
+            if text.bytes().all(|b| b < 0x7F && cover & (1u128 << b) != 0) && self.wants_shaping(primary) {
+                if let Some(run) = self.shape_units(primary, text, features, None) {
+                    return ShapedRun { segs: vec![RunSeg::Units { face: primary, start: 0, run }] };
+                }
+            }
+        }
         let mut out: Vec<RunSeg> = Vec::new();
         const SPECIAL: usize = usize::MAX;
         let mut segs: Vec<(usize, usize, usize, bool)> = Vec::new(); // (start, end, face, rtl)

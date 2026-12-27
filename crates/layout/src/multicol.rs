@@ -1949,9 +1949,26 @@ struct Mover<'p> {
     /// A descendant was split or grew in this flow. Its column
     /// geometry must not be reused as an unbroken strip on relayout.
     changed: bool,
+    /// How the pieces met since the start of the current box moved.
+    spread: Spread,
     /// Nested multi-column containers broken into rows whose first row
     /// did not get the space assumed: (element, space left there).
     misplaced: Vec<(rabbithole_dom::NodeId, f32)>,
+}
+
+/// Whether the pieces of a box all moved by the same distance: if not, its
+/// contents cannot be used again by moving them with the box.
+#[derive(Clone, Copy, Default)]
+struct Spread {
+    by: Option<(f32, f32)>,
+    uneven: bool,
+}
+
+impl Spread {
+    fn add(&mut self, d: (f32, f32)) {
+        let by = *self.by.get_or_insert(d);
+        self.uneven |= (by.0 - d.0).abs() > EPS || (by.1 - d.1).abs() > EPS;
+    }
 }
 
 impl Mover<'_> {
@@ -1986,6 +2003,7 @@ impl Mover<'_> {
         if self.first.is_none() {
             self.first = Some(d);
         }
+        self.spread.add(d);
         d
     }
 
@@ -2007,8 +2025,10 @@ impl Mover<'_> {
             let k = self.lock.or(overflow).unwrap_or_else(|| self.column(c.static_pos.1 + off));
             c.static_pos.0 += self.g.dx(k);
             c.static_pos.1 += off + self.g.dy(k);
+            self.spread.add((self.g.dx(k), off + self.g.dy(k)));
             return;
         };
+        let from = (c.rect.x, c.rect.y);
         // Explicit top insets stay relative to the containing block.
         // A bottom inset depends on growth if the size is automatic.
         // Grid descendants may be anchored to a later track instead.
@@ -2036,7 +2056,7 @@ impl Mover<'_> {
             let marks = Marks { insets: clone_insets(&collector.evs, &collector.clones), clipped: std::mem::take(&mut collector.clipped), positioned: Vec::new(), margins: std::mem::take(&mut collector.margins) };
             let plan = paginate(&collector.evs, &marks, 0, collector.evs.len(), &self.g, off);
             let sets = [Set { first: 0, end: collector.evs.len(), g: self.g, flow_end: f32::INFINITY }];
-            let mut sub = Mover { evs: &collector.evs, insets: &marks.insets, minimum, struts: &plan.struts, sets: &sets, spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None, minimum)), fixed_owner: if c.style.establishes_fixed_containing_block() { Some(Positioned::new(c, off, None, minimum)) } else { self.fixed_owner }, first: None, locked: &plan.locked, lock: None, nested: 1, changed: false, misplaced: Vec::new() };
+            let mut sub = Mover { evs: &collector.evs, insets: &marks.insets, minimum, struts: &plan.struts, sets: &sets, spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None, minimum)), fixed_owner: if c.style.establishes_fixed_containing_block() { Some(Positioned::new(c, off, None, minimum)) } else { self.fixed_owner }, first: None, locked: &plan.locked, lock: None, nested: 1, changed: false, spread: Spread::default(), misplaced: Vec::new() };
             let _ = sub.contents(c);
             let grown = if c.style.height.is_auto() { sub.off } else { off };
             let end = (c.rect.bottom() + grown).max(start);
@@ -2046,6 +2066,7 @@ impl Mover<'_> {
             let k = owner.lock.unwrap_or_else(|| self.g.column_at(start, minimum));
             c.translate(self.g.dx(k), off + self.g.dy(k));
         }
+        self.spread.add((c.rect.x - from.0, c.rect.y - from.1));
     }
 
     /// Move a monolithic box into its column; absolutely positioned
@@ -2054,22 +2075,31 @@ impl Mover<'_> {
     fn move_leaf(&mut self, c: &mut LayoutBox, dx: f32, dy: f32) {
         c.translate(dx, dy);
         if self.positioned.is_some() && !crate::block::contains_positioned(&c.style) {
-            self.reposition_abs(c, dx, dy);
+            self.changed |= self.reposition_abs(c, dx, dy);
         }
     }
 
-    fn reposition_abs(&mut self, b: &mut LayoutBox, dx: f32, dy: f32) {
+    /// Whether one of them went elsewhere than `b`.
+    fn reposition_abs(&mut self, b: &mut LayoutBox, dx: f32, dy: f32) -> bool {
         if b.no_abs_below && !b.children.iter().any(|c| c.flow == Flow::Absolute) {
-            return;
+            return false;
         }
+        let mut apart = false;
         for c in &mut b.children {
             if c.flow == Flow::Absolute {
                 c.translate(-dx, -dy);
+                let outer = std::mem::replace(&mut self.spread, Spread { by: Some((dx, dy)), uneven: false });
                 self.move_abs(c, None);
+                apart |= std::mem::replace(&mut self.spread, outer).uneven;
             } else if !crate::block::contains_positioned(&c.style) {
-                self.reposition_abs(c, dx, dy);
+                apart |= self.reposition_abs(c, dx, dy);
             }
         }
+        if apart {
+            b.layout_cache = None;
+            b.contents_fp.set(None);
+        }
+        apart
     }
 
     fn inline(&mut self, b: &mut LayoutBox) {
@@ -2216,6 +2246,7 @@ impl Mover<'_> {
                     self.next();
                     if let Some(&(_, dy)) = self.spans.iter().find(|s| s.0 == at) {
                         c.translate(0.0, dy);
+                        self.spread.add((0.0, dy));
                     }
                     // What is positioned after the spanner is in the
                     // columns after it, content or not.
@@ -2272,7 +2303,9 @@ impl Mover<'_> {
                 let growth = if b.style.height.is_auto() { end - start } else { 0.0 };
                 let free = a.size.1 - c.margin_rect().h;
                 let align = |v: f32| (if a.safe.1 { v.max(0.0) } else { v }) * a.factor.1;
-                c.translate(0.0, align(free + growth) - align(free));
+                let by = align(free + growth) - align(free);
+                c.translate(0.0, by);
+                self.spread.uneven |= by.abs() > EPS;
                 self.move_abs_at(c, None, start);
             } else {
                 self.move_abs_at(c, None, end);
@@ -2327,6 +2360,7 @@ impl Mover<'_> {
             self.lock = Some(self.column(start));
         }
         let outer_first = self.first.take();
+        let outer_spread = std::mem::take(&mut self.spread);
         let outer_positioned = self.positioned;
         let outer_fixed = self.fixed_owner;
         if crate::block::contains_positioned(&c.style) {
@@ -2345,9 +2379,19 @@ impl Mover<'_> {
         let end = (c.rect.bottom() + self.off).max(start);
         let around = self.insets.get(at).map_or((0.0, 0.0, 0.0), |r| (r.top, r.bottom, r.end + self.off));
         self.fragment(c, start, end, contained && !fixed, if contained { &overflows } else { &[] }, around);
+        self.leave(outer_spread);
         self.lock = outer_lock;
         self.minimum = outer_minimum;
         self.first = outer_first.or(self.first);
+    }
+
+    /// Go on with the box around the one just placed, which counts there as
+    /// one piece ([`Mover::fragment`] left how it moved).
+    fn leave(&mut self, outer: Spread) {
+        let inner = std::mem::replace(&mut self.spread, outer);
+        if let Some(d) = inner.by {
+            self.spread.add(d);
+        }
     }
 
     /// A row moves to its assigned column along with its contents.
@@ -2355,6 +2399,7 @@ impl Mover<'_> {
         self.next();
         let start = c.rect.y + self.off;
         let Some(ColumnGroups::Rows(data)) = c.column_groups.take().map(|g| *g) else { return };
+        let outer_spread = std::mem::take(&mut self.spread);
         let outer_minimum = self.minimum;
         self.keep_negative(self.i - 1, c);
         let (rows, assumed) = (data.rows, data.room);
@@ -2377,11 +2422,13 @@ impl Mover<'_> {
         let last_offset = self.off;
         self.next();
         let end = (c.rect.bottom() + self.off).max(start);
+        let apart = std::cell::Cell::new(false);
         let shift_at = |y: f32| -> (f32, f32) {
             // Positioned descendants beyond the in-flow rows follow the
             // enclosing columns without extending the inner box.
             if self.lock.is_none() && shifts.last().is_some_and(|r| y >= r.1 - EPS) {
                 let k = self.column(y + last_offset);
+                apart.set(true);
                 return (self.g.dx(k), last_offset + self.g.dy(k));
             }
             shifts.iter().rev().find(|r| y >= r.0 - EPS).or(shifts.first()).map_or((0.0, self.off), |r| r.2)
@@ -2403,7 +2450,9 @@ impl Mover<'_> {
                 *r = r.translate(dx, dy);
             }
         }
+        self.spread.uneven |= apart.get();
         self.fragment(c, start, end, false, &[], (0.0, 0.0, 0.0));
+        self.leave(outer_spread);
         self.minimum = outer_minimum;
     }
 
@@ -2504,6 +2553,11 @@ impl Mover<'_> {
         if parts.len() == 1 {
             let (g, k, _, _) = parts[0];
             let (dx, dy) = (g.dx(k), g.dy(k));
+            // (An empty box at its very end can be in the next column.)
+            let moved = (dx, start - c.rect.y + dy);
+            self.spread.add(moved);
+            let apart = self.spread.uneven;
+            self.spread = Spread { by: Some(moved), uneven: false };
             c.rect = border.translate(dx, dy);
             c.content_rect = content.translate(dx, dy);
             if let Some(rules) = c.col_rules.as_mut().filter(|_| !c.style.multicol && matches!(c.formatting, Formatting::Flex | Formatting::Grid)) {
@@ -2511,7 +2565,7 @@ impl Mover<'_> {
                     *rule = rule.translate(dx, dy);
                 }
             }
-            if growth.abs() > EPS || border.h > end - start + EPS {
+            if growth.abs() > EPS || border.h > end - start + EPS || apart {
                 self.changed = true;
                 c.layout_cache = None;
                 c.contents_fp.set(None);
@@ -2812,6 +2866,7 @@ impl Layouter<'_> {
         b.content_rect.w = w;
         let mut local = Bfc::new();
         let flow_cb = Cb { x: x0, width: w, height: cb.height };
+        self.saw_columns = true;
         let in_columns = std::mem::replace(&mut self.in_column_flow, true);
         let h = match b.formatting {
             Formatting::Inline => self.layout_inline(b, &flow_cb, &mut local),
@@ -3194,12 +3249,12 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
     if sets.is_empty() {
         // (Spanners only.)
         let g = Geometry { first: None, y0: p.y0, colh: 1.0, lift: 0.0, step: p.step, per_row: usize::MAX, row_gap: 0.0 };
-        let mut mover = Mover { evs: &evs, insets: &marks.insets, minimum: None, struts: &struts, sets: &[], spans: &spans, i: 0, off: 0.0, g, positioned: None, fixed_owner: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, misplaced: Vec::new() };
+        let mut mover = Mover { evs: &evs, insets: &marks.insets, minimum: None, struts: &struts, sets: &[], spans: &spans, i: 0, off: 0.0, g, positioned: None, fixed_owner: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, spread: Spread::default(), misplaced: Vec::new() };
         let _ = mover.contents(root);
         return (rows, phys, mover.misplaced, violated_first);
     }
     let g = sets[0].g;
-    let mut mover = Mover { evs: &evs, insets: &marks.insets, minimum: None, struts: &struts, sets: &sets, spans: &spans, i: 0, off: 0.0, g, positioned: None, fixed_owner: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, misplaced: Vec::new() };
+    let mut mover = Mover { evs: &evs, insets: &marks.insets, minimum: None, struts: &struts, sets: &sets, spans: &spans, i: 0, off: 0.0, g, positioned: None, fixed_owner: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, spread: Spread::default(), misplaced: Vec::new() };
     let _ = mover.contents(root);
     (rows, phys, mover.misplaced, violated_first)
 }

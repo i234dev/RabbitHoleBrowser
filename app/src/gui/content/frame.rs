@@ -262,6 +262,17 @@ impl MobileLayerBudget {
     }
 }
 
+/// What a frame's pixels hold behind the document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Backdrop {
+    #[default]
+    Opaque,
+    /// An embedded document without an opaque background: every pixel of it
+    /// is in the premultiplied layers, over a white canvas that holds nothing
+    /// of it. `dark`: the used color scheme of its root element.
+    Clear { dark: bool },
+}
+
 /// A painted region of the page, taller than the viewport (overscan) so
 /// the UI can scroll it before the content thread repaints.
 #[derive(Clone)]
@@ -296,6 +307,13 @@ pub struct Frame {
     /// the browser can compose a child under them. Empty for an ordinary page.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub mattes: Arc<Vec<rabbithole_engine::RemoteMatte>>,
+    /// Whether the document's own background lets what is under it show.
+    pub backdrop: Backdrop,
+    /// What the owner painted under its remote frames inside the layer of each
+    /// placeholder (see [`rabbithole_engine::RemoteUnder`]). Only once the
+    /// browser asked for them.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    pub unders: Arc<Vec<rabbithole_engine::RemoteUnder>>,
     /// Document size (CSS px).
     pub content: (f32, f32),
     /// Lowest horizontal page scroll: negative when the document overflows
@@ -308,6 +326,8 @@ pub struct Frame {
     /// the page instead of scrolling it on the UI side, and so do touch
     /// drags along an axis they can scroll.
     pub scroll_containers: Arc<Vec<ScrollContainer>>,
+    /// Where a finger may need the page's answer before the page can pan.
+    pub touch_areas: Arc<rabbithole_engine::TouchAreas>,
     /// Play buttons of blocked videos the page waits on a tap for: (touch
     /// target in document CSS px, starting). The UI shows a pressed state on
     /// a tap there at once, without asking the page.
@@ -388,7 +408,35 @@ impl Frame {
             }
             f.canvas = Arc::new(base);
             // The layers above the page become bands, under the UI's own.
-            let mut layers = t.page_layers(self.scroll);
+            let numbered = t.numbered_page_layers(self.scroll, |i| {
+                let info = &t.tree.layers[i];
+                let b = info.backdrop.as_ref()?;
+                // The viewport it was painted for, and where the layer's corner lies in it.
+                let size = match (&info.kind, &info.sticky) {
+                    (TileLayerKind::Sticky, Some(a)) => ((a.viewport.0 * self.scale).round().max(1.0) as u32, (a.viewport.1 * self.scale).round().max(1.0) as u32),
+                    _ => info.size_dev,
+                };
+                let area = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+                let at = self.layer_corner(info, area, self.scroll, self.scale);
+                let seen = b.placed((at.0 + b.x as i32, at.1 + b.y as i32), size)?;
+                let below = self.compose_below(i, size, &[seen.rect((0, 0))]);
+                // (Placed like the layer's own pixels: from the corner of the page's window.)
+                Some(seen.still(&below, self.scale).offset_by((info.offset_dev.0 - at.0) as f32, (info.offset_dev.1 - at.1) as f32))
+            });
+            // What lies under the frames names its layer by number.
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            if !f.unders.is_empty() {
+                let tiled = t.tree.layers.len();
+                let number = |old: usize| match old {
+                    0 => Some(0),
+                    n if n < tiled => numbered.iter().rposition(|(i, _)| *i == n).map(|at| at + 1),
+                    n => Some(n - tiled + 1 + numbered.len()),
+                };
+                f.unders = Arc::new(f.unders.iter().filter_map(|u| {
+                    Some(rabbithole_engine::RemoteUnder { layer: number(u.layer as usize)? as u16, ..u.clone() })
+                }).collect());
+            }
+            let mut layers: Vec<_> = numbered.into_iter().map(|(_, layer)| layer).collect();
             layers.extend(f.layers.iter().cloned());
             f.layers = layers;
         }
@@ -516,6 +564,44 @@ impl Frame {
         self.present_video(dst, area, scroll, scale)
     }
 
+    /// The device rectangles (inside `area`) of the boxes that filter what is shown below them.
+    pub fn backdrop_rects(&self, area: Rect, scroll: (f32, f32), scale: f32) -> Vec<Rect> {
+        self.live_boxes(area, scroll, scale).map(|(_, r)| r.intersect(&area)).filter(|r| !r.is_empty()).collect()
+    }
+
+    /// Each such box, and where it is when the frame is shown at `scroll` and `scale`.
+    fn live_boxes(&self, area: Rect, scroll: (f32, f32), scale: f32) -> impl Iterator<Item = (&rabbithole_engine::layout::paint::LiveBackdrop, Rect)> {
+        self.tiles.iter().flat_map(|t| &t.tree.layers).filter_map(move |l| {
+            let b = l.backdrop.as_deref()?;
+            Some((b, b.rect(self.layer_corner(l, area, scroll, scale))))
+        })
+    }
+
+    /// Where the window of tile layer `info` lands when the frame is shown at `scroll` and `scale`.
+    fn layer_corner(&self, info: &super::tiles::LayerInfo, area: Rect, scroll: (f32, f32), scale: f32) -> (i32, i32) {
+        let (s, x, y) = self.placement(area, scroll, scale);
+        self.tile_layer_origin(info, area, (x as i32, y as i32), self.painted_origin(area, s), scroll, s)
+    }
+
+    /// Those of them the CPU has to filter when the GPU draws the page.
+    pub fn cpu_backdrop_rects(&self, area: Rect, scroll: (f32, f32), scale: f32) -> Vec<Rect> {
+        let (s, ..) = self.placement(area, scroll, scale);
+        self.live_boxes(area, scroll, scale).filter_map(|(b, r)| {
+            let seen = r.intersect(&area);
+            (!seen.is_empty() && crate::gui::gpu::scene::gpu_blur(b, r, area, s).is_none()).then_some(seen)
+        }).collect()
+    }
+
+    /// `clip` with all of each such box it touches: a box is filtered whole, from what is drawn
+    /// below it.
+    fn with_backdrops(&self, area: Rect, corner: (i32, i32), mut clip: Rect, scroll: (f32, f32), scale: f32) -> Rect {
+        let mut boxes: Vec<Rect> = self.backdrop_rects(area, scroll, scale).into_iter().map(|r| r.translate(-corner.0 as f32, -corner.1 as f32)).collect();
+        while let Some(i) = boxes.iter().position(|b| !b.intersect(&clip).is_empty()) {
+            clip = clip.union(&boxes.swap_remove(i));
+        }
+        clip
+    }
+
     /// The device rectangles (inside `area`) the video layers of the frame
     /// composite into when it is shown at `scroll` and `scale`: empty at
     /// any other scroll or zoom, as `present` composites no video then.
@@ -526,39 +612,127 @@ impl Frame {
         self.video.iter().map(|v| v.plane.device_clip().translate(area.x, area.y).intersect(&area)).filter(|r| !r.is_empty()).collect()
     }
 
+    /// What a tile frame shows under its layer `layer` where it was painted for: the viewport of
+    /// `size` device px, drawn at least inside `rects`.
+    pub(crate) fn compose_below(&self, layer: usize, size: (u32, u32), rects: &[Rect]) -> Canvas {
+        let mut dst = Canvas::new(size.0, size.1);
+        let Some(t) = &self.tiles else { return dst };
+        let mut under = t.clone();
+        let mut tree = (*under.tree).clone();
+        tree.layers.truncate(layer);
+        under.tree = Arc::new(tree);
+        under.updates.retain(|u| (u.key.layer as usize) < layer);
+        let area = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+        let (s, x, y) = self.placement(area, self.scroll, self.scale);
+        for r in rects {
+            // (Effects snap their boxes to device pixels.)
+            let clip = Rect::new(r.x.floor() - 3.0, r.y.floor() - 3.0, r.w.ceil() + 7.0, r.h.ceil() + 7.0).intersect(&area);
+            let clip = self.with_backdrops(area, (0, 0), clip, self.scroll, self.scale);
+            dst.fill_rect(clip, Color { a: 255, ..self.background });
+            blit_tiled(&mut dst, &under, x as i32, y as i32, clip);
+            self.blend_tile_layers(&mut dst, &under, area, (x as i32, y as i32), clip, (0, 0), self.scroll, s, usize::MAX);
+        }
+        dst
+    }
+
     /// The page (tiles or canvas, layers) of `present_within`, without video.
     fn present_page_within(&self, dst: &mut Canvas, area: Rect, clip: Rect, scroll: (f32, f32), scale: f32) {
+        self.present_layers(dst, area, clip, (0, 0), scroll, scale, true, None);
+    }
+
+    /// Like [`Frame::present_within`] for a frame whose pixels are all in its
+    /// layers (`Backdrop::Clear`): they are composited over what `dst` holds.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    pub(crate) fn present_over(&self, dst: &mut Canvas, area: Rect, clip: Rect, scroll: (f32, f32), scale: f32) {
+        self.present_layers(dst, area, clip, (0, 0), scroll, scale, false, None);
+        self.present_video(dst, area, scroll, scale);
+    }
+
+    /// What this frame shows under the remote frame `under` tells about, at
+    /// any `scroll`: the layers below the one with the frame's placeholder,
+    /// then what is under it in that layer. `dst` is a part of the window that
+    /// `area` lies in: its corner is at `corner` there, and `clip` in its own
+    /// pixels. `base`: with the page's own base, not over what `dst` holds.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_under(&self, dst: &mut Canvas, area: Rect, clip: Rect, corner: (i32, i32), scroll: (f32, f32), scale: f32, base: bool, under: &rabbithole_engine::RemoteUnder) {
+        self.present_layers(dst, area, clip, corner, scroll, scale, base, Some(under));
+    }
+
+    /// Whether the frame looks the same whenever it is shown at one scroll:
+    /// no live video and nothing a compositor animates.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    pub(crate) fn is_still(&self) -> bool {
+        self.video.is_empty() && self.tiles.as_ref().is_none_or(|t| t.tree.layers.iter().all(|l| l.kind != super::tiles::TileLayerKind::Animated))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_layers(&self, dst: &mut Canvas, area: Rect, clip: Rect, corner: (i32, i32), scroll: (f32, f32), scale: f32, base: bool, under: Option<&rabbithole_engine::RemoteUnder>) {
+        // Every position is worked out in the window and then moved, so that
+        // it is rounded the same way wherever `dst` lies.
         let (s, x, y) = self.placement(area, scroll, scale);
-        let clip = clip.intersect(&area);
-        if !self.covers_at(dst.width, dst.height, x as i32, y as i32, clip) {
-            dst.fill_rect(clip, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
-        }
-        match &self.tiles {
-            Some(t) => {
-                let (timer, faults) = (crate::gui::scrollstats::start(), crate::gui::scrollstats::on().then(crate::gui::scrollstats::thread_minor_faults));
-                match &t.page {
-                    Some(page) => blit_clipped(dst, page, x as i32, y as i32, clip),
-                    None => blit_tiled(dst, t, x as i32, y as i32, clip),
-                }
-                self.blend_tile_layers(dst, t, area, (x as i32, y as i32), clip, scroll, s);
-                crate::gui::scrollstats::end(crate::gui::scrollstats::C::UiBlitUs, timer);
-                if timer.is_some() && rabbithole_engine::tiles::opt_in("BLITBENCH") {
-                    blit_bench(t, dst.width, dst.height, x as i32, y as i32, clip);
-                }
-                if let Some(f) = faults {
-                    crate::gui::scrollstats::add(crate::gui::scrollstats::C::UiBlitFaults, crate::gui::scrollstats::thread_minor_faults().saturating_sub(f));
+        let (x, y) = (x as i32, y as i32);
+        let (cx, cy) = (x - corner.0, y - corner.1);
+        let clip = if corner == (0, 0) { clip.intersect(&area) } else { clip };
+        // (Boxes filtered whole; over other pixels only what was asked for is drawn.)
+        let clip = if base { self.with_backdrops(area, corner, clip, scroll, scale) } else { clip };
+        let below = under.map(|u| u.layer as usize);
+        if base {
+            // (Pieces of what lies under a frame may be missing.)
+            if below == Some(0) || !self.covers_at(dst.width, dst.height, cx, cy, clip) {
+                dst.fill_rect(clip, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
+            }
+            // (The base with the placeholder is wholly replaced by what is under it.)
+            if below != Some(0) {
+                match &self.tiles {
+                    Some(t) => {
+                        let (timer, faults) = (crate::gui::scrollstats::start(), crate::gui::scrollstats::on().then(crate::gui::scrollstats::thread_minor_faults));
+                        match &t.page {
+                            Some(page) => blit_clipped(dst, page, cx, cy, clip),
+                            None => blit_tiled(dst, t, cx, cy, clip),
+                        }
+                        crate::gui::scrollstats::end(crate::gui::scrollstats::C::UiBlitUs, timer);
+                        if timer.is_some() && rabbithole_engine::tiles::opt_in("BLITBENCH") {
+                            blit_bench(t, dst.width, dst.height, cx, cy, clip);
+                        }
+                        if let Some(f) = faults {
+                            crate::gui::scrollstats::add(crate::gui::scrollstats::C::UiBlitFaults, crate::gui::scrollstats::thread_minor_faults().saturating_sub(f));
+                        }
+                    }
+                    None => blit_clipped(dst, &self.canvas, cx, cy, clip),
                 }
             }
-            None => blit_clipped(dst, &self.canvas, x as i32, y as i32, clip),
         }
-        if !self.layers.is_empty() {
-            let canvas = ((x as i32) as f32, (y as i32) as f32);
-            let painted = self.painted_origin(area, s);
-            let painted = (painted.0 as f32, painted.1 as f32);
-            for layer in &self.layers {
-                layer.paint(dst, clip, layer.position(area, canvas, painted, scroll, s));
+        let painted = self.painted_origin(area, s);
+        let tiled = self.tiles.as_ref().map_or(0, |t| t.tree.layers.len().saturating_sub(1));
+        if let Some(t) = &self.tiles {
+            let timer = crate::gui::scrollstats::start();
+            self.blend_tile_layers(dst, t, area, (x, y), clip, corner, scroll, s, below.unwrap_or(usize::MAX));
+            crate::gui::scrollstats::end(crate::gui::scrollstats::C::UiBlitUs, timer);
+        }
+        let bands = below.map_or(self.layers.len(), |n| n.saturating_sub(tiled + 1).min(self.layers.len()));
+        let place = |layer: &PageLayer| {
+            let at = layer.position(area, (x as f32, y as f32), (painted.0 as f32, painted.1 as f32), scroll, s);
+            if corner == (0, 0) { at } else { (at.0.floor() - corner.0 as f32, at.1.floor() - corner.1 as f32) }
+        };
+        for layer in &self.layers[..bands] {
+            layer.paint(dst, clip, place(layer));
+        }
+        let Some(under) = under else { return };
+        // Where the pixels of the placeholder's own layer start.
+        let at = match under.layer as usize {
+            0 => (cx, cy),
+            n if n <= tiled => {
+                let info = &self.tiles.as_ref().expect("tiles").tree.layers[n];
+                let (x, y) = self.tile_layer_origin(info, area, (x, y), painted, scroll, s);
+                (x - corner.0, y - corner.1)
             }
-        }
+            n => match self.layers.get(n - tiled - 1) {
+                Some(layer) => { let at = place(layer); (at.0 as i32, at.1 as i32) }
+                None => return,
+            },
+        };
+        for piece in &under.pieces { blend_under(dst, clip, (at.0 + piece.offset.0, at.1 + piece.offset.1), piece); }
     }
 
     /// The video layers of `present_within`, composited over what the page
@@ -581,22 +755,31 @@ impl Frame {
     /// places `PageLayer::position` gives the same layers: a fixed one at the
     /// area's corner, a scrolling one with the page, a sticky one where its
     /// box lies at `scroll` (its anchor, against the scroll the frame was
-    /// painted at). `base` is where the page window's corner is.
+    /// painted at). `base` is where the page window's corner is, `corner` that
+    /// of `dst` in the window, and `end` the first layer left out.
     #[allow(clippy::too_many_arguments)]
-    fn blend_tile_layers(&self, dst: &mut Canvas, t: &TiledFrame, area: Rect, base: (i32, i32), clip: Rect, scroll: (f32, f32), s: f32) {
+    fn blend_tile_layers(&self, dst: &mut Canvas, t: &TiledFrame, area: Rect, base: (i32, i32), clip: Rect, corner: (i32, i32), scroll: (f32, f32), s: f32, end: usize) {
         let Some((cx0, cy0, cx1, cy1)) = clip_ints(dst.width, dst.height, clip) else { return };
         let painted = self.painted_origin(area, s);
-        for (i, info) in t.tree.layers.iter().enumerate().skip(1) {
+        for (i, info) in t.tree.layers.iter().enumerate().take(end).skip(1) {
             if info.kind == super::tiles::TileLayerKind::Animated {
                 // Moved and faded by the compositor properties, on the page grid: its origin lies where the base's window corner does, less that corner's grid position.
                 if let Some(p) = &info.props {
                     let (ox, oy) = info.offset_dev;
                     let o = t.tree.layers[0].origin_dev;
-                    t.blend_animated(i, dst, (base.0 - o.0 + ox, base.1 - o.1 + oy), p, (cx0, cy0, cx1, cy1));
+                    t.blend_animated(i, dst, (base.0 - corner.0 - o.0 + ox, base.1 - corner.1 - o.1 + oy), p, (cx0, cy0, cx1, cy1));
                 }
                 continue;
             }
             let (x, y) = self.tile_layer_origin(info, area, base, painted, scroll, s);
+            let (x, y) = (x - corner.0, y - corner.1);
+            if let Some(b) = info.backdrop.as_ref().filter(|b| !b.rect((x, y)).intersect(&clip).is_empty()) {
+                let timer = crate::gui::scrollstats::start();
+                b.paint(dst, (x, y), area.translate(-corner.0 as f32, -corner.1 as f32), clip, s);
+                if let Some(t) = timer {
+                    crate::gui::scrollstats::trace(&format!("live blur box={}x{} ms={:.1}", b.w, b.h, t.elapsed().as_secs_f64() * 1000.0));
+                }
+            }
             t.blend(i, dst, x, y, (cx0 - x, cy0 - y, cx1 - x, cy1 - y));
         }
     }
@@ -674,10 +857,15 @@ impl Frame {
 /// (document rect, fixed, can scroll x, can scroll y).
 pub type ScrollContainer = (Rect, bool, bool, bool);
 
+/// Is the viewport point `css` over the container when the page is at `scroll`?
+pub fn container_covers((r, fixed, ..): &ScrollContainer, css: (f32, f32), scroll: (f32, f32)) -> bool {
+    if *fixed { r.contains(css.0, css.1) } else { r.contains(css.0 + scroll.0, css.1 + scroll.1) }
+}
+
 fn container_at(list: &[ScrollContainer], css: (f32, f32), scroll: (f32, f32), axis: Option<bool>) -> bool {
-    list.iter().any(|(r, fixed, can_x, can_y)| {
-        let inside = if *fixed { r.contains(css.0, css.1) } else { r.contains(css.0 + scroll.0, css.1 + scroll.1) };
-        inside && match axis {
+    list.iter().any(|c| {
+        let (_, _, can_x, can_y) = c;
+        container_covers(c, css, scroll) && match axis {
             None => true,
             Some(true) => *can_y,
             Some(false) => *can_x,
@@ -718,6 +906,25 @@ pub(crate) fn clip_ints(dw: u32, dh: u32, clip: Rect) -> Option<(i32, i32, i32, 
 /// apart between canvases when the scroll was on half a device pixel.
 pub(super) fn canvas_offset(origin: f32, scroll: f32, scale: f32) -> f32 {
     (origin * scale).round() - (scroll * scale).round()
+}
+
+/// Composite what is under a remote frame (premultiplied ARGB) with its corner
+/// at `at`, inside `clip`. Every pixel takes the same steps whatever it holds.
+fn blend_under(dst: &mut Canvas, clip: Rect, at: (i32, i32), under: &rabbithole_engine::UnderPiece) {
+    let Some((cx0, cy0, cx1, cy1)) = clip_ints(dst.width, dst.height, clip) else { return };
+    let (x0, y0) = (at.0.max(cx0), at.1.max(cy0));
+    let (x1, y1) = (at.0.saturating_add(under.width as i32).min(cx1), at.1.saturating_add(under.height as i32).min(cy1));
+    if x0 >= x1 || y0 >= y1 || under.pixels.len() != under.width as usize * under.height as usize { return; }
+    let mut row = vec![0u32; (x1 - x0) as usize];
+    for y in y0..y1 {
+        under.pixels.copy_to((y - at.1) as usize * under.width as usize + (x0 - at.0) as usize, &mut row);
+        let start = y as usize * dst.width as usize + x0 as usize;
+        for (d, &p) in dst.data[start..start + row.len()].iter_mut().zip(&row) {
+            let rest = 255 - (p >> 24);
+            let channel = |shift: u32| (((p >> shift) & 255) + (((*d >> shift) & 255) * rest + 127) / 255).min(255) << shift;
+            *d = channel(16) | channel(8) | channel(0);
+        }
+    }
 }
 
 /// Copy the base layer's tiles to `dst`, the window's corner at (x, y), only inside `clip`.
@@ -870,13 +1077,16 @@ mod tests {
             remote_revision: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             mattes: Default::default(),
+            backdrop: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            unders: Default::default(),
             content: (2.0, 1000.0), min_scroll_x: 0.0,
             background: Color::WHITE,
             #[cfg(target_os = "android")]
             hold_scroll: false,
             #[cfg(target_os = "android")]
             remote_revision: 0,
-            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), blocked_buttons: Arc::new(Vec::new()),
+            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(), blocked_buttons: Arc::new(Vec::new()),
         };
         let mut dst = Canvas::new(2, 20);
         // Scrolled to 70: the frame row 20 (doc y=70) is at the top.
@@ -902,13 +1112,16 @@ mod tests {
             remote_revision: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             mattes: Default::default(),
+            backdrop: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            unders: Default::default(),
             content: (2.0, 1000.0), min_scroll_x: 0.0,
             background: Color::rgb(1, 2, 3),
             #[cfg(target_os = "android")]
             hold_scroll: false,
             #[cfg(target_os = "android")]
             remote_revision: 0,
-            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), blocked_buttons: Arc::new(Vec::new()),
+            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(), blocked_buttons: Arc::new(Vec::new()),
         };
         // A fractional area whose whole pixels the frame covers: stale pixels
         // inside are overwritten without the (slow) background fill.

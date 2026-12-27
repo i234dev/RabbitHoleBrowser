@@ -238,6 +238,13 @@ impl DisplayList {
         })
     }
 
+    /// Does this list paint what `old` painted, in the same layers? (An animated picture is the
+    /// same when it is the same picture in the same place: which of its frames shows is not in
+    /// the list.)
+    pub fn same_paint(&self, old: &DisplayList) -> bool {
+        self.same_items(old, false, false)
+    }
+
     /// Split the list into an opaque page canvas (`..base`) followed by
     /// runs that move differently while the UI scrolls ahead of a
     /// repaint: viewport-fixed groups, page-scrolled sticky boxes and the
@@ -347,6 +354,24 @@ impl DisplayList {
     /// that advanced since the last paint). With no picture moved, an animated
     /// picture is an item like any other; with `true` it counts as a difference.
     pub fn same_but_animation_with(&self, old: &DisplayList, pictures_moved: bool) -> bool {
+        self.same_items(old, pictures_moved, true)
+    }
+
+    /// Do the last `n` items of this list paint what the last `n` of `old` painted, and does what
+    /// comes before them hold as many sticky, fixed, scrolled and animated boxes? (The runs that
+    /// are layers of their own are then the same, wherever they start.)
+    pub fn same_tail(&self, old: &DisplayList, n: usize) -> bool {
+        let (Some(a), Some(b)) = (old.items.len().checked_sub(n), self.items.len().checked_sub(n)) else { return false };
+        self.animated.is_empty() && old.animated.is_empty() && self.scrollers.len() == old.scrollers.len() && self.fixed_bounds.len() == old.fixed_bounds.len()
+            && self.sticky.len() == old.sticky.len()
+            && self.sticky.iter().zip(&old.sticky).all(|(x, y)| {
+                let moved = StickyPatch { item: x.item + a, ..*x } == StickyPatch { item: y.item + b, ..*y };
+                moved || x.port.is_some() && x.item < b && y.item < a
+            })
+            && DisplayList::same_fixed_items(&old.items[a..], &self.items[b..])
+    }
+
+    fn same_items(&self, old: &DisplayList, pictures_moved: bool, but_animation: bool) -> bool {
         use DisplayItem::*;
         if self.items.len() != old.items.len()
             || self.animated != old.animated
@@ -358,7 +383,7 @@ impl DisplayList {
         {
             return false;
         }
-        let mut skip: Vec<usize> = self.animated.iter().flat_map(|r| [r.transform, r.pop_layer]).chain(self.sticky.iter().filter(|p| p.port.is_none()).map(|p| p.item)).collect();
+        let mut skip: Vec<usize> = if !but_animation { Vec::new() } else { self.animated.iter().flat_map(|r| [r.transform, r.pop_layer]).chain(self.sticky.iter().filter(|p| p.port.is_none()).map(|p| p.item)).collect() };
         skip.sort_unstable();
         let mut next = skip.iter().copied().peekable();
         for (i, (a, b)) in old.items.iter().zip(&self.items).enumerate() {

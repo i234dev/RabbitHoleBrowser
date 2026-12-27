@@ -31,6 +31,27 @@ rabbithole_tls::thread_local! {
     static HTMLDDA_EXISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// See [`Realm::array_iteration`].
+#[derive(Clone, Copy)]
+pub(crate) struct ArrayIteration {
+    /// The prototype epoch it holds for (0: nothing known).
+    epoch: u32,
+    /// The `Array.prototype` (its id) of the realm it was found in.
+    array_proto: u32,
+    values_slot: u32,
+    values: ObjectId,
+    next_slot: u32,
+    next: ObjectId,
+    /// No `return` on the prototypes of an array iterator.
+    no_return: bool,
+}
+
+impl Default for ArrayIteration {
+    fn default() -> ArrayIteration {
+        ArrayIteration { epoch: 0, array_proto: 0, values_slot: 0, values: ObjectId(0), next_slot: 0, next: ObjectId(0), no_return: false }
+    }
+}
+
 impl Realm {
     // ------------------------------------------------------- property get
 
@@ -1273,6 +1294,126 @@ impl Realm {
         })();
         let out = self.native_roots.split_off(mark);
         r.map(|_| out)
+    }
+
+    /// Where `Array.prototype[Symbol.iterator]` and
+    /// `%ArrayIteratorPrototype%.next` are, for the running realm, while no
+    /// prototype involved changes its keys.
+    fn array_iteration(&mut self) -> Option<ArrayIteration> {
+        let (ap, epoch) = (self.intrinsics.array_proto, crate::shape::proto_epoch());
+        let c = self.array_iteration;
+        if c.epoch == epoch && c.array_proto == ap.0 && epoch != 0 {
+            return Some(c);
+        }
+        self.find_array_iteration()
+    }
+
+    #[inline(never)]
+    fn find_array_iteration(&mut self) -> Option<ArrayIteration> {
+        let ap = self.intrinsics.array_proto;
+        let aip = self.intrinsics.array_iterator_proto;
+        let values = *self.intrinsics.others.get("ArrayProtoValues")?;
+        let next = *self.intrinsics.others.get("ArrayIteratorProtoNext")?;
+        // First: from here on, a change of their keys moves the epoch.
+        self.obj(ap).props.mark_in_chain();
+        let mut no_return = true;
+        let mut cur = Some(aip);
+        while let Some(c) = cur {
+            let o = self.obj(c);
+            o.props.mark_in_chain();
+            no_return &= matches!(o.kind, ObjectKind::Ordinary) && !o.props.contains(&PropertyKey::str("return"));
+            cur = o.proto;
+        }
+        let epoch = crate::shape::cacheable_epoch()?;
+        let c = ArrayIteration {
+            epoch,
+            array_proto: ap.0,
+            values_slot: self.obj(ap).props.find_slot(&PropertyKey::Symbol(SYM_ITERATOR))?,
+            values,
+            next_slot: self.obj(aip).props.find_slot(&PropertyKey::str("next"))?,
+            next,
+            no_return,
+        };
+        self.array_iteration = c;
+        Some(c)
+    }
+
+    /// Is `v` an array that iterates the built-in way, so that stepping an
+    /// index over it cannot be told from making and stepping its iterator?
+    /// (The `next` method is read once, when the iteration starts; the
+    /// `return` of the iterator only when it is closed.)
+    pub(crate) fn iterates_by_index(&mut self, v: &Value) -> bool {
+        let Some(id) = v.as_object() else { return false };
+        let o = self.obj(id);
+        if !matches!(o.kind, ObjectKind::Array { .. }) || o.proto != Some(self.intrinsics.array_proto) {
+            return false;
+        }
+        if !o.props.is_empty() && o.props.contains(&PropertyKey::Symbol(SYM_ITERATOR)) {
+            return false;
+        }
+        let Some(c) = self.array_iteration() else { return false };
+        let is = |r: &Realm, o: ObjectId, slot: u32, f: ObjectId| r.obj(o).props.slot(slot).is_some_and(|p| !p.is_accessor() && p.value.as_object() == Some(f));
+        is(self, self.intrinsics.array_proto, c.values_slot, c.values) && is(self, self.intrinsics.array_iterator_proto, c.next_slot, c.next)
+    }
+
+    /// One step at `index` of an array iterated by index.
+    pub(crate) fn index_step(&mut self, array: &Value, index: f64) -> JsResult<Option<Value>> {
+        let i = index as u32;
+        if let Some(ObjectKind::Array { elements, length }) = array.as_object().map(|id| &self.obj(id).kind) {
+            if i >= *length {
+                return Ok(None);
+            }
+            if let Some(v) = elements.get(i as usize) {
+                if !v.is_empty() {
+                    return Ok(Some(v.clone()));
+                }
+            }
+        }
+        self.get(array.clone(), PropertyKey::index(i)).map(Some)
+    }
+
+    /// [`Realm::iterator_step`] of what `Op::GetIteratorReg` gave; `next`
+    /// moves on when it is an index.
+    pub(crate) fn step_reg(&mut self, it: &Value, next: &Value) -> JsResult<Option<(Value, Option<Value>)>> {
+        if let Some(i) = next.as_number() {
+            return Ok(self.index_step(it, i)?.map(|v| (v, Some(Value::Number(i + 1.0)))));
+        }
+        Ok(self.iterator_step(it, next)?.map(|v| (v, None)))
+    }
+
+    /// [`Realm::collect_iterator`] of what `Op::GetIteratorReg` gave.
+    pub(crate) fn collect_reg(&mut self, it: &Value, next: &Value) -> JsResult<Vec<Value>> {
+        let Some(mut i) = next.as_number() else { return self.collect_iterator(it, next) };
+        let mark = self.native_roots.len();
+        let r = loop {
+            match self.index_step(it, i) {
+                Ok(Some(_)) if self.native_roots.len() - mark >= MAX_LIST_LENGTH => break Err(self.out_of_memory()),
+                Ok(Some(v)) => self.native_roots.push(v),
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+            i += 1.0;
+        };
+        let out = self.native_roots.split_off(mark);
+        r.map(|()| out)
+    }
+
+    /// [`Realm::iterator_close`] of what `Op::GetIteratorReg` gave.
+    pub(crate) fn close_reg(&mut self, it: &Value, next: &Value) -> JsResult<()> {
+        let Some(i) = next.as_number() else { return self.iterator_close(it) };
+        // (Undefined: closed already, see `ExitCtx::IterClose`.)
+        if !it.is_object() || self.array_iteration().is_some_and(|c| c.no_return) {
+            return Ok(());
+        }
+        // Somebody gave the iterators of arrays a `return`: make the one
+        // it is called on.
+        let proto = self.intrinsics.array_iterator_proto;
+        let it = Value::Object(self.alloc(Object::new(Some(proto), ObjectKind::ArrayIterator { target: it.clone(), index: i as u32, kind: 1 })));
+        let mark = self.native_roots.len();
+        self.native_roots.push(it.clone());
+        let r = self.iterator_close(&it);
+        self.native_roots.truncate(mark);
+        r
     }
 
     pub(crate) fn array_iterator_pristine(&self) -> bool {
