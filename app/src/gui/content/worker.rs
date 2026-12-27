@@ -3386,7 +3386,11 @@ impl Worker {
             input.backdrops = self.tile_transport && backdrop_tiles() && !tiled::needs_whole_paint_base(&page.display_list.items[..base_end]);
             // The base and the layers share the slots of the tab.
             #[cfg(target_os = "android")]
-            self.layer_tiles.set_limit(tiled_layers::share_pixels(self.tiles.bytes()));
+            {
+                // (What the base holds says nothing when content has just moved between it and the layers.)
+                let base = if self.layer_tiles.same_shape(&p.layers) { self.tiles.bytes() } else { 0 };
+                self.layer_tiles.set_limit(tiled_layers::share_pixels(base));
+            }
             let fits = self.layer_tiles.check(&input);
             if let (Err(why), true) = (&fits, scrollstats::on()) {
                 scrollstats::trace(&format!("layer tiles declined: {why:?}; {}", rabbithole_engine::layout::paint::census(&page.display_list.items[base_end..])));

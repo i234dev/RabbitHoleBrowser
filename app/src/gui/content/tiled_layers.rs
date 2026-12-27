@@ -64,6 +64,61 @@ const MAX_PIXEL_BYTES: usize = 16 << 20;
 const MAX_PIXEL_BYTES: usize = usize::MAX;
 /// Paints a page that went over the budget is declined before the layers try again.
 const DECLINE_PAINTS: u32 = 120;
+/// Plans over the budget remembered.
+const DECLINED_PLANS: usize = 4;
+
+/// The kinds of a plan's runs: another plan may fit where this one did not (an animation that
+/// starts or ends moves the whole page from the base to a layer and back).
+fn shape(runs: &[(LayerKind, Range<usize>)]) -> Vec<u8> {
+    runs.iter().map(|(k, _)| match k {
+        LayerKind::Scroll => 0, LayerKind::Fixed => 1, LayerKind::FixedBackdrop => 2,
+        LayerKind::Sticky(_) => 3, LayerKind::StickyBackdrop(_) => 4, LayerKind::Animated(_) => 5,
+    }).collect()
+}
+
+/// Plans that went over the budget, and the paints each is still declined for.
+#[derive(Default)]
+struct Declined(Vec<(Vec<u8>, u32)>);
+
+impl Declined {
+    fn add(&mut self, shape: Vec<u8>) {
+        self.0.retain(|(s, _)| *s != shape);
+        if self.0.len() == DECLINED_PLANS { self.0.remove(0); }
+        self.0.push((shape, DECLINE_PAINTS));
+    }
+
+    fn has(&self, shape: &[u8]) -> bool {
+        self.0.iter().any(|(s, _)| s == shape)
+    }
+
+    /// Is this paint of `shape` declined? Counts it.
+    fn holds(&mut self, shape: &[u8]) -> bool {
+        let Some(i) = self.0.iter().position(|(s, _)| s == shape) else { return false };
+        self.0[i].1 -= 1;
+        if self.0[i].1 == 0 { self.0.remove(i); }
+        true
+    }
+}
+
+#[cfg(test)]
+mod declined_tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_over_the_budget_does_not_keep_another_from_being_tried() {
+        let mut d = Declined::default();
+        let runs = |kinds: &[LayerKind]| shape(&kinds.iter().map(|k| (*k, 0..1)).collect::<Vec<_>>());
+        let (moving, still) = (runs(&[LayerKind::Animated(0), LayerKind::Scroll, LayerKind::Fixed]), runs(&[LayerKind::Fixed, LayerKind::Scroll]));
+        d.add(moving.clone());
+        assert!(!d.holds(&still) && d.has(&moving));
+        for _ in 0..DECLINE_PAINTS { assert!(d.holds(&moving)); }
+        assert!(!d.holds(&moving), "tried again after a while");
+        for i in 0..20u8 { d.add(vec![i]); }
+        assert_eq!(d.0.len(), DECLINED_PLANS);
+        assert!(d.has(&[19]) && !d.has(&[0]));
+    }
+}
+
 /// Most of the viewport (percent) the boxes a compositor filters by itself may cover.
 const MAX_LIVE_PERCENT: u64 = 40;
 /// Layers (plan runs and scrollers cut out of them) of one page.
@@ -203,8 +258,10 @@ pub(super) struct TiledLayers {
     limit: usize,
     /// The last update left more than `limit` bytes (until the next reset).
     over: bool,
-    /// Paints left in which `check` declines (after going over the budget).
-    declined: std::cell::Cell<u32>,
+    /// The plans that went over the budget.
+    declined: std::cell::RefCell<Declined>,
+    /// The shape of the plan last updated.
+    shape: Vec<u8>,
     /// The parts of the runs that read what is below them, as last cut.
     live: Vec<LiveRun>,
 }
@@ -321,12 +378,18 @@ pub(super) enum Decline {
 impl TiledLayers {
     /// `gen`: the counter the tiles take their numbers from.
     pub fn new(gen: Arc<AtomicU64>) -> TiledLayers {
-        TiledLayers { runs: Vec::new(), gen, totals: LayerWork::default(), scrollers: scrollers_on(), limit: pixel_limit(), over: false, declined: Default::default(), live: Vec::new() }
+        TiledLayers { runs: Vec::new(), gen, totals: LayerWork::default(), scrollers: scrollers_on(), limit: pixel_limit(), over: false, declined: Default::default(), shape: Vec::new(), live: Vec::new() }
     }
 
     pub fn reset(&mut self) {
         self.runs.clear();
         self.over = false;
+    }
+
+    /// Is `runs` a plan of the shape last updated?
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn same_shape(&self, runs: &[(LayerKind, Range<usize>)]) -> bool {
+        shape(runs) == self.shape
     }
 
     /// Bytes of the pixels the tiles of all runs hold now.
@@ -340,7 +403,7 @@ impl TiledLayers {
     pub fn over_budget(&mut self) -> bool {
         if !self.over && self.pixel_bytes() > self.limit {
             self.over = true;
-            self.declined.set(DECLINE_PAINTS);
+            self.declined.borrow_mut().add(self.shape.clone());
         }
         if self.over {
             self.runs.clear();
@@ -369,17 +432,14 @@ impl TiledLayers {
     /// Can the plan's runs be tiled? (Backdrop runs, 3D planes and anchors
     /// that cannot be described are painted the old way.)
     pub fn check(&self, input: &LayerInput) -> Result<(), Decline> {
-        if let Some(left) = self.declined.get().checked_sub(1) {
-            self.declined.set(left);
-            return Err(Decline::Budget);
-        }
+        if self.declined.borrow_mut().holds(&shape(input.runs)) { return Err(Decline::Budget); }
         self.fits(input)
     }
 
     /// Like [`TiledLayers::check`], without counting a paint of a declined page.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn would_take(&self, input: &LayerInput) -> bool {
-        self.declined.get() == 0 && self.fits(input).is_ok()
+        !self.declined.borrow().has(&shape(input.runs)) && self.fits(input).is_ok()
     }
 
     fn fits(&self, input: &LayerInput) -> Result<(), Decline> {
@@ -420,6 +480,7 @@ impl TiledLayers {
     /// into pieces (the scrollers and what is around them), each of them a
     /// run of its own.
     pub fn update(&mut self, input: &LayerInput, work: &mut LayerWork) -> Vec<RunFrame> {
+        self.shape = shape(input.runs);
         let cut = self.scrollers && !input.scrollers.is_empty();
         let mut pieces: Vec<Piece> = Vec::with_capacity(input.runs.len());
         let mut live = Vec::new();
@@ -496,7 +557,7 @@ impl TiledLayers {
         let stuck = taken(self.runs.iter().filter(|r| r.filtered.is_some()).filter_map(|r| r.live.as_deref()), input.scale);
         if stuck.0 > room.0 || stuck.1 > room.1 {
             self.over = true;
-            self.declined.set(DECLINE_PAINTS);
+            self.declined.borrow_mut().add(self.shape.clone());
         }
         self.let_go_far(&frames, input);
         self.totals.rastered += work.rastered;
