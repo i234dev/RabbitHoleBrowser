@@ -65,7 +65,7 @@ fn keyboard_open_and_history_traversal_keep_document_and_order_events() {
     ok(&mut a, "open", json!({"url":s.url("/app#/completed")}));
     assert_eq!(eval(&mut a, "__mark+'|'+__hc+'|'+history.length"), "'123|2|3'");
     ok(&mut a, "open", json!({"url":"back"}));
-    assert_eq!(eval(&mut a, "location.hash+'|'+__events.join(',')+'|'+__popTrusted"), "'#/active|hash,hash,pop,hash|true'");
+    assert_eq!(eval(&mut a, "location.hash+'|'+__events.join(',')+'|'+__popTrusted"), "'#/active|pop,hash,pop,hash,pop,hash|true'");
     assert_eq!(eval(&mut a, "JSON.stringify([__popURL,__last[0],__last[1]])"), format!("'[\"{}\",\"{}\",\"{}\"]'", s.url("/app#/active"), s.url("/app#/completed"), s.url("/app#/active")));
     ok(&mut a, "open", json!({"url":"forward"}));
     assert_eq!(eval(&mut a, "__mark+'|'+location.hash+'|'+__hc+'|'+history.length"), "'123|#/completed|4|3'");

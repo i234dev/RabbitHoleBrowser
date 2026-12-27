@@ -40,6 +40,7 @@ use rabbithole_engine::script::{WindowInfo, WindowMessage, WindowOpenRequest};
 use rabbithole_engine::style::{Edges, FilterOp, Length};
 use rabbithole_engine::{Modifiers, Viewport};
 
+use rabbithole_engine::{SavedControl, SavedState};
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
 use crate::autocookies::{ConsentMode, ConsentPolicy, ConsentEvent, SiteRule};
 use crate::gui::browsing_context::BlankOrigin;
@@ -1641,6 +1642,7 @@ impl Encode for ToContent {
             ToContent::TraverseSameDocument(url) => { w.tag(4); url.encode(w); }
             ToContent::Stop => w.tag(5),
             ToContent::ForgetStorage => w.tag(49),
+            ToContent::RestoreForm { url, controls } => { w.tag(58); url.encode(w); controls.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::FormRefused(form) => { w.tag(50); (form.source, form.by.clone(), form.url.clone()).encode(w); }
             ToContent::ExitFullscreen => w.tag(39),
@@ -1766,6 +1768,7 @@ impl Decode for ToContent {
             4 => ToContent::TraverseSameDocument(Url::decode(r)?),
             5 => ToContent::Stop,
             49 => ToContent::ForgetStorage,
+            58 => ToContent::RestoreForm { url: Url::decode(r)?, controls: Vec::decode(r)? },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             50 => {
                 let (source, by, url) = Decode::decode(r)?;
@@ -1940,11 +1943,38 @@ impl Encode for FromContent {
             FromContent::Reveal(rect) => { w.tag(43); rect.encode(w); }
             FromContent::BlockAt(rect) => { w.tag(44); rect.encode(w); }
             FromContent::VisualTo { x, y } => { w.tag(45); x.encode(w); y.encode(w); }
+            FromContent::FormState(controls) => { w.tag(48); controls.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteMessage(message) => { w.tag(36); message.encode(w); }
         }
+    }
+}
+
+impl Encode for SavedControl {
+    fn encode(&self, w: &mut Writer) {
+        (self.form.clone(), self.name.clone(), self.kind.clone()).encode(w);
+        (self.value.clone(), self.index, self.count).encode(w);
+        match &self.state {
+            SavedState::Text(text) => { w.tag(0); text.encode(w); }
+            SavedState::Checked(on) => { w.tag(1); on.encode(w); }
+            SavedState::Selected(picked) => { w.tag(2); picked.encode(w); }
+        }
+    }
+}
+
+impl Decode for SavedControl {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        let (form, name, kind) = <(String, String, String)>::decode(r)?;
+        let (value, index, count) = <(String, u32, u32)>::decode(r)?;
+        let state = match r.tag()? {
+            0 => SavedState::Text(String::decode(r)?),
+            1 => SavedState::Checked(bool::decode(r)?),
+            2 => SavedState::Selected(Vec::decode(r)?),
+            _ => return Err(WireError::Invalid("form state tag")),
+        };
+        Ok(SavedControl { form, name, kind, value, index, count, state })
     }
 }
 
@@ -2015,6 +2045,7 @@ impl FromContent {
             41 => FromContent::Redirected { load: u32::decode(r)?, url: Url::decode(r)?, referrer_policy: ReferrerPolicy::decode(r)? },
             42 => FromContent::NoDocument { load: u32::decode(r)? },
             47 => FromContent::LoadSeen(u32::decode(r)?),
+            48 => FromContent::FormState(Vec::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -2078,7 +2109,7 @@ mod tests {
             T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::Eval(_) => 25,
             T::JavascriptUrl(_) => 26, T::ShowText { .. } => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Theme(_) => 57, T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
-            T::InspectAt { .. } => 35, T::ForgetStorage => 49, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
+            T::InspectAt { .. } => 35, T::ForgetStorage => 49, T::RestoreForm { .. } => 58, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteMessage { .. } => 41,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::Throttle(_) => 42,
@@ -2115,6 +2146,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
             F::LayerProps { .. } => 39, F::Reveal(_) => 43, F::BlockAt(_) => 44, F::VisualTo { .. } => 45,
+            F::FormState(_) => 48,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::Arrived(_) => unreachable!("not a protocol variant"),
             F::ContextHandoff { .. } | F::Hanging | F::PopupBlocked(_) | F::SignIn(_) => unreachable!("not a protocol variant"),
         }
@@ -2198,7 +2230,13 @@ mod tests {
             T::BlockAt { x: 12.0, y: 30.5 },
             T::Sharpen { scale: 2.0, seen: Rect::new(1.0, 2.5, 30.0, 40.0) },
             T::Theme(true),
+            T::RestoreForm { url: url("https://a.test/form"), controls: saved_controls() },
         ]
+    }
+
+    fn saved_controls() -> Vec<SavedControl> {
+        let control = |state| SavedControl { form: "/send\n\n".into(), name: "n".into(), kind: "text".into(), value: "v".into(), index: 1, count: 2, state };
+        vec![control(SavedState::Text("typed".into())), control(SavedState::Checked(true)), control(SavedState::Selected(vec![(2, "c".into())]))]
     }
 
     fn icon() -> Arc<Image> {
@@ -2342,6 +2380,7 @@ mod tests {
             F::BlockAt(Some(Rect::new(1.0, 2.0, 3.0, 4.0))),
             F::VisualTo { x: 12.5, y: 300.0 },
             F::LoadSeen(3),
+            F::FormState(saved_controls()),
         ]
     }
 
@@ -2556,9 +2595,9 @@ mod tests {
     #[test]
     fn samples_cover_every_variant_once() {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
-        assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57]).collect::<Vec<_>>());
+        assert_eq!(to, (0..TO_COUNT).chain([52, 53, 54, 57, 58]).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
-        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN]).collect::<Vec<_>>());
+        assert_eq!(from, (0..FROM_COUNT).chain([43, 44, 45, LOAD_SEEN, 48]).collect::<Vec<_>>());
     }
 
     #[test]

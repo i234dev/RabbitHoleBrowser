@@ -487,6 +487,10 @@ pub struct Document {
     /// script (HTML "dirty checkedness"); the `checked` attribute stays the
     /// default.
     pub checkedness: HashMap<NodeId, bool>,
+    /// Counts changes of control values, checkedness and selectedness.
+    control_epoch: u64,
+    /// Inputs that have been password fields and are something else now.
+    was_password: std::collections::HashSet<NodeId>,
     /// Live option selectedness and dirtiness, independent of default attributes.
     option_states: HashMap<NodeId, select::OptionState>,
     /// Playback state of `<audio>` / `<video>` elements for their native
@@ -652,6 +656,8 @@ impl Document {
             image_submit_coordinates: HashMap::new(),
             control_selections: HashMap::new(),
             checkedness: HashMap::new(),
+            control_epoch: 0,
+            was_password: Default::default(),
             option_states: HashMap::new(),
             media_ui: HashMap::new(),
             character_set: "UTF-8".to_string(),
@@ -1577,6 +1583,14 @@ impl Document {
         self.control_values.get(&id).map(|s| s.as_str()).or_else(|| self.attr(id, "value"))
     }
 
+    pub fn control_epoch(&self) -> u64 {
+        self.control_epoch
+    }
+
+    pub fn was_password(&self, id: NodeId) -> bool {
+        self.was_password.contains(&id)
+    }
+
     /// Whether the control's value was changed by the user or a script
     /// (its dirty value flag).
     pub fn control_value_is_dirty(&self, id: NodeId) -> bool {
@@ -1659,6 +1673,7 @@ impl Document {
             Some(v) => { self.control_values.insert(id, v.to_owned()); }
             None => { self.control_values.remove(&id); }
         }
+        self.control_epoch += 1;
         self.record(Mutation::Attr { node: id, name: "value".into(), old });
     }
 
@@ -1681,6 +1696,7 @@ impl Document {
             None => self.checkedness.remove(&id),
         };
         if prev != checked || self.is_checked(id) != old {
+            self.control_epoch += 1;
             self.record(Mutation::Attr { node: id, name: "checked".into(), old: old.then(String::new) });
         }
     }
@@ -2100,6 +2116,9 @@ impl Document {
         };
         if name == "disabled" && value.is_none() && self.is_element(id, "link") {
             self.enabled_sheet_links.insert(id);
+        }
+        if name == "type" && old.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("password")) {
+            self.was_password.insert(id);
         }
         // A replacement or removal discards the previous units.
         if name == "style" {

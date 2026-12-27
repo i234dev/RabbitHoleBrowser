@@ -442,7 +442,9 @@ impl Image {
             Format::Avif => crate::avif::decode(bytes)?,
             Format::Gif | Format::Png | Format::WebP => match decode_animated(bytes, fmt, opts) {
                 Some(Ok(img)) => img,
+                Some(Err(())) if fmt == Format::Gif => gif_without_picture(bytes)?,
                 Some(Err(())) => return None,
+                None if fmt == Format::Gif => decode_still(bytes, opts).or_else(|| gif_without_picture(bytes))?,
                 None => decode_still(bytes, opts)?,
             },
             _ => decode_still(bytes, opts)?,
@@ -856,6 +858,16 @@ fn apply_icc(icc: &[u8], rgba: &mut [u8]) {
     }
 }
 
+/// A GIF whose size is known but none of whose frames can be read is a
+/// transparent picture, as in other browsers. Pages hold a place with such
+/// 1x1 files, cut short to save bytes.
+fn gif_without_picture(bytes: &[u8]) -> Option<Image> {
+    let side = |at: usize| Some(u32::from(u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?])));
+    let (w, h) = (side(6)?, side(8)?);
+    // (With its flags, background and aspect: the whole screen descriptor.)
+    (bytes.len() >= 13 && w > 0 && h > 0 && w * h <= 1 << 20).then(|| Image::new(w, h, vec![0; (w * h * 4) as usize]))
+}
+
 /// Decode all frames of an animated GIF/APNG/WebP. `None` = not animated
 /// (decode as a still image), `Some(Err)` = broken.
 fn decode_animated(bytes: &[u8], fmt: Format, opts: &DecodeOptions) -> Option<Result<Image, ()>> {
@@ -1152,6 +1164,17 @@ mod tests {
             }
         }
         bytes
+    }
+
+    #[test]
+    fn a_gif_cut_short_after_its_size_is_a_transparent_picture() {
+        let head = |rest: &[u8]| [&b"GIF89a\x01\0\x01\0\0\0\0"[..], rest].concat();
+        for rest in [&b","[..], b"", b";", b",\0\0\0\0\x01\0\x01\0\0\x02\0;"] {
+            let img = Image::decode(&head(rest)).unwrap_or_else(|| panic!("{rest:?}"));
+            assert_eq!((img.width, img.height, img.pixel(0, 0)), (1, 1, [0, 0, 0, 0]), "{rest:?}");
+        }
+        assert!(Image::decode(b"GIF89a\0\0\x01\0\0\0\0,").is_none(), "no size");
+        assert!(Image::decode(b"GIF89a\x01\0").is_none());
     }
 
     #[test]

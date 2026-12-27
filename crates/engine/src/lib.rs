@@ -19,6 +19,8 @@ mod editing;
 mod control_input;
 mod permissions_policy;
 pub mod forms;
+mod form_state;
+pub use form_state::{bounded_form_state, SavedControl, SavedState, MAX_SAVED_CONTROLS, MAX_SAVED_ENTRY, MAX_SAVED_VALUE};
 pub mod frames;
 mod geometry;
 pub use permissions_policy::{delegated_features, feature_bit, own_features, FeatureSet, FrameContainer, ALL_FEATURES, MAX_ALLOW, MAX_PERMISSIONS_HEADER};
@@ -2406,7 +2408,7 @@ impl Loader {
         // Decode without holding the cache lock (the UI thread
         // polls the cache while background loads run).
         type Job = (String, Url, Option<Response>, Option<Arc<ImageAccess>>);
-        let jobs: Vec<Job> = to_fetch.into_iter().zip(results).zip(access).map(|(((key, u, _), r), access)| (key, u, r.ok().filter(|resp| resp.status < 400), access)).collect();
+        let jobs: Vec<Job> = to_fetch.into_iter().zip(results).zip(access).map(|(((key, u, _), r), access)| (key, u, r.ok().filter(|resp| resp.status < 400 || shown_error_image(resp)), access)).collect();
         let decode = |(key, u, resp, access): &Job| {
             let td = std::time::Instant::now();
             let key = key.clone();
@@ -5340,6 +5342,12 @@ fn stylesheet_signature(doc: &Document) -> u64 {
 /// The id `:target` matches for a URL with this fragment.
 pub(crate) fn target_id(fragment: Option<&str>) -> Option<std::sync::Arc<str>> {
     fragment.filter(|f| !f.is_empty()).map(|f| rabbithole_net::percent_decode(f).into())
+}
+
+/// Whether an error response is a picture all the same: sites send one that
+/// says "not found", and browsers show it.
+fn shown_error_image(resp: &Response) -> bool {
+    !resp.body.is_empty() && resp.content_type.trim_start().get(..6).is_some_and(|t| t.eq_ignore_ascii_case("image/"))
 }
 
 fn sheet_has_dynamic_rules(sheet: &Stylesheet) -> bool {

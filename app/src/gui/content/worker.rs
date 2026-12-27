@@ -554,6 +554,8 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 #[path = "remote.rs"]
 mod remote;
+#[path = "form_sync.rs"]
+mod form_sync;
 
 #[path = "zoomed.rs"]
 mod zoomed;
@@ -692,6 +694,7 @@ struct Worker {
     videos_put_off: bool,
     /// The user has sent input to this renderer.
     interacted: bool,
+    forms: form_sync::FormSync,
     cache: Option<PaintCache>,
     /// Drawn size of each image item at the last paint, and when it last changed.
     image_sizes: std::collections::HashMap<(usize, u32), ([f32; 4], Option<Instant>)>,
@@ -900,6 +903,7 @@ impl Worker {
             quiet_paints: 0,
             videos_put_off: false,
             interacted: false,
+            forms: Default::default(),
             cache: None,
             image_sizes: Default::default(),
             fast_images_active: false,
@@ -951,6 +955,10 @@ impl Worker {
     }
 
     fn send(&self, msg: FromContent) {
+        // (Before the page is left: the next one may be in another process.)
+        if matches!(msg, FromContent::Navigate { .. } | FromContent::HistoryGo(_) | FromContent::History(_)) {
+            self.send_form_state(true);
+        }
         (self.sink)(self.tab_id, self.epoch, msg);
     }
 
@@ -1037,6 +1045,9 @@ impl Worker {
                     #[cfg(test)]
                     Inbox::Ui(ToContent::TestIdle { reply, timers }) => self.idle_waiters.push((reply, timers)),
                     Inbox::Ui(msg) => {
+                        if matches!(msg, ToContent::PointerDown { .. } | ToContent::PointerUp { .. } | ToContent::Key(_) | ToContent::Text(_) | ToContent::SelectOption { .. } | ToContent::Touch { .. }) {
+                            self.forms.input = true;
+                        }
                         if is_user_input(&msg) {
                             self.interacted = true;
                             self.last_input = Instant::now();
@@ -1369,6 +1380,10 @@ impl Worker {
             let now = self.engine.start.elapsed().as_secs_f64() * 1000.0;
             (navigation.next_due(now) - now).max(0.0)
         });
+        if let Some(due) = self.forms.due {
+            let left = due.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
+            wait = Some(wait.map_or(left, |w| w.min(left)));
+        }
         if let Some(t) = self.scale_anim_until.filter(|_| self.active) {
             let left = t.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
             wait = Some(wait.map_or(left, |w| w.min(left)));
@@ -1516,6 +1531,7 @@ impl Worker {
         if let Some(text) = self.engine.take_script_copy() {
             self.send(FromContent::Clipboard(text));
         }
+        self.sync_form_state();
         let Some(page) = self.page.as_mut() else { return };
         let (scroll_lock_x, scroll_lock_y) = self.engine.viewport_scroll_lock(page);
         let lines = page.take_console();
@@ -1651,6 +1667,7 @@ impl Worker {
                 }
             }
             ToContent::Navigate { request, push_history } => self.navigate(request, push_history),
+            ToContent::RestoreForm { url, controls } => self.forms.incoming = Some((url, controls)),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::Throttle(on) => {
                 self.throttled = on;
@@ -1764,6 +1781,7 @@ impl Worker {
                 self.active = active;
                 rabbithole_engine::script::set_page_hidden(!active);
                 if !active {
+                    self.send_form_state(true);
                     self.reset_scale_tracking();
                 }
                 self.apply_offscreen();
@@ -2138,6 +2156,7 @@ impl Worker {
     }
 
     fn navigate(&mut self, mut request: Request, push_history: bool) {
+        self.forms.navigating();
         self.set_blocking_for(&request.url);
         // Tell the old page it is going away.
         if let Some(page) = self.page.as_mut() {
@@ -2336,6 +2355,7 @@ impl Worker {
 
     /// Another document takes the place of this one.
     fn leave_page(&mut self) {
+        self.send_form_state(true);
         if let Some(page) = self.page.as_mut().filter(|page| page.has_scripts()) {
             self.engine.unload_page(page);
         }
@@ -2540,6 +2560,8 @@ impl Worker {
             page.pointer.touch_compat = true;
             page
         };
+        let mut page = page;
+        self.forms.install(&mut page);
         self.document_generation = self.generation;
         self.document_load = self.loads;
         self.running_scripts = None;

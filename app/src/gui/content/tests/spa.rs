@@ -168,9 +168,10 @@ fn spa_url_changes_never_reload_the_document() {
     }
     assert_eq!(ui.eval("location.pathname + location.hash + ' ' + history.state.n + ' ' + history.length"), "/app/view/8#detail 3 10");
     assert_eq!(ui.history(), ["/app", "/app#inbox", "/app#inbox/43", "/app#inbox/44", "/app#inbox", "/app#section", "/app#x", "/app#section", "/app/view/8", "/app/view/8#detail"]);
+    // (A change of the fragment fires popstate first, as in other browsers.)
     assert_eq!(
         ui.eval("events.join('|')"),
-        "hashchange  > #inbox|hashchange #inbox > #inbox/42|hashchange #inbox/42 > #inbox/43|hashchange #inbox/43 > #inbox/44|hashchange #inbox/44 > #inbox|hashchange #inbox > #section|hashchange #section > #x|hashchange #x > #section"
+        "popstate /app#inbox null|hashchange  > #inbox|popstate /app#inbox/42 null|hashchange #inbox > #inbox/42|popstate /app#inbox/43 null|hashchange #inbox/42 > #inbox/43|popstate /app#inbox/44 null|hashchange #inbox/43 > #inbox/44|popstate /app#inbox null|hashchange #inbox/44 > #inbox|popstate /app#section null|hashchange #inbox > #section|popstate /app#x null|hashchange #section > #x|popstate /app#section null|hashchange #x > #section"
     );
 
     // Back/forward through the document's entries: popstate (with the

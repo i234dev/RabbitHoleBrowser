@@ -3681,3 +3681,7 @@ mod web_compat_tests {
         s.finish();
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "form_session_tests.rs"]
+mod form_session_tests;

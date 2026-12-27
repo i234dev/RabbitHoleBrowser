@@ -1526,10 +1526,23 @@ impl ScriptHost {
 
     /// The document and its load-delaying resources have finished.
     pub fn document_loaded(&mut self, env: &mut dyn HostEnv) {
+        self.fire_load(env);
+        self.fire_pageshow(env);
+    }
+
+    /// `readyState` → complete and `load`; `fire_pageshow` comes next.
+    pub fn fire_load(&mut self, env: &mut dyn HostEnv) {
         self.enter(env, |realm| {
             state().borrow_mut().ready_state = "complete";
             events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), "readystatechange", EventInit::simple(false, false), true);
             events::dispatch(realm, TargetKey::Window, "load", EventInit::simple(false, false), true);
+            realm.begin_task();
+            realm.run_jobs();
+        });
+    }
+
+    pub fn fire_pageshow(&mut self, env: &mut dyn HostEnv) {
+        self.enter(env, |realm| {
             events::dispatch(realm, TargetKey::Window, "pageshow", EventInit::simple(false, false), true);
             realm.begin_task();
             realm.run_jobs();

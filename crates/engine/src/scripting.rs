@@ -50,6 +50,11 @@ impl Default for DialogPolicy {
 /// Script-related state kept on a page.
 #[derive(Default)]
 pub struct ScriptState {
+    /// Form state of this history entry, put back once the document has
+    /// loaded, before `pageshow`.
+    pub form_restore: Vec<crate::SavedControl>,
+    /// It has changed controls (the embedder takes note).
+    pub form_restored: bool,
     pub(crate) service_worker_client: Option<rabbithole_script::ServiceWorkerClient>,
     pub host: Option<ScriptHost>,
     /// Documents that left this page's frames (iframe removed or replaced)
@@ -3508,13 +3513,20 @@ impl Engine {
         if let Some(early) = page.early.take() {
             early.clear();
         }
+        let restore = std::mem::take(&mut page.script.form_restore);
         let Some(mut host) = page.script.host.take() else {
+            page.script.form_restored = page.restore_form_state(&restore);
             page.resources.background = true;
             return ScriptOutcome::default();
         };
         {
+            host.fire_load(&mut EngineEnv { engine: self, page });
+            // As Chrome: after `load`, before `pageshow`, without events.
+            if !restore.is_empty() {
+                page.script.form_restored = page.restore_form_state(&restore);
+            }
             let mut env = EngineEnv { engine: self, page };
-            host.document_loaded(&mut env);
+            host.fire_pageshow(&mut env);
             host.run_jobs(&mut env);
         }
         page.script.host = Some(host);
