@@ -495,7 +495,7 @@ impl Connection<'_> {
                 Ok(())
             }
             ToService::Present { ctx, seq, want_picture } => {
-                let watchdog = self.watchdog;
+                let (watchdog, now) = (self.watchdog, (self.now)());
                 if let Some(live) = self.entry(ctx)? {
                     live.presented = !live.create.preserve;
                     (live.work.vertices, live.work.draws) = (0, 0);
@@ -506,7 +506,7 @@ impl Connection<'_> {
                     live.context.sweep_device();
                     // (What fails here, the next call tells.)
                     let _ = live.context.flush_device();
-                    live.flushed = (self.now)();
+                    live.flushed = now;
                 }
                 if want_picture {
                     self.question(ctx, seq, Self::picture)
