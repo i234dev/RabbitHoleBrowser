@@ -2840,7 +2840,7 @@ impl Worker {
     /// Does the last frame still show the viewport at the current scroll?
     fn needs_repaint_at_scroll(&self) -> bool {
         let Some(p) = &self.painted else { return true };
-        if p.scroll_dependent || (p.scale - self.view.scale).abs() > 1e-4 || p.scroll.0 != self.scroll.0 {
+        if p.scroll_dependent || tiled::is_still(self.tab_id) || (p.scale - self.view.scale).abs() > 1e-4 || p.scroll.0 != self.scroll.0 {
             return true;
         }
         let vh = self.view.viewport.height;
@@ -3432,6 +3432,10 @@ impl Worker {
         // (A backdrop layer reads only the rows under it: those are composed from the tiles below,
         // and the layer travels beside them.)
         let transport = tiled_ok && self.tile_transport && (backdrop_tiles() || !backdrop) && (plan.is_some() || overlays_idle) && !merges_into_base;
+        // Where a compositor filters what is below every such layer, the frame is good at any scroll
+        // its window covers.
+        let filtered_live = transport && tile_layers.as_ref().is_some_and(|frames| !frames.iter().any(|f| self.layer_tiles.reads_below(f)));
+        let scroll_dependent = scroll_dependent && !(reusable && filtered_live);
         if scrollstats::on() && !transport {
             scrollstats::trace(&format!("notransport nested_sticky={nested_sticky} want_tiles={} reusable={reusable} tiled_base={} base_end={} tl={} whole_origin={} whole_paint={} tt={} bd={backdrop} plan={} idle={overlays_idle} merges={merges_into_base} legacy={} over={}", self.tiled_layers_on, self.tiled_base, base_end, tile_layers.is_some(), whole_origin, tiled::needs_whole_paint(&page.display_list.items[..base_end]), self.tile_transport, plan.is_some(), self.legacy_scroll, self.layer_tiles.over_budget()));
         }
@@ -4322,6 +4326,7 @@ impl Worker {
                 self.anim_follow = Some(AnimFollow { seq: frame.seq, layers, props, scroll: (sx, sy), scale: s, size: (self.view.width, self.view.height), remote_revision: frame_remote_revision(&frame) });
             }
         }
+        tiled::note_still(self.tab_id, false);
         let pp_send_t = Instant::now();
         match &self.far {
             Some(far) => {

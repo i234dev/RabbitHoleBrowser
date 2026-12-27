@@ -19,7 +19,8 @@ fn page(bar: &str, script: &str) -> String {
 }
 
 fn spawn_with(tab: u64, html: &str) -> (ContentHandle, Received) {
-    let (sink, rx) = sink();
+    // (Flattened, a box that filters what is below it is good at one scroll only: the frames as sent.)
+    let (sink, rx) = sink_raw();
     let h = spawn(tab, &sink);
     load(&h, html);
     wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
@@ -64,7 +65,6 @@ fn a_scroll_that_speeds_up_keeps_the_base_of_a_page_with_a_blurred_header() {
     assert!(after.partial > before.partial, "scrolling painted partially");
     assert!(after.full - before.full <= 2, "{} full paints of the base while only the speed of the scroll changed", after.full - before.full);
     rabbithole_engine::tiles::set_test_override(None);
-    assert_eq!(frame.scroll.1, y);
     let want = fresh(tab + 1000, &html, y);
     let bad = mismatches(&present(&frame, (0.0, y), DEV1), &want);
     assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint at {y}");

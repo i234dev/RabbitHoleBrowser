@@ -50,10 +50,7 @@ pub(super) fn run_with(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step
     let mut before = super::super::worker::PaintStats::default();
     let mut shot = |frame: &Frame, at: (f32, f32)| {
         let now = stats(tab);
-        // (The viewport of the frame, not the scroll the steps last set: a step that scrolls the page by script
-        // leaves `at` behind, and the part of the canvas it then shows depends on the margins.)
-        let _ = at;
-        let s = Shot { px: present(frame, frame.scroll, dev), frame: frame.clone(), layer_tiles: now.layer_tiles_rastered - before.layer_tiles_rastered, layer_paints: now.tiled_layer_paints - before.tiled_layer_paints, layer_rasters: now.layer_rasters - before.layer_rasters, layer_patches: now.layer_patches - before.layer_patches, layer_raster_area: now.layer_raster_area - before.layer_raster_area };
+        let s = Shot { px: present(frame, at, dev), frame: frame.clone(), layer_tiles: now.layer_tiles_rastered - before.layer_tiles_rastered, layer_paints: now.tiled_layer_paints - before.tiled_layer_paints, layer_rasters: now.layer_rasters - before.layer_rasters, layer_patches: now.layer_patches - before.layer_patches, layer_raster_area: now.layer_raster_area - before.layer_raster_area };
         before = now;
         s
     };
@@ -73,6 +70,9 @@ pub(super) fn run_with(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step
             Step::Burst(_) => unreachable!("not used here"),
         }
         if let Some(f) = settle(&h, &rx, tab) {
+            // (A step that scrolls the page by script says where only in its frame. No frame: the one
+            // before is good at the new scroll.)
+            at = f.scroll;
             frame = f;
         }
         shots.push(shot(&frame, at));
@@ -304,7 +304,7 @@ fn a_blurred_box_shows_what_is_below_it_at_the_scroll_shown() {
     for dev in [DEV1, DEV2] {
         let vh = dev.1 as f32 / dev.2;
         let (from, moves) = (800.0, [0.0, 3.0, -17.0, 61.0, -140.0]);
-        let steps: Vec<Step> = std::iter::once(Step::Scroll(from)).chain(moves.iter().map(|d| Step::Scroll(from + d))).collect();
+        let steps: Vec<Step> = std::iter::once(Step::Scroll(from)).chain(moves.iter().flat_map(|d| [Step::Scroll(from + 5000.0), Step::Scroll(from + d)])).collect();
         let tiles = run(1594, &blurred, dev, Mode::Wire, &steps);
         let bare = run(1595, &plain, dev, Mode::Wire, &steps);
         let (held, bare_held) = (&tiles[1].frame, &bare[1].frame);
@@ -318,7 +318,7 @@ fn a_blurred_box_shows_what_is_below_it_at_the_scroll_shown() {
             assert_eq!(outside, (0, 0), "moved {d}: {}", diff(&got, &page, dev.0));
             assert!(inside.1 > 1000, "moved {d}: nothing is blurred");
             // Inside, what a frame painted at that scroll shows.
-            let fresh = &tiles[k + 2];
+            let fresh = &tiles[2 * k + 3];
             assert_eq!(fresh.frame.scroll, scroll);
             assert_eq!(got, fresh.px, "moved {d}: {}", diff(&got, &fresh.px, dev.0));
             // A page area cut or moved by the toolbar: the same page, and the same outside the box.
@@ -341,7 +341,7 @@ fn a_blurred_box_shows_what_is_below_it_at_the_scroll_shown() {
 
 /// A header that stays at the top once the page has scrolled past it. (Laid out on a whole device
 /// pixel at both scales: its text keeps its phase on the way there.)
-const BAR_PAGE: &str = "<!doctype html><style>body{margin:0;background:#fff} p{height:40px;margin:0;font:20px sans-serif} p:nth-child(3n){background:#035;color:#fff} #bar{position:sticky;top:0;height:50px;background:rgba(255,255,255,.4);font:20px sans-serif;border-radius:0 0 12px 12px;FX} #c{padding-top:120px}</style><div style='height:160px;background:#fda'>top</div><div id=bar>a header</div><div id=c></div><script>let h='';for(let i=0;i<200;i++)h+='<p>line '+i+' of the page, some words more</p>';c.innerHTML=h</script>";
+const BAR_PAGE: &str = "<!doctype html><style>body{margin:0;background:#fff} p{height:40px;margin:0;font:20px sans-serif} p:nth-child(3n){background:#035;color:#fff} #bar{position:sticky;top:0;height:50px;background:rgba(255,255,255,.4);font:20px sans-serif;border-radius:0 0 12px 12px;FX} #c{padding-top:120px} .strip{position:absolute;left:0;right:0;height:20px;background:#08a}</style><div style='height:160px;background:#fda'>top</div><div class=strip style='top:175px'></div><div class=strip style='top:255px'></div><div id=bar>a header</div><div id=c></div><script>let h='';for(let i=0;i<200;i++)h+='<p>line '+i+' of the page, some words more</p>';c.innerHTML=h</script>";
 
 #[test]
 fn a_blurred_sticky_header_shows_what_is_below_it_at_the_scroll_shown() {
@@ -350,20 +350,35 @@ fn a_blurred_sticky_header_shows_what_is_below_it_at_the_scroll_shown() {
     for dev in [DEV1, DEV2] {
         // Not yet at the top, on its way there, and held there.
         for (from, moves) in [(40.0, [0.0, 6.0, -8.0, 200.0]), (800.0, [0.0, 4.0, -17.0, 61.0])] {
-            let steps: Vec<Step> = std::iter::once(Step::Scroll(from)).chain(moves.iter().map(|d| Step::Scroll(from + d))).collect();
+            let steps: Vec<Step> = std::iter::once(Step::Scroll(from)).chain(moves.iter().flat_map(|d| [Step::Scroll(from + 5000.0), Step::Scroll(from + d)])).collect();
             let tiles = run(1596, &blurred, dev, Mode::Wire, &steps);
             let held = &tiles[1].frame;
             let sticky = |f: &Frame| f.tiles.as_ref().map(|t| t.tree.layers.iter().filter(|l| l.kind == TileLayerKind::Sticky && l.backdrop.is_some()).count());
             assert_eq!(sticky(held), Some(1), "the header's filter is the compositor's");
             let bare = run(1597, &BAR_PAGE.replace("FX", ""), dev, Mode::Wire, &steps);
             for (k, d) in moves.iter().enumerate() {
-                let fresh = &tiles[k + 2];
+                let fresh = &tiles[2 * k + 3];
                 let got = present(held, (0.0, from + d), dev);
                 assert_eq!(fresh.frame.scroll, (0.0, from + d));
                 assert_eq!(got, fresh.px, "{from} moved {d}: {}", diff(&got, &fresh.px, dev.0));
-                assert_ne!(got, bare[k + 2].px, "{from} moved {d}: nothing is blurred");
+                assert_ne!(got, bare[2 * k + 3].px, "{from} moved {d}: nothing is blurred");
             }
         }
+    }
+}
+
+/// The browser filters what is below the boxes: the page's thread has nothing to paint for a
+/// scroll inside the rows it has painted.
+#[test]
+fn a_scroll_below_live_boxes_paints_nothing() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let bar = BAR_PAGE.replace("FX", "backdrop-filter:blur(3px)");
+    let band = BAND_PAGE.replace("FX1", "backdrop-filter:blur(2px)").replace("FX2", "backdrop-filter:blur(5px)");
+    for (tab, html) in [(1600, bar), (1601, band)] {
+        let steps = [Step::Scroll(800.0), Step::Scroll(803.0), Step::Scroll(809.0), Step::Scroll(806.0)];
+        let shots = run(tab, &html, DEV2, Mode::Wire, &steps);
+        assert!(shots[1].layer_paints > 0);
+        assert_eq!(shots[2..].iter().map(|s| s.layer_paints).sum::<u64>(), 0, "tab {tab}");
     }
 }
 
@@ -379,9 +394,9 @@ fn a_sticky_header_filtered_by_the_compositor_looks_as_the_page_paints_it() {
         let far = a.px.iter().zip(&b.px).map(|(p, q)| (0..3).map(|k| (p >> (8 * k) & 255).abs_diff(q >> (8 * k) & 255)).max().unwrap()).max().unwrap();
         assert!(far <= 16, "{far} levels: {}", diff(&a.px, &b.px, DEV2.0));
         // Sent to a peer that takes no tiles, it is the same picture.
-        let flat = present(&a.frame.flattened(), a.frame.scroll, DEV2);
-        let far = a.px.iter().zip(&flat).map(|(p, q)| (0..3).map(|k| (p >> (8 * k) & 255).abs_diff(q >> (8 * k) & 255)).max().unwrap()).max().unwrap();
-        assert!(far <= 16, "flattened: {far} levels: {}", diff(&a.px, &flat, DEV2.0));
+        let (whole, flat) = (present(&a.frame, a.frame.scroll, DEV2), present(&a.frame.flattened(), a.frame.scroll, DEV2));
+        let far = whole.iter().zip(&flat).map(|(p, q)| (0..3).map(|k| (p >> (8 * k) & 255).abs_diff(q >> (8 * k) & 255)).max().unwrap()).max().unwrap();
+        assert!(far <= 16, "flattened: {far} levels: {}", diff(&whole, &flat, DEV2.0));
     }
 }
 
