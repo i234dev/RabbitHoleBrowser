@@ -132,6 +132,19 @@ impl TileSender {
         self.grants.len()
     }
 
+    /// Give up the grants the browser reads nothing from: their ids, to be
+    /// freed. What it holds stays as it is.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn retire_idle(&mut self) -> Vec<u32> {
+        let mut gone = Vec::new();
+        self.grants.retain(|g| {
+            let idle = !g.busy.contains(&true);
+            if idle { gone.push(g.id); }
+            !idle
+        });
+        gone
+    }
+
     /// The browser does not hold what the last frames said it did.
     pub fn resync(&mut self) {
         self.sent.clear();
@@ -670,6 +683,32 @@ mod tests {
 
     // (Views on the mapping: Linux shows slots directly.)
     #[cfg(target_os = "linux")]
+    /// What a hidden tab does: its slots go to the others, what the browser shows of it stays.
+    #[test]
+    fn idle_grants_are_given_up_and_the_browser_keeps_its_tiles() {
+        let (mut s, mut m, _mem, log, release) = setup_copy(2, 8);
+        let (r, b) = grant(10, 2);
+        s.add_grant(10, r);
+        m.add_grant(10, b);
+        let t = tree(768, 256);
+        let f = frame(&t, &[(0, 0, 1, Some(1)), (1, 0, 1, Some(2)), (2, 0, 1, Some(3))]);
+        let p = s.prepare(&f).unwrap();
+        let wire = p.wire.clone();
+        s.commit(p);
+        assert!(s.retire_idle().is_empty(), "the frame is on its way in both");
+        m.apply(t.clone(), &wire, &release).unwrap();
+        for (buffer, slot) in log.lock().unwrap().drain(..) { s.release(buffer, &[slot]); }
+        for id in s.retire_idle() { m.remove_grant(id); }
+        assert_eq!((s.grants(), m.grants()), (0, 0));
+        // Shown again: nothing changed, so no slot is needed.
+        let p = s.prepare(&f).unwrap();
+        let (again, resync) = m.apply(t, &p.wire, &release).unwrap();
+        assert!(!resync && again.updates.len() == 3);
+        s.commit(p);
+        let changed = frame(&tree(768, 256), &[(0, 0, 2, Some(9)), (1, 0, 1, Some(2)), (2, 0, 1, Some(3))]);
+        assert_eq!(s.prepare(&changed).err(), Some(Need::Grant));
+    }
+
     #[test]
     fn a_hostile_frame_is_refused_and_unchanged_without_a_tile_asks_for_a_resync() {
         let (_s, mut m, _log, release) = setup(4);

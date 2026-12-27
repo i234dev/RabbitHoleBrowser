@@ -1802,6 +1802,14 @@ impl Proc {
                 for buffer in pool.trim_memory() {
                     self.out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer });
                 }
+                drop(pool);
+                // The tabs of a process share what it may hold: two hidden
+                // ones that kept all their tile slots left none to the tab on
+                // screen, whose frames then came as canvases.
+                let mut tiles = lock(&ctx.tiles);
+                for buffer in tiles.retire_idle() {
+                    self.out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: super::protocol::BUFFER_TILES, stream: 0, buffer });
+                }
             }
             if matches!(msg, ToContent::Shutdown) {
                 ctx.stop.stop_after(crate::gui::content::CLOSE_GRACE);
