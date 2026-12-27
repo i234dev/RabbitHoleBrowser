@@ -42,7 +42,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySe
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use rabbithole_engine::net::{AbortHandle, Initiator, CookieBroker, FetchError, Fetcher, LocalCookieBroker, LocalNetworkBroker, NetworkBroker, RedirectCheck, Request, Url};
+use rabbithole_engine::net::{AbortHandle, CancelToken, Initiator, CookieBroker, FetchError, Fetcher, LocalCookieBroker, LocalNetworkBroker, NetworkBroker, RedirectCheck, Request, Url};
 use rabbithole_engine::script::WindowHost;
 use rabbithole_engine::{FileStorageBroker, IdbChange, Loader, LocalStorage, StorageBroker};
 
@@ -2514,7 +2514,20 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     let opaque_limit = (fetcher.max_body as u64).saturating_add(1);
     // (The browser may have the answer already: see `early`.)
     let offered = nav.and_then(|(tab, epoch)| early::take((process.pid, tab, epoch), &plan.request));
-    let mut response = match offered.unwrap_or_else(|| (LocalNetworkBroker { fetcher }).run(&plan.request, cancellable, check.as_ref())) {
+    let mut response = match offered.unwrap_or_else(|| {
+        // Only the stream id crosses IPC. The browser owns the transport's
+        // token and arms it before a connection or response can be awaited.
+        let token = CancelToken::new();
+        plan.request.cancel = Some(token.clone());
+        *lock(&stream.abort) = Some(Box::new(move || token.cancel()));
+        // NetCancel may already have run while the request was being checked.
+        if lock(&stream.state).cancelled {
+            return Err(FetchError::Other("request cancelled".into()));
+        }
+        let response = (LocalNetworkBroker { fetcher }).run(&plan.request, cancellable, check.as_ref());
+        lock(&stream.abort).take();
+        response
+    }) {
         Ok(response) => response,
         Err(e) => {
             if let (FetchError::Blocked(_), Some(t)) = (&e, &tab) {
@@ -2984,6 +2997,7 @@ fn run_window_call(process: &Process, scope: &Scope, entry: &TabEntry, binding: 
 // exercises its Binder bootstrap through the device lab instead.
 #[cfg(all(test, unix, not(target_os = "android")))]
 pub(crate) mod tests {
+    mod cancel;
     mod response;
 
     use super::*;

@@ -2336,8 +2336,12 @@ impl Fetcher {
         }
         h.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
         h.push(("Accept-Language".into(), self.accept_language.clone().into()));
-        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, false, false, false, None)?;
+        let cancel = req.cancel.as_ref();
+        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, cancel.is_some(), false, false, cancel)?;
+        // The caller still awaits the actual request's head during preflight.
+        let _drain = cancel.zip(hop.body_abort.take()).map(|(token, abort)| token.on_cancel(move || abort.cancel()));
         let _ = std::io::copy(&mut hop.body, &mut std::io::sink());
+        if cancel.is_some_and(crate::client::CancelToken::is_cancelled) { return Err(FetchError::Other("request cancelled".into())); }
         let r = cors::check_preflight(hop.status, &hop.headers, origin, include_creds, method, unsafe_headers).map_err(FetchError::Cors)?;
         self.net.preflight.put(origin, url, include_creds, r);
         Ok(())
@@ -2523,7 +2527,7 @@ impl Fetcher {
             };
             let metadata_site = sends_fetch_metadata(&url).then_some(site);
             let headers = self.build_headers(req, &redirect_headers, metadata_site, origin_header, referer, body.as_ref(), cookie, include_creds);
-            let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some(), req.mode.is_some_and(|m| m != RequestMode::Navigate), req.cancel.as_ref())?;
+            let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable || req.cancel.is_some(), req.mode.is_some(), req.mode.is_some_and(|m| m != RequestMode::Navigate), req.cancel.as_ref())?;
             if include_creds {
                 if self.cookie_broker.is_some() || self.cookies.is_some() {
                     let set: Vec<String> = hop.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| native_response_value(v).into_owned()).collect();
@@ -2569,8 +2573,13 @@ impl Fetcher {
                         {
                             return Err(FetchError::Cors("Redirect URL contains credentials".into()));
                         }
-                        // Drain the redirect body so the connection is reused.
+                        // The caller still awaits the final head during this drain.
+                        let drain = req.cancel.as_ref().zip(hop.body_abort.take()).map(|(token, abort)| token.on_cancel(move || abort.cancel()));
                         let _ = read_limited(&mut hop.body, 256 * 1024);
+                        drop(drain);
+                        if req.cancel.as_ref().is_some_and(crate::client::CancelToken::is_cancelled) {
+                            return Err(FetchError::Other("request cancelled".into()));
+                        }
                         if hop.status == 303 && method != "GET" && method != "HEAD" || ((hop.status == 301 || hop.status == 302) && method == "POST") {
                             method = "GET".into();
                             body = None;

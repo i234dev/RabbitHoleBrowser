@@ -135,6 +135,19 @@ impl CancelToken {
         }
     }
 
+    /// Wake a transport waiting for the response head, including a broker
+    /// waiting across IPC. One wait at a time owns this token. Dropping the
+    /// guard detaches the callback before the body changes hands.
+    #[must_use]
+    pub fn on_cancel(&self, action: impl FnOnce() + Send + 'static) -> impl Drop + '_ {
+        struct Waiting<'a>(&'a CancelToken);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) { self.0.disarm(); }
+        }
+        self.arm(action);
+        Waiting(self)
+    }
+
     /// The head arrived: later cancellation must not touch the connection.
     pub(crate) fn disarm(&self) {
         self.0.action.lock().unwrap().take();
@@ -398,8 +411,16 @@ impl Client {
         self.origins.lock().unwrap().clear();
     }
 
-    fn acquire_slot(self: &Arc<Self>, key: &str, prio: Priority, timeout: Duration) -> Result<SlotGuard, ClientError> {
+    fn acquire_slot(self: &Arc<Self>, key: &str, prio: Priority, timeout: Duration, cancel: Option<&CancelToken>) -> Result<SlotGuard, ClientError> {
         let l = &self.limiter;
+        let _wake = cancel.map(|token| {
+            let client = self.clone();
+            token.on_cancel(move || {
+                // Synchronize with the check before sleeping.
+                drop(client.limiter.st.lock().unwrap());
+                client.limiter.cv.notify_all();
+            })
+        });
         let deadline = Instant::now() + timeout;
         let mut st = l.st.lock().unwrap();
         st.1 += 1;
@@ -407,6 +428,13 @@ impl Client {
         st.0.entry(key.to_string()).or_default().waiters.insert(ticket);
         loop {
             let h = st.0.get_mut(key).unwrap();
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                h.waiters.remove(&ticket);
+                if h.active == 0 && h.waiters.is_empty() { st.0.remove(key); }
+                drop(st);
+                l.cv.notify_all();
+                return Err(ClientError::Io("request cancelled".into()));
+            }
             if h.active < l.per_host && h.waiters.iter().next() == Some(&ticket) {
                 h.waiters.remove(&ticket);
                 h.active += 1;
@@ -779,7 +807,7 @@ impl Client {
         let slot = if discovering {
             None
         } else {
-            Some(self.acquire_slot(key, req.priority, timeout)?)
+            Some(self.acquire_slot(key, req.priority, timeout, req.cancel)?)
         };
         let reused = if discovering { None } else { self.take_idle(key) };
         let no_h2 = self.origins.lock().unwrap().get(key).map(|o| o.no_h2).unwrap_or(false);
