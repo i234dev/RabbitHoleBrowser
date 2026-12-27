@@ -13,7 +13,7 @@ const AREAS: f64 = 2.5;
 /// A small window has room for this at least.
 const LEAST: u64 = 1 << 20;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// What is left for the picture being made; `None`: no limit (tests, a page's own thread).
     static LEFT: Cell<Option<u64>> = const { Cell::new(None) };
     static SPENT: Cell<Spent> = const { Cell::new(Spent { pixels: 0, refused: 0 }) };

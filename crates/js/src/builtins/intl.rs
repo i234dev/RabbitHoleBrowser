@@ -56,7 +56,7 @@ pub struct Locale {
     pub full: String,
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static DEFAULT_LOCALE: std::cell::RefCell<Option<Locale>> = const { std::cell::RefCell::new(None) };
 }
 

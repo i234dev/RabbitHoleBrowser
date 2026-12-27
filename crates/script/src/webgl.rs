@@ -168,7 +168,7 @@ pub(crate) enum Presented {
 const LATE_AFTER_FRAMES: u32 = 3;
 
 #[cfg(test)]
-thread_local! {
+rabbithole_tls::thread_local! {
     /// (Long: what is shown must not depend on the machine's load.)
     pub(crate) static SOON: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::from_secs(20)) };
 }

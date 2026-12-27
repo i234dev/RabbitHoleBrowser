@@ -6,7 +6,7 @@ use rabbithole_dom::{Document, NodeId};
 use std::cell::RefCell;
 use std::collections::HashSet;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// (parent whose children were counted, element whose style read it)
     static READS: RefCell<HashSet<(NodeId, NodeId)>> = RefCell::default();
 }

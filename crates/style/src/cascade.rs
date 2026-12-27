@@ -127,7 +127,7 @@ pub(crate) struct IndexedRule {
     pub(crate) starting: bool,
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static STARTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

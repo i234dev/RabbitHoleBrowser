@@ -30,7 +30,7 @@ pub fn try_out(array: &mut super::array_backend::ArrayBackend, gl: &mut super::g
 
 // Tests: what the driver gets wrong (1: the weights, 2: it cannot make a surface).
 #[cfg(test)]
-thread_local! { pub static BROKEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+rabbithole_tls::thread_local! { pub static BROKEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
 
 const VERTEX: &str = r#"
 void main() {

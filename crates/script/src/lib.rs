@@ -619,7 +619,7 @@ fn run_network_waiters(realm: &mut Realm) -> bool {
 #[cfg(test)]
 mod builtin_cost {
     type Log = Vec<(&'static str, usize)>;
-    thread_local!(pub static LOG: std::cell::RefCell<Option<Log>> = const { std::cell::RefCell::new(None) });
+    rabbithole_tls::thread_local!(pub static LOG: std::cell::RefCell<Option<Log>> = const { std::cell::RefCell::new(None) });
 
     pub fn note(name: &'static str, realm: &rabbithole_js::Realm) {
         LOG.with(|l| {
