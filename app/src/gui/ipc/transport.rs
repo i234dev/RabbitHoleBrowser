@@ -210,6 +210,9 @@ impl Channel {
         while payload.len() < len {
             let have = payload.len();
             let want = (len - have).min(1 << 20);
+            // The first part came: room for the rest, in one block. Its pages are only used as they
+            // fill. (Doubled step by step, each large message left five blocks behind.)
+            if have > 0 && payload.capacity() < len { payload.reserve_exact(len - have); }
             payload.resize(have + want, 0);
             let mut filled = 0;
             while filled < want {
@@ -438,6 +441,18 @@ mod tests {
         }
         drop(t.join().unwrap());
         assert!(b.recv().unwrap().is_none());
+    }
+
+    /// Room for a whole message is made once, and only after a part of it came.
+    #[test]
+    fn a_large_message_is_read_into_a_block_of_its_size() {
+        let (a, b) = Channel::pair().unwrap();
+        let len = 9 * 1024 * 1024 + 5;
+        let t = std::thread::spawn(move || a.send(super::super::protocol::KIND_TO_BROWSER, &pattern(len), &[]).unwrap());
+        let m = b.recv().unwrap().unwrap();
+        t.join().unwrap();
+        assert!(m.payload == pattern(len));
+        assert!(m.payload.capacity() < len + (1 << 20), "{} bytes in a block of {}", len, m.payload.capacity());
     }
 
     #[test]
