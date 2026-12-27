@@ -27,10 +27,13 @@ public abstract class IsolatedRenderer extends Service {
     public static final class R7 extends IsolatedRenderer {}
     public static final class R8 extends IsolatedRenderer {}
     public static final class R9 extends IsolatedRenderer {}
+    public static final class R10 extends IsolatedRenderer {}
+    public static final class R11 extends IsolatedRenderer {}
 
     static final Class<?>[] SLOTS = {
         R0.class, R1.class, R2.class, R3.class, R4.class,
-        R5.class, R6.class, R7.class, R8.class, R9.class
+        R5.class, R6.class, R7.class, R8.class, R9.class,
+        R10.class, R11.class
     };
     static final String DESCRIPTOR = "dev.i234.rabbithole.IRenderer";
     static final int CONNECT = IBinder.FIRST_CALL_TRANSACTION;

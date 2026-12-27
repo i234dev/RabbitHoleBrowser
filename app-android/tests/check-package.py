@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 NAMESPACE = "{http://schemas.android.com/apk/res/android}"
 PACKAGE = "dev.i234.rabbithole"
-SLOTS = [f"R{index}" for index in range(10)]
+SLOTS = [f"R{index}" for index in range(12)]
 NETWORK_PERMISSIONS = {
     ("android.permission.INTERNET", None),
     ("android.permission.ACCESS_NETWORK_STATE", None),

@@ -478,6 +478,9 @@ pub struct App {
     /// A full site-process pool discards the least recently used background
     /// tab instead of refusing the visible navigation (Android's fixed pool).
     pub(crate) evict_on_full: bool,
+    /// Pages may have processes over the limit, and when a tab last gave one up for it.
+    pub(crate) places_lent: bool,
+    pub(crate) place_freed: Option<Instant>,
 }
 
 /// May a document whose requests are `client`'s send the browser to `url`?
@@ -669,6 +672,8 @@ impl App {
             popup_redraw: None,
             wake_at: None,
             evict_on_full: cfg!(target_os = "android"),
+            places_lent: false,
+            place_freed: None,
         };
         app.apply_engine_settings();
         app.apply_theme();
@@ -1045,7 +1050,7 @@ impl App {
             return Some(key);
         }
         // Make room for the internal binding too before refusing it.
-        if evict && key != sites::INTERNAL {
+        if evict && key != sites::INTERNAL && !sites::can_start(tab_id, self.next_epoch, Some(sites::INTERNAL)) {
             let _ = self.make_room(tab_id, sites::INTERNAL);
         }
         Some(sites::INTERNAL.to_string())
@@ -4317,6 +4322,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.expire_popup_notice(Instant::now());
         // (Not in the background, where nothing is painted.)
         let notice = self.popup_redraw.filter(|_| self.suspended_at.is_none() && !self.hidden);
+        self.give_places_back();
         let resting = self.pack_resting_tabs();
         let wakeup = self.next_wakeup().into_iter().chain(notice).chain(resting).min();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]

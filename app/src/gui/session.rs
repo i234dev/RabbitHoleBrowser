@@ -1838,30 +1838,43 @@ expect-eval document.querySelector('input').value.includes('typed') true"), 0);
         assert_eq!(s.stats.crashes, 0);
     }
 
-    /// More tabs with typed text than places: the new page waits for the
-    /// user, no text is given up, whatever the system asks for.
+    /// More tabs with typed text than places: the next pages open over the
+    /// limit, no text is given up, and the places go back when one can go.
     #[test]
-    fn typed_text_is_kept_in_every_tab_when_the_pool_is_full_of_it() {
-        let _host = TestHost::new(ProcessModel::Site, 3);
+    fn typed_text_is_kept_in_every_tab_and_new_pages_still_open() {
+        let host = TestHost::new(ProcessModel::Site, 2);
         let server = Server::start();
         let p = server.port;
         let mut s = Session::new(None, false).unwrap();
         s.app.evict_on_full = true;
-        for (i, open) in [format!("open http://127.0.0.1:{p}/a"), format!("newtab http://localhost:{p}/a"), "newtab data:text/html,<input>".into()].iter().enumerate() {
+        let kept = |s: &mut Session, tabs: std::ops::Range<usize>| for i in tabs {
+            assert!(!s.app.tabs[i].discarded, "tab {i}");
+            assert_eq!(s.command(&format!("tab {i}")).unwrap(), "");
+            assert_eq!(s.run_script(&format!("expect-eval document.querySelector('input').value.includes('typed{i}') true")), 0);
+        };
+        // The third and the fourth are over the limit of two.
+        for (i, open) in [format!("open http://127.0.0.1:{p}/a"), format!("newtab http://localhost:{p}/a"), "newtab data:text/html,<input>".into(), "newtab data:text/html,<input>".into()].iter().enumerate() {
             assert_eq!(s.run_script(&format!("{open}\nwait-load 20\neval document.querySelector('input').focus()\ntype typed{i}")), 0);
+            assert!(s.app.tab().unwrap().isolation_notice.is_none(), "tab {i}");
             assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tabs[i].state.typed), "tab {i}");
         }
-        assert_eq!(s.run_script("newtab data:text/html,<title>B</title>\nwait-load 20"), 0);
-        assert_eq!(s.app.tab().unwrap().isolation_notice, Some(crate::gui::site_navigation::Notice::Full));
         for level in [10, 15, 40, 80] {
             s.app.apply_trim_to(level, true);
         }
-        for i in 0..3 {
-            assert!(!s.app.tabs[i].discarded, "tab {i}");
-            assert_eq!(s.run_script(&format!("tab {i}\nexpect-eval document.querySelector('input').value.includes('typed{i}') true")), 0);
-        }
-        // The user gives one up: the page that waited has its place.
-        assert_eq!(s.run_script("tab 0\nclose-tab\nwait 0.3\ntab 2\nreload\nwait-load 20\nexpect-eval document.title B"), 0);
+        s.app.give_places_back();
+        kept(&mut s, 0..4);
+        // Nothing more is lent: only now the user has to choose.
+        assert_eq!(s.run_script("newtab data:text/html,<title>B</title>\nwait-load 20"), 0);
+        assert_eq!(s.app.tab().unwrap().isolation_notice, Some(crate::gui::site_navigation::Notice::Full));
+        assert_eq!(s.run_script("close-tab"), 0);
+        // A tab whose text is gone gives its place up, without another page asking for it.
+        assert_eq!(s.run_script("tab 1\neval document.querySelector('input').remove()"), 0);
+        assert!(s.pump_until(Duration::from_secs(20), |s| !s.app.tabs[1].state.typed));
+        assert_eq!(s.run_script("tab 0"), 0);
+        assert!(s.pump_until(Duration::from_secs(20), |s| { s.app.give_places_back(); s.app.tabs[1].discarded }));
+        assert!(s.pump_until(Duration::from_secs(20), |_| host.count() <= 3), "{} processes", host.count());
+        kept(&mut s, 0..1);
+        kept(&mut s, 2..4);
         assert_eq!(s.stats.crashes, 0);
     }
 

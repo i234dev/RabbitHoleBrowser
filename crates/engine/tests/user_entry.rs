@@ -97,6 +97,18 @@ fn a_clicked_checkbox_counts_while_it_differs_from_its_default() {
 }
 
 #[test]
+fn what_the_browser_ticks_in_a_consent_dialog_is_not_the_users() {
+    let mut e = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut e, "<input id=c type=checkbox checked><input id=d type=checkbox>");
+    let [c, d] = ["c", "d"].map(|id| page.doc.element_by_id(id).unwrap());
+    let _ = e.consent_click(&mut page, &[], c);
+    eval(&e, &mut page, "if (document.getElementById('c').checked) throw 'the click did nothing'; document.title = 'off'");
+    assert!(!page.holds_user_entry());
+    e.click_element(&mut page, d, None, Modifiers::default());
+    assert!(page.holds_user_entry(), "the user's own still count");
+}
+
+#[test]
 fn an_editor_that_writes_the_text_itself_counts() {
     let mut e = Engine::new_bundled_fonts_only();
     let mut page = load(&mut e, "<div id=d contenteditable></div>");

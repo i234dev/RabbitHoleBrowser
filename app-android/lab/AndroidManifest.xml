@@ -36,5 +36,7 @@
         <service android:name="dev.i234.rabbithole.IsolatedRenderer$R7" android:process=":renderer7" android:isolatedProcess="true" android:exported="false" />
         <service android:name="dev.i234.rabbithole.IsolatedRenderer$R8" android:process=":renderer8" android:isolatedProcess="true" android:exported="false" />
         <service android:name="dev.i234.rabbithole.IsolatedRenderer$R9" android:process=":renderer9" android:isolatedProcess="true" android:exported="false" />
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R10" android:process=":renderer10" android:isolatedProcess="true" android:exported="false" />
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R11" android:process=":renderer11" android:isolatedProcess="true" android:exported="false" />
     </application>
 </manifest>

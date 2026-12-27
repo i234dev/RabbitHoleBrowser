@@ -4023,7 +4023,7 @@ impl Engine {
             }
         }
         // (The engine's `input` events are the user's own edits.)
-        if event_type == "input" && page.doc.is_connected(target) {
+        if event_type == "input" && !page.pointer.by_browser && page.doc.is_connected(target) {
             page.doc.note_user_entry(target);
         }
         let enter = event_type == "keydown" && matches!(&init.detail, Some(EventDetail::Key { key, .. }) if key == "Enter");

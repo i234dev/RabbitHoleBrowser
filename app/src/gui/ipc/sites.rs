@@ -46,6 +46,23 @@ pub fn can_start_frame(tab: u64, epoch: u64, key: &str, partition: u64) -> bool 
     { let _ = (tab, epoch, key, partition); true }
 }
 
+/// Let one more page have a process than the limit allows: every tab that has
+/// one holds the user's work. False when no more can be lent.
+pub fn lend_place() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    return super::host::lend_place();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+    false
+}
+
+/// Take back the lent places nobody uses. True while there are pages over the limit.
+pub fn take_places_back() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    return super::host::take_places_back();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+    false
+}
+
 /// Poll `can_start` until it holds or `timeout` passes. A renderer that lost
 /// its last tab leaves the pool asynchronously, in the host's forwarder thread.
 pub fn wait_admission(tab: u64, epoch: u64, key: Option<&str>, timeout: std::time::Duration) -> bool {

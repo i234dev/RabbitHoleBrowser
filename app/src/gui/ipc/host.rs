@@ -254,8 +254,13 @@ fn parse_limit(value: Option<&str>) -> usize {
     value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n >= 1).unwrap_or(DEFAULT_LIMIT)
 }
 
-/// Leave two service slots on Android for navigation swaps and shutdown.
+/// Android has twelve service slots: these for pages, as many for embedded
+/// documents, `SPARE`, and two for navigation swaps and shutdown.
 const DEFAULT_LIMIT: usize = if cfg!(target_os = "android") { 4 } else { 12 };
+
+/// Processes for pages over the limit, lent one by one while no tab can give
+/// its place up (see `sites::lend_place`).
+const SPARE: usize = 2;
 
 /// The process model, read once from `RH_PROCESS_MODEL`.
 pub fn process_model() -> ProcessModel {
@@ -779,6 +784,8 @@ pub(crate) struct Host {
     /// Processes started ahead of an answer that no tab has joined, those that
     /// are on their way out included.
     ahead: Arc<AtomicUsize>,
+    /// Places lent over `limit`, for pages only.
+    lent: AtomicUsize,
     procs: Mutex<Vec<Arc<Process>>>,
     /// Includes renderers removed from `procs` when their last tab closed.
     #[cfg(windows)]
@@ -893,6 +900,12 @@ pub fn can_start_site(tab: u64, epoch: u64, key: Option<&str>) -> bool {
     host.admit(&procs, key, None, tab, epoch) != Choice::Full
 }
 
+/// See `sites::lend_place`.
+pub fn lend_place() -> bool { host().lend_place() }
+
+/// See `sites::take_places_back`.
+pub fn take_places_back() -> bool { host().take_places_back() }
+
 /// The same check for an embedded document of page `partition`.
 pub fn can_start_frame(tab: u64, epoch: u64, key: &str, partition: u64) -> bool {
     let host = host();
@@ -940,6 +953,7 @@ impl Host {
             model,
             limit,
             ahead: Arc::default(),
+            lent: AtomicUsize::new(0),
             procs: Mutex::new(Vec::new()),
             #[cfg(windows)]
             pending: Mutex::new(Vec::new()),
@@ -954,7 +968,22 @@ impl Host {
             None
         } else { key };
         let slots: Vec<_> = procs.iter().map(|p| p.slot()).collect();
-        admission::choose(&slots, key, partition, self.limit, tab, epoch)
+        let lent = if partition.is_none() { self.lent.load(Ordering::SeqCst) } else { 0 };
+        admission::choose(&slots, key, partition, self.limit + lent, tab, epoch)
+    }
+
+    fn lend_place(&self) -> bool {
+        self.lent.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < SPARE).then_some(n + 1)).is_ok()
+    }
+
+    /// Take back the lent places that are free. True while some are in use.
+    fn take_places_back(&self) -> bool {
+        if self.lent.load(Ordering::SeqCst) == 0 { return false; }
+        let mut procs = lock(&self.procs);
+        procs.retain(|p| !p.closing.load(Ordering::SeqCst));
+        let slots: Vec<_> = procs.iter().map(|p| p.slot()).collect();
+        let over = admission::used(&slots, None).saturating_sub(self.limit);
+        self.lent.fetch_min(over, Ordering::SeqCst) > 0 && over > 0
     }
 
     fn start(self: &Arc<Self>, tab: u64, epoch: u64, config: ContentConfig, sink: Sink, rx: Receiver<Inbox>, busy: Arc<AtomicU64>) -> io::Result<u32> {
@@ -3226,7 +3255,7 @@ pub(crate) mod tests {
         }
 
         /// Live processes (not closing).
-        fn count(&self) -> usize {
+        pub(crate) fn count(&self) -> usize {
             lock(&self.host.procs).iter().filter(|p| !p.closing.load(Ordering::SeqCst)).count()
         }
 

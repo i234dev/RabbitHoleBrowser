@@ -909,7 +909,7 @@ impl Tree {
                     }
                 }
             }
-            if !node.distant && node.document.is_none() && node.evicted.is_some() { restore.push(pos); }
+            if active && !node.distant && node.document.is_none() && node.evicted.is_some() { restore.push(pos); }
         }
         self.enforce_budget(app, idx, None, 0);
         for pos in restore { self.restore(app, idx, pos); }
@@ -919,12 +919,13 @@ impl Tree {
     /// from the viewport), root-owned, committed, started over five seconds
     /// ago, with no state a reload would lose (input, own scroll, focus, media,
     /// messages exchanged with the owner, a URL the page changed, a one-time
-    /// token) and no frames of their own. Position, distance, request.
-    fn release_candidates(&self, skip: Option<usize>) -> Vec<(usize, f32, Request)> {
+    /// token) and no frames of their own. `near`: of a tab behind, distant or
+    /// not. Position, distance, request.
+    fn release_candidates(&self, skip: Option<usize>, near: bool) -> Vec<(usize, f32, Request)> {
         let now = Instant::now();
         let mut found = Vec::new();
         for (pos, node) in self.nodes.iter().enumerate() {
-            if Some(pos) == skip || !node.distant || node.owner.tab & CHILD != 0 { continue; }
+            if Some(pos) == skip || !(node.distant || near) || node.owner.tab & CHILD != 0 { continue; }
             let Some(doc) = node.document.as_ref() else { continue };
             if doc.state.holds_user_work() || now.duration_since(doc.started) < MIN_FRAME_AGE { continue; }
             if self.nodes.iter().any(|n| n.owner == Route::of(&doc.handle)) { continue; }
@@ -953,7 +954,17 @@ impl Tree {
 
     /// Memory pressure: release every candidate.
     fn evict_far(&mut self, app: &App, idx: usize) -> usize {
-        let candidates = self.release_candidates(None);
+        self.release_all(app, idx, false)
+    }
+
+    /// The tab is behind and its frames' processes are wanted: release every
+    /// frame that can load again as it was.
+    pub(super) fn release_behind(&mut self, app: &App, idx: usize) -> usize {
+        self.release_all(app, idx, true)
+    }
+
+    fn release_all(&mut self, app: &App, idx: usize, near: bool) -> usize {
+        let candidates = self.release_candidates(None, near);
         let count = candidates.len();
         for (pos, _, request) in candidates { self.release_frame(app, idx, pos, request, "pressure"); }
         count
@@ -965,7 +976,7 @@ impl Tree {
         let live = self.nodes.iter().enumerate().filter(|(i, n)| Some(*i) != skip && n.document.is_some()).count();
         let excess = (live + extra).saturating_sub(frame_budget(super::memlog::total_ram_kb()));
         if excess == 0 { return; }
-        let candidates = self.release_candidates(skip);
+        let candidates = self.release_candidates(skip, false);
         let chosen = farthest_first(candidates.iter().map(|(pos, d, _)| (*pos, *d)).collect(), excess);
         for pos in chosen {
             if let Some((_, _, request)) = candidates.iter().find(|(p, _, _)| *p == pos) {
@@ -1419,10 +1430,15 @@ mod tests {
         let doc = node.document.as_mut().unwrap();
         doc.started = Instant::now() - MIN_FRAME_AGE;
         doc.retry = Some(Request::get(doc.url.clone().unwrap()));
-        assert_eq!(tree.release_candidates(None).len(), 1);
+        assert_eq!(tree.release_candidates(None, false).len(), 1);
+        // On the screen of a tab behind: only when its place is wanted.
+        tree.nodes[0].distant = false;
+        assert!(tree.release_candidates(None, false).is_empty());
+        assert_eq!(tree.release_candidates(None, true).len(), 1);
+        tree.nodes[0].distant = true;
         for typed in [true, false] {
             tree.nodes[0].document.as_mut().unwrap().state = PageState { typed, audible: !typed, ..PageState::default() };
-            assert!(tree.release_candidates(None).is_empty());
+            assert!(tree.release_candidates(None, false).is_empty() && tree.release_candidates(None, true).is_empty());
         }
     }
 

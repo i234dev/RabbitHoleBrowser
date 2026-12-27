@@ -99,6 +99,8 @@ pub struct PointerState {
     pub touch_compat: bool,
     /// The browser is clicking by itself: links open no tabs.
     pub(crate) automatic: bool,
+    /// The browser clicks a consent dialog: what it ticks is not the user's.
+    pub(crate) by_browser: bool,
     /// The element the last compatibility `mouseover` went to.
     compat_over: Option<NodeId>,
     pub(crate) touch: crate::touch::TouchState,
