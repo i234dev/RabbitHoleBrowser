@@ -1557,41 +1557,43 @@ impl Realm {
             crate::heap::visit_frame(f, &mut |o| roots.push(o));
         }
         roots.extend(self.vstack.iter().filter_map(|v| v.as_object()));
-        let mut tmp = Vec::new();
+        // Copy only ids while the root snapshot is atomic. In particular
+        // a queued callback may carry a large array of primitive arguments.
         for j in &self.jobs {
             match j {
                 Job::Reaction { reaction, argument, .. } => {
-                    trace_reaction(reaction, &mut tmp);
-                    tmp.push(argument.clone());
+                    visit_reaction(reaction, &mut |id| roots.push(id));
+                    roots.extend(argument.as_object());
                 }
                 Job::ResolveThenable { promise, thenable, then, ctx } => {
-                    tmp.push(ctx.clone());
-                    tmp.push(Value::Object(*promise));
-                    tmp.push(thenable.clone());
-                    tmp.push(then.clone());
+                    roots.extend(ctx.as_object());
+                    roots.push(*promise);
+                    roots.extend(thenable.as_object());
+                    roots.extend(then.as_object());
                 }
                 Job::Callback { func, this, args, ctx } => {
-                    tmp.push(ctx.clone());
-                    tmp.push(func.clone());
-                    tmp.push(this.clone());
-                    tmp.extend(args.iter().cloned());
+                    roots.extend(ctx.as_object());
+                    roots.extend(func.as_object());
+                    roots.extend(this.as_object());
+                    roots.extend(args.iter().filter_map(|v| v.as_object()));
                 }
             }
         }
-        tmp.extend(self.roots.borrow().values.values().cloned());
+        roots.extend(self.roots.borrow().values.values().filter_map(|v| v.as_object()));
         roots.extend(self.extra_roots.iter().filter_map(|v| v.as_object()));
         roots.extend(self.native_roots.iter().filter_map(|v| v.as_object()));
         for r in &self.job_roots {
             roots.extend(r.iter().filter_map(|v| v.as_object()));
         }
-        tmp.push(self.async_ctx.clone());
-        tmp.extend(self.new_target_stack.iter().cloned());
+        roots.extend(self.async_ctx.as_object());
+        roots.extend(self.new_target_stack.iter().filter_map(|v| v.as_object()));
         roots.extend(self.muted.errors);
         roots.extend(self.unhandled_rejections.iter().copied());
         roots.extend(self.rejections_handled_late.iter().copied());
         // (A weak realm's templates live with it, see `prepare_weak_realms`.)
         let weak = |r: u16| self.weak_realms.get(r as usize).is_some_and(Option::is_some) && r != self.current_realm;
         roots.extend(self.template_cache.values().filter(|(_, r, w)| !weak(*r) && w.alive()).map(|(o, _, _)| *o));
+        let mut tmp = Vec::new();
         self.modules.trace(&mut tmp, |r| !weak(r));
         roots.extend(self.current_callee);
         roots.extend(self.await_native);
@@ -2710,6 +2712,34 @@ mod gc_pacing_tests {
         r.extra_roots.pop();
         r.gc();
         assert!(r.realm_collected(frame));
+    }
+
+    #[test]
+    fn pending_and_queued_reactions_keep_their_async_context() {
+        let mut r = incremental();
+        let p = r.new_promise_object();
+        let ctx = r.new_object();
+        let reaction = PromiseReaction {
+            handler: None,
+            capability: None,
+            native: None,
+            native_gc_safe: false,
+            is_reject: true,
+            ctx: Value::Object(ctx),
+        };
+        let ObjectKind::Promise(data) = &mut r.heap.get_mut(p).kind else { unreachable!() };
+        data.reject_reactions.push(reaction.clone());
+        r.extra_roots.push(Value::Object(p));
+        while !r.gc_slice(GcBudget::units(1), true) {}
+        assert!(r.heap.try_get(ctx).is_some());
+        r.extra_roots.pop();
+        r.jobs.push_back(Job::Reaction { reaction, argument: Value::Undefined, muted: false });
+        assert!(!r.gc_slice(GcBudget::units(1), true));
+        r.jobs.pop_back();
+        assert!(r.gc_slice(GcBudget::unlimited(), true));
+        assert!(r.heap.try_get(ctx).is_some());
+        r.gc();
+        assert!(r.heap.try_get(ctx).is_none());
     }
 
     #[test]

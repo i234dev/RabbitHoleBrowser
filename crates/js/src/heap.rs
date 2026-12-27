@@ -2259,12 +2259,6 @@ fn visit_refs_part(obj: &Object, part: &mut TraceWindow, f: &mut impl FnMut(Obje
             f(o);
         }
     }
-    #[inline(always)]
-    fn opt(f: &mut impl FnMut(ObjectId), v: &Option<Value>) {
-        if let Some(v) = v {
-            val(f, v);
-        }
-    }
     if let Some(p) = obj.proto {
         f(p);
     }
@@ -2340,15 +2334,7 @@ fn visit_refs_part(obj: &Object, part: &mut TraceWindow, f: &mut impl FnMut(Obje
             let fulfill = &p.fulfill_reactions[part.take(p.fulfill_reactions.len())];
             let reject = &p.reject_reactions[part.take(p.reject_reactions.len())];
             for r in fulfill.iter().chain(reject) {
-                opt(f, &r.handler);
-                if let Some((a, b, c)) = &r.capability {
-                    val(f, a);
-                    val(f, b);
-                    val(f, c);
-                }
-                if let Some((_, v)) = &r.native {
-                    val(f, v);
-                }
+                visit_reaction(r, f);
             }
         }
         ObjectKind::TypedArray(t) | ObjectKind::DataView(t) => f(t.buffer),
@@ -2413,52 +2399,37 @@ pub fn trace_object(obj: &Object, out: &mut Vec<Value>) {
     visit_refs(obj, &mut |id| out.push(Value::Object(id)));
 }
 
-fn push_val(out: &mut Vec<Value>, v: &Value) {
-    if v.is_object() {
-        out.push(v.clone());
+/// An asynchronous context is a strong edge of the reaction throughout
+/// its lifetime, both on a pending promise and in the job queue.
+#[inline]
+pub(crate) fn visit_reaction(r: &PromiseReaction, f: &mut impl FnMut(ObjectId)) {
+    let mut visit = |v: &Value| {
+        if let Some(id) = v.as_object() {
+            f(id);
+        }
+    };
+    if let Some(v) = &r.handler {
+        visit(v);
     }
-}
-
-fn push_opt(out: &mut Vec<Value>, v: &Option<Value>) {
-    if let Some(v) = v {
-        push_val(out, v);
+    if let Some((a, b, c)) = &r.capability {
+        visit(a);
+        visit(b);
+        visit(c);
     }
-}
-
-fn push_id(out: &mut Vec<Value>, id: Option<ObjectId>) {
-    if let Some(id) = id {
-        out.push(Value::Object(id));
+    if let Some((_, v)) = &r.native {
+        visit(v);
     }
+    visit(&r.ctx);
 }
 
 pub fn trace_reaction(r: &PromiseReaction, out: &mut Vec<Value>) {
-    push_opt(out, &r.handler);
-    if let Some((a, b, c)) = &r.capability {
-        push_val(out, a);
-        push_val(out, b);
-        push_val(out, c);
-    }
-    if let Some((_, v)) = &r.native {
-        push_val(out, v);
-    }
-    push_val(out, &r.ctx);
+    visit_reaction(r, &mut |id| out.push(Value::Object(id)));
 }
 
-/// Values referenced by a frame itself; the slots of an active frame are
-/// traced with the realm's value stack, those of a suspended one here.
+/// Active frames keep values on the realm stack. Suspended frames
+/// carry their own saved slots.
 pub fn trace_frame(f: &Frame, out: &mut Vec<Value>) {
-    out.push(Value::Object(f.scope));
-    push_val(out, &f.this);
-    push_id(out, f.func);
-    push_val(out, &f.new_target);
-    if let Some(e) = &f.extra {
-        push_opt(out, &e.arguments_obj);
-        push_id(out, e.generator);
-        push_val(out, &e.completion);
-        for v in &e.saved {
-            push_val(out, v);
-        }
-    }
+    visit_frame(f, &mut |id| out.push(Value::Object(id)));
 }
 
 /// Slots dropped between two clock reads by [`Heap::drain_step`].
