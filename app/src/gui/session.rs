@@ -422,6 +422,9 @@ impl Session {
             // Heed the pages' viewport metas, as on a phone.
             "phone" => {
                 self.app.viewport_meta = true;
+                for i in 0..self.app.tabs.len() {
+                    self.app.sync_view(i);
+                }
                 Ok(String::new())
             }
             // Is the list of a select on show, after another picture?

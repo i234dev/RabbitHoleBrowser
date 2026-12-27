@@ -153,6 +153,10 @@ mod tests {
 
     /// A session showing `html`, served from this machine.
     fn open(html: &str) -> Open {
+        open_at(html, 1200, 800)
+    }
+
+    fn open_at(html: &str, width: u32, height: u32) -> Open {
         use std::io::{Read, Write};
         let page = format!("<!doctype html><title>zoom</title>{html}");
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -167,6 +171,8 @@ mod tests {
         let tiles = Tiles::on();
         let mut s = Open(Session::new(None, false).unwrap(), tiles);
         s.app.viewport_meta = true; // (As on a phone.)
+        s.app.windowless_size = winit::dpi::PhysicalSize::new(width, height);
+        s.app.sync_view(0);
         s.command(&format!("open http://127.0.0.1:{port}/")).unwrap();
         s.command("wait-load").unwrap();
         assert_eq!(ask(&mut s, "document.title"), "zoom");
@@ -499,11 +505,85 @@ mod tests {
         s.finish();
     }
 
+    #[test]
+    fn phone_fit_keeps_the_css_width_the_raster_and_the_screen_distinct() {
+        use crate::gui::content::ViewSize;
+        for (width, height, dpr) in [(360, 640, 1.0), (900, 1600, 2.5), (1080, 2115, 2.75), (720, 1280, 3.0)] {
+            let device = ViewSize::new(width, height, dpr).with_screen(width, height + 40);
+            let wide = device.with_wide_viewport();
+            assert_eq!(wide.viewport.width, 980.0);
+            assert_eq!(wide.device_scale, dpr);
+            assert_eq!(wide.screen_css(), device.screen_css());
+            assert_eq!((wide.width, wide.height), (width, height));
+            assert!((wide.scale * 980.0 - width as f32).abs() < 0.001);
+            assert!((wide.viewport.height * wide.scale - height as f32).abs() < 0.001);
+            assert!((wide.viewport_meta.unwrap() * dpr - wide.scale).abs() < 1e-5);
+            assert_eq!(wide.with_wide_viewport(), wide);
+            assert_eq!(wide.with_viewport_meta(1.0), device.with_viewport_meta(1.0));
+            assert_eq!(wide.with_viewport_meta(2.0).with_wide_viewport(), wide);
+        }
+        let large = ViewSize::new(2400, 1520, 2.0);
+        assert_eq!(large.with_wide_viewport(), large.with_viewport_meta(1.0));
+        let tiny = ViewSize::new(1, 1, 2.0).with_wide_viewport();
+        assert!(tiny.scale >= 0.01 && tiny.viewport.height.is_finite());
+    }
+
+    #[test]
+    fn a_phone_fits_the_whole_layout_and_uses_it_for_input() {
+        let mut s = open_at(r#"<style>body{margin:0}#bar{position:fixed;inset:0 0 auto;height:49px;background:#00f}
+            @media (max-width:600px){#bar{background:#f00}}</style>
+            <div id=bar></div><script>
+            window.size=()=>[innerWidth,Math.round(visualViewport.width),Math.round(visualViewport.scale*980),
+                screen.width,devicePixelRatio,matchMedia('(width:980px)').matches].join();
+            window.first=size();
+            </script>"#, 360, 800);
+        assert_eq!(ask(&mut s, "first"), "980,980,360,360,1,true");
+        assert_eq!(ask(&mut s, "size()"), "980,980,360,360,1,true");
+        assert!(s.app.tab().unwrap().state.wide_viewport);
+        assert_eq!(s.app.visual(), Default::default());
+        let area = s.app.chrome().page_area();
+        let point = PhysicalPosition::new((area.x + 342.0) as f64, (area.y + 9.0) as f64);
+        let (x, y) = s.app.to_css(point).unwrap();
+        near(x, 931.0);
+        near(y, 24.5);
+        let rect = s.app.doc_to_screen(rabbithole_engine::gfx::Rect::new(x, y, 49.0, 49.0));
+        near(rect.x, point.x as f32);
+        near(rect.y, point.y as f32);
+        near(rect.w, 18.0);
+        assert!(shows(&mut s, 345.0, 14.0, 0x0000ff), "the far edge of the fixed bar");
+        assert_ne!(pixel(&mut s, 345.0, 22.0), 0x0000ff);
+        s.pinch("420 300 2").unwrap();
+        assert_eq!(ask(&mut s, "size()"), "980,490,720,360,1,true");
+        s.pinch("420 300 0.1").unwrap();
+        assert_eq!(ask(&mut s, "size()"), "980,980,360,360,1,true");
+        s.finish();
+    }
+
+    #[test]
+    fn adding_and_removing_a_viewport_refits_the_same_document() {
+        let mut s = open_at("<p>page", 360, 800);
+        let set = |s: &mut Session, js: &str, width: f32, scale: f32| {
+            let first = ask(s, &format!("{js};innerWidth"));
+            assert_eq!(first, width.to_string());
+            assert!(s.pump_until(Duration::from_secs(5), |s| s.app.css_viewport().width == width));
+            assert!((s.app.page_scale() - scale).abs() < 1e-5);
+            s.pump(Duration::from_millis(150));
+            assert_eq!(ask(s, "innerWidth"), first);
+        };
+        ask(&mut s, "window.sizes=[];addEventListener('resize',()=>sizes.push(innerWidth))");
+        set(&mut s, "window.m=document.createElement('meta');m.name='viewport';document.head.appendChild(m)", 360.0, 1.0);
+        set(&mut s, "m.content='initial-scale=2'", 180.0, 2.0);
+        set(&mut s, "m.content='width=600'", 360.0, 1.0);
+        set(&mut s, "m.remove()", 980.0, 360.0 / 980.0);
+        assert_eq!(ask(&mut s, "sizes.join()"), "360,180,360,980");
+        s.finish();
+    }
+
     /// Chrome 159: the scale stays, and what was at the middle of the top edge.
     #[test]
     fn turning_the_phone_keeps_the_zoom() {
         // The block moves up and gets narrower in a narrower window.
-        let mut s = open("<style>body{margin:0;height:5000px}#a{height:50vw}#b{margin:0 25%;height:2000px}</style><div id=a></div><div id=b></div>");
+        let mut s = open("<meta name=viewport content='width=device-width'><style>body{margin:0;height:5000px}#a{height:50vw}#b{margin:0 25%;height:2000px}</style><div id=a></div><div id=b></div>");
         s.pinch("500 600 2.5").unwrap();
         s.pan("100 1500").unwrap();
         let scale = s.app.visual().scale;

@@ -29,7 +29,7 @@ const TS: i32 = TILE_SIZE as i32;
 /// count a frame may name (the renderer is not trusted).
 pub const MAX_LAYERS: usize = 64;
 /// The scales a frame may have been painted at.
-pub const SCALES: std::ops::RangeInclusive<f32> = 0.01..=64.0;
+pub const SCALES: std::ops::RangeInclusive<f32> = rabbithole_engine::PhoneViewport::SCALES;
 pub const MAX_COORD: i32 = 4096;
 /// The farthest a layer may be moved (device px), and the sharp picture of a
 /// zoomed page, whose tiles count from a corner that goes along with it.

@@ -59,7 +59,7 @@ use std::time::{Duration, Instant};
 use rabbithole_engine::dom::NodeId;
 use rabbithole_engine::gfx::{Image, Rect};
 use rabbithole_engine::net::{Request, Url};
-use rabbithole_engine::{LocalStorage, Loader, Modifiers, Viewport};
+use rabbithole_engine::{LocalStorage, Loader, Modifiers, PhoneLayout, PhoneViewport, Viewport};
 use super::browsing_context::{BlankOrigin, WindowBinding};
 use crate::profile::EntrySource;
 
@@ -81,16 +81,14 @@ pub struct ViewSize {
     /// The whole display in device pixels, when the embedder knows it
     /// (`screen.width`, `device-width`); `None` = the page area stands for it.
     pub screen: Option<(u32, u32)>,
-    /// Pages say with their viewport meta how they are zoomed (phones), and
-    /// this one asked to be laid out so much narrower than the screen.
+    /// Layout scale relative to the device density. Only top-level mobile
+    /// views have one. A wide document can start below one.
     pub viewport_meta: Option<f32>,
 }
 
-/// How many times narrower a page shown at `scale` may be laid out when it
-/// asks for `zoom`: a frame has a largest scale.
+/// Limit explicit viewport magnification to what the raster supports.
 pub fn layout_zoom_at(zoom: f32, scale: f32) -> f32 {
-    let most = (tiles::SCALES.end() / scale).clamp(1.0, 10.0);
-    if zoom.is_finite() { zoom.clamp(1.0, most) } else { 1.0 }
+    PhoneViewport::layout_zoom_at(zoom, scale)
 }
 
 impl ViewSize {
@@ -107,17 +105,49 @@ impl ViewSize {
         self
     }
 
-    /// The same view, heeding viewport metas, with the page laid out `zoom`
-    /// times narrower and magnified as much. The document is not told of
-    /// another pixel ratio, nor of another screen.
-    pub fn with_viewport_meta(mut self, zoom: f32) -> ViewSize {
-        let zoom = layout_zoom_at(zoom, self.scale);
-        if zoom > 1.0 {
-            self.scale *= zoom;
-            self.viewport = Viewport { width: (self.width as f32 / self.scale).max(1.0), height: (self.height as f32 / self.scale).max(1.0) };
+    /// Unscaled area of a top-level mobile page. Frames use their own box.
+    fn phone_area(self) -> PhoneViewport {
+        PhoneViewport {
+            width: self.width, height: self.height, device_scale: self.device_scale,
+            screen: self.screen_css(),
         }
-        self.viewport_meta = Some(zoom);
+    }
+
+    fn phone(self) -> Option<PhoneViewport> {
+        self.viewport_meta.map(|_| self.phone_area())
+    }
+
+    fn with_phone_layout(mut self, layout: PhoneLayout) -> ViewSize {
+        self.scale = layout.scale;
+        self.viewport = layout.viewport;
+        self.viewport_meta = Some(layout.zoom);
         self
+    }
+
+    /// The page's explicit layout scale, for example initial-scale=2.
+    pub fn with_viewport_meta(self, zoom: f32) -> ViewSize {
+        self.with_phone_layout(self.phone_area().layout(false, zoom))
+    }
+
+    pub fn with_wide_viewport(self) -> ViewSize {
+        self.with_phone_layout(self.phone_area().layout(true, 1.0))
+    }
+
+    /// A navigation starts at the device width even if the previous page
+    /// was magnified or shown at a reduction.
+    fn for_navigation(self) -> ViewSize {
+        if self.viewport_meta.is_some() { self.with_viewport_meta(1.0) } else { self }
+    }
+
+    fn for_page(self, page: &rabbithole_engine::Page) -> ViewSize {
+        if let Some(layout) = page.phone_layout() {
+            self.with_phone_layout(layout)
+        } else if self.viewport_meta.is_some_and(|zoom| zoom < 1.0) {
+            // An old resize message must not shrink a generated document.
+            self.for_navigation()
+        } else {
+            self
+        }
     }
 
     /// The display in CSS pixels, rounded up as Chrome reports it.
@@ -434,6 +464,9 @@ pub struct PageState {
     pub zoom_initial: f32,
     /// So much narrower than the screen the page wants to be laid out.
     pub zoom_layout: f32,
+    /// Top-level phone HTML with no viewport tag. The browser fits this
+    /// layout to its own page area, including after a rotation.
+    pub wide_viewport: bool,
     /// The page scrolls itself when it is gone back to
     /// (`history.scrollRestoration`).
     pub manual_scroll: bool,
@@ -449,6 +482,7 @@ impl PageState {
 
     /// The window does not heed viewport metas: the page says nothing of its zoom.
     pub fn leave_zoom(&mut self) {
+        self.wide_viewport = false;
         (self.zoom_max, self.zoom_min, self.zoom_initial, self.zoom_layout) = (0.0, 0.0, 0.0, 0.0);
     }
 }

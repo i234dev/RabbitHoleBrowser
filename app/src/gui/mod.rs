@@ -835,7 +835,9 @@ impl App {
     pub(crate) fn page_scale(&self) -> f32 {
         let Some(tab) = self.tabs.get(self.active) else { return self.ui_scale() };
         let scale = self.ui_scale() * tab.zoom;
-        if self.viewport_meta { scale * content::layout_zoom_at(tab.layout_zoom(), scale) } else { scale }
+        if !self.viewport_meta { return scale; }
+        if tab.state.wide_viewport { return self.view_for(self.active).scale; }
+        scale * content::layout_zoom_at(tab.layout_zoom(), scale)
     }
 
     /// CSS viewport of the active tab.
@@ -854,6 +856,9 @@ impl App {
         };
         if !self.viewport_meta {
             return view;
+        }
+        if self.tabs.get(idx).is_some_and(|tab| tab.state.wide_viewport) {
+            return view.with_wide_viewport();
         }
         view.with_viewport_meta(self.tabs.get(idx).map_or(1.0, Tab::layout_zoom))
     }
