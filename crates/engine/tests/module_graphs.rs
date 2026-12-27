@@ -28,6 +28,9 @@ fn module(path: &str) -> Option<&'static str> {
         "/broken.js" => "import './held-missing.js'; ran.push('broken');",
         "/other.js" => "ran.push('other');",
         "/held-entry.js" => "ran.push('entry');",
+        "/throws.js" => "import('./broken.js').catch(() => {}); throw new Error('thrown');",
+        "/unparsed.js" => "import './not-code.js';",
+        "/not-code.js" => "import {",
         _ => return None,
     })
 }
@@ -235,4 +238,23 @@ fn a_style_added_while_an_inserted_script_is_awaited_holds_nothing() {
     shown.release();
     shown.until("load", |s| s.is("ran.includes('load')"));
     assert!(shown.is("ran.at(-1) == 'load' && ran.includes('style') && ran.includes('entry')"));
+}
+
+/// A module that could not be fetched, one it imports included, fires `error`
+/// at its element, with a `src` or without. One that is all here but does not
+/// compile or throws fires `load`, and the window has the exception.
+#[test]
+fn a_module_element_tells_a_failed_import_from_an_exception() {
+    let heard = |name: &str| format!("onload=\"ran.push('{name} load')\" onerror=\"ran.push('{name} error')\"");
+    let mut shown = Shown::new(&format!("<meta http-equiv=Content-Security-Policy content=\"script-src 'self' 'unsafe-inline'\">{START}
+        <script>window.thrown = []; window.addEventListener('error', e => {{ if (e.error) thrown.push(e.error.name); }});</script>
+        <script type=module src=broken.js {}></script><script type=module {}>import './held-missing.js';</script>
+        <script type=module {}>import 'http://refused.localhost:1/x.js';</script>
+        <script type=module src=throws.js {}></script><script type=module src=unparsed.js {}></script>
+        <script type=module src=other.js {}></script><script type=module {}>ran.push('ran');</script>",
+        heard("external"), heard("inline"), heard("refused"), heard("throws"), heard("unparsed"), heard("other"), heard("fine")));
+    shown.release();
+    shown.until("load", |s| s.is("ran.includes('load')"));
+    assert_eq!(shown.eval("ran.join()"), "'external error,inline error,refused error,throws load,unparsed load,other,other load,ran,load'");
+    assert_eq!(shown.eval("thrown.join()"), "'Error,SyntaxError'");
 }

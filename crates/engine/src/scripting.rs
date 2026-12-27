@@ -3256,6 +3256,7 @@ impl Engine {
         }
         let mut script = script;
         Self::prepare_script(host, env, &mut script);
+        let mut fetched = !script.failed;
         if !script.failed {
             Self::note_script(host, env.page, &script, &name);
             if script.node != Document::ROOT {
@@ -3266,7 +3267,7 @@ impl Engine {
                 }
             }
             if script.is_module {
-                let _ = host.run_module_element(env, script.node, &script.source, &name, script.url.is_some());
+                fetched = host.run_module_element(env, script.node, &script.source, &name, script.url.is_some());
             } else if script.opaque {
                 let _ = host.run_muted_script(env, &script.source, &name);
             } else {
@@ -3284,11 +3285,12 @@ impl Engine {
             host.set_running_async_script(false);
         }
         // An external script fires its load/error event once its result
-        // and the microtask checkpoint have run.
-        if script.url.is_some() && script.node != Document::ROOT
+        // and the microtask checkpoint have run; an inline module only fires
+        // error, for an import that could not be fetched.
+        if (script.url.is_some() || (script.is_module && !script.failed && !fetched)) && script.node != Document::ROOT
             && async_document.is_none_or(|doc| doc.is_for(&env.page.doc))
         {
-            let event_type = if script.failed { "error" } else { "load" };
+            let event_type = if fetched { "load" } else { "error" };
             host.realm().begin_task();
             host.dispatch_event(env, script.node, event_type, EventInit::simple(false, false));
             host.run_jobs(env);

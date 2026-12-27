@@ -1187,6 +1187,12 @@ impl Realm {
     /// Cycles can resolve to this record as soon as linking starts.
     pub fn run_compiled_module(&mut self, id: ModuleId) -> JsResult<Value> {
         self.link_module(id)?;
+        self.run_linked_module(id)
+    }
+
+    /// The second half of [`Realm::run_compiled_module`], after
+    /// [`Realm::link_module`].
+    pub fn run_linked_module(&mut self, id: ModuleId) -> JsResult<Value> {
         let p = self.evaluate_module(id)?;
         if let V::Object(pid) = p.v() {
             let (state, value) = match &self.obj(pid).kind {
