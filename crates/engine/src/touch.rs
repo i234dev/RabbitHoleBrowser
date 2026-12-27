@@ -370,7 +370,11 @@ impl AreaWalk<'_> {
         match place.scroller {
             None => self.out.add(area(rect)),
             Some(clip) => {
-                self.out.add(area(clip));
+                // Somewhere in it (a scroll moves what it holds): what this box forbids is not
+                // forbidden to the rest, so there the page is asked. What the clip itself
+                // allows is in its own area.
+                let unknown = reach.unknown || reach.action != place.action;
+                self.out.add(TouchArea { action: PANS, unknown, ..area(clip) });
                 if place.escapes {
                     self.out.add(area(rect));
                 }

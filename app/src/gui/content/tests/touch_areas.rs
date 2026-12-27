@@ -200,6 +200,24 @@ fn what_a_scroll_container_holds_is_placed_at_its_box() {
     only_the_box(&a);
 }
 
+/// A list whose first row has a handle to drag it by: a finger on any other row scrolls the
+/// list, also when the page does not answer in time.
+#[test]
+fn a_handle_in_a_list_does_not_forbid_the_pan_of_its_other_rows() {
+    let rows = "<div style='width:300px; height:60px'><i id=a style='display:block; width:30px; height:30px; touch-action:none'></i></div>".to_string()
+        + &"<div style='width:300px; height:60px'>row</div>".repeat(8);
+    let list = |style: &str| areas(&format!("<div style='width:300px; height:180px; overflow:auto; {style}'>{rows}</div>"), "");
+    let a = list("");
+    assert!(!a.action_unknown && !a.everywhere, "{a:?}");
+    assert_eq!(pans(&a, 150.0, 90.0), TOUCH_ACTION_AUTO, "{a:?}");
+    assert!(a.unknown_at((150.0, 90.0), (0.0, 0.0)) && a.unknown_at((10.0, 10.0), (0.0, 0.0)), "the page is asked: {a:?}");
+    assert!(!a.unknown_at((150.0, 300.0), (0.0, 0.0)), "{a:?}");
+    // What the list itself forbids is forbidden on every row.
+    let a = list("touch-action:pan-y");
+    assert_eq!((pans(&a, 150.0, 90.0), pans(&a, 150.0, 300.0)), (TOUCH_ACTION_PAN_Y, TOUCH_ACTION_AUTO), "{a:?}");
+    assert!(a.unknown_at((150.0, 90.0), (0.0, 0.0)), "{a:?}");
+}
+
 /// A page as a shop builds its carousels: the box that hears the finger
 /// clips a strip moved by a transform.
 #[test]
