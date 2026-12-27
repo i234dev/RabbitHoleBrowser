@@ -1831,7 +1831,7 @@ impl Decode for ToContent {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             41 => ToContent::RemoteMessage {
                 message: rabbithole_engine::RemoteMessage::decode(r)?,
-                origin: super::embedding::read_origin(r)?,
+                origin: super::embedding::read_message_origin(r)?,
             },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             42 => ToContent::Throttle(bool::decode(r)?),
@@ -2593,7 +2593,11 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message_requires_a_canonical_sender_origin() {
-        for origin in ["https://parent.test/path", "null", "file:///page"] {
+        let event = ToContent::RemoteMessage { message: remote_message(), origin: "null".into() };
+        assert!(matches!(from_bytes::<ToContent>(&to_bytes(&event)), Ok(ToContent::RemoteMessage { origin, .. }) if origin == "null"));
+        let peers = ToContent::RemoteSiblings { origin: "null".into(), peers: Vec::new() };
+        assert!(from_bytes::<ToContent>(&to_bytes(&peers)).is_err());
+        for origin in ["https://parent.test/path", "null#1", " null", "file:///page"] {
             let message = ToContent::RemoteMessage { message: remote_message(), origin: origin.into() };
             assert!(matches!(from_bytes::<ToContent>(&to_bytes(&message)), Err(WireError::Invalid("remote frame origin"))));
         }

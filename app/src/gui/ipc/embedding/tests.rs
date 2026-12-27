@@ -381,7 +381,16 @@ fn messages_check_routes_origin_and_size_before_delivery() {
     assert!(!message_allowed("/", PARENT, TOP));
     assert!(!message_allowed("https://top.test:444", PARENT, TOP));
     assert!(!message_allowed("https://forged.test", PARENT, TOP));
-    assert!(!message_allowed("*", "null", TOP));
+    assert!(message_allowed("*", "null", TOP));
+    assert!(message_allowed(TOP, "null", TOP));
+    assert!(!message_allowed(PARENT, "null", TOP));
+    assert!(!message_allowed("/", "null", TOP));
+    assert!(message_allowed("*", PARENT, "null"));
+    for target in ["/", PARENT, "null", " * "] {
+        assert!(!message_allowed(target, PARENT, "null"));
+        assert!(!message_allowed(target, "null", "null"));
+    }
+    assert!(!message_allowed("*", "null#42", TOP));
     assert!(!message_allowed("*", PARENT, "https://top.test/private-path"));
 }
 

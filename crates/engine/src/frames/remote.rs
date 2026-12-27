@@ -1267,6 +1267,9 @@ impl Engine {
         } else {
             let Some((owner, remote)) = page.remote_owner(message.id) else { return ScriptOutcome::default() };
             if remote.serial != message.navigation { return ScriptOutcome::default(); }
+            if message.desc == 0 && remote.sandbox.opaque != (origin == "null") {
+                return ScriptOutcome::default();
+            }
             let Some(to) = page.local_chain(owner).and_then(|chain| chain.get(hop).copied()) else { return ScriptOutcome::default() };
             let from = if message.desc == 0 && message.frame == 0 { Some(message.id) }
                 else { self.descendant_proxy(message.id, message.navigation, message.desc, message.proof, message.frame, &origin) };

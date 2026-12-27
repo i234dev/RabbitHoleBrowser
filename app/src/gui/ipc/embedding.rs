@@ -70,11 +70,19 @@ fn read_text(r: &mut Reader, max: usize) -> Result<String, WireError> {
         .map_err(|_| WireError::Invalid("remote frame utf-8"))
 }
 
-pub(crate) fn read_origin(r: &mut Reader) -> Result<String, WireError> {
+/// Only the browser's MessageEvent sender may be serialized as "null".
+/// Ancestor identities and same-origin sibling lists still need a tuple.
+pub(crate) fn read_message_origin(r: &mut Reader) -> Result<String, WireError> {
     let origin = read_text(r, policy::MAX_ORIGIN)?;
-    if origin_url(&origin).is_none() {
+    if origin != "null" && origin_url(&origin).is_none() {
         return Err(WireError::Invalid("remote frame origin"));
     }
+    Ok(origin)
+}
+
+pub(crate) fn read_origin(r: &mut Reader) -> Result<String, WireError> {
+    let origin = read_message_origin(r)?;
+    if origin == "null" { return Err(WireError::Invalid("remote frame origin")); }
     Ok(origin)
 }
 
@@ -134,7 +142,12 @@ pub(crate) fn valid_chain(ancestors: &[String], owner: &Url, inherited: &[String
 /// Authenticate targetOrigin *before* sending any bytes to another process.
 /// Each renderer checks it again against its live document before dispatch.
 pub(crate) fn message_allowed(target: &str, from: &str, to: &str) -> bool {
-    if origin_url(from).is_none() || origin_url(to).is_none() { return false; }
+    if (from != "null" && origin_url(from).is_none()) || (to != "null" && origin_url(to).is_none()) {
+        return false;
+    }
+    // "null" describes an opaque sender to the recipient. It never names
+    // a recipient or establishes same-origin access, even to another "null".
+    if to == "null" { return target == "*"; }
     if target.trim() != target { return false; }
     match target {
         "*" => true,

@@ -593,7 +593,9 @@ impl Tree {
             touched: Default::default(), first_url: None, started: Instant::now(),
         });
         let current = self.nodes[pos].route().unwrap();
-        self.sibling_views(Some((current, request.url.origin())));
+        if !self.nodes[pos].spec.origin_sandboxed {
+            self.sibling_views(Some((current, request.url.origin())));
+        }
         let handle = &self.nodes[pos].document.as_ref().unwrap().handle;
         handle.send(ToContent::SetActive(visible));
         if idx != app.active || app.in_background || self.nodes[pos].far { handle.send(ToContent::Throttle(true)); }
@@ -764,7 +766,11 @@ impl Tree {
         self.nodes.iter().map(|n| route::Link {
             owner: n.owner, route: n.route(), id: n.spec.id, navigation: n.spec.navigation,
             ancestors: &n.spec.ancestors,
-            origin: n.document.as_ref().and_then(|d| d.url.as_ref()).map(|u| u.origin()),
+            // The browser fixes this at launch. An opaque document never
+            // speaks for its URL, even when it came from the owner's site.
+            origin: n.document.as_ref().and_then(|d| d.url.as_ref()).map(|u| {
+                if n.spec.origin_sandboxed { "null".to_owned() } else { u.origin() }
+            }),
         }).collect()
     }
 
@@ -786,6 +792,7 @@ impl Tree {
             let Some(receiver) = link.route else { continue };
             if starting.as_ref().is_some_and(|(r, _)| *r != receiver) { continue; }
             let Some(origin) = link.origin.as_ref() else { continue };
+            if self.nodes[i].spec.origin_sandboxed { continue; }
             let Some(document) = &self.nodes[i].document else { continue };
             let mut members = Vec::new();
             for (j, other) in links.iter().enumerate() {
@@ -849,6 +856,9 @@ impl Tree {
                 &|owner, target| self.proof(owner, target), &|owner| self.mask(owner))
         };
         let Some(plan) = plan else { return };
+        // A nonzero local frame id addresses a same-origin document in
+        // the embedded renderer. An isolated frame has no such document.
+        if message.frame != 0 && (plan.from == "null" || plan.to == "null") { return; }
         if !embedding::message_allowed(&message.target_origin, &plan.from, &plan.to) { return; }
         if self.ports.relay(sender, &plan, &mut message).is_none() { return; }
         let Some(target) = self.handle(app, idx, plan.dest) else { return };
@@ -1018,14 +1028,15 @@ impl Tree {
 
     fn event(&mut self, app: &mut App, idx: usize, sender: Route, msg: FromContent) {
         let Some(pos) = self.position(sender) else { return };
+        let origin_sandboxed = self.nodes[pos].spec.origin_sandboxed;
         let Some(doc) = self.nodes[pos].document.as_mut() else { return };
         if !doc.handle.accept_load(&msg) { return; }
         let active = idx == app.active && !app.in_background;
         match msg {
             FromContent::RemoteFrames(snapshot) => self.snapshot(app, idx, sender, snapshot),
             FromContent::RemoteMessage(message) => self.message(app, idx, sender, message),
-            FromContent::Committed { url, .. } => {
-                if doc.url.is_some() || !embedding::clean_url(&url)
+            FromContent::Committed { url, opaque, .. } => {
+                if opaque != origin_sandboxed || doc.url.is_some() || !embedding::clean_url(&url)
                     || doc.handle.site() != Some(sites::key_for_url(&url).as_str()) {
                     self.stop(app, idx, pos);
                     return;

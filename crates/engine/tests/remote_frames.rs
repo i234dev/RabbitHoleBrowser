@@ -404,6 +404,53 @@ fn remote_frames_bridge_only_live_owner_messages_with_bound_source_and_target() 
 }
 
 #[test]
+fn opaque_frame_messages_require_a_wildcard_down_and_report_null_up() {
+    let (mut owner, _) = isolated(OWNER);
+    let mut parent = owner.load_html(r#"<iframe sandbox="allow-scripts" src="https://child.test"></iframe>
+        <script>var replies=[];
+        addEventListener('message', e => replies.push([e.origin, e.source === frames[0], e.data.answer]));
+        </script>"#, url(OWNER), VIEW);
+    let frame = first(&owner, &mut parent);
+    assert!(frame.origin_sandboxed && !frame.scripts_disabled);
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(frame.ancestors.clone(), false, true);
+    let mut page = child.load_html(r#"<script>
+        var count=0;
+        addEventListener('message', e => {
+            count++;
+            if (e.source === parent && e.origin === 'https://owner.test')
+                e.source.postMessage({answer:e.data + 1}, e.origin);
+        });
+    </script>"#, url(CHILD), VIEW);
+    check(&owner, &mut parent, "frames[0].postMessage(41,'*'); true");
+    owner.tick(&mut parent);
+    let mut msg = owner.take_remote_messages().remove(0);
+    assert_eq!((msg.id, msg.navigation), (frame.id, frame.navigation));
+    msg.id = 0;
+    msg.navigation = 0;
+    for target in ["/", CHILD, OWNER, "null"] {
+        child.deliver_remote_message(&mut page, RemoteMessage {target_origin: target.into(), ..msg.clone()}, OWNER.into());
+    }
+    child.deliver_remote_message(&mut page, msg.clone(), CHILD.into());
+    check(&child, &mut page, "count===0");
+    child.deliver_remote_message(&mut page, msg, OWNER.into());
+    child.tick(&mut page);
+    check(&child, &mut page, "count===1");
+    let mut replies = child.take_remote_messages();
+    assert_eq!(replies.len(), 1);
+    let mut reply = replies.remove(0);
+    assert_eq!(reply.target_origin, OWNER);
+    reply.id = frame.id;
+    reply.navigation = frame.navigation;
+    owner.deliver_remote_message(&mut parent, reply.clone(), CHILD.into());
+    owner.deliver_remote_message(&mut parent, RemoteMessage {navigation: frame.navigation + 1, ..reply.clone()}, "null".into());
+    owner.deliver_remote_message(&mut parent, RemoteMessage {target_origin: "/".into(), ..reply.clone()}, "null".into());
+    check(&owner, &mut parent, "replies.length===0");
+    owner.deliver_remote_message(&mut parent, reply, "null".into());
+    check(&owner, &mut parent, "replies.length===1 && replies[0].join()==='null,true,42'");
+}
+
+#[test]
 fn remote_frames_check_embedding_policy_and_keep_sandbox_flags_across_navigations() {
     let (mut child, _) = isolated(CHILD);
     child.set_remote_parent(vec![OWNER.into()], true, false);
