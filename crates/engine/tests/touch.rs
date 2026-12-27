@@ -813,11 +813,47 @@ fn desktop_layout_is_used_for_discovery_css_the_first_script_and_pinch() {
         </script>"#);
     assert!(p.wide_viewport());
     assert_eq!(p.viewport.width, 980.0);
-    assert_eq!(eval(&e, &mut p, "first"), "980,1742,980,980,360,2.5,360,720,true,490");
+    assert_eq!(eval(&e, &mut p, "Math.round(visualViewport.height*10)"), "17422");
+    assert_eq!(eval(&e, &mut p, "first"), "980,1743,980,980,360,2.5,360,720,true,490");
     e.set_visual_viewport(&mut p, 2.0, 100.0, 50.0);
-    assert_eq!(eval(&e, &mut p, "readSize()"), "980,1742,980,490,720,2.5,360,720,true,490");
+    assert_eq!(eval(&e, &mut p, "readSize()"), "980,1743,980,490,720,2.5,360,720,true,490");
     let loaded = phone_response(&mut e, "text/html; charset=utf-8", "<p>text");
     assert_eq!(loaded.viewport.width, 980.0);
+}
+
+#[test]
+fn parser_viewport_follows_blocking_scripts_and_their_own_insertions() {
+    let mut e = engine();
+    let mut p = phone_page(&mut e, r#"
+        <style>#probe{width:3px}@media (width:980px){#probe{width:50vw}}</style>
+        <div id=probe></div><script>
+        window.sample = () => [innerWidth, Math.round(visualViewport.scale*980),
+            matchMedia('(width:980px)').matches, document.getElementById('probe').offsetWidth].join();
+        window.startSize = sample();
+        let added = document.createElement('meta');
+        added.name = 'viewport'; added.content = 'width=device-width';
+        document.head.appendChild(added);
+        window.insertSize = sample();
+        added.remove();
+        window.removedSize = sample();
+        </script>
+        <meta name=viewport content="initial-scale=2">
+        <script>window.laterSize = sample();</script>
+        <meta name=viewport content="width=device-width">"#);
+    assert_eq!(eval(&e, &mut p, "startSize"), "980,360,true,490");
+    assert_eq!(eval(&e, &mut p, "insertSize"), "360,980,false,3");
+    assert_eq!(eval(&e, &mut p, "removedSize"), "980,360,true,490");
+    assert_eq!(eval(&e, &mut p, "laterSize"), "180,1960,false,3");
+    assert_eq!(eval(&e, &mut p, "sample()"), "360,980,false,3");
+    assert_eq!(p.viewport, PHONE_AREA);
+
+    // Check the linear tree walk as well as the cache of a few candidates.
+    let many = "<meta name=viewport content='initial-scale=2'>".repeat(10);
+    let mut p = phone_page(&mut e, &format!(
+        "{many}<script>window.earlyWidth=innerWidth</script><meta name=viewport content='width=device-width'>"
+    ));
+    assert_eq!(eval(&e, &mut p, "earlyWidth"), "180");
+    assert_eq!(p.viewport, PHONE_AREA);
 }
 
 #[test]

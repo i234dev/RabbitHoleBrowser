@@ -3920,6 +3920,13 @@ impl Engine {
                 context.host.document_changed(context.id, page.url.clone(), frames::serialize_origin(&frames::page_origin(&page)));
             }
         }
+        if self.scripting && !page.frame_scripts_disabled {
+            if let Some(script) = page.scripts.iter().find(|script| script.runs_during_parse()) {
+                page.frames.begin_parser_lazy_frames(&page.doc, script.node);
+                page.script.parser_waits_at = Some((script.node, page.doc.node_count()));
+            }
+            page.script.before_scripts = true;
+        }
         page.viewport = page.layout_viewport();
         page.script.dialog_policy = self.dialog_policy.clone();
         page.sheet_signature = stylesheet_signature(&page.doc);
@@ -3932,13 +3939,6 @@ impl Engine {
         }
         if !late_sheets.is_empty() {
             self.start_css_loads(&mut page, late_sheets);
-        }
-        if self.scripting && !page.frame_scripts_disabled {
-            if let Some(script) = page.scripts.iter().find(|script| script.runs_during_parse()) {
-                page.frames.begin_parser_lazy_frames(&page.doc, script.node);
-                page.script.parser_waits_at = Some((script.node, page.doc.node_count()));
-            }
-            page.script.before_scripts = true;
         }
         // Element hiding (computed once here, once at `load`).
         let origin = page.srcdoc.as_ref().map_or_else(|| page.url.clone(), |s| s.fallback_base.clone());

@@ -505,6 +505,9 @@ impl Engine {
     /// dynamic state are those of the last flush. None: flush instead.
     pub fn style_chain_without_flush(&self, page: &Page, node: NodeId) -> Option<Vec<(NodeId, std::rc::Rc<rabbithole_style::ComputedStyle>)>> {
         let se = page.incr.style.as_ref()?;
+        if page.visual.phone.is_some() && page.layout_viewport() != page.viewport {
+            return None;
+        }
         let log = page.doc.mutations();
         if !page.doc.is_tracking_mutations() || log.overflow || page.resources.sheets_arrived {
             return None;

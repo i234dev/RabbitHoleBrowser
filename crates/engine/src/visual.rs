@@ -136,7 +136,7 @@ impl Page {
     // Cache what the document says, never the fit to one particular screen.
     fn viewport_limits(&self) -> Option<ZoomLimits> {
         let mut cache = self.visual.limits.borrow_mut();
-        cache.get_or_insert_with(|| Box::new(MetaCache::new(&self.doc))).read(&self.doc)
+        cache.get_or_insert_with(|| Box::new(MetaCache::new(&self.doc))).read(self)
     }
 
     /// The browser can recompute the fit from its own page area at every
@@ -233,6 +233,12 @@ impl Engine {
     /// `innerWidth` and `innerHeight` of a viewport of this size: what the
     /// screen shows when the page is zoomed out as far as it goes.
     pub(crate) fn inner_size(&self, page: &Page, (w, h): (f32, f32)) -> (f32, f32) {
+        if let Some(phone) = page.visual.phone.filter(|_| page.phone_layout().is_some_and(|v| v.zoom < 1.0)) {
+            // The fitted screen includes the final partial CSS row. Use the
+            // integer pixel ratio to avoid an extra row at an exact fit.
+            let rows = u64::from(phone.height.max(1)) * PhoneViewport::WIDE as u64;
+            return (w, rows.div_ceil(u64::from(phone.width.max(1))) as f32);
+        }
         let top = self.viewport_meta.is_some() && self.frames.borrow().parent(page.frame_id).is_none();
         let min = if top { self.pinch_zoom_limits(page).min } else { 1.0 };
         (w / min, h / min)
@@ -269,6 +275,7 @@ impl Engine {
 struct MetaCache {
     document: rabbithole_dom::DocumentWeak,
     epoch: Option<u64>,
+    parser: Option<(NodeId, usize)>,
     seen: usize,
     metas: Vec<NodeId>,
     limits: Option<ZoomLimits>,
@@ -276,23 +283,29 @@ struct MetaCache {
 
 impl MetaCache {
     fn new(doc: &Document) -> Self {
-        Self { document: doc.weak_identity(), epoch: None, seen: 0, metas: Vec::new(), limits: None }
+        Self { document: doc.weak_identity(), epoch: None, parser: None, seen: 0, metas: Vec::new(), limits: None }
     }
 
-    fn read(&mut self, doc: &Document) -> Option<ZoomLimits> {
+    fn read(&mut self, page: &Page) -> Option<ZoomLimits> {
+        let doc = &page.doc;
+        let parser = if page.visual.phone.is_some() { page.script.parser_waits_at } else { None };
         if !self.document.is_for(doc) || doc.node_count() < self.seen {
             *self = Self::new(doc);
         }
-        if self.epoch == Some(doc.epoch()) {
+        if self.epoch == Some(doc.epoch()) && self.parser == parser {
             return self.limits;
         }
         self.metas.extend((self.seen..doc.node_count()).filter(|&n| doc.tag(n) == Some("meta")));
         self.seen = doc.node_count();
         self.epoch = Some(doc.epoch());
-        let mut tags: Vec<_> = self.metas.iter().copied().filter(|&n| viewport_tag(doc, n)).collect();
+        self.parser = parser;
+        // The tree is built ahead of blocking scripts. Nodes a script adds
+        // itself are visible even when their ids follow the parser's stop.
+        let visible = |&n: &NodeId| (parser.is_none() || !page.parser_not_at(n)) && viewport_tag(doc, n);
+        let mut tags: Vec<_> = self.metas.iter().copied().filter(visible).collect();
         // Ordering by sibling chains is only cheap for a few candidates.
         self.limits = if tags.len() > 8 {
-            limits(doc)
+            from_tags(doc, doc.descendants(Document::ROOT).filter(visible))
         } else {
             doc.retain_descendants_in_order(Document::ROOT, &mut tags);
             from_tags(doc, tags.into_iter())
