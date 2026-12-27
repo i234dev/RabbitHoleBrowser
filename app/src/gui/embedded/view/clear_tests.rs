@@ -88,7 +88,7 @@ fn node(tree: &mut Tree, owner: Route, at: (u32, u32, u32, u32), anchor: RemoteA
         origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
     };
     let document = Document {
-        handle, url: Some(url), view: ViewSize::new(at.2, at.3, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: Some(frame), state: PageState::default(), revision: 0,
+        handle, owner_scale: 1.0, url: Some(url), view: ViewSize::new(at.2, at.3, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: Some(frame), state: PageState::default(), revision: 0,
         handoffs: 0, retry: None, touched: Default::default(), first_url: None, started: Instant::now(),
     };
     tree.nodes.push(Node {

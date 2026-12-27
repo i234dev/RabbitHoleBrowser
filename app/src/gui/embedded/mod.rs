@@ -111,6 +111,9 @@ struct Document {
     handle: ContentHandle,
     url: Option<Url>,
     view: ViewSize,
+    /// The owner's pixels per layout pixel before any surface budget cut.
+    /// Fitting a wide document changes this independently of screen density.
+    owner_scale: f32,
     scroll: (f32, f32),
     frame: Option<Frame>,
     /// The zoom, and the part on screen (viewport CSS px), it was asked to
@@ -321,6 +324,14 @@ fn frame_view(frame: &RemoteFrame, root: ViewSize, limit: u64) -> Option<ViewSiz
         return None;
     }
     let mut view = ViewSize::new(w as u32, h as u32, scale);
+    if root.viewport_meta.is_some_and(|zoom| zoom < 1.0) {
+        // Only the root page fits the phone. Keep a child at its CSS box
+        // size, independent of rounding to raster pixels and surface limits.
+        view.viewport.width = frame.rect.w.max(1.0);
+        view.viewport.height = frame.rect.h.max(1.0);
+        view.device_scale = root.device_scale;
+        view.screen = root.screen.or(Some((root.width, root.height)));
+    }
     if w <= 4096.0 && h <= 4096.0 && pixels(view) <= limit {
         return Some(view);
     }
@@ -514,7 +525,8 @@ impl Tree {
             self.stop(app, idx, pos);
             return;
         }
-        let Some(view) = self.view_of(pos, root_view(app, idx)) else {
+        let root = root_view(app, idx);
+        let Some(view) = self.view_of(pos, root) else {
             skipped(&self.nodes[pos], "size");
             self.stop(app, idx, pos);
             return;
@@ -578,7 +590,7 @@ impl Tree {
         #[cfg(not(target_os = "android"))]
         let _ = binding;
         let old = self.nodes[pos].document.replace(Document {
-            handle, view, url: None, state: PageState::default(), scroll: (0.0, 0.0),
+            handle, view, owner_scale: root.scale, url: None, state: PageState::default(), scroll: (0.0, 0.0),
             frame: None, sharpened: None, revision: 0, handoffs, retry: (request.method == "GET").then(|| request.clone()),
             touched: Default::default(), first_url: None, started: Instant::now(),
         });
@@ -595,13 +607,15 @@ impl Tree {
 
     fn resize(&mut self, app: &App, idx: usize, pos: usize, prev_hidden: bool) {
         if self.nodes[pos].document.is_none() { return; }
-        let Some(view) = self.view_of(pos, root_view(app, idx)) else {
+        let root = root_view(app, idx);
+        let Some(view) = self.view_of(pos, root) else {
             self.stop(app, idx, pos);
             return;
         };
         let node = &mut self.nodes[pos];
         let hidden = !node.shown();
         let doc = node.document.as_mut().unwrap();
+        doc.owner_scale = root.scale;
         if view != doc.view {
             doc.view = view;
             doc.frame = None;
@@ -1280,7 +1294,7 @@ impl Tree {
             forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
         };
         let document = Document {
-            handle, url: Some(url.clone()), view: ViewSize::new(300, 200, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: None,
+            handle, owner_scale: 1.0, url: Some(url.clone()), view: ViewSize::new(300, 200, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: None,
             state: PageState::default(), revision: 0, handoffs: 0, retry: None, touched: std::cell::Cell::new(false),
             first_url: Some(url), started: Instant::now(),
         };
@@ -1585,6 +1599,24 @@ mod tests {
             forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
         };
         Node { owner, spec, delegation: Default::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
+    }
+
+    #[test]
+    fn only_the_owner_fits_the_phone_and_the_child_keeps_its_density() {
+        use rabbithole_engine::{gfx::Rect, RemoteAnchor};
+        let root = Route { tab: 1, epoch: 2 };
+        let node = node_at(root, Rect::new(0.0, 0.0, 301.25, 117.5), RemoteAnchor::Document);
+        let display = ViewSize::new(900, 1600, 2.5).with_screen(900, 1800).with_wide_viewport();
+        let child = frame_view(&node.spec, display, MAX_VIEW_PIXELS).unwrap();
+        assert_eq!(child.viewport_meta, None);
+        assert_eq!(child.device_scale, 2.5);
+        assert_eq!(child.screen_css(), Some((360.0, 720.0)));
+        assert_eq!(child.scale, display.scale);
+        assert_eq!((child.viewport.width, child.viewport.height), (301.25, 117.5));
+        let smaller = frame_view(&node.spec, display, pixels(child) / 2).unwrap();
+        assert_eq!(smaller.viewport, child.viewport);
+        assert_eq!(smaller.device_scale, child.device_scale);
+        assert!(smaller.scale < child.scale);
     }
 
     #[test]
