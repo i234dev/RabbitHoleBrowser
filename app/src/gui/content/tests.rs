@@ -16,6 +16,7 @@ mod animated_idle;
 mod backdrop_scroll;
 mod clear;
 mod consent;
+mod controls;
 mod vertical_scroll;
 mod editing;
 mod far;

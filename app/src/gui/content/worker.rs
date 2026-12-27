@@ -5277,6 +5277,10 @@ impl Worker {
             self.apply_outcome(out);
             return;
         }
+        // A search field with text takes Escape first: it is cleared.
+        if k.key == "Escape" && self.clear_search() {
+            return;
+        }
         // Escape closes the topmost modal dialog (after its `cancel`).
         if k.key == "Escape" && self.page_op(|engine, page| engine.cancel_modal(page).map_or((false, ScriptOutcome::default()), |o| (true, o))).unwrap_or(false) {
             self.dirty = true;
@@ -5305,7 +5309,6 @@ impl Worker {
                     self.submit_form(node, None);
                 }
             }
-            "Escape" => self.end_edit(),
             "Tab" => self.focus_next(!shift),
             "Backspace" => self.edit_control(ControlAction::Backspace(ctrl), if ctrl { "deleteWordBackward" } else { "deleteContentBackward" }, None),
             "Delete" => self.edit_control(ControlAction::Delete(ctrl), if ctrl { "deleteWordForward" } else { "deleteContentForward" }, None),
@@ -5349,6 +5352,22 @@ impl Worker {
             }
         }
         self.dirty = true;
+    }
+
+    fn clear_search(&mut self) -> bool {
+        self.sync_edit_from_page();
+        let Some(node) = self.edit.as_ref().filter(|e| !e.buf.text.is_empty()).map(|e| e.node) else { return false };
+        let search = self.page.as_ref().is_some_and(|p| p.doc.attr(node, "type").is_some_and(|t| t.eq_ignore_ascii_case("search")));
+        if !search || !self.control_is_mutable(node) {
+            return false;
+        }
+        let edit = self.edit.as_mut().expect("the field just read");
+        edit.buf.set_text("");
+        // A later blur has nothing to report with `change`.
+        edit.initial.clear();
+        self.commit_edit("", None);
+        self.dispatch_to(node, "search", plain_init(false));
+        true
     }
 
     /// Keyboard scrolling (the engine picks the scroll target: focused
@@ -5395,13 +5414,6 @@ impl Worker {
                         _ => {}
                     }
                 }
-            }
-            "Escape" => {
-                if self.has_selection() {
-                    self.change_selection(|page| page.doc.clear_selection());
-                }
-                self.focus = None;
-                self.dirty = true;
             }
             key if ctrl && key.eq_ignore_ascii_case("c") => {
                 if let Some(text) = self.selection_text() {
