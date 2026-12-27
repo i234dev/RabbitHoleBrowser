@@ -1427,13 +1427,9 @@ impl GcBudget {
     }
 }
 
-/// Garbage collected arena with an incremental mark-and-sweep collector.
-///
-/// The largest single growth step of the object table, in bytes: the table
-/// grows by half until half of it would pass this, then by this much (a
-/// 200 MB table is reached in a few steps, and no step leaves more than
-/// 64 MB of the new block unused).
-const MAX_GROW_BYTES: usize = 64 << 20;
+/// An ordinary table growth step leaves at least half the allocation
+/// allowance for incremental work, even on a small device.
+const MAX_GROW_BYTES: usize = crate::realm::GC_EMERGENCY_BYTES / 2;
 
 /// Slots to add to a table (of `slot_bytes` a slot) holding `cap`: half as
 /// many again, at least 1024, at most [`MAX_GROW_BYTES`] worth.
