@@ -9,6 +9,7 @@ use rabbithole_engine::script::{WindowContext, WindowHost, WindowInfo, WindowMes
 use rabbithole_engine::LocalStorage;
 use super::content::{FromContent, Inbox, Sink, ToContent};
 use super::popup::{Blocked, Presses};
+use super::popup::LINK_ACTIVATION;
 use super::tab::ACTIVATION;
 
 const MAX_CONTEXTS: usize = 256;
@@ -361,7 +362,11 @@ impl WindowHost for RendererWindowHost {
         }
         if s.creations>=MAX_CONTEXTS||s.records.values().filter(|r|!r.info.closed).count()>=MAX_CONTEXTS{return None;}
         // A new window takes a press of the user in this tab, and spends it.
-        let Some(press)=s.presses.get(&owner.0).and_then(|presses|presses.take(ACTIVATION)) else{
+        // A page that was busy hears of the press later than the browser: while
+        // its own activation lasts it has the time a link has, and as with a link
+        // the late tab stays behind.
+        let within=if request.activated{LINK_ACTIVATION}else{ACTIVATION};
+        let Some(press)=s.presses.get(&owner.0).and_then(|presses|presses.take(within)) else{
             let blocked=request.url.filter(Url::is_http).map(|url|BrowsingContexts::request_of(&source_info,url,request.noreferrer));
             // One message until the tab has read it, however often the page asks.
             let first=!s.blocked.contains_key(&owner.0);s.blocked.entry(owner.0).or_default().add(1,blocked);
@@ -371,7 +376,7 @@ impl WindowHost for RendererWindowHost {
         };
         s.next+=1;let id=s.next;
         let name=if special=="_blank"{String::new()}else{request.name};
-        s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,file_origin:source_info.file_origin,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,focus_asked_by:None,creation_notified:true,front:!press.background,pending:BTreeMap::new(),pending_bytes:0});
+        s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,file_origin:source_info.file_origin,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,focus_asked_by:None,creation_notified:true,front:!press.background&&press.at.elapsed()<ACTIVATION,pending:BTreeMap::new(),pending_bytes:0});
         if let Some(url)=request.url.filter(|url|!url.is_blank_document()){
             // noopener changes familiarity only after the creation navigation.
             let old=s.records[&id].group;s.records.get_mut(&id).unwrap().group=group;
@@ -438,11 +443,30 @@ mod tests {
     use super::*;
     fn url(value:&str)->Url{Url::parse_absolute(value).unwrap()}
     fn registry()->Arc<BrowsingContexts>{BrowsingContexts::new(Arc::new(|_,_,_|{}))}
-    fn request(source:u64,origin:&str,name:&str)->WindowOpenRequest{WindowOpenRequest{source,source_origin:origin.into(),source_url:url(&format!("{origin}/page")),source_base_url:url(&format!("{origin}/base/")),url:None,name:name.into(),noopener:false,noreferrer:false}}
+    fn request(source:u64,origin:&str,name:&str)->WindowOpenRequest{WindowOpenRequest{source,source_origin:origin.into(),source_url:url(&format!("{origin}/page")),source_base_url:url(&format!("{origin}/base/")),url:None,name:name.into(),noopener:false,noreferrer:false,activated:false}}
     /// `host`, just after the user pressed in tab 1.
     fn pressed<'a>(registry:&BrowsingContexts,host:&'a Arc<dyn WindowHost>)->&'a Arc<dyn WindowHost>{registry.presses(1).grant();host}
     fn parent(registry:&Arc<BrowsingContexts>)->WindowBinding{
         let binding=registry.reserve_tab(1,1);binding.context().host.document_changed(binding.id,url("https://one.example.test/page"),"https://one.example.test".into());binding
+    }
+    #[test]
+    fn a_press_heard_of_late_opens_one_window_of_its_page(){
+        let registry=registry();let page=parent(&registry);let host=page.context().host;let presses=registry.presses(1);
+        let own="https://one.example.test";
+        let late=|seconds|{presses.grant();presses.age(std::time::Duration::from_secs(seconds));};
+        let open=|activated|host.open(WindowOpenRequest{activated,..request(page.id,own,"")});
+        late(10);assert!(open(false).is_none(),"the page heard of it long ago");
+        late(10);assert!(!registry.front(open(true).unwrap()));assert!(open(true).is_none(),"two windows from one press");
+        late(31);assert!(open(true).is_none(),"no longer than a link");
+        // The same press for a link and a window, in both orders.
+        late(10);assert!(presses.take(LINK_ACTIVATION).is_some()&&open(true).is_none());
+        late(10);assert!(open(true).is_some()&&presses.take(LINK_ACTIVATION).is_none());
+        // Another document is shown.
+        late(10);presses.forget();assert!(open(true).is_none());
+        // Not for another origin than the page's, which does not spend it either.
+        late(10);assert!(host.open(WindowOpenRequest{activated:true,..request(page.id,"https://two.example.test","")}).is_none()&&presses.take(LINK_ACTIVATION).is_some());
+        // The page's word alone is no press: blocked, and said.
+        registry.take_blocked(1);assert!(open(true).is_none());assert_eq!(registry.take_blocked(1).count,1);
     }
     #[test]
     fn renderer_rebind_keeps_identity_and_atomically_revokes_old_capability(){
@@ -597,7 +621,7 @@ mod tests {
     fn opaque_identities_and_noopener_are_not_familiar_named_targets(){
         let registry=registry();let source=registry.reserve_tab(1,1);let unrelated=registry.reserve_tab(2,1);
         let source_info=registry.info(source.id).unwrap();let other=registry.info(unrelated.id).unwrap();assert_eq!(source_info.origin,"null");assert_eq!(other.origin,"null");assert_ne!(source_info.origin_key,other.origin_key);
-        let host=source.context().host;let make=|noopener|WindowOpenRequest{source:source.id,source_origin:"null".into(),source_url:url("about:blank"),source_base_url:url("https://one.example.test/base/"),url:None,name:"auth".into(),noopener,noreferrer:false};
+        let host=source.context().host;let make=|noopener|WindowOpenRequest{source:source.id,source_origin:"null".into(),source_url:url("about:blank"),source_base_url:url("https://one.example.test/base/"),url:None,name:"auth".into(),noopener,noreferrer:false,activated:false};
         let child=pressed(&registry,&host).open(make(false)).unwrap();assert_eq!(pressed(&registry,&host).open(make(false)),Some(child));assert_eq!(registry.info(child).unwrap().origin_key,source_info.origin_key);
         let isolated=pressed(&registry,&host).open(make(true)).unwrap();assert_ne!(child,isolated);assert_eq!(registry.info(isolated).unwrap().opener,None);assert!(!host.navigate(source.id,isolated,url("https://one.example.test/"),false));
         assert!(!host.close(source.id,source.id),"normal user tabs are not script-closable");

@@ -1239,3 +1239,42 @@ fn static_transformed_pictures_repaint_like_a_fresh_paint_at_these_scales() {
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
+
+/// `complete`, `decode()` and `load` all say that the picture is here: its
+/// natural size and its box are too, for one at hand and for a new one.
+#[test]
+fn an_image_that_is_here_has_its_size() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.load_scripts = true;
+    let cached = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAI0lEQVR4nGNgYPg/QGjU4lGLRy0etXjU4lGLRy0etXjEWAwAQ+AdDhn7GVoAAAAASUVORK5CYII=";
+    let html = format!("<!doctype html><style>.new {{ display: block }}</style><img id=first src='{cached}'><script>
+        const size = i => [i.complete, i.naturalWidth, i.getBoundingClientRect().width, i.offsetHeight].join('/');
+        const log = {{}};
+        function add(name, src, set) {{
+            const i = new Image(), seen = log[name] = {{ loads: 0, now: '' }};
+            i.className = 'new';
+            i.onload = () => {{ seen.loads++; seen.load = size(i); }};
+            set(i, src); document.body.append(i);
+            if (i.complete) seen.now = size(i);
+            i.decode().then(() => {{ seen.decode = size(i); }}, () => {{ seen.decode = 'failed'; }});
+            return i;
+        }}
+        const src = (i, s) => {{ i.src = s; }}, srcset = (i, s) => {{ i.srcset = s + ' 2x'; }};
+        const of = name => [log[name].now, log[name].decode, log[name].load, log[name].loads].join();
+    </script>");
+    let mut page = engine.load_html(&html, base(), VP);
+    settle(&engine, &mut page);
+    let text = |page: &mut Page, js: &str| eval(&engine, page, js).trim_matches(|c| c == '\'' || c == '"').to_string();
+    text(&mut page, &format!("add('cached', '{cached}', src); add('dense', '{cached}', srcset); add('new', 'red_20x10.png', src); 0"));
+    settle(&engine, &mut page);
+    let here = |size: &str| format!("{size},{size},{size},1");
+    assert_eq!(text(&mut page, "of('cached')"), here("true/40/40/20"));
+    assert_eq!(text(&mut page, "of('dense')"), here("true/20/20/10"));
+    // (A new one is not complete yet when it is added.)
+    assert_eq!(text(&mut page, "of('new')"), ",true/20/20/10,true/20/20/10,1");
+    // The same element with another picture at hand, then with the first again.
+    let turns = text(&mut page, &format!("(() => {{ const i = document.getElementById('first'), out = [];
+        i.srcset = '{cached} 2x'; out.push(size(i)); i.removeAttribute('srcset'); out.push(size(i)); return out.join(); }})()"));
+    assert_eq!(turns, "true/20/20/10,true/40/40/20");
+}

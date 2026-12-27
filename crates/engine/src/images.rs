@@ -676,6 +676,21 @@ struct Req {
     removed: bool,
 }
 
+/// Give the box of `n` its image now. False when it has one of that size, or
+/// has no box.
+fn show_at_once(page: &mut Page, n: NodeId, img: &Arc<Image>, density: f32) -> bool {
+    if !page.doc.is_connected(n) {
+        return false;
+    }
+    let img = apply_density(img.clone(), density);
+    let size = |i: &Image| (i.natural_width, i.natural_height);
+    if page.images.get(&n).is_some_and(|old| !old.broken && size(old) == size(&img)) {
+        return false;
+    }
+    page.images.insert(n, img);
+    true
+}
+
 /// The size of the placeholder an image out of sight keeps.
 fn stub_size(img: &Image) -> (u32, u32) {
     let (w, h) = img.source.as_ref().map_or((img.width, img.height), |src| (src.full_width, src.full_height));
@@ -1426,9 +1441,40 @@ impl Engine {
     }
 
     /// The image a source just set on `n` gets at once, from the images at
-    /// hand: the element is `complete` before the next look at it.
-    pub(crate) fn available_image(&self, page: &Page, n: NodeId) -> Option<ImageInfo> {
-        if !page.image_state.script_nodes.contains(&n) || !page.doc.is_element(n, "img") || is_lazy(&page.doc, n) {
+    /// hand: the element is `complete` before the next look at it, and its box
+    /// has the size of the image.
+    pub(crate) fn available_image(&self, page: &mut Page, n: NodeId) -> Option<ImageInfo> {
+        if !page.image_state.script_nodes.contains(&n) {
+            return None;
+        }
+        let (img, url, density) = self.image_at_hand(page, n)?;
+        if show_at_once(page, n, &img, density) {
+            // The others too, so that a script that measures them one after
+            // the other needs one layout. (Requests and `load` events follow
+            // in `sync_images`.)
+            for other in page.image_state.script_nodes.clone() {
+                if !page.images.contains_key(&other) && page.doc.is_connected(other) {
+                    if let Some((img, _, density)) = self.image_at_hand(page, other) {
+                        show_at_once(page, other, &img, density);
+                    }
+                }
+            }
+            page.script.dom_dirty = true;
+        }
+        let (natural_width, natural_height) = match &img.vector {
+            Some(v) => vector_natural_size(v, density),
+            None => {
+                let img = apply_density(img, density);
+                (img.natural_width, img.natural_height)
+            }
+        };
+        Some(ImageInfo { natural_width, natural_height, complete: true, current_src: url.to_string() })
+    }
+
+    /// The image of the source of `n`, if it is decoded, with its URL and
+    /// density.
+    fn image_at_hand(&self, page: &Page, n: NodeId) -> Option<(Arc<Image>, Url, f32)> {
+        if !page.doc.is_element(n, "img") || is_lazy(&page.doc, n) {
             return None;
         }
         let choice = select_image(&page.doc, n, page.viewport, self.device_pixel_ratio, self.scripting, None)?;
@@ -1438,12 +1484,7 @@ impl Engine {
             return None;
         }
         let key = self.loader.bound_to_frames_of(page).image_key(&url.to_string(), cors_credentials(&page.doc, n));
-        let img = self.loader.cached_image(&key).flatten()?;
-        let (natural_width, natural_height) = match &img.vector {
-            Some(v) => vector_natural_size(v, choice.density),
-            None => (img.natural_width, img.natural_height),
-        };
-        Some(ImageInfo { natural_width, natural_height, complete: true, current_src: url.to_string() })
+        Some((self.loader.cached_image(&key).flatten()?, url, choice.density))
     }
 
     /// Fetch what loading skipped because `loader.load_images` /

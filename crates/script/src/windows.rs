@@ -34,6 +34,9 @@ pub struct WindowOpenRequest {
     pub name: String,
     pub noopener: bool,
     pub noreferrer: bool,
+    /// The document's transient user activation, counted from when it heard of
+    /// the press: a busy page hears of it later than the user pressed.
+    pub activated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -304,9 +307,11 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
         if let Some(url) = url { with_env(|env| env.open_window(url, noreferrer)); }
         return Ok(Value::Null);
     };
+    let activated = crate::element::has_transient_activation(realm, Value::Undefined, &[])?;
+    let activated = realm.to_boolean(&activated);
     let request = with_env(|env| WindowOpenRequest {
         source: context.id, source_origin: env.security_origin(), source_url: env.document_url(),
-        source_base_url: env.base_url(), url, name, noopener, noreferrer,
+        source_base_url: env.base_url(), url, name, noopener, noreferrer, activated,
     });
     match context.host.open(request) {
         Some(id) if !noopener || local_target => match window_for(realm, id) {
