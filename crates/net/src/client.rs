@@ -245,10 +245,15 @@ struct OriginInfo {
     preconnecting: bool,
 }
 
+/// Dropped when a preconnect has ended, or was not started.
+pub type Hold = Box<dyn std::any::Any + Send>;
+
 /// Held by the thread of a preconnect: ends the wait however it ends.
 struct Preconnecting {
     client: Arc<Client>,
     key: String,
+    /// What the caller counts it by.
+    _hold: Hold,
 }
 
 impl Drop for Preconnecting {
@@ -552,7 +557,7 @@ impl Client {
     /// request. `false` when there is nothing to do: one can be used or is
     /// being made, or a proxy stands in between. The caller has made every
     /// other check a request would pass.
-    pub(crate) fn preconnect(self: &Arc<Self>, url: &Url, timeout: Duration) -> bool {
+    pub(crate) fn preconnect(self: &Arc<Self>, url: &Url, timeout: Duration, hold: Hold) -> bool {
         if transport::proxy_for(&url.scheme, &url.host).is_some() {
             return false;
         }
@@ -567,7 +572,7 @@ impl Client {
             info.preconnecting = true;
             info.connecting = true;
         }
-        let claim = Preconnecting { client: self.clone(), key };
+        let claim = Preconnecting { client: self.clone(), key, _hold: hold };
         let url = url.clone();
         // A thread that cannot start drops the closure, and the claim with it.
         std::thread::Builder::new()

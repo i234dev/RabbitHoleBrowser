@@ -30,6 +30,7 @@ mod remote;
 mod matte;
 mod under;
 pub use under::{RemoteUnder, UnderCanvas, UnderItems, UnderPiece, UnderRun, MAX_UNDER_BYTES, MAX_UNDER_FRAMES, MAX_UNDER_PIECES, UNDER_PIECE};
+pub(crate) use remote::refuses_embedding;
 pub use remote::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
 pub(crate) use remote::{embedding_headers, FrameIsolation, InheritedPolicy};
 
@@ -1963,6 +1964,7 @@ impl Engine {
             l.xml_documents = true;
             l
         };
+        let ancestors = ancestor_origins_of(page);
         // A frame without a document and without `src` gets its initial
         // about:blank document now (not through a later load, which would
         // replace a document scripts already wrote into and fire a stray
@@ -2122,6 +2124,7 @@ impl Engine {
                     FrameSource::Url(url) => {
                         let policy = c.lazy_navigation.as_ref().map_or(referrer_policy, |nav| nav.referrer_policy);
                         let req = base_loader.claim(Request::get(url).with_dest(dest).with_referer(referrer_source.clone()).with_referrer_policy(policy).with_user_activation(activation));
+                        loader.embedded_in = ancestors.clone();
                         c.start_load(self, move |engine| engine.fetch_frame_request(req, loader, vp, worker_allowed));
                     }
                 }
@@ -3463,6 +3466,7 @@ impl Engine {
         let mut loader = self.loader.for_files_of(page);
         loader.sandbox = loading_sandbox(page, node, popup);
         loader.fetcher.timing = None;
+        let ancestors = if popup { Vec::new() } else { ancestor_origins_of(page) };
         if req.url.scheme == "about" {
             refuse_files_if_opaque(&mut loader);
         }
@@ -3478,6 +3482,7 @@ impl Engine {
         loader.xml_documents = true;
         if scripts_disabled { loader.load_scripts = false; }
         frame.stale = false;
+        loader.embedded_in = ancestors;
         frame.start_load(self, move |engine| engine.fetch_frame_request(req.with_dest(dest), loader, viewport, worker_allowed));
     }
 

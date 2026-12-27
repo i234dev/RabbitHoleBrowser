@@ -452,15 +452,17 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     // Imports carry the nonce of the script that imports them.
     let nonce = crate::csp::nonce_for(realm, referrer);
     let graph_check = |realm: &mut Realm, u: &rabbithole_net::Url, from: Option<&rabbithole_net::Url>| match crate::csp::worker_graph_blocks(realm, u, from) {
-        Some(blocked) => {
-            // A static import the creator's policy refuses is a failure to
-            // load the worker's module graph, not an exception it threw.
-            if blocked {
-                state().borrow_mut().modules.fetch_failed = true;
-            }
-            blocked
-        }
+        Some(blocked) => blocked,
         None => crate::csp::blocks_module(realm, directive, u, nonce.as_deref(), from),
+    };
+    // A static import that a policy refuses is a failure to load the module
+    // graph, not an exception.
+    let graph_check = |realm: &mut Realm, u: &rabbithole_net::Url, from: Option<&rabbithole_net::Url>| {
+        let blocked = graph_check(realm, u, from);
+        if blocked {
+            state().borrow_mut().modules.fetch_failed = true;
+        }
+        blocked
     };
     if graph_check(realm, &url, None) {
         let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
@@ -1034,9 +1036,15 @@ pub(crate) fn compile_entry(realm: &mut Realm, source: &str, url: &str, external
     }
 }
 
-/// Link and evaluate an entry ([`compile_entry`]).
+/// Link and evaluate an entry ([`compile_entry`]). `fetch_failed` is about
+/// its own graph, not about what `import()` asks for while it runs.
 pub(crate) fn evaluate_compiled(realm: &mut Realm, id: ModuleId) -> JsResult<Value> {
-    during_module_script(|| realm.run_compiled_module(id))
+    during_module_script(|| {
+        realm.link_module(id)?;
+        let result = realm.run_linked_module(id);
+        state().borrow_mut().modules.fetch_failed = false;
+        result
+    })
 }
 
 /// Compile an entry, link and evaluate it.
@@ -1058,10 +1066,16 @@ pub(crate) fn script_graph_coming(realm: &mut Realm, node: NodeId, source: &str,
     entry.is_some_and(|id| graph_coming(realm, id))
 }
 
+pub(crate) struct ModuleRun {
+    pub result: Result<(), String>,
+    /// The module or one it imports could not be fetched: nothing ran.
+    pub not_fetched: bool,
+}
+
 /// Run a top-level module script: compile with its URL, link (fetching
 /// dependencies), evaluate and drain jobs. Errors are logged. `node`: its
 /// element, which [`script_graph_coming`] may have been asked about.
-pub(crate) fn run_module_script(realm: &mut Realm, node: Option<NodeId>, source: &str, url: &str, external: bool) -> Result<(), String> {
+pub(crate) fn run_module_script(realm: &mut Realm, node: Option<NodeId>, source: &str, url: &str, external: bool) -> ModuleRun {
     collect_import_maps(realm);
     state().borrow_mut().modules.fetch_failed = false;
     let entry = node.and_then(|n| state().borrow_mut().modules.entries.remove(&n)).flatten();
@@ -1071,20 +1085,23 @@ pub(crate) fn run_module_script(realm: &mut Realm, node: Option<NodeId>, source:
         Some(id) => evaluate_compiled(realm, id),
         None => evaluate_entry(realm, source, url, external),
     };
+    // (The jobs may fetch modules of their own.)
+    let not_fetched = std::mem::take(&mut state().borrow_mut().modules.fetch_failed);
     realm.run_jobs();
-    match r {
+    let result = match r {
         Ok(_) => Ok(()),
         Err(e) => {
             let msg = realm.error_to_string(&e);
             // A graph that failed to fetch is not an exception to report.
-            if std::mem::take(&mut state().borrow_mut().modules.fetch_failed) {
+            if not_fetched {
                 host::log("error", &format!("Uncaught {msg} ({url})"));
             } else {
                 host::report_error(realm, &e, url);
             }
             Err(msg)
         }
-    }
+    };
+    ModuleRun { result, not_fetched }
 }
 
 /// Run a worker's entry module. `Ok(false)` is a load failure: the module
@@ -1095,9 +1112,9 @@ pub(crate) fn run_worker_module(realm: &mut Realm, source: &str, url: &str) -> b
     collect_import_maps(realm);
     state().borrow_mut().modules.fetch_failed = false;
     let r = evaluate_entry(realm, source, url, true);
+    let fetch_failed = std::mem::take(&mut state().borrow_mut().modules.fetch_failed);
     realm.run_jobs();
     let Err(e) = r else { return true };
-    let fetch_failed = std::mem::take(&mut state().borrow_mut().modules.fetch_failed);
     let syntax = realm.error_to_string(&e).starts_with("SyntaxError");
     if fetch_failed || syntax {
         let msg = realm.error_to_string(&e);

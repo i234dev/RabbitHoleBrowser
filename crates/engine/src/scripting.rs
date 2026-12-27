@@ -3256,6 +3256,7 @@ impl Engine {
         }
         let mut script = script;
         Self::prepare_script(host, env, &mut script);
+        let mut fetched = !script.failed;
         if !script.failed {
             Self::note_script(host, env.page, &script, &name);
             if script.node != Document::ROOT {
@@ -3266,7 +3267,7 @@ impl Engine {
                 }
             }
             if script.is_module {
-                let _ = host.run_module_element(env, script.node, &script.source, &name, script.url.is_some());
+                fetched = host.run_module_element(env, script.node, &script.source, &name, script.url.is_some());
             } else if script.opaque {
                 let _ = host.run_muted_script(env, &script.source, &name);
             } else {
@@ -3284,11 +3285,12 @@ impl Engine {
             host.set_running_async_script(false);
         }
         // An external script fires its load/error event once its result
-        // and the microtask checkpoint have run.
-        if script.url.is_some() && script.node != Document::ROOT
+        // and the microtask checkpoint have run; an inline module only fires
+        // error, for an import that could not be fetched.
+        if (script.url.is_some() || (script.is_module && !script.failed && !fetched)) && script.node != Document::ROOT
             && async_document.is_none_or(|doc| doc.is_for(&env.page.doc))
         {
-            let event_type = if script.failed { "error" } else { "load" };
+            let event_type = if fetched { "load" } else { "error" };
             host.realm().begin_task();
             host.dispatch_event(env, script.node, event_type, EventInit::simple(false, false));
             host.run_jobs(env);
@@ -3408,6 +3410,9 @@ impl Engine {
         }
         if page.has_load_delaying_resource() {
             page.script.waiting_for_load = true;
+            // (A style that is added while an inserted script is awaited does
+            // not hold the thread; `load` waits for it too.)
+            page.resources.background |= page.inserted_scripts_wait();
             out.merge(self.settle(page, false));
         } else {
             out.merge(self.finish_window_load(page));
@@ -3616,6 +3621,9 @@ impl Engine {
             out.merge(frames_out);
             if out.navigation.is_none() && page.autofocus_due() {
                 out.merge(self.flush_document_autofocus(page));
+            }
+            if page.script.waiting_for_load {
+                page.resources.background |= page.inserted_scripts_wait();
             }
             if page.script.waiting_for_load && !page.has_load_delaying_resource() {
                 // The event is a task of its own (HTML "the end", step 9).
@@ -4448,9 +4456,13 @@ impl Page {
         self.script.before_scripts || self.script.graph_waits || self.script.pending_scripts.iter().flatten().any(ScriptSource::is_coming)
     }
 
+    fn inserted_scripts_wait(&self) -> bool {
+        self.script.host.as_ref().is_some_and(|h| h.inserted_scripts_wait())
+    }
+
     fn has_load_delaying_resource(&self) -> bool {
-        self.script.async_scripts.is_some() || self.script.host.as_ref().is_some_and(|h| h.inserted_modules_wait()) || self.has_load_delaying_frame() || self.has_load_delaying_image() || !self.resources.first_paint.is_empty()
-            || (self.resources.progressive && !self.script.load_complete && self.resources.in_flight())
+        self.script.async_scripts.is_some() || self.inserted_scripts_wait() || self.has_load_delaying_frame() || self.has_load_delaying_image() || !self.resources.first_paint.is_empty()
+            || (self.resources.in_background() && !self.script.load_complete && self.resources.in_flight())
     }
 
     /// The document's current URL: where scripts moved it (`pushState`,
@@ -4650,7 +4662,7 @@ impl Page {
             || (self.script.graph_waits && self.script.host.as_ref().is_some_and(|h| !h.modules_coming()))
             // (A script asking `document.fonts` may have taken in the last
             // font `load` waited for.)
-            || ((self.resources.holds_load || self.resources.progressive) && self.script.waiting_for_load && !self.has_load_delaying_resource()) || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
+            || ((self.resources.holds_load || self.resources.in_background()) && self.script.waiting_for_load && !self.has_load_delaying_resource()) || self.autofocus_due() || !self.content.events.is_empty() || !self.snap_changes.is_empty() {
             due = Some(0.0);
         }
         if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none() || self.waits_for_script()).and_then(AsyncScriptLoads::next_due) {

@@ -120,8 +120,8 @@ fn a_request_during_a_preconnect_waits_for_its_connection() {
         resume_rx.recv_timeout(WAIT).expect("release the preconnect");
     }));
     *client.on_preconnect_wait.lock().unwrap() = Some(Box::new(move || waiting_tx.send(()).unwrap()));
-    assert!(client.preconnect(&url, WAIT));
-    assert!(!client.preconnect(&url, WAIT), "one is being made");
+    assert!(client.preconnect(&url, WAIT, Box::new(())));
+    assert!(!client.preconnect(&url, WAIT, Box::new(())), "one is being made");
     let (asker, asked) = (client.clone(), url.clone());
     let worker = thread::spawn(move || {
         let mut body = Vec::new();
@@ -132,7 +132,7 @@ fn a_request_during_a_preconnect_waits_for_its_connection() {
     waiting_rx.recv_timeout(WAIT).expect("the request waits");
     resume_tx.send(()).unwrap();
     let body = worker.join().unwrap();
-    assert!(!client.preconnect(&url, WAIT), "a usable connection exists");
+    assert!(!client.preconnect(&url, WAIT, Box::new(())), "a usable connection exists");
     client.clear();
     let connections = peer.accepted.load(Ordering::SeqCst);
     drop(peer);

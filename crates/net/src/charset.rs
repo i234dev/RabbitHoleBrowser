@@ -103,10 +103,15 @@ impl TextStream {
     /// The end of the body: append the rest and name the encoding.
     pub fn finish(mut self, out: &mut String) -> Result<&'static str, NotUtf8> {
         self.decode(true, out)?;
-        Ok(match &self.state {
+        Ok(self.encoding())
+    }
+
+    /// The name of the encoding of the text so far.
+    pub fn encoding(&self) -> &'static str {
+        match &self.state {
             StreamState::Other(decoder) => decoder.encoding().name(),
             _ => Encoding::UTF_8.name(),
-        })
+        }
     }
 
     fn decode(&mut self, last: bool, out: &mut String) -> Result<(), NotUtf8> {
