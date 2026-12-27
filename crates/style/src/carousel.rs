@@ -173,4 +173,23 @@ mod tests {
         // The four buttons of the list and the marker of the item.
         assert_eq!(cascaded, 5);
     }
+
+    /// After each restyle every element is asked about: the thousands of rules it may have
+    /// are not listed and sorted for that.
+    #[test]
+    fn elements_are_asked_about_carousel_rules_only() {
+        let css = format!("li::scroll-marker{{content:''}}{}", (0..500).map(|i| format!(".a{i} p{{width:{i}px}}")).collect::<String>());
+        let doc = rabbithole_html::parse(&format!("<ul><li>a</ul>{}", "<p>b</p>".repeat(40)));
+        let env = crate::MediaEnv { width: 1000.0, height: 800.0, screen: true, scripting: true };
+        let sheets = [rabbithole_css::parse_stylesheet(&css)];
+        let state = Default::default();
+        let opts = crate::StyleOptions { state: &state, resolve_url: &|_, s| Some(s.to_string()), document_base: "" };
+        let mut engine = crate::StyleEngine::new(&sheets, &env);
+        let tree = engine.full(&doc, &sheets, &opts);
+        let lists = || crate::cascade::RULE_LISTS.with(|n| n.get());
+        let before = lists();
+        let found = engine.carousel_styles(&doc, &opts, &tree, &Default::default());
+        assert_eq!(found.len(), 1);
+        assert!(lists() - before <= 2, "{} lists of rules", lists() - before);
+    }
 }

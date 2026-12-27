@@ -3451,7 +3451,6 @@ impl StyleEngine {
         let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None, own: None };
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far), own_asked: None };
-        let mut scratch = Vec::new();
         for (node, style) in tree.styles.iter().enumerate() {
             let Some(style) = style.as_ref().filter(|s| !s.display.is_none()) else { continue };
             if doc.element(node).is_none() || !doc.is_connected(node) {
@@ -3459,7 +3458,7 @@ impl StyleEngine {
             }
             // Most elements of a page have no such pseudo-element: only the
             // parts some rule styles here can generate a box.
-            let styled = crate::cascade::carousel_parts(doc, node, &cx, &mut scratch);
+            let styled = crate::cascade::carousel_parts(doc, node, &cx);
             let target_group = crate::props::keyword_props::declared(style, "scroll-target-group") == Some("auto");
             let has_group = crate::props::keyword_props::declared(style, "scroll-marker-group").is_some();
             if styled.is_empty() && !target_group && !has_group {
