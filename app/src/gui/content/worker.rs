@@ -1878,6 +1878,12 @@ impl Worker {
             ToContent::FindStep(delta) => self.find_step(delta),
             ToContent::ExitFullscreen => {
                 if self.page.as_mut().is_some_and(|p| p.exit_fullscreen_all()) {
+                    // Said now: a press that waits behind this may cover the
+                    // window again before the next report.
+                    if self.sent_state.fullscreen {
+                        (self.sent_state.fullscreen, self.sent_state.keyboard_lock, self.sent_state.orientation) = (false, false, OrientationLock::None);
+                        self.send(FromContent::State(self.sent_state));
+                    }
                     self.dirty = true;
                     self.after_script_activity();
                 }
