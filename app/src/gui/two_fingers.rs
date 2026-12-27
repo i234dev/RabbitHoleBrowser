@@ -143,6 +143,9 @@ impl App {
             self.touch.samples.clear();
         } else if answers.contains(&PinchAnswer::Forbidden) {
             s.pinch.refuse();
+            if !scrolling {
+                self.touch.page_pos = self.tab().map(|t| t.scroll);
+            }
         } else if answers.contains(&PinchAnswer::Wait) {
             // (`pinch_deadline` wakes the loop.)
         } else {

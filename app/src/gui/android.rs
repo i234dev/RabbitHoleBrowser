@@ -274,6 +274,7 @@ impl App {
                     }
                 }
                 self.touch.fling = None;
+                self.touch.page_pos = None; // (That of the last gesture, on another page perhaps.)
                 self.touch.samples.clear();
                 self.scroll_anim = None;
                 let popup = self.popup_open();
