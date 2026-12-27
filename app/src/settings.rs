@@ -66,11 +66,30 @@ pub enum ThemeChoice {
 }
 
 impl ThemeChoice {
+    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark];
+
     pub fn id(self) -> &'static str {
         match self {
             ThemeChoice::System => "system",
             ThemeChoice::Light => "light",
             ThemeChoice::Dark => "dark",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ThemeChoice::System => "follow the system",
+            ThemeChoice::Light => "light",
+            ThemeChoice::Dark => "dark",
+        }
+    }
+
+    /// The one after this in the menu.
+    pub fn next(self) -> ThemeChoice {
+        match self {
+            ThemeChoice::System => ThemeChoice::Light,
+            ThemeChoice::Light => ThemeChoice::Dark,
+            ThemeChoice::Dark => ThemeChoice::System,
         }
     }
 

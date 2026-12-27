@@ -293,6 +293,8 @@ pub enum Action {
     ToggleBookmarksBar,
     About,
     ToggleJavaScript,
+    /// The next color theme (system → light → dark).
+    CycleTheme,
     ToggleTrackerBlocking,
     /// Ads and trackers on or off for the current site (reloads the tab).
     ToggleSiteAds,
@@ -1096,10 +1098,17 @@ impl PageScrollbar {
 }
 
 /// Vertical scrollbar for the page area.
-pub fn draw_scrollbar(canvas: &mut Canvas, area: Rect, s: f32, content_h: f32, viewport_h: f32, scroll_y: f32) {
+pub fn draw_scrollbar(canvas: &mut Canvas, area: Rect, s: f32, content_h: f32, viewport_h: f32, scroll_y: f32, color: Color) {
     if let Some(bar) = PageScrollbar::new(area, s, content_h, viewport_h, scroll_y) {
-        canvas.fill_rounded_rect(bar.thumb, bar.thumb.w / 2.0, pal().scroll_thumb);
+        canvas.fill_rounded_rect(bar.thumb, bar.thumb.w / 2.0, color);
     }
+}
+
+/// The thumb over a page of this background: the dark theme shows light pages
+/// too, where its own thumb would be hard to see.
+pub fn scroll_thumb(page: Option<Color>) -> Color {
+    let light = page.is_some_and(|c| u32::from(c.r) * 3 + u32::from(c.g) * 6 + u32::from(c.b) > 1280);
+    if light { LIGHT.scroll_thumb } else { pal().scroll_thumb }
 }
 
 /// Byte range of the host in a URL string (for emphasis).
@@ -1118,6 +1127,30 @@ mod tests {
 
     fn chrome() -> Chrome {
         Chrome { s: 2.0, width: 1600.0, height: 1000.0, find_open: true, fullscreen: false, devtools_open: false, bookmarks_bar: false, prompt_open: false, consent_icon: false, mobile: false }
+    }
+
+    /// WCAG contrast ratio of `fg` on `bg`.
+    fn contrast(fg: Color, bg: Color) -> f32 {
+        let part = |v: u8| { let v = f32::from(v) / 255.0; if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+        let lum = |c: Color| 0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b);
+        let (a, b) = (lum(fg), lum(bg));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_is_legible_in_both_themes() {
+        for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
+            for (what, fg) in [("text", p.text), ("muted", p.text_muted), ("accent", p.accent), ("insecure", p.insecure)] {
+                for (on, bg) in [("chrome", p.chrome_bg), ("tab bar", p.tab_bar_bg), ("field", p.field_bg), ("menu", p.menu_bg), ("panel", p.panel_bg), ("row", p.row_alt), ("notice", p.notice_bg)] {
+                    let c = contrast(fg, bg);
+                    assert!(c >= 4.5, "{name}: {what} on {on}: {c:.2}");
+                }
+            }
+            for (what, fg, bg) in [("on accent", p.on_accent, p.accent), ("private", p.private_fg, p.private_bg), ("error", p.error_fg, p.error_bg), ("warning", p.warn_fg, p.warn_bg), ("toast", p.toast_fg, p.toast_bg)] {
+                let c = contrast(fg, bg);
+                assert!(c >= 4.5, "{name}: {what}: {c:.2}");
+            }
+        }
     }
 
     #[test]

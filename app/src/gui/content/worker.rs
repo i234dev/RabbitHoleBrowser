@@ -799,6 +799,7 @@ impl Worker {
         }
         engine.set_device_pixel_ratio(config.view.device_scale);
         engine.set_screen_size(config.view.screen_css());
+        engine.set_prefers_dark(config.settings.dark);
         let network = {
             let tx = std::sync::Mutex::new(tx.clone());
             NetworkSignal::new(move || {
@@ -1867,6 +1868,7 @@ impl Worker {
             }
             ToContent::ShowReader { source, push_history, client } => self.show_reader(source, push_history, client),
             ToContent::Settings(s) => self.apply_settings(s),
+            ToContent::Theme(dark) => self.apply_theme(dark),
             ToContent::PrintPdf(path) => self.print_pdf(path),
             ToContent::InspectTree => self.send_dom_tree(),
             ToContent::CopyElements => {
@@ -1916,11 +1918,32 @@ impl Worker {
         }
     }
 
+    fn embedded(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        return self.config.embedding.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+        false
+    }
+
+    /// The page on screen takes the new preference at once.
+    fn apply_theme(&mut self, dark: bool) {
+        self.engine.set_prefers_dark(dark);
+        let Some(page) = self.page.as_mut() else { return };
+        if self.engine.update_color_scheme(page) {
+            self.engine.flush_display_list(page);
+            self.adopt_anchor_scroll();
+            self.dirty = true;
+        }
+    }
+
     fn apply_settings(&mut self, s: ContentSettings) {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let s = if self.config.embedding.as_ref().is_some_and(|e| e.scripts_disabled) {
             ContentSettings { javascript: false, ..s }
         } else { s };
+        if !self.embedded() {
+            self.apply_theme(s.dark);
+        }
         rabbithole_engine::tiles::set_setting(s.tiles);
         self.engine.scripting = s.javascript;
         self.engine.loader.load_scripts = s.javascript;

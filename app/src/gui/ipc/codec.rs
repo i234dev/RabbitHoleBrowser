@@ -511,6 +511,7 @@ impl Encode for ContentSettings {
         self.ask_download.encode(w);
         self.consent.encode(w);
         self.tiles.encode(w);
+        self.dark.encode(w);
     }
 }
 impl Decode for ContentSettings {
@@ -526,6 +527,7 @@ impl Decode for ContentSettings {
             ask_download: bool::decode(r)?,
             consent: ConsentPolicy::decode(r)?,
             tiles: bool::decode(r)?,
+            dark: bool::decode(r)?,
         })
     }
 }
@@ -1676,6 +1678,7 @@ impl Encode for ToContent {
             ToContent::ShortcutLinks => w.tag(28),
             ToContent::ShowReader { source, push_history, client } => { w.tag(29); source.encode(w); push_history.encode(w); client.encode(w); }
             ToContent::Settings(settings) => { w.tag(30); settings.encode(w); }
+            ToContent::Theme(dark) => { w.tag(57); dark.encode(w); }
             ToContent::PrintPdf(path) => { w.tag(31); path.encode(w); }
             ToContent::InspectTree => w.tag(32),
             ToContent::CopyElements => w.tag(33),
@@ -1796,6 +1799,7 @@ impl Decode for ToContent {
             28 => ToContent::ShortcutLinks,
             29 => ToContent::ShowReader { source: Url::decode(r)?, push_history: bool::decode(r)?, client: Decode::decode(r)? },
             30 => ToContent::Settings(ContentSettings::decode(r)?),
+            57 => ToContent::Theme(bool::decode(r)?),
             31 => ToContent::PrintPdf(std::path::PathBuf::decode(r)?),
             32 => ToContent::InspectTree,
             33 => ToContent::CopyElements,
@@ -2031,6 +2035,7 @@ mod tests {
         s.autoplay_allowed.insert("example.test".into());
         s.download_dir = "/tmp/dl".into();
         s.ask_download = true;
+        s.dark = true;
         s.consent = ConsentPolicy { mode: ConsentMode::Reject, sites: [("a.test".to_string(), SiteRule::Never), ("b.test".to_string(), SiteRule::Accept)].into_iter().collect() };
         s
     }
@@ -2046,7 +2051,7 @@ mod tests {
             T::TouchScroll { .. } => 17, T::Key(_) => 18, T::Text(_) => 19, T::Find(_) => 20, T::FindStep(_) => 21,
             T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::Eval(_) => 25,
             T::JavascriptUrl(_) => 26, T::ShowText { .. } => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
-            T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
+            T::Theme(_) => 57, T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::ForgetStorage => 49, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteMessage { .. } => 41,
@@ -2163,6 +2168,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::FormRefused(RefusedForm { source: 3, by: vec![0, 2], url: url("https://a.test/send") }),
             T::ScrollHeld(true),
+            T::Theme(true),
         ]
     }
 
@@ -2511,7 +2517,7 @@ mod tests {
     #[test]
     fn samples_cover_every_variant_once() {
         let to: Vec<usize> = to_samples().iter().map(to_index).collect();
-        assert_eq!(to, (0..TO_COUNT).collect::<Vec<_>>());
+        assert_eq!(to, (0..TO_COUNT).chain([57]).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
         assert_eq!(from, (0..FROM_COUNT).chain([LOAD_SEEN]).collect::<Vec<_>>());
     }

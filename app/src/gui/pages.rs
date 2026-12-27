@@ -8,7 +8,7 @@ use crate::autocookies::{AutoCookies, ConsentMode, SiteRule};
 use crate::bookmarks::Bookmarks;
 use crate::history::History;
 use crate::profile::Profile;
-use crate::settings::{SearchEngine, Settings};
+use crate::settings::{SearchEngine, Settings, ThemeChoice};
 
 static DARK: AtomicBool = AtomicBool::new(false);
 
@@ -82,7 +82,8 @@ button,input[type=submit]{padding:5px 12px;border:1px solid #738b9a;border-radiu
 .err code{background:#c9d8de;padding:1px 4px;border-radius:3px}
 ";
 
-const STYLE_DARK: &str = "<style>
+const STYLE_DARK: &str = ":root{color-scheme:dark}
+header svg g{stroke:#70edb0}
 body{font-family:\"RabbitHole UI\",sans-serif;margin:0;background:#090f19;color:#f0f7f9}
 header{background:#090f19;color:#f0f7f9;padding:14px 32px;border-bottom:1px solid #243746;display:flex;align-items:center}
 header svg{width:32px;height:32px;margin-right:14px;flex:none}
@@ -120,9 +121,15 @@ button,input[type=submit]{padding:5px 12px;border:1px solid #58708a;border-radiu
 .err code{background:#243746;padding:1px 4px;border-radius:3px}
 ";
 
-/// The stylesheet for the current theme.
+/// The stylesheet for the current theme. The light one goes dark by itself
+/// where the page is told so: content processes, which make error, text and
+/// reader pages, only know the preference of their documents.
 pub fn style() -> String {
-    format!("{}{}</style>", if is_dark() { STYLE_DARK } else { STYLE_LIGHT }, STYLE_MOBILE)
+    if is_dark() {
+        format!("<style>{STYLE_DARK}{STYLE_MOBILE}</style>")
+    } else {
+        format!("{STYLE_LIGHT}@media (prefers-color-scheme:dark){{{STYLE_DARK}}}{STYLE_MOBILE}</style>")
+    }
 }
 
 pub fn escape(s: &str) -> String {
@@ -472,18 +479,12 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     if crate::lab::regular() && !private {
         body.push_str(&isolation_card(crate::lab::isolated()));
     }
-    body.push_str("<h2>On startup</h2><div class=\"card\"><table>");
-    body.push_str(&toggle_row("Restore previous session", "Reopen the tabs that were open (also after a crash)", "restore_session", s.restore_session));
-    body.push_str(&text_row("Home page", "about:home is the built-in start page", "homepage", &s.homepage, 320));
-    body.push_str("</table></div>");
-
-    body.push_str("<h2>Search</h2><div class=\"card\"><table>");
-    let engines: Vec<(&str, &str)> = SearchEngine::ALL.iter().map(|e| (e.id(), e.name())).collect();
-    body.push_str(&select_row("Search engine used in the address bar", "search_engine", &engines, s.search_engine.id()));
-    body.push_str("</table></div>");
-
     body.push_str("<h2>Appearance</h2><div class=\"card\"><table>");
-    body.push_str(&select_row("Theme", "theme", &[("system", "Follow the system"), ("light", "Light"), ("dark", "Dark")], s.theme.id()));
+    let themes: String = ThemeChoice::ALL
+        .iter()
+        .map(|t| format!("<a class=\"toggle{}\" href=\"rabbithole://settings/set?key=theme&amp;value={}\">{}</a>", if *t == s.theme { " sel" } else { "" }, t.id(), ["System", "Light", "Dark"][*t as usize]))
+        .collect();
+    body.push_str(&format!("<tr><td class=\"k\">Theme<br><span class=\"muted\" style=\"font-size:12px\">Pages that have a dark version show it too</span></td><td>{themes}</td></tr>"));
     let zooms: Vec<(String, String)> = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200].iter().map(|z| (format!("{:.2}", *z as f32 / 100.0), format!("{z}%"))).collect();
     let zref: Vec<(&str, &str)> = zooms.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let cur = format!("{:.2}", s.default_zoom);
@@ -496,6 +497,16 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     if cfg!(target_os = "android") {
         body.push_str(&toggle_row("GPU compositing (experimental)", "Draws the window with OpenGL ES instead of copying it with the CPU. Takes effect after the browser returns from the background or restarts; falls back to the CPU by itself if the GPU fails.", "gpu_compositing", s.gpu_compositing));
     }
+    body.push_str("</table></div>");
+
+    body.push_str("<h2>On startup</h2><div class=\"card\"><table>");
+    body.push_str(&toggle_row("Restore previous session", "Reopen the tabs that were open (also after a crash)", "restore_session", s.restore_session));
+    body.push_str(&text_row("Home page", "about:home is the built-in start page", "homepage", &s.homepage, 320));
+    body.push_str("</table></div>");
+
+    body.push_str("<h2>Search</h2><div class=\"card\"><table>");
+    let engines: Vec<(&str, &str)> = SearchEngine::ALL.iter().map(|e| (e.id(), e.name())).collect();
+    body.push_str(&select_row("Search engine used in the address bar", "search_engine", &engines, s.search_engine.id()));
     body.push_str("</table></div>");
 
     body.push_str("<h2>Content</h2><div class=\"card\"><table>");

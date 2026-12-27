@@ -1284,7 +1284,7 @@ impl<'a> Builder<'a> {
                     s.border_width = rabbithole_style::Edges::all(1.0);
                     s.border_style = rabbithole_style::Edges::all(rabbithole_style::BorderStyle::Solid);
                     s.border_color = rabbithole_style::Edges::all(c);
-                    s.background_color = Color::rgb(239, 239, 239);
+                    s.background_color = if style.color_scheme_dark { Color::rgb(107, 107, 107) } else { Color::rgb(239, 239, 239) };
                     s.border_radius = 2.0;
                     s.border_radii = [(rabbithole_style::Length::Px(2.0), rabbithole_style::Length::Px(2.0)); 4];
                     s.padding = rabbithole_style::Edges {
@@ -1365,10 +1365,10 @@ impl<'a> Builder<'a> {
                     left: rabbithole_style::Length::Px(2.0),
                 };
                 if doc.is_option_selected(o) {
-                    s.background_color = Color::rgb(206, 206, 206);
+                    s.background_color = if style.color_scheme_dark { Color::rgb(90, 90, 90) } else { Color::rgb(206, 206, 206) };
                 }
                 if doc.attr(o, "disabled").is_some() {
-                    s.color = Color::rgba(16, 16, 16, 77);
+                    s.color = if style.color_scheme_dark { Color::rgba(255, 255, 255, 102) } else { Color::rgba(16, 16, 16, 77) };
                 }
                 let s = Rc::new(s);
                 let mut row = LayoutBox::new(BoxKind::Block, None, s.clone());

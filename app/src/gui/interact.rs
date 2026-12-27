@@ -816,7 +816,8 @@ impl App {
             self.autoplay_menu_item(),
             MenuItem::new(&format!("Cookie dialogs: {}", self.settings.cookie_consent.label()), Action::CycleCookieConsent).key("click to change").sep(),
             MenuItem::new("Handled cookie dialogs…", Action::AutoCookies),
-            MenuItem::new("Settings", Action::Settings).key("Ctrl+,").sep(),
+            MenuItem::new(&format!("Theme: {}", self.settings.theme.name()), Action::CycleTheme).key("click to change").sep(),
+            MenuItem::new("Settings", Action::Settings).key("Ctrl+,"),
             MenuItem::new("About RabbitHole", Action::About),
             MenuItem::new("Quit", Action::Quit).key("Ctrl+Q").sep(),
         ];
@@ -825,13 +826,20 @@ impl App {
                 // On Android the entry sits after "Open with…" instead.
                 items.retain(|i| i.action != Action::OpenInDefaultBrowser);
             }
+            // On a phone the end of the menu is a long way down.
+            if let Some(at) = items.iter().position(|i| i.action == Action::CycleTheme) {
+                let theme = items.remove(at);
+                items.insert(4, theme.sep());
+                if let Some(history) = items.iter_mut().find(|i| i.action == Action::History) { history.separator_before = false; }
+                if let Some(next) = items.iter_mut().find(|i| i.action == Action::Settings) { next.separator_before = true; }
+            }
             let label = if self.is_bookmarked() { "Remove bookmark" } else { "Bookmark this page" };
-            items.insert(5, MenuItem::new(label, Action::ToggleBookmark));
+            items.insert(6, MenuItem::new(label, Action::ToggleBookmark));
             if cfg!(target_os = "android") {
-                items.insert(6, MenuItem::new("Share…", Action::SharePage));
-                items.insert(7, MenuItem::new("Open with…", Action::OpenWith));
-                items.insert(8, MenuItem::new("Open in default browser", Action::OpenInDefaultBrowser).disabled(!page_external));
-                items.insert(9, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
+                items.insert(7, MenuItem::new("Share…", Action::SharePage));
+                items.insert(8, MenuItem::new("Open with…", Action::OpenWith));
+                items.insert(9, MenuItem::new("Open in default browser", Action::OpenInDefaultBrowser).disabled(!page_external));
+                items.insert(10, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
                 // Another window is a second process, which Android has not.
                 items.retain(|i| !matches!(i.action, Action::NewWindow | Action::NewPrivateWindow));
             }
@@ -1071,6 +1079,7 @@ impl App {
             Action::Bookmarks => self.navigate_tab(idx, "about:bookmarks", true),
             Action::History => self.navigate_tab(idx, "about:history", true),
             Action::Downloads => self.navigate_tab(idx, "about:downloads", true),
+            Action::CycleTheme => self.cycle_theme(),
             Action::Settings => self.navigate_tab(idx, "about:settings", true),
             Action::About => self.navigate_tab(idx, "about:version", true),
             Action::ZoomIn => self.set_zoom(self.tab().map(|t| t.zoom).unwrap_or(1.0) + 0.1),

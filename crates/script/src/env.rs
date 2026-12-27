@@ -310,6 +310,10 @@ pub trait HostEnv {
     fn device_pixel_ratio(&self) -> f32 {
         1.0
     }
+    /// The document's color scheme (`prefers-color-scheme`).
+    fn color_scheme(&self) -> rabbithole_css::media::ColorScheme {
+        Default::default()
+    }
     /// The whole display in CSS pixels (`screen.width` and friends), when
     /// the embedder knows it; `None` = the viewport stands for the screen.
     fn screen_size(&self) -> Option<(f32, f32)> {

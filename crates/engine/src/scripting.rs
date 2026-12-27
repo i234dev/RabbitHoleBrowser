@@ -135,6 +135,8 @@ pub struct ScriptState {
     /// embedder). A later size fires `resize` at the window (HTML "update
     /// the rendering"), which also makes its media query lists report.
     pub resize_seen: Option<(f32, f32)>,
+    /// The color scheme changed: media query lists look again.
+    pub media_changed: bool,
     /// An instant viewport scroll completed and its `scrollend` is pending.
     scrollend_event_pending: bool,
     /// Pending instant scrolls of elements, ordered by first movement.
@@ -1873,6 +1875,9 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn device_pixel_ratio(&self) -> f32 {
         self.engine.device_pixel_ratio
+    }
+    fn color_scheme(&self) -> rabbithole_css::media::ColorScheme {
+        self.page.color_scheme()
     }
     fn screen_size(&self) -> Option<(f32, f32)> {
         self.engine.screen_size
@@ -3901,15 +3906,17 @@ impl Engine {
     /// HTML "run the resize steps": a document whose viewport changed fires
     /// `resize` at its window before the scroll steps.
     fn fire_resize_event(&self, page: &mut Page) -> ScriptOutcome {
+        let media_changed = std::mem::take(&mut page.script.media_changed);
         if !page.frame_resize_due() {
-            return ScriptOutcome::default();
+            // (No `resize`, but media query lists look again.)
+            return if media_changed { self.dispatch_window_event(page, "rh-mediachange") } else { ScriptOutcome::default() };
         }
         let first = page.script.resize_seen.is_none();
         page.script.resize_seen = Some((page.viewport.width, page.viewport.height));
-        if first {
+        if first && !media_changed {
             return ScriptOutcome::default();
         }
-        self.dispatch_window_event(page, "resize")
+        self.dispatch_window_event(page, if first { "rh-mediachange" } else { "resize" })
     }
 
     fn fire_scroll_events(&self, page: &mut Page) -> ScriptOutcome {
@@ -4656,7 +4663,7 @@ impl Page {
         if (!self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some())) && !self.holds_link_events() {
             due = Some(0.0);
         }
-        if self.script.scroll_event_pending || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
+        if self.script.scroll_event_pending || self.script.media_changed || self.frame_resize_due() || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
             || self.script.load_held || self.script.focus_fixup_pending.is_some()
             // (Whatever else took in the last module: the script can run.)
             || (self.script.graph_waits && self.script.host.as_ref().is_some_and(|h| !h.modules_coming()))
