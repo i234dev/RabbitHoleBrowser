@@ -676,6 +676,13 @@ struct Req {
     removed: bool,
 }
 
+/// The size of the placeholder an image out of sight keeps.
+fn stub_size(img: &Image) -> (u32, u32) {
+    let (w, h) = img.source.as_ref().map_or((img.width, img.height), |src| (src.full_width, src.full_height));
+    let k = DROPPED_SIDE as f32 / w.max(h).max(1) as f32;
+    (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1))
+}
+
 /// What the object URL stores say of a `blob:` image.
 enum BlobImage {
     Found(rabbithole_net::Response),
@@ -1411,6 +1418,27 @@ impl Engine {
         image_variants_enabled() && image_drop_enabled() && !page.image_state.defer_off && page.image_state.force_rect.is_none()
     }
 
+    /// The image a source just set on `n` gets at once, from the images at
+    /// hand: the element is `complete` before the next look at it.
+    pub(crate) fn available_image(&self, page: &Page, n: NodeId) -> Option<ImageInfo> {
+        if !page.image_state.script_nodes.contains(&n) || !page.doc.is_element(n, "img") || is_lazy(&page.doc, n) {
+            return None;
+        }
+        let choice = select_image(&page.doc, n, page.viewport, self.device_pixel_ratio, self.scripting, None)?;
+        let url = crate::encoding_join(&page.doc, &page.base_url, &choice.url).filter(|u| matches!(u.scheme.as_str(), "http" | "https" | "data"))?;
+        // (A policy of the page may refuse what another one let in.)
+        if !crate::page_csp(page).is_empty() {
+            return None;
+        }
+        let key = self.loader.bound_to_frames_of(page).image_key(&url.to_string(), cors_credentials(&page.doc, n));
+        let img = self.loader.cached_image(&key).flatten()?;
+        let (natural_width, natural_height) = match &img.vector {
+            Some(v) => vector_natural_size(v, choice.density),
+            None => (img.natural_width, img.natural_height),
+        };
+        Some(ImageInfo { natural_width, natural_height, complete: true, current_src: url.to_string() })
+    }
+
     /// Fetch what loading skipped because `loader.load_images` /
     /// `load_fonts` were off, once they are turned on: `<img>` elements,
     /// background images near the viewport and web fonts. Results arrive
@@ -1469,8 +1497,10 @@ impl Engine {
         let mut nodes: Vec<NodeId> = match &page.image_state.image_nodes {
             Some((_, v)) => v.iter().copied().filter(|&n| {
                 // Image submit buttons fetch their source even in a closed dialog.
-                // A preload in <head> has no layout box.
+                // A preload in <head> has no layout box, and an <img> that is
+                // not displayed loads all the same unless it is lazy.
                 page.doc.is_element(n, "link") || page.styles.get(n).is_some() || page.doc.is_image_submit_button(n)
+                    || page.doc.is_element(n, "img") && !(scripting && is_lazy(&page.doc, n))
             }).collect(),
             None => Vec::new(),
         };
@@ -1529,12 +1559,22 @@ impl Engine {
             }.filter(|c| !is_dangling_fetch(&c.url))
                 .and_then(|c| crate::encoding_join(&page.doc, &page.base_url, &c.url).filter(|u| u.scheme != "javascript").map(|u| (u, c.density)));
             let Some((url, density)) = choice else {
+                // `<img src="">` is a broken request: one `error`.
+                let empty = scripting && page.doc.is_element(n, "img") && page.doc.attr(n, "srcset").is_none()
+                    && page.doc.attr(n, "src").is_some_and(|src| src.trim().is_empty());
+                let told = !script_nodes.contains(&n) && page.image_state.reqs.get(&n).is_some_and(|r| r.url.is_empty());
+                if empty && !told {
+                    page.image_state.events.push((n, "error", None));
+                }
                 page.image_state.detached.remove(&n);
                 page.image_state.environment_reqs.remove(&n);
                 if page.image_state.reqs.remove(&n).is_some() || page.images.contains_key(&n) {
                     if page.images.remove(&n).is_some() {
                         changed = true;
                     }
+                }
+                if empty {
+                    page.image_state.reqs.insert(n, Req { url: String::new(), cors: None, density: 1.0, status: Status::Failed, delays_load: false, removed: false });
                 }
                 continue;
             };
@@ -2063,12 +2103,28 @@ impl Engine {
         let drop_pixels = self.loader.defer_offscreen_images && self.can_drop_image_pixels(page);
         let near_dist = (page.viewport.height * AUTO_MARGIN_VIEWPORTS).max(LAZY_MARGIN);
         let far_dist = (page.viewport.height * DROP_PIXELS_VIEWPORTS).max(near_dist + 1000.0);
+        // Pictures of `display: none` elements of the page.
+        let hidden: HashSet<*const Image> = if self.can_drop_image_pixels(page) {
+            page.images.iter().filter(|(&n, _)| page.doc.is_element(n, "img") && page.styles.get(n).is_none() && page.doc.is_connected(n)).map(|(_, i)| Arc::as_ptr(i)).collect()
+        } else {
+            HashSet::new()
+        };
         for img in page.images.values().chain(page.background_images.values()) {
             let p = Arc::as_ptr(img);
             if !seen.insert(p) || img.source.is_none() || pinned.contains(&p) || page.image_state.variants_pending.contains(&(p as usize)) {
                 continue;
             }
-            let Some(need) = needs.get(&p) else { continue };
+            let Some(need) = needs.get(&p) else {
+                // Loaded but not displayed: only the encoded bytes stay, until
+                // it is shown or a script reads it.
+                let stub = img.is_variant() && img.width.max(img.height) <= DROPPED_SIDE;
+                if !stub && img.anim.is_none() && hidden.contains(&p) {
+                    let (tw, th) = stub_size(img);
+                    DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    jobs.push((2.0e9, img.clone(), tw, th));
+                }
+                continue;
+            };
             if page.image_state.variants_failed.iter().any(|w| std::ptr::eq(w.as_ptr(), p)) {
                 continue;
             }
@@ -2079,10 +2135,7 @@ impl Engine {
                     continue;
                 }
                 if !stub && need.dist > far_dist && img.anim.is_none() {
-                    let src = img.source.as_ref().expect("checked above");
-                    let long = src.full_width.max(src.full_height).max(1) as f32;
-                    let k = DROPPED_SIDE as f32 / long;
-                    let (tw, th) = (((src.full_width as f32 * k).round() as u32).max(1), ((src.full_height as f32 * k).round() as u32).max(1));
+                    let (tw, th) = stub_size(img);
                     DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     jobs.push((1.0e9 + need.dist, img.clone(), tw, th));
                     continue;

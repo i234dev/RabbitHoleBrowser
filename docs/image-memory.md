@@ -31,7 +31,7 @@ lazy-load intervention):
 | `loading="eager"` | Never deferred; setting it on a deferred image loads it. |
 | `new Image()`, images outside the document | Never deferred. |
 | `img.src = ...` from script | Deferred by position like any other image. |
-| `display:none` images | Not fetched (unchanged): they have no box. |
+| `display:none` images | Fetched as in other browsers, unless `loading="lazy"`; a large one keeps only its encoded bytes and a placeholder until it is shown or a script reads it. |
 | elements without a box | Loaded as before; their position is unknown. |
 | hidden frame | Deferred. |
 | `<picture>`, `srcset` | The same `<img>` element decides. |

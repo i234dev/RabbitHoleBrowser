@@ -3351,4 +3351,15 @@ mod web_compat_tests {
         assert_eq!(s.run_script(&script), 0);
         s.finish();
     }
+
+    #[test]
+    fn hidden_and_cached_images_load_and_an_empty_src_fails() {
+        let port = serve(&[
+            ("/img", "<!doctype html><body><div style=display:none><img id=h src=a.svg><img id=l loading=lazy src=a.svg?lazy></div><img id=v src=a.svg?seen><img id=e src=''><script>window.log=[];for(const i of document.images){i.onload=()=>log.push(i.id+'+');i.onerror=()=>log.push(i.id+'-')}const state=()=>[h.complete,h.naturalWidth,l.complete,l.naturalWidth,log.sort()].join();const cached=()=>{const n=new Image();n.src='a.svg?seen';return n.complete+','+n.naturalWidth};const empty=()=>{const n=new Image();n.onerror=()=>log.push('n-');n.src='';}</script>"),
+        ]);
+        let mut s = Session::new(None, false).unwrap();
+        let script = format!("open http://127.0.0.1:{port}/img\nwait-load 20\nwait-eval state() true,30,false,0,e-,h+,v+\nexpect-eval cached() true,30\neval log.length=0,empty()\nwait-eval log.join() n-\n");
+        assert_eq!(s.run_script(&script), 0);
+        s.finish();
+    }
 }

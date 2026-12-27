@@ -2313,7 +2313,7 @@ impl HostEnv for EngineEnv<'_> {
         self.page.script.dom_dirty = true;
     }
     fn image_state(&mut self, node: NodeId) -> Option<(u32, u32, bool, String)> {
-        let i = self.page.image_info(node);
+        let i = self.engine.available_image(self.page, node).unwrap_or_else(|| self.page.image_info(node));
         Some((i.natural_width, i.natural_height, i.complete, i.current_src))
     }
     fn frame_id(&self) -> u64 {
