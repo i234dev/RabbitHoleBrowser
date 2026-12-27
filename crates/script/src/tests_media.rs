@@ -164,6 +164,126 @@ fn media_source_append_end_of_stream_and_play() {
 }
 
 #[test]
+fn element_audio_only_reaches_the_device_along_a_running_graph() {
+    null_audio();
+    let (mut env, mut host) = setup("<button>Play</button><audio></audio>");
+    let button = env.doc.find_element("button").unwrap();
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    run(&mut env, &mut host, WAV_JS);
+    let result = run(&mut env, &mut host, r#"
+        window.track = document.querySelector('audio');
+        window.ctx = new AudioContext();
+        ctx.resume();
+        window.input = ctx.createMediaElementSource(track);
+        console.log(input.mediaElement === track, input.numberOfInputs, input.numberOfOutputs);
+        try { new MediaElementAudioSourceNode(ctx, {mediaElement: track}); }
+        catch (e) { console.log(e.name); }
+        window.level = ctx.createGain();
+        level.gain.value = 0.5;
+        window.meter = ctx.createAnalyser();
+        meter.fftSize = 1024;
+        input.connect(level).connect(meter);
+        window.signal = () => {
+          const samples = new Float32Array(meter.fftSize);
+          meter.getFloatTimeDomainData(samples);
+          return samples.some(v => Math.abs(v) > 0.09) && samples.every(v => Math.abs(v) < 0.13);
+        };
+        track.src = URL.createObjectURL(new Blob([wav(8, 8000)], {type:'audio/wav'}));
+        track.play();
+    "#);
+    assert_eq!(result, ["true 0 1", "InvalidStateError"]);
+    let samples = pump(&mut env, &mut host, 15.0, "track.currentTime > .05 && signal()", "signal()");
+    assert_eq!(samples, "true", "the analyser sees the gain-adjusted signal before the destination is wired");
+    assert!(!host.state.borrow().media_audible());
+    let frequency = run(&mut env, &mut host, r#"
+        const bins = new Uint8Array(meter.frequencyBinCount);
+        meter.getByteFrequencyData(bins);
+        console.log(bins.some(v => v > 0));
+        meter.connect(ctx.destination);
+    "#);
+    assert_eq!(frequency, ["true"]);
+    assert!(host.state.borrow().media_audible());
+    for operation in ["ctx.suspend()", "level.gain.value = 0", "track.muted = true", "input.disconnect()"] {
+        run(&mut env, &mut host, operation);
+        assert!(!host.state.borrow().media_audible(), "{operation}");
+        assert_eq!(host.eval_for_console(&mut env, "signal()"), "false", "{operation}");
+        run(&mut env, &mut host, "ctx.resume(); level.gain.value = .5; track.muted = false; input.connect(level);");
+        assert!(host.state.borrow().media_audible());
+    }
+    run(&mut env, &mut host, "ctx.close()");
+    assert!(!host.state.borrow().media_audible());
+}
+
+/// The broker delivers real, non-silent samples even for a normal, playable
+/// cross-origin response. Only the explicit CORS request gets permission.
+#[test]
+fn element_audio_foreign_video_is_silent_from_the_start_and_rechecks_src() {
+    use rabbithole_net::{
+        BrokeredResponse, BrokeredSocket, FetchError, Fetcher, Initiator, NetworkBroker,
+        RedirectCheck, Request, RequestMode, Response, ResponseType, Url,
+    };
+    struct MediaBroker;
+    impl NetworkBroker for MediaBroker {
+        fn run(&self, req: &Request, _: bool, _: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
+            let body = rabbithole_media::wav::encode(8000, 1, &vec![0.5; 64_000]);
+            let cors = req.mode == Some(RequestMode::Cors);
+            let mut headers = vec![("content-type".into(), "audio/wav".into())];
+            if cors { headers.push(("access-control-allow-origin".into(), "https://example.test".into())); }
+            let mut url_list = vec![req.url.clone()];
+            // Even a final same-origin response can have a foreign hop.
+            if req.url.path == "/redirect.wav" {
+                url_list.push(Url::parse("https://media.test/hop").unwrap());
+                url_list.push(req.url.clone());
+            }
+            Ok(BrokeredResponse {
+                url: req.url.clone(), status: 200, reason: None, headers,
+                content_length: Some(body.len() as u64),
+                kind: if cors { ResponseType::Cors } else { ResponseType::Default },
+                url_list, opaque: false, raw_head: None, body: Box::new(std::io::Cursor::new(body)), abort: None,
+            })
+        }
+        fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("no file") }
+        fn websocket_connect(&self, _: &Url, _: &[String], _: &Initiator) -> Result<BrokeredSocket, String> { panic!("no socket") }
+    }
+
+    null_audio();
+    let (mut env, mut host) = setup("<button>Play</button><video></video>");
+    let mut fetcher = Fetcher::isolated();
+    fetcher.network_broker = Some(std::sync::Arc::new(MediaBroker));
+    env.net = Some(fetcher);
+    let button = env.doc.find_element("button").unwrap();
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    run(&mut env, &mut host, r#"
+        window.video = document.querySelector('video');
+        window.ctx = new AudioContext();
+        ctx.resume();
+        window.meter = ctx.createAnalyser();
+        meter.fftSize = 32768;
+        window.input = new MediaElementAudioSourceNode(ctx, {mediaElement: video});
+        input.connect(meter).connect(ctx.destination);
+        window.silent = () => {
+          const samples = new Float32Array(meter.fftSize);
+          samples.fill(1);
+          meter.getFloatTimeDomainData(samples);
+          return samples.every(s => s === 0);
+        };
+    "#);
+    for (url, cors, audible) in [
+        ("https://media.test/no-permission.wav", false, false),
+        ("https://example.test/direct.wav", false, true),
+        ("https://example.test/redirect.wav", false, false),
+        ("https://media.test/allowed.wav", true, rabbithole_net::cors_enforced()),
+    ] {
+        let attr = if cors { "video.setAttribute('crossorigin', 'anonymous')" } else { "video.removeAttribute('crossorigin')" };
+        run(&mut env, &mut host, &format!("video.pause(); {attr}; video.src = '{url}'; video.play();"));
+        let advanced = pump(&mut env, &mut host, 15.0, "video.currentTime > .06 || video.error", "video.currentTime > .06 && !video.error");
+        assert_eq!(advanced, "true", "the track actually played for {url}");
+        assert_eq!(host.eval_for_console(&mut env, "silent()"), if audible { "false" } else { "true" }, "{url}");
+        assert_eq!(host.state.borrow().media_audible(), audible, "{url}");
+    }
+}
+
+#[test]
 fn web_audio_decode_play_and_offline_render() {
     null_audio();
     let (mut env, mut host) = setup("<html><body></body></html>");
