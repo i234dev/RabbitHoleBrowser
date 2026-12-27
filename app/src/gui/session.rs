@@ -1838,6 +1838,33 @@ expect-eval document.querySelector('input').value.includes('typed') true"), 0);
         assert_eq!(s.stats.crashes, 0);
     }
 
+    /// More tabs with typed text than places: the new page waits for the
+    /// user, no text is given up, whatever the system asks for.
+    #[test]
+    fn typed_text_is_kept_in_every_tab_when_the_pool_is_full_of_it() {
+        let _host = TestHost::new(ProcessModel::Site, 3);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false).unwrap();
+        s.app.evict_on_full = true;
+        for (i, open) in [format!("open http://127.0.0.1:{p}/a"), format!("newtab http://localhost:{p}/a"), "newtab data:text/html,<input>".into()].iter().enumerate() {
+            assert_eq!(s.run_script(&format!("{open}\nwait-load 20\neval document.querySelector('input').focus()\ntype typed{i}")), 0);
+            assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tabs[i].state.typed), "tab {i}");
+        }
+        assert_eq!(s.run_script("newtab data:text/html,<title>B</title>\nwait-load 20"), 0);
+        assert_eq!(s.app.tab().unwrap().isolation_notice, Some(crate::gui::site_navigation::Notice::Full));
+        for level in [10, 15, 40, 80] {
+            s.app.apply_trim_to(level, true);
+        }
+        for i in 0..3 {
+            assert!(!s.app.tabs[i].discarded, "tab {i}");
+            assert_eq!(s.run_script(&format!("tab {i}\nexpect-eval document.querySelector('input').value.includes('typed{i}') true")), 0);
+        }
+        // The user gives one up: the page that waited has its place.
+        assert_eq!(s.run_script("tab 0\nclose-tab\nwait 0.3\ntab 2\nreload\nwait-load 20\nexpect-eval document.title B"), 0);
+        assert_eq!(s.stats.crashes, 0);
+    }
+
     /// `about:` with no path loads as a blank document. A web page that
     /// opens one and fills it from outside is still the one asking.
     #[test]

@@ -50,6 +50,26 @@ fn typing_counts_until_the_text_is_gone_or_sent() {
 }
 
 #[test]
+fn enter_hands_over_a_search_but_no_other_text() {
+    let mut e = Engine::new_bundled_fonts_only();
+    for (html, sent) in [
+        ("<input id=i type=search>", true),
+        ("<div role=search><input id=i></div>", true),
+        ("<input id=i>", false),
+        ("<div role=search><textarea id=i></textarea></div>", false),
+    ] {
+        let mut page = load(&mut e, html);
+        eval(&e, &mut page, "document.getElementById('i').focus()");
+        type_key(&e, &mut page, "a");
+        assert!(page.holds_user_entry(), "{html}");
+        type_key(&e, &mut page, "Enter");
+        assert_eq!(page.holds_user_entry(), !sent, "{html}");
+        type_key(&e, &mut page, "b");
+        assert!(page.holds_user_entry(), "{html}: typed after it");
+    }
+}
+
+#[test]
 fn a_reset_and_a_removed_control_hold_nothing() {
     let mut e = Engine::new_bundled_fonts_only();
     let mut page = load(&mut e, "<form id=f><textarea id=i>old</textarea></form>");

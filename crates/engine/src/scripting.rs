@@ -4026,7 +4026,12 @@ impl Engine {
         if event_type == "input" && page.doc.is_connected(target) {
             page.doc.note_user_entry(target);
         }
+        let enter = event_type == "keydown" && matches!(&init.detail, Some(EventDetail::Key { key, .. }) if key == "Enter");
         let out = self.dispatch_dom_event(page, target, event_type, init);
+        // Enter hands a search to the page, which may send it by script.
+        if enter && page.doc.is_search_field(target) {
+            page.doc.forget_user_entry(target);
+        }
         // A page that cancels `beforeinput` writes what the user typed itself.
         if event_type == "beforeinput" && out.default_prevented && page.doc.is_connected(target) {
             page.doc.note_user_entry(target);

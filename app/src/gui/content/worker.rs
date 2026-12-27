@@ -932,7 +932,7 @@ impl Worker {
             self.publish_far();
             self.pool_return();
             self.rest_if_due();
-            let wait = self.sleep_time();
+            let wake = self.sleep_time();
             // Idle: garbage collector work in short steps, messages first.
             // A settle past its deadline runs before further idle collection.
             let overdue = matches!(self.settle_step(), SettleStep::Run { forced: true });

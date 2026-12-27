@@ -22,6 +22,19 @@ impl Document {
         self.user_entries = entries;
     }
 
+    /// The page has been given what this control holds.
+    pub fn forget_user_entry(&mut self, node: NodeId) {
+        self.user_entries.retain(|&n| n != node);
+    }
+
+    /// A one-line field that says it is for searching.
+    pub fn is_search_field(&self, node: NodeId) -> bool {
+        let is = |n, name, value: &str| self.attr(n, name).is_some_and(|v| v.eq_ignore_ascii_case(value));
+        self.tag(node) == Some("input")
+            && (is(node, "type", "search") || is(node, "role", "searchbox") || is(node, "enterkeyhint", "search")
+                || std::iter::successors(self.parent(node), |&n| self.parent(n)).any(|n| self.tag(n) == Some("search") || is(n, "role", "search")))
+    }
+
     pub fn holds_user_entry(&self) -> bool {
         self.user_entries.iter().any(|&n| self.is_connected(n) && self.keeps_entry(n))
     }

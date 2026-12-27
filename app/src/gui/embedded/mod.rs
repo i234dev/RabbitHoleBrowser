@@ -926,7 +926,7 @@ impl Tree {
         for (pos, node) in self.nodes.iter().enumerate() {
             if Some(pos) == skip || !node.distant || node.owner.tab & CHILD != 0 { continue; }
             let Some(doc) = node.document.as_ref() else { continue };
-            if now.duration_since(doc.started) < MIN_FRAME_AGE { continue; }
+            if doc.state.holds_user_work() || now.duration_since(doc.started) < MIN_FRAME_AGE { continue; }
             if self.nodes.iter().any(|n| n.owner == Route::of(&doc.handle)) { continue; }
             let Some(request) = doc.retry.clone().filter(|_| doc.url.is_some()) else { continue };
             let moved = doc.url.as_ref().is_none_or(|u| doc.first_url.as_ref().is_none_or(|f| f.to_string() != u.to_string()));
@@ -1408,6 +1408,22 @@ mod tests {
         let (idx, route) = (covering.app.active, covering.route);
         covering.tree.event(&mut covering.app, idx, route, FromContent::State(PageState { typed: true, ..PageState::default() }));
         assert!(covering.tree.holds_user_work());
+    }
+
+    #[test]
+    fn releasing_distant_frames_preserves_user_work() {
+        let (handle, _rx) = ContentHandle::detached(CHILD | 1, 1, None);
+        let mut tree = Tree::with_frame_for_test(handle);
+        let node = &mut tree.nodes[0];
+        node.distant = true;
+        let doc = node.document.as_mut().unwrap();
+        doc.started = Instant::now() - MIN_FRAME_AGE;
+        doc.retry = Some(Request::get(doc.url.clone().unwrap()));
+        assert_eq!(tree.release_candidates(None).len(), 1);
+        for typed in [true, false] {
+            tree.nodes[0].document.as_mut().unwrap().state = PageState { typed, audible: !typed, ..PageState::default() };
+            assert!(tree.release_candidates(None).is_empty());
+        }
     }
 
     #[test]
