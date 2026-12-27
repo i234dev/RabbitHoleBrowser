@@ -3078,7 +3078,7 @@ fn dynamic_scripts_finishing_after_the_poll_wait_for_their_resource_timings() {
 
         // Simulate the network completing between the timing drain and the
         // script phase of a tick. The next drain will include this response.
-        host.poll_script_fetches();
+        host.poll_script_fetches(None);
         host.deliver_resource_timings(&mut env, &[]);
         tx.send(Ok(Response {
             url: req.url, opaque: false, status, content_type: "application/javascript".into(),
@@ -3088,7 +3088,7 @@ fn dynamic_scripts_finishing_after_the_poll_wait_for_their_resource_timings() {
         host.run_jobs(&mut env);
         assert_eq!(run(&mut env, &mut host, "console.log(events.length)"), ["0"]);
 
-        host.poll_script_fetches();
+        host.poll_script_fetches(None);
         host.deliver_resource_timings(&mut env, &[ResourceTiming {
             name, initiator_type: "script", render_blocking: false,
             start_ms: 1999.0, response_ms: 2000.0, status, content_type: "application/javascript".into(), detail: None,

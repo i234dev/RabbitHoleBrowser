@@ -28,11 +28,14 @@
 
 use super::tiled_scrollers::{scroll_diff, split_run, Piece, ScrollerPiece};
 use super::tiles::{LayerInfo, LayerProps, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TILE_BYTES};
-use rabbithole_engine::gfx::{FontContext, Rect};
+use rabbithole_engine::gfx::{Canvas, FontContext, Rect};
+use rabbithole_engine::UnderItems;
 use rabbithole_engine::layout::display_list::StickyAnchor;
-use rabbithole_engine::layout::paint::parallel::{raster_tiles, TileJob, TileSource};
+use rabbithole_engine::layout::paint::parallel::{raster_tiles, OwnedSource, TileJob, TileSource};
 use rabbithole_engine::layout::paint::pool::{Priority, RasterPool};
 use rabbithole_engine::layout::paint::{
+    MAX_LIVE_PIXELS,
+    live_parts, live_sticky, live_sticky_box, LiveBackdrop,
     raster_tile_indexed, sticky_shift, LayerMotion, LayerTile, PageLayer, TileRect, TileRef, TileView, TILE_SIZE,
 };
 use rabbithole_engine::layout::DisplayList;
@@ -48,17 +51,21 @@ const TS: i32 = TILE_SIZE as i32;
 const DAMAGE_MARGIN: i64 = 2;
 /// Tiles of all layers past which the page is not tiled this way. (A count of
 /// the tiles that could hold ink, not of the ones that do: most are empty.)
-const MAX_TILES: usize = 1024;
+const MAX_TILES: usize = 4096;
 /// Pixel bytes of the tiles of all layers one tab keeps (tiles of one colour and empty tiles
-/// are free). Past it the layers are painted the old way for a while. On Android a frame lists
-/// the base's tiles (32 MiB budget) and these: together they must fit the 192 slots of a
-/// tab's tile grants, and the tiles the UI process copies count against its snapshot budget.
+/// are free). Past it the tiles far from the viewport are let go of; when what is near does not
+/// fit either, the layers are painted the old way for a while. On Android a frame lists
+/// the base's tiles and these: together they must fit the 192 slots of a
+/// tab's tile grants ([`share_pixels`]), and the tiles the UI process copies count against its
+/// snapshot budget.
 #[cfg(target_os = "android")]
 const MAX_PIXEL_BYTES: usize = 16 << 20;
 #[cfg(not(target_os = "android"))]
 const MAX_PIXEL_BYTES: usize = usize::MAX;
 /// Paints a page that went over the budget is declined before the layers try again.
 const DECLINE_PAINTS: u32 = 120;
+/// Most of the viewport (percent) the boxes a compositor filters by itself may cover.
+const MAX_LIVE_PERCENT: u64 = 40;
 /// Layers (plan runs and scrollers cut out of them) of one page.
 pub(super) const MAX_PIECES: usize = 48;
 /// Largest distance, in device px, of a scroller's contents from the position
@@ -72,6 +79,8 @@ enum Content {
     Empty,
     Solid(u32),
     Pixels(Arc<Vec<u32>>),
+    /// Let go of for the budget (far from the viewport): rastered again when the viewport comes near.
+    Dropped,
 }
 
 #[derive(Clone)]
@@ -122,7 +131,7 @@ struct Run {
     key: RunKey,
     /// The items the tiles were rastered from (a sticky run: with the
     /// displacement it was rastered at).
-    items: Vec<DisplayItem>,
+    items: Arc<Vec<DisplayItem>>,
     index: Option<Arc<ItemIndex>>,
     tiles: HashMap<(i32, i32), Tile>,
     base: Option<StickyBase>,
@@ -132,6 +141,19 @@ struct Run {
     version: u64,
     /// A scroller cut out of a plan run (its items hold the scroller's contents).
     scroller: Option<ScrollerRun>,
+    /// A fixed run that reads what is below it: what it read, and what it gave.
+    backdrop: Option<(Vec<u32>, PageLayer)>,
+    /// The box the compositor filters below this layer.
+    live: Option<Arc<LiveBackdrop>>,
+    /// A sticky run's box of that kind, and the items it was found for.
+    filtered: Option<Filtered>,
+}
+
+/// The box a sticky run filters, on the grid of the run's tiles.
+struct Filtered {
+    over: Arc<Vec<DisplayItem>>,
+    filter: DisplayItem,
+    found: Option<((i32, i32), LiveBackdrop)>,
 }
 
 /// Where a scroller's tiles were rastered.
@@ -162,6 +184,11 @@ pub(super) struct Window {
     pub size: (u32, u32),
 }
 
+/// (`RH_TILES_NO_LIVEBLUR=1`: the page's thread paints what is below such a box, as it was then.)
+fn live_backdrops_on() -> bool {
+    rabbithole_engine::tiles::feature("LIVEBLUR")
+}
+
 pub(super) struct TiledLayers {
     runs: Vec<Run>,
     /// Numbers the tiles, with one counter for all the layers of the tab's
@@ -178,7 +205,30 @@ pub(super) struct TiledLayers {
     over: bool,
     /// Paints left in which `check` declines (after going over the budget).
     declined: std::cell::Cell<u32>,
+    /// The parts of the runs that read what is below them, as last cut.
+    live: Vec<LiveRun>,
 }
+
+/// A fixed run cut for a compositor that filters what is below it by itself.
+struct LiveRun {
+    items: Vec<DisplayItem>,
+    key: RunKey,
+    height: u32,
+    /// `None`: it has an effect only a paint of the frame below it can give.
+    parts: Option<LiveParts>,
+}
+
+/// Device pixels the browser filters for `boxes` in one picture: all, and those the GPU leaves to the CPU.
+fn taken<'a>(boxes: impl Iterator<Item = &'a LiveBackdrop>, scale: f32) -> (u64, u64) {
+    boxes.fold((0, 0), |(all, cpu), b| {
+        let n = b.pixels(scale);
+        let gpu = cfg!(target_os = "android") && b.gpu_blur(b.w.min(b.h), scale).is_some();
+        (all + n, if gpu { cpu } else { cpu + n })
+    })
+}
+
+/// The items of each part, and the box filtered below it.
+type LiveParts = Vec<(Vec<DisplayItem>, Option<Arc<LiveBackdrop>>)>;
 
 /// The inputs of one paint.
 pub(super) struct LayerInput<'a> {
@@ -207,9 +257,41 @@ pub(super) struct LayerInput<'a> {
     /// Page scroll and viewport in CSS px (a sticky box's place).
     pub page_scroll: (f32, f32),
     pub viewport_css: (f32, f32),
+    /// Can a fixed run read what is below it from the tiles of the frame ([`TiledLayers::fill_backdrop`])?
+    pub backdrops: bool,
 }
 
+impl LayerInput<'_> {
+    /// The rows of the page (device px) the viewport shows.
+    fn view_rows(&self) -> (i32, i32) {
+        let top = (self.page_scroll.1 * self.scale).round() as i32;
+        (top, top + self.viewport_dev.1 as i32)
+    }
+
+    /// How far rows `top..bottom` of the page (device px) are from the viewport.
+    fn distance(&self, top: i32, bottom: i32) -> i32 {
+        let (a, b) = self.view_rows();
+        (a - bottom).max(top - b).max(0)
+    }
+
+    /// Tiles nearer to the viewport than this are never let go of.
+    fn near(&self) -> i32 {
+        (self.viewport_dev.1 as i32 / 2).max(TS)
+    }
+}
+
+/// Most pixel bytes the layers' tiles may hold beside a base that holds `base` bytes, and the most
+/// the base may then hold: the frame's tiles must fit a tab's slots, less a few that change hands.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(super) fn share_pixels(base: usize) -> usize {
+    SLOT_PIXELS.saturating_sub(base).clamp(16 << 20, 36 << 20)
+}
+
+/// Pixel bytes of the slots a tab's frame can fill.
+pub(super) const SLOT_PIXELS: usize = 46 << 20;
+
 /// One run after an update: what a frame needs of it.
+#[derive(Clone)]
 pub(super) struct RunFrame {
     /// The run (a plan run or a scroller cut out of one) the layer shows.
     pub run: usize,
@@ -237,8 +319,9 @@ pub(super) enum Decline {
 }
 
 impl TiledLayers {
+    /// `gen`: the counter the tiles take their numbers from.
     pub fn new(gen: Arc<AtomicU64>) -> TiledLayers {
-        TiledLayers { runs: Vec::new(), gen, totals: LayerWork::default(), scrollers: scrollers_on(), limit: pixel_limit(), over: false, declined: Default::default() }
+        TiledLayers { runs: Vec::new(), gen, totals: LayerWork::default(), scrollers: scrollers_on(), limit: pixel_limit(), over: false, declined: Default::default(), live: Vec::new() }
     }
 
     pub fn reset(&mut self) {
@@ -271,6 +354,18 @@ impl TiledLayers {
         self.gen.load(Ordering::SeqCst)
     }
 
+    fn next_gen(gen: &AtomicU64) -> u64 {
+        gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Most pixel bytes the tiles may hold from now on (a test's own limit stays).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn set_limit(&mut self, bytes: usize) {
+        if LIMIT_TEST.load(Ordering::Relaxed) == 0 {
+            self.limit = bytes;
+        }
+    }
+
     /// Can the plan's runs be tiled? (Backdrop runs, 3D planes and anchors
     /// that cannot be described are painted the old way.)
     pub fn check(&self, input: &LayerInput) -> Result<(), Decline> {
@@ -292,20 +387,23 @@ impl TiledLayers {
         for (kind, range) in input.runs {
             match kind {
                 LayerKind::Fixed | LayerKind::Scroll => {}
-                LayerKind::Sticky(n) => {
+                LayerKind::StickyBackdrop(_) if !input.backdrops || !live_backdrops_on() || live_sticky(&input.items[range.clone()]).is_none() => return Err(Decline::Kind),
+                LayerKind::Sticky(n) | LayerKind::StickyBackdrop(n) => {
                     let Some(p) = input.sticky.get(*n) else { return Err(Decline::Anchor) };
                     if p.port.is_some() || p.viewport_anchor(input.viewport_css).is_none() || !matches!(input.items.get(range.start), Some(DisplayItem::PushTransform(_))) {
                         return Err(Decline::Anchor);
                     }
                 }
-                LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_) => return Err(Decline::Kind),
+                // (Filled once the frame below it is there; its effects need no tile of their own.)
+                LayerKind::FixedBackdrop if input.backdrops => {}
+                LayerKind::FixedBackdrop => return Err(Decline::Kind),
                 // (An animated run a compositor cannot move is painted as it is, like a scrolling run.)
                 LayerKind::Animated(_) => {}
             }
-            if super::tiled::needs_whole_paint(&input.items[range.clone()]) {
+            if !matches!(kind, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_)) && super::tiled::needs_whole_paint(&input.items[range.clone()]) {
                 return Err(Decline::Whole);
             }
-            let (w, h) = if *kind == LayerKind::Fixed { input.viewport_dev } else { input.canvas.size };
+            let (w, h) = if matches!(kind, LayerKind::Fixed | LayerKind::FixedBackdrop) { input.viewport_dev } else { input.canvas.size };
             // A scroller cut out of the run is a layer of its own (the window of the run at most, twice more for the pieces around it).
             let cuts = if self.scrollers { input.scrollers.iter().filter(|s| s.item >= range.start && s.end < range.end).map(|s| s.id).collect::<std::collections::HashSet<_>>().len().min(8) } else { 0 };
             tiles += ((w as usize).div_ceil(TILE_SIZE as usize) + 1) * ((h as usize).div_ceil(TILE_SIZE as usize) + 1) * (1 + 2 * cuts);
@@ -324,23 +422,47 @@ impl TiledLayers {
     pub fn update(&mut self, input: &LayerInput, work: &mut LayerWork) -> Vec<RunFrame> {
         let cut = self.scrollers && !input.scrollers.is_empty();
         let mut pieces: Vec<Piece> = Vec::with_capacity(input.runs.len());
+        let mut live = Vec::new();
+        // What the browser may filter for one picture of the page: below what it refuses.
+        // (On a phone the GPU blurs what it can, at any size up to that.)
+        let mut room = (MAX_LIVE_PIXELS, input.viewport_dev.0 as u64 * input.viewport_dev.1 as u64 * MAX_LIVE_PERCENT / 100);
+        // By piece: the filter of a sticky run, and its place among the items.
+        let mut filters: Vec<Option<(usize, DisplayItem)>> = Vec::new();
         for (n, (kind, range)) in input.runs.iter().enumerate() {
             let items = &input.items[range.clone()];
             if let (LayerKind::Animated(k), Some(runs)) = (kind, input.animated) {
                 // Rastered without the transform and opacity the compositor applies.
                 if let (Some(run), Some(_)) = (runs.get(*k), animated_props(input, runs, *k, range)) {
-                    pieces.push(Piece { kind: *kind, items: std::borrow::Cow::Owned(run.neutral_items(input.items)), scroller: None });
+                    pieces.push(Piece { kind: *kind, items: std::borrow::Cow::Owned(run.neutral_items(input.items)), scroller: None, live: None });
                     continue;
                 }
             }
-            if cut {
+            if *kind == LayerKind::FixedBackdrop {
+                let left = MAX_PIECES.saturating_sub(pieces.len() + (input.runs.len() - n - 1));
+                if let Some((parts, taken)) = self.live_run(items, input, &mut live).filter(|p| p.len() <= left).map(|p| (p, taken(p.iter().filter_map(|p| p.1.as_deref()), input.scale))).filter(|(_, t)| t.0 <= room.0 && t.1 <= room.1) {
+                    room = (room.0 - taken.0, room.1 - taken.1);
+                    pieces.extend(parts.iter().map(|(items, live)| Piece { kind: LayerKind::Fixed, items: std::borrow::Cow::Owned(items.clone()), scroller: None, live: live.clone() }));
+                    continue;
+                }
+            }
+            if let (LayerKind::StickyBackdrop(n), Some(at)) = (kind, live_sticky(items)) {
+                // (Its filter is the compositor's; the rest is a sticky run like any other.)
+                let mut over = items.to_vec();
+                let filter = over.remove(at);
+                filters.resize(pieces.len(), None);
+                filters.push(Some((at, filter)));
+                pieces.push(Piece { kind: LayerKind::Sticky(*n), items: std::borrow::Cow::Owned(over), scroller: None, live: None });
+                continue;
+            }
+            if cut && *kind != LayerKind::FixedBackdrop {
                 // Room for this run's pieces, leaving one for each run after it.
                 let left = MAX_PIECES.saturating_sub(pieces.len() + (input.runs.len() - n - 1));
                 pieces.extend(split_run(*kind, items, range.start, input.scrollers, left.max(1)));
             } else {
-                pieces.push(Piece { kind: *kind, items: std::borrow::Cow::Borrowed(items), scroller: None });
+                pieces.push(Piece { kind: *kind, items: std::borrow::Cow::Borrowed(items), scroller: None, live: None });
             }
         }
+        self.live = live;
         // Runs are matched by position and kind; any other plan starts over.
         let same_plan = self.runs.len() == pieces.len() && self.runs.iter().zip(&pieces).all(|(r, p)| r.kind == p.kind && r.scroller.is_some() == p.scroller.is_some());
         if !same_plan {
@@ -349,12 +471,15 @@ impl TiledLayers {
         let mut frames = Vec::with_capacity(pieces.len());
         for (i, piece) in pieces.into_iter().enumerate() {
             if self.runs.len() <= i {
-                self.runs.push(Run { kind: piece.kind, key: RunKey { kind: 255, width: 0, scale: 0.0, fonts: (0, 0) }, items: Vec::new(), index: None, tiles: HashMap::new(), base: None, page_layer: None, version: 0, scroller: None });
+                self.runs.push(Run { kind: piece.kind, key: RunKey { kind: 255, width: 0, scale: 0.0, fonts: (0, 0) }, items: Arc::default(), index: None, tiles: HashMap::new(), base: None, page_layer: None, version: 0, scroller: None, backdrop: None, live: None, filtered: None });
             }
+            self.runs[i].live = piece.live;
             let f = match piece.scroller {
                 Some(sc) => self.update_scroller(i, piece.items, sc, input, work),
+                None if piece.kind == LayerKind::FixedBackdrop => Some(self.update_backdrop(i, &piece.items, input)),
                 None => {
                     let mut f = self.update_run(i, piece.kind, &piece.items, input, work);
+                    if let Some((at, filter)) = filters.get_mut(i).and_then(Option::take) { self.place_filter(i, at, filter, &f, input); }
                     if let (LayerKind::Animated(n), Some(runs)) = (piece.kind, input.animated) {
                         if let Some(props) = animated_props(input, runs, n, &input.runs[i].1) {
                             f.kind = TileLayerKind::Animated;
@@ -367,12 +492,53 @@ impl TiledLayers {
             };
             frames.extend(f);
         }
+        // The boxes of sticky runs are known only now: past what is left, the page paints them.
+        let stuck = taken(self.runs.iter().filter(|r| r.filtered.is_some()).filter_map(|r| r.live.as_deref()), input.scale);
+        if stuck.0 > room.0 || stuck.1 > room.1 {
+            self.over = true;
+            self.declined.set(DECLINE_PAINTS);
+        }
+        self.let_go_far(&frames, input);
         self.totals.rastered += work.rastered;
         self.totals.reused += work.reused;
         self.totals.empty += work.empty;
         self.totals.raster_ns += work.raster_ns;
         self.totals.runs_rastered += work.runs_rastered;
         frames
+    }
+
+    /// The box sticky run `i` filters, for its window in `f`.
+    fn place_filter(&mut self, i: usize, at: usize, filter: DisplayItem, f: &RunFrame, input: &LayerInput) {
+        let run = &mut self.runs[i];
+        let known = run.filtered.as_ref().is_some_and(|k| Arc::ptr_eq(&k.over, &run.items) && DisplayList::same_fixed_items(std::slice::from_ref(&k.filter), std::slice::from_ref(&filter)));
+        if !known {
+            // (As its tiles were rastered: what moves the run since moves the box with them.)
+            let mut items = run.items.to_vec();
+            items.insert(at, filter.clone());
+            let shift = run.base.map_or((0.0, 0.0), |b| b.shift);
+            run.filtered = Some(Filtered { over: run.items.clone(), filter, found: live_sticky_box(&items, at, shift, input.scale, input.fonts) });
+        }
+        let found = run.filtered.as_ref().and_then(|k| k.found.as_ref());
+        run.live = found.and_then(|((x, y), b)| b.placed((x - f.window.origin.0, y - f.window.origin.1), f.window.size)).map(Arc::new);
+    }
+
+    /// The parts of a fixed run that reads what is below it, when the compositor can filter that
+    /// itself. (Boxes that cover much of the viewport together are left to the paint: filtering
+    /// them for each picture on the screen would cost more than the picture.)
+    fn live_run<'a>(&mut self, items: &[DisplayItem], input: &LayerInput, kept: &'a mut Vec<LiveRun>) -> Option<&'a LiveParts> {
+        if !live_backdrops_on() { return None; }
+        let key = RunKey { kind: 6, width: input.viewport_dev.0, scale: input.scale, fonts: input.font_generation };
+        let old = self.live.iter().position(|l| l.key == key && l.height == input.viewport_dev.1 && DisplayList::same_fixed_items(&l.items, items));
+        let run = match old {
+            Some(i) => self.live.swap_remove(i),
+            None => {
+                let parts = live_parts(items, input.viewport_dev, input.scale, input.fonts)
+                    .filter(|parts| !parts.iter().any(|p| super::tiled::needs_whole_paint(&p.0) || p.1.as_ref().is_some_and(|b| !b.valid(input.viewport_dev))));
+                LiveRun { items: items.to_vec(), key, height: input.viewport_dev.1, parts: parts.map(|p| p.into_iter().map(|(items, b)| (items, b.map(Arc::new))).collect()) }
+            }
+        };
+        kept.push(run);
+        kept.last().and_then(|l| l.parts.as_ref())
     }
 
     fn update_run(&mut self, i: usize, kind: LayerKind, items: &[DisplayItem], input: &LayerInput, work: &mut LayerWork) -> RunFrame {
@@ -382,7 +548,7 @@ impl TiledLayers {
         let key = RunKey { kind: match kind { LayerKind::Fixed => 0, LayerKind::Scroll => 1, LayerKind::Animated(_) => 4, _ => 2 }, width: size.0, scale: s, fonts: input.font_generation };
         if run.key != key {
             run.tiles.clear();
-            run.items.clear();
+            run.items = Arc::default();
             run.index = None;
             run.base = None;
             run.key = key;
@@ -456,7 +622,7 @@ impl TiledLayers {
             None => {}
         }
         if invalidate.is_some() {
-            run.items = items.to_vec();
+            run.items = Arc::new(items.to_vec());
             run.index = None;
             run.base = base;
             run.version += 1;
@@ -469,7 +635,11 @@ impl TiledLayers {
         let mut tags: Vec<(i32, i32)> = Vec::new();
         for row in row0..=row1 {
             for col in col0..=col1 {
-                if run.tiles.contains_key(&(col, row)) {
+                let near = |row: i32| {
+                    let top = row * TS - origin.1 + input.canvas.origin.1;
+                    kind == LayerKind::Fixed || input.distance(top, top + TS) < input.near()
+                };
+                if run.tiles.get(&(col, row)).is_some_and(|t| !matches!(t.content, Content::Dropped) || !near(row)) {
                     work.reused += 1;
                     continue;
                 }
@@ -492,8 +662,7 @@ impl TiledLayers {
                     LayerTile::Solid(p) => { work.rastered += 1; any = true; Content::Solid(p) }
                     LayerTile::Pixels(v) => { work.rastered += 1; any = true; Content::Pixels(Arc::new(v)) }
                 };
-                let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
-                run.tiles.insert((col, row), Tile { gen, content, valid: [col * TS, row * TS, col * TS + TS, row * TS + TS] });
+                run.tiles.insert((col, row), Tile { gen: Self::next_gen(&self.gen), content, valid: [col * TS, row * TS, col * TS + TS, row * TS + TS] });
             }
             // (Empty tiles count as new generations too: a frame lists only tiles with ink, so an
             // emptied tile changes what is listed.)
@@ -528,7 +697,7 @@ impl TiledLayers {
         let run = &mut self.runs[i];
         if wx0 >= wx1 || wy0 >= wy1 || wx1 - wx0 > 16384 || wy1 - wy0 > 16384 {
             run.tiles.clear();
-            run.items.clear();
+            run.items = Arc::default();
             run.index = None;
             run.scroller = None;
             return None;
@@ -536,7 +705,7 @@ impl TiledLayers {
         let key = RunKey { kind: 3, width: 0, scale: s, fonts: input.font_generation };
         if run.key != key {
             run.tiles.clear();
-            run.items.clear();
+            run.items = Arc::default();
             run.index = None;
             run.scroller = None;
             run.key = key;
@@ -572,11 +741,11 @@ impl TiledLayers {
             if damage.as_ref().is_some_and(|r| r.is_empty()) && o == st.at {
                 // Nothing moved or changed: the old items stay.
             } else {
-                run.items = items.into_owned();
+                run.items = Arc::new(items.into_owned());
                 run.index = None;
             }
         } else {
-            run.items = items.into_owned();
+            run.items = Arc::new(items.into_owned());
             run.index = None;
         }
         match (&damage, rebase) {
@@ -614,7 +783,9 @@ impl TiledLayers {
             for col in col0..=col1 {
                 let t = [col * TS, row * TS, col * TS + TS, row * TS + TS];
                 let need = [t[0].max(win[0]), t[1].max(win[1]), t[2].min(win[2]), t[3].min(win[3])];
-                if let Some(tile) = run.tiles.get(&(col, row)) {
+                let top = row * TS - origin.1 + (wy0 as i32);
+                let far = !fixed && input.distance(top, top + TS) >= input.near();
+                if let Some(tile) = run.tiles.get(&(col, row)).filter(|t| !matches!(t.content, Content::Dropped) || far) {
                     let v = tile.valid;
                     if v[0] <= need[0] && v[1] <= need[1] && v[2] >= need[2] && v[3] >= need[3] {
                         work.reused += 1;
@@ -644,8 +815,7 @@ impl TiledLayers {
                     LayerTile::Solid(p) => { work.rastered += 1; any = true; Content::Solid(p) }
                     LayerTile::Pixels(v) => { work.rastered += 1; any = true; Content::Pixels(Arc::new(v)) }
                 };
-                let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
-                run.tiles.insert((col, row), Tile { gen, content, valid });
+                run.tiles.insert((col, row), Tile { gen: Self::next_gen(&self.gen), content, valid });
             }
             run.version += 1;
             if any {
@@ -668,13 +838,120 @@ impl TiledLayers {
         })
     }
 
+    /// A fixed run that reads the pixels below it: its tiles stay until [`TiledLayers::fill_backdrop`]
+    /// has the frame below.
+    fn update_backdrop(&mut self, i: usize, items: &[DisplayItem], input: &LayerInput) -> RunFrame {
+        let run = &mut self.runs[i];
+        let key = RunKey { kind: 5, width: input.viewport_dev.0, scale: input.scale, fonts: input.font_generation };
+        let window = Window { origin: (0, 0), size: input.viewport_dev };
+        if run.key != key || !DisplayList::same_fixed_items(&run.items, items) {
+            run.items = Arc::new(items.to_vec());
+            run.key = key;
+            run.backdrop = None;
+        }
+        RunFrame { run: i, kind: TileLayerKind::Fixed, window, offset: (0, 0), sticky: None, motion: LayerMotion::Fixed, props: None, animated: None }
+    }
+
+    /// Does the layer `f` read what is below it?
+    pub fn reads_below(&self, f: &RunFrame) -> bool {
+        self.runs.get(f.run).is_some_and(|r| r.kind == LayerKind::FixedBackdrop)
+    }
+
+    /// Bring the tiles of a layer that [reads what is below it](TiledLayers::reads_below) up to date.
+    /// `below` composes the viewport under it, at least inside the given rectangles (device px).
+    /// Returns whether it had to be painted.
+    pub fn fill_backdrop(&mut self, f: &RunFrame, scale: f32, fonts: &FontContext, below: impl FnOnce(&[Rect]) -> Canvas) -> bool {
+        let Some(run) = self.runs.get_mut(f.run) else { return false };
+        let (w, h) = f.window.size;
+        let regions = PageLayer::fixed_backdrop_regions(&run.items, w, h, scale);
+        let below = below(&regions);
+        let read = PageLayer::fixed_backdrop_reads(&run.items, scale, &below);
+        if run.backdrop.as_ref().is_some_and(|(old, _)| *old == read) {
+            return false;
+        }
+        if run.backdrop.is_some() {
+            // The same items over other pixels: only what the effects draw is another.
+            if let Some((area, px)) = PageLayer::fixed_backdrop_effects(&run.items, &regions, scale, fonts, &below) {
+                if patch_tiles(run, &regions, (w, h), area, &px, &self.gen) { run.version += 1; }
+                if let Some(b) = &mut run.backdrop { b.0 = read; }
+                return true;
+            }
+        }
+        let layer = PageLayer::fixed_backdrop(&run.items, w, h, scale, fonts, &below, run.backdrop.as_ref().map(|(_, l)| l));
+        let ts = TILE_SIZE as usize;
+        let mut changed = false;
+        for row in 0..(h as usize).div_ceil(ts) {
+            for col in 0..(w as usize).div_ceil(ts) {
+                let mut px = vec![0u32; ts * ts];
+                for (r, band) in layer.band_list() {
+                    let (width, pixels) = band.parts();
+                    let (top, x0) = (r.y as usize, col * ts);
+                    let n = ts.min(width.saturating_sub(x0));
+                    for y in top.max(row * ts)..(top + pixels.len() / width.max(1)).min(row * ts + ts) {
+                        let (from, to) = ((y - top) * width + x0, (y - row * ts) * ts);
+                        px[to..to + n].copy_from_slice(&pixels[from..from + n]);
+                    }
+                }
+                let content = match LayerTile::classify(px) {
+                    LayerTile::Empty => Content::Empty,
+                    LayerTile::Solid(p) => Content::Solid(p),
+                    LayerTile::Pixels(v) => Content::Pixels(Arc::new(v)),
+                };
+                let key = (col as i32, row as i32);
+                let same = match (run.tiles.get(&key).map(|t| &t.content), &content) {
+                    (Some(Content::Empty), Content::Empty) => true,
+                    (Some(Content::Solid(a)), Content::Solid(b)) => a == b,
+                    (Some(Content::Pixels(a)), Content::Pixels(b)) => a == b,
+                    _ => false,
+                };
+                if !same {
+                    let (x, y) = (key.0 * TS, key.1 * TS);
+                    run.tiles.insert(key, Tile { gen: Self::next_gen(&self.gen), content, valid: [x, y, x + TS, y + TS] });
+                    changed = true;
+                }
+            }
+        }
+        run.tiles.retain(|&(c, r), _| (c as usize * ts) < w as usize && (r as usize * ts) < h as usize);
+        run.version += changed as u64;
+        run.backdrop = Some((read, layer));
+        true
+    }
+
+    /// Over the budget: drop the pixels farthest from the viewport of what scrolls with the page,
+    /// as far as [`LayerInput::near`]. What is near, fixed or moved by a compositor stays.
+    fn let_go_far(&mut self, frames: &[RunFrame], input: &LayerInput) {
+        let held = self.pixel_bytes();
+        if held <= self.limit {
+            return;
+        }
+        let mut far: Vec<(i32, usize, (i32, i32))> = Vec::new();
+        for f in frames.iter().filter(|f| matches!(f.kind, TileLayerKind::Scroller | TileLayerKind::Sticky)) {
+            for (&key, t) in &self.runs[f.run].tiles {
+                let top = key.1 * TS - f.window.origin.1 + input.canvas.origin.1 + f.offset.1;
+                let distance = input.distance(top, top + TS);
+                if matches!(t.content, Content::Pixels(_)) && distance >= input.near() {
+                    far.push((distance, f.run, key));
+                }
+            }
+        }
+        far.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, run, key) in far.into_iter().take((held - self.limit).div_ceil(TILE_BYTES)) {
+            let run = &mut self.runs[run];
+            if let Some(t) = run.tiles.get_mut(&key) {
+                t.content = Content::Dropped;
+                t.gen = Self::next_gen(&self.gen);
+                run.version += 1;
+            }
+        }
+    }
+
     /// The tiles of run `i` with ink, as a frame lists them for layer `id`.
     pub fn updates(&self, f: &RunFrame, id: u16) -> Vec<TileUpdate> {
         let Some(run) = self.runs.get(f.run) else { return Vec::new() };
         let mut out = Vec::new();
         for (&(col, row), t) in &run.tiles {
             let data = match &t.content {
-                Content::Empty => continue,
+                Content::Empty | Content::Dropped => continue,
                 Content::Solid(p) => TileData::Solid(*p),
                 Content::Pixels(a) => match TileBuf::owned(a.clone()) {
                     Some(b) => TileData::Pixels(b),
@@ -706,9 +983,43 @@ impl TiledLayers {
         (!layer.is_empty()).then_some(layer)
     }
 
+    /// The items layer `f` was painted from, for what lies under a remote
+    /// frame in it. `None` when it holds none, and for a layer whose pixels lie
+    /// where its items do not (one the compositor animates, a scroller).
+    pub fn under_items(&self, f: &RunFrame, plan: &[(LayerKind, Range<usize>)]) -> Option<UnderItems> {
+        let run = self.runs.get(f.run)?;
+        if f.animated.is_some() || run.scroller.is_some() || !run.items.iter().any(|i| matches!(i, DisplayItem::Image { image, .. } if image.frame_raster)) { return None; }
+        if self.runs.len() == plan.len() { return Some(UnderItems::Range(plan[f.run].1.clone())); }
+        // A plan run cut around its scrollers. (A sticky one may have moved since.)
+        (!matches!(run.kind, LayerKind::Sticky(_))).then(|| UnderItems::Cut(run.items.to_vec()))
+    }
+
+    /// What the tiles of the layers that scroll with the page like the base are rastered from (the
+    /// layers of `frames` by id, with fonts for `area`, device px of the page): see [`super::far`].
+    pub fn far_sources(&mut self, frames: &[RunFrame], scale: f32, fonts: &FontContext, area: TileRect) -> Vec<(u16, OwnedSource)> {
+        let mut out = Vec::new();
+        for (i, f) in frames.iter().enumerate() {
+            let Some(run) = self.runs.get_mut(f.run) else { continue };
+            if f.kind != TileLayerKind::Scroller || run.scroller.is_some() || run.base.is_some() || f.offset != (0, 0) {
+                continue;
+            }
+            let index = run.index.get_or_insert_with(|| Arc::new(ItemIndex::build_items(&run.items, &[]))).clone();
+            let job = TileJob { rect: area, priority: Priority::Behind };
+            out.push((i as u16 + 1, OwnedSource::prepare(run.items.clone(), index, TileView::layer(scale, (0.0, 0.0)), fonts, &[job])));
+        }
+        out
+    }
+
+    /// The tiles let go of, as the keys a frame would list them under.
+    pub fn dropped(&self, frames: &[RunFrame]) -> Vec<TileKey> {
+        frames.iter().enumerate().flat_map(|(i, f)| self.runs[f.run].tiles.iter()
+            .filter(|(_, t)| matches!(t.content, Content::Dropped))
+            .map(move |(&(col, row), _)| TileKey { layer: i as u16 + 1, col, row })).collect()
+    }
+
     /// The `LayerInfo` of run `i` as layer `id` of a tree.
     pub fn info(&self, f: &RunFrame, id: u16) -> LayerInfo {
-        LayerInfo { id, kind: f.kind, origin_dev: f.window.origin, size_dev: f.window.size, offset_dev: f.offset, opaque: false, sticky: f.sticky, props: f.props }
+        LayerInfo { id, kind: f.kind, origin_dev: f.window.origin, size_dev: f.window.size, offset_dev: f.offset, opaque: false, sticky: f.sticky, props: f.props, backdrop: self.runs[f.run].live.clone() }
     }
 }
 
@@ -764,6 +1075,48 @@ fn invalidate_rects(tiles: &mut HashMap<(i32, i32), Tile>, rects: &[Rect], s: f3
         }
     }
     tiles.len() != before
+}
+
+/// Put the pixels `px` of `area` that lie in `regions`, opaque, into the tiles of `run`, a layer that
+/// lies on the viewport (`size` device px). Returns whether a tile changed.
+fn patch_tiles(run: &mut Run, regions: &[Rect], size: (u32, u32), area: Rect, px: &[u32], gen: &AtomicU64) -> bool {
+    let (ax, ay, aw) = (area.x as i32, area.y as i32, area.w as usize);
+    let boxes: Vec<[i32; 4]> = regions.iter().map(|r| [r.x.floor() as i32, r.y.floor() as i32, (r.right().ceil() as i32).min(size.0 as i32), (r.bottom().ceil() as i32).min(size.1 as i32)]).collect();
+    let mut changed = false;
+    for row in ay.div_euclid(TS)..=(ay + area.h as i32 - 1).div_euclid(TS) {
+        for col in ax.div_euclid(TS)..=(ax + aw as i32 - 1).div_euclid(TS) {
+            let (tx, ty) = (col * TS, row * TS);
+            let mut tile: Option<Vec<u32>> = None;
+            for b in &boxes {
+                let (x0, x1) = (b[0].max(tx).max(ax), b[2].min(tx + TS).min(ax + aw as i32));
+                if x0 >= x1 { continue; }
+                for y in b[1].max(ty).max(ay)..b[3].min(ty + TS).min(ay + area.h as i32) {
+                    let tile = tile.get_or_insert_with(|| match run.tiles.get(&(col, row)).map(|t| &t.content) {
+                        Some(Content::Pixels(p)) => (**p).clone(),
+                        Some(Content::Solid(p)) => vec![*p; (TS * TS) as usize],
+                        _ => vec![0; (TS * TS) as usize],
+                    });
+                    let from = (y - ay) as usize * aw + (x0 - ax) as usize;
+                    let to = ((y - ty) * TS + x0 - tx) as usize;
+                    let n = (x1 - x0) as usize;
+                    for (o, p) in tile[to..to + n].iter_mut().zip(&px[from..from + n]) { *o = p & 0xff_ffff | 0xff00_0000; }
+                }
+            }
+            let Some(tile) = tile else { continue };
+            let content = match LayerTile::classify(tile) {
+                LayerTile::Empty => Content::Empty,
+                LayerTile::Solid(p) => Content::Solid(p),
+                LayerTile::Pixels(v) => Content::Pixels(Arc::new(v)),
+            };
+            let same = matches!((run.tiles.get(&(col, row)).map(|t| &t.content), &content), (Some(Content::Pixels(a)), Content::Pixels(b)) if a == b)
+                || matches!((run.tiles.get(&(col, row)).map(|t| &t.content), &content), (Some(Content::Solid(a)), Content::Solid(b)) if a == b);
+            if !same {
+                run.tiles.insert((col, row), Tile { gen: TiledLayers::next_gen(gen), content, valid: [tx, ty, tx + TS, ty + TS] });
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// Raster `jobs` of a layer's run: in the raster pool when there is more

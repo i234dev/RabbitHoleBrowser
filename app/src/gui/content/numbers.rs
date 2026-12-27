@@ -53,7 +53,7 @@ mod tests {
     use rabbithole_engine::gfx::Color;
 
     fn frame(gens: &[u64]) -> TiledFrame {
-        let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (1024, 256), offset_dev: (0, 0), opaque: true, sticky: None, props: None };
+        let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (1024, 256), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None };
         let tree = LayerTree { layers: vec![base], scale: 1.0, background: Color::WHITE };
         TiledFrame::new(Arc::new(tree), gens.iter().enumerate().map(|(i, &gen)| TileUpdate { key: TileKey { layer: 0, col: i as i32, row: 0 }, gen, data: TileData::Solid(gen as u32), patch: None }).collect())
     }

@@ -48,14 +48,18 @@ fn policies_before(before: Option<rabbithole_dom::NodeId>) -> Vec<Policy> {
     out
 }
 
-/// Would an enforced policy block a module request for `url` whose
+/// Would an enforced policy block a module request (`effective`: as in
+/// [`blocks_module`]) for `url` whose
 /// importing script had `nonce`? (No reports: for speculative requests
 /// such as module prefetches.)
-pub(crate) fn would_block_module(realm: &Realm, url: &Url, nonce: Option<&str>) -> bool {
+pub(crate) fn would_block_module(realm: &Realm, effective: &str, url: &Url, nonce: Option<&str>) -> bool {
     if let Some(policies) = worker_graph_policies(realm) {
         return csp::check_url(&policies, "worker-src", url, false).iter().any(|v| !v.report_only);
     }
     let policies = policies();
+    if effective != "script-src-elem" {
+        return csp::check_url(&policies, effective, url, false).iter().any(|v| !v.report_only);
+    }
     !policies.is_empty() && csp::check_script_element(&policies, url, nonce, None, false, false).iter().any(|v| !v.report_only)
 }
 

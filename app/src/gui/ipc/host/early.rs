@@ -71,6 +71,8 @@ pub(crate) struct Early {
     /// The page on show asked for it. What the user asked for that page may
     /// not replace unasked.
     pub by_page: bool,
+    /// The process the answer will be shown in, if it was started already.
+    pub ahead: Option<super::ahead::Ahead>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -106,7 +108,7 @@ pub(crate) fn start(request: Request, push_history: bool, by_page: bool, to: For
             (to.sink)(to.tab, to.epoch, FromContent::Arrived(Arrived { token, end, handoffs }));
         }
     };
-    spawn_stream_thread("rabbithole-early".into(), run).then_some(Early { token, push_history, by_page, cancelled })
+    spawn_stream_thread("rabbithole-early".into(), run).then_some(Early { token, push_history, by_page, ahead: None, cancelled })
 }
 
 fn ask(mut request: Request, to: &ForTab, stop: &AtomicBool, handoffs: &mut u8) -> End {

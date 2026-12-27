@@ -23,6 +23,7 @@
 //! expect-frames N [SECONDS] (N live, committed, painted frames in separate processes)
 //! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
 //! shot NAME | tabs
+//! page-shot NAME           (the page area alone, frames of other processes composed)
 //! ```
 //!
 //! The summary at the end counts commands, renderer processes, swaps,
@@ -543,7 +544,11 @@ impl Session {
             }
             "shot" => {
                 need("a name")?;
-                self.shot(arg)
+                self.shot(arg, false)
+            }
+            "page-shot" => {
+                need("a name")?;
+                self.shot(arg, true)
             }
             "tabs" => {
                 self.print_tabs();
@@ -607,13 +612,18 @@ impl Session {
         }
     }
 
-    fn shot(&mut self, name: &str) -> Result<String, String> {
+    fn shot(&mut self, name: &str, page: bool) -> Result<String, String> {
         let dir = self.shots.clone().ok_or("shot needs --shots DIR")?;
         let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
         let _ = self.app.paint(1200, 800);
         let c = &self.app.canvas;
         let path = dir.join(format!("{name}.png"));
-        image::save_buffer(&path, &c.to_rgba8(), c.width, c.height, image::ExtendedColorType::Rgba8).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        let area = if page { self.app.chrome().page_area() } else { rabbithole_engine::gfx::Rect::new(0.0, 0.0, c.width as f32, c.height as f32) };
+        let (x, y) = ((area.x.max(0.0) as u32).min(c.width), (area.y.max(0.0) as u32).min(c.height));
+        let (w, h) = ((area.w as u32).min(c.width - x), (area.h as u32).min(c.height - y));
+        let all = c.to_rgba8();
+        let rgba: Vec<u8> = (y..y + h).flat_map(|row| all[((row * c.width + x) * 4) as usize..((row * c.width + x + w) * 4) as usize].iter().copied()).collect();
+        image::save_buffer(&path, &rgba, w, h, image::ExtendedColorType::Rgba8).map_err(|e| format!("could not write {}: {e}", path.display()))?;
         Ok(path.display().to_string())
     }
 
@@ -964,6 +974,153 @@ mod process_tests {
         assert_eq!(cookie, "s=1");
     }
 
+    /// Frames of another site, in a process of their own, that have no
+    /// background: the page shows through them.
+    mod clear_frames {
+        use super::*;
+
+        const PAGE: u32 = 0xff_ee00;
+        const WHITE: u32 = 0xff_ffff;
+
+        /// Pages of one server on two sites. `/held` waits for the sender.
+        fn serve() -> (u16, std::sync::mpsc::Sender<()>) {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Arc::new(Mutex::new(held));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let held = held.clone();
+                    std::thread::spawn(move || {
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 { head.push(byte[0]); }
+                        let path = String::from_utf8_lossy(&head).split_whitespace().nth(1).unwrap_or_default().to_string();
+                        // The box at the left is blue, the rest is nothing.
+                        let frame = |style: &str| format!("<!doctype html><title>frame</title><style>{style}</style><body style='margin:0'><div style='width:50px;height:100px;background:#00f'></div>");
+                        let page = |frames: &str| format!("<!doctype html><title>owner</title><style>body{{margin:0;background:#fe0;height:3000px}}iframe{{position:absolute;left:0;width:100px;height:100px;border:0}}</style><div style='position:absolute;left:0;top:700px;width:300px;height:2000px;background:#0a0'></div>{frames}");
+                        let at = |top: u32, path: &str, style: &str| format!("<iframe style='top:{top}px;{style}' src='http://localhost:{port}{path}'></iframe>");
+                        let body = match path.as_str() {
+                            "/clear" => frame(""),
+                            "/solid" => frame("html{background:#fff}"),
+                            "/dark" => frame(":root{color-scheme:dark}"),
+                            "/held" => { let _ = held.lock().unwrap().recv(); frame("") }
+                            "/outer" => format!("<!doctype html><body style='margin:0'><iframe style='position:absolute;left:0;top:0;width:100px;height:100px;border:0' src='http://127.0.0.1:{port}/clear'></iframe>"),
+                            "/one" => page(&at(0, "/held", "")),
+                            // Half red over white, once: also beside the frames, and under one that is itself half there.
+                            "/tinted" => format!("<!doctype html><style>html{{background:rgba(255,0,0,.5)}}body{{margin:0;height:3000px}}iframe{{position:absolute;left:0;width:100px;height:100px;border:0}}</style>{}{}", at(0, "/clear", ""), at(110, "/solid", "opacity:.5")),
+                            "/inside" => format!("<!doctype html><body style='margin:0'>{}", at(0, "/clear", "position:absolute;left:0;width:100px;height:100px;border:0")),
+                            // One that sticks, one in a frame of the page's own site, one under a bar.
+                            "/more" => page(&format!("<div style='position:sticky;top:20px;height:100px;width:100px;z-index:1'>{}</div><iframe style='top:300px' src='/inside'></iframe>{}<div style='position:absolute;left:60px;top:450px;width:40px;height:100px;background:rgba(0,0,0,.5)'></div>",
+                                at(0, "/clear", ""), at(450, "/clear", ""))),
+                            _ => page(&(at(0, "/clear", "") + &at(110, "/solid", "") + &at(220, "/dark", "") + &at(330, "/dark", "color-scheme:dark") + &at(440, "/outer", "")
+                                + &at(550, "/clear", "position:fixed"))),
+                        };
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    });
+                }
+            });
+            (port, release)
+        }
+
+        /// What the window shows at (x, y) of the page area.
+        fn pixel(s: &mut Session, x: u32, y: u32) -> u32 {
+            let _ = s.app.paint(1200, 800);
+            let area = s.app.chrome().page_area();
+            let c = &s.app.canvas;
+            c.data[((area.y as u32 + y) * c.width + area.x as u32 + x) as usize] & 0xff_ffff
+        }
+
+        /// How the documents are spread over processes; without renderer
+        /// processes all of them are in one.
+        type Model = Option<ProcessModel>;
+
+        #[test]
+        fn the_page_shows_through_frames_of_another_site() { shows_through(Some(ProcessModel::Site)); }
+        #[test]
+        fn the_page_shows_through_frames_with_a_process_per_tab() { shows_through(Some(ProcessModel::PerTab)); }
+        #[test]
+        fn the_page_shows_through_frames_in_one_process() { shows_through(None); }
+
+        fn shows_through(model: Model) {
+            let apart = matches!(model, Some(ProcessModel::Site));
+            let _host = model.map(|model| TestHost::new(model, 12));
+            let (port, _release) = serve();
+            let mut s = Session::new(None, false).unwrap();
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/all\nwait-load 20{}", if apart { "\nexpect-frames 7 30" } else { "" })), 0);
+            for (top, want) in [(0, PAGE), (110, WHITE), (220, 0x12_1212), (330, PAGE), (440, PAGE), (550, PAGE)] {
+                assert!(s.pump_until(Duration::from_secs(10), |s| pixel(s, 25, top + 50) == 0xff && pixel(s, 75, top + 50) == want),
+                    "frame at {top}: {:06x} {:06x} for {want:06x}", pixel(&mut s, 25, top + 50), pixel(&mut s, 75, top + 50));
+            }
+            // The page moves under the fixed one.
+            assert_eq!(s.run_script("eval scrollTo(0, 400)\nwait 1"), 0);
+            assert!(s.pump_until(Duration::from_secs(10), |s| pixel(s, 25, 600) == 0xff && pixel(s, 75, 600) == 0x00_aa00), "scrolled: {:06x}", pixel(&mut s, 75, 600));
+            s.finish();
+        }
+
+        fn near(a: u32, b: u32) -> bool { [16, 8, 0].iter().all(|s| ((a >> s) & 255).abs_diff((b >> s) & 255) <= 3) }
+
+        #[track_caller]
+        fn settles(s: &mut Session, at: (u32, u32), want: u32) {
+            assert!(s.pump_until(Duration::from_secs(10), |s| near(pixel(s, at.0, at.1), want)), "({}, {}): {:06x} for {want:06x}", at.0, at.1, pixel(s, at.0, at.1));
+        }
+
+        #[test]
+        fn a_translucent_page_is_painted_once_under_its_frames() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, _release) = serve();
+            let mut s = Session::new(None, false).unwrap();
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/tinted\nwait-load 20\nexpect-frames 2 30")), 0);
+            for (at, want) in [((300, 50), 0xff_7f7f), ((25, 50), 0xff), ((75, 50), 0xff_7f7f), ((25, 160), 0x7f_3fbf), ((75, 160), 0xff_bfbf)] { settles(&mut s, at, want); }
+            s.finish();
+        }
+
+        #[test]
+        fn the_page_shows_through_a_sticky_a_nested_and_a_covered_frame() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, _release) = serve();
+            let mut s = Session::new(None, false).unwrap();
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/more\nwait-load 20\nexpect-frames 3 30")), 0);
+            for (at, want) in [((25, 50), 0xff), ((75, 50), PAGE), ((25, 350), 0xff), ((75, 350), PAGE), ((25, 500), 0xff), ((75, 500), 0x7f_7700)] { settles(&mut s, at, want); }
+            // What sticks shows what passes under it.
+            assert_eq!(s.run_script("eval scrollTo(0, 800)\nwait 1"), 0);
+            for (at, want) in [((25, 70), 0xff), ((75, 70), 0x00_aa00)] { settles(&mut s, at, want); }
+            s.finish();
+        }
+
+        /// Until it has a picture the page shows in its place, and no other color.
+        #[test]
+        fn a_frame_that_loads_never_flashes() { loads_quietly(Some(ProcessModel::Site)); }
+        #[test]
+        fn a_frame_that_loads_never_flashes_with_a_process_per_tab() { loads_quietly(Some(ProcessModel::PerTab)); }
+        #[test]
+        fn a_frame_that_loads_never_flashes_in_one_process() { loads_quietly(None); }
+
+        fn loads_quietly(model: Model) {
+            let _host = model.map(|model| TestHost::new(model, 12));
+            let (port, release) = serve();
+            let mut s = Session::new(None, false).unwrap();
+            s.app.navigate_tab(s.app.active, &format!("http://127.0.0.1:{port}/one"), true);
+            // (The page itself is on show.)
+            assert!(s.pump_until(Duration::from_secs(20), |s| pixel(s, 200, 50) == PAGE));
+            let mut seen = Vec::new();
+            let mut look = |s: &mut Session| {
+                for x in [25, 75] {
+                    let got = (x, pixel(s, x, 50));
+                    if !seen.contains(&got) { seen.push(got); }
+                }
+                pixel(s, 25, 50) == 0xff
+            };
+            assert!(!s.pump_until(Duration::from_secs(3), &mut look), "it has a picture already");
+            release.send(()).unwrap();
+            assert!(s.pump_until(Duration::from_secs(20), &mut look), "no picture");
+            s.pump_until(Duration::from_secs(4), |s| { look(s); false });
+            assert_eq!(seen, [(25, PAGE), (75, PAGE), (25, 0xff)], "{seen:06x?}");
+            s.finish();
+        }
+    }
+
     /// Leaving a page: what answers a navigation decides what the tab shows.
     mod staying {
         use super::*;
@@ -976,8 +1133,8 @@ mod process_tests {
             (port, seen)
         }
 
-        /// `serve`, where each answer of `/held` waits until the test sends
-        /// for it (or has dropped the sender).
+        /// `serve`, where each answer of `/held` and `/late-stuck` waits
+        /// until the test sends for it (or has dropped the sender).
         fn serve_holding() -> (u16, Seen, std::sync::mpsc::Sender<()>) {
             let (release, held) = std::sync::mpsc::channel::<()>();
             let held = Arc::new(Mutex::new(held));
@@ -1016,16 +1173,16 @@ mod process_tests {
                             "/cut" => return,
                             // A document that never gets anywhere.
                             "/stuck" | "/late-stuck" => {
-                                if path == "/late-stuck" { std::thread::sleep(Duration::from_millis(2500)); }
+                                if path == "/late-stuck" { let _ = held.lock().unwrap().recv(); }
                                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 99\r\n\r\n");
                                 std::thread::sleep(Duration::from_secs(20));
                                 return;
                             }
-                            "/slow" | "/slower" => {
-                                std::thread::sleep(Duration::from_millis(if path == "/slow" { 1500 } else { 4000 }));
+                            "/slow" => {
+                                std::thread::sleep(Duration::from_millis(1500));
                                 ("200 OK", String::new(), page("slow"))
                             }
-                            "/held" => {
+                            _ if path.starts_with("/held") => {
                                 let _ = held.lock().unwrap().recv();
                                 ("200 OK", String::new(), page("held"))
                             }
@@ -1118,18 +1275,19 @@ mod process_tests {
         #[test]
         fn a_document_takes_the_place_of_the_page_when_it_comes() {
             let _host = TestHost::new(ProcessModel::Site, 12);
-            let (port, seen) = serve();
-            for (path, end) in [("/slow", "localhost"), ("/to-end", "127.0.0.1"), ("/to-end-twice", "localhost")] {
+            let (port, seen, release) = serve_holding();
+            for (path, end) in [("/held", "localhost"), ("/to-end", "127.0.0.1"), ("/to-end-twice", "localhost")] {
                 let mut s = begin(port);
                 seen.lock().unwrap().clear();
                 s.command(&format!("eval location.href = 'http://localhost:{port}{path}'")).unwrap();
-                if path == "/slow" {
-                    assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/slow") == 1));
+                if path == "/held" {
+                    assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 1));
                     // The page lives and keeps its address while it waits.
                     assert_eq!(s.run_script("expect-eval window.mark 7\nexpect-eval localStorage.log undefined"), 0);
                     assert!(s.app.tab().unwrap().is_loading() && s.app.url_field.text.ends_with("/start"), "{}", s.app.url_field.text);
+                    release.send(()).unwrap();
                 }
-                let title = if path == "/slow" { "slow" } else { "end" };
+                let title = if path == "/held" { "held" } else { "end" };
                 // (There is a picture all the way.)
                 assert!(s.pump_until(Duration::from_secs(20), |s| {
                     assert!(s.app.tab().unwrap().frame.is_some(), "{path}: nothing to see");
@@ -1143,7 +1301,7 @@ mod process_tests {
                 // Who asked, and the cookies of each hop.
                 let first = seen.lock().unwrap().iter().find(|r| r.starts_with(&format!("GET localhost{path} "))).cloned().unwrap();
                 assert_eq!(first, format!("GET localhost{path} site=cross-site cookie= referer=http://127.0.0.1:{port}/"), "{path}");
-                assert_eq!(seen.lock().unwrap().len(), match path { "/slow" => 1, "/to-end" => 2, _ => 3 }, "{path}: asked once each");
+                assert_eq!(seen.lock().unwrap().len(), match path { "/held" => 1, "/to-end" => 2, _ => 3 }, "{path}: asked once each");
                 if path == "/to-end" {
                     let last = seen.lock().unwrap().last().cloned().unwrap();
                     assert!(last.contains(" site=cross-site cookie=lax=1 "), "{last}");
@@ -1169,14 +1327,12 @@ mod process_tests {
                 s.command(&format!("eval location.href = '{next}'")).unwrap();
                 assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().leaving.is_some()));
                 assert!(s.app.url_field.text.ends_with("/start"), "{}", s.app.url_field.text);
-                let mut since = Instant::now();
                 if commits {
                     let tab = s.app.tab().unwrap();
                     let to = (tab.id, tab.content.as_ref().unwrap().epoch);
                     let url = rabbithole_engine::net::Url::parse_absolute(&next).unwrap();
                     let source = crate::profile::EntrySource::of(&rabbithole_engine::net::Request::new("GET", url.clone()));
                     s.on_message((to.0, to.1, FromContent::Committed { url, title: "stuck".into(), push_history: true, source, opaque: false }));
-                    since = Instant::now();
                     assert_eq!(s.app.url_field.text, next);
                 }
                 let tab = s.app.tab().unwrap();
@@ -1184,9 +1340,17 @@ mod process_tests {
                 assert_eq!(tab.shown_scroll(), (0.0, 40.0), "commits {commits}: the picture moved");
                 assert_eq!(tab.shown_visual(), zoom, "commits {commits}: the picture lost its zoom");
                 let limit = Duration::from_millis(if commits { 500 } else { 3000 });
-                assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tab().unwrap().frame.is_none()), "commits {commits}: it stays");
-                let took = since.elapsed();
-                assert!(took <= limit + Duration::from_millis(1000), "commits {commits}: {took:?}");
+                // The time the browser itself set for it, not how long this machine takes.
+                let until = s.app.tab().unwrap().leaving.as_ref().expect("on its way").until;
+                assert!(until <= Instant::now() + limit, "commits {commits}: it is to stay too long");
+                // And it is gone after the first turn that begins past that time.
+                let mut turn = Instant::now();
+                assert!(s.pump_until(Duration::from_secs(10), |s| {
+                    let gone = s.app.tab().unwrap().frame.is_none();
+                    assert!(gone || turn < until, "commits {commits}: it stays past its time");
+                    turn = Instant::now();
+                    gone
+                }), "commits {commits}: it stays");
                 assert!(s.app.tab().unwrap().leaving.is_none());
                 s.finish();
             }
@@ -1197,7 +1361,7 @@ mod process_tests {
         #[test]
         fn hiding_the_app_does_not_keep_the_picture_of_the_last_page_for_the_next() {
             let _host = TestHost::new(ProcessModel::Site, 12);
-            let (port, seen) = serve();
+            let (port, seen, release) = serve_holding();
             // As `enter_background`: a page out of view does not paint.
             let hide = |s: &mut Session| {
                 s.app.tab().unwrap().send(ToContent::SetActive(false));
@@ -1223,6 +1387,8 @@ mod process_tests {
             assert!(s.app.tab().unwrap().kept && bytes(&s) > 0, "its own page is on show: kept");
             let epoch = |s: &Session| s.app.tab().unwrap().content.as_ref().unwrap().epoch;
             let first = epoch(&s);
+            // Only now does the next document come.
+            release.send(()).unwrap();
             assert!(s.pump_until(Duration::from_secs(20), |s| {
                 assert!(epoch(s) != first || s.app.tab().unwrap().kept, "the page painted again: the case is not tested");
                 epoch(s) != first
@@ -1236,7 +1402,7 @@ mod process_tests {
         #[test]
         fn frames_sent_as_the_app_is_hidden_do_not_outlive_their_page() {
             let _host = TestHost::new(ProcessModel::Site, 12);
-            let (port, seen) = serve();
+            let (port, seen, release) = serve_holding();
             let color = |s: &Session| s.app.tab().unwrap().frame.as_ref().map(|f| f.background);
             let mut s = begin(port);
             s.command("eval document.body.style.background = '#c00'; var n = document.body.appendChild(document.createElement('p')); setInterval(() => n.textContent = +n.textContent + 1, 5)").unwrap();
@@ -1244,12 +1410,13 @@ mod process_tests {
             for round in 0..6 {
                 assert!(s.pump_until(Duration::from_secs(20), |s| color(s) == red), "round {round}: {:?}", color(&s));
                 seen.lock().unwrap().clear();
-                s.command("eval location.href = '/slow'").unwrap();
-                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET 127.0.0.1/slow") == 1));
+                s.command("eval location.href = '/held'").unwrap();
+                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET 127.0.0.1/held") == 1));
                 s.app.tab().unwrap().send(ToContent::SetActive(false));
                 s.app.in_background = true;
                 s.app.release_for_background();
-                assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "slow"), "round {round}");
+                release.send(()).unwrap();
+                assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "held"), "round {round}");
                 s.pump(Duration::from_millis(100));
                 assert_eq!(color(&s), None, "round {round}: a picture under the next address");
                 s.app.in_background = false;
@@ -1282,31 +1449,36 @@ mod process_tests {
         #[test]
         fn stop_and_another_navigation_end_the_one_that_waits() {
             let _host = TestHost::new(ProcessModel::Site, 12);
-            let (port, seen) = serve();
+            let (port, seen, release) = serve_holding();
             let mut s = begin(port);
-            let slow = format!("eval location.href = 'http://localhost:{port}/slower'");
-            s.command(&slow).unwrap();
-            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/slower") == 1));
+            let held = format!("eval location.href = 'http://localhost:{port}/held'");
+            s.command(&held).unwrap();
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 1));
             s.app.stop_loading();
             stays(&mut s, "stopped");
             // The late answer is nobody's.
-            s.pump(Duration::from_millis(4500));
+            release.send(()).unwrap();
+            s.pump(Duration::from_millis(1500));
             stays(&mut s, "stopped, answered");
             // The user's address, shown at once, does not give way to the page.
-            s.app.navigate_tab(s.app.active, &format!("http://localhost:{port}/slow"), true);
-            assert!(s.app.url_field.text.ends_with("/slow"), "{}", s.app.url_field.text);
-            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/slow") == 1));
+            s.app.navigate_tab(s.app.active, &format!("http://localhost:{port}/held"), true);
+            assert!(s.app.url_field.text.ends_with("/held"), "{}", s.app.url_field.text);
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 2));
             s.command("eval location.href = '/end'").unwrap();
-            assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "slow"), "the page took the user's place");
+            // (One more turn of the page: what it asked for has reached the browser before the answer.)
+            s.command("eval 1").unwrap();
+            release.send(()).unwrap();
+            assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "held"), "the page took the user's place");
             assert_eq!(count(&seen, "GET 127.0.0.1/end"), 0);
             s.finish();
             // The page's own next one does take the place of its last.
             let mut s = begin(port);
-            s.command(&slow).unwrap();
-            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/slower") == 2));
+            s.command(&held).unwrap();
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 3));
             s.command("eval location.href = '/end'").unwrap();
             assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "end"));
-            s.pump(Duration::from_millis(4500));
+            release.send(()).unwrap();
+            s.pump(Duration::from_millis(1500));
             assert_eq!(s.run_script("expect-url /end\nexpect-eval document.title end"), 0);
             s.finish();
         }
@@ -1359,24 +1531,123 @@ mod process_tests {
             }
         }
 
+        /// What the user asks for on the way back to a page that has not
+        /// answered comes after the page on show, or takes its place.
+        #[test]
+        fn a_view_asked_for_on_the_way_back_comes_after_the_page_on_show() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            for host in ["localhost", "127.0.0.1"] {
+                for view in ["reader", "text", "version", "reload"] {
+                    let why = format!("{view}, back to {host}");
+                    let (port, seen, release) = serve_holding();
+                    let mut s = Session::new(None, false).unwrap();
+                    // (The first visit is answered at once; the way back waits.)
+                    release.send(()).unwrap();
+                    assert_eq!(s.run_script(&format!("open http://{host}:{port}/held\nwait-load 20\nopen http://127.0.0.1:{port}/start\nwait-load 20")), 0, "{why}");
+                    assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tab().unwrap().frame.is_some()));
+                    let idx = s.app.active;
+                    let list = |s: &Session| s.app.tab().unwrap().history.iter().map(|u| u.path.rsplit('/').next().unwrap_or_default().to_string()).collect::<Vec<_>>();
+                    let at = s.app.tab().unwrap().index;
+                    assert_eq!(list(&s)[at - 1..], ["held", "start"], "{why}");
+                    s.app.go_history_tab(idx, -1);
+                    assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, &format!("GET {host}/held")) == 2), "{why}: not asked for");
+                    match view {
+                        "reader" => s.app.open_reader(idx),
+                        "reload" => s.app.reload_tab(idx),
+                        _ => s.app.navigate_tab(idx, &format!("about:{view}"), true),
+                    }
+                    let last = if view == "reload" { "start" } else { view };
+                    let shown = |s: &Session| s.app.tab().unwrap().current_url.as_ref().is_some_and(|u| u.path.ends_with(last));
+                    if view == "reload" { assert!(s.pump_until(Duration::from_secs(20), |_| count(&seen, "GET 127.0.0.1/start") == 2), "{why}: not loaded again"); }
+                    assert!(s.pump_until(Duration::from_secs(20), |s| shown(s) && !s.app.tab().unwrap().is_loading()), "{why}: not shown");
+                    release.send(()).unwrap();
+                    s.pump(Duration::from_millis(500));
+                    assert!(shown(&s), "{why}: {:?}", s.app.tab().unwrap().current_url);
+                    let end = if view == "reload" { vec!["held", "start"] } else { vec!["held", "start", view] };
+                    assert_eq!((list(&s)[at - 1..].to_vec(), s.app.tab().unwrap().index), (end.iter().map(|e| e.to_string()).collect(), at - 2 + end.len()), "{why}");
+                    s.finish();
+                }
+            }
+        }
+
+        /// A document that is here when something else is asked for shows, in
+        /// its own place of the list, and the tab goes on waiting.
+        #[test]
+        fn a_late_document_does_not_end_the_load_after_it() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            for then in ["open", "back", "stop"] {
+                let (port, seen, release) = serve_holding();
+                let mut s = Session::new(None, false).unwrap();
+                release.send(()).unwrap();
+                assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/held?1\nwait-load 20\nopen http://127.0.0.1:{port}/start\nwait-load 20")), 0, "{then}");
+                assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tab().unwrap().frame.is_some()));
+                let idx = s.app.active;
+                let base = s.app.tab().unwrap().index - 1;
+                let list = |s: &Session| {
+                    let tab = s.app.tab().unwrap();
+                    (tab.history[base..].iter().map(|u| u.query.clone().unwrap_or_else(|| "start".into())).collect::<Vec<_>>().join(" "), tab.index - base)
+                };
+                let shown = |s: &Session| s.app.tab().unwrap().current_url.as_ref().and_then(|u| u.query.clone()).unwrap_or_default();
+                let asked = |n: &str| count(&seen, &format!("GET 127.0.0.1/held?{n}"));
+                // Its document comes while the browser is busy: what is asked
+                // for next is asked for before the browser hears of it.
+                let late = |s: &mut Session, n: &str, times: usize| {
+                    assert!(s.pump_until(Duration::from_secs(10), |_| asked(n) == times), "{then}: {n} not asked for");
+                    release.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(1000));
+                };
+                if then == "stop" {
+                    s.app.go_history_tab(idx, -1);
+                    late(&mut s, "1", 2);
+                    s.app.stop_loading();
+                    assert!(s.pump_until(Duration::from_secs(10), |s| shown(s) == "1"), "{then}: the late document is not tested");
+                    over(&mut s, then);
+                    assert_eq!(list(&s), ("1 start".into(), 0), "{then}");
+                    s.finish();
+                    continue;
+                }
+                s.app.navigate_tab(idx, &format!("http://127.0.0.1:{port}/held?2"), true);
+                late(&mut s, "2", 1);
+                let (next, times, end) = if then == "open" { ("3", 1, ("1 start 2 3", 3)) } else { ("1", 2, ("1 start 2", 0)) };
+                if then == "open" { s.app.navigate_tab(idx, &format!("http://127.0.0.1:{port}/held?3"), true) } else { s.app.go_history_tab(idx, -1) }
+                assert!(s.pump_until(Duration::from_secs(10), |s| shown(s) == "2"), "{then}: the late document is not tested");
+                for when in ["at once", "later"] {
+                    let tab = s.app.tab().unwrap();
+                    assert!(tab.is_loading() && tab.loading.is_some(), "{then}, {when}: the load has ended");
+                    assert!(s.app.url_field.text.ends_with(&format!("?{next}")), "{then}, {when}: {}", s.app.url_field.text);
+                    assert!(s.pump_until(Duration::from_secs(10), |_| asked(next) == times), "{then}: {next} not asked for");
+                    s.pump(Duration::from_millis(500));
+                }
+                assert_eq!(list(&s).0, "1 start 2", "{then}");
+                release.send(()).unwrap();
+                assert!(s.pump_until(Duration::from_secs(20), |s| shown(s) == next && !s.app.tab().unwrap().is_loading()), "{then}: {next} not shown");
+                assert_eq!(list(&s), (end.0.into(), end.1), "{then}");
+                s.finish();
+            }
+        }
+
         #[test]
         fn the_page_on_show_cannot_hold_up_the_next_one() {
             let _host = TestHost::new(ProcessModel::Site, 12);
-            let (port, seen) = serve();
+            let (port, seen, release) = serve_holding();
             for fate in ["hangs", "dies"] {
                 let mut s = begin(port);
                 seen.lock().unwrap().clear();
-                s.app.navigate_tab(s.app.active, &format!("http://localhost:{port}/slow"), true);
-                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/slow") == 1));
+                s.app.navigate_tab(s.app.active, &format!("http://localhost:{port}/held"), true);
+                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 1));
                 if fate == "hangs" {
                     s.app.tab().unwrap().send(ToContent::Eval("for (;;) {}".into()));
+                    assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().content.as_ref().is_some_and(|c| c.busy_for().is_some_and(|d| d >= Duration::from_millis(300)))), "it does not hang");
                 } else {
+                    let before = s.stats.crashes;
                     s.app.tab().unwrap().send(ToContent::Crash);
+                    assert!(s.pump_until(Duration::from_secs(20), |s| s.stats.crashes > before), "it does not die");
                 }
-                assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "slow"), "{fate}: no next page");
+                release.send(()).unwrap();
+                assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "held"), "{fate}: no next page");
                 over(&mut s, fate);
-                assert_eq!(s.run_script("expect-eval window.mark 0\nexpect-url /slow"), 0, "{fate}");
-                assert_eq!(count(&seen, "GET localhost/slow"), 1, "{fate}: asked once");
+                assert_eq!(s.run_script("expect-eval window.mark 0\nexpect-url /held"), 0, "{fate}");
+                assert_eq!(count(&seen, "GET localhost/held"), 1, "{fate}: asked once");
                 s.finish();
             }
         }
@@ -1395,6 +1666,73 @@ mod process_tests {
             s.pump(Duration::from_millis(2500));
             assert_eq!(s.app.tabs.len(), 1);
             assert_eq!(s.run_script("expect-eval window.mark 7\nexpect-url /start"), 0);
+            s.finish();
+        }
+
+        /// The process for another site starts with the request, unless it
+        /// would take the last place, and ends with it if no page comes.
+        #[test]
+        fn the_next_site_has_its_process_before_its_answer() {
+            let next = || crate::gui::ipc::host::overlay_processes().into_iter().filter(|p| p.key.as_deref().is_some_and(|key| key.contains("localhost"))).map(|p| (p.pid, p.tabs)).collect::<Vec<_>>();
+            for (limit, fate) in [(12, "held"), (12, "stopped"), (12, "again"), (12, "file"), (2, "held")] {
+                let why = format!("{fate}, {limit} places");
+                let _host = TestHost::new(ProcessModel::Site, limit);
+                let (port, seen, release) = serve_holding();
+                let mut s = begin(port);
+                assert_eq!(next(), [], "{why}");
+                let idx = s.app.active;
+                let path = if fate == "file" { "file" } else { "held" };
+                s.app.navigate_tab(idx, &format!("http://localhost:{port}/{path}"), true);
+                let ahead = next();
+                assert_eq!(ahead.iter().map(|p| p.1).collect::<Vec<_>>(), if limit == 2 { vec![] } else { vec![0] }, "{why}");
+                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, &format!("GET localhost/{path}")) == 1), "{why}");
+                match fate {
+                    "stopped" => s.app.stop_loading(),
+                    // (The same process serves the request that takes its place.)
+                    "again" => {
+                        s.app.navigate_tab(idx, &format!("http://localhost:{port}/end"), true);
+                        assert_eq!(next(), ahead, "{why}");
+                    }
+                    "file" => {}
+                    _ => release.send(()).unwrap(),
+                }
+                if matches!(fate, "stopped" | "file") {
+                    over(&mut s, &why);
+                    stays(&mut s, &why);
+                    assert!(s.pump_until(Duration::from_secs(10), |_| next().is_empty()), "{why}: {:?} is left", next());
+                } else {
+                    let title = if fate == "again" { "end" } else { "held" };
+                    assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == title), "{why}: not shown");
+                    let pid = s.app.tab().unwrap().content.as_ref().unwrap().binding_id().unwrap();
+                    assert_eq!(next(), [(pid, 1)], "{why}");
+                    assert!(limit == 2 || ahead[0].0 == pid, "{why}: another process");
+                }
+                assert_eq!(s.stats.crashes, 0, "{why}");
+                s.finish();
+            }
+        }
+
+        /// A page that goes elsewhere all the time, unasked, starts nothing;
+        /// nor do requests that replace each other start more than a few.
+        #[test]
+        fn processes_ahead_of_an_answer_are_few() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let started = || crate::gui::ipc::host::overlay_processes().iter().filter(|p| p.tabs == 0).count();
+            let (port, seen, _release) = serve_holding();
+            let mut s = begin(port);
+            s.command(&format!("eval location.href = 'http://localhost:{port}/held'")).unwrap();
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 1));
+            assert_eq!(started(), 0, "for a page nobody touched");
+            let idx = s.app.active;
+            let mut most = 0;
+            for n in 0..12 {
+                s.app.navigate_tab(idx, &format!("http://127.0.0.{}:{port}/held", n + 2), true);
+                assert!(started() <= 1, "{} wait for one tab", started());
+                most = most.max(crate::gui::ipc::host::ahead::alive());
+            }
+            assert!((1..=2).contains(&most), "{most} at once");
+            s.app.stop_loading();
+            assert!(s.pump_until(Duration::from_secs(20), |_| crate::gui::ipc::host::ahead::alive() == 0), "{} are left", crate::gui::ipc::host::ahead::alive());
             s.finish();
         }
 
@@ -2302,7 +2640,10 @@ mod frame_link_tests {
 
     /// Load `page`, do `case` and say everything that came of it.
     fn outcome(s: &mut Session, seen: &Seen, port: u16, page: &str, case: &str) -> String {
-        assert_eq!(s.run_script(&format!("open http://{page}\nwait-load 20\nwait 1.5")), 0);
+        seen.lock().unwrap().clear();
+        assert_eq!(s.run_script(&format!("open http://{page}\nwait-load 20")), 0);
+        asked(s, seen, "/child");
+        s.run_script("wait 1.5");
         seen.lock().unwrap().clear();
         let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
         let none = Modifiers::default();
@@ -2324,6 +2665,11 @@ mod frame_link_tests {
             }
             _ => click(s, row, 0, none),
         }
+        // What opens a tab, and what asks the server for its page: until it has, on a slow machine.
+        let shut = ["/sandboxed", "/popups", "/nested"].iter().any(|p| page.ends_with(p));
+        let opens = !shut && !matches!(case, "javascript" | "file" | "enter");
+        let asks = opens && !matches!(case, "about-blank" | "about-history" | "data" | "blob");
+        s.pump_until(LONG, |s| !opens || (s.app.tabs.len() > 1 && (!asks || !seen.lock().unwrap().is_empty())));
         s.run_script("wait 0.5");
         let mut requests = seen.lock().unwrap().clone();
         requests.sort();
@@ -2370,6 +2716,26 @@ mod frame_link_tests {
         s.finish();
     }
 
+    /// How long a busy machine may take to get somewhere.
+    const LONG: Duration = Duration::from_secs(30);
+
+    /// Wait until `state` is `want` and the page on screen has loaded.
+    fn reach<T: PartialEq + std::fmt::Debug>(s: &mut Session, state: impl Fn(&Session) -> T, want: T, what: &str) {
+        s.pump_until(LONG, |s| state(s) == want && s.app.tab().is_some_and(|t| !t.is_loading()));
+        assert_eq!(state(s), want, "{what}");
+    }
+
+    /// Wait until the server was asked for `path`.
+    fn asked(s: &mut Session, seen: &Seen, path: &str) {
+        let there = |_: &mut Session| seen.lock().unwrap().iter().any(|line| line.split(' ').next() == Some(path));
+        assert!(s.pump_until(LONG, there), "{path}: {:?}", seen.lock().unwrap());
+    }
+
+    /// Wait until the page has handled what it was sent: an answer comes after it.
+    fn handled(s: &mut Session) {
+        assert_eq!(s.eval("1 + 1").unwrap(), "2");
+    }
+
     /// The path shown and how many tabs there are.
     fn shown(s: &Session) -> (String, usize) {
         (s.app.tab().and_then(|t| t.current_url.as_ref()).map(|u| u.path.clone()).unwrap_or_default(), s.app.tabs.len())
@@ -2390,61 +2756,69 @@ mod frame_link_tests {
         s.run_script(&format!("eval setTimeout(() => {{ window.w = window.open('http://127.0.0.1:{port}/one'); w.focus() }}, 0)\nwait 1.5"));
         assert_eq!(shown(&s), late(2), "no press");
         // Late, but for a press: in front, and closing it goes back.
-        click(&mut s, 1, 0, none);
-        s.run_script("wait 1");
-        assert_eq!(shown(&s), one(3), "a late window");
+        press(&mut s, 1, 0, none);
+        reach(&mut s, shown, one(3), "a late window");
         s.run_script("close-tab");
         assert_eq!(shown(&s), late(2), "closed by the user");
-        click(&mut s, 0, 0, none);
-        assert_eq!(shown(&s), one(3), "a window");
+        press(&mut s, 0, 0, none);
+        reach(&mut s, shown, one(3), "a window");
         // The empty document it started with is no page to go back to.
         let history = |s: &Session| s.app.tab().map(|t| (t.index, t.history.len()));
         assert_eq!(history(&s), Some((0, 1)));
-        s.run_script("eval location.href = '/other'\nwait 1");
-        assert_eq!((shown(&s), history(&s)), (other(3), Some((1, 2))));
+        let both = |s: &Session| (shown(s), history(s));
+        s.run_script("eval location.href = '/other'");
+        reach(&mut s, both, (other(3), Some((1, 2))), "its second page");
         s.app.go_history(-1);
-        s.run_script("wait 1");
-        assert_eq!(shown(&s), one(3), "back to its first page");
-        s.run_script("eval setTimeout(() => window.close(), 0)\nwait 1");
-        assert_eq!(shown(&s), late(2), "closed by itself");
+        reach(&mut s, both, (one(3), Some((0, 2))), "back to its first page");
+        s.run_script("eval setTimeout(() => window.close(), 0)");
+        reach(&mut s, shown, late(2), "closed by itself");
         // Android's Back at the start of its history, while its opener is open.
-        click(&mut s, 0, 0, none);
+        press(&mut s, 0, 0, none);
+        reach(&mut s, shown, one(3), "a window to go back from");
         s.app.close_to_opener();
         assert_eq!(shown(&s), late(2), "Back");
         s.app.close_to_opener();
         assert_eq!(shown(&s), late(2), "a tab no page opened");
-        click(&mut s, 0, 0, none);
+        press(&mut s, 0, 0, none);
+        reach(&mut s, shown, one(3), "a window that loses its opener");
         s.app.close_tab_keep_app(0);
         s.app.close_to_opener();
         assert_eq!(shown(&s), one(2), "without its opener");
         s.run_script(&format!("open http://127.0.0.1:{port}/late\nwait-load 20"));
         // The user left the page meanwhile.
         press(&mut s, 1, 0, none);
-        s.run_script("wait 0.3\ntab 1\nwait 2.5");
-        assert_eq!(shown(&s), other(3), "a window from the background");
+        handled(&mut s);
+        s.run_script("tab 1");
+        reach(&mut s, shown, other(3), "a window from the background");
+        s.run_script("wait 1");
+        assert_eq!(shown(&s), other(3), "it stays there");
         s.run_script("tab 1\nclose-tab\ntab 0");
         press(&mut s, 3, 0, none);
-        s.run_script("wait 0.3\ntab 1\nwait 2.5");
+        handled(&mut s);
+        s.run_script("tab 1\nwait 2.5");
         assert_eq!(shown(&s), other(2), "a page in the background focuses itself");
         // Another tab by name: with the press in front, else not.
         s.run_script("tab 0");
-        click(&mut s, 0, 0, none);
-        s.run_script("tab 0");
-        click(&mut s, 2, 0, none);
-        s.run_script("wait 1");
-        assert_eq!(shown(&s), one(3), "focus");
+        press(&mut s, 0, 0, none);
+        reach(&mut s, shown, one(3), "the window to focus");
         s.run_script("tab 0");
         press(&mut s, 2, 0, none);
-        s.run_script("wait 0.3\ntab 2\nwait 2.5");
+        reach(&mut s, shown, one(3), "focus");
+        s.run_script("tab 0");
+        press(&mut s, 2, 0, none);
+        handled(&mut s);
+        s.run_script("tab 2\nwait 2.5");
         assert_eq!(shown(&s), other(3), "focus from the background");
         // One press, two windows.
         s.run_script(&format!("open http://127.0.0.1:{port}/two\nwait-load 20"));
-        click(&mut s, 0, 0, none);
+        press(&mut s, 0, 0, none);
+        reach(&mut s, shown, one(4), "one press");
+        s.run_script("wait 1");
         assert_eq!(shown(&s), one(4), "one press, one window");
         // The notice of the other waits for its page to be on screen.
         assert!(s.app.popup_notice().is_none());
         s.app.close_to_opener();
-        assert_eq!(s.app.popup_notice().map(|n| n.text()).as_deref(), Some("Pop-up blocked"));
+        reach(&mut s, |s| s.app.popup_notice().map(|n| n.text()), Some("Pop-up blocked".to_string()), "the notice");
         s.finish();
     }
 
@@ -2458,18 +2832,17 @@ mod frame_link_tests {
         let (one, other) = (at("/one"), at("/other"));
         // Nothing to open: the notice has no button.
         assert_eq!(s.eval("String(window.open()) + window.open('about:blank', 'new')").unwrap().trim_matches('\''), "nullnull");
-        s.run_script("wait 0.3");
         let bar = |s: &Session| s.app.popup_bar(s.app.chrome().page_area());
         let text = |s: &Session| s.app.popup_notice().map(|n| n.text());
-        assert_eq!(text(&s).as_deref(), Some("Pop-ups blocked (2)"));
+        let both = |s: &Session| (shown(s), text(s));
+        reach(&mut s, text, Some("Pop-ups blocked (2)".to_string()), "two");
         assert!(bar(&s).unwrap().1.is_none(), "no address to open");
         let tries = format!("(() => {{ const f = document.body.appendChild(document.createElement('iframe')); \
             const got = [window.open('{one}'), window.open('{other}', '_blank', 'noopener'), window.open('{other}', 'name'), f.contentWindow.open('{other}')]; \
             for (let i = 0; i < 300; i++) got.push(window.open('{other}')); \
             return got.every(w => w === null); }})()");
         assert_eq!(s.eval(&tries).unwrap(), "true");
-        s.run_script("wait 0.5");
-        assert_eq!((shown(&s), text(&s).as_deref()), (("/late".to_string(), 1), Some("Pop-ups blocked (99+)")));
+        reach(&mut s, both, (("/late".to_string(), 1), Some("Pop-ups blocked (99+)".to_string())), "more than are counted");
         // The button does nothing while it is new.
         let button = bar(&s).unwrap().1.unwrap();
         let (x, y) = (button.x + button.w / 2.0, button.y + button.h / 2.0);
@@ -2478,8 +2851,7 @@ mod frame_link_tests {
         s.app.age_popup_notice(Duration::from_secs(1));
         assert!(!s.app.press_popup_bar(x, y + 200.0, true), "the page's");
         assert!(s.app.press_popup_bar(x, y, true));
-        s.run_script("wait 1.5");
-        assert_eq!((shown(&s), text(&s)), (("/one".to_string(), 2), None));
+        reach(&mut s, both, (("/one".to_string(), 2), None), "the user opens the first");
         let log = seen.lock().unwrap().join("\n");
         assert!(log.contains(&format!("/one referer={}", at("/late"))) && log.contains("site=same-origin"), "a link of the page: {log}");
         assert!(!log.contains("/other"), "{log}");
@@ -2490,8 +2862,7 @@ mod frame_link_tests {
         assert_eq!((shown(&s), text(&s)), (("/late".to_string(), 1), None));
         s.run_script(&format!("open {}\nwait-load 20", at("/other")));
         assert_eq!(s.eval(&format!("String(window.open('{one}'))")).unwrap().trim_matches('\''), "null");
-        s.run_script("wait 0.3");
-        assert_eq!(text(&s).as_deref(), Some("Pop-up blocked"), "another document");
+        reach(&mut s, text, Some("Pop-up blocked".to_string()), "another document");
         // On the screen until it is painted without: asked for when its time
         // is up, and again if that redraw was lost.
         let painted = Instant::now();
@@ -2507,18 +2878,18 @@ mod frame_link_tests {
         // A window that is there may be sent elsewhere, but stays where it is.
         s.run_script("press");
         assert_eq!(s.eval(&format!("typeof (window.w = window.open('{one}', 'mine'))")).unwrap().trim_matches('\''), "object");
-        s.run_script("wait 1.5");
-        assert_eq!(shown(&s), ("/other".to_string(), 2));
+        reach(&mut s, shown, ("/other".to_string(), 2), "a window");
+        s.run_script("wait 1");
+        assert_eq!(shown(&s), ("/other".to_string(), 2), "it stays behind");
         assert_eq!(s.eval(&format!("window.open('{}', 'mine') === window.w", at("/page"))).unwrap(), "true");
-        s.run_script("wait 1.5");
+        asked(&mut s, &seen, "/page");
+        s.run_script("wait 1");
         assert_eq!(shown(&s), ("/other".to_string(), 2));
-        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/page ")));
         // A window some time after the press, as when a login is prepared.
         let later = |ms: u32| format!("(window.late = 'none', setTimeout(() => {{ window.late = String(window.open('{one}') !== null); }}, {ms}), 1)");
         press(&mut s, 9, 0, Modifiers::default());
         s.eval(&later(3000)).unwrap();
-        s.run_script("wait 5");
-        assert_eq!(shown(&s), ("/one".to_string(), 3));
+        reach(&mut s, shown, ("/one".to_string(), 3), "some time after the press");
         s.app.close_to_opener();
         assert_eq!((shown(&s), s.eval("window.late").unwrap().trim_matches('\'')), (("/other".to_string(), 2), "true"));
         // (Long after the document's first notice.)
@@ -2529,7 +2900,8 @@ mod frame_link_tests {
         s.run_script("tab 1\nwait 8");
         assert_eq!((s.app.tabs.len(), text(&s)), (2, None));
         s.run_script("tab 0");
-        assert_eq!((s.eval("window.late").unwrap().trim_matches('\''), text(&s).as_deref()), ("false", Some("Pop-up blocked")));
+        reach(&mut s, text, Some("Pop-up blocked".to_string()), "the notice of a page that was behind");
+        assert_eq!(s.eval("window.late").unwrap().trim_matches('\''), "false");
         s.finish();
     }
 
@@ -2584,6 +2956,11 @@ mod frame_link_tests {
         s.app.page_fullscreen
     }
 
+    /// Wait until the page covers the window.
+    fn covers_it(s: &mut Session) -> bool {
+        s.pump_until(LONG, |s| { s.app.sync_page_fullscreen(); s.app.page_fullscreen })
+    }
+
     /// The user leaves a page's fullscreen whatever the page does, and it
     /// takes a new press to cover the window again.
     fn fullscreen_is_the_users() {
@@ -2594,7 +2971,7 @@ mod frame_link_tests {
         assert!(!s.app.escape_leaves_fullscreen(false), "nothing to leave: the page gets the key");
         for back in [false, true] {
             press(&mut s, 0, 0, none);
-            assert!(covered(&mut s, 1.0), "a press");
+            assert!(covers_it(&mut s), "a press");
             if back { s.app.back_action() } else { assert!(s.app.escape_leaves_fullscreen(false)) }
             assert!(!s.app.page_fullscreen, "at once");
             assert!(!covered(&mut s, 1.0));
@@ -2608,7 +2985,7 @@ mod frame_link_tests {
         assert_eq!(s.eval("seen.splice(0).join() + (document.fullscreenElement === null)").unwrap().trim_matches('\''), "in,outtrue", "the page is told");
         // The page's script is in a loop.
         press(&mut s, 1, 0, none);
-        assert!(covered(&mut s, 0.4));
+        assert!(covers_it(&mut s));
         assert!(covered(&mut s, 0.8) && s.app.escape_leaves_fullscreen(false));
         assert!(!s.app.page_fullscreen, "at once, though the page is busy");
         assert!(!covered(&mut s, 1.0), "and it stays so");
@@ -2616,7 +2993,7 @@ mod frame_link_tests {
         assert_eq!(s.eval("seen.splice(0).join()").unwrap().trim_matches('\''), "in,out");
         // With a keyboard lock the page gets a tap of Escape; holding it leaves.
         press(&mut s, 2, 0, none);
-        assert!(covered(&mut s, 1.0));
+        assert!(covers_it(&mut s));
         assert!(!s.app.escape_leaves_fullscreen(false) && s.app.page_fullscreen);
         assert!(s.app.escape_leaves_fullscreen(true) && !s.app.page_fullscreen);
         s.finish();
@@ -2645,8 +3022,7 @@ mod frame_link_tests {
         assert_eq!(shown(&s), ("/late".to_string(), 3));
         s.app.modifiers = winit::keyboard::ModifiersState::SHIFT;
         s.app.follow_link(link, true);
-        s.run_script("wait 1");
-        assert_eq!(shown(&s), ("/one".to_string(), 4));
+        reach(&mut s, shown, ("/one".to_string(), 4), "in front");
         s.run_script("close-tab");
         assert_eq!(shown(&s), ("/late".to_string(), 3));
         s.finish();
@@ -2672,8 +3048,9 @@ mod frame_link_tests {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
         let mut s = Session::new(None, false).unwrap();
-        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/onload\nwait-load 20\nwait 3\nexpect-tabs 1")), 0);
-        assert_eq!(s.app.popup_notice().map(|n| n.text()).as_deref(), Some("Pop-up blocked"));
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/onload\nwait-load 20")), 0);
+        reach(&mut s, |s| s.app.popup_notice().map(|n| n.text()), Some("Pop-up blocked".to_string()), "a frame that opens a window");
+        assert_eq!(s.run_script("wait 1\nexpect-tabs 1"), 0);
         for case in ["blank", "ctrl", "window-open"] {
             for (page, tabs) in [("sandboxed", 1), ("popups", 1), ("nested", 1), ("escape", 2), ("nested-escape", 2)] {
                 let got = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/{page}"), case);
@@ -2689,7 +3066,9 @@ mod frame_link_tests {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
         let mut s = Session::new(None, false).unwrap();
-        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/listens\nwait-load 20\nwait 2")), 0);
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/listens\nwait-load 20")), 0);
+        asked(&mut s, &seen, "/listener");
+        s.run_script("wait 2");
         let mods = Modifiers::default();
         let touch = |s: &mut Session, seq, phase, y| s.app.send_active(ToContent::Touch { seq, phase, id: 1, x: 20.0, y, mods, cancelable: true });
         touch(&mut s, 1, TouchPhase::Start, 200.0);
@@ -2697,11 +3076,9 @@ mod frame_link_tests {
             touch(&mut s, seq, TouchPhase::Move, y);
         }
         touch(&mut s, 5, TouchPhase::End, 80.0);
-        s.run_script("wait 2");
+        for type_ in ["touchstart", "touchmove", "touchend"] { asked(&mut s, &seen, &format!("/saw-{type_}")); }
+        s.run_script("wait 1");
         let got = seen.lock().unwrap().join("\n");
-        for type_ in ["touchstart", "touchmove", "touchend"] {
-            assert!(got.contains(&format!("/saw-{type_}")), "the frame did not hear {type_}: {got}");
-        }
         assert_eq!(s.app.tabs.len(), 1, "a scroll: {got}");
         assert!(s.app.popup_notice().is_some_and(|n| n.text().starts_with("Pop-up")));
         // The touch events of a tap ask too: still one tab for its press.
@@ -2716,8 +3093,9 @@ mod frame_link_tests {
         for (seq, phase) in [(6, TouchPhase::Start), (7, TouchPhase::End)] {
             s.app.send_active(ToContent::Touch { seq, phase, id: 1, x: 20.0, y: 12.0, mods: Modifiers::default(), cancelable: true });
         }
-        click(s, 0, 0, Modifiers::default());
-        s.run_script("wait 2");
+        press(s, 0, 0, Modifiers::default());
+        s.pump_until(LONG, |s| s.app.tabs.len() > 1);
+        s.run_script("wait 1");
     }
 
     #[test]
@@ -2726,10 +3104,12 @@ mod frame_link_tests {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
         let mut s = Session::new(None, false).unwrap();
-        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/plain\nwait-load 20\nwait 2")), 0);
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/plain\nwait-load 20")), 0);
+        asked(&mut s, &seen, "/link");
+        s.run_script("wait 2");
         tap(&mut s);
         assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
-        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/tapped ")), "{:?}", seen.lock().unwrap());
+        asked(&mut s, &seen, "/tapped");
         s.finish();
     }
 
@@ -2739,11 +3119,14 @@ mod frame_link_tests {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let (port, seen) = serve();
         let mut s = Session::new(None, false).unwrap();
-        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/twice\nwait-load 20\nwait 2")), 0);
-        click(&mut s, 0, 0, Modifiers::default());
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/twice\nwait-load 20")), 0);
+        asked(&mut s, &seen, "/two");
         s.run_script("wait 2");
+        press(&mut s, 0, 0, Modifiers::default());
+        asked(&mut s, &seen, "/went-on?true&true");
+        s.pump_until(LONG, |s| s.app.tabs.len() > 1);
+        s.run_script("wait 1");
         assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
-        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/went-on?true&true ")), "{:?}", seen.lock().unwrap());
         s.finish();
     }
 
@@ -2758,13 +3141,16 @@ mod frame_link_tests {
         let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
         let mut s = Session::new(None, false).unwrap();
         let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
-        assert_eq!(s.run_script(&format!("open {file}\nwait-load 20\nwait 2")), 0);
+        assert_eq!(s.run_script(&format!("open {file}\nwait-load 20")), 0);
+        asked(&mut s, &seen, "/web");
+        s.run_script("wait 2");
         for (row, mods) in [(0, Modifiers::default()), (1, ctrl), (2, Modifiers::default())] {
             click(&mut s, row, 0, mods);
             assert_eq!(s.app.tabs.len(), 1, "row {row}: {:?}", s.app.tabs.last().and_then(|t| t.current_url.as_ref()));
         }
         // The frame's clicks do arrive: a web link of it opens.
-        click(&mut s, 4, 0, Modifiers::default());
+        press(&mut s, 4, 0, Modifiers::default());
+        s.pump_until(LONG, |s| s.app.tabs.len() > 1);
         assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
         s.finish();
         let _ = std::fs::remove_dir_all(&dir);

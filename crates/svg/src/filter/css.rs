@@ -90,6 +90,9 @@ fn box_pass_columns(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) 
     }
 }
 
+/// The widest blur made, in px: wider than any surface, so any wider one gives the same.
+const MAX_SIGMA: f32 = 65536.0;
+
 /// Reduction factor for a wide blur: a gaussian with a large sigma is
 /// smooth enough to be computed on a copy reduced `f` times (sigma / f stays
 /// at 4 px or more) and enlarged again, which costs about 1 / f² as much.
@@ -105,6 +108,7 @@ pub fn blur_reduction(sigma: f32) -> usize {
 /// reduction the reduced copy applies again): a buffer whose origin is a
 /// multiple of it gives the same blocks whichever part of a surface it covers.
 pub fn blur_block(sigma: f32) -> usize {
+    let sigma = sigma.min(MAX_SIGMA);
     let f = blur_reduction(sigma);
     if f > 1 { f * blur_block(sigma / f as f32) } else { 1 }
 }
@@ -185,9 +189,10 @@ fn enlarge_into(small: &Pixels, f: usize, p: &mut Pixels, inset: usize, put: imp
 
 /// Gaussian blur (three box blurs) with standard deviation `sigma` px.
 pub fn blur(p: &mut Pixels, sigma: f32) {
-    if sigma <= 0.0 || p.w == 0 || p.h == 0 {
+    if !(sigma > 0.0) || p.w == 0 || p.h == 0 {
         return;
     }
+    let sigma = sigma.min(MAX_SIGMA);
     blur_reduced(p, sigma, blur_reduction(sigma));
 }
 
@@ -621,6 +626,17 @@ mod tests {
                     assert_eq!(row, &full.px[i..i + out.w], "sigma {sigma}, {w}x{h}, row {y}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_blur_of_any_number_ends() {
+        for sigma in [f32::INFINITY, f32::MAX, f32::NAN, -5.0, 1e6] {
+            let mut p = Pixels::new(9, 7);
+            for c in &mut p.px { *c = [0.5, 0.5, 0.5, 1.0]; }
+            blur(&mut p, sigma);
+            assert!(p.px.iter().flatten().all(|v| v.is_finite()), "{sigma}");
+            assert!(blur_block(sigma) >= 1);
         }
     }
 

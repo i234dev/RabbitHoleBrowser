@@ -12,7 +12,8 @@ use glow::HasContext;
 
 use super::exec::{Batch, Instance, SceneBackend, Target};
 use super::gl::GlBackend;
-use super::scene::Blend;
+use super::blur::{self, Blur};
+use super::scene::{Blend, PlanBackdrop};
 use super::tile_cache::{CacheConfig, TileCache};
 
 const VERTEX: &str = r#"
@@ -53,10 +54,13 @@ precision highp sampler2DArray;
 #endif
 uniform sampler2DArray u_array;
 uniform sampler2D u_window;
+uniform sampler2D u_blur;
+uniform vec4 u_box;  // the blurred box: x, y, and device px to its texture's width and height
 uniform sampler2D u_page;
 uniform vec2 u_target;
 uniform vec2 u_offset;
-// 0 array texel, 1 array texel (alpha forced to 1), 2 colour, 3 window texel, 4 resampled animated cell, 5 resampled opaque tile, 6 magnified page
+// 0 array texel, 1 array texel (alpha forced to 1), 2 colour, 3 window texel, 4 resampled animated cell, 5 the blurred box,
+// 6 magnified page, 7 resampled opaque tile
 uniform int u_mode;
 flat in vec4 v_color;
 flat in int v_slot;
@@ -69,6 +73,11 @@ in vec2 v_px;
 out vec4 o_color;
 void main() {
     if (u_mode == 2) { o_color = v_color * v_fade; return; }
+    if (u_mode == 5) {
+        // (The texture repeats mirrored: so does what the blur read at the edges.)
+        o_color = vec4(textureLod(u_blur, (v_px - u_box.xy) / u_box.zw, 0.0).rgb, 1.0) * v_fade;
+        return;
+    }
     if (u_mode == 6) {
         // v_x0: picture px per window px, then the picture px at window px v_x1.zw, held inside v_x2 (the page area).
         vec2 p = clamp((v_px - v_x1.zw) * v_x0.x + v_x1.xy, v_x2.xy + 0.5, v_x2.zw - 0.5) + u_offset;
@@ -76,7 +85,7 @@ void main() {
         o_color = vec4(texture(u_page, vec2(p.x, u_target.y - p.y) / u_target).rgb, 1.0);
         return;
     }
-    if (u_mode == 5) {
+    if (u_mode == 7) {
         // An opaque tile at another scale; past its edge its last pixels go on.
         vec2 r = (v_px - v_x1.zw) * vec2(v_x0.x, v_x0.w) + v_x1.xy - 0.5;
         vec2 f0 = floor(r);
@@ -136,6 +145,12 @@ pub struct ArrayBackend {
     target: (u32, u32),
     origin: (i32, i32),
     scratch: Vec<f32>,
+    blur: Option<Blur>,
+    /// This frame is drawn into the texture of `blur`.
+    reads: bool,
+    /// What went wrong with it.
+    error: Option<String>,
+    u_box: Option<glow::UniformLocation>,
     pub draws: u32,
     pub binds: u32,
 }
@@ -191,7 +206,7 @@ impl PageTarget {
 /// Texture units of this backend (unit 0 stays the compositor's).
 const UNIT_ARRAY: u32 = 3;
 const UNIT_WINDOW: u32 = 4;
-const UNIT_PAGE: u32 = 5;
+const UNIT_PAGE: u32 = 6;
 
 /// Allocate the tile storage using the same limits and format on the
 /// first frame and on later resizes. Unit 0 belongs to the compositor.
@@ -253,6 +268,7 @@ impl ArrayBackend {
             ctx.use_program(Some(program));
             ctx.uniform_1_i32(ctx.get_uniform_location(program, "u_array").as_ref(), UNIT_ARRAY as i32);
             ctx.uniform_1_i32(ctx.get_uniform_location(program, "u_window").as_ref(), UNIT_WINDOW as i32);
+            ctx.uniform_1_i32(ctx.get_uniform_location(program, "u_blur").as_ref(), blur::UNIT as i32);
             ctx.uniform_1_i32(ctx.get_uniform_location(program, "u_page").as_ref(), UNIT_PAGE as i32);
             let vao = ctx.create_vertex_array()?;
             let vbo = ctx.create_buffer()?;
@@ -282,6 +298,10 @@ impl ArrayBackend {
                 target: (1, 1),
                 origin: (0, 0),
                 scratch: Vec::new(),
+                blur: None,
+                reads: false,
+                error: None,
+                u_box: ctx.get_uniform_location(program, "u_box"),
                 draws: 0,
                 binds: 0,
             };
@@ -331,6 +351,21 @@ fn rgba(color: u32, blend: Blend) -> [f32; 4] {
     }
 }
 
+impl Pass<'_> {
+    /// SAFETY: the present thread owns the current context; the objects are this backend's.
+    unsafe fn program(&self) {
+        let ctx = self.gl.context();
+        ctx.use_program(Some(self.be.program));
+        ctx.bind_vertex_array(Some(self.be.vao));
+        ctx.bind_buffer(glow::ARRAY_BUFFER, Some(self.be.vbo));
+    }
+
+    /// Did the blur of a box fail? (Then the frame is not whole.)
+    pub fn take_error(&mut self) -> Option<String> {
+        self.be.error.take()
+    }
+}
+
 impl SceneBackend for Pass<'_> {
     fn reserve_slots(&mut self, n: u32) {
         self.be.slots = self.be.slots.max(n.min(self.be.capacity));
@@ -357,28 +392,66 @@ impl SceneBackend for Pass<'_> {
         }
     }
 
-    fn begin(&mut self, target: (u32, u32), page: bool) {
+    fn backdrop(&mut self, n: u16, b: &PlanBackdrop) {
+        let ctx = self.gl.context();
+        let Some(blur) = self.be.blur.as_mut().filter(|_| self.be.reads) else { return };
+        match blur.blur(ctx, n as usize, b, self.origin) {
+            // SAFETY: the present thread owns the current context; the objects are this backend's.
+            Ok((texture, size)) => unsafe {
+                self.program();
+                ctx.active_texture(glow::TEXTURE0 + blur::UNIT);
+                ctx.bind_texture(glow::TEXTURE_2D, Some(texture));
+                ctx.active_texture(glow::TEXTURE0);
+                let f = b.blur.reduce as f32;
+                ctx.uniform_4_f32(self.be.u_box.as_ref(), b.dest.x as f32, b.dest.y as f32, size.0 as f32 * f, size.1 as f32 * f);
+            },
+            Err(e) => self.be.error = Some(e),
+        }
+    }
+
+    fn begin(&mut self, target: (u32, u32), reads: bool, page: bool) {
         self.be.target = target;
         self.be.origin = self.origin;
         let ctx = self.gl.context();
+        self.be.reads = false;
+        self.be.error = None;
+        if reads {
+            if self.be.blur.is_none() {
+                match Blur::new(ctx, self.gl.shader_header()) {
+                    Ok(b) => self.be.blur = Some(b),
+                    Err(e) => self.be.error = Some(e),
+                }
+            }
+            if let Some(b) = self.be.blur.as_mut() {
+                match b.begin(ctx, self.surface) {
+                    Ok(()) => self.be.reads = true,
+                    Err(e) => self.be.error = Some(e),
+                }
+            }
+        } else if let Some(b) = self.be.blur.as_mut() {
+            b.rest(ctx);
+        }
+        // (The texture the blur reads is one to magnify, too.)
+        let own = page && !self.be.reads;
         let size = self.surface;
-        if !page || self.be.page.as_ref().is_some_and(|p| p.size != size) {
+        if !own || self.be.page.as_ref().is_some_and(|p| p.size != size) {
             if let Some(old) = self.be.page.take() {
                 old.delete(ctx);
             }
         }
-        if page && self.be.page.is_none() {
+        if own && self.be.page.is_none() {
             self.be.page = PageTarget::new(ctx, size);
             if self.be.page.is_none() {
                 NO_PAGE_TARGET.store(true, std::sync::atomic::Ordering::Relaxed);
                 super::log("no page target: the CPU draws zoomed pages");
             }
         }
+        // SAFETY: the present thread owns the current context; the objects are this backend's.
         unsafe {
-            ctx.bind_framebuffer(glow::FRAMEBUFFER, self.be.page.as_ref().map(|p| p.fbo).or(self.gl.target_framebuffer()));
-            ctx.use_program(Some(self.be.program));
-            ctx.bind_vertex_array(Some(self.be.vao));
-            ctx.bind_buffer(glow::ARRAY_BUFFER, Some(self.be.vbo));
+            if !self.be.reads {
+                ctx.bind_framebuffer(glow::FRAMEBUFFER, self.be.page.as_ref().map(|p| p.fbo).or(self.gl.target_framebuffer()));
+            }
+            self.program();
             ctx.disable(glow::SCISSOR_TEST);
             ctx.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             ctx.uniform_2_f32(self.be.u_target.as_ref(), self.surface.0 as f32, self.surface.1 as f32);
@@ -395,7 +468,8 @@ impl SceneBackend for Pass<'_> {
 
     fn magnify(&mut self, m: &crate::gui::magnify::Magnify) {
         let ctx = self.gl.context();
-        let Some(texture) = self.be.page.as_ref().map(|p| p.texture) else { return };
+        let read = self.be.blur.as_ref().filter(|_| std::mem::take(&mut self.be.reads)).and_then(Blur::scene);
+        let Some(texture) = read.or(self.be.page.as_ref().map(|p| p.texture)) else { return };
         let (a, r) = (m.area, |v: i32| v as f32);
         let mut data = vec![r(a.x), r(a.y), r(a.w), r(a.h)];
         data.extend([0.0; 8]);
@@ -441,8 +515,9 @@ impl SceneBackend for Pass<'_> {
             }
             let mode = |i: &Instance| match (b.target, i.slot < 0, b.blend) {
                 (Target::Window, _, _) => 3,
+                (Target::Backdrop(_), _, _) => 5,
                 (Target::Array, true, _) => 2,
-                (Target::Array, false, Blend::Opaque) if i.xf.is_some() => 5,
+                (Target::Array, false, Blend::Opaque) if i.xf.is_some() => 7,
                 (Target::Array, false, _) if i.xf.is_some() => 4,
                 (Target::Array, false, Blend::Opaque) => 1,
                 (Target::Array, false, Blend::Over) => 0,
@@ -472,6 +547,9 @@ impl SceneBackend for Pass<'_> {
 
     fn end(&mut self) {
         let ctx = self.gl.context();
+        if let Some(b) = self.be.blur.as_mut().filter(|_| self.be.reads) {
+            b.end(ctx, self.gl.target_framebuffer(), self.origin, self.be.target);
+        }
         unsafe {
             ctx.disable(glow::BLEND);
             ctx.active_texture(glow::TEXTURE0);

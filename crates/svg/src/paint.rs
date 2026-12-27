@@ -237,12 +237,24 @@ impl<'a> Painter<'a> {
                     }
                 }
             }
-            Kind::Use { href, x, y, width, height } => {
+            Kind::Use { href, x, y, width, height, sheet } => {
                 if self.tree.context_paint {
                     let bbox = node.bbox.unwrap_or(Rect::new(*x, *y, 0.0, 0.0));
                     self.push_context(props, bbox);
                 }
-                self.paint_use(href, *x, *y, *width, *height, props);
+                match sheet {
+                    None => self.paint_use(href, *x, *y, *width, *height, props),
+                    // The other document's own ids and definitions, with
+                    // the properties the reference inherits.
+                    Some(sheet) if self.use_depth < MAX_USE_DEPTH => {
+                        let mut other = Painter::new(sheet.built(), self.canvas, self.fonts, self.viewport, self.host);
+                        other.use_depth = self.use_depth + 1;
+                        other.marker_budget = self.marker_budget;
+                        other.paint_use(href, *x, *y, *width, *height, props);
+                        self.marker_budget = other.marker_budget;
+                    }
+                    Some(_) => {}
+                }
                 if self.tree.context_paint { self.contexts.pop(); }
             }
             Kind::Defs | Kind::Marker(_) | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Symbol { .. } => {}
@@ -431,6 +443,7 @@ impl<'a> Painter<'a> {
                 }).fold(0.0, f32::max);
             }
             Kind::Root | Kind::Group | Kind::Svg { .. } | Kind::Symbol { .. } => node.children.as_slice(),
+            Kind::Use { sheet: Some(_), .. } => return 0.0,
             Kind::Use { href, .. } => {
                 let Some(target) = self.tree.ids.get(href) else { return 0.0 };
                 std::slice::from_ref(target)

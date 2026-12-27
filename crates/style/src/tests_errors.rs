@@ -102,6 +102,22 @@ fn element_color_scheme_resolves_system_colors_and_light_dark() {
 }
 
 #[test]
+fn a_page_that_offers_light_is_light_in_whatever_order() {
+    let (doc, t) = styled("<p id=a style='color-scheme:dark light'><p id=b style='color-scheme:light dark'><p id=c style='color-scheme:only dark'><p id=d style='color-scheme:dark'><p id=e>", "");
+    let dark = |id| t.get(doc.element_by_id(id).unwrap()).unwrap().color_scheme_dark;
+    assert_eq!(["a", "b", "c", "d", "e"].map(dark), [false, false, true, true, false]);
+}
+
+#[test]
+fn frameborder_zero_or_no_number_takes_the_border_of_a_frame_away() {
+    for (value, width) in [("0", 0.), (" 0px", 0.), ("no", 0.), ("", 0.), ("-0", 0.), ("1", 2.), ("+10", 2.)] {
+        let (doc, t) = styled(&format!("<iframe id=f frameborder='{value}'></iframe><iframe id=g></iframe><iframe id=h frameborder=0 style='border-width:3px'></iframe>"), "");
+        let border = |id| t.get(doc.element_by_id(id).unwrap()).unwrap().border_width;
+        assert_eq!([border("f").top, border("f").left, border("g").top, border("h").right], [width, width, 2., 3.], "{value:?}");
+    }
+}
+
+#[test]
 fn color_scheme_cascades_before_color_and_respects_all() {
     let (doc, t) = styled(
         "<div><p id=reset></p><p id=override></p><p id=adapted></p></div>",

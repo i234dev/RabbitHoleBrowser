@@ -97,6 +97,8 @@ pub(crate) enum CollectionQuery {
     Children,
     /// `document.forms`, `.links` and the like.
     Document(DocumentList),
+    /// `document.getElementsByName()`: a NodeList, without named properties.
+    Name(String),
 }
 
 /// The collections a document keeps, each always the same object.
@@ -135,7 +137,7 @@ struct LiveCollection {
     names: RefCell<Vec<String>>,
 }
 
-/// Host data of an HTMLCollection object.
+/// Host data of an HTMLCollection object, and of a live NodeList.
 struct HtmlCollectionState {
     len: Cell<usize>,
     live: Option<LiveCollection>,
@@ -176,6 +178,19 @@ fn collection_nodes(live: &LiveCollection) -> Vec<NodeRef> {
                     .collect()
             })
         }
+        CollectionQuery::Name(name) => with_doc(root.doc, |doc| {
+            // HTML elements only; through the attribute index when it can tell.
+            let named = |doc: &Document, n: NodeId| doc.element(n).is_some_and(|e| e.ns == Namespace::Html && e.attr("name") == Some(name.as_str()));
+            let nodes: Vec<NodeId> = match doc.attr_candidates("name", name).map(<[NodeId]>::to_vec) {
+                Some(mut nodes) => {
+                    nodes.retain(|&n| named(doc, n));
+                    doc.retain_descendants_in_order(Document::ROOT, &mut nodes);
+                    nodes
+                }
+                None => doc.descendants(Document::ROOT).filter(|&n| named(doc, n)).collect(),
+            };
+            nodes.into_iter().map(|n| NodeRef { doc: root.doc, node: n }).collect::<Vec<_>>()
+        }),
         CollectionQuery::ClassNames(classes) => with_doc(root.doc, |doc| {
             // Document-wide lookups of a rare class go through the class index.
             if root.node == Document::ROOT && !classes.is_empty() {
@@ -252,7 +267,8 @@ fn collection_stamp(live: &LiveCollection) -> (u64, Option<NodeId>) {
 
 /// Write `nodes` into `collection` as indexed and named own properties,
 /// replacing the `old_len` indices and `old_names` of the previous state.
-fn fill_collection(realm: &mut Realm, collection: ObjectId, nodes: &[NodeRef], old_len: usize, old_names: &[String]) -> Vec<String> {
+/// `by_name`: also as named properties (HTMLCollection, not NodeList).
+fn fill_collection(realm: &mut Realm, collection: ObjectId, nodes: &[NodeRef], old_len: usize, old_names: &[String], by_name: bool) -> Vec<String> {
     for name in old_names {
         let _ = realm.delete_property(collection, &rabbithole_js::PropertyKey::str(name));
     }
@@ -265,6 +281,9 @@ fn fill_collection(realm: &mut Realm, collection: ObjectId, nodes: &[NodeRef], o
         let v = wrap(realm, *n);
         let key = rabbithole_js::PropertyKey::index(index as u32);
         realm.define_property(collection, key, v.clone(), rabbithole_js::ALL);
+        if !by_name {
+            continue;
+        }
         let names = with_doc(n.doc, |doc| {
             let mut out = Vec::new();
             if let Some(id) = doc.attr(n.node, "id") {
@@ -302,9 +321,10 @@ pub(crate) fn refresh_collection(realm: &mut Realm, collection: ObjectId) {
         return;
     }
     let nodes = collection_nodes(live);
+    let by_name = !matches!(live.query, CollectionQuery::Name(_));
     let old_len = state.len.get();
     let old_names = live.names.replace(Vec::new());
-    let named = fill_collection(realm, collection, &nodes, old_len, &old_names);
+    let named = fill_collection(realm, collection, &nodes, old_len, &old_names, by_name);
     let state = realm.host_data::<HtmlCollectionState>(collection).expect("collection state");
     let live = state.live.as_ref().expect("live collection");
     state.len.set(nodes.len());
@@ -325,12 +345,13 @@ pub(crate) fn live_html_collection(realm: &mut Realm, root: NodeRef, query: Coll
 }
 
 fn new_collection(realm: &mut Realm, nodes: &[NodeRef], live: Option<LiveCollection>) -> Value {
-    let p = proto("HTMLCollection");
+    let is_node_list = matches!(live.as_ref().map(|l| &l.query), Some(CollectionQuery::Name(_)));
+    let p = proto(if is_node_list { "NodeList" } else { "HTMLCollection" });
     // An HTMLCollection is a platform object with a prototype accessor,
     // so its length is not subject to Array's non-configurable own slot.
     let collection = realm.new_object_with_proto(Some(p));
     realm.set_host_data(collection, Box::new(HtmlCollectionState { len: Cell::new(nodes.len()), live }));
-    let named = fill_collection(realm, collection, nodes, 0, &[]);
+    let named = fill_collection(realm, collection, nodes, 0, &[], !is_node_list);
     if let Some(live) = realm.host_data::<HtmlCollectionState>(collection).and_then(|s| s.live.as_ref()) {
         *live.names.borrow_mut() = named;
     }
@@ -1065,12 +1086,12 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
     // it (not those after it) with a content window.
     enum Step { Script(NodeId), Frame(NodeId), Canvas(NodeId) }
     let mut steps = Vec::new();
-    let canvas_inserted;
+    let canvases;
     {
         let st = state();
         let st = st.borrow();
-        // (Registered by canvas.js: without it no canvas was drawn.)
-        canvas_inserted = st.protos.get("__canvas_inserted").copied();
+        // (Registered by canvas.js: without it this realm drew no canvas.)
+        canvases = st.protos.contains_key("__canvas_inserted") || crate::agent::multi_realm(realm);
         with_env(|env| {
             let doc = env.doc();
             for n in inserted {
@@ -1079,7 +1100,7 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
                         steps.push(Step::Script(d));
                     } else if matches!(doc.tag(d), Some("iframe" | "frame")) {
                         steps.push(Step::Frame(d));
-                    } else if canvas_inserted.is_some() && doc.tag(d) == Some("canvas") {
+                    } else if canvases && doc.tag(d) == Some("canvas") {
                         steps.push(Step::Canvas(d));
                     }
                 }
@@ -1109,12 +1130,7 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
             }
             Step::Script(sc) => run_script_element(realm, NodeRef::main(sc)),
             // What was drawn while it was detached is shown from now on.
-            Step::Canvas(c) => {
-                if let Some(f) = canvas_inserted {
-                    let canvas = wrap(realm, NodeRef::main(c));
-                    realm.call(Value::Object(f), Value::Undefined, &[canvas])?;
-                }
-            }
+            Step::Canvas(c) => crate::canvas2d::canvas_inserted(realm, NodeRef::main(c))?,
         }
     }
     Ok(())
@@ -1367,12 +1383,9 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 // Like browsers, download injected scripts without blocking the
                 // inserting script; they run when the download completes.
                 if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {
-                    // A script-made script with "force async" cleared and no
-                    // `async` attribute runs in insertion order.
-                    let ordered = state().borrow().force_async_scripts.get(&n.node) == Some(&false)
-                        && with_doc(0, |doc| doc.attr(n.node, "async").is_none());
+                    let ordered = runs_in_order(n);
                     state().borrow_mut().pending_script_fetches.push(PendingScriptFetch {
-                        node: n, url: url.to_string(), is_module, script_encoding, rx, guard, integrity, ordered, result: None,
+                        node: n, url: url.to_string(), is_module, script_encoding, rx, guard, integrity, ordered, result: None, entry: None, external: true,
                     });
                     return;
                 }
@@ -1432,13 +1445,27 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
             (inline, url)
         }
     };
-    let prev = state().borrow().current_script;
-    state().borrow_mut().current_script = current_script_for(n, is_module);
     if let Some(nonce) = crate::reflect::element_nonce(n).filter(|v| !v.is_empty()) {
         crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &url, &nonce);
     }
+    // A module that imports what is not here runs when it is, without holding
+    // the script that inserted it. (One that does not compile reports below.)
+    let entry = if is_module { crate::modules::compile_entry(realm, &source, &url, external).ok() } else { None };
+    if let Some(entry) = entry.filter(|_| !sync) {
+        if crate::modules::graph_coming(realm, entry) {
+            let ordered = runs_in_order(n);
+            state().borrow_mut().pending_script_fetches.push(PendingScriptFetch {
+                node: n, url, is_module, script_encoding: None, rx: std::sync::mpsc::channel().1, guard: None, integrity: None, ordered, result: None, entry: Some(entry), external,
+            });
+            return;
+        }
+    }
+    let prev = state().borrow().current_script;
+    state().borrow_mut().current_script = current_script_for(n, is_module);
     state().borrow_mut().modules.fetch_failed = false;
-    let r = if is_module {
+    let r = if let Some(entry) = entry {
+        crate::modules::evaluate_compiled(realm, entry)
+    } else if is_module {
         crate::modules::evaluate_entry(realm, &source, &url, external)
     } else {
         realm.run_loaded_script(&source, &url, true, muted).map_err(|(_, e)| e)
@@ -1450,6 +1477,12 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
         state().borrow_mut().pending_script_events.push((n, event));
         schedule_script_events(realm);
     }
+}
+
+/// A script-made script with "force async" cleared and no `async` attribute
+/// runs in insertion order.
+fn runs_in_order(n: NodeRef) -> bool {
+    state().borrow().force_async_scripts.get(&n.node) == Some(&false) && with_doc(0, |doc| doc.attr(n.node, "async").is_none())
 }
 
 /// Report a script's exception; a module graph that failed to fetch fires
@@ -1557,10 +1590,14 @@ pub(crate) struct PendingScriptFetch {
     ordered: bool,
     /// The finished download, kept while earlier ordered scripts are pending.
     result: Option<Result<rabbithole_net::Response, String>>,
+    /// A module whose response passed the checks, waiting for what it imports.
+    pub(crate) entry: Option<rabbithole_js::ModuleId>,
+    /// Fires `load` (an inline module does not).
+    external: bool,
 }
 
 pub(crate) fn poll_script_fetches(fetches: &mut [PendingScriptFetch]) {
-    for fetch in fetches.iter_mut().filter(|f| f.result.is_none()) {
+    for fetch in fetches.iter_mut().filter(|f| f.result.is_none() && f.entry.is_none()) {
         fetch.result = match fetch.rx.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("download failed".into())),
@@ -1569,78 +1606,82 @@ pub(crate) fn poll_script_fetches(fetches: &mut [PendingScriptFetch]) {
     }
 }
 
-/// Run dynamically inserted scripts whose background download finished.
-/// Returns whether any ran.
+/// Run dynamically inserted scripts whose background download finished, a
+/// module's imports included. Returns whether any ran.
 pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
-    let ready = {
-        let st = state();
-        let mut st = st.borrow_mut();
-        let mut ready = Vec::new();
-        // Ordered scripts wait for every earlier ordered script.
-        let mut ordered_blocked = false;
-        let mut i = 0;
-        while i < st.pending_script_fetches.len() {
-            let f = &st.pending_script_fetches[i];
-            let finished = f.result.is_some();
-            if f.ordered && (ordered_blocked || !finished) {
-                ordered_blocked = true;
-                i += 1;
-            } else if !finished {
-                i += 1;
-            } else {
-                let mut f = st.pending_script_fetches.remove(i);
-                let result = f.result.take().unwrap();
-                ready.push((f, result));
+    let mut any = false;
+    let mut at = 0;
+    // Ordered scripts wait for every earlier ordered script.
+    let mut ordered_blocked = false;
+    loop {
+        let mut fetch = {
+            let st = state();
+            let mut st = st.borrow_mut();
+            let Some(f) = st.pending_script_fetches.get(at) else { break };
+            if f.ordered && ordered_blocked || f.result.is_none() && f.entry.is_none() {
+                ordered_blocked |= f.ordered;
+                at += 1;
+                continue;
+            }
+            st.pending_script_fetches.remove(at)
+        };
+        let ready = match fetch.entry {
+            Some(id) => Some(ReadyScript::Module(id)),
+            None => check_script_fetch(realm, &mut fetch),
+        };
+        if let Some(ReadyScript::Module(id)) = ready {
+            if crate::modules::graph_coming(realm, id) {
+                ordered_blocked |= fetch.ordered;
+                fetch.entry = Some(id);
+                state().borrow_mut().pending_script_fetches.insert(at, fetch);
+                at += 1;
+                continue;
             }
         }
-        ready
-    };
-    let any = !ready.is_empty();
-    for (fetch, r) in ready {
-        let PendingScriptFetch { node: n, url, is_module, script_encoding, guard, integrity, .. } = fetch;
-        let Some(requested) = rabbithole_net::Url::parse_absolute(&url) else { continue };
-        let redirect_blocked = report_redirects(realm, n, &requested, false, guard.as_ref());
-        let redirected_away = |realm: &mut Realm, resp: &rabbithole_net::Response| match redirect_blocked {
-            Some(blocked) => blocked,
-            None => {
-                resp.url.without_fragment().to_string() != url.split('#').next().unwrap_or(&url)
-                    && crate::csp::blocks_script_element(realm, n, &resp.url, false, Some(&requested))
-            }
-        };
-        match r {
-            Ok(resp) if resp.status < 400 && !redirected_away(realm, &resp) && integrity_ok(integrity.as_ref(), &resp) && (!is_module || crate::modules::module_script_text(&resp).is_some()) => {
-                let source = if is_module {
-                    crate::modules::module_script_text(&resp).unwrap_or_default()
-                } else {
-                    rabbithole_net::decode_script(&resp.body, resp.charset.as_deref(), script_encoding)
-                };
-                if let Some(nonce) = crate::reflect::element_nonce(n).filter(|v| !v.is_empty()) {
-                    crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &url, &nonce);
-                }
+        any = true;
+        let PendingScriptFetch { node: n, url, is_module, external, .. } = fetch;
+        let event = match ready {
+            Some(ready) => {
                 let prev = state().borrow().current_script;
                 state().borrow_mut().current_script = current_script_for(n, is_module);
                 let dbg = std::env::var_os("RH_DEBUG_SCRIPTS").is_some();
                 let t = std::time::Instant::now();
-                if dbg {
-                    eprintln!("[script] async start {url} ({} bytes)", source.len());
-                }
-                // A task of its own; large bundles get time to compile.
-                realm.begin_task_with(crate::script_budget(source.len()));
                 state().borrow_mut().modules.fetch_failed = false;
-                let muted = !is_module && resp.opaque;
-                let r = if is_module {
-                    crate::modules::evaluate_entry(realm, &source, &url, true)
-                } else {
-                    realm.run_loaded_script(&source, &url, true, muted).map_err(|(_, e)| e)
+                let (r, muted) = match ready {
+                    ReadyScript::Module(id) => {
+                        realm.begin_task();
+                        (crate::modules::evaluate_compiled(realm, id), false)
+                    }
+                    ReadyScript::BadModule(error) => (Err(error), false),
+                    ReadyScript::Classic(source, muted) => {
+                        if dbg {
+                            eprintln!("[script] async start {url} ({} bytes)", source.len());
+                        }
+                        // A task of its own; large bundles get time to compile.
+                        realm.begin_task_with(crate::script_budget(source.len()));
+                        (realm.run_loaded_script(&source, &url, true, muted).map_err(|(_, e)| e), muted)
+                    }
                 };
                 if dbg {
                     eprintln!("[script] async done  {url} in {:?}", t.elapsed());
                 }
-                state().borrow_mut().current_script = prev;
-                let event = script_outcome(realm, r, is_module, &url, muted);
-                state().borrow_mut().pending_script_events.push((n, event));
+                if is_module {
+                    state().borrow_mut().current_script = prev;
+                    script_outcome(realm, r, is_module, &url, muted)
+                } else {
+                    let event = script_outcome(realm, r, is_module, &url, muted);
+                    // The checkpoint that ends a classic script still has it
+                    // as `document.currentScript`.
+                    realm.begin_task();
+                    realm.run_jobs();
+                    state().borrow_mut().current_script = prev;
+                    event
+                }
             }
-            _ => state().borrow_mut().pending_script_events.push((n, "error")),
+            None => "error",
+        };
+        if external || event == "error" {
+            state().borrow_mut().pending_script_events.push((n, event));
         }
         // HTML's "execute the script element" fires load or error for
         // this element before the next ready script can change its globals.
@@ -1649,6 +1690,48 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
         realm.run_jobs();
     }
     any
+}
+
+/// An inserted script that passed the checks of its response.
+enum ReadyScript {
+    Module(rabbithole_js::ModuleId),
+    /// A module that does not compile: the exception to report.
+    BadModule(Value),
+    /// Its text, and whether its errors are muted.
+    Classic(String, bool),
+}
+
+/// The checks of an inserted script's response: its policy after redirects,
+/// integrity and type. `None`: it does not run and gets an `error` event.
+fn check_script_fetch(realm: &mut Realm, fetch: &mut PendingScriptFetch) -> Option<ReadyScript> {
+    let n = fetch.node;
+    let requested = rabbithole_net::Url::parse_absolute(&fetch.url)?;
+    let redirect_blocked = report_redirects(realm, n, &requested, false, fetch.guard.as_ref());
+    let resp = fetch.result.take()?.ok().filter(|resp| resp.status < 400)?;
+    let redirected_away = match redirect_blocked {
+        Some(blocked) => blocked,
+        None => {
+            resp.url.without_fragment().to_string() != fetch.url.split('#').next().unwrap_or(&fetch.url)
+                && crate::csp::blocks_script_element(realm, n, &resp.url, false, Some(&requested))
+        }
+    };
+    if redirected_away || !integrity_ok(fetch.integrity.as_ref(), &resp) {
+        return None;
+    }
+    let module = if fetch.is_module { Some(crate::modules::module_script_text(&resp)?) } else { None };
+    if let Some(nonce) = crate::reflect::element_nonce(n).filter(|v| !v.is_empty()) {
+        crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &fetch.url, &nonce);
+    }
+    Some(match module {
+        Some(source) => {
+            realm.begin_task_with(crate::script_budget(source.len()));
+            match crate::modules::compile_entry(realm, &source, &fetch.url, true) {
+                Ok(id) => ReadyScript::Module(id),
+                Err(error) => ReadyScript::BadModule(error),
+            }
+        }
+        None => ReadyScript::Classic(rabbithole_net::decode_script(&resp.body, resp.charset.as_deref(), fetch.script_encoding), resp.opaque),
+    })
 }
 
 fn schedule_script_events(realm: &mut Realm) {

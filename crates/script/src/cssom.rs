@@ -5,7 +5,7 @@ use rabbithole_js::V;
 use crate::env::with_env;
 use std::rc::Rc;
 use crate::host::*;
-use rabbithole_css::{parse_declaration_list, Declaration, PseudoElement, Token};
+use rabbithole_css::{parse_declaration_list, parse_declaration_list_in, Declaration, PseudoElement, Token};
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_style::{ComputedStyle, Display, Length, Position};
 
@@ -3031,6 +3031,35 @@ pub(crate) fn cssom_specified_value(realm: &mut Realm, _: Value, args: &[Value])
     Ok(specified_value(&name, &tokens).map_or(Value::Null, |s| Value::str(&s)))
 }
 
+/// Whether the node's document is in quirks mode.
+fn in_quirks_mode(n: NodeRef) -> bool {
+    with_doc(n.doc, |d| d.quirks_mode == rabbithole_dom::QuirksMode::Quirks)
+}
+
+/// `value` with the units the unitless length quirk implies for `name`, or
+/// None when there is nothing to add.
+fn quirky_value(name: &str, value: &str) -> Option<String> {
+    if !rabbithole_css::takes_quirky_length(name) {
+        return None;
+    }
+    let mut tokens = rabbithole_css::Tokenizer::tokenize(value);
+    rabbithole_css::quirky_lengths(name, &mut tokens).then(|| tokens_to_css(&tokens))
+}
+
+/// `cssomQuirks(element)`: whether the sheet of a `<style>` or `<link>`
+/// parses in quirks mode.
+pub(crate) fn cssom_quirks(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(node_of(realm, &arg(args, 0)).is_some_and(in_quirks_mode)))
+}
+
+/// `cssomQuirkyValue(property, value)`: a declaration value of a quirks mode
+/// sheet, with its px units written.
+pub(crate) fn cssom_quirky_value(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let name = arg_str(realm, args, 0)?;
+    let value = arg_str(realm, args, 1)?;
+    Ok(Value::str(&quirky_value(&name, &value).unwrap_or(value)))
+}
+
 fn parse_style(n: NodeRef) -> DeclList {
     // Read text and type information together. A CSP-refused attribute
     // remains invisible to CSSOM, including its typed declarations.
@@ -3041,12 +3070,12 @@ fn parse_style(n: NodeRef) -> DeclList {
         let text = d.attr(n.node, "style").unwrap_or_default().to_owned();
         (text, d.typed_style_flags(n.node))
     });
-    parse_style_text(&text, bits)
+    parse_style_text(&text, bits, in_quirks_mode(n))
 }
 
 /// The declarations of a style attribute value.
-fn parse_style_text(text: &str, typed: u8) -> DeclList {
-    let decls: Vec<Declaration> = parse_declaration_list(text);
+fn parse_style_text(text: &str, typed: u8, quirks: bool) -> DeclList {
+    let decls: Vec<Declaration> = parse_declaration_list_in(text, quirks);
     let mut list = DeclList { items: Vec::with_capacity(decls.len()), typed };
     for d in decls {
         if typed != 0 && typed & alpha_bit(&d.name) != 0 && matches!(d.value.as_slice(), [Token::Percentage(_)]) {
@@ -3133,7 +3162,7 @@ fn set_declaration_text(realm: &mut Realm, this: Value, args: &[Value]) -> JsRes
     };
     let value = arg(args, 0);
     let value = if value.is_null() { String::new() } else { realm.to_rust_string(value)? };
-    let list = parse_style_text(&value, 0);
+    let list = parse_style_text(&value, 0, in_quirks_mode(n));
     let text = if list.items.is_empty() { String::new() } else { list.css_text() };
     // Assigning cssText reparses declarations even if the resulting
     // attribute text is identical to the previous serialization.
@@ -3244,6 +3273,8 @@ fn set_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, import
     let value = value.trim();
     let closed = close_open_blocks(value);
     let value = closed.as_deref().unwrap_or(value);
+    let quirky = if in_quirks_mode(n) { quirky_value(prop, value) } else { None };
+    let value = quirky.as_deref().unwrap_or(value);
     if prop == "all" && !value.is_empty() && rabbithole_style::cascade::supports_declaration("all", &rabbithole_css::Tokenizer::tokenize(value)) == Some(false) {
         return;
     }
@@ -4434,7 +4465,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 all.iter().map(|f| if fonts::is_generic(f) { f.clone() } else { fonts::family_name_css(f) }).collect::<Vec<_>>().join(", ")
             } else if s.font_family_list.is_empty() {
                 match s.font_family {
-                    rabbithole_gfx::Family::Sans => "sans-serif".into(),
+                    rabbithole_gfx::Family::Sans | rabbithole_gfx::Family::System | rabbithole_gfx::Family::Default => "sans-serif".into(),
                     rabbithole_gfx::Family::Serif => "serif".into(),
                     rabbithole_gfx::Family::Mono => "monospace".into(),
                 }
@@ -5089,27 +5120,51 @@ fn resize_box(n: NodeRef) -> Option<[f64; 7]> {
 /// measured geometry survives a callback or a rendering update here.
 pub(crate) fn resize_box_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Bool(false)) };
-    let V::Object(id) = arg(args, 1).v() else { return Ok(Value::Bool(false)) };
-    let rabbithole_js::ObjectKind::TypedArray(view) = &realm.obj(id).kind else { return Ok(Value::Bool(false)) };
-    if view.kind != rabbithole_js::heap::TypedArrayKind::Float64
-        || rabbithole_js::builtins::typed_array::typed_array_length(realm, view) < 7
-    {
-        return Ok(Value::Bool(false));
-    }
     let Some(values) = resize_box(n) else { return Ok(Value::Bool(false)) };
-    for (i, v) in values.into_iter().enumerate() {
-        rabbithole_js::builtins::typed_array_set(realm, view, i, v);
+    Ok(Value::Bool(arg_float_view(realm, &arg(args, 1), &values)))
+}
+
+/// Write `values` to the start of a Float64Array (false: it is not one, or
+/// is too short).
+pub(crate) fn arg_float_view(realm: &mut Realm, array: &Value, values: &[f64]) -> bool {
+    let V::Object(id) = array.v() else { return false };
+    let rabbithole_js::ObjectKind::TypedArray(view) = &realm.obj(id).kind else { return false };
+    if view.kind != rabbithole_js::heap::TypedArrayKind::Float64
+        || rabbithole_js::builtins::typed_array::typed_array_length(realm, view) < values.len()
+    {
+        return false;
     }
-    Ok(Value::Bool(true))
+    for (i, v) in values.iter().enumerate() {
+        rabbithole_js::builtins::typed_array_set(realm, view, i, *v);
+    }
+    true
+}
+
+/// Does a Float64Array start with `values`?
+pub(crate) fn float_view_is(realm: &Realm, array: &Value, values: &[f64]) -> bool {
+    let V::Object(id) = array.v() else { return false };
+    let rabbithole_js::ObjectKind::TypedArray(view) = &realm.obj(id).kind else { return false };
+    view.kind == rabbithole_js::heap::TypedArrayKind::Float64
+        && rabbithole_js::builtins::typed_array::typed_array_length(realm, view) >= values.len()
+        && values.iter().enumerate().all(|(i, v)| rabbithole_js::builtins::typed_array::get_element(realm, view, i).and_then(|x| x.as_number()) == Some(*v))
+}
+
+/// `getComputedStyle(n)[property]` of an element without pending sheets.
+pub(crate) fn resolved_value(n: NodeRef, property: &str) -> Option<String> {
+    style_value(n, property, ValueStage::Resolved)
 }
 
 /// Is the element in the skipped contents of an ancestor (CSS Contain 2
 /// §4: no resize observations there)?
 pub(crate) fn in_skipped_contents_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(n) = node_of(realm, &arg(args, 0)).filter(|n| n.doc == 0) else { return Ok(Value::Bool(false)) };
-    Ok(Value::Bool(with_env(|env| {
+    Ok(Value::Bool(in_skipped_contents(n.node)))
+}
+
+pub(crate) fn in_skipped_contents(node: rabbithole_dom::NodeId) -> bool {
+    with_env(|env| {
         let mut ancestors = Vec::new();
-        let mut cur = env.doc().flat_parent(n.node);
+        let mut cur = env.doc().flat_parent(node);
         while let Some(a) = cur.filter(|&a| a != rabbithole_dom::Document::ROOT) {
             ancestors.push(a);
             cur = env.doc().flat_parent(a);
@@ -5128,7 +5183,7 @@ pub(crate) fn in_skipped_contents_native(realm: &mut Realm, _: Value, args: &[Va
             }
         }
         false
-    })))
+    })
 }
 
 /// A retained computed declaration observes stylesheet edits in the same task.

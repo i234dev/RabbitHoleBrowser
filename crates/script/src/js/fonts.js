@@ -171,18 +171,7 @@
         N.loadFontFamilies([bare(st.family)]);
       }
       if (st.css) {
-        // A style sheet's face is loaded by the engine, which alone knows its URL.
-        (st.hasUrl ? engineIdle() : Promise.resolve()).then(() => {
-          refreshCss();
-          if (!st.engineLoaded) {
-            st.status = 'error';
-            st.reject(domError('A network error occurred.', 'NetworkError'));
-          } else {
-            st.status = 'loaded';
-            st.resolve(this);
-          }
-          loadedOne(this, st.status === 'loaded');
-        });
+        settleCss(this);
         return st.loaded;
       }
       if (!st.cssUrl) {
@@ -328,7 +317,7 @@
       const check = () => {
         if (N.flushStyles) N.flushStyles();
         if (!N.fontLoadsPending || !N.fontLoadsPending()) res();
-        else setTimeout(check, 10);
+        else N.afterNetwork(check);
       };
       check();
     });
@@ -344,6 +333,9 @@
     const pool = all.filter((f) => f[S].css);
     const own = all.filter((f) => !f[S].css);
     const next = [];
+    // Faces the engine began to load unasked (still on their way at the
+    // first paint).
+    const started = [];
     for (const d of N.cssFontFaces()) {
       const key = faceKey(d);
       const at = pool.findIndex((f) => f[S].key === key);
@@ -361,13 +353,19 @@
         fs.loaded.catch(() => {});
         if (d.status === 'loaded') fs.resolve(f);
       }
+      if (d.status === 'loading' && (at < 0 || f[S].status === 'unloaded')) { f[S].status = 'loading'; started.push(f); }
       next.push(f);
     }
     const same = next.length + own.length === all.length && next.concat(own).every((f, i) => f === all[i]);
-    if (same) return;
-    st.faces.clear();
-    for (const f of next) st.faces.add(f);
-    for (const f of own) st.faces.add(f);
+    if (!same) {
+      st.faces.clear();
+      for (const f of next) st.faces.add(f);
+      for (const f of own) st.faces.add(f);
+    }
+    if (started.length) {
+      setLoading();
+      started.forEach(settleCss);
+    }
   }
   function parseFontFamilies(font) {
     font = String(font);
@@ -382,11 +380,28 @@
     st.ready = new Promise((res) => { st.readyResolve = res; });
     setTimeout(() => fontSet.dispatchEvent(new FontFaceSetLoadEvent('loading', { fontfaces: Array.from(st.faces).filter((f) => f.status === 'loading') })), 0);
   }
+  // A style sheet's face is loaded by the engine, which alone knows its URL.
+  function settleCss(face) {
+    const st = face[S];
+    (st.hasUrl ? engineIdle() : Promise.resolve()).then(() => {
+      refreshCss();
+      if (!st.engineLoaded) {
+        st.status = 'error';
+        st.reject(domError('A network error occurred.', 'NetworkError'));
+      } else {
+        st.status = 'loaded';
+        st.resolve(face);
+      }
+      loadedOne(face, st.status === 'loaded');
+    });
+  }
   function loadedOne(face, ok) {
     if (!fontSet) return;
     const st = fontSet[S];
-    if (!st.faces.has(face)) return;
-    (ok ? st.loadedFaces : st.failedFaces).push(face);
+    // (A face whose rule went away while it loaded must not keep the set
+    // loading.)
+    if (st.faces.has(face)) (ok ? st.loadedFaces : st.failedFaces).push(face);
+    else if (st.status !== 'loading') return;
     if (Array.from(st.faces).some((f) => f.status === 'loading')) return;
     st.status = 'loaded';
     const loaded = st.loadedFaces.splice(0), failed = st.failedFaces.splice(0);

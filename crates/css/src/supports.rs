@@ -45,7 +45,14 @@ pub fn set_declaration_validator(f: DeclarationValidator) {
 
 /// Evaluate the prelude of an `@supports` rule.
 pub fn evaluate(prelude: &[Token]) -> bool {
-    let mut p = Cond { toks: trim(prelude), pos: 0 };
+    evaluate_in(prelude, false)
+}
+
+/// [`evaluate`] for a rule of a sheet that is (`quirks`) or is not parsed in
+/// quirks mode: quirky lengths are valid in the former's conditions, though
+/// never in `CSS.supports()`.
+pub(crate) fn evaluate_in(prelude: &[Token], quirks: bool) -> bool {
+    let mut p = Cond { toks: trim(prelude), pos: 0, quirks };
     let r = p.condition();
     r.unwrap_or(false) && p.pos == p.toks.len()
 }
@@ -70,6 +77,7 @@ pub fn evaluate_script_condition(tokens: &[Token]) -> bool {
 struct Cond<'a> {
     toks: &'a [Token],
     pos: usize,
+    quirks: bool,
 }
 
 impl<'a> Cond<'a> {
@@ -143,9 +151,14 @@ impl<'a> Cond<'a> {
                 let inner = self.group()?;
                 // A nested condition or a declaration.
                 if let Some((name,value)) = declaration_parts(inner) {
+                    if self.quirks {
+                        let mut value = value.to_vec();
+                        crate::quirky_lengths(&name.to_ascii_lowercase(), &mut value);
+                        return Some(evaluate_property(name, &value));
+                    }
                     return Some(evaluate_property(name,value));
                 }
-                let mut sub = Cond { toks: inner, pos: 0 };
+                let mut sub = Cond { toks: inner, pos: 0, quirks: self.quirks };
                 let v = sub.condition();
                 // Unknown syntax inside parentheses is false, not an error.
                 Some(v.unwrap_or(false) && sub.pos == inner.len())

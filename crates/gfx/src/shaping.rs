@@ -208,6 +208,7 @@ fn system_face_ranges(path: &std::path::Path, index: u32) -> Option<Arc<Vec<(u32
 
 #[cfg(any(unix, windows))]
 fn read_cmap_ranges(path: &std::path::Path, index: u32) -> Option<Vec<(u32, u32)>> {
+    let index = index & 0xffff; // (an instance has the characters of its font)
     use crate::font_ext::sfnt::{face_offset, find_table, rd16, table_directory};
     let file: Arc<std::fs::File> = match FONT_OPENER.get() {
         Some(open) => open(path)?,
@@ -339,12 +340,22 @@ fn shared_mapping(path: &std::path::Path) -> Option<Arc<crate::facebytes::Mappin
     Some(map)
 }
 
+/// The `index` of a system face that stands for the instance of a variable
+/// font at `weight`, in text size: the upper half holds the weight.
+pub(crate) fn instance_index(index: u32, weight: u16) -> u32 {
+    index & 0xffff | u32::from(weight) << 16
+}
+
+fn instance_weight(index: u32) -> Option<f32> {
+    Some(index >> 16).filter(|w| *w > 0).map(|w| w as f32)
+}
+
 /// Bytes of a system font face: a shared read-only file mapping on unix (the
 /// face is parsed in place by its collection index), else a heap copy of
 /// the extracted face.
-fn shared_face_bytes(path: &std::path::Path, index: u32) -> Option<FaceBytes> {
+pub(crate) fn shared_face_bytes(path: &std::path::Path, index: u32) -> Option<FaceBytes> {
     #[cfg(unix)]
-    if let Some(map) = shared_mapping(path) {
+    if let Some(map) = shared_mapping(path).filter(|_| instance_weight(index).is_none()) {
         let fb = FaceBytes::mapped(map, index);
         // Only a face that parses in place is served from the mapping.
         if rustybuzz::ttf_parser::Face::parse(&fb, index).is_ok() {
@@ -370,6 +381,18 @@ fn shared_heap_face_bytes(path: &std::path::Path, index: u32) -> Option<Arc<Vec<
     }
     // Read outside the lock; a racing thread may read it too, the later
     // insert simply replaces the entry.
+    if let Some(weight) = instance_weight(index) {
+        let whole = shared_face_bytes(path, index & 0xffff)?;
+        // Sizes share the instance: the lowest optical size is the one for
+        // running text, and the tracking that of 15 px.
+        use crate::font_ext::instance::{instantiate_tracked, tracking};
+        let made = instantiate_tracked(&whole, &[(*b"wght", weight), (*b"opsz", 1.0)], tracking(&whole, 15.0));
+        let bytes = Arc::new(made.unwrap_or_else(|| whole.to_vec()));
+        if let Ok(mut c) = cache.lock() {
+            c.insert(key, Arc::downgrade(&bytes));
+        }
+        return Some(bytes);
+    }
     #[cfg(any(unix, windows))]
     let installed = FONT_OPENER.get().is_some();
     #[cfg(not(any(unix, windows)))]
@@ -889,6 +912,11 @@ impl FontContext {
             .map(|(i, p)| UnitGlyph { glyph: i.glyph_id.min(u16::MAX as u32 - 1) as u16, cluster: i.cluster, x_advance: p.x_advance, x_offset: p.x_offset, y_offset: p.y_offset })
             .collect();
         let run = Arc::new(UnitRun { glyphs, upem: face.units_per_em() as f32 });
+        // (A word of many lines is asked for by every start and every rest of
+        // it: kept, they would take the square of its length.)
+        if text.len() > 1024 {
+            return Some(run);
+        }
         let mut cache = self.shaping.cache.borrow_mut();
         if self.shaping.cache_len.get() > 60_000 {
             cache.clear();

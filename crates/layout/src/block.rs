@@ -159,6 +159,10 @@ pub(crate) struct Layouter<'a> {
     pub(crate) column_frame: Option<(f32, f32, u32)>,
     /// Recording a flow to break into columns, including balanced ones.
     pub(crate) in_column_flow: bool,
+    /// The number of this layout (see `LayoutCache::pass`).
+    pub(crate) pass: u32,
+    /// Some content was laid out in columns.
+    pub(crate) saw_columns: bool,
     /// The space really left for the first row of nested multi-column
     /// containers (by element), and whether such a correcting layout is
     /// in progress.
@@ -172,10 +176,10 @@ pub(crate) struct Layouter<'a> {
     inline_cbs_needed: Option<bool>,
     /// Whether `FontContext::select_family` & co. are implemented.
     pub font_ext: bool,
-    /// Cache of family-list lookups: (families joined, weight, italic) → font.
-    font_cache: HashMap<(String, u16, bool, u16), FontId>,
-    /// The last `font_cache` lookup: (families, weight, italic, stretch) → font.
-    last_font: Option<(Vec<String>, u16, bool, u16, FontId)>,
+    /// Cache of family-list lookups: (families joined, generic, weight, italic, stretch) → font.
+    font_cache: HashMap<(String, rabbithole_gfx::Family, u16, bool, u16), FontId>,
+    /// The last `font_cache` lookup: (families, generic, weight, italic, stretch) → font.
+    last_font: Option<(Vec<String>, rabbithole_gfx::Family, u16, bool, u16, FontId)>,
     /// (face, feature props by address, inter-character) → feature variant
     /// (the computed styles outlive a layout pass).
     feature_cache: HashMap<(usize, usize, bool, bool), FontId>,
@@ -271,6 +275,24 @@ fn sizing_keyword(l: Length) -> bool {
 #[inline]
 pub(crate) fn calc_size_basis_is_intrinsic(l: Length) -> bool {
     rabbithole_style::is_calc_size(l) && rabbithole_style::calc_size_needs_intrinsic(l, None)
+}
+
+/// A `calc-size()` whose `size` is the box's automatic size: it stretches
+/// where an automatic size does.
+#[inline]
+pub(crate) fn is_auto_calc_size(l: Length) -> bool {
+    rabbithole_style::is_calc_size(l) && matches!(rabbithole_style::calc_size_of(l).as_deref(), Some(rabbithole_style::MathNode::CalcSize(c)) if innermost_keyword(&c.0) == Some("auto"))
+}
+
+/// The inner size a `calc-size()` gives when the inner size its keyword
+/// stands for is `inner`; `inner` itself for any other length.
+#[inline]
+pub(crate) fn calc_size_of_inner(l: Length, base: Option<f32>, inner: f32, border_box: bool, pb: f32) -> f32 {
+    if !rabbithole_style::is_calc_size(l) {
+        return inner;
+    }
+    let extra = if border_box { pb } else { 0.0 };
+    rabbithole_style::resolve_calc_size(l, base, Some(inner + extra)).map_or(inner, |v| (v - extra).max(0.0))
 }
 
 /// Quirks mode: whether a percentage (or other containing-block relative)
@@ -675,6 +697,8 @@ impl<'a> Layouter<'a> {
             refitting: false,
             column_frame: None,
             in_column_flow: false,
+            pass: crate::incremental::next_pass(),
+            saw_columns: false,
             column_rooms: Vec::new(),
             column_retry: false,
             flex_scratch: Vec::new(),
@@ -775,12 +799,12 @@ impl<'a> Layouter<'a> {
         if self.font_ext && !style.font_family_list.is_empty() {
             // Consecutive text mostly shares its font: compare with the
             // last lookup before building the cache key.
-            if let Some((families, weight, italic, stretch, f)) = &self.last_font {
-                if *weight == style.font_weight && *italic == style.is_italic() && *stretch == style.font_stretch_percent() && *families == style.font_family_list {
+            if let Some((families, generic, weight, italic, stretch, f)) = &self.last_font {
+                if *generic == style.font_family && *weight == style.font_weight && *italic == style.is_italic() && *stretch == style.font_stretch_percent() && *families == style.font_family_list {
                     return *f;
                 }
             }
-            let key = (style.font_family_list.join(","), style.font_weight, style.is_italic(), style.font_stretch_percent());
+            let key = (style.font_family_list.join(","), style.font_family, style.font_weight, style.is_italic(), style.font_stretch_percent());
             let f = match self.font_cache.get(&key) {
                 Some(f) => *f,
                 None => {
@@ -789,7 +813,7 @@ impl<'a> Layouter<'a> {
                     f
                 }
             };
-            self.last_font = Some((style.font_family_list.clone(), style.font_weight, style.is_italic(), style.font_stretch_percent(), f));
+            self.last_font = Some((style.font_family_list.clone(), style.font_family, style.font_weight, style.is_italic(), style.font_stretch_percent(), f));
             return f;
         }
         self.ctx.fonts.select(style.font_family, style.font_weight, style.is_italic())
@@ -886,7 +910,14 @@ impl<'a> Layouter<'a> {
         let root_definite = height_definite(&root, true);
         self.apply_relative(&mut root, vp_w, Some(vp_h), root_definite, false);
         if self.ctx.styles.any_motion_path { crate::motion::apply(&root, Rect::new(0.0, 0.0, vp_w, vp_h)); }
-        let (max_r, max_b) = bounds(&root);
+        // Boxes broken into columns or moved along a path are changed in
+        // place: nothing is kept then.
+        let keep = !self.saw_columns && !self.ctx.styles.any_motion_path;
+        if !keep {
+            forget_extents(&root);
+        }
+        let (max_r, max_b) = bounds(&root, keep);
+        debug_assert_eq!((max_r, max_b), bounds(&root, false), "kept extents");
         doc_h = doc_h.max(max_b);
         let (mut doc_w, mut scroll_left) = (vp_w.max(max_r.min(100_000.0)), 0.0);
         // A vertical root is one transposed box to `bounds`: measure its
@@ -920,6 +951,8 @@ impl<'a> Layouter<'a> {
             viewport_anchored: false,
             clamped_scroll: self.clamped_scroll,
             fragmented: Default::default(),
+            lookup: Default::default(),
+            scroll_backgrounds: Default::default(),
         }
     }
 
@@ -1432,10 +1465,8 @@ impl<'a> Layouter<'a> {
         // its content origin): the contents can be reused only next to the
         // same floats.
         let float_env = if b.bfc_root { Vec::new() } else { bfc.relative_from(origin, content_y) };
-        // Table cells are adjusted after layout (vertical-align), so their
-        // contents are not where the cache expects them.
         let flex_limits = (b.formatting == Formatting::Flex && explicit_h.is_none()).then(|| self.height_limits(&style, cb.height, pb_v));
-        let cacheable = b.kind != BoxKind::TableCell && self.clamp.is_none() && self.column_frame.is_none() && b.style.line_clamp.is_none()
+        let cacheable = !(b.kind == BoxKind::TableCell && self.in_column_flow) && self.clamp.is_none() && self.column_frame.is_none() && b.style.line_clamp.is_none()
             // Percentage min/max heights of a flex container depend on its
             // containing block, which the cache entry does not record.
             && !(flex_limits.is_some() && (style.min_height.has_percent() || style.max_height.has_percent()));
@@ -1456,7 +1487,7 @@ impl<'a> Layouter<'a> {
                     && c.trim_in == trim_in
                     && crate::float::same_floats(&c.float_env, &float_env)
             })
-            .map(|c| (c.inner_h, crate::incremental::contents_fingerprint(b, prev_origin.0, prev_origin.1), c.content_h, c.collapsed_bottom_margin, c.bottom_margins, c.float_extent, c.escaped.clone()));
+            .map(|c| (c.inner_h, crate::incremental::contents_fingerprint(b, prev_origin.0 + c.shift.0, prev_origin.1 + c.shift.1), c.content_h, c.collapsed_bottom_margin, c.bottom_margins, c.float_extent, c.escaped.clone()));
         let reuse = prev_cache.filter(|c| {
             cacheable
                 // A measuring layout (grid tracks not published) can use one
@@ -1471,16 +1502,20 @@ impl<'a> Layouter<'a> {
                 && crate::float::same_floats(&c.float_env, &float_env)
         });
         crate::incremental::count(reuse.is_some(), had_cache);
-        b.reused_layout = reuse.is_some();
-        let (content_h, float_extent) = if let Some(c) = reuse {
+        // Contents laid out in this very layout (a table measured, then
+        // placed) still wait for their relative offsets.
+        let hit = reuse.is_some();
+        b.reused_layout = reuse.as_ref().is_some_and(|c| c.pass != self.pass);
+        let (content_h, float_extent) = if let Some(mut c) = reuse {
             if !c.grid_publication {
                 self.grid_layouts += 1;
             }
             // Same constraints as last time: move the old contents.
             // The contents follow their origin: their relative geometry (and
             // its memoized fingerprint) is unchanged.
-            let fp = b.contents_fp.get();
-            crate::table::translate_contents(b, b.content_rect.x - prev_origin.0, content_y - prev_origin.1);
+            let shift = std::mem::take(&mut c.shift);
+            let fp = b.contents_fp.get().filter(|_| shift == (0.0, 0.0));
+            crate::table::translate_contents(b, b.content_rect.x - prev_origin.0 - shift.0, content_y - prev_origin.1 - shift.1);
             b.contents_fp.set(fp);
             b.collapsed_bottom_margin = c.collapsed_bottom_margin;
             b.bottom_margins = c.bottom_margins;
@@ -1499,6 +1534,9 @@ impl<'a> Layouter<'a> {
             let floats_before = bfc.len();
             let grid_layouts = self.grid_layouts;
             b.contents_fp.set(None);
+            for c in &b.children {
+                c.extent.set(None);
+            }
             self.flex_limits = flex_limits;
             let saved_ortho = (self.ortho_scroller, self.ortho_cb_max);
             if self.has_orthogonal_flow {
@@ -1558,6 +1596,8 @@ impl<'a> Layouter<'a> {
                 escaped,
                 alt_h,
                 grown_w: b.content_rect.w - inner_cb.width,
+                shift: (0.0, 0.0),
+                pass: self.pass,
             });
             (content_h, float_extent)
         };
@@ -1681,12 +1721,13 @@ impl<'a> Layouter<'a> {
         // An `<input>` shows its one line of text centered vertically in
         // its content box, whatever its height (Material fields with
         // `height: 28px; padding: 13px 15px`, short boxes with a large
-        // line-height, ...). Reused contents were centered already.
-        if !b.reused_layout && b.pseudo.is_none() {
+        // line-height, ...). Reused contents were centered already, but
+        // are not where `align-content` puts them.
+        if (!hit || style.align_content != rabbithole_style::ContentDistribution::Stretch) && b.pseudo.is_none() {
             if style.align_content != rabbithole_style::ContentDistribution::Stretch {
-                self.align_block_contents(b, &style, h, float_extent.map_or(content_h, |fe| content_h.max(fe)));
+                self.align_block_contents(b, &style, h, float_extent.map_or(content_h, |fe| content_h.max(fe)), hit);
             } else if (h - content_h).abs() > 0.01 {
-                self.align_block_contents(b, &style, h, content_h);
+                self.align_block_contents(b, &style, h, content_h, hit);
             }
         }
         if explicit_h.is_some() || (h - content_h).abs() > 0.01 {
@@ -1713,7 +1754,7 @@ impl<'a> Layouter<'a> {
         b.fixed = style.position == Position::Fixed;
         self.finish_scroll_container(b);
         // (Reused contents carry the first line's colors already.)
-        if let Some(fl) = b.node.filter(|_| self.ctx.styles.any_first_line && !b.reused_layout).and_then(|n| self.ctx.styles.pseudo(n, rabbithole_css::PseudoElement::FirstLine)) {
+        if let Some(fl) = b.node.filter(|_| self.ctx.styles.any_first_line && !hit).and_then(|n| self.ctx.styles.pseudo(n, rabbithole_css::PseudoElement::FirstLine)) {
             crate::first_letter::apply_first_line_color(b, fl);
         }
         if recheck_floats && b.rect.h > 1.0 {
@@ -1763,7 +1804,7 @@ impl<'a> Layouter<'a> {
     /// Center a form control's contents in its content box, or apply
     /// `align-content` to a block container's (h: used content height).
     #[inline(never)]
-    fn align_block_contents(&mut self, b: &mut LayoutBox, style: &ComputedStyle, h: f32, content_h: f32) {
+    fn align_block_contents(&mut self, b: &mut LayoutBox, style: &ComputedStyle, h: f32, content_h: f32, hit: bool) {
         // Buttons and drop-down menus center their contents too (when
         // they fit).
         let center = match self.control_kind(b) {
@@ -1773,7 +1814,9 @@ impl<'a> Layouter<'a> {
             _ => false,
         };
         if center {
-            crate::table::translate_contents(b, 0.0, (h - content_h) / 2.0);
+            if !hit {
+                crate::table::translate_contents(b, 0.0, (h - content_h) / 2.0);
+            }
         } else if style.align_content != rabbithole_style::ContentDistribution::Stretch && matches!(b.formatting, Formatting::Block | Formatting::Inline) && b.kind != BoxKind::TableCell {
             // `align-content` on a block container (CSS Align §5.4):
             // the contents (floats included) as one alignment subject.
@@ -1790,9 +1833,7 @@ impl<'a> Layouter<'a> {
             };
             let shift = if free < 0.0 && !style.align_content_flags.has(AlignFlags::UNSAFE) { 0.0 } else { free * frac };
             if shift.abs() > 0.001 {
-                crate::table::translate_contents(b, 0.0, shift);
-                // A shifted layout is never reused.
-                b.layout_cache = None;
+                crate::table::shift_contents(b, 0.0, shift);
             }
         }
     }
@@ -3444,7 +3485,10 @@ impl<'a> Layouter<'a> {
         let table = matches!(c.formatting, Formatting::Table | Formatting::TableWrapper);
         let limit_stretch_w = rabbithole_style::is_stretch(style.min_width) || rabbithole_style::is_stretch(style.max_width);
         let any_stretch_w = limit_stretch_w || rabbithole_style::is_stretch(style.width);
-        let (mut mode, mut avail) = match (l, r, style.width.is_auto()) {
+        let border_box = style.box_sizing == BoxSizing::BorderBox;
+        let calc_stretches = ratio.is_none() && c.kind != BoxKind::Image;
+        let auto_like = |l: Length| l.is_auto() || calc_stretches && is_auto_calc_size(l);
+        let (mut mode, mut avail) = match (l, r, auto_like(style.width)) {
             (Some(l), Some(r), true) if table || (anchored.is_some() && style.justify_self != ItemAlign::Stretch) => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
             // An auto width between two insets is fit-content when
             // `justify-self` aligns the box (CSS Align §6.1, Position §4).
@@ -3453,7 +3497,7 @@ impl<'a> Layouter<'a> {
                 && abs_align_fraction_bl(style.justify_self, rabbithole_style::AlignMods::of_item(style.justify_self, style.justify_self_flags), false, false, true).is_some()
                 => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
             // (A `stretch` minimum or maximum fills the space between the insets.)
-            (Some(l), Some(r), true) => (WidthMode::Fixed((cb.w - l - r - ml - mr - pb_h).max(0.0)), if limit_stretch_w { (cb.w - l - r).max(0.0) } else { cb.w }),
+            (Some(l), Some(r), true) => (WidthMode::Fixed(calc_size_of_inner(style.width, Some(cb.w), (cb.w - l - r - ml - mr - pb_h).max(0.0), border_box, pb_h)), if limit_stretch_w { (cb.w - l - r).max(0.0) } else { cb.w }),
             _ => {
                 // With both insets auto the box starts at its static
                 // position (CSS 2.1 §10.3.7); one left of the containing
@@ -3524,7 +3568,7 @@ impl<'a> Layouter<'a> {
         // between two insets fit-content (CSS Align §6.2).
         let fit_h = static_rect.is_some()
             && anchored.is_none()
-            && style.height.is_auto()
+            && auto_like(style.height)
             && !matches!(style.align_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch)
             && abs_align_fraction_bl(style.align_self, rabbithole_style::AlignMods::of_item(style.align_self, style.align_self_flags), false, false, false).is_some();
         // A replaced box's `stretch` height fills the inset-modified block.
@@ -3550,11 +3594,11 @@ impl<'a> Layouter<'a> {
         // between them (CSS 2.1 §10.6.4; overlays, outlines, `inset: 0`).
         if let Some(height) = ratio_stretched_height {
             self.forced_content_height = Some(height);
-        } else if let (Some(t), Some(bt), true) = (t, btm, style.height.is_auto()) {
+        } else if let (Some(t), Some(bt), true) = (t, btm, auto_like(style.height)) {
             if c.kind != BoxKind::Image && ratio.is_none() {
                 // (A table is not stretched by the insets either.)
                 if (anchored.is_none() && !fit_h && !table) || style.align_self == ItemAlign::Stretch {
-                    self.forced_content_height = Some((cb.h - t - bt - mt - mb - pb_v).max(0.0));
+                    self.forced_content_height = Some(calc_size_of_inner(style.height, Some(cb.h), (cb.h - t - bt - mt - mb - pb_v).max(0.0), border_box, pb_v));
                 }
             }
         } else if rabbithole_style::is_stretch(style.height) && c.kind != BoxKind::Image && anchored.is_none() {
@@ -3757,7 +3801,9 @@ impl<'a> Layouter<'a> {
     fn apply_relative(&mut self, b: &mut LayoutBox, cbw: f32, cbh: Option<f32>, definite: bool, cb_rtl: bool) -> bool {
         let (iw, ih) = (b.content_rect.w, b.content_rect.h);
         let mut moved = false;
-        if !b.reused_layout {
+        // (A cell's height is its row's, which can change around contents
+        // that did not: a percentage of it does too.)
+        if !b.reused_layout || b.kind == BoxKind::TableCell {
             // Flex and grid items are sized by their container: their
             // heights (and the container's, for them) count as definite.
             let items = matches!(b.formatting, Formatting::Flex | Formatting::Grid);
@@ -3780,8 +3826,11 @@ impl<'a> Layouter<'a> {
                 let d = items || height_definite(&b.children[i], definite);
                 moved |= self.apply_relative(&mut b.children[i], iw, inner_h, d, rtl);
             }
-            if moved && b.clips {
-                self.refresh_scroll_extent(b);
+            if moved {
+                b.extent.set(None);
+                if b.clips {
+                    self.refresh_scroll_extent(b);
+                }
             }
         }
         if b.style.position == Position::Sticky {
@@ -4479,9 +4528,17 @@ pub(crate) fn scroll_contents(b: &mut LayoutBox, dx: f32, dy: f32) {
     }
 }
 
+fn forget_extents(b: &LayoutBox) {
+    b.extent.set(None);
+    b.children.iter().for_each(forget_extents);
+}
+
 /// Max right / bottom extents of the tree (border boxes and lines, where
-/// their transforms put them).
-fn bounds(b: &LayoutBox) -> (f32, f32) {
+/// their transforms put them). With `keep`, each box remembers its own, and
+/// below a box whose contents were not laid out again those are used:
+/// nothing there changed (absolutely positioned boxes, which their containing
+/// block lays out from above, are left out by `no_abs_below`).
+fn bounds(b: &LayoutBox, keep: bool) -> (f32, f32) {
     if b.is_top_layer_root() || b.fixed && b.flow == Flow::Absolute {
         return (0.0, 0.0);
     }
@@ -4509,8 +4566,13 @@ fn bounds(b: &LayoutBox) -> (f32, f32) {
             if !clip_y { btm = btm.max(f.rect.bottom()); }
         }
     }
+    let same_below = keep && b.reused_layout && b.no_abs_below;
     for c in &b.children {
-        let (cr, cb) = bounds(c);
+        let kept = if same_below { c.extent.get() } else { None };
+        let (cr, cb) = kept.unwrap_or_else(|| bounds(c, keep));
+        if keep {
+            c.extent.set(Some((cr, cb)));
+        }
         if !clip_x { r = r.max(cr); }
         if !clip_y { btm = btm.max(cb); }
     }
@@ -4598,7 +4660,7 @@ fn escaping_bounds(b: &LayoutBox) -> (f32, f32) {
     for c in &b.children {
         let (r, btm) = if c.flow == Flow::Absolute {
             if c.style.position == Position::Fixed { continue; }
-            bounds(c)
+            bounds(c, false)
         } else if c.no_abs_below || c.style.establishes_abs_containing_block() {
             continue;
         } else {

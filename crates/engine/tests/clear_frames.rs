@@ -53,6 +53,8 @@ fn the_page_shows_where_a_frame_paints_nothing() {
         (framed("<style>html{background:#0f0}</style>"), ["#00ff00", "#00ff00"]),
         (framed("<body style='background:linear-gradient(#0f0,#0f0)'>"), ["#00ff00", "#00ff00"]),
         // Another color scheme than the element's.
+        (framed("<style>:root{color-scheme:dark}</style><body style='margin:0'><div style='width:40px;height:40px;background:#00f'></div>"), ["#0000ff", "#121212"]),
+        (format!("<style>iframe{{color-scheme:dark}}</style>{}", framed("<style>:root{color-scheme:dark}</style><body style='margin:0'><div style='width:40px;height:40px;background:#00f'></div>")), ["#0000ff", "#ffee00"]),
         (format!("<style>iframe{{color-scheme:dark}}</style>{}", framed(BLUE_BOX)), ["#0000ff", "#ffffff"]),
     ] {
         let (engine, mut page) = load(&body);
@@ -63,6 +65,23 @@ fn the_page_shows_where_a_frame_paints_nothing() {
             (v(a) - v(b)).abs() <= 1
         });
         assert!(got.iter().zip(expected).all(|(a, b)| near(a, b)), "{got:?} for {expected:?}: {body}");
+    }
+}
+
+/// A page on its own lies on the canvas of its color scheme.
+#[test]
+fn a_dark_page_without_a_background_is_dark() {
+    let boxed = "<body style='margin:0'><div style='width:40px;height:40px;background:#00f'></div>";
+    for (style, expected) in [
+        (":root{color-scheme:dark;background:none}", "#121212"),
+        (":root{color-scheme:dark;background:rgba(0,128,0,.5)}", "#094909"),
+        (":root{color-scheme:dark;background:#0f0}", "#00ff00"),
+        (":root{color-scheme:dark light;background:none}", "#ffffff"),
+        ("html{background:none}body{color-scheme:dark}", "#ffffff"),
+        ("html{background:none}", "#ffffff"),
+    ] {
+        let (engine, mut page) = load(&format!("<style>{style}</style>{boxed}"));
+        assert_eq!(colors(&engine, &mut page, &[(20, 20), (120, 60)]), ["#0000ff", expected], "{style}");
     }
 }
 

@@ -432,7 +432,7 @@ pub(crate) fn is_image_preload(doc: &Document, n: NodeId) -> bool {
         && !rel.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("stylesheet"))
 }
 
-fn preload_choice(doc: &Document, n: NodeId, vp: Viewport, dpr: f32, scripting: bool) -> Option<ImageChoice> {
+pub(crate) fn preload_choice(doc: &Document, n: NodeId, vp: Viewport, dpr: f32, scripting: bool) -> Option<ImageChoice> {
     // This queue makes ordinary image requests. Do not silently downgrade
     // CORS or integrity requirements, or fetch a responsive fallback URL.
     if doc.attr(n, "crossorigin").is_some() || non_empty(doc, n, "integrity").is_some()
@@ -676,9 +676,38 @@ struct Req {
     removed: bool,
 }
 
-/// Keep the same six-way image parallelism across all of a page's syncs.
-/// Repeated script mutations may start another sync before the first finishes.
+/// Images fetched at once while scripts of the load are still to come: they
+/// share the network with them. The limits hold across all of a page's syncs:
+/// repeated script mutations may start another before the first finishes.
 const IMAGE_FETCH_LIMIT: usize = 6;
+/// Afterwards. One HTTP/2 connection carries them all; an HTTP/1.1 host gets
+/// no more than its six connections from the network side.
+const IMAGE_FETCH_LIMIT_LOADED: usize = 32;
+/// Of those, what one host may have: a slow one must not hold up the others.
+const IMAGE_FETCH_LIMIT_PER_HOST: usize = 16;
+
+/// Images decoded at once, however many arrive together: each needs its
+/// pixels' memory and a processor.
+static DECODING: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+/// A turn to decode an image, given up when dropped.
+pub(crate) struct DecodeTurn(());
+
+impl DecodeTurn {
+    pub(crate) fn wait() -> DecodeTurn {
+        let most = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, IMAGE_FETCH_LIMIT);
+        let running = DECODING.0.lock().unwrap_or_else(|e| e.into_inner());
+        *DECODING.1.wait_while(running, |running| *running >= most).unwrap_or_else(|e| e.into_inner()) += 1;
+        DecodeTurn(())
+    }
+}
+
+impl Drop for DecodeTurn {
+    fn drop(&mut self) {
+        *DECODING.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        DECODING.1.notify_one();
+    }
+}
 
 /// A source change captures its initiator, referrer policy and size hints
 /// immediately, even when it must wait for an earlier request to finish.
@@ -706,12 +735,17 @@ struct ImageQueue {
     /// cache can answer it.
     busy: Vec<Url>,
     workers: usize,
+    /// No script of the load is still to come (see [`IMAGE_FETCH_LIMIT`]).
+    loaded: bool,
 }
 
 impl ImageQueue {
     fn next(&mut self) -> Option<(Url, Option<bool>, Arc<ImageBatch>)> {
-        // (A worker that finds only URLs others are on leaves them to those.)
-        let ready = self.waiting.iter().position(|(url, ..)| !self.busy.contains(url));
+        // (A worker that finds only what must wait for others leaves it to
+        // those.)
+        let ready = self.waiting.iter().position(|(url, ..)| {
+            !self.busy.contains(url) && self.busy.iter().filter(|b| b.host == url.host).count() < IMAGE_FETCH_LIMIT_PER_HOST
+        });
         let next = ready.and_then(|at| self.waiting.remove(at));
         match &next {
             Some((url, ..)) => self.busy.push(url.clone()),
@@ -727,6 +761,7 @@ impl ImageQueue {
         if self.workers == 0 {
             for (url, cors, batch) in self.waiting.drain(..) {
                 let _ = tx.send((batch.loader.image_key(&url.to_string(), cors), None));
+                batch.loader.notify_arrival();
             }
         }
     }
@@ -789,6 +824,7 @@ pub struct ImageState {
     /// While fetches are in flight, the poll deadline stays fixed until
     /// the next poll. A parent frame compares it with the current time.
     next_poll: Option<Instant>,
+    look: rabbithole_net::wake::Look,
     pub(crate) next_frame: Option<Instant>,
     /// An animated picture was left out of the last `advance_animations`
     /// because it is far outside the viewport: scrolling must wake the clock.
@@ -863,6 +899,7 @@ impl Default for ImageState {
             csp_violations: Vec::new(),
             initial_loads: Vec::new(),
             next_poll: None,
+            look: Default::default(),
             next_frame: None,
             animation_parked: false,
             clock: None,
@@ -886,11 +923,24 @@ pub struct ImageInfo {
 impl ImageState {
     fn enqueue(&self, urls: Vec<(Url, Option<bool>)>, batch: ImageBatch) {
         let batch = Arc::new(batch);
+        self.queue.lock().unwrap().waiting.extend(urls.into_iter().map(|(url, cors)| (url, cors, batch.clone())));
+        self.start_workers();
+    }
+
+    /// Say whether the scripts of the load are here.
+    fn set_loaded(&self, loaded: bool) {
+        let changed = std::mem::replace(&mut self.queue.lock().unwrap().loaded, loaded) != loaded;
+        if changed && loaded {
+            self.start_workers();
+        }
+    }
+
+    fn start_workers(&self) {
         let start = {
             let mut queue = self.queue.lock().unwrap();
-            let start = urls.len().min(IMAGE_FETCH_LIMIT - queue.workers);
+            let limit = if queue.loaded { IMAGE_FETCH_LIMIT_LOADED } else { IMAGE_FETCH_LIMIT };
+            let start = queue.waiting.len().min(limit.saturating_sub(queue.workers));
             queue.workers += start;
-            queue.waiting.extend(urls.into_iter().map(|(url, cors)| (url, cors, batch.clone())));
             start
         };
         for _ in 0..start {
@@ -912,6 +962,7 @@ impl ImageState {
                     if tx.send(ready).is_err() {
                         break;
                     }
+                    batch.loader.notify_arrival();
                 }
             });
             if worker.is_err() {
@@ -1191,7 +1242,7 @@ impl Page {
         if state.events.iter().any(|(node, _, _)| !self.holds_image_event(*node)) {
             return Some(0.0);
         }
-        let at = state.next_poll.into_iter().chain(state.next_frame).min()?;
+        let at = state.next_poll.filter(|_| state.look.stale()).into_iter().chain(state.next_frame).min()?;
         let origin = state.clock?;
         Some(at.saturating_duration_since(origin).as_secs_f64() * 1000.0)
     }
@@ -1202,7 +1253,13 @@ impl Page {
     /// run: until then the page has no handler for the event, or not even
     /// the function its `onload` attribute calls.
     fn holds_image_event(&self, node: NodeId) -> bool {
-        self.script.before_scripts || self.script.parser_waits_at.is_some_and(|(script, nodes)| node > script && node < nodes)
+        self.script.before_scripts || self.parser_not_at(node)
+    }
+
+    /// Whether a parser that ran the scripts would not have come to `node` yet:
+    /// it is of the document's source, after a script still to run that blocks.
+    pub(crate) fn parser_not_at(&self, node: NodeId) -> bool {
+        self.script.parser_waits_at.is_some_and(|(script, nodes)| node > script && node < nodes)
     }
 
     /// The page's favicon, once loaded.
@@ -1633,6 +1690,7 @@ impl Engine {
                 }
             }
             let loader = self.loader.bound_to(page);
+            page.image_state.set_loaded(!page.has_scripts_to_come());
             page.image_state.enqueue(to_fetch, ImageBatch { loader, hints });
         }
         changed
@@ -1671,11 +1729,13 @@ impl Engine {
     /// Install finished background fetches. Returns true when the page's
     /// images changed.
     pub(crate) fn poll_images(&self, page: &mut Page) -> bool {
+        page.image_state.look.take(self.loader.fetcher.signal.as_ref());
         let variants = self.apply_image_variants(page);
-        let state = &mut page.image_state;
-        if state.next_poll.is_none() {
+        if page.image_state.next_poll.is_none() {
             return variants;
         }
+        page.image_state.set_loaded(!page.has_scripts_to_come());
+        let state = &mut page.image_state;
         // Hold the reference through every consumer of this URL. Read the
         // authoritative cache below so explicit invalidation still wins.
         let mut done = HashMap::new();
@@ -1991,11 +2051,15 @@ impl Engine {
         }
         page.image_state.next_poll.get_or_insert_with(|| Instant::now() + IMAGE_POLL_INTERVAL);
         let tx = page.image_state.vtx.clone();
+        let signal = self.loader.fetcher.signal.clone();
         std::thread::spawn(move || {
             for (_, old, tw, th) in jobs {
                 let new = old.make_variant(tw, th).map(Arc::new);
                 if tx.send(VariantDone { old, new }).is_err() {
                     break;
+                }
+                if let Some(signal) = &signal {
+                    signal.notify();
                 }
             }
         });
@@ -2230,6 +2294,40 @@ mod tests {
         let on = url("a");
         assert!(std::thread::spawn(move || { let _hold = OnUrl(&weak, on); panic!("decode") }).join().is_err());
         assert_eq!(queue.lock().unwrap().next().map(|j| (j.0, j.1)), Some((url("a"), Some(false))));
+    }
+
+    #[test]
+    fn a_host_has_its_share_and_more_start_once_the_scripts_are_here() {
+        let batch = || ImageBatch { loader: crate::Loader::default(), hints: HashMap::new() };
+        let url = |host: &str, i: usize| Url::parse_absolute(&format!("https://{host}/{i}.png")).unwrap();
+        let mut queue = ImageQueue { workers: IMAGE_FETCH_LIMIT_LOADED, ..ImageQueue::default() };
+        let shared = Arc::new(batch());
+        for i in 0..IMAGE_FETCH_LIMIT_LOADED {
+            queue.waiting.push_back((url("slow.test", i), None, shared.clone()));
+        }
+        queue.waiting.push_back((url("other.test", 0), None, shared));
+        for i in 0..IMAGE_FETCH_LIMIT_PER_HOST {
+            assert_eq!(queue.next().unwrap().0, url("slow.test", i));
+        }
+        assert_eq!(queue.next().unwrap().0, url("other.test", 0));
+        assert!(queue.next().is_none());
+        queue.busy.remove(0);
+        assert_eq!(queue.next().unwrap().0, url("slow.test", IMAGE_FETCH_LIMIT_PER_HOST));
+
+        // A server that takes connections and answers none keeps every worker
+        // where it is.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let urls = (0..40).map(|i| (Url::parse_absolute(&format!("http://h{}.localhost:{port}/{i}.png", i % 4)).unwrap(), None)).collect();
+        let state = ImageState::default();
+        let workers = |state: &ImageState| state.queue.lock().unwrap().workers;
+        state.enqueue(urls, batch());
+        assert_eq!(workers(&state), IMAGE_FETCH_LIMIT);
+        state.set_loaded(true);
+        assert_eq!(workers(&state), IMAGE_FETCH_LIMIT_LOADED);
+        state.set_loaded(false);
+        state.start_workers();
+        assert_eq!(workers(&state), IMAGE_FETCH_LIMIT_LOADED);
     }
 
     #[test]

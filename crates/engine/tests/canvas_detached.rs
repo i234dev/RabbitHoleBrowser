@@ -108,3 +108,33 @@ fn a_drawn_canvas_that_is_never_inserted_stays_out_of_the_page() {
         assert_eq!(shown(&format!("{{ {paint} }}"), script), (255, 255, 255), "{context}");
     }
 }
+
+/// `script` runs with `f`, a same-origin frame at the top left of the page, and
+/// `c`, red, made by the page: the pixel in the middle of `c`'s 50 by 50.
+fn in_a_frame(paint: &str, script: &str) -> (u32, u32, u32) {
+    let frame = "const f = document.createElement('iframe'); f.style = 'border:0;display:block;width:100px;height:100px'; document.body.appendChild(f); \
+                 const d = f.contentDocument; d.body.style.margin = 0; c.style.display = 'block';";
+    shown(paint, &format!("{frame} setTimeout(() => {{ {script} }}, 20);"))
+}
+
+#[test]
+fn a_canvas_adopted_into_the_document_of_a_frame_is_shown_there() {
+    for context in ["2d", "webgl"] {
+        let (paint, again) = repaint(context);
+        let paint = format!("{{ {paint} }}");
+        assert_eq!(in_a_frame(&paint, "d.body.appendChild(c); done = true;"), (255, 0, 0), "{context}, drawn before");
+        assert_eq!(in_a_frame(&paint, &format!("d.body.appendChild(c); setTimeout(() => {{ {again} done = true; }}, 20);")), (0, 255, 0), "{context}, drawn after");
+    }
+    let moved = "document.body.insertBefore(c, f); setTimeout(() => { d.body.appendChild(c); done = true; }, 20);";
+    assert_eq!(in_a_frame(&format!("{{ {TWO_D} }}"), moved), (255, 0, 0), "shown in the page before");
+}
+
+#[test]
+fn a_canvas_a_frame_drew_is_shown_in_the_page_that_adopts_it() {
+    for context in ["2d", "webgl"] {
+        let (paint, again) = repaint(context);
+        let made = format!("{{ const c = f.contentDocument.createElement('canvas'); c.width = c.height = 50; c.style.display = 'block'; {{ {paint} }}");
+        assert_eq!(in_a_frame("", &format!("{made} document.body.insertBefore(c, f); done = true; }}")), (255, 0, 0), "{context}, drawn before");
+        assert_eq!(in_a_frame("", &format!("{made} document.body.insertBefore(c, f); setTimeout(() => {{ {again} done = true; }}, 20); }}")), (0, 255, 0), "{context}, drawn after");
+    }
+}

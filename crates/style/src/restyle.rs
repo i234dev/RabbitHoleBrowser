@@ -136,9 +136,27 @@ pub(crate) fn ancestor_hashes(sel: &Selector) -> [u32; 4] {
     out
 }
 
+/// Two maps of custom properties compared: kept with the answer, so that their addresses stay theirs.
+type Compared = (Rc<crate::cascade::Vars>, Rc<crate::cascade::Vars>, bool);
+
+/// `a == b`, where the elements under one whose custom properties changed ask about the same pair
+/// one after the other.
+fn same_vars(known: &mut Vec<Compared>, a: &Rc<crate::cascade::Vars>, b: &Rc<crate::cascade::Vars>) -> bool {
+    const KEPT: usize = 8;
+    if let Some((_, _, same)) = known.iter().rev().find(|(x, y, _)| Rc::ptr_eq(x, a) && Rc::ptr_eq(y, b)) {
+        return *same;
+    }
+    let same = **a == **b;
+    if known.len() >= KEPT {
+        known.remove(0);
+    }
+    known.push((a.clone(), b.clone(), same));
+    same
+}
+
 // ------------------------------------------------------------ invalidation
 
-fn debug_enabled() -> bool {
+pub(crate) fn debug_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RH_DEBUG_INCREMENTAL").is_some())
 }
@@ -294,6 +312,36 @@ struct HasRule {
 }
 
 impl HasRule {
+    /// Do both ask the same of an element?
+    fn same_question(&self, other: &HasRule) -> bool {
+        self.down == other.down && self.side == other.side && self.tag == other.tag && self.id == other.id
+            && self.classes == other.classes && self.rest == other.rest && self.list == other.list
+    }
+
+    /// The known answers of the rules `old` under the numbers the same questions have in `new`.
+    /// (A sheet that comes or goes does not change the answers. Without them the next change of
+    /// the document would count every `:has()` as flipped, and restyle all it relates to.)
+    fn renumber(answers: &mut HashMap<(NodeId, u32), bool>, old: &[HasRule], new: &[HasRule]) {
+        if answers.is_empty() {
+            return;
+        }
+        // Rules keep their order: each is looked for a little after the one before it.
+        const AHEAD: usize = 64;
+        let mut at = 0;
+        let mut now: Vec<Vec<u32>> = vec![Vec::new(); old.len()];
+        for (i, rule) in new.iter().enumerate() {
+            let end = old.len().min(at + AHEAD);
+            if let Some(j) = (at..end).find(|&j| old[j].same_question(rule)) {
+                now[j].push(i as u32);
+                at = j + 1;
+            }
+        }
+        if now.iter().enumerate().all(|(j, l)| l[..] == [j as u32]) {
+            return;
+        }
+        *answers = answers.drain().flat_map(|((n, j), v)| now.get(j as usize).into_iter().flatten().map(move |&i| ((n, i), v))).collect();
+    }
+
     /// Could the compound match `node` apart from its pseudo-classes and
     /// attributes? (Otherwise its `:has()` result cannot matter there.)
     fn prefilter(&self, doc: &Document, node: NodeId, state: &MatchState) -> bool {
@@ -898,6 +946,9 @@ struct Marks<'d> {
     state: &'d MatchState,
     /// `:has()` re-evaluations left before falling back to a full restyle.
     has_budget: u32,
+    /// Elements [`Marks::has_scope`] went up from or through, and those it asked as preceding
+    /// siblings (the ones before them were asked, too).
+    has_asked: (HashSet<NodeId>, HashSet<NodeId>),
     /// Subtrees whose `:has()` subjects are restyled without their cached
     /// results being re-evaluated: (root, root itself included). Their
     /// entries are dropped once marking is done ([`Marks::drop_stale_has`]).
@@ -1189,10 +1240,15 @@ impl Marks<'_> {
         // (The children of a shadow root changed: see below.)
         let mut cur = if self.doc.is_shadow_root(node) { self.doc.shadow_host(node) } else { Some(node) };
         while let Some(a) = cur {
+            // Asked from here for another change of this pass: the document is the same, and so
+            // are all the answers from here up.
+            if !self.has_asked.0.insert(a) {
+                return;
+            }
             self.has_subject(a, false);
             if self.has_sib {
                 let mut sib = self.doc.prev_sibling(a);
-                while let Some(s) = sib {
+                while let Some(s) = sib.filter(|&s| self.has_asked.1.insert(s)) {
                     self.has_subject(s, true);
                     sib = self.doc.prev_sibling(s);
                 }
@@ -1483,6 +1539,8 @@ pub struct StyleEngine {
     /// Elements restyled by the next update whatever changed (see
     /// [`StyleEngine::restyle_elements`]).
     forced: Vec<NodeId>,
+    /// Rules the document got since the last update: what they match is restyled by the next one.
+    added_rules: crate::cascade::AddedRules,
     /// `@keyframes` names added or removed by the last sheet update: an
     /// element whose animations name one needs the full recomputation.
     keyframes_changed: Vec<String>,
@@ -1726,6 +1784,7 @@ impl StyleEngine {
             sample_frame: false,
             share_inputs: None,
             forced: Vec::new(),
+            added_rules: Default::default(),
             keyframes_changed: Vec::new(),
         }
     }
@@ -1803,6 +1862,7 @@ impl StyleEngine {
         self.collect_aux(&mut tree, author, opts);
         self.shadow_seen = doc.shadow_roots.clone();
         self.pending_roots.clear();
+        self.added_rules = Default::default();
         let n = doc.nodes.len();
         tree.styles = vec![None; n];
         tree.before = vec![None; n];
@@ -1948,14 +2008,15 @@ impl StyleEngine {
                 }
                 None => {
                     // Rule indices changed: the dependencies are recorded again.
-                    self.inval = InvalidationMap::build(&self.index);
-                    self.has_cache.clear();
+                    let old = std::mem::replace(&mut self.inval, InvalidationMap::build(&self.index));
+                    HasRule::renumber(&mut self.has_cache, &old.has_rules, &self.inval.has_rules);
                 }
             }
-            if !ins.features.is_empty() {
+            if !ins.removed.is_empty() {
                 self.forced.extend(doc.descendants(Document::ROOT)
-                    .filter(|&n| doc.element(n).is_some_and(|el| ins.features.may_match(el))));
+                    .filter(|&n| doc.element(n).is_some_and(|el| ins.removed.may_match(el))));
             }
+            self.added_rules.extend(ins.added);
         } else {
             self.inval.add_groups(&self.index, &added);
         }
@@ -2031,6 +2092,10 @@ impl StyleEngine {
         self.need.clear();
         self.need.resize(n, 0);
         let mut flat_changed = Vec::new();
+        let added = std::mem::take(&mut self.added_rules);
+        if !added.is_empty() {
+            added.matched(&self.index.doc, doc, opts.state, &mut self.forced);
+        }
         let new_chains = state_chains(doc, opts.state);
         let global = self.invalidate(doc, tree, log, opts.state, &new_chains, &mut flat_changed);
         self.state = opts.state.clone();
@@ -2067,7 +2132,7 @@ impl StyleEngine {
             }
         }
         let forced = std::mem::take(&mut self.forced);
-        let mut m = Marks { doc, need: &mut self.need, shadow, global: false, has_global, why: "", has_rules: &inval.has_rules, has_sib: inval.has_sib, has_cache: &mut self.has_cache, state: new_state, has_budget: 4096, has_stale: Vec::new(), has_subjects: (!inval.has_subjects_all).then_some(&inval.has_subjects[..]), has_subtrees: Vec::new(), has_flips: Vec::new() };
+        let mut m = Marks { doc, need: &mut self.need, shadow, global: false, has_global, why: "", has_rules: &inval.has_rules, has_sib: inval.has_sib, has_cache: &mut self.has_cache, state: new_state, has_budget: 4096, has_asked: Default::default(), has_stale: Vec::new(), has_subjects: (!inval.has_subjects_all).then_some(&inval.has_subjects[..]), has_subtrees: Vec::new(), has_flips: Vec::new() };
         for n in forced {
             if n < doc.nodes.len() && doc.is_connected(n) {
                 m.mark(n, N_SELF);
@@ -2080,6 +2145,8 @@ impl StyleEngine {
         let mut hosts_light: Vec<NodeId> = Vec::new();
         let mut hosts_slots: Vec<NodeId> = Vec::new();
         let mut reassigned: Vec<NodeId> = Vec::new();
+        // Parents where a subtree with a slot came or went.
+        let mut slot_places: Vec<NodeId> = Vec::new();
         // Children logged more than once (moved): their old position is
         // unknown.
         let mut moved: HashMap<NodeId, u32> = HashMap::new();
@@ -2161,16 +2228,14 @@ impl StyleEngine {
             if shadow {
                 match mu {
                     Mutation::Children { parent, child } => {
-                        if let Some(host) = doc.shadow_host(*parent) {
-                            if has_slot(*child) {
-                                hosts_slots.push(host);
-                            }
-                        } else if doc.shadow_root(*parent).is_some() {
+                        let light = doc.shadow_root(*parent).is_some();
+                        if light {
                             hosts_light.push(*parent);
-                        } else if has_slot(*child) {
-                            if let Some(h) = host_of_tree(*parent) {
-                                hosts_slots.push(h);
-                            }
+                        }
+                        // (A host inside a shadow tree can have slots as its
+                        // children, forwarding to its own.)
+                        if (!light || doc.containing_shadow_root(*parent).is_some()) && has_slot(*child) {
+                            slot_places.push(*parent);
                         }
                     }
                     Mutation::Attr { node, .. } | Mutation::Node { node } => {
@@ -2480,6 +2545,33 @@ impl StyleEngine {
                     m.mark(h, N_SUBTREE);
                 }
             }
+            // The trees the slots came to or left. The same changes may have
+            // taken the place itself out of its tree (a wrapper emptied and
+            // then removed): follow where each ancestor was.
+            if !slot_places.is_empty() {
+                let mut former: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+                for mu in &log.entries {
+                    if let Mutation::Children { parent, child } = mu {
+                        if doc.parent(*child) != Some(*parent) {
+                            former.entry(*child).or_default().push(*parent);
+                        }
+                    }
+                }
+                let mut seen: HashSet<NodeId> = HashSet::new();
+                while let Some(mut n) = slot_places.pop() {
+                    while seen.insert(n) {
+                        if let Some(parents) = former.get(&n) {
+                            slot_places.extend_from_slice(parents);
+                        }
+                        if let Some(h) = doc.shadow_host(n) {
+                            hosts_slots.push(h);
+                            break;
+                        }
+                        let Some(p) = doc.parent(n) else { break };
+                        n = p;
+                    }
+                }
+            }
             // Slots added, removed or renamed: every light child may have
             // moved to another slot (or out of the flat tree).
             hosts_slots.sort_unstable();
@@ -2635,6 +2727,7 @@ impl StyleEngine {
             Exit(NodeId),
         }
         let matcher = SelectorMatcher::new(doc, opts.state).with_class_filter();
+        let mut compared = Vec::new();
         let mut bloom = AncestorBloom::default();
         let mut candidates = Vec::new();
         let mut matched: Vec<Matched> = Vec::new();
@@ -2732,7 +2825,7 @@ impl StyleEngine {
                     }
                 };
                 let vars = match &self.vars[node] {
-                    Some(v) if Rc::ptr_eq(v, &out.vars) || **v == *out.vars => v.clone(),
+                    Some(v) if Rc::ptr_eq(v, &out.vars) || same_vars(&mut compared, v, &out.vars) => v.clone(),
                     _ => {
                         if let Some(v) = &self.vars[node] {
                             child_change |= P_INH;
@@ -2808,7 +2901,7 @@ impl StyleEngine {
                 if !all && (!old_hidden || flags & N_DESC != 0) {
                     // Descendants are not rendered (it just got hidden, or
                     // elements were inserted below a hidden one).
-                    let below: Vec<NodeId> = if doc.shadow_roots.is_empty() { doc.descendants(node).skip(1).collect() } else { doc.shadow_including_descendants(node).into_iter().skip(1).collect() };
+                    let below: Vec<NodeId> = if doc.shadow_roots.is_empty() { doc.descendants(node).skip(1).collect() } else { rendered_in(doc, node).into_iter().skip(1).collect() };
                     for d in below {
                         if d < tree.styles.len() && tree.styles[d].is_some() {
                             tree.styles[d] = None;
@@ -2914,17 +3007,24 @@ impl StyleEngine {
     }
 
     pub fn style_chain_from(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>) -> Option<Rc<ComputedStyle>> {
-        self.style_chain_with_vars(doc, opts, target, tree).map(|(style, _)| style)
+        self.style_chain_with_vars(doc, opts, target, tree, &mut ChainStyles::default()).map(|(style, _)| style)
+    }
+
+    /// [`StyleEngine::style_chain_from`] of an element the tree holds no
+    /// style for. `kept` holds what was computed on the way to others of its
+    /// subtree; the caller drops it when styles are flushed again.
+    pub fn unrendered_style(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, target: NodeId, kept: &mut ChainStyles) -> Option<Rc<ComputedStyle>> {
+        self.style_chain_with_vars(doc, opts, target, Some(tree), kept).map(|(style, _)| style)
     }
 
     /// The computed value of custom property `name` of `target`, an element
     /// the tree holds no style for (inside a `display: none` subtree).
     pub fn unrendered_custom_property(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, target: NodeId, name: &str) -> Option<Option<Vec<rabbithole_css::Token>>> {
-        let (_, vars) = self.style_chain_with_vars(doc, opts, target, Some(tree))?;
+        let (_, vars) = self.style_chain_with_vars(doc, opts, target, Some(tree), &mut ChainStyles::default())?;
         Some(crate::cascade::resolve_custom_property(name, &vars))
     }
 
-    fn style_chain_with_vars(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>) -> Option<(Rc<ComputedStyle>, Rc<Vars>)> {
+    fn style_chain_with_vars(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>, kept: &mut ChainStyles) -> Option<(Rc<ComputedStyle>, Rc<Vars>)> {
         let html = doc.html_element().or_else(|| doc.svg_root())?;
         let mut chain = Vec::new();
         let mut cur = Some(target);
@@ -2973,17 +3073,40 @@ impl StyleEngine {
             style_source: so_far.as_ref().map(|s| s as &dyn rabbithole_css::container::StyleSource),
         };
         for &node in &chain {
-            let out = compute_element(doc, node, &parent, &vars, root_fs, &cx, &mut decls, None, &mut candidates, &mut matched, None);
+            // (An element is kept with all the ones above it.)
+            let (style, its_vars) = match kept.styles.get(&node) {
+                Some((style, vars)) => (style.clone(), vars.clone()),
+                None => {
+                    let out = compute_element(doc, node, &parent, &vars, root_fs, &cx, &mut decls, None, &mut candidates, &mut matched, None);
+                    kept.computed += 1;
+                    kept.styles.insert(node, (out.style.clone(), out.vars.clone()));
+                    (out.style, out.vars)
+                }
+            };
             if node == html {
-                root_fs = out.style.unzoomed_font_size();
+                root_fs = style.unzoomed_font_size();
             }
-            let style = out.style;
-            vars = out.vars;
+            vars = its_vars;
             overlay.borrow_mut().insert(node, (style.clone(), vars.clone(), hidden));
             hidden |= style.display.is_none();
             parent = style;
         }
         Some((parent, vars))
+    }
+}
+
+/// Styles of elements that are not rendered, computed along their ancestor
+/// chains (see [`StyleEngine::unrendered_style`]).
+#[derive(Default)]
+pub struct ChainStyles {
+    styles: HashMap<NodeId, (Rc<ComputedStyle>, Rc<Vars>)>,
+    /// Elements computed so far.
+    pub computed: usize,
+}
+
+impl ChainStyles {
+    pub fn clear(&mut self) {
+        self.styles.clear();
     }
 }
 
@@ -3007,10 +3130,33 @@ fn has_more_content_children(doc: &Document, p: NodeId, k: u32) -> bool {
     false
 }
 
-/// Drop the styles of `node` and everything below it, shadow trees
-/// included (it left the flat tree).
+/// `node` and everything rendered only if it is: its descendants, those in
+/// shadow trees, and what is assigned to the slots among them all, which is
+/// somewhere else in the document.
+fn rendered_in(doc: &Document, node: NodeId) -> Vec<NodeId> {
+    let mut out = doc.shadow_including_descendants(node);
+    if doc.shadow_roots.is_empty() {
+        return out;
+    }
+    let mut assigned: HashSet<NodeId> = HashSet::new();
+    let mut i = 0;
+    while i < out.len() {
+        if doc.is_element(out[i], "slot") {
+            for n in doc.assigned_nodes(out[i]) {
+                if assigned.insert(n) {
+                    out.extend(doc.shadow_including_descendants(n));
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Drop the styles of `node` and everything rendered in it (it left the flat
+/// tree).
 fn clear_styles(doc: &Document, tree: &mut StyledTree, node: NodeId) {
-    for d in doc.shadow_including_descendants(node) {
+    for d in rendered_in(doc, node) {
         if d < tree.styles.len() {
             tree.styles[d] = None;
             tree.before[d] = None;
@@ -3252,21 +3398,32 @@ impl StyleEngine {
         let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        let mut scratch = Vec::new();
         for (node, style) in tree.styles.iter().enumerate() {
             let Some(style) = style.as_ref().filter(|s| !s.display.is_none()) else { continue };
             if doc.element(node).is_none() || !doc.is_connected(node) {
+                continue;
+            }
+            // Most elements of a page have no such pseudo-element: only the
+            // parts some rule styles here can generate a box.
+            let styled = crate::cascade::carousel_parts(doc, node, &cx, &mut scratch);
+            let target_group = crate::props::keyword_props::declared(style, "scroll-target-group") == Some("auto");
+            let has_group = crate::props::keyword_props::declared(style, "scroll-marker-group").is_some();
+            if styled.is_empty() && !target_group && !has_group {
                 continue;
             }
             let vars = self.vars.get(node).cloned().flatten().unwrap_or_else(Vars::empty);
             let origin = Origin { doc, node, style, vars: &vars, root_font_size: tree.root_font_size };
             let states_of = |part| states.get(&(node, part)).copied().unwrap_or(0);
             let generated = |part, states| {
+                if !styled.iter().any(|&p| p == part || matches!((p, part), (CarouselPart::Button(_), CarouselPart::Button(_)))) {
+                    return None;
+                }
                 let s = carousel::pseudo_style(&origin, &cx, part, states);
                 (matches!(s.content, Content::Items(_)) && !s.display.is_none()).then(|| Rc::new(s))
             };
-            let mut found = CarouselStyles::default();
-            found.target_group = crate::props::keyword_props::declared(style, "scroll-target-group") == Some("auto");
-            if crate::props::keyword_props::declared(style, "scroll-marker-group").is_some() {
+            let mut found = CarouselStyles { target_group, ..Default::default() };
+            if has_group {
                 let s = carousel::pseudo_style(&origin, &cx, CarouselPart::Group, states_of(CarouselPart::Group));
                 found.group = (!s.display.is_none()).then(|| Rc::new(s));
             }

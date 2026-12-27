@@ -1,6 +1,6 @@
 //! The bytecode interpreter: frames, calls, generators, async and exceptions.
 
-use crate::bytecode::{FunctionCode, Op, VarLoc, CALL_ARGS_DIRECT, CALL_ARROW, CALL_PARAMS_IN_REGS, CALL_PLAIN, CALL_PLAIN_CONSTRUCT, CALL_SIMPLE, CALL_STRICT};
+use crate::bytecode::{FunctionCode, Op, VarLoc, CALL_ARGS_DIRECT, CALL_ARROW, CALL_CLASS_CONSTRUCT, CALL_PARAMS_IN_REGS, CALL_PLAIN, CALL_PLAIN_CONSTRUCT, CALL_SIMPLE, CALL_STRICT};
 use crate::value::V;
 use crate::heap::*;
 use crate::interop::{Hint, JsResult};
@@ -87,6 +87,34 @@ impl Frame {
 
     pub(crate) fn extra_mut(&mut self) -> &mut FrameExtra {
         self.extra.get_or_insert_with(Default::default)
+    }
+}
+
+/// A function that a built-in calls many times (the callback of `map`,
+/// `forEach`, a sort's comparator): what a call of a plain closure needs is
+/// looked up at the second call and kept. The caller keeps the function
+/// itself alive and reachable for the collector, as for [`Realm::call`].
+pub(crate) struct Callback {
+    f: Value,
+    /// `None`: not looked at yet. `Some(None)`: no plain closure.
+    plain: Option<Option<PlainCallback>>,
+    /// Called before (the first call compiles a lazy function).
+    called: bool,
+}
+
+struct PlainCallback {
+    id: ObjectId,
+    /// Kept here: the closure may get other code meanwhile (cold code is
+    /// dropped and compiled again).
+    code: Rc<FunctionCode>,
+    scope: Option<ObjectId>,
+    /// An arrow's own `this` and `new.target`.
+    lexical: Option<(Value, Value)>,
+}
+
+impl Callback {
+    pub(crate) fn new(f: Value) -> Callback {
+        Callback { f, plain: None, called: false }
     }
 }
 
@@ -499,6 +527,28 @@ impl Realm {
         extra.saved.extend(self.vstack.drain(bottom..));
     }
 
+    /// Box a frame that suspends, in the allocation the last resumed one
+    /// left when there is one.
+    #[inline]
+    fn park_frame(&mut self, f: Frame) -> Box<Frame> {
+        match self.parked_box.take() {
+            Some(b) => Box::write(b, f),
+            None => Box::new(f),
+        }
+    }
+
+    #[inline]
+    fn unpark_frame(&mut self, f: Box<Frame>) -> Frame {
+        let p = Box::into_raw(f);
+        // SAFETY: `p` owns an initialized frame; it is moved out once, and
+        // the allocation goes on as uninitialized memory of the same layout.
+        unsafe {
+            let frame = std::ptr::read(p);
+            self.parked_box = Some(Box::from_raw(p.cast()));
+            frame
+        }
+    }
+
     /// Put a suspended frame's slots back on top of the value stack.
     fn attach_slots(&mut self, f: &mut Frame) {
         let bottom = self.vstack.len();
@@ -851,6 +901,84 @@ impl Realm {
         Ok(true)
     }
 
+    /// [`Realm::call`] of a function called again and again by one built-in.
+    pub(crate) fn call_back(&mut self, cb: &mut Callback, this: &Value, args: &[Value]) -> JsResult<Value> {
+        if !cb.called {
+            cb.called = true;
+            return self.call(cb.f.clone(), this.clone(), args);
+        }
+        if cb.plain.is_none() {
+            cb.plain = Some(self.plain_callback(&cb.f));
+        }
+        let Some(Some(p)) = &cb.plain else { return self.call(cb.f.clone(), this.clone(), args) };
+        let (this, new_target) = match &p.lexical {
+            Some((t, nt)) => (t.clone(), nt.clone()),
+            None if p.code.call_flags & CALL_STRICT != 0 => (this.undef_if_empty(), Value::Undefined),
+            None => match this.v() {
+                V::Undefined | V::Null | V::Empty => (Value::Object(self.realm_global(p.code.realm.get())), Value::Undefined),
+                V::Object(o) => (Value::Object(o), Value::Undefined),
+                _ => return self.call(cb.f.clone(), this.clone(), args),
+            },
+        };
+        self.push_closure_frame(p.id, std::ptr::NonNull::from(&*p.code), p.scope, ArgSrc::Slice(args), args.len(), this, new_target, 0, false, true)?;
+        self.entry_tick();
+        match self.run_pushed(&p.code, 0)? {
+            Exit::Return(v) => Ok(v),
+            _ => unreachable!("non-generator frame suspended"),
+        }
+    }
+
+    #[inline(never)]
+    fn plain_callback(&self, f: &Value) -> Option<PlainCallback> {
+        let id = f.as_object()?;
+        let ObjectKind::Function(c) = &self.heap.try_get(id)?.kind else { return None };
+        let cf = c.code.call_flags;
+        if cf & CALL_PLAIN == 0 || (cf & CALL_ARROW != 0 && c.has_arguments()) {
+            return None;
+        }
+        let lexical = (cf & CALL_ARROW != 0).then(|| (c.this_value(), c.new_target()));
+        Some(PlainCallback { id, code: c.code.clone(), scope: c.scope, lexical })
+    }
+
+    /// [`Realm::run`] of the entry frame just pushed for `code`, at `pc`:
+    /// straight into its native code when it has some.
+    #[inline(always)]
+    fn run_pushed(&mut self, code: &FunctionCode, pc: usize) -> JsResult<Exit> {
+        #[cfg(feature = "jit")]
+        {
+            let entry = code.jit.s.entry.get();
+            if entry != 0 && self.jit.on && code.realm.get() == self.current_realm && !crate::stack::exhausted() {
+                return self.run_native(code, entry, pc);
+            }
+        }
+        let _ = (code, pc);
+        self.run()
+    }
+
+    #[cfg(feature = "jit")]
+    fn run_native(&mut self, code: &FunctionCode, entry: usize, pc: usize) -> JsResult<Exit> {
+        // As `run` does around its loops.
+        let caller_realm = self.current_realm;
+        let several = !self.realms.is_empty();
+        let outer_entry_realm = if several { std::mem::replace(&mut self.entry_realm, caller_realm) } else { self.entry_realm };
+        let first = match self.jit_run(code, entry, pc) {
+            // SAFETY: `Done` is only returned after setting `loop_end`.
+            Ctl::Done => unsafe { self.loop_end.take().unwrap_unchecked() },
+            Ctl::Next | Ctl::Reload => self.run_inner(),
+        };
+        let r = match first {
+            Ok(exit) => Ok(exit),
+            Err(e) => self.unwind(e).and_then(|()| self.run_loops()),
+        };
+        if several {
+            self.entry_realm = outer_entry_realm;
+        }
+        if self.current_realm != caller_realm {
+            self.switch_realm(caller_realm);
+        }
+        r
+    }
+
     /// Compile closure `id`'s function if it is still lazy (once per
     /// function: closures of the same code share the result).
     #[inline(never)]
@@ -1051,11 +1179,11 @@ impl Realm {
         }
     }
 
-    /// `New(argc)` of a plain (non-derived, non-class-field) function
-    /// constructor: allocates `this` from the callee's own `prototype`
-    /// data property and builds the frame from the caller's slots (callee
-    /// at `b`, arguments after it). Returns false when the general path is
-    /// needed. The caller must be synced.
+    /// `New(argc)` of a plain function or class constructor: allocates
+    /// `this` from the callee's own `prototype` data property (a derived
+    /// constructor gets it from `super()`) and builds the frame from the
+    /// caller's slots (callee at `b`, arguments after it). Returns false
+    /// when the general path is needed. The caller must be synced.
     pub(crate) fn try_fast_construct(&mut self, fi: usize, b: usize, argc: usize) -> JsResult<bool> {
         let cb = self.frames[fi].base as usize + b;
         let id = match self.vstack[cb].v() {
@@ -1065,7 +1193,7 @@ impl Realm {
         let Some(obj) = self.heap.try_get(id) else { return Ok(false) };
         let ObjectKind::Function(c) = &obj.kind else { return Ok(false) };
         let cf = c.code.call_flags;
-        if cf & CALL_PLAIN_CONSTRUCT == 0 {
+        if cf & (CALL_PLAIN_CONSTRUCT | CALL_CLASS_CONSTRUCT) == 0 {
             if c.code.lazy.is_some() {
                 self.ensure_compiled(id)?;
                 return self.try_fast_construct(fi, b, argc);
@@ -1076,20 +1204,65 @@ impl Realm {
             self.materialize_prototype(id);
             return self.try_fast_construct(fi, b, argc);
         }
-        let proto = match obj.props.get(&names::prototype()) {
-            Some(p) if p.flags & ACCESSOR == 0 => match p.value.v() {
-                V::Object(p) => p,
-                _ => self.realm_intrinsics(c.code.realm.get()).object_proto,
-            },
-            _ => return Ok(false),
+        let proto = if c.code.flags.is_derived {
+            None
+        } else {
+            match obj.props.get(&names::prototype()) {
+                Some(p) if p.flags & ACCESSOR == 0 => match p.value.v() {
+                    V::Object(p) => Some(p),
+                    _ => Some(self.realm_intrinsics(c.code.realm.get()).object_proto),
+                },
+                _ => return Ok(false),
+            }
         };
         if self.frames.len() >= self.max_frames {
             return self.range_error("Maximum call stack size exceeded");
         }
         let code = std::ptr::NonNull::from(&*c.code);
         let parent_scope = c.scope;
-        let this = Value::Object(self.alloc(Object::new(Some(proto), ObjectKind::Ordinary)));
+        let this = match proto {
+            Some(_) => Value::Object(self.alloc(Object::new(proto, ObjectKind::Ordinary))),
+            None => Value::Empty,
+        };
         self.push_closure_frame(id, code, parent_scope, ArgSrc::Stack(cb + 1), argc, this, Value::Object(id), b as u32, true, false)?;
+        Ok(true)
+    }
+
+    /// `super(...)` of a class whose parent, in slot `p` of frame `fi` with
+    /// the arguments after it, is a plain function or class constructor of
+    /// this realm: its frame is pushed in this run loop (the result goes to
+    /// slot `p`), as `new` does, with the running constructor's
+    /// `new.target`. False when the general path is needed (nothing done).
+    fn try_fast_super(&mut self, fi: usize, p: usize, argc: usize) -> JsResult<bool> {
+        let at = self.frames[fi].base as usize + p;
+        let Some(id) = self.vstack[at].as_object() else { return Ok(false) };
+        self.ensure_compiled(id)?;
+        let Some(ObjectKind::Function(c)) = self.heap.try_get(id).map(|o| &o.kind) else { return Ok(false) };
+        if c.code.call_flags & (CALL_PLAIN_CONSTRUCT | CALL_CLASS_CONSTRUCT) == 0 || c.code.realm.get() != self.current_realm {
+            return Ok(false);
+        }
+        let new_target = self.frames[fi].new_target.clone();
+        let proto = if c.code.flags.is_derived {
+            None
+        } else {
+            // The usual `new.target` is a class: its `prototype` is an own
+            // data property that is an object. Anything else in full.
+            let own = new_target.as_object().and_then(|nt| self.heap.try_get(nt)).filter(|o| matches!(o.kind, ObjectKind::Function(_)) && !o.props.is_lazy_fn());
+            match own.and_then(|o| o.props.get(&names::prototype())) {
+                Some(p) if p.flags & ACCESSOR == 0 && p.value.is_object() => p.value.as_object(),
+                _ => return Ok(false),
+            }
+        };
+        if self.frames.len() >= self.max_frames {
+            return self.range_error("Maximum call stack size exceeded");
+        }
+        let code = std::ptr::NonNull::from(&*c.code);
+        let scope = c.scope;
+        let this = match proto {
+            Some(_) => Value::Object(self.alloc(Object::new(proto, ObjectKind::Ordinary))),
+            None => Value::Empty,
+        };
+        self.push_closure_frame(id, code, scope, ArgSrc::Stack(at + 1), argc, this, new_target, p as u32, true, false)?;
         Ok(true)
     }
 
@@ -1178,7 +1351,7 @@ impl Realm {
         };
         let new_target = if flags.is_arrow { arrow_nt.unwrap_or(Value::Undefined) } else { new_target };
         let nslots = code.scope_slots as usize;
-        let mut sb = ScopeBox::new(nslots, parent_scope, None);
+        let mut sb = (nslots > 0 || parent_scope.is_none()).then(|| ScopeBox::new(nslots, parent_scope, None));
         let mut arguments_obj = None;
         let mut rest_arr = None;
         if code.rest_loc.is_some() {
@@ -1200,7 +1373,10 @@ impl Realm {
         }
         let base = self.reserve_slots(code.frame_size());
         let stack = &mut self.vstack[base..];
-        let slots: &mut [Value] = &mut sb.slots;
+        let slots: &mut [Value] = match &mut sb {
+            Some(sb) => &mut sb.slots,
+            None => &mut [],
+        };
         #[inline(always)]
         fn put(stack: &mut [Value], slots: &mut [Value], loc: VarLoc, v: Value) {
             match loc {
@@ -1221,13 +1397,10 @@ impl Realm {
         if let (Some(al), Some(ao)) = (code.arguments_loc, &arguments_obj) {
             put(stack, slots, al, ao.clone());
         }
-        let scope = if nslots > 0 {
-            self.alloc(Object::new(None, ObjectKind::Scope(sb)))
-        } else {
-            match parent_scope {
-                Some(p) => p,
-                None => self.alloc(Object::new(None, ObjectKind::Scope(sb))),
-            }
+        let scope = match (sb, parent_scope) {
+            (Some(sb), _) => self.alloc(Object::new(None, ObjectKind::Scope(sb))),
+            (None, Some(p)) => p,
+            (None, None) => unreachable!("a function without a scope to run in"),
         };
         if let (Some(map), Some(V::Object(ao)), true) = (&code.arg_map, arguments_obj.as_ref().map(Value::v), nslots > 0) {
             // Mapped arguments: index i aliases parameter i while both exist.
@@ -1391,7 +1564,7 @@ impl Realm {
             GeneratorState::SuspendedYield => {}
         }
         let mut frame = match frame {
-            Some(f) => *f,
+            Some(f) => self.unpark_frame(f),
             None => return self.type_error("Generator frame missing"),
         };
         set_state(self, GeneratorState::Executing, None);
@@ -1401,6 +1574,8 @@ impl Realm {
             let slot = frame.base as usize + frame.extra.as_ref().map_or(0, |e| e.resume_slot as usize);
             self.vstack[slot] = Value::Undefined;
         }
+        // (A resumption that failed before running left its own.)
+        self.resume_mode = 0;
         // `yield*` dispatches every resumption itself.
         let mut throw_in = mode == ResumeMode::Throw;
         if state == GeneratorState::SuspendedYield && matches!(frame.code().ops.get(frame.pc), Some(Op::ResumeMode)) {
@@ -1445,7 +1620,10 @@ impl Realm {
                 Err(e) => Err(e),
             }
         } else {
-            self.run()
+            let (code, pc) = self.frames.last().map(|f| (f.code, f.pc)).expect("the frame just pushed");
+            // SAFETY: the generator's closure owns the code (as for every
+            // frame, see `Frame::code`).
+            self.run_pushed(unsafe { code.as_ref() }, pc)
         };
         match result {
             Ok(Exit::Return(v)) => {
@@ -4020,6 +4198,9 @@ impl Realm {
                 }
                 Op::SuperCallWith(argc) => {
                     let base = sp - argc as usize;
+                    if self.try_fast_super(fi, base - 1 - fb, argc as usize)? {
+                        return Ok(Flow::Reload);
+                    }
                     let args: Vec<Value> = (base..sp).map(|i| std::mem::replace(&mut self.vstack[i], Value::Undefined)).collect();
                     sp = base;
                     let parent = pop!();
@@ -4527,6 +4708,39 @@ impl Realm {
                     push!(it);
                     push!(next);
                 }
+                Op::GetIteratorReg => {
+                    let v = pop!();
+                    if self.iterates_by_index(&v) {
+                        push!(v);
+                        push!(Value::Number(0.0));
+                    } else {
+                        let (it, next) = self.get_iterator(v)?;
+                        push!(it);
+                        // (A number stands for an index here; as a method,
+                        // it fails the first step like any other value that
+                        // cannot be called.)
+                        push!(match next.as_number() {
+                            Some(n) => Value::str(&number_to_string(n)),
+                            None => next,
+                        });
+                    }
+                }
+                Op::IteratorNextReg(ri, rn) => {
+                    let (it, next) = (sl!(ri).clone(), sl!(rn).clone());
+                    match self.step_reg(&it, &next)? {
+                        Some((v, moved)) => {
+                            if let Some(n) = moved {
+                                sl!(rn) = n;
+                            }
+                            push!(v);
+                            push!(Value::Bool(false));
+                        }
+                        None => {
+                            push!(Value::Undefined);
+                            push!(Value::Bool(true));
+                        }
+                    }
+                }
                 Op::GetAsyncIterator => {
                     let v = pop!();
                     let (it, next) = self.get_async_iterator(v)?;
@@ -4597,8 +4811,13 @@ impl Realm {
                         push!(Value::Undefined);
                     } else {
                         let it = sl!(ri).clone();
-                        match self.iterator_step(&it, &next) {
-                            Ok(Some(v)) => push!(v),
+                        match self.step_reg(&it, &next) {
+                            Ok(Some((v, moved))) => {
+                                if let Some(n) = moved {
+                                    sl!(rn) = n;
+                                }
+                                push!(v)
+                            }
                             Ok(None) => {
                                 sl!(rn) = Value::Empty;
                                 push!(Value::Undefined);
@@ -4616,7 +4835,7 @@ impl Realm {
                     if !next.is_empty() {
                         let it = sl!(ri).clone();
                         // Rooted while the iterator runs (it may collect).
-                        let r = self.collect_iterator(&it, &next);
+                        let r = self.collect_reg(&it, &next);
                         sl!(rn) = Value::Empty;
                         items = r?;
                     }
@@ -4625,16 +4844,16 @@ impl Realm {
                 }
                 Op::IteratorCloseIfNotDoneReg(ri, rn) => {
                     if !sl!(rn).is_empty() {
-                        sl!(rn) = Value::Empty;
+                        let next = std::mem::replace(&mut sl!(rn), Value::Empty);
                         let it = sl!(ri).clone();
-                        self.iterator_close(&it)?;
+                        self.close_reg(&it, &next)?;
                     }
                 }
                 Op::IteratorCloseOnThrow(ri, rn) => {
                     if !sl!(rn).is_empty() && !self.terminating {
-                        sl!(rn) = Value::Empty;
+                        let next = std::mem::replace(&mut sl!(rn), Value::Empty);
                         let it = sl!(ri).clone();
-                        let _ = self.iterator_close(&it);
+                        let _ = self.close_reg(&it, &next);
                     }
                 }
                 Op::IteratorCloseIfNotDone => {
@@ -4645,15 +4864,15 @@ impl Realm {
                     }
                 }
                 Op::IteratorClose => {
-                    let _next = pop!();
+                    let next = pop!();
                     let it = pop!();
-                    self.iterator_close(&it)?;
+                    self.close_reg(&it, &next)?;
                 }
                 Op::IteratorCloseQuiet => {
-                    let _next = pop!();
+                    let next = pop!();
                     let it = pop!();
                     if !self.terminating {
-                        let _ = self.iterator_close(&it);
+                        let _ = self.close_reg(&it, &next);
                     }
                 }
                 Op::ForInStart => {
@@ -4820,14 +5039,14 @@ impl Realm {
                     frame!().extra_mut().resume_slot = (sp - fb) as u32;
                     let mut f = self.frames.pop().unwrap();
                     self.detach_slots(&mut f);
-                    return Ok(Flow::Exit(Exit::Yield(v, Box::new(f))));
+                    return Ok(Flow::Exit(Exit::Yield(v, self.park_frame(f))));
                 }
                 Op::Await => {
                     let v = pop!();
                     frame!().extra_mut().resume_slot = (sp - fb) as u32;
                     let mut f = self.frames.pop().unwrap();
                     self.detach_slots(&mut f);
-                    return Ok(Flow::Exit(Exit::Await(v, Box::new(f))));
+                    return Ok(Flow::Exit(Exit::Await(v, self.park_frame(f))));
                 }
                 Op::StoreCompletion => {
                     let v = pop!();
@@ -6371,7 +6590,7 @@ pub fn js_pow(x: f64, y: f64) -> f64 {
 
 /// Promise reaction used by `await`: resume the generator with the value.
 fn on_await_fulfilled(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let gen = realm.current_native().and_then(|f| realm.native_captures(f).first().cloned());
+    let gen = realm.current_native().and_then(|f| realm.native_capture(f));
     if let Some(V::Object(g)) = gen.as_ref().map(Value::v) {
         let v = args.first().cloned().unwrap_or(Value::Undefined);
         realm.async_step_dispatch(g, ResumeMode::Next, v);
@@ -6380,7 +6599,7 @@ fn on_await_fulfilled(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
 }
 
 fn on_await_rejected(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let gen = realm.current_native().and_then(|f| realm.native_captures(f).first().cloned());
+    let gen = realm.current_native().and_then(|f| realm.native_capture(f));
     if let Some(V::Object(g)) = gen.as_ref().map(Value::v) {
         let v = args.first().cloned().unwrap_or(Value::Undefined);
         realm.async_step_dispatch(g, ResumeMode::Throw, v);

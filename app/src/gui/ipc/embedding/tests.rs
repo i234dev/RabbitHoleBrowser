@@ -25,6 +25,7 @@ fn frame(id: u64) -> RemoteFrame {
         frame_policy: Vec::new(),
         containers: Vec::new(),
         fullscreen: false,
+        dark: false,
     }
 }
 
@@ -476,6 +477,11 @@ fn frame_containers_round_trip_within_bounds_and_the_sender_is_never_on_the_wire
     let got = from_bytes::<Snapshot>(&to_bytes(&sent)).unwrap();
     assert_eq!(got.frames[0].containers, sent.frames[0].containers);
     assert!(got.frames[0].fullscreen);
+    // The element's color scheme crosses with its placement.
+    for dark in [false, true] {
+        let bytes = to_bytes(&snapshot(vec![RemoteFrame { dark, ..frame(1) }]));
+        assert_eq!(from_bytes::<Snapshot>(&bytes).unwrap().frames[0].dark, dark);
+    }
     assert_eq!(got.sender, Sender::default());
     for bad in [
         vec![good.clone(); 3],

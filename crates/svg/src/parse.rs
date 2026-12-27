@@ -91,6 +91,8 @@ pub enum Kind {
         y: f32,
         width: Option<f32>,
         height: Option<f32>,
+        /// The document `href` is an id of, when it is not this one.
+        sheet: Option<std::sync::Arc<crate::SvgTree>>,
     },
     Shape { path: Vec<PathSeg>, markable: bool },
     Marker(Box<crate::marker::Marker>),
@@ -753,9 +755,21 @@ impl<'a> Builder<'a> {
                 mk(Kind::Symbol { viewbox, par, width, height, overflow_visible }, children)
             }
             "use" => {
-                let href = self.reference_id(n)?;
+                let mut href = self.reference_id(n)?;
                 if href.is_empty() {
                     return None;
+                }
+                // `file.svg#id`: an element of another document (a sprite
+                // of icons), unless the address is this document's own.
+                let mut sheet = None;
+                if let Some((url, resources)) = self.href(n).filter(|h| !h.starts_with('#') && h.contains('#')).zip(self.resources) {
+                    match resources.local_filter_id(&url) {
+                        Some(id) => href = crate::percent_decode(&id).into_owned(),
+                        None => {
+                            sheet = Some(resources.used_document(&url)?);
+                            href = crate::percent_decode(url.split_once('#').map_or("", |(_, id)| id)).into_owned();
+                        }
+                    }
                 }
                 let x = self.geo(n, "x", vw).unwrap_or(0.0);
                 let y = self.geo(n, "y", vh).unwrap_or(0.0);
@@ -763,14 +777,14 @@ impl<'a> Builder<'a> {
                 let height = self.attr(n, "height").and_then(parse_length).map(|l| l.resolve(vh));
                 // Make sure the referenced element exists in the tree even
                 // when it lives outside this <svg> (sprite sheets).
-                if !self.ids.contains_key(&href) {
+                if sheet.is_none() && !self.ids.contains_key(&href) {
                     if let Some(target) = self.doc.element_by_id(&href) {
                         if !self.doc.descendants(target).any(|d| d == n) {
                             let _ = self.build_node(target, depth + 1, false, flow);
                         }
                     }
                 }
-                mk(Kind::Use { href, x, y, width, height }, Vec::new())
+                mk(Kind::Use { href, x, y, width, height, sheet }, Vec::new())
             }
             "path" => {
                 // Standalone SVG has no page cascade to resolve explicit
@@ -1347,17 +1361,81 @@ fn decode_data_url(href: &str) -> Option<Image> {
 }
 
 fn decode_data_image(href: &str, width: Option<f32>, height: Option<f32>) -> Option<(Image, (f32, f32))> {
-    let (meta, bytes) = data_url_bytes(href)?;
-    if meta.contains("svg") {
-        return svg_data_image(&bytes, width, height);
-    }
-    let image = Image::decode(&bytes)?;
+    let known = DATA_IMAGES.with(|c| c.borrow_mut().get(href));
+    let image = match known {
+        Some(image) => image,
+        None => {
+            let (meta, bytes) = data_url_bytes(href)?;
+            if meta.contains("svg") {
+                return svg_data_image(&bytes, width, height);
+            }
+            #[cfg(test)]
+            DATA_IMAGES_DECODED.with(|c| c.set(c.get() + 1));
+            let image = Image::decode(&bytes)?;
+            DATA_IMAGES.with(|c| c.borrow_mut().put(href, &image));
+            image
+        }
+    };
     let (iw, ih) = image.natural_size();
     let size = crate::resolved_size((Some(iw), Some(ih), None), width, height);
     Some((image, size))
 }
 
+/// The pictures of `data:` URLs decoded last. The tree of an animated
+/// inline `<svg>` is built again for every step, and its pictures are the
+/// same ones each time.
+#[derive(Default)]
+struct DataImages {
+    /// The latest used last. The pixels are shared with the trees.
+    held: Vec<(Box<str>, Image)>,
+}
+
+impl DataImages {
+    const MAX_BYTES: usize = 16 << 20;
+    const MAX_IMAGES: usize = 32;
+
+    fn cost((href, image): &(Box<str>, Image)) -> usize {
+        href.len() + image.rgba.len() + image.source.as_ref().map_or(0, |s| s.bytes.len())
+    }
+
+    fn get(&mut self, href: &str) -> Option<Image> {
+        let at = self.held.iter().rposition(|(h, _)| **h == *href)?;
+        let entry = self.held.remove(at);
+        let image = entry.1.clone();
+        self.held.push(entry);
+        Some(image)
+    }
+
+    fn put(&mut self, href: &str, image: &Image) {
+        // (An animated picture counts its time from its decoding.)
+        if image.anim.is_some() {
+            return;
+        }
+        let entry = (Box::from(href), image.clone());
+        let mut total = Self::cost(&entry);
+        if total > Self::MAX_BYTES {
+            return;
+        }
+        self.held.push(entry);
+        let mut keep = 1;
+        for e in self.held.iter().rev().skip(1).take(Self::MAX_IMAGES - 1) {
+            total += Self::cost(e);
+            if total > Self::MAX_BYTES {
+                break;
+            }
+            keep += 1;
+        }
+        self.held.drain(..self.held.len() - keep);
+    }
+}
+
+#[cfg(test)]
 rabbithole_tls::thread_local! {
+    static DATA_IMAGES_DECODED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+rabbithole_tls::thread_local! {
+    static DATA_IMAGES: std::cell::RefCell<DataImages> = std::cell::RefCell::new(DataImages::default());
     /// Nesting of SVG images decoded inside SVG images.
     static SVG_IMAGE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -1512,11 +1590,13 @@ fn compute_bboxes(b: &mut Built) {
             Kind::Text(t) => t.approx_bbox(),
             Kind::Image { rect, .. } => Some(*rect),
             Kind::Svg { rect, .. } => Some(*rect),
-            Kind::Use { href, x, y, width, height } => {
-                let target = b.ids.get(href).copied();
+            Kind::Use { href, x, y, width, height, sheet } => {
+                let from = sheet.as_ref().map_or(b, |s| s.built());
+                let target = from.ids.get(href).copied();
                 let inner = match target {
-                    Some(t) => match &b.nodes[t].kind {
+                    Some(t) => match &from.nodes[t].kind {
                         Kind::Symbol { .. } | Kind::Svg { .. } => Some(Rect::new(0.0, 0.0, width.unwrap_or(100.0), height.unwrap_or(100.0))),
+                        _ if sheet.is_some() => from.nodes[t].bbox.map(|r| transform_rect_bounds(&from.nodes[t].transform, r)),
                         _ => bbox_of(b, t, depth + 1, memo).map(|r| transform_rect_bounds(&b.nodes[t].transform, r)),
                     },
                     None => None,
@@ -1611,4 +1691,44 @@ pub(crate) fn conditions_pass(doc: &Document, n: NodeId) -> bool {
         }
     }
     attr_ci(doc, n, "requiredextensions").is_none()
+}
+
+#[cfg(test)]
+mod data_image_tests {
+    use super::*;
+
+    const PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn a_data_picture_is_decoded_once_for_the_trees_of_an_animation() {
+        DATA_IMAGES.with(|c| c.borrow_mut().held.clear());
+        DATA_IMAGES_DECODED.with(|c| c.set(0));
+        for step in 0..5 {
+            let xml = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><image x="{step}" width="{}" height="4" href="{PIXEL}"/></svg>"#, step + 1);
+            let tree = crate::SvgTree::parse(&xml).expect("tree");
+            assert_eq!(tree.rasterize(&rabbithole_gfx::FontContext::new(), 20, 20).width, 20);
+        }
+        assert_eq!(DATA_IMAGES_DECODED.with(|c| c.get()), 1);
+        // The size of the element is not part of what is kept.
+        let a = decode_data_image(PIXEL, Some(3.0), Some(4.0)).unwrap();
+        let b = decode_data_image(PIXEL, Some(7.0), None).unwrap();
+        assert_eq!((a.1, b.1), ((3.0, 4.0), (7.0, 7.0)));
+        assert!(std::sync::Arc::ptr_eq(&a.0.rgba, &b.0.rgba));
+    }
+
+    #[test]
+    fn the_kept_data_pictures_stay_within_their_limits() {
+        let mut kept = DataImages::default();
+        let image = Image::decode(&data_url_bytes(PIXEL).unwrap().1).unwrap();
+        for i in 0..DataImages::MAX_IMAGES + 5 {
+            kept.put(&format!("{i}"), &image);
+        }
+        assert_eq!(kept.held.len(), DataImages::MAX_IMAGES);
+        assert!(kept.get("4").is_none() && kept.get("5").is_some());
+        kept.put(&"x".repeat(DataImages::MAX_BYTES - 10), &image);
+        assert!(kept.held.len() < 5 && kept.get("5").is_some());
+        let before = kept.held.len();
+        kept.put(&"y".repeat(DataImages::MAX_BYTES), &image);
+        assert_eq!(kept.held.len(), before);
+    }
 }

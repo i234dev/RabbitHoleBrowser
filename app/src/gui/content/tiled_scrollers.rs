@@ -30,6 +30,8 @@ pub(super) struct Piece<'a> {
     pub kind: LayerKind,
     pub items: Cow<'a, [DisplayItem]>,
     pub scroller: Option<ScrollerPiece>,
+    /// The box a compositor filters below this layer.
+    pub live: Option<std::sync::Arc<rabbithole_engine::layout::paint::LiveBackdrop>>,
 }
 
 /// What a scroller piece is.
@@ -233,7 +235,7 @@ fn clear_of(gap: &[DisplayItem], guard: &Rect) -> bool {
 /// item in the list `spans` refer to) that holds no scroller, or the pieces
 /// the run is cut into around its scrollers. At most `limit` pieces.
 pub(super) fn split_run<'a>(kind: LayerKind, items: &'a [DisplayItem], base: usize, spans: &[ScrollerSpan], limit: usize) -> Vec<Piece<'a>> {
-    let whole = || vec![Piece { kind, items: Cow::Borrowed(items), scroller: None }];
+    let whole = || vec![Piece { kind, items: Cow::Borrowed(items), scroller: None, live: None }];
     if spans.is_empty() || !matches!(kind, LayerKind::Fixed | LayerKind::Scroll) {
         return whole();
     }
@@ -376,7 +378,7 @@ pub(super) fn split_run<'a>(kind: LayerKind, items: &'a [DisplayItem], base: usi
         }
         cur.extend(closers(&cut.end_stack));
         if drawing(&cur) {
-            pieces.push(Piece { kind, items: Cow::Owned(std::mem::take(&mut cur)), scroller: None });
+            pieces.push(Piece { kind, items: Cow::Owned(std::mem::take(&mut cur)), scroller: None, live: None });
         }
         let mut inside = reopen(&cut.stack);
         let a = inside.len();
@@ -385,13 +387,13 @@ pub(super) fn split_run<'a>(kind: LayerKind, items: &'a [DisplayItem], base: usi
         }
         let b = inside.len();
         inside.extend(closers(&cut.stack));
-        pieces.push(Piece { kind, items: Cow::Owned(inside), scroller: Some(ScrollerPiece { clip: cut.clip, offset: cut.offset, inner: (a, b) }) });
+        pieces.push(Piece { kind, items: Cow::Owned(inside), scroller: Some(ScrollerPiece { clip: cut.clip, offset: cut.offset, inner: (a, b) }), live: None });
         cur = reopen(&cut.end_stack);
         pos = last + 1;
     }
     cur.extend(items[pos..].iter().cloned());
     if drawing(&cur) {
-        pieces.push(Piece { kind, items: Cow::Owned(cur), scroller: None });
+        pieces.push(Piece { kind, items: Cow::Owned(cur), scroller: None, live: None });
     }
     pieces
 }

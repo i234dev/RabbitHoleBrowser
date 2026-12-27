@@ -247,8 +247,10 @@ fn a_frame_navigates_for_the_user_only_after_a_press() {
     for (path, script) in [("/plain", ""), ("/scripted", "<script>var a = 1</script>")] {
         *page.lock().unwrap() = (String::new(), format!("<!doctype html>{script}<iframe src='{path}'></iframe>"));
         let mut loaded = engine.load(&format!("{origin}/main.html"), VIEW).expect("page");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while loaded.frames_loading() && Instant::now() < deadline {
+        // (The bound only ends a hang.)
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while loaded.frames_loading() {
+            assert!(Instant::now() < deadline, "{path}: its frame never finished loading");
             engine.tick(&mut loaded);
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -267,13 +269,15 @@ fn a_frame_navigates_for_the_user_only_after_a_press() {
     for (path, inside) in [("/in-link", "<a href='/in-link' style='display:block;height:100px'>x</a>"), ("/in-form", "<form action='/in-form'><button style='width:200px;height:100px'>x</button></form>")] {
         *page.lock().unwrap() = (String::new(), format!("<!doctype html><body style='margin:0'><iframe style='border:0' srcdoc=\"<body style='margin:0'>{inside}\"></iframe>"));
         let mut loaded = engine.load(&format!("{origin}/main.html"), VIEW).expect("page");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while loaded.frames_loading() && Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while loaded.frames_loading() {
+            assert!(Instant::now() < deadline, "{path}: the frame to click in never finished loading");
             engine.tick(&mut loaded);
             std::thread::sleep(Duration::from_millis(2));
         }
         engine.click_at(&mut loaded, 50.0, 50.0, Default::default());
-        while !seen.lock().unwrap().iter().any(|(p, ..)| p.split('?').next() == Some(path)) && Instant::now() < deadline {
+        while !seen.lock().unwrap().iter().any(|(p, ..)| p.split('?').next() == Some(path)) {
+            assert!(Instant::now() < deadline, "{path}: the click sent no request");
             engine.tick(&mut loaded);
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -295,9 +299,10 @@ fn the_history_address_belongs_to_the_document_it_was_set_in() {
     let mut page = engine.load(&format!("{origin}/main.html"), VIEW).expect("page");
     let mut run = |script: &str| {
         engine.eval_in_page(&mut page, script);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut settled = 0;
-        while settled < 20 && Instant::now() < deadline {
+        while settled < 20 {
+            assert!(Instant::now() < deadline, "{script}: the frame never finished loading");
             engine.tick(&mut page);
             settled = if page.frames_loading() { 0 } else { settled + 1 };
             std::thread::sleep(Duration::from_millis(5));

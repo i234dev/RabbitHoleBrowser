@@ -488,6 +488,12 @@ pub fn run_child(url: &str, timeout: Duration, verbose: bool) -> i32 {
     if let Some(data) = std::env::var_os("RH_WPT_AHEM").and_then(|p| std::fs::read(p).ok()) {
         engine.fonts.add_font_data("Ahem", 400, false, &data);
     }
+    // The page is told of what the network brings, as in the browser. With
+    // `RH_WPT_WAKE=1` it also runs only when something is due, so a result
+    // that wakes nobody fails its test.
+    let signal = rabbithole_engine::net::wake::NetworkSignal::for_waiting();
+    engine.loader.fetcher.signal = Some(signal.clone());
+    let only_when_due = std::env::var_os("RH_WPT_WAKE").is_some_and(|v| v == "1");
     let viewport = Viewport { width: 800.0, height: 600.0 };
     let mut page = match engine.load(url, viewport) {
         Ok(p) => p,
@@ -572,6 +578,17 @@ pub fn run_child(url: &str, timeout: Duration, verbose: bool) -> i32 {
             }
         }
         let now_ms = engine.start.elapsed().as_secs_f64() * 1000.0;
+        if only_when_due {
+            let seen = signal.arrivals();
+            let until = grace_end.unwrap_or(deadline).saturating_duration_since(now);
+            let wait = page.next_script_due().map_or(until, |due| Duration::from_secs_f64((due - now_ms).max(0.0) / 1000.0).min(until));
+            signal.wait(seen, Some(wait));
+            if page.next_script_due().is_none_or(|due| due > engine.start.elapsed().as_secs_f64() * 1000.0 + 0.5) {
+                continue;
+            }
+            let _ = engine.tick(&mut page);
+            continue;
+        }
         let wait = match page.next_script_due() {
             Some(due) if due > now_ms => Duration::from_micros(((due - now_ms) * 1000.0) as u64).min(Duration::from_millis(5)),
             Some(_) => Duration::ZERO,

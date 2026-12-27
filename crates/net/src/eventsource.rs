@@ -11,7 +11,7 @@ use crate::url::Url;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub const CONNECTING: u8 = 0;
@@ -32,7 +32,18 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 struct Shared {
     state: AtomicU8,
     closed: AtomicBool,
+    /// Ends the wait before a reconnection.
+    lock: Mutex<()>,
+    close: Condvar,
     waker: Option<Waker>,
+}
+
+impl Shared {
+    /// Wait for `time`, or until the source is closed.
+    fn rest(&self, time: Duration) {
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.close.wait_timeout_while(guard, time, |_| !self.closed.load(Ordering::SeqCst));
+    }
 }
 
 pub struct EventSource {
@@ -172,12 +183,14 @@ impl SseParser {
 impl EventSource {
     /// Start an EventSource for `url`. `initiator` is the document URL
     /// (origin for CORS, referrer). Returns immediately; events arrive
-    /// via `poll`. `waker` is called when an event is queued.
+    /// via `poll`. `waker` (else the fetcher's signal) is called when
+    /// an event is queued.
     pub fn connect(fetcher: &Fetcher, url: &Url, with_credentials: bool, referrer: Option<&Url>, client: &Initiator, waker: Option<Waker>) -> Result<EventSource, String> {
         if !url.is_http() {
             return Err(format!("SyntaxError: unsupported EventSource URL scheme '{}'", url.scheme));
         }
-        let shared = Arc::new(Shared { state: AtomicU8::new(CONNECTING), closed: AtomicBool::new(false), waker });
+        let waker = waker.or_else(|| fetcher.signal.clone().map(|signal| Arc::new(move || signal.notify()) as Waker));
+        let shared = Arc::new(Shared { state: AtomicU8::new(CONNECTING), closed: AtomicBool::new(false), lock: Mutex::new(()), close: Condvar::new(), waker });
         let (tx, events) = channel();
         let mut f = fetcher.clone();
         // Streams can be quiet for a long time between events.
@@ -223,6 +236,8 @@ impl EventSource {
 
     pub fn close(&self) {
         self.shared.closed.store(true, Ordering::SeqCst);
+        drop(self.shared.lock.lock().unwrap_or_else(|e| e.into_inner()));
+        self.shared.close.notify_all();
         self.shared.state.store(CLOSED, Ordering::SeqCst);
     }
 }
@@ -322,21 +337,28 @@ fn run(fetcher: Fetcher, url: Url, with_credentials: bool, referrer: Option<Url>
         }
         sh.state.store(CONNECTING, Ordering::SeqCst);
         emit(&sh, &tx, SseEvent::Error { reconnecting: true, message: "connection lost; reconnecting".into() });
-        // Sleep in small steps so close() stops the thread promptly.
-        let mut waited = 0;
-        while waited < retry_ms {
-            if sh.closed.load(Ordering::SeqCst) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50.min(retry_ms - waited)));
-            waited += 50;
-        }
+        sh.rest(Duration::from_millis(retry_ms));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_ends_the_wait_before_a_reconnection() {
+        let shared = Arc::new(Shared { state: AtomicU8::new(CONNECTING), closed: AtomicBool::new(false), lock: Mutex::new(()), close: Condvar::new(), waker: None });
+        let start = std::time::Instant::now();
+        shared.rest(Duration::from_millis(30));
+        assert!(start.elapsed() >= Duration::from_millis(30));
+        let (_, events) = channel();
+        let source = EventSource { shared: shared.clone(), events, url: Url::parse_absolute("http://a.test/").unwrap(), with_credentials: false };
+        let resting = std::thread::spawn(move || shared.rest(Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(20));
+        source.close();
+        resting.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
 
     #[test]
     fn parser() {

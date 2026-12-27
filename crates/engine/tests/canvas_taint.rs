@@ -802,6 +802,32 @@ fn a_canvas_adopted_into_a_frame_keeps_its_surface() {
         "moved:255,255,TypeError,true,255,255,true,TypeError,255,SecurityError,TypeError,SecurityError");
 }
 
+/// The context of an adopted canvas is reset by the dimensions like any other:
+/// the bitmap, the drawing state and the path, for the same size and another,
+/// through the property and the attribute.
+#[test]
+fn a_dimension_of_a_canvas_adopted_by_another_realm_resets_its_context() {
+    expect(r#"
+        reset: async () => {
+          const frame = document.createElement('iframe');
+          const ready = loaded(frame); frame.src = '/frame.html'; document.body.appendChild(frame); await ready;
+          const ways = [c => { c.width = c.width; }, c => { c.height = 30; }, c => c.setAttribute('width', '20'), c => c.setAttribute('width', '30'), c => c.removeAttribute('height')];
+          const answers = [];
+          for (const [from, to] of [[document, frame.contentDocument], [frame.contentDocument, document]]) for (const way of ways) {
+            const c = from.createElement('canvas'); c.width = c.height = 20;
+            const x = c.getContext('2d'); x.fillRect(0, 0, 20, 20);
+            to.body.append(c);
+            const at = (px, py) => x.getImageData(px, py, 1, 1).data[3];
+            x.translate(5, 0); x.rect(0, 0, 9, 9); x.save(); x.fillStyle = '#f00'; x.fillRect(0, 0, 1, 1);
+            const before = at(1, 1); way(c); const after = at(1, 1);
+            x.fill(); const path = at(6, 6); x.restore(); x.fillRect(0, 0, 2, 2);
+            answers.push([before, after, path, at(0, 0), at(6, 0), x.fillStyle].join('.'));
+          }
+          return [...new Set(answers)].join(',') + ',' + answers.length;
+        }"#,
+        "reset:255.0.0.255.0.#000000,10");
+}
+
 /// Texture uploads of every kind of source, whole (WebGL 1 and 2) and cropped
 /// (only WebGL 2 has the parameters), by the pixels that arrive: each channel
 /// of the pixel read as 1 (bright) or 0. The pictures are red, green / blue,

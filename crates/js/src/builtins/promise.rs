@@ -200,8 +200,21 @@ pub fn promise_resolve(realm: &mut Realm, v: Value) -> JsResult<ObjectId> {
             }
         }
     }
-    let (p, res, _rej) = new_promise_capability(realm);
-    realm.call(Value::Object(res), Value::Undefined, &[v])?;
+    // The capability's resolve function would be called once and dropped:
+    // what it does is done here. (Reading `then` runs script, which can
+    // collect.)
+    let p = realm.new_promise_object();
+    let mark = realm.native_roots.len();
+    realm.native_roots.extend([Value::Object(p), v.clone()]);
+    resolve_promise(realm, p, v);
+    realm.native_roots.truncate(mark);
+    if realm.terminating {
+        // The script is being stopped inside a `then` getter, whose error
+        // went to the promise: stop the caller at its next tick as well (as
+        // `Realm::call_native` does for natives).
+        realm.tick = 1;
+        realm.entry_ticks = 1;
+    }
     Ok(p)
 }
 
@@ -286,16 +299,41 @@ impl Realm {
             // An async function's await continuation runs all the script of the function inside this native: it
             // lets the collector run (`native_gc_safe`, see `perform_then_native_gc_safe`).
             let async_fn = reaction.native_gc_safe;
-            let nf = self.new_native_function_full("", 1, f, None, vec![data], false);
-            if async_fn {
-                self.set_gc_safe(nf);
-            }
+            let nf = match self.await_native.take() {
+                // Nobody else holds the last one: it goes on with this await.
+                Some(id) if async_fn && self.current_realm == 0 => {
+                    if let ObjectKind::Native(n) = &mut self.obj_mut(id).kind {
+                        n.func = f;
+                        n.captures[0] = data;
+                    }
+                    id
+                }
+                spare => {
+                    self.await_native = spare;
+                    let nf = self.new_native_function_full("", 1, f, None, vec![data], false);
+                    if async_fn {
+                        self.set_gc_safe(nf);
+                    }
+                    nf
+                }
+            };
             // The temporary native is referenced only from here and, while a native it calls runs, from
             // `call_native`'s saved callee: neither is a root, and its captures hold the generator.
             let mark = self.native_roots.len();
             self.native_roots.push(Value::Object(nf));
             let r = self.call(Value::Object(nf), Value::Undefined, &[argument]);
             self.native_roots.truncate(mark);
+            // (Only of the first realm, the usual one, and not once it is
+            // weak: this is a root.)
+            let weak = self.weak_realms.first().is_some_and(Option::is_some);
+            if async_fn && self.current_realm == 0 && !weak && self.await_native.is_none() {
+                if let ObjectKind::Native(n) = &mut self.obj_mut(nf).kind {
+                    if n.realm == 0 {
+                        n.captures[0] = Value::Undefined;
+                        self.await_native = Some(nf);
+                    }
+                }
+            }
             r?;
             return Ok(());
         }

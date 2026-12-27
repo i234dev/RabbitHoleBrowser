@@ -187,7 +187,14 @@ impl Canvas {
             let dr = transform_rect_aligned(&m, rect);
             let dradii = scale_radii(radii, m[0], m[3]);
             let shape = RoundedBox::new(dr, dradii);
-            let mask = shape.mask(self.clip_bounds().tuple());
+            let limit = self.clip_bounds().tuple();
+            if shape.holds(limit) {
+                // (A tile in the middle of a large rounded box.)
+                let (rect, mask) = (self.clip(), self.current_mask());
+                self.clips.push(crate::canvas::ClipEntry { rect, mask, shaped: true });
+                return;
+            }
+            let mask = shape.mask(limit);
             self.push_mask_clip(mask);
         } else {
             self.push_clip_path(&rounded_rect_path(rect, radii), FillRule::NonZero);
@@ -239,8 +246,18 @@ impl Canvas {
                 return self.fill_device_rect(dr, c);
             }
         }
-        let mask = shape.mask(self.clip_bounds().tuple());
-        self.fill_mask(&mask, &shader);
+        // Only the corners need a mask of their own: the rows between them
+        // are all alike.
+        let (x0, y0, x1, y1) = self.clip_bounds().tuple();
+        let (from, to) = shape.straight_rows();
+        let (from, to) = (from.clamp(y0, y1), to.clamp(y0, y1));
+        if to - from < 4 {
+            let mask = shape.mask((x0, y0, x1, y1));
+            return self.fill_mask(&mask, &shader);
+        }
+        self.fill_mask(&shape.mask((x0, y0, x1, from)), &shader);
+        self.fill_coverage(&shape.mask((x0, from, x1, from + 1)), Some((from, to)), &shader);
+        self.fill_mask(&shape.mask((x0, to, x1, y1)), &shader);
     }
 
     /// Fill an arbitrary path (anti-aliased scanline rasterization with
@@ -582,6 +599,11 @@ impl Canvas {
         }
         let box_shape = RoundedBox::new(dr, radii);
         if !inset {
+            // (Nothing of it shows through the box itself: a tile inside a
+            // large card has no shadow to blur.)
+            if box_shape.holds(clipb.tuple()) {
+                return;
+            }
             let srect = Rect::new(dr.x + off.0 - spread, dr.y + off.1 - spread, (dr.w + 2.0 * spread).max(0.0), (dr.h + 2.0 * spread).max(0.0));
             if srect.is_empty() {
                 return;
@@ -634,25 +656,39 @@ impl Canvas {
                 radii.map(|(h, v)| ((h - spread).max(0.0), (v - spread).max(0.0)))
             };
             let inner_shape = if irect.is_empty() { None } else { Some(RoundedBox::new(irect, iradii)) };
-            let mut mask = match &inner_shape {
-                Some(s) => shape_mask(s, padded),
-                None => Mask { x0: padded.x.floor() as i32, y0: padded.y.floor() as i32, width: padded.w.ceil() as u32, height: padded.h.ceil() as u32, data: vec![0; (padded.w.ceil() * padded.h.ceil()) as usize] },
-            };
-            for v in &mut mask.data {
-                *v = 255 - *v;
+            // (Kept as the outer ones are; one word more tells them apart.)
+            let mut key: Vec<u32> = Vec::with_capacity(26);
+            for v in [irect.x, irect.y, irect.w, irect.h, dr.x, dr.y, dr.w, dr.h] {
+                key.push(v.to_bits());
             }
-            box_blur(&mut mask.data, mask.width as usize, mask.height as usize, blur_r, 3);
-            // Keep only inside the box.
-            for y in 0..mask.height as i32 {
-                for x in 0..mask.width as i32 {
-                    let i = y as usize * mask.width as usize + x as usize;
-                    if mask.data[i] == 0 {
-                        continue;
-                    }
-                    let c = box_shape.coverage(mask.x0 + x, mask.y0 + y);
-                    mask.data[i] = (mask.data[i] as f32 * c + 0.5) as u8;
+            for (h, v) in iradii.iter().chain(radii.iter()) {
+                key.push(h.to_bits());
+                key.push(v.to_bits());
+            }
+            key.extend([blur_r as u32, 1]);
+            let mask = shadow_mask_cached(key, clipb, || {
+                let mut mask = match &inner_shape {
+                    Some(s) => shape_mask(s, padded),
+                    None => Mask { x0: padded.x.floor() as i32, y0: padded.y.floor() as i32, width: padded.w.ceil() as u32, height: padded.h.ceil() as u32, data: vec![0; (padded.w.ceil() * padded.h.ceil()) as usize] },
+                };
+                for v in &mut mask.data {
+                    *v = 255 - *v;
                 }
-            }
+                box_blur(&mut mask.data, mask.width as usize, mask.height as usize, blur_r, 3);
+                // Keep only inside the box.
+                for y in 0..mask.height as i32 {
+                    let (a, b) = box_shape.solid_span(mask.y0 + y).unwrap_or((mask.x0, mask.x0));
+                    for x in 0..mask.width as i32 {
+                        let i = y as usize * mask.width as usize + x as usize;
+                        if mask.data[i] == 0 || (a..b).contains(&(mask.x0 + x)) {
+                            continue;
+                        }
+                        let c = box_shape.coverage(mask.x0 + x, mask.y0 + y);
+                        mask.data[i] = (mask.data[i] as f32 * c + 0.5) as u8;
+                    }
+                }
+                mask
+            });
             self.fill_mask(&mask, &Shader::Solid(color));
         }
     }
@@ -954,7 +990,7 @@ impl Canvas {
             }
             // Decoded YUV video is opaque. Filter its rows and columns separately
             // for whole device-pixel edges, including object-fit source crops.
-            if image.video_frame && self.image_smoothing && op == 1.0 && mask.is_none()
+            if image.video_frame && self.image_smoothing && op == 1.0 && !self.clip_is_shaped()
                 && inside
                 && whole(d.x) && whole(d.y) && whole(d.w) && whole(d.h) && sx <= 4.0 && sy <= 4.0
             {
@@ -1331,7 +1367,7 @@ impl Canvas {
         // A layer is painted twice (over black and over white) with the same
         // draws: the second time, blend the samples of the first.
         // (Decoder buffers can be rewritten between draws: only images.)
-        let key = if reusable && mask.is_none() { SampleKey::new(image, src, d, b, smooth, op) } else { None };
+        let key = if reusable && !self.clip_is_shaped() { SampleKey::new(image, src, d, b, smooth, op) } else { None };
         if let Some(tile) = key.as_ref().and_then(SampleReuse::find) {
             let mut i = 0;
             for py in b.y0..b.y1 {
@@ -1351,6 +1387,14 @@ impl Canvas {
             return;
         }
         let area = (b.x1 - b.x0) as usize * (b.y1 - b.y0) as usize;
+        // An enlarged image reads the same two columns on every row.
+        let taps: Option<Vec<crate::canvas::LineTaps>> = (uniform.is_none() && smooth && !downscale && b.x1 - b.x0 <= 16_384).then(|| {
+            (b.x0..b.x1).map(|px| {
+                let u0 = src.x + (px as f32 - d.x) * sx;
+                let u1 = src.x + (px as f32 + 1.0 - d.x) * sx;
+                crate::canvas::LineTaps::new(clamp_center((u0 + u1) * 0.5, src.x, src.right()) - 0.5, image.width)
+            }).collect()
+        });
         let mut record = key.as_ref().filter(|_| SampleReuse::wants(area)).map(|_| Vec::with_capacity(area));
         for py in b.y0..b.y1 {
             let drow = py as usize * w;
@@ -1360,6 +1404,9 @@ impl Canvas {
             let prepared = columns.as_ref().and_then(|columns| {
                 let row = crate::canvas::BoxTaps::new(v0.max(src.y), v1.min(src.bottom()), image.height)?;
                 Some((columns, row))
+            });
+            let taps = taps.as_ref().map(|columns| {
+                (columns, crate::canvas::LineTaps::new(clamp_center((v0 + v1) * 0.5, src.y, src.bottom()) - 0.5, image.height))
             });
             for px in b.x0..b.x1 {
                 let u0 = src.x + (px as f32 - d.x) * sx;
@@ -1372,6 +1419,8 @@ impl Canvas {
                     crate::canvas::sample_prepared_box(image, &columns[(px - b.x0) as usize], row)
                 } else if downscale {
                     crate::canvas::sample_box(image, u0.max(src.x), v0.max(src.y), u1.min(src.right()), v1.min(src.bottom()))
+                } else if let Some((columns, row)) = &taps {
+                    crate::canvas::sample_taps(image, &columns[(px - b.x0) as usize], row)
                 } else {
                     // Filtering never reads outside the source rect.
                     crate::canvas::sample_bilinear(image, clamp_center((u0 + u1) * 0.5, src.x, src.right()) - 0.5, clamp_center((v0 + v1) * 0.5, src.y, src.bottom()) - 0.5)
@@ -1413,7 +1462,7 @@ impl Canvas {
             || src.is_empty() || dest.is_empty() || src.x < 0.0 || src.y < 0.0
             || src.right() > w as f32 || src.bottom() > h as f32
             || ![src.x, src.y, src.w, src.h, dest.x, dest.y, dest.w, dest.h, clip.x, clip.y, clip.w, clip.h].iter().all(|n| n.is_finite())
-            || self.current_mask().is_some() || !is_identity(&self.transform()) {
+            || self.clip_is_shaped() || !is_identity(&self.transform()) {
             return false;
         }
         let b = self.bounds(&dest.intersect(&clip));
@@ -2236,8 +2285,12 @@ fn a_clipped_shadow_reuses_the_mask_of_a_larger_part() {
             // A piece does not stand for a larger one.
             forget();
             draw(Some(clip), s);
+            let own = masks();
             draw(None, s);
-            assert_eq!(masks(), 2);
+            assert_eq!(masks(), own + 1);
+            // (Under the box itself nothing of the shadow shows: none made.)
+            let under = clip.x >= s.0.x && clip.right() <= s.0.right() && clip.y >= s.0.y && clip.bottom() <= s.0.bottom();
+            assert!(own == 1 || own == 0 && under, "{s:?} in {clip:?}: {own} masks");
         }
     }
 }

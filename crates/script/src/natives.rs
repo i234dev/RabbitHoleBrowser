@@ -36,6 +36,7 @@ pub struct RenderState {
     /// Sorted targets and explicit roots, without retaining JS wrappers.
     /// None means the whole page can matter (visibility or foreign nodes).
     pub transform_targets: Option<Vec<rabbithole_dom::NodeId>>,
+    pub(crate) observed: crate::observed::Observed,
 }
 
 impl RenderState {
@@ -126,6 +127,10 @@ pub(crate) fn update_rendering(realm: &mut Realm, now: f64, frame: bool) -> bool
 fn verify_observers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| cfg!(debug_assertions) || std::env::var("RH_VERIFY_OBSERVERS").is_ok_and(|v| v == "1"))
+}
+
+fn o_verify(realm: &mut Realm, o: rabbithole_js::ObjectId) {
+    realm.define_property(o, "verifyObservers", Value::Bool(verify_observers()), rabbithole_js::ALL);
 }
 
 /// `missedObservation(kind, target)`: see [`verify_observers`].
@@ -785,6 +790,15 @@ fn view_transition_types(realm: &mut Realm, _this: Value, args: &[Value]) -> JsR
     Ok(Value::Undefined)
 }
 
+/// `afterNetwork(f)`: call `f` once, when a stylesheet or font may have
+/// arrived since now.
+fn after_network(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let f = arg(args, 0);
+    crate::host::root_value(realm, &f);
+    state().borrow_mut().network_waiters.push(f);
+    Ok(Value::Undefined)
+}
+
 /// `fontLoadsPending()`: whether the engine still loads web fonts or
 /// stylesheets in the background.
 fn font_loads_pending(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -1158,6 +1172,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setViewTransitionHook", 1, set_view_transition_hook);
     realm.define_method(o, "viewTransitionPending", 1, view_transition_pending);
     realm.define_method(o, "fontLoadsPending", 0, font_loads_pending);
+    realm.define_method(o, "afterNetwork", 1, after_network);
     realm.define_method(o, "loadFontFamilies", 1, load_font_families);
     realm.define_method(o, "setCanvasImage", 4, set_canvas_image);
     realm.define_method(o, "installHandlers", 2, install_handlers);
@@ -1192,6 +1207,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
     realm.define_method(o, "layoutSize", 1, crate::element::layout_size_native);
     realm.define_method(o, "resizeBox", 2, crate::cssom::resize_box_native);
+    realm.define_method(o, "observedGeometry", 3, crate::observed::observed_geometry_native);
+    o_verify(realm, o);
     realm.define_method(o, "inSkippedContents", 1, crate::cssom::in_skipped_contents_native);
     realm.define_method(o, "frameVisibility", 0, frame_visibility);
     realm.define_method(o, "setFactory", 2, set_factory);
@@ -1220,6 +1237,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "cssomCorner", 1, crate::cssom::corners::rule_value);
     realm.define_method(o, "cssomExpandPlace", 2, crate::cssom::cssom_expand_place);
     realm.define_method(o, "cssomSpecifiedValue", 2, crate::cssom::cssom_specified_value);
+    realm.define_method(o, "cssomQuirks", 1, crate::cssom::cssom_quirks);
+    realm.define_method(o, "cssomQuirkyValue", 2, crate::cssom::cssom_quirky_value);
     realm.define_method(o, "cssomFontFamilies", 1, crate::cssom::cssom_font_families);
     realm.define_method(o, "cssomFontFaceDescriptor", 2, crate::cssom::cssom_font_face_descriptor);
     realm.define_method(o, "cssomPageSelector", 1, crate::cssom::page::page_selector);

@@ -6,6 +6,11 @@
 //! specifier against the referrer (through the import map for bare
 //! specifiers), fetches with [`HostEnv::fetch`](crate::HostEnv::fetch) and
 //! compiles. Failures are logged with the specifier and URL.
+//!
+//! The page's thread does not wait for the network where it can be helped:
+//! what a module script or an `import()` needs is requested in the background,
+//! each module's imports as soon as it is here ([`graph_coming`]), and the
+//! loader runs when nothing of the graph is on its way any more.
 
 use crate::env::with_env;
 use rabbithole_js::V;
@@ -74,11 +79,45 @@ pub struct ModuleState {
     /// soon as their importer is compiled, while the engine still loads
     /// (and evaluates) them depth-first in source order.
     prefetch: Prefetch,
+    /// Module scripts of the document waiting for their graph, compiled
+    /// (`None`: they do not compile, which running them reports).
+    entries: HashMap<NodeId, Option<ModuleId>>,
+    /// `import()`s waiting for their graph.
+    imports: Vec<WaitingImport>,
+}
+
+/// An `import()` whose module graph is on its way.
+struct WaitingImport {
+    /// Its module, as in [`ModuleState::cache`].
+    key: String,
+    /// Loads and evaluates it.
+    job: rabbithole_js::Root,
+}
+
+impl ModuleState {
+    /// How long (ms) until there may be something to do for the modules on
+    /// their way, by what was last seen of the network's results. What
+    /// arrives during a turn of the event loop waits for the next one.
+    pub(crate) fn due_in(&self, look: &rabbithole_net::wake::Look) -> Option<f64> {
+        if self.prefetch.more || self.prefetch.taken {
+            return Some(0.0);
+        }
+        (!self.prefetch.in_flight.is_empty() && look.stale()).then_some(0.0)
+    }
+
+    /// Whether modules are on their way, or an `import()` waits for some.
+    pub(crate) fn waiting(&self) -> bool {
+        !self.prefetch.in_flight.is_empty() || !self.imports.is_empty()
+    }
 }
 
 type FetchResult = Result<rabbithole_net::Response, String>;
 
 struct PendingImport {
+    url: Url,
+    kind: ModuleKind,
+    /// Asked for by an `import()`, or by a module of its graph.
+    dynamic: bool,
     rx: std::sync::mpsc::Receiver<FetchResult>,
     guard: Option<crate::csp::RedirectGuard>,
 }
@@ -87,24 +126,34 @@ struct PendingImport {
 struct ImportResponse {
     result: FetchResult,
     targets: Vec<Url>,
+    /// A module that came from another URL than the one asked for, compiled so
+    /// that its imports could be requested. The loader takes it after its own
+    /// checks of the response.
+    compiled: Option<ModuleId>,
 }
 
 impl ImportResponse {
     fn new(result: FetchResult, guard: Option<crate::csp::RedirectGuard>) -> Self {
-        Self { result, targets: guard.map(|g| g.take()).unwrap_or_default() }
+        Self { result, targets: guard.map(|g| g.take()).unwrap_or_default(), compiled: None }
     }
 }
 
 #[derive(Default)]
 struct Prefetch {
-    /// Requests still on the network, by URL.
+    /// Requests still on the network, by key in the module map.
     in_flight: HashMap<String, PendingImport>,
     /// Responses that arrived before the loader asked for them.
     arrived: HashMap<String, ImportResponse>,
     /// JavaScript modules compiled on arrival (not yet handed to the engine).
     compiled: HashMap<String, ModuleId>,
-    /// Modules whose requests were already prefetched.
-    expanded: HashSet<ModuleId>,
+    /// Modules whose requests were already prefetched, with the keys of what
+    /// they ask for.
+    expanded: HashMap<ModuleId, Vec<String>>,
+    /// Responses are here that there was no time to compile.
+    more: bool,
+    /// Something arrived since scripts and `import()`s that wait were looked
+    /// at by the event loop.
+    taken: bool,
 }
 
 /// An import map with its keys resolved against the document base URL
@@ -140,6 +189,7 @@ impl NormalizedMap {
 /// Install the module loader and the `import.meta` hook on a realm.
 pub(crate) fn install(realm: &mut Realm) {
     realm.set_module_loader(Box::new(load_module));
+    realm.set_import_waiter(import_waits);
     realm.set_import_meta_hook(Box::new(decorate_import_meta));
     realm.set_compile_strings_hook(crate::csp::ensure_can_compile_strings);
 }
@@ -394,10 +444,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     };
     let key = url.to_string();
     // The module map is keyed by (URL, module type).
-    let map_key = match kind {
-        ModuleKind::JavaScript => key.clone(),
-        _ => format!("{}\u{0}{key}", ty.unwrap_or_default()),
-    };
+    let map_key = module_key(&url, ty);
     // Content Security Policy before the request, by the module's type:
     // JSON and text modules are connect-src requests, CSS modules
     // style-src-elem ones.
@@ -405,15 +452,17 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     // Imports carry the nonce of the script that imports them.
     let nonce = crate::csp::nonce_for(realm, referrer);
     let graph_check = |realm: &mut Realm, u: &rabbithole_net::Url, from: Option<&rabbithole_net::Url>| match crate::csp::worker_graph_blocks(realm, u, from) {
-        Some(blocked) => {
-            // A static import the creator's policy refuses is a failure to
-            // load the worker's module graph, not an exception it threw.
-            if blocked {
-                state().borrow_mut().modules.fetch_failed = true;
-            }
-            blocked
-        }
+        Some(blocked) => blocked,
         None => crate::csp::blocks_module(realm, directive, u, nonce.as_deref(), from),
+    };
+    // A static import that a policy refuses is a failure to load the module
+    // graph, not an exception.
+    let graph_check = |realm: &mut Realm, u: &rabbithole_net::Url, from: Option<&rabbithole_net::Url>| {
+        let blocked = graph_check(realm, u, from);
+        if blocked {
+            state().borrow_mut().modules.fetch_failed = true;
+        }
+        blocked
     };
     if graph_check(realm, &url, None) {
         let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
@@ -439,13 +488,13 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     if kind == ModuleKind::JavaScript {
         if let Some(id) = take_compiled(&key) {
             state().borrow_mut().modules.cache.insert(map_key, id);
-            prefetch_requests(realm, id);
+            prefetch_requests(realm, id, realm.is_dynamic_module_load());
             return Ok(id);
         }
     }
-    let ImportResponse { result: resp, targets } = if url.scheme == "blob" {
+    let ImportResponse { result: resp, targets, compiled } = if url.scheme == "blob" {
         ImportResponse::new(crate::fetch::blob_url_response(&key).ok_or_else(|| format!("no blob for {key}")), None)
-    } else if let Some(r) = if kind == ModuleKind::JavaScript { wait_prefetched(realm, &key) } else { None } {
+    } else if let Some(r) = wait_prefetched(realm, &map_key) {
         r
     } else {
         let (request, guard) = import_request(realm, referrer, &url, kind, nonce.as_deref());
@@ -494,7 +543,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
         }
     };
     let id = match kind {
-        ModuleKind::JavaScript => match realm.compile_module(&text, &key) {
+        ModuleKind::JavaScript => match compiled.map_or_else(|| realm.compile_module(&text, &key), Ok) {
             Ok(id) => {
                 if let Some(d) = realm.deadline {
                     realm.set_deadline(Some(d + started.elapsed()));
@@ -526,7 +575,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     };
     state().borrow_mut().modules.cache.insert(map_key, id);
     if kind == ModuleKind::JavaScript {
-        prefetch_requests(realm, id);
+        prefetch_requests(realm, id, realm.is_dynamic_module_load());
     }
     Ok(id)
 }
@@ -664,46 +713,164 @@ fn prefetch_requests_of(realm: &mut Realm, referrer: &str) {
         (n.saturating_sub(256)..n).rev().map(ModuleId).find(|id| realm.module_url(*id) == referrer)
     });
     if let Some(id) = id {
-        prefetch_requests(realm, id);
+        prefetch_requests(realm, id, realm.is_dynamic_module_load());
+    }
+}
+
+/// A module's key in the module map: its URL and module type.
+fn module_key(url: &Url, ty: Option<&str>) -> String {
+    match ty {
+        None => url.to_string(),
+        Some(ty) => format!("{ty}\u{0}{url}"),
     }
 }
 
 /// Start background requests for every not-yet-known dependency of `id`.
-fn prefetch_requests(realm: &mut Realm, id: ModuleId) {
-    if !state().borrow_mut().modules.prefetch.expanded.insert(id) {
+fn prefetch_requests(realm: &mut Realm, id: ModuleId, dynamic: bool) {
+    if state().borrow().modules.prefetch.expanded.contains_key(&id) {
         return;
     }
+    // (Before the requests: a module can be among what it asks for.)
+    state().borrow_mut().modules.prefetch.expanded.insert(id, Vec::new());
     let referrer = realm.module_url(id).to_string();
-    let specs = realm.module_requests(id).to_vec();
-    if specs.is_empty() {
+    let requests = realm.module_requests(id).to_vec();
+    if requests.is_empty() {
         return;
     }
     let nonce = crate::csp::nonce_for(realm, &referrer);
-    for spec in specs {
-        let (spec, ty) = rabbithole_js::modules::split_module_request(&spec);
-        if ty.is_some() {
-            continue;
-        }
-        let Ok(url) = resolve_from(&referrer, spec) else { continue };
-        if !url.is_http() || crate::csp::would_block_module(realm, &url, nonce.as_deref()) {
-            continue;
-        }
-        let key = url.to_string();
-        {
-            let st = state();
-            let st = st.borrow();
-            let m = &st.modules;
-            if m.cache.contains_key(&key) || m.prefetch.in_flight.contains_key(&key) || m.prefetch.arrived.contains_key(&key) || m.prefetch.compiled.contains_key(&key) {
-                continue;
-            }
-        }
-        let (request, guard) = import_request(realm, &referrer, &url, ModuleKind::JavaScript, nonce.as_deref());
-        let dynamic = realm.is_dynamic_module_load();
-        if let Some(rx) = with_env(|env| if dynamic { env.fetch_background(request) } else { env.fetch_background_as_creator(request) }) {
-            state().borrow_mut().modules.prefetch.in_flight.insert(key, PendingImport { rx, guard });
+    let keys = requests.iter().filter_map(|request| prefetch_request(realm, &referrer, request, nonce.as_deref(), dynamic)).collect();
+    state().borrow_mut().modules.prefetch.expanded.insert(id, keys);
+}
+
+/// Start a background request for what `referrer` imports with `request`,
+/// unless it is known. Returns its key in the module map; `None` for what the
+/// loader refuses or gets without the network.
+fn prefetch_request(realm: &mut Realm, referrer: &str, request: &str, nonce: Option<&str>, dynamic: bool) -> Option<String> {
+    let (specifier, ty) = rabbithole_js::modules::split_module_request(request);
+    let kind = ModuleKind::from_attribute(ty)?;
+    let url = resolve_from(referrer, specifier).ok()?;
+    let local = url.scheme == "blob" && kind == ModuleKind::JavaScript;
+    if !(url.is_http() || local) || crate::csp::would_block_module(realm, kind.directive(), &url, nonce) {
+        return None;
+    }
+    let key = module_key(&url, ty);
+    {
+        let st = state();
+        let st = st.borrow();
+        let m = &st.modules;
+        if m.prefetch.in_flight.contains_key(&key) || m.prefetch.arrived.contains_key(&key) || m.here(&key).is_some() {
+            return Some(key);
         }
     }
+    // What it imports carries the nonce in its turn.
+    if let Some(n) = nonce {
+        crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &url.to_string(), n);
+    }
+    if local {
+        let source = utf8_decode(&crate::fetch::blob_url_response(&url.to_string()).filter(|r| kind.accepts_response(&url, r))?.body);
+        let id = realm.compile_module(&source, &key).ok()?;
+        state().borrow_mut().modules.prefetch.compiled.insert(key.clone(), id);
+        prefetch_requests(realm, id, dynamic);
+        return Some(key);
+    }
+    let (request, guard) = import_request(realm, referrer, &url, kind, nonce);
+    if let Some(rx) = with_env(|env| if dynamic { env.fetch_background(request) } else { env.fetch_background_as_creator(request) }) {
+        state().borrow_mut().modules.prefetch.in_flight.insert(key.clone(), PendingImport { url, kind, dynamic, rx, guard });
+    }
+    Some(key)
 }
+
+impl ModuleState {
+    /// The compiled module of `key`, evaluated or not.
+    fn here(&self, key: &str) -> Option<ModuleId> {
+        self.cache.get(key).or_else(|| self.prefetch.compiled.get(key)).copied()
+            .or_else(|| self.prefetch.arrived.get(key).and_then(|r| r.compiled))
+    }
+
+    /// Whether the module of a key or something it imports is on its way.
+    fn coming(&self, keys: &[String]) -> bool {
+        let mut seen = HashSet::new();
+        let mut keys: Vec<&String> = keys.iter().collect();
+        while let Some(key) = keys.pop() {
+            if self.prefetch.in_flight.contains_key(key) {
+                return true;
+            }
+            if let Some(imports) = self.here(key).filter(|id| seen.insert(*id)).and_then(|id| self.prefetch.expanded.get(&id)) {
+                keys.extend(imports);
+            }
+        }
+        false
+    }
+}
+
+/// Whether something module `id` imports, directly or not, is still on its
+/// way. Starts the requests for what is not. When it returns false, the loader
+/// finds the graph without waiting, or fails.
+pub(crate) fn graph_coming(realm: &mut Realm, id: ModuleId) -> bool {
+    if !state().borrow().modules.scanned {
+        collect_import_maps(realm);
+    }
+    let dynamic = realm.is_dynamic_module_load();
+    prefetch_requests(realm, id, dynamic);
+    pump_prefetches_for(realm, Some(PUMP_SLICE));
+    let st = state();
+    let st = st.borrow();
+    let m = &st.modules;
+    !m.prefetch.in_flight.is_empty() && m.prefetch.expanded.get(&id).is_some_and(|keys| m.coming(keys))
+}
+
+/// The realm's [`rabbithole_js::ImportWaiter`]: `import()` waits for its graph
+/// without holding the thread.
+fn import_waits(realm: &mut Realm, referrer: &str, request: &str, job: Value) -> bool {
+    if !state().borrow().modules.scanned {
+        collect_import_maps(realm);
+    }
+    let nonce = crate::csp::nonce_for(realm, referrer);
+    let Some(key) = prefetch_request(realm, referrer, request, nonce.as_deref(), true) else { return false };
+    // (A module of the map may not have been asked for its imports yet.)
+    let here = state().borrow().modules.here(&key);
+    if let Some(id) = here {
+        prefetch_requests(realm, id, true);
+    }
+    if !state().borrow().modules.coming(std::slice::from_ref(&key)) {
+        return false;
+    }
+    let job = realm.root(job);
+    state().borrow_mut().modules.imports.push(WaitingImport { key, job });
+    true
+}
+
+/// Take in the modules that arrived and go on with the `import()`s that have
+/// all of theirs. Returns whether any did.
+pub(crate) fn run_ready_imports(realm: &mut Realm) -> bool {
+    {
+        let st = state();
+        let st = st.borrow();
+        if st.modules.due_in(&st.looks.modules).is_none() {
+            return false;
+        }
+    }
+    pump_prefetches_for(realm, Some(PUMP_SLICE));
+    let ready: Vec<WaitingImport> = {
+        let st = state();
+        let mut st = st.borrow_mut();
+        let (waiting, ready) = std::mem::take(&mut st.modules.imports).into_iter().partition(|i| st.modules.coming(std::slice::from_ref(&i.key)));
+        st.modules.imports = waiting;
+        st.modules.prefetch.taken = false;
+        ready
+    };
+    let any = !ready.is_empty();
+    for import in ready {
+        realm.begin_task();
+        realm.enqueue_callback(import.job.value(), Value::Undefined, Vec::new());
+        realm.run_jobs();
+    }
+    any
+}
+
+/// How long the modules that arrived are compiled at a time while nothing
+/// waits for them on this thread.
+const PUMP_SLICE: std::time::Duration = std::time::Duration::from_millis(8);
 
 fn take_compiled(key: &str) -> Option<ModuleId> {
     state().borrow_mut().modules.prefetch.compiled.remove(key)
@@ -717,13 +884,19 @@ fn wait_prefetched(realm: &mut Realm, key: &str) -> Option<ImportResponse> {
     if let Some(r) = state().borrow_mut().modules.prefetch.arrived.remove(key) {
         return Some(r);
     }
-    let PendingImport { rx, guard } = state().borrow_mut().modules.prefetch.in_flight.remove(key)?;
+    let PendingImport { rx, guard, .. } = state().borrow_mut().modules.prefetch.in_flight.remove(key)?;
+    state().borrow_mut().modules.prefetch.taken = true;
     let t = std::time::Instant::now();
+    let signal = with_env(|env| env.network_signal());
     let result = loop {
-        match rx.recv_timeout(std::time::Duration::from_millis(2)) {
+        let seen = signal.as_ref().map(|s| s.arrivals());
+        match rx.recv_timeout(std::time::Duration::from_millis(if signal.is_some() { 0 } else { 2 })) {
             Ok(r) => break r,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => pump_prefetches(realm),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Err("module request dropped".to_string()),
+        }
+        if let (Some(signal), Some(seen)) = (&signal, seen) {
+            signal.wait(seen, None);
         }
     };
     rabbithole_js::exclude_from_watchdog(t.elapsed());
@@ -734,41 +907,66 @@ fn wait_prefetched(realm: &mut Realm, key: &str) -> Option<ImportResponse> {
 /// for the loader to reproduce and report in order) and prefetch their
 /// dependencies in turn.
 fn pump_prefetches(realm: &mut Realm) {
-    let done: Vec<(String, ImportResponse)> = {
+    pump_prefetches_for(realm, None);
+}
+
+/// [`pump_prefetches`] until `slice` has passed; the rest stays for later.
+fn pump_prefetches_for(realm: &mut Realm, slice: Option<std::time::Duration>) {
+    let start = std::time::Instant::now();
+    let signal = with_env(|env| env.network_signal());
+    {
         let st = state();
         let mut st = st.borrow_mut();
-        let p = &mut st.modules.prefetch;
-        let keys: Vec<String> = p.in_flight.keys().cloned().collect();
-        keys.into_iter()
-            .filter_map(|k| {
-                let result = match p.in_flight[&k].rx.try_recv() {
-                    Ok(r) => r,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => return None,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("module request dropped".to_string()),
-                };
-                let pending = p.in_flight.remove(&k)?;
-                Some((k, ImportResponse::new(result, pending.guard)))
-            })
-            .collect()
-    };
-    for (key, r) in done {
-        // Only direct, valid responses can be expanded immediately. Leave
-        // redirects and policy reports to the normal loader before compiling
-        // the module or starting any requests for its dependencies.
-        let compiled = match &r.result {
-            Ok(resp) if r.targets.is_empty() => Url::parse_absolute(&key)
-                .filter(|url| url.without_fragment() == resp.url.without_fragment() && ModuleKind::JavaScript.accepts_response(url, resp))
-                .and_then(|_| realm.compile_module(&utf8_decode(&resp.body), &key).ok()),
+        st.modules.prefetch.more = false;
+        st.looks.modules.take(signal.as_ref());
+    }
+    let keys: Vec<String> = state().borrow().modules.prefetch.in_flight.keys().cloned().collect();
+    for key in keys {
+        if slice.is_some_and(|d| start.elapsed() >= d) {
+            state().borrow_mut().modules.prefetch.more = true;
+            return;
+        }
+        let (mut r, url, kind, dynamic) = {
+            let st = state();
+            let mut st = st.borrow_mut();
+            let in_flight = &mut st.modules.prefetch.in_flight;
+            let Some(pending) = in_flight.get(&key) else { continue };
+            let result = match pending.rx.try_recv() {
+                Ok(r) => r,
+                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("module request dropped".to_string()),
+            };
+            let Some(PendingImport { url, kind, dynamic, guard, .. }) = in_flight.remove(&key) else { continue };
+            st.modules.prefetch.taken = true;
+            (ImportResponse::new(result, guard), url, kind, dynamic)
+        };
+        // Compile what may be used, to request its imports. Where a redirect
+        // led is checked here without a report and again by the loader, which
+        // also reports: until then the response is kept with its module.
+        let direct = matches!(&r.result, Ok(resp) if url.without_fragment() == resp.url.without_fragment());
+        let source = match &r.result {
+            Ok(resp) if r.targets.is_empty() && kind == ModuleKind::JavaScript && kind.accepts_response(&url, resp) => {
+                let nonce = crate::csp::nonce_for(realm, &key);
+                (direct || !crate::csp::would_block_module(realm, kind.directive(), &resp.url, nonce.as_deref())).then(|| utf8_decode(&resp.body))
+            }
             _ => None,
         };
-        match compiled {
-            Some(id) => {
-                state().borrow_mut().modules.prefetch.compiled.insert(key, id);
-                prefetch_requests(realm, id);
+        let compiled = source.and_then(|source| realm.compile_module(&source, &key).ok());
+        {
+            let st = state();
+            let mut st = st.borrow_mut();
+            match compiled.filter(|_| direct) {
+                Some(id) => {
+                    st.modules.prefetch.compiled.insert(key, id);
+                }
+                None => {
+                    r.compiled = compiled;
+                    st.modules.prefetch.arrived.insert(key, r);
+                }
             }
-            None => {
-                state().borrow_mut().modules.prefetch.arrived.insert(key, r);
-            }
+        }
+        if let Some(id) = compiled {
+            prefetch_requests(realm, id, dynamic);
         }
     }
 }
@@ -823,44 +1021,87 @@ fn during_module_script<T>(run: impl FnOnce() -> T) -> T {
 /// External entries and their imports share one record per URL. Register
 /// the entry before linking so even a back edge in a static graph sees it.
 /// Inline scripts can share a base URL while having independent source.
-pub(crate) fn evaluate_entry(realm: &mut Realm, source: &str, url: &str, external: bool) -> JsResult<Value> {
-    during_module_script(|| {
-        if !external {
-            return realm.run_module(source, url);
+pub(crate) fn compile_entry(realm: &mut Realm, source: &str, url: &str, external: bool) -> JsResult<ModuleId> {
+    if !external {
+        return realm.compile_module(source, url);
+    }
+    let cached = state().borrow().modules.cache.get(url).copied();
+    match cached {
+        Some(id) => Ok(id),
+        None => {
+            let id = realm.compile_module(source, url)?;
+            state().borrow_mut().modules.cache.insert(url.to_string(), id);
+            Ok(id)
         }
-        let cached = state().borrow().modules.cache.get(url).copied();
-        let id = match cached {
-            Some(id) => id,
-            None => {
-                let id = realm.compile_module(source, url)?;
-                state().borrow_mut().modules.cache.insert(url.to_string(), id);
-                id
-            }
-        };
-        realm.run_compiled_module(id)
+    }
+}
+
+/// Link and evaluate an entry ([`compile_entry`]). `fetch_failed` is about
+/// its own graph, not about what `import()` asks for while it runs.
+pub(crate) fn evaluate_compiled(realm: &mut Realm, id: ModuleId) -> JsResult<Value> {
+    during_module_script(|| {
+        realm.link_module(id)?;
+        let result = realm.run_linked_module(id);
+        state().borrow_mut().modules.fetch_failed = false;
+        result
     })
 }
 
+/// Compile an entry, link and evaluate it.
+pub(crate) fn evaluate_entry(realm: &mut Realm, source: &str, url: &str, external: bool) -> JsResult<Value> {
+    let id = compile_entry(realm, source, url, external)?;
+    evaluate_compiled(realm, id)
+}
+
+/// Whether a module that the document's script element `node` needs is still on
+/// its way. The first call compiles the script and starts the requests.
+pub(crate) fn script_graph_coming(realm: &mut Realm, node: NodeId, source: &str, url: &str, external: bool) -> bool {
+    let known = state().borrow().modules.entries.get(&node).copied();
+    let entry = known.unwrap_or_else(|| {
+        collect_import_maps(realm);
+        let entry = compile_entry(realm, source, url, external).ok();
+        state().borrow_mut().modules.entries.insert(node, entry);
+        entry
+    });
+    entry.is_some_and(|id| graph_coming(realm, id))
+}
+
+pub(crate) struct ModuleRun {
+    pub result: Result<(), String>,
+    /// The module or one it imports could not be fetched: nothing ran.
+    pub not_fetched: bool,
+}
+
 /// Run a top-level module script: compile with its URL, link (fetching
-/// dependencies), evaluate and drain jobs. Errors are logged.
-pub(crate) fn run_module_script(realm: &mut Realm, source: &str, url: &str, external: bool) -> Result<(), String> {
+/// dependencies), evaluate and drain jobs. Errors are logged. `node`: its
+/// element, which [`script_graph_coming`] may have been asked about.
+pub(crate) fn run_module_script(realm: &mut Realm, node: Option<NodeId>, source: &str, url: &str, external: bool) -> ModuleRun {
     collect_import_maps(realm);
     state().borrow_mut().modules.fetch_failed = false;
-    let r = evaluate_entry(realm, source, url, external);
+    let entry = node.and_then(|n| state().borrow_mut().modules.entries.remove(&n)).flatten();
+    // (An inline script is named after the document, whose URL a script may
+    // have changed meanwhile.)
+    let r = match entry.filter(|id| realm.module_url(*id) == url) {
+        Some(id) => evaluate_compiled(realm, id),
+        None => evaluate_entry(realm, source, url, external),
+    };
+    // (The jobs may fetch modules of their own.)
+    let not_fetched = std::mem::take(&mut state().borrow_mut().modules.fetch_failed);
     realm.run_jobs();
-    match r {
+    let result = match r {
         Ok(_) => Ok(()),
         Err(e) => {
             let msg = realm.error_to_string(&e);
             // A graph that failed to fetch is not an exception to report.
-            if std::mem::take(&mut state().borrow_mut().modules.fetch_failed) {
+            if not_fetched {
                 host::log("error", &format!("Uncaught {msg} ({url})"));
             } else {
                 host::report_error(realm, &e, url);
             }
             Err(msg)
         }
-    }
+    };
+    ModuleRun { result, not_fetched }
 }
 
 /// Run a worker's entry module. `Ok(false)` is a load failure: the module
@@ -871,9 +1112,9 @@ pub(crate) fn run_worker_module(realm: &mut Realm, source: &str, url: &str) -> b
     collect_import_maps(realm);
     state().borrow_mut().modules.fetch_failed = false;
     let r = evaluate_entry(realm, source, url, true);
+    let fetch_failed = std::mem::take(&mut state().borrow_mut().modules.fetch_failed);
     realm.run_jobs();
     let Err(e) = r else { return true };
-    let fetch_failed = std::mem::take(&mut state().borrow_mut().modules.fetch_failed);
     let syntax = realm.error_to_string(&e).starts_with("SyntaxError");
     if fetch_failed || syntax {
         let msg = realm.error_to_string(&e);
@@ -913,7 +1154,7 @@ mod tests {
         host.enter(env, |realm| {
             let id = realm.compile_module(source, ENTRY).unwrap();
             state().borrow_mut().modules.cache.insert(ENTRY.into(), id);
-            prefetch_requests(realm, id);
+            prefetch_requests(realm, id, false);
         });
     }
 
@@ -954,16 +1195,14 @@ mod tests {
             send_second.send(result).unwrap();
             host.enter(&mut env, pump_prefetches);
             let mut leaves = env.background_requests.take().unwrap();
-            if case == "direct" {
-                assert_eq!(leaves.len(), 1);
+            // Where an allowed redirect led is expanded too.
+            if matches!(case, "direct" | "allowed") {
+                assert_eq!(leaves.len(), 1, "{case}");
                 let (leaf, send_leaf) = leaves.pop().unwrap();
                 assert_eq!(leaf.url.path, "/dir/leaf.js");
                 send_leaf.send(Ok(response(&leaf.url, "console.log('leaf');"))).unwrap();
             } else {
                 assert!(leaves.is_empty(), "{case}");
-            }
-            if case == "allowed" {
-                env.fetches.insert("https://example.test/dir/leaf.js".into(), (200, "text/javascript".into(), "console.log('leaf');".into()));
             }
             send_first.send(Ok(response(&first.url, "console.log('first');"))).unwrap();
             let result = host.run_external_module(&mut env, source, ENTRY);

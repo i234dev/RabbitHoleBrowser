@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod alloc_count;
 mod blend;
+pub mod command;
 mod defer;
 mod format;
 mod framebuffer;
@@ -13,13 +14,15 @@ mod raster;
 mod glsl;
 mod program;
 mod texture;
+pub mod trace;
 mod vertex_array;
+pub mod wire;
 use glsl::types::{Scalar, Type};
 use program::{Executable, Memory};
 use std::sync::Arc;
 use std::collections::BTreeMap;
 pub use defer::{default_framebuffer_rasters, set_stop_check};
-pub use pool::{set_cpu_clock, vertex_time, waited};
+pub use pool::{set_cpu_clock, set_worker_start, vertex_time, waited};
 pub use texture::{Unpack, MAX_TEXTURE_UNITS};
 
 pub const MAX_DIMENSION: u32 = 4096;

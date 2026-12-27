@@ -9,7 +9,7 @@
 //! conversion of its arguments, so no page code runs in between. Pixels
 //! that are not origin-clean never become script values.
 
-use super::{arg_str, copied, materialize, pixel_bytes, dict_value, floats, num, read_matrix, read_params, store, store_unsynced, with_surface, Charge, Op, Releases, Surface};
+use super::{arg_str, copied, materialize, pixel_bytes, dict_value, floats, num, matrix, read_params, store, store_unsynced, with_surface, Charge, Op, Releases, Surface};
 use crate::env::with_env;
 use crate::host::*;
 use rabbithole_dom::{Namespace, NodeId};
@@ -298,9 +298,7 @@ pub(crate) fn attribute_changed(realm: &mut Realm, n: NodeRef, name: &str) {
     if !matches!(name, "width" | "height") || !is_element(n, "canvas", Namespace::Html) {
         return;
     }
-    let Some(wrapper) = state().borrow().wrappers.get(&n).copied() else { return };
-    let Some(holder) = realm.slot(wrapper) else { return };
-    let Some(&Held::Canvas { id, .. }) = realm.host_data::<Held>(holder) else { return };
+    let Some((wrapper, id, maker)) = drawn_canvas(realm, n) else { return };
     let (w, h) = attribute_size(n);
     let generation = store(|st| {
         if st.webgl.contexts.contains_key(&id) {
@@ -314,13 +312,52 @@ pub(crate) fn attribute_changed(realm: &mut Realm, n: NodeRef, name: &str) {
         Err(true) => drop(crate::webgl::resize_surface(id, w, h)),
         Err(false) => {}
         Ok(generation) => {
-            // (Registered by canvas.js: without it there is no context.)
-            let resized = state().borrow().protos.get("__canvas_resized").copied();
-            if let Some(f) = resized {
-                let args = [Value::Object(wrapper), Value::Number(w as f64), Value::Number(h as f64), Value::Number(generation as f64)];
-                let _ = realm.call(Value::Object(f), Value::Undefined, &args);
-            }
+            let args = [Value::Object(wrapper), Value::Number(w as f64), Value::Number(h as f64), Value::Number(generation as f64)];
+            let _ = tell_context(realm, maker, "__canvas_resized", &args);
         }
+    }
+}
+
+/// The wrapper of canvas `n`, its surface and the realm (serial) that made
+/// that, if it has one. It may be another realm than the wrapper's: an adopted
+/// canvas keeps its context.
+fn drawn_canvas(realm: &Realm, n: NodeRef) -> Option<(ObjectId, u32, u64)> {
+    let wrapper = crate::agent::wrapper_of(realm, n)?;
+    match realm.host_data::<Held>(realm.slot(wrapper)?)? {
+        Held::Canvas { id, realm: maker, .. } => Some((wrapper, *id, *maker)),
+        _ => None,
+    }
+}
+
+/// Call what canvas.js registered as `hook` in the realm `maker`, which has the
+/// context. (Without it there is none.)
+fn tell_context(realm: &mut Realm, maker: u64, hook: &str, args: &[Value]) -> JsResult<()> {
+    let call = |realm: &mut Realm| {
+        let hook = state().borrow().protos.get(hook).copied();
+        match hook {
+            Some(f) => realm.call(Value::Object(f), Value::Undefined, args).map(drop),
+            None => Ok(()),
+        }
+    };
+    if maker == serial() {
+        return call(realm);
+    }
+    match crate::agent::entry_index(realm, maker) {
+        Some(index) => realm.in_realm(index, call),
+        None => Ok(()),
+    }
+}
+
+/// The canvas `n` was inserted into the running realm's document: what was
+/// drawn while it was not shown there is shown from now on.
+pub(crate) fn canvas_inserted(realm: &mut Realm, n: NodeRef) -> JsResult<()> {
+    match drawn_canvas(realm, n) {
+        Some((wrapper, id, maker)) => {
+            // (Adoption makes it another node, which has no picture yet.)
+            let moved = store_unsynced(|st| st.surfaces.get(&id).and_then(|s| s.shown)).is_some_and(|at| at != (serial(), n.node));
+            tell_context(realm, maker, "__canvas_inserted", &[Value::Object(wrapper), Value::Bool(moved)])
+        }
+        None => Ok(()),
     }
 }
 
@@ -553,7 +590,7 @@ fn free(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         let id = *id;
         let before = charged();
         store(|st| {
-            st.webgl.contexts.remove(&id);
+            st.webgl.remove(id);
             st.surfaces.remove(&id)
         });
         account(realm, before);
@@ -659,13 +696,13 @@ fn source_read(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 /// `canvasDrawImage(canvas, source, [sx, sy, sw, sh], [dx, dy, dw, dh],
-/// matrix, params, smoothing)`; the source rectangle is in raster pixels.
+/// matrix, smoothing, ...params)`; the source rectangle is in raster pixels.
 fn draw_image(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let sr = floats(realm, &arg(args, 2))?;
     let dr = floats(realm, &arg(args, 3))?;
-    let m = read_matrix(realm, &arg(args, 4))?;
-    let smooth = realm.to_boolean(&arg(args, 6));
-    let p = read_params(realm, &arg(args, 5))?;
+    let m = matrix(realm, &arg(args, 4));
+    let smooth = realm.to_boolean(&arg(args, 5));
+    let p = read_params(realm, args, 6)?;
     let id = surface_id(realm, &arg(args, 0))?;
     let Source::Pixels(source, _) = resolve(realm, &arg(args, 1), true, true)? else { return Ok(Value::Undefined) };
     if sr.len() < 4 || dr.len() < 4 {
@@ -1036,13 +1073,18 @@ fn bitmap_restore(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
 
 /// `canvasPresent(canvas, colorSpace)`: hand the bitmap to the engine.
 /// False: the canvas is in another document, which is not shown.
-fn present(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+fn present(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    // (One adopted into the document of another realm is shown there.)
+    if let Some(shown) = crate::agent::in_node_realm(realm, &arg(args, 0), args, present) {
+        return shown;
+    }
     let Some(n) = canvas_element(realm, &arg(args, 0)) else { return Ok(Value::Undefined) };
     if n.doc != 0 {
         return Ok(Value::Bool(false));
     }
     let id = surface_id(realm, &arg(args, 0))?;
     let node: NodeId = n.node;
+    store_unsynced(|st| st.surfaces.get_mut(&id).map(|s| s.shown = Some((serial(), node))));
     let webgl = store(|st| st.webgl.contexts.contains_key(&id));
     if webgl && crate::webgl::present_info(id, node) {
         // The engine takes the pixels when the canvas can be seen, which is

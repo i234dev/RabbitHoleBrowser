@@ -3,7 +3,7 @@
 //! order allows, and counts what it did. The backend is the GL side (or a
 //! recording or software one in tests); nothing here touches GL.
 
-use super::scene::{Blend, CpuReason, IRect, Quad, ScenePlan, Source, Xf};
+use super::scene::{Blend, CpuReason, IRect, PlanBackdrop, Quad, ScenePlan, Source, Xf};
 use super::tile_cache::{CacheError, TileCache};
 
 /// What a draw call reads.
@@ -14,6 +14,8 @@ pub enum Target {
     Array,
     /// The window texture (what the CPU painted).
     Window,
+    /// What is below box `n` of the plan, blurred: the quad reads its own place.
+    Backdrop(u16),
 }
 
 /// One rectangle of a batch. `Opaque` solids use `color` as `0x00RRGGBB`,
@@ -44,9 +46,12 @@ pub trait SceneBackend {
     /// Write `w` x `h` pixels (`stride` pixels between rows) at the top-left
     /// of `slot`.
     fn upload(&mut self, slot: u32, x: u32, y: u32, w: u32, h: u32, pixels: &[u32], stride: usize);
-    /// Start a frame on a `target` sized window; `page`: the draws up to
+    /// Start a frame on a `target` sized window. `reads`: some of what is drawn will be read
+    /// again ([`SceneBackend::backdrop`]); `page`: the draws up to
     /// [`SceneBackend::magnify`] go to a texture of that size instead.
-    fn begin(&mut self, target: (u32, u32), page: bool);
+    fn begin(&mut self, target: (u32, u32), reads: bool, page: bool);
+    /// Blur what has been drawn below box `n`, for the batches of [`Target::Backdrop`] `n`.
+    fn backdrop(&mut self, n: u16, b: &PlanBackdrop);
     /// Show the page drawn since `begin` magnified in the page area; the
     /// draws that follow go to the window.
     fn magnify(&mut self, m: &crate::gui::magnify::Magnify);
@@ -98,11 +103,12 @@ pub fn execute(cache: &mut TileCache, plan: &ScenePlan, epoch: u64, be: &mut dyn
         stats.prefetch_skipped = sync.prefetch_skipped;
         stats.resident = cache.resident() as u32;
     }
-    be.begin(plan.target, plan.zoom.is_some());
+    be.begin(plan.target, !plan.backdrops.is_empty(), plan.zoom.is_some());
     let mut batch: Vec<Instance> = Vec::new();
     let mut open: Option<(Target, Blend)> = None;
     let mut last_target: Option<Target> = None;
-    let mut flush = |be: &mut dyn SceneBackend, open: &mut Option<(Target, Blend)>, batch: &mut Vec<Instance>, stats: &mut FrameStats, last: &mut Option<Target>| {
+    let mut made = 0;
+    let flush = |be: &mut dyn SceneBackend, open: &mut Option<(Target, Blend)>, batch: &mut Vec<Instance>, stats: &mut FrameStats, last: &mut Option<Target>| {
         if let Some((target, blend)) = open.take() {
             if !batch.is_empty() {
                 be.draw(&Batch { target, blend, instances: batch });
@@ -126,6 +132,13 @@ pub fn execute(cache: &mut TileCache, plan: &ScenePlan, epoch: u64, be: &mut dyn
             let Some((target, inst)) = instance(cache, q) else { continue };
             if open != Some((target, q.blend)) {
                 flush(be, &mut open, &mut batch, &mut stats, &mut last_target);
+                // (The boxes come in the order of the plan, each with all its quads together.)
+                if let Target::Backdrop(n) = target {
+                    if n >= made {
+                        be.backdrop(n, &plan.backdrops[n as usize]);
+                        made = n + 1;
+                    }
+                }
                 open = Some((target, q.blend));
             }
             batch.push(inst);
@@ -141,6 +154,7 @@ fn instance(cache: &TileCache, q: &Quad) -> Option<(Target, Instance)> {
     match q.source {
         Source::Solid(color) => Some((Target::Array, Instance { dest: q.dest, src: (0, 0), slot: -1, color, fade, xf: None })),
         Source::Window => Some((Target::Window, Instance { dest: q.dest, src: q.src, slot: -1, color: 0, fade: 255, xf: None })),
+        Source::Backdrop(n) => Some((Target::Backdrop(n), Instance { dest: q.dest, src: q.src, slot: -1, color: 0, fade, xf: None })),
         Source::Tex(key) => {
             let slot = cache.slot(&key)?;
             Some((Target::Array, Instance { dest: q.dest, src: q.src, slot: slot as i32, color: 0, fade, xf: q.xf }))

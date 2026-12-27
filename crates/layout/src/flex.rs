@@ -6,7 +6,7 @@
 //! block machinery (`layout_block`) given a fixed main size, measured, and
 //! translated into its final position.
 
-use crate::block::{resolve_edges, Cb, Layouter, WidthMode};
+use crate::block::{calc_size_of_inner, is_auto_calc_size, resolve_edges, Cb, Layouter, WidthMode};
 use crate::float::Bfc;
 use crate::tree::{BoxKind, Flow, LayoutBox};
 use rabbithole_style::{AlignMods, AlignPos, BoxSizing, ComputedStyle, ContentDistribution, Direction, Edges, FlexDirection, FlexWrap, ItemAlign, Length, Overflow};
@@ -94,6 +94,8 @@ pub(crate) fn resolve_size(l: Length, avail: Option<f32>, border_box: bool, pb: 
     let v = match l {
         Length::Px(v) => v,
         Length::Percent(p) => avail? * p / 100.0,
+        // (Its `size` is a content size the caller has to find.)
+        Length::Math(_) if rabbithole_style::is_calc_size(l) && rabbithole_style::calc_size_needs_intrinsic(l, avail) => return None,
         Length::Calc(..) | Length::Math(_) => l.resolve(avail?)?,
         _ => return None,
     };
@@ -185,6 +187,8 @@ struct FlexItem {
     stretches: bool,
     /// The measuring layout was skipped: lay out in the stretch step.
     must_relayout: bool,
+    /// Its measuring layout was not run: `cross_hyp` is remembered.
+    remembered: bool,
     /// Resolved `align-self` (flex-relative: `start`/`end`/`self-*` are
     /// mapped to `FlexStart`/`FlexEnd`).
     align: ItemAlign,
@@ -385,21 +389,18 @@ impl<'a> Layouter<'a> {
         // twice per level on every layout).
         for it in items.iter_mut() {
             let child = &b.children[it.idx];
-            if axis == Axis::Row && it.stretches && child.kind != BoxKind::Image && self.definite_relayouts == 0 && depends_on_definite_height(child) {
-                if let Some(&(main, w, h, cross, ascent)) = child.flex_measure.as_deref() {
-                    if main == it.main && w == cbw && h == cb.height {
-                        it.cross_hyp = cross;
-                        it.ascent = ascent;
-                        it.must_relayout = true;
-                        continue;
-                    }
+            let by_percentage = axis == Axis::Row && it.stretches && child.kind != BoxKind::Image && self.definite_relayouts == 0 && depends_on_definite_height(child);
+            if by_percentage || axis == Axis::Row && it.stretches && self.may_remember_measure() && column_with_growing_items(child) {
+                let key = MeasureKey { column: false, size: Some(it.main), cbw, cbh: cb.height, ortho_scroller: self.ortho_scroller };
+                if let Some(m) = child.flex_measure.as_deref().filter(|m| m.key == key) {
+                    it.cross_hyp = m.cross;
+                    it.ascent = m.ascent;
+                    it.must_relayout = by_percentage;
+                    it.remembered = true;
+                    continue;
                 }
                 self.layout_flex_item(b, it, axis, cbw, cb.height, None);
-                let m = (it.main, cbw, cb.height, it.cross_hyp, it.ascent);
-                match &mut b.children[it.idx].flex_measure {
-                    Some(slot) => **slot = m,
-                    slot => *slot = Some(Box::new(m)),
-                }
+                Measured { key, cross: it.cross_hyp, ascent: it.ascent }.keep(&mut b.children[it.idx]);
             } else {
                 self.layout_flex_item(b, it, axis, cbw, cb.height, None);
             }
@@ -618,7 +619,12 @@ impl<'a> Layouter<'a> {
                             // Auto margins keep the item from stretching.
                             if it.cross_auto && !ma && !mb {
                                 let inner = (lc - it.edges.pb(cross_axis) - it.margin_sum_axis(cross_axis)).max(0.0);
-                                stretch_to = Some(inner);
+                                let cs = &b.children[it.idx].style;
+                                let (size, base) = match axis {
+                                    Axis::Row => (cs.height, cb.height),
+                                    Axis::Column => (cs.width, Some(cbw)),
+                                };
+                                stretch_to = Some(calc_size_of_inner(size, base, inner, cs.box_sizing == BoxSizing::BorderBox, it.edges.pb(cross_axis)));
                             }
                             // A non-stretched item sits at the cross start,
                             // which wrap-reverse puts at the far edge.
@@ -677,6 +683,9 @@ impl<'a> Layouter<'a> {
                         self.definite_relayouts += for_definiteness as u32;
                         self.layout_flex_item(b_ptr, it, axis, cbw, cb.height, Some(inner));
                         self.definite_relayouts -= for_definiteness as u32;
+                    } else if it.remembered {
+                        // The measured layout is the final one: run it.
+                        self.layout_flex_item(b, it, axis, cbw, cb.height, None);
                     }
                 }
                 it.cross_pos = line_start + offset;
@@ -1002,10 +1011,11 @@ impl<'a> Layouter<'a> {
             (0.0, f32::INFINITY)
         };
         let (ma, mb) = edges.autos(cross_axis);
-        let stretch_like = cross_prop.is_auto() && matches!(align, ItemAlign::Stretch | ItemAlign::Normal) && !ma && !mb;
+        let cross_auto = cross_prop.is_auto() || ratio.is_none() && !is_replaced && is_auto_calc_size(cross_prop);
+        let stretch_like = cross_auto && matches!(align, ItemAlign::Stretch | ItemAlign::Normal) && !ma && !mb;
         let stretched_cross = {
             let stretched = stretch_like;
-            stretch_line.filter(|_| stretched).map(|line| (line - pb_cross - edges.margin_sum(cross_axis)).max(0.0).clamp(cross_min, cross_max))
+            stretch_line.filter(|_| stretched).map(|line| calc_size_of_inner(cross_prop, avail_cross, (line - pb_cross - edges.margin_sum(cross_axis)).max(0.0), bb, pb_cross).clamp(cross_min, cross_max))
         };
         let definite_cross = ratio.and_then(|_| resolve_size(cross_prop, avail_cross, bb, pb_cross).map(|c| c.clamp(cross_min, cross_max)).or(stretched_cross));
         let transferred = definite_cross.and_then(transfer);
@@ -1134,7 +1144,6 @@ impl<'a> Layouter<'a> {
         let hyp = base.clamp(min, max);
         // (Only an automatic cross size stretches: `max-content` & co.
         // keep their size.)
-        let cross_auto = cross_prop.is_auto();
         FlexItem {
             idx,
             edges,
@@ -1150,6 +1159,7 @@ impl<'a> Layouter<'a> {
             cross_hyp: 0.0,
             stretches: stretch_like,
             must_relayout: false,
+            remembered: false,
             // (Flex and grid containers as items of a column container of
             // indefinite height are no more definite than blocks: their
             // percentage children resolve as auto.)
@@ -1170,6 +1180,12 @@ impl<'a> Layouter<'a> {
             cross_pos: 0.0,
             margin: edges.margin,
         }
+    }
+
+    /// Is a layout made now the same as any other with the same inputs?
+    /// (Not while lines are clamped or content is broken into columns.)
+    fn may_remember_measure(&self) -> bool {
+        self.definite_relayouts == 0 && self.clamp.is_none() && self.column_frame.is_none() && !self.in_column_flow
     }
 
     /// (min-content, max-content) sizes of an item along the main axis.
@@ -1267,7 +1283,7 @@ impl<'a> Layouter<'a> {
                     Some(w) => WidthMode::Fixed(w),
                     // In a multi-line container the line's cross size is not
                     // known yet: the hypothetical cross size is fit-content.
-                    None if stretch_like && !(multi_line && stretched_cross.is_none()) => WidthMode::Fixed(stretched_cross.unwrap_or(cbw - edges.pb_h - edges.margin_sum(Axis::Row)).max(0.0)),
+                    None if stretch_like && !(multi_line && stretched_cross.is_none()) => WidthMode::Fixed(stretched_cross.unwrap_or_else(|| calc_size_of_inner(child.style.width, Some(cbw), (cbw - edges.pb_h - edges.margin_sum(Axis::Row)).max(0.0), bb, edges.pb_h)).max(0.0)),
                     None => WidthMode::ShrinkToFit,
                 };
                 let cb = Cb {
@@ -1275,10 +1291,27 @@ impl<'a> Layouter<'a> {
                     width: cbw,
                     height: cbh,
                 };
-                let mut bfc = Bfc::new();
-                self.layout_block(child, &cb, 0.0, &mut bfc, mode);
-                let h = child.content_rect.h;
-                (h, h)
+                // Contents that depend on the item's used height are laid out
+                // with it afterwards; measured again here each time, they
+                // would never be found laid out.
+                let size = match mode {
+                    WidthMode::Fixed(w) => Some(w),
+                    _ => None,
+                };
+                let key = MeasureKey { column: true, size, cbw, cbh, ortho_scroller: self.ortho_scroller };
+                let remember = child.kind != BoxKind::Image && !child.wm_wrapper && self.may_remember_measure();
+                match child.flex_measure.as_deref().filter(|m| remember && m.key == key) {
+                    Some(m) => (m.cross, m.cross),
+                    None => {
+                        let mut bfc = Bfc::new();
+                        self.layout_block(child, &cb, 0.0, &mut bfc, mode);
+                        let h = child.content_rect.h;
+                        if remember {
+                            Measured { key, cross: h, ascent: 0.0 }.keep(child);
+                        }
+                        (h, h)
+                    }
+                }
             }
         };
         if let Some(((style, icache, lcache), wcache)) = inner_original {
@@ -1360,7 +1393,7 @@ impl<'a> Layouter<'a> {
                         None => {
                             // (Multi-line: the line's size decides; fit-content here.)
                             if !multi_line && it.cross_auto && matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto) && !it.edges.auto.left && !it.edges.auto.right {
-                                WidthMode::Fixed((cbw - it.edges.pb_h - it.edges.margin_sum(Axis::Row)).max(0.0))
+                                WidthMode::Fixed(calc_size_of_inner(child.style.width, Some(cbw), (cbw - it.edges.pb_h - it.edges.margin_sum(Axis::Row)).max(0.0), bb, it.edges.pb_h))
                             } else {
                                 WidthMode::ShrinkToFit
                             }
@@ -2114,6 +2147,43 @@ fn overflow_fallback(dist: ContentDistribution, mods: AlignMods, free: f32, reve
         _ if mods.safe => if reversed { ContentDistribution::FlexEnd } else { ContentDistribution::FlexStart },
         d => d,
     }
+}
+
+/// What a flex item was measured with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MeasureKey {
+    /// For the height of a column's item (else for a row's, at its width).
+    column: bool,
+    /// Its content width (`None`: shrink to fit).
+    size: Option<f32>,
+    cbw: f32,
+    cbh: Option<f32>,
+    ortho_scroller: Option<f32>,
+}
+
+/// A flex item's measuring layout: see `LayoutBox::flex_measure`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Measured {
+    key: MeasureKey,
+    /// The height it came out with, and in a row its baseline.
+    cross: f32,
+    ascent: f32,
+}
+
+impl Measured {
+    fn keep(self, item: &mut LayoutBox) {
+        match &mut item.flex_measure {
+            Some(slot) => **slot = self,
+            slot => *slot = Some(Box::new(self)),
+        }
+    }
+}
+
+/// A column whose items grow into a height it is given.
+fn column_with_growing_items(b: &LayoutBox) -> bool {
+    b.formatting == crate::tree::Formatting::Flex
+        && matches!(b.style.flex_direction, rabbithole_style::FlexDirection::Column | rabbithole_style::FlexDirection::ColumnReverse)
+        && b.children.iter().any(|c| c.is_in_flow() && c.style.flex_grow > 0.0)
 }
 
 /// Whether laying out `b` with a definite content height (rather than an

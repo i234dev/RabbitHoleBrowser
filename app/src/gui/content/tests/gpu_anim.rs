@@ -29,6 +29,8 @@ struct Tab {
     rx: Received,
     tab: u64,
     dev: Dev,
+    /// What `props_ticks` was as each property message was sent.
+    ticks: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Tab {
@@ -42,13 +44,20 @@ impl Tab {
         super::super::tiled::set_transport_test_override(Some(tiles));
         let tab = unique_tab();
         let (sink, rx) = sink_raw();
-        let h = ContentHandle::spawn(tab, 1, config(ViewSize::new(dev.0, dev.1, dev.2)), sink.clone());
+        // (Read here, on the content thread: read by the test it is of another moment than the messages.)
+        let ticks: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let sent = ticks.clone();
+        let sink: Sink = Arc::new(move |tab, epoch, msg| {
+            if matches!(msg, FromContent::LayerProps { .. }) { sent.lock().unwrap().push(stats(tab).props_ticks); }
+            sink(tab, epoch, msg);
+        });
+        let h = ContentHandle::spawn(tab, 1, config(ViewSize::new(dev.0, dev.1, dev.2)), sink);
         h.send(ToContent::SetActive(true));
         if compositor {
             h.send(ToContent::Compositor(true));
         }
         load(&h, html);
-        Tab { h, rx, tab, dev }
+        Tab { h, rx, tab, dev, ticks }
     }
 
     /// Everything that arrives for `dur`: frames and layer properties, in order.
@@ -203,12 +212,11 @@ fn ticks_with_the_compositor_send_properties_and_no_tiles() {
         }
     }
     let seq = first.seq;
-    let before = stats(t.tab);
     let got = t.collect(Duration::from_millis(1800));
     let frames: Vec<&Frame> = got.iter().filter_map(|m| if let FromContent::Frame(f) = m { Some(f) } else { None }).collect();
     let props: Vec<(u64, &Vec<(u16, LayerProps)>)> = got.iter().filter_map(|m| if let FromContent::LayerProps { seq, props } = m { Some((*seq, props)) } else { None }).collect();
     let s = stats(t.tab);
-    eprintln!("gpu_anim ticks: {} frames, {} property messages, props_ticks {}, raster_ticks {}", frames.len(), props.len(), s.props_ticks - before.props_ticks, s.raster_ticks - before.raster_ticks);
+    eprintln!("gpu_anim ticks: {} frames, {} property messages, props_ticks {}, raster_ticks {} from the start", frames.len(), props.len(), s.props_ticks, s.raster_ticks);
     assert!(props.len() >= 15 && props.len() <= 130, "{} property messages", props.len());
     // (A few frames still come: background tiles of the base arrive while the page settles, and on a
     // slow machine (a CI runner) about a third of the ticks still raster. Most ticks are properties.)
@@ -233,13 +241,16 @@ fn ticks_with_the_compositor_send_properties_and_no_tiles() {
         assert_eq!(animated_layers(f).first().map(|l| l.0), Some(anim_id));
         assert_eq!(held(f), gen, "a frame re-rastered the animated layer");
     }
-    assert!(s.props_ticks - before.props_ticks >= props.len() as u64);
+    // Each property message is a tick of its own.
+    let ticks = t.ticks.lock().unwrap();
+    assert!(ticks.len() >= props.len() && ticks[0] >= 1 && ticks.windows(2).all(|w| w[1] > w[0]), "{} property messages, counted {ticks:?}", props.len());
 }
 
 #[test]
 fn the_properties_the_ui_applies_follow_the_animation() {
     let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
-    let html = page(SLIDE, "animation:k 2s linear infinite alternate;");
+    // (Long enough not to turn back while the test looks, however late the first frame is.)
+    let html = page(SLIDE, "animation:k 60s linear infinite alternate;");
     let t = Tab::start(&html, DEV1, true);
     let Some((_, FromContent::Frame(mut frame))) = wait_for(&t.rx, t.tab, Duration::from_secs(60), |m| matches!(m, FromContent::Frame(f) if !animated_layers(f).is_empty())) else { panic!("frame") };
     let mut xs = Vec::new();
@@ -256,7 +267,7 @@ fn the_properties_the_ui_applies_follow_the_animation() {
         }
     }
     assert!(xs.len() >= 10, "{} steps", xs.len());
-    assert!(xs.windows(2).all(|w| w[1] >= w[0]), "the slide moves one way for the first second: {xs:?}");
+    assert!(xs.windows(2).all(|w| w[1] >= w[0]), "the slide moves one way: {xs:?}");
     // The CPU compose of the latest state draws the element where the last properties put it.
     let at = animated_layers(&frame)[0].1.transform[4];
     let px = t.pixels(&frame);

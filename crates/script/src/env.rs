@@ -3,6 +3,7 @@
 
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::Rect;
+use rabbithole_net::wake::NetworkSignal;
 use rabbithole_net::{Request, Response, Url};
 use rabbithole_style::ComputedStyle;
 use std::cell::RefCell;
@@ -428,6 +429,11 @@ pub trait HostEnv {
     /// The page's fetcher for media resources (range requests with the
     /// page's cookies). `None` = an isolated fetcher.
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
+        None
+    }
+    /// Told of every result that arrives on the channels this environment
+    /// hands out. None: they are polled.
+    fn network_signal(&self) -> Option<NetworkSignal> {
         None
     }
     /// The document has (or, with 0, no longer has) transient user

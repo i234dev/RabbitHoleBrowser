@@ -2,7 +2,9 @@
 //! when the GPU fails after the UI left the page out of the window canvas.
 
 use super::exec::{execute, Batch, SceneBackend, Target};
-use super::scene::{Blend, ScenePlan};
+use super::scene::{Blend, IRect, PlanBackdrop, ScenePlan};
+use rabbithole_engine::gfx::{Canvas, Rect};
+use rabbithole_engine::layout::paint::LiveBackdrop;
 use super::tile_cache::{CacheConfig, TileCache};
 
 /// Premultiplied source-over of one `0x00RRGGBB` pixel, as the rasterizer does it.
@@ -30,11 +32,13 @@ pub struct SoftBackend {
     /// stays visible in tests) instead of from the window.
     sentinel: Option<u32>,
     pub uploads: u32,
+    /// The last box's picture of what is below it.
+    blurred: Vec<u32>,
 }
 
 impl SoftBackend {
     pub fn new(window: Vec<u32>, w: usize, h: usize, sentinel: Option<u32>) -> SoftBackend {
-        SoftBackend { slots: Vec::new(), out: window.clone(), window, w, h, sentinel, uploads: 0 }
+        SoftBackend { slots: Vec::new(), out: window.clone(), window, w, h, sentinel, uploads: 0, blurred: Vec::new() }
     }
 }
 
@@ -88,7 +92,15 @@ impl SceneBackend for SoftBackend {
         }
         self.uploads += 1;
     }
-    fn begin(&mut self, _target: (u32, u32), _page: bool) {
+    fn backdrop(&mut self, _: u16, b: &PlanBackdrop) {
+        let mut all = Canvas::from_pixels(self.w as u32, self.h as u32, self.out.clone());
+        let r = |r: &IRect| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+        // (How much of it shows is in the quads.)
+        let whole = LiveBackdrop { cover: vec![(b.live.w * b.live.h, 255)], ..(*b.live).clone() };
+        whole.paint(&mut all, b.at, r(&b.dest), r(&b.dest), b.scale);
+        self.blurred = std::mem::take(&mut all.data);
+    }
+    fn begin(&mut self, _target: (u32, u32), _: bool, _page: bool) {
         if let Some(c) = self.sentinel {
             self.out.fill(c);
         }
@@ -103,6 +115,7 @@ impl SceneBackend for SoftBackend {
                     }
                     let px = match (b.target, &i.xf) {
                         (Target::Window, _) => self.window[y * self.w + x],
+                        (Target::Backdrop(_), _) => self.blurred[y * self.w + x] | 0xff00_0000,
                         (Target::Array, _) if i.slot < 0 => i.color,
                         (Target::Array, None) => self.slots[i.slot as usize][(i.src.1 + dy) as usize * 256 + (i.src.0 + dx) as usize],
                         (Target::Array, Some(xf)) => match self.resample(i.slot as usize, xf, x as i32, y as i32, b.blend == Blend::Opaque) {

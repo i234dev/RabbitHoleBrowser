@@ -4095,6 +4095,24 @@ fn covered_props(name: &str) -> Rc<[bool]> {
     })
 }
 
+/// The inherited properties an animation changed, for the elements below:
+/// they take the animated value (Web Animations §5.4: it is the element's
+/// computed value).
+fn inherited_samples(style: &ComputedStyle, base: &ComputedStyle) -> Vec<rabbithole_css::Declaration> {
+    let mut out = Vec::new();
+    let mut set = |name: &str, value: &str| out.push(rabbithole_css::Declaration { name: name.into(), value: rabbithole_css::Tokenizer::tokenize(value), important: true });
+    if style.color != base.color {
+        set("color", &crate::css_color(style.color));
+    }
+    if style.visibility != base.visibility {
+        set("visibility", match style.visibility {
+            Visibility::Visible => "visible",
+            Visibility::Hidden => "hidden",
+        });
+    }
+    out
+}
+
 impl Engine {
     /// Start / cancel effects after a restyle. `changes` lists the
     /// elements whose computed style changed (incremental restyle);
@@ -4832,7 +4850,12 @@ impl Engine {
             self.apply_script_effects(page, node, &base, &mut style, None);
         }
         // (Animated custom properties are not sampled on pseudo-elements.)
-        let samples = if is_pseudo(node) { Vec::new() } else { style.sampled_declarations(&base) };
+        let mut samples = if is_pseudo(node) { Vec::new() } else { style.sampled_declarations(&base) };
+        // (What a transition changes, the descendants follow with one of their own.)
+        let inherited = (!is_pseudo(node) && (page.anim.script_nodes.contains(&node) || page.anim.animations.iter().any(|a| a.node == node)))
+            .then(|| inherited_samples(&style, &base)).unwrap_or_default();
+        let own = (!inherited.is_empty()).then_some((style.color, style.visibility));
+        samples.extend(inherited);
         let restore = samples.is_empty() && page.anim.sampled.remove(&node).is_some();
         let mut recascaded = false;
         let kept = page.anim.sampled.get(&node).filter(|s| Rc::ptr_eq(&s.base, &base) && s.values == samples && vars_of(page, node).as_ref() == Some(&s.vars)).map(|s| s.style.clone());
@@ -4870,6 +4893,11 @@ impl Engine {
                     }
                 }
             }
+        }
+        if let Some((color, visibility)) = own {
+            // The second cascade took the sampled values for the underlying ones.
+            style.color = color;
+            style.visibility = visibility;
         }
         let changed = style_of(page, node).map(|s| **s != style).unwrap_or(true);
         if changed && is_view_transition(node) {

@@ -37,6 +37,7 @@ pub mod netlog;
 pub mod robots;
 pub mod blocker;
 pub mod orb;
+pub mod wake;
 mod rec;
 
 mod initiator;
@@ -47,7 +48,7 @@ pub use broker::{AbortHandle, BrokeredResponse, BrokeredSocket, LocalNetworkBrok
 pub use cookies::{Cookie, CookieBroker, CookieContext, CookieJar, LocalCookieBroker};
 pub use fetch::{
     base64_decode, bot_user_agent, browser_headers, cors_enforced, decode_content, default_user_agent, CHROME_MAJOR, fetch, fetch_many, form_encode, mime_for_extension, parse_content_type, sanitize_filename, ApiResponse, Body, Destination,
-    FetchError, Fetcher, HeaderProfile, NetContext, NetEvent, NetObserver, TimingEvent, TimingObserver, NavigationRedirectContext, RedirectCheck, RedirectHandoff, RedirectNext, REDIRECT_HANDED_OFF, Request, Response, StreamedResponse,
+    FetchError, Fetcher, HeaderProfile, NetContext, NetEvent, NetObserver, PreconnectBudget, TimingEvent, TimingObserver, NavigationRedirectContext, RedirectCheck, RedirectHandoff, RedirectNext, REDIRECT_HANDED_OFF, Request, Response, StreamedResponse,
 };
 pub use cache::{platform_cache_dir, CacheMode, HttpCache};
 pub use client::{CancelToken, Priority};
@@ -57,4 +58,4 @@ pub use websocket::{WebSocket, WsEvent, WsMessage};
 pub use eventsource::{EventSource, SseEvent};
 pub use netlog::{NetLog, NetLogEntry};
 pub use robots::{Robots, BOT_TOKEN};
-pub use charset::{decode_css, decode_script, decode_text, decode_text_with_encoding, script_encoding, sniff_meta_charset};
+pub use charset::{decode_css, decode_script, decode_text, decode_text_with_encoding, script_encoding, sniff_meta_charset, TextStream};

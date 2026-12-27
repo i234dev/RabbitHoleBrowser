@@ -629,7 +629,20 @@ impl<'a> Layouter<'a> {
             // A cell's own width does not make its contents' minimum: the
             // column may be narrower than the width, down to the contents.
             let (cmin, cmax) = if matches!(width, Length::Px(_)) && !cell.wm_wrapper {
-                let (lo, hi) = self.intrinsic_contents(cell, None);
+                // (Remembered as long as the cell is not built again, unless
+                // it depends on a height around the table.)
+                let (lo, hi) = match cell.flex_content_cache {
+                    Some(sizes) => sizes,
+                    None => {
+                        let used = std::mem::replace(&mut self.intrinsic_cb_used, false);
+                        let sizes = self.intrinsic_contents(cell, None);
+                        if !self.intrinsic_cb_used {
+                            cell.flex_content_cache = Some(sizes);
+                        }
+                        self.intrinsic_cb_used |= used;
+                        sizes
+                    }
+                };
                 // (Still limited by the cell's own `max-width` / `min-width`.)
                 let adj = |v: f32| if border_box { (v - ex).max(0.0) } else { v };
                 let (mut lo, mut hi) = (lo, hi);
@@ -728,6 +741,7 @@ impl<'a> Layouter<'a> {
             // Only column and first-row width declarations supply the
             // intrinsic floor in fixed mode, not the contents of the cells.
             let width = self.fixed_columns(table, &g, 0.0).iter().sum::<f32>() + spacing;
+            table.width_from_outside = false;
             return (width, width);
         }
         let cols = self.column_constraints(table, &g);
@@ -735,6 +749,7 @@ impl<'a> Layouter<'a> {
         let mut max: f32 = cols.max.iter().sum::<f32>() + spacing;
         // Percentage columns ask for a table wide enough to honour them.
         let total_pct: f32 = cols.pct.iter().flatten().sum::<f32>().min(100.0);
+        table.width_from_outside = false;
         if total_pct > 0.0 {
             for c in 0..g.ncols {
                 if let Some(p) = cols.pct[c].filter(|p| *p > 0.0) {
@@ -744,10 +759,11 @@ impl<'a> Layouter<'a> {
             let rest: f32 = (0..g.ncols).filter(|&c| cols.pct[c].is_none()).map(|c| cols.max[c]).sum();
             if total_pct < 100.0 {
                 max = max.max(rest * 100.0 / (100.0 - total_pct) + spacing);
-            } else if let Some(available) = available {
+            } else if cols.pct.iter().zip(&cols.max).any(|(pct, max)| pct.unwrap_or(0.0) == 0.0 && *max > 0.0) {
                 // There is no finite width that satisfies both 100% of
                 // the assignable width and a positive non-percent width.
-                if cols.pct.iter().zip(&cols.max).any(|(pct, max)| pct.unwrap_or(0.0) == 0.0 && *max > 0.0) {
+                table.width_from_outside = true;
+                if let Some(available) = available {
                     max = max.max(available);
                 }
             }
@@ -1152,7 +1168,7 @@ impl<'a> Layouter<'a> {
                 // Keep the content laid out at the original width, anchored
                 // to inline-start inside the projected cell.
                 if count != info.colspan && cell.style.direction == rabbithole_style::Direction::Rtl {
-                    translate_contents(cell, -removed_w, 0.0);
+                    shift_contents(cell, -removed_w, 0.0);
                 }
                 count != info.colspan
             } else {
@@ -1168,7 +1184,7 @@ impl<'a> Layouter<'a> {
                 _ => base - measurement.baseline,
             };
             if shift.abs() > 0.001 {
-                translate_contents(cell, 0.0, shift);
+                shift_contents(cell, 0.0, shift);
             }
             let (used_h, visible_rows) = if collapsed_rows.is_empty() {
                 (total_h, info.rowspan)
@@ -2072,6 +2088,16 @@ fn hidden_cell_style(s: &ComputedStyle) -> ComputedStyle {
 }
 
 /// Translate the contents of a box without moving the box itself.
+/// Move the contents of a box that was laid out to where they go in it: its
+/// layout is still good for the next time, without this move.
+pub(crate) fn shift_contents(b: &mut LayoutBox, dx: f32, dy: f32) {
+    translate_contents(b, dx, dy);
+    if let Some(c) = &mut b.layout_cache {
+        c.shift.0 += dx;
+        c.shift.1 += dy;
+    }
+}
+
 pub(crate) fn translate_contents(b: &mut LayoutBox, dx: f32, dy: f32) {
     // The contents move relative to the box.
     b.contents_fp.set(None);

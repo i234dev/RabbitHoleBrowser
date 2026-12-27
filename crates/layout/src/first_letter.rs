@@ -133,6 +133,7 @@ fn scan(b: &mut LayoutBox, fl: &Rc<ComputedStyle>, origin: &Rc<ComputedStyle>, i
                             c.pieces = None;
                             c.intrinsic_cache = None;
                             c.flex_content_cache = None;
+                            c.flex_measure = None;
                             c.layout_cache = None;
                             c.contents_fp.set(None);
                         }

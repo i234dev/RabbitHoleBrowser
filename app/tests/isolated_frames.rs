@@ -866,7 +866,7 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         "/channel-child" => CHANNEL_CHILD.into(),
         "/peer-owner" => PEER_OWNER.into(),
         // Scripts of every kind, all slow, around frames that reach this page
-        // before the first of them arrives.
+        // before the deferred ones arrive, but not before those ahead of them ran.
         "/late-owner" => LATE_OWNER.into(),
         "/late-first" => {
             content_type = "Content-Type: text/javascript\r\n";
@@ -880,7 +880,8 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
         "/late-popup" => "<!doctype html><script>setInterval(() => opener.postMessage('hello', '*'), 20);</script>popup".into(),
         _ if path.starts_with("/late-script?") => {
             content_type = "Content-Type: text/javascript\r\n";
-            thread::sleep(Duration::from_millis(1500));
+            // (Later than the first: the frames run in between.)
+            thread::sleep(Duration::from_millis(3500));
             match path.rsplit('?').next().unwrap() {
                 "async" => "window.asyncRan = (window.asyncRan || 0) + 1;".into(),
                 kind => format!("note('{kind}');"),
@@ -1322,12 +1323,12 @@ fn check_late_scripts(multiprocess: &str, steps: &str) {
 const LATE_FRAMES: &str = "open $A/late-owner
 wait-load 20
 $ORDER
-expect-eval early.includes('pundefined')&&early.includes('tlate')&&early.includes('eloading') true
-expect-eval early.length 23
+expect-eval early.includes('pobject')&&early.includes('tlate')&&early.includes('eloading') true
+expect-eval early.length 20
 eval document.body.click();true
 wait-eval ran.at(-1) click
 eval var f=document.createElement('iframe');f.src='/late-element';document.body.append(f);true
-wait-eval early.length 32
+wait-eval early.length 29
 expect-eval early.endsWith('ecomplete') true
 expect-eval ran.length 10";
 

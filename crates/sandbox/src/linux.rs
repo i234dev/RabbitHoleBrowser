@@ -101,6 +101,8 @@ fn allowlist(pid: u32) -> Vec<Entry> {
         a(SYS_sched_getparam),
         a(SYS_sched_getscheduler),
     ]);
+    // A thread may lower its own priority (which: PRIO_PROCESS, who: itself).
+    v.push(when(SYS_setpriority, vec![Cond::Eq32(0, vec![0]), Cond::Eq32(1, vec![0]), Cond::Eq32(2, (1..=19).collect())]));
 
     // Signals. tgkill only to this process (handlers, abort, raise).
     v.extend([a(SYS_rt_sigaction), a(SYS_rt_sigprocmask), a(SYS_rt_sigreturn), a(SYS_sigaltstack)]);
@@ -320,6 +322,10 @@ mod tests {
         assert_eq!(call(SYS_prlimit64, [0, RLIMIT_STACK as u64, 0, 0, 0, 0]), RET_ALLOW);
         assert_eq!(call(SYS_prlimit64, [0, RLIMIT_STACK as u64, 0x1000, 0, 0, 0]), ret_errno(EPERM));
         assert_eq!(call(SYS_prlimit64, [77, RLIMIT_STACK as u64, 0, 0, 0, 0]), ret_errno(EPERM));
+        assert_eq!(call(SYS_setpriority, [0, 0, 5, 0, 0, 0]), RET_ALLOW);
+        for other in [[0, 0, 0, 0, 0, 0], [0, 0, -5i64 as u64, 0, 0, 0], [0, 77, 5, 0, 0, 0], [1, 0, 5, 0, 0, 0]] {
+            assert_eq!(call(SYS_setpriority, other), ret_errno(EPERM), "{other:?}");
+        }
         assert_eq!(call(SYS_fcntl, [3, F_GETFL as u64, 0, 0, 0, 0]), RET_ALLOW);
         assert_eq!(call(SYS_fcntl, [3, F_SETOWN as u64, 0, 0, 0, 0]), ret_errno(EPERM));
         assert_eq!(call(SYS_sendto, [3, 0, 0, 0, 0, 0]), RET_ALLOW);

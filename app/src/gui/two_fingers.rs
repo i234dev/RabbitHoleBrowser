@@ -11,7 +11,7 @@
 use super::android::{Finger, TOUCH_SLOP};
 use super::content::{ToContent, TouchPhase as Phase};
 use super::pinch::Pinch;
-use super::touch::{Gesture, Owner, PinchAnswer, TouchRoute, TOUCH_ACK_TIMEOUT};
+use super::touch::{Gesture, Owner, PinchAnswer, TouchRoute};
 use super::{crash, App};
 use std::time::Instant;
 use winit::dpi::PhysicalPosition;
@@ -23,8 +23,6 @@ pub(super) struct Second {
     finger: Finger,
     gesture: Option<Gesture>,
     pinch: Pinch,
-    /// Since when the page's answers about the pinch are awaited.
-    asked: Option<Instant>,
 }
 
 fn at(p: PhysicalPosition<f64>) -> (f32, f32) {
@@ -79,7 +77,7 @@ impl App {
             pinch.refuse();
         }
         let finger = Finger { id, start: pos, last: pos, pos, down_at: now, dragging: false, crossed: false, paired: true, ..first };
-        self.touch.second = Some(Second { finger, gesture, pinch, asked: None });
+        self.touch.second = Some(Second { finger, gesture, pinch });
     }
 
     /// One of the two moved. False: the first finger, in a gesture of its own.
@@ -119,10 +117,15 @@ impl App {
 
     /// Two fingers that moved enough: ask, and start or give up the pinch.
     pub(super) fn settle_pinch(&mut self, now: Instant, force: bool) {
-        let (blocking, _) = self.touch_flags();
+        let down = |g: Option<&Gesture>| g.and_then(|g| g.down());
+        let flags = [
+            self.wait_flags(down(self.touch.gesture.as_ref())),
+            self.wait_flags(down(self.touch.second.as_ref().and_then(|s| s.gesture.as_ref()))),
+        ];
+        let busy = self.touch_busy();
         let Some(s) = self.touch.second.as_mut().filter(|s| s.pinch.crossed()) else { return };
-        let ask = |g: Option<&mut Gesture>| g.map_or(PinchAnswer::Allowed, |g| g.pinch_answer(now, blocking, force));
-        let answers = [ask(self.touch.gesture.as_mut()), ask(s.gesture.as_mut())];
+        let ask = |g: Option<&mut Gesture>, flags| g.map_or(PinchAnswer::Allowed, |g| g.pinch_answer(now, flags, force, busy));
+        let answers = [ask(self.touch.gesture.as_mut(), flags[0]), ask(s.gesture.as_mut(), flags[1])];
         let scrolling = self.touch.finger.is_some_and(|f| f.dragging);
         if answers.contains(&PinchAnswer::Prevented) {
             s.pinch.refuse();
@@ -141,7 +144,7 @@ impl App {
         } else if answers.contains(&PinchAnswer::Forbidden) {
             s.pinch.refuse();
         } else if answers.contains(&PinchAnswer::Wait) {
-            s.asked.get_or_insert(now);
+            // (`pinch_deadline` wakes the loop.)
         } else {
             crash::event(format_args!("pinch start"));
             s.pinch.start();
@@ -236,9 +239,9 @@ impl App {
     }
 
     /// An answer of the page: true when it was about the second finger.
-    pub(super) fn second_ack(&mut self, seq: u32, prevented: bool, touch_action: u8) -> bool {
+    pub(super) fn second_ack(&mut self, seq: u32, prevented: bool, touch_action: u8, listening: bool) -> bool {
         let Some(g) = self.touch.second.as_mut().and_then(|s| s.gesture.as_mut()).filter(|g| g.awaits(seq)) else { return false };
-        g.ack(seq, prevented, touch_action);
+        g.ack(seq, prevented, touch_action, listening);
         self.settle_pinch(Instant::now(), false);
         true
     }
@@ -254,6 +257,8 @@ impl App {
 
     /// When the answers about a pinch are overdue.
     pub(super) fn pinch_deadline(&self) -> Option<Instant> {
-        self.touch.second.as_ref().filter(|s| s.pinch.crossed()).and_then(|s| s.asked).map(|t| t + TOUCH_ACK_TIMEOUT)
+        let s = self.touch.second.as_ref().filter(|s| s.pinch.crossed())?;
+        // (Both answers are needed.)
+        [self.touch.gesture.as_ref(), s.gesture.as_ref()].into_iter().flatten().filter_map(|g| g.deadline()).max()
     }
 }

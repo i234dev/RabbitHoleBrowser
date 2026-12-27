@@ -700,6 +700,7 @@ impl Tree {
                 spec.interactive = frame.interactive;
                 spec.warped = frame.warped;
                 spec.fullscreen = frame.fullscreen;
+                spec.dark = frame.dark;
                 self.resize(app, idx, pos, hidden);
                 if pos < self.nodes.len() { self.sync_fullscreen(app, idx, pos); }
                 continue;
@@ -1051,16 +1052,18 @@ impl Tree {
                 doc.state = state;
                 self.sync_fullscreen(app, idx, pos);
             }
-            FromContent::TouchAck { seq, prevented, touch_action } => {
+            FromContent::TouchAck { seq, prevented, touch_action, listening } => {
                 // Only the document that took the finger can answer for it.
                 #[cfg(target_os = "android")]
                 if active && self.accepts_touch_ack(Some(sender)) {
-                    app.touch_ack(seq, prevented, touch_action);
+                    app.touch_ack(seq, prevented, touch_action, listening);
                 }
                 #[cfg(not(target_os = "android"))]
                 if active && self.accepts_touch_ack(Some(sender)) {
                     app.touch_answers.push((seq, prevented, touch_action));
                 }
+                #[cfg(not(target_os = "android"))]
+                let _ = listening;
                 return;
             }
             FromContent::SelectDropdown { node, options, rect } if active => {
@@ -1253,7 +1256,7 @@ impl Tree {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: false, anchor: RemoteAnchor::Document,
             rect, clip: rect, interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false,
+            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
         };
         let document = Document {
             handle, url: Some(url.clone()), view: ViewSize::new(300, 200, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: None,
@@ -1508,7 +1511,7 @@ mod tests {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url)), placement_only: true, anchor, rect, clip: rect,
             interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false,
+            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
         };
         Node { owner, spec, delegation: Default::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
     }

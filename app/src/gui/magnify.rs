@@ -203,8 +203,10 @@ fn pinned(frame: &Frame, area: Rect, scroll: (f32, f32), scale: f32) -> Vec<Rect
     };
     if let Some(t) = &frame.tiles {
         for (i, l) in t.tree.layers.iter().enumerate().filter(|(_, l)| matches!(l.kind, TileLayerKind::Fixed | TileLayerKind::Sticky)) {
-            let Some(b) = t.layer_ink_bounds(i) else { continue };
-            let ink = Rect::new((b.0 - l.origin_dev.0) as f32, (b.1 - l.origin_dev.1) as f32, (b.2 - b.0) as f32, (b.3 - b.1) as f32);
+            let ink = t.layer_ink_bounds(i).map(|b| Rect::new((b.0 - l.origin_dev.0) as f32, (b.1 - l.origin_dev.1) as f32, (b.2 - b.0) as f32, (b.3 - b.1) as f32));
+            // (What a box filters below it goes with it, painted or not.)
+            let live = l.backdrop.as_ref().map(|b| b.rect((0, 0)));
+            let Some(ink) = ink.into_iter().chain(live).reduce(|a, b| a.union(&b)) else { continue };
             let at = |scroll, base| {
                 let p = frame.tile_layer_origin(l, area, base, painted, scroll, s);
                 (p.0 as f32, p.1 as f32)

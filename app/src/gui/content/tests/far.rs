@@ -1,0 +1,283 @@
+//! Rows painted without the page's thread (`content::far`).
+
+use super::*;
+use crate::gui::content::tiles::{LayerProps, TileData, TileKey, TileLayerKind};
+use std::collections::HashMap;
+
+/// Tile frames of a tab that runs in this process.
+struct Tab { h: ContentHandle, rx: Received, id: u64, gens: HashMap<TileKey, u64>, frames: u32, props: Option<LayerProps>, _tiles: Tiles }
+
+/// The tiles stay on while the test runs. (Others switch them off for the whole program.)
+pub(in crate::gui) struct Tiles(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl Tiles {
+    pub(in crate::gui) fn on() -> Tiles {
+        let guard = super::tiled_base::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        rabbithole_engine::tiles::set_test_override(Some(true));
+        super::super::tiled::set_transport_test_override(Some(true));
+        Tiles(guard)
+    }
+}
+
+impl Drop for Tiles {
+    fn drop(&mut self) {
+        super::super::tiled::set_transport_test_override(None);
+        rabbithole_engine::tiles::set_test_override(None);
+    }
+}
+
+fn row_color(i: u32) -> u32 { 0x0040_4040 + ((i * 7) % 120) * 0x0001_0000 + ((i * 13) % 120) * 0x0100 + (i * 29) % 120 }
+
+fn page(head: &str, body: &str) -> String {
+    let rows: String = (0..400).map(|i| format!("<div class=r style='background:#{:06x}'>row {i}</div>", row_color(i))).collect();
+    format!("<!doctype html><style>body{{margin:0}} .r{{height:40px;color:#000}} {head}</style><body>{body}{rows}</body>")
+}
+
+impl Tab {
+    fn open(html: &str) -> Tab {
+        Tab::open_with(html, false)
+    }
+
+    fn open_with(html: &str, compositor: bool) -> Tab {
+        let tiles = Tiles::on();
+        let (sink, rx) = sink_raw();
+        let id = unique_tab();
+        let mut t = Tab { h: spawn(id, &sink), rx, id, gens: HashMap::new(), frames: 0, props: None, _tiles: tiles };
+        if compositor { t.h.send(ToContent::Compositor(true)); }
+        load(&t.h, html);
+        t.frame(Duration::from_secs(20), |f| f.content.1 > 10_000.0).expect("the page");
+        t.drain(Duration::from_millis(400));
+        t
+    }
+
+    /// The next frame that satisfies `pred`. Of every frame: well formed, and no
+    /// tile goes back to an older generation (the browser would end the renderer).
+    fn frame(&mut self, time: Duration, mut pred: impl FnMut(&Frame) -> bool) -> Option<(Instant, Frame)> {
+        let end = Instant::now() + time;
+        while let Ok((at, id, msg)) = self.rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            if let FromContent::LayerProps { props, .. } = &msg { self.props = Some(props[0].1); }
+            let FromContent::Frame(f) = msg else { continue };
+            if id != self.id { continue; }
+            let t = f.tiles.as_ref().expect("a tile frame");
+            assert!(t.valid(), "a frame the browser refuses");
+            for u in &t.updates {
+                if let Some(old) = self.gens.get(&u.key) { assert!(u.gen >= *old, "{:?} went back from {old} to {}", u.key, u.gen); }
+                assert!(!matches!(u.data, TileData::Unchanged));
+            }
+            self.gens = t.updates.iter().map(|u| (u.key, u.gen)).collect();
+            self.frames += 1;
+            if pred(&f) { return Some((at, f)); }
+        }
+        None
+    }
+
+    fn drain(&mut self, quiet: Duration) -> Option<Frame> {
+        let mut last = None;
+        while let Some((_, f)) = self.frame(quiet, |_| true) { last = Some(f); }
+        last
+    }
+
+    fn block(&self, ms: u32) -> Instant {
+        self.h.send(ToContent::Eval(format!("{{ let t = performance.now(); while (performance.now() - t < {ms}); }}")));
+        Instant::now()
+    }
+}
+
+/// The viewport at `y`, composed as the UI shows it.
+fn shown(f: &Frame, y: f32) -> Vec<u32> {
+    let mut c = rabbithole_engine::gfx::Canvas::new(800, 600);
+    f.present(&mut c, Rect::new(0.0, 0.0, 800.0, 600.0), (0.0, y), 1.0);
+    c.data.iter().map(|p| p & 0xff_ffff).collect()
+}
+
+/// A script holds the page's thread and the UI scrolls far beyond what is painted:
+/// the rows arrive while the script runs, and they are the ones the page paints itself later.
+#[test]
+fn a_scroll_during_a_long_script_shows_the_page() {
+    let mut t = Tab::open(&page("", ""));
+    let began = t.block(4000);
+    std::thread::sleep(Duration::from_millis(200));
+    for y in [3000.0f32, 9000.0, 400.0] {
+        t.h.send(ToContent::Scroll { x: 0.0, y });
+        let (at, f) = t.frame(Duration::from_secs(3), |f| f.missing_px(600.0, y, 1.0) == 0.0).unwrap_or_else(|| panic!("nothing painted at {y}"));
+        assert!(at - began < Duration::from_millis(3900), "only after the script, at {y}");
+        let px = shown(&f, y);
+        let row = (y as u32 + 300) / 40;
+        assert_eq!(px[300 * 800 + 700], row_color(row), "row {row}");
+        t.h.send(ToContent::Scroll { x: 0.0, y: y + 1.0 });
+        t.h.send(ToContent::Scroll { x: 0.0, y });
+    }
+    let (_, far) = t.frame(Duration::from_millis(600), |_| false).map_or_else(|| (0, None), |f| (1, Some(f.1)));
+    assert!(far.is_none());
+    let end = Duration::from_secs(8);
+    t.frame(end, |f| f.scroll.1 == 400.0).expect("the page's own frame");
+    let own = t.drain(Duration::from_millis(500));
+    // A second script, the same place reached without and with the page's thread.
+    t.h.send(ToContent::Scroll { x: 0.0, y: 6000.0 });
+    let own = t.drain(Duration::from_millis(700)).or(own).expect("a frame");
+    let want = shown(&own, 6000.0);
+    t.h.send(ToContent::Scroll { x: 0.0, y: 0.0 });
+    t.drain(Duration::from_millis(700));
+    t.block(2500);
+    std::thread::sleep(Duration::from_millis(200));
+    t.h.send(ToContent::Scroll { x: 0.0, y: 6000.0 });
+    let (_, f) = t.frame(Duration::from_secs(2), |f| f.missing_px(600.0, 6000.0, 1.0) == 0.0).expect("painted during the script");
+    assert!(shown(&f, 6000.0) == want, "not the pixels the page paints");
+}
+
+/// What is fixed stays, and content above it keeps its place on the page.
+#[test]
+fn fixed_and_later_content_keep_their_places() {
+    let mut t = Tab::open(&page("#f{position:fixed;top:0;left:0;width:100%;height:50px;background:#f00} #s{position:relative;z-index:9;top:0;height:30px;background:#0f0}", "<div id=s></div><div id=f></div>"));
+    let y = 2500.0;
+    t.block(2500);
+    std::thread::sleep(Duration::from_millis(200));
+    t.h.send(ToContent::Scroll { x: 0.0, y });
+    let (_, f) = t.frame(Duration::from_secs(2), |f| f.missing_px(600.0, y, 1.0) == 0.0).expect("painted during the script");
+    let px = shown(&f, y);
+    assert_eq!(px[20 * 800 + 400], 0xff_0000, "the fixed bar");
+    assert_eq!(px[300 * 800 + 700], row_color((y as u32 + 300 - 30) / 40), "the page under it");
+    let own = { t.frame(Duration::from_secs(8), |f| f.scroll.1 == y); t.drain(Duration::from_millis(700)) };
+    if let Some(own) = own { assert!(shown(&own, y) == px, "not the pixels the page paints"); }
+}
+
+/// The page's rows lie above the base (an animated or sticky box before them cuts the list): that layer
+/// is painted ahead too. A fixed box that reads what is below it does not keep the page from moving.
+#[test]
+fn rows_in_a_layer_above_a_fixed_box_are_painted_too() {
+    for effect in ["", "backdrop-filter:blur(6px);"] {
+        let head = format!("#f{{position:fixed;top:0;left:0;width:100%;height:50px;background:rgba(255,0,0,.5);{effect}}} .r{{position:relative;z-index:1;margin-left:40px}} #g{{position:fixed;z-index:2;bottom:0;right:0;width:60px;height:60px;background:#00f}}");
+        let mut t = Tab::open(&page(&head, "<div id=f></div><div id=g></div>"));
+        t.block(2500);
+        std::thread::sleep(Duration::from_millis(200));
+        let y = 7000.0;
+        t.h.send(ToContent::Scroll { x: 0.0, y });
+        let want = row_color((y as u32 + 300) / 40);
+        let (at, f) = t.frame(Duration::from_secs(2), |f| f.missing_px(600.0, y, 1.0) == 0.0).expect("painted during the script");
+        assert!(f.tiles.as_ref().unwrap().tree.layers.len() >= 4, "{effect}: {:?}", f.tiles.as_ref().unwrap().tree.layers);
+        let mut px = shown(&f, y);
+        // (The rows of the layer come with those of the base, or right after.)
+        while px[300 * 800 + 700] != want {
+            assert!(at.elapsed() < Duration::from_millis(1500), "{effect}: the rows are missing");
+            px = shown(&t.frame(Duration::from_secs(1), |_| true).expect("another frame").1, y);
+        }
+        assert_eq!(px[570 * 800 + 770], 0x00_00ff, "{effect}: the box above the rows");
+        t.frame(Duration::from_secs(8), |f| f.scroll.1 == y).expect("the page's own frame");
+        if let Some(own) = t.drain(Duration::from_millis(700)) {
+            let own = shown(&own, y);
+            assert!(own[100 * 800..] == px[100 * 800..], "{effect}: not the pixels the page paints");
+        }
+    }
+}
+
+/// Changes one after the other: what is painted ahead is the last of them.
+#[test]
+fn rows_painted_ahead_show_the_last_change() {
+    let mut t = Tab::open(&page("", ""));
+    t.h.send(ToContent::Eval("document.querySelectorAll('.r').forEach(r => r.style.background = '#112233')".into()));
+    t.frame(Duration::from_secs(5), |_| true).expect("the first change");
+    t.h.send(ToContent::Eval("document.querySelectorAll('.r').forEach(r => r.style.background = '#445566')".into()));
+    t.drain(Duration::from_millis(700));
+    t.block(2500);
+    std::thread::sleep(Duration::from_millis(200));
+    t.h.send(ToContent::Scroll { x: 0.0, y: 6000.0 });
+    let (_, f) = t.frame(Duration::from_secs(2), |f| f.missing_px(600.0, 6000.0, 1.0) == 0.0).expect("painted during the script");
+    assert_eq!(shown(&f, 6000.0)[300 * 800 + 700], 0x44_5566);
+}
+
+/// What was painted from an older state is painted again once the page's thread is free, without another scroll.
+#[test]
+fn rows_painted_ahead_give_way_to_the_page() {
+    let mut t = Tab::open(&page("", ""));
+    t.h.send(ToContent::Eval("{ document.querySelectorAll('.r').forEach(r => r.style.background = '#112233'); let t = performance.now(); while (performance.now() - t < 1500); }".into()));
+    std::thread::sleep(Duration::from_millis(200));
+    t.h.send(ToContent::Scroll { x: 0.0, y: 6000.0 });
+    let (_, f) = t.frame(Duration::from_millis(1200), |f| f.missing_px(600.0, 6000.0, 1.0) == 0.0).expect("painted during the script");
+    assert_eq!(shown(&f, 6000.0)[300 * 800 + 700], row_color(157), "the page as it was");
+    // (However long the page takes to lay out and paint its change; and nothing older comes after it.)
+    let now = |f: &Frame| shown(f, 6000.0)[300 * 800 + 700] == 0x11_2233;
+    let (_, own) = t.frame(Duration::from_secs(20), now).expect("the page's own frame");
+    let last = t.drain(Duration::from_millis(700)).unwrap_or(own);
+    assert!(now(&last), "rows from before the change came back");
+}
+
+/// A layer a compositor moves stays where the last step put it.
+#[test]
+fn an_animated_layer_does_not_jump_back() {
+    let head = "#a{position:absolute;left:0;top:200px;width:60px;height:60px;background:#00f;animation:k 20s linear} @keyframes k{from{transform:translateX(0)}to{transform:translateX(600px)}}";
+    let mut t = Tab::open_with(&page(head, "<div id=a></div>"), true);
+    t.frame(Duration::from_millis(900), |_| false);
+    let before = t.props.expect("the animation runs as layer properties").transform[4];
+    assert!(before > 15.0, "{before}");
+    t.block(2500);
+    std::thread::sleep(Duration::from_millis(200));
+    t.h.send(ToContent::Scroll { x: 0.0, y: 6000.0 });
+    let (_, f) = t.frame(Duration::from_secs(2), |f| f.missing_px(600.0, 6000.0, 1.0) == 0.0).expect("painted during the script");
+    let now = t.props.unwrap().transform[4];
+    let sent = f.tiles.as_ref().unwrap().tree.layers.iter().find(|l| l.kind == TileLayerKind::Animated).expect("the layer").props.unwrap().transform[4];
+    assert!(sent >= before && sent == now, "sent at {sent}, last shown at {now}");
+}
+
+/// The two senders at once: changes, short and long tasks, scrolls anywhere. (The
+/// checks are in `Tab::frame`.) At rest the page's own picture is what is shown.
+#[test]
+fn both_senders_keep_tiles_in_order() {
+    let mut t = Tab::open(&page("", ""));
+    t.h.send(ToContent::Eval("var n = 0; var timer = setInterval(() => { let r = document.querySelectorAll('.r'); for (let i = n++ % 5; i < r.length; i += 5) r[i].style.color = n % 2 ? '#fff' : '#000'; let t = performance.now(); while (performance.now() - t < (n % 4) * 40); }, 15)".into()));
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut y = 0.0;
+    for _ in 0..150 {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+        y = if seed % 5 == 0 { (seed >> 8) as f32 % 15_000.0 } else { (y + (seed >> 8) as f32 % 900.0 - 300.0).clamp(0.0, 15_000.0) }.floor();
+        t.h.send(ToContent::Scroll { x: 0.0, y });
+        t.frame(Duration::from_millis(5 + seed % 40), |_| false);
+    }
+    assert!(t.frames > 50, "{} frames", t.frames);
+    t.h.send(ToContent::Eval("clearInterval(timer); document.querySelectorAll('.r').forEach(r => r.style.color = r.style.backgroundColor)".into()));
+    let last = t.drain(Duration::from_millis(1500)).expect("frames");
+    let px = shown(&last, y);
+    for at in [5u32, 300, 590] { assert_eq!(px[at as usize * 800 + 700], row_color((y as u32 + at) / 40), "at {at} of {y}"); }
+}
+
+fn detail(f: &Frame) -> bool {
+    f.tiles.as_ref().unwrap().tree.layers.last().is_some_and(|l| matches!(l.kind, TileLayerKind::Detail { .. }))
+}
+
+/// A zoomed page: the sharp picture is on a grid of its own and stays out of the frames painted here; the
+/// page's thread brings it back.
+#[test]
+fn a_zoomed_page_is_painted_ahead_without_its_sharp_picture() {
+    let mut t = Tab::open(&page("", ""));
+    t.h.send(ToContent::VisualViewport { scale: 3.0, x: 100.0, y: 100.0, pinching: false });
+    t.frame(Duration::from_secs(5), detail).expect("a sharp picture");
+    t.drain(Duration::from_millis(700));
+    t.block(2500);
+    std::thread::sleep(Duration::from_millis(200));
+    let y = 6000.0;
+    t.h.send(ToContent::Scroll { x: 0.0, y });
+    let (_, f) = t.frame(Duration::from_secs(2), |f| f.missing_px(600.0, y, 1.0) == 0.0).expect("painted during the script");
+    assert!(!detail(&f), "{:?}", f.tiles.as_ref().unwrap().tree.layers);
+    assert_eq!(shown(&f, y)[300 * 800 + 700], row_color((y as u32 + 300) / 40));
+    t.frame(Duration::from_secs(8), |f| f.scroll.1 == y && detail(f)).expect("sharp again");
+}
+
+/// While text is edited on a zoomed page its frames are one canvas cut into tiles: nothing is painted
+/// ahead from tiles that do not hold what that canvas does. Afterwards it is again.
+#[test]
+fn nothing_is_painted_ahead_of_a_canvas_cut_into_tiles() {
+    let mut t = Tab::open(&page("#i{position:absolute;left:300px;top:20px}", "<input id=i>"));
+    t.h.send(ToContent::VisualViewport { scale: 3.0, x: 200.0, y: 0.0, pinching: false });
+    t.frame(Duration::from_secs(5), detail).expect("a sharp picture");
+    let y = 6000.0;
+    for edited in [true, false] {
+        t.h.send(ToContent::Eval(if edited { "i.focus({ preventScroll: true })" } else { "i.blur()" }.into()));
+        t.h.send(ToContent::Scroll { x: 0.0, y: 0.0 });
+        t.drain(Duration::from_millis(1000));
+        t.block(2000);
+        std::thread::sleep(Duration::from_millis(200));
+        t.h.send(ToContent::Scroll { x: 0.0, y });
+        let ahead = t.frame(Duration::from_millis(1300), |f| f.missing_px(600.0, y, 1.0) == 0.0);
+        assert_eq!(ahead.is_none(), edited, "edited: {edited}");
+        t.frame(Duration::from_secs(8), |f| f.scroll.1 == y).expect("the page's own frame");
+    }
+}

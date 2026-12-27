@@ -123,9 +123,27 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+    use crate::gui::content::tests::far::Tiles;
+
+    /// A session and what keeps its tiles on: without them a zoomed page is
+    /// never sharp.
+    struct Open(Session, #[allow(dead_code)] Tiles);
+
+    impl std::ops::Deref for Open {
+        type Target = Session;
+        fn deref(&self) -> &Session {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for Open {
+        fn deref_mut(&mut self) -> &mut Session {
+            &mut self.0
+        }
+    }
+
     /// A session showing `html`, served from this machine.
-    fn open(html: &str) -> Session {
+    fn open(html: &str) -> Open {
         use std::io::{Read, Write};
         let page = format!("<!doctype html><title>zoom</title>{html}");
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -137,7 +155,8 @@ mod tests {
                 let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
             }
         });
-        let mut s = Session::new(None, false).unwrap();
+        let tiles = Tiles::on();
+        let mut s = Open(Session::new(None, false).unwrap(), tiles);
         s.app.viewport_meta = true; // (As on a phone.)
         s.command(&format!("open http://127.0.0.1:{port}/")).unwrap();
         s.command("wait-load").unwrap();
@@ -198,7 +217,7 @@ mod tests {
         s.pinch("300 200 0.1").unwrap();
         assert_eq!(s.app.visual(), Default::default());
         assert_eq!(ask(&mut s, "visualViewport.scale+' '+visualViewport.offsetTop"), "1 0");
-        s.finish();
+        s.0.finish();
     }
 
     #[test]
@@ -223,7 +242,7 @@ mod tests {
         s.command(&format!("click {x} {y}")).unwrap();
         let hit = ask(&mut s, "hit");
         near(hit.split(' ').next().unwrap().parse().unwrap(), 310.0);
-        s.finish();
+        s.0.finish();
     }
 
     #[test]
@@ -245,7 +264,7 @@ mod tests {
         assert!(shows(&mut s, 400.0, 5.0, 0x0000ff));
         assert!(shows(&mut s, 400.0, 39.0, 0x0000ff), "twice as tall");
         assert_ne!(pixel(&mut s, 400.0, 41.0), 0x0000ff);
-        s.finish();
+        s.0.finish();
     }
 
     #[test]
@@ -258,7 +277,7 @@ mod tests {
             let mut s = open(html);
             let r = s.pinch("300 200 2").unwrap();
             assert!(r.starts_with("refused") && !s.app.visual().zoomed(), "{why}: {r}");
-            s.finish();
+            s.0.finish();
         }
         // A page that may not be zoomed follows the point between the fingers.
         for meta in ["width=device-width,user-scalable=no", "maximum-scale=1"] {
@@ -269,13 +288,13 @@ mod tests {
                 assert!(!tab.visual.zoomed() && !tab.zoomed_by_hand, "{meta}: {gesture}");
                 near(tab.scroll.1, scroll);
             }
-            s.finish();
+            s.0.finish();
         }
         for (html, max) in [("<meta name=viewport content='maximum-scale=2.5'><p>x", 2.5), ("<style>html{touch-action:manipulation}</style><p>x", 5.0), ("<meta name=viewport content='maximum-scale=99'><p>x", 10.0)] {
             let mut s = open(html);
             s.pinch("300 200 20").unwrap();
             near(s.app.visual().scale, max);
-            s.finish();
+            s.0.finish();
         }
     }
 
@@ -296,7 +315,7 @@ mod tests {
         s.pump(Duration::from_millis(1500));
         let at = s.app.tab().unwrap().scroll.1 / page;
         assert!((at - at.round()).abs() < 0.01, "{at} pages");
-        s.finish();
+        s.0.finish();
     }
 
     #[test]
@@ -311,7 +330,7 @@ mod tests {
         let vp = s.app.css_viewport();
         let shown = s.app.visual().rect((vp.width, vp.height));
         assert!(shown.contains(x + 5.0, y + 5.0), "{shown:?} does not hold {x},{y}");
-        s.finish();
+        s.0.finish();
     }
 
     #[test]
@@ -337,7 +356,7 @@ mod tests {
         assert_eq!((s.app.visual(), ask(&mut s, "location.pathname+visualViewport.scale").as_str()), (Default::default(), "/other1"));
         s.command("back").unwrap();
         same(&mut s, "back");
-        s.finish();
+        s.0.finish();
     }
 
     /// As Chrome, unless the page says it does that itself.
@@ -362,7 +381,7 @@ mod tests {
             at(&mut s, "scrolled", 700.0);
             s.command("reload").unwrap();
             at(&mut s, "reload", if back > 0.0 { 700.0 } else { 0.0 });
-            s.finish();
+            s.0.finish();
         }
     }
 
@@ -370,11 +389,11 @@ mod tests {
     fn a_double_tap_zooms_only_a_wide_page_not_made_for_phones() {
         let mut s = open(TALL);
         assert!(s.double_tap("200 200").unwrap().starts_with("no"));
-        s.finish();
+        s.0.finish();
         // Wide, but made for phones: Chrome's own answer is no.
         let mut s = open("<meta name=viewport content='width=device-width'><style>body{width:3000px}</style><p>x");
         assert!(s.double_tap("200 200").unwrap().starts_with("no"));
-        s.finish();
+        s.0.finish();
         let mut s = open("<style>body{margin:0;width:3000px;height:4000px}#a{position:absolute;left:100px;top:300px;width:400px;height:200px}</style><p id=a>some <b id=b>text</b></p>");
         s.double_tap("120 310").unwrap();
         let v = s.app.visual();
@@ -384,7 +403,7 @@ mod tests {
         s.pinch("120 310 3").unwrap();
         s.double_tap("50 50").unwrap();
         near(s.app.visual().scale, 1.0);
-        s.finish();
+        s.0.finish();
     }
 
     /// Chrome 159, 360x640 at scale 2.5: the screen moves over the layout
@@ -437,7 +456,7 @@ mod tests {
         s.pump(Duration::from_millis(500));
         near(s.app.visual().scale, 4.0);
         near(s.app.visual().y + s.app.tab().unwrap().scroll.1, 4700.0);
-        s.finish();
+        s.0.finish();
     }
 
     #[test]
@@ -450,7 +469,7 @@ mod tests {
             near(ask(&mut s, "visualViewport.scale").parse().unwrap(), scale);
             s.pinch("300 200 0.2").unwrap();
             near(s.app.visual().scale, out);
-            s.finish();
+            s.0.finish();
         }
     }
 
@@ -468,7 +487,7 @@ mod tests {
         s.pinch("300 200 9").unwrap();
         near(s.app.visual().scale, 2.5);
         near(ask(&mut s, "visualViewport.scale").parse().unwrap(), 5.0);
-        s.finish();
+        s.0.finish();
     }
 
     /// Chrome 159: the scale stays, and what was at the middle of the top edge.
@@ -501,6 +520,6 @@ mod tests {
             let now = place(&mut s);
             assert!((now[0] - before[0]).abs() < 0.01 && (now[1] - before[1]).abs() < 1.5, "{now:?}, not {before:?}");
         }
-        s.finish();
+        s.0.finish();
     }
 }

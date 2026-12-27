@@ -759,13 +759,13 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "color-scheme" => {
-            // The first of `light` / `dark` listed is the preferred scheme
-            // (we render light: `dark` alone or first switches controls).
+            // The user prefers light (see `prefers-color-scheme`): dark is used
+            // only where the page does not list light, in whatever order.
             let kws: Vec<String> = comps.iter().filter_map(|c| values::ident(c)).collect();
             let valid = super::keyword_props::valid("color-scheme", comps, &|_| None) == Some(true);
             if valid {
                 super::keyword_props::apply("color-scheme", comps, style, &|_| None);
-                style.color_scheme_dark = kws.iter().find(|k| *k == "light" || *k == "dark").is_some_and(|k| k == "dark");
+                style.color_scheme_dark = kws.iter().any(|k| k == "dark") && !kws.iter().any(|k| k == "light");
             }
         }
         "appearance" => {

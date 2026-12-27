@@ -110,12 +110,14 @@ fn run(tab: u64, kind: &str, steps: &[f32], quiet_inside: bool) {
     // while the reference is painting. scroll_ahead tests that policy.
     super::super::worker::NO_AHEAD_TABS.lock().unwrap().extend([tab, tab + 1000]);
     let html = page(kind);
-    let (sink, rx) = sink();
+    // (Flattened, a box that filters what is below it is good at one scroll only: the frames as sent.)
+    let sink_of = || if kind.ends_with("backdrop") { sink_raw() } else { sink() };
+    let (sink, rx) = sink_of();
     let h = spawn(tab, &sink);
     load(&h, &html);
     let mut frame = wait_for(&rx, tab, Duration::from_secs(30), is_frame).and_then(|(_, f)| if let FromContent::Frame(f) = f { Some(f) } else { None }).expect("first frame");
     if let Some(f) = settle(&h, &rx, tab) { frame = f; }
-    let (rsink, rrx) = self::sink();
+    let (rsink, rrx) = sink_of();
     let reference = spawn(tab + 1000, &rsink);
     load(&reference, &html);
     wait_for(&rrx, tab + 1000, Duration::from_secs(30), is_frame).expect("reference frame");
@@ -206,7 +208,11 @@ fn sticky_backdrop_over_content_and_a_fixed_background() {
 
 #[test]
 fn fixed_backdrop_filter() {
-    // The bar shows the page below it, so it is painted again as the page scrolls.
+    // The bar shows what is below it at the scroll shown. Its text is in a transparent layer of
+    // its own; without tiles it is painted on the filtered pixels at once, which rounds one level
+    // away. Tests that switch the tiles off for the whole process must not run beside this one:
+    // one of its two tabs would have them and the other not.
+    let _turn = super::tiled_base::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     run(703, "backdrop", STEPS, false);
 }
 

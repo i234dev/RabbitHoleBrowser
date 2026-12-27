@@ -28,6 +28,9 @@ use std::sync::Arc;
 
 mod remote;
 mod matte;
+mod under;
+pub use under::{RemoteUnder, UnderCanvas, UnderItems, UnderPiece, UnderRun, MAX_UNDER_BYTES, MAX_UNDER_FRAMES, MAX_UNDER_PIECES, UNDER_PIECE};
+pub(crate) use remote::refuses_embedding;
 pub use remote::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
 pub(crate) use remote::{embedding_headers, FrameIsolation, InheritedPolicy};
 
@@ -237,16 +240,16 @@ enum PendingFrameDocument {
     BeforeUnload(FrameLoad),
     /// Retained while the callback can start a different navigation.
     DispatchingBeforeUnload,
-    Fetching { response: FrameFetch, since: std::time::Instant },
+    /// `next`: when to look for the response.
+    Fetching { response: FrameFetch, since: std::time::Instant, next: std::time::Instant, look: rabbithole_net::wake::Look },
 }
 
-/// Whether the page shows where its frame's document `child` paints nothing.
-/// It does unless the document has a background of its own, or another color
-/// scheme than the frame's element (CSS Color Adjustment 1: then its canvas is
-/// opaque).
-fn shows_through(element: Option<&Rc<rabbithole_style::ComputedStyle>>, child: &Page) -> bool {
-    let dark = |style: Option<&Rc<rabbithole_style::ComputedStyle>>| style.is_some_and(|s| s.color_scheme_dark);
-    child.background.a < 255 && dark(element) == dark(child.doc.html_element().and_then(|html| child.styles.get(html)))
+/// `Canvas` in the dark color scheme.
+pub const DARK_CANVAS: [u8; 3] = [18, 18, 18];
+
+/// Whether the style of an element uses the dark color scheme.
+pub(crate) fn is_dark(style: Option<&Rc<rabbithole_style::ComputedStyle>>) -> bool {
+    style.is_some_and(|s| s.color_scheme_dark)
 }
 
 /// How the picture of a frame's document is made.
@@ -257,9 +260,8 @@ pub(crate) enum Backdrop {
     /// The same but for the pixels at its edges, which are as in `Clear`: the
     /// page may blend those with what is around the frame.
     Rimmed(Color),
-    /// The page shows where the document paints nothing (see
-    /// [`shows_through`]): painted over white and over black, and what differs
-    /// between the two is transparent.
+    /// The page shows where the document paints nothing: painted over white
+    /// and over black, and what differs between the two is transparent.
     Clear,
 }
 
@@ -270,8 +272,13 @@ impl Backdrop {
     /// picture is `image`, in the page that paints `list` at `scale`. Without
     /// a list it is not looked for a color.
     fn of(element: Option<&Rc<rabbithole_style::ComputedStyle>>, child: &Page, image: Option<&Arc<Image>>, list: Option<&rabbithole_layout::DisplayList>, scale: f32) -> Backdrop {
-        if !shows_through(element, child) {
-            return Backdrop::WHITE;
+        if child.background.a == 255 { return Backdrop::WHITE; }
+        // A document of another color scheme than the element's is opaque, on
+        // the canvas of its own scheme (CSS Color Adjustment 1).
+        let dark = is_dark(child.doc.html_element().and_then(|html| child.styles.get(html)));
+        if is_dark(element) != dark {
+            let [r, g, b] = DARK_CANVAS;
+            return if dark { Backdrop::Solid(Color::rgb(r, g, b)) } else { Backdrop::WHITE };
         }
         // The element's own background is all that shows: the document can be
         // painted over it at once.
@@ -449,12 +456,20 @@ fn paint_frame(child: &Page, list: &rabbithole_layout::DisplayList, (pw, ph): (u
 
 impl PendingFrameDocument {
     fn fetching(response: FrameFetch) -> Self {
-        Self::Fetching { response, since: std::time::Instant::now() }
+        let since = std::time::Instant::now();
+        Self::Fetching { response, since, next: since + FRAME_POLL_YOUNG, look: Default::default() }
     }
 }
 
-fn fetch_frame_document(load: impl FnOnce() -> FrameResponse + Send + 'static) -> Receiver<FrameResponse> {
-    let (tx, rx) = std::sync::mpsc::channel();
+/// How soon after a look for a frame's response the next one is, in the first
+/// second (a nearby or cached document arrives within a few milliseconds;
+/// waiting for a slow poll would dominate) and later. With a signal of its
+/// arrival it only spaces out the looks at what else arrives.
+const FRAME_POLL_YOUNG: std::time::Duration = std::time::Duration::from_millis(4);
+const FRAME_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+fn fetch_frame_document(signal: Option<&rabbithole_net::wake::NetworkSignal>, load: impl FnOnce() -> FrameResponse + Send + 'static) -> Receiver<FrameResponse> {
+    let (tx, rx) = rabbithole_net::wake::wake_channel(signal);
     std::thread::spawn(move || {
         let _ = tx.send(load());
     });
@@ -609,6 +624,9 @@ pub struct Frames {
     matte_index: Option<((u64, u64), rabbithole_layout::ItemIndex)>,
     /// Regions of the display list rastered for mattes so far (tests and benchmarks).
     matte_rasters: u64,
+    /// The last `remote_frame_unders` answers, and how many were rastered.
+    under_cache: under::UnderCache,
+    under_rasters: u64,
     /// Rasters of local children with their remote frame painted black or white, for nested mattes.
     nested_stand_ins: Vec<(matte::StandInKey, Arc<Image>)>,
 }
@@ -1599,20 +1617,25 @@ impl Page {
         self.frames.children.iter().any(|c| c.pending.is_some() || c.remote_loading() || c.page.as_ref().map(|p| p.script.waiting_for_load || p.script.frame_load_pending || p.script.frame_initial_load_pending || p.frames_loading()).unwrap_or(false))
     }
 
+    /// Whether the document of `frame` has to wait. It is requested as soon as
+    /// the text of this one is there, but a parser creates the element only
+    /// after the blocking scripts before it have run: until then nobody
+    /// listens to what its scripts say. (A service worker's answer is still
+    /// gone after.)
+    fn holds_frame(&self, frame: &ChildFrame) -> bool {
+        !frame.popup && self.parser_not_at(frame.node)
+            && matches!(&frame.pending, Some(PendingFrameDocument::Fetching { response, .. }) if !matches!(response, FrameFetch::ServiceWorker { .. }))
+    }
+
     pub(crate) fn frames_next_due(&self) -> Option<f64> {
         let mut due: Option<f64> = None;
-        // Poll background loads every 25 ms (engine clock), every 4 ms in
-        // their first second (a nearby or cached document arrives within a
-        // few milliseconds; waiting for a slow poll would dominate).
-        let now = std::time::Instant::now();
-        let poll = |since| {
-            let young = now.saturating_duration_since(since) < std::time::Duration::from_secs(1);
-            let interval = std::time::Duration::from_millis(if young { 4 } else { 25 });
-            self.image_state.clock.map(|origin| (now + interval).saturating_duration_since(origin).as_secs_f64() * 1000.0).unwrap_or(0.0)
-        };
+        let ms = |at: std::time::Instant| self.image_state.clock.map(|origin| at.saturating_duration_since(origin).as_secs_f64() * 1000.0).unwrap_or(0.0);
         for c in &self.frames.children {
             let d = match &c.pending {
-                Some(PendingFrameDocument::Fetching { since, .. }) => Some(poll(*since)),
+                // (The scripts it waits for wake the page.)
+                Some(_) if self.holds_frame(c) => None,
+                Some(PendingFrameDocument::Fetching { response: FrameFetch::ServiceWorker { navigation, .. }, next, .. }) => Some(navigation.next_due(ms(std::time::Instant::now())).max(ms(*next))),
+                Some(PendingFrameDocument::Fetching { next, look, .. }) => look.stale().then(|| ms(*next)),
                 Some(_) => Some(0.0),
                 None => c.page.as_ref().and_then(|p| if p.script.frame_load_pending || p.script.frame_initial_load_pending { Some(0.0) } else { p.next_script_due() }),
             };
@@ -1822,7 +1845,7 @@ impl Engine {
                 // of the old one.
                 let roots = std::iter::once(Document::ROOT).chain(page.doc.connected_shadow_roots());
                 roots
-                    .flat_map(|r| page.doc.descendants(r))
+                    .flat_map(|r| page.doc.frame_like_elements(r))
                     .filter(|&n| (matches!(page.doc.tag(n), Some("iframe" | "frame")) || rabbithole_layout::object_shows_document(&page.doc, n) || (self.scripting && rabbithole_layout::object_has_script_document(&page.doc, n))) && !(self.scripting && crate::in_noscript(&page.doc, n)))
                     .take(MAX_FRAMES_PER_PAGE)
                     .collect()
@@ -1941,6 +1964,7 @@ impl Engine {
             l.xml_documents = true;
             l
         };
+        let ancestors = ancestor_origins_of(page);
         // A frame without a document and without `src` gets its initial
         // about:blank document now (not through a later load, which would
         // replace a document scripts already wrote into and fire a stray
@@ -2069,8 +2093,8 @@ impl Engine {
                         refuse_files_if_opaque(&mut loader);
                         let url = Url::parse("about:srcdoc").unwrap_or_else(|| page.url.clone());
                         let base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
-                        c.start_load(self, move |_| {
-                            FrameFetch::document(fetch_frame_document(move || Ok(Loaded::Page(loader.load_srcdoc(&html, url, base, vp)))))
+                        c.start_load(self, move |engine| {
+                            FrameFetch::document(fetch_frame_document(engine.loader.fetcher.signal.as_ref(), move || Ok(Loaded::Page(loader.load_srcdoc(&html, url, base, vp)))))
                         });
                     }
                     FrameSource::Url(url) if url.scheme == "blob" => {
@@ -2100,6 +2124,7 @@ impl Engine {
                     FrameSource::Url(url) => {
                         let policy = c.lazy_navigation.as_ref().map_or(referrer_policy, |nav| nav.referrer_policy);
                         let req = base_loader.claim(Request::get(url).with_dest(dest).with_referer(referrer_source.clone()).with_referrer_policy(policy).with_user_activation(activation));
+                        loader.embedded_in = ancestors.clone();
                         c.start_load(self, move |engine| engine.fetch_frame_request(req, loader, vp, worker_allowed));
                     }
                 }
@@ -2742,6 +2767,9 @@ impl Engine {
     }
 
     fn advance_frame_navigation(&self, page: &mut Page, i: usize, out: &mut ScriptOutcome) -> bool {
+        if page.holds_frame(&page.frames.children[i]) {
+            return false;
+        }
         let page_client = page.client();
         let frame = &mut page.frames.children[i];
         match frame.pending.as_mut() {
@@ -2770,7 +2798,10 @@ impl Engine {
                 }
                 true
             }
-            Some(PendingFrameDocument::Fetching { response, .. }) => {
+            Some(PendingFrameDocument::Fetching { response, since, next, look }) => {
+                let now = std::time::Instant::now();
+                *next = now + if now.saturating_duration_since(*since) < std::time::Duration::from_secs(1) { FRAME_POLL_YOUNG } else { FRAME_POLL };
+                look.take(self.loader.fetcher.signal.as_ref());
                 if matches!(response, FrameFetch::Remote(_)) {
                     let Some(PendingFrameDocument::Fetching { response: FrameFetch::Remote(request), .. }) = frame.pending.take() else { unreachable!() };
                     self.install_remote_frame(page, i, *request, false, out);
@@ -2785,11 +2816,14 @@ impl Engine {
                                 page.script.console.extend(navigation.take_console());
                                 // As when the browser stops at the redirect.
                                 *response = FrameFetch::document(loaded_frame_document(Err(format!("{REMOTE_FRAME_REDIRECT}{url}"))));
+                                look.again();
                             }
                             return false;
                         }
                     };
                     page.script.console.extend(navigation.take_console());
+                    // (What comes next may be here already.)
+                    look.again();
                     *response = match result {
                         Ok(controlled) => {
                             let rabbithole_script::ServiceWorkerNavigation { response, client } = controlled;
@@ -2803,7 +2837,7 @@ impl Engine {
                             } else {
                                 let loader = loader.clone();
                                 let viewport = *viewport;
-                                let response = fetch_frame_document(move || {
+                                let response = fetch_frame_document(self.loader.fetcher.signal.as_ref(), move || {
                                     let attachment = response.header("content-disposition").is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with("attachment"));
                                     if attachment || !crate::is_displayable(&response.content_type) {
                                         return Err("Service worker response cannot be displayed in a frame".into());
@@ -3130,8 +3164,8 @@ impl Engine {
         frame.stale = false;
         // Parse the committed inline resource again. The owner could have
         // since changed its base or started a different attribute navigation.
-        frame.start_load(self, move |_| {
-            FrameFetch::document(fetch_frame_document(move || {
+        frame.start_load(self, move |engine| {
+            FrameFetch::document(fetch_frame_document(engine.loader.fetcher.signal.as_ref(), move || {
                 Ok(Loaded::Page(loader.load_srcdoc(&srcdoc.html, url, srcdoc.fallback_base.clone(), viewport)))
             }))
         });
@@ -3432,6 +3466,7 @@ impl Engine {
         let mut loader = self.loader.for_files_of(page);
         loader.sandbox = loading_sandbox(page, node, popup);
         loader.fetcher.timing = None;
+        let ancestors = if popup { Vec::new() } else { ancestor_origins_of(page) };
         if req.url.scheme == "about" {
             refuse_files_if_opaque(&mut loader);
         }
@@ -3447,6 +3482,7 @@ impl Engine {
         loader.xml_documents = true;
         if scripts_disabled { loader.load_scripts = false; }
         frame.stale = false;
+        loader.embedded_in = ancestors;
         frame.start_load(self, move |engine| engine.fetch_frame_request(req.with_dest(dest), loader, viewport, worker_allowed));
     }
 
@@ -3462,7 +3498,7 @@ impl Engine {
             }
         }
         let site = self.frame_isolation.as_ref().map(|state| state.site.clone());
-        FrameFetch::document(fetch_frame_document(move || loader.load_request_in_site(&request, viewport, site.as_deref()).map_err(|error| error.to_string())))
+        FrameFetch::document(fetch_frame_document(self.loader.fetcher.signal.as_ref(), move || loader.load_request_in_site(&request, viewport, site.as_deref()).map_err(|error| error.to_string())))
     }
 
     /// Wheel scrolling over a frame (document point of the owner):

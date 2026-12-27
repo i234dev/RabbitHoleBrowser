@@ -23,8 +23,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+mod path;
 mod sources;
-pub(crate) use sources::{account, attribute_changed, charged, make_room};
+
+use path::matrix;
+pub(crate) use sources::{account, attribute_changed, canvas_inserted, charged, make_room};
 pub(crate) use sources::surface_id;
 
 pub struct Surface {
@@ -42,6 +45,8 @@ pub struct Surface {
     space: sources::Space,
     /// Changes with every reset, which the context state follows.
     generation: u32,
+    /// The realm (serial) and the node of its document that show it.
+    shown: Option<(u64, rabbithole_dom::NodeId)>,
     pub width: u32,
     pub height: u32,
     /// The pixels once the recorded drawing is done (see [`Surface::flush`]).
@@ -53,7 +58,7 @@ pub struct Surface {
     /// About how much memory `queue` holds.
     queued_bytes: usize,
     /// The last clearing path found to cover every pixel completely.
-    full_clear: Option<(Vec<f64>, u32, u32)>,
+    full_clear: Option<(Vec<PathSeg>, u32, u32)>,
 }
 
 /// The largest side and area (in pixels) of a bitmap.
@@ -231,7 +236,7 @@ impl Surface {
             Some(rgba) => (width, height, rgba),
             None => (0, 0, Vec::new()),
         };
-        Surface { owner: 0, charge: None, attr, tainted: false, space: Default::default(), generation: 0, width, height, rgba, clips: HashMap::new(), next_clip: 0, queue: Vec::new(), queued_bytes: 0, full_clear: None }
+        Surface { owner: 0, charge: None, attr, tainted: false, space: Default::default(), generation: 0, shown: None, width, height, rgba, clips: HashMap::new(), next_clip: 0, queue: Vec::new(), queued_bytes: 0, full_clear: None }
     }
 
     /// A new, transparent, origin-clean bitmap; recorded drawing is gone.
@@ -264,13 +269,13 @@ impl Surface {
     /// `clearRect` with device-space path `f` and no clip: when it
     /// clears every pixel completely, the drawing recorded before it
     /// cannot show (clip masks are still made).
-    fn clear_all(&mut self, f: &[f64]) -> bool {
+    fn clear_all(&mut self, f: &[PathSeg]) -> bool {
         let known = self.full_clear.as_ref().is_some_and(|(k, w, h)| k.as_slice() == f && *w == self.width && *h == self.height);
         if !known {
             if self.width == 0 || self.height == 0 || !rect_covers(f, self.width as f64, self.height as f64) {
                 return false;
             }
-            let mask = rasterize(&fill_polys(&decode_path(f)), FillRule::NonZero, limit(self));
+            let mask = rasterize(&fill_polys(f), FillRule::NonZero, limit(self));
             let all = mask.x0 <= 0 && mask.y0 <= 0 && mask.x0 + mask.width as i32 >= self.width as i32 && mask.y0 + mask.height as i32 >= self.height as i32 && (0..self.height as i32).all(|y| (0..self.width as i32).all(|x| mask.get(x, y) == 255));
             if !all {
                 return false;
@@ -305,10 +310,9 @@ impl Op {
     }
 }
 
-/// Recorded path ops `f` are one axis-aligned rectangle containing
+/// The path `segs` is one axis-aligned rectangle containing
 /// [0, w] × [0, h].
-fn rect_covers(f: &[f64], w: f64, h: f64) -> bool {
-    let segs = decode_path(f);
+fn rect_covers(segs: &[PathSeg], w: f64, h: f64) -> bool {
     let mut pts: Vec<(f64, f64)> = Vec::new();
     for (i, sg) in segs.iter().enumerate() {
         match sg {
@@ -435,7 +439,7 @@ impl CanvasStore {
 
     fn remove(&mut self, id: u32) {
         self.surfaces.remove(&id);
-        self.webgl.contexts.remove(&id);
+        self.webgl.remove(id);
     }
 
     /// The bytes realm `owner` has charged.
@@ -616,8 +620,21 @@ fn bytes(realm: &mut Realm, v: &Value) -> JsResult<Vec<u8>> {
     Ok(crate::fetch::body_bytes_from_value(realm, v)?.0)
 }
 
+/// The numbers of an array canvas.js made.
+fn array_numbers(realm: &mut Realm, list: ObjectId) -> JsResult<Vec<f64>> {
+    if let Some(e) = realm.obj(list).array_elements().filter(|e| !e.is_empty()) {
+        return Ok(e.iter().map(|v| v.as_number().unwrap_or(f64::NAN)).collect());
+    }
+    // (A frozen one keeps its elements as properties.)
+    let len = realm.get_str(Value::Object(list), "length")?.as_number().unwrap_or(0.0) as usize;
+    (0..len).map(|i| Ok(realm.get_str(Value::Object(list), &i.to_string())?.as_number().unwrap_or(f64::NAN))).collect()
+}
+
 /// Numbers of a Float64Array / array argument.
 fn floats(realm: &mut Realm, v: &Value) -> JsResult<Vec<f64>> {
+    if let Some(list) = v.as_object().filter(|&o| realm.obj(o).is_array()) {
+        return array_numbers(realm, list);
+    }
     let b = bytes(realm, v)?;
     Ok(b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect())
 }
@@ -655,6 +672,23 @@ fn decode_path(f: &[f64]) -> Vec<PathSeg> {
         }
     }
     out
+}
+
+/// Drop the subpath at `from` if it never leaves its first point: it has no line
+/// to stroke, so no caps either (HTML "trace a path").
+fn drop_point(segs: &mut Vec<PathSeg>, from: usize) {
+    let Some(PathSeg::MoveTo(first)) = segs.get(from) else { return };
+    let here = |p: &Point| (p.x, p.y) == (first.x, first.y);
+    let point = segs[from..].iter().all(|sg| match sg {
+        PathSeg::MoveTo(a) | PathSeg::LineTo(a) => here(a),
+        PathSeg::QuadTo(a, b) => here(a) && here(b),
+        PathSeg::CubicTo(a, b, c) => here(a) && here(b) && here(c),
+        PathSeg::Close => true,
+        PathSeg::ArcTo { .. } => false,
+    });
+    if point {
+        segs.truncate(from);
+    }
 }
 
 fn fill_polys(segs: &[PathSeg]) -> Polylines {
@@ -791,8 +825,14 @@ fn read_stops(realm: &mut Realm, v: &Value) -> JsResult<Vec<(f64, [f32; 4])>> {
     Ok(f.chunks_exact(5).map(|c| (c[0], [c[1] as f32 / 255.0, c[2] as f32 / 255.0, c[3] as f32 / 255.0, c[4] as f32])).collect())
 }
 
-/// Paint descriptor from JS: { kind, ... } (see canvas.js `paintOf`).
+/// Paint descriptor from JS: a colour's array [r, g, b, a], or
+/// { kind, ... } (see canvas.js `paintOf`).
 fn read_paint(realm: &mut Realm, p: &Value, matrix: [f64; 6]) -> JsResult<(Src, bool)> {
+    if let Some(list) = p.as_object().filter(|&o| realm.obj(o).is_array()) {
+        let c = array_numbers(realm, list)?;
+        let channel = |i: usize| (c.get(i).copied().unwrap_or(0.0) / 255.0) as f32;
+        return Ok((Src::Solid([channel(0), channel(1), channel(2), c.get(3).copied().unwrap_or(1.0) as f32]), false));
+    }
     let kind = dict_str(realm, p, "kind")?.unwrap_or_default();
     let n = |realm: &mut Realm, k: &str| -> JsResult<f64> {
         let v = dict_value(realm, p, k)?;
@@ -815,15 +855,29 @@ fn read_paint(realm: &mut Realm, p: &Value, matrix: [f64; 6]) -> JsResult<(Src, 
                 _ => (Src::Solid([0.0; 4]), false),
             }
         }
-        _ => {
-            let c = dict_value(realm, p, "color")?;
-            let f = floats(realm, &c)?;
-            (Src::Solid([(f.first().copied().unwrap_or(0.0) / 255.0) as f32, (f.get(1).copied().unwrap_or(0.0) / 255.0) as f32, (f.get(2).copied().unwrap_or(0.0) / 255.0) as f32, f.get(3).copied().unwrap_or(1.0) as f32]), false)
-        }
+        _ => (Src::Solid([0.0; 4]), false),
     })
 }
 
 // ------------------------------------------------------------ compositing
+
+/// [`composite`] for source-over.
+#[inline]
+fn composite_over(d: &mut [u8], s: [f32; 4], cov: f32) {
+    let sa = (s[3] * cov).clamp(0.0, 1.0);
+    let da = d[3] as f32 / 255.0;
+    let fb = 1.0 - sa;
+    let oa = (sa + da * fb).min(1.0);
+    if oa <= 0.0 {
+        d.fill(0);
+        return;
+    }
+    for k in 0..3 {
+        let premul = s[k] * sa + d[k] as f32 / 255.0 * da * fb;
+        d[k] = ((premul / oa).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    }
+    d[3] = (oa * 255.0 + 0.5) as u8;
+}
 
 /// Composite one pixel: source colour `s` (straight) with coverage-scaled
 /// alpha onto destination `d` (straight u8).
@@ -890,9 +944,17 @@ fn unbounded(op: &str) -> bool {
     matches!(op, "source-in" | "source-out" | "destination-in" | "destination-atop" | "copy")
 }
 
+const SOURCE_OVER: &str = "source-over";
+/// The values of `globalCompositeOperation`.
+const OPERATORS: [&str; 27] = [
+    "clear", SOURCE_OVER, "source-in", "source-out", "source-atop", "destination-over", "destination-in", "destination-out", "destination-atop",
+    "lighter", "copy", "xor", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light",
+    "difference", "exclusion", "hue", "saturation", "color", "luminosity",
+];
+
 struct DrawParams {
     alpha: f32,
-    op: String,
+    op: &'static str,
     clip: Option<Rc<Vec<u8>>>,
     shadow: Option<([f32; 4], f64, f64, f64)>,
 }
@@ -900,7 +962,7 @@ struct DrawParams {
 /// Drawing parameters as recorded (the clip is looked up when drawing).
 struct Params {
     alpha: f32,
-    op: String,
+    op: &'static str,
     clip: Option<u32>,
     shadow: Option<([f32; 4], f64, f64, f64)>,
 }
@@ -908,35 +970,71 @@ struct Params {
 impl Params {
     /// Source-over at full opacity, without clip or shadow.
     fn plain() -> Params {
-        Params { alpha: 1.0, op: "source-over".into(), clip: None, shadow: None }
+        Params { alpha: 1.0, op: SOURCE_OVER, clip: None, shadow: None }
     }
 
     fn resolve(&self, s: &Surface) -> DrawParams {
-        DrawParams { alpha: self.alpha, op: self.op.clone(), clip: self.clip.and_then(|id| s.clips.get(&id).cloned()), shadow: self.shadow }
+        DrawParams { alpha: self.alpha, op: self.op, clip: self.clip.and_then(|id| s.clips.get(&id).cloned()), shadow: self.shadow }
     }
 }
 
-fn read_params(realm: &mut Realm, v: &Value) -> JsResult<Params> {
-    let alpha = dict_value(realm, v, "alpha")?;
-    let alpha = if alpha.is_undefined() { 1.0 } else { realm.to_number(alpha)? as f32 };
-    let op = dict_str(realm, v, "op")?.unwrap_or_else(|| "source-over".into());
-    let clip = dict_value(realm, v, "clip")?;
-    let clip = if clip.is_nullish() { None } else { Some(realm.to_number(clip)? as u32) };
-    let sc = dict_value(realm, v, "shadowColor")?;
-    let shadow = if sc.is_object() {
-        let c = floats(realm, &sc)?;
-        let blur = dnum(realm, v, "shadowBlur")?;
-        let ox = dnum(realm, v, "shadowOffsetX")?;
-        let oy = dnum(realm, v, "shadowOffsetY")?;
-        if c.len() >= 4 && c[3] > 0.0 && (blur > 0.0 || ox != 0.0 || oy != 0.0) {
-            Some(([(c[0] / 255.0) as f32, (c[1] / 255.0) as f32, (c[2] / 255.0) as f32, c[3] as f32], blur, ox, oy))
-        } else {
-            None
+/// Drawing parameters at `args[at..]`: opacity, compositing operator
+/// (none: source-over), clip id, and shadow [r, g, b, a, blur, x, y] (see
+/// canvas.js `shadowOf`).
+fn read_params(realm: &mut Realm, args: &[Value], at: usize) -> JsResult<Params> {
+    let alpha = arg(args, at).as_number().unwrap_or(1.0) as f32;
+    let op = match arg(args, at + 1) {
+        v if v.is_nullish() => SOURCE_OVER,
+        v => {
+            let name = realm.to_rust_string(v)?;
+            OPERATORS.iter().find(|op| **op == name).copied().unwrap_or(SOURCE_OVER)
         }
+    };
+    let clip = arg(args, at + 2).as_number().map(|id| id as u32);
+    let shadow = arg(args, at + 3);
+    let shadow = if shadow.is_object() {
+        let c = floats(realm, &shadow)?;
+        (c.len() >= 7 && c[3] > 0.0 && (c[4] > 0.0 || c[5] != 0.0 || c[6] != 0.0)).then(|| ([(c[0] / 255.0) as f32, (c[1] / 255.0) as f32, (c[2] / 255.0) as f32, c[3] as f32], c[4], c[5], c[6]))
     } else {
         None
     };
     Ok(Params { alpha, op, clip, shadow })
+}
+
+/// Each byte of `out` is the largest of `data` (rows of `w`) up to `r` away on
+/// both axes: by rows and then by columns, in a time that does not depend on
+/// `r`.
+fn dilate(data: &[u8], out: &mut [u8], w: usize, r: usize) {
+    let h = data.len() / w;
+    // The places of values that may still be the largest, falling.
+    let mut falling = std::collections::VecDeque::new();
+    let mut line = |from: &[u8], put: &mut dyn FnMut(usize, u8)| {
+        falling.clear();
+        let mut next = 0;
+        for i in 0..from.len() {
+            while next < from.len() && next <= i.saturating_add(r) {
+                while falling.back().is_some_and(|&b: &usize| from[b] <= from[next]) {
+                    falling.pop_back();
+                }
+                falling.push_back(next);
+                next += 1;
+            }
+            while falling.front().is_some_and(|&f| f.saturating_add(r) < i) {
+                falling.pop_front();
+            }
+            put(i, from[falling[0]]);
+        }
+    };
+    for (from, to) in data.chunks_exact(w).zip(out.chunks_exact_mut(w)) {
+        line(from, &mut |x, v| to[x] = v);
+    }
+    let mut column = vec![0; h];
+    for x in 0..w {
+        for (y, v) in column.iter_mut().enumerate() {
+            *v = out[y * w + x];
+        }
+        line(&column, &mut |y, v| out[y * w + x] = v);
+    }
 }
 
 /// Paint `src` through a coverage mask onto the surface.
@@ -945,10 +1043,11 @@ fn paint_mask(s: &mut Surface, mask: &Mask, src: &Src, p: &DrawParams) {
     let h = s.height as i32;
     if let Some((color, blur, ox, oy)) = p.shadow {
         // Shadow: the mask offset and blurred, in the shadow colour.
-        let pad = (blur * 1.5).ceil() as i32 + 2;
-        let mw = mask.width as i32 + 2 * pad;
-        let mh = mask.height as i32 + 2 * pad;
-        if mw > 0 && mh > 0 && (mw as i64) * (mh as i64) < 64_000_000 {
+        // (One that would take too large a mask is not drawn.)
+        let pad = (blur * 1.5).ceil().min(1e9) as i64 + 2;
+        let (mw, mh) = (mask.width as i64 + 2 * pad, mask.height as i64 + 2 * pad);
+        if mw * mh < 64_000_000 {
+            let (pad, mw, mh) = (pad as i32, mw as i32, mh as i32);
             let Some(mut data) = scratch((mw * mh) as usize) else { return };
             // The shadow's opacity is the coverage times the source's alpha
             // (transparent gradients and patterns cast no shadow).
@@ -965,13 +1064,38 @@ fn paint_mask(s: &mut Surface, mask: &Mask, src: &Src, p: &DrawParams) {
             }
             let r = rabbithole_gfx::raster::blur_radius_for_sigma((blur / 2.0) as f32);
             box_blur(&mut data, mw as usize, mh as usize, r, 3);
-            let sh = Mask { x0: mask.x0 - pad + ox.round() as i32, y0: mask.y0 - pad + oy.round() as i32, width: mw as u32, height: mh as u32, data };
-            let sp = DrawParams { alpha: p.alpha, op: p.op.clone(), clip: p.clip.clone(), shadow: None };
+            let at = |from: i32, by: f64| (from as i64 - pad as i64 + (by.round() as i64).clamp(-(1 << 30), 1 << 30)).clamp(-(1 << 30), 1 << 30) as i32;
+            let sh = Mask { x0: at(mask.x0, ox), y0: at(mask.y0, oy), width: mw as u32, height: mh as u32, data };
+            let sp = DrawParams { alpha: p.alpha, op: p.op, clip: p.clip.clone(), shadow: None };
             paint_mask(s, &sh, &Src::Solid(color), &sp);
         }
     }
-    let ub = unbounded(&p.op);
+    let ub = unbounded(p.op);
     let (x0, y0, x1, y1) = if ub { (0, 0, w, h) } else { (mask.x0.max(0), mask.y0.max(0), (mask.x0 + mask.width as i32).min(w), (mask.y0 + mask.height as i32).min(h)) };
+    // One colour straight over the bitmap: most drawing.
+    if let (Src::Solid(c), SOURCE_OVER, None) = (src, p.op, &p.clip) {
+        if x0 >= x1 {
+            return;
+        }
+        let c = [c[0], c[1], c[2], c[3] * p.alpha];
+        let len = (x1 - x0) as usize;
+        for y in y0..y1 {
+            let from = (y - mask.y0) as usize * mask.width as usize + (x0 - mask.x0) as usize;
+            let to = (y * w + x0) as usize * 4;
+            for (covs, pixels) in mask.data[from..from + len].chunks(16).zip(s.rgba[to..to + len * 4].chunks_mut(64)) {
+                // (Much of the box around a stroke is empty.)
+                if covs.iter().fold(0, |any, c| any | c) == 0 {
+                    continue;
+                }
+                for (cov, d) in covs.iter().zip(pixels.chunks_exact_mut(4)) {
+                    if *cov != 0 {
+                        composite_over(d, c, *cov as f32 / 255.0);
+                    }
+                }
+            }
+        }
+        return;
+    }
     for y in y0..y1 {
         for x in x0..x1 {
             let i = (y * w + x) as usize;
@@ -990,7 +1114,7 @@ fn paint_mask(s: &mut Surface, mask: &Mask, src: &Src, p: &DrawParams) {
             let c = if cov > 0.0 { src.at(x, y) } else { [0.0; 4] };
             let mut c = c;
             c[3] *= p.alpha;
-            composite(&mut s.rgba[i * 4..i * 4 + 4], c, cov, &p.op);
+            composite(&mut s.rgba[i * 4..i * 4 + 4], c, cov, p.op);
         }
     }
 }
@@ -1028,7 +1152,13 @@ fn draw(s: &mut Surface, op: Op) {
                 let (x, y) = apply(mm, pt.x as f64, pt.y as f64);
                 Point { x: x as f32, y: y as f32 }
             };
+            // Where the last subpath begins.
+            let mut from = 0;
             for sg in &segs {
+                if let PathSeg::MoveTo(_) = sg {
+                    drop_point(&mut user, from);
+                    from = user.len();
+                }
                 user.push(match sg {
                     PathSeg::MoveTo(a) => PathSeg::MoveTo(map(a, &inv)),
                     PathSeg::LineTo(a) => PathSeg::LineTo(map(a, &inv)),
@@ -1037,6 +1167,7 @@ fn draw(s: &mut Surface, op: Op) {
                     other => other.clone(),
                 });
             }
+            drop_point(&mut user, from);
             let outline = rabbithole_gfx::canvas_ext::stroke_outline(&user, &style);
             let mut dev = Polylines::default();
             for c in outline.contours {
@@ -1127,7 +1258,7 @@ fn draw(s: &mut Surface, op: Op) {
                 [inv[0] * ax, inv[1] * ay, inv[2] * ax, inv[3] * ay, (inv[4] - dx) * ax + sx, (inv[5] - dy) * ay + sy]
             };
             let src = ImageSrc { inv: full, w: iw, h: ih, rgba: img, smooth, bounds: (sx, sy, sx + sw, sy + sh) };
-            let ub = unbounded(&p.op);
+            let ub = unbounded(p.op);
             // The image's shadow: its alpha over the destination quad
             // (including parts outside the canvas that cast it inside).
             if p.shadow.is_some() && !ub {
@@ -1163,7 +1294,7 @@ fn draw(s: &mut Surface, op: Op) {
                     // (Unbounded operators clear what the image does not cover.)
                     let mut c = if cov > 0.0 { src.at(x, y) } else { [0.0; 4] };
                     c[3] *= p.alpha;
-                    composite(&mut s.rgba[i * 4..i * 4 + 4], c, cov, &p.op);
+                    composite(&mut s.rgba[i * 4..i * 4 + 4], c, cov, p.op);
                 }
             }
         }
@@ -1171,50 +1302,43 @@ fn draw(s: &mut Surface, op: Op) {
             let p = p.resolve(s);
             let w = s.width as i32;
             let h = s.height as i32;
-            let mut mask_data: HashMap<(i32, i32), u8> = HashMap::new();
+            // The rows of coverage inside the canvas: (x, y, coverage).
+            let rows = || {
+                glyphs.iter().flat_map(|(bm, left, top)| {
+                    let (x0, x1) = ((-*left).max(0), (bm.width as i32).min(w.saturating_sub(*left)));
+                    let (y0, y1) = ((-*top).max(0), (bm.height as i32).min(h.saturating_sub(*top)));
+                    (y0..if x0 < x1 { y1 } else { y0 }).map(move |y| (left + x0, top + y, &bm.coverage[(y * bm.width as i32 + x0) as usize..][..(x1 - x0) as usize]))
+                })
+            };
+            // The bounds of what is covered.
             let mut bb = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-            for (bm, left, top) in &glyphs {
-                for yy in 0..bm.height as i32 {
-                    for xx in 0..bm.width as i32 {
-                        let cov = bm.coverage[(yy * bm.width as i32 + xx) as usize];
-                        if cov == 0 {
-                            continue;
-                        }
-                        let (px, py) = (left + xx, top + yy);
-                        if px < 0 || py < 0 || px >= w || py >= h {
-                            continue;
-                        }
-                        let e = mask_data.entry((px, py)).or_insert(0);
-                        *e = (*e).max(cov);
-                        bb = (bb.0.min(px), bb.1.min(py), bb.2.max(px), bb.3.max(py));
-                    }
+            for (x, y, row) in rows() {
+                if let (Some(a), Some(b)) = (row.iter().position(|&c| c != 0), row.iter().rposition(|&c| c != 0)) {
+                    bb = (bb.0.min(x + a as i32), bb.1.min(y), bb.2.max(x + b as i32), bb.3.max(y));
                 }
             }
-            if mask_data.is_empty() {
+            if bb.0 > bb.2 {
                 return;
             }
             let (mw, mh) = ((bb.2 - bb.0 + 1) as u32, (bb.3 - bb.1 + 1) as u32);
             let Some(mut data) = scratch((mw * mh) as usize) else { return };
-            for ((px, py), c) in mask_data {
-                data[((py - bb.1) as u32 * mw + (px - bb.0) as u32) as usize] = c;
+            for (x, y, row) in rows() {
+                // (Outside the bounds there is only zero coverage.)
+                let (a, b) = ((bb.0 - x).max(0), (bb.2 + 1 - x).min(row.len() as i32));
+                if y < bb.1 || y > bb.3 || a >= b {
+                    continue;
+                }
+                let at = (y - bb.1) as usize * mw as usize + (x + a - bb.0) as usize;
+                for (d, &c) in data[at..].iter_mut().zip(&row[a as usize..b as usize]) {
+                    *d = (*d).max(c);
+                }
             }
             if let Some(r) = stroke {
                 // strokeText: outline = dilated coverage minus the glyph interior.
                 let Some(mut out) = scratch(data.len()) else { return };
-                for yy in 0..mh as i32 {
-                    for xx in 0..mw as i32 {
-                        let mut mx = 0u8;
-                        for ddy in -r..=r {
-                            for ddx in -r..=r {
-                                let (sx, sy) = (xx + ddx, yy + ddy);
-                                if sx >= 0 && sy >= 0 && sx < mw as i32 && sy < mh as i32 {
-                                    mx = mx.max(data[(sy as u32 * mw + sx as u32) as usize]);
-                                }
-                            }
-                        }
-                        let inner = data[(yy as u32 * mw + xx as u32) as usize];
-                        out[(yy as u32 * mw + xx as u32) as usize] = mx.saturating_sub(inner / 2);
-                    }
+                dilate(&data, &mut out, mw as usize, r as usize);
+                for (out, inner) in out.iter_mut().zip(&data) {
+                    *out = out.saturating_sub(inner / 2);
                 }
                 data = out;
             }
@@ -1245,23 +1369,38 @@ fn canvas_free_clip(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     })
 }
 
-fn read_matrix(realm: &mut Realm, v: &Value) -> JsResult<[f64; 6]> {
-    let f = floats(realm, v)?;
-    Ok(if f.len() >= 6 { [f[0], f[1], f[2], f[3], f[4], f[5]] } else { [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] })
+/// Record a drawing call on the 2D canvas `v`.
+fn record(realm: &mut Realm, v: &Value, tainted: bool, op: Op) -> JsResult<Value> {
+    let id = sources::surface_id(realm, v)?;
+    let done = store(|st| st.surfaces.get_mut(&id).map(|s| {
+        s.tainted |= tainted;
+        s.record(op);
+    }));
+    match done {
+        Some(()) => Ok(Value::Undefined),
+        None => Err(realm.throw_type_error("canvas surface is gone")),
+    }
 }
 
-/// `canvasFill(id, path, rule, paint, matrix, params)`
+/// `canvasCopyState(state)`: an object with the same properties, for `save()`.
+fn copy_state(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(state) = arg(args, 0).as_object() else { return Err(realm.throw_type_error("Illegal invocation")) };
+    let copy = realm.new_object();
+    let props = realm.obj(state).props.clone();
+    realm.obj_mut(copy).props = props;
+    Ok(Value::Object(copy))
+}
+
+/// `canvasFill(canvas, path, pathMatrix, evenOdd, paint, matrix, ...params)`:
+/// `pathMatrix` maps a path in user space (a `Path2D`), none for one in
+/// device space.
 fn canvas_fill(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let f = floats(realm, &arg(args, 1))?;
-    let even = arg_str(realm, args, 2)? == "evenodd";
-    let m = read_matrix(realm, &arg(args, 4))?;
-    let (src, tainted) = read_paint(realm, &arg(args, 3), m)?;
-    with_surface(realm, &arg(args, 0), |realm, s| {
-        let p = read_params(realm, &arg(args, 5))?;
-        s.tainted |= tainted;
-        s.record(Op::Fill { segs: decode_path(&f), even, src, p });
-        Ok(Value::Undefined)
-    })
+    let segs = path::segments(realm, &arg(args, 1), &arg(args, 2))?;
+    let even = realm.to_boolean(&arg(args, 3));
+    let m = matrix(realm, &arg(args, 5));
+    let (src, tainted) = read_paint(realm, &arg(args, 4), m)?;
+    let p = read_params(realm, args, 6)?;
+    record(realm, &arg(args, 0), tainted, Op::Fill { segs, even, src, p })
 }
 
 fn read_stroke(realm: &mut Realm, v: &Value) -> JsResult<StrokeStyle> {
@@ -1283,44 +1422,39 @@ fn read_stroke(realm: &mut Realm, v: &Value) -> JsResult<StrokeStyle> {
     Ok(StrokeStyle { width, cap, join, miter_limit, dashes, dash_offset, path_length: None })
 }
 
-/// `canvasStroke(id, path, stroke, paint, matrix, params)`: the path is in
-/// device space; the stroke geometry is computed in user space through the
-/// inverse transform so line widths follow the transform.
+/// `canvasStroke(canvas, path, pathMatrix, stroke, paint, matrix, ...params)`:
+/// the stroke geometry is computed in user space through the inverse
+/// transform so line widths follow the transform.
 fn canvas_stroke(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let f = floats(realm, &arg(args, 1))?;
-    let style = read_stroke(realm, &arg(args, 2))?;
-    let m = read_matrix(realm, &arg(args, 4))?;
-    let (src, tainted) = read_paint(realm, &arg(args, 3), m)?;
-    with_surface(realm, &arg(args, 0), |realm, s| {
-        let p = read_params(realm, &arg(args, 5))?;
-        s.tainted |= tainted;
-        s.record(Op::Stroke { segs: decode_path(&f), style, m, src, p });
-        Ok(Value::Undefined)
-    })
+    let segs = path::segments(realm, &arg(args, 1), &arg(args, 2))?;
+    let style = read_stroke(realm, &arg(args, 3))?;
+    let m = matrix(realm, &arg(args, 5));
+    let (src, tainted) = read_paint(realm, &arg(args, 4), m)?;
+    let p = read_params(realm, args, 6)?;
+    record(realm, &arg(args, 0), tainted, Op::Stroke { segs, style, m, src, p })
 }
 
-/// `canvasClip(id, path, rule, previousClipId|null)` → clip id.
+/// `canvasClip(canvas, path, pathMatrix, evenOdd, previousClipId|null)` → clip id.
 fn canvas_clip(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let f = floats(realm, &arg(args, 1))?;
-    let even = arg_str(realm, args, 2)? == "evenodd";
-    let prev = arg(args, 3);
-    let prev = if prev.is_nullish() { None } else { Some(realm.to_number(prev)? as u32) };
+    let segs = path::segments(realm, &arg(args, 1), &arg(args, 2))?;
+    let even = realm.to_boolean(&arg(args, 3));
+    let prev = arg(args, 4).as_number().map(|id| id as u32);
     with_surface(realm, &arg(args, 0), |_, s| {
         s.next_clip += 1;
         let id = s.next_clip;
-        s.record(Op::Clip { id, segs: decode_path(&f), even, prev });
+        s.record(Op::Clip { id, segs, even, prev });
         Ok(Value::Number(id as f64))
     })
 }
 
-/// `canvasClearRect(id, path, params)`: clear to transparent black within
-/// the (device-space) path, honouring the clip.
+/// `canvasClear(canvas, path, clipId|null)`: clear to transparent black
+/// within the (device-space) path, honouring the clip.
 fn canvas_clear(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let f = floats(realm, &arg(args, 1))?;
-    with_surface(realm, &arg(args, 0), |realm, s| {
-        let p = read_params(realm, &arg(args, 2))?;
-        if p.clip.is_some() || !s.clear_all(&f) {
-            s.record(Op::Clear { segs: decode_path(&f), p });
+    let segs = path::segments(realm, &arg(args, 1), &Value::Undefined)?;
+    let clip = arg(args, 2).as_number().map(|id| id as u32);
+    with_surface(realm, &arg(args, 0), |_, s| {
+        if clip.is_some() || !s.clear_all(&segs) {
+            s.record(Op::Clear { segs, p: Params { clip, ..Params::plain() } });
         }
         Ok(Value::Undefined)
     })
@@ -1415,6 +1549,40 @@ pub(crate) fn resolve_font(fc: &FontContext, font: &str) -> Option<(f32, rabbith
     Some((parsed.size, fc.select(rabbithole_gfx::Family::Sans, parsed.weight, parsed.italic)))
 }
 
+/// Fonts resolved for one selection of faces.
+struct ResolvedFonts {
+    context: std::rc::Weak<FontContext>,
+    generation: (u64, u64),
+    fonts: HashMap<String, Option<(f32, rabbithole_gfx::FontId)>>,
+}
+
+/// [`resolve_font`], remembered while the same faces can be selected: text
+/// calls name the same few fonts over and over.
+fn resolved_font(fc: &Rc<FontContext>, font: &str) -> Option<(f32, rabbithole_gfx::FontId)> {
+    const MOST: usize = 64;
+    rabbithole_tls::thread_local! {
+        static RESOLVED: RefCell<Option<ResolvedFonts>> = const { RefCell::new(None) };
+    }
+    let generation = fc.selection_generation();
+    let current = |r: &ResolvedFonts| r.generation == generation && std::ptr::eq(r.context.as_ptr(), Rc::as_ptr(fc));
+    if let Some(found) = RESOLVED.with(|r| r.borrow().as_ref().filter(|r| current(r)).and_then(|r| r.fonts.get(font).copied())) {
+        return found;
+    }
+    let found = resolve_font(fc, font);
+    // (Selecting may have loaded faces.)
+    if fc.selection_generation() == generation {
+        RESOLVED.with(|r| {
+            let mut r = r.borrow_mut();
+            let r = match r.take() {
+                Some(kept) if current(&kept) && kept.fonts.len() < MOST => r.insert(kept),
+                _ => r.insert(ResolvedFonts { context: Rc::downgrade(fc), generation, fonts: HashMap::new() }),
+            };
+            r.fonts.insert(font.to_string(), found);
+        });
+    }
+    found
+}
+
 /// `canvasAddFont(family, weight, italic, bytes)`: a web font for canvas
 /// text where no style engine loads them (workers' FontFaceSet).
 fn canvas_add_font(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1442,9 +1610,11 @@ fn serialize_family(name: &str) -> String {
         };
         first_ok && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii())
     };
-    let generic = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "emoji", "math", "fangsong", "inherit", "initial", "unset", "default"];
+    let generic = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "emoji", "math", "fangsong"];
+    let reserved = ["inherit", "initial", "unset", "revert", "revert-layer", "default"];
+    let any = |list: &[&str], w: &str| list.iter().any(|k| k.eq_ignore_ascii_case(w));
     let words: Vec<&str> = name.split(' ').collect();
-    if !name.is_empty() && words.iter().all(|w| ident(w)) && !generic.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+    if !name.is_empty() && words.iter().all(|w| ident(w) && !any(&reserved, w)) && !any(&generic, words[0]) {
         return name.to_string();
     }
     let mut out = String::from("\"");
@@ -1520,13 +1690,14 @@ fn canvas_serialize_font(realm: &mut Realm, _this: Value, args: &[Value]) -> JsR
     Ok(Value::str(&format!("{} {}", parts.join(" "), families.join(", "))))
 }
 
-/// `canvasMeasureText(text, font)` → { width, ascent, descent, fontAscent, fontDescent }.
+/// `canvasMeasureText(text, font, letterSpacing, wordSpacing, noKerning)` →
+/// [width, ascent, descent, fontAscent, fontDescent, inkLeft, inkRight, size].
 fn canvas_measure(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = arg_str(realm, args, 0)?;
     let font = arg_str(realm, args, 1)?;
     let (letter, word) = (num(realm, args, 2).unwrap_or(0.0) as f32, num(realm, args, 3).unwrap_or(0.0) as f32);
     let fc = fonts();
-    let (size, fid) = resolve_font(&fc, &font).ok_or_else(|| realm.throw_type_error("invalid Canvas font shorthand"))?;
+    let (size, fid) = resolved_font(&fc, &font).ok_or_else(|| realm.throw_type_error("invalid Canvas font shorthand"))?;
     let no_kern = num(realm, args, 4).unwrap_or(0.0) != 0.0;
     let glyphs = spaced_glyphs(&fc, fid, size, &text, letter, word, no_kern);
     let width = glyphs.last().map(|g| g.x + g.advance).unwrap_or(0.0);
@@ -1547,11 +1718,7 @@ fn canvas_measure(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
     if !left.is_finite() {
         (left, right) = (0.0, 0.0);
     }
-    Ok(object_from(realm, vec![
-        ("width", Value::Number(width as f64)), ("ascent", Value::Number(asc as f64)), ("descent", Value::Number(desc as f64)),
-        ("fontAscent", Value::Number(lm.ascent as f64)), ("fontDescent", Value::Number(lm.descent as f64)),
-        ("inkLeft", Value::Number(left as f64)), ("inkRight", Value::Number(right as f64)), ("size", Value::Number(size as f64)),
-    ]))
+    Ok(realm.new_array_value([width, asc, desc, lm.ascent, lm.descent, left, right, size].into_iter().map(|n| Value::Number(n as f64)).collect()))
 }
 
 /// Shape `text` with CSS letter-spacing (after every character) and
@@ -1574,44 +1741,46 @@ fn spaced_glyphs(fc: &FontContext, fid: rabbithole_gfx::FontId, size: f32, text:
     glyphs
 }
 
-/// `canvasFillText(id, text, x, y, font, paint, matrix, params, strokeWidth)`
+/// `canvasFillText(canvas, text, x, y, font, paint, matrix, strokeWidth,
+/// letterSpacing, wordSpacing, noKerning, ...params)`
 /// (x, y = user-space position of the alphabetic baseline start).
 fn canvas_fill_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = arg_str(realm, args, 1)?;
     let (x, y) = (num(realm, args, 2)?, num(realm, args, 3)?);
     let font = arg_str(realm, args, 4)?;
-    let m = read_matrix(realm, &arg(args, 6))?;
+    let m = matrix(realm, &arg(args, 6));
     let (src, tainted) = read_paint(realm, &arg(args, 5), m)?;
-    let stroke_w = num(realm, args, 8).unwrap_or(0.0);
+    let p = read_params(realm, args, 11)?;
+    let stroke_w = num(realm, args, 7).unwrap_or(0.0);
     let fc = fonts();
-    let (size, fid) = resolve_font(&fc, &font).ok_or_else(|| realm.throw_type_error("invalid Canvas font shorthand"))?;
+    let (size, fid) = resolved_font(&fc, &font).ok_or_else(|| realm.throw_type_error("invalid Canvas font shorthand"))?;
     let scale = (m[0] * m[3] - m[1] * m[2]).abs().sqrt().max(0.01);
     let dev_size = (size as f64 * scale) as f32;
-    let (letter, word) = (num(realm, args, 9).unwrap_or(0.0) * scale, num(realm, args, 10).unwrap_or(0.0) * scale);
-    let no_kern = num(realm, args, 11).unwrap_or(0.0) != 0.0;
+    let (letter, word) = (num(realm, args, 8).unwrap_or(0.0) * scale, num(realm, args, 9).unwrap_or(0.0) * scale);
+    let no_kern = num(realm, args, 10).unwrap_or(0.0) != 0.0;
     let glyphs = spaced_glyphs(&fc, fid, dev_size, &text, letter as f32, word as f32, no_kern);
-    with_surface(realm, &arg(args, 0), |realm, s| {
-        let p = read_params(realm, &arg(args, 7))?;
-        let (ox, oy) = apply(&m, x, y);
-        // Glyphs are rasterized axis-aligned at the transformed size and
-        // positioned along the transformed baseline (with the fonts of
-        // this call).
-        let dir = ((m[0] / scale), (m[1] / scale));
-        let placed = glyphs
-            .iter()
-            .map(|g| {
-                let bm = fc.rasterize(g.font, g.glyph, dev_size);
-                let gx = ox + dir.0 * (g.x + g.dx) as f64;
-                let gy = oy + dir.1 * (g.x + g.dx) as f64 - g.dy as f64;
-                let (left, top) = (gx.round() as i32 + bm.left, gy.round() as i32 - bm.top);
-                (bm, left, top)
-            })
-            .collect();
-        let stroke = (stroke_w > 0.0).then(|| ((stroke_w * scale) / 2.0).ceil().max(1.0) as i32);
-        s.tainted |= tainted;
-        s.record(Op::Text { glyphs: placed, stroke, src, p });
-        Ok(Value::Undefined)
-    })
+    let (ox, oy) = apply(&m, x, y);
+    // Glyphs are rasterized axis-aligned at the transformed size and
+    // positioned along the transformed baseline (with the fonts of
+    // this call).
+    let dir = ((m[0] / scale), (m[1] / scale));
+    let placed = glyphs
+        .iter()
+        .map(|g| {
+            let bm = fc.rasterize(g.font, g.glyph, dev_size);
+            let gx = ox + dir.0 * (g.x + g.dx) as f64;
+            let gy = oy + dir.1 * (g.x + g.dx) as f64 - g.dy as f64;
+            (gx.round() as i32, gy.round() as i32, bm)
+        })
+        // (So far away nothing shows, and the sums below stay in range.)
+        .filter(|(x, y, _)| [x, y].iter().all(|v| v.unsigned_abs() < 1 << 30))
+        .map(|(x, y, bm)| {
+            let at = (x + bm.left, y - bm.top);
+            (bm, at.0, at.1)
+        })
+        .collect();
+    let stroke = (stroke_w > 0.0).then(|| ((stroke_w * scale) / 2.0).ceil().max(1.0) as i32);
+    record(realm, &arg(args, 0), tainted, Op::Text { glyphs: placed, stroke, src, p })
 }
 
 /// The pixels of surface `id` with its recorded drawing done: (width,
@@ -1640,10 +1809,12 @@ fn decode_image(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
 }
 
 pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
+    path::install(realm, o);
     sources::install(realm, o);
-    realm.define_method(o, "canvasFill", 6, canvas_fill);
-    realm.define_method(o, "canvasStroke", 6, canvas_stroke);
-    realm.define_method(o, "canvasClip", 4, canvas_clip);
+    realm.define_method(o, "canvasCopyState", 1, copy_state);
+    realm.define_method(o, "canvasFill", 10, canvas_fill);
+    realm.define_method(o, "canvasStroke", 10, canvas_stroke);
+    realm.define_method(o, "canvasClip", 5, canvas_clip);
     realm.define_method(o, "canvasFreeClip", 2, canvas_free_clip);
     realm.define_method(o, "canvasClear", 3, canvas_clear);
     realm.define_method(o, "canvasPutImageData", 10, canvas_put);
@@ -1652,8 +1823,33 @@ pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     realm.define_method(o, "canvasInheritedRtl", 1, canvas_inherited_rtl);
     realm.define_method(o, "canvasSerializeFont", 2, canvas_serialize_font);
     realm.define_method(o, "canvasAddFont", 4, canvas_add_font);
-    realm.define_method(o, "canvasFillText", 9, canvas_fill_text);
+    realm.define_method(o, "canvasFillText", 15, canvas_fill_text);
     realm.define_method(o, "decodeImage", 1, decode_image);
+}
+
+#[cfg(test)]
+mod dilate_tests {
+    #[test]
+    fn the_largest_value_around_each_is_found_for_any_distance() {
+        let mut seed = 1u32;
+        for (w, h) in [(1, 1), (1, 9), (9, 1), (13, 7)] {
+            let data: Vec<u8> = (0..w * h)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    if seed >> 30 == 0 { (seed >> 16) as u8 } else { 0 }
+                })
+                .collect();
+            for r in [0, 1, 2, 5, 12, 13, 1000, i32::MAX as usize] {
+                let mut out = vec![0; data.len()];
+                super::dilate(&data, &mut out, w, r);
+                for (i, &got) in out.iter().enumerate() {
+                    let near = |a: usize, b: usize| a.abs_diff(b) <= r;
+                    let want = data.iter().enumerate().filter(|(j, _)| near(j % w, i % w) && near(j / w, i / w)).map(|(_, &v)| v).max();
+                    assert_eq!(Some(got), want, "{w}x{h}, {r}, {i}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1700,5 +1896,25 @@ mod budget_tests {
             assert_eq!(st.pressure(other, 1, 7), 0);
             assert_eq!(st.pressure(one, 1, 0), 1);
         });
+    }
+}
+
+#[cfg(test)]
+mod compositing_tests {
+    use super::*;
+
+    #[test]
+    fn source_over_has_one_result_in_both_forms() {
+        for (alpha, cov) in [(1.0f32, 255u8), (1.0, 1), (0.5, 255), (0.123, 77), (0.0, 255), (1.7, 40), (1.0, 128)] {
+            for da in [0u8, 1, 90, 254, 255] {
+                for v in (0..=255u8).step_by(3) {
+                    let s = [v as f32 / 255.0, 0.2, 1.3 - v as f32 / 200.0, alpha];
+                    let (mut one, mut other) = ([v, 255 - v, 7, da], [v, 255 - v, 7, da]);
+                    composite(&mut one, s, cov as f32 / 255.0, SOURCE_OVER);
+                    composite_over(&mut other, s, cov as f32 / 255.0);
+                    assert_eq!(one, other, "{s:?} coverage {cov} over alpha {da}");
+                }
+            }
+        }
     }
 }

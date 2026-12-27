@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use crate::wake::{wake_channel, NetworkSignal, WakeSender};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -84,8 +85,14 @@ impl StreamedResponse {
     }
 
     /// Read the whole body (up to `limit` bytes) into a `Response`.
-    pub fn into_response(mut self, limit: usize) -> Result<Response, FetchError> {
-        let body = read_limited(&mut self.reader, limit)?;
+    pub fn into_response(self, limit: usize) -> Result<Response, FetchError> {
+        self.into_response_seen(limit, |_| {})
+    }
+
+    /// [`StreamedResponse::into_response`]; `seen` is given each piece of the
+    /// body as it arrives.
+    pub fn into_response_seen(mut self, limit: usize, seen: impl FnMut(&[u8])) -> Result<Response, FetchError> {
+        let body = read_limited_seen(&mut self.reader, limit, seen)?;
         Ok(Response { url: self.url, opaque: false, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers, status_text: self.status_text })
     }
 
@@ -679,7 +686,7 @@ pub struct ApiResponse {
 const FETCH_BODY_CHUNK_BYTES: usize = 32 * 1024;
 type BodyChunk = Result<Vec<u8>, FetchError>;
 enum BodyReply {
-    Direct(mpsc::Sender<BodyChunk>),
+    Direct(WakeSender<BodyChunk>),
     Tee(TeeReply),
 }
 
@@ -710,7 +717,7 @@ impl Drop for TeeReply {
 #[derive(Default)]
 struct TeeBranch {
     available: VecDeque<Arc<Vec<u8>>>,
-    waiting: VecDeque<mpsc::Sender<BodyChunk>>,
+    waiting: VecDeque<WakeSender<BodyChunk>>,
 }
 
 #[derive(Default)]
@@ -780,7 +787,7 @@ impl TeeReader {
         Self { source: self.source.clone(), state: self.state.clone(), slot }
     }
 
-    fn read(&self, reply: mpsc::Sender<BodyChunk>) {
+    fn read(&self, reply: WakeSender<BodyChunk>) {
         let mut state = self.state.lock().unwrap();
         let TeeState { branches, end, pending } = &mut *state;
         let branch = branches[self.slot].as_mut().unwrap();
@@ -938,11 +945,13 @@ enum ApiBodySource {
 /// one chunk. Other bodies read on demand.
 pub struct ApiBodyStream {
     source: ApiBodySource,
+    /// Told of each answer to [`ApiBodyStream::read`].
+    signal: Option<NetworkSignal>,
 }
 
 impl ApiBodyStream {
     pub fn read(&self) -> mpsc::Receiver<BodyChunk> {
-        let (reply, result) = mpsc::channel();
+        let (reply, result) = wake_channel(self.signal.as_ref());
         match &self.source {
             ApiBodySource::Tee(reader) => reader.read(reply),
             _ => self.request(BodyReply::Direct(reply)),
@@ -961,12 +970,13 @@ impl ApiBodyStream {
     /// Split the unread body of a Fetch response. Repeated clones share
     /// the same producer and any queued bytes, even after it reaches EOF.
     pub fn tee(self) -> (Self, Self) {
+        let signal = self.signal.clone();
         let first = match self.source {
             ApiBodySource::Tee(reader) => reader,
             _ => TeeReader::new(self),
         };
         let second = first.fork();
-        (Self { source: ApiBodySource::Tee(first) }, Self { source: ApiBodySource::Tee(second) })
+        (Self { source: ApiBodySource::Tee(first), signal: signal.clone() }, Self { source: ApiBodySource::Tee(second), signal })
     }
 
     /// Whether another branch may hold bytes this one has already read.
@@ -1120,6 +1130,10 @@ pub struct Fetcher {
     /// Which `file:` URLs may be read. The engine marks the fetchers of its
     /// documents (see [`crate::may_load_file`]).
     pub local_files: crate::LocalFiles,
+    /// Told when a result is in the channel of a request made in the
+    /// background, a WebSocket or an EventSource (see [`crate::wake`]).
+    /// Without one the owner of those channels polls them.
+    pub signal: Option<NetworkSignal>,
 }
 
 /// One finished HTTP request, for a network log.
@@ -1263,7 +1277,76 @@ pub fn bot_user_agent() -> String {
     format!("Mozilla/5.0 (compatible; RabbitHoleBot/{v}; +https://github.com/i234dev/RabbitHoleBrowser) RabbitHole/{v}")
 }
 
+/// How many hosts one document may have connected to ahead of its requests.
+const PRECONNECTS_PER_DOCUMENT: usize = 6;
+
+/// The origins one document has asked [`Fetcher::preconnect`] for. Make one
+/// per document.
+#[derive(Debug, Default)]
+pub struct PreconnectBudget(Mutex<HashSet<String>>);
+
+impl PreconnectBudget {
+    /// `start` for `url`'s origin, unless it had one or the document had all
+    /// of its own; only what was started counts.
+    fn spend(&self, url: &Url, start: impl FnOnce() -> bool) -> bool {
+        let mut origins = self.0.lock().unwrap();
+        let origin = url.origin();
+        if origins.len() >= PRECONNECTS_PER_DOCUMENT || origins.contains(&origin) {
+            return false;
+        }
+        let started = start();
+        if started {
+            origins.insert(origin);
+        }
+        started
+    }
+}
+
 impl Fetcher {
+    /// `<link rel=preconnect>` and `dns-prefetch`: a document of `client`
+    /// names a host it is about to ask. In the background, make the connection
+    /// its first request there will use; nothing is sent on it. Returns
+    /// whether one was started (with a network broker: whether the browser
+    /// was asked, which decides for itself).
+    pub fn preconnect(&self, url: &Url, client: &Initiator, budget: &PreconnectBudget) -> bool {
+        if !matches!(url.scheme.as_str(), "http" | "https") || url.host.is_empty() {
+            return false;
+        }
+        budget.spend(url, || match &self.network_broker {
+            Some(broker) => {
+                broker.preconnect(url, client);
+                true
+            }
+            None => self.preconnect_now(url, client, Box::new(())),
+        })
+    }
+
+    /// Every rule a request of `client` to `url` would meet, then the pool.
+    pub(crate) fn preconnect_now(&self, url: &Url, client: &Initiator, hold: crate::client::Hold) -> bool {
+        if !matches!(url.scheme.as_str(), "http" | "https") || url.host.is_empty() || url.port.is_some_and(crate::url::is_bad_port) {
+            return false;
+        }
+        // Not allowed to connect here, or a recording is replayed or made.
+        if crate::transport::check_direct_network().is_err() || crate::rec::recorder().is_some() {
+            return false;
+        }
+        // Mixed content: what would be upgraded depends on what is asked for,
+        // which is not known yet, so nothing insecure is opened.
+        if client.is_secure() && !crate::cookies::is_secure_url(url) {
+            return false;
+        }
+        if self.net.access().is_some_and(|access| access.check_url(url).is_err()) {
+            return false;
+        }
+        if self.block_trackers {
+            let asked = Request::get(url.clone()).with_dest(Destination::Empty).from_client(client.clone());
+            if crate::blocker::should_block(&asked) {
+                return false;
+            }
+        }
+        self.net.client.preconnect(url, self.timeout, hold)
+    }
+
     /// The `Cookie` header for a request, from the broker if set, else the jar.
     pub fn cookie_header(&self, url: &Url, ctx: &CookieContext) -> Option<String> {
         if let Some(b) = &self.cookie_broker {
@@ -1324,6 +1407,7 @@ impl Default for Fetcher {
             observer: None,
             timing: None,
             local_files: crate::LocalFiles::default(),
+            signal: None,
         }
     }
 }
@@ -1498,7 +1582,11 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn read_limited<R: Read>(mut reader: R, max: usize) -> Result<Vec<u8>, FetchError> {
+fn read_limited<R: Read>(reader: R, max: usize) -> Result<Vec<u8>, FetchError> {
+    read_limited_seen(reader, max, |_| {})
+}
+
+fn read_limited_seen<R: Read>(mut reader: R, max: usize, mut seen: impl FnMut(&[u8])) -> Result<Vec<u8>, FetchError> {
     let mut body = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
@@ -1516,6 +1604,7 @@ fn read_limited<R: Read>(mut reader: R, max: usize) -> Result<Vec<u8>, FetchErro
         if body.len() > max {
             return Err(FetchError::TooLarge);
         }
+        seen(&buf[..n]);
     }
     Ok(body)
 }
@@ -2068,11 +2157,16 @@ impl Fetcher {
     fn hop(&self, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool, fetch_cache_headers: bool, long_idle: bool, cancel: Option<&crate::client::CancelToken>) -> Result<Hop, FetchError> {
         let key = url.without_fragment().to_string();
         // Test tool (`RH_NET_REPLAY`): serve from a recording, never the network.
+        // `RH_NET_REPLAY_DELAY` makes it answer like a slow one.
         if let Some(store) = crate::rec::replayer() {
             return match store.find(method, &key) {
                 Some(r) => {
                     let len = r.body.len() as u64;
-                    Ok(Hop { status: r.status, reason: Some(r.reason), headers: r.headers, body: Box::new(std::io::Cursor::new(r.body)), content_length: Some(len), h1_framing: None, body_abort: None })
+                    let body: Box<dyn Read + Send> = match crate::rec::network() {
+                        Some(net) => net.exchange(&url.origin(), url.scheme == "https", &r.headers, r.body),
+                        None => Box::new(std::io::Cursor::new(r.body)),
+                    };
+                    Ok(Hop { status: r.status, reason: Some(r.reason), headers: r.headers, body, content_length: Some(len), h1_framing: None, body_abort: None })
                 }
                 None => Err(FetchError::Io(format!("replay: no recorded response for {method} {key}"))),
             };
@@ -2640,7 +2734,7 @@ impl Fetcher {
     /// Start a request on a background thread; the result arrives on the
     /// returned channel.
     pub fn request_async(&self, req: Request) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = wake_channel(self.signal.as_ref());
         let me = self.clone();
         std::thread::spawn(move || {
             let _ = tx.send(me.request(&req));
@@ -2650,7 +2744,7 @@ impl Fetcher {
 
     /// Fetch-API request on a background thread.
     pub fn fetch_api_async(&self, req: Request) -> std::sync::mpsc::Receiver<Result<ApiResponse, FetchError>> {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = wake_channel(self.signal.as_ref());
         let me = self.clone();
         std::thread::spawn(move || {
             let _ = tx.send(me.fetch_api(&req));
@@ -2660,7 +2754,7 @@ impl Fetcher {
 
     /// Expose HTTP(S) headers without waiting for the whole body.
     pub fn fetch_api_stream_async(&self, mut req: Request) -> std::sync::mpsc::Receiver<Result<ApiStreamResponse, FetchError>> {
-        let (heads, result) = std::sync::mpsc::channel();
+        let (heads, result) = wake_channel(self.signal.as_ref());
         let fetcher = self.clone();
         std::thread::spawn(move || {
             if req.mode.is_none() {
@@ -2693,6 +2787,7 @@ impl Fetcher {
                 let state = Arc::new(BufferedBodyState::default());
                 let opaque_transport = body_abort.map(|abort| ApiBodyStream {
                     source: ApiBodySource::Buffered(BufferedBodyReader { state: state.clone(), abort: Some(abort) }),
+                    signal: fetcher.signal.clone(),
                 });
                 let draining = opaque_transport.is_some();
                 if heads.send(Ok(ApiStreamResponse { head, body: None, opaque_transport })).is_ok() && draining {
@@ -2722,7 +2817,7 @@ impl Fetcher {
             if let Some((capacity, limit)) = lookahead {
                 let state = Arc::new(BufferedBodyState::default());
                 let reader = BufferedBodyReader { state: state.clone(), abort: body_abort };
-                let stream = ApiBodyStream { source: ApiBodySource::Buffered(reader) };
+                let stream = ApiBodyStream { source: ApiBodySource::Buffered(reader), signal: fetcher.signal.clone() };
                 if heads.send(Ok(ApiStreamResponse { head, body: Some(stream), opaque_transport: None })).is_ok() {
                     pump_buffered_body(body, state, capacity, limit);
                 }
@@ -2730,7 +2825,7 @@ impl Fetcher {
             }
             let (commands, reads) = mpsc::channel::<BodyReply>();
             let source = ApiBodySource::Demand { commands, abort: body_abort };
-            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { source }), opaque_transport: None })).is_err() {
+            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then(|| ApiBodyStream { source, signal: fetcher.signal.clone() }), opaque_transport: None })).is_err() {
                 return;
             }
             if !has_body {
@@ -3242,7 +3337,7 @@ mod tests {
     #[test]
     fn response_tee_is_driven_by_either_branch_and_queues_for_the_slower_one() {
         let (commands, reads) = mpsc::channel();
-        let body = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None } };
+        let body = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None }, signal: None };
         let (page, worker) = body.tee();
         let bound = Duration::from_secs(2);
         let first = page.read();
@@ -3270,7 +3365,7 @@ mod tests {
         state.body.lock().unwrap().enqueue(b"payload");
         state.body.lock().unwrap().finish(Ok(()));
         let reader = BufferedBodyReader { state, abort: None };
-        let (page, worker) = ApiBodyStream { source: ApiBodySource::Buffered(reader) }.tee();
+        let (page, worker) = ApiBodyStream { source: ApiBodySource::Buffered(reader), signal: None }.tee();
         let bound = Duration::from_secs(2);
         assert_eq!(worker.read().recv_timeout(bound).unwrap().unwrap(), b"payload");
         assert!(worker.read().recv_timeout(bound).unwrap().unwrap().is_empty());
@@ -3286,7 +3381,7 @@ mod tests {
         let (commands, reads) = mpsc::channel();
         let (cancel, aborted) = mpsc::channel();
         let abort = Some(BodyAbort::new(move || { let _ = cancel.send(()); }));
-        let (page, worker) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort } }.tee();
+        let (page, worker) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort }, signal: None }.tee();
         let bound = Duration::from_secs(2);
         let pending = page.read();
         page.cancel();
@@ -3302,7 +3397,7 @@ mod tests {
     #[test]
     fn response_tee_shares_queued_bytes_and_drops_them_with_the_branches() {
         let (commands, reads) = mpsc::channel();
-        let (page, idle) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None } }.tee();
+        let (page, idle) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None }, signal: None }.tee();
         let mut clones = Vec::new();
         let mut page = page;
         for _ in 0..50 {
@@ -3333,7 +3428,7 @@ mod tests {
     #[test]
     fn response_tee_rejects_all_pending_reads_if_the_producer_disconnects() {
         let (commands, reads) = mpsc::channel();
-        let (page, worker) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None } }.tee();
+        let (page, worker) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None }, signal: None }.tee();
         let pending = [page.read(), worker.read(), worker.read()];
         drop(reads);
         for result in pending {
@@ -3360,7 +3455,7 @@ mod tests {
         let body = ObservedBody { source: std::io::Cursor::new(b"abcdefgh"), reads };
         let state = Arc::new(BufferedBodyState::default());
         let reader = BufferedBodyReader { state: state.clone(), abort: None };
-        let stream = ApiBodyStream { source: ApiBodySource::Buffered(reader) };
+        let stream = ApiBodyStream { source: ApiBodySource::Buffered(reader), signal: None };
         let pump = std::thread::spawn(move || pump_buffered_body(Box::new(body), state, 4, 16));
         let deadline = Duration::from_secs(2);
 

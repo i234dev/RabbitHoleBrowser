@@ -1092,10 +1092,16 @@ impl App {
             Some(id) => self.browsing_contexts.popup_binding(id, tab_id, epoch)?,
             None => self.browsing_contexts.reserve_tab(tab_id, epoch),
         };
-        let config = ContentConfig {
+        let config = self.content_config(tab_id, view, Some(binding), site);
+        Some(ContentHandle::spawn(tab_id, epoch, config, self.sink.clone()))
+    }
+
+    /// What a renderer is told to start tab `tab_id` with.
+    fn content_config(&self, tab_id: u64, view: ViewSize, window_context: Option<browsing_context::WindowBinding>, site: Option<String>) -> ContentConfig {
+        ContentConfig {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             embedding: None,
-            window_context: Some(binding),
+            window_context,
             loader: self.engine.loader.clone(),
             settings: self.content_settings(),
             local_storage: self.engine.local_storage.clone(),
@@ -1108,8 +1114,7 @@ impl App {
             console_to_stderr: self.engine.console_to_stderr,
             download: None,
             site,
-        };
-        Some(ContentHandle::spawn(tab_id, epoch, config, self.sink.clone()))
+        }
     }
 
     /// Retire the document only after a replacement has been admitted, or
@@ -1184,6 +1189,8 @@ impl App {
         let html = pages::error_page(&url.to_string(), reason);
         tab.generated_docs = 1;
         tab.redirect_swapped = false;
+        // (The entry it was going to is not where the error is shown.)
+        tab.forget_traversal();
         tab.keep_source = tab.history.get(tab.index) == Some(&url);
         tab.send(ToContent::LoadHtml { html, url, push_history: false });
         if active {
@@ -1607,7 +1614,7 @@ impl App {
             self.suspended_at = None;
             return;
         }
-        if t.elapsed() < Duration::from_secs(30) {
+        if t.elapsed() < BACKGROUND_CHECK {
             return;
         }
         self.suspended_at = None;
@@ -1971,7 +1978,7 @@ impl App {
         if req.navigation_redirect.is_none() {
             let tab = &mut self.tabs[idx];
             tab.by_page = std::mem::take(&mut tab.page_asks);
-            if push_history { tab.forget_traversal(); }
+            tab.asked_for(&url, push_history);
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if sites::active() && self.ask_early(idx, &req, push_history) {
@@ -2025,6 +2032,7 @@ impl App {
         let parsed = Url::parse(url).unwrap_or_else(about_url);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { tab.early = None; }
+        tab.asked_for(&parsed, push_history);
         tab.by_page = false;
         tab.loading = tab.current_url.is_none().then(|| parsed.clone());
         tab.generated_docs = tab.generated_docs.saturating_add(1);
@@ -2080,6 +2088,7 @@ impl App {
         // (An answer still on its way is not wanted any more.)
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { self.tabs[idx].early = None; }
+        self.tabs[idx].asked_for(about, push_history);
         self.tabs[idx].send(ToContent::ShowReader { source, push_history, client });
     }
 
@@ -2099,6 +2108,7 @@ impl App {
             if let Some(t) = self.tabs.get_mut(idx) {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 { t.early = None; }
+                t.asked_for(url, push_history);
                 t.send(ToContent::ShowText);
             }
             return;
@@ -2891,6 +2901,10 @@ impl App {
         if self.tabs[idx].content.as_ref().map(|c| c.epoch) != Some(epoch) {
             return; // from a replaced content thread
         }
+        if let FromContent::LoadSeen(n) = msg {
+            if let Some(content) = &self.tabs[idx].content { content.load_seen(n); }
+            return;
+        }
         // The page on show goes on while the browser asks for the next one, but
         // the load the tab shows is not that page's.
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -2901,20 +2915,39 @@ impl App {
                 FromContent::Navigate { request, .. } if !early.by_page && !request.user_activation => return,
                 FromContent::HistoryGo(_) | FromContent::ReloadEntry(_) if !early.by_page => return,
                 // A document or a crash of the page's own changes the page only.
-                FromContent::Committed { .. } | FromContent::Crashed(_) => {
-                    let tab = &mut self.tabs[idx];
-                    let kept = (tab.early.take(), tab.loading.take(), tab.load_started, tab.by_page, tab.nav_not_replayable, tab.initial_get.take(), tab.retry_push);
-                    self.on_content(event_loop, tab_id, epoch, msg);
-                    if let Some(idx) = self.tab_index(tab_id) {
-                        let tab = &mut self.tabs[idx];
-                        (tab.early, tab.loading, tab.load_started, tab.by_page, tab.nav_not_replayable, tab.initial_get, tab.retry_push) = kept;
-                        if idx == self.active { self.sync_url_field(); }
-                    }
-                    return;
-                }
+                FromContent::Committed { .. } | FromContent::Crashed(_) => return self.on_own_document(idx, tab_id, epoch, msg),
                 _ => {}
             }
         }
+        // Nor is what the page said before it heard of that load.
+        if self.tabs[idx].content.as_ref().is_some_and(ContentHandle::behind) {
+            match &msg {
+                FromContent::Loading(_) | FromContent::NoDocument => return,
+                FromContent::Committed { .. } => return self.on_own_document(idx, tab_id, epoch, msg),
+                _ => {}
+            }
+        }
+        self.on_page_message(idx, tab_id, epoch, msg);
+    }
+
+    /// The page of tab `idx` gives way to a document that is not the one the
+    /// tab waits for (`msg`, or an error after it): the tab goes on waiting.
+    fn on_own_document(&mut self, idx: usize, tab_id: u64, epoch: u64, msg: FromContent) {
+        let entry = match &msg {
+            FromContent::Committed { push_history: false, .. } => self.tabs[idx].content.as_ref().and_then(ContentHandle::entry_seen),
+            _ => None,
+        };
+        let waiting = self.tabs[idx].begin_own_document(entry);
+        self.on_page_message(idx, tab_id, epoch, msg);
+        let Some(idx) = self.tab_index(tab_id) else { return };
+        let gone = self.tabs[idx].end_own_document(waiting);
+        if idx == self.active {
+            self.sync_url_field();
+            if gone { self.stop_loading(); }
+        }
+    }
+
+    fn on_page_message(&mut self, idx: usize, tab_id: u64, epoch: u64, msg: FromContent) {
         if let FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } = &msg {
             if !sites::same_document_url(self.tabs[idx].current_url.as_ref(), url) { return; }
         }
@@ -3031,6 +3064,11 @@ impl App {
                 }
             }
             FromContent::Committed { url, title, push_history, source, opaque } => {
+                // The old picture may stay up: its touch areas are not the
+                // new document's.
+                if let Some(frame) = self.tabs[idx].frame.as_mut() {
+                    frame.touch_areas = Default::default();
+                }
                 if self.button_press.as_ref().is_some_and(|p| p.tab_id == tab_id) {
                     self.clear_button_press();
                 }
@@ -3124,16 +3162,18 @@ impl App {
             FromContent::Reveal(rect) => self.reveal_on_screen(idx, rect),
             FromContent::VisualTo { x, y } => self.move_visual(idx, x, y),
             FromContent::BlockAt(rect) => self.double_tap_block(idx, rect),
-            FromContent::TouchAck { seq, prevented, touch_action } => {
+            FromContent::TouchAck { seq, prevented, touch_action, listening } => {
                 // Only the document that took the finger can answer for it.
                 #[cfg(target_os = "android")]
                 if active && self.tabs[idx].embeds.accepts_root_touch_ack() {
-                    self.touch_ack(seq, prevented, touch_action);
+                    self.touch_ack(seq, prevented, touch_action, listening);
                 }
                 #[cfg(not(target_os = "android"))]
                 if active && self.tabs[idx].embeds.accepts_root_touch_ack() {
                     self.touch_answers.push((seq, prevented, touch_action));
                 }
+                #[cfg(not(target_os = "android"))]
+                let _ = listening;
             }
             FromContent::ShortcutLinks(links) => {
                 if let Some(links) = self.asked_shortcut(idx, links) {
@@ -3187,6 +3227,7 @@ impl App {
             // (The browser's end of the channel makes a `Navigate` of it.)
             FromContent::Redirected { .. } => {}
             FromContent::NoDocument => self.no_document(idx),
+            FromContent::LoadSeen(_) => {}
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::Arrived(_) => {}
             FromContent::PopupBlocked(_) => {
@@ -4109,7 +4150,7 @@ fn keeps_toolbar(event: &UserEvent) -> bool {
     if matches!(msg, FromContent::RemoteFrames(_) | FromContent::RemoteMessage(_)) {
         return true;
     }
-    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hanging | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
+    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hanging | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_) | FromContent::LoadSeen(_))
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -4199,6 +4240,8 @@ impl ApplicationHandler<UserEvent> for App {
 
     /// Android `onLowMemory`: free what can be rebuilt.
     fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if android::take_trim_wake() { return; }
         crash::event(format_args!("memory warning"));
         self.log_memory("low memory");
         #[cfg(target_os = "android")]
@@ -4670,10 +4713,34 @@ pub(crate) fn trim_response(level: i32, hidden: bool) -> TrimResponse {
     }
 }
 
+/// When an app out of view looks at the memory it holds.
+const BACKGROUND_CHECK: Duration = Duration::from_secs(30);
+
+/// Must a memory level wake the event loop of an app `stopped` for so long?
+/// Android's sleeps once `BACKGROUND_CHECK` is over; until then that look takes
+/// the level with it, and the page of a user who is soon back stays as it was.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn trim_must_wake(level: i32, stopped: Option<Duration>) -> bool {
+    // (A second more: the look must be over, not about to start.)
+    trim_response(level, true) != TrimResponse::Caches && stopped.is_some_and(|d| d > BACKGROUND_CHECK + Duration::from_secs(1))
+}
+
 #[cfg(test)]
 mod trim_tests {
     use super::*;
     use TrimResponse::*;
+
+    #[test]
+    fn a_memory_level_wakes_the_app_only_after_its_own_look() {
+        let s = |n| Some(Duration::from_secs(n));
+        for level in [40, 60, 80] {
+            assert!(trim_must_wake(level, s(40)), "level {level}");
+            // In view, or about to look by itself.
+            assert!(!trim_must_wake(level, None) && !trim_must_wake(level, s(5)) && !trim_must_wake(level, s(30)), "level {level}");
+        }
+        // Every hide sends this one.
+        assert!(!trim_must_wake(20, s(40)));
+    }
 
     #[test]
     fn every_android_level_maps_to_its_response() {

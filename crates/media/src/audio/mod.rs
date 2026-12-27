@@ -409,6 +409,10 @@ impl AudioSink {
         if !playing {
             st.underrun = false;
         }
+        drop(st);
+        if playing {
+            mixer().start();
+        }
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -515,7 +519,6 @@ pub(crate) fn resample_linear(frames: &[[f32; 2]], from: u32, to: u32) -> Vec<[f
 
 struct Mixer {
     inner: Mutex<MixerInner>,
-    cv: std::sync::Condvar,
 }
 
 #[derive(Default)]
@@ -529,7 +532,7 @@ struct MixerInner {
 
 fn mixer() -> &'static Mixer {
     static M: OnceLock<Mixer> = OnceLock::new();
-    M.get_or_init(|| Mixer { inner: Mutex::new(MixerInner::default()), cv: std::sync::Condvar::new() })
+    M.get_or_init(|| Mixer { inner: Mutex::new(MixerInner::default()) })
 }
 
 impl Mixer {
@@ -541,6 +544,13 @@ impl Mixer {
         let mut m = self.lock();
         m.sinks.retain(|w| w.strong_count() > 0);
         m.sinks.push(Arc::downgrade(s));
+        drop(m);
+        self.start();
+    }
+
+    /// Start the thread if it is not running.
+    fn start(&'static self) {
+        let mut m = self.lock();
         if !m.running {
             m.running = true;
             drop(m);
@@ -548,8 +558,6 @@ impl Mixer {
             if spawned.is_err() {
                 self.lock().running = false;
             }
-        } else {
-            self.cv.notify_all();
         }
     }
 
@@ -564,8 +572,9 @@ impl Mixer {
         m.sinks.iter().filter_map(|w| w.upgrade()).collect()
     }
 
-    /// The mixer thread: open the device, mix until no sink is left for a
-    /// while, then close the device and exit (restarted on demand).
+    /// The mixer thread: open the device, mix until no sink has played for a
+    /// while, then close the device, which costs power also for silence, and
+    /// exit. A new sink and one that plays again start it.
     fn run(&'static self) {
         let mut backend: Box<dyn Backend> = match open_backend() {
             Ok(b) => b,
@@ -606,11 +615,15 @@ impl Mixer {
                 }
             };
             let sinks = self.live_sinks();
-            if sinks.is_empty() {
+            let plays = |s: &SinkShared| s.st.lock().unwrap_or_else(|e| e.into_inner()).playing;
+            if !sinks.iter().any(|s| plays(s)) {
                 let since = *idle_since.get_or_insert_with(Instant::now);
-                if since.elapsed() > Duration::from_secs(10) {
+                // (The file of RH_AUDIO_DUMP would begin anew.)
+                if since.elapsed() > OUTPUT_REST && dump.is_none() {
                     let mut m = self.lock();
-                    if m.sinks.iter().all(|w| w.strong_count() == 0) {
+                    // A sink that begins to play after this look finds that
+                    // the thread does not run, and starts another.
+                    if !m.sinks.iter().filter_map(Weak::upgrade).any(|s| plays(&s)) {
                         m.running = false;
                         crate::perf::clear_decoder_note(OUTPUT_NOTE);
                         return;
@@ -662,6 +675,9 @@ impl Mixer {
         }
     }
 }
+
+/// How long the output stays open for silence.
+const OUTPUT_REST: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(10) };
 
 /// `about:media` note id of the mixer's output line.
 const OUTPUT_NOTE: usize = 0xA0D1_FFFE;

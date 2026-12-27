@@ -23,6 +23,12 @@ pub(crate) fn embedding_headers(headers: &[(String, String)]) -> (Vec<(String, b
     (csp, (!xfo.is_empty()).then(|| xfo.join(", ")))
 }
 
+/// Whether a frame's response may not be shown under `ancestors`.
+pub(crate) fn refuses_embedding(url: &Url, headers: &[(String, String)], ancestors: &[String]) -> bool {
+    let (csp, xfo) = embedding_headers(headers);
+    url.is_http() && (!csp.is_empty() || xfo.is_some()) && frame_response_blocked(&csp, xfo.as_deref(), url, ancestors).0
+}
+
 /// Broker-side embedding check, before sending a response body or
 /// discovering any subresources in a child renderer.
 pub fn allows_embedded_headers(url: &Url, headers: &[(String, String)], ancestors: &[String]) -> bool {
@@ -288,6 +294,9 @@ pub struct RemoteFrame {
     pub containers: Vec<FrameContainer>,
     /// The frame element is fullscreen in the owner.
     pub fullscreen: bool,
+    /// The element's used color scheme is dark: a document of another scheme
+    /// is not seen through (CSS Color Adjustment 1).
+    pub dark: bool,
 }
 
 /// The child addresses an ancestor with (0, 0). In an ancestor's renderer,
@@ -984,6 +993,7 @@ impl Page {
                         & (rabbithole_script::SANDBOX_NO_POPUPS | rabbithole_script::SANDBOX_KEEP_IN_POPUPS) != 0,
                     containers: self.frame_containers(frame.node, outer),
                     fullscreen: self.doc.is_fullscreen(frame.node),
+                    dark: self.styles.get(frame.node).is_some_and(|s| s.color_scheme_dark),
                 });
             } else if let Some(local) = &frame.page {
                 // Only the renderer root's scroll is controlled by the

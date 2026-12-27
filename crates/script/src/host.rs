@@ -26,6 +26,18 @@ impl NodeRef {
     }
 }
 
+/// One [`Look`](rabbithole_net::wake::Look) for each thing a document waits for.
+#[derive(Default)]
+pub struct NetworkLooks {
+    pub scripts: rabbithole_net::wake::Look,
+    pub modules: rabbithole_net::wake::Look,
+    pub fetches: rabbithole_net::wake::Look,
+    pub reads: rabbithole_net::wake::Look,
+    pub sockets: rabbithole_net::wake::Look,
+    pub workers: rabbithole_net::wake::Look,
+    pub waiters: rabbithole_net::wake::Look,
+}
+
 /// Event target identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetKey {
@@ -125,14 +137,20 @@ impl<T> std::ops::DerefMut for Revised<T> {
 
 /// The event types the page listens for anywhere. The embedder asks after
 /// every step of the page, and pages have thousands of listeners.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Listened {
-    /// Types with a listener or handler.
-    pub types: std::collections::HashSet<String>,
-    /// Types with a listener that may cancel the event (not passive).
-    pub blocking: std::collections::HashSet<String>,
+    /// Types with a listener or handler, and how many.
+    pub types: HashMap<String, usize>,
+    /// Types with a listener that may cancel the event (not passive), and how many.
+    pub blocking: HashMap<String, usize>,
     /// See `ScriptHost::touch_listeners`.
     pub touch: (bool, bool),
+    /// See `ScriptHost::touch_targets`.
+    pub touch_nodes: std::collections::HashSet<NodeId>,
+    pub touch_anywhere: bool,
+    /// Nodes of this document with a listener, passive or not, that hears a
+    /// finger go down.
+    pub touch_start_nodes: std::collections::HashSet<NodeId>,
 }
 
 /// Debug builds, and runs with `RH_VERIFY_LISTENERS=1`, read the listener
@@ -142,10 +160,72 @@ fn verify_listeners() -> bool {
     *ON.get_or_init(|| cfg!(debug_assertions) || std::env::var("RH_VERIFY_LISTENERS").is_ok_and(|v| v == "1"))
 }
 
+/// Whether listeners of this type are part of [`Listened::touch`].
+fn touch_type(ty: &str) -> bool {
+    ty.starts_with("touch") || ty.starts_with("pointer") || ty.ends_with("pointercapture")
+}
+
 impl HostState {
+    /// Add `listener` to the ones of `key`. What [`HostState::listened`] keeps follows, so that a
+    /// page that adds listeners all the time does not have all of them read at every step.
+    pub(crate) fn push_listener(&mut self, key: TargetKey, listener: Listener) {
+        let before = self.listener_revision();
+        let (ty, blocking) = (listener.ty.clone(), !listener.passive);
+        self.listeners.entry(key).or_default().push(listener);
+        *self.listener_counts.entry((key, ty.clone())).or_insert(0) += 1;
+        let at = self.listener_revision();
+        self.keep_listened(before, at, |l| {
+            // (Which nodes these are on counts, too: read again.)
+            if matches!(&*ty, "touchstart" | "touchmove" | "pointerdown") { return false; }
+            l.touch.1 |= touch_type(&ty);
+            if blocking { *l.blocking.entry(ty.clone()).or_insert(0) += 1; }
+            *l.types.entry(ty).or_insert(0) += 1;
+            true
+        });
+    }
+
+    /// Take the listener at `pos` of the ones of `key` out.
+    pub(crate) fn take_listener(&mut self, key: TargetKey, pos: usize) -> Listener {
+        let before = self.listener_revision();
+        let listener = self.listeners.get_mut(&key).expect("listeners of the target").remove(pos);
+        let counted = !listener.removed.replace(true);
+        let mut dropped = 0;
+        if let std::collections::hash_map::Entry::Occupied(mut count) = self.listener_counts.entry((key, listener.ty.clone())) {
+            dropped = (*count.get()).min(1);
+            if *count.get() <= 1 { count.remove(); } else { *count.get_mut() -= 1; }
+        }
+        let at = self.listener_revision();
+        let (ty, blocking) = (&listener.ty, !listener.passive);
+        self.keep_listened(before, at, |l| {
+            // (What is left of the touch listeners is read again.)
+            if !counted || dropped == 0 || touch_type(ty) { return false; }
+            let mut less = |map: &mut HashMap<String, usize>| {
+                let Some(n) = map.get_mut(ty) else { return false };
+                *n -= 1;
+                if *n == 0 { map.remove(ty); }
+                true
+            };
+            less(&mut l.types) && (!blocking || less(&mut l.blocking))
+        });
+        listener
+    }
+
+    /// Bring the kept answer from `before` to `at` with `change`; dropped when that cannot tell.
+    fn keep_listened(&mut self, before: (u64, u64), at: (u64, u64), change: impl FnOnce(&mut Listened) -> bool) {
+        let kept = self.listened.get_mut();
+        if let Some((seen, l)) = kept.as_mut().filter(|k| k.0 == before) {
+            if change(Rc::make_mut(l)) { *seen = at; } else { *kept = None; }
+        }
+    }
+
     /// [`Listened`] of the listeners there are now.
+    /// Changes whenever the listener tables were touched.
+    pub(crate) fn listener_revision(&self) -> (u64, u64) {
+        (self.listeners.revision, self.listener_counts.revision)
+    }
+
     pub(crate) fn listened(&self) -> Rc<Listened> {
-        let at = (self.listeners.revision, self.listener_counts.revision);
+        let at = self.listener_revision();
         let mut kept = self.listened.borrow_mut();
         if let Some((seen, l)) = kept.as_ref() {
             if *seen == at {
@@ -162,20 +242,39 @@ impl HostState {
     fn read_listened(&self) -> Listened {
         let mut out = Listened::default();
         for l in self.listeners.values().flatten() {
-            if !l.passive && !l.removed.get() && !out.blocking.contains(&l.ty) { out.blocking.insert(l.ty.clone()); }
+            if l.passive || l.removed.get() { continue; }
+            match out.blocking.get_mut(&l.ty) {
+                Some(n) => *n += 1,
+                None => { out.blocking.insert(l.ty.clone(), 1); }
+            }
         }
         let (mut blocking, mut any) = (false, false);
         for ((key, ty), count) in self.listener_counts.iter() {
             if *count == 0 { continue; }
-            if !out.types.contains(ty) { out.types.insert(ty.clone()); }
-            if ty.starts_with("touch") || ty.starts_with("pointer") || ty.ends_with("pointercapture") { any = true; }
+            match out.types.get_mut(ty) {
+                Some(n) => *n += count,
+                None => { out.types.insert(ty.clone(), *count); }
+            }
+            if touch_type(ty) { any = true; }
+            if ty == "touchstart" || ty == "pointerdown" {
+                if let TargetKey::Node(n) = key {
+                    if n.doc == 0 { out.touch_start_nodes.insert(n.node); }
+                }
+            }
             if ty != "touchstart" && ty != "touchmove" { continue; }
             let (mut registered, mut cancels) = (0, false);
             for l in self.listeners.get(key).into_iter().flatten().filter(|l| l.ty == *ty && !l.removed.get()) {
                 registered += 1;
                 cancels |= !l.passive;
             }
-            blocking |= cancels || *count > registered && !matches!(key, TargetKey::Window);
+            if cancels || *count > registered && !matches!(key, TargetKey::Window) {
+                blocking = true;
+                match key {
+                    TargetKey::Node(n) if n.doc == 0 => { out.touch_nodes.insert(n.node); }
+                    TargetKey::Node(_) | TargetKey::Window => out.touch_anywhere = true,
+                    TargetKey::Object(_) => {}
+                }
+            }
         }
         out.touch = (blocking, any);
         out
@@ -214,6 +313,8 @@ pub struct HostState {
     /// The same for the collections a document keeps (`node::DocumentList`
     /// order).
     pub document_lists: [rabbithole_js::SymbolId; 6],
+    /// The private slot of a document's `getElementsByName` lists.
+    pub name_lists: rabbithole_js::SymbolId,
     /// Request/Response internal slots (`fetch::FETCH_SLOTS` order).
     pub fetch_slots: Vec<rabbithole_js::SymbolId>,
     /// Private GC edges for files in form entries and the source of each iterator.
@@ -270,6 +371,8 @@ pub struct HostState {
     pub grace_until: f64,
     /// Time (ms) of the last `run_timers` call.
     pub last_tick: f64,
+    /// The same moment on the system's clock.
+    pub last_tick_at: Option<std::time::Instant>,
     /// The page visibility `visibilitychange` was last fired for.
     pub last_hidden: bool,
     /// `pagehide` ran: the document is unloading and no longer visible.
@@ -354,6 +457,10 @@ pub struct HostState {
     pub console_marks: HashMap<String, f64>,
     pub console_counts: HashMap<String, u32>,
     pub pending_script_events: Vec<(NodeRef, &'static str)>,
+    /// What was last seen of the results of the network, by what waits for them.
+    pub looks: NetworkLooks,
+    /// Functions that wait for a stylesheet or font: called when a result arrives.
+    pub network_waiters: Vec<Value>,
     /// Dynamically inserted external scripts being downloaded in the background.
     pub pending_script_fetches: Vec<crate::node::PendingScriptFetch>,
     /// `fetch()` / async XHR requests running in the background.

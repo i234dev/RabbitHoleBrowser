@@ -711,3 +711,16 @@ fn changing_a_relative_offset_does_not_clamp_the_scroll_past_a_flow_margin() {
     "#);
     assert_eq!(result, "900/200/200/1000/1000/200/500/0");
 }
+
+/// The font of a list none of whose names exists follows its generic family,
+/// also after the same names were used with another one.
+#[test]
+fn lists_with_the_same_unknown_names_keep_their_own_generic_family() {
+    let (engine, mut page) = load(r#"
+      <span id=a style="font-family:Unknown">Hamburgefonstiv</span><br>
+      <span id=b style="font-family:Unknown,serif">Hamburgefonstiv</span><br>
+      <span id=c style="font-family:serif">Hamburgefonstiv</span>
+    "#);
+    let got = eval(&engine, &mut page, "((w)=>[w('a')!==w('b'),w('b')===w('c')].join())(id=>document.getElementById(id).getBoundingClientRect().width)");
+    assert_eq!(got, "true,true");
+}
