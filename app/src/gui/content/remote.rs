@@ -84,6 +84,16 @@ impl State {
     /// Whether the page has remote children placed, i.e. may need mattes.
     pub(super) fn has_children(&self) -> bool { self.enabled && !self.sent.is_empty() }
 
+    /// Where the browser draws them.
+    pub(super) fn places(&self) -> impl Iterator<Item = super::tiled_layers::CpuPart> + '_ {
+        use super::tiled_layers::CpuPart;
+        self.sent.iter().filter(|frame| !frame.clip.is_empty()).map(|frame| match frame.anchor {
+            RemoteAnchor::Document => CpuPart::Page(frame.clip),
+            RemoteAnchor::Viewport => CpuPart::Fixed(frame.clip),
+            RemoteAnchor::Sticky(_) => CpuPart::Anywhere,
+        })
+    }
+
     pub(super) fn has_anchored_child(&self) -> bool {
         self.sent.iter().any(|frame| frame.anchor != RemoteAnchor::Document && !frame.clip.is_empty())
     }

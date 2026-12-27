@@ -715,6 +715,8 @@ struct Worker {
     tile_transport: bool,
     /// The fixed, sticky and scrolling layers made from tiles (`RH_TILES_NO_LAYERS=1` off). Read once.
     tiled_layers_on: bool,
+    /// Where the last frame had pictures of a video for the browser to draw (CSS px of the page).
+    video_places: Vec<Rect>,
     layer_tiles: tiled_layers::TiledLayers,
     /// Keeps the numbers of the tiles in the frames sent in order.
     numbers: super::numbers::Numbers,
@@ -910,6 +912,7 @@ impl Worker {
             tiled_base: tiled::base_on(),
             tile_transport: tiled::transport_on(),
             tiled_layers_on: tiled_layers::layers_on(),
+            video_places: Vec::new(),
             layer_tiles,
             numbers: super::numbers::Numbers::new(generations.clone()),
             compositor: fake_compositor(),
@@ -3517,6 +3520,10 @@ impl Worker {
             // The base must come as tiles too, or the frame cannot carry layers a compositor moves.
             let animated = (want_layers && !tiled::needs_whole_paint_base(&page.display_list.items[..base_end])).then_some(&page.display_list.animated[..]);
             let mut input = tiled_layer_input(page, &p.layers, s, (w, self.view.height), (w, h), origin, animated);
+            input.gpu = tiled_layers::gpu_draws(embedded);
+            if input.gpu {
+                input.cpu_parts = self.remote.places().chain(self.video_places.iter().map(|r| tiled_layers::CpuPart::Page(*r))).collect();
+            }
             input.backdrops = self.tile_transport && backdrop_tiles() && !tiled::needs_whole_paint_base(&page.display_list.items[..base_end]);
             // The base, the layers and the sharp picture of a zoomed page share the slots of the tab.
             #[cfg(target_os = "android")]
@@ -4298,6 +4305,7 @@ impl Worker {
             page.clear_video_layers();
             Vec::new()
         };
+        self.video_places = video.iter().map(VideoLayer::place).collect();
         scrollstats::end(Stat::TailUs, tail_t);
         let pixels_t = scrollstats::start();
         let canvas = Arc::new(match (&shared_buf, defer_copy) {
@@ -5670,6 +5678,8 @@ fn tiled_layer_input<'a>(page: &'a Page, runs: &'a [(LayerKind, std::ops::Range<
         page_scroll: page.page_scroll,
         viewport_css: (page.viewport.width, page.viewport.height),
         backdrops: false,
+        gpu: false,
+        cpu_parts: Vec::new(),
     }
 }
 
