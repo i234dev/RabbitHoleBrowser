@@ -741,6 +741,16 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             String::new()
         }
         "/random-peer" => format!("{RANDOM_PROBE}<body>peer<script>parent.postMessage(window.randomStatus, '$A');</script>"),
+        // The document asks its owner for room, as embedded comments do.
+        "/grows-owner" | "/tall-owner" => format!(r#"<!doctype html><style>html{{background:#2468ac}}body{{margin:0}}iframe{{display:block;border:0;width:300px;height:{}px}}</style>
+            <script>window.seen = {{}}; addEventListener('message', e => {{ if (e.data.height) document.querySelector('iframe').style.height = e.data.height + 'px'; else Object.assign(seen, e.data); }});</script>
+            <iframe src="$B/{}"></iframe>"#, if path == "/tall-owner" { 14000 } else { 150 }, if path == "/tall-owner" { "tall-peer" } else { "grows-peer" }),
+        "/grows-peer" | "/tall-peer" => format!(r#"<!doctype html><style>body{{margin:0;background:#16c784}}p{{margin:0;height:14000px}}</style><p></p><script>
+            const tell = what => parent.postMessage(what, '$A');
+            addEventListener('resize', () => tell({{ inner: innerHeight }}));
+            addEventListener('click', e => tell({{ click: Math.round(e.clientX) + ',' + Math.round(e.clientY) }}));
+            tell({{ loads: String(performance.now()), inner: innerHeight }});
+            {}</script>"#, if path == "/grows-peer" { "tell({ height: 14000 });" } else { "" }),
         "/dense-owner" => r#"<!doctype html><style>
             body{margin:0}iframe{position:fixed;inset:0;border:0;width:100vw;height:100vh}
             #front{position:fixed;inset:10px auto auto 10px;width:50px;height:40px;background:#a73470}
@@ -2578,6 +2588,28 @@ fn desktop_scales_a_full_viewport_remote_frame_without_changing_its_css_geometry
         assert!(report.contains(line), "{report}");
     }
     assert_eq!(seen.iter().filter(|r| r.path == "/dense-peer").count(), 1);
+}
+
+/// A frame of another site much larger than the window is shown, with fewer
+/// pixels, from the start or once it grows; it was a grey box.
+#[test]
+fn desktop_a_remote_frame_taller_than_a_surface_is_shown_and_takes_clicks() {
+    let script = ["grows", "tall"].map(|page| format!("open $A/{page}-owner
+wait-load 20
+wait-eval window.seen.inner 14000
+eval window.loads=seen.loads;true
+expect-frames 1
+shot {page}
+click 120 90
+wait-eval window.seen.click 120,90
+expect-eval window.seen.loads===window.loads true")).join("\n");
+    loopback_session(&script, 12, |dir| {
+        for page in ["grows", "tall"] {
+            let shot = image::open(dir.join(format!("{page}.png"))).unwrap().into_rgb8();
+            let top = matte_top(&shot);
+            assert!(near(shot.get_pixel(150, top + 100).0, [0x16, 0xc7, 0x84]), "{page}: {:?}", shot.get_pixel(150, top + 100));
+        }
+    });
 }
 
 /// Who receives the pointer, per case and point: the browser must route a move, a press and a wheel
