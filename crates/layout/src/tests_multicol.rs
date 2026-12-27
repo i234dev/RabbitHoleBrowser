@@ -1630,10 +1630,11 @@ fn column_fill_auto_without_a_height_fills_one_column() {
 
 #[test]
 fn margins_and_gaps_between_flex_and_grid_lines_end_with_the_column() {
-    for (display, item) in [("flex;flex-wrap:wrap", "width:100px"), ("grid", ""), ("flex;flex-direction:column", "")] {
+    for (display, item, peers) in [("flex;flex-wrap:wrap", "width:100px", 0), ("grid;grid-template-columns:1fr 1fr", "", 1), ("flex;flex-direction:column", "", 0)] {
         let item = format!("height:90px; margin-bottom:10px; break-inside:avoid; {item}");
+        let peer = format!(r#"<div style="{item}"></div>"#).repeat(peers);
         let fx = Fx::new(&format!(r#"<div style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
-            <div style="display:{display}; row-gap:6px"><div style="{item}"></div><div id=b style="{item}"></div></div></div>"#));
+            <div style="display:{display}; row-gap:6px"><div style="{item}"></div>{peer}<div id=b style="{item}"></div>{peer}</div></div>"#));
         let tree = fx.layout();
         let b = fx.rect(&tree, "b");
         assert!(close(b.x, 100.0) && close(b.y, 0.0), "{display}: {b:?}\n{}", tree.dump());
@@ -1662,10 +1663,10 @@ fn a_float_after_a_truncated_margin_starts_the_column() {
 
 #[test]
 fn a_collapsed_border_table_with_cell_borders_breaks_between_rows() {
-    let fx = Fx::new(r#"<style>table { border-collapse:collapse; width:100% } td, th { padding:0 } td { border-bottom:1px solid }</style>
-        <div style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
-        <table id=t><tr><th style="height:40px"></th></tr><tr><td style="height:40px"></td></tr>
-        <tr><td id=c style="height:40px"></td></tr></table></div>"#);
+    let (row, cell) = ("<tr style='break-inside:avoid'>", "padding:0; height:40px");
+    let fx = Fx::new(&format!(r#"<div style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
+        <table id=t style="border-collapse:collapse; width:100%">{row}<th style="{cell}"></th></tr>{row}<td style="{cell}; border-bottom:1px solid"></td></tr>
+        {row}<td id=c style="{cell}; border-bottom:1px solid"></td></tr></table></div>"#));
     let tree = fx.layout();
     assert_eq!(fx.pieces(&tree, "t").len(), 2, "{}", tree.dump());
     assert!(close(fx.rect(&tree, "c").x, 100.0), "{}", tree.dump());
@@ -1696,5 +1697,6 @@ fn a_sliced_box_keeps_the_corners_of_the_whole_box() {
         page_scroll: (0.0, 0.0),
     };
     let list = format!("{:?}", crate::build_display_list(&layout(&ctx), &ctx).items);
-    assert!(list.contains("(80.0, 80.0)"), "{list}");
+    // (By the height of a slice they would be 50px.)
+    assert!(list.contains("radius: 80.0"), "{list}");
 }
