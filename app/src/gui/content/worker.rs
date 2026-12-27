@@ -3251,8 +3251,14 @@ impl Worker {
         let plan_t = scrollstats::start();
         // Layers that are tiles cost no raster per run and frame: such a page may be cut finer.
         let plan_limit = if self.tiled_layers_on && self.tiled_base { tiled_layers::MAX_PIECES } else { LayerPlan::MAX_LAYERS };
-        let plan = if layered { page.display_list.layer_plan_with_limit(plan_limit) } else { Err("no-fixed") };
-        let nested_sticky = has_nested_sticky(&page.display_list);
+        // Sticky boxes that do not move at any scroll this canvas serves are content like any
+        // other: an advertisement as tall as its container inside a clip made each step of a
+        // scroll paint the whole page.
+        let still = page.display_list.still_sticky(sx, (oy.min(sy), (oy + h as f32 / s - vp.height).max(sy)), (page.viewport.width, page.viewport.height));
+        let plan = if layered {
+            page.display_list.layer_plan_with_limit(plan_limit).or_else(|why| if why == "too-many-layers" { page.display_list.layer_plan_around(plan_limit, &still) } else { Err(why) })
+        } else { Err("no-fixed") };
+        let nested_sticky = has_nested_sticky(&page.display_list, &still);
         let scroll_free = !page.layout.depends_on_page_scroll() && !self.legacy_scroll && !legacy_scroll_paint();
         // The canvas origin is on a whole device pixel: tiles can be cut at it.
         let whole_origin = ((origin.0 * s) - (origin.0 * s).round()).abs() < 1e-3;
@@ -3269,13 +3275,13 @@ impl Worker {
                 if self.remote.has_fixed_child() && !fixed_in_own_layers(&page.display_list, &plan) {
                     return Err("nested-fixed-frame");
                 }
-                if self.remote.has_sticky_child() && !layers_are_scroll_free(&page.display_list, &plan) {
+                if self.remote.has_sticky_child() && !layers_are_scroll_free(&page.display_list, &plan, &still) {
                     return Err("nested-sticky-frame");
                 }
                 // Layers that are tiles are bounded by the tile budgets, not by this one: only a
                 // plan the layer tiles decline is staged (and flattened when it does not fit).
                 let tiled = self.tiled_layers_on && self.tiled_base && scroll_free && whole_origin && !nested_sticky
-                    && layers_are_scroll_free(&page.display_list, &plan)
+                    && layers_are_scroll_free(&page.display_list, &plan, &still)
                     && self.layer_tiles.would_take(&tiled_layers::LayerInput {
                         backdrops: self.tile_transport && backdrop_tiles() && !tiled::needs_whole_paint_base(&page.display_list.items[..plan.base]),
                         ..tiled_layer_input(page, &plan.layers, s, (w, self.view.height), (w, h), origin, None)
@@ -3286,7 +3292,7 @@ impl Worker {
             }
             Ok(plan)
         });
-        let mut independent = plan.as_ref().is_ok_and(|p| layers_are_scroll_free(&page.display_list, p));
+        let mut independent = plan.as_ref().is_ok_and(|p| layers_are_scroll_free(&page.display_list, p, &still));
         // A marker baked into a moving clip cannot move independently of
         // that clip. Use one raster in that case, so the browser can apply
         // the painted scroll offset to all its children's anchors.
@@ -3323,7 +3329,7 @@ impl Worker {
             let plan = layers_only(plan, page.display_list.items.len(), plan_limit);
             // (The whole list in one scrolling layer: a fixed box in it may be
             // inside a group, where the runs are not looked for.)
-            independent = layers_are_scroll_free(&page.display_list, &plan) && !(has_page_fixed && plan.layers.iter().all(|l| l.0 == LayerKind::Scroll));
+            independent = layers_are_scroll_free(&page.display_list, &plan, &still) && !(has_page_fixed && plan.layers.iter().all(|l| l.0 == LayerKind::Scroll));
             Some(plan)
         } else {
             plan
@@ -3335,7 +3341,7 @@ impl Worker {
         // (it would be painted for one scroll position inside the canvas).
         let reusable = scroll_free && match &plan {
             Some(_) => independent,
-            None => !has_page_fixed,
+            None => page.display_list.fixed_bounds.is_empty() && page.display_list.sticky.iter().zip(&still).all(|(p, s)| p.port.is_some() || *s),
         };
         // A layer that reads the pixels below it is a snapshot of one scroll
         // position: it must be painted again as the page scrolls.
@@ -3641,7 +3647,7 @@ impl Worker {
             pp.dy = dy;
             if scrollstats::on() {
                 scrollstats::trace(&format!("reuse depends_on_scroll={} layers_free={} scroll_free={scroll_free} reusable={reusable} backdrop={backdrop} fixed_scroll={} split_same={} can_reuse={can_reuse} compatible={compatible} exact={exact} dy={dy} canvas={}x{} want={w}x{h} scale_same={} origin_x_same={} damage={}",
-                    page.layout.depends_on_page_scroll(), plan.as_ref().map_or(false, |p| layers_are_scroll_free(&page.display_list, p)),
+                    page.layout.depends_on_page_scroll(), plan.as_ref().map_or(false, |p| layers_are_scroll_free(&page.display_list, p, &still)),
                     fixed_scroll.is_some(), same_split(&c), c.canvas.width(), c.canvas.height(), (c.scale - s).abs() < 1e-4, c.origin.0 == origin.0, damage.as_ref().map_or("none".to_string(), |d| format!("{}r/{:.0}css2", d.len(), d.iter().map(|r| r.w * r.h).sum::<f32>()))));
             }
             if scrollstats::on() && damage.is_none() && compatible && exact {
@@ -5501,10 +5507,10 @@ fn layers_only(plan: Option<LayerPlan>, items: usize, limit: usize) -> LayerPlan
 }
 
 /// Does a sticky box sit inside another one? Its own travel then adds to
-/// its ancestor's.
-fn has_nested_sticky(list: &DisplayList) -> bool {
+/// its ancestor's. (Not the ones that are `still`: neither moves.)
+fn has_nested_sticky(list: &DisplayList, still: &[bool]) -> bool {
     use rabbithole_engine::layout::HitScope;
-    list.sticky.iter().any(|p| !matches!(list.hits.scopes.get(p.scope as usize).map(|n| n.scope), Some(HitScope::Sticky { ancestor: None, .. })))
+    list.sticky.iter().zip(still).any(|(p, still)| !still && !matches!(list.hits.scopes.get(p.scope as usize).map(|n| n.scope), Some(HitScope::Sticky { ancestor: None, .. })))
 }
 
 /// How far a sticky layer painted at its `at` scroll can move (device px,
@@ -6105,11 +6111,11 @@ fn merge_layer_rows(rows: &mut Vec<(u32, u32)>) {
 /// `plan`, so that the base canvas and the document layers do not depend on
 /// the page scroll? (A fixed box nested in a clip, or a sticky box that is
 /// not the first item of its layer, is painted for one scroll position
-/// inside the layer it is in.)
-fn layers_are_scroll_free(list: &DisplayList, plan: &LayerPlan) -> bool {
+/// inside the layer it is in, unless it is `still` at all of them.)
+fn layers_are_scroll_free(list: &DisplayList, plan: &LayerPlan, still: &[bool]) -> bool {
     if !fixed_in_own_layers(list, plan) { return false; }
     // Every page-scrolled sticky box starts a sticky run of its own.
-    list.sticky.iter().filter(|p| p.port.is_none()).all(|p| {
+    list.sticky.iter().zip(still).filter(|(p, still)| p.port.is_none() && !**still).all(|(p, _)| {
         plan.layers.iter().any(|(kind, range)| matches!(kind, LayerKind::Sticky(n) | LayerKind::StickyBackdrop(n) if list.sticky[*n].item == p.item) && range.start == p.item)
     }) && {
         // ... and no fixed box hides inside a sticky run.

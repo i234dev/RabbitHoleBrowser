@@ -110,6 +110,29 @@ fn text_of(b: &LayoutBox) -> String {
 }
 
 #[test]
+fn sticky_boxes_are_still_where_the_scroll_does_not_move_them() {
+    // The first has no room, the second moves from 500 to 900 px with one in it, the third is in a
+    // scroller of its own.
+    let fx = Fixture::new("<div class=c><p class=s></p></div><div style='height:400px'></div><div class=c style='height:500px'><p class=s><b class=s></b></p></div>\
+        <div style='overflow:auto;height:100px'><p class=s></p></div><div style='height:3000px'></div>",
+        "body,p{margin:0}.c,p{height:100px}.s{position:sticky;top:0}b{display:block;height:20px}");
+    let mut list = fx.display_list();
+    let view = (800.0, 600.0);
+    for (from, to, expected) in [(0.0, 300.0, [true, true, true, false]), (0.0, 500.0, [true, true, true, false]), (0.0, 510.0, [true, false, false, false]), (600.0, 700.0, [true, false, false, false]), (950.0, 2000.0, [true, true, false, false])] {
+        list.update_page_scroll((0.0, from), view);
+        assert_eq!(list.still_sticky(0.0, (from, to), view), expected, "{from} to {to}");
+    }
+    // Between two scrolls of the range the list is the same.
+    let items = |list: &crate::DisplayList| format!("{:?}", list.items);
+    list.update_page_scroll((0.0, 0.0), view);
+    let first = items(&list);
+    list.update_page_scroll((0.0, 480.0), view);
+    assert_eq!(items(&list), first);
+    list.update_page_scroll((0.0, 510.0), view);
+    assert_ne!(items(&list), first);
+}
+
+#[test]
 fn nested_scrollers_index_only_their_nonempty_paint_phases() {
     let fx = Fixture::new("<main id=outer><div id=inner><p>scroll</p></div></main>",
         "body{margin:0}main,div{height:40px;overflow:hidden}main{width:80px}div{width:160px}p{width:320px;margin:0}");
