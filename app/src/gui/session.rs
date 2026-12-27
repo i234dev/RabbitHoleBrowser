@@ -3319,4 +3319,22 @@ mod web_compat_tests {
         assert_eq!(s.run_script(&script), 0);
         s.finish();
     }
+
+    #[test]
+    fn a_fragment_navigation_targets_its_element_and_fires_popstate() {
+        let port = serve(&[("/t", "<!doctype html><style>:target{color:rgb(255,0,0)}</style><a href='#según' style='display:block;width:200px;height:100px'>go</a><a id=a2 href='#a%20b'>b</a><div style=height:1500px></div><p id=one>1</p><p id='según'>2</p><p id='a b'>3</p><div style=height:2000px></div><script>window.log=[];const at=()=>{const t=document.querySelector(':target');return t?t.id.replace(' ','_')+(getComputedStyle(t).color=='rgb(255,0,0)'||getComputedStyle(t).color=='rgb(255, 0, 0)'?'':'!'):'-'};addEventListener('popstate',()=>log.push('pop,'+at()));addEventListener('hashchange',()=>log.push('hash,'+at()));</script>")]);
+        let mut s = Session::new(None, false).unwrap();
+        // What is the target now, then the events since the last look.
+        let step = |does: &str, state: &str| format!("eval setTimeout(()=>{{{does}}}),0\nwait-eval at()+'/'+log.join(';') {state}\neval log.length=0\n");
+        let mut script = format!("open http://127.0.0.1:{port}/t#one\nwait-load 20\nwait-eval at()+'/'+log.join(';') one/\nwait-eval scrollY>1000 true\n");
+        // A click of the user's, on a name that is not ASCII.
+        script += "eval scrollTo(0,0)\nclick 20 20\nwait-eval at()+'/'+log.join(';') según/pop,one;hash,según\nwait-eval scrollY>1000 true\neval log.length=0\n";
+        script += &step("a2.click()", "a_b/pop,según;hash,a_b");
+        script += &step("history.pushState(1,'','#other')", "a_b/");
+        script += &step("location.hash='one'", "one/pop,a_b;hash,one");
+        script += &step("location.hash='nowhere'", "-/pop,one;hash,-");
+        script += "back\nwait-eval at()+'/'+(log.length>1) one/true\n";
+        assert_eq!(s.run_script(&script), 0);
+        s.finish();
+    }
 }

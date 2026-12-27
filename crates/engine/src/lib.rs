@@ -3831,6 +3831,9 @@ impl Engine {
         if let Some(sheet) = page.cosmetic_sheet.clone() {
             page.sheets.push(sheet);
         }
+        if let Some(fragment) = page.url.fragment.clone() {
+            page.set_target(Some(&fragment));
+        }
         self.restyle(&mut page);
         page
     }
@@ -5473,10 +5476,10 @@ impl Page {
     /// top of the document for an empty fragment or `top`. Clamped to the
     /// scrollable range. `None` when the fragment names nothing.
     pub fn fragment_scroll(&self, fragment: &str) -> Option<f32> {
-        let id = fragment.trim_start_matches('#');
-        let id = rabbithole_net::percent_decode(id);
+        let fragment = fragment.trim_start_matches('#');
+        let id = rabbithole_net::percent_decode(fragment);
         let max = (self.content_height() - self.viewport.height).max(0.0);
-        if let Some(target) = self.anchor_node(&id) {
+        if let Some(target) = self.indicated_node(fragment) {
             // Contents hidden by `content-visibility: hidden` cannot be
             // scrolled to (CSS Contain 2 §4).
             if self.hidden_contents(target) {
@@ -5508,6 +5511,19 @@ impl Page {
             return Some(Rect::new(0.0, 0.0, 0.0, 0.0));
         }
         self.anchor_node(id).and_then(|node| self.rect_of(node))
+    }
+
+    /// The element a URL's fragment names: as written, then percent-decoded.
+    pub(crate) fn indicated_node(&self, fragment: &str) -> Option<NodeId> {
+        self.anchor_node(fragment).or_else(|| self.anchor_node(&rabbithole_net::percent_decode(fragment)))
+    }
+
+    /// Make the element `fragment` names the `:target`; true when that changed.
+    pub(crate) fn set_target(&mut self, fragment: Option<&str>) -> bool {
+        let id = fragment.and_then(|f| self.indicated_node(f)).and_then(|n| self.doc.attr(n, "id")).map(str::to_owned);
+        let changed = self.state.target_id != id;
+        self.state.target_id = id;
+        changed
     }
 
     pub(crate) fn anchor_node(&self, id: &str) -> Option<NodeId> {

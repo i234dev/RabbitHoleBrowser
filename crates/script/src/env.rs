@@ -86,6 +86,9 @@ pub trait HostEnv {
     fn doc(&mut self) -> &mut Document;
     fn document_url(&self) -> Url;
     fn referrer_policy(&self) -> rabbithole_net::ReferrerPolicy { Default::default() }
+    /// A fragment navigation arrived: its element becomes `:target` and is
+    /// scrolled to.
+    fn indicate_fragment(&mut self, _fragment: &str) {}
     /// `document.referrer` of this document.
     fn document_referrer(&self) -> String { String::new() }
     /// `document.referrer` of the document in frame `id`.

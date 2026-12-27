@@ -2136,6 +2136,15 @@ impl HostEnv for EngineEnv<'_> {
             nav.reload_srcdoc = self.page.srcdoc.is_some();
         }
     }
+    fn indicate_fragment(&mut self, fragment: &str) {
+        if self.page.set_target(Some(fragment)) {
+            self.page.script.dom_dirty |= self.page.has_dynamic_rules;
+        }
+        self.ensure_layout();
+        if let Some(y) = self.page.fragment_scroll(fragment) {
+            self.set_scroll(0.0, y);
+        }
+    }
     fn history_url_changed(&mut self, url: &str) {
         if !Url::parse(url).is_some_and(|url| rabbithole_script::can_rewrite_url(&self.page.url, &url)) {
             return;
@@ -4175,7 +4184,7 @@ impl Engine {
         if let Some(y) = self.fragment_scroll(page, url.fragment.as_deref().unwrap_or("")) {
             self.set_instant_page_scroll(page, 0.0, y);
         }
-        if let Some(target) = url.fragment.as_deref().and_then(|f| page.anchor_node(&rabbithole_net::percent_decode(f))) {
+        if let Some(target) = url.fragment.as_deref().and_then(|f| page.indicated_node(f)) {
             self.target_scroll_markers(page, target);
         }
         Some(ScriptOutcome::default())
