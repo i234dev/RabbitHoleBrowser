@@ -2385,6 +2385,7 @@ struct PreActivation {
     /// Checkedness before (checkbox), or the radios of the group that were
     /// checked (radio).
     was_checked: bool,
+    was_indeterminate: bool,
     group_checked: Vec<NodeRef>,
 }
 
@@ -2441,11 +2442,15 @@ fn pre_activation(path: &[EventPathEntry], bubbles: bool) -> Option<PreActivatio
         }
     }
     let (node, kind) = found?;
-    let mut pre = PreActivation { node, kind, was_checked: false, group_checked: Vec::new() };
+    let mut pre = PreActivation { node, kind, was_checked: false, was_indeterminate: false, group_checked: Vec::new() };
     match kind {
         Activation::Checkbox => {
             pre.was_checked = with_doc(node.doc, |doc| doc.is_checked(node.node));
             crate::element::set_checkedness(node, Some(!pre.was_checked));
+            pre.was_indeterminate = with_doc(node.doc, |doc| doc.attr(node.node, "data-rh-indeterminate").is_some());
+            if pre.was_indeterminate {
+                with_doc(node.doc, |doc| doc.set_state_attr(node.node, "data-rh-indeterminate", None));
+            }
         }
         Activation::Radio => {
             pre.was_checked = with_doc(node.doc, |doc| doc.is_checked(node.node));
@@ -2468,7 +2473,7 @@ fn link_after_click(path: &[EventPathEntry], bubbles: bool, before: Option<PreAc
     for entry in path.iter().take(if bubbles { path.len() } else { 1 }) {
         let TargetKey::Node(node) = entry.key else { continue };
         if with_doc(node.doc, |doc| activation_of(doc, node.node)) == Some(Activation::Link) {
-            return Some(PreActivation { node, kind: Activation::Link, was_checked: false, group_checked: Vec::new() });
+            return Some(PreActivation { node, kind: Activation::Link, was_checked: false, was_indeterminate: false, group_checked: Vec::new() });
         }
         if before.as_ref().is_some_and(|b| b.node == node && b.kind != Activation::Link) {
             break;
@@ -2647,7 +2652,12 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
     let n = pre.node;
     if canceled {
         match pre.kind {
-            Activation::Checkbox => crate::element::set_checkedness(n, Some(pre.was_checked)),
+            Activation::Checkbox => {
+                if pre.was_indeterminate {
+                    with_doc(n.doc, |doc| doc.set_state_attr(n.node, "data-rh-indeterminate", Some("")));
+                }
+                crate::element::set_checkedness(n, Some(pre.was_checked));
+            }
             Activation::Radio => {
                 crate::element::set_checkedness(n, Some(pre.was_checked));
                 for g in pre.group_checked {

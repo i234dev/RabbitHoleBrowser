@@ -1128,6 +1128,11 @@ impl FontContext {
                 return (primary, g);
             }
         }
+        // Control characters are visible (CSS Text 3 §4.1.1) as the
+        // missing glyph: a fallback face may map one to an empty glyph.
+        if ch.is_control() {
+            return (primary, 0);
+        }
         match self.fallback_for_char(ch, FontId(primary)) {
             Some(FontId(f)) => {
                 let g = self.face(f).metrics.lookup_glyph_index(ch);

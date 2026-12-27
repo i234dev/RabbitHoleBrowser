@@ -16,6 +16,7 @@ mod content_visibility;
 mod cosmetic;
 pub mod diff;
 mod editing;
+mod control_input;
 mod permissions_policy;
 pub mod forms;
 pub mod frames;
@@ -45,6 +46,7 @@ pub mod reftest;
 pub mod tile_golden;
 pub mod scripting;
 pub mod select;
+mod textarea;
 mod sizes;
 mod text;
 mod userscroll;
@@ -54,6 +56,7 @@ pub use select::{SelectStart, TextRun};
 
 pub use forms::{ChosenFile, ControlKind};
 pub use pointer::{ClickAction, Modifiers};
+pub use control_input::ControlKey;
 pub use touch::{TouchAction, TouchArea, TouchAreas, TouchPhase, TouchResult, MAX_TOUCH_AREAS};
 pub use rabbithole_net::{Body, Request, StreamedResponse};
 
@@ -505,8 +508,12 @@ pub struct Loader {
     pub max_images: usize,
     pub max_background_images: usize,
     pub max_fonts: usize,
+    /// The address of the page's icon, in the batch that loads it.
+    pub(crate) icon: Option<Url>,
     /// Device pixels per CSS pixel (picks `srcset` candidates).
     pub device_pixel_ratio: f32,
+    /// The reader prefers dark pages (picks sources with a `media`).
+    pub prefers_dark: bool,
     /// Page whose subresources are being fetched (referer / Sec-Fetch-Site).
     pub initiator: Option<Url>,
     /// The Resource Timing records of the document the requests are for.
@@ -540,6 +547,9 @@ pub struct Loader {
     /// Of the document of a frame, while it is requested: the origins of its
     /// ancestors. A response they may not embed asks for nothing.
     pub(crate) embedded_in: Vec<String>,
+    /// The object URLs a batch of images asks for, read from their page's
+    /// store when they were asked for (workers cannot reach it).
+    pub(crate) blobs: Arc<HashMap<String, Response>>,
     /// Parse `text/xml` / `application/xml` responses as XML documents
     /// (frames do; top-level views show XML sources as text).
     /// `application/xhtml+xml` and `image/svg+xml` are always XML.
@@ -764,6 +774,17 @@ fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSe
 /// with the legacy keywords).
 fn document_referrer_policy(doc: &Document) -> Option<rabbithole_net::ReferrerPolicy> {
     doc.descendants(Document::ROOT).filter_map(|n| meta_referrer_policy(doc, n)).last()
+}
+
+/// The schemes of the first `<meta name="color-scheme">` whose content is
+/// valid (HTML §4.2.5.1).
+fn document_color_scheme(doc: &Document) -> Option<String> {
+    let ident = |s: &str| s.starts_with(|c: char| c.is_alphabetic() || c == '-' || c == '_') && s.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+    doc.descendants(Document::ROOT)
+        .filter(|&n| doc.is_element(n, "meta") && doc.attr(n, "name").is_some_and(|v| v.trim().eq_ignore_ascii_case("color-scheme")))
+        .filter_map(|n| doc.attr(n, "content"))
+        .find(|v| !v.trim().is_empty() && v.split_ascii_whitespace().all(ident))
+        .map(str::to_string)
 }
 
 /// The policy element `n` gives its document.
@@ -1136,6 +1157,8 @@ pub struct LoadedPage {
     pub viewport: Viewport,
     /// The response's `Referrer-Policy` header, if any.
     pub referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
+    /// `document.referrer`: what the document's request sent.
+    pub referrer: String,
     /// The response's `Content-Security-Policy` (false) and
     /// `Content-Security-Policy-Report-Only` (true) header values.
     pub csp_headers: Vec<(String, bool)>,
@@ -1164,6 +1187,12 @@ pub struct LoadedPage {
 }
 
 impl LoadedPage {
+    /// The referrer of a document whose response no redirect loop wrote
+    /// (`data:`, `blob:`, a service worker's): what `req` would send.
+    pub fn set_referrer_of(&mut self, req: &Request) {
+        self.referrer = req.referer.as_ref().and_then(|from| rabbithole_net::cors::referrer_for(from, &req.url, req.referrer_policy)).unwrap_or_default();
+    }
+
     /// `loader` for requests made in this document's name after loading
     /// (deferred script downloads).
     pub fn bind_loader(&self, loader: &Loader) -> Loader {
@@ -1231,7 +1260,9 @@ impl Default for Loader {
             max_images: 120,
             max_background_images: 40,
             max_fonts: 24,
+            icon: None,
             device_pixel_ratio: 1.0,
+            prefers_dark: false,
             initiator: None,
             timings: None,
             origin: None,
@@ -1243,6 +1274,7 @@ impl Default for Loader {
             defer_offscreen_images: images::image_defer_default(),
             defer_scripts: false,
             embedded_in: Vec::new(),
+            blobs: Arc::default(),
             xml_documents: false,
             early: None,
             caches: Arc::new(Mutex::new(Caches::default())),
@@ -1326,8 +1358,12 @@ impl Loader {
             && !matches!(req.dest, Destination::Frame | Destination::IFrame) {
             return Err(EngineError::Fetch(format!("HTTP {}", resp.status)));
         }
+        let sent = resp.header(rabbithole_net::SENT_REFERRER).is_some();
         let mut page = bound.load_response_bound(resp, viewport, arriving.and_then(early::Arriving::finish));
         inherit_fragment(&mut page.url, &req.url);
+        if !sent {
+            page.set_referrer_of(req);
+        }
         Ok(Loaded::Page(page))
     }
 
@@ -1398,6 +1434,7 @@ impl Loader {
             self.load_html(&html, url, viewport)
         };
         page.status = resp.status;
+        page.referrer = resp.header(rabbithole_net::SENT_REFERRER).unwrap_or_default().to_string();
         page.referrer_policy = rabbithole_net::ReferrerPolicy::from_headers(&resp.headers);
         (page.csp_headers, page.x_frame_options) = frames::embedding_headers(&resp.headers);
         let policies: Vec<&str> = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("permissions-policy")).map(|(_, v)| v.as_str()).collect();
@@ -1511,6 +1548,7 @@ impl Loader {
         let t = std::time::Instant::now();
         let mut style_refusals = Vec::new();
         rabbithole_css::media::set_device_pixel_ratio(self.device_pixel_ratio);
+        rabbithole_css::media::set_color_scheme(rabbithole_css::media::ColorScheme::new(self.prefers_dark, None));
         let env = media_env(viewport, self.load_scripts);
         let mut late_sheets = Vec::new();
         let wait = if self.defer_scripts { Wait::InUse(&mut late_sheets) } else { Wait::All };
@@ -1620,6 +1658,7 @@ impl Loader {
             x_frame_options: None,
             permissions_policy: None,
             reporting_endpoints: Vec::new(),
+            referrer: String::new(),
             resource_timings: ResourceTimings::default(),
             early: self.early.clone(),
             request_policy: (self.referrer_policy, self.element_referrer_policies.clone()),
@@ -1663,8 +1702,10 @@ impl Loader {
         let mut sources: Vec<(Src, Option<NodeId>, Option<NodeId>)> = Vec::new();
         // `<link>` elements with integrity metadata.
         let mut link_integrity: HashMap<NodeId, String> = HashMap::new();
+        // Alternate style sheets nobody enabled: fetched, not applied.
+        let mut unapplied: std::collections::HashSet<NodeId> = Default::default();
         let quirks = doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks;
-        let scan = |root: NodeId, scope: Option<NodeId>, sources: &mut Vec<(Src, Option<NodeId>, Option<NodeId>)>, link_integrity: &mut HashMap<NodeId, String>| {
+        let mut scan = |root: NodeId, scope: Option<NodeId>, sources: &mut Vec<(Src, Option<NodeId>, Option<NodeId>)>, link_integrity: &mut HashMap<NodeId, String>| {
             for n in doc.descendants(root) {
                 let Some(el) = doc.element(n) else { continue };
                 // With scripting enabled `<noscript>` content is inert raw text
@@ -1673,7 +1714,18 @@ impl Loader {
                 if matches!(el.tag.as_str(), "style" | "link") && self.load_scripts && in_noscript(doc, n) {
                     continue;
                 }
-                if let Some((source, text)) = doc.sheet_overrides.get(&n) {
+                // A disabled link has no style sheet and requests none.
+                if el.tag == "link" {
+                    if el.attr("disabled").is_some() {
+                        continue;
+                    }
+                    if el.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("alternate")))
+                        && !doc.enabled_sheet_links.contains(&n)
+                    {
+                        unapplied.insert(n);
+                    }
+                }
+                if let Some((source, text)) = doc.sheet_overrides.get(&n).filter(|_| !unapplied.contains(&n)) {
                     // Sheet modified through the CSSOM (insertRule, ...).
                     if el.tag == "link" || *source == doc.text_content(n) {
                         let media = el.attr("media").map(|m| m.to_string());
@@ -1824,6 +1876,9 @@ impl Loader {
         // ids: the style engine tells sheets apart by id.
         let mut occurrences: HashMap<Src, u32> = HashMap::new();
         for (s, scope, elem) in sources {
+            if elem.is_some_and(|n| unapplied.contains(&n)) {
+                continue;
+            }
             if let Some(root) = scope {
                 if let Some(&i) = shadow_sheet_of.get(&s) {
                     sheets[i].shadow_scopes.push(root);
@@ -1904,6 +1959,7 @@ impl Loader {
     /// the cache, so that collecting them later does not wait for the
     /// network. Runs on a background thread.
     pub(crate) fn fetch_css_with_imports(&self, urls: &[CssRequest], env: MediaEnv) {
+        rabbithole_css::media::set_color_scheme(rabbithole_css::media::ColorScheme::new(self.prefers_dark, None));
         let mut level = urls.to_vec();
         for _ in 0..MAX_IMPORT_DEPTH {
             if level.is_empty() {
@@ -2272,6 +2328,8 @@ impl Loader {
             request = request.with_referer(referrer);
         }
         request = self.claim(request);
+        // Nobody is asked for a password because of an icon.
+        request.user_activation = self.icon.as_ref() != Some(url);
         let cors = cors.map(|credentials| (self.cors_origin(), credentials));
         if let Some((_, credentials)) = &cors {
             if self.client_origin().is_none() {
@@ -2990,6 +3048,8 @@ pub struct Engine {
     pub start: std::time::Instant,
     /// Device pixels per CSS pixel (see [`Engine::set_device_pixel_ratio`]).
     pub device_pixel_ratio: f32,
+    /// The reader prefers dark pages (see [`Engine::set_prefers_dark`]).
+    pub(crate) prefers_dark: bool,
     /// The whole display in CSS pixels, when the embedder knows it (see [`Engine::set_screen_size`]).
     pub screen_size: Option<(f32, f32)>,
     /// How `confirm()`/`prompt()` are answered on newly built pages
@@ -3055,6 +3115,8 @@ pub struct Page {
     /// The document's referrer policy (`Referrer-Policy` header, then
     /// `<meta name=referrer>`), for the navigations it starts.
     pub referrer_policy: rabbithole_net::ReferrerPolicy,
+    /// `document.referrer`.
+    pub(crate) referrer: String,
     /// Content Security Policy header values of the document's response
     /// (`true`: report-only).
     pub csp_headers: Vec<(String, bool)>,
@@ -3100,6 +3162,10 @@ pub struct Page {
     pub script: ScriptState,
     /// Hash of the document's stylesheet sources (to detect changes).
     pub sheet_signature: u64,
+    /// The reader prefers dark. In a frame: its element's used scheme is dark.
+    pub prefers_dark: bool,
+    /// The schemes the document's `<meta name=color-scheme>` lists.
+    pub(crate) color_scheme_meta: Option<String>,
     /// Collect the sheets once more at the next flush (the cosmetic filter
     /// sheet depends on the classes and ids present after scripts ran: set
     /// when the `load` event fires).
@@ -3115,6 +3181,8 @@ pub struct Page {
     pub scroll_anchored: bool,
     /// Layout count and snap signatures at the last re-snap check.
     pub(crate) snap_layouts: u64,
+    /// The root's `scroll-snap-type` at the last check.
+    pub(crate) snap_root: Option<(bool, bool, bool)>,
     pub(crate) initial_scroll: snap::InitialScroll,
     pub(crate) scroll_snapshots: std::collections::HashMap<NodeId, snap::ScrollSnapshot>,
     /// A re-snap is running (its own scrolls lay out again).
@@ -3299,6 +3367,7 @@ impl Engine {
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
+            prefers_dark: false,
             screen_size: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
@@ -3333,6 +3402,7 @@ impl Engine {
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
+            prefers_dark: false,
             screen_size: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
@@ -3647,6 +3717,7 @@ impl Engine {
             }
         }
         let has_dynamic_rules = loaded.sheets.iter().any(sheet_has_dynamic_rules);
+        let target = target_id(loaded.url.fragment.as_deref());
         let loaded_sandbox = loaded.sandbox;
         let mut frame = self.frame_context.borrow_mut().take();
         let inherited_policy = frame.as_mut().and_then(|f| f.inherited_policy.take());
@@ -3673,6 +3744,7 @@ impl Engine {
             csp_headers: loaded.csp_headers,
             permissions_policy: loaded.permissions_policy,
             reporting_endpoints: loaded.reporting_endpoints,
+            referrer: loaded.referrer,
             resource_timings: loaded.resource_timings,
             early: loaded.early,
             fonts,
@@ -3694,12 +3766,13 @@ impl Engine {
             background: Color::TRANSPARENT,
             page_scroll: (0.0, 0.0),
             scroll_offsets: HashMap::new(),
-            state: MatchState::default(),
+            state: MatchState { target_id: target, ..Default::default() },
             has_dynamic_rules,
             script: ScriptState::default(),
             requested_scroll: None,
             scroll_anchored: false,
             snap_layouts: 0,
+            snap_root: None,
             initial_scroll: Default::default(),
             scroll_snapshots: Default::default(),
             snapping: false,
@@ -3723,6 +3796,8 @@ impl Engine {
             snap_held: Vec::new(),
             pointer: pointer::PointerState::default(),
             sheet_signature: 0,
+            prefers_dark: frame.as_ref().map_or(self.prefers_dark, |f| f.dark),
+            color_scheme_meta: None,
             cosmetic_rescan: false,
             cosmetic_sheet: None,
             image_state: images::ImageState::default(),
@@ -3802,6 +3877,7 @@ impl Engine {
         }
         page.script.dialog_policy = self.dialog_policy.clone();
         page.sheet_signature = stylesheet_signature(&page.doc);
+        page.color_scheme_meta = document_color_scheme(&page.doc);
         page.resources.progressive = self.loader.defer_scripts && page.frame_depth == 0;
         let mut late_sheets = std::mem::take(&mut loaded.late_sheets);
         self.apply_load_time_style_policy(&mut page, style_refusals, &mut late_sheets);
@@ -3823,6 +3899,9 @@ impl Engine {
         page.cosmetic_sheet = self.loader.cosmetic_sheet(&page.doc, Some(&origin));
         if let Some(sheet) = page.cosmetic_sheet.clone() {
             page.sheets.push(sheet);
+        }
+        if let Some(fragment) = page.url.fragment.clone() {
+            page.set_target(Some(&fragment));
         }
         self.restyle(&mut page);
         page
@@ -4320,8 +4399,10 @@ impl Engine {
             registry.update_focus(page.frame_id, node, update);
             if registry.document_has_focus(page.frame_id) { node } else { None }
         };
+        let ring = page.state.focus_visible;
         let changed = self.update_page_focus(page, focused);
-        if changed && page.has_dynamic_rules {
+        // (The focus ring is the user agent's own `:focus-visible` rule.)
+        if changed && (page.has_dynamic_rules || ring || page.state.focus_visible) {
             self.restyle(page);
         }
         changed
@@ -4406,6 +4487,53 @@ fn empty_layout() -> LayoutTree {
     LayoutTree::empty()
 }
 
+/// `SvgTree::parse_view` for a document that sees the preference `dark`.
+fn parse_svg(text: &str, viewport: Option<(f32, f32)>, fragment: Option<&str>, dark: bool) -> Option<rabbithole_svg::SvgTree> {
+    let before = rabbithole_css::media::color_scheme();
+    rabbithole_css::media::set_color_scheme(rabbithole_css::media::ColorScheme::new(dark, None));
+    let tree = rabbithole_svg::SvgTree::parse_view(text, viewport, fragment);
+    rabbithole_css::media::set_color_scheme(before);
+    tree
+}
+
+/// An SVG document as an image, for elements of one color scheme.
+fn svg_image(text: &Arc<str>, fragment: &Option<String>, dark: bool) -> Option<Image> {
+    let tree = parse_svg(text, None, fragment.as_deref(), dark)?;
+    let (w, h) = tree.resolve_size(None, None);
+    let scale = if w.max(h) < 512.0 { 2.0 } else { 1.0 };
+    let (pw, ph) = ((w * scale).round().clamp(1.0, 2048.0) as u32, (h * scale).round().clamp(1.0, 2048.0) as u32);
+    rabbithole_tls::thread_local! {
+        static SVG_FONTS: FontContext = FontContext::new();
+    }
+    let mut img = SVG_FONTS.with(|fonts| tree.rasterize(fonts, pw, ph)).with_natural_size(w.round().max(1.0) as u32, h.round().max(1.0) as u32);
+    let (iw, ih, viewbox) = tree.intrinsic_size();
+    // A zero `width` or `height` is a natural dimension of zero; a
+    // zero height follows the width through the `viewBox` ratio.
+    let zero = tree.zero_size();
+    if zero.0 || zero.1 {
+        let nw = if zero.0 { 0.0 } else { img.natural_width as f32 };
+        let nh = match viewbox.filter(|v| v.w > 0.0 && v.h > 0.0) {
+            _ if !zero.1 => img.natural_height as f32,
+            Some(v) if !zero.0 => nw * v.h / v.w,
+            _ => 0.0,
+        };
+        (img.natural_width, img.natural_height) = (nw.round() as u32, nh.round() as u32);
+    }
+    img.no_ratio = viewbox.is_none() && !(iw.is_some() && ih.is_some());
+    // Natural dimensions (CSS Images 3 §4.1 / SVG 2 §8.2): each of
+    // width and height when given in absolute units; the ratio from
+    // both of them, else from the viewBox.
+    let ratio = match (iw, ih) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+        (Some(_), Some(_)) => None,
+        _ => viewbox.filter(|v| v.w > 0.0 && v.h > 0.0).map(|v| v.w / v.h),
+    };
+    let mut vector = rabbithole_gfx::image::Vector::new(iw, ih, ratio, Box::new(SvgImageRender { text: text.clone(), fragment: fragment.clone(), dark }));
+    vector.zero_size = tree.zero_size();
+    img.vector = Some(Arc::new(vector));
+    Some(img)
+}
+
 /// Decode a raster image, or rasterize an SVG document at its intrinsic
 /// size (×2 for crispness when scaled, capped at 2048 px).
 fn decode_image(bytes: &[u8], content_type: &str, path: &str, fragment: Option<&str>) -> Option<Image> {
@@ -4413,41 +4541,15 @@ fn decode_image(bytes: &[u8], content_type: &str, path: &str, fragment: Option<&
         || path.to_ascii_lowercase().ends_with(".svg")
         || (bytes.len() > 5 && bytes.iter().take(512).any(|&b| b == b'<') && std::str::from_utf8(&bytes[..bytes.len().min(2048)]).map(|s| s.contains("<svg")).unwrap_or(false));
     if looks_svg {
-        let text = decode_text(bytes, None);
+        let text: Arc<str> = decode_text(bytes, None).into();
         let fragment = fragment.map(str::to_string);
-        let tree = rabbithole_svg::SvgTree::parse_view(&text, None, fragment.as_deref())?;
-        let (w, h) = tree.resolve_size(None, None);
-        let scale = if w.max(h) < 512.0 { 2.0 } else { 1.0 };
-        let (pw, ph) = ((w * scale).round().clamp(1.0, 2048.0) as u32, (h * scale).round().clamp(1.0, 2048.0) as u32);
-        rabbithole_tls::thread_local! {
-            static SVG_FONTS: FontContext = FontContext::new();
+        let mut img = svg_image(&text, &fragment, false)?;
+        if text.contains("prefers-color-scheme") {
+            let dark = svg_image(&text, &fragment, true).map(Arc::new);
+            if let Some(vector) = img.vector.as_mut().and_then(Arc::get_mut) {
+                vector.dark = dark;
+            }
         }
-        let mut img = SVG_FONTS.with(|fonts| tree.rasterize(fonts, pw, ph)).with_natural_size(w.round().max(1.0) as u32, h.round().max(1.0) as u32);
-        let (iw, ih, viewbox) = tree.intrinsic_size();
-        // A zero `width` or `height` is a natural dimension of zero; a
-        // zero height follows the width through the `viewBox` ratio.
-        let zero = tree.zero_size();
-        if zero.0 || zero.1 {
-            let nw = if zero.0 { 0.0 } else { img.natural_width as f32 };
-            let nh = match viewbox.filter(|v| v.w > 0.0 && v.h > 0.0) {
-                _ if !zero.1 => img.natural_height as f32,
-                Some(v) if !zero.0 => nw * v.h / v.w,
-                _ => 0.0,
-            };
-            (img.natural_width, img.natural_height) = (nw.round() as u32, nh.round() as u32);
-        }
-        img.no_ratio = viewbox.is_none() && !(iw.is_some() && ih.is_some());
-        // Natural dimensions (CSS Images 3 §4.1 / SVG 2 §8.2): each of
-        // width and height when given in absolute units; the ratio from
-        // both of them, else from the viewBox.
-        let ratio = match (iw, ih) {
-            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
-            (Some(_), Some(_)) => None,
-            _ => viewbox.filter(|v| v.w > 0.0 && v.h > 0.0).map(|v| v.w / v.h),
-        };
-        let mut vector = rabbithole_gfx::image::Vector::new(iw, ih, ratio, Box::new(SvgImageRender { text, fragment }));
-        vector.zero_size = tree.zero_size();
-        img.vector = Some(Arc::new(vector));
         return Some(img);
     }
     Image::decode(bytes)
@@ -4456,9 +4558,10 @@ fn decode_image(bytes: &[u8], content_type: &str, path: &str, fragment: Option<&
 /// Renders an SVG image document at concrete sizes (re-parsed per new
 /// size; renderings are cached by the image).
 struct SvgImageRender {
-    text: String,
+    text: Arc<str>,
     /// The `<view>` shown (URL fragment).
     fragment: Option<String>,
+    dark: bool,
 }
 
 impl rabbithole_gfx::image::VectorRender for SvgImageRender {
@@ -4466,7 +4569,7 @@ impl rabbithole_gfx::image::VectorRender for SvgImageRender {
         rabbithole_tls::thread_local! {
             static SVG_FONTS: FontContext = FontContext::new();
         }
-        let tree = rabbithole_svg::SvgTree::parse_view(&self.text, Some((w, h)), self.fragment.as_deref())?;
+        let tree = parse_svg(&self.text, Some((w, h)), self.fragment.as_deref(), self.dark)?;
         Some(SVG_FONTS.with(|fonts| tree.rasterize_viewport(fonts, w, h, scale)))
     }
 }
@@ -4669,6 +4772,7 @@ fn page_media_env(page: &Page, scripting: bool, dpr: f32) -> MediaEnv {
     if page.frame_depth == 0 {
         rabbithole_css::media::set_device_size(Some(MEDIA_SCREEN.with(|s| s.get()).unwrap_or((page.viewport.width, page.viewport.height))));
     }
+    rabbithole_css::media::set_color_scheme(page.color_scheme());
     let mut env = media_env(page.viewport, scripting);
     if page.frame_depth > 0 {
         // A frame's viewport is clamped to 1px; a collapsed frame is 0.
@@ -5229,6 +5333,11 @@ fn stylesheet_signature(doc: &Document) -> u64 {
     h.finish()
 }
 
+/// The id `:target` matches for a URL with this fragment.
+pub(crate) fn target_id(fragment: Option<&str>) -> Option<std::sync::Arc<str>> {
+    fragment.filter(|f| !f.is_empty()).map(|f| rabbithole_net::percent_decode(f).into())
+}
+
 fn sheet_has_dynamic_rules(sheet: &Stylesheet) -> bool {
     use rabbithole_css::selector::{Compound, Pseudo};
     fn compound_dynamic(c: &Compound) -> bool {
@@ -5466,10 +5575,10 @@ impl Page {
     /// top of the document for an empty fragment or `top`. Clamped to the
     /// scrollable range. `None` when the fragment names nothing.
     pub fn fragment_scroll(&self, fragment: &str) -> Option<f32> {
-        let id = fragment.trim_start_matches('#');
-        let id = rabbithole_net::percent_decode(id);
+        let fragment = fragment.trim_start_matches('#');
+        let id = rabbithole_net::percent_decode(fragment);
         let max = (self.content_height() - self.viewport.height).max(0.0);
-        if let Some(target) = self.anchor_node(&id) {
+        if let Some(target) = self.indicated_node(fragment) {
             // Contents hidden by `content-visibility: hidden` cannot be
             // scrolled to (CSS Contain 2 §4).
             if self.hidden_contents(target) {
@@ -5501,6 +5610,19 @@ impl Page {
             return Some(Rect::new(0.0, 0.0, 0.0, 0.0));
         }
         self.anchor_node(id).and_then(|node| self.rect_of(node))
+    }
+
+    /// The element a URL's fragment names: as written, then percent-decoded.
+    pub(crate) fn indicated_node(&self, fragment: &str) -> Option<NodeId> {
+        self.anchor_node(fragment).or_else(|| self.anchor_node(&rabbithole_net::percent_decode(fragment)))
+    }
+
+    /// Make the element `fragment` names the `:target`; true when that changed.
+    pub(crate) fn set_target(&mut self, fragment: Option<&str>) -> bool {
+        let id = fragment.and_then(|f| self.indicated_node(f)).and_then(|n| self.doc.attr(n, "id")).map(std::sync::Arc::from);
+        let changed = self.state.target_id != id;
+        self.state.target_id = id;
+        changed
     }
 
     pub(crate) fn anchor_node(&self, id: &str) -> Option<NodeId> {

@@ -18,7 +18,8 @@ pub(super) mod random_values;
 pub(super) enum DeclarationTree {
     Element,
     Host,
-    Part,
+    /// A `::part()` rule, so many `exportparts` hops out from the part.
+    Part(u8),
     Slotted,
 }
 
@@ -34,8 +35,13 @@ pub(super) fn declaration_scope(doc: &Document, node: NodeId, tree: DeclarationT
     match tree {
         DeclarationTree::Element => doc.containing_shadow_root(node),
         DeclarationTree::Host => doc.shadow_root(node),
-        DeclarationTree::Part => doc.containing_shadow_root(node).and_then(|root| doc.shadow_host(root))
-            .and_then(|host| doc.containing_shadow_root(host)),
+        DeclarationTree::Part(depth) => {
+            let mut root = doc.containing_shadow_root(node);
+            for _ in 0..=depth {
+                root = root.and_then(|root| doc.shadow_host(root)).and_then(|host| doc.containing_shadow_root(host));
+            }
+            root
+        }
         DeclarationTree::Slotted => doc.assigned_slot(node).and_then(|slot| doc.containing_shadow_root(slot)),
     }
 }

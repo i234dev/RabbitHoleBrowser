@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
@@ -137,4 +137,51 @@ fn a_document_has_six() {
     }
     assert!(!f.preconnect(&to(6), &page(), &budget));
     assert!(f.preconnect(&to(6), &page(), &PreconnectBudget::default()), "another document");
+}
+
+/// The first byte of the next connection, or None when it said nothing.
+fn first_byte(listener: &TcpListener) -> Option<u8> {
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(Duration::from_millis(700))).unwrap();
+    let mut byte = [0u8; 1];
+    stream.read_exact(&mut byte).ok().map(|()| byte[0])
+}
+
+/// A host that wants HTTPS is greeted by TLS or not at all, whoever connects
+/// ahead; where the request itself would go in clear (another site's page
+/// may not learn what is known of the host) so does its connection.
+#[test]
+fn a_connection_ahead_goes_where_its_request_will() {
+    const TLS: Option<u8> = Some(0x16);
+    let own = Initiator::of(&url(&format!("http://www.{PLAIN}/")));
+    for (client, brokered, expected) in [(own.clone(), false, TLS), (own, true, TLS), (page(), false, None)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut f = fetcher();
+        f.hsts.note(&url(&format!("https://strict.{PLAIN}/")), "max-age=1000");
+        if brokered {
+            let browser = f.clone();
+            f = fetcher();
+            f.network_broker = Some(Arc::new(LocalNetworkBroker { fetcher: browser }));
+        }
+        let target = url(&format!("http://strict.{PLAIN}:{}/", listener.local_addr().unwrap().port()));
+        assert!(f.preconnect(&target, &client, &PreconnectBudget::default()));
+        assert_eq!(first_byte(&listener), expected, "brokered {brokered}");
+    }
+}
+
+/// Neither do the connections that several requests make at once.
+#[test]
+fn no_connection_of_a_burst_of_requests_is_in_clear() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, bytes) = mpsc::channel();
+    std::thread::spawn(move || {
+        while tx.send(first_byte(&listener)).is_ok() {}
+    });
+    let f = fetcher();
+    f.hsts.note(&url(&format!("https://strict.{PLAIN}/")), "max-age=1000");
+    let requests: Vec<Request> = (0..8).map(|n| Request::get(url(&format!("http://strict.{PLAIN}:{port}/{n}"))).with_dest(Destination::Empty).from_client(Initiator::of(&url(&format!("http://www.{PLAIN}/"))))).collect();
+    assert!(f.request_many_with_url_lists(&requests, 8).iter().all(Result::is_err));
+    let first: Vec<_> = std::iter::from_fn(|| bytes.recv_timeout(Duration::from_secs(2)).ok()).collect();
+    assert!(!first.is_empty() && first.iter().all(|b| *b == Some(0x16)), "{first:?}");
 }

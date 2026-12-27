@@ -692,13 +692,19 @@ impl Process {
                 // No navigation yet: no page to be exempt.
                 let page = top.unwrap_or_else(|| Url::parse_absolute("about:blank").expect("about:blank parses"));
                 fetcher.block_trackers = crate::profile::blocking_for(s.block_trackers, &s.adblock_allowed, &page);
+                fetcher.top_page = Some(page);
                 fetcher.blocked_requests = t.entry.blocked.clone();
             }
-            None => fetcher.block_trackers = settings.block_trackers,
+            None => {
+                fetcher.block_trackers = settings.block_trackers;
+                // The process of a frame of another site: no page's own site.
+                if self.partition.is_some() { fetcher.top_page = Url::parse_absolute("about:blank"); }
+            }
         }
         if !credentials {
             fetcher.cookies = None;
             fetcher.cookie_broker = None;
+            fetcher.auth = Arc::default();
         }
         fetcher
     }
@@ -2359,6 +2365,7 @@ fn start_download(process: &Process, entry: &TabEntry, tab: u64, epoch: u64, req
         if !plan.credentials {
             loader.fetcher.cookies = None;
             loader.fetcher.cookie_broker = None;
+            loader.fetcher.auth = Arc::default();
         }
         (loader, plan.request)
     } else {
@@ -2586,7 +2593,19 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     if let Some(t) = tab.as_deref().filter(|t| nav.is_some() && t.entry.embedded.is_none()) {
         lock(&t.entry.document).accepted(&plan.request);
     }
-    let fetcher = process.fetcher_for(tab.as_deref(), plan.credentials);
+    let mut fetcher = process.fetcher_for(tab.as_deref(), plan.credentials);
+    // (`<embed>` calls what it loads a document.)
+    fetcher.framed = nav.is_none() || tab.as_deref().is_some_and(|t| t.entry.embedded.is_some());
+    // Only a tab's own page may make the browser ask who the user is.
+    if let Some(t) = tab.as_deref().filter(|t| plan.credentials && t.entry.embedded.is_none()) {
+        let (worker, stream) = (Arc::downgrade(process), stream.clone());
+        fetcher.auth_prompt = Some(Arc::new(crate::gui::auth::Asker {
+            tab: t.tab,
+            epoch: t.epoch,
+            sink: t.entry.sink.clone(),
+            gone: Box::new(move || lock(&stream.state).cancelled || worker.upgrade().is_none_or(|p| p.closing.load(Ordering::SeqCst))),
+        }));
+    }
     let check = has_check.then(|| {
         let (process, stream) = (process.clone(), stream.clone());
         // `true` blocks the redirect.
@@ -3076,7 +3095,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::gui::content::{ContentHandle, ViewSize};
     use rabbithole_engine::gfx::Color;
-    use rabbithole_engine::net::{CookieJar, Url};
+    use rabbithole_engine::net::{CookieJar, Credentials, Url};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::process::{Command, Stdio};
@@ -7029,6 +7048,76 @@ pub(crate) mod tests {
         (entry, rx)
     }
 
+    /// The names that lead to this machine in the tests of this program: they
+    /// can be set once only.
+    pub(crate) fn test_hosts() {
+        let _ = rabbithole_engine::net::transport::install_test_hosts(&["googlesyndication.com", "strict.test"]);
+    }
+
+    /// The password goes from the window to the server. What the renderer gets
+    /// is the page; for another site's part of it nobody is asked.
+    #[test]
+    fn a_servers_question_goes_to_the_window_and_the_password_past_the_renderer() {
+        use crate::gui::auth::SignIn;
+        let asked: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+        let log = asked.clone();
+        let port = serve_conn(move |head, mut stream| {
+            let login = header_of(&head, "authorization");
+            log.lock().unwrap().push((header_of(&head, "host").unwrap_or_default(), login.is_some()));
+            if login.as_deref() == Some("Basic YW5uOmh1c2gtaHVzaA==") {
+                respond(&mut stream, "text/plain", "Cache-Control: no-store\r\n", b"in");
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\nContent-Length: 3\r\nConnection: close\r\n\r\nout");
+            }
+        });
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let page = format!("http://127.0.0.1:{port}/");
+        let (_entry, rx) = rig_tab(&process, 1, 1, &cfg, &page);
+        let raw = Raw::new(end);
+        let get = |id: u64, url: String| {
+            raw.send(&ToBrowser::NetTab { id, tab: 1, epoch: 1 });
+            raw.send(&ToBrowser::NetStart { id, req: Request::get(u(&url)).from_client(Initiator::of(&u(&page))).with_dest(Destination::Empty).with_mode(RequestMode::NoCors, CredentialsMode::Include), cancellable: true, has_redirect_check: false });
+        };
+        let question = |rx: &Received| until(rx, 10, |m| matches!(m, FromContent::SignIn(_)));
+        let answer = |id: u64| {
+            let mut all = String::new();
+            loop {
+                let message = raw.next(Duration::from_secs(20)).expect("the browser answers");
+                all.push_str(&format!("{message:?}"));
+                match message {
+                    ToRenderer::NetHead { id: got, result } if got == id => return (result.map(|h| h.status), all),
+                    _ => {}
+                }
+            }
+        };
+        get(1, format!("{page}a"));
+        let Some(FromContent::SignIn(SignIn::Ask { question: q, reply, .. })) = question(&rx) else { panic!("not asked") };
+        assert_eq!((q.host.as_str(), q.navigation, q.by_user), (page.trim_end_matches('/'), false, false));
+        reply.send(Credentials::new("ann", "hush-hush")).unwrap();
+        let (status, all) = answer(1);
+        assert_eq!(status.unwrap(), 200);
+        assert!(!all.contains("hush") && !all.contains("YW5u"), "{all}");
+        // Another host is another site: the answer is its refusal, unasked.
+        get(2, format!("http://localhost:{port}/b"));
+        // (Of a kind that no page may read, so not even that comes through.)
+        let _ = answer(2);
+        assert!(asked.lock().unwrap().iter().filter(|(host, _)| host.starts_with("localhost")).all(|(_, login)| !login));
+        // The renderer gives the request up: the question goes too.
+        process.net.lock().unwrap().fetcher.auth.clear();
+        get(3, format!("{page}c"));
+        let Some(FromContent::SignIn(SignIn::Ask { token, reply: _reply, .. })) = question(&rx) else { panic!("asked for the other site") };
+        raw.send(&ToBrowser::NetCancel { id: 3 });
+        assert!(matches!(question(&rx), Some(FromContent::SignIn(SignIn::Gone(t))) if t == token));
+    }
+
+    /// A renderer has no way to say it.
+    #[test]
+    fn a_question_is_no_message_between_processes() {
+        use crate::gui::auth::SignIn;
+        assert!(!super::super::codec::crosses_process(&FromContent::SignIn(SignIn::Gone(1))));
+    }
+
     /// A renderer's own report of `msg` for tab 1.
     fn from_tab(raw: &Raw, msg: FromContent) {
         raw.send(&ToBrowser::FromTab { tab: 1, epoch: 1, msg });
@@ -7346,7 +7435,7 @@ pub(crate) mod tests {
     fn the_tracker_exception_and_the_blocked_counter_follow_the_browsers_tab() {
         // The "tracker" host resolves to the local server (a test domain), so
         // an exempt request really reaches it.
-        let _ = rabbithole_engine::net::transport::install_test_hosts(&["googlesyndication.com"]);
+        test_hosts();
         rabbithole_engine::net::blocker::wait_until_ready();
         let port = serve_conn(|_head, mut stream| respond(&mut stream, "text/javascript", "", b"window.__ad = 1;"));
         let page = format!("http://127.0.0.1:{port}/");

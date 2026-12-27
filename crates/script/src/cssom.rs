@@ -559,20 +559,34 @@ fn flex_flow_values(tokens: &[Token]) -> Option<[String; 2]> {
     if parts.is_empty() || parts.len() > 3 { return None; }
     let mut direction: Option<String> = None;
     let mut wrap: Vec<String> = Vec::new();
+    // (The words of `<flex-wrap>` stand together.)
+    let mut wrap_ended = false;
     for c in &parts {
         let k = rabbithole_style::values::ident(c)?;
         match k.as_str() {
             "row" | "row-reverse" | "column" | "column-reverse" => {
                 if direction.replace(k).is_some() { return None; }
+                wrap_ended = !wrap.is_empty();
             }
-            "nowrap" | "wrap" | "wrap-reverse" | "balance" => wrap.push(k),
+            "nowrap" | "wrap" | "wrap-reverse" | "balance" if !wrap_ended => wrap.push(k),
             _ => return None,
         }
     }
     let wrap = if wrap.is_empty() { "nowrap".to_string() } else { wrap.join(" ") };
     rabbithole_style::install_supports_validator();
     if rabbithole_style::cascade::supports_declaration("flex-wrap", &rabbithole_css::Tokenizer::tokenize(&wrap)) != Some(true) { return None; }
+    let wrap = canonical_flex_wrap(wrap);
     Some([direction.unwrap_or_else(|| "row".into()), wrap])
+}
+
+/// The canonical form of a valid `flex-wrap` value: `wrap` is implied by
+/// `balance`, which comes last.
+fn canonical_flex_wrap(wrap: String) -> String {
+    let words: Vec<&str> = wrap.split_ascii_whitespace().collect();
+    if !words.contains(&"balance") {
+        return wrap;
+    }
+    if words.contains(&"wrap-reverse") { "wrap-reverse balance" } else { "balance" }.to_string()
 }
 
 fn flex_component(name: &str, c: &[Token]) -> Option<String> {
@@ -2056,7 +2070,8 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         }
         rabbithole_style::install_supports_validator();
         if rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) { return None; }
-        return Some(tokens_to_css(tokens).to_ascii_lowercase());
+        let value = tokens_to_css(tokens).to_ascii_lowercase();
+        return Some(if name == "flex-wrap" { canonical_flex_wrap(value) } else { value });
     }
     if let Some(v) = textdecor::specified(name, tokens) {
         return v;
@@ -3320,6 +3335,15 @@ fn set_typed_value(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Valu
 
 fn replace_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, important: bool, typed: bool) {
     let mut list = parse_style(n);
+    // Setting what the declaration already says changes no attribute, so it
+    // makes no mutation record (CSSOM `setProperty`: only when updated).
+    // Observers that write styles back would otherwise never stop.
+    // (A shorthand set again also resets the longhands declared after it.)
+    if !typed && list.typed & typed_bit(prop) == 0 && list.items.iter().any(|(k, v, i)| k == prop && v == value && *i == important)
+        && COMPUTED_LONGHANDS.contains(&prop)
+    {
+        return;
+    }
     // Updating a declaration that is already present keeps its index, so a
     // script that walks `style[i]` while re-setting each property (consent
     // dialogs make every declaration important this way) visits them all.
@@ -3874,6 +3898,40 @@ fn preserves_auto_min_size(n: NodeRef, style: &ComputedStyle) -> bool {
     parent == Some(true) || style.aspect_ratio_terms.is_some()
 }
 
+/// The styles (and presentation attributes) from `node` up, through which an
+/// SVG painting property inherits, after those already in `chain`. None
+/// when the first one has no style.
+fn svg_chain(prop: &str, node: rabbithole_dom::NodeId, mut chain: Vec<(std::rc::Rc<ComputedStyle>, Option<String>)>) -> Option<Vec<(std::rc::Rc<ComputedStyle>, Option<String>)>> {
+    let presentation = rabbithole_style::cascade::svg_paint_for_color(prop).unwrap_or(prop);
+    let mut cur = Some(node);
+    while let Some(node) = cur {
+        if with_doc(0, |doc| doc.element(node).is_some()) {
+            // (The presentation attribute of an SVG element, except an
+            // animation element's own fill.)
+            let attribute = with_doc(0, |doc| doc.element(node).filter(|e| e.ns == rabbithole_dom::Namespace::Svg
+                && !(presentation == "fill" && matches!(e.tag.as_str(), "animate" | "animateMotion" | "animateTransform" | "set")))
+                .and_then(|e| {
+                    if prop == "d" && !e.tag.eq_ignore_ascii_case("path") { return None; }
+                    if prop == "path-length" {
+                        let raw = e.attr("pathLength").or_else(|| e.attr("pathlength"))?;
+                        let n: f32 = raw.trim().parse().ok()?;
+                        return (n >= 0.0 && n.is_finite()).then(|| raw.to_string());
+                    }
+                    e.attr(presentation).map(str::to_string)
+                }));
+            match with_env(|env| env.computed_style(node)) {
+                Some(s) => chain.push((s, attribute)),
+                None if chain.is_empty() => return None,
+                None => break,
+            }
+        }
+        // The page cascade already resolved explicit d inheritance.
+        if prop == "d" { break; }
+        cur = with_doc(0, |doc| doc.flat_parent(node));
+    }
+    Some(chain)
+}
+
 fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<String> {
     let prop = match prop {
         "-webkit-transform" => "transform",
@@ -3891,35 +3949,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
         });
     }
     if n.doc == 0 && svg::handles(prop) {
-        let mut chain = Vec::new();
-        let presentation = rabbithole_style::cascade::svg_paint_for_color(prop).unwrap_or(prop);
-        let mut cur = Some(n.node);
-        while let Some(node) = cur {
-            if with_doc(0, |doc| doc.element(node).is_some()) {
-                // (The presentation attribute of an SVG element, except an
-                // animation element's own fill.)
-                let attribute = with_doc(0, |doc| doc.element(node).filter(|e| e.ns == rabbithole_dom::Namespace::Svg
-                    && !(presentation == "fill" && matches!(e.tag.as_str(), "animate" | "animateMotion" | "animateTransform" | "set")))
-                    .and_then(|e| {
-                        if prop == "d" && !e.tag.eq_ignore_ascii_case("path") { return None; }
-                        if prop == "path-length" {
-                            let raw = e.attr("pathLength").or_else(|| e.attr("pathlength"))?;
-                            let n: f32 = raw.trim().parse().ok()?;
-                            return (n >= 0.0 && n.is_finite()).then(|| raw.to_string());
-                        }
-                        e.attr(presentation).map(str::to_string)
-                    }));
-                match with_env(|env| env.computed_style(node)) {
-                    Some(s) => chain.push((s, attribute)),
-                    None if chain.is_empty() => return None,
-                    None => break,
-                }
-            }
-            // The page cascade already resolved explicit d inheritance.
-            if prop == "d" { break; }
-            cur = with_doc(0, |doc| doc.flat_parent(node));
-        }
-        return svg::computed(prop, &chain);
+        return svg::computed(prop, &svg_chain(prop, n.node, Vec::new())?);
     }
     // Geometry and transform presentation attributes of SVG elements.
     if n.doc == 0 && matches!(prop, "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" | "width" | "height" | "transform") {
@@ -4072,7 +4102,13 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
         let l = if prop == "width" { &s.width } else { &s.height };
         return Some(computed_length_css(l));
     }
-    let r = rect.unwrap_or_default();
+    let mut r = rect.unwrap_or_default();
+    // (Classic scrollbars are no part of the content box.)
+    if needs_box && matches!(prop, "width" | "height") && s.box_sizing != rabbithole_style::BoxSizing::BorderBox {
+        let bars = with_env(|env| env.scrollbar_space(n.node));
+        r.w -= bars.0;
+        r.h -= bars.1;
+    }
     let pct_padding = padding_lengths(&s).into_iter().any(pct);
     let cb = if needs_box && prop != "transform" && (!matches!(prop, "width" | "height" | "inline-size" | "block-size") || pct_padding) {
         containing_block(n, s.position, false)
@@ -4096,6 +4132,29 @@ pub(crate) fn computed_value_of_style(s: &ComputedStyle, prop: &str) -> String {
 /// of the properties CSSOM lists for it when the pseudo-element has a box,
 /// else the computed one.
 fn pseudo_value(n: NodeRef, pseudo: PseudoElement, prop: &str, s: std::rc::Rc<ComputedStyle>) -> String {
+    let one = |p: &str| pseudo_value(n, pseudo, p, s.clone());
+    // Shorthands combine their longhands, each resolved on the
+    // pseudo-element's own box.
+    if prop.starts_with("border-block") || prop.starts_with("border-inline") {
+        if let Some(sides) = border_sides(prop) {
+            let parts: Vec<Vec<String>> = sides.iter().map(|side| side.iter().map(|l| one(l)).collect()).collect();
+            return if parts.windows(2).all(|w| w[0] == w[1]) { parts[0].join(" ") } else { String::new() };
+        }
+    }
+    if let Some(longhands) = box_longhands(prop).filter(|_| prop.contains("-block") || prop.contains("-inline") || matches!(prop, "margin" | "padding" | "inset" | "border-width" | "border-style")) {
+        let values: Vec<String> = longhands.iter().map(|l| one(l)).collect();
+        let texts: Vec<&str> = values.iter().map(String::as_str).collect();
+        return combine_box(&texts).unwrap_or_default();
+    }
+    if prop == "marker" {
+        let [start, mid, end] = rabbithole_style::cascade::MARKER_LONGHANDS.map(&one);
+        return if start == mid && mid == end { start } else { String::new() };
+    }
+    // SVG painting properties: declared tokens, inherited from the
+    // originating element.
+    if svg::handles(prop) {
+        return svg_chain(prop, n.node, vec![(s.clone(), None)]).and_then(|chain| svg::computed(prop, &chain)).unwrap_or_default();
+    }
     let name = physical_property(prop, s.writing_mode, s.direction == rabbithole_style::Direction::Rtl).unwrap_or_else(|| prop.to_string());
     let fixed = |l: &Length| matches!(l, Length::Px(_));
     let edge = match name.as_str() {
@@ -4113,7 +4172,7 @@ fn pseudo_value(n: NodeRef, pseudo: PseudoElement, prop: &str, s: std::rc::Rc<Co
     let value = match name.as_str() {
         size @ ("width" | "height") => {
             let (border, horizontal) = (&s.border_width, size == "width");
-            match used().filter(|_| s.display != Display::None) {
+            match used().filter(|_| !matches!(s.display, Display::None | Display::Contents)) {
                 Some(b) => {
                     let (full, edges) = if horizontal {
                         (b.rect.w, border.left + border.right + b.padding[1] + b.padding[3])
@@ -4142,7 +4201,7 @@ fn pseudo_value(n: NodeRef, pseudo: PseudoElement, prop: &str, s: std::rc::Rc<Co
                     _ => false,
                 };
                 let rect = if sized { used().map(|b| b.rect) } else { None };
-                computed_from_style(&s, prop, rect.unwrap_or_default(), Default::default())
+                computed_from_style(&s, &name, rect.unwrap_or_default(), Default::default())
             }
         },
     };
@@ -4264,6 +4323,9 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
     }
     if let Some(longhand) = page_break_longhand(prop) {
         return page_break_reading(prop, &computed_from_style(s, longhand, r, cb));
+    }
+    if prop == "background" {
+        return background::computed_shorthand(&|l| computed_from_style(s, l, r, cb));
     }
     if let Some(value) = background::computed(s, prop) { return value; }
     if prop == "mask" {
@@ -5540,6 +5602,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "flex-basis",
     "flex-direction",
     "flex-grow",
+    "flex-line-count",
     "flex-shrink",
     "flex-wrap",
     "float",
@@ -5976,6 +6039,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
         "::backdrop" => Some(PseudoElement::Backdrop),
         "::marker" => Some(PseudoElement::Marker),
         "::placeholder" => Some(PseudoElement::Placeholder),
+        "::file-selector-button" => Some(PseudoElement::FileSelectorButton),
         "::selection" => Some(PseudoElement::Selection),
         "::target-text" => Some(PseudoElement::TargetText),
         "::search-text" => Some(PseudoElement::SearchText),
@@ -6051,6 +6115,7 @@ fn mql_matches(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
         if let Some(screen) = env.screen_size() {
             rabbithole_css::media::set_device_size(Some(screen));
         }
+        rabbithole_css::media::set_color_scheme(env.color_scheme());
         (w, h, env.device_pixel_ratio())
     });
     Ok(Value::Bool(q.evaluate_dpr(&rabbithole_css::MediaEnv { width: w, height: h, screen: true, scripting: true }, dpr)))

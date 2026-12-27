@@ -477,13 +477,57 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+/// What the user gave for the proxies (of the environment, so of the whole
+/// process).
+pub(crate) fn proxy_logins() -> &'static crate::auth::AuthStore {
+    static LOGINS: OnceLock<crate::auth::AuthStore> = OnceLock::new();
+    LOGINS.get_or_init(Default::default)
+}
+
+/// Forget them, with the browsing data.
+pub fn forget_proxy_logins() {
+    proxy_logins().clear();
+}
+
+impl Proxy {
+    /// A proxy as the store of passwords names it.
+    pub(crate) fn url(&self) -> Option<crate::Url> {
+        crate::Url::parse_absolute(&format!("http://{}:{}/", self.host, self.port))
+    }
+}
+
+/// The `Proxy-Authorization` value for a request to `proxy`.
+pub(crate) fn proxy_authorization(proxy: &Proxy, method: &str, target: &str) -> Option<String> {
+    proxy.url().and_then(|url| proxy_logins().ahead("", &url, method, target)).map(|sent| sent.header).or_else(|| proxy.auth.clone())
+}
+
+/// A proxy that asks for a user name and password before it opens a tunnel.
+#[derive(Debug)]
+struct ProxyChallenge(Vec<(String, String)>);
+
+impl std::fmt::Display for ProxyChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(PROXY_ASKS)
+    }
+}
+
+impl std::error::Error for ProxyChallenge {}
+
+/// The error of a request a proxy did not let through.
+pub(crate) const PROXY_ASKS: &str = "the proxy asks for a user name and password";
+
+/// The response headers of the proxy, when `e` is its question.
+pub(crate) fn proxy_challenge(e: &io::Error) -> Option<Vec<(String, String)>> {
+    e.get_ref().and_then(|inner| inner.downcast_ref::<ProxyChallenge>()).map(|c| c.0.clone())
+}
+
 /// Open a CONNECT tunnel through `proxy` to `host:port`.
 fn connect_tunnel(proxy: &Proxy, host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     let mut s = tcp_connect(&proxy.host, proxy.port, timeout)?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(timeout))?;
     let mut req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
-    if let Some(a) = &proxy.auth {
+    if let Some(a) = proxy_authorization(proxy, "CONNECT", &format!("{host}:{port}")) {
         req.push_str(&format!("Proxy-Authorization: {a}\r\n"));
     }
     req.push_str("\r\n");
@@ -500,6 +544,10 @@ fn connect_tunnel(proxy: &Proxy, host: &str, port: u16, timeout: Duration) -> io
     }
     let line = String::from_utf8_lossy(&head);
     let code = line.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0);
+    if code == 407 {
+        let headers = line.lines().skip(1).filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, ProxyChallenge(headers)));
+    }
     if !(200..300).contains(&code) {
         return Err(io::Error::new(io::ErrorKind::ConnectionRefused, format!("proxy CONNECT failed: {}", line.lines().next().unwrap_or(""))));
     }

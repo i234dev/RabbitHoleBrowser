@@ -449,6 +449,8 @@ fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initia
         fetcher.blocked_requests.fetch_add(1, Ordering::Relaxed);
         return Err(format!("blocked ad/tracker host: {}", url.host));
     }
+    let secure = fetcher.strict_socket(url, client);
+    let url = secure.as_ref().unwrap_or(url);
     if let Some(access) = fetcher.net.access() {
         access.check_url(url)?;
     }
@@ -499,6 +501,11 @@ fn handshake_headers(fetcher: &Fetcher, http_url: &Url, protocols: &[String], cl
     let ctx = CookieContext::new(client, http_url, false, "GET");
     if let Some(c) = fetcher.cookie_header(http_url, &ctx) {
         headers.push(("Cookie".into(), c));
+    }
+    // A password the server took before (it cannot be asked for here).
+    let partition = fetcher.login_partition(client, http_url, false);
+    if let Some(sent) = partition.and_then(|partition| fetcher.auth.ahead(&partition, http_url, "GET", &crate::auth::target(http_url))) {
+        headers.push(("Authorization".into(), sent.header));
     }
     headers.push(("Sec-WebSocket-Extensions".into(), "permessage-deflate".into()));
     if !protocols.is_empty() {

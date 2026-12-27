@@ -368,7 +368,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
                 ["nowrap"] => (FlexWrap::NoWrap, false),
                 ["wrap"] => (FlexWrap::Wrap, false),
                 ["wrap-reverse"] => (FlexWrap::WrapReverse, false),
-                ["balance"] => (FlexWrap::Wrap, true),
+                ["balance"] | ["balance", "wrap"] | ["wrap", "balance"] => (FlexWrap::Wrap, true),
                 ["balance", "wrap-reverse"] | ["wrap-reverse", "balance"] => (FlexWrap::WrapReverse, true),
                 _ => return true,
             };
@@ -376,9 +376,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
             style.flex_wrap_balance = balance;
         }
         "flex-line-count" => {
-            if values::is_ident(c0, "auto") {
-                style.flex_line_count = None;
-            } else if let Some(n) = values::integer_at_least(c0, 1.0).filter(|_| comps.len() == 1) {
+            if let Some(n) = values::integer_at_least(c0, 1.0).filter(|_| comps.len() == 1) {
                 style.flex_line_count = Some(n.min(1.0e6) as u32);
             }
         }

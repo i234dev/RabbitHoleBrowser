@@ -48,6 +48,20 @@ enum Rank {
     UaImportant = 7,
 }
 
+impl Rank {
+    /// The rank of an `!important` declaration of the same origin and tree.
+    fn important(self, important: bool) -> Rank {
+        match self {
+            _ if !important => self,
+            Rank::UaNormal => Rank::UaImportant,
+            Rank::ShadowNormal => Rank::ShadowImportant,
+            Rank::AuthorNormal => Rank::AuthorImportant,
+            Rank::PartNormal => Rank::PartImportant,
+            other => other,
+        }
+    }
+}
+
 /// One selector of a parsed rule's list, shared with the sheet instead of
 /// cloned.
 pub(crate) struct SharedSelector {
@@ -109,10 +123,32 @@ pub(crate) struct IndexedRule {
     /// Some declaration is `revert` / `revert-layer`.
     pub(crate) uses_rollback: bool,
     uses_custom_function: bool,
+    /// Inside `@starting-style`: matches only while [`with_starting_rules`].
+    pub(crate) starting: bool,
+}
+
+thread_local! {
+    static STARTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the `@starting-style` rules in the cascade.
+pub(crate) fn with_starting_rules<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STARTING.set(false);
+        }
+    }
+    STARTING.set(true);
+    let _restore = Restore;
+    f()
 }
 
 impl IndexedRule {
     fn scoped_state(&self, doc: &Document, node: NodeId, state: &MatchState) -> Option<(Option<MatchState>, u32)> {
+        if self.starting && !STARTING.get() {
+            return None;
+        }
         let Some(scopes) = &self.scopes else { return Some((None, u32::MAX)) };
         let parent = |node| doc.parent(node).filter(|&p| doc.element(p).is_some() && !doc.is_shadow_root(p));
         let mut state = state.clone();
@@ -172,6 +208,9 @@ impl IndexedRule {
 
     fn match_proximity<'a>(&'a self, doc: &Document, node: NodeId, cx: &MatchCtx<'a, '_, '_>) -> Option<u32> {
         if self.quirks_only && doc.quirks_mode != rabbithole_dom::QuirksMode::Quirks {
+            return None;
+        }
+        if self.starting && !STARTING.get() {
             return None;
         }
         if self.scopes.is_none() {
@@ -454,6 +493,7 @@ impl RuleIndex {
                 self.rules.push(IndexedRule {
                     is_ua,
                     quirks_only: false,
+                    starting: rule.flags & rabbithole_css::RULE_STARTING_STYLE != 0,
                     selector: SharedSelector::new(&rule.selectors, sel_idx),
                     specificity: sel.specificity(),
                     decls: decls.clone(),
@@ -562,8 +602,19 @@ pub(crate) struct Matched<'a> {
 }
 
 impl Matched<'_> {
-    fn cascade_order(&self) -> (Rank, Specificity, std::cmp::Reverse<u32>, u32) {
-        (self.rank, self.specificity, std::cmp::Reverse(self.proximity), self.order)
+    fn cascade_order(&self, other: &Matched) -> std::cmp::Ordering {
+        // (`::part()` rules of several trees: the outer one is the context
+        // that wins, before specificity.)
+        let context = |m: &Matched| match m.tree {
+            DeclarationTree::Part(depth) if m.rank == Rank::PartImportant => u8::MAX - depth,
+            DeclarationTree::Part(depth) => depth,
+            _ => 0,
+        };
+        self.rank.cmp(&other.rank)
+            .then_with(|| if matches!(self.rank, Rank::PartNormal | Rank::PartImportant) { context(self).cmp(&context(other)) } else { std::cmp::Ordering::Equal })
+            .then_with(|| self.specificity.cmp(&other.specificity))
+            .then_with(|| other.proximity.cmp(&self.proximity))
+            .then_with(|| self.order.cmp(&other.order))
     }
 }
 
@@ -591,6 +642,8 @@ pub(crate) struct ScopeIndex {
     pub(crate) has_size_query_functions: bool,
     /// Some rule has an `@container` query that asks about styles.
     pub(crate) has_style_queries: bool,
+    /// Some rule is inside `@starting-style`.
+    pub(crate) has_starting_rules: bool,
     /// The custom properties the `@container` queries name.
     pub(crate) query_names: crate::vars::Names,
     /// Some rule has an `@container` query.
@@ -657,7 +710,7 @@ impl ScopeIndex {
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
         ua_only.add_ua_rules(&ua_rules, env);
-        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, query_names: Default::default(), has_container_queries: false, has_carousel: false, registrations: crate::registered::build(author, env) };
+        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_starting_rules: false, has_style_queries: false, query_names: Default::default(), has_container_queries: false, has_carousel: false, registrations: crate::registered::build(author, env) };
         ix.rebuild_shadow(author, env);
         ix
     }
@@ -857,6 +910,7 @@ impl ScopeIndex {
             self.root_sources.insert(root, key);
         }
         let scopes = || std::iter::once(&self.doc).chain(self.by_root.values().map(|&i| &self.shadow[i]));
+        self.has_starting_rules = scopes().any(|index| index.rules.iter().any(|r| r.starting));
         self.has_style_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.as_ref().is_some_and(|q| q.iter().any(|q| q.uses_style()))));
         let mut query_names = crate::vars::Names::default();
         for query in scopes().flat_map(|index| index.rules.iter()).filter_map(|r| r.container.as_ref()).flat_map(|q| q.iter()) {
@@ -1226,6 +1280,11 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
         [fs, lh, rfs, rlh]
     }
 
+    fn substitute_on(&self, doc: &Document, n: NodeId, value: &[Token]) -> Option<Vec<Token>> {
+        let _attrs = AttrScope::enter(doc, n);
+        self.substitute(n, value)
+    }
+
     fn substitute(&self, n: NodeId, value: &[Token]) -> Option<Vec<Token>> {
         let vars = self.vars_of(n)?;
         substitute_vars(value, &vars, 0)
@@ -1362,44 +1421,20 @@ fn compute_element_shared<'a>(
             }
         }
     }
-    // `::part()` rules of the tree of the host whose shadow tree holds
-    // this element.
-    if doc.element(node).is_some_and(|e| e.attr("part").is_some()) {
-        if let Some(host) = doc.containing_shadow_root(node).and_then(|r| doc.shadow_host(r)) {
-            // The host's tree, then (`:host::part()`) the part's own tree.
-            for own_tree in [false, true] {
-                let ix = scopes.for_scope(if own_tree { doc.containing_shadow_root(node) } else { doc.containing_shadow_root(host) });
-                for &pi in &ix.part {
-                    let r = &ix.rules[pi];
-                    let Some((scoped, proximity)) = r.scoped_state(doc, host, opts.state) else { continue };
-                    let matches = scoped.as_ref().map_or_else(
-                        || matches_part(cx.matcher, &r.selector, doc, node, host, own_tree),
-                        |state| matches_part(&rabbithole_css::selector::SelectorMatcher::new(doc, state), &r.selector, doc, node, host, own_tree),
-                    );
-                    if matches && r.container_matches(doc, node, cx) {
-                        need_attrs |= r.uses_attr;
-                        rollback |= r.uses_rollback;
-                        need_functions |= r.uses_custom_function;
-                        scoped_rules |= scoped.is_some();
-                        rules.push((ix as *const RuleIndex as usize | 3, pi as u32));
-                        // Anchor names are tree-scoped: those of the host's
-                        // tree never match the shadow tree's (without
-                        // tree-scoped references, they are left out).
-                        for d in r.decls.iter().filter(|d| own_tree || !matches!(d.name.as_str(), "anchor-scope" | "anchor-name" | "position-anchor")) {
-                            let rank = match (own_tree, d.important) {
-                                (false, false) => Rank::PartNormal,
-                                (false, true) => Rank::PartImportant,
-                                (true, false) => Rank::AuthorNormal,
-                                (true, true) => Rank::AuthorImportant,
-                            };
-                            let tree = if own_tree { DeclarationTree::Element } else { DeclarationTree::Part };
-                            matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree });
-                        }
-                    }
-                }
-            }
+    for_each_part_rule(doc, node, cx, |ix, pi, r, proximity, scoped, rank, tree| {
+        need_attrs |= r.uses_attr;
+        rollback |= r.uses_rollback;
+        need_functions |= r.uses_custom_function;
+        scoped_rules |= scoped;
+        rules.push((ix as *const RuleIndex as usize | 3, pi as u32));
+        // Anchor names are tree-scoped: those of the host's tree never
+        // match the shadow tree's (without tree-scoped references, they are
+        // left out).
+        let own_tree = tree == DeclarationTree::Element;
+        for d in r.decls.iter().filter(|d| own_tree || !matches!(d.name.as_str(), "anchor-scope" | "anchor-name" | "position-anchor")) {
+            matched.push(Matched { rank: rank.important(d.important), specificity: layered(r.specificity, r.layer, d.important), proximity, order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree });
         }
-    }
+    });
     // `::slotted()` rules of the shadow tree this element is slotted into.
     if let Some(slot) = doc.assigned_slot(node) {
         let ix = scopes.for_scope(doc.containing_shadow_root(slot));
@@ -1453,7 +1488,7 @@ fn compute_element_shared<'a>(
     need_attrs |= functions.is_some() && scopes.has_functions;
     rollback |= style_attr.iter().any(|d| rollback_keyword(d).is_some());
     // `attr()` reads this element's attributes: no style sharing.
-    let _attrs = need_attrs.then(|| AttrScope::enter(doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default(), tree_position(doc, node)));
+    let _attrs = need_attrs.then(|| AttrScope::enter(doc, node));
     let share = if need_attrs || scoped_rules || functions.is_some() || sample_attr { None } else { share };
     let (cq_w, cq_h) = if opts.state.containers.is_empty() { (env.width, env.height) } else { rabbithole_css::container::unit_basis(doc, node, opts.state, env) };
     let key = share.as_ref().map(|_| ShareKey {
@@ -1543,6 +1578,53 @@ fn layered(s: Specificity, layer: u32, important: bool) -> Specificity {
         (l, true) => 0xFFFF - l.min(0xFFFE),
     };
     Specificity((rank << 16) | s.0.min(0xFFFF), s.1, s.2)
+}
+
+/// The `::part()` rules that match `node`: those of the host whose shadow
+/// tree holds it, and, as far as `exportparts` forwards its names, of the
+/// hosts around that one. `found` gets each rule with its scope's index, its
+/// number there, its proximity, whether `@scope` limits it, the rank of its
+/// normal declarations and the tree it comes from.
+fn for_each_part_rule<'a>(
+    doc: &Document, node: NodeId, cx: &MatchCtx<'a, '_, '_>,
+    mut found: impl FnMut(&'a RuleIndex, usize, &'a IndexedRule, u32, bool, Rank, DeclarationTree),
+) {
+    let Some(part) = doc.element(node).and_then(|e| e.attr("part")) else { return };
+    let mut names: Vec<&str> = part.split_ascii_whitespace().collect();
+    let mut root = doc.containing_shadow_root(node);
+    let mut depth = 0u8;
+    while let Some(host) = root.and_then(|r| doc.shadow_host(r)) {
+        if names.is_empty() {
+            break;
+        }
+        let outer = doc.containing_shadow_root(host);
+        // The host's tree, then (`:host::part()`) the host's own shadow tree.
+        for own_tree in [false, true] {
+            let ix = cx.scopes.for_scope(if own_tree { root } else { outer });
+            for &pi in &ix.part {
+                let r = &ix.rules[pi];
+                let Some((scoped, proximity)) = r.scoped_state(doc, host, cx.opts.state) else { continue };
+                let matches = scoped.as_ref().map_or_else(
+                    || matches_part(cx.matcher, &r.selector, doc, node, &names, host, own_tree),
+                    |state| matches_part(&rabbithole_css::selector::SelectorMatcher::new(doc, state), &r.selector, doc, node, &names, host, own_tree),
+                );
+                if matches && r.container_matches(doc, node, cx) {
+                    // (The further out the tree, the stronger its normal
+                    // declarations and the weaker its important ones.)
+                    let (rank, tree) = match (own_tree, depth) {
+                        (true, 0) => (Rank::AuthorNormal, DeclarationTree::Element),
+                        (true, _) => (Rank::PartNormal, DeclarationTree::Part(depth - 1)),
+                        (false, _) => (Rank::PartNormal, DeclarationTree::Part(depth)),
+                    };
+                    found(ix, pi, r, proximity, scoped.is_some(), rank, tree);
+                }
+            }
+        }
+        let Some(forwarded) = doc.attr(host, "exportparts") else { break };
+        names = rabbithole_css::selector::exported_parts(forwarded, &names);
+        root = outer;
+        depth = depth.saturating_add(1);
+    }
 }
 
 /// The pseudo-element of a form control whose style is kept in the
@@ -1779,7 +1861,8 @@ fn absolute_urls(tokens: &[Token], resolve: &dyn Fn(&str) -> Option<String>) -> 
 
 /// Compute the registered properties an element declares (`pending`)
 /// against its own units.
-fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle, root_font_size: f32, env: &MediaEnv) -> Rc<Vars> {
+#[allow(clippy::too_many_arguments)]
+fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle, parent: &ComputedStyle, fed: &[String], root_font_size: f32, env: &MediaEnv) -> Rc<Vars> {
     let registry = crate::registered::active();
     let ctx = crate::registered::context(style, root_font_size, (env.width, env.height));
     crate::values::set_calc_context(ctx);
@@ -1788,7 +1871,22 @@ fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle,
     let mut out = Vars::child_of(&vars);
     for name in pending {
         let (Some(reg), Some(value)) = (registry.get(name), vars.get(name)) else { continue };
-        if let Some(computed) = crate::registered::compute(&reg.syntax, value, &ctx) {
+        let computed = if fed.contains(name) {
+            let ctx = crate::registered::context(parent, root_font_size, (env.width, env.height));
+            crate::values::set_calc_context(ctx);
+            if crate::values::uses_cap_unit(value) {
+                crate::values::set_element_cap(parent);
+            }
+            let out = crate::registered::compute(&reg.syntax, value, &ctx);
+            if crate::values::uses_cap_unit(value) {
+                crate::values::set_element_cap(style);
+            }
+            crate::values::set_calc_context(crate::registered::context(style, root_font_size, (env.width, env.height)));
+            out
+        } else {
+            crate::registered::compute(&reg.syntax, value, &ctx)
+        };
+        if let Some(computed) = computed {
             if computed[..] != *value {
                 out.insert_with_origin(name, Rc::from(computed), vars.from_attr(name));
             }
@@ -2044,7 +2142,7 @@ fn cascade_matched(
             tree: DeclarationTree::Element,
         });
     }
-    local.sort_by_key(Matched::cascade_order);
+    local.sort_by(Matched::cascade_order);
     if rollback {
         roll_back(&mut local);
     }
@@ -2058,7 +2156,10 @@ fn cascade_matched(
     let vars = if pending.is_empty() {
         vars
     } else {
-        compute_registered(vars, &pending, &style, if is_root { style.unzoomed_font_size() } else { root_font_size }, env)
+        // (What feeds a font property measures the parent's font, like the
+        // property itself: css-values issue 8169, as Chrome does.)
+        let fed = font_cycles::feeding_font(doc, node, &local);
+        compute_registered(vars, &pending, &style, parent, &fed, if is_root { style.unzoomed_font_size() } else { root_font_size }, env)
     };
 
     // A changed registered value matters for transitions even if no
@@ -2080,7 +2181,7 @@ fn cascade_matched(
     if out.style.display.is_none() || pseudo_local.is_empty() {
         return out;
     }
-    pseudo_local.sort_by_key(Matched::cascade_order);
+    pseudo_local.sort_by(Matched::cascade_order);
     if rollback {
         roll_back(&mut pseudo_local);
     }
@@ -2425,7 +2526,14 @@ fn apply_declarations(
     }
     // (`line-height: normal` comes from font metrics: the line heights
     // are only computed for declarations with `lh` units.)
-    let uses_lh = resolved.iter().any(|(_, value)| value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
+    let height_units = rabbithole_css::tokenizer::font_height_units_seen();
+    let uses_lh = height_units && resolved.iter().any(|(_, value)| value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
+    // (Custom properties too: a registered one computes its `cap`.)
+    let uses_cap = height_units && (resolved.iter().any(|(_, value)| crate::values::uses_cap_unit(value))
+        || local.iter().any(|m| crate::values::uses_cap_unit(&m.decl.value)));
+    if uses_cap {
+        crate::values::set_element_cap(parent);
+    }
     // Pass 1: font-size (em resolves against the parent's font-size) and
     // color-scheme (system colors and light-dark() use the final scheme).
     let (pch, pex, pic) = crate::values::font_units(parent);
@@ -2456,10 +2564,13 @@ fn apply_declarations(
             "color-scheme" => {
                 let ctx = ApplyCtx { len: parent_ctx, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
                 apply_property("color-scheme", value, &mut style, parent, &ctx);
+                if wide_keyword(value) == Some(Wide::Initial) {
+                    style.color_scheme_dark = rabbithole_css::media::color_scheme().page_dark;
+                }
             }
             "all" => {
                 if let Some(keyword) = wide_keyword(value) {
-                    style.color_scheme_dark = keyword != Wide::Initial && parent.color_scheme_dark;
+                    style.color_scheme_dark = if keyword == Wide::Initial { rabbithole_css::media::color_scheme().page_dark } else { parent.color_scheme_dark };
                     size_keyword = apply_font_size(value, &mut style, parent, &parent_ctx);
                     size_declared = size_keyword.is_some();
                 }
@@ -2469,36 +2580,44 @@ fn apply_declarations(
     }
     // The element's font (for `ch` / `ex`): family, weight and style
     // applied ahead of the other declarations (applied again in order).
-    let mut font_probe = style.clone();
-    for (matched, value) in &resolved {
-        let name = match matched.decl.name.as_str() { "all" => "font", name => name };
-        if matches!(name, "font" | "font-family" | "font-weight" | "font-style" | "font-stretch" | "font-width") {
-            let ctx = ApplyCtx { len: parent_ctx, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
-            apply_property(name, value, &mut font_probe, parent, &ctx);
+    // (Most elements declare none of them and keep the parent's font.)
+    let names_font = |name: &str| matches!(name, "font" | "font-family" | "font-weight" | "font-style" | "font-stretch" | "font-width" | "all");
+    let mut font_probe = (uses_lh || resolved.iter().any(|(m, _)| names_font(&m.decl.name))).then(|| style.clone());
+    if let Some(probe) = &mut font_probe {
+        for (matched, value) in &resolved {
+            let name = matched.decl.name.as_str();
+            if names_font(name) {
+                let name = if name == "all" { "font" } else { name };
+                let ctx = ApplyCtx { len: parent_ctx, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+                apply_property(name, value, probe, parent, &ctx);
+            }
         }
     }
     // The generic `monospace` alone has a 13px `medium` (as in browsers):
     // keyword sizes use it, and an inherited size scales when the family
     // switches to or from it.
-    let mono = font_probe.font_monospace_only;
+    let mono = font_probe.as_ref().unwrap_or(&style).font_monospace_only;
     if size_declared {
         style.font_size_keyword = size_keyword.is_some();
     }
     if let Some(px) = size_keyword {
         if mono {
             style.font_size = px * MONO_SCALE;
-            font_probe.font_size = style.font_size;
         }
     } else if !size_declared && style.font_size_keyword && mono != parent.font_monospace_only {
         style.font_size = if mono { parent.computed_font_size() * MONO_SCALE } else { parent.computed_font_size() / MONO_SCALE };
-        font_probe.font_size = style.font_size;
     }
-    let (ch, ex, ic) = crate::values::font_units(&font_probe);
+    let (ch, ex, ic) = match &font_probe {
+        Some(probe) => crate::values::font_units(probe),
+        None => (pch, pex, pic),
+    };
+    if uses_cap {
+        crate::values::set_element_cap(font_probe.as_ref().unwrap_or(&style));
+    }
     // The element's line height (for `lh`): its own `line-height`, whose
     // `lh` units refer to the parent's.
-    let lh = if !uses_lh {
-        0.0
-    } else {
+    let lh = if let Some(mut font_probe) = font_probe.filter(|_| uses_lh) {
+        font_probe.font_size = style.font_size;
         let probe_ctx = LengthContext { font_size: style.font_size, ch, ex, ic, ..parent_ctx };
         for (matched, value) in &resolved {
             if matched.decl.name == "line-height" {
@@ -2510,8 +2629,9 @@ fn apply_declarations(
             Some(n) => n * style.font_size,
             None => font_probe.line_height_px(),
         }
+    } else {
+        0.0
     };
-    drop(font_probe);
 
     // Pass 2: everything else.
     let len = LengthContext {
@@ -2769,7 +2889,9 @@ fn apply_declarations(
     // grid container that element sits in.)
     style.box_parent_display = if parent.display == Display::Contents { parent.box_parent_display } else { parent.display };
     let in_flex_or_grid = !is_root && matches!(style.box_parent_display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
-    if is_root || in_flex_or_grid || style.position == Position::Absolute || style.position == Position::Fixed || style.float != Float::None {
+    // (A `<legend>` is always block-level, as Chrome computes it.)
+    let legend = || !pseudo && (style.display != Display::Block || computed_display != Display::Block) && doc.tag(node) == Some("legend");
+    if is_root || in_flex_or_grid || style.position == Position::Absolute || style.position == Position::Fixed || style.float != Float::None || legend() {
         let blockify = |display| match display {
             Display::Inline | Display::InlineBlock | Display::TableCell | Display::TableRow | Display::TableRowGroup
             | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableCaption | Display::TableColumn
@@ -2899,7 +3021,7 @@ pub(crate) fn resolve_keyframe_functions(
     let budget = std::cell::Cell::new(65_536);
     let functions = FunctionSite::for_element(doc, node, scopes, env, state, Some(source), &budget);
     let evaluation = functions.evaluation_in_scope(scope, &[], false);
-    let _attrs = AttrScope::enter(doc.element(node).map(|el| el.attrs.clone()).unwrap_or_default(), tree_position(doc, node));
+    let _attrs = AttrScope::enter(doc, node);
     declarations.iter().filter_map(|decl| {
         let mut decl = decl.clone();
         // (A custom property's count is computed with its registration,
@@ -2941,7 +3063,7 @@ pub(crate) fn resolve_keyframe_vars(doc: &Document, node: NodeId, declarations: 
         layered = layer;
         &layered
     };
-    let _attrs = AttrScope::enter(doc.element(node).map(|el| el.attrs.clone()).unwrap_or_default(), tree_position(doc, node));
+    let _attrs = AttrScope::enter(doc, node);
     declarations.iter().map(|d| {
         let mut d = d.clone();
         let is_custom = d.name.starts_with("--");
@@ -3011,6 +3133,10 @@ pub fn apply_over_resolving(
                 style.font_size = px * MONO_SCALE;
             }
         }
+    }
+    let uses_cap = decls.iter().any(|d| crate::values::uses_cap_unit(&d.value));
+    if uses_cap {
+        crate::values::set_element_cap(&style);
     }
     let (ch, ex, ic) = crate::values::font_units(&style);
     let len = LengthContext { zoom: style.effective_zoom, font_size: style.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(&style) };
@@ -3244,35 +3370,33 @@ rabbithole_tls::thread_local! {
     static TREE_POS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Makes an element's attributes available to `attr()` for a scope.
-struct AttrScope;
+/// Makes an element's attributes available to `attr()` for a scope. (It
+/// keeps what the scope around it had: a query asks another element while
+/// one is being styled.)
+struct AttrScope {
+    attrs: Option<Vec<(String, String)>>,
+    position: (u32, u32),
+    position_read: bool,
+}
 
 impl AttrScope {
-    fn enter(attrs: Vec<(String, String)>, tree_pos: (u32, u32)) -> AttrScope {
-        ELEMENT_ATTRS.with(|a| *a.borrow_mut() = Some(attrs));
-        TREE_POS.with(|p| p.set(tree_pos));
-        TREE_POS_READ.with(|r| r.set(false));
-        AttrScope
+    fn enter(doc: &Document, node: NodeId) -> AttrScope {
+        let attrs = doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default();
+        AttrScope {
+            attrs: ELEMENT_ATTRS.with(|a| a.replace(Some(attrs))),
+            position: TREE_POS.with(|p| p.replace(tree_position(doc, node))),
+            position_read: TREE_POS_READ.with(|r| r.replace(false)),
+        }
     }
 }
 
-/// An element's 1-based index among its element siblings and their count.
-pub fn tree_position(doc: &Document, node: NodeId) -> (u32, u32) {
-    let Some(parent) = doc.parent(node) else { return (1, 1) };
-    let mut index = 0;
-    let mut count = 0;
-    for c in doc.child_elements(parent) {
-        count += 1;
-        if c == node {
-            index = count;
-        }
-    }
-    (index.max(1), count.max(1))
-}
+pub use rabbithole_css::tree_counting::position as tree_position;
 
 impl Drop for AttrScope {
     fn drop(&mut self) {
-        ELEMENT_ATTRS.with(|a| *a.borrow_mut() = None);
+        ELEMENT_ATTRS.with(|a| *a.borrow_mut() = self.attrs.take());
+        TREE_POS.with(|p| p.set(self.position));
+        TREE_POS_READ.with(|r| r.set(self.position_read));
     }
 }
 
@@ -3377,8 +3501,8 @@ fn attr_descriptor(inner: &[Token]) -> Option<(String, AttrKind, Option<&[Token]
     // `[<ns-prefix>? '|']? <ident>`: only the null namespace (`*|` is
     // invalid in attr()).
     let (name, rest) = match head.as_slice() {
-        [Token::Ident(n), rest @ ..] => (n.to_ascii_lowercase(), rest),
-        [Token::Delim('|'), Token::Ident(n), rest @ ..] => (n.to_ascii_lowercase(), rest),
+        [Token::Ident(n), rest @ ..] => (n.to_string(), rest),
+        [Token::Delim('|'), Token::Ident(n), rest @ ..] => (n.to_string(), rest),
         _ => return None,
     };
     let kind = match rest {
@@ -3421,10 +3545,13 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
     } else {
         inner
     };
-    let (name, kind, fallback) = attr_descriptor(inner)?;
+    let (written, kind, fallback) = attr_descriptor(inner)?;
+    // (An SVG or MathML attribute keeps its case, `viewBox`; an HTML one
+    // is in lower case however the value names it.)
+    let name = written.to_ascii_lowercase();
     attr_origin::note();
     if evaluation.is_some_and(|e| !e.reads_attribute(&name)) { return None; }
-    let raw = ELEMENT_ATTRS.with(|a| a.borrow().as_ref().and_then(|attrs| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone())));
+    let raw = ELEMENT_ATTRS.with(|a| a.borrow().as_ref().and_then(|attrs| attrs.iter().find(|(n, _)| *n == written).or_else(|| attrs.iter().find(|(n, _)| *n == name)).map(|(_, v)| v.clone())));
     // (A fallback in braces may contain bare commas: `{Arial, sans-serif}`.)
     let use_fallback = |fb: Option<&[Token]>| -> Option<Vec<Token>> { substitute_value(rabbithole_css::function::unbrace(fb?), vars, depth + 1, evaluation) };
     let Some(raw) = raw else {
@@ -3462,7 +3589,7 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
         AttrKind::Unit(unit) => match rabbithole_css::Tokenizer::tokenize(raw.trim()).as_slice() {
             [number @ Token::Number(..)] if unit == "number" => Some(vec![number.clone()]),
             // (An unknown unit is invalid at computed-value time: the fallback applies.)
-            [Token::Number(n, _)] if unit == "%" || attr_unit_known(&unit) => Some(vec![if unit == "%" { Token::Percentage(*n as f32) } else { Token::Dimension(*n as f32, unit) }]),
+            [Token::Number(n, _)] if unit == "%" || attr_unit_known(&unit) => Some(vec![if unit == "%" { Token::Percentage(*n as f32) } else { rabbithole_css::tokenizer::note_unit(&unit); Token::Dimension(*n as f32, unit) }]),
             _ => use_fallback(fallback),
         },
     }
@@ -7319,7 +7446,7 @@ pub fn integer_validator(name: &str) -> Option<fn(&[&[Token]]) -> bool> {
         "initial-letter" => |v| props::keyword_props::specified("initial-letter", v).is_some(),
         "column-count" | "-webkit-column-count" | "-moz-column-count" => |v| matches!(v, [c] if props::multicol::column_count(c).is_some()),
         "orphans" | "widows" => |v| matches!(v, [c] if props::multicol::positive_integer(c).is_some()),
-        "flex-line-count" => |v| matches!(v, [c] if values::is_ident(c, "auto") || values::integer_at_least(c, 1.0).is_some()),
+        "flex-line-count" => |v| matches!(v, [c] if values::integer_at_least(c, 1.0).is_some()),
         "-webkit-line-clamp" => |v| matches!(v, [c] if values::is_ident(c, "none") || values::integer_at_least(c, 1.0).is_some()),
         "counter-reset" => |v| !v.is_empty() && props::content::parse_resets(v).is_some(),
         "counter-increment" | "counter-set" => |v| !v.is_empty() && props::content::parse_counters(v, 0).is_some(),
@@ -8316,6 +8443,17 @@ pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &Compu
             local.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: ci as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: None, tree: DeclarationTree::Element });
         }
     }
+    for_each_part_rule(doc, node, cx, |_, pi, r, proximity, _, rank, tree| {
+        if !accept(r.selector.pseudo_element) {
+            return;
+        }
+        for d in r.decls.iter() {
+            if !with_font && (d.name.eq_ignore_ascii_case("font-size") || d.name.eq_ignore_ascii_case("line-height")) {
+                continue;
+            }
+            local.push(Matched { rank: rank.important(d.important), specificity: layered(r.specificity, r.layer, d.important), proximity, order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: None, tree });
+        }
+    });
     // Generated user-agent declarations win over the other user-agent rules (but not author ones).
     for d in extra {
         local.push(Matched { rank: Rank::UaNormal, specificity: Specificity(u32::MAX, u32::MAX, u32::MAX), proximity: 0, order: 0, decl: d, base: None, pseudo: None, tree: DeclarationTree::Element });
@@ -8323,7 +8461,7 @@ pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &Compu
     if local.is_empty() {
         return None;
     }
-    local.sort_by_key(Matched::cascade_order);
+    local.sort_by(Matched::cascade_order);
     // (The element itself is the container its pseudo-elements query.)
     if !cx.opts.state.containers.is_empty() {
         let (w, h) = rabbithole_css::container::pseudo_unit_basis(doc, node, cx.opts.state, cx.env);
@@ -8335,7 +8473,7 @@ pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &Compu
         .then(|| FunctionSite::new(doc, node, cx, &function_budget));
     let functions = site.as_ref().map(|site| site.with_origin(parent, vars));
     let _attrs = functions.is_some()
-        .then(|| AttrScope::enter(doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default(), tree_position(doc, node)));
+        .then(|| AttrScope::enter(doc, node));
     // Custom properties set in the highlight pseudo apply to it.
     let vars = custom_properties(&local, vars, None, functions.as_ref(), true);
     // The properties the highlight sets: the winning declaration of each,

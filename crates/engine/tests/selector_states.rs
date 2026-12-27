@@ -86,3 +86,19 @@ fn a_key_press_makes_a_pointer_focused_element_focus_visible() {
     e.key_input(&mut page, "ArrowRight", "ArrowRight", true, Modifiers::default());
     assert_eq!(eval(&e, &mut page, probe), "true,true,solid");
 }
+
+#[test]
+fn script_focus_after_a_press_on_plain_content_shows_the_user_agent_ring() {
+    // No author rule at all: the ring is the user agent's `:focus-visible`.
+    let mut e = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut e, "<!doctype html><p style='margin:0;height:40px'>text</p><div id=t tabindex=0>a</div><div id=u tabindex=0 style='height:30px'>b</div>");
+    e.pointer_down(&mut page, 20.0, 20.0, 0, Modifiers::default());
+    e.pointer_up(&mut page, 20.0, 20.0, 0, Modifiers::default());
+    let ring = "t.focus(); [t.matches(':focus-visible'), getComputedStyle(t).outlineStyle, (t.blur(), getComputedStyle(t).outlineStyle)].join()";
+    assert_eq!(eval(&e, &mut page, ring), "true,solid,none");
+    // A press on a focusable element moves focus by pointer: no ring.
+    let y = 70.0;
+    e.pointer_down(&mut page, 20.0, y, 0, Modifiers::default());
+    e.pointer_up(&mut page, 20.0, y, 0, Modifiers::default());
+    assert_eq!(eval(&e, &mut page, "[document.activeElement.id, ring = t.focus(), t.matches(':focus-visible'), getComputedStyle(t).outlineStyle].join()"), "u,,false,none");
+}

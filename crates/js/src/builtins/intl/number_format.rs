@@ -552,7 +552,7 @@ fn resolve_nf_locale(realm: &mut Realm, requested: &[String], nu_option: Option<
         }
     }
     let _ = realm;
-    let (base, ext_nu) = found.unwrap_or_else(|| (locale_id::parse("en-US").unwrap(), None));
+    let (base, ext_nu) = found.unwrap_or_else(|| (locale_id::parse(&Locale::default_locale().tag).unwrap(), None));
     let mut value = DEFAULT_NUMBERING_SYSTEM.to_string();
     let mut keyword: Option<String> = None;
     if let Some(req) = ext_nu {

@@ -41,6 +41,7 @@ struct SelectionPress {
 /// Pointer state kept per page.
 #[derive(Debug, Clone, Default)]
 pub struct PointerState {
+    pub(crate) controls: crate::control_input::ControlInput,
     /// Element under the pointer (target of the last move).
     pub hover: Option<NodeId>,
     /// Elements that received `mouseenter`/`pointerenter` for the current
@@ -509,7 +510,8 @@ impl Page {
             node < self.doc.node_count() && self.doc.is_connected(node)
         }));
         let popovers = PopoverFocusScopes::new(&self.doc);
-        let candidates = self.sequential_focus_order_with(&popovers);
+        let mut candidates = self.sequential_focus_order_with(&popovers);
+        self.one_stop_per_radio_group(&mut candidates, current, forward);
         let position = current.and_then(|node| candidates.iter().position(|&n| n == node));
         if position.is_none() {
             if let Some(next) = current.and_then(|node| self.focus_after_dom_position(node, forward, &popovers)) {
@@ -581,7 +583,7 @@ impl Page {
         (index >= 0 && self.rendered_focusable(n)).then_some(index)
     }
 
-    fn rendered_focusable(&self, n: NodeId) -> bool {
+    pub(crate) fn rendered_focusable(&self, n: NodeId) -> bool {
         let doc = &self.doc;
         let Some(style) = self.styles.get(n) else { return false };
         let focusable = is_focusable(doc, n)
@@ -928,6 +930,9 @@ impl Engine {
                 }
             }
         }
+        if page.pointer.pressed {
+            self.slider_move(page, &mut out, x, y);
+        }
         out
     }
 
@@ -1221,6 +1226,9 @@ impl Engine {
         page.pointer.selection_press = None;
         page.pointer.dragged = false;
         page.pointer.details_summary_press = false;
+        if button == BUTTON_PRIMARY {
+            self.slider_end(page, &mut ScriptOutcome::default());
+        }
         if page.pointer.touch_compat && page.pointer.touch.swallow == 1 {
             // The page cancelled the touch sequence: no mouse events, no
             // focus change, no click.
@@ -1252,7 +1260,11 @@ impl Engine {
         page.pointer.dialog_press = related_dialog(page, target, x, y);
         let disabled = chain(&page.doc, target).into_iter().any(|n| is_disabled_control(&page.doc, n));
         let mut prevented = false;
-        page.pointer.pointer_modality = true;
+        // Only a press on something that takes focus (or on its label) says
+        // the pointer is moving focus: after a press elsewhere, focus a
+        // script moves still shows `:focus-visible`, as in other browsers.
+        page.pointer.pointer_modality = page.click_focus_target(target).is_some()
+            || chain(&page.doc, target).into_iter().any(|n| page.doc.is_element(n, "label"));
         page.pointer.suppress_mouse = false;
         if page.pointer.touch_compat {
             let hover = Some(target);
@@ -1329,6 +1341,9 @@ impl Engine {
                 out.relayout = true;
             }
             if !prevented {
+                if let Some(control) = page.control_of(target).filter(|_| !disabled) {
+                    self.slider_press(page, &mut out, control, x, y);
+                }
                 let focus = if summary && page.doc.has_default_details_summary(target) {
                     Some(target)
                 } else {
@@ -1397,14 +1412,19 @@ impl Engine {
             return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
         }
         let captured = page.pointer.capture.filter(|&target| page.doc.is_connected(target));
-        let target = captured.or_else(|| pointer_target(page, x, y));
+        // A held slider gets the release wherever the pointer is.
+        let slider = self.held_slider(page).filter(|_| button == BUTTON_PRIMARY);
+        if slider.is_some() {
+            self.slider_move(page, &mut out, x, y);
+        }
+        let target = slider.or(captured).or_else(|| pointer_target(page, x, y));
         if had_capture {
             self.update_pointer_hover(page, &mut out, target, x, y, m);
             if !document.is_for(&page.doc) {
                 return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
             }
         }
-        let down = page.pointer.down.take().filter(|_| !dragged || captured.is_some());
+        let down = page.pointer.down.take().filter(|_| !dragged || captured.is_some() || slider.is_some());
         // A captured up targets the capturing element itself, even when
         // its coordinates land on that element's anonymous summary.
         let summary_release = captured.is_none() && summary_press
@@ -1475,6 +1495,12 @@ impl Engine {
             }
         } else {
             self.finish_pointer_capture(page, &mut out, (x, y), button, m);
+        }
+        if slider.is_some() {
+            self.slider_end(page, &mut out);
+            if !document.is_for(&page.doc) {
+                return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
+            }
         }
         // The click goes to the nearest common inclusive ancestor of the
         // press and release targets, or to the captured pointerup target.
@@ -1552,13 +1578,30 @@ impl Engine {
         }
         if count >= 2 {
             let range = if count >= 3 { page.block_range_at(&page.fonts, dx, dy) } else { page.word_range_at(&page.fonts, dx, dy) };
-            if let Some((start, end)) = range {
+            let outside = page.doc.editing_host(target).filter(|&host| {
+                range.is_none_or(|(a, b)| page.doc.editing_host(a.node) != Some(host) || page.doc.editing_host(b.node) != Some(host))
+            });
+            if let Some(host) = outside {
+                let caret = page.host_press_caret(&page.fonts, dx, dy, target, host);
+                self.change_document_selection(page, out, |doc| doc.set_selection(caret, caret));
+            } else if let Some((start, end)) = range {
                 self.change_document_selection(page, out, |doc| doc.set_selection(start, end));
             }
             return;
         }
         let document = page.doc.weak_identity();
-        let start = page.selection_start_at(&page.fonts, dx, dy, Some(target));
+        let host = page.doc.editing_host(target);
+        let mut start = page.selection_start_at(&page.fonts, dx, dy, Some(target));
+        if let Some(host) = host {
+            let replace = match start {
+                SelectStart::At(_) => true,
+                SelectStart::None => page.position_at(&page.fonts, dx, dy).is_none(),
+                SelectStart::All(..) => false,
+            };
+            if replace {
+                start = SelectStart::At(page.host_press_caret(&page.fonts, dx, dy, target, host));
+            }
+        }
         if !matches!(start, SelectStart::None) {
             let prevented = self.dispatch_into(page, out, target, "selectstart", plain_init(true));
             if out.navigation.is_some() || !document.is_for(&page.doc) || !page.doc.is_connected(target) {
@@ -1573,7 +1616,8 @@ impl Engine {
             SelectStart::None => self.change_document_selection(page, out, Document::clear_selection),
             SelectStart::All(a, b) => self.change_document_selection(page, out, |doc| doc.set_selection(a, b)),
             SelectStart::At(point) if page.doc.is_connected(point.node) => {
-                let contain = page.select_contain_root(point.node);
+                // A selection begun in an editor stays in it.
+                let contain = page.select_contain_root(point.node).or(host);
                 self.start_selection_press(page, contain, out, |doc| doc.set_selection(point, point));
             }
             SelectStart::At(_) => {}
@@ -1736,6 +1780,7 @@ impl Engine {
         // Legacy pre-activation: checkboxes and radios change before the
         // click is dispatched and revert if it is cancelled.
         let mut saved: Vec<(NodeId, bool)> = Vec::new();
+        let mut indeterminate = None;
         if let (Some(a), true, ControlKind::Checkbox | ControlKind::Radio) = (act, is_input_or_button, kind) {
             saved.push((a, page.doc.is_checked(a)));
             if kind == ControlKind::Radio {
@@ -1750,6 +1795,10 @@ impl Engine {
                 }
             }
             page.toggle_control(a);
+            if kind == ControlKind::Checkbox && page.doc.attr(a, "data-rh-indeterminate").is_some() {
+                page.doc.set_state_attr(a, "data-rh-indeterminate", None);
+                indeterminate = Some(a);
+            }
             self.restyle(page);
             out.relayout = true;
         }
@@ -1762,6 +1811,9 @@ impl Engine {
         if !document.is_for(&page.doc) { return (ClickAction::None, out); }
         if prevented {
             if !saved.is_empty() {
+                if let Some(n) = indeterminate {
+                    page.doc.set_state_attr(n, "data-rh-indeterminate", Some(""));
+                }
                 for (n, checked) in saved {
                     page.doc.set_checked(n, Some(checked));
                 }

@@ -211,12 +211,16 @@ pub enum ClientError {
     Io(String),
     /// Refused by the access policy; the text is the whole message.
     Blocked(String),
+    /// The proxy asks who we are (its response headers).
+    ProxyAuth(Vec<(String, String)>),
 }
 
 impl From<io::Error> for ClientError {
     fn from(e: io::Error) -> Self {
         if let Some(message) = transport::refusal(&e) {
             ClientError::Blocked(message)
+        } else if let Some(headers) = transport::proxy_challenge(&e) {
+            ClientError::ProxyAuth(headers)
         } else if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock {
             ClientError::Timeout
         } else {
@@ -914,7 +918,7 @@ impl Client {
                 });
             }
         }
-        let proxy_auth = if conn.via_proxy { transport::proxy_for(&req.url.scheme, &req.url.host).and_then(|p| p.auth) } else { None };
+        let proxy_auth = if conn.via_proxy { transport::proxy_for(&req.url.scheme, &req.url.host).and_then(|p| transport::proxy_authorization(&p, req.method, &h1::absolute_target(req.url))) } else { None };
         let read_timeout = req.read_timeout.unwrap_or(timeout);
         let head = h1::write_request(&mut conn, req.method, req.url, req.headers, req.body, proxy_auth.as_deref())
             .and_then(|_| match req.cancel {

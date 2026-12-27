@@ -94,6 +94,10 @@ pub(crate) struct Layouter<'a> {
     /// before it lays out the first and the last in-flow child that is the
     /// first and the last formatted line host of a trimming ancestor.
     trim_for_child: (bool, bool),
+    /// Classic scrollbars take space (off by default).
+    classic_scrollbars: bool,
+    /// The box being laid out again with the bars its contents need.
+    fitting_scrollbars: Option<rabbithole_dom::NodeId>,
     /// The inherited trim of the box whose contents are about to be laid out.
     trim_active: (bool, bool),
     /// The trim that applies to the first and last formatted line of the
@@ -389,7 +393,7 @@ fn abs_align_fraction_bl(align: ItemAlign, mods: rabbithole_style::AlignMods, rt
 /// Whether a box's own start side on a physical axis is at the high end
 /// of the layout coordinate of its alignment container (for `self-start`
 /// / `self-end`). `axis_horizontal`: the physical axis aligned.
-fn self_start_is_far(cb_wm: rabbithole_style::WritingMode, item_wm: rabbithole_style::WritingMode, item_rtl: bool, axis_horizontal: bool) -> bool {
+pub(crate) fn self_start_is_far(cb_wm: rabbithole_style::WritingMode, item_wm: rabbithole_style::WritingMode, item_rtl: bool, axis_horizontal: bool) -> bool {
     use rabbithole_style::WritingMode as W;
     if axis_horizontal {
         let start_right = match item_wm {
@@ -620,7 +624,9 @@ fn height_definite(b: &LayoutBox, parent_definite: bool) -> bool {
                 || s.aspect_ratio().is_some()
                 || b.wm_wrapper
         }
-        _ => parent_definite,
+        // An absolute box's percentage height is of a padding box already
+        // laid out, definite whatever its height was (CSS Position 3 §2.1).
+        _ => parent_definite || b.flow == Flow::Absolute,
     }
 }
 
@@ -678,6 +684,8 @@ impl<'a> Layouter<'a> {
         Layouter {
             ctx,
             clamped_scroll: false,
+            classic_scrollbars: crate::scrollbars::classic_scrollbars(),
+            fitting_scrollbars: None,
             measurer: Measurer::new(ctx.fonts),
             forced_content_height: None,
             stretch_ignores_margins: (false, false),
@@ -838,6 +846,11 @@ impl<'a> Layouter<'a> {
     /// Lay out the document, taking unchanged boxes from `reuse`.
     pub(crate) fn layout_document_with(&mut self, reuse: Option<&crate::incremental::Reuse>) -> LayoutTree {
         let initial = self.layout_pass(reuse);
+        if self.classic_scrollbars {
+            if let Some(tree) = self.with_viewport_scrollbars(&initial) {
+                return tree;
+            }
+        }
         if !self.ctx.styles.any_position_area { return initial; }
         let remembered = crate::anchor::remembered_choices(self.ctx);
         // (Orders other than `normal` choose anew each time.)
@@ -884,6 +897,23 @@ impl<'a> Layouter<'a> {
             }
             areas = crate::anchor::placements(self.ctx,&tree,&choices);
         }
+    }
+
+    /// Lay the document out again beside the viewport's classic
+    /// scrollbars, if it has any: they narrow the initial containing block.
+    fn with_viewport_scrollbars(&mut self, first: &LayoutTree) -> Option<LayoutTree> {
+        let vp = (self.ctx.viewport_width, self.ctx.viewport_height);
+        let body = self.ctx.doc.body().and_then(|n| self.ctx.styles.get(n));
+        let base = first.root.gutter.as_ref().map_or(&first.root.style, |g| &g.base);
+        let (space, shown) = crate::scrollbars::viewport_bars(base, body.map(|s| &**s), (first.width, first.height), vp);
+        if space == (0.0, 0.0) {
+            return None;
+        }
+        let ctx = LayoutContext { viewport_width: vp.0 - space.0, viewport_height: vp.1 - space.1, ..*self.ctx };
+        let mut tree = Layouter::new(&ctx).layout_pass(None);
+        let style = tree.root.style.clone();
+        tree.root.gutter = Some(Box::new(crate::scrollbars::Gutter { base: style, left: 0.0, right: 0.0, top: 0.0, bottom: 0.0, vbar: shown.0, hbar: shown.1, viewport: space }));
+        Some(tree)
     }
 
     fn layout_pass(&mut self, reuse: Option<&crate::incremental::Reuse>) -> LayoutTree {
@@ -1665,7 +1695,8 @@ impl<'a> Layouter<'a> {
                 h = h.max(fe);
             }
             // Empty text fields, buttons and menus are one line tall.
-            if b.pseudo.is_none() && h < 0.5 && self.is_line_control(b) {
+            // (A contained control's `contain-intrinsic-height` is its content.)
+            if b.pseudo.is_none() && h < 0.5 && self.is_line_control(b) && !((style.contain_size || style.container_size) && style.contain_intrinsic_height.is_some()) {
                 let font = self.font_for(&style);
                 h = style.line_height.unwrap_or_else(|| self.ctx.fonts.normal_line_height(font, style.font_size));
             }
@@ -1770,6 +1801,16 @@ impl<'a> Layouter<'a> {
         }
         b.fixed = style.position == Position::Fixed;
         self.finish_scroll_container(b);
+        // An `overflow: auto` box learns which bars it needs from its
+        // contents: then it is laid out once more, with their space.
+        if self.classic_scrollbars && b.clips && b.node.is_some() && self.fitting_scrollbars != b.node && crate::scrollbars::fit_auto(b) {
+            let saved = std::mem::replace(&mut self.fitting_scrollbars, b.node);
+            self.forced_content_height = forced_h;
+            self.trim_for_child = trim_in;
+            let content_h = self.layout_block_measuring_content(b, cb, top, bfc, mode);
+            self.fitting_scrollbars = saved;
+            return content_h;
+        }
         // (Reused contents carry the first line's colors already.)
         if let Some(fl) = b.node.filter(|_| self.ctx.styles.any_first_line && !hit).and_then(|n| self.ctx.styles.pseudo(n, rabbithole_css::PseudoElement::FirstLine)) {
             crate::first_letter::apply_first_line_color(b, fl);
@@ -2113,7 +2154,12 @@ impl<'a> Layouter<'a> {
         let (trim_first, trim_last) = if self.trim_eff == (false, false) {
             (usize::MAX, usize::MAX)
         } else {
-            let in_flow = |c: &LayoutBox| c.flow == Flow::InFlow;
+            // (The anonymous boxes around the empty halves of an inline
+            // split by a block are not block-level content of their own:
+            // the block inside the inline holds the formatted line. Those
+            // around white space beside an ordinary block are.)
+            let split = b.children.iter().any(|c| c.never_reuse && matches!(c.kind, BoxKind::Block | BoxKind::Table));
+            let in_flow = |c: &LayoutBox| c.flow == Flow::InFlow && !(split && c.node.is_none() && c.formatting == Formatting::Inline && inline_content_is_empty(c));
             (b.children.iter().position(in_flow).unwrap_or(usize::MAX), b.children.iter().rposition(in_flow).unwrap_or(usize::MAX))
         };
         let trim_eff = self.trim_eff;
@@ -3493,6 +3539,35 @@ impl<'a> Layouter<'a> {
         if let (Some(start), Some(end)) = (t, btm) {
             if start + end > cb.h { btm = Some(cb.h - start); }
         }
+        // A `justify-self` / `align-self` of `stretch` makes the automatic
+        // size of a replaced box fill the inset-modified containing block,
+        // where `normal` keeps its natural size (CSS Position 3 §4.1).
+        let replaced = if c.wm_wrapper { c.children.first().is_some_and(|r| r.kind == BoxKind::Image) } else { c.kind == BoxKind::Image };
+        let fill_x = replaced && style.width.is_auto() && style.justify_self == ItemAlign::Stretch && l.is_some() && r.is_some();
+        let fill_y = replaced && style.height.is_auto() && style.align_self == ItemAlign::Stretch && t.is_some() && btm.is_some();
+        let unfilled = (fill_x || fill_y).then(|| {
+            let saved = c.style.clone();
+            let stretched = std::rc::Rc::make_mut(&mut style);
+            if fill_x { stretched.width = rabbithole_style::stretch_length(); }
+            if fill_y { stretched.height = rabbithole_style::stretch_length(); }
+            c.style = style.clone();
+            // (The image inside a writing-mode wrapper is transposed.)
+            let inner = c.wm_wrapper.then(|| c.children.first_mut()).flatten().map(|r| {
+                let saved = r.style.clone();
+                let turned = std::rc::Rc::make_mut(&mut r.style);
+                if turned.layout_transposed {
+                    if fill_x { turned.height = rabbithole_style::stretch_length(); }
+                    if fill_y { turned.width = rabbithole_style::stretch_length(); }
+                } else {
+                    if fill_x { turned.width = rabbithole_style::stretch_length(); }
+                    if fill_y { turned.height = rabbithole_style::stretch_length(); }
+                }
+                r.layout_cache = None;
+                saved
+            });
+            c.layout_cache = None;
+            (saved, inner)
+        });
         let ml = style.margin.left.resolve_or_zero(cb.w);
         let mr = style.margin.right.resolve_or_zero(cb.w);
         let mt = style.margin.top.resolve_or_zero(cb.w);
@@ -3503,14 +3578,16 @@ impl<'a> Layouter<'a> {
         let ratio = style.aspect_ratio().filter(|r| *r > 0.0 && c.kind != BoxKind::Image);
         let mut ratio_stretched_height = None;
         // A table's auto width is shrink-to-fit, even between two insets.
-        let table = matches!(c.formatting, Formatting::Table | Formatting::TableWrapper);
+        // (An orthogonal table is inside its writing-mode wrapper.)
+        let formatting = if c.wm_wrapper { c.children.first().map_or(c.formatting, |r| r.formatting) } else { c.formatting };
+        let table = matches!(formatting, Formatting::Table | Formatting::TableWrapper);
         let limit_stretch_w = rabbithole_style::is_stretch(style.min_width) || rabbithole_style::is_stretch(style.max_width);
         let any_stretch_w = limit_stretch_w || rabbithole_style::is_stretch(style.width);
         let border_box = style.box_sizing == BoxSizing::BorderBox;
         let calc_stretches = ratio.is_none() && c.kind != BoxKind::Image;
         let auto_like = |l: Length| l.is_auto() || calc_stretches && is_auto_calc_size(l);
         let (mut mode, mut avail) = match (l, r, auto_like(style.width)) {
-            (Some(l), Some(r), true) if table || (anchored.is_some() && style.justify_self != ItemAlign::Stretch) => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
+            (Some(l), Some(r), true) if table && style.justify_self != ItemAlign::Stretch || (anchored.is_some() && style.justify_self != ItemAlign::Stretch) => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
             // An auto width between two insets is fit-content when
             // `justify-self` aligns the box (CSS Align §6.1, Position §4).
             (Some(l), Some(r), true) if static_rect.is_some()
@@ -3552,15 +3629,23 @@ impl<'a> Layouter<'a> {
                     if style.box_sizing == BoxSizing::BorderBox && !style.aspect_ratio_auto { ((height + pb_v) * ratio - pb_h).max(0.0) } else { height * ratio }
                 };
                 let definite_h = self.resolve_height(&style, Some(cb.h), pb_v);
+                // `align-self: stretch` stretches the height whatever the
+                // horizontal insets; `justify-self: stretch` keeps the
+                // filled width, and a self-position in the inline axis
+                // takes the box out of stretching (CSS Position 3 §4).
+                let fill_w = style.justify_self == ItemAlign::Stretch && l.is_some() && r.is_some();
+                let self_w = !matches!(style.justify_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch);
                 let stretched_h = match (t, btm, l, r) {
-                    (Some(t), Some(bt), _, _) if style.height.is_auto() && (l.is_none() || r.is_none()) => Some((cb.h - t - bt - mt - mb - pb_v).max(0.0)),
+                    (Some(t), Some(bt), _, _) if style.height.is_auto() && (l.is_none() || r.is_none() || style.align_self == ItemAlign::Stretch) => Some((cb.h - t - bt - mt - mb - pb_v).max(0.0)),
                     _ => None,
                 };
                 if definite_h.is_none() {
                     ratio_stretched_height = stretched_h;
                 }
                 let (min_content, max_content) = self.intrinsic(c);
-                let mut width = if let Some(height) = definite_h.or(stretched_h) {
+                let mut width = if let (true, Some(left), Some(right)) = (fill_w, l, r) {
+                    (cb.w - left - right - ml - mr - pb_h).max(0.0)
+                } else if let Some(height) = definite_h.or(stretched_h) {
                     let mut width = from_height(height);
                     if style.min_width.is_auto()
                         && !matches!(style.overflow_x, rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto)
@@ -3568,10 +3653,10 @@ impl<'a> Layouter<'a> {
                         width = width.max(min_content);
                     }
                     width
-                } else if let (Some(left), Some(right)) = (l, r) {
+                } else if let (false, Some(left), Some(right)) = (self_w, l, r) {
                     (cb.w - left - right - ml - mr - pb_h).max(0.0)
                 } else {
-                    shrink_to_fit(min_content, max_content, (cb.w - l.or(r).unwrap_or(0.0) - ml - mr - pb_h).max(0.0))
+                    shrink_to_fit(min_content, max_content, (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - ml - mr - pb_h).max(0.0))
                 };
                 // Definite constraints in the opposite axis also constrain
                 // an automatic width. A minimum wins over a smaller maximum.
@@ -3637,10 +3722,32 @@ impl<'a> Layouter<'a> {
         // against the containing block.)
         let fill = (c.kind == BoxKind::Image).then(|| (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - ml - mr).max(0.0));
         let saved_fill = self.abs_fill_width.replace(fill);
+        // Percentage paddings are of the containing block, not of the
+        // space shrink-to-fit is given past an inset (CSS 2.1 §8.4).
+        let p = style.padding;
+        let unpadded = (avail != cb.w && !c.wm_wrapper && [p.top, p.right, p.bottom, p.left].iter().any(|v| v.has_percent())).then(|| {
+            let saved = c.style.clone();
+            let mut s = (*saved).clone();
+            let px = |v: Length| Length::Px(v.resolve_or_zero(cb.w));
+            (s.padding.top, s.padding.right, s.padding.bottom, s.padding.left) = (px(p.top), px(p.right), px(p.bottom), px(p.left));
+            c.style = std::rc::Rc::new(s);
+            saved
+        });
         self.layout_block(c, &inner_cb, cb.y, &mut bfc, mode);
+        if let Some(saved) = unpadded {
+            c.style = saved;
+        }
         self.abs_fill_width.set(saved_fill);
         self.stretch_ignores_margins = saved_ignore;
         self.forced_content_height = None;
+        if let Some((saved, inner)) = unfilled {
+            c.style = saved;
+            c.layout_cache = None;
+            if let (Some(saved), Some(r)) = (inner, c.children.first_mut()) {
+                r.style = saved;
+                r.layout_cache = None;
+            }
+        }
         // With both insets and a definite size, auto margins share the
         // remaining space (CSS 2.1 §10.3.7 / §10.6.4: centering with
         // `inset: 0; margin: auto`).
@@ -4338,6 +4445,12 @@ impl ScrollBounds {
             return;
         }
         let (w, h) = self.extent(r);
+        // A box wholly before a start edge is unreachable, and adds nothing
+        // along the other axis either (CSS Overflow 3 §2.2): off-screen
+        // labels at `top: -1000px` or `left: -9999px`.
+        if self.scroll_container && (w < 0. || h < 0. || w == 0. && r.w > 0. || h == 0. && r.h > 0.) {
+            return;
+        }
         self.size.0 = self.size.0.max(w + extra.0);
         self.size.1 = self.size.1.max(h + extra.1);
     }
@@ -4530,6 +4643,15 @@ fn scroll_extent_with(b: &LayoutBox, include_abs: bool, scroll_container: bool) 
         }
         if padded {
             bounds.add(line.rect, padding);
+            // Content wider than its line keeps the inline-end padding
+            // reachable after it, as after a block child (CSS Overflow 3
+            // §2.2).
+            let right = bounds.right;
+            for rect in line.overflow_rects().filter(|r| r.w > 0.) {
+                if if right { rect.x < line.rect.x - 0.01 } else { rect.right() > line.rect.right() + 0.01 } {
+                    bounds.add(rect, (padding.0, 0.));
+                }
+            }
         }
     }
     if let Some(extra) = b.inline_overflow.as_deref().filter(|v| scroll_container && v.end > 0.0) {

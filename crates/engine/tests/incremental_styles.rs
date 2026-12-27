@@ -127,3 +127,189 @@ fn a_page_whose_root_is_replaced_keeps_no_old_styles() {
     );
     assert_eq!(out, vec!["true"]);
 }
+
+#[test]
+fn sibling_counts_follow_the_siblings_that_come_and_go() {
+    let out = run(
+        "<style>@property --n { syntax: '<integer>'; inherits: true; initial-value: 0 }
+        @property --len { syntax: '<length>'; inherits: true; initial-value: 0px }
+        #t { z-index: sibling-index(); --n: sibling-count() } #u { order: var(--n) }
+        .box { container-type: inline-size; width: 100px } #q { --m: no }
+        @container (width = calc(100px * sibling-index())) { #q { color: rgb(1, 1, 1) } }
+        @container style(--len: calc(100px * sibling-index())) { #q { --m: yes } }</style>
+        <div><i id=a></i><b id=t><u id=u></u></b><i style='order: sibling-index()' id=s></i></div>
+        <div id=w><i id=r></i><div class=box style='--len: 100px'><b id=q></b></div></div>",
+        "const all = () => [cs('t', 'zIndex'), cs('u', 'order'), cs('s', 'order'), cs('q', 'color'), getComputedStyle($('q')).getPropertyValue('--m')].join(' ');
+        const out = [all()];
+        $('a').remove(); $('r').remove(); out.push(all());
+        $('w').prepend(document.createElement('i')); out.push(all());
+        console.log(out.join(' | '));",
+    );
+    assert_eq!(out, vec!["2 3 3 rgb(0, 0, 0) no | 1 2 2 rgb(1, 1, 1) yes | 1 2 2 rgb(0, 0, 0) no"]);
+}
+
+#[test]
+fn keyframes_follow_the_siblings_and_units_they_compute_with() {
+    let out = run(
+        "<style>@keyframes a { from { z-index: sibling-index(); margin-left: 2em } to { z-index: 1; margin-left: 0px } }
+        #t { animation: a 1000s step-end; position: relative; font-size: 10px }</style><div><i id=r></i><b id=t></b></div>",
+        "const all = () => cs('t', 'zIndex') + ' ' + cs('t', 'marginLeft');
+        const out = [all()];
+        $('r').remove(); out.push(all());
+        $('t').style.fontSize = '20px'; out.push(all());
+        console.log(out.join(', '));",
+    );
+    assert_eq!(out, vec!["2 20px, 1 20px, 1 40px"]);
+}
+
+#[test]
+fn root_font_units_follow_the_root() {
+    let out = run(
+        "<style>html { font-size: 10px; line-height: 2 } body { line-height: 3 } #a { width: 10rlh } #b { width: 10rcap; font-size: 30px } #c { width: 10cap }</style>
+        <div id=a></div><div id=b></div><div id=c></div>",
+        "const all = () => [cs('a', 'width'), cs('b', 'width') !== '0px', cs('c', 'width') !== '0px', CSS.supports('width', '1rex') && CSS.supports('width', '1ric') && CSS.supports('width', '1rch')].join(',');
+        const out = [all()];
+        document.documentElement.style.lineHeight = '4'; out.push(all());
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["200px,true,true,true 400px,true,true,true"]);
+}
+
+#[test]
+fn style_queries_read_the_attributes_of_their_container() {
+    let out = run(
+        "<style>#c { --v: 'a b' } @container style(--v: attr(data-v)) { #t { color: rgb(1, 1, 1) } }</style><div id=c data-v=''><b id=t></b></div>",
+        "const all = () => { $('c').offsetTop; return cs('t', 'color'); };
+        const out = [all()];
+        $('c').setAttribute('data-v', 'a b'); out.push(all());
+        $('c').removeAttribute('data-v'); out.push(all());
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["rgb(0, 0, 0) rgb(1, 1, 1) rgb(0, 0, 0)"]);
+}
+
+#[test]
+fn style_queries_read_svg_attributes_by_their_written_names() {
+    let out = run(
+        "<style>#c { --v: '1 1' } #t { color: rgb(1, 1, 1) } @container style(--v: attr(viewBox)) { #t { color: rgb(2, 2, 2) } }</style><svg id=c viewBox=''><foreignObject id=t>x</foreignObject></svg>",
+        "const out = [cs('t', 'color')];
+        $('c').setAttribute('viewBox', '1 1'); out.push(cs('t', 'color'));
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["rgb(1, 1, 1) rgb(2, 2, 2)"]);
+}
+
+#[test]
+fn registered_lengths_that_feed_a_font_property_measure_the_parent() {
+    let out = run(
+        "<style>@property --w { syntax: '<number>'; inherits: false; initial-value: 0 }
+        @property --p { syntax: '<percentage>'; inherits: false; initial-value: 0% }
+        #c { font-size: 30px } #t { font-size: 10px; --w: calc(1 * tan(atan2(1em, 1px))) }</style><div id=c><div id=t></div></div>",
+        "const t = $('t'), get = (n) => getComputedStyle(t).getPropertyValue(n);
+        const out = [get('--w')];
+        t.style.fontWeight = 'var(--w)'; out.push(get('--w'), cs('t', 'fontWeight'));
+        t.style.setProperty('--p', 'calc(1% * tan(atan2(1em, 1px)))'); out.push(get('--p'));
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["10 30 30 10%"]);
+}
+
+#[test]
+fn forwarded_parts_follow_the_attributes_that_forward_them() {
+    let out = run(
+        "<style>#h::part(out) { color: rgb(1, 1, 1) } #h::part(out):disabled { color: rgb(2, 2, 2) } #h::part(out)::selection { color: rgb(3, 3, 3) }
+        #h::part(in) { text-indent: 5px }</style><div id=h></div>",
+        "const a = $('h').attachShadow({ mode: 'open' });
+        a.innerHTML = '<div exportparts=\"in: out\"></div>';
+        const mid = a.firstChild, b = mid.attachShadow({ mode: 'open' });
+        b.innerHTML = '<style>input { color: rgb(9, 9, 9) }</style><input part=in>';
+        const i = b.querySelector('input');
+        const all = () => { $('h').offsetTop; return cs(i, 'color') + cs(i, 'textIndent') + getComputedStyle(i, '::selection').color; };
+        const out = [all()];
+        i.disabled = true; out.push(all());
+        mid.setAttribute('exportparts', 'none'); out.push(all());
+        mid.setAttribute('exportparts', 'x, in : out'); i.disabled = false; out.push(all());
+        i.setAttribute('part', 'other'); out.push(all());
+        console.log(out.join(' ').replaceAll('rgb', '').replaceAll(', ', ''));",
+    );
+    assert_eq!(out, vec!["(111)0px(333) (222)0px(333) (999)0px(999) (111)0px(333) (999)0px(999)"]);
+}
+
+#[test]
+fn elements_transition_from_their_starting_style() {
+    let out = run(
+        "<style>b { transition: color 100s steps(2, start); color: rgb(0, 128, 0) }
+        @starting-style { b { color: rgb(0, 0, 0) } }
+        .shown::before { content: 'x' }</style><b id=t></b><b id=u style='display:none'></b><div id=c></div>",
+        "const out = [cs('t', 'color'), cs('u', 'color')];
+        $('u').style.display = ''; out.push(cs('u', 'color'));
+        const made = document.createElement('b'); $('c').append(made); out.push(getComputedStyle(made).color);
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["rgb(0, 64, 0) rgb(0, 128, 0) rgb(0, 64, 0) rgb(0, 64, 0)"]);
+}
+
+#[test]
+fn target_follows_fragment_navigations() {
+    let out = run(
+        "<style>:target { color: rgb(0, 128, 0) } div:has(:target) { text-indent: 3px }</style><div id=c><b id=t></b></div>",
+        "const all = () => cs('t', 'color') + ' ' + cs('c', 'textIndent') + ' ' + $('t').matches(':target');
+        const out = [all()];
+        location.hash = 't'; out.push(all());
+        location.hash = ''; out.push(all());
+        console.log(out.join('; '));",
+    );
+    assert_eq!(out, vec!["rgb(0, 0, 0) 0px false; rgb(0, 128, 0) 3px true; rgb(0, 0, 0) 0px false"]);
+}
+
+#[test]
+fn media_query_lists_report_after_resize_in_the_order_they_were_made() {
+    let mut e = Engine::new_bundled_fonts_only();
+    e.scripting = true;
+    let url = Url::parse("https://example.test/").unwrap();
+    let mut p = e.load_html("<!doctype html><iframe id=f width=200 height=100 style='border: 0'></iframe>", url, Viewport { width: 400.0, height: 300.0 });
+    let settle = |e: &mut Engine, p: &mut _| e.settle_for_snapshot(p, std::time::Duration::from_millis(100));
+    settle(&mut e, &mut p);
+    p.take_console();
+    e.eval_in_page(&mut p, "window.log = []; const f = document.getElementById('f'), w = f.contentWindow;
+        w.matchMedia('(min-width: 150px)').addEventListener('change', () => log.push('first'));
+        w.matchMedia('(max-height: 50px)').addEventListener('change', () => log.push('second'));
+        w.addEventListener('resize', () => log.push('resize'));
+        requestAnimationFrame(() => requestAnimationFrame(() => { f.width = '100'; f.height = '50'; })); 0");
+    settle(&mut e, &mut p);
+    e.eval_in_page(&mut p, "console.log(log.join(' ')); 0");
+    let out: Vec<String> = p.take_console().into_iter().map(|(_, m)| m).collect();
+    assert_eq!(out, vec!["resize first second"]);
+}
+
+#[test]
+fn a_root_that_starts_to_snap_is_snapped_without_a_new_layout() {
+    let out = run(
+        "<style>body { margin: 0 } #tall { height: 4000px } #t { position: absolute; top: 100px; height: 10px; width: 10px; scroll-snap-align: start }</style><div id=tall></div><div id=t></div>",
+        "const root = document.documentElement, out = [root.scrollTop];
+        root.style.scrollSnapType = 'y mandatory'; out.push(root.scrollTop);
+        console.log(out.join(' '));",
+    );
+    assert_eq!(out, vec!["0 100"]);
+}
+
+#[test]
+fn file_selector_buttons_in_shadow_trees_answer_computed_style() {
+    let out = run(
+        "<style>input::file-selector-button { border-top-width: 1px; border-top-style: solid } #h::part(p)::file-selector-button { border-top-width: 7px }</style><div id=h></div><input type=file id=f>",
+        "const r = $('h').attachShadow({ mode: 'open' });
+        r.innerHTML = '<style>::file-selector-button { border: 3px double black }</style><input type=file part=p>';
+        const of = (e) => { const s = getComputedStyle(e, '::file-selector-button'); return s.borderTopWidth + ' ' + s.borderTopStyle; };
+        console.log(of($('f')) + ', ' + of(r.querySelector('input')));",
+    );
+    assert_eq!(out, vec!["1px solid, 7px double"]);
+}
+
+#[test]
+fn a_legend_computes_a_block_display() {
+    let out = run(
+        "<fieldset><legend id=a style='display: inline'>a</legend></fieldset><legend id=b style='display: inline'>b</legend><legend id=c style='display: none'>c</legend>",
+        "console.log([cs('a', 'display'), cs('b', 'display'), cs('c', 'display')].join());",
+    );
+    assert_eq!(out, vec!["block,block,none"]);
+}

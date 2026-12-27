@@ -411,6 +411,10 @@ pub struct Document {
     typed_style_flags: Option<Box<HashMap<NodeId, u8>>>,
     /// `<style>` / `<link>` elements whose sheet was refused (CSP or SRI).
     pub blocked_sheets: std::collections::HashSet<NodeId>,
+    /// `<link>` elements whose `disabled` attribute was removed: an alternate
+    /// style sheet applies only once "explicitly enabled" (HTML, "the link
+    /// element").
+    pub enabled_sheet_links: std::collections::HashSet<NodeId>,
     custom_element_registries: HashMap<NodeId, CustomElementRegistry>,
     /// Built-in custom element names fixed at creation, independent of the
     /// mutable `is` content attribute.
@@ -475,6 +479,8 @@ pub struct Document {
     /// Current values of form controls changed by the user or a script
     /// (HTML "dirty value"); the `value` attribute stays the default value.
     pub control_values: HashMap<NodeId, String>,
+    /// The default of each `<output>` whose value was set.
+    pub output_defaults: HashMap<NodeId, String>,
     image_submit_coordinates: HashMap<NodeId, (i32, i32)>,
     /// Caret/selection state, independent of live DOM Range boundaries.
     pub control_selections: HashMap<NodeId, ControlSelection>,
@@ -629,6 +635,7 @@ impl Document {
             csp_blocked_style_attrs: Default::default(),
             typed_style_flags: None,
             blocked_sheets: Default::default(),
+            enabled_sheet_links: Default::default(),
             frame_owners: None,
             pending_details_toggles: Vec::new(),
             has_named_details: false,
@@ -644,6 +651,7 @@ impl Document {
             selection_generation: 0,
             custom_highlights: Vec::new(),
             control_values: HashMap::new(),
+            output_defaults: HashMap::new(),
             image_submit_coordinates: HashMap::new(),
             control_selections: HashMap::new(),
             checkedness: HashMap::new(),
@@ -2094,6 +2102,9 @@ impl Document {
                 None => return,
             },
         };
+        if name == "disabled" && value.is_none() && self.is_element(id, "link") {
+            self.enabled_sheet_links.insert(id);
+        }
         // A replacement or removal discards the previous units.
         if name == "style" {
             self.set_style_flags(id, style_flags.unwrap_or(0));

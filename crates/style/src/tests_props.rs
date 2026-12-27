@@ -2847,6 +2847,14 @@ fn combine_digits_calculations_and_percentage_thickness() {
     assert_eq!(one("line-break: normal").line_break, 4);
 }
 
+#[test]
+fn flex_wrap_takes_balance_in_either_order_and_the_line_count_is_a_number() {
+    for css in ["flex-wrap: balance wrap", "flex-wrap: wrap balance"] {
+        assert_eq!(one(css).flex_wrap, FlexWrap::Wrap, "{css}");
+    }
+    assert_eq!(one("flex-line-count: 3; flex-line-count: auto").flex_line_count, Some(3));
+}
+
 /// Utility sheets write the round corners of a pill as the largest number.
 #[test]
 fn huge_lengths_stay_finite() {

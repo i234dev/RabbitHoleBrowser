@@ -86,6 +86,13 @@ pub trait HostEnv {
     fn doc(&mut self) -> &mut Document;
     fn document_url(&self) -> Url;
     fn referrer_policy(&self) -> rabbithole_net::ReferrerPolicy { Default::default() }
+    /// A fragment navigation arrived: its element becomes `:target` and is
+    /// scrolled to.
+    fn indicate_fragment(&mut self, _fragment: &str) {}
+    /// `document.referrer` of this document.
+    fn document_referrer(&self) -> String { String::new() }
+    /// `document.referrer` of the document in frame `id`.
+    fn frame_referrer(&mut self, _id: u64) -> Option<String> { None }
     /// The document response's Content-Security-Policy header values
     /// (`true`: report-only).
     fn csp_headers(&self) -> Vec<(String, bool)> { Vec::new() }
@@ -255,6 +262,9 @@ pub trait HostEnv {
     }
     /// Update the embedder's in-memory editing clipboard.
     fn write_edit_clipboard(&mut self, _text: String, _html: Option<String>) {}
+    /// A script copied `text` with the user's activation: the clipboard of
+    /// the system takes it too.
+    fn copy_to_system(&mut self, _text: &str) {}
     /// The embedder's in-memory editing clipboard: plain text and HTML.
     fn read_edit_clipboard(&mut self) -> Option<(String, Option<String>)> { None }
     fn author_white_space(&mut self, _frame: Option<u64>, _node: NodeId) -> bool { false }
@@ -275,6 +285,11 @@ pub trait HostEnv {
     /// Used margins and paddings (top, right, bottom, left) of a node's
     /// box after layout, for resolved values of percentages.
     fn used_box_edges(&mut self, _node: NodeId) -> Option<([f32; 4], [f32; 4])> { None }
+    /// The space classic scrollbars take (none unless that internal
+    /// setting is on): in the element's box as (vertical bar width,
+    /// horizontal bar height), and `Document::ROOT` asks the same of the
+    /// viewport's.
+    fn scrollbar_space(&mut self, _node: NodeId) -> (f32, f32) { (0.0, 0.0) }
     /// Scroll state of an element's box (after layout): (scroll offset,
     /// scroll size). `None` = no box / not supported.
     fn element_scroll(&mut self, _node: NodeId) -> Option<((f32, f32), (f32, f32))> {
@@ -309,6 +324,10 @@ pub trait HostEnv {
     /// `resolution` media feature).
     fn device_pixel_ratio(&self) -> f32 {
         1.0
+    }
+    /// The document's color scheme (`prefers-color-scheme`).
+    fn color_scheme(&self) -> rabbithole_css::media::ColorScheme {
+        Default::default()
     }
     /// The whole display in CSS pixels (`screen.width` and friends), when
     /// the embedder knows it; `None` = the viewport stands for the screen.

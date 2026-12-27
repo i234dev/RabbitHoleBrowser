@@ -252,6 +252,29 @@ pub(crate) fn is_dark(style: Option<&Rc<rabbithole_style::ComputedStyle>>) -> bo
     style.is_some_and(|s| s.color_scheme_dark)
 }
 
+impl Page {
+    /// What the document is styled for now.
+    pub(crate) fn color_scheme(&self) -> rabbithole_css::media::ColorScheme {
+        rabbithole_css::media::ColorScheme::new(self.prefers_dark, self.color_scheme_meta.as_deref())
+    }
+
+    /// Takes effect on the next restyle. Scripts hear of it with the next
+    /// `resize` steps.
+    pub(crate) fn set_prefers_dark(&mut self, dark: bool) {
+        self.script.media_changed |= self.prefers_dark != dark && self.script.host.is_some();
+        self.prefers_dark = dark;
+    }
+}
+
+impl Engine {
+    /// The preference the document of the frame `node` sees: the used color
+    /// scheme of its element (CSS Color Adjustment 1 §2.3). A window has no
+    /// element around it.
+    fn frame_prefers_dark(&self, page: &Page, node: NodeId, popup: bool) -> bool {
+        if popup { self.prefers_dark } else { is_dark(page.styles.get(node)) }
+    }
+}
+
 /// How the picture of a frame's document is made.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Backdrop {
@@ -474,6 +497,25 @@ fn fetch_frame_document(signal: Option<&rabbithole_net::wake::NetworkSignal>, lo
         let _ = tx.send(load());
     });
     rx
+}
+
+/// `document.referrer` of an `about:blank` frame or window, as Chrome gives
+/// it: its creator's address, whatever the policy. One with an opaque origin,
+/// which cannot read that address, gets no more than a request would.
+fn blank_referrer(creator: Url, source: &Url, opaque: bool) -> String {
+    if creator.scheme == "about" && creator.path == "srcdoc" {
+        return creator.without_fragment().to_string();
+    }
+    if opaque {
+        return srcdoc_referrer(source, ReferrerPolicy::default());
+    }
+    rabbithole_net::cors::referrer_for(source, source, ReferrerPolicy::UnsafeUrl).unwrap_or_default()
+}
+
+/// That of an `about:srcdoc` document: the creator under its policy, as for
+/// another origin.
+fn srcdoc_referrer(source: &Url, policy: ReferrerPolicy) -> String {
+    Url::parse_absolute("https://elsewhere.invalid/").and_then(|elsewhere| rabbithole_net::cors::referrer_for(source, &elsewhere, policy)).unwrap_or_default()
 }
 
 fn loaded_frame_document(result: FrameResponse) -> Receiver<FrameResponse> {
@@ -1998,6 +2040,7 @@ impl Engine {
                 };
                 Some(self.frame_preflight(page, node, sandbox, target))
             } else { None };
+            let dark = self.frame_prefers_dark(page, node, page.frames.children[i].popup);
             let c = &mut page.frames.children[i];
             if c.pending.is_none() && !c.stale && c.remote_policy_tightened(sandbox) {
                 // Revoke the old renderer without replaying its request.
@@ -2014,12 +2057,13 @@ impl Engine {
                 let viewport = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
                 let visibility_changed = p.frame_hidden != hidden;
                 let resized = size.is_some() && p.viewport != viewport;
-                if p.script.dom_dirty || p.incr.fonts_changed(&p.fonts) || resized || visibility_changed || p.incr.dpr_differs(self.device_pixel_ratio) {
+                if p.script.dom_dirty || p.incr.fonts_changed(&p.fonts) || resized || visibility_changed || p.incr.dpr_differs(self.device_pixel_ratio) || p.prefers_dark != dark {
                     p.script.dom_dirty = false;
                     if resized {
                         p.note_viewport_change();
                         p.viewport = viewport;
                     }
+                    p.set_prefers_dark(dark);
                     p.frame_hidden = hidden;
                     self.restyle(p);
                     if visibility_changed && !hidden && self.sync_images(p) {
@@ -2064,6 +2108,7 @@ impl Engine {
                 let local = match &c.source { FrameSource::Url(url) if url.scheme == "file" => Some(url.clone()), _ => None };
                 let allowed = allowed && !local.is_some_and(|url| page.refuses_local(&url));
                 let loading = loading_sandbox(page, node, page.frames.children[i].popup);
+                let (page_url_for_blank, page_source) = (page.url.clone(), page.navigation_source_url());
                 let requester = origin_of(page);
                 let c = &mut page.frames.children[i];
                 if !allowed {
@@ -2085,17 +2130,25 @@ impl Engine {
                         refuse_files_if_opaque(&mut loader);
                         let url = Url::parse("about:blank").expect("about:blank");
                         let fallback_base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
+                        let referrer = blank_referrer(page_url_for_blank.clone(), &page_source, loader.sandbox.opaque_origin);
                         c.start_load(self, move |_| {
                             let blank = "<!doctype html><html><head></head><body></body></html>";
-                            FrameFetch::document(loaded_frame_document(Ok(Loaded::Page(loader.load_srcdoc(blank, url, fallback_base, vp)))))
+                            let mut loaded = loader.load_srcdoc(blank, url, fallback_base, vp);
+                            loaded.referrer = referrer;
+                            FrameFetch::document(loaded_frame_document(Ok(Loaded::Page(loaded))))
                         });
                     }
                     FrameSource::Srcdoc(html) => {
                         refuse_files_if_opaque(&mut loader);
                         let url = Url::parse("about:srcdoc").unwrap_or_else(|| page.url.clone());
                         let base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
+                        let referrer = srcdoc_referrer(&page_source, c.lazy_navigation.as_ref().map_or(referrer_policy, |nav| nav.referrer_policy));
                         c.start_load(self, move |engine| {
-                            FrameFetch::document(fetch_frame_document(engine.loader.fetcher.signal.as_ref(), move || Ok(Loaded::Page(loader.load_srcdoc(&html, url, base, vp)))))
+                            FrameFetch::document(fetch_frame_document(engine.loader.fetcher.signal.as_ref(), move || {
+                                let mut loaded = loader.load_srcdoc(&html, url, base, vp);
+                                loaded.referrer = referrer;
+                                Ok(Loaded::Page(loaded))
+                            }))
                         });
                     }
                     FrameSource::Url(url) if url.scheme == "blob" => {
@@ -2115,9 +2168,15 @@ impl Engine {
                                 }
                             }
                         }
+                        // Same-origin with its creator, as the target is.
+                        let referrer = rabbithole_net::cors::referrer_for(&page_source, &page_source, referrer_policy).unwrap_or_default();
                         c.start_load(self, move |_| {
                             FrameFetch::document(loaded_frame_document(match resp {
-                                Some(r) => Ok(Loaded::Page(loader.load_response(r, vp))),
+                                Some(r) => Ok(Loaded::Page({
+                                    let mut loaded = loader.load_response(r, vp);
+                                    loaded.referrer = referrer;
+                                    loaded
+                                })),
                                 None => Err("blob URL not found".to_string()),
                             }))
                         });
@@ -2330,14 +2389,15 @@ impl Engine {
         let blank = Url::parse("about:blank").expect("about:blank");
         let mut loader = self.loader.for_files_of(page);
         loader.sandbox = loading_sandbox(page, node, popup);
-        let loaded = loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
+        let mut loaded = loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
+        loaded.referrer = blank_referrer(page.url.clone(), &page.navigation_source_url(), loader.sandbox.opaque_origin);
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let escapes = popup_escapes_sandbox(page, popup);
         let origin_sandboxed = !escapes && DocumentSandbox::for_frame(page, node).opaque_origin;
         let hidden = !popup && (page.frame_hidden || rect.is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), file_origin: page.file_origin, scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), file_origin: page.file_origin, scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, dark: self.frame_prefers_dark(page, node, popup), ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -3018,7 +3078,7 @@ impl Engine {
         let origin_sandboxed = !escapes && (sandbox.opaque || DocumentSandbox::for_frame(page, node).opaque_origin);
         let hidden = !popup && (page.frame_hidden || page.frame_content_rect(node).is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, takes_creator_origin, origin_sandboxed), file_origin: takes_creator_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, ancestor_origins, inherited_policy: if takes_creator_origin { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, takes_creator_origin, origin_sandboxed), file_origin: takes_creator_origin && page.file_origin, scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandboxed: !escapes && DocumentSandbox::for_frame(page, node).sandboxed, sandbox_flags: if escapes { 0 } else { DocumentSandbox::for_frame(page, node).flags }, hidden, dark: self.frame_prefers_dark(page, node, popup), ancestor_origins, inherited_policy: if takes_creator_origin { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
@@ -3163,11 +3223,14 @@ impl Engine {
         loader.load_scripts &= !scripts_disabled;
         let viewport = Viewport { width: frame.size.0.max(1.0), height: frame.size.1.max(1.0) };
         frame.stale = false;
+        let referrer = frame.page.as_ref().map(|child| child.referrer.clone()).unwrap_or_default();
         // Parse the committed inline resource again. The owner could have
         // since changed its base or started a different attribute navigation.
         frame.start_load(self, move |engine| {
             FrameFetch::document(fetch_frame_document(engine.loader.fetcher.signal.as_ref(), move || {
-                Ok(Loaded::Page(loader.load_srcdoc(&srcdoc.html, url, srcdoc.fallback_base.clone(), viewport)))
+                let mut loaded = loader.load_srcdoc(&srcdoc.html, url, srcdoc.fallback_base.clone(), viewport);
+                loaded.referrer = referrer;
+                Ok(Loaded::Page(loaded))
             }))
         });
     }
@@ -3659,6 +3722,10 @@ fn key_into_page(engine: &Engine, page: &mut Page, key: &str, code: &str, presse
         out.merge(edit);
         return out;
     }
+    if let Some(crate::ControlKey::Done(o)) = focused.and_then(|node| engine.control_key_default(page, node, key, m)) {
+        out.merge(o);
+        return out;
+    }
     let (scrolled, o) = engine.keyboard_scroll(page, key, m);
     if scrolled {
         out.merge(o);
@@ -3725,6 +3792,8 @@ pub(crate) struct FrameContext {
     /// `rabbithole_script::SANDBOX_*` bits.
     pub sandbox_flags: u32,
     pub hidden: bool,
+    /// See [`Page::prefers_dark`].
+    pub dark: bool,
     /// Ancestor origins, nearest first.
     pub ancestor_origins: Vec<String>,
     pub inherited_policy: Option<Box<InheritedPolicy>>,

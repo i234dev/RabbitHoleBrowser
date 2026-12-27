@@ -149,6 +149,9 @@ pub struct Vector {
     pub ratio: Option<f32>,
     /// Natural width / height of zero (from zero-length attributes).
     pub zero_size: (bool, bool),
+    /// The picture for elements of the dark color scheme, when the document
+    /// asks for the scheme (`prefers-color-scheme`).
+    pub dark: Option<Arc<Image>>,
     renderer: Box<dyn VectorRender>,
     cache: Mutex<Vec<(VectorSize, Arc<Image>)>>,
 }
@@ -162,7 +165,7 @@ impl std::fmt::Debug for Vector {
 impl Vector {
     pub fn new(width: Option<f32>, height: Option<f32>, ratio: Option<f32>, renderer: Box<dyn VectorRender>) -> Vector {
         let ratio = ratio.filter(|r| r.is_finite() && *r > 0.0);
-        Vector { width, height, ratio, zero_size: (false, false), renderer, cache: Mutex::new(Vec::new()) }
+        Vector { width, height, ratio, zero_size: (false, false), dark: None, renderer, cache: Mutex::new(Vec::new()) }
     }
 
     /// A rendering at concrete size `w`×`h` CSS px with `scale` pixels per

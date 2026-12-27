@@ -113,6 +113,11 @@ fn selected_target(page: &Page, aligned: &[NodeId], other: &[NodeId]) -> Option<
     Some(best)
 }
 
+/// The viewport's `scroll-snap-type`, the root element's.
+pub(crate) fn root_snap_type(page: &Page) -> Option<(bool, bool, bool)> {
+    page.doc.html_element().and_then(|h| page.styles.get(h)).and_then(|s| snap_type(s))
+}
+
 /// `scroll-snap-type` of a style: (snaps x, snaps y, mandatory).
 pub(crate) fn snap_type(style: &ComputedStyle) -> Option<(bool, bool, bool)> {
     let text = keyword_props::declared(style, "scroll-snap-type")?;
@@ -348,6 +353,11 @@ impl crate::Engine {
     /// offset moves to the closest new snap position. Scrolling alone does
     /// not change snap positions, so a user scroll is never pulled back.
     pub(crate) fn resnap_after_layout(&self, page: &mut Page) {
+        let root_snap = root_snap_type(page);
+        if root_snap != page.snap_root {
+            page.snap_root = root_snap;
+            page.snap_layouts = !0;
+        }
         // Moving a container lays out again, which comes back here.
         if page.snapping {
             return;

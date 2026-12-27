@@ -19,7 +19,7 @@ use rabbithole_engine::net::{CancelToken, Request, Url};
 use rabbithole_engine::script::EventInit;
 use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypress, key_init, plain_init};
 use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
-use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
+use rabbithole_engine::{ClickAction, ControlKey, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
 
 use super::frame::{Backdrop, Frame, Pixels, VideoLayer};
 use super::tiled;
@@ -809,6 +809,7 @@ impl Worker {
         }
         engine.set_device_pixel_ratio(config.view.device_scale);
         engine.set_screen_size(config.view.screen_css());
+        engine.set_prefers_dark(config.settings.dark);
         let network = {
             let tx = std::sync::Mutex::new(tx.clone());
             NetworkSignal::new(move || {
@@ -1510,6 +1511,9 @@ impl Worker {
     /// Send what changed: console lines, state, title, favicon, progress
     /// and a new frame.
     fn flush(&mut self) {
+        if let Some(text) = self.engine.take_script_copy() {
+            self.send(FromContent::Clipboard(text));
+        }
         let Some(page) = self.page.as_mut() else { return };
         let (scroll_lock_x, scroll_lock_y) = self.engine.viewport_scroll_lock(page);
         let lines = page.take_console();
@@ -1880,6 +1884,7 @@ impl Worker {
             }
             ToContent::ShowReader { source, push_history, client } => self.show_reader(source, push_history, client),
             ToContent::Settings(s) => self.apply_settings(s),
+            ToContent::Theme(dark) => self.apply_theme(dark),
             ToContent::PrintPdf(path) => self.print_pdf(path),
             ToContent::InspectTree => self.send_dom_tree(),
             ToContent::CopyElements => {
@@ -1929,11 +1934,32 @@ impl Worker {
         }
     }
 
+    fn embedded(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        return self.config.embedding.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+        false
+    }
+
+    /// The page on screen takes the new preference at once.
+    fn apply_theme(&mut self, dark: bool) {
+        self.engine.set_prefers_dark(dark);
+        let Some(page) = self.page.as_mut() else { return };
+        if self.engine.update_color_scheme(page) {
+            self.engine.flush_display_list(page);
+            self.adopt_anchor_scroll();
+            self.dirty = true;
+        }
+    }
+
     fn apply_settings(&mut self, s: ContentSettings) {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let s = if self.config.embedding.as_ref().is_some_and(|e| e.scripts_disabled) {
             ContentSettings { javascript: false, ..s }
         } else { s };
+        if !self.embedded() {
+            self.apply_theme(s.dark);
+        }
         rabbithole_engine::tiles::set_setting(s.tiles);
         self.engine.scripting = s.javascript;
         self.engine.loader.load_scripts = s.javascript;
@@ -2075,6 +2101,7 @@ impl Worker {
     fn set_blocking_for(&mut self, url: &Url) {
         let s = &self.config.settings;
         let blocking = crate::profile::blocking_for(s.block_trackers, &s.adblock_allowed, url);
+        self.engine.loader.fetcher.top_page = Some(url.clone());
         // Images fetched under other rules (the other blocking state, or the
         // start-up fallback list) must not be reused by this page.
         let ready = blocking && rabbithole_engine::net::blocker::engine_ready();
@@ -4554,7 +4581,12 @@ impl Worker {
         // The selection inside the text control being edited (document
         // selections are painted with the page).
         if let Some((edit, (a, b))) = self.edit.as_ref().and_then(|e| e.buf.selection().map(|r| (e, r))) {
-            if let Some(screen) = page.rect_of(edit.node).and_then(|r| place(Some(edit.node), r)) {
+            if page.control_kind(edit.node) == ControlKind::TextArea {
+                let shown = page.rect_of(edit.node).unwrap_or_default();
+                for r in page.textarea_selection(&page.fonts, edit.node, a, b) {
+                    if let Some(r) = place(Some(edit.node), r.intersect(&shown)) { canvas.fill_rect(r, SELECTION); }
+                }
+            } else if let Some(screen) = page.rect_of(edit.node).and_then(|r| place(Some(edit.node), r)) {
                 let x0 = page.caret_x(&page.fonts, edit.node, a).unwrap_or(0.0);
                 let x1 = page.caret_x(&page.fonts, edit.node, b).unwrap_or(x0);
                 let pad = (3.0 * s).min(screen.h / 4.0);
@@ -4574,12 +4606,19 @@ impl Worker {
             }
         }
         if let Some(edit) = &self.edit {
-            if let Some(screen) = page.rect_of(edit.node).and_then(|r| place(Some(edit.node), r)) {
-                let rel = page.caret_x(&page.fonts, edit.node, edit.buf.caret).unwrap_or(4.0);
-                let cx = screen.x + rel * s;
-                let pad = (3.0 * s).min(screen.h / 4.0);
+            let area = page.rect_of(edit.node);
+            if let Some(screen) = area.and_then(|r| place(Some(edit.node), r)) {
                 canvas.stroke_rect(screen, [1.5; 4], [ACCENT; 4], [0; 4], 2.0);
-                canvas.fill_rect(Rect::new(cx, screen.y + pad, (1.0 * s).max(1.0), (screen.h - 2.0 * pad).max(2.0)), TEXT);
+                if page.control_kind(edit.node) == ControlKind::TextArea {
+                    let caret = page.textarea_caret(&page.fonts, edit.node, edit.buf.caret).map(|c| Rect { w: 1.0, ..c }.intersect(&area.unwrap_or_default()));
+                    if let Some(c) = caret.filter(|c| !c.is_empty()).and_then(|c| place(Some(edit.node), c)) {
+                        canvas.fill_rect(Rect { w: s.max(1.0), ..c }, TEXT);
+                    }
+                } else {
+                    let rel = page.caret_x(&page.fonts, edit.node, edit.buf.caret).unwrap_or(4.0);
+                    let pad = (3.0 * s).min(screen.h / 4.0);
+                    canvas.fill_rect(Rect::new(screen.x + rel * s, screen.y + pad, (1.0 * s).max(1.0), (screen.h - 2.0 * pad).max(2.0)), TEXT);
+                }
             }
         }
     }
@@ -4891,7 +4930,7 @@ impl Worker {
         }
         // A drag-selection release still gets pointerup/mouseup, no click.
         if p.dragged {
-            if let Some(page) = self.page.as_mut() {
+            if let Some(page) = self.page.as_mut().filter(|page| !page.slider_held()) {
                 page.pointer.down = None;
             }
         }
@@ -4900,6 +4939,7 @@ impl Worker {
                 page.pointer.down = None;
                 page.state.active = None;
             }
+            self.page_op(|engine, page| ((), engine.cancel_slider(page)));
             return;
         }
         let Some(up) = self.page_op(|engine, page| {
@@ -5050,6 +5090,14 @@ impl Worker {
 
     fn begin_edit(&mut self, node: NodeId) {
         let Some(page) = self.page.as_mut() else { return };
+        // A slider takes the focus but no typing.
+        if page.is_slider(node) {
+            let out = self.engine.focus_element(page, Some(node));
+            self.focus = Some(node);
+            self.dirty = true;
+            self.apply_outcome(out);
+            return;
+        }
         let text = page.control_text(node);
         let max_len = page.max_length(node);
         // Focus (with focus/focusin events) unless the press already did.
@@ -5100,7 +5148,7 @@ impl Worker {
         }
         let editable = focused.filter(|&n| {
             matches!(page.control_kind(n), ControlKind::Text | ControlKind::Password | ControlKind::TextArea)
-                && page.doc.attr(n, "disabled").is_none()
+                && page.doc.attr(n, "disabled").is_none() && !page.is_slider(n)
         });
         if editing.is_some() {
             // Focus already left the control: commit it (change) without
@@ -5213,7 +5261,11 @@ impl Worker {
         let rel_x = doc.0 - rect.x;
         let mut best = text.len();
         let mut best_d = f32::MAX;
-        for (i, _) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        let area = page.control_kind(control) == ControlKind::TextArea;
+        if area {
+            best = page.textarea_index_at(&page.fonts, control, doc.0, doc.1);
+        }
+        for (i, _) in text.char_indices().chain(std::iter::once((text.len(), ' '))).filter(|_| !area) {
             if let Some(cx) = page.caret_x(&page.fonts, control, i) {
                 let d = (cx - rel_x).abs();
                 if d < best_d {
@@ -5345,9 +5397,16 @@ impl Worker {
             self.apply_outcome(out);
             return;
         }
+        // A search field with text takes Escape first: it is cleared.
+        if k.key == "Escape" && self.clear_search() {
+            return;
+        }
         // Escape closes the topmost modal dialog (after its `cancel`).
         if k.key == "Escape" && self.page_op(|engine, page| engine.cancel_modal(page).map_or((false, ScriptOutcome::default()), |o| (true, o))).unwrap_or(false) {
             self.dirty = true;
+            return;
+        }
+        if self.control_default(k) {
             return;
         }
         if self.edit.is_some() {
@@ -5373,12 +5432,22 @@ impl Worker {
                     self.submit_form(node, None);
                 }
             }
-            "Escape" => self.end_edit(),
             "Tab" => self.focus_next(!shift),
             "Backspace" => self.edit_control(ControlAction::Backspace(ctrl), if ctrl { "deleteWordBackward" } else { "deleteContentBackward" }, None),
             "Delete" => self.edit_control(ControlAction::Delete(ctrl), if ctrl { "deleteWordForward" } else { "deleteContentForward" }, None),
             "ArrowLeft" => { self.edit.as_mut().unwrap().buf.move_left(shift, ctrl); self.publish_edit_selection(); }
             "ArrowRight" => { self.edit.as_mut().unwrap().buf.move_right(shift, ctrl); self.publish_edit_selection(); }
+            "ArrowUp" | "ArrowDown" | "Home" | "End" if kind == ControlKind::TextArea && !ctrl => {
+                let at = self.edit.as_ref().unwrap().buf.caret;
+                let to = match k.key.as_str() {
+                    "ArrowUp" => page.textarea_line_step(&page.fonts, node, at, -1),
+                    "ArrowDown" => page.textarea_line_step(&page.fonts, node, at, 1),
+                    "Home" => page.textarea_line_ends(node, at).0,
+                    _ => page.textarea_line_ends(node, at).1,
+                };
+                self.edit.as_mut().unwrap().buf.set_caret(to, shift);
+                self.publish_edit_selection();
+            }
             "Home" => { self.edit.as_mut().unwrap().buf.home(shift); self.publish_edit_selection(); }
             "End" => { self.edit.as_mut().unwrap().buf.end(shift); self.publish_edit_selection(); }
             " " if !ctrl => self.edit_control(ControlAction::Insert(" "), "insertText", Some(" ")),
@@ -5406,6 +5475,42 @@ impl Worker {
             }
         }
         self.dirty = true;
+    }
+
+    /// Sliders, number fields, radio buttons and drop-downs act on keys.
+    fn control_default(&mut self, k: &KeyInput) -> bool {
+        let Some(node) = self.edit.as_ref().map(|e| e.node).or(self.focus) else { return false };
+        let Some(page) = self.page.as_mut() else { return false };
+        match self.engine.control_key_default(page, node, &k.key, k.mods) {
+            None => return false,
+            Some(ControlKey::OpenList) => self.open_select_dropdown(node),
+            Some(ControlKey::Done(out)) => {
+                self.apply_outcome(out);
+                self.sync_edit_from_page();
+                // `change` has been reported: not again on blur.
+                if let Some(edit) = self.edit.as_mut() {
+                    edit.initial = edit.buf.text.clone();
+                }
+                self.dirty = true;
+            }
+        }
+        true
+    }
+
+    fn clear_search(&mut self) -> bool {
+        self.sync_edit_from_page();
+        let Some(node) = self.edit.as_ref().filter(|e| !e.buf.text.is_empty()).map(|e| e.node) else { return false };
+        let search = self.page.as_ref().is_some_and(|p| p.doc.attr(node, "type").is_some_and(|t| t.eq_ignore_ascii_case("search")));
+        if !search || !self.control_is_mutable(node) {
+            return false;
+        }
+        let edit = self.edit.as_mut().expect("the field just read");
+        edit.buf.set_text("");
+        // A later blur has nothing to report with `change`.
+        edit.initial.clear();
+        self.commit_edit("", None);
+        self.dispatch_to(node, "search", plain_init(false));
+        true
     }
 
     /// Keyboard scrolling (the engine picks the scroll target: focused
@@ -5452,13 +5557,6 @@ impl Worker {
                         _ => {}
                     }
                 }
-            }
-            "Escape" => {
-                if self.has_selection() {
-                    self.change_selection(|page| page.doc.clear_selection());
-                }
-                self.focus = None;
-                self.dirty = true;
             }
             key if ctrl && key.eq_ignore_ascii_case("c") => {
                 if let Some(text) = self.selection_text() {

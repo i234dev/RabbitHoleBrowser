@@ -25,28 +25,27 @@ pub struct TextRun {
     pub frag: usize,
 }
 
+/// The visible text of a line.
+pub(crate) fn line_runs(line: &rabbithole_layout::LineBox) -> impl Iterator<Item = TextRun> + '_ {
+    line.fragments.iter().filter_map(|f| match &f.kind {
+        FragmentKind::Text { text, font, size, letter_spacing, word_spacing, hidden: false, src, .. } if !text.is_empty() => Some(TextRun {
+            rect: f.rect,
+            baseline: f.baseline,
+            node: f.node,
+            text: text.clone(),
+            font: *font,
+            size: *size,
+            letter_spacing: *letter_spacing,
+            word_spacing: *word_spacing,
+            src: rabbithole_layout::tree::text_src(*src),
+            frag: f as *const rabbithole_layout::tree::Fragment as usize,
+        }),
+        _ => None,
+    })
+}
+
 fn collect_runs(b: &LayoutBox, out: &mut Vec<TextRun>) {
-    for line in &b.lines {
-        for f in &line.fragments {
-            if let FragmentKind::Text { text, font, size, letter_spacing, word_spacing, hidden, src, .. } = &f.kind {
-                if *hidden || text.is_empty() {
-                    continue;
-                }
-                out.push(TextRun {
-                    rect: f.rect,
-                    baseline: f.baseline,
-                    node: f.node,
-                    text: text.clone(),
-                    font: *font,
-                    size: *size,
-                    letter_spacing: *letter_spacing,
-                    word_spacing: *word_spacing,
-                    src: rabbithole_layout::tree::text_src(*src),
-                    frag: f as *const rabbithole_layout::tree::Fragment as usize,
-                });
-            }
-        }
-    }
+    out.extend(b.lines.iter().flat_map(line_runs));
     for c in &b.children {
         collect_runs(c, out);
     }
@@ -67,7 +66,7 @@ pub(crate) fn box_text(b: &LayoutBox) -> String {
 
 /// X offset (from the run's left edge) of the character boundary at
 /// byte index `idx`.
-fn x_at(fonts: &FontContext, run: &TextRun, idx: usize) -> f32 {
+pub(crate) fn x_at(fonts: &FontContext, run: &TextRun, idx: usize) -> f32 {
     let prefix = &run.text[..boundary_before(&run.text, idx)];
     if prefix.is_empty() {
         return 0.0;
@@ -86,7 +85,7 @@ fn boundary_before(text: &str, idx: usize) -> usize {
 }
 
 /// Byte index of the character boundary nearest to x (run-relative).
-fn index_at(fonts: &FontContext, run: &TextRun, x: f32) -> usize {
+pub(crate) fn index_at(fonts: &FontContext, run: &TextRun, x: f32) -> usize {
     if x <= 0.0 {
         return 0;
     }
@@ -276,12 +275,57 @@ impl Page {
     /// The caret position (DOM boundary point) nearest to a document
     /// point, over selectable text (`caretPositionFromPoint`).
     pub fn position_at(&self, fonts: &FontContext, x: f32, y: f32) -> Option<BoundaryPoint> {
-        let runs: Vec<TextRun> = self.text_runs().into_iter().filter(|r| r.src.is_some_and(|t| self.user_select_of(t) != UserSelect::None)).collect();
+        self.run_at(fonts, x, y, None).map(|(point, _)| point)
+    }
+
+    /// [`Page::position_at`] over the text inside `root`, with the line's box.
+    fn run_at(&self, fonts: &FontContext, x: f32, y: f32, root: Option<NodeId>) -> Option<(BoundaryPoint, Rect)> {
+        let runs: Vec<TextRun> = self.text_runs().into_iter().filter(|r| r.src.is_some_and(|t| {
+            self.user_select_of(t) != UserSelect::None && root.is_none_or(|root| self.doc.is_ancestor(root, t))
+        })).collect();
         if runs.is_empty() {
             return None;
         }
         let (ri, idx) = locate(fonts, &runs, x, y);
-        self.run_position(&runs[ri], idx)
+        Some((self.run_position(&runs[ri], idx)?, runs[ri].rect))
+    }
+
+    /// The caret of a press on `target` inside the editing host `host`. It
+    /// stays in the host, and an empty line (a lone `<br>`) takes it, which
+    /// the nearest text would not.
+    pub(crate) fn host_press_caret(&self, fonts: &FontContext, x: f32, y: f32, target: NodeId, host: NodeId) -> BoundaryPoint {
+        let doc = &self.doc;
+        let shown: std::collections::HashSet<NodeId> = self.text_runs().into_iter().filter_map(|r| r.src).collect();
+        let empty = |n: NodeId| !doc.descendants(n).any(|d| shown.contains(&d));
+        let before = |br: NodeId| doc.parent(br).map(|parent| BoundaryPoint { node: parent, offset: doc.index_of(br) });
+        let brs: Vec<NodeId> = doc.descendants(host).filter(|&n| doc.is_element(n, "br")
+            && doc.editing_host(n) == Some(host) && doc.parent(n).is_some_and(empty)).collect();
+        // The press is on an empty line itself.
+        if let Some(br) = brs.iter().copied().find(|&br| br == target || target != host && doc.parent(br) == Some(target)) {
+            if let Some(point) = before(br) {
+                return point;
+            }
+        }
+        let away = |r: Rect| (r.y - y).max(y - r.bottom()).max(0.0);
+        let text = self.run_at(fonts, x, y, Some(host));
+        let line = brs.iter().copied()
+            .filter_map(|br| {
+                let parent = doc.parent(br)?;
+                let rect = self.rect_of(if parent == host { br } else { parent })?;
+                Some((away(rect), before(br)?))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        match (text, line) {
+            (Some((point, rect)), Some((distance, empty_line))) => if distance < away(rect) { empty_line } else { point },
+            (Some((point, _)), None) => point,
+            (None, Some((_, point))) => point,
+            (None, None) => {
+                // After a picture or a control that the press is past.
+                let past = doc.children(host).last().filter(|&c| matches!(doc.tag(c), Some("img" | "video" | "canvas" | "input" | "select" | "svg")))
+                    .and_then(|c| self.rect_of(c)).is_some_and(|r| x > r.x + r.w / 2.0);
+                BoundaryPoint { node: host, offset: if past { doc.children(host).count() } else { 0 } }
+            }
+        }
     }
 
     /// Where a press at a document point starts a selection.

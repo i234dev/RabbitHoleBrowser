@@ -120,6 +120,9 @@ pub struct ContentSettings {
     pub consent: crate::autocookies::ConsentPolicy,
     /// The "Tiled rendering (experimental)" setting.
     pub tiles: bool,
+    /// Pages see that the reader prefers dark (not those in a frame, which
+    /// follow their element: [`ToContent::Theme`]).
+    pub dark: bool,
 }
 
 impl ContentSettings {
@@ -135,6 +138,7 @@ impl ContentSettings {
             ask_download: false,
             consent: crate::autocookies::ConsentPolicy::default(),
             tiles: true,
+            dark: false,
         }
     }
 }
@@ -288,6 +292,8 @@ pub enum ToContent {
     /// `client`: who asked, the user only when the browser's own UI did.
     ShowReader { source: Url, push_history: bool, client: rabbithole_engine::net::Initiator },
     Settings(ContentSettings),
+    /// The color scheme of the element that embeds this document.
+    Theme(bool),
     /// Render the page to a PDF file.
     PrintPdf(PathBuf),
     /// Send the DOM tree (devtools Elements view).
@@ -499,6 +505,8 @@ pub enum FromContent {
     /// a renderer).
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     Arrived(crate::gui::ipc::host::early::Arrived),
+    /// A server asks who the user is (never sent by a renderer).
+    SignIn(crate::gui::auth::SignIn),
     /// The browser blocked a window (never sent by a renderer): the request of
     /// a frame, or none when the context registry has the details.
     PopupBlocked(Option<Request>),

@@ -1129,6 +1129,9 @@ pub fn build_with_vt(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<
         list.items.extend(overlay);
     }
     list.validate_animated();
+    if root.gutter.is_some() {
+        crate::scrollbars::paint_viewport(root, &mut list.items, (ctx.viewport_width, ctx.viewport_height), (tree.width, tree.height), ctx.page_scroll);
+    }
     list
 }
 
@@ -3089,6 +3092,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 self.paint_collapsed_edges(b, edges);
             }
         }
+        if b.gutter.is_some() {
+            crate::scrollbars::paint(b, &mut self.list.items);
+        }
         if let Some(crate::widgets::Widget::Overlay(items)) = widget {
             for it in items {
                 self.list.push(it);
@@ -3611,7 +3617,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             return;
         }
         let bar = Rect::new(r.x, r.bottom() - h, r.w, h);
-        let (bg, fg, track) = if audio {
+        let (bg, fg, track) = if audio && b.style.color_scheme_dark {
+            (Color::rgb(41, 42, 45), Color::rgb(232, 234, 237), Color::rgb(95, 99, 104))
+        } else if audio {
             (Color::rgb(241, 243, 244), Color::rgb(32, 33, 36), Color::rgb(190, 190, 190))
         } else {
             (Color::rgba(0, 0, 0, 140), Color::rgb(255, 255, 255), Color::rgba(255, 255, 255, 110))
@@ -4713,7 +4721,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             if d.lines.overline {
                 let t = thick(fm.underline);
-                line(baseline - asc, t);
+                // A thicker overline grows upwards, away from the text.
+                let grown = if d.thickness.is_some() { (t - auto_t).max(0.0) } else { 0.0 };
+                line(baseline - asc - grown, t);
             }
         }
     }

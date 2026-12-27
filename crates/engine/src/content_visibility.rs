@@ -360,13 +360,19 @@ impl Engine {
 
     /// [`Page::fragment_scroll`] to a target that may be in skipped contents.
     pub fn fragment_scroll(&self, page: &mut Page, fragment: &str) -> Option<f32> {
+        self.target_fragment(page, Some(fragment.trim_start_matches('#')));
         if page.incr.has_content_auto {
-            let id = rabbithole_net::percent_decode(fragment.trim_start_matches('#'));
-            if let Some(target) = page.anchor_node(&id) {
+            if let Some(target) = page.indicated_node(fragment.trim_start_matches('#')) {
                 self.lay_out_skipped(page, target);
             }
         }
         page.fragment_scroll(fragment)
+    }
+
+    pub(crate) fn target_fragment(&self, page: &mut Page, fragment: Option<&str>) {
+        if page.set_target(fragment) && page.has_dynamic_rules {
+            self.restyle(page);
+        }
     }
 }
 
