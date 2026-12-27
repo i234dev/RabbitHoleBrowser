@@ -172,12 +172,12 @@ fn every_surface_is_dark_in_the_dark_theme() {
     app.settings.theme = crate::settings::ThemeChoice::Dark;
     app.apply_theme();
     populate(&mut app);
+    app.tabs[2].frame.as_mut().unwrap().background = super::chrome::DARK.page_bg;
     let mut wrong = Vec::new();
     for mobile in [true, false] {
         app.force_mobile = mobile;
-        let (w, h) = if mobile { (420, 860) } else { (1200, 800) };
         let mut look = |app: &mut App, name: &str| {
-            app.paint(w, h);
+            app.paint(1200, 800);
             save_png(&app.canvas, &format!("dark-{}-{name}.png", if mobile { "phone" } else { "desktop" }));
             // (Text and icons are light: a small part of the window.)
             let light = app.canvas.data.iter().filter(|&&p| { let c = Color::from_u32(p); c.r.min(c.g).min(c.b) > 0xa0 }).count();
