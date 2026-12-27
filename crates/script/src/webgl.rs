@@ -145,7 +145,26 @@ pub(crate) struct DrawingContext {
     visibility: Visibility,
     /// The size of the `<canvas>` when webgl.js last looked at it.
     seen_size: Option<(u32, u32)>,
+    /// The last animation frame that presented, and how many in a row did.
+    streak: (u64, u32),
+    /// A frame was presented whose picture the engine has not been given (who
+    /// reads the canvas can have fetched it into the surface already).
+    unshown: bool,
 }
+
+/// What presenting left for the engine.
+pub(crate) enum Presented {
+    /// The surface has the picture.
+    Shown,
+    /// The picture is fetched or rasterised when somebody takes the surface.
+    Pending,
+    /// The picture is on its way. `news`: the surface got the one before.
+    Late { news: bool },
+}
+
+/// A canvas seen to present this many animation frames in a row is shown one
+/// frame late, and the page does not wait for its pictures.
+const LATE_AFTER_FRAMES: u32 = 3;
 
 /// Decides whether the draws of a canvas animated by animation frames are
 /// deferred because nobody sees the canvas.
@@ -235,6 +254,15 @@ impl DrawingContext {
     /// Fetches the GPU drawing buffer into the surface, which keeps what it
     /// has if the context is lost.
     fn pull(&mut self, surface: &mut Surface) {
+        // The one on its way is what is asked for, unless there is newer drawing.
+        let late = self.remote.as_ref().filter(|r| r.in_flight()).map(|r| r.collect(true));
+        if let Some(Ok(Some(rgba))) = late {
+            if !self.ctx.default_framebuffer_drawn() {
+                self.dirty = false;
+                self.copy_pixels(&rgba, surface);
+                return;
+            }
+        }
         if let Ok(rgba) = self.ctx.picture() {
             self.dirty = false;
             self.copy_pixels(&rgba, surface);
@@ -454,6 +482,8 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
                 dirty: false,
                 visibility: Visibility::default(),
                 seen_size: None,
+                streak: (0, 0),
+                unshown: false,
             };
             if !context.sync(store.surfaces.get_mut(&id).expect("checked canvas")) {
                 return Err(OUT_OF_MEMORY);
@@ -488,6 +518,10 @@ pub(crate) fn resize_surface(id: u32, w: u32, h: u32) -> Result<(), u32> {
             return Err(OUT_OF_MEMORY);
         }
         let record = store.webgl.contexts.get_mut(&id).ok_or(INVALID_OPERATION)?;
+        // (A picture of the old size is nobody's any more.)
+        if let Some(remote) = &record.remote {
+            drop(remote.collect(true));
+        }
         let resized = match &record.remote {
             Some(remote) => remote.resize(&mut record.ctx, w.max(1), h.max(1)),
             None => record.ctx.resize(w.max(1), h.max(1)).map_err(|e| e.code()),
@@ -919,12 +953,11 @@ fn may_defer(id: u32) -> bool {
 }
 
 /// The canvas element of WebGL surface `id` is known (first presentation).
-/// Returns whether its picture is still deferred.
-pub(crate) fn present_info(id: u32, node: NodeId) -> bool {
+pub(crate) fn present_info(id: u32, node: NodeId) -> Presented {
     if canvas2d::store_unsynced(|store| store.webgl.contexts.get(&id).is_some_and(|record| record.remote.is_some())) {
         return present_remote(id, node);
     }
-    canvas2d::store_unsynced(|store| {
+    let deferred = canvas2d::store_unsynced(|store| {
         // The frame ends here: a buffer that is not preserved is discarded
         // right after, with no page code in between.
         if let Some(trace) = store.webgl.traces.get(id) {
@@ -934,28 +967,59 @@ pub(crate) fn present_info(id: u32, node: NodeId) -> bool {
             record.visibility.owner = Some(node);
             record.has_deferred()
         })
-    })
+    });
+    if deferred { Presented::Pending } else { Presented::Shown }
 }
 
 /// The end of a GPU context's frame: the picture comes with it if somebody
-/// sees the canvas. Returns whether the surface still lacks it.
-fn present_remote(id: u32, node: NodeId) -> bool {
+/// sees the canvas, or after it when the canvas is an animation.
+fn present_remote(id: u32, node: NodeId) -> Presented {
     // Decided before the canvas store is borrowed: the engine is asked.
-    let hidden = crate::host::state().borrow().hidden;
+    let (hidden, frame) = {
+        let state = crate::host::state();
+        let st = state.borrow();
+        (st.hidden, st.frame_serial)
+    };
     let visible = !hidden && crate::env::with_env(|env| env.canvas_near_viewport(node));
     canvas2d::store_unsynced(|store| {
         if let Some(trace) = store.webgl.traces.get(id) {
             trace.present();
         }
-        let Some(record) = store.webgl.contexts.get_mut(&id) else { return false };
+        let Some(record) = store.webgl.contexts.get_mut(&id) else { return Presented::Shown };
         record.visibility.owner = Some(node);
         // Nothing drawn since the last one.
-        if !record.ctx.default_framebuffer_drawn() && !record.dirty {
-            return false;
+        if !record.ctx.default_framebuffer_drawn() {
+            if record.remote.as_ref().is_some_and(Remote::in_flight) {
+                return Presented::Late { news: false };
+            }
+            if !record.dirty {
+                record.unshown = false;
+                return Presented::Shown;
+            }
         }
         let surface = store.surfaces.get_mut(&id);
         let want = visible && record.dirty && surface.is_some();
-        let Some(remote) = &record.remote else { return false };
+        // (Frames nobody sees do not count: the first in view is shown at once.)
+        if !want {
+            record.streak = (0, 0);
+        } else if record.streak.0 != frame {
+            record.streak = (frame, if record.streak.0 + 1 == frame { record.streak.1.saturating_add(1) } else { 0 });
+        }
+        let Some(remote) = &record.remote else { return Presented::Shown };
+        // (Collected also when the picture is not used: one is on its way at most.)
+        let before = remote.collect(true).ok().flatten();
+        if want && record.streak.1 >= LATE_AFTER_FRAMES {
+            // (Collected already by who read the canvas: then the surface has it.)
+            let news = before.is_some() || record.unshown;
+            if let (Some(rgba), Some(surface)) = (before, surface) {
+                record.copy_pixels(&rgba, surface);
+            }
+            let asked = remote.present_late(&mut record.ctx);
+            record.unshown = true;
+            record.note_loss();
+            return if asked.is_ok() { Presented::Late { news } } else { Presented::Shown };
+        }
+        record.unshown = false;
         let pending = match remote.present(&mut record.ctx, want) {
             Ok(Some(rgba)) => {
                 if let Some(surface) = surface {
@@ -968,7 +1032,27 @@ fn present_remote(id: u32, node: NodeId) -> bool {
             Err(_) => false,
         };
         record.note_loss();
-        pending && !record.lost()
+        if pending && !record.lost() { Presented::Pending } else { Presented::Shown }
+    })
+}
+
+/// Looks for the picture that is on its way for surface `id`: whether the
+/// surface got it, and whether it is still to come.
+pub(crate) fn collect_late(id: u32) -> (bool, bool) {
+    canvas2d::store_unsynced(|store| {
+        let Some(record) = store.webgl.contexts.get_mut(&id) else { return (false, false) };
+        let Some(remote) = &record.remote else { return (false, false) };
+        let arrived = match remote.collect(false) {
+            Ok(Some(rgba)) => store.surfaces.get_mut(&id).is_some_and(|surface| {
+                record.dirty = record.ctx.default_framebuffer_drawn();
+                record.copy_pixels(&rgba, surface)
+            }),
+            Ok(None) => record.unshown && !remote.in_flight(),
+            Err(_) => false,
+        };
+        record.unshown &= !arrived;
+        record.note_loss();
+        (arrived, !record.lost() && record.remote.as_ref().is_some_and(Remote::in_flight))
     })
 }
 
@@ -1008,7 +1092,7 @@ mod tests {
         ctx.clear_color([1.0, 0.0, 0.0, 1.0]);
         ctx.clear(rabbithole_webgl::gl::COLOR_BUFFER_BIT).unwrap();
         let mut store = WebGlStore::default();
-        store.contexts.insert(1, DrawingContext { ctx, remote: None, alpha: true, premultiplied: false, preserve: false, dirty: true, visibility: Visibility::default(), seen_size: None });
+        store.contexts.insert(1, DrawingContext { ctx, remote: None, alpha: true, premultiplied: false, preserve: false, dirty: true, visibility: Visibility::default(), seen_size: None, streak: (0, 0), unshown: false });
         let mut surfaces = HashMap::new();
         store.sync_dirty(&mut surfaces);
         assert!(store.contexts[&1].dirty, "the pending copy was dropped while the surface was lent out");

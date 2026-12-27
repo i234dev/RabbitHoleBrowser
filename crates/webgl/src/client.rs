@@ -16,7 +16,7 @@
 //! included, loses the context.
 use crate::command::{Command, Reply};
 use crate::device::{Device, DeviceResult, DrawCall, Image, Lost, Pixels};
-use crate::messages::{Block, Clock, Outcome, ToClient, ToService, Transport, TransportError, CONTEXT_LOST, MAX_TO_CLIENT, MAX_UPLOAD_BYTES, SLOTS};
+use crate::messages::{Block, Clock, Outcome, Received, ToClient, ToService, Transport, TransportError, CONTEXT_LOST, MAX_TO_CLIENT, MAX_UPLOAD_BYTES, SLOTS};
 use crate::trace::Create;
 use crate::wire::{BatchWriter, WireError};
 use crate::{gl, Context};
@@ -52,8 +52,18 @@ struct Connection {
     next_seq: u32,
     next_id: u32,
     contexts: HashMap<u32, Flag>,
+    /// Pictures asked for and not collected yet, by question.
+    late: HashMap<u32, Late>,
     deadline: Duration,
     now: Clock,
+}
+
+/// A picture nobody waited for.
+enum Late {
+    Asked,
+    Here(Answered),
+    /// Its context is gone: the answer is dropped when it comes.
+    Unwanted,
 }
 
 /// An answer, without the borrow of its message.
@@ -93,15 +103,31 @@ impl Connection {
         Ok(())
     }
 
+    /// Takes a message that answers no question being waited for.
+    fn unasked(&mut self, received: Received) -> Result<(), Lost> {
+        match ToClient::decode(&received.bytes) {
+            Some(ToClient::Progress) => Ok(()),
+            Some(ToClient::Lost { ctx, why }) => self.lost(ctx, why),
+            Some(ToClient::Shared { seq, .. } | ToClient::Failed { seq, .. }) => match self.late.get_mut(&seq) {
+                Some(late @ Late::Asked) => {
+                    *late = Late::Here(Answered { bytes: received.bytes, block: received.block });
+                    Ok(())
+                }
+                Some(Late::Unwanted) => {
+                    self.late.remove(&seq);
+                    Ok(())
+                }
+                _ => Err(self.die(Lost::Refused)),
+            },
+            _ => Err(self.die(Lost::Refused)),
+        }
+    }
+
     /// Takes the unasked messages already there; true if there were any.
     fn drain(&mut self) -> Result<bool, Lost> {
         for taken in 0..MAX_PENDING {
             match self.transport.receive(MAX_TO_CLIENT, Some(Instant::now())) {
-                Ok(received) => match ToClient::decode(&received.bytes) {
-                    Some(ToClient::Lost { ctx, why }) => self.lost(ctx, why)?,
-                    Some(ToClient::Progress) => {}
-                    _ => return Err(self.die(Lost::Refused)),
-                },
+                Ok(received) => self.unasked(received)?,
                 Err(TransportError::Timeout) => return Ok(taken > 0),
                 Err(error) => return Err(self.failed(error)),
             }
@@ -145,6 +171,38 @@ impl Connection {
     fn ask(&mut self, question: impl FnOnce(u32) -> ToService<'static>) -> Result<Answered, Lost> {
         let seq = self.seq();
         self.send(&question(seq))?;
+        self.wait(seq)
+    }
+
+    /// Asks for a picture without waiting for it.
+    fn ask_late(&mut self, question: impl FnOnce(u32) -> ToService<'static>) -> Result<u32, Lost> {
+        let seq = self.seq();
+        self.late.insert(seq, Late::Asked);
+        self.send(&question(seq))?;
+        Ok(seq)
+    }
+
+    /// The picture of [`Connection::ask_late`]; None: not here yet (never with
+    /// `wait`).
+    fn collect(&mut self, seq: u32, wait: bool) -> Result<Option<Answered>, Lost> {
+        if let Some(why) = self.dead {
+            return Err(why);
+        }
+        if matches!(self.late.get(&seq), Some(Late::Asked)) {
+            self.drain()?;
+        }
+        match self.late.remove(&seq) {
+            Some(Late::Here(answered)) => Ok(Some(answered)),
+            Some(Late::Asked) if wait => self.wait(seq).map(Some),
+            Some(Late::Asked) => {
+                self.late.insert(seq, Late::Asked);
+                Ok(None)
+            }
+            _ => Err(self.die(Lost::Refused)),
+        }
+    }
+
+    fn wait(&mut self, seq: u32) -> Result<Answered, Lost> {
         let start = (self.now)();
         let mut alive = start;
         loop {
@@ -160,12 +218,10 @@ impl Connection {
             };
             alive = (self.now)();
             match ToClient::decode(&received.bytes) {
-                Some(ToClient::Progress) => {}
-                Some(ToClient::Lost { ctx, why }) => self.lost(ctx, why)?,
                 Some(
                     ToClient::Created { seq: s, .. } | ToClient::Data { seq: s, .. } | ToClient::Shared { seq: s, .. } | ToClient::Failed { seq: s, .. },
                 ) if s == seq => return Ok(Answered { bytes: received.bytes, block: received.block }),
-                _ => return Err(self.die(Lost::Refused)),
+                _ => self.unasked(received)?,
             }
         }
     }
@@ -201,7 +257,7 @@ impl Client {
     }
 
     pub(crate) fn with_clock(transport: Box<dyn Transport>, deadline: Duration, now: Clock) -> Arc<Self> {
-        let connection = Connection { transport, dead: None, next_seq: 0, next_id: 1, contexts: HashMap::new(), deadline, now };
+        let connection = Connection { transport, dead: None, next_seq: 0, next_id: 1, contexts: HashMap::new(), late: HashMap::new(), deadline, now };
         Arc::new(Self { connection: Mutex::new(connection) })
     }
 
@@ -240,6 +296,7 @@ impl Client {
             flag,
             batch: Mutex::new(Pending::default()),
             blocks: Mutex::new(Default::default()),
+            flight: Mutex::new(None),
         });
         let remote = Remote { stream: stream.clone(), alpha: create.alpha, preserve: create.preserve };
         let mut context = Context::new_remote(create.width, create.height, create.version == 2, Box::new(Proxy { stream, float_linear }))
@@ -265,6 +322,9 @@ struct Stream {
     flag: Flag,
     batch: Mutex<Pending>,
     blocks: Mutex<[Option<Arc<dyn Block>>; SLOTS]>,
+    /// The question and length of the picture on its way. (One at most: it
+    /// takes a slot, and the other is for who has to wait for his.)
+    flight: Mutex<Option<(u32, usize)>>,
 }
 
 impl Stream {
@@ -340,6 +400,11 @@ impl Stream {
         let id = self.id;
         let mut c = lock(&self.client.connection);
         let answered = c.ask(|seq| question(id, seq)).map_err(|why| self.lose(why))?;
+        self.unpack(&mut c, answered, len)
+    }
+
+    /// The pixels of a picture's answer, whose slot is given back.
+    fn unpack(&self, c: &mut Connection, answered: Answered, len: usize) -> DeviceResult<Vec<u8>> {
         let (slot, new_block) = match ToClient::decode(&answered.bytes) {
             Some(ToClient::Shared { slot, len: got, new_block, .. }) if usize::from(slot) < SLOTS && got as usize == len => (slot, new_block),
             Some(ToClient::Failed { why, .. }) => return Err(self.lose(why)),
@@ -357,7 +422,7 @@ impl Stream {
             return Err(self.lose(c.die(Lost::Refused)));
         }
         // Copied: the service may use the slot again.
-        c.send(&ToService::Release { ctx: id, slot }).map_err(|why| self.lose(why))?;
+        c.send(&ToService::Release { ctx: self.id, slot }).map_err(|why| self.lose(why))?;
         Ok(out)
     }
 }
@@ -458,12 +523,55 @@ impl Remote {
         }
         Ok(picture)
     }
+
+    /// The end of a frame whose picture is had later from [`Remote::collect`],
+    /// so that the page makes its next frame meanwhile. The one before must
+    /// have been collected.
+    pub fn present_late(&self, context: &mut Context) -> DeviceResult {
+        self.stream.flush()?;
+        let (ctx, len) = (self.stream.id, picture_len(context));
+        let mut flight = lock(&self.stream.flight);
+        if flight.is_some() {
+            return Err(self.stream.lose(Lost::Refused));
+        }
+        let seq = lock(&self.stream.client.connection)
+            .ask_late(|seq| ToService::Present { ctx, seq, want_picture: true })
+            .map_err(|why| self.stream.lose(why))?;
+        *flight = Some((seq, len));
+        if !self.preserve {
+            context.present_drawing_buffer();
+        }
+        Ok(())
+    }
+
+    /// Whether a picture of [`Remote::present_late`] is still to be collected.
+    pub fn in_flight(&self) -> bool {
+        lock(&self.stream.flight).is_some()
+    }
+
+    /// The picture of [`Remote::present_late`], with the size the buffer had
+    /// then. None: there is none, or without `wait` it is not here yet.
+    pub fn collect(&self, wait: bool) -> DeviceResult<Option<Vec<u8>>> {
+        self.stream.alive()?;
+        let mut flight = lock(&self.stream.flight);
+        let Some((seq, len)) = *flight else { return Ok(None) };
+        let mut c = lock(&self.stream.client.connection);
+        let Some(answered) = c.collect(seq, wait).map_err(|why| self.stream.lose(why))? else { return Ok(None) };
+        *flight = None;
+        self.stream.unpack(&mut c, answered, len).map(Some)
+    }
 }
 
 impl Drop for Remote {
     fn drop(&mut self) {
         let ctx = self.stream.id;
+        let flight = lock(&self.stream.flight).take();
         let mut c = lock(&self.stream.client.connection);
+        if let Some((seq, _)) = flight {
+            if matches!(c.late.remove(&seq), Some(Late::Asked)) {
+                c.late.insert(seq, Late::Unwanted);
+            }
+        }
         if c.contexts.remove(&ctx).is_some() {
             let _ = c.send(&ToService::Close { ctx });
         }

@@ -11,6 +11,7 @@
 
 use super::{arg_str, copied, materialize, pixel_bytes, dict_value, floats, num, matrix, read_params, store, store_unsynced, with_surface, Charge, Op, Releases, Surface};
 use crate::env::with_env;
+use crate::webgl::Presented;
 use crate::host::*;
 use rabbithole_dom::{Namespace, NodeId};
 use rabbithole_js::{JsResult, ObjectId, ObjectKind, Realm, Value, V};
@@ -1051,7 +1052,8 @@ fn bitmap_restore(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
 // ----------------------------------------------------------- presentation
 
 /// `canvasPresent(canvas, colorSpace)`: hand the bitmap to the engine.
-/// False: the canvas is in another document, which is not shown.
+/// False: the canvas is in another document, which is not shown. True: its
+/// picture comes later, see `canvasCollect`.
 fn present(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(n) = canvas_element(realm, &arg(args, 0)) else { return Ok(Value::Undefined) };
     if n.doc != 0 {
@@ -1060,7 +1062,15 @@ fn present(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = surface_id(realm, &arg(args, 0))?;
     let node: NodeId = n.node;
     let webgl = store(|st| st.webgl.contexts.contains_key(&id));
-    if webgl && crate::webgl::present_info(id, node) {
+    let presented = if webgl { crate::webgl::present_info(id, node) } else { Presented::Shown };
+    if let Presented::Late { news } = presented {
+        crate::webgl::notice_loss(realm, &arg(args, 0));
+        if news {
+            show_surface(id, node);
+        }
+        return Ok(Value::Bool(true));
+    }
+    if matches!(presented, Presented::Pending) {
         // The engine takes the pixels when the canvas can be seen, which is
         // when they are rasterised.
         let plain = store_unsynced(|st| st.surfaces.get(&id).filter(|s| s.space == Space::default()).map(|s| (s.width, s.height)));
@@ -1088,6 +1098,36 @@ fn present(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         with_env(|env| env.set_canvas_image(node, w, h, rgba));
         Ok(Value::Undefined)
     })
+}
+
+/// Hands the engine the surface's pixels as they are: what WebGL has drawn
+/// since is not fetched for them.
+fn show_surface(id: u32, node: NodeId) {
+    let picture = store_unsynced(|st| {
+        st.surfaces.get(&id).map(|s| {
+            let rgba = (s.width > 0 && s.height > 0).then(|| copied(&s.rgba)).flatten().map(|mut px| {
+                convert(&mut px, s.space, Space::default());
+                px
+            });
+            (s.width, s.height, rgba)
+        })
+    });
+    if let Some((w, h, rgba)) = picture {
+        with_env(|env| env.set_canvas_image(node, w, h, rgba));
+    }
+}
+
+/// `canvasCollect(canvas)`: shows the picture that was on its way, if it is
+/// here. True: it is still to come.
+fn collect(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = canvas_element(realm, &arg(args, 0)) else { return Ok(Value::Bool(false)) };
+    let id = surface_id(realm, &arg(args, 0))?;
+    let (arrived, coming) = crate::webgl::collect_late(id);
+    crate::webgl::notice_loss(realm, &arg(args, 0));
+    if arrived && n.doc == 0 {
+        show_surface(id, n.node);
+    }
+    Ok(Value::Bool(coming))
 }
 
 /// `canvasColorSpace(canvas, space)`: set once, by `getContext`.
@@ -1123,6 +1163,7 @@ pub(super) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "canvasImageDataClone", 1, image_data_clone);
     realm.define_method(o, "canvasRecordBytes", 1, record_bytes);
     realm.define_method(o, "canvasPresent", 2, present);
+    realm.define_method(o, "canvasCollect", 1, collect);
 }
 
 #[cfg(test)]

@@ -273,3 +273,106 @@ fn a_gpu_that_cannot_filter_float_textures_does_not_offer_to() {
     page.tick();
     assert_eq!(page.run(ask), ["true false true"]);
 }
+
+/// `count` animation frames painting red 1, 2, 3...
+fn animate(page: &mut Page, count: u32) {
+    page.run(&format!("window.n = 0; window.step = () => {{ gl.paint(++n, 0, 0); if (n < {count}) requestAnimationFrame(step); }}; requestAnimationFrame(step);"));
+}
+
+impl Page {
+    fn red(&self) -> u8 {
+        self.env.canvas_image.as_ref().expect("a picture was shown")[0]
+    }
+    fn red_after_waiting(&mut self) -> u8 {
+        for _ in 0..200 {
+            self.tick();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.red()
+    }
+}
+
+#[test]
+fn an_animation_does_not_wait_for_its_pictures_and_ends_with_its_last() {
+    let (client, _) = gpu(Budgets::default());
+    let mut page = Page::new(Some(&client));
+    page.run("window.gl = scene('c')");
+    animate(&mut page, 30);
+    let mut before = 0;
+    for _ in 0..7 {
+        page.tick();
+        let shown = page.env.canvas_image.as_ref().map_or(0, |p| p[0]);
+        let drawn: u8 = page.run("console.log(n)")[0].parse().unwrap();
+        assert!(shown >= before && drawn - shown <= 1, "{shown} of {drawn}, after {before}");
+        before = shown;
+    }
+    assert_eq!(page.red_after_waiting(), 30);
+    let images = page.env.canvas_images;
+    page.tick();
+    assert_eq!(page.env.canvas_images, images, "nothing is shown twice");
+    assert_eq!(page.run("console.log(gl.getError(), gl.isContextLost())"), ["0 false"]);
+}
+
+#[test]
+fn a_page_reads_the_frame_it_drew_while_the_picture_is_on_its_way() {
+    for preserve in [false, true] {
+        let (client, _) = gpu(Budgets::default());
+        let mut page = Page::new(Some(&client));
+        page.run(&format!("window.gl = scene('c', {{ preserveDrawingBuffer: {preserve} }})"));
+        // Read after the frame, in another task.
+        page.run(
+            "window.n = 0; window.bad = [];
+             window.step = () => {
+               gl.paint(++n, 0, 0); const now = n;
+               if (n % 3 == 0 && seen('c') !== now + ',0,0,255') bad.push('in ' + now);
+               Promise.resolve().then(() => 0).then(() => 0).then(() => 0).then(() => { if (seen('c') !== now + ',0,0,255') bad.push('after ' + now + ': ' + seen('c')); });
+               if (n < 20) requestAnimationFrame(step);
+             }; requestAnimationFrame(step);",
+        );
+        for _ in 0..6 {
+            page.tick();
+            let drawn: u8 = page.run("console.log(n)")[0].parse().unwrap();
+            assert!(drawn - page.red() <= 1, "{} of {drawn}, {preserve}", page.red());
+        }
+        assert_eq!(page.run("console.log(n, bad.join())"), ["20 "], "{preserve}");
+        assert_eq!(page.red_after_waiting(), 20);
+    }
+}
+
+#[test]
+fn a_canvas_resized_or_dropped_with_a_picture_on_its_way() {
+    let (client, budgets) = gpu(Budgets::default());
+    let mut page = Page::new(Some(&client));
+    page.run("window.gl = scene('c'); window.other = scene('d')");
+    page.run(
+        "window.n = 0; window.sizes = [];
+         window.step = () => {
+           if (n % 5 == 4) { const c = document.getElementById('c'); c.width = 4 + n; gl.viewport(0, 0, c.width, 4); }
+           gl.paint(++n, 0, 0); other.paint(0, n, 0);
+           if (n < 20) requestAnimationFrame(step);
+         }; requestAnimationFrame(step);",
+    );
+    for _ in 0..3 {
+        page.tick();
+    }
+    assert_eq!(page.run("console.log(gl.getError(), other.getError(), gl.isContextLost(), other.isContextLost(), seen('c') === n + ',0,0,255' || n)"), ["0 0 false false true"]);
+    drop(page);
+    crate::webgl_gpu::set_connector(None);
+    assert!(!client.is_dead(), "an answer nobody wants any more is no offence");
+    drop(budgets);
+}
+
+#[test]
+fn a_service_that_dies_with_a_picture_on_its_way_loses_the_context_once() {
+    let (client, _) = gpu(Budgets::default());
+    let mut page = Page::new(Some(&client));
+    page.run("window.gl = scene('c'); watch('c', gl, false)");
+    animate(&mut page, 200);
+    let mut out = page.tick();
+    client.shut_down();
+    for _ in 0..4 {
+        out.extend(page.tick());
+    }
+    assert_eq!(out, ["c lost true true"]);
+    assert_eq!(page.run("console.log(gl.isContextLost())"), ["true"]);
+}
