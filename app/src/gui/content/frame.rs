@@ -420,7 +420,8 @@ impl Frame {
                 let at = self.layer_corner(info, area, self.scroll, self.scale);
                 let seen = b.placed((at.0 + b.x as i32, at.1 + b.y as i32), size)?;
                 let below = self.compose_below(i, size, &[seen.rect((0, 0))]);
-                Some(seen.still(&below, self.scale).offset_by(-at.0 as f32, -at.1 as f32))
+                // (Placed like the layer's own pixels: from the corner of the page's window.)
+                Some(seen.still(&below, self.scale).offset_by((info.offset_dev.0 - at.0) as f32, (info.offset_dev.1 - at.1) as f32))
             });
             // What lies under the frames names its layer by number.
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]

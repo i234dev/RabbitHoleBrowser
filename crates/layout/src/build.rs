@@ -1649,6 +1649,12 @@ impl<'a> Builder<'a> {
         b.children = out;
         b.formatting = Formatting::Table;
         b.bfc_root = true;
+        // A container that sizes the table as its item reads its borders
+        // before the table is laid out. (The table of a pseudo-element has
+        // no other record of its own ones.)
+        if b.style.border_collapse && b.pseudo.is_none() && b.node.is_some() {
+            crate::table::resolve_collapsed_borders(self.ctx, b);
+        }
         captions
     }
 

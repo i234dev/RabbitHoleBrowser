@@ -859,7 +859,8 @@ impl Engine {
             if verify_enabled() {
                 let mut check = StyleEngine::new(&page.sheets, &env);
                 let full = check.full(&page.doc, &page.sheets, &opts);
-                if let Err(e) = check_styles(&page.doc, &page.styles, &full, &|n| page.anim.has_effects(n)) {
+                let vars = incr.style.as_ref().map_or(Ok(()), |se| check_vars(&page.doc, &page.styles, se, &check, &|n| page.anim.has_effects(n)));
+                if let Err(e) = check_styles(&page.doc, &page.styles, &full, &|n| page.anim.has_effects(n)).and(vars) {
                     panic!("RH_VERIFY_INCREMENTAL: {e}");
                 }
             }
@@ -1703,6 +1704,27 @@ impl Engine {
         Some((rabbithole_layout::hold_groups_moved(&page.display_list.items, all, origin, None)?, list_changed))
     }
 
+    /// [`Engine::paint_damage_detail`] for an embedder whose canvas holds only the first items of the
+    /// list, `old` of the list it was painted from (`None`: all of them) and `new` of this one.
+    /// `None` also when the canvas looks the same with another number of items.
+    pub fn paint_damage_of_base(&self, page: &mut Page, origin: (f32, f32), old: Option<usize>, new: usize) -> Option<(Vec<rabbithole_gfx::Rect>, bool)> {
+        self.present(page);
+        let before = match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
+            (CanvasSync::Current(s), _) if s == origin => &page.display_list,
+            (CanvasSync::Stale(s), Some(prev)) if s == origin => prev,
+            _ => return None,
+        };
+        let before = &before.items[..];
+        let before = match old { Some(n) => before.get(..n)?, None => before };
+        let now = page.display_list.items.get(..new)?;
+        let list = if page.incr.video_frame_pending { rabbithole_layout::video_items_damage(before, now, origin) } else { rabbithole_layout::items_damage(before, now, origin) }?;
+        if list.is_empty() && before.len() != now.len() { return None; }
+        let list_changed = !list.is_empty();
+        let pictures = page.incr.animated_damage(&page.display_list, origin)?;
+        let all = rabbithole_layout::merge_damage(list.into_iter().chain(pictures).collect());
+        Some((rabbithole_layout::hold_groups_moved(now, all, origin, None)?, list_changed))
+    }
+
     /// Diagnostics (scroll statistics): why [`Engine::paint_damage_since`]
     /// may answer `None` for `origin`.
     pub fn paint_damage_diag(&self, page: &Page, origin: (f32, f32)) -> String {
@@ -2132,6 +2154,15 @@ fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &
                 }
             }
         }
+    }
+}
+
+/// The same for the custom properties, which can differ where no declaration reads them.
+fn check_vars(doc: &Document, inc: &rabbithole_style::StyledTree, engine: &StyleEngine, full: &StyleEngine, animated: &dyn Fn(NodeId) -> bool) -> Result<(), String> {
+    let nodes = (Document::ROOT..doc.nodes.len()).filter(|&n| doc.is_connected(n) && doc.element(n).is_some() && doc.ancestor_or_self(n, animated).is_none());
+    match engine.custom_properties_differ(full, inc, nodes) {
+        Some(n) => Err(format!("custom properties of <{}> (node {n}) differ from a full restyle", doc.tag(n).unwrap_or("?"))),
+        None => Ok(()),
     }
 }
 

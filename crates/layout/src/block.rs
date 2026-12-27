@@ -163,6 +163,11 @@ pub(crate) struct Layouter<'a> {
     pub(crate) pass: u32,
     /// Some content was laid out in columns.
     pub(crate) saw_columns: bool,
+    /// Boxes laid out so far (measured ones included).
+    pub(crate) layouts: u64,
+    /// How many absolutely positioned boxes had their contents laid out (not
+    /// reused): the boxes around them have relative offsets to apply again.
+    abs_layouts: u64,
     /// The space really left for the first row of nested multi-column
     /// containers (by element), and whether such a correcting layout is
     /// in progress.
@@ -699,6 +704,8 @@ impl<'a> Layouter<'a> {
             in_column_flow: false,
             pass: crate::incremental::next_pass(),
             saw_columns: false,
+            layouts: 0,
+            abs_layouts: 0,
             column_rooms: Vec::new(),
             column_retry: false,
             flex_scratch: Vec::new(),
@@ -1224,6 +1231,12 @@ impl<'a> Layouter<'a> {
     /// box's used height. Table cells use it to place their contents
     /// inside the row without changing the row's height.
     pub(crate) fn layout_block_measuring_content(&mut self, b: &mut LayoutBox, cb: &Cb, top: f32, bfc: &mut Bfc, mode: WidthMode) -> f32 {
+        self.layouts += 1;
+        // What was done to the box after its last layout is undone by the
+        // new one: its relative offset, and its pieces in columns.
+        b.rel_applied = (0.0, 0.0);
+        b.rel_basis = None;
+        b.col_pieces = None;
         if b.wm_wrapper {
             self.forced_height_indefinite = false;
             let forced = self.forced_content_height.take();
@@ -1251,9 +1264,8 @@ impl<'a> Layouter<'a> {
         // offset already applied to the contents. Reuse first translates
         // them back to their unscrolled origin, then applies the new offset.
         let prev_cache = b.layout_cache.take();
+        let layouts = self.layouts;
         let prev_origin = (b.content_rect.x - b.scroll_offset.0, b.content_rect.y - b.scroll_offset.1);
-        b.rel_applied = (0.0, 0.0);
-        b.rel_basis = None;
         b.scroll_offset = (0.0, 0.0);
         if b.formatting == Formatting::Table && b.style.border_collapse {
             // Collapsed borders change the table's (and cells') border widths.
@@ -1471,6 +1483,8 @@ impl<'a> Layouter<'a> {
             // containing block, which the cache entry does not record.
             && !(flex_limits.is_some() && (style.min_height.has_percent() || style.max_height.has_percent()));
         let had_cache = prev_cache.is_some();
+        // (Finding the width can have laid out some of the contents.)
+        let prev_cache = prev_cache.filter(|_| self.layouts == layouts);
         let entry_ortho = self.ortho_scroller;
         // Laid out last with only another definite height: remember what the
         // contents were, to prove below whether the height changes them.
@@ -1485,6 +1499,7 @@ impl<'a> Layouter<'a> {
                     && c.top_collapsible == top_collapsible
                     && c.bottom_collapsible == bottom_collapsible
                     && c.trim_in == trim_in
+                    && c.in_columns == self.in_column_flow
                     && crate::float::same_floats(&c.float_env, &float_env)
             })
             .map(|c| (c.inner_h, crate::incremental::contents_fingerprint(b, prev_origin.0 + c.shift.0, prev_origin.1 + c.shift.1), c.content_h, c.collapsed_bottom_margin, c.bottom_margins, c.float_extent, c.escaped.clone()));
@@ -1499,6 +1514,7 @@ impl<'a> Layouter<'a> {
                 && c.top_collapsible == top_collapsible
                 && c.bottom_collapsible == bottom_collapsible
                 && c.trim_in == trim_in
+                && c.in_columns == self.in_column_flow
                 && crate::float::same_floats(&c.float_env, &float_env)
         });
         crate::incremental::count(reuse.is_some(), had_cache);
@@ -1598,6 +1614,7 @@ impl<'a> Layouter<'a> {
                 grown_w: b.content_rect.w - inner_cb.width,
                 shift: (0.0, 0.0),
                 pass: self.pass,
+                in_columns: self.in_column_flow,
             });
             (content_h, float_extent)
         };
@@ -3294,6 +3311,7 @@ impl<'a> Layouter<'a> {
             None => (cb, inline_cbs),
         };
         let mut found = false;
+        let laid = self.abs_layouts;
         for i in 0..b.children.len() {
             let fixed = b.children[i].style.position == Position::Fixed;
             if b.children[i].flow == Flow::Absolute && (mode != PositionedDescendants::FixedOnly || fixed) {
@@ -3349,6 +3367,8 @@ impl<'a> Layouter<'a> {
                     }
                 }
                 self.layout_absolute(&mut b.children[i], area.unwrap_or(cb), static_right, static_rect, columns);
+                let abs = &b.children[i];
+                self.abs_layouts += u64::from(!abs.reused_layout && !abs.children.is_empty());
                 found = true;
             }
             let child = &mut b.children[i];
@@ -3366,6 +3386,7 @@ impl<'a> Layouter<'a> {
             }
         }
         self.fixed_viewport = saved_viewport;
+        b.reused_layout &= self.abs_layouts == laid;
         found
     }
 
@@ -3825,6 +3846,23 @@ impl<'a> Layouter<'a> {
             for i in 0..b.children.len() {
                 let d = items || height_definite(&b.children[i], definite);
                 moved |= self.apply_relative(&mut b.children[i], iw, inner_h, d, rtl);
+                // (An anonymous block shows its children the cell's height,
+                // also when it is reused itself.)
+                let anonymous = &mut b.children[i];
+                if b.kind == BoxKind::TableCell && anonymous.kind == BoxKind::AnonymousBlock && anonymous.reused_layout {
+                    let (w, rtl) = (anonymous.content_rect.w, anonymous.style.direction == rabbithole_style::Direction::Rtl);
+                    let mut inside = false;
+                    for c in &mut anonymous.children {
+                        if c.style.position == Position::Relative && (c.style.inset.top.has_percent() || c.style.inset.bottom.has_percent()) {
+                            let d = height_definite(c, d);
+                            inside |= self.apply_relative(c, w, inner_h, d, rtl);
+                        }
+                    }
+                    if inside {
+                        anonymous.extent.set(None);
+                        moved = true;
+                    }
+                }
             }
             if moved {
                 b.extent.set(None);
