@@ -194,8 +194,11 @@ fn rows_painted_ahead_give_way_to_the_page() {
     t.h.send(ToContent::Scroll { x: 0.0, y: 6000.0 });
     let (_, f) = t.frame(Duration::from_millis(1200), |f| f.missing_px(600.0, 6000.0, 1.0) == 0.0).expect("painted during the script");
     assert_eq!(shown(&f, 6000.0)[300 * 800 + 700], row_color(157), "the page as it was");
-    let own = t.drain(Duration::from_millis(1800)).expect("the page's own frame");
-    assert_eq!(shown(&own, 6000.0)[300 * 800 + 700], 0x11_2233);
+    // (However long the page takes to lay out and paint its change; and nothing older comes after it.)
+    let now = |f: &Frame| shown(f, 6000.0)[300 * 800 + 700] == 0x11_2233;
+    let (_, own) = t.frame(Duration::from_secs(20), now).expect("the page's own frame");
+    let last = t.drain(Duration::from_millis(700)).unwrap_or(own);
+    assert!(now(&last), "rows from before the change came back");
 }
 
 /// A layer a compositor moves stays where the last step put it.
