@@ -283,6 +283,8 @@ pub(crate) struct GcPacing {
     /// Allocation counters at the end of the last slice.
     pub last_alloc: usize,
     pub last_bytes: isize,
+    /// The current top-level host task has already paid for a slice.
+    task_slice: bool,
     /// Slices of the running cycle, the longest and their total.
     pub slices: u32,
     pub max_slice: std::time::Duration,
@@ -308,6 +310,7 @@ impl GcPacing {
             cycle_bytes: 0,
             last_alloc: 0,
             last_bytes: 0,
+            task_slice: false,
             slices: 0,
             max_slice: std::time::Duration::ZERO,
             work: std::time::Duration::ZERO,
@@ -1900,6 +1903,7 @@ impl Realm {
         p.work += spent;
         p.last_alloc = self.heap.allocated_total;
         p.last_bytes = crate::alloc::thread_bytes_in_use();
+        p.task_slice = !idle && self.task_budget.is_some();
         if done {
             let start = self.gcx.cycle_start;
             self.gc_cycle_done(start);
@@ -1986,13 +1990,17 @@ impl Realm {
         let during = self.heap.allocated_total - p.cycle_alloc;
         let grown = crate::alloc::thread_bytes_in_use() - p.cycle_bytes;
         let pressure = (during / self.gc_threshold.max(1)).max((grown.max(0) / self.gc_bytes_budget.max(1)) as usize);
-        let rate = match pressure {
-            0 => 1,
-            1 => 2,
-            2..=3 => 4,
-            _ => 16,
+        // Give the host a chance to offer idle time before charging a
+        // second slice to the same task. Never block progress on a long
+        // script, an external request, or a heap past its allowance.
+        let (objects, bytes_limit) = match pressure {
+            0 if p.task_slice => (4 * GC_SLICE_OBJECTS, 4 * GC_SLICE_BYTES),
+            0 => (GC_SLICE_OBJECTS, GC_SLICE_BYTES),
+            1 => (GC_SLICE_OBJECTS / 2, GC_SLICE_BYTES / 2),
+            2..=3 => (GC_SLICE_OBJECTS / 4, GC_SLICE_BYTES / 4),
+            _ => (GC_SLICE_OBJECTS / 16, GC_SLICE_BYTES / 16),
         };
-        if alloc < GC_SLICE_OBJECTS / rate && bytes < GC_SLICE_BYTES / rate as isize && !self.gc_external_due {
+        if alloc < objects && bytes < bytes_limit && !self.gc_external_due {
             return;
         }
         self.gc_slice(crate::heap::GcBudget::until(std::time::Instant::now() + p.slice), false);
@@ -2214,6 +2222,7 @@ impl Realm {
         if self.task_budget.is_none() || !self.frames.is_empty() || self.native_depth > 0 {
             return false;
         }
+        self.gcx.task_slice = false;
         task_debug(self.deadline, budget);
         let now = std::time::Instant::now();
         self.set_deadline_from(now, Some(now + budget));
@@ -2646,7 +2655,49 @@ mod gc_pacing_tests {
         r.gcx.stress = 0;
         r.gcx.no_gc = false;
         r.gcx.incremental = true;
+        r.heap.finish_cycle();
+        r.reap_realms();
         r
+    }
+
+    #[test]
+    fn small_allocations_can_wait_until_the_next_task() {
+        let mut r = incremental();
+        r.set_task_budget(Some(Duration::from_secs(5)));
+        assert!(r.begin_task());
+        assert!(!r.gc_slice(GcBudget::units(1), false));
+        for _ in 0..GC_SLICE_OBJECTS {
+            r.new_object();
+        }
+        // Keep the byte trigger out of this object-count case.
+        r.gc_threshold = 16 * GC_SLICE_OBJECTS;
+        r.gcx.last_bytes = crate::alloc::thread_bytes_in_use();
+        r.gcx.cycle_bytes = r.gcx.last_bytes;
+        r.gcx.slice = Duration::from_secs(1);
+        r.gc_pace();
+        assert_eq!(r.gcx.slices, 1);
+        assert!(r.begin_task());
+        r.gc_pace();
+        assert_eq!(r.gcx.slices, 2);
+    }
+
+    #[test]
+    fn idle_time_never_advances_blocked_or_stressed_realms() {
+        let mut r = incremental();
+        let start = r.heap.gc_cycles;
+        r.request_idle_gc();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        r.gc_block = 1;
+        assert!(!r.gc_idle(deadline));
+        r.gc_block = 0;
+        r.native_depth = 1;
+        assert!(!r.gc_idle(deadline));
+        r.native_depth = 0;
+        r.gcx.stress = GC_STRESS_INCREMENTAL;
+        assert!(!r.gc_idle(deadline));
+        assert!(!r.gc_idle_pending());
+        assert_eq!(r.heap.gc_cycles, start);
+        assert!(r.idle_gc_requested());
     }
 
     #[test]

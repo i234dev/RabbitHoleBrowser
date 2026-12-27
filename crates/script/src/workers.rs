@@ -503,21 +503,27 @@ impl ScriptHost {
         ScriptHost::new_inner(env, Some((name.to_string(), shared, id)), None)
     }
 
-    /// Collector work for this worker's heap between two of its tasks. The
-    /// worker's tasks run from the page thread with nothing of the worker on
-    /// the stack, so this is the one point where a worker can always collect,
-    /// whatever its code was running under (a native that is not `gc_safe`
-    /// blocks the collector for as long as it runs, see `Realm::maybe_gc`).
-    /// The page's idle loop also offers slices to these heaps.
+    /// One shared deadline for all workers after their tasks. Offer it to
+    /// the longest waiting heap first, then use any spare time for others.
     fn gc_between_tasks(&mut self) {
-        let Some(w) = self.workers.iter_mut()
-            .filter(|w| w.gc_check || w.host.gc_work_pending())
-            .min_by_key(|w| w.gc_last)
+        let Some((first, _)) = self.workers.iter().enumerate()
+            .filter(|(_, w)| w.gc_check || w.host.gc_work_pending())
+            .min_by_key(|(_, w)| w.gc_last)
         else { return };
-        let now = std::time::Instant::now();
-        w.gc_last = Some(now);
-        w.gc_check = false;
-        w.host.realm().gc_idle(now + WORKER_GC_STEP);
+        let deadline = std::time::Instant::now() + WORKER_GC_STEP;
+        let (before, after) = self.workers.split_at_mut(first);
+        for w in after.iter_mut().chain(before) {
+            if w.gc_check || w.host.gc_work_pending() {
+                let now = std::time::Instant::now();
+                // Do not move a worker to the back of the queue with a
+                // remainder shorter than the minimum useful idle window.
+                if deadline.saturating_duration_since(now) < WORKER_GC_STEP / 2 {
+                    break;
+                }
+                w.gc_last = Some(now);
+                w.gc_check = w.host.realm().gc_idle(deadline);
+            }
+        }
     }
 
     /// Keep a quiet worker ticking through the trim or compaction that

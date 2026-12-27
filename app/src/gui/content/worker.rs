@@ -989,13 +989,16 @@ impl Worker {
             self.pool_return();
             self.rest_if_due();
             let wake = self.sleep_time();
+            // Teardown, GC and the eventual wait share the same deadline.
+            let started_idle = Instant::now();
+            let remaining = || wake.map(|d| d.saturating_sub(started_idle.elapsed()));
             // Idle: garbage collector work in short steps, messages first.
             // A settle past its deadline runs before further idle collection.
             let overdue = matches!(self.settle_step(), SettleStep::Run { forced: true });
             let first = if let Ok(m) = rx.try_recv() {
                 if matches!(m, Inbox::Network) { continue; }
                 Some(m)
-            } else if !overdue && (self.idle_teardown(wake) || self.idle_gc(wake)) {
+            } else if !overdue && (self.idle_teardown(remaining()) || self.idle_gc(remaining())) {
                 match rx.try_recv() {
                     Ok(m) => Some(m),
                     Err(TryRecvError::Empty) => continue,
@@ -1011,6 +1014,7 @@ impl Worker {
                     Err(TryRecvError::Disconnected) => return,
                 }
             } else {
+                let wake = remaining();
                 #[cfg(test)]
                 let _asleep = Asleep::new(self.tab_id, wake);
                 match wake {
