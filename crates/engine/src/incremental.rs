@@ -81,9 +81,9 @@ pub struct IncrementalState {
     unloaded_families: HashSet<String>,
     uses_unloaded_family: bool,
     known_families: HashSet<String>,
-    /// (DOM epoch, visited history size, base URL) the `:visited` link set
+    /// (DOM epoch, visited history size, base URL, `frame_origin`) the `:visited` link set
     /// was computed for.
-    pub(crate) visited_key: Option<(u64, usize, String)>,
+    pub(crate) visited_key: Option<(u64, usize, String, Option<String>)>,
     /// Base URL and the destination (without fragment) of each link
     /// `href` resolved against it, for the `:visited` link set.
     pub(crate) link_targets: (String, HashMap<String, Option<String>>),

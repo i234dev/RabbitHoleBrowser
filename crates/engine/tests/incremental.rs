@@ -76,6 +76,20 @@ fn scrolling_layers_follow_added_and_removed_background_and_float_phases() {
 }
 
 #[test]
+fn only_links_within_the_origin_are_visited() {
+    let (engine, mut page) = load(
+        r#"<!doctype html><a id="own" href="/seen">Own</a><a id="other" href="https://other.test/seen">Other</a>
+        <a id="like" href="https://example.test.other.test/seen">Like</a><a id="port" href="https://example.test:8443/seen">Port</a>"#,
+    );
+    for url in ["https://example.test/seen", "https://other.test/seen", "https://example.test.other.test/seen", "https://example.test:8443/seen"] {
+        engine.visited.borrow_mut().insert(url.to_string());
+    }
+    engine.restyle(&mut page);
+    let expected: std::collections::HashSet<_> = [id(&page, "own")].into();
+    assert_eq!(*page.state.visited, expected);
+}
+
+#[test]
 fn visited_links_follow_subtree_removals_and_base_changes() {
     let (engine, mut page) = load(
         r#"<!doctype html><main id="container"><div id="remove"><a href="/other">Other</a></div>

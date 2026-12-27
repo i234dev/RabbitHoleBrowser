@@ -3496,12 +3496,14 @@ impl Engine {
     /// right away (progressive rendering). Call [`Engine::finish_page_load`]
     /// next (after filling `page.scripts` when they were deferred).
     /// Links of `page` whose destination is in the visited history (for
-    /// `:visited`), recomputed when the DOM or the history changed.
+    /// `:visited`), recomputed when the DOM or the history changed. Only
+    /// links within the document's own origin count.
     pub(crate) fn update_visited_links(&self, page: &mut Page, log: &rabbithole_dom::MutationLog, base: &str) {
         let visited = self.visited.borrow();
         let epoch = page.doc.epoch();
-        if let Some((old_epoch, count, old_base)) = &mut page.incr.visited_key {
-            if *count == visited.len() && old_base.as_str() == base
+        // (A document changes its origin only by taking a `frame_origin`.)
+        if let Some((old_epoch, count, old_base, old_origin)) = &mut page.incr.visited_key {
+            if *count == visited.len() && old_base.as_str() == base && *old_origin == page.frame_origin
                 && (*old_epoch == epoch || !touches_links(&page.doc, log, &page.state.visited))
             {
                 *old_epoch = epoch;
@@ -3509,7 +3511,10 @@ impl Engine {
             }
         }
         let mut links = HashSet::new();
-        if !visited.is_empty() {
+        // How the addresses of the origin start (an opaque one has none).
+        let origin = frames::page_origin(page);
+        let within = format!("{origin}/");
+        if !visited.is_empty() && !frames::is_opaque_origin(&origin) {
             // Destinations by `href` text, kept while the base URL is the
             // same (most links are unchanged from one restyle to the next).
             let (resolved_base, resolved) = &mut page.incr.link_targets;
@@ -3527,7 +3532,7 @@ impl Engine {
                     resolved.insert(href.to_string(), page.base_url.join(href.trim()).map(|u| u.without_fragment().to_string()));
                 }
                 let target = &resolved[href];
-                if target.as_ref().is_some_and(|t| visited.contains(t)) {
+                if target.as_ref().is_some_and(|t| t.starts_with(&within) && visited.contains(t)) {
                     links.insert(n);
                 }
             }
@@ -3535,7 +3540,7 @@ impl Engine {
         if *page.state.visited != links {
             page.state.visited = std::sync::Arc::new(links);
         }
-        page.incr.visited_key = Some((epoch, visited.len(), base.to_owned()));
+        page.incr.visited_key = Some((epoch, visited.len(), base.to_owned(), page.frame_origin.clone()));
     }
 
     /// Fetch the ICC profiles of the sheets' `@color-profile` rules that
