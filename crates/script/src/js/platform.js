@@ -681,6 +681,7 @@
   for (const name of ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer', 'Microsoft Edge PDF Viewer', 'WebKit built-in PDF']) {
     const p = make(Plugin, { name, mimes: [] });
     for (const type of ['application/pdf', 'text/pdf']) { const m = make(MimeType, { type, plugin: p }); p[S].mimes.push(m); }
+    p[S].mimes.forEach((m, i) => { Object.defineProperty(p, i, { value: m, enumerable: true }); Object.defineProperty(p, m.type, { value: m }); });
     plugins.push(p);
   }
   for (const type of ['application/pdf', 'text/pdf']) mimes.push(make(MimeType, { type, plugin: plugins[0] }));

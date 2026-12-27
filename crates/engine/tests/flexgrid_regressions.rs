@@ -261,3 +261,68 @@ fn an_inline_block_takes_no_baseline_from_the_cell_edges_of_a_table_inside_it() 
         <span id=a></span><span id=b><table><tr><td><div></div></td></tr></table></span>";
     assert_eq!(offsets(html, "#a, #b", "Top"), "0 0");
 }
+
+#[test]
+fn a_picture_with_a_width_and_a_percentage_maximum_is_compressible() {
+    // The logo gives way to the icons beside it, as in many shop headers.
+    let head = |logo: &str| format!(
+        "<!doctype html><style>* {{ box-sizing: border-box }} body {{ margin: 0 }} .head {{ display: grid; width: 330px; grid-template-areas: 'logo icons' 'search search' }} \
+         .logo {{ grid-area: logo; display: flex }} .icons {{ grid-area: icons; justify-self: end; width: 210px; height: 40px }} .search {{ grid-area: search; height: 40px }} \
+         h1 {{ display: flex; flex: 1 1 auto; margin: 0 }} canvas {{ width: 250px; max-width: 100%; height: auto; vertical-align: middle }}</style>\
+         <div class=head>{logo}<div class=icons></div><div class=search></div></div>"
+    );
+    let logo = "<canvas width=500 height=50></canvas>";
+    for nested in [format!("<div class=logo><h1><a href=x>{logo}</a></h1></div>"), format!("<div class=logo style='display: block'>{logo}</div>")] {
+        assert_eq!(offsets(&head(&nested), ".search, canvas", "Width"), "120 330", "{nested}");
+    }
+    // The contribution of the picture itself, in a line and as an item.
+    let small = |display: &str, style: &str| {
+        let html = format!("<!doctype html><style>* {{ box-sizing: border-box }}</style><div id=w style='width: min-content; display: {display}'><canvas width=300 height=30 style='{style}'></canvas></div>");
+        offsets(&html, "#w", "Width")
+    };
+    for display in ["block", "flex", "grid"] {
+        assert_eq!(small(display, "width: 250px; max-width: 100%"), "0", "{display}");
+        assert_eq!(small(display, "width: 250px; max-width: 100%; min-width: 40px"), "40", "{display}");
+        assert_eq!(small(display, "width: 250px; max-width: 100%; padding: 0 5px"), "10", "{display}");
+        assert_eq!(small(display, "width: 250px; max-width: 300px"), "250", "{display}");
+        assert_eq!(small(display, "width: 250px"), "250", "{display}");
+    }
+}
+
+#[test]
+fn a_text_field_is_not_as_wide_as_its_placeholder() {
+    let ph = "placeholder='Enter here the address of the delivery (for example Long Street 1, 12345 City)'";
+    let size = |style: &str, holder: &str| {
+        let html = format!("<!doctype html><style>* {{ box-sizing: border-box }} input {{ margin: 0; padding: 0; border: 0; font: 16px sans-serif }}</style>\
+            <div style='width: 0'><div id=w style='width: min-content'>{}</div></div>", holder.replace("INPUT", &format!("<input {ph} style='{style}'>")));
+        offsets(&html, "#w", "Width")
+    };
+    let default = size("", "INPUT");
+    assert_ne!(default, "0");
+    // A percentage gives way; the keywords are the default width.
+    assert_eq!(size("width: 98%", "INPUT"), "0");
+    assert_eq!(size("width: 98%", "<label style='display: block; width: 100%'>INPUT</label>"), "0");
+    assert_eq!(size("width: 98%", "<div style='display: flex'><label style='width: 100%'>INPUT</label></div>"), "0");
+    assert_eq!(size("width: 98%", "<div style='display: flex'>INPUT</div>"), "0");
+    assert_eq!(size("width: min-content", "INPUT"), default);
+    assert_eq!(size("width: max-content", "INPUT"), default);
+    assert_eq!(size("width: 98%", "<select style='width: 100%; border: 0; padding: 0'><option>abcdef</select>"), "0");
+}
+
+#[test]
+fn a_table_as_wide_as_its_contents_is_placed_by_its_margins() {
+    let left = |outer: &str, table: &str| {
+        let html = format!("<!doctype html><style>body {{ margin: 0 }} .o {{ width: 300px }} .c {{ width: 100px; height: 10px }}</style><div class=o {outer}><div id=t style='display: table; {table}'><div class=c></div></div></div>");
+        offsets(&html, "#t", "Left")
+    };
+    assert_eq!(left("", ""), "0");
+    assert_eq!(left("", "margin: 0 auto"), "100");
+    assert_eq!(left("", "margin: 0 20px 0 auto"), "180");
+    assert_eq!(left("", "margin: 0 auto 0 20px"), "20");
+    assert_eq!(left("", "margin: 0 auto; min-width: 200px"), "50");
+    assert_eq!(left("", "margin: 0 auto; float: left"), "0");
+    assert_eq!(left("style='width: 60px'", "margin: 0 auto"), "0");
+    assert_eq!(left("align=center", ""), "100");
+    assert_eq!(left("dir=rtl", ""), "200");
+    assert_eq!(left("dir=rtl", "margin: 0 auto"), "100");
+}

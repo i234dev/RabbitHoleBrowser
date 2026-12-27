@@ -155,6 +155,12 @@ impl SvgTree {
     pub(crate) fn built(&self) -> &Built {
         &self.built
     }
+
+    /// The ids whose elements may lie outside the drawing (`<use
+    /// href="#icon">` of a sprite), whether the document has them or not.
+    pub fn outside_uses(&self) -> &[String] {
+        &self.built.outside_uses
+    }
 }
 
 impl std::fmt::Debug for SvgTree {

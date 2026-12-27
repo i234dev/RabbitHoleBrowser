@@ -724,3 +724,33 @@ fn lists_with_the_same_unknown_names_keep_their_own_generic_family() {
     let got = eval(&engine, &mut page, "((w)=>[w('a')!==w('b'),w('b')===w('c')].join())(id=>document.getElementById(id).getBoundingClientRect().width)");
     assert_eq!(got, "true,true");
 }
+
+#[test]
+fn a_block_level_picture_splits_the_inline_around_it() {
+    // As every product card: `a > img { display: block }`, through a <picture> too.
+    let block = "style='display:block;width:100px;height:80px'";
+    for (inner, name) in [(format!("<canvas {block}></canvas>"), "canvas"), (format!("<video {block}></video>"), "video"), (format!("<svg {block}></svg>"), "svg"), (format!("<div {block}></div>"), "div")] {
+        let (engine, mut page) = load(&format!(
+            "<!doctype html><body style='margin:0;font:16px/20px sans-serif'><div id=x1><a>{inner}</a></div><div id=x2><a> <span>{inner}</span> </a></div><div id=x3><a>{inner}</a>text</div>\
+             <div id=x4><a style='position:relative;top:5px'>{inner}</a></div>"));
+        let result = eval(&engine, &mut page, r#"
+          [1, 2, 3, 4].map(i => {
+            const d = document.getElementById('x' + i), a = d.querySelector('a').getBoundingClientRect(), top = d.getBoundingClientRect().top;
+            return [d.offsetHeight, a.top - top, a.height, d.querySelector('a').getClientRects().length > 0].join();
+          }).join(' ')
+        "#);
+        assert_eq!(result, "80,0,80,true 80,0,80,true 100,0,80,true 80,5,80,true", "{name}");
+    }
+}
+
+#[test]
+fn a_picture_inside_a_link_is_laid_out_again_when_its_display_changes() {
+    let (engine, mut page) = load("<!doctype html><body style='margin:0;font:16px/20px sans-serif'><div id=d><a><canvas id=c style='width:100px;height:80px;vertical-align:top'></canvas></a>text</div>");
+    let result = eval(&engine, &mut page, r#"
+      const c = document.getElementById('c'), d = document.getElementById('d'), out = [d.offsetHeight];
+      for (const v of ['block', 'inline', 'block', 'none', 'block']) { c.style.display = v; out.push(d.offsetHeight); }
+      c.style.height = '50px'; out.push(d.offsetHeight);
+      out.join()
+    "#);
+    assert_eq!(result, "80,100,80,100,20,100,70");
+}

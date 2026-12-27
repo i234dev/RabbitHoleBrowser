@@ -7,7 +7,7 @@ use rabbithole_style::{BoxSizing, Clear, Length};
 
 /// A calc-size() is sized as its innermost basis. The math representation
 /// alone does not make a replaced element's min-content contribution zero.
-fn compressible_width(width: Length) -> bool {
+pub(crate) fn compressible_width(width: Length) -> bool {
     use rabbithole_style::{CalcSizeBasis, MathNode};
     let Some(node) = rabbithole_style::calc_size_of(width) else { return width.has_percent() };
     let mut basis = &*node;
@@ -235,6 +235,11 @@ impl<'a> Layouter<'a> {
                 };
                 kw_floor = Some((lo, hi));
                 (w.max(lo), w.max(hi))
+            } else if b.kind == BoxKind::Image && compressible_width(style.max_width) && !kw_min && !style.writing_mode.is_vertical() {
+                // A replaced element with a percentage maximum is compressible
+                // whatever its width: `width: 250px; max-width: 100%`
+                // (CSS Sizing 3 §5.2.2).
+                (0.0, w)
             } else {
                 (w, w)
             }
@@ -347,7 +352,13 @@ impl<'a> Layouter<'a> {
                 Length::MaxContent if b.kind != BoxKind::Image && b.formatting != Formatting::Table => kw_floor = Some((contents.1, contents.1)),
                 _ => {}
             }
-            contents
+            // Fields with a percentage width are compressible too (CSS Sizing 3
+            // §5.2.2; as in browsers, a percentage maximum does not count).
+            if compressible_width(style.width) && !style.writing_mode.is_vertical() && self.compressible(b) {
+                (0.0, contents.1)
+            } else {
+                contents
+            }
         };
         let children_read = self.intrinsic_cb_used;
         self.intrinsic_in_float = saved_in_float;
@@ -412,6 +423,14 @@ impl<'a> Layouter<'a> {
     }
 
     fn intrinsic_contents_sizes(&mut self, b: &mut LayoutBox, outer_h: Option<f32>) -> (f32, f32) {
+        // A text field is as wide as its `size`, not as its value or its
+        // placeholder (HTML §15.5.4).
+        if self.control_kind(b) == crate::block::CONTROL_INPUT && b.pseudo.is_none() && !b.style.field_sizing_content() && !b.style.writing_mode.is_vertical() {
+            if let Some(node) = b.node.filter(|&n| crate::build::is_text_entry(&crate::build::input_type(self.ctx.doc, n))) {
+                let w = crate::build::text_entry_width(self.ctx, node, &b.style);
+                return (w, w);
+            }
+        }
         if b.style.multicol && matches!(b.formatting, Formatting::Inline | Formatting::Block) {
             if let Some(r) = crate::multicol::spanner_intrinsic(self, b) {
                 return r;

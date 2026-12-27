@@ -1339,6 +1339,7 @@
       for (const el of svg.querySelectorAll('*')) if (GE && (el instanceof GE || el.localName === 'text' || el.localName === 'image' || el.localName === 'use') && (!ref || ref.contains(el)) && inRect(el, rect, enclose)) out.push(el);
       return Object.freeze(Object.assign(out, { item(i) { return this[i] ?? null; } }));
     };
+    const paused = new WeakSet();
     const methods = {
       createSVGNumber() { return make(SVGNumber, { num: 0, owner: null, ro: false }); },
       createSVGLength() { return make(SVGLength, { unit: 1, num: 0, owner: null, ro: false }); },
@@ -1359,9 +1360,9 @@
       checkIntersection(el, rect) { return inRect(el, rect, false); },
       checkEnclosure(el, rect) { return inRect(el, rect, true); },
       // (No SMIL timing: the document time does not advance.)
-      pauseAnimations() { this[S + 'paused'] = true; },
-      unpauseAnimations() { this[S + 'paused'] = false; },
-      animationsPaused() { return !!this[S + 'paused']; },
+      pauseAnimations() { paused.add(this); },
+      unpauseAnimations() { paused.delete(this); },
+      animationsPaused() { return paused.has(this); },
       getCurrentTime() { return 0; },
       setCurrentTime() {},
     };
