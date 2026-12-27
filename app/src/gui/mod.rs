@@ -1304,13 +1304,16 @@ impl App {
             self.tabs[idx].turn_away();
         }
         self.active = idx;
+        // The page starts to paint while its last picture is unpacked.
+        let live = !self.tabs[idx].discarded && self.tabs[idx].content.is_some();
+        if live { self.tabs[idx].send(ToContent::SetActive(true)); }
         self.tabs[idx].unpack_picture();
         self.tabs[idx].last_used = tab::next_use_stamp();
         if let Some(notice) = &mut self.tabs[idx].popup_notice { notice.seen(); }
         crash::event(format_args!("tab switch {idx}"));
         self.wake_tab(idx, true);
         self.note_tab_urls();
-        self.tabs[idx].send(ToContent::SetActive(true));
+        if !live { self.tabs[idx].send(ToContent::SetActive(true)); }
         self.sync_view(idx);
         self.close_popups();
         self.ui_focus = UiFocus::Page;
