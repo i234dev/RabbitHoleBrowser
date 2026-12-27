@@ -9,11 +9,12 @@
 //! the renderer's end takes blocks, only read-only, and never larger than a
 //! picture.
 
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rabbithole_webgl::messages::{Block, Received, Transport, TransportError, HALF_SENT};
@@ -217,6 +218,110 @@ impl Transport for Link {
     }
 }
 
+/// Bytes a renderer may have written that the GPU process has not read.
+const MAX_QUEUED: usize = 32 << 20;
+
+#[derive(Default)]
+struct Outbox {
+    messages: VecDeque<Vec<u8>>,
+    /// Of the messages, and of the one being sent.
+    bytes: usize,
+    /// Nothing more comes: the sender ends when it has sent what there is.
+    ended: bool,
+}
+
+/// The renderer's end with a thread that sends. The service reads nothing while
+/// the driver compiles shaders, and what a page uploads then does not fit in
+/// the socket: the page goes on meanwhile.
+pub(crate) struct QueuedLink {
+    link: Link,
+    out: Arc<(Mutex<Outbox>, Condvar)>,
+}
+
+impl QueuedLink {
+    pub fn new(link: Link) -> io::Result<QueuedLink> {
+        let stream = link.stream.try_clone()?;
+        let mut sender = Link { stream, read: Vec::new(), fd: None, takes_blocks: false, broken: link.broken.clone() };
+        let out: Arc<(Mutex<Outbox>, Condvar)> = Default::default();
+        let queue = out.clone();
+        std::thread::Builder::new().name("webgl-send".into()).stack_size(256 << 10).spawn(move || {
+            let (outbox, changed) = &*queue;
+            loop {
+                let mut o = changed
+                    .wait_while(outbox.lock().unwrap_or_else(PoisonError::into_inner), |o| o.messages.is_empty() && !o.ended)
+                    .unwrap_or_else(PoisonError::into_inner);
+                let Some(message) = o.messages.pop_front() else { return };
+                drop(o);
+                // How long the service may be silent is up to who waits for it.
+                let sent = loop {
+                    match sender.send(&message, None, Instant::now() + Duration::from_secs(60)) {
+                        Err(TransportError::Timeout) => {}
+                        sent => break sent,
+                    }
+                };
+                let mut o = outbox.lock().unwrap_or_else(PoisonError::into_inner);
+                // (Emptied meanwhile by who shut it down.)
+                o.bytes = o.bytes.saturating_sub(message.len());
+                if sent.is_err() {
+                    *o = Outbox { ended: true, ..Default::default() };
+                }
+                changed.notify_all();
+            }
+        })?;
+        Ok(QueuedLink { link, out })
+    }
+}
+
+impl Transport for QueuedLink {
+    fn send(&mut self, message: &[u8], block: Option<&Arc<dyn Block>>, deadline: Instant) -> Result<(), TransportError> {
+        if block.is_some() {
+            return Err(TransportError::Malformed);
+        }
+        let (outbox, changed) = &*self.out;
+        let mut o = outbox.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if o.ended {
+                return Err(TransportError::Closed);
+            }
+            if o.bytes == 0 || o.bytes + message.len() <= MAX_QUEUED {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(TransportError::Timeout);
+            }
+            o = changed.wait_timeout(o, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        o.bytes += message.len();
+        o.messages.push_back(message.to_vec());
+        changed.notify_all();
+        Ok(())
+    }
+
+    fn receive(&mut self, limit: usize, deadline: Option<Instant>) -> Result<Received, TransportError> {
+        self.link.receive(limit, deadline)
+    }
+
+    fn create_block(&mut self, len: usize) -> Option<Arc<dyn Block>> {
+        self.link.create_block(len)
+    }
+
+    fn shut_down(&mut self) {
+        self.link.shut_down();
+        let (outbox, changed) = &*self.out;
+        *outbox.lock().unwrap_or_else(PoisonError::into_inner) = Outbox { ended: true, ..Default::default() };
+        changed.notify_all();
+    }
+}
+
+impl Drop for QueuedLink {
+    fn drop(&mut self) {
+        let (outbox, changed) = &*self.out;
+        outbox.lock().unwrap_or_else(PoisonError::into_inner).ended = true;
+        changed.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,9 +437,49 @@ mod tests {
     }
 
     #[test]
+    fn a_page_writes_ahead_of_a_service_that_reads_nothing() {
+        let (renderer, mut service) = pair();
+        let broken = renderer.broken();
+        let mut renderer = QueuedLink::new(renderer).unwrap();
+        let megabyte = |i: usize| vec![i as u8; 1 << 20];
+        let mut sent = 0;
+        let start = Instant::now();
+        while renderer.send(&megabyte(sent), None, Instant::now()).is_ok() {
+            sent += 1;
+            assert!(sent < 100);
+        }
+        // (What has begun to leave still counts.)
+        assert_eq!(sent, MAX_QUEUED >> 20);
+        assert!(start.elapsed() < Duration::from_secs(10), "it waited for nobody");
+        assert_eq!(renderer.send(&[1], None, Instant::now() + Duration::from_millis(5)).unwrap_err(), TransportError::Timeout);
+        service.send(b"still here", None, soon()).unwrap();
+        assert_eq!(renderer.receive(100, Some(soon())).unwrap().bytes, b"still here");
+        assert_eq!(service.receive(2 << 20, Some(soon())).unwrap().bytes, megabyte(0));
+        renderer.send(b"last", None, soon()).unwrap();
+        // What was written is still sent, in order, and then the end is seen.
+        drop(renderer);
+        for i in 1..sent {
+            assert!(service.receive(2 << 20, Some(soon())).unwrap().bytes == megabyte(i), "{i}");
+        }
+        assert_eq!(service.receive(100, Some(soon())).unwrap().bytes, b"last");
+        assert_eq!(service.receive(100, Some(soon())).unwrap_err(), TransportError::Closed);
+        assert!(!broken.load(Ordering::Relaxed));
+        // An end that is gone is told at a later message.
+        let (renderer, service) = pair();
+        let mut renderer = QueuedLink::new(renderer).unwrap();
+        drop(service);
+        while renderer.send(b"x", None, soon()).is_ok() {
+            std::thread::yield_now();
+        }
+        assert_eq!(renderer.send(b"x", None, soon()).unwrap_err(), TransportError::Closed);
+        assert!(renderer.link.broken.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn a_context_draws_through_it() {
         let (renderer, mut service) = pair();
         let broken = renderer.broken();
+        let renderer = QueuedLink::new(renderer).unwrap();
         let thread = std::thread::spawn(move || run(&mut service, &mut |c: &Create| c.context().ok(), &Arc::new(Budgets::default()), &()));
         let client = Client::new(Box::new(renderer));
         let create = Create { width: 300, height: 200, version: 2, alpha: true, depth: true, stencil: false, premultiplied: true, preserve: false };

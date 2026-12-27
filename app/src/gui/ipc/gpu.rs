@@ -21,6 +21,8 @@ use rabbithole_webgl::trace::Create;
 use rabbithole_webgl::Context;
 
 use super::gpu_link::Link;
+#[cfg(test)]
+use super::gpu_link::QueuedLink;
 use super::transport::Channel;
 
 /// Browser to GPU process: a connection, its number and its end.
@@ -368,7 +370,7 @@ mod tests {
         until("the browser learns of it", || lock(&host.state).running.is_none());
     }
     fn client(fd: OwnedFd) -> Arc<Client> {
-        Client::new(Box::new(Link::renderer(fd).unwrap()))
+        Client::new(Box::new(QueuedLink::new(Link::renderer(fd).unwrap()).unwrap()))
     }
     fn context(client: &Arc<Client>) -> (Context, Remote) {
         client.create(&Create { width: 8, height: 8, version: 1, alpha: true, depth: true, stencil: false, premultiplied: true, preserve: false }).unwrap()

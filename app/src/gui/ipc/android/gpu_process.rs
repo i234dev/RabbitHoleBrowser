@@ -20,7 +20,7 @@ use rabbithole_webgl::trace::Create;
 use rabbithole_webgl::{gles, Context};
 
 use super::gpu::{limit_memory, serve, Host};
-use super::gpu_link::Link;
+use super::gpu_link::{Link, QueuedLink};
 use super::transport::Channel;
 use crate::gui::{android::with_activity, memlog};
 
@@ -95,7 +95,7 @@ fn connect() -> Option<Arc<Client>> {
     }
     let link = Link::renderer(super::renderer::open_gpu(lost)?).ok()?;
     let broken = link.broken();
-    let client = Client::new(Box::new(link));
+    let client = Client::new(Box::new(QueuedLink::new(link).ok()?));
     *shared = Some(Shared { client: Arc::downgrade(&client), broken });
     Some(client)
 }
