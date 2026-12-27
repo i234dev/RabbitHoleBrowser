@@ -1078,6 +1078,7 @@ fn work_that_is_never_presented_is_given_to_the_driver() {
     assert_eq!(flushes(0, true), 6);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_context_learns_that_the_service_is_gone_without_asking() {
     let (client, mut peer) = crate::loopback::pair().unwrap();
