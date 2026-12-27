@@ -913,3 +913,50 @@ fn pressed_element_and_ancestor_match_active_inside_pointerdown_and_mousedown_li
         assert_eq!(eval(&engine, &mut page, "String(target.matches(':active'))"), "false", "released, button {button}");
     }
 }
+
+/// The link is chosen once the listeners have run, from the elements the click
+/// went through. Expected values from Chrome 159, by script and by mouse.
+#[test]
+fn a_click_follows_the_address_a_link_got_from_a_listener() {
+    const CASES: &[(&str, &str, &str, &str)] = &[
+        ("plain", "<a id=x href='#plain'>x</a>", "", "#plain"),
+        ("own listener", "<a id=x>x</a>", "x.onclick = () => x.href = '#new'", "#new"),
+        ("listener of a child", "<a id=x><b id=y>x</b></a>", "y.onclick = () => x.href = '#new'", "#new"),
+        ("child replaced", "<a id=x><b id=y>x</b></a>", "y.onclick = () => { x.href = '#new'; x.textContent = 'other'; }", "#new"),
+        ("listener of the document", "<a id=x>x</a>", "document.addEventListener('click', () => x.href = '#new', { once: true })", "#new"),
+        ("changed", "<a id=x href='#old'>x</a>", "x.onclick = () => x.href = '#new'", "#new"),
+        ("removed", "<a id=x href='#old'>x</a>", "x.onclick = () => x.removeAttribute('href')", ""),
+        ("too late", "<a id=x>x</a>", "x.onclick = () => setTimeout(() => x.href = '#new')", ""),
+        ("cancelled", "<a id=x>x</a>", "x.onclick = e => { x.href = '#new'; e.preventDefault(); }", ""),
+        ("inner link without address", "<a id=w href='#outer'></a>", "w.append(x)", "#outer"),
+        ("inner link gets one", "<a id=w href='#outer'></a>", "w.append(x); x.onclick = () => x.href = '#new'", "#new"),
+        ("in a button", "<form id=f><button><a id=x>x</a></button></form>", "f.onsubmit = () => { result = 'submit'; return false; }", "submit"),
+        ("in a label", "<label><a id=x>x</a><input id=c type=checkbox></label>", "c.onclick = () => result = 'box'", "box"),
+        ("in a summary", "<details id=d><summary><a id=x>x</a></summary>y</details>", "result = () => d.open ? 'open' : ''", "open"),
+    ];
+    for &(name, html, script, expected) in CASES {
+        for by_mouse in [false, true] {
+            let mut e = engine(true);
+            let mut page = load(&mut e, &format!("<div id=t>{html}</div>"));
+            let setup = format!(
+                "var result = '', w = document.getElementById('w'), x = document.getElementById('x'); \
+                 if (!x) {{ x = document.createElement('a'); x.id = 'x'; x.textContent = 'x'; }} \
+                 var y = document.getElementById('y'), f = document.getElementById('f'), c = document.getElementById('c'), d = document.getElementById('d'); \
+                 {script}; 'ready'"
+            );
+            assert_eq!(eval(&e, &mut page, &setup), "ready", "{name}");
+            let mut hash = String::new();
+            if by_mouse {
+                let node = page.doc.element_by_id("y").or(page.doc.element_by_id("x")).unwrap();
+                let r = page.rect_of(node).unwrap();
+                if let ClickAction::Navigate { url, .. } = e.click_at(&mut page, r.x + r.w / 2.0, r.y + r.h / 2.0, Modifiers::default()).action {
+                    hash = url.to_string().split_once('#').map(|(_, h)| format!("#{h}")).unwrap_or_default();
+                }
+            } else {
+                eval(&e, &mut page, "(y || x).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); ''");
+            }
+            let seen = eval(&e, &mut page, "location.hash || (typeof result === 'function' ? result() : result)");
+            assert_eq!(if hash.is_empty() { &seen } else { &hash }, expected, "{name}, {}", if by_mouse { "mouse" } else { "script" });
+        }
+    }
+}
