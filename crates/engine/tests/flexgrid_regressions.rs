@@ -308,3 +308,21 @@ fn a_text_field_is_not_as_wide_as_its_placeholder() {
     assert_eq!(size("width: max-content", "INPUT"), default);
     assert_eq!(size("width: 98%", "<select style='width: 100%; border: 0; padding: 0'><option>abcdef</select>"), "0");
 }
+
+#[test]
+fn a_table_as_wide_as_its_contents_is_placed_by_its_margins() {
+    let left = |outer: &str, table: &str| {
+        let html = format!("<!doctype html><style>body {{ margin: 0 }} .o {{ width: 300px }} .c {{ width: 100px; height: 10px }}</style><div class=o {outer}><div id=t style='display: table; {table}'><div class=c></div></div></div>");
+        offsets(&html, "#t", "Left")
+    };
+    assert_eq!(left("", ""), "0");
+    assert_eq!(left("", "margin: 0 auto"), "100");
+    assert_eq!(left("", "margin: 0 20px 0 auto"), "180");
+    assert_eq!(left("", "margin: 0 auto 0 20px"), "20");
+    assert_eq!(left("", "margin: 0 auto; min-width: 200px"), "50");
+    assert_eq!(left("", "margin: 0 auto; float: left"), "0");
+    assert_eq!(left("style='width: 60px'", "margin: 0 auto"), "0");
+    assert_eq!(left("align=center", ""), "100");
+    assert_eq!(left("dir=rtl", ""), "200");
+    assert_eq!(left("dir=rtl", "margin: 0 auto"), "100");
+}

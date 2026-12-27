@@ -1322,7 +1322,8 @@ impl<'a> Layouter<'a> {
         let mb = style.margin.bottom.resolve_or_zero(cbw);
 
         let mut mode = mode;
-        if b.formatting == Formatting::Table && matches!(mode, WidthMode::Fill) && style.width.is_auto() {
+        let fitted_table = b.formatting == Formatting::Table && matches!(mode, WidthMode::Fill) && style.width.is_auto();
+        if fitted_table {
             mode = WidthMode::ShrinkToFit;
         }
         let (mut content_w, ml, mr, mut replaced_h) = if b.formatting == Formatting::TableWrapper {
@@ -1361,6 +1362,20 @@ impl<'a> Layouter<'a> {
             if forced_intrinsic {
                 self.intrinsic_forced_h = None;
             }
+            // A table in normal flow is as wide as its contents, and then is
+            // placed as a box of that width (CSS 2.1 §10.3.3, §17.5.2).
+            let rem = cbw - w - pb_h;
+            let (l, r) = match (ml, mr) {
+                _ if !fitted_table => (l, r),
+                (Some(l), Some(r)) if self.center_blocks => {
+                    let start = ((rem - l - r) / 2.0).max(0.0) + l;
+                    (start, rem - start)
+                }
+                (None, None) if rem > 0.0 => (rem / 2.0, rem / 2.0),
+                (None, Some(r)) => ((rem - r).max(0.0), r),
+                (Some(_), Some(r)) if self.cb_rtl => (rem - r, r),
+                _ => (l, r),
+            };
             (w, l, r, None)
         };
         b.margin = Edges {
