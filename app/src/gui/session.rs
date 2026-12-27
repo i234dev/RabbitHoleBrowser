@@ -1654,6 +1654,73 @@ mod process_tests {
             s.finish();
         }
 
+        /// The process for another site starts with the request, unless it
+        /// would take the last place, and ends with it if no page comes.
+        #[test]
+        fn the_next_site_has_its_process_before_its_answer() {
+            let next = || crate::gui::ipc::host::overlay_processes().into_iter().filter(|p| p.key.as_deref().is_some_and(|key| key.contains("localhost"))).map(|p| (p.pid, p.tabs)).collect::<Vec<_>>();
+            for (limit, fate) in [(12, "held"), (12, "stopped"), (12, "again"), (12, "file"), (2, "held")] {
+                let why = format!("{fate}, {limit} places");
+                let _host = TestHost::new(ProcessModel::Site, limit);
+                let (port, seen, release) = serve_holding();
+                let mut s = begin(port);
+                assert_eq!(next(), [], "{why}");
+                let idx = s.app.active;
+                let path = if fate == "file" { "file" } else { "held" };
+                s.app.navigate_tab(idx, &format!("http://localhost:{port}/{path}"), true);
+                let ahead = next();
+                assert_eq!(ahead.iter().map(|p| p.1).collect::<Vec<_>>(), if limit == 2 { vec![] } else { vec![0] }, "{why}");
+                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, &format!("GET localhost/{path}")) == 1), "{why}");
+                match fate {
+                    "stopped" => s.app.stop_loading(),
+                    // (The same process serves the request that takes its place.)
+                    "again" => {
+                        s.app.navigate_tab(idx, &format!("http://localhost:{port}/end"), true);
+                        assert_eq!(next(), ahead, "{why}");
+                    }
+                    "file" => {}
+                    _ => release.send(()).unwrap(),
+                }
+                if matches!(fate, "stopped" | "file") {
+                    over(&mut s, &why);
+                    stays(&mut s, &why);
+                    assert!(s.pump_until(Duration::from_secs(10), |_| next().is_empty()), "{why}: {:?} is left", next());
+                } else {
+                    let title = if fate == "again" { "end" } else { "held" };
+                    assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == title), "{why}: not shown");
+                    let pid = s.app.tab().unwrap().content.as_ref().unwrap().binding_id().unwrap();
+                    assert_eq!(next(), [(pid, 1)], "{why}");
+                    assert!(limit == 2 || ahead[0].0 == pid, "{why}: another process");
+                }
+                assert_eq!(s.stats.crashes, 0, "{why}");
+                s.finish();
+            }
+        }
+
+        /// A page that goes elsewhere all the time, unasked, starts nothing;
+        /// nor do requests that replace each other start more than a few.
+        #[test]
+        fn processes_ahead_of_an_answer_are_few() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let started = || crate::gui::ipc::host::overlay_processes().iter().filter(|p| p.tabs == 0).count();
+            let (port, seen, _release) = serve_holding();
+            let mut s = begin(port);
+            s.command(&format!("eval location.href = 'http://localhost:{port}/held'")).unwrap();
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 1));
+            assert_eq!(started(), 0, "for a page nobody touched");
+            let idx = s.app.active;
+            let mut most = 0;
+            for n in 0..12 {
+                s.app.navigate_tab(idx, &format!("http://127.0.0.{}:{port}/held", n + 2), true);
+                assert!(started() <= 1, "{} wait for one tab", started());
+                most = most.max(crate::gui::ipc::host::ahead::alive());
+            }
+            assert!((1..=2).contains(&most), "{most} at once");
+            s.app.stop_loading();
+            assert!(s.pump_until(Duration::from_secs(20), |_| crate::gui::ipc::host::ahead::alive() == 0), "{} are left", crate::gui::ipc::host::ahead::alive());
+            s.finish();
+        }
+
         #[test]
         fn a_tab_opened_for_a_download_closes() {
             let _host = TestHost::new(ProcessModel::Site, 12);

@@ -1057,10 +1057,16 @@ impl App {
             Some(id) => self.browsing_contexts.popup_binding(id, tab_id, epoch)?,
             None => self.browsing_contexts.reserve_tab(tab_id, epoch),
         };
-        let config = ContentConfig {
+        let config = self.content_config(tab_id, view, Some(binding), site);
+        Some(ContentHandle::spawn(tab_id, epoch, config, self.sink.clone()))
+    }
+
+    /// What a renderer is told to start tab `tab_id` with.
+    fn content_config(&self, tab_id: u64, view: ViewSize, window_context: Option<browsing_context::WindowBinding>, site: Option<String>) -> ContentConfig {
+        ContentConfig {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             embedding: None,
-            window_context: Some(binding),
+            window_context,
             loader: self.engine.loader.clone(),
             settings: self.content_settings(),
             local_storage: self.engine.local_storage.clone(),
@@ -1073,8 +1079,7 @@ impl App {
             console_to_stderr: self.engine.console_to_stderr,
             download: None,
             site,
-        };
-        Some(ContentHandle::spawn(tab_id, epoch, config, self.sink.clone()))
+        }
     }
 
     /// Retire the document only after a replacement has been admitted, or
