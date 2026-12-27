@@ -69,10 +69,13 @@ impl Page {
         let b = self.layout.box_of(&self.doc, node)?;
         let style = b.style.clone();
         let (w, h) = (b.content_rect.w, b.content_rect.h);
-        let (dx, dy) = (dx - (b.rect.w - w) / 2.0 + style.border_width.left, dy - (b.rect.h - h) / 2.0 + style.border_width.top);
         let upright = style.writing_mode != WritingMode::HorizontalTb;
         let tall = upright || h > w * 1.5;
-        let (at, length, across) = if tall { (dy, h, w) } else { (dx, w, h) };
+        // (The box of a vertical one is laid out lying down: the track runs
+        // along its width, while the pointer moves on the screen.)
+        let (length, across, edge) = if tall && !upright { (h, w, b.rect.h - h) } else { (w, h, b.rect.w - w) };
+        let (offset, border) = if tall { (dy, style.border_width.top) } else { (dx, style.border_width.left) };
+        let at = offset + border - edge / 2.0;
         let thumb = if style.appearance == Appearance::None {
             let own = self.styles.pseudo(node, rabbithole_css::PseudoElement::Marker);
             own.and_then(|s| s.width.resolve(length)).unwrap_or(16.0)
@@ -84,7 +87,7 @@ impl Page {
         if tall && !upright {
             t = 1.0 - t;
         }
-        if style.direction == Direction::Rtl {
+        if (style.direction == Direction::Rtl) != (style.writing_mode == WritingMode::SidewaysLr) {
             t = 1.0 - t;
         }
         let (min, max) = bounds(&self.doc, node);
