@@ -572,16 +572,20 @@ fn sticky_boxes_that_do_not_move_do_not_make_a_scroll_paint_the_page_again() {
 }
 
 /// `html` scrolled to each of `steps` in turn shows what it shows there when it comes from `far`
-/// (or from the top) away: from a place whose pixels are of no use for it.
+/// (or from the top) away: from a place whose pixels are of no use for it. The user scrolls, and in
+/// another run a script does (the page is then painted as far behind as ahead).
 fn same_as_when_painted_whole(tab: u64, html: &str, far: f32, steps: &[f32]) {
     let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
-    let shots = run(tab, html, DEV1, Mode::Wire, &steps.iter().map(|y| Step::Scroll(*y)).collect::<Vec<_>>());
+    let user = run(tab, html, DEV1, Mode::Wire, &steps.iter().map(|y| Step::Scroll(*y)).collect::<Vec<_>>());
+    let script = run(tab, html, DEV1, Mode::Wire, &steps.iter().map(|y| Step::Eval(format!("scrollTo(0,{y})").leak())).collect::<Vec<_>>());
     for (i, y) in steps.iter().enumerate() {
         let from = if *y > far / 2.0 { 0.0 } else { far };
         assert!((from - y).abs() > 1900.0, "the windows around {from} and {y} share rows");
         let whole = run(tab + 1 + i as u64, html, DEV1, Mode::Bands, &[Step::Scroll(from), Step::Scroll(*y)]);
-        let (a, b) = (&shots[i + 1].px, &whole[2].px);
-        assert!(a == b, "step {i}, at {y}: {}", diff(a, b, DEV1.0));
+        for (who, shots) in [("the user", &user), ("a script", &script)] {
+            let (a, b) = (&shots[i + 1].px, &whole[2].px);
+            assert!(a == b, "step {i}, at {y}, by {who}: {}", diff(a, b, DEV1.0));
+        }
     }
 }
 
