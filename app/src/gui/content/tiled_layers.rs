@@ -134,7 +134,7 @@ mod far_scroller_tests {
                 canvas: Window { origin: (0, y), size: (400, 1000) }, scrollers: &scrollers, animated: None, content: (400.0, 5000.0), min_scroll_x: 0.0,
                 page_scroll: (0.0, y as f32), viewport_css: (400.0, 600.0), backdrops: false,
             }, &mut work);
-            (work.rastered + work.empty, work.reused, frames.iter().any(|f| f.kind == TileLayerKind::Scroller))
+            (work.rastered + work.empty, work.reused, frames.iter().any(|f| layers.runs[f.run].scroller.is_some()))
         };
         let first = paint(&mut layers, 0.0, 0);
         assert!(first.0 > 0 && !first.2, "{first:?}");
