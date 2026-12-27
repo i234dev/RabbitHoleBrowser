@@ -181,6 +181,9 @@ pub struct Built {
     pub viewbox: Option<ViewBox>,
     pub par: AspectRatio,
     pub overflow_visible: bool,
+    /// Ids that `<use>` elements name and nothing built before them had: of
+    /// elements elsewhere in the document, or in it later.
+    pub outside_uses: Vec<String>,
     /// `<filter>` elements by id.
     pub filters: HashMap<String, std::sync::Arc<crate::filter::FilterDef>>,
     /// The CSS background color of the root of a standalone SVG document
@@ -210,6 +213,7 @@ struct Builder<'a> {
     paths: Vec<usize>,
     viewport: (f32, f32),
     filters: HashMap<String, std::sync::Arc<crate::filter::FilterDef>>,
+    outside_uses: Vec<String>,
 }
 
 /// Only path nodes need this temporary. Keep the final segments in
@@ -335,7 +339,7 @@ pub fn build_in(doc: &Document, root: NodeId, styles: Option<&rabbithole_style::
     let par = parse_aspect_ratio(attr_ci(doc, root, "preserveaspectratio"));
     let (vw, vh) = view.root(viewport);
 
-    let mut b = Builder { doc, styles, style_of, resources, rules, nodes: Vec::new(), ids: HashMap::new(), built: HashMap::new(), paths: Vec::new(), viewport: (vw, vh), filters: HashMap::new() };
+    let mut b = Builder { doc, styles, style_of, resources, rules, nodes: Vec::new(), ids: HashMap::new(), built: HashMap::new(), paths: Vec::new(), viewport: (vw, vh), filters: HashMap::new(), outside_uses: Vec::new() };
     let root_idx = b.build_node(root, 0, true, TextFlow::default())?;
     b.resolve_filters();
     b.resolve_gradients();
@@ -347,7 +351,7 @@ pub fn build_in(doc: &Document, root: NodeId, styles: Option<&rabbithole_style::
     };
     let context_paint = b.nodes.iter().any(|node| contextual(&node.spec)
         || matches!(&node.kind, Kind::Text(t) if t.chunks.iter().any(|c| contextual(&c.spec))));
-    let mut built = Built { context_paint, has_markers: false, nodes: b.nodes, root: root_idx, ids: b.ids, width, height, viewbox, par, overflow_visible, filters: b.filters, background: None, zero_viewbox, zero_size, view_transform: None };
+    let mut built = Built { outside_uses: b.outside_uses, context_paint, has_markers: false, nodes: b.nodes, root: root_idx, ids: b.ids, width, height, viewbox, par, overflow_visible, filters: b.filters, background: None, zero_viewbox, zero_size, view_transform: None };
     if !b.paths.is_empty() {
         // A shape's own box is independent of text. Resolve its transform
         // before measuring the text path, so enclosing groups and text
@@ -778,6 +782,9 @@ impl<'a> Builder<'a> {
                 // Make sure the referenced element exists in the tree even
                 // when it lives outside this <svg> (sprite sheets).
                 if sheet.is_none() && !self.ids.contains_key(&href) {
+                    if !self.outside_uses.contains(&href) {
+                        self.outside_uses.push(href.clone());
+                    }
                     if let Some(target) = self.doc.element_by_id(&href) {
                         if !self.doc.descendants(target).any(|d| d == n) {
                             let _ = self.build_node(target, depth + 1, false, flow);

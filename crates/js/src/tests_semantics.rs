@@ -333,3 +333,23 @@ fn shapes_sharing_a_key_chain_find_only_their_own_keys() {
     "#;
     assert_eq!(evaluate(source), "false,s11,b39,12,false,1,a39,false,z,false,y25");
 }
+
+#[test]
+fn arrows_in_functions_of_a_derived_constructor_have_the_function_s_this() {
+    let run = |body: &str| evaluate(&format!(
+        "var r = []; class A {{ constructor() {{ this.k = 'A'; }} }} \
+         class B extends A {{ constructor() {{ super(); this.k = 'B'; const o = {{ k: 'o' }}; {body} }} }} new B(); r.join()"
+    ));
+    // (Each function is compiled at its first call, its arrows after it.)
+    assert_eq!(run("function f() { const n = () => this.k; return n(); } r.push(f.call(o));"), "o");
+    assert_eq!(run("const f = function () { return (() => () => this.k)()(); }; r.push(f.call(o));"), "o");
+    assert_eq!(run("function f() { return eval('this.k') + (() => eval('this.k'))(); } r.push(f.call(o));"), "oo");
+    assert_eq!(run("const m = { k: 'm', g() { return (() => this.k)(); } }; r.push(m.g());"), "m");
+    assert_eq!(run("class C { constructor() { this.k = 'C'; } y = 'y'; x = (() => this.y)(); g() { return (() => this.k)(); } static s() { return (() => this === C)(); } } const c = new C(); r.push(c.x, c.g(), C.s());"), "y,C,true");
+    assert_eq!(run("const p = () => { function f() { return (() => this.k)(); } return f.call(o); }; r.push(p());"), "o");
+    // The constructor's own arrows keep its `this`, those within a function called before super() too.
+    assert_eq!(run("r.push((() => (() => this.k)())(), eval('(() => this.k)()'));"), "B,B");
+    assert_eq!(evaluate(
+        "var r = []; class A {} class B extends A { constructor() { const o = { k: 'o' }; function f() { return (() => this.k)(); } r.push(f.call(o)); \
+         const g = () => { super(); this.k = 'B'; }; g(); r.push((() => this.k)(), f.call(o)); } } new B(); r.join()"), "o,B,o");
+}

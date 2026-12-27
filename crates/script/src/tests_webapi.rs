@@ -2806,6 +2806,31 @@ fn chromium_family_surface() {
 }
 
 #[test]
+fn plugins_hold_their_mime_types_by_index_and_by_name() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const all = [];
+        for (let i = 0; i < navigator.plugins.length; i++) for (let j = 0; j < navigator.plugins[i].length; j++) all.push(navigator.plugins[i][j].type + '~' + navigator.plugins[i][j].suffixes);
+        console.log(all.length, all[0], all[1]);
+        const p = navigator.plugins[0];
+        console.log(p[0] === p.item(0), p['text/pdf'] === p[1], Object.keys(p).join(), p[2]);
+        "#,
+    );
+    assert_eq!(out[0], "10 application/pdf~pdf text/pdf~pdf");
+    assert_eq!(out[1], "true true 0,1 undefined");
+}
+
+#[test]
+fn the_animations_of_an_svg_can_be_paused() {
+    let out = logs_of(
+        "<html><body><svg id=s></svg></body></html>",
+        "const s = document.getElementById('s'); const r = [s.animationsPaused()]; s.pauseAnimations(); r.push(s.animationsPaused()); s.unpauseAnimations(); r.push(s.animationsPaused()); console.log(r.join());",
+    );
+    assert_eq!(out[0], "false,true,false");
+}
+
+#[test]
 fn web_locks_reject_conflicting_options_before_touching_queue() {
     let out = logs_of(
         "<html><body></body></html>",
@@ -7397,4 +7422,28 @@ fn timer_callbacks_have_the_window_as_this() {
         queueMicrotask(function () { console.log(this); });
     "#);
     assert_eq!(logs, ["undefined", "true 40", "true"]);
+}
+
+#[test]
+fn inline_handlers_see_their_element_its_form_and_the_document() {
+    let out = logs_of(
+        r#"<body onclick="window.b = typeof tagName + typeof title">
+        <link id=l rel=preload media=print onclick="onclick = null; if (media != 'all') media = 'all'; rel = 'stylesheet'">
+        <form id=f action="/go"><input id=n name=who value=v onclick="'use strict'; window.r = [value, action.endsWith('/go'), who === this, typeof URL, nodeName, event.type].join()"><p id=p onclick="r = typeof elements"></p><img id=i onclick="r = typeof elements"></form>
+        <input id=o form=f value=w onclick="r = value + (elements.length)">
+        <div id=d title=t onclick="var title = 'own'; r = [title, id, typeof remove, typeof arguments[1], arguments.length, typeof missing, typeof make].join(); id = 'e'"></div>
+        <svg id=s onclick="r = tagName + ownerSVGElement"></svg></body>"#,
+        "window.remove = 1;
+         l.click(); console.log(l.media, l.rel, l.onclick);
+         n.click(); console.log(r);
+         o.click(); console.log(r);
+         p.click(); console.log(r); i.click(); console.log(r);
+         const div = d; div.click(); console.log(r, div.id, div.title);
+         s.dispatchEvent(new Event('click')); console.log(r);
+         console.log(div.onclick.length, div.onclick.name === '' || div.onclick.name === 'onclick');
+         document.body.dispatchEvent(new Event('click')); console.log(b);
+         div.setAttribute('onclick', 'r = title'); div.click(); console.log(r);
+         div.setAttribute('onclick', 'r = eval(\"title + id\")'); div.click(); console.log(r);",
+    );
+    assert_eq!(out, ["all stylesheet null", "v,true,true,string,INPUT,click", "w2", "undefined", "object", "own,d,number,undefined,1,undefined,undefined e t", "svgnull", "1 true", "stringstring", "t", "te"]);
 }

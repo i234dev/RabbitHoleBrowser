@@ -4340,8 +4340,9 @@ impl Compiler {
                 return fs.this_slot.is_some();
             }
         }
-        // Lazily compiled arrows and eval code: the enclosing bindings.
-        matches!(self.resolve(THIS_BINDING), Resolved::Local { .. })
+        // Lazily compiled arrows and eval code: the enclosing bindings,
+        // unless a function with a `this` of its own stands between.
+        self.outer_ctx.2 && matches!(self.resolve(THIS_BINDING), Resolved::Local { .. })
     }
 
     /// A super reference: `this` (its binding checked first), the key

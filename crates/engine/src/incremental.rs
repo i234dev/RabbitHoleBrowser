@@ -944,6 +944,19 @@ impl Engine {
                 for &n in &restyled {
                     consider(n, false);
                 }
+                // Drawings that use elements from elsewhere (the icons of a
+                // sprite) follow those: the sprite may come after them.
+                let users: Vec<(NodeId, &[String])> = page.incr.svg_trees.iter().filter(|(t, s)| !s.uses.is_empty() && rendered.contains(*t)).map(|(&t, s)| (t, &*s.uses)).collect();
+                if !users.is_empty() {
+                    let changed = changed_svg_ids(doc, &log, &restyled);
+                    if !changed.is_empty() {
+                        for (t, uses) in users {
+                            if uses.iter().any(|id| changed.contains(id.as_str())) && !redraw.contains(&t) {
+                                redraw.push(t);
+                            }
+                        }
+                    }
+                }
             }
             redraw.retain(|t| !stale.contains(t));
             for &t in &stale {
@@ -1996,6 +2009,53 @@ pub(crate) fn redraw_inline_svg(page: &mut Page, node: NodeId) -> bool {
         incr.invalidate_display_list();
     }
     node != t && page.layout.box_of(&page.doc, t).is_some_and(|b| b.image.is_some() && b.children.is_empty())
+}
+
+/// The ids under which a changed part of an SVG drawing can be used from
+/// another one: those of the changed elements, of the elements around them,
+/// and of what was inserted or removed.
+fn changed_svg_ids<'a>(doc: &'a Document, log: &'a MutationLog, restyled: &[NodeId]) -> HashSet<&'a str> {
+    let mut ids = HashSet::new();
+    let id_of = |n: NodeId| doc.element(n).filter(|e| e.ns == rabbithole_dom::Namespace::Svg).and_then(|e| e.id());
+    // (Nodes are looked at once: insertions list a subtree and its parts.)
+    let (mut around, mut below) = (HashSet::new(), HashSet::new());
+    let mut outward = |n: NodeId, ids: &mut HashSet<&'a str>| {
+        let mut cur = Some(n);
+        while let Some(c) = cur.filter(|&c| in_svg(doc, c) && around.insert(c)) {
+            ids.extend(id_of(c));
+            cur = doc.parent(c);
+        }
+    };
+    for m in &log.entries {
+        match m {
+            Mutation::Attr { node, name, old } => {
+                if name == "id" && in_svg(doc, *node) {
+                    ids.extend(old.as_deref());
+                }
+                outward(*node, &mut ids);
+            }
+            Mutation::Node { node } => outward(*node, &mut ids),
+            Mutation::Text { node } => {
+                if let Some(p) = doc.parent(*node) {
+                    outward(p, &mut ids);
+                }
+            }
+            Mutation::Children { parent, child } => {
+                outward(*parent, &mut ids);
+                let mut stack = vec![*child];
+                while let Some(n) = stack.pop() {
+                    if n < doc.nodes.len() && below.insert(n) {
+                        ids.extend(id_of(n));
+                        stack.extend(doc.children(n));
+                    }
+                }
+            }
+        }
+    }
+    for &n in restyled {
+        outward(n, &mut ids);
+    }
+    ids
 }
 
 fn in_svg(doc: &Document, n: NodeId) -> bool {

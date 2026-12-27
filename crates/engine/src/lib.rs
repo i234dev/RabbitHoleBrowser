@@ -4657,7 +4657,7 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
             (tree, present::SvgRaster::Fixed(pw, ph), scale)
         };
         let tree = std::sync::Arc::new(tree);
-        trees.insert(n, present::InlineSvg { tree: Some(tree.clone()), kind });
+        trees.insert(n, present::InlineSvg { uses: tree.outside_uses().into(), tree: Some(tree.clone()), kind });
         let p = present::PendingSvg::new(n, Some(tree), kind, scale);
         // Layout sees the raster's size now; the pixels are drawn when
         // the page is presented.
@@ -5716,13 +5716,11 @@ impl Page {
                 // 2.1 §9.2.1.1) are part of it too; an inline wrapping only
                 // a block has no fragments of its own at all.
                 if self.styles.get(node).is_some_and(|s| s.display == rabbithole_style::Display::Inline) {
-                    for c in self.doc.flat_child_elements(node) {
-                        if let Some((_, child_rect)) = self.layout.box_in_document(&self.doc, c).filter(|(b, _)| b.flow.is_in_flow() && !b.is_inline_level()) {
-                            rect = Some(match rect {
-                                Some(r) => r.union(&child_rect),
-                                None => child_rect,
-                            });
-                        }
+                    for child_rect in self.split_block_rects(node) {
+                        rect = Some(match rect {
+                            Some(r) => r.union(&child_rect),
+                            None => child_rect,
+                        });
                     }
                 }
                 if let Some(r) = rect {
@@ -5788,6 +5786,27 @@ impl Page {
         rects
     }
 
+    /// The boxes of the block-level elements that split the inline element
+    /// `node` (CSS 2.1 §9.2.1.1), those inside its inline descendants too.
+    fn split_block_rects(&self, node: NodeId) -> Vec<Rect> {
+        let mut rects = Vec::new();
+        let mut inlines = vec![node];
+        while let Some(n) = inlines.pop() {
+            for c in self.doc.flat_child_elements(n) {
+                match self.layout.box_in_document(&self.doc, c) {
+                    Some((b, rect)) => {
+                        if b.flow.is_in_flow() && !b.is_inline_level() {
+                            rects.push(rect);
+                        }
+                    }
+                    None if self.styles.get(c).is_some_and(|s| matches!(s.display, rabbithole_style::Display::Inline | rabbithole_style::Display::Contents)) => inlines.push(c),
+                    None => {}
+                }
+            }
+        }
+        rects
+    }
+
     /// Physical border boxes in layout coordinates, before transforming
     /// them to client rectangles or projecting the individual corners.
     fn fragment_boxes(&self, node: NodeId) -> Vec<Rect> {
@@ -5796,11 +5815,7 @@ impl Page {
             && self.styles.get(node).is_some_and(|s| s.display == rabbithole_style::Display::Inline)
         {
             let mut rects = self.layout.inline_client_rects(&self.doc, node);
-            for c in self.doc.flat_child_elements(node) {
-                if let Some((_, child_rect)) = self.layout.box_in_document(&self.doc, c).filter(|(b, _)| b.flow.is_in_flow() && !b.is_inline_level()) {
-                    rects.push(child_rect);
-                }
-            }
+            rects.extend(self.split_block_rects(node));
             if !rects.is_empty() {
                 // Fragments in line order: lines stack in the block direction.
                 use rabbithole_style::WritingMode as Wm;

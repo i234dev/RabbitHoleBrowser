@@ -782,6 +782,16 @@ impl LayoutBox {
         }
     }
 
+    /// Whether the box is block-level inside an inline: it splits that inline
+    /// (CSS 2.1 §9.2.1.1). Replaced elements with `display: block` too.
+    pub(crate) fn splits_inline(&self) -> bool {
+        self.flow.is_in_flow() && match self.kind {
+            BoxKind::Block | BoxKind::Table => true,
+            BoxKind::Image => !self.is_inline_level(),
+            _ => false,
+        }
+    }
+
     /// Does this box contribute to its parent's height?
     pub fn is_in_flow(&self) -> bool {
         self.flow.is_in_flow()

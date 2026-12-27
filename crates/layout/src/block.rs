@@ -14,7 +14,7 @@ use std::rc::Rc;
 // `LayoutBox::control` values.
 pub(crate) const CONTROL_NONE: u8 = 1;
 const CONTROL_TEXTAREA: u8 = 2;
-const CONTROL_INPUT: u8 = 3;
+pub(crate) const CONTROL_INPUT: u8 = 3;
 const CONTROL_SELECT: u8 = 4;
 const CONTROL_BUTTON: u8 = 5;
 
@@ -1322,7 +1322,8 @@ impl<'a> Layouter<'a> {
         let mb = style.margin.bottom.resolve_or_zero(cbw);
 
         let mut mode = mode;
-        if b.formatting == Formatting::Table && matches!(mode, WidthMode::Fill) && style.width.is_auto() {
+        let fitted_table = b.formatting == Formatting::Table && matches!(mode, WidthMode::Fill) && style.width.is_auto();
+        if fitted_table {
             mode = WidthMode::ShrinkToFit;
         }
         let (mut content_w, ml, mr, mut replaced_h) = if b.formatting == Formatting::TableWrapper {
@@ -1361,6 +1362,20 @@ impl<'a> Layouter<'a> {
             if forced_intrinsic {
                 self.intrinsic_forced_h = None;
             }
+            // A table in normal flow is as wide as its contents, and then is
+            // placed as a box of that width (CSS 2.1 §10.3.3, §17.5.2).
+            let rem = cbw - w - pb_h;
+            let (l, r) = match (ml, mr) {
+                _ if !fitted_table => (l, r),
+                (Some(l), Some(r)) if self.center_blocks => {
+                    let start = ((rem - l - r) / 2.0).max(0.0) + l;
+                    (start, rem - start)
+                }
+                (None, None) if rem > 0.0 => (rem / 2.0, rem / 2.0),
+                (None, Some(r)) => ((rem - r).max(0.0), r),
+                (Some(_), Some(r)) if self.cb_rtl => (rem - r, r),
+                _ => (l, r),
+            };
             (w, l, r, None)
         };
         b.margin = Edges {
@@ -2158,7 +2173,7 @@ impl<'a> Layouter<'a> {
             // split by a block are not block-level content of their own:
             // the block inside the inline holds the formatted line. Those
             // around white space beside an ordinary block are.)
-            let split = b.children.iter().any(|c| c.never_reuse && matches!(c.kind, BoxKind::Block | BoxKind::Table));
+            let split = b.children.iter().any(|c| c.never_reuse && c.splits_inline());
             let in_flow = |c: &LayoutBox| c.flow == Flow::InFlow && !(split && c.node.is_none() && c.formatting == Formatting::Inline && inline_content_is_empty(c));
             (b.children.iter().position(in_flow).unwrap_or(usize::MAX), b.children.iter().rposition(in_flow).unwrap_or(usize::MAX))
         };
