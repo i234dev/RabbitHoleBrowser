@@ -183,8 +183,75 @@ mod declined_tests {
     }
 }
 
-/// Most of the viewport (percent) the boxes a compositor filters by itself may cover.
+/// Most of the viewport (percent) the boxes the browser's CPU filters for each picture may cover.
 const MAX_LIVE_PERCENT: u64 = 40;
+/// The same where they are only sometimes the CPU's: one over the whole viewport besides those
+/// (a dialog), which is still less work for the CPU there than a paint of the page here.
+const MAX_SHARED_PERCENT: u64 = 100 + MAX_LIVE_PERCENT;
+
+/// Does a GPU draw what is around the boxes of a page, in the browser? (`embedded`: the document
+/// is in a frame, which the CPU always draws.)
+pub(super) fn gpu_draws(embedded: bool) -> bool {
+    #[cfg(test)]
+    let android = GPU_TEST.load(Ordering::Relaxed) == 1;
+    #[cfg(not(test))]
+    let android = cfg!(target_os = "android");
+    android && !embedded
+}
+
+#[cfg(test)]
+static GPU_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(cfg!(target_os = "android") as u8);
+
+/// Tests: does a GPU draw the window of pages painted from now on (`None`: as on this platform)?
+#[cfg(test)]
+pub(super) fn set_gpu_test_override(draws: Option<bool>) {
+    GPU_TEST.store(draws.unwrap_or(cfg!(target_os = "android")) as u8, Ordering::Relaxed);
+}
+
+/// Something in the page that the CPU draws even then (a frame of another site, a video), in CSS
+/// px of the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum CpuPart {
+    Page(Rect),
+    /// It stays in the viewport, there.
+    Fixed(Rect),
+    /// It moves in some other way.
+    Anywhere,
+}
+
+/// Device pixels filtered for one picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Work {
+    all: u64,
+    /// Those the CPU may have to do: a box is its work while it draws any part of what is below.
+    shared: u64,
+    /// Those only the CPU does.
+    cpu: u64,
+}
+
+impl Work {
+    /// Of `boxes`, each with where it lies in the viewport (device px).
+    fn of<'a>(boxes: impl Iterator<Item = (&'a LiveBackdrop, Rect)>, input: &LayerInput) -> Work {
+        boxes.fold(Work::default(), |w, (b, at)| {
+            let n = b.pixels(input.scale);
+            let gpu = input.gpu && b.gpu_blur(b.w.min(b.h), input.scale).is_some();
+            let alone = gpu && !input.meets_cpu_part(b, at);
+            Work { all: w.all + n, shared: w.shared + if alone { 0 } else { n }, cpu: w.cpu + if gpu { 0 } else { n } }
+        })
+    }
+
+    /// Most of it for a page in a viewport of `size` device px: below what the browser refuses.
+    fn room(size: (u32, u32)) -> Work {
+        let view = size.0 as u64 * size.1 as u64;
+        Work { all: MAX_LIVE_PIXELS, shared: view * MAX_SHARED_PERCENT / 100, cpu: view * MAX_LIVE_PERCENT / 100 }
+    }
+
+    /// What is left after `other`, when it fits.
+    fn less(self, other: Work) -> Option<Work> {
+        Some(Work { all: self.all.checked_sub(other.all)?, shared: self.shared.checked_sub(other.shared)?, cpu: self.cpu.checked_sub(other.cpu)? })
+    }
+}
+
 /// Layers (plan runs and scrollers cut out of them) of one page.
 pub(super) const MAX_PIECES: usize = 48;
 /// Largest distance, in device px, of a scroller's contents from the position
@@ -345,15 +412,6 @@ struct LiveRun {
     parts: Option<LiveParts>,
 }
 
-/// Device pixels the browser filters for `boxes` in one picture: all, and those the GPU leaves to the CPU.
-fn taken<'a>(boxes: impl Iterator<Item = &'a LiveBackdrop>, scale: f32) -> (u64, u64) {
-    boxes.fold((0, 0), |(all, cpu), b| {
-        let n = b.pixels(scale);
-        let gpu = cfg!(target_os = "android") && b.gpu_blur(b.w.min(b.h), scale).is_some();
-        (all + n, if gpu { cpu } else { cpu + n })
-    })
-}
-
 /// The items of each part, and the box filtered below it.
 type LiveParts = Vec<(Vec<DisplayItem>, Option<Arc<LiveBackdrop>>)>;
 
@@ -386,6 +444,9 @@ pub(super) struct LayerInput<'a> {
     pub viewport_css: (f32, f32),
     /// Can a fixed run read what is below it from the tiles of the frame ([`TiledLayers::fill_backdrop`])?
     pub backdrops: bool,
+    /// Does a GPU filter what it can of what is below its boxes, but where it meets `cpu_parts`?
+    pub gpu: bool,
+    pub cpu_parts: Vec<CpuPart>,
 }
 
 impl LayerInput<'_> {
@@ -399,6 +460,25 @@ impl LayerInput<'_> {
     fn distance(&self, top: i32, bottom: i32) -> i32 {
         let (a, b) = self.view_rows();
         (a - bottom).max(top - b).max(0)
+    }
+
+    /// Can a scroll of the page bring something the CPU draws to box `b`, at `at` in the viewport
+    /// (device px)?
+    fn meets_cpu_part(&self, b: &LiveBackdrop, at: Rect) -> bool {
+        let blur: f32 = b.filters.iter().map(|f| if let rabbithole_engine::style::FilterOp::Blur(v) = f { v * self.scale } else { 0.0 }).sum();
+        // (And a pixel for places that are not whole.)
+        let near = at.inset(-blur - 1.0, -blur - 1.0, -blur - 1.0, -blur - 1.0);
+        let most = |content: f32, view: f32| (content - view).max(0.0);
+        let (right, down) = (most(self.content.0, self.viewport_css.0), most(self.content.1, self.viewport_css.1));
+        self.cpu_parts.iter().any(|part| {
+            let r = match *part {
+                CpuPart::Anywhere => return true,
+                CpuPart::Fixed(r) => r,
+                // All the places it has as the page scrolls from one end to the other.
+                CpuPart::Page(r) => Rect::new(r.x - right, r.y - down, r.w + right - self.min_scroll_x.min(0.0), r.h + down),
+            };
+            !Rect::new(r.x * self.scale, r.y * self.scale, r.w * self.scale, r.h * self.scale).intersect(&near).is_empty()
+        })
     }
 
     /// Tiles nearer to the viewport than this are never let go of.
@@ -562,9 +642,8 @@ impl TiledLayers {
         let cut = self.scrollers && !input.scrollers.is_empty();
         let mut pieces: Vec<Piece> = Vec::with_capacity(input.runs.len());
         let mut live = Vec::new();
-        // What the browser may filter for one picture of the page: below what it refuses.
-        // (On a phone the GPU blurs what it can, at any size up to that.)
-        let mut room = (MAX_LIVE_PIXELS, input.viewport_dev.0 as u64 * input.viewport_dev.1 as u64 * MAX_LIVE_PERCENT / 100);
+        // What the browser may filter for one picture of the page.
+        let mut room = Work::room(input.viewport_dev);
         // By piece: the filter of a sticky run, and its place among the items.
         let mut filters: Vec<Option<(usize, DisplayItem)>> = Vec::new();
         for (n, (kind, range)) in input.runs.iter().enumerate() {
@@ -578,8 +657,9 @@ impl TiledLayers {
             }
             if *kind == LayerKind::FixedBackdrop {
                 let left = MAX_PIECES.saturating_sub(pieces.len() + (input.runs.len() - n - 1));
-                if let Some((parts, taken)) = self.live_run(items, input, &mut live).filter(|p| p.len() <= left).map(|p| (p, taken(p.iter().filter_map(|p| p.1.as_deref()), input.scale))).filter(|(_, t)| t.0 <= room.0 && t.1 <= room.1) {
-                    room = (room.0 - taken.0, room.1 - taken.1);
+                let parts = self.live_run(items, input, &mut live).filter(|p| p.len() <= left);
+                if let Some((parts, rest)) = parts.and_then(|p| Some((p, room.less(Work::of(p.iter().filter_map(|p| p.1.as_deref()).map(|b| (b, b.rect((0, 0)))), input))?))) {
+                    room = rest;
                     pieces.extend(parts.iter().map(|(items, live)| Piece { kind: LayerKind::Fixed, items: std::borrow::Cow::Owned(items.clone()), scroller: None, live: live.clone() }));
                     continue;
                 }
@@ -633,8 +713,10 @@ impl TiledLayers {
             frames.extend(f);
         }
         // The boxes of sticky runs are known only now: past what is left, the page paints them.
-        let stuck = taken(self.runs.iter().filter(|r| r.filtered.is_some()).filter_map(|r| r.live.as_deref()), input.scale);
-        if stuck.0 > room.0 || stuck.1 > room.1 {
+        // (They move over the viewport.)
+        let view = Rect::new(0.0, 0.0, input.viewport_dev.0 as f32, input.viewport_dev.1 as f32);
+        let stuck = Work::of(self.runs.iter().filter(|r| r.filtered.is_some()).filter_map(|r| r.live.as_deref()).map(|b| (b, view)), input);
+        if room.less(stuck).is_none() {
             self.over = true;
             self.declined.borrow_mut().add(self.shape.clone());
         }

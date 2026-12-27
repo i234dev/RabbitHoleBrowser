@@ -234,3 +234,52 @@ fn where_a_piece_is_missing_the_page_background_shows() {
         shown(x - BOX.0, if x < BOX.0 + 7 && y < BOX.1 + 5 { 0x0a_783c } else { page_pixel(x, y) })
     } else { page_pixel(x, y) }, "a piece less");
 }
+
+/// A document whose picture has `boxes` layers that each filter the whole of what is below them.
+fn glazed(boxes: u16) -> Frame {
+    use crate::gui::content::{LayerInfo, LayerTree, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
+    use rabbithole_engine::{layout::paint::LiveBackdrop, style::FilterOp};
+    let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (W, VIEW), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None };
+    let glass = Arc::new(LiveBackdrop { x: 0, y: 0, w: W, h: VIEW, filters: vec![FilterOp::Invert(1.0); 15], cover: vec![(W * VIEW, 255)] });
+    let over = (1..=boxes).map(|id| LayerInfo { id, kind: TileLayerKind::Fixed, opaque: false, backdrop: Some(glass.clone()), ..base.clone() });
+    let layers = std::iter::once(base.clone()).chain(over).collect();
+    let tile = TileUpdate { key: TileKey { layer: 0, col: 0, row: 0 }, gen: 1, data: TileData::Solid(0x10_2030), patch: None };
+    let mut f = frame(W, VIEW, |_, _| 0, Vec::new());
+    f.canvas = Arc::new(Pixels::default());
+    f.tiles = Some(TiledFrame::new(Arc::new(LayerTree { layers, scale: 1.0, background: Color::WHITE }), vec![tile]));
+    f
+}
+
+#[test]
+fn the_boxes_of_all_frames_have_one_limit_together() {
+    let area = Rect::new(0.0, TOP as f32, W as f32, VIEW as f32);
+    let most = cpu_filters::most(area);
+    let one = 21 * 4 * u64::from(W * VIEW);
+    assert!(one < most && most < 2 * one);
+    let picture = |tree: &mut Tree, root: &Frame| {
+        let _picture = cpu_filters::picture(area);
+        let dst = window(tree, root, 0.0);
+        (dst.data, cpu_filters::spent())
+    };
+    let place = |i: u32| (10 + 40 * i, 10, 30, 30);
+    for children in 1..=3u32 {
+        let within = |x: u32, y: u32| (0..children).find(|&i| { let b = place(i); (b.0..b.0 + b.2).contains(&x) && (b.1..b.1 + b.3).contains(&y) });
+        let root = frame(W, H, |x, y| within(x, y).map_or(0xff_ffff, |i| remote_frame_color(u64::from(i) + 1)), Vec::new());
+        let mut tree = Tree::default();
+        for i in 0..children {
+            node(&mut tree, ROOT, place(i), RemoteAnchor::Document, glazed(21));
+            // (The document is as large as the window; its box shows a corner of it.)
+            let node = tree.nodes.last_mut().unwrap();
+            (node.spec.rect.w, node.spec.rect.h) = (W as f32, VIEW as f32);
+            node.document.as_mut().unwrap().view = ViewSize::new(W, VIEW, 1.0);
+        }
+        let (first, spent) = picture(&mut tree, &root);
+        // An odd number of times inverted.
+        let shows = |i: u32| first[((TOP + place(i).1 + 5) * W + place(i).0 + 5) as usize] & 0xff_ffff;
+        assert_eq!(shows(0), 0xef_dfcf);
+        assert_eq!(spent.pixels, if children == 1 { one } else { most / (one / 21) * (one / 21) }, "{children} frames");
+        assert_eq!(spent.refused, [0, 10, 31][children as usize - 1], "{children} frames");
+        // And the next picture is the same, kept pixels or not.
+        assert!(picture(&mut tree, &root) == (first, spent), "{children} frames");
+    }
+}

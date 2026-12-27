@@ -15,6 +15,7 @@
 
 mod detail;
 pub(in crate::gui) mod far;
+pub(crate) mod cpu_filters;
 mod frame;
 pub(in crate::gui) mod hang;
 mod numbers;

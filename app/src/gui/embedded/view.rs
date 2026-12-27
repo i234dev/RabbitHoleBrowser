@@ -3,7 +3,7 @@
 
 use super::placeholder::{Hole, Key, PLACEHOLDERS};
 use super::{Frame, Node, Route, Tree, CHILD, MAX_TREE_PIXELS};
-use crate::gui::content::Backdrop;
+use crate::gui::content::{cpu_filters, Backdrop};
 use crate::gui::frame_surface::{placement, Surface};
 use rabbithole_engine::gfx::{Canvas, Rect};
 
@@ -57,6 +57,8 @@ struct ChildView {
 struct Scratch {
     canvas: Option<Canvas>,
     painted: Option<ChildView>,
+    /// Pixels the CPU filtered for it.
+    filtered: u64,
 }
 
 impl Scratch {
@@ -70,8 +72,14 @@ impl Scratch {
             self.painted = None;
         }
         if view.is_none() || view != self.painted {
+            let before = cpu_filters::spent();
             paint(dst);
-            self.painted = view;
+            let after = cpu_filters::spent();
+            self.filtered = after.pixels.saturating_sub(before.pixels);
+            // (With a box left out it is only good for this picture.)
+            self.painted = view.filter(|_| after.refused == before.refused);
+        } else {
+            cpu_filters::count(self.filtered);
         }
         dst
     }

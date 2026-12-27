@@ -1452,6 +1452,7 @@ impl App {
         if frame.canvas_size().0 == 0 || w == 0 || h == 0 || (frame.scale - scale).abs() >= 1e-3 { return; }
         let mut canvas = Canvas::new(w, h);
         let at = Rect::new(0.0, 0.0, w as f32, h as f32);
+        let _filters = content::cpu_filters::picture(at);
         frame.present(&mut canvas, at, tab.scroll, scale);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         tab.embeds.present(frame, &mut canvas, at, tab.scroll, scale);

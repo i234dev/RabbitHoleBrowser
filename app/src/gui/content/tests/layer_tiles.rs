@@ -581,3 +581,80 @@ fn a_page_with_many_sticky_boxes_has_layers_when_they_do_not_move() {
         assert!(s.frame.tiles.is_some(), "step {i}: painted whole");
     }
 }
+
+/// The boxes the browser is left to filter in what `html` sends, where a GPU `draws` the window.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn boxes_left(html: &str, draws: bool, set: impl FnOnce(&mut ContentConfig)) -> usize {
+    rabbithole_engine::tiles::set_test_override(Some(true));
+    super::super::tiled_layers::set_layers_test_override(Some(true));
+    super::super::tiled::set_transport_test_override(Some(true));
+    // (Also when an assertion fails: the tests after this one share the switch.)
+    struct Gpu;
+    impl Drop for Gpu {
+        fn drop(&mut self) { super::super::tiled_layers::set_gpu_test_override(None); }
+    }
+    super::super::tiled_layers::set_gpu_test_override(Some(draws));
+    let gpu = Gpu;
+    let tab = unique_tab();
+    let mut cfg = config(ViewSize::new(DEV1.0, DEV1.1, DEV1.2));
+    set(&mut cfg);
+    let (sink, rx) = sink_raw();
+    let h = ContentHandle::spawn(tab, 1, cfg, sink.clone());
+    h.send(ToContent::SetActive(true));
+    load(&h, html);
+    let first = wait_for(&rx, tab, Duration::from_secs(60), is_frame);
+    // (Not until the network is done: nobody here loads the frames of other sites.)
+    let last = frames_until(&h, &rx, tab, false).pop().or(first.and_then(|(_, f)| if let FromContent::Frame(f) = f { Some(f) } else { None }));
+    drop(gpu);
+    super::super::tiled::set_transport_test_override(None);
+    super::super::tiled_layers::set_layers_test_override(None);
+    rabbithole_engine::tiles::set_test_override(None);
+    last.and_then(|f| f.tiles).expect("a frame of tiles").tree.layers.iter().filter(|l| l.backdrop.is_some()).count()
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn a_page_leaves_few_boxes_to_a_browser_whose_cpu_draws_part_of_them() {
+    use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, FetchError, NetworkBroker, RedirectCheck, Response};
+    struct NoNetwork;
+    impl NetworkBroker for NoNetwork {
+        fn run(&self, _: &Request, _: bool, _: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> { Err(FetchError::Other("no network".into())) }
+        fn read_file(&self, _: &Url) -> Result<Response, FetchError> { Err(FetchError::Other("no files".into())) }
+        fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> { Err("no sockets".into()) }
+    }
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    // `n` boxes in the place `at`, over a page that starts with a frame of 120 by 80 px where `child` says.
+    let page = |n: usize, at: &str, child: &str| {
+        let boxes: String = (0..n).map(|i| format!("<div class=f style='{at};z-index:{}'></div>", i + 1)).collect();
+        let child = if child.is_empty() { String::new() } else { format!("<iframe style='{child}' src='https://child.test/doc'></iframe>") };
+        format!("<!doctype html><link rel=icon href='data:,'><style>body{{margin:0;background:#fff}} .f{{position:fixed;backdrop-filter:blur(3px)}} iframe{{position:absolute;top:0;border:0;width:120px;height:80px}} p{{margin:0;height:40px}} p:nth-child(3n){{background:#035}}</style>{child}<div id=c></div>{boxes}<script>let h='';for(let i=0;i<100;i++)h+='<p>line '+i+'</p>';c.innerHTML=h</script>")
+    };
+    let isolated = |cfg: &mut ContentConfig| {
+        cfg.site = Some("https://example.test".into());
+        cfg.loader.fetcher.network_broker = Some(Arc::new(NoNetwork));
+    };
+    let embedded = |cfg: &mut ContentConfig| cfg.embedding = Some(crate::gui::ipc::embedding::Embedding {
+        name: String::new(), partition: 0, ancestors: vec!["https://parent.test".to_string()], scripts_disabled: false, forms_disabled: false, popups_disabled: false,
+        frame_policy: Vec::new(), delegation: Default::default(),
+    });
+    let left = |n, at: &str, child: &str| boxes_left(&page(n, at, child), true, isolated);
+    let (half, third) = ("top:0;left:0;width:50%;height:100%", "left:0;width:100%;height:200px;top:");
+    let mut wrong = Vec::new();
+    let mut say = |what: &str, got: usize, least: usize, most: usize| if !(least..=most).contains(&got) { wrong.push(format!("{what}: {got} boxes")) };
+    say("the GPU does it all", left(3, "inset:0", ""), 3, 3);
+    // A frame of another site is drawn by the CPU, and so is a box over it: a dialog's, not three.
+    say("a dialog over a frame", left(1, "inset:0", "left:0"), 1, 1);
+    say("three over a frame", left(3, "inset:0", "left:0"), 0, 1);
+    // Beside it, or lower than it ever gets, they are the GPU's: four halves of the viewport, eight thirds.
+    say("halves beside a frame", left(4, half, "left:500px"), 4, 4);
+    say("halves over a frame", left(4, half, "left:300px"), 0, 2);
+    say("lower than a frame gets", left(8, &format!("{third}200px"), "left:0"), 8, 8);
+    // Not above one that comes up as the page scrolls, or over one that stays in the viewport.
+    // (One much further down is no document yet, and has the page painted when it is.)
+    say("above a frame that comes up", left(8, &format!("{third}0"), "left:0;top:500px"), 0, 4);
+    say("over a fixed frame", left(8, &format!("{third}200px"), "left:0;position:fixed;top:300px"), 0, 4);
+    // A document in a frame, or a window without a GPU: none of that size.
+    say("in a frame", boxes_left(&page(1, "inset:0", ""), true, embedded), 0, 0);
+    say("no GPU", boxes_left(&page(1, "inset:0", ""), false, isolated), 0, 0);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
