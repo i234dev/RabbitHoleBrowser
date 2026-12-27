@@ -14,7 +14,7 @@ use std::rc::Rc;
 // `LayoutBox::control` values.
 pub(crate) const CONTROL_NONE: u8 = 1;
 const CONTROL_TEXTAREA: u8 = 2;
-const CONTROL_INPUT: u8 = 3;
+pub(crate) const CONTROL_INPUT: u8 = 3;
 const CONTROL_SELECT: u8 = 4;
 const CONTROL_BUTTON: u8 = 5;
 

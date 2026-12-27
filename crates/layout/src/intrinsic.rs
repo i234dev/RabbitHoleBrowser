@@ -352,7 +352,13 @@ impl<'a> Layouter<'a> {
                 Length::MaxContent if b.kind != BoxKind::Image && b.formatting != Formatting::Table => kw_floor = Some((contents.1, contents.1)),
                 _ => {}
             }
-            contents
+            // Fields with a percentage width are compressible too (CSS Sizing 3
+            // §5.2.2; as in browsers, a percentage maximum does not count).
+            if compressible_width(style.width) && !style.writing_mode.is_vertical() && self.compressible(b) {
+                (0.0, contents.1)
+            } else {
+                contents
+            }
         };
         let children_read = self.intrinsic_cb_used;
         self.intrinsic_in_float = saved_in_float;
@@ -417,6 +423,14 @@ impl<'a> Layouter<'a> {
     }
 
     fn intrinsic_contents_sizes(&mut self, b: &mut LayoutBox, outer_h: Option<f32>) -> (f32, f32) {
+        // A text field is as wide as its `size`, not as its value or its
+        // placeholder (HTML §15.5.4).
+        if self.control_kind(b) == crate::block::CONTROL_INPUT && b.pseudo.is_none() && !b.style.field_sizing_content() && !b.style.writing_mode.is_vertical() {
+            if let Some(node) = b.node.filter(|&n| crate::build::is_text_entry(&crate::build::input_type(self.ctx.doc, n))) {
+                let w = crate::build::text_entry_width(self.ctx, node, &b.style);
+                return (w, w);
+            }
+        }
         if b.style.multicol && matches!(b.formatting, Formatting::Inline | Formatting::Block) {
             if let Some(r) = crate::multicol::spanner_intrinsic(self, b) {
                 return r;

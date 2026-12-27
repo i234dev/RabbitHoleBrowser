@@ -288,3 +288,23 @@ fn a_picture_with_a_width_and_a_percentage_maximum_is_compressible() {
         assert_eq!(small(display, "width: 250px"), "250", "{display}");
     }
 }
+
+#[test]
+fn a_text_field_is_not_as_wide_as_its_placeholder() {
+    let ph = "placeholder='Enter here the address of the delivery (for example Long Street 1, 12345 City)'";
+    let size = |style: &str, holder: &str| {
+        let html = format!("<!doctype html><style>* {{ box-sizing: border-box }} input {{ margin: 0; padding: 0; border: 0; font: 16px sans-serif }}</style>\
+            <div style='width: 0'><div id=w style='width: min-content'>{}</div></div>", holder.replace("INPUT", &format!("<input {ph} style='{style}'>")));
+        offsets(&html, "#w", "Width")
+    };
+    let default = size("", "INPUT");
+    assert_ne!(default, "0");
+    // A percentage gives way; the keywords are the default width.
+    assert_eq!(size("width: 98%", "INPUT"), "0");
+    assert_eq!(size("width: 98%", "<label style='display: block; width: 100%'>INPUT</label>"), "0");
+    assert_eq!(size("width: 98%", "<div style='display: flex'><label style='width: 100%'>INPUT</label></div>"), "0");
+    assert_eq!(size("width: 98%", "<div style='display: flex'>INPUT</div>"), "0");
+    assert_eq!(size("width: min-content", "INPUT"), default);
+    assert_eq!(size("width: max-content", "INPUT"), default);
+    assert_eq!(size("width: 98%", "<select style='width: 100%; border: 0; padding: 0'><option>abcdef</select>"), "0");
+}
