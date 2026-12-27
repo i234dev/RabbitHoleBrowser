@@ -326,3 +326,15 @@ fn a_table_as_wide_as_its_contents_is_placed_by_its_margins() {
     assert_eq!(left("dir=rtl", ""), "200");
     assert_eq!(left("dir=rtl", "margin: 0 auto"), "100");
 }
+
+#[test]
+fn a_percentage_width_leaves_the_ratio_to_the_height_when_measured() {
+    let size = |style: &str| {
+        let html = format!("<!doctype html><div style='display: flex; width: 60px; font: 10px sans-serif'><div id=w style='flex: 1 1 0%'><div style='height: 120px; aspect-ratio: 3 / 4; {style}'>x</div></div><div>y</div></div>");
+        offsets(&html, "#w", "Width")
+    };
+    for style in ["", "width: 100%", "width: calc(100% - 0px)", "width: 100%; display: flex", "width: 50%", "width: 100%; max-height: 120px; height: 500px"] {
+        assert_eq!(size(style), "90", "{style}");
+    }
+    assert_eq!(size("width: 100%; padding: 0 5px"), "100");
+}
