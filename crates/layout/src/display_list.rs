@@ -262,9 +262,35 @@ impl DisplayList {
     /// whose layers are tiles pays no raster per run and frame, so it can be
     /// cut finer than one whose layers are bands).
     pub fn layer_plan_with_limit(&self, max_layers: usize) -> Result<LayerPlan, &'static str> {
+        self.layer_plan_around(max_layers, &[])
+    }
+
+    /// Per sticky box, whether it has the same displacement as now at every page scroll between
+    /// `from` and `to` (one that has not reached its inset, is at the end of its container or
+    /// has no room in it): it moves with what is around it there.
+    pub fn still_sticky(&self, x: f32, (from, to): (f32, f32), viewport: (f32, f32)) -> Vec<bool> {
+        let mut still = Vec::with_capacity(self.sticky.len());
+        for p in &self.sticky {
+            let now = match self.hits.scopes.get(p.scope as usize).map(|n| n.scope) {
+                // (Its parent, which comes before it, displaces it too.)
+                Some(HitScope::Sticky { ancestor, delta, .. }) if p.port.is_none() => {
+                    let parent = ancestor.is_none_or(|a| self.sticky.iter().zip(&still).any(|(q, s)| q.scope == a && *s));
+                    parent.then(|| (self.hits.sticky_total(ancestor), delta))
+                }
+                _ => None,
+            };
+            // The displacement never decreases as the page scrolls down.
+            still.push(now.is_some_and(|((ax, ay), delta)| [from, to].iter().all(|&y| p.offset(Rect::new(x - ax, y - ay, viewport.0, viewport.1)) == delta)));
+        }
+        still
+    }
+
+    /// [`DisplayList::layer_plan_with_limit`] with the sticky boxes marked in `still` left in the
+    /// content around them.
+    pub fn layer_plan_around(&self, max_layers: usize, still: &[bool]) -> Result<LayerPlan, &'static str> {
         use DisplayItem::*;
         let mut starts: Vec<(usize, usize)> = self.sticky.iter().enumerate()
-            .filter(|(_, p)| p.port.is_none()).map(|(n, p)| (p.item, n)).collect();
+            .filter(|(n, p)| p.port.is_none() && !still.get(*n).is_some_and(|s| *s)).map(|(n, p)| (p.item, n)).collect();
         starts.sort_unstable();
         let sticky_at = |i: usize| starts.binary_search_by_key(&i, |s| s.0).ok().map(|k| starts[k].1);
         let animated_at = |i: usize| self.animated.iter().position(|r| r.start == i);
@@ -770,7 +796,7 @@ impl HitList {
     /// by `page_scroll` (document = viewport + scroll, except inside the
     /// fixed layer).
     pub fn hit_test(&self, vx: f32, vy: f32, page_scroll: (f32, f32)) -> Option<NodeId> {
-        self.hit_test_all(vx, vy, page_scroll).into_iter().next()
+        self.hits_at(vx, vy, page_scroll, true, &mut |_, _, _, _| Vec::new()).into_iter().next()
     }
 
     /// All elements under the point, topmost first (like
@@ -783,6 +809,11 @@ impl HitList {
     /// the elements hit inside an inline `<svg>` root at local point
     /// `(x, y)`, topmost first (they come before the root).
     pub fn hit_test_all_in(&self, vx: f32, vy: f32, page_scroll: (f32, f32), svg: &mut dyn FnMut(NodeId, Rect, f32, f32) -> Vec<NodeId>) -> Vec<NodeId> {
+        self.hits_at(vx, vy, page_scroll, false, svg)
+    }
+
+    /// `first`: the topmost one is enough.
+    fn hits_at(&self, vx: f32, vy: f32, page_scroll: (f32, f32), first: bool, svg: &mut dyn FnMut(NodeId, Rect, f32, f32) -> Vec<NodeId>) -> Vec<NodeId> {
         // Memoized point of each scope: None = not computed, Some(None) =
         // clipped out, Some(Some(p)) = local point.
         let mut memo: Vec<Option<Option<(f32, f32)>>> = vec![None; self.scopes.len()];
@@ -805,6 +836,9 @@ impl HitList {
                         }
                     }
                     out.push(e.node);
+                    if first {
+                        break;
+                    }
                 }
             }
         }

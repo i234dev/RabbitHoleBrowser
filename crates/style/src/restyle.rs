@@ -3206,22 +3206,32 @@ impl StyleEngine {
             Some((st, v)) => (st, v, tree.map(|t| t.root_font_size).unwrap_or(16.0)),
             None => (Rc::new(root_parent_style()), Vars::empty(), 16.0),
         };
-        let matcher = SelectorMatcher::new(doc, opts.state);
+        let matcher = SelectorMatcher::new(doc, opts.state).with_class_filter();
+        // What the ancestors have, as in a restyle: without it each rule for such an element
+        // looked for its ancestors up to the root.
+        let mut bloom = AncestorBloom::default();
+        if chain.iter().any(|n| !kept.styles.contains_key(n)) {
+            let mut above = chain.first().and_then(|&n| doc.flat_parent(n));
+            while let Some(n) = above {
+                bloom.push(doc, n);
+                above = doc.flat_parent(n);
+            }
+        }
         // The styles of the chain, for the style queries of what follows.
         let overlay = std::cell::RefCell::new(HashMap::new());
         // (The chain starts below a styled element: it may be display:none itself.)
         let mut hidden = parent.display.is_none();
         let so_far = tree.map(|t| crate::cascade::StyledSoFar { styles: &t.styles, vars: &self.vars, overlay: Some(&overlay), own: None });
         crate::registered::activate(&self.index.registrations);
-        let cx = MatchCtx {
-            scopes: &self.index,
-            env: &self.env,
-            opts,
-            matcher: &matcher,
-            bloom: None,
-            style_source: so_far.as_ref(), own_asked: None,
-        };
         for &node in &chain {
+            let cx = MatchCtx {
+                scopes: &self.index,
+                env: &self.env,
+                opts,
+                matcher: &matcher,
+                bloom: Some(&bloom),
+                style_source: so_far.as_ref(), own_asked: None,
+            };
             // (An element is kept with all the ones above it.)
             let (style, its_vars) = match kept.styles.get(&node) {
                 Some((style, vars)) => (style.clone(), vars.clone()),
@@ -3239,6 +3249,7 @@ impl StyleEngine {
             overlay.borrow_mut().insert(node, (style.clone(), vars.clone(), hidden));
             hidden |= style.display.is_none();
             parent = style;
+            bloom.push(doc, node);
         }
         Some((parent, vars))
     }
@@ -3547,7 +3558,6 @@ impl StyleEngine {
         let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None, own: None };
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far), own_asked: None };
-        let mut scratch = Vec::new();
         for (node, style) in tree.styles.iter().enumerate() {
             let Some(style) = style.as_ref().filter(|s| !s.display.is_none()) else { continue };
             if doc.element(node).is_none() || !doc.is_connected(node) {
@@ -3555,7 +3565,7 @@ impl StyleEngine {
             }
             // Most elements of a page have no such pseudo-element: only the
             // parts some rule styles here can generate a box.
-            let styled = crate::cascade::carousel_parts(doc, node, &cx, &mut scratch);
+            let styled = crate::cascade::carousel_parts(doc, node, &cx);
             let target_group = crate::props::keyword_props::declared(style, "scroll-target-group") == Some("auto");
             let has_group = crate::props::keyword_props::declared(style, "scroll-marker-group").is_some();
             if styled.is_empty() && !target_group && !has_group {

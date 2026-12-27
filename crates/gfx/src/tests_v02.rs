@@ -824,3 +824,31 @@ fn thin_strokes_scale_before_rasterization() {
         assert_eq!(px(&c, 30, y), if (31..=32).contains(&y) { Color::BLACK } else { Color::WHITE });
     }
 }
+
+/// The place of a frame of another process, a 2x2 image of one colour, is stretched over the
+/// viewport: it is filled, with the same pixels as the filter gives.
+#[test]
+fn a_stretched_image_of_one_color_is_filled_and_not_sampled() {
+    use crate::canvas_ext::PIXELS_SAMPLED;
+    let sampled = || PIXELS_SAMPLED.with(|n| n.get());
+    for alpha in [255u8, 254, 128, 1, 0] {
+        for opacity in [1.0, 0.5] {
+            for dest in [Rect::new(0.0, 0.0, 200.0, 150.0), Rect::new(10.3, 7.6, 120.5, 90.25), Rect::new(-20.7, -3.2, 260.0, 170.0), Rect::new(5.2, 5.2, 0.5, 90.0), Rect::new(5.7, 5.7, 1.1, 0.4)] {
+                let image = crate::image::Image::new(2, 2, [200, 30, 90, alpha].repeat(4));
+                let mut canvas = Canvas::new(200, 150);
+                for (i, p) in canvas.data.iter_mut().enumerate() { *p = (i as u32).wrapping_mul(2_654_435_761) >> 8; }
+                let mut expected = canvas.data.clone();
+                for (i, p) in expected.iter_mut().enumerate() {
+                    let part = |at: usize, from, to| crate::canvas::span_coverage(at as f32, from, to);
+                    let cover = alpha as f32 * opacity * part(i % 200, dest.x, dest.right()) * part(i / 200, dest.y, dest.bottom());
+                    *p = crate::canvas::blend_image(*p, [200.0, 30.0, 90.0], (cover + 0.5) as u32);
+                }
+                let before = sampled();
+                canvas.draw_image_region(&image, Rect::new(0.0, 0.0, 2.0, 2.0), dest, opacity);
+                let samples = sampled() - before;
+                assert!(canvas.data == expected, "alpha {alpha} opacity {opacity} {dest:?}");
+                assert_eq!(samples, 0);
+            }
+        }
+    }
+}
