@@ -114,6 +114,8 @@ pub(super) struct Far {
     state: Mutex<State>,
     mail: Mutex<Mail>,
     wake: Condvar,
+    /// Why rows on screen were last left without pixels (scroll stats).
+    said: Mutex<&'static str>,
 }
 
 static TABS: Mutex<Vec<((u64, u64), Arc<Far>)>> = Mutex::new(Vec::new());
@@ -162,7 +164,7 @@ pub(super) fn start(tab: u64, epoch: u64, busy: Arc<AtomicU64>, sink: Sink, gene
     if !super::tiled::transport_on() || !rabbithole_engine::tiles::feature("FAR") {
         return None;
     }
-    let far = Arc::new(Far { tab, epoch, busy, sink, generations, state: Mutex::default(), mail: Mutex::default(), wake: Condvar::new() });
+    let far = Arc::new(Far { tab, epoch, busy, sink, generations, state: Mutex::default(), mail: Mutex::default(), wake: Condvar::new(), said: Mutex::new("") });
     let run = far.clone();
     std::thread::Builder::new().name("rabbithole-far".into()).spawn(move || run.run()).ok()?;
     lock(&TABS).push(((tab, epoch), far.clone()));
@@ -283,17 +285,33 @@ impl Far {
         }
     }
 
+    /// Scroll stats: what keeps the rows shown at `y` without pixels, when that changes. `st`: held.
+    fn say(&self, st: &State, y: f32, why: &'static str) {
+        if !crate::gui::scrollstats::on() { return; }
+        let lack = st.current.as_ref().map_or(-1.0, |c| c.frame.missing_px(c.view as f32 / c.frame.scale, y, c.frame.scale));
+        let why = if lack == 0.0 { "nothing" } else { why };
+        let mut said = lock(&self.said);
+        if *said == why { return; }
+        *said = why;
+        let rows = st.source.as_ref().map(|s| s.rows);
+        crate::gui::scrollstats::trace(&format!("rows missing={lack:.0} why={why} y={y:.0} known={rows:?} busy={}", match self.busy.load(Ordering::SeqCst) { 0 => 0, at => now_ms().saturating_sub(at) }));
+    }
+
     fn step(&self, scroll: (f32, f32), dir: i32, moving: bool) -> Step {
         let since = self.busy.load(Ordering::SeqCst);
         let busy = since != 0;
         let (stamp, source, plan) = {
             let st = lock(&self.state);
-            if st.painting { return Step::Wait { busy: true }; }
-            let (Some(cur), Some(source)) = (&st.current, &st.source) else { return Step::Wait { busy: false } };
+            if st.painting { self.say(&st, scroll.1, "painting"); return Step::Wait { busy: true }; }
+            let (Some(cur), Some(source)) = (&st.current, &st.source) else {
+                self.say(&st, scroll.1, if st.current.is_none() { "no frame to move" } else { "no list" });
+                return Step::Wait { busy: false };
+            };
             let tiles = cur.frame.tiles.as_ref().expect("movable");
             let view = &source.source.view;
-            if scroll.0 != cur.frame.scroll.0 || view.scale != tiles.tree.scale { return Step::Done; }
-            let Some(plan) = plan(cur, tiles, scroll.1, dir, moving, &source) else { return Step::Done };
+            if scroll.0 != cur.frame.scroll.0 || view.scale != tiles.tree.scale { self.say(&st, scroll.1, "another scale"); return Step::Done; }
+            let Some(plan) = plan(cur, tiles, scroll.1, dir, moving, &source) else { self.say(&st, scroll.1, "beyond the list"); return Step::Done };
+            self.say(&st, scroll.1, if !busy { "idle thread" } else { "to paint" });
             (st.stamp, source.clone(), plan)
         };
         if !busy || now_ms().saturating_sub(since) < PATIENCE_MS {
@@ -307,6 +325,7 @@ impl Far {
             done.extend(raster_tiles_prepared(RasterPool::global(), &from, &src.fonts, jobs).0.into_iter().map(|d| (*id, d)));
             if src.fonts.misses() != missed {
                 // The snapshot lacks a font here: only the page's thread can paint this.
+                self.say(&lock(&self.state), scroll.1, "a font");
                 return Step::Done;
             }
         }

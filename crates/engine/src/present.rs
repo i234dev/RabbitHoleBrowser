@@ -385,6 +385,22 @@ impl Page {
         self.clear_frame_video_layers();
     }
 
+    /// The frame being delivered has no layers for the videos of the page, and another with them
+    /// follows shortly: until then they keep the picture the page has, instead of being copied into
+    /// it one by one. (Not a video that the page always paints itself.) False when there is none.
+    pub fn hold_video_layers(&mut self) -> bool {
+        let mut any = false;
+        for source in &mut self.video_sources {
+            let Some(image) = self.images.get(&source.node).filter(|i| i.video_frame) else { continue };
+            let layered = source.layered.is_some() || source.geometry.as_ref().is_some_and(|g| g.reject.is_none_or(|r| r == "outside-viewport"));
+            if layered {
+                source.layered = Some((image.width, image.height));
+                any = true;
+            }
+        }
+        any
+    }
+
     /// Cache both eligible and obstructed geometry across picture-only
     /// replacements. Layout, display list rebuilds, scrolling and zoom
     /// invalidate it. Inner scroll translations rebuild the display list.

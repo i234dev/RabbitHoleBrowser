@@ -28,6 +28,8 @@ pub(super) struct Shot {
     /// Fixed layers patched, and device pixels fixed layers rastered, since the step before.
     pub layer_patches: u64,
     pub layer_raster_area: u64,
+    /// Tiles of the page itself rastered.
+    pub base_tiles: u64,
 }
 
 fn run(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step]) -> Vec<Shot> {
@@ -50,7 +52,7 @@ pub(super) fn run_with(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step
     let mut before = super::super::worker::PaintStats::default();
     let mut shot = |frame: &Frame, at: (f32, f32)| {
         let now = stats(tab);
-        let s = Shot { px: present(frame, at, dev), frame: frame.clone(), layer_tiles: now.layer_tiles_rastered - before.layer_tiles_rastered, layer_paints: now.tiled_layer_paints - before.tiled_layer_paints, layer_rasters: now.layer_rasters - before.layer_rasters, layer_patches: now.layer_patches - before.layer_patches, layer_raster_area: now.layer_raster_area - before.layer_raster_area };
+        let s = Shot { px: present(frame, at, dev), frame: frame.clone(), layer_tiles: now.layer_tiles_rastered - before.layer_tiles_rastered, layer_paints: now.tiled_layer_paints - before.tiled_layer_paints, layer_rasters: now.layer_rasters - before.layer_rasters, layer_patches: now.layer_patches - before.layer_patches, layer_raster_area: now.layer_raster_area - before.layer_raster_area, base_tiles: now.tiles_rastered - before.tiles_rastered };
         before = now;
         s
     };
@@ -202,6 +204,28 @@ fn a_stuck_sticky_header_is_not_rastered_again_as_the_page_scrolls() {
     let t = shots.last().unwrap().frame.tiles.as_ref().expect("tiles");
     assert!(t.valid());
     assert!(t.tree.layers.iter().any(|l| l.kind == TileLayerKind::Sticky && l.sticky.is_some()), "{:?}", t.tree.layers);
+}
+
+/// A header that turns sticky and back leaves the page's own tiles and comes back to them: the
+/// others keep their pixels.
+#[test]
+fn a_header_that_turns_sticky_does_not_raster_the_page_again() {
+    let html = "<!doctype html><html><body style='margin:0;font:16px sans-serif'>\
+        <div id=h style='height:60px;background:#246;color:#fff;z-index:3'>header</div>\
+        ROWS</body></html>";
+    let rows: String = (0..100).map(|i| format!("<div style='height:50px;background:#{:06x}'>row {i}</div>", 0xc0c0c0 + i * 0x010203 % 0x3f3f3f)).collect();
+    let shots = all_modes(9640, "turns-sticky", &html.replace("ROWS", &rows), DEV1, &[
+        Step::Scroll(200.0),
+        Step::Eval("document.getElementById('h').style.cssText += ';position:sticky;top:0'"),
+        Step::Eval("document.getElementById('h').style.position = 'static'"),
+        Step::Eval("document.getElementById('h').style.cssText += ';position:fixed;top:0;width:100%'"),
+    ]);
+    let tiles = |i: usize| shots[i].frame.tiles.as_ref().expect("tiles").tree.layers.len();
+    assert_eq!((tiles(1), tiles(2), tiles(3), tiles(4)), (1, 2, 1, 2));
+    let row = (DEV1.0 as u64).div_ceil(256);
+    for i in [2, 3] { assert!(shots[i].base_tiles <= 2 * row, "step {i}: {} tiles of the page", shots[i].base_tiles); }
+    // (Out of the flow the page below it moves up: nothing can be kept.)
+    assert!(shots[4].base_tiles > 2 * row, "{}", shots[4].base_tiles);
 }
 
 #[test]
