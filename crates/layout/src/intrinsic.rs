@@ -98,6 +98,22 @@ impl<'a> Layouter<'a> {
 
     /// (min-content, max-content) widths of the box's content area.
     pub(crate) fn intrinsic(&mut self, b: &mut LayoutBox) -> (f32, f32) {
+        let layouts = self.layouts;
+        let sizes = self.intrinsic_sizes(b);
+        self.forget_disturbed(b, layouts);
+        sizes
+    }
+
+    /// Some contents can only be measured by laying them out, where they
+    /// are: then those of `b` are not any more as its last layout left them.
+    fn forget_disturbed(&self, b: &mut LayoutBox, layouts: u64) {
+        if self.layouts != layouts {
+            b.layout_cache = None;
+            b.contents_fp.set(None);
+        }
+    }
+
+    fn intrinsic_sizes(&mut self, b: &mut LayoutBox) -> (f32, f32) {
         let _probe = self.grid_publication.probe();
         let forced_h = self.intrinsic_forced_h.take();
         let cb_w = self.intrinsic_cb_w.take();
@@ -111,7 +127,8 @@ impl<'a> Layouter<'a> {
             && crate::flex::wraps_columns(&b.style)
             && (pct(b.style.min_height) || pct(b.style.max_height));
         let table_available = cb_w.filter(|_| b.formatting == Formatting::Table && b.style.width.is_auto());
-        if forced_h.is_none() && !repeat_pct && !flex_limit_pct && table_available.is_none() {
+        // (Few tables look at the width around them.)
+        if forced_h.is_none() && !repeat_pct && !flex_limit_pct && (table_available.is_none() || !b.width_from_outside) {
             if let Some(c) = b.intrinsic_cache {
                 return c;
             }
@@ -344,7 +361,7 @@ impl<'a> Layouter<'a> {
         self.intrinsic_cb_used = saved_used || reads_outer;
         // A table's own available width does not belong in its intrinsic
         // contribution to other formatting contexts.
-        let cacheable = !reads_outer && table_available.is_none();
+        let cacheable = !reads_outer && (table_available.is_none() || !b.width_from_outside);
         result = self.finish_intrinsic(&style, result, adj);
         // `min-width` / `max-width: calc-size(<basis>, ...)` limit the
         // contributions with the contents' sizes as `size`.
@@ -388,6 +405,13 @@ impl<'a> Layouter<'a> {
     /// (min, max) of a box's contents by formatting context.
     #[inline]
     pub(crate) fn intrinsic_contents(&mut self, b: &mut LayoutBox, outer_h: Option<f32>) -> (f32, f32) {
+        let layouts = self.layouts;
+        let sizes = self.intrinsic_contents_sizes(b, outer_h);
+        self.forget_disturbed(b, layouts);
+        sizes
+    }
+
+    fn intrinsic_contents_sizes(&mut self, b: &mut LayoutBox, outer_h: Option<f32>) -> (f32, f32) {
         if b.style.multicol && matches!(b.formatting, Formatting::Inline | Formatting::Block) {
             if let Some(r) = crate::multicol::spanner_intrinsic(self, b) {
                 return r;

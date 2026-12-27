@@ -1553,10 +1553,10 @@ fn inserted_document_sheets_restyle_incrementally() {
     page.doc.set_char_data(first_text, ".x { text-decoration: underline }");
     check(&engine, &mut page, "replacement sheet");
     let full_before = page.incr.stats.style_full;
-    // A sheet with a rule that cannot be tied to its subject falls back to a full restyle.
+    // Rules that can match any element restyle what they match, too.
     add(&mut page, "* { outline-width: 2px } :is(.a, em) { text-indent: 4px }", None);
     check(&engine, &mut page, "universal rule");
-    assert!(page.incr.stats.style_full > full_before, "universal subjects restyle everything");
+    assert_eq!(page.incr.stats.style_full, full_before, "universal subjects keep the engine");
     let full_mid = page.incr.stats.style_full;
     // Later class changes follow the new rules' dependencies.
     add(&mut page, ".on > .x:hover, .on .a { border-top-width: 3px }", None);

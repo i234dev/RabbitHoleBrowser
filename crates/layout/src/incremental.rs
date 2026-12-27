@@ -19,9 +19,12 @@ use crate::LayoutContext;
 use rabbithole_dom::NodeId;
 use rabbithole_style::ComputedStyle;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use rabbithole_gfx::fxhash::{FxBuildHasher, FxHashMap};
+use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::rc::Rc;
+
+type FxHashSet = HashSet<NodeId, FxBuildHasher>;
 
 pub(crate) fn debug_timing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -39,6 +42,7 @@ pub fn take_cache_stats() -> (usize, usize, usize) {
 }
 
 rabbithole_tls::thread_local! {
+    static PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static BUILD_STATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static STATS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
@@ -97,6 +101,23 @@ pub(crate) struct LayoutCache {
     /// The width change from laying out the contents (e.g. overflowing
     /// table columns expand it and collapsed columns shrink it).
     pub grown_w: f32,
+    /// How far the contents were moved inside the box after they were laid
+    /// out (a table cell's `vertical-align`, `align-content`): undone before
+    /// they are used again, and then worked out anew.
+    pub shift: (f32, f32),
+    /// The layout it was made in ([`next_pass`]).
+    pub pass: u32,
+    /// Made in a flow broken into columns: only there do rows and lines
+    /// record where they can be broken.
+    pub in_columns: bool,
+}
+
+/// A number for each layout of a document.
+pub(crate) fn next_pass() -> u32 {
+    PASS.with(|p| {
+        p.set(p.get().wrapping_add(1));
+        p.get()
+    })
 }
 
 /// A fast non-cryptographic hasher for fingerprints (multiply-rotate).
@@ -249,9 +270,9 @@ pub(crate) fn contents_fingerprint(b: &LayoutBox, ox: f32, oy: f32) -> u64 {
 
 /// Old boxes available for reuse while building the new tree.
 pub(crate) struct Reuse {
-    map: RefCell<HashMap<NodeId, LayoutBox>>,
+    map: RefCell<FxHashMap<NodeId, LayoutBox>>,
     /// Dirty elements and all their ancestors.
-    tainted: HashSet<NodeId>,
+    tainted: FxHashSet,
     /// The previous tree used counters: record counter state for reuse.
     pub(crate) uses_counters: bool,
 }
@@ -295,7 +316,7 @@ fn reusable_kind(b: &LayoutBox) -> bool {
         && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock | BoxKind::Image | BoxKind::Table | BoxKind::TableRow | BoxKind::TableCell)
 }
 
-fn dismantle(b: LayoutBox, map: &mut HashMap<NodeId, LayoutBox>) {
+fn dismantle(b: LayoutBox, map: &mut FxHashMap<NodeId, LayoutBox>) {
     // A change deep in a list opens every ancestor, including the list.
     // Growing the table in steps would rehash the siblings and move whole
     // LayoutBoxes each time. Count only boxes we can actually put in it
@@ -328,7 +349,7 @@ pub fn layout_incremental(prev: LayoutTree, ctx: &LayoutContext, damage: &Layout
     if damage.dirty.is_empty() {
         return prev;
     }
-    let mut tainted = HashSet::new();
+    let mut tainted = FxHashSet::default();
     // Anchored boxes hold the style of their fallback option or resolved
     // anchor functions, or are hidden: the first pass starts from the
     // elements' own styles, as a layout from scratch does.
@@ -342,7 +363,7 @@ pub fn layout_incremental(prev: LayoutTree, ctx: &LayoutContext, damage: &Layout
             cur = doc.box_parent(c);
         }
     }
-    let mut map = HashMap::new();
+    let mut map = FxHashMap::default();
     map.insert(html.expect("html"), prev.root);
     let reuse = Reuse { map: RefCell::new(map), tainted, uses_counters: prev.uses_counters };
     let mut layouter = Layouter::new(ctx);

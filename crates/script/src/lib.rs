@@ -76,12 +76,15 @@ mod webcrypto;
 pub use webcrypto::{integrity_has_hash, integrity_matches};
 pub use csp::digest_base64;
 mod webgl;
+mod webgl_trace;
+pub use webgl_trace::set_webgl_trace_dir;
 mod natives;
 pub use natives::cssom_counts;
 mod webanim;
 pub use webanim::{key_node, key_pseudo, pseudo_key, pseudo_name, CssAnimationInfo, CssTimelineInfo, WebAnimEffect, WebAnimKeyframe, WebAnimRegistry, WebAnimations};
 mod sockets;
 mod rtc;
+mod observed;
 mod observers;
 mod serialization;
 mod shadow;
@@ -154,6 +157,8 @@ mod tests_webgl_precision;
 mod tests_webgl_facing;
 #[cfg(test)]
 mod tests_webgl_color_types;
+#[cfg(test)]
+mod tests_webgl_trace;
 
 pub use env::{LinkedSheet, AuxWindowOpen, ScrollBehavior, FormSubmissionValue, HostEnv, PseudoBox, SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION, SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED};
 pub use windows::PopupGeometry;
@@ -473,6 +478,12 @@ impl<T> PanicFallback for Result<T, String> {
     }
 }
 
+impl PanicFallback for modules::ModuleRun {
+    fn after_panic(msg: &str) -> Self {
+        modules::ModuleRun { result: Err(format!("internal error: {msg}")), not_fetched: false }
+    }
+}
+
 impl PanicFallback for DispatchResult {
     fn after_panic(_: &str) -> DispatchResult {
         DispatchResult::nothing()
@@ -660,6 +671,7 @@ impl ScriptHost {
         rabbithole_js::set_waited_clock(rabbithole_webgl::waited);
         rabbithole_js::set_helped_clock(rabbithole_webgl::vertex_time);
         rabbithole_webgl::set_cpu_clock(rabbithole_js::realm::thread_cpu_time);
+        rabbithole_webgl::set_worker_start(rabbithole_js::realm::yield_to_others);
         rabbithole_webgl::set_stop_check(rabbithole_js::StopSignal::due_here);
         let is_worker = worker.is_some();
         let (service_context, service_registry) = service_worker::new_context(env, worker.as_ref().map(|w| w.1));
@@ -721,6 +733,7 @@ impl ScriptHost {
             parsed_selectors: HashMap::default(),
             url_links,
             document_lists,
+            name_lists: realm.new_private_symbol(rabbithole_js::JsStr::new("Document.byName")),
             fetch_slots: fetch::FETCH_SLOTS.iter().map(|name| agent::shared_private_symbol(realm, &format!("fetch.slot.{name}"))).collect(),
             pair_iterator_owner: realm.new_private_symbol(rabbithole_js::JsStr::new("iterator.owner")),
             form_data_files: realm.new_private_symbol(rabbithole_js::JsStr::new("FormData.files")),
@@ -1010,7 +1023,35 @@ impl ScriptHost {
     /// policy. Imports in this realm share the entry's record.
     pub fn run_external_module(&mut self, env: &mut dyn HostEnv, source: &str, url: &str) -> Result<(), String> {
         self.own_realm().begin_task_with(script_budget(source.len()));
-        self.enter(env, |realm| modules::run_module_script(realm, source, url, true))
+        self.enter(env, |realm| modules::run_module_script(realm, None, source, url, true)).result
+    }
+
+    /// Whether a module that script element `node` needs is still on its way.
+    /// The first call compiles the script and requests what it imports, in the
+    /// background and in parallel; the caller has checked the script's policy.
+    /// Modules that arrive are taken in here and by [`Self::run_timers`].
+    pub fn module_graph_coming(&mut self, env: &mut dyn HostEnv, node: NodeId, source: &str, url: &str, external: bool) -> bool {
+        self.own_realm().begin_task_with(script_budget(source.len()));
+        self.enter(env, |realm| modules::script_graph_coming(realm, node, source, url, external))
+    }
+
+    /// Evaluate the module script of element `node`, external or inline.
+    /// False: something it imports could not be fetched, which is an `error`
+    /// event at the element. (An exception is reported here.)
+    pub fn run_module_element(&mut self, env: &mut dyn HostEnv, node: NodeId, source: &str, url: &str, external: bool) -> bool {
+        self.own_realm().begin_task_with(script_budget(source.len()));
+        !self.enter(env, |realm| modules::run_module_script(realm, Some(node), source, url, external)).not_fetched
+    }
+
+    /// Whether modules requested in the background are still to be taken in.
+    pub fn modules_coming(&self) -> bool {
+        self.state.borrow().modules.waiting()
+    }
+
+    /// Whether scripts that scripts inserted are still to run: their source
+    /// or, for a module, something it imports is on its way.
+    pub fn inserted_scripts_wait(&self) -> bool {
+        !self.state.borrow().pending_script_fetches.is_empty()
     }
 
     /// Evaluate a classic script or inline module. Errors are logged and returned.
@@ -1022,7 +1063,7 @@ impl ScriptHost {
     pub fn run_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, is_module: bool) -> Result<(), String> {
         if is_module {
             self.own_realm().begin_task_with(script_budget(source.len()));
-            return self.enter(env, |realm| modules::run_module_script(realm, source, url, false));
+            return self.enter(env, |realm| modules::run_module_script(realm, None, source, url, false)).result;
         }
         self.run_classic_script(env, source, url, false)
     }
@@ -1578,6 +1619,7 @@ impl ScriptHost {
             }
             let mut ran = visibility_changed;
             ran |= node::run_ready_script_fetches(realm);
+            ran |= modules::run_ready_imports(realm);
             ran |= fetch::run_ready_fetches(realm);
             ran |= run_network_waiters(realm);
             ran |= indexed_db::deliver_notices(realm);
@@ -1643,7 +1685,9 @@ impl ScriptHost {
                 chained_ran |= chain >= INTENSIVE_CHAIN;
                 state().borrow_mut().cur_chain = if host_task { 0 } else { chain.saturating_add(1) };
                 realm.begin_task();
-                host::call_logged(realm, &cb, Value::Undefined, &args, "timer");
+                // (HTML's timer initialization steps: `this` is the global object.)
+                let this = if host_task { Value::Undefined } else { Value::Object(realm.global()) };
+                host::call_logged(realm, &cb, this, &args, "timer");
                 state().borrow_mut().cur_chain = 0;
                 realm.begin_task();
                 shadow::flush(realm);
@@ -1847,6 +1891,10 @@ impl ScriptHost {
             let soon = st.last_tick + if st.hidden && st.throttled { 250.0 } else { 10.0 };
             due = Some(due.map(|d| d.min(soon)).unwrap_or(soon));
         }
+        if let Some(wait) = st.modules.due_in(&st.looks.modules) {
+            let soon = st.last_tick + if st.hidden && st.throttled { 250.0 } else { wait };
+            due = Some(due.map(|d| d.min(soon)).unwrap_or(soon));
+        }
         drop(st);
         if let Some(limit) = self.xhr_timeout_due() {
             due = Some(due.map(|d| d.min(limit)).unwrap_or(limit));
@@ -1887,7 +1935,7 @@ impl ScriptHost {
     pub fn waits_for_network(&self) -> bool {
         let own = {
             let st = self.state.borrow();
-            !st.pending_script_fetches.is_empty() || !st.pending_fetches.is_empty() || !st.pending_fetch_reads.is_empty() || !st.network_waiters.is_empty() || !st.sockets_idle()
+            !st.pending_script_fetches.is_empty() || st.modules.waiting() || !st.pending_fetches.is_empty() || !st.pending_fetch_reads.is_empty() || !st.network_waiters.is_empty() || !st.sockets_idle()
         };
         own || self.workers_wait_for_network()
             || self.service_workers.as_ref().is_some_and(ServiceWorkerRegistry::waits_for_network)
@@ -1911,13 +1959,13 @@ impl ScriptHost {
 
     /// Does any node listen for `event_type` (anywhere), or the window?
     pub fn any_listener_for(&self, event_type: &str) -> bool {
-        self.state.borrow().listened().types.contains(event_type)
+        self.state.borrow().listened().types.contains_key(event_type)
     }
 
     /// Does a listener that may cancel `event_type` (not passive) exist
     /// anywhere? (Wheel input must wait for those before scrolling.)
     pub fn any_blocking_listener_for(&self, event_type: &str) -> bool {
-        self.state.borrow().listened().blocking.contains(event_type)
+        self.state.borrow().listened().blocking.contains_key(event_type)
     }
 
     /// How often the listener tables were read through for the questions
@@ -1932,6 +1980,20 @@ impl ScriptHost {
     /// count as non-passive except on the window.
     pub fn touch_listeners(&self) -> (bool, bool) {
         self.state.borrow().listened().touch
+    }
+
+    /// Where the listeners that make `touch_listeners` answer "blocking"
+    /// are: whether one is on the window or in another document, the nodes
+    /// of this document that have one, and those with a `touchstart` or
+    /// `pointerdown` listener of any kind.
+    pub fn touch_targets(&self) -> (bool, Vec<NodeId>, Vec<NodeId>) {
+        let l = self.state.borrow().listened();
+        (l.touch_anywhere, l.touch_nodes.iter().copied().collect(), l.touch_start_nodes.iter().copied().collect())
+    }
+
+    /// Changes whenever a listener or handler was added or removed.
+    pub fn listener_revision(&self) -> (u64, u64) {
+        self.state.borrow().listener_revision()
     }
 
     /// Does the element have a callable `on<ty>` handler property set by script?

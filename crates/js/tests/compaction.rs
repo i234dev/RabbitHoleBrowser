@@ -252,3 +252,30 @@ var bad = 0; for (var i = 0; i < arrs.length; i++) { var a = arrs[i]; if (typeof
         assert_eq!(show(&mut r, check), "true,true,30,true,0,nm9-2");
     }
 }
+
+/// A heap that stays as it is is walked once, however many collections run; one whose objects
+/// were made again is walked again.
+#[test]
+fn an_unchanged_heap_is_not_compacted_again() {
+    if stress() || std::env::var_os("RH_NO_PACED_COMPACT").is_some() {
+        return;
+    }
+    for jit in modes() {
+        let mut r = realm(jit);
+        assert_eq!(show(&mut r, "var keep = []; for (var i = 0; i < 150000; i++) keep.push({ id: i, name: 'nm' + (i % 10) }); 'built'"), "built");
+        let settle = |r: &mut Realm| {
+            for _ in 0..4 {
+                r.gc();
+                for _ in 0..2000 { if !r.gc_idle(Instant::now() + Duration::from_millis(20)) { break; } }
+            }
+        };
+        settle(&mut r);
+        let first = r.compaction_passes();
+        assert!(first >= 1, "no pass: {:?}", r.gc_pacing_report());
+        for _ in 0..3 { settle(&mut r); }
+        assert_eq!(r.compaction_passes(), first, "nothing was made since");
+        assert_eq!(show(&mut r, "keep = keep.map(function (o) { return { id: o.id, name: 'nm' + (o.id % 10) } }); keep.length"), "150000");
+        settle(&mut r);
+        assert!(r.compaction_passes() > first, "every object is a new one");
+    }
+}

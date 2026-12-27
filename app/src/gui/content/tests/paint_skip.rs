@@ -37,15 +37,13 @@ fn shown(f: &Frame) -> Vec<u32> {
     dst.data
 }
 
-/// The frame a new tab paints for `html`, once it is quiet.
+/// The frame a new tab paints for `html`, once it has nothing left to do.
 fn fresh(tab: u64, html: &str) -> Frame {
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);
     load(&h, html);
     let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("reference frame") };
-    let mut last = Some(first);
-    while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, Duration::from_millis(400), is_frame) { last = Some(f); }
-    last.expect("reference frame")
+    settle(&h, &rx, tab).unwrap_or(first)
 }
 
 #[test]
@@ -61,8 +59,8 @@ fn changes_outside_the_page_repaint_nothing_and_send_nothing() {
     let after = stats(tab);
     assert_eq!(after.layer_rasters, before.layer_rasters, "fixed layers were rastered again: {before:?} -> {after:?}");
     assert!(during.len() <= 2, "{} identical frames sent in 1.5 s ({before:?} -> {after:?})", during.len());
-    // (The page did repaint: its fixed group changes with every timer tick.)
-    assert!(after.full + after.partial >= before.full + before.partial + 5, "the page was not repainted: {before:?} -> {after:?}");
+    // (The page did change with every timer tick, and was asked to paint.)
+    assert!(after.full + after.partial + after.unchanged >= before.full + before.partial + before.unchanged + 5, "the page was not repainted: {before:?} -> {after:?}");
     let last = during.last().or(settled.last()).unwrap_or(&first);
     let want = fresh(tab + 1000, &page(""));
     let bad = mismatches(&shown(last), &shown(&want));
@@ -125,7 +123,7 @@ fn a_fixed_wrapped_page_keeps_its_layer_when_the_list_changes_off_canvas() {
     let before = stats(tab);
     let during = frames_for(&rx, tab, Duration::from_millis(1500));
     let after = stats(tab);
-    assert!(after.full + after.partial >= before.full + before.partial + 5, "the page was not repainted: {before:?} -> {after:?}");
+    assert!(after.full + after.partial + after.unchanged >= before.full + before.partial + before.unchanged + 5, "the page was not repainted: {before:?} -> {after:?}");
     assert_eq!(after.layer_rasters, before.layer_rasters, "the fixed layer was rastered again: {before:?} -> {after:?}");
     let last = during.last().unwrap_or(&first);
     let want = fresh(tab + 1000, &wrapped(""));
@@ -193,10 +191,14 @@ fn a_fixed_bar_that_changes_while_scrolled_is_sent() {
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);
     let change = "document.getElementById('bar').textContent='changed bar text';document.getElementById('bar').style.background='#a33'";
-    load(&h, &page(&format!("setTimeout(function(){{{change}}},1500)")));
+    // (The change starts when the test says so, once the page has scrolled.)
+    load(&h, &page(&format!("function go(){{setTimeout(function(){{{change};window.at=scrollY}},0)}}")));
     let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
     h.send(ToContent::Scroll { x: 0.0, y: 900.0 });
-    let last = settle(&h, &rx, tab).unwrap_or(first);
+    let mut last = settle(&h, &rx, tab).unwrap_or(first);
+    eval(&h, &rx, tab, "go()");
+    if let Some(f) = settle(&h, &rx, tab) { last = f; }
+    assert_eq!(eval(&h, &rx, tab, "window.at").trim_matches(|c| c == '\'' || c == '"'), "900", "the change did not come once the page had scrolled");
     let (sink2, rx2) = self::sink();
     let r = spawn(tab + 1000, &sink2);
     load(&r, &page(change));
@@ -221,8 +223,17 @@ fn shown_scrolled(f: &Frame, y: f32) -> Vec<u32> {
     dst.data
 }
 
-/// Scroll `html` to 1800 (the canvas no longer reaches the rows a fixed box has in the display list), let its
-/// timer change the page, then scroll on to 1900: what is shown at both places.
+/// Runs the `go()` of the page (its change, from a timer) and waits for it: the change has been made, with the
+/// page scrolled to `at`.
+fn change_at(h: &ContentHandle, rx: &Received, tab: u64, at: &str, last: &mut Frame) {
+    eval(h, rx, tab, "go()");
+    if let Some(f) = settle(h, rx, tab) { *last = f; }
+    let got = eval(h, rx, tab, "window.at");
+    assert_eq!(got.trim_matches(|c| c == '\'' || c == '"'), at, "the change did not come with the page scrolled to {at}");
+}
+
+/// Scroll `html` to 1800 (the canvas no longer reaches the rows a fixed box has in the display list), change
+/// the page, then scroll on to 1900: what is shown at both places.
 fn changed_while_scrolled(tab: u64, html: &str) -> [Vec<u32>; 2] {
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);
@@ -231,6 +242,7 @@ fn changed_while_scrolled(tab: u64, html: &str) -> [Vec<u32>; 2] {
     [1800.0, 1900.0].map(|y| {
         h.send(ToContent::Scroll { x: 0.0, y });
         if let Some(f) = settle(&h, &rx, tab) { last = f; }
+        if y == 1800.0 { change_at(&h, &rx, tab, "1800", &mut last); }
         shown_scrolled(&last, y)
     })
 }
@@ -272,17 +284,19 @@ fn a_bar_that_changes_while_scrolled_is_shown_in_every_mode() {
     let mut bad = Vec::new();
     for (name, bar, change) in BARS {
         // (A frame's document is there once the page has loaded.)
-        let at = |ms: u32| html(bar, &format!("addEventListener('load',function(){{setTimeout(function(){{{change}}},{ms})}})"));
+        // (A timer, started once the page is where the test wants it.)
+        let page = html(bar, &format!("function go(){{setTimeout(function(){{{change};window.at=scrollY}},0)}}"));
         for (mode, tiles, layers, wire, limit) in modes {
             set(tiles, layers, wire, limit);
-            let got = changed_while_scrolled(unique_tab(), &at(300));
+            let got = changed_while_scrolled(unique_tab(), &page);
             // The reference: the same change before the page is scrolled.
             let want = {
                 let (tab, (sink, rx)) = (unique_tab(), sink());
                 let h = spawn(tab, &sink);
-                load(&h, &at(0));
+                load(&h, &page);
                 let Some((_, FromContent::Frame(mut last))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("reference frame") };
                 if let Some(f) = settle(&h, &rx, tab) { last = f; }
+                change_at(&h, &rx, tab, "0", &mut last);
                 [1800.0, 1900.0].map(|y| {
                     h.send(ToContent::Scroll { x: 0.0, y });
                     if let Some(f) = settle(&h, &rx, tab) { last = f; }
@@ -374,30 +388,48 @@ fn eval(h: &ContentHandle, rx: &Received, tab: u64, js: &str) -> String {
 }
 
 /// While nothing visible changes the animation steps are throttled, but events, `finished`,
-/// `getAnimations()` and `currentTime` stay correct and on time.
+/// `getAnimations()` and `currentTime` stay correct and on time. Late is what the browser slept, by its own
+/// choice, past the time: what a busy machine or a busy script adds is not its doing.
 #[test]
 fn throttled_animations_keep_events_promises_and_times() {
-    let tab = 843;
+    throttled_animation(843, 0);
+    // A script that is busy when the animation is due to start delays it, and nothing else.
+    throttled_animation(848, 300);
+}
+
+fn throttled_animation(tab: u64, busy: u32) {
+    super::super::worker::TEST_SLEEPS.lock().unwrap().push((tab, Vec::new()));
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);
-    let html = "<!doctype html><html><head><style>@keyframes slide{from{transform:translateX(0)}to{transform:translateX(200px)}}\
+    let html = &"<!doctype html><html><head><style>@keyframes slide{from{transform:translateX(0)}to{transform:translateX(200px)}}\
         .go{animation:slide 600ms linear 2}</style></head><body style='margin:0'>\
         <div id=m style='visibility:hidden;position:absolute;top:100px;left:0;width:60px;height:40px;background:#c33'></div>\
         <div style='height:3000px'></div><script>var log=[],m=document.getElementById('m'),t0=0;\
         function stamp(t,x){log.push(t+':'+Math.round(performance.now()-t0)+(x===undefined?'':':'+x))}\
         ['animationstart','animationiteration','animationend'].forEach(function(n){m.addEventListener(n,function(e){stamp(n,e.elapsedTime)})});\
-        setTimeout(function(){t0=performance.now();m.classList.add('go');var a=m.getAnimations();stamp('count',a.length);\
+        setTimeout(function(){t0=performance.now();log.push('epoch:'+Date.now());m.classList.add('go');var a=m.getAnimations();stamp('count',a.length);\
           a[0].finished.then(function(){stamp('finished')});\
           setTimeout(function(){var b=m.getAnimations();stamp('mid',b.length+'/'+Math.round(b[0].currentTime));\
-            stamp('startTime',Math.round(b[0].startTime-t0))},400);\
-          setTimeout(function(){stamp('after',m.getAnimations().length)},1700)},1500);</script></body></html>";
+            stamp('startTime',Math.round(b[0].startTime-t0))},BUSY+400);\
+          setTimeout(function(){stamp('after',m.getAnimations().length)},BUSY+1700);\
+          while(performance.now()<t0+BUSY);},1500);</script></body></html>".replace("BUSY", &busy.to_string());
     load(&h, html);
     wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
     frames_for(&rx, tab, Duration::from_millis(1500));
     let before = paints(tab);
     frames_for(&rx, tab, Duration::from_millis(2400));
     let during = paints(tab) - before;
-    let log = eval(&h, &rx, tab, "log.join(',')");
+    let read = Instant::now();
+    let log = loop {
+        let log = eval(&h, &rx, tab, "log.join(',')");
+        if log.contains("after:") || read.elapsed() > Duration::from_secs(30) { break log; }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let sleeps = {
+        let mut all = super::super::worker::TEST_SLEEPS.lock().unwrap();
+        let at = all.iter().position(|e| e.0 == tab).unwrap();
+        all.swap_remove(at).1
+    };
     eprintln!("throttled animation log: {log} ({during} paints in 2.4 s)");
     let field = |name: &str| -> Vec<(i64, String)> {
         log.trim_matches(|c| c == '\'' || c == '"').split(',').filter_map(|e| {
@@ -405,32 +437,40 @@ fn throttled_animations_keep_events_promises_and_times() {
             (p.next()? == name).then(|| (p.next().and_then(|v| v.parse().ok()).unwrap_or(-1), p.next().unwrap_or("").to_string()))
         }).collect()
     };
+    // Of the time between two moments of the log, what the content thread slept because it asked to.
+    let epoch = field("epoch").first().map_or(0, |e| e.0) as f64;
+    let slept = |from: i64, to: i64| -> i64 {
+        let (from, to) = (epoch + from as f64, epoch + to as f64);
+        sleeps.iter().map(|s| (s.1.min(to) - s.0.max(from)).max(0.0)).sum::<f64>() as i64
+    };
+    assert!(epoch > 0.0 && slept(0, 2000) > 0, "the sleeps were noted: {log}");
     assert_eq!(field("count").first().map(|c| c.1.clone()), Some("1".into()), "getAnimations() right after starting: {log}");
     let (start, iter, end) = (field("animationstart"), field("animationiteration"), field("animationend"));
     assert_eq!((start.len(), iter.len(), end.len()), (1, 1, 1), "events: {log}");
     let secs = |v: &str| v.parse::<f64>().unwrap_or(-1.0);
     assert!(secs(&start[0].1).abs() < 1e-3 && (secs(&iter[0].1) - 0.6).abs() < 1e-3 && (secs(&end[0].1) - 1.2).abs() < 1e-3, "elapsedTime of the events: {log}");
-    assert!((0..=250).contains(&start[0].0), "animationstart at {} ms: {log}", start[0].0);
+    let waited = slept(0, start[0].0);
+    assert!(start[0].0 >= 0 && waited <= 250, "animationstart at {} ms, {waited} of them asleep: {log}", start[0].0);
     // Adding the class requests a pending animation. Its clock starts on
     // the first animation frame, which can run late on a busy machine.
     // Keep the startup deadline separate from the animation deadlines.
     let start_offset = field("startTime").first().and_then(|v| v.1.parse::<i64>().ok()).unwrap_or(-1);
     assert!((0..=start[0].0).contains(&start_offset), "animation startTime: {log}");
-    assert!((500..=800).contains(&(iter[0].0 - start_offset)), "animationiteration at {} ms: {log}", iter[0].0 - start_offset);
-    assert!((1150..=1500).contains(&(end[0].0 - start_offset)), "animationend at {} ms: {log}", end[0].0 - start_offset);
+    // Each comes at its time and, once it is due, after no more than this much sleep.
+    let on_time = |at: i64, due: i64, early: i64, late: i64| at - start_offset >= due - early && slept(start_offset + due, at) <= late;
+    assert!(on_time(iter[0].0, 600, 100, 200), "animationiteration at {} ms: {log}", iter[0].0 - start_offset);
+    assert!(on_time(end[0].0, 1200, 50, 300), "animationend at {} ms: {log}", end[0].0 - start_offset);
     let fin = field("finished");
-    assert!(fin.len() == 1 && (1150..=1500).contains(&(fin[0].0 - start_offset)), "finished: {log}");
+    assert!(fin.len() == 1 && on_time(fin[0].0, 1200, 50, 300), "finished: {log}");
     let mid = field("mid");
     let mid_time: i64 = mid.first().and_then(|m| m.1.split('/').nth(1)).and_then(|v| v.parse().ok()).unwrap_or(-1);
     // The timeline moves at animation steps, so `currentTime` trails the clock by up to one
-    // throttle interval, plus whatever the machine delayed the step by. A script timer that
-    // ran late measures that delay (the tests of a run share its cores). Stuck or much slower
-    // stepping would trail by the whole 400 ms.
+    // throttle interval, plus whatever the machine delayed the step by. Stuck or much slower
+    // stepping would sleep through the whole 400 ms.
     let mid_at = mid.first().map_or(-1, |m| m.0 - start_offset);
-    let ran_late = (mid_at - 400).max(0);
     let lag = mid_at - mid_time;
-    let allowed = 100 + ran_late + 150;
-    assert!(mid.first().is_some_and(|m| m.1.starts_with("1/")) && mid_time > 0 && (-5..=allowed).contains(&lag), "getAnimations()/currentTime {mid_time} at {mid_at} ms trails by {lag} ms (allowed {allowed}): {log}");
+    let waited = slept(start_offset + mid_time, start_offset + mid_at);
+    assert!(mid.first().is_some_and(|m| m.1.starts_with("1/")) && mid_time >= 0 && lag >= -5 && waited <= 250, "getAnimations()/currentTime {mid_time} at {mid_at} ms trails by {lag} ms, {waited} of them asleep: {log}");
     assert_eq!(field("after").first().map(|c| c.1.clone()), Some("0".into()), "getAnimations() after the end: {log}");
     assert!(during <= 40, "{during} paints in 2.4 s: the throttle was not engaged");
 }
@@ -479,5 +519,96 @@ fn unseen_kinds_of_animation() {
         eprintln!("UNSEEN {name}: {n} paints in 1.5 s");
         // Nothing is emitted for these, so the list does not change and the paints are no-ops.
         if name == "hidden" || name == "opacity0" { assert!(n <= 30, "{name}: {n} paints in 1.5 s"); }
+    }
+}
+
+/// A script that restyles, many times a second, something that paints nothing: the paints end
+/// before any raster work, whatever layers the page has, and what is shown stays right.
+#[test]
+fn a_restyle_that_paints_the_same_ends_before_the_raster() {
+    let html = |script: &str| page(script).replace("<div id=far", "<div id=ghost style='visibility:hidden;position:absolute;top:80px'>ghost</div><div style='position:sticky;top:50px;height:20px;background:#fc3'>sticky</div><div id=far");
+    let tab = unique_tab();
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    load(&h, &html("setInterval(function(){document.getElementById('ghost').style.color=(++n%2)?'red':'blue';document.getElementById('ghost').style.width=(100+n%7)+'px'},40)"));
+    let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
+    let settled = frames_for(&rx, tab, Duration::from_millis(1500));
+    let before = stats(tab);
+    let during = frames_for(&rx, tab, Duration::from_millis(1500));
+    let after = stats(tab);
+    assert!(after.unchanged >= before.unchanged + 5, "the page did not restyle, or painted all the same: {before:?} -> {after:?}");
+    assert_eq!((after.full + after.partial, during.len()), (before.full + before.partial, 0), "{before:?} -> {after:?}");
+    let last = settled.last().unwrap_or(&first);
+    assert_eq!(mismatches(&shown(last), &shown(&fresh(unique_tab(), &html("")))), 0);
+    // What does show is painted at once.
+    h.send(ToContent::Eval("document.getElementById('ghost').style.visibility='visible';1".into()));
+    let seen = frames_for(&rx, tab, Duration::from_millis(800));
+    assert!(seen.last().is_some_and(|f| mismatches(&shown(f), &shown(last)) > 0), "the element made visible was not shown");
+}
+
+/// A timer that scrolls an element and does nothing else has its paint.
+#[test]
+fn an_element_scrolled_by_a_timer_is_painted() {
+    let html = |script: &str| page(script).replace("<div id=far", "<div id=box style='position:absolute;top:150px;left:300px;width:120px;height:100px;overflow:auto;scrollbar-width:none'><div style='height:400px;background:linear-gradient(#fff,#000)'></div></div><div id=far");
+    for (steps, name) in [("box.scrollTop=65", "once"), ("box.scrollTop=20;setTimeout(function(){box.scrollTop=65},100)", "twice")] {
+        let tab = unique_tab();
+        let (sink, rx) = sink();
+        let h = spawn(tab, &sink);
+        load(&h, &html(&format!("var box;setTimeout(function(){{box=document.getElementById('box')}},300);setTimeout(function(){{{steps}}},900)")));
+        wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+        let last = settle(&h, &rx, tab).expect("a frame for the scroll");
+        assert_eq!(mismatches(&shown(&last), &shown(&fresh(unique_tab(), &html("document.getElementById('box').scrollTop=65")))), 0, "{name}");
+    }
+}
+
+/// Changes of every kind, seen and unseen, one after the other: the last frame is what a page
+/// that made them all before its first paint shows. (Laid out after each: a scroller is clamped
+/// to the content it has then.) A change taken for unseen is painted with the next one that is
+/// seen, so each run ends with a few that nobody sees and then one, of another kind in each run,
+/// that has nothing after it. (After a rest: while the tiles of the margin wait for a page that
+/// keeps changing, every change is painted. Three of the last changes are in the page's own
+/// content, two in what is painted as layers over it, and one scrolls a box.)
+#[test]
+fn unseen_and_seen_changes_in_any_order_end_in_the_right_picture() {
+    const OPS: &str = "var seed=SEED;function r(k){seed=(seed*1103515245+12345)%2147483648;return Math.floor(seed/65536)%k}\
+        function $(i){return document.getElementById(i)}\
+        function op(){switch(r(12)){\
+          case 0:$('ghost').style.color='rgb('+r(255)+',0,0)';break;\
+          case 1:$('ghost').style.width=(50+r(90))+'px';break;\
+          case 2:$('ghost').style.visibility=r(2)?'visible':'hidden';break;\
+          case 3:$('bar').style.background='rgb(0,'+r(255)+',90)';break;\
+          case 4:$('far').textContent='far '+r(99);break;\
+          case 5:$('box').scrollTop=r(300);break;\
+          case 6:$('box').firstElementChild.style.height=(400+r(4)*100)+'px';break;\
+          case 7:$('st').style.zIndex=r(3);break;\
+          case 8:$('late').innerHTML=r(2)?'<b style=\"color:#a0'+r(9)+'\">late</b>':'';break;\
+          case 9:$('float').style.display=r(2)?'none':'block';break;\
+          case 10:$('float').style.transform='translateX('+r(200)+'px)';break;\
+          case 11:$('under').style.opacity=(r(5)/4);break}}\
+        function end(j){if(j==0)$('ghost').style.visibility='hidden';\
+          else if(j<5)$('ghost').style.color='rgb(1,'+j+',2)';\
+          else [function(){$('ghost').style.visibility='visible'},function(){document.querySelector('p').style.background='#fa0'},\
+            function(){$('box').firstElementChild.style.background='#0c7'},function(){$('bar').style.background='#c0c'},\
+            function(){$('box').scrollTop=$('box').scrollTop>150?20:290},function(){$('under').style.background='#0ff'}][SEED%6]()}";
+    let html = |seed: u32, run: &str| {
+        let ops = OPS.replace("SEED", &seed.to_string());
+        page(&format!("{ops}{run}")).replace("<div id=far", "<div id=ghost style='visibility:hidden;position:absolute;top:90px;background:#8f8'>ghost</div>\
+            <div id=box style='position:absolute;top:150px;left:300px;width:120px;height:100px;overflow:auto;overflow-anchor:none;scrollbar-width:none'><div style='height:400px;background:linear-gradient(#fff,#000)'></div></div>\
+            <div id=st style='position:sticky;top:50px;height:20px;background:#fc3'>sticky</div><div id=late style='position:absolute;top:300px'></div>\
+            <div id=under style='position:absolute;top:340px;width:90px;height:40px;background:#64c'></div>\
+            <div id=float style='position:fixed;bottom:10px;left:20px;width:80px;height:30px;background:#c46'>float</div><div id=far")
+    };
+    for seed in 1..=6u32 {
+        let tab = unique_tab();
+        let (sink, rx) = sink();
+        let h = spawn(tab, &sink);
+        load(&h, &html(seed, "setTimeout(function(){var k=0;(function step(){if(k<40)op();else end(k-40);if(++k<46)setTimeout(step,k<40?25:k==40?900:120)})()},300)"));
+        let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
+        // (Until its timer has made them all: on a busy machine half a second can pass without a
+        // frame between two of them. Nothing here makes the tab paint again.)
+        let last = settle(&h, &rx, tab).unwrap_or(first);
+        let want = shown(&fresh(unique_tab(), &html(seed, "for(var k=0;k<46;k++){if(k<40)op();else end(k-40);document.body.offsetHeight}")));
+        let bad = mismatches(&shown(&last), &want);
+        assert_eq!(bad, 0, "seed {seed}: {bad} pixels differ ({:?})", stats(tab));
     }
 }

@@ -1786,13 +1786,16 @@ mod scrollbar_tests {
                 remote_revision: 0,
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 mattes: Default::default(),
+                backdrop: Default::default(),
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                unders: Default::default(),
                 seq: 1, canvas: Arc::new(Pixels::default()), tiles: None, origin: (0.0, 0.0),
                 scale: zoom, scroll: (0.0, 0.0), content: (3000.0, 5000.0), min_scroll_x: 0.0,
                 #[cfg(target_os = "android")]
                 hold_scroll: false,
                 #[cfg(target_os = "android")]
                 remote_revision: 0,
-                background: Color::WHITE, layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), blocked_buttons: Arc::new(Vec::new()),
+                background: Color::WHITE, layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(), blocked_buttons: Arc::new(Vec::new()),
             });
             app.tabs.push(tab);
         }

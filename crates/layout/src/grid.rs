@@ -3,7 +3,7 @@
 //! §8 placement (incl. §8.5 auto-placement), §11 track sizing (intrinsic
 //! sizes, maximize, flexible tracks, stretch) and §10 alignment.
 
-use crate::block::{Cb, Layouter, WidthMode};
+use crate::block::{calc_size_of_inner, is_auto_calc_size, Cb, Layouter, WidthMode};
 use crate::flex::{distribute, resolve_size, Axis, ItemEdges};
 use crate::float::Bfc;
 use crate::tree::{BoxKind, Flow, LayoutBox, WmKind};
@@ -2587,6 +2587,34 @@ impl<'a> Layouter<'a> {
         if rabbithole_style::is_stretch(child.style.width) && !child.wm_wrapper {
             return self.clamp_width(&child.style.clone(), avail_inner, aw, it.edges.pb_h);
         }
+        // `calc-size(<keyword>, expression)`: the expression of the width the
+        // keyword gives here.
+        if rabbithole_style::is_calc_size(child.style.width) && child.kind != BoxKind::Image && !child.wm_wrapper {
+            let node = rabbithole_style::calc_size_of(child.style.width);
+            let keyword = match node.as_deref() {
+                Some(rabbithole_style::MathNode::CalcSize(c)) => crate::block::innermost_keyword(&c.0),
+                _ => None,
+            };
+            if let Some(keyword) = keyword {
+                let original = child.style.clone();
+                let mut style = (*original).clone();
+                style.width = match keyword {
+                    "min-content" => Length::MinContent,
+                    "max-content" => Length::MaxContent,
+                    "fit-content" => Length::FitContent,
+                    _ => Length::Auto,
+                };
+                style.min_width = Length::Px(0.0);
+                style.max_width = Length::Auto;
+                child.style = std::rc::Rc::new(style);
+                let cache = child.intrinsic_cache.take();
+                let basis = if keyword == "stretch" { avail_inner } else { self.grid_item_width(child, it, aw, cbw) };
+                child.intrinsic_cache = cache;
+                child.style = original;
+                let w = calc_size_of_inner(child.style.width, Some(aw), basis, bb, it.edges.pb_h);
+                return self.clamp_width(&child.style.clone(), w, aw, it.edges.pb_h);
+            }
+        }
         match resolve_size(child.style.width, Some(aw), bb, it.edges.pb_h) {
             // An orthogonal item's wrapper carries no padding or border of
             // its own: a content-box width adds the item's (Grid2 §6.6).
@@ -2666,11 +2694,16 @@ impl<'a> Layouter<'a> {
         let stretch_h = matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto)
             && !it.edges.auto.top
             && !it.edges.auto.bottom
-            && (child.style.height.is_auto() || child.style.ua_default_size & 2 != 0)
+            && (child.style.height.is_auto() || child.style.ua_default_size & 2 != 0 || is_auto_calc_size(child.style.height))
             && child.kind != BoxKind::Image
             && !ratio_sized
             || rabbithole_style::is_stretch(child.style.height) && !child.wm_wrapper && child.kind != BoxKind::Image;
-        let forced = if stretch_h { Some((ah - it.edges.pb_v - it.edges.margin_sum(Axis::Column)).max(0.0)) } else { None };
+        let forced = if stretch_h {
+            let inner = (ah - it.edges.pb_v - it.edges.margin_sum(Axis::Column)).max(0.0);
+            Some(calc_size_of_inner(child.style.height, Some(ah), inner, child.style.box_sizing == BoxSizing::BorderBox, it.edges.pb_v))
+        } else {
+            None
+        };
         let cb = Cb {
             x: 0.0,
             width: aw,

@@ -23,7 +23,9 @@ impl Certificate {
     }
 }
 
-#[cfg(not(windows))]
+// Made here, in memory, on every system. The Windows provider's own maker creates its key in the
+// user's key store, which refuses some logons (an SSH session: 0x80090010). Its DTLS takes the key
+// as PKCS#8 bytes, so it need not have made it.
 fn generate(lifetime_ms: u64) -> io::Result<(DtlsCert, u64)> {
     use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
     use time::{Duration, OffsetDateTime};
@@ -40,16 +42,4 @@ fn generate(lifetime_ms: u64) -> io::Result<(DtlsCert, u64)> {
     let cert = params.self_signed(&key).map_err(io::Error::other)?;
     let identity = DtlsCert { certificate: cert.der().to_vec(), private_key: key.serialize_der() };
     Ok((identity, expires.unix_timestamp() as u64 * 1000))
-}
-
-#[cfg(windows)]
-fn generate(lifetime_ms: u64) -> io::Result<(DtlsCert, u64)> {
-    // The Windows provider owns the private key and must issue the matching certificate.
-    let identity = str0m::crypto::from_feature_flags().dtls_provider.generate_certificate()
-        .ok_or_else(|| io::Error::other("The system DTLS provider could not generate a certificate"))?;
-    let (_, parsed) = x509_parser::parse_x509_certificate(&identity.certificate)
-        .map_err(|_| io::Error::other("Invalid system DTLS certificate"))?;
-    let valid_until = parsed.validity().not_after.timestamp().max(0) as u64 * 1000;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_millis() as u64;
-    Ok((identity, valid_until.min(now.saturating_add(lifetime_ms))))
 }

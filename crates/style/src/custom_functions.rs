@@ -88,7 +88,7 @@ impl StyleSource for OriginStyle<'_> {
 
 impl<'a> FunctionSite<'a> {
     pub(super) fn new(doc: &'a Document, node: NodeId, cx: &'a MatchCtx<'_, '_, '_>, budget: &'a Cell<usize>) -> Self {
-        Self::for_element(doc, node, cx.scopes, cx.env, cx.opts.state, cx.style_source, budget)
+        Self::for_element(doc, node, cx.scopes, cx.env, cx.opts.state, cx.style_source.map(|s| s as &dyn rabbithole_css::container::StyleSource), budget)
     }
 
     pub(super) fn for_element(

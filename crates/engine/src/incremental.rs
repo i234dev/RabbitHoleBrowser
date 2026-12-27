@@ -105,6 +105,9 @@ pub struct IncrementalState {
     pub(crate) svg_selection: Option<Box<crate::svg_selection::Selections>>,
     /// Inline `<svg>` roots rasterized when the page is presented.
     pub(crate) pending_svgs: Vec<crate::present::PendingSvg>,
+    /// None of `pending_svgs` was near the painted area for this state of the page: its
+    /// generation, the inner scrolls, the area, the scroll and the pictures asked about.
+    pub(crate) svgs_far: Option<(u64, u64, rabbithole_gfx::Rect, (f32, f32), u64)>,
     /// Document area (CSS px) the embedder is about to paint: child
     /// frames and inline SVGs outside it keep their last raster until
     /// they come near. `None`: everything is rasterized when presented.
@@ -126,6 +129,9 @@ pub struct IncrementalState {
     pub(crate) parked_canvases: HashSet<NodeId>,
     /// A canvas drew since the last script task ended.
     pub(crate) canvas_drawn: bool,
+    /// An element was scrolled since the last [`Engine::settle`]: the display list was brought up
+    /// to date at once, and nothing else asks for the paint.
+    pub(crate) element_moved: bool,
     /// Inputs of the last layout, to detect changes made behind our back.
     images_seen: HashMap<NodeId, usize>,
     bg_seen: Vec<(String, usize)>,
@@ -139,14 +145,15 @@ pub struct IncrementalState {
     /// Element border boxes looked up since the last layout change
     /// (`offsetWidth` & co. read twice cost nothing).
     rects: std::cell::RefCell<HashMap<NodeId, Option<rabbithole_gfx::Rect>>>,
-    /// Border-box unions of the line fragments of every inline element
-    /// (built in one pass over the layout on first use).
-    inline_index: std::cell::RefCell<Option<HashMap<NodeId, rabbithole_gfx::Rect>>>,
+    /// Border-box unions of the line fragments of inline elements, by the
+    /// element whose box holds the lines (each made on first use).
+    inline_index: std::cell::RefCell<HashMap<NodeId, HashMap<NodeId, rabbithole_gfx::Rect>>>,
     /// Styles of unrendered elements computed since the last style flush
     /// (`getComputedStyle` inside `display: none` subtrees).
     unrendered: std::cell::RefCell<HashMap<NodeId, Option<std::rc::Rc<rabbithole_style::ComputedStyle>>>>,
-    /// How many were computed over the life of the page.
-    unrendered_computed: std::cell::Cell<usize>,
+    /// Those of their unrendered ancestors, met on the way, with them: a
+    /// script that measures a closed menu asks for one after the other.
+    unrendered_chains: std::cell::RefCell<rabbithole_style::restyle::ChainStyles>,
     /// Mutation log entries scanned since the last style flush, whether
     /// one changed the style sheets, and the nodes they changed (see
     /// [`Engine::style_chain_without_flush`]).
@@ -268,6 +275,13 @@ impl IncrementalState {
         s.style_full + s.style_incremental + s.layout_full + s.layout_incremental + s.display_lists
     }
 
+    /// Like [`Incremental::generation`], without the display lists: changes
+    /// whenever styles or boxes may have.
+    pub(crate) fn tree_generation(&self) -> u64 {
+        let s = &self.stats;
+        s.style_full + s.style_incremental + s.layout_full + s.layout_incremental
+    }
+
     /// Did the device pixel ratio change since the last call (image
     /// candidates must be selected again)?
     pub(crate) fn take_dpr_change(&mut self, dpr: f32) -> bool {
@@ -330,14 +344,18 @@ impl IncrementalState {
 
     fn clear_rects(&self) {
         self.rects.borrow_mut().clear();
-        *self.inline_index.borrow_mut() = None;
+        self.inline_index.borrow_mut().clear();
     }
 
-    /// The rect of inline element `node` from the inline index, built with
-    /// `build` when the layout changed since the last use.
-    pub(crate) fn cached_inline_rect(&self, node: NodeId, build: impl FnOnce() -> HashMap<NodeId, rabbithole_gfx::Rect>) -> Option<rabbithole_gfx::Rect> {
-        let mut idx = self.inline_index.borrow_mut();
-        idx.get_or_insert_with(build).get(&node).copied()
+    /// The rect of `node`, an element without a box, from the lines of the
+    /// box that holds it. Those are looked through once per layout.
+    pub(crate) fn cached_inline_rect(&self, layout: &rabbithole_layout::LayoutTree, doc: &Document, node: NodeId) -> Option<rabbithole_gfx::Rect> {
+        let container = layout.line_container(doc, node)?;
+        let rect = self.inline_index.borrow_mut().entry(container).or_insert_with(|| layout.inline_rects_of_container(doc, container)).get(&node).copied();
+        if verify_enabled() {
+            assert_eq!(rect, layout.inline_rect_index(doc).get(&node).copied(), "RH_VERIFY_INCREMENTAL: inline rectangle of {node}");
+        }
+        rect
     }
 
     /// Cached element rectangle lookup.
@@ -408,10 +426,10 @@ impl IncrementalState {
         }
     }
 
-    /// How many styles of unrendered elements were computed so far (each
-    /// along its whole ancestor chain).
+    /// How many styles of unrendered elements were computed so far, those of
+    /// their unrendered ancestors included.
     pub fn unrendered_styles(&self) -> usize {
-        self.unrendered_computed.get()
+        self.unrendered_chains.borrow().computed
     }
 
     /// A new display list replaced `old`.
@@ -581,7 +599,6 @@ impl Engine {
             return s.clone();
         }
         let s = self.unrendered_style_uncached(page, node);
-        page.incr.unrendered_computed.set(page.incr.unrendered_computed.get() + 1);
         page.incr.unrendered.borrow_mut().insert(node, s.clone());
         s
     }
@@ -595,7 +612,7 @@ impl Engine {
             document_base: &base_str,
         };
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-        se.style_chain_from(&page.doc, &opts, node, Some(&page.styles))
+        se.unrendered_style(&page.doc, &opts, &page.styles, node, &mut page.incr.unrendered_chains.borrow_mut())
     }
 
     /// Bring `page.styles` up to date with the DOM, stylesheets, viewport
@@ -603,6 +620,7 @@ impl Engine {
     /// dirty (see [`Engine::flush_layout`]).
     pub fn flush_style(&self, page: &mut Page) {
         page.incr.unrendered.get_mut().clear();
+        page.incr.unrendered_chains.get_mut().clear();
         *page.incr.sheet_scan.get_mut() = Default::default();
         let fonts_now = page.fonts.selection_generation();
         if page.incr.fonts_seen != Some(fonts_now) {
@@ -660,14 +678,17 @@ impl Engine {
                 let origin = page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base);
                 let mut refused = Vec::new();
                 let env = page_media_env(page, self.scripting, self.device_pixel_ratio);
-                if page.resources.background {
+                // (Bound to the document while some of its requests may be on
+                // their way: a preload becomes a sheet.)
+                let loader = if page.early.is_some() { self.loader.bound_to(page) } else { self.loader.for_files_of(page) };
+                if page.resources.in_background() {
                     let mut deferred = Vec::new();
-                    page.sheets = self.loader.for_files_of(page).collect_stylesheets_deferred(&page.doc, &page.base_url, env, &mut deferred, Some(origin), &csp, &mut refused);
+                    page.sheets = loader.collect_stylesheets_deferred(&page.doc, &page.base_url, env, &mut deferred, Some(origin), &csp, &mut refused);
                     if !deferred.is_empty() {
                         self.start_css_loads(page, deferred);
                     }
                 } else {
-                    page.sheets = self.loader.for_files_of(page).collect_stylesheets(&page.doc, &page.base_url, env, Some(origin), &csp, &mut refused);
+                    page.sheets = loader.collect_stylesheets(&page.doc, &page.base_url, env, Some(origin), &csp, &mut refused);
                 }
                 page.apply_style_refusals(refused);
                 // The cosmetic sheet is recomputed only after `load` (above);
@@ -838,7 +859,8 @@ impl Engine {
             if verify_enabled() {
                 let mut check = StyleEngine::new(&page.sheets, &env);
                 let full = check.full(&page.doc, &page.sheets, &opts);
-                if let Err(e) = check_styles(&page.doc, &page.styles, &full, &|n| page.anim.has_effects(n)) {
+                let vars = incr.style.as_ref().map_or(Ok(()), |se| check_vars(&page.doc, &page.styles, se, &check, &|n| page.anim.has_effects(n)));
+                if let Err(e) = check_styles(&page.doc, &page.styles, &full, &|n| page.anim.has_effects(n)).and(vars) {
                     panic!("RH_VERIFY_INCREMENTAL: {e}");
                 }
             }
@@ -854,6 +876,13 @@ impl Engine {
         let uses_unloaded = std::mem::take(&mut page.incr.uses_unloaded_family);
         self.load_added_fonts(page, uses_unloaded);
         page.background = canvas_background(&page.doc, &page.styles);
+        // A page of its own of the dark color scheme lies on a dark canvas (its
+        // list paints a translucent background over it). What a frame's
+        // document lies on is its embedder's to say.
+        if page.background.a < 255 && page.frame_depth == 0 && !self.embedded && !self.has_remote_parent() && crate::frames::is_dark(page.doc.html_element().and_then(|html| page.styles.get(html))) {
+            let [r, g, b] = crate::DARK_CANVAS;
+            page.background = rabbithole_gfx::Color::rgb(r, g, b);
+        }
         // Inline SVGs whose content changed are rasterized again: when the
         // root itself changed (its size may have), right away for layout;
         // otherwise the raster is only redone when the page is presented.
@@ -947,6 +976,7 @@ impl Engine {
                 rasterize_inline_svgs(page, &self.loader, Some(&roots));
             }
         }
+        self.start_used_documents(page);
         if anim_full {
             // A full restyle lists no changes: compare the elements with
             // transitions against their styles before it.
@@ -1432,6 +1462,54 @@ impl Engine {
         }
     }
 
+    /// Does the page still paint the very display list the embedder last marked painted, with no
+    /// animated picture on another frame? The canvas made from it, at the same view and scroll,
+    /// is then what a new paint would give. (A list equal to the painted one takes its place: the
+    /// next question and the next damage need no comparison.) Ask after [`Engine::present`].
+    pub fn painted_list_still_shows(&self, page: &mut Page) -> bool {
+        if page.incr.video_frame_pending || !page.incr.animated.is_empty() {
+            return false;
+        }
+        match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
+            (CanvasSync::Current(_), _) => true,
+            (CanvasSync::Stale(at), Some(prev)) if page.display_list.same_paint(prev) => {
+                page.incr.painted_dl = None;
+                page.incr.canvas = CanvasSync::Current(at);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// [`Engine::painted_list_still_shows`] for a list that did change since: is every change
+    /// outside `canvas` (what the embedder painted) and `viewport`, both in document coordinates,
+    /// and outside the last `tail` items, which the embedder keeps as layers? What was painted is
+    /// then right as it is, and stays the picture that later changes are measured against.
+    pub fn changes_are_unseen(&self, page: &Page, canvas: rabbithole_gfx::Rect, viewport: rabbithole_gfx::Rect, tail: usize) -> bool {
+        use rabbithole_gfx::Rect;
+        if page.incr.video_frame_pending {
+            return false;
+        }
+        let prev = match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
+            (CanvasSync::Current(_), _) => None,
+            (CanvasSync::Stale(_), Some(prev)) => Some(prev),
+            _ => return false,
+        };
+        if prev.is_some_and(|prev| !page.display_list.same_tail(prev, tail)) {
+            return false;
+        }
+        [canvas, viewport].iter().all(|area| {
+            let at = (area.x, area.y);
+            let seen = Rect::new(-2.0, -2.0, area.w + 4.0, area.h + 4.0);
+            let list = match prev {
+                Some(prev) => rabbithole_layout::display_list_damage(prev, &page.display_list, at),
+                None => Some(Vec::new()),
+            };
+            let (Some(list), Some(pictures)) = (list, page.incr.animated_damage(&page.display_list, at)) else { return false };
+            list.iter().chain(&pictures).all(|r| r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() && r.intersect(&seen).is_empty())
+        })
+    }
+
     /// Rebuild the display list if layout or paint inputs changed.
     pub fn flush_display_list(&self, page: &mut Page) {
         self.drop_forced_contents(page);
@@ -1627,6 +1705,27 @@ impl Engine {
         // (Joined rectangles and those of the pictures may cut a 3D group again.)
         let all = rabbithole_layout::merge_damage(list.into_iter().chain(pictures).collect());
         Some((rabbithole_layout::hold_groups_moved(&page.display_list.items, all, origin, None)?, list_changed))
+    }
+
+    /// [`Engine::paint_damage_detail`] for an embedder whose canvas holds only the first items of the
+    /// list, `old` of the list it was painted from (`None`: all of them) and `new` of this one.
+    /// `None` also when the canvas looks the same with another number of items.
+    pub fn paint_damage_of_base(&self, page: &mut Page, origin: (f32, f32), old: Option<usize>, new: usize) -> Option<(Vec<rabbithole_gfx::Rect>, bool)> {
+        self.present(page);
+        let before = match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
+            (CanvasSync::Current(s), _) if s == origin => &page.display_list,
+            (CanvasSync::Stale(s), Some(prev)) if s == origin => prev,
+            _ => return None,
+        };
+        let before = &before.items[..];
+        let before = match old { Some(n) => before.get(..n)?, None => before };
+        let now = page.display_list.items.get(..new)?;
+        let list = if page.incr.video_frame_pending { rabbithole_layout::video_items_damage(before, now, origin) } else { rabbithole_layout::items_damage(before, now, origin) }?;
+        if list.is_empty() && before.len() != now.len() { return None; }
+        let list_changed = !list.is_empty();
+        let pictures = page.incr.animated_damage(&page.display_list, origin)?;
+        let all = rabbithole_layout::merge_damage(list.into_iter().chain(pictures).collect());
+        Some((rabbithole_layout::hold_groups_moved(now, all, origin, None)?, list_changed))
     }
 
     /// Diagnostics (scroll statistics): why [`Engine::paint_damage_since`]
@@ -2059,6 +2158,15 @@ fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &
                 }
             }
         }
+    }
+}
+
+/// The same for the custom properties, which can differ where no declaration reads them.
+fn check_vars(doc: &Document, inc: &rabbithole_style::StyledTree, engine: &StyleEngine, full: &StyleEngine, animated: &dyn Fn(NodeId) -> bool) -> Result<(), String> {
+    let nodes = (Document::ROOT..doc.nodes.len()).filter(|&n| doc.is_connected(n) && doc.element(n).is_some() && doc.ancestor_or_self(n, animated).is_none());
+    match engine.custom_properties_differ(full, inc, nodes) {
+        Some(n) => Err(format!("custom properties of <{}> (node {n}) differ from a full restyle", doc.tag(n).unwrap_or("?"))),
+        None => Ok(()),
     }
 }
 

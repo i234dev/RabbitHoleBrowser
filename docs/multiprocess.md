@@ -129,7 +129,9 @@ planned under the policy of its own site. When the response head is there, a
 download goes to the download manager and a 204 or 205 ends the load. Either
 way the tab is as it was. For a document `App::on_arrived` swaps the renderer
 and offers it the open response, so the server is asked once. The offer
-belongs to one tab and epoch and is dropped with them. The body is not read
+belongs to one tab and epoch and is dropped with them. The process for
+the site asked for starts with the request (`ipc::host::ahead`), not with the
+answer, unless it would take the last free place; it ends if no document comes. The body is not read
 in between, and the last picture of the old page stays until the new page has
 one. If the pool has no free place, or the tab shows nothing, the swap comes
 first as described above. A navigation another window starts in this one
@@ -139,6 +141,12 @@ In the same process the renderer keeps its page the same way. `pagehide` and
 `unload` run when a document takes the page's place. A load that brings none
 ends with `FromContent::NoDocument`. A tab opened for a link closes if it
 gets only a download.
+
+Both ends count the messages that start or end a load. The renderer answers
+each with its number (`FromContent::LoadSeen`): what it sent before the last
+one is of an earlier load. Such a document is shown, and takes its place in
+the history, while the tab goes on waiting; such an end is not the end of
+the load the tab shows.
 
 While a load that the page started is pending, the address field keeps the
 address of the page on show. An address the user chose shows at once, and
@@ -407,8 +415,10 @@ inbound handles. Control payloads are limited to 64 MiB. macOS sends pixel
 fragments of up to 64 KiB under a separate message kind.
 
 On Unix, the child inherits the socket on fd 3. Linux sets
-`PR_SET_PDEATHSIG(SIGKILL)`. Windows uses a local pipe and a job object.
-Renderers exit on channel EOF. A disposable response parser uses a separate
+`PR_SET_PDEATHSIG(SIGKILL)`, which follows the thread that started the child.
+On macOS a thread of the child watches the browser process with `kqueue` and
+ends the child when it is gone. Windows uses a local pipe and a job object.
+Renderers also exit on channel EOF. A disposable response parser uses a separate
 channel with its own first message and no tab protocol.
 
 ### Serialization

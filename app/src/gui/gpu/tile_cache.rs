@@ -292,8 +292,16 @@ impl TileCache {
             }
         }
         let visible_missing = missing.iter().filter(|&&i| wants[i].visible).count();
-        let unused = self.entries.values().filter(|e| e.last_used < now).count();
-        let available = self.free.len() + (self.cfg.capacity_slots.saturating_sub(self.next_slot as usize)) + unused;
+        let room = |c: &TileCache| c.free.len() + c.cfg.capacity_slots.saturating_sub(c.next_slot as usize) + c.entries.values().filter(|e| e.last_used < now).count();
+        let mut available = room(self);
+        if visible_missing > available {
+            // The tiles around the page area make room for the ones in it.
+            for w in wants.iter().filter(|w| !w.visible) {
+                if let Some(e) = self.entries.get_mut(&w.key) { e.last_used = now - 1; }
+            }
+            stale.retain(|&i| wants[i].visible);
+            available = room(self);
+        }
         if visible_missing > available {
             self.stats.full += 1;
             // The pins are harmless, nothing else was touched.

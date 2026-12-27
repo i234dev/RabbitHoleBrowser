@@ -8,7 +8,7 @@ use crate::values::{self, ColorValue, LengthContext};
 use crate::{FontFace, FontSource, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use rabbithole_css::selector::{Compound, MatchState, Pseudo, Selector, SelectorMatcher, Specificity};
 use rabbithole_css::selector::{is_host_selector, is_part_selector, is_slotted_selector, matches_part, matches_slotted};
-use rabbithole_css::{declaration_uses_attr as uses_attr, parse_declaration_list, parse_stylesheet, rollback_keyword, value_uses_custom_function as has_call, Declaration, FunctionRule, PseudoElement, Rollback, Rule, StyleRule, Token};
+use rabbithole_css::{declaration_uses_attr as uses_attr, parse_declaration_list, parse_declaration_list_in, parse_stylesheet, rollback_keyword, value_uses_custom_function as has_call, Declaration, FunctionRule, PseudoElement, Rollback, Rule, StyleRule, Token};
 use rabbithole_dom::{Document, NodeId};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -226,7 +226,16 @@ impl IndexedRule {
     fn container_matches(&self, doc: &Document, node: NodeId, cx: &MatchCtx) -> bool {
         match &self.container {
             None => true,
-            Some(q) => rabbithole_css::container::matches(q, doc, node, self.selector.pseudo_element.is_some(), cx.opts.state, cx.style_source, cx.env),
+            Some(q) => {
+                let pseudo = self.selector.pseudo_element.is_some();
+                if let Some(asked) = cx.own_asked.filter(|_| pseudo && (cx.opts.state.containers.contains_key(&node)
+                    || q.iter().any(|q| q.uses_style() || q.clauses.iter().any(|c| c.name.is_some()))))
+                {
+                    asked.set(true);
+                    return false;
+                }
+                rabbithole_css::container::matches(q, doc, node, pseudo, cx.opts.state, cx.style_source.map(|s| s as _), cx.env)
+            }
         }
     }
 }
@@ -280,8 +289,10 @@ impl RuleIndex {
 
 /// What [`ScopeIndex::insert_doc_sheets`] changed.
 pub(crate) struct InsertedSheets {
-    /// The subject of every new rule has one of these.
-    pub(crate) features: DocRuleFeatures,
+    /// The subject of every rule that went has one of these.
+    pub(crate) removed: DocRuleFeatures,
+    /// The rules that came.
+    pub(crate) added: AddedRules,
     /// The new rules are `doc.rules[n..]` and the old ones kept their
     /// indices (`None`: the document index was built again).
     pub(crate) appended_from: Option<usize>,
@@ -289,17 +300,64 @@ pub(crate) struct InsertedSheets {
     pub(crate) keyframes: Vec<String>,
 }
 
-/// Add the features the subject of `style` must have (one of them) to
-/// `out`; false when the rule styles something other than its subject
-/// element or has no such feature.
-fn style_rule_features(style: &StyleRule, out: &mut DocRuleFeatures) -> bool {
-    if style.layer.is_some() || style.scopes.is_some() {
-        return false;
+/// Rules a document got since its last restyle: only the elements their selectors match now get
+/// another style from them. (One they match later, after a change of the document or of the
+/// state, is found like for any other rule.)
+#[derive(Default)]
+pub(crate) struct AddedRules {
+    /// The declarations of each rule, which tell it in the index.
+    decls: Vec<std::sync::Arc<[Declaration]>>,
+    /// The subject of every one has one of these, unless `any`.
+    features: DocRuleFeatures,
+    any: bool,
+}
+
+impl AddedRules {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.decls.is_empty()
     }
-    for sel in style.selectors.iter() {
-        if is_slotted_selector(sel) || is_part_selector(sel) || is_host_selector(sel) || rabbithole_css::selector::may_match_host(sel) {
-            return false;
+
+    pub(crate) fn extend(&mut self, other: AddedRules) {
+        self.decls.extend(other.decls);
+        self.any |= other.any;
+        self.features.extend(other.features);
+    }
+
+    fn add(&mut self, style: &StyleRule) {
+        self.decls.push(style.declarations.clone());
+        self.any |= !style_rule_features(style, &mut self.features);
+    }
+
+    /// The elements of the document's tree some of the rules match.
+    pub(crate) fn matched(&self, index: &RuleIndex, doc: &Document, state: &MatchState, out: &mut Vec<NodeId>) {
+        let ptr = |d: &std::sync::Arc<[Declaration]>| std::sync::Arc::as_ptr(d) as *const Declaration as usize;
+        let mine: HashSet<(usize, usize)> = self.decls.iter().map(|d| (ptr(d), d.len())).collect();
+        let is_new: Vec<bool> = index.rules.iter().map(|r| !r.is_ua && mine.contains(&(ptr(&r.decls), r.decls.len()))).collect();
+        let mut candidates = Vec::new();
+        for n in doc.descendants(Document::ROOT) {
+            let Some(el) = doc.element(n) else { continue };
+            if !self.any && !self.features.may_match(el) {
+                continue;
+            }
+            index.candidates(doc, n, &mut candidates);
+            if candidates.iter().any(|&i| is_new[i] && rabbithole_css::matches_with(&index.rules[i].selector, doc, n, state)) {
+                out.push(n);
+            }
         }
+    }
+}
+
+/// Does the rule style nothing but the elements of the document its selectors match (and their
+/// pseudo-elements), wherever it stands among the layers?
+fn plain_style_rule(style: &StyleRule) -> bool {
+    style.layer.is_none() && style.scopes.is_none() && !style.selectors.iter().any(|sel|
+        is_slotted_selector(sel) || is_part_selector(sel) || is_host_selector(sel) || rabbithole_css::selector::may_match_host(sel))
+}
+
+/// Add the features the subject of a [`plain_style_rule`] must have (one of them) to
+/// `out`; false when it has no such feature.
+fn style_rule_features(style: &StyleRule, out: &mut DocRuleFeatures) -> bool {
+    for sel in style.selectors.iter() {
         let Some(keys) = sel.compounds.last().and_then(|compound| subject_cover(compound, 0)) else {
             return false;
         };
@@ -325,6 +383,13 @@ pub(crate) struct DocRuleFeatures {
 }
 
 impl DocRuleFeatures {
+    fn extend(&mut self, other: DocRuleFeatures) {
+        self.ids.extend(other.ids);
+        self.classes.extend(other.classes);
+        self.tags.extend(other.tags);
+        self.attrs.extend(other.attrs);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.ids.is_empty() && self.classes.is_empty() && self.tags.is_empty() && self.attrs.is_empty()
     }
@@ -579,6 +644,8 @@ pub(crate) struct ScopeIndex {
     pub(crate) has_style_queries: bool,
     /// Some rule is inside `@starting-style`.
     pub(crate) has_starting_rules: bool,
+    /// The custom properties the `@container` queries name.
+    pub(crate) query_names: crate::vars::Names,
     /// Some rule has an `@container` query.
     pub(crate) has_container_queries: bool,
     /// Some rule styles a carousel pseudo-element.
@@ -643,7 +710,7 @@ impl ScopeIndex {
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
         ua_only.add_ua_rules(&ua_rules, env);
-        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, has_starting_rules: false, has_container_queries: false, has_carousel: false, registrations: crate::registered::build(author, env) };
+        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_starting_rules: false, has_style_queries: false, query_names: Default::default(), has_container_queries: false, has_carousel: false, registrations: crate::registered::build(author, env) };
         ix.rebuild_shadow(author, env);
         ix
     }
@@ -705,7 +772,8 @@ impl ScopeIndex {
 
         // The rules that differ between the old and new sheets of each gap
         // between sheets both lists hold.
-        let mut features = DocRuleFeatures::default();
+        let mut removed = DocRuleFeatures::default();
+        let mut added = AddedRules::default();
         let mut keyframes: Vec<String> = Vec::new();
         let (mut oi, mut ni) = (0, 0);
         for boundary in old_common.iter().map(Some).chain(std::iter::once(None)) {
@@ -742,14 +810,23 @@ impl ScopeIndex {
             let suffix = old_gap[prefix..].iter().rev().zip(new_gap[prefix..].iter().rev()).take_while(|(a, b)| same_rule(a, b)).count();
             let old_mid = &old_gap[prefix..old_gap.len() - suffix];
             let new_mid = &new_gap[prefix..new_gap.len() - suffix];
-            for (rule, _) in old_mid.iter().chain(new_mid) {
+            for (rule, new) in old_mid.iter().map(|r| (r.0, false)).chain(new_mid.iter().map(|r| (r.0, true))) {
                 match rule {
-                    Rule::Style(style) if style_rule_features(style, &mut features) => {}
+                    Rule::Style(style) if new && plain_style_rule(style) => added.add(style),
+                    // (What a rule that went used to match is not known: its subjects' features are.)
+                    Rule::Style(style) if !new && plain_style_rule(style) && style_rule_features(style, &mut removed) => {}
                     // Read again with the other auxiliary data of the sheets.
                     Rule::FontFace(_) | Rule::ColorProfile { .. } => {}
                     // (Their names are found below, inactive groups included.)
                     Rule::Keyframes { .. } => {}
-                    _ => return None,
+                    // (Read into the sheet, or refused, before: nothing here looks at it.)
+                    Rule::Import { layer: None, .. } => {}
+                    rule => {
+                        if crate::restyle::debug_enabled() {
+                            eprintln!("[incr] sheets changed by a rule that restyles everything (new: {new}): {:.200}", format!("{rule:?}"));
+                        }
+                        return None;
+                    }
                 }
             }
         }
@@ -762,13 +839,13 @@ impl ScopeIndex {
                 self.doc_rules.push((sheet.rules.clone(), sheet.base_url.clone()));
             }
             self.doc_sources = new_sources;
-            return Some(InsertedSheets { features, appended_from: Some(first_new), keyframes });
+            return Some(InsertedSheets { removed, added, appended_from: Some(first_new), keyframes });
         }
 
         let mut ua_rules = Vec::new();
         ua_sheet().active_rules(env, &mut ua_rules);
         (self.doc, self.doc_sources, self.doc_rules) = Self::build_doc(author, env, &ua_rules);
-        Some(InsertedSheets { features, appended_from: None, keyframes })
+        Some(InsertedSheets { removed, added, appended_from: None, keyframes })
     }
 
     /// Re-index the shadow-root scoped sheets of `author` (the
@@ -835,6 +912,19 @@ impl ScopeIndex {
         let scopes = || std::iter::once(&self.doc).chain(self.by_root.values().map(|&i| &self.shadow[i]));
         self.has_starting_rules = scopes().any(|index| index.rules.iter().any(|r| r.starting));
         self.has_style_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.as_ref().is_some_and(|q| q.iter().any(|q| q.uses_style()))));
+        let mut query_names = crate::vars::Names::default();
+        for query in scopes().flat_map(|index| index.rules.iter()).filter_map(|r| r.container.as_ref()).flat_map(|q| q.iter()) {
+            for text in query.clauses.iter().map(|c| c.query.as_str()).filter(|t| t.contains("--")) {
+                if text.contains('\\') {
+                    query_names = crate::vars::Names::ALL;
+                }
+                for (at, _) in text.match_indices("--") {
+                    let end = text[at..].find(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '-' && c != '_').map_or(text.len(), |n| at + n);
+                    query_names.add(&text[at..end]);
+                }
+            }
+        }
+        self.query_names = query_names;
         self.has_container_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.is_some()));
         self.has_carousel = scopes().any(|index| index.rules.iter().any(|r| {
             matches!(r.selector.pseudo_element, Some(PseudoElement::Carousel(_))) || r.decls.iter().any(|d| d.name == "scroll-target-group")
@@ -919,6 +1009,8 @@ pub(crate) struct ElementOut {
     /// `sibling-count()`, so it must be restyled whenever its parent's list
     /// of child elements changes.
     pub(crate) sibling_dep: bool,
+    /// The custom properties its declarations (and those of its pseudo-elements) name.
+    pub(crate) reads: crate::vars::Names,
 }
 
 /// Parsed `style` attributes and presentational hints, keyed by source
@@ -931,6 +1023,9 @@ pub(crate) struct DeclCache {
     /// Sampled custom properties whose underlying value came from attr().
     pub(crate) samples_attr: std::collections::HashSet<String>,
     map: HashMap<String, Rc<Vec<Declaration>>>,
+    /// `style` attributes read in quirks mode: the same text can mean
+    /// something else than in `map`.
+    quirks_map: HashMap<String, Rc<Vec<Declaration>>>,
     empty: Option<Rc<Vec<Declaration>>>,
 }
 
@@ -948,6 +1043,23 @@ impl DeclCache {
         }
         let d = Rc::new(parse_declaration_list(src));
         self.map.insert(src.to_string(), d.clone());
+        d
+    }
+
+    /// A `style` attribute; unlike presentational hints, it takes the
+    /// quirks of its document.
+    fn parse_attribute(&mut self, src: &str, quirks: bool) -> Rc<Vec<Declaration>> {
+        if !quirks {
+            return self.parse(src);
+        }
+        if let Some(d) = self.quirks_map.get(src) {
+            return d.clone();
+        }
+        if self.quirks_map.len() > 50_000 {
+            self.quirks_map.clear();
+        }
+        let d = Rc::new(parse_declaration_list_in(src, true));
+        self.quirks_map.insert(src.to_string(), d.clone());
         d
     }
 }
@@ -1051,7 +1163,10 @@ pub(crate) struct MatchCtx<'a, 'b, 'o> {
     /// of descendant/child selectors), when the traversal maintains one.
     pub(crate) bloom: Option<&'b crate::restyle::AncestorBloom>,
     /// Styles of the ancestors (for container style queries).
-    pub(crate) style_source: Option<&'b dyn rabbithole_css::container::StyleSource>,
+    pub(crate) style_source: Option<&'b StyledSoFar<'b>>,
+    /// Set while the element itself is computed: the rules of its pseudo-elements whose container
+    /// query can ask about it do not match yet, and are noted here (see [`compute_element`]).
+    pub(crate) own_asked: Option<&'b std::cell::Cell<bool>>,
 }
 
 /// The styles and custom properties computed so far by a traversal.
@@ -1062,15 +1177,31 @@ pub(crate) struct StyledSoFar<'a> {
     /// `getComputedStyle()` target), which the tree does not hold; the flag
     /// says an ancestor in the chain is `display: none` (no box at all).
     pub(crate) overlay: Option<&'a std::cell::RefCell<HashMap<NodeId, (Rc<ComputedStyle>, Rc<Vars>, bool)>>>,
+    /// The element whose pseudo-elements are matched now: what it was just computed to be, not
+    /// what it was before (which is what `styles` and `vars` still hold).
+    pub(crate) own: Option<(NodeId, Rc<ComputedStyle>, Rc<Vars>)>,
 }
 
 impl StyledSoFar<'_> {
     fn style_of(&self, n: NodeId) -> Option<Rc<ComputedStyle>> {
+        if let Some((_, style, _)) = self.own.as_ref().filter(|o| o.0 == n) {
+            return Some(style.clone());
+        }
         self.styles.get(n).and_then(|s| s.clone()).or_else(|| self.overlay.and_then(|o| o.borrow().get(&n).map(|e| e.0.clone())))
     }
 
     fn vars_of(&self, n: NodeId) -> Option<Rc<Vars>> {
+        if let Some((_, _, vars)) = self.own.as_ref().filter(|o| o.0 == n) {
+            return Some(vars.clone());
+        }
         self.vars.get(n).and_then(|v| v.clone()).or_else(|| self.overlay.and_then(|o| o.borrow().get(&n).map(|e| e.1.clone())))
+    }
+
+    /// The style of the document element, the first one styled.
+    fn root_style(&self) -> Option<Rc<ComputedStyle>> {
+        let (n, style) = self.styles.iter().enumerate().find_map(|(n, s)| Some((n, s.as_ref()?)))
+            .or_else(|| self.own.as_ref().map(|o| (o.0, &o.1)))?;
+        Some(self.own.as_ref().filter(|o| o.0 <= n).map_or(style, |o| &o.1).clone())
     }
 
     fn query_property(vars: &Vars, name: &str) -> Option<Vec<Token>> {
@@ -1132,7 +1263,7 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
     fn compute_value(&self, n: NodeId, name: &str, value: &[Token], viewport: (f32, f32)) -> Option<Option<Vec<Token>>> {
         let reg = crate::registered::lookup(name)?;
         let style = self.style_of(n)?;
-        let root_fs = self.styles.iter().flatten().next().map_or(16.0, |s| s.font_size);
+        let root_fs = self.root_style().map_or(16.0, |s| s.font_size);
         let ctx = crate::registered::context(&style, root_fs, viewport);
         crate::values::set_calc_context(ctx);
         let previous = crate::values::current_color();
@@ -1145,8 +1276,7 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
     fn font_metrics(&self, n: NodeId) -> [f32; 4] {
         let of = |s: &ComputedStyle| (s.unzoomed_font_size(), s.line_height_px() / if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 });
         let (fs, lh) = self.style_of(n).map_or((16.0, 0.0), |s| of(&s));
-        // (The document element is the first element styled.)
-        let (rfs, rlh) = self.styles.iter().flatten().next().map_or((16.0, 0.0), |s| of(s));
+        let (rfs, rlh) = self.root_style().map_or((16.0, 0.0), |s| of(&s));
         [fs, lh, rfs, rlh]
     }
 
@@ -1175,7 +1305,32 @@ pub(crate) fn compute_element<'a>(
     matched: &mut Vec<Matched<'a>>,
     memo: Option<&mut Option<VarsMemo>>,
 ) -> ElementOut {
-    let mut out = compute_element_shared(doc, node, parent, parent_vars, root_font_size, cx, decls, share, candidates, matched, memo);
+    let (mut share, mut memo) = (share, memo);
+    let mut out = if cx.scopes.has_container_queries {
+        // The first container of a pseudo-element is its own element, with the style it gets now
+        // (CSS Conditional 5 §5): where a rule asks about that, the element is computed first.
+        let asked = std::cell::Cell::new(false);
+        let samples = (!decls.samples.is_empty()).then(|| (decls.samples.clone(), decls.samples_attr.clone()));
+        let MatchCtx { scopes, env, opts, matcher, bloom, style_source, .. } = *cx;
+        let first = MatchCtx { scopes, env, opts, matcher, bloom, style_source, own_asked: Some(&asked) };
+        let out = compute_element_shared(doc, node, parent, parent_vars, root_font_size, &first, decls, share.as_deref_mut(), candidates, matched, memo.as_deref_mut());
+        if asked.get() && !out.style.display.is_none() {
+            if let Some((values, attrs)) = samples {
+                (decls.samples, decls.samples_attr) = (values, attrs);
+            }
+            let own = Some((node, out.style.clone(), out.vars.clone()));
+            let so_far = match style_source {
+                Some(s) => StyledSoFar { styles: s.styles, vars: s.vars, overlay: s.overlay, own },
+                None => StyledSoFar { styles: &[], vars: &[], overlay: None, own },
+            };
+            let second = MatchCtx { scopes, env, opts, matcher, bloom, style_source: Some(&so_far), own_asked: None };
+            compute_element_shared(doc, node, parent, parent_vars, root_font_size, &second, decls, share, candidates, matched, memo)
+        } else {
+            out
+        }
+    } else {
+        compute_element_shared(doc, node, parent, parent_vars, root_font_size, cx, decls, share, candidates, matched, memo)
+    };
     // (Outside the shared cache: relevancy is per element.)
     if out.style.content_visibility_auto {
         use crate::computed::Display as D;
@@ -1307,7 +1462,7 @@ fn compute_element_shared<'a>(
     // Style attribute: beats every selector.
     let mut style_attr = match doc.attr(node, "style") {
         Some(_) if !doc.csp_blocked_style_attrs.is_empty() && doc.csp_blocked_style_attrs.contains(&node) => decls.none(),
-        Some(v) => decls.parse(v),
+        Some(v) => decls.parse_attribute(v, doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks),
         None => decls.none(),
     };
     let _sampled = attr_origin::SampledScope::enter(&decls.samples_attr);
@@ -1359,8 +1514,20 @@ fn compute_element_shared<'a>(
         }
     }
     crate::values::set_container_unit_basis(cq_w, cq_h);
+    // Functions and attributes can name any.
+    let reads = if need_attrs || functions.is_some() { crate::vars::Names::ALL } else {
+        let mut reads = crate::vars::Names::default();
+        for d in matched.iter().map(|m| m.decl).chain(presentational.iter()).chain(style_attr.iter()) {
+            reads.add_written(&d.value);
+            if d.name.starts_with("--") {
+                reads.add(&d.name);
+            }
+        }
+        reads
+    };
     let mut out = cascade_matched(doc, node, matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
     // (Such a style is not shared: the scope is there only with `need_attrs`.)
+    out.reads = reads;
     out.sibling_dep = need_attrs && TREE_POS_READ.with(std::cell::Cell::get);
     if let (Some(cache), Some(k)) = (share, key) {
         if cache.map.len() > 200_000 {
@@ -2010,7 +2177,7 @@ fn cascade_matched(
     }
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
-    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep, sibling_dep: false };
+    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep, sibling_dep: false, reads: Default::default() };
     if out.style.display.is_none() || pseudo_local.is_empty() {
         return out;
     }
@@ -2179,8 +2346,9 @@ fn rollback_removes(winner: &Matched, other: &Matched, kind: Rollback) -> bool {
 
 /// Resolve winning rollback declarations in a sorted declaration list.
 /// `revert-rule` drops the declarations of the winning rule, including
-/// one ordered run of declarations in a nested style block.
-fn rollback_mask(local: &[Matched], keyword: impl Fn(usize) -> Option<Rollback>) -> Vec<bool> {
+/// one ordered run of declarations in a nested style block. Gives the
+/// declarations left, in the order they apply.
+fn rolled_back(local: &[Matched], keyword: impl Fn(usize) -> Option<Rollback>) -> Vec<usize> {
     let mut removed = vec![false; local.len()];
     // `all: revert[-layer]` rolls back every property it wins for: the
     // declarations before it from the same origin (and later layers).
@@ -2192,7 +2360,7 @@ fn rollback_mask(local: &[Matched], keyword: impl Fn(usize) -> Option<Rollback>)
         removed[i] = true;
         for j in 0..i {
             let n = local[j].decl.name.as_str();
-            if n.starts_with("--") || n == "direction" || n == "unicode-bidi" {
+            if outside_all(n) {
                 continue;
             }
             if rollback_removes(&local[i], &local[j], kind) {
@@ -2200,6 +2368,8 @@ fn rollback_mask(local: &[Matched], keyword: impl Fn(usize) -> Option<Rollback>)
             }
         }
     }
+    // Declarations that apply after a later `all`: (declaration, `all`).
+    let mut moved: Vec<(usize, usize)> = Vec::new();
     let mut done: Vec<&str> = Vec::new();
     for i in (0..local.len()).rev() {
         let name = local[i].decl.name.as_str();
@@ -2218,16 +2388,49 @@ fn rollback_mask(local: &[Matched], keyword: impl Fn(usize) -> Option<Rollback>)
                     removed[j] = true;
                 }
             }
+            // `all: unset; display: revert`: the property is rolled back
+            // past the `all` too, which stays for the other ones.
+            let is_all = |j: &usize| !removed[*j] && local[*j].decl.name == "all";
+            let rolled = |j: &usize| rollback_removes(&local[w], &local[*j], kind);
+            if outside_all(name) || name == "all" {
+                continue;
+            }
+            let Some(last) = (0..w).rev().filter(is_all).find(rolled) else { continue };
+            let from = (0..last).rev().filter(is_all).find(|j| !rolled(j)).map_or(0, |j| j + 1);
+            moved.retain(|(j, _)| local[*j].decl.name != name);
+            let before = moved.len();
+            moved.extend((from..last).filter(|&j| !removed[j] && local[j].decl.name == name).map(|j| (j, last)));
+            if moved.len() == before && !(last..local.len()).any(|j| !removed[j] && local[j].decl.name == name) {
+                // Nothing below declares it: the keyword itself applies, as `unset`.
+                removed[w] = false;
+                break;
+            }
         }
         done.push(name);
     }
-    removed
+    if moved.is_empty() {
+        return (0..local.len()).filter(|&i| !removed[i]).collect();
+    }
+    let mut order = Vec::with_capacity(local.len());
+    for i in 0..local.len() {
+        if !removed[i] && !moved.iter().any(|(j, _)| *j == i) {
+            order.push(i);
+        }
+        if local[i].decl.name == "all" {
+            order.extend(moved.iter().filter(|(j, all)| *all == i && !removed[*j]).map(|(j, _)| *j));
+        }
+    }
+    order
+}
+
+/// A property that `all` does not set.
+fn outside_all(name: &str) -> bool {
+    name.starts_with("--") || name == "direction" || name == "unicode-bidi"
 }
 
 fn roll_back(local: &mut Vec<Matched>) {
-    let removed = rollback_mask(local, |i| rollback_keyword(local[i].decl));
-    let mut decisions = removed.into_iter();
-    local.retain(|_| !decisions.next().unwrap());
+    let order = rolled_back(local, |i| rollback_keyword(local[i].decl));
+    *local = order.into_iter().map(|i| local[i]).collect();
 }
 
 /// Apply sorted declarations on top of a style inherited from `parent`.
@@ -2263,7 +2466,7 @@ fn apply_declarations(
                     // An identifier assembled at computed-value time may
                     // still be invalid for the receiving property.
                     !m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("ident")))
-                        || supports_declaration(&m.decl.name, rabbithole_css::function::trim(value)) != Some(false)
+                        || substituted_value_valid(&m.decl.name, rabbithole_css::function::trim(value)) != Some(false)
                 })
                 .unwrap_or_else(|| vec![Token::Ident("unset".into())]);
             substituted_rollback |= rabbithole_css::value_rollback_keyword(&value).is_some();
@@ -2277,7 +2480,7 @@ fn apply_declarations(
             // (`env()` fails the same way: CSS Environment Variables 1 §3.)
             let uses_var = m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env")));
             let value = match substitute_property(&m.decl.value, vars, None) {
-                Some(v) if uses_var && wide_keyword(rabbithole_css::function::trim(&v)).is_none() && supports_declaration(&m.decl.name, rabbithole_css::function::trim(&v)) == Some(false) => unset(),
+                Some(v) if uses_var && wide_keyword(rabbithole_css::function::trim(&v)).is_none() && substituted_value_valid(&m.decl.name, rabbithole_css::function::trim(&v)) == Some(false) => unset(),
                 Some(v) => v,
                 None if uses_var => unset(),
                 None => continue,
@@ -2293,8 +2496,8 @@ fn apply_declarations(
     // same origin, layer and rule boundaries as for literal keywords.
     if substituted_rollback {
         let matches: Vec<_> = resolved.iter().map(|(m, _)| **m).collect();
-        let mut removed = rollback_mask(&matches, |i| rabbithole_css::value_rollback_keyword(&resolved[i].1)).into_iter();
-        resolved.retain(|_| !removed.next().unwrap());
+        let order = rolled_back(&matches, |i| rabbithole_css::value_rollback_keyword(&resolved[i].1));
+        resolved = order.into_iter().map(|i| resolved[i].clone()).collect();
     }
 
     // `zoom`: an element that changes the effective zoom inherits the
@@ -2365,6 +2568,8 @@ fn apply_declarations(
             "all" => {
                 if let Some(keyword) = wide_keyword(value) {
                     style.color_scheme_dark = keyword != Wide::Initial && parent.color_scheme_dark;
+                    size_keyword = apply_font_size(value, &mut style, parent, &parent_ctx);
+                    size_declared = size_keyword.is_some();
                 }
             }
             _ => {}
@@ -2373,12 +2578,13 @@ fn apply_declarations(
     // The element's font (for `ch` / `ex`): family, weight and style
     // applied ahead of the other declarations (applied again in order).
     // (Most elements declare none of them and keep the parent's font.)
-    let names_font = |name: &str| matches!(name, "font" | "font-family" | "font-weight" | "font-style" | "font-stretch" | "font-width");
+    let names_font = |name: &str| matches!(name, "font" | "font-family" | "font-weight" | "font-style" | "font-stretch" | "font-width" | "all");
     let mut font_probe = (uses_lh || resolved.iter().any(|(m, _)| names_font(&m.decl.name))).then(|| style.clone());
     if let Some(probe) = &mut font_probe {
         for (matched, value) in &resolved {
             let name = matched.decl.name.as_str();
             if names_font(name) {
+                let name = if name == "all" { "font" } else { name };
                 let ctx = ApplyCtx { len: parent_ctx, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
                 apply_property(name, value, probe, parent, &ctx);
             }
@@ -2440,6 +2646,7 @@ fn apply_declarations(
     // backgrounds, shadows...) is the element's final color, whatever the
     // declaration order. (In `color` itself it is the parent's.)
     let scheme_dark = style.color_scheme_dark;
+    let settled_size = (style.font_size, style.font_size_keyword);
     let previous_scheme = crate::values::set_scheme_dark(scheme_dark);
     crate::values::set_current_color(Some(parent.color));
     crate::color_model::set_current(parent.color_components.as_ref().map(|c| c.0));
@@ -2459,6 +2666,10 @@ fn apply_declarations(
         if matches!(name, "color" | "writing-mode" | "-webkit-writing-mode" | "direction") {
             let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
             apply_property(name, value, &mut style, parent, &ctx);
+        } else if name == "all" {
+            let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+            apply_property("color", value, &mut style, parent, &ctx);
+            apply_property("writing-mode", value, &mut style, parent, &ctx);
         }
     }
     crate::values::set_current_color(Some(style.color));
@@ -2517,11 +2728,13 @@ fn apply_declarations(
             track_current_color(&mut style, parent, "background-image", &image_current_color(value));
         }
         if name == "all" {
+            // (What was settled before this pass, in cascade order.)
             style.color_scheme_dark = scheme_dark;
+            (style.font_size, style.font_size_keyword) = settled_size;
             for (other, value) in &resolved[i + 1..] {
-                if other.decl.name == "color" {
+                if matches!(other.decl.name.as_str(), "color" | "writing-mode" | "-webkit-writing-mode") {
                     let ctx = ApplyCtx { len, pseudo, base: other.base, document_base: opts.document_base, resolve: opts.resolve_url };
-                    apply_property("color", value, &mut style, parent, &ctx);
+                    apply_property(&other.decl.name, value, &mut style, parent, &ctx);
                 }
             }
         }
@@ -3918,6 +4131,16 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
             if let Some(m) = el.attr("transform").and_then(svg_transform_matrix) {
                 let r = |v: f64| (v * 1e6).round() / 1e6;
                 css.push_str(&format!("transform:matrix({}, {}, {}, {}, {}, {});", r(m[0]), r(m[1]), r(m[2]), r(m[3]), r(m[4]), r(m[5])));
+            }
+        }
+    }
+    // Zero, or what is no number, takes the border away (HTML §15.4.3).
+    if tag == "iframe" {
+        if let Some(v) = el.attr("frameborder") {
+            let v = v.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+            let digits = v.strip_prefix(['-', '+']).unwrap_or(v);
+            if !digits.starts_with(|c: char| c.is_ascii_digit()) || digits.bytes().take_while(u8::is_ascii_digit).all(|d| d == b'0') {
+                css.push_str("border-width:0;");
             }
         }
     }
@@ -5541,6 +5764,14 @@ pub(crate) fn display_spec(comps: &[&[Token]]) -> Option<DisplaySpec> {
 
 pub(crate) fn family_of(comps: &[&[Token]]) -> Option<Family> {
     let lists = values::split_commas(comps);
+    // The generic family the list names; without one, what its names are like.
+    let generic = lists.iter().find_map(|fam| match fam.as_slice() {
+        [[Token::Ident(word)]] => crate::props::text::selected_generic(&word.to_ascii_lowercase()),
+        _ => None,
+    });
+    if generic.is_some() {
+        return generic;
+    }
     for fam in lists {
         let mut name = String::new();
         for c in fam {
@@ -5581,9 +5812,9 @@ pub(crate) fn family_of(comps: &[&[Token]]) -> Option<Family> {
         {
             return Some(Family::Sans);
         }
-        // Unknown family: keep scanning for a generic one.
+        // Unknown family: keep scanning.
     }
-    Some(Family::Sans)
+    Some(Family::Default)
 }
 
 fn weight_of(c: &[Token], parent: &ComputedStyle) -> Option<f32> {
@@ -5735,7 +5966,8 @@ fn parse_font_families(components: &[&[Token]]) -> Option<Vec<FontFamilyName>> {
                 let generic = |name: &str| matches!(name,
                     "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" |
                     "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "emoji" | "math" | "fangsong");
-                if words.len() > 1 && words.iter().any(|word| generic(&word.to_ascii_lowercase())) {
+                // (`serif extra` is refused; `Segoe UI Emoji` is a name.)
+                if words.len() > 1 && generic(&words[0].to_ascii_lowercase()) {
                     return None;
                 }
                 if generic(&name.to_ascii_lowercase()) { FontFamilyName::Generic(name) }
@@ -6374,6 +6606,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             // keep font-size from pass 1 semantics simple: take from `from`
             fresh.font_size = from.font_size;
             (fresh.zoom, fresh.effective_zoom) = own_zoom;
+            // `all` is every property but these two (CSS Cascade 4 §3.2).
+            (fresh.direction, fresh.unicode_bidi) = (style.direction, style.unicode_bidi);
             fresh.display = fresh.computed_display();
             fresh.computed_display = None;
             fresh.display_before_blockification = fresh.display;
@@ -7219,6 +7453,78 @@ pub fn integer_validator(name: &str) -> Option<fn(&[&[Token]]) -> bool> {
 
 /// Validate and serialize numeric random functions in a declaration.
 pub use custom_functions::random_values::specified as specified_random;
+
+/// [`supports_declaration`] for a value that substitution made: the same few values come again
+/// for every element a rule with `var()` matches, and validating one applies it to a whole style.
+/// (The answer depends on the name and the value alone, except for `random()`, which is asked anew.)
+fn substituted_value_valid(name: &str, value: &[Token]) -> Option<bool> {
+    const MAX: usize = 2048;
+    type Kept = HashMap<u64, Vec<(Box<str>, Box<[Token]>, Option<bool>)>, std::hash::BuildHasherDefault<FxHasher>>;
+    rabbithole_tls::thread_local! {
+        static KEPT: std::cell::RefCell<(usize, Kept)> = Default::default();
+    }
+    if value.len() > 64 || value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random"))) {
+        return supports_declaration(name, value);
+    }
+    let mut h = FxHasher::default();
+    std::hash::Hash::hash(name, &mut h);
+    for t in value {
+        hash_token(t, &mut h);
+    }
+    let key = std::hash::Hasher::finish(&h);
+    let known = KEPT.with(|k| k.borrow().1.get(&key).and_then(|l| l.iter().find(|(n, v, _)| **n == *name && **v == *value).map(|e| e.2)));
+    if let Some(answer) = known {
+        #[cfg(debug_assertions)]
+        assert_eq!(answer, supports_declaration(name, value), "{name}: {value:?}");
+        return answer;
+    }
+    let answer = supports_declaration(name, value);
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.0 >= MAX {
+            *k = Default::default();
+        }
+        k.0 += 1;
+        k.1.entry(key).or_default().push((name.into(), value.into(), answer));
+    });
+    answer
+}
+
+#[cfg(test)]
+mod substituted_value_tests {
+    use super::*;
+
+    /// What is kept answers for its own name and value only (every token kind that differs).
+    #[test]
+    fn kept_answers_are_those_of_the_validation() {
+        let values = ["red", "RED", "4px", "4em", "4", "4%", "-4px", "none", "auto", "'red'", "#fff", "#ff", "url(a)", "calc(1px + 2px)", "calc(1px * 2px)", "rgb(1 2 3)", "rgb(1 2)", "a b", "a,b", "", "inherit", "random(1px, 2px)"];
+        for _ in 0..3 {
+            for name in ["color", "width", "Width", "margin", "font-family", "--x", "nonsense", "z-index"] {
+                for v in values {
+                    let tokens = rabbithole_css::Tokenizer::tokenize(v);
+                    let value = rabbithole_css::function::trim(&tokens);
+                    assert_eq!(substituted_value_valid(name, value), supports_declaration(name, value), "{name}: {v}");
+                }
+            }
+        }
+    }
+}
+
+fn hash_token(t: &Token, h: &mut FxHasher) {
+    use std::hash::Hash;
+    std::mem::discriminant(t).hash(h);
+    match t {
+        Token::Ident(s) | Token::Function(s) | Token::AtKeyword(s) | Token::Hash(s) | Token::HashUnrestricted(s) | Token::String(s) | Token::Url(s) => s.hash(h),
+        Token::Number(n, _) => n.to_bits().hash(h),
+        Token::Percentage(n) => n.to_bits().hash(h),
+        Token::Dimension(n, unit) => {
+            n.to_bits().hash(h);
+            unit.hash(h);
+        }
+        Token::Delim(c) => c.hash(h),
+        _ => {}
+    }
+}
 
 /// The `@supports` validator: `Some(false)` for an unknown property or a
 /// value a checked property rejects; `None` when it cannot tell.
@@ -8188,6 +8494,22 @@ pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &Compu
         .map(|(n, d)| if (n == "background-color" || n == "background") && is_ident(d, &["currentcolor"]) { "background-color:currentcolor".to_string() } else { n })
         .collect();
     Some((apply_declarations(doc, node, &local, &vars, parent, root_font_size, cx.env, cx.opts, false, true, functions.as_ref()), names, authored))
+}
+
+/// The carousel pseudo-elements of `node` that some rule matches, in any of
+/// their states (`scratch` is a buffer kept between calls).
+pub(crate) fn carousel_parts(doc: &Document, node: NodeId, cx: &MatchCtx<'_, '_, '_>, scratch: &mut Vec<usize>) -> Vec<rabbithole_css::selector::CarouselPart> {
+    let index = cx.scopes.for_scope(doc.containing_shadow_root(node));
+    index.candidates(doc, node, scratch);
+    let mut parts = Vec::new();
+    for r in scratch.iter().map(|&i| &index.rules[i]) {
+        if let Some(PseudoElement::Carousel(p)) = r.selector.pseudo_element {
+            if !parts.contains(&p.part) && r.match_proximity(doc, node, cx).is_some() {
+                parts.push(p.part);
+            }
+        }
+    }
+    parts
 }
 
 /// Whether any rule of the index styles the pseudo-element `which`.

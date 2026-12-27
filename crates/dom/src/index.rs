@@ -189,6 +189,19 @@ impl Document {
         }
     }
 
+    /// [`Document::attr_candidates`] when the index is there already and up to date (`None`
+    /// otherwise: look through the tree).
+    pub(crate) fn known_attr_candidates(&self, name: &str, value: &str) -> Option<&[NodeId]> {
+        if !self.lookup.dirty.is_empty() {
+            return None;
+        }
+        match self.lookup.attrs.get(name)?.get(value) {
+            None => Some(&[]),
+            Some(Bucket::Nodes(v)) => Some(v),
+            Some(Bucket::Overfull) => None,
+        }
+    }
+
     /// Elements that may have class `class` (see [`Document::attr_candidates`]).
     pub fn class_candidates(&mut self, class: &str) -> Option<&[NodeId]> {
         self.flush_lookup_dirty();
@@ -323,6 +336,38 @@ mod tests {
         let copy = d.clone();
         let mut copy = copy;
         assert_eq!(copy.element_by_id_indexed("b"), Some(items[4]));
+    }
+
+    /// The controls of a form with an id, with the id index there and without it.
+    #[test]
+    fn form_controls_are_the_same_through_the_index() {
+        let (mut d, html, items) = doc();
+        let form = |d: &mut Document, at: NodeId| {
+            let f = d.create_element("form", vec![("id".into(), "f".into())]);
+            let inside = d.create_element("input", vec![]);
+            d.append_child(f, inside);
+            d.append_child(at, f);
+            (f, inside)
+        };
+        let (first, a) = form(&mut d, items[1]);
+        let away = d.create_element("input", vec![("form".into(), "f".into())]);
+        d.append_child(html, away);
+        let list = |d: &Document, f: NodeId| d.form_controls(f).collect::<Vec<_>>();
+        assert_eq!(list(&d, first), [a, away]);
+        assert!(d.attr_candidates("id", "f").is_some());
+        assert!(d.known_attr_candidates("id", "f").is_some());
+        assert_eq!(list(&d, first), [a, away]);
+        // A second one with the id, before and then after the first.
+        let (second, b) = form(&mut d, items[0]);
+        assert_eq!((list(&d, first), list(&d, second)), (vec![a], vec![b, away]));
+        d.detach(second);
+        assert_eq!((list(&d, first), list(&d, second)), (vec![a, away], vec![b]));
+        d.append_child(items[4], second);
+        assert_eq!((list(&d, first), list(&d, second)), (vec![a, away], vec![b]));
+        d.set_attr(first, "id", Some("g"));
+        assert_eq!((list(&d, first), list(&d, second)), (vec![a], vec![b, away]));
+        d.element_mut(away).unwrap().attrs.clear();
+        assert_eq!((list(&d, first), list(&d, second)), (vec![a], vec![b]));
     }
 
     #[test]

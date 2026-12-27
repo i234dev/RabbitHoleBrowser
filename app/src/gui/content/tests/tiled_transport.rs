@@ -288,27 +288,23 @@ fn blurred_header_page() -> String {
 }
 
 #[test]
-fn a_sticky_blurred_header_travels_beside_the_tiles_not_as_a_canvas() {
-    // (1001.6: at 1001.5 the two differ, see `the_blurred_header_does_not_depend_on_where_the_canvas_starts`.)
-    let steps = [Step::Scroll(137.3), Step::Scroll(421.7), Step::Scroll(1000.9), Step::Scroll(1001.6), Step::Scroll(50.5), Step::Scroll(0.0)];
+fn a_sticky_blurred_header_travels_as_tiles_and_a_box_to_filter() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let steps = [Step::Scroll(137.3), Step::Scroll(421.7), Step::Scroll(1000.9), Step::Scroll(1001.5), Step::Scroll(50.5), Step::Scroll(0.0)];
     for (tab, dev) in [(1410, DEV1), (1420, DEV2)] {
-        let shots = both(tab, "blurred header", &blurred_header_page(), dev, &steps);
-        for (i, s) in shots.iter().enumerate() {
-            assert!(s.tiled && s.canvas_empty, "scale {}: step {i}: the frame carried a canvas, not tiles", dev.2);
-            assert!(!s.frame.layers.is_empty(), "scale {}: step {i}: the header layer is missing", dev.2);
-            let layer_kib: usize = s.frame.layers.iter().map(|l| l.approx_bytes()).sum::<usize>() >> 10;
-            let header_kib = (dev.0 as f32 * 72.0 * dev.2 * 4.0) as usize >> 10;
-            assert!(layer_kib <= 4 * header_kib + 256, "scale {}: step {i}: layers hold {layer_kib} KiB", dev.2);
+        let (canvas, shots) = (run(tab, &blurred_header_page(), dev, false, &steps), run(tab + 1, &blurred_header_page(), dev, true, &steps));
+        let header = (56.0 * dev.2).ceil() as usize * dev.0 as usize;
+        for (i, (a, s)) in canvas.iter().zip(&shots).enumerate() {
+            assert!(!a.tiled && s.tiled && s.canvas_empty, "scale {}: step {i}: the frame carried a canvas, not tiles", dev.2);
+            assert!(s.frame.layers.is_empty(), "scale {}: step {i}: the header came as bands", dev.2);
+            let live = s.frame.tiles.as_ref().unwrap().tree.layers.iter().filter(|l| l.backdrop.is_some()).count();
+            assert_eq!(live, 1, "scale {}: step {i}: the header is filtered where the frame is shown", dev.2);
+            assert_eq!(a.px[header..], s.px[header..], "scale {}: step {i}: {}", dev.2, diff(&a.px, &s.px, dev.0));
+            // (Two blurs of their own: near, not equal.)
+            let far = a.px.iter().zip(&s.px).flat_map(|(p, q)| [0, 8, 16].map(|k| (p >> k & 255).abs_diff(q >> k & 255))).max().unwrap();
+            assert!(far <= 16, "scale {}: step {i}: {far} levels: {}", dev.2, diff(&a.px, &s.px, dev.0));
         }
     }
-}
-
-/// The two transports rest with different margins, so their canvases start on
-/// different rows, and some pixels of the blurred header come out one level apart.
-#[test]
-#[ignore = "open: a backdrop blur over the page depends by one level on where the canvas starts"]
-fn the_blurred_header_does_not_depend_on_where_the_canvas_starts() {
-    both(1430, "blurred header at 1001.5", &blurred_header_page(), DEV2, &[Step::Scroll(1001.5)]);
 }
 
 fn canvas_empty(f: &Frame) -> bool {

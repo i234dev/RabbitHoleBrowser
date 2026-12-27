@@ -943,3 +943,18 @@ fn a_late_stylesheet_arrives_in_a_hidden_frame() {
 fn a_late_stylesheet_that_fails_lets_the_page_rest() {
     late_load_in_a_frame("<iframe id=f src=/in></iframe>", &SHEET.replace("late.css", "missing.css"), false, WIDTH);
 }
+
+/// Icon sheets break their `data:` pictures into lines indented with tabs.
+#[test]
+fn data_pictures_with_tabs_or_other_letters_are_drawn() {
+    let svg = |extra: &str| format!("data:image/svg+xml,<svg width=\"20\" height=\"20\" \\\n\t\txmlns=\"http://www.w3.org/2000/svg\">\\\n\t<title>{extra}</title><path fill=\"rgb(0,0,255)\" d=\"M0 0h20v20H0z\"/></svg>");
+    let html = format!("<!doctype html><style>body {{ margin: 0; display: flex }} p {{ margin: 0; width: 20px; height: 20px }} #a::before {{ content: url('{}'); display: block }} #b {{ background: url('{}') }}</style><p id=a></p><p id=b></p>", svg("a"), svg("menú"));
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = engine.load_html(&html, Url::parse_absolute("http://example.test/").unwrap(), Viewport { width: 60.0, height: 30.0 });
+    engine.settle_for_snapshot(&mut page, Duration::from_millis(100));
+    let frame = engine.snapshot(&page);
+    for x in [10, 30] {
+        let i = (10 * frame.width + x) as usize * 4;
+        assert_eq!(frame.rgba[i..i + 3], [0, 0, 255], "x {x}");
+    }
+}

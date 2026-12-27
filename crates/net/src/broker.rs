@@ -90,6 +90,10 @@ pub trait NetworkBroker: Send + Sync {
     /// the document URL. Blocks until the handshake finished; the error is
     /// the message for the script's `error` event.
     fn websocket_connect(&self, url: &Url, protocols: &[String], client: &crate::Initiator) -> Result<BrokeredSocket, String>;
+
+    /// Connect ahead of the requests of a document of `client` (see
+    /// [`Fetcher::preconnect`]). Only a hint: by default nothing happens.
+    fn preconnect(&self, _url: &Url, _client: &crate::Initiator) {}
 }
 
 impl std::fmt::Debug for dyn NetworkBroker {
@@ -105,6 +109,15 @@ impl std::fmt::Debug for dyn NetworkBroker {
 /// [`transport::forbid_direct_network`].
 pub struct LocalNetworkBroker {
     pub fetcher: Fetcher,
+}
+
+impl LocalNetworkBroker {
+    /// [`NetworkBroker::preconnect`]; `hold` is dropped when it has ended, or
+    /// at once if there is nothing to do.
+    pub fn preconnect_holding(&self, url: &Url, client: &crate::Initiator, hold: crate::client::Hold) {
+        let _browser = transport::browser_side();
+        self.fetcher.preconnect_now(url, client, hold);
+    }
 }
 
 impl NetworkBroker for LocalNetworkBroker {
@@ -126,5 +139,9 @@ impl NetworkBroker for LocalNetworkBroker {
     fn websocket_connect(&self, url: &Url, protocols: &[String], client: &crate::Initiator) -> Result<BrokeredSocket, String> {
         let _browser = transport::browser_side();
         crate::websocket::connect_raw(&self.fetcher, url, protocols, client)
+    }
+
+    fn preconnect(&self, url: &Url, client: &crate::Initiator) {
+        self.preconnect_holding(url, client, Box::new(()));
     }
 }

@@ -446,12 +446,13 @@ pub struct LayoutBox {
     /// ([`FLEX_BASELINE_UNSET`] until then, [`FLEX_BASELINE_NONE`] for
     /// none.)
     pub(crate) flex_baselines: [u32; 2],
-    /// A stretched row flex item's measuring layout, kept while the box is
-    /// reused: (main size, container width and height, cross size,
-    /// ascent). The item is laid out again stretched anyway, so the
-    /// measure need not run. (Boxed: few boxes have one.)
-    #[allow(clippy::type_complexity)]
-    pub(crate) flex_measure: Option<Box<(f32, f32, Option<f32>, f32, f32)>>,
+    /// A flex item's measuring layout, kept while the box is reused. The
+    /// item is laid out again with its used height anyway, so the measure
+    /// need not run. (Boxed: few boxes have one.)
+    pub(crate) flex_measure: Option<Box<crate::flex::Measured>>,
+    /// A table's maximum width comes from the width around it (its columns
+    /// ask for 100% and more): set with its intrinsic sizes.
+    pub(crate) width_from_outside: bool,
     /// Memo of `flex::depends_on_definite_height` (0 unknown, 1 no,
     /// 2 yes), valid while the box is reused.
     pub(crate) pct_dependent: std::cell::Cell<u8>,
@@ -542,6 +543,13 @@ pub struct LayoutBox {
     /// No absolutely positioned box is reachable through static descendants
     /// (valid while the subtree is unchanged).
     pub(crate) no_abs_below: bool,
+    /// How far right and down it and what is below it reach, kept for the
+    /// next layout of the page (see `block::bounds`). Forgotten when the box
+    /// moves and when its parent's contents are laid out.
+    pub(crate) extent: std::cell::Cell<Option<(f32, f32)>>,
+    /// No vertical writing mode was found below it (see `wm::prepare`):
+    /// holds as long as the box is not built again.
+    pub(crate) all_horizontal: bool,
     /// Building the box's subtree used CSS counters / quotes.
     pub(crate) counter_touch: bool,
     /// The box holds content of others (the letter an ancestor's
@@ -649,6 +657,7 @@ impl LayoutBox {
             baseline: None,
             flex_baselines: [FLEX_BASELINE_UNSET; 2],
             flex_measure: None,
+            width_from_outside: false,
             pct_dependent: std::cell::Cell::new(0),
             control: std::cell::Cell::new(0),
             margin: Edges::all(0.0),
@@ -687,6 +696,8 @@ impl LayoutBox {
             rel_basis: None,
             reused_layout: false,
             no_abs_below: false,
+            extent: Default::default(),
+            all_horizontal: false,
             counter_touch: false,
             never_reuse: false,
             run_in_host: false,
@@ -959,6 +970,11 @@ impl LayoutBox {
         self.wm_transform.is_some() || self.style.has_transform()
     }
 
+    /// Is the box broken across columns?
+    pub fn is_fragmented(&self) -> bool {
+        self.col_pieces.is_some()
+    }
+
     /// CSS overflow permissions for wheel, keyboard and touch input.
     /// The caller still needs to check how much the content overflows.
     pub fn user_scroll_axes(&self) -> (bool, bool) {
@@ -977,20 +993,38 @@ impl LayoutBox {
 
     /// Visit the routes used by wheel and touch input in document
     /// coordinates. A false result stops the walk, e.g. at the UI's cap.
-    pub fn visit_user_scroll_containers(&self, mut visit: impl FnMut(ScrollInfo, bool) -> bool) {
-        fn walk(b: &LayoutBox, parent_fixed: bool, coordinates: Option<Matrix>, visit: &mut impl FnMut(ScrollInfo, bool) -> bool) -> bool {
+    /// Containers no input can reach are left out: hidden ones, those that let
+    /// the pointer through, and those their ancestors clip away. The last
+    /// argument of `visit` is the part of the container its ancestors show.
+    pub fn visit_user_scroll_containers(&self, mut visit: impl FnMut(ScrollInfo, bool, Rect) -> bool) {
+        // Does the box, or anything in it, take the pointer?
+        fn reachable(b: &LayoutBox) -> bool {
+            (b.style.pointer_events != PointerEvents::None && b.style.visibility != rabbithole_style::Visibility::Hidden)
+                || b.children.iter().any(reachable)
+        }
+        fn walk(b: &LayoutBox, parent_fixed: bool, clip: Option<Rect>, coordinates: Option<Matrix>, visit: &mut impl FnMut(ScrollInfo, bool, Rect) -> bool) -> bool {
             let fixed = parent_fixed || b.fixed;
+            // (A fixed box is laid out in the viewport: the clips of the page do not reach it.)
+            let clip = if b.fixed && !parent_fixed { None } else { clip };
             if b.scroll_container {
                 if let Some(info) = b.node.and_then(|n| b.user_scroll_info(n, (true, true), coordinates)) {
-                    if !visit(info, fixed) {
+                    let seen = clip.map_or(info.viewport, |c| info.viewport.intersect(&c));
+                    if !seen.is_empty() && reachable(b) && !visit(info, fixed, seen) {
                         return false;
                     }
                 }
             }
+            let clip = match b.overflow_clip_axes() {
+                (true, true) => {
+                    let edge = physical_rect(coordinates, crate::background::overflow_clip_edge(b).0);
+                    Some(clip.map_or(edge, |c| c.intersect(&edge)))
+                }
+                _ => clip,
+            };
             let child = b.child_coordinates(coordinates);
-            b.children.iter().all(|c| walk(c, fixed, child, visit))
+            b.children.iter().all(|c| walk(c, fixed, clip, child, visit))
         }
-        walk(self, false, None, &mut visit);
+        walk(self, false, None, None, &mut visit);
     }
 
     fn user_scroll_info(&self, node: NodeId, axes: (bool, bool), coordinates: Option<Matrix>) -> Option<ScrollInfo> {
@@ -1319,6 +1353,7 @@ impl LayoutBox {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
+        self.extent.set(None);
         self.rect = self.rect.translate(dx, dy);
         self.content_rect = self.content_rect.translate(dx, dy);
         self.static_pos = (self.static_pos.0 + dx, self.static_pos.1 + dy);
@@ -1359,6 +1394,33 @@ impl LayoutBox {
         }
     }
 
+    /// Forget the geometry of a box that a line clamp left without a place:
+    /// an empty box at `x`, `y`, whatever an earlier layout made of it.
+    pub(crate) fn unplace(&mut self, x: f32, y: f32) {
+        let at = Rect { x, y, w: 0.0, h: 0.0 };
+        self.extent.set(None);
+        self.rect = at;
+        self.content_rect = at;
+        self.static_pos = (x, y);
+        self.rel_applied = (0.0, 0.0);
+        self.rel_basis = None;
+        self.col_pieces = None;
+        self.col_rules = None;
+        self.column_groups = None;
+        self.wm_transform = None;
+        self.layout_cache = None;
+        self.contents_fp.set(None);
+        self.lines = Vec::new();
+        self.marker = None;
+        self.inline_overflow = None;
+        self.scroll_container = false;
+        (self.scroll_width, self.scroll_height) = (0.0, 0.0);
+        self.scroll_offset = (0.0, 0.0);
+        for c in &mut self.children {
+            c.unplace(x, y);
+        }
+    }
+
     /// Move a child along with its parent's contents. A fixed-position box
     /// whose containing block is not in the moved subtree (`inside`: a
     /// box of it contains fixed boxes) stays where its insets put it: it
@@ -1396,6 +1458,13 @@ impl LayoutBox {
         self.baseline_of(last, false)
     }
 
+    /// The baseline a box gives its parent. A relative offset does not move
+    /// it (CSS 2.1 §9.4.3), and only a box reused from the previous layout
+    /// carries one while its container is laid out.
+    fn baseline_in_parent(&self, last: bool, nested: bool) -> Option<f32> {
+        self.baseline_of(last, nested).map(|v| v - self.rel_applied.1)
+    }
+
     /// `nested`: asked on behalf of an ancestor of the box's parent.
     fn baseline_of(&self, last: bool, nested: bool) -> Option<f32> {
         // Layout containment suppresses the baselines (CSS Contain 2 §3.2):
@@ -1413,13 +1482,13 @@ impl LayoutBox {
             Formatting::Table if self.flex_baselines[set] != FLEX_BASELINE_UNSET && !(nested && self.edge_baselines) => return Some(self.rect.y + f32::from_bits(self.flex_baselines[set])),
             Formatting::TableWrapper => {
                 if let Some(table) = self.children.iter().find(|c| c.formatting == Formatting::Table) {
-                    return table.baseline_of(last, nested);
+                    return table.baseline_in_parent(last, nested);
                 }
             }
             Formatting::Flex | Formatting::Grid if self.flex_baselines[set] != FLEX_BASELINE_UNSET => {
                 // An item without a baseline has one synthesized from its
                 // border box's bottom edge.
-                return self.children.get(self.flex_baselines[set] as usize).map(|c| self.clamped_to_scroll_border_box(c.baseline_set(last).unwrap_or(self.synthesized_baseline_of(c))) + dy);
+                return self.children.get(self.flex_baselines[set] as usize).map(|c| self.clamped_to_scroll_border_box(c.baseline_in_parent(last, false).unwrap_or(self.synthesized_baseline_of(c))) + dy);
             }
             _ => {}
         }
@@ -1428,7 +1497,7 @@ impl LayoutBox {
         } else {
             let line = if last { self.lines.last() } else { self.lines.first() };
             line.map(|l| l.baseline).or_else(|| {
-                let of = |c: &LayoutBox| if c.is_in_flow() && !c.rendered_legend { c.baseline_of(last, true) } else { None };
+                let of = |c: &LayoutBox| if c.is_in_flow() && !c.rendered_legend { c.baseline_in_parent(last, true) } else { None };
                 if last { self.children.iter().rev().find_map(of) } else { self.children.iter().find_map(of) }
             })
         };
@@ -1463,7 +1532,7 @@ impl LayoutBox {
             }
             let column = c.rect.x - c.margin.left;
             if columns.iter().all(|x| (x - column).abs() > 0.5) {
-                if let Some(v) = c.baseline_set(last) {
+                if let Some(v) = c.baseline_in_parent(last, false) {
                     columns.push(column);
                     found = Some(found.map_or(v, |w| pick(w, v)));
                 }
@@ -1493,9 +1562,9 @@ impl LayoutBox {
     /// edge, or its middle in a vertical container (central baseline).
     pub(crate) fn synthesized_baseline_of(&self, c: &LayoutBox) -> f32 {
         if self.style.central_baseline() {
-            c.rect.y + c.rect.h / 2.0
+            c.rect.y + c.rect.h / 2.0 - c.rel_applied.1
         } else {
-            c.rect.bottom()
+            c.rect.bottom() - c.rel_applied.1
         }
     }
 
@@ -1508,7 +1577,7 @@ impl LayoutBox {
         let mut items = self.children.iter().filter(|c| c.is_in_flow());
         let item = if last { items.last() } else { items.next() };
         // (Orthogonal items keep the margin-box fallback of the container.)
-        item.filter(|c| !c.wm_wrapper).map(|c| c.rect.bottom())
+        item.filter(|c| !c.wm_wrapper).map(|c| c.rect.bottom() - c.rel_applied.1)
     }
 
     /// Visit every absolutely positioned descendant whose containing block is
@@ -1658,6 +1727,10 @@ pub struct LayoutTree {
     pub(crate) uses_counters: bool,
     /// Some box is broken across columns (computed when first asked).
     pub(crate) fragmented: std::cell::OnceCell<bool>,
+    /// Boxes by element (see `box_index.rs`).
+    pub(crate) lookup: crate::box_index::BoxLookup,
+    /// [`LayoutTree::depends_on_page_scroll`], until a style is replaced.
+    pub(crate) scroll_backgrounds: std::cell::OnceCell<bool>,
 }
 
 impl LayoutTree {
@@ -1682,6 +1755,8 @@ impl LayoutTree {
             viewport_anchored: false,
             clamped_scroll: false,
             fragmented: Default::default(),
+            lookup: Default::default(),
+            scroll_backgrounds: Default::default(),
         }
     }
 
@@ -1715,7 +1790,7 @@ impl LayoutTree {
                 || b.items.iter().any(|item| matches!(item, InlineItem::Open { style, .. } if style.background_layers.iter().any(|l| l.fixed)))
                 || b.children.iter().any(walk)
         }
-        walk(&self.root)
+        *self.scroll_backgrounds.get_or_init(|| walk(&self.root))
     }
 
     /// Border-box union of the line fragments of an element that lives in
@@ -1831,44 +1906,25 @@ impl LayoutTree {
     /// the line fragments, adding each fragment to its element and that
     /// element's inline ancestors up to the box that holds the lines.
     pub fn inline_rect_index(&self, doc: &rabbithole_dom::Document) -> std::collections::HashMap<NodeId, Rect> {
-        let mut out: std::collections::HashMap<NodeId, Rect> = std::collections::HashMap::new();
-        fn add(out: &mut std::collections::HashMap<NodeId, Rect>, doc: &rabbithole_dom::Document, from: NodeId, stop: Option<NodeId>, r: Rect) {
-            let mut cur = Some(from);
-            let mut guard = 0;
-            while let Some(n) = cur {
-                if Some(n) == stop || guard > 64 {
-                    break;
-                }
-                out.entry(n).and_modify(|e| *e = e.union(&r)).or_insert(r);
-                cur = doc.flat_parent(n);
-                guard += 1;
-            }
+        let mut out = std::collections::HashMap::new();
+        index_lines(&self.root, None, None, doc, &|_| true, &mut out);
+        out
+    }
+
+    /// The element whose box holds the lines of `node`, which has no box of
+    /// its own: its nearest ancestor with one.
+    pub fn line_container(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<NodeId> {
+        std::iter::successors(doc.flat_parent(node), |&n| doc.flat_parent(n)).find(|&n| self.box_path(doc, n).is_some())
+    }
+
+    /// The part of [`LayoutTree::inline_rect_index`] for the elements whose
+    /// lines the box of `container` holds.
+    pub fn inline_rects_of_container(&self, doc: &rabbithole_dom::Document, container: NodeId) -> std::collections::HashMap<NodeId, Rect> {
+        let mut out = std::collections::HashMap::new();
+        if let Some((b, coordinates)) = self.box_and_coordinates(doc, container) {
+            // (In the box of another element the lines are of that one.)
+            index_lines(b, None, coordinates, doc, &|c| c.node.is_none_or(|n| n == container), &mut out);
         }
-        fn walk(b: &LayoutBox, container: Option<NodeId>, coordinates: Option<Matrix>, doc: &rabbithole_dom::Document, out: &mut std::collections::HashMap<NodeId, Rect>) {
-            let coordinates = if b.is_top_layer_root() { None } else { coordinates };
-            let container = b.node.or(container);
-            for line in &b.lines {
-                for f in &line.fragments {
-                    if f.rect.w <= 0.0 && f.rect.h <= 0.0 {
-                        continue;
-                    }
-                    let n = match &f.kind {
-                        FragmentKind::Box(i) => b.children.get(*i).and_then(|c| c.node).or(f.node),
-                        _ => f.node,
-                    };
-                    if let Some(n) = n {
-                        if Some(n) != container {
-                            add(out, doc, n, container, physical_rect(coordinates, f.rect));
-                        }
-                    }
-                }
-            }
-            let coordinates = b.child_coordinates(coordinates);
-            for c in &b.children {
-                walk(c, container, coordinates, doc, out);
-            }
-        }
-        walk(&self.root, None, None, doc, &mut out);
         out
     }
 
@@ -1938,7 +1994,7 @@ impl LayoutTree {
     /// The box generated by element `node`, found by following its DOM
     /// ancestors down the box tree (no full-tree scan).
     pub fn box_of(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<&LayoutBox> {
-        let path = guided_path(&self.root, doc, node)?;
+        let path = self.box_path(doc, node)?;
         let mut b = &self.root;
         for i in path {
             b = &b.children[i];
@@ -1953,7 +2009,7 @@ impl LayoutTree {
     /// in-flow content, then positioned and `z-index: 0` boxes in tree
     /// order, then positive `z-index`.
     pub fn paint_order_key(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<Vec<(u8, i32, Vec<usize>)>> {
-        let path = guided_path(&self.root, doc, node)?;
+        let path = self.box_path(doc, node)?;
         let mut key = Vec::new();
         let mut parent = &self.root;
         for (depth, &i) in path.iter().enumerate() {
@@ -1979,7 +2035,7 @@ impl LayoutTree {
 
     /// The physical top-layer box, including its writing-mode wrapper.
     pub fn top_layer_box(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<&LayoutBox> {
-        let path = guided_path(&self.root, doc, node)?;
+        let path = self.box_path(doc, node)?;
         let mut b = &self.root;
         if b.is_top_layer_root() && b.abs_node() == Some(node) {
             return Some(b);
@@ -1997,7 +2053,7 @@ impl LayoutTree {
     /// allowing the given distance ahead of scrollable edges for lazy loads.
     /// Sticky boxes are where they stick with the page scrolled to `scroll`.
     pub fn near_scrollports(&self, doc: &rabbithole_dom::Document, node: NodeId, viewport: Rect, margin: f32, scroll: (f32, f32)) -> bool {
-        let Some(path) = guided_path(&self.root, doc, node) else { return false };
+        let Some(path) = self.box_path(doc, node) else { return false };
         // The ancestors, each with its displacement (outermost first).
         let mut ancestor_boxes = Vec::with_capacity(path.len());
         let mut b = &self.root;
@@ -2048,7 +2104,7 @@ impl LayoutTree {
     /// animations can move it without a new layout, 3D and writing-mode
     /// transforms and filters are not followed by [`Self::near_scrollports`]).
     pub fn moved_at_paint(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<bool> {
-        let path = guided_path(&self.root, doc, node)?;
+        let path = self.box_path(doc, node)?;
         let moves = |b: &LayoutBox| {
             b.style.position == rabbithole_style::Position::Sticky
                 || !b.style.animations.is_empty()
@@ -2185,7 +2241,7 @@ impl LayoutTree {
         &self, doc: &rabbithole_dom::Document, node: NodeId, scroll: (f32, f32),
         mut visit: impl FnMut(NodeId, (f32, f32)),
     ) -> (f32, f32) {
-        let Some(path) = guided_path(&self.root, doc, node) else { return (0.0, 0.0) };
+        let Some(path) = self.box_path(doc, node) else { return (0.0, 0.0) };
         let mut port = StickyPort::new(scroll, self.viewport);
         let mut coordinates = None;
         let mut b = &self.root;
@@ -2221,7 +2277,7 @@ impl LayoutTree {
     }
 
     pub(crate) fn box_and_coordinates(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<(&LayoutBox, Option<Matrix>)> {
-        let path = guided_path(&self.root, doc, node)?;
+        let path = self.box_path(doc, node)?;
         let mut b = &self.root;
         let mut coordinates = None;
         for index in path {
@@ -2290,7 +2346,7 @@ impl LayoutTree {
             }
             true
         }
-        let Some(path) = guided_path(&self.root, doc, node) else { return false };
+        let Some(path) = self.box_path(doc, node) else { return false };
         if path.is_empty() {
             return false;
         }
@@ -2336,9 +2392,11 @@ impl LayoutTree {
         {
             return false;
         }
+        self.scroll_backgrounds.take();
         let mut b = &mut self.root;
         for &i in &path {
             b = &mut b.children[i];
+            b.extent.set(None);
         }
         if b.gutter.is_some() {
             return false;
@@ -2355,12 +2413,12 @@ impl LayoutTree {
     /// The child indices down to the box of an element or of one of its
     /// generated boxes.
     fn anchor_path(&self, doc: &rabbithole_dom::Document, (node, pseudo): crate::AnchorKey) -> Option<Vec<usize>> {
-        let Some(pseudo) = pseudo else { return guided_path(&self.root, doc, node) };
+        let Some(pseudo) = pseudo else { return self.box_path(doc, node) };
         // A generated box is inside its element's box or, for an element
         // without one (an inline), inside an ancestor's.
         let mut base = node;
         let mut path = loop {
-            if let Some(path) = guided_path(&self.root, doc, base) { break path; }
+            if let Some(path) = self.box_path(doc, base) { break path; }
             base = doc.flat_parent(base)?;
         };
         let mut ancestors = std::collections::HashSet::new();
@@ -2418,7 +2476,8 @@ impl LayoutTree {
     }
 
     pub fn box_of_mut(&mut self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<&mut LayoutBox> {
-        let path = guided_path(&self.root, doc, node)?;
+        self.scroll_backgrounds.take();
+        let path = self.box_path(doc, node)?;
         let mut b = &mut self.root;
         for i in path {
             b = &mut b.children[i];
@@ -2693,44 +2752,39 @@ pub(crate) fn physical_rect(coordinates: Option<Matrix>, rect: Rect) -> Rect {
 }
 
 /// The flat-tree ancestors of `node`, nearest first.
-fn flat_ancestors(doc: &rabbithole_dom::Document, node: NodeId) -> Vec<NodeId> {
+pub(crate) fn flat_ancestors(doc: &rabbithole_dom::Document, node: NodeId) -> Vec<NodeId> {
     std::iter::successors(doc.flat_parent(node), |&n| doc.flat_parent(n)).collect()
 }
 
-/// Child-index path from `root` to the box of `node`, descending only into
-/// anonymous boxes and boxes of `node`'s DOM ancestors.
-fn guided_path(root: &LayoutBox, doc: &rabbithole_dom::Document, node: NodeId) -> Option<Vec<usize>> {
-    if node >= doc.nodes.len() {
-        return None;
-    }
-    if root.node == Some(node) {
-        return Some(Vec::new());
-    }
-    // Boxes follow the flat tree (shadow trees under their host, slotted
-    // nodes under their slot).
-    let mut ancestors = flat_ancestors(doc, node);
-    ancestors.sort_unstable();
-    fn walk(b: &LayoutBox, node: NodeId, anc: &[NodeId], path: &mut Vec<usize>) -> bool {
-        for (i, c) in b.children.iter().enumerate() {
-            if c.pseudo.is_some() {
+/// Add the line fragments of `b`, and of the boxes below it that `enter`
+/// accepts, to the rectangles of their elements.
+fn index_lines(b: &LayoutBox, container: Option<NodeId>, coordinates: Option<Matrix>, doc: &rabbithole_dom::Document, enter: &dyn Fn(&LayoutBox) -> bool, out: &mut std::collections::HashMap<NodeId, Rect>) {
+    let coordinates = if b.is_top_layer_root() { None } else { coordinates };
+    let container = b.node.or(container);
+    for line in &b.lines {
+        for f in &line.fragments {
+            if f.rect.w <= 0.0 && f.rect.h <= 0.0 {
                 continue;
             }
-            match c.node {
-                Some(n) if n == node => {
-                    path.push(i);
-                    return true;
+            let n = match &f.kind {
+                FragmentKind::Box(i) => b.children.get(*i).and_then(|c| c.node).or(f.node),
+                _ => f.node,
+            };
+            let rect = physical_rect(coordinates, f.rect);
+            let mut cur = n;
+            let mut guard = 0;
+            while let Some(n) = cur {
+                if Some(n) == container || guard > 64 {
+                    break;
                 }
-                Some(n) if anc.binary_search(&n).is_err() => continue,
-                _ => {}
+                out.entry(n).and_modify(|e| *e = e.union(&rect)).or_insert(rect);
+                cur = doc.flat_parent(n);
+                guard += 1;
             }
-            path.push(i);
-            if walk(c, node, anc, path) {
-                return true;
-            }
-            path.pop();
         }
-        false
     }
-    let mut path = Vec::new();
-    walk(root, node, &ancestors, &mut path).then_some(path)
+    let coordinates = b.child_coordinates(coordinates);
+    for c in b.children.iter().filter(|c| enter(c)) {
+        index_lines(c, container, coordinates, doc, enter, out);
+    }
 }

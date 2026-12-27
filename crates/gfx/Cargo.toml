@@ -12,6 +12,8 @@ rabbithole-tls.workspace = true
 fontdue = "0.9"
 # OpenType shaping (GSUB ligatures, GPOS kerning and marks, complex scripts).
 rustybuzz = "0.20"
+# (Its parser, with room for the glyphs of fonts with many variations.)
+ttf-parser = { version = "0.25", default-features = false, features = ["gvar-alloc"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 miniz_oxide = "0.8"
 brotli-decompressor = "4"

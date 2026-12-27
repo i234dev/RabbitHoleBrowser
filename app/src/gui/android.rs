@@ -259,10 +259,13 @@ impl App {
                 if touching {
                     // The page sees the finger go down before anything else.
                     let mut g = Gesture::starting_at(self.touch.next_seq);
-                    let seq = g.start();
+                    let seq = g.start(now);
                     let css = self.to_css(pos).unwrap_or_default();
                     if !self.send_touch(Phase::Start, seq, touch.id, css, true) {
                         g.dropped(seq);
+                    }
+                    if let Some(tab) = self.tab() {
+                        g.declare(tab.embeds.touch_point(tab.frame.as_ref(), css, tab.scroll));
                     }
                     self.touch.next_seq = g.next_seq();
                     self.touch.gesture = Some(g);
@@ -431,7 +434,21 @@ impl App {
     /// The page's touch state for the finger that is down: (a listener may
     /// cancel, any listener).
     fn touch_flags(&self) -> (bool, bool) {
-        self.tab().map_or((false, false), |tab| tab.embeds.touch_flags(tab.state))
+        let asks = self.touch_point().asks;
+        self.tab().map_or((false, false), |tab| {
+            let (blocking, listeners) = tab.embeds.touch_flags(tab.state);
+            (blocking && asks, listeners)
+        })
+    }
+
+    /// What the frame says now of where the finger went down (asked again
+    /// each time: a frame with new areas may have come).
+    fn touch_point(&self) -> touch::TouchPoint {
+        let at = self.touch.finger.and_then(|f| self.to_css(f.start));
+        match (at, self.tab()) {
+            (Some(at), Some(tab)) => tab.embeds.touch_point(tab.frame.as_ref(), at, tab.scroll),
+            _ => Default::default(),
+        }
     }
 
     /// A move of the finger. Before the gesture is decided it is cancelable
@@ -439,7 +456,7 @@ impl App {
     /// only reports to listeners.
     fn send_touch_move(&mut self, id: u64, pos: PhysicalPosition<f64>) {
         let (blocking, listeners) = self.touch_flags();
-        let Some((seq, cancelable)) = self.touch.gesture.as_mut().and_then(|g| g.moved(blocking, listeners)) else { return };
+        let Some((seq, cancelable)) = self.touch.gesture.as_mut().and_then(|g| g.moved(Instant::now(), blocking, listeners)) else { return };
         let css = self.to_css_clamped(pos);
         if !self.send_touch(Phase::Move, seq, id, css, cancelable) {
             if let Some(g) = self.touch.gesture.as_mut() { g.dropped(seq); }
@@ -459,9 +476,9 @@ impl App {
     }
 
     /// The page answered a cancelable touch message of this finger.
-    pub(crate) fn touch_ack(&mut self, seq: u32, prevented: bool, touch_action: u8) {
+    pub(crate) fn touch_ack(&mut self, seq: u32, prevented: bool, touch_action: u8, listening: bool) {
         let Some(g) = self.touch.gesture.as_mut() else { return };
-        g.ack(seq, prevented, touch_action);
+        g.ack(seq, prevented, touch_action, listening);
         self.settle_gesture(Instant::now(), false);
     }
 
@@ -470,8 +487,10 @@ impl App {
     /// browser pans from where the finger went down.
     fn settle_gesture(&mut self, now: Instant, force: bool) {
         let Some(mut f) = self.touch.finger.filter(|f| f.touching && f.crossed && !f.dragging && !f.page_owned) else { return };
-        let (blocking, _) = self.touch_flags();
-        let Some(verdict) = self.touch.gesture.as_mut().map(|g| g.verdict(now, blocking, f.vertical, force)) else { return };
+        let (blocking, listeners) = self.touch_flags();
+        let flags = (blocking, listeners && self.touch_point().adds);
+        let busy = self.tab().and_then(|tab| tab.embeds.touch_busy(tab.content.as_ref()));
+        let Some(verdict) = self.touch.gesture.as_mut().map(|g| g.verdict(now, flags, f.vertical, force, busy)) else { return };
         match verdict {
             Verdict::Wait(_) => {}
             Verdict::Decided(Owner::Page) => {
@@ -520,7 +539,7 @@ impl App {
         let route = touch_route(popup, over_container);
         self.touch.route = route;
         self.touch.page_pos = (route == TouchRoute::Page && css.is_some()).then_some(scroll);
-        log::info!("touch drag route={} vertical={vertical} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name());
+        log::info!("touch drag route={} vertical={vertical} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page} containers={:?}", route.name(), css.zip(self.tab()).and_then(|(css, tab)| tab.frame.as_ref().map(|f| f.scroll_containers.iter().filter(|c| crate::gui::content::container_covers(c, css, tab.scroll)).copied().collect::<Vec<_>>())));
         crash::event(format_args!("drag start route={} vertical={vertical} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name()));
     }
 
@@ -739,6 +758,10 @@ static PROXY: OnceLock<Mutex<EventLoopProxy<UserEvent>>> = OnceLock::new();
 /// URLs other apps asked us to open, and trim levels, waiting for the UI thread.
 static PENDING_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PENDING_TRIM: Mutex<Option<i32>> = Mutex::new(None);
+/// Since when the activity is stopped.
+static STOPPED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// How many of the next `onLowMemory` are the activity's own: see [`native_trim`].
+static TRIM_WAKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The latest visibility the activity reported (`onStart` / `onStop`).
 static PENDING_VISIBLE: Mutex<Option<bool>> = Mutex::new(None);
 static PENDING_BACK: Mutex<bool> = Mutex::new(false);
@@ -761,6 +784,12 @@ pub fn take_pending_urls() -> Vec<String> {
 
 pub fn take_pending_trim() -> Option<i32> {
     PENDING_TRIM.lock().ok().and_then(|mut t| t.take())
+}
+
+/// The event loop runs only for the memory level that waits.
+pub fn take_trim_wake() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    TRIM_WAKES.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok()
 }
 
 pub fn take_pending_visible() -> Option<bool> {
@@ -790,6 +819,9 @@ extern "system" fn native_visible<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l
         super::crash::set_hidden(!visible);
         if let Ok(mut v) = PENDING_VISIBLE.lock() {
             *v = Some(visible);
+        }
+        if let Ok(mut at) = STOPPED_AT.lock() {
+            *at = (!visible).then(|| at.unwrap_or_else(std::time::Instant::now));
         }
         wake(UserEvent::Visibility);
         Ok(())
@@ -838,14 +870,19 @@ extern "system" fn native_intent<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
-/// `MainActivity.nativeTrim(int)`: onTrimMemory.
-extern "system" fn native_trim<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, level: i32) {
-    env.with_env(|_env| -> jni::errors::Result<()> {
+/// `MainActivity.nativeTrim(int)`: onTrimMemory. True when the event loop
+/// sleeps and has no look at the memory ahead: the activity then wakes it with
+/// a call to its own `onLowMemory`.
+extern "system" fn native_trim<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, level: i32) -> bool {
+    env.with_env(|_env| -> jni::errors::Result<bool> {
         if let Ok(mut t) = PENDING_TRIM.lock() {
             *t = Some(t.map_or(level, |old| old.max(level)));
         }
         wake(UserEvent::Trim);
-        Ok(())
+        let stopped = STOPPED_AT.lock().ok().and_then(|at| *at).map(|at| at.elapsed());
+        let asleep = super::trim_must_wake(level, stopped);
+        if asleep { TRIM_WAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+        Ok(asleep)
     })
     .resolve::<ThrowRuntimeExAndDefault>()
 }
@@ -902,7 +939,7 @@ pub fn register_natives(app: &AndroidApp) -> bool {
         let methods = unsafe {
             [
                 NativeMethod::from_raw_parts(jni_str!("nativeIntent"), jni_str!("(Ljava/lang/String;)V"), native_intent as *mut c_void),
-                NativeMethod::from_raw_parts(jni_str!("nativeTrim"), jni_str!("(I)V"), native_trim as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativeTrim"), jni_str!("(I)Z"), native_trim as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeVisible"), jni_str!("(Z)V"), native_visible as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeBack"), jni_str!("()V"), native_back as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeIsolationConfirmed"), jni_str!("()V"), native_isolation_confirmed as *mut c_void),

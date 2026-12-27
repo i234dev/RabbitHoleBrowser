@@ -759,6 +759,12 @@ fn assign_scope(rules: &mut [Rule], scope: &StyleScope) {
 }
 
 pub fn parse_stylesheet(src: &str) -> Stylesheet {
+    parse_stylesheet_in(src, false)
+}
+
+/// [`parse_stylesheet`] for a sheet of a document that is (`quirks`) or is
+/// not in quirks mode.
+pub fn parse_stylesheet_in(src: &str, quirks: bool) -> Stylesheet {
     // `<style>` text of XHTML documents wrapped in a CDATA section (the
     // XML parser drops the markers; our HTML parser keeps them as text).
     let stripped;
@@ -769,7 +775,7 @@ pub fn parse_stylesheet(src: &str) -> Stylesheet {
         src
     };
     let toks = Tokenizer::tokenize(src);
-    let mut p = Parser { toks: &toks, pos: 0, namespaces: None };
+    let mut p = Parser { toks: &toks, pos: 0, namespaces: None, quirks };
     let _names = selector::InternScope::new();
     Stylesheet {
         rules: std::sync::Arc::new(p.parse_rules(true)),
@@ -802,13 +808,64 @@ fn balanced(tokens: &[Token]) -> bool {
 }
 
 pub fn parse_declaration_list(src: &str) -> Vec<Declaration> {
+    parse_declaration_list_in(src, false)
+}
+
+/// [`parse_declaration_list`] for an element of a document that is
+/// (`quirks`) or is not in quirks mode.
+pub fn parse_declaration_list_in(src: &str, quirks: bool) -> Vec<Declaration> {
     let toks = Tokenizer::tokenize(src);
-    let mut p = Parser { toks: &toks, pos: 0, namespaces: None };
+    let mut p = Parser { toks: &toks, pos: 0, namespaces: None, quirks };
     p.parse_declarations()
+}
+
+/// The properties that take a length without a unit in quirks mode (CSS
+/// Values 4, appendix C "Quirky Lengths"). Shorthands and logical properties
+/// that are not named here do not.
+pub fn takes_quirky_length(name: &str) -> bool {
+    matches!(
+        name,
+        "background-position" | "border-spacing" | "border-top-width" | "border-right-width" | "border-bottom-width"
+            | "border-left-width" | "border-width" | "bottom" | "clip" | "font-size" | "height" | "left" | "letter-spacing"
+            | "margin-right" | "margin-left" | "margin-top" | "margin-bottom" | "margin" | "max-height" | "max-width"
+            | "min-height" | "min-width" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" | "padding"
+            | "right" | "text-indent" | "top" | "vertical-align" | "width" | "word-spacing"
+    )
+}
+
+/// The unitless length quirk: write the px unit on the numbers of `value`,
+/// so that validation, the cascade and serialization see a length. Numbers
+/// inside functions stay (`calc(1)`), except in the `rect()` of `clip`.
+/// Returns whether anything changed.
+pub fn quirky_lengths(name: &str, value: &mut [Token]) -> bool {
+    if !takes_quirky_length(name) {
+        return false;
+    }
+    let mut changed = false;
+    // For each open block, whether its numbers are quirky lengths too.
+    let mut open: Vec<bool> = Vec::new();
+    for token in value {
+        match token {
+            Token::Function(f) => open.push(open.is_empty() && name == "clip" && f.eq_ignore_ascii_case("rect")),
+            Token::OpenParen | Token::OpenBracket | Token::OpenBrace => open.push(false),
+            Token::CloseParen | Token::CloseBracket | Token::CloseBrace => {
+                open.pop();
+            }
+            Token::Number(n, _) if open.last().copied().unwrap_or(true) => {
+                let px = *n as f32;
+                *token = Token::Dimension(px, "px".into());
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    changed
 }
 
 struct Parser<'a> {
     namespaces: selector::Namespaces,
+    /// The declarations belong to a quirks mode document.
+    quirks: bool,
     toks: &'a [Token],
     pos: usize,
 }
@@ -821,7 +878,7 @@ struct StyleContext {
 
 impl<'a> Parser<'a> {
     fn subparser(&self, toks: &'a [Token]) -> Self {
-        Self { toks, pos: 0, namespaces: self.namespaces.clone() }
+        Self { toks, pos: 0, namespaces: self.namespaces.clone(), quirks: self.quirks }
     }
 
     fn peek(&self) -> Option<&'a Token> {
@@ -912,7 +969,7 @@ impl<'a> Parser<'a> {
                                 "supports" => {
                                     let mut sub = self.subparser(inner);
                                     rules.push(Rule::Supports {
-                                        matches: supports::evaluate(prelude),
+                                        matches: supports::evaluate_in(prelude, self.quirks),
                                         rules: if let Some(p) = &parent { sub.parse_style_body(p.clone(), depth + 1) } else { sub.parse_rule_context(false, None, depth + 1) },
                                     });
                                 }
@@ -1261,6 +1318,9 @@ impl<'a> Parser<'a> {
                     if !function::valid_calls(&value) {
                         continue;
                     }
+                    if self.quirks {
+                        quirky_lengths(&name, &mut value);
+                    }
                     value.shrink_to_fit();
                     decls.push(Declaration {
                         name,
@@ -1304,7 +1364,7 @@ impl<'a> Parser<'a> {
                         let mut child = self.subparser(block);
                         let statement = match name.to_ascii_lowercase().as_str() {
                             "media" => Some(FunctionStatement::Media(parse_media_tokens(prelude), child.parse_function_body(depth + 1))),
-                            "supports" if supports::evaluate(prelude) => Some(FunctionStatement::Supports(child.parse_function_body(depth + 1))),
+                            "supports" if supports::evaluate_in(prelude, self.quirks) => Some(FunctionStatement::Supports(child.parse_function_body(depth + 1))),
                             "container" => container::parse(prelude).map(|query| FunctionStatement::Container(query, child.parse_function_body(depth + 1))),
                             _ => None,
                         };
@@ -1462,6 +1522,20 @@ fn parse_import(prelude: &[Token]) -> Option<Rule> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quirky_lengths_stay_out_of_functions_but_the_rect_of_clip() {
+        let px = |name: &str, value: &str| {
+            let mut tokens = super::Tokenizer::tokenize(value);
+            super::quirky_lengths(name, &mut tokens);
+            tokens.iter().filter(|t| matches!(t, super::Token::Dimension(..))).count()
+        };
+        assert_eq!(px("clip", "rect(1, 2, 3, 4)"), 4);
+        assert_eq!(px("clip", "rect(calc(1), 2, 3, 4)"), 3);
+        assert_eq!(px("width", "calc(1)"), 0);
+        assert_eq!(px("margin", "1 calc((2) * 3) -4 0"), 3);
+        assert_eq!(px("line-height", "2"), 0);
+    }
+
     #[test]
     fn tree_counting_functions_are_invalid_in_descriptors() {
         let sheet = super::parse_stylesheet("@font-face { font-weight: 300; font-weight: max(0 * sibling-index(), 400); }");

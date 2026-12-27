@@ -6,7 +6,9 @@
 //!
 //! WPT tests use root-relative URLs (`/fonts/Ahem.ttf`), so the suite is
 //! served over HTTP from its checkout by [`serve_dir`]. The runner that
-//! drives whole directories lives in `examples/wpt_reftest.rs`.
+//! drives whole directories lives in `examples/wpt_reftest.rs`; it serves
+//! `.sub.` tests, which need substitutions and several hosts, with
+//! `rabbithole-wptserve` instead.
 
 use crate::diff::{diff_frames, DiffOptions, Frame};
 use crate::{Engine, Viewport};
@@ -406,8 +408,16 @@ pub fn is_test_candidate(rel: &str) -> bool {
     if name.contains("-ref.") || name.contains("-ref-") || name.starts_with("ref-") || name.contains("-notref") || name.contains("-manual.") {
         return false;
     }
-    // Server-side substitutions and secure contexts need wptserve.
-    !(name.contains(".sub.") || name.contains(".https.") || name.contains(".window.") || name.contains(".any."))
+    // Secure contexts and generated wrappers are not served to reftests.
+    // `.sub.` files are: the runner serves them with their substitutions.
+    !(name.contains(".https.") || name.contains(".window.") || name.contains(".any."))
+}
+
+/// Does the file of this test path need the server's `{{...}}`
+/// substitutions (a `.sub.` name)?
+pub fn is_server_substituted(path: &str) -> bool {
+    let file = path.split(['?', '#']).next().unwrap_or(path);
+    file.rsplit('/').next().unwrap_or("").to_ascii_lowercase().contains(".sub.")
 }
 
 /// All reftests below `dir` (relative paths from `root`, sorted).
@@ -771,6 +781,11 @@ mod tests {
         assert!(!is_test_candidate("css/css-flexbox/reference/align-content-001-ref.htm"));
         assert!(!is_test_candidate("css/css-flexbox/x-ref.html"));
         assert!(!is_test_candidate("css/css-flexbox/support/a.html"));
-        assert!(!is_test_candidate("css/x/a.sub.html"));
+        assert!(is_test_candidate("css/x/a.sub.html"));
+        assert!(is_server_substituted("css/x/a.sub.html?q=1"));
+        assert!(!is_server_substituted("css/x.sub.d/a.html?b=.sub."));
+        assert!(!is_test_candidate("css/x/a.sub.https.html"));
+        assert!(!is_test_candidate("css/x/a.any.sub.html"));
+        assert!(!is_test_candidate("css/x/a-ref.sub.html"));
     }
 }

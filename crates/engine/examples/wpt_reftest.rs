@@ -20,10 +20,15 @@
 //! Explicit `--list` entries may include a WPT query or fragment variant.
 //! The variant applies to the test and to its references.
 //!
+//! `.sub.` tests come from a second server (`rabbithole-wptserve`), which
+//! fills in `{{...}}` and answers on several loopback hosts; their
+//! references are loaded from it too.
+//!
 //! `RH_REFTEST_DUMP=DIR` makes workers save test/reference/diff PNGs of
 //! failures under `DIR/<test path>/`.
 
 use rabbithole_engine::reftest;
+use rabbithole_wptserve::server::Server;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -101,6 +106,7 @@ fn main() {
     }
     let root = PathBuf::from(&wpt);
     let base = reftest::serve_dir_with_options(root.clone(), options).expect("bind localhost");
+    let sub_base = format!("{}/", Server::start(&root).expect("bind localhost").base());
 
     // Collect tests.
     let mut tests: Vec<(String, String)> = Vec::new(); // (group, path)
@@ -141,6 +147,7 @@ fn main() {
         let res_tx = res_tx.clone();
         let exe = exe.clone();
         let base = base.clone();
+        let sub_base = sub_base.clone();
         let root = root.clone();
         handles.push(std::thread::spawn(move || {
             let mut w: Option<Worker> = None;
@@ -148,7 +155,7 @@ fn main() {
                 let Some(idx) = queue.lock().unwrap().pop_front() else { break };
                 let path = &paths[idx];
                 if w.is_none() {
-                    w = Worker::spawn(&exe, &base, &root, mem_kb, options, auto_actions);
+                    w = Worker::spawn(&exe, &base, &sub_base, &root, mem_kb, options, auto_actions);
                 }
                 let Some(wk) = w.as_mut() else {
                     let _ = res_tx.send((idx, "CRASH".into(), "cannot start worker".into()));
@@ -299,6 +306,9 @@ fn pct(p: usize, t: usize) -> f64 {
     }
 }
 
+/// The server of `.sub.` tests, as told to the workers.
+const SUB_BASE: &str = "RH_REFTEST_SUB_BASE";
+
 struct Worker {
     child: Child,
     stdin: ChildStdin,
@@ -306,7 +316,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(exe: &Path, base: &str, root: &Path, mem_kb: u64, options: reftest::Options, auto_actions: bool) -> Option<Worker> {
+    fn spawn(exe: &Path, base: &str, sub_base: &str, root: &Path, mem_kb: u64, options: reftest::Options, auto_actions: bool) -> Option<Worker> {
         let mut cmd = if cfg!(unix) && mem_kb > 0 {
             // Bound the worker's address space (`ulimit -v`).
             let mut c = Command::new("sh");
@@ -319,7 +329,7 @@ impl Worker {
         };
         // The shell wrapper forwards its fourth positional argument too.
         cmd.arg(if auto_actions { "--mouse-actions-auto" } else if options.mouse_actions { "--mouse-actions" } else { "--no-mouse-actions" });
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).env("RH_HTTP_CACHE", "0");
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).env("RH_HTTP_CACHE", "0").env(SUB_BASE, sub_base);
         let mut child = cmd.spawn().ok()?;
         let stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
@@ -346,6 +356,7 @@ fn pointer_actions_only(src: &str) -> bool {
 /// test.
 fn worker(base: &str, root: &Path, options: reftest::Options, auto_actions: bool) {
     let dump = std::env::var("RH_REFTEST_DUMP").ok().map(PathBuf::from);
+    let sub_base = std::env::var(SUB_BASE).expect("sub server");
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     let mut engine = reftest::test_engine(root);
@@ -364,8 +375,18 @@ fn worker(base: &str, root: &Path, options: reftest::Options, auto_actions: bool
         engine.scripting = true;
         let file = path.split(['?', '#']).next().unwrap_or(&path);
         // Metadata may be in a non-UTF-8 test document. Decode it using
-        // the same charset detection as the page itself.
-        let src = match std::fs::read(root.join(file)) {
+        // the same charset detection as the page itself. A `.sub.` test's
+        // links are those of the served file, after substitution.
+        let substituted = reftest::is_server_substituted(&path);
+        let url = format!("{}{path}", if substituted { &sub_base } else { base });
+        let bytes = if substituted {
+            rabbithole_engine::net::Url::parse(&url)
+                .ok_or_else(|| "bad url".to_string())
+                .and_then(|u| engine.loader.fetcher.fetch(&u).map(|r| r.body).map_err(|e| e.to_string()))
+        } else {
+            std::fs::read(root.join(file)).map_err(|e| e.to_string())
+        };
+        let src = match bytes {
             Ok(bytes) => rabbithole_engine::net::decode_text(&bytes, None),
             Err(err) => {
                 let _ = writeln!(out, "RESULT\tERROR\treading test source: {err}");
@@ -373,7 +394,6 @@ fn worker(base: &str, root: &Path, options: reftest::Options, auto_actions: bool
                 continue;
             }
         };
-        let url = format!("{base}{path}");
         let dump_dir = dump.as_ref().map(|d| {
             let dir = d.join(file);
             if file == path {

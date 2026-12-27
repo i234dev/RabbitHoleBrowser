@@ -151,6 +151,9 @@ mod tests {
             remote_revision: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             mattes: Default::default(),
+            backdrop: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            unders: Default::default(),
             seq: 1,
             canvas: Arc::new(Pixels::from_slice(1, 1, &[PAGE])),
             tiles: None,
@@ -166,7 +169,7 @@ mod tests {
             layers: Vec::new(),
             video: Vec::new(),
             raster_timing: None,
-            scroll_containers: Arc::new(Vec::new()),
+            scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(),
             blocked_buttons: Arc::new(buttons),
         }
     }

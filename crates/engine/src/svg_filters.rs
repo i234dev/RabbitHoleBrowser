@@ -1,6 +1,7 @@
-//! Document-scoped loading of same-origin resources used by SVG filters.
+//! Document-scoped loading of same-origin resources used by SVG filters,
+//! and of the documents `<use>` elements take their content from.
 
-use super::{Loader, Page};
+use super::{Engine, Loader, Page};
 use rabbithole_gfx::Image;
 use rabbithole_net::{decode_text, CredentialsMode, Destination, ReferrerPolicy, Request, RequestMode, Response, Url};
 use rabbithole_svg::{filter::{FilterDef, FilterImage, ImageRef}, FilterResources, SvgTree};
@@ -10,6 +11,27 @@ use std::{cell::RefCell, collections::HashMap, sync::Arc};
 pub(crate) struct Cache {
     images: RefCell<HashMap<String, Option<FilterImage>>>,
     documents: RefCell<HashMap<String, Option<Arc<SvgTree>>>>,
+    used: RefCell<HashMap<String, UsedDocument>>,
+    /// Some of `used` has not been asked for yet.
+    wanted: std::cell::Cell<bool>,
+}
+
+/// A document named by `<use href="file.svg#id">`. It loads in the
+/// background: a drawing without it is drawn again when it arrives.
+enum UsedDocument {
+    Wanted(Url),
+    Loading,
+    Done(Option<Arc<SvgTree>>),
+}
+
+/// Most of them one page may load, and the largest one.
+const MAX_USED_DOCUMENTS: usize = 64;
+const MAX_USED_BYTES: usize = 8 * 1024 * 1024;
+
+/// A finished load: the document's key and its text, when it is one.
+pub(crate) struct UsedArrival {
+    key: String,
+    source: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -25,6 +47,20 @@ pub(crate) struct Resolver<'a> {
     pub timings: &'a crate::ResourceTimings,
 }
 
+/// A checked same-origin request.
+struct Prepared {
+    fetcher: rabbithole_net::Fetcher,
+    request: Request,
+    origin: String,
+}
+
+impl Prepared {
+    fn run(&self) -> Option<Response> {
+        let response = self.fetcher.request(&self.request).ok()?;
+        ((200..300).contains(&response.status) && response.url.origin() == self.origin).then_some(response)
+    }
+}
+
 impl<'a> Resolver<'a> {
     pub fn for_page(loader: &'a Loader, page: &'a Page) -> Self {
         Self { loader, page_url: &page.url, inherited_origin: page.frame_origin.as_deref(), document: &page.url,
@@ -36,6 +72,10 @@ impl<'a> Resolver<'a> {
     }
 
     fn fetch(&self, url: &Url) -> Option<Response> {
+        self.prepare(url, 32 * 1024 * 1024)?.run()
+    }
+
+    fn prepare(&self, url: &Url, max_body: usize) -> Option<Prepared> {
         if !self.loader.load_images || !url.is_http() {
             return None;
         }
@@ -51,9 +91,8 @@ impl<'a> Resolver<'a> {
         request.set_client(rabbithole_net::Initiator::page(&origin)?);
         let mut fetcher = self.loader.fetcher.clone();
         crate::report_timings_to(&mut fetcher, self.timings);
-        fetcher.max_body = 32 * 1024 * 1024;
-        let response = fetcher.request(&request).ok()?;
-        ((200..300).contains(&response.status) && response.url.origin() == origin).then_some(response)
+        fetcher.max_body = max_body;
+        Some(Prepared { fetcher, request, origin })
     }
 
     fn at_document<'b>(&'b self, url: &'b Url) -> Resolver<'b> {
@@ -118,11 +157,87 @@ impl FilterResources for Resolver<'_> {
         Some((document.imported_filter(id)?, document))
     }
 
+    fn used_document(&self, url: &str) -> Option<Arc<SvgTree>> {
+        let url = self.base.join(url.trim())?;
+        let key = url.without_fragment().to_string();
+        let mut used = self.cache.used.borrow_mut();
+        match used.get(&key) {
+            Some(UsedDocument::Done(tree)) => return tree.clone(),
+            Some(_) => {}
+            None if used.len() < MAX_USED_DOCUMENTS => {
+                used.insert(key, UsedDocument::Wanted(url));
+                self.cache.wanted.set(true);
+            }
+            None => {}
+        }
+        None
+    }
+
     fn local_filter_id(&self, url: &str) -> Option<String> {
         let url = self.base.join(url)?;
         if url.without_fragment() != self.document.without_fragment() {
             return None;
         }
         url.fragment
+    }
+}
+
+impl Engine {
+    /// Ask for the documents that drawings built since the last call use.
+    pub(crate) fn start_used_documents(&self, page: &mut Page) {
+        if !page.svg_filters.wanted.replace(false) {
+            return;
+        }
+        let urls: Vec<Url> = page.svg_filters.used.borrow().values().filter_map(|u| match u {
+            UsedDocument::Wanted(url) => Some(url.clone()),
+            _ => None,
+        }).collect();
+        let policies = crate::page_csp(page);
+        for url in urls {
+            let key = url.without_fragment().to_string();
+            // Content Security Policy: they are images.
+            let allowed = policies.is_empty() || {
+                let violations = rabbithole_net::csp::check_url(&policies, "img-src", &url, false);
+                violations.iter().all(|v| v.report_only)
+            };
+            let prepared = if allowed { Resolver::for_page(&self.loader, page).prepare(&url, MAX_USED_BYTES) } else { None };
+            let state = match prepared {
+                Some(prepared) => {
+                    let (tx, key, loader) = (page.resources.used_document_started(self.start), key.clone(), self.loader.clone());
+                    std::thread::spawn(move || {
+                        let source = prepared.run().filter(|r| r.content_type == "image/svg+xml")
+                            .map(|r| decode_text(&r.body, r.charset.as_deref()));
+                        tx(UsedArrival { key, source });
+                        loader.notify_arrival();
+                    });
+                    UsedDocument::Loading
+                }
+                None => UsedDocument::Done(None),
+            };
+            page.svg_filters.used.borrow_mut().insert(key, state);
+        }
+    }
+
+    /// A document arrived: draw the `<svg>` elements that use it again.
+    pub(crate) fn used_document_arrived(&self, page: &mut Page, arrival: UsedArrival) {
+        // (What it refers to outside itself is not loaded.)
+        let tree = arrival.source.and_then(|s| SvgTree::parse_view(&s, None, None)).map(Arc::new);
+        let found = tree.is_some();
+        page.svg_filters.used.borrow_mut().insert(arrival.key.clone(), UsedDocument::Done(tree));
+        if !found {
+            return;
+        }
+        let users: Vec<_> = {
+            let doc = &page.doc;
+            doc.shadow_including_descendants(rabbithole_dom::Document::ROOT).into_iter().filter(|&n| {
+                doc.is_element(n, "use") && doc.attr(n, "href").or_else(|| doc.attr(n, "xlink:href")).is_some_and(|href| {
+                    href.contains('#') && !href.trim_start().starts_with('#')
+                        && page.base_url.join(href.trim()).is_some_and(|u| u.without_fragment().to_string() == arrival.key)
+                })
+            }).collect()
+        };
+        for n in users {
+            crate::incremental::redraw_inline_svg(page, n);
+        }
     }
 }

@@ -205,6 +205,10 @@ fn family_names_with(comps: &[&[Token]], keep_generics: bool) -> Vec<String> {
             out.push(format!("\"{n}\""));
             continue;
         }
+        // (A generic family always has a font: no name after it is reached.)
+        if !keep_generics && !quoted && selected_generic(&lower).is_some() {
+            break;
+        }
         if keep_generics && !quoted && generic_keyword(&lower) {
             out.push(lower);
             continue;
@@ -220,6 +224,19 @@ fn family_names_with(comps: &[&[Token]], keep_generics: bool) -> Vec<String> {
         out.push(n);
     }
     out
+}
+
+/// The font a generic keyword selects by itself. (The others, such as
+/// `emoji` and `math`, are skipped.)
+pub(crate) fn selected_generic(lower: &str) -> Option<rabbithole_gfx::Family> {
+    use rabbithole_gfx::Family;
+    Some(match lower {
+        "serif" | "ui-serif" => Family::Serif,
+        "monospace" | "ui-monospace" => Family::Mono,
+        "system-ui" | "ui-sans-serif" => Family::System,
+        "sans-serif" | "cursive" | "fantasy" | "ui-rounded" => Family::Sans,
+        _ => return None,
+    })
 }
 
 fn generic_keyword(lower: &str) -> bool {

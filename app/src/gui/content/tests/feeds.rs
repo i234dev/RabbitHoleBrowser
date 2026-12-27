@@ -62,13 +62,16 @@ fn protocol_frame(seq: u64) -> Frame {
         remote_revision: 0,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         mattes: Default::default(),
+        backdrop: Default::default(),
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        unders: Default::default(),
         seq, canvas: Arc::new(Pixels::default()), tiles: None, origin: (0., 0.), scale: 1.,
         scroll: (0., 0.), content: (0., 0.), min_scroll_x: 0.0, background: rabbithole_engine::gfx::Color::WHITE,
         #[cfg(target_os = "android")]
         hold_scroll: false,
         #[cfg(target_os = "android")]
         remote_revision: 0,
-        layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), blocked_buttons: Arc::new(Vec::new()),
+        layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(), blocked_buttons: Arc::new(Vec::new()),
     }
 }
 

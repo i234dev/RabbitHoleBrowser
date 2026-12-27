@@ -689,6 +689,40 @@ pub(crate) unsafe fn h_get_elem(ctx: *mut Ctx, pc: u32) -> usize {
 }
 
 jit_fn! {
+/// `IteratorNextReg` / `IteratorStepReg` over an array kept in place of
+/// its iterator (see `Op::GetIteratorReg`), at an element that exists.
+pub(crate) unsafe fn h_iter_step(ctx: *mut Ctx, pc: u32) -> usize {
+    fast_access(ctx, pc, |r, code, slots| {
+        let (it, next, done) = match *code.ops.get_unchecked(pc as usize) {
+            Op::IteratorNextReg(it, next) => (it, next, true),
+            Op::IteratorStepReg(it, next) => (it, next, false),
+            _ => return false,
+        };
+        // The pushed value(s) go to the operand stack at the
+        // instruction's static depth.
+        let at = code.nregs as usize + code.depths.get(pc as usize).copied().unwrap_or(u16::MAX) as usize;
+        if at + 1 >= code.frame_size() {
+            return false;
+        }
+        let next = &mut *slots.add(next as usize);
+        let (Some(n), Some(id)) = (next.as_number(), (*slots.add(it as usize)).as_object()) else { return false };
+        let Some(crate::heap::ObjectKind::Array { elements, length }) = r.heap.try_get(id).map(|o| &o.kind) else { return false };
+        let i = n as u32;
+        let v = match elements.get(i as usize) {
+            Some(v) if !v.is_empty() && i < *length => v.clone(),
+            _ => return false,
+        };
+        *next = Value::Number((i + 1) as f64);
+        *slots.add(at) = v;
+        if done {
+            *slots.add(at + 1) = Value::Bool(false);
+        }
+        true
+    })
+}
+}
+
+jit_fn! {
 /// `SetElemR` on arrays / typed arrays with an index in range.
 pub(crate) unsafe fn h_set_elem(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |r, code, slots| {

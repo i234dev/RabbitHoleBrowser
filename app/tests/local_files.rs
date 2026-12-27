@@ -36,14 +36,15 @@ var F = '$F', H = 'http://127.0.0.1:$PORT', done = 'no', tasks = [], subs = {}, 
 var keep = setInterval(function(){ if ('$K' === 'http' && done === 'yes' && ++quiet > 60) clearInterval(keep); }, 50);
 function probe(k, fn, limit) {
   tasks.push(new Promise(function(res) {
-    var over = false;
-    function end(yes) { if (over) return; over = true; fetch(H + '/r?j=' + encodeURIComponent('$K ' + k + '=' + (yes ? 'yes' : 'no')), {mode: 'no-cors'}).catch(function(){}).then(res); }
-    setTimeout(function(){ end(false); }, limit || $L);
-    try { fn(end); } catch (e) { end(false); }
+    var over = false, start = performance.now();
+    // (`why`: for the message of a control that failed.)
+    function end(yes, why) { if (over) return; over = true; if (!yes && '$K' === 'http') fetch(H + '/r?j=' + encodeURIComponent('why ' + k + ': ' + (why || 'refused') + ' after ' + Math.round(performance.now() - start) + ' ms'), {mode: 'no-cors'}).catch(function(){}); fetch(H + '/r?j=' + encodeURIComponent('$K ' + k + '=' + (yes ? 'yes' : 'no')), {mode: 'no-cors'}).catch(function(){}).then(res); }
+    setTimeout(function(){ end(false, 'no answer'); }, limit || $L);
+    try { fn(end); } catch (e) { end(false, String(e)); }
   }));
 }
 function has(end, s) { return function(t) { end(String(t).indexOf(s) >= 0); }; }
-function no(end) { return function() { end(false); }; }
+function no(end) { return function(e) { end(false, String(e && e.type || e)); }; }
 function get(k, url, opt) { probe(k, function(end) { fetch(url, opt).then(function(r) { return r.text(); }).then(has(end, 'SECRET_TXT'), no(end)); }); }
 get('fetch', F + '/secret.txt');
 get('fetch-no-referrer', F + '/secret.txt', {referrerPolicy: 'no-referrer'});
@@ -366,7 +367,8 @@ fn check_matrix(tag: &str, seen: &[String], kind: &str, skip: &[&str]) -> Vec<St
         // Frames that only speak when they succeed report nothing otherwise.
         let answered = yes || seen.contains(&format!("{kind} {probe}=no")) || probe.starts_with("data-") || probe.starts_with("srcdoc-") || probe.starts_with("sandboxed-") || probe.starts_with("s-");
         if !answered || yes != (want == "yes") {
-            wrong.push(format!("{tag} {kind} {probe}: {}", if !answered { "no answer" } else if yes { "yes" } else { "no" }));
+            let why = seen.iter().find_map(|s| s.strip_prefix(&format!("why {probe}: "))).unwrap_or_default();
+            wrong.push(format!("{tag} {kind} {probe}: {} {why}", if !answered { "no answer" } else if yes { "yes" } else { "no" }));
         }
     }
     wrong

@@ -151,3 +151,61 @@ fn random_changes_are_never_missed() {
         }
     }
 }
+
+/// The host's walk over the containing blocks of a target finds what the
+/// script's does (in the verification mode every one is made twice, and a
+/// difference ends the process), whatever clips, moves or contains it.
+#[test]
+fn the_walk_of_the_host_is_that_of_the_script() {
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut upto = move |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as usize % n
+    };
+    const STYLES: [&str; 32] = [
+        "", "", "overflow:hidden;width:90px;height:60px", "overflow:auto;height:70px", "overflow-x:clip;overflow-y:visible;width:40px", "overflow:clip;overflow-clip-margin:12px;height:30px",
+        "position:relative;left:30px", "position:absolute;top:20px;left:300px", "position:fixed;bottom:5px;right:5px", "position:sticky;top:0",
+        "transform:rotate(20deg)", "transform:scale(1.5);overflow:hidden;width:70px;height:50px", "perspective:200px", "filter:blur(1px)", "backdrop-filter:blur(1px)",
+        "will-change:transform", "contain:paint;height:40px", "contain:layout", "contain:strict;width:80px;height:80px", "content-visibility:hidden", "display:none", "display:contents;overflow:hidden",
+        "display:inline", "display:flex", "border:5px solid;overflow:scroll;width:100px;height:60px", "clip-path:inset(10px 20%)", "clip-path:circle(40%)", "margin-top:900px", "zoom:1.5;overflow:hidden;height:50px",
+        "display:table;overflow:hidden", "float:right;width:50px", "width:0;height:0",
+    ];
+    fn tree(upto: &mut dyn FnMut(usize) -> usize, depth: usize, out: &mut String) {
+        for _ in 0..1 + upto(3) {
+            let style = format!("{};{}", STYLES[upto(STYLES.len())], STYLES[upto(STYLES.len())]);
+            let tag = ["div", "div", "div", "span"][upto(4)];
+            out.push_str(&format!("<{tag} style='{style}'>t"));
+            match upto(8) {
+                0 => out.push_str("<svg width=60 height=40 style='overflow:hidden'><rect width=90 height=20 /></svg>"),
+                1 => out.push_str("<div><template shadowrootmode=open><p style='overflow:hidden;height:20px'><slot></slot></p></template><b>in</b></div>"),
+                2 => out.push_str("<div><template shadowrootmode=closed><p style='overflow:hidden;height:20px'><slot></slot></p></template><b>in</b></div>"),
+                _ => {}
+            }
+            if depth > 0 {
+                tree(upto, depth - 1, out);
+            }
+            out.push_str(&format!("</{tag}>"));
+        }
+    }
+    for _ in 0..12 {
+        let mut body = String::new();
+        tree(&mut upto, 4, &mut body);
+        let (mut e, mut p) = load(&body);
+        let all = "const all = [...document.body.querySelectorAll('*')].filter(n => n.tagName !== 'SCRIPT');";
+        let (a, b) = (upto(1000), upto(1000));
+        let seen = after(&mut e, &mut p, &format!("{{ {all} all.forEach((n, i) => {{ n.id = 'n' + i }}); io({{}}, ...all); io({{ rootMargin: '-10px 5% 20px' }}, ...all); io({{ root: all[{a} % all.length] }}, ...all); io({{ root: document, threshold: [0, .5, 1] }}, ...all) }}"));
+        assert!(!seen.is_empty());
+        for _ in 0..12 {
+            let style = STYLES[upto(STYLES.len())];
+            let js = match upto(4) {
+                0 => format!("{{ {all} all[{} % all.length].style.cssText = '{style}' }}", upto(1000)),
+                1 => format!("scrollTo(0, {})", upto(1500)),
+                2 => format!("{{ {all} for (const n of all) n.scrollTop = {} }}", upto(90)),
+                _ => format!("{{ {all} if (all.length < 300) all[{} % all.length].append(all[{b} % all.length].cloneNode(true)) }}", upto(1000)),
+            };
+            after(&mut e, &mut p, &js);
+        }
+    }
+}

@@ -1284,8 +1284,12 @@ pub struct GcBudget {
 }
 
 impl GcBudget {
-    /// Units between two looks at the clock.
+    /// Units between two looks at the clock when the deadline is near; far from it
+    /// [`GcBudget::NEAR`] the looks are [`GcBudget::FAR_CHECK`] units apart. (Reading the clock is
+    /// a system call on some phones: every 64 objects it cost as much as a tenth of the marking.)
     const CHECK: usize = 64;
+    const FAR_CHECK: usize = 512;
+    const NEAR: std::time::Duration = std::time::Duration::from_micros(400);
     pub fn unlimited() -> GcBudget {
         GcBudget { units: usize::MAX, deadline: None }
     }
@@ -1302,16 +1306,13 @@ impl GcBudget {
             self.units -= n;
             return false;
         }
-        match self.deadline {
-            Some(d) if std::time::Instant::now() < d => {
-                self.units = Self::CHECK;
-                false
-            }
-            _ => {
-                self.units = 0;
-                true
-            }
+        let left = self.deadline.map_or(std::time::Duration::ZERO, |d| d.saturating_duration_since(std::time::Instant::now()));
+        if left.is_zero() {
+            self.units = 0;
+            return true;
         }
+        self.units = if left > Self::NEAR { Self::FAR_CHECK } else { Self::CHECK };
+        false
     }
 }
 

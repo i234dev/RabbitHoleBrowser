@@ -162,6 +162,10 @@
   // script must still be called on each step of the containing block walk.
   const originalGetComputedStyle = g.getComputedStyle;
   const nativeStyle = Symbol('native style');
+  const E = g.Element.prototype;
+  const originalRect = E.getBoundingClientRect, originalRects = E.getClientRects;
+  const plainGeometry = (el) => g.getComputedStyle === originalGetComputedStyle
+    && el.getBoundingClientRect === originalRect && el.getClientRects === originalRects;
   function styleFor(el) {
     try {
       const read = g.getComputedStyle;
@@ -296,18 +300,55 @@
     return mk(0, 0, (de && de.clientWidth) || g.innerWidth, (de && de.clientHeight) || g.innerHeight);
   };
 
+  const SAME = Symbol('same');
+  const rootClips = (el, cs) => cs && ((cs === nativeStyle ? clipsAxis(N.computedValue(el, 'overflow')) : clipsAxis(cs.overflowX) || clipsAxis(cs.overflowY))
+    || /\b(paint|strict|content)\b/.test(styleValue(el, cs, 'contain') || ''));
+
   const noIntersection = () => ({ tr: emptyRect(), trRaw: emptyRect(), ir: emptyRect(), rb: emptyRect(), intersecting: false, rendered: false });
 
   // Compute the intersection of one target with the observer's root.
   // Returns { tr, ir, rb, intersecting, rendered } in the target document's
   // client coordinates (rb is null when the root bounds are not exposed).
-  function compute(io, target, inset) {
+  function compute(io, target, inset, seen) {
     const st = io[S];
+    const edges = seen && seen.edges;
+    // (Until the host has answered: any other way out forgets.)
+    if (seen) seen.edges = null;
     if (!target.isConnected) return noIntersection();
     const root = st.root;
     const rootIsDoc = root !== null && isDocumentNode(root);
     const rootEl = root !== null && !rootIsDoc ? root : null;
     if (rootEl && !rootEl.isConnected) return noIntersection();
+    // The ordinary case, a target in a page that is not in a frame: the
+    // host walks the containing blocks (`compute` below is what it does).
+    // `seen` is what it found last: SAME when that still holds.
+    if (seen && inset.top && target !== rootEl && (!rootIsDoc || root === g.document)
+        && target.ownerDocument === g.document && !marginActive(st.scrollMargin) && plainGeometry(target)) {
+      const b = edges || new Float64Array(9).fill(NaN);
+      const end = N.observedGeometry(target, rootEl, b);
+      if (end !== 0) {
+        seen.edges = b;
+        if (inset.io !== io) {
+          let base;
+          if (!rootEl) base = viewportRect(g.document);
+          else {
+            const cs = styleFor(rootEl);
+            base = rootClips(rootEl, cs) ? paddingBox(rootEl) : fromDOMRect(rootEl.getBoundingClientRect());
+          }
+          const rb = marginActive(st.margin) ? growBy(base, st.margin) : base, last = st.rb;
+          if (!last || last.l !== rb.l || last.t !== rb.t || last.r !== rb.r || last.b !== rb.b) st.rb = rb;
+          inset.io = io;
+        }
+        const rb = st.rb;
+        if (end === 4 && seen.rb === rb && !st.trackVisibility) return SAME;
+        seen.rb = rb;
+        if (b[8] === 1) return noIntersection();
+        const tr = mk(b[0], b[1], b[2], b[3]);
+        let ir = rootEl && b[8] !== 3 ? null : intersect(tr, { l: b[4], t: b[5], r: b[6], b: b[7] });
+        if (ir) ir = intersect(ir, rb);
+        return { tr, trRaw: { l: b[0], t: b[1], r: b[2], b: b[3] }, ir, rb, intersecting: !!ir, rendered: true };
+      }
+    }
     // (Skipped contents have geometry only for scripts that ask.)
     if (N.inSkippedContents(target)) return noIntersection();
     const first = target.getClientRects();
@@ -406,8 +447,7 @@
     let rb = null, base = null;
     if (rootEl) {
       const pcs = styleFor(rootEl);
-      const clips = pcs && ((pcs === nativeStyle ? clipsAxis(N.computedValue(rootEl, 'overflow')) : clipsAxis(pcs.overflowX) || clipsAxis(pcs.overflowY))
-        || /\b(paint|strict|content)\b/.test(styleValue(rootEl, pcs, 'contain') || ''));
+      const clips = rootClips(rootEl, pcs);
       base = clips ? paddingBox(rootEl) : fromDOMRect(rootEl.getBoundingClientRect());
       rb = base;
     } else if (rootIsDoc) {
@@ -570,13 +610,17 @@
 
   function checkIntersections(time) {
     const fire = [];
-    const inset = { text: null, sides: null };
+    // (Shared by the targets of this pass; `io`, whose root was measured,
+    // as long as no script ran.)
+    const inset = { text: null, sides: null, io: null, top: false };
+    N.observedGeometry();
     let wait = false, poll = false;
     // A frame's position in its ancestors, and what its ancestors scroll or
     // clip, change without this realm's document changing: look again every
     // frame while an observer depends on them.
     let inFrame = false;
     try { inFrame = g.parent !== g; } catch (e) { inFrame = true; }
+    inset.top = !inFrame;
     for (const io of Array.from(ios)) {
       const st = io[S];
       if (inFrame && st.root === null) poll = true;
@@ -592,7 +636,14 @@
       for (const [target, prev] of st.targets) {
         if (!target.isConnected && prev.index === -1) continue;
         if (target.ownerDocument !== g.document) poll = true;
-        const res = compute(io, target, inset);
+        const res = compute(io, target, inset, prev);
+        if (N.verifyObservers) {
+          const text = (r) => JSON.stringify([r.tr, r.trRaw, r.ir || 0, r.rb, r.intersecting, r.rendered]);
+          const found = res === SAME ? prev.text : text(res), own = text(compute(io, target, inset, null));
+          if (found !== own) N.missedObservation(`native geometry ${found}, not ${own}`, target);
+          prev.text = found;
+        }
+        if (res === SAME) continue;
         const tr = res.tr;
         const ir = res.intersecting ? res.ir : emptyRect();
         const area = (tr.r - tr.l) * (tr.b - tr.t);
@@ -622,6 +673,9 @@
             intersectionRatio: ratio,
             target,
           }));
+          // (Making the entry can run script.)
+          N.observedGeometry();
+          inset.io = null;
         }
       }
       if (st.records.length) fire.push(io);

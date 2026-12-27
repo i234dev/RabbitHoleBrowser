@@ -93,6 +93,7 @@ impl Session {
         let profile = Profile::locate();
         let cookies = profile.load_cookies();
         let mut engine = if system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
+        engine.system_generics = system_fonts;
         engine.loader.fetcher.cookies = Some(cookies.clone());
         engine.loader.fetcher.signal = Some(rabbithole_engine::net::wake::NetworkSignal::for_waiting());
         // Text and capture commands read the whole page.

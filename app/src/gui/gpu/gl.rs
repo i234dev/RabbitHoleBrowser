@@ -195,6 +195,22 @@ impl GlBackend {
         self.target_fbo = fbo;
     }
 
+    /// See [`GlBackend::set_target_framebuffer`].
+    pub fn target_framebuffer(&self) -> Option<glow::Framebuffer> {
+        self.target_fbo
+    }
+
+    /// Somebody else has bound textures in this context.
+    pub fn textures_moved(&mut self) {
+        self.bound = None;
+    }
+
+    /// No GL call has failed so far, as far as [`Backend::check_error`] was asked.
+    #[cfg(test)]
+    pub fn clean(&self) -> bool {
+        !self.error_logged
+    }
+
     pub fn shader_header(&self) -> &'static str {
         self.header
     }

@@ -150,6 +150,12 @@ pub(crate) fn rc_inline() -> bool {
     })
 }
 
+/// Are typed array elements accessed inline?
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn typed_layout_ok() -> bool {
+    layout::typed_layout().is_some()
+}
+
 /// Compilation state of a function.
 pub(crate) const UNTRIED: u8 = 0;
 pub(crate) const COMPILED: u8 = 1;
@@ -398,9 +404,6 @@ fn exclusion(code: &FunctionCode) -> Option<String> {
     let o = options();
     if code.lazy.is_some() {
         return Some("lazy".into());
-    }
-    if code.flags.is_generator || code.flags.is_async {
-        return Some("generator/async".into());
     }
     if code.ops.len() > MAX_OPS {
         return Some(format!("{} ops", code.ops.len()));

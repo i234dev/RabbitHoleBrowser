@@ -230,6 +230,8 @@ const GC_SLICE_OBJECTS: usize = 2048;
 const PACED_COMPACT_MIN_LIVE: usize = 100_000;
 /// ...when its number is a multiple of this.
 const PACED_COMPACT_EVERY: u32 = 2;
+/// ...once the heap stopped growing, or after this many cycles that each left a much bigger one.
+const PACED_COMPACT_GROWING: u32 = 6;
 
 /// Whether the compaction pass also follows paced cycles (`RH_NO_PACED_COMPACT` turns it off).
 fn paced_compaction_enabled() -> bool {
@@ -419,6 +421,14 @@ pub struct Realm {
     /// Prototype epoch at which `Array.prototype` and `Object.prototype`
     /// were last seen without indexed properties (0: not known).
     pub(crate) array_protos_index_free: u32,
+    /// How arrays iterate (see `Realm::array_iteration`).
+    pub(crate) array_iteration: crate::interop::ArrayIteration,
+    /// The function the last `await` was continued through, for the next one
+    /// (see `Realm::run_reaction`); reachable from here only.
+    pub(crate) await_native: Option<ObjectId>,
+    /// The allocation of the last frame resumed, for the next one that
+    /// suspends (see `Realm::park_frame`).
+    pub(crate) parked_box: Option<Box<std::mem::MaybeUninit<crate::vm::Frame>>>,
     pub(crate) closure_shapes: Option<crate::vm::ClosureShapes>,
     /// `new.target` for the innermost native constructor call.
     pub new_target_stack: Vec<Value>,
@@ -449,6 +459,12 @@ pub struct Realm {
     compactor: Option<Box<crate::heap::Compactor>>,
     /// `Heap::allocated_total` when the paced compaction last ran a slice.
     compact_alloc: usize,
+    /// `Heap::allocated_total` when the last compaction pass ended (0: none did yet).
+    compacted_at: usize,
+    compaction_passes: u32,
+    /// Objects alive after the last cycle, and the cycles in a row that left many more than the one before.
+    live_before: usize,
+    growing_cycles: u32,
     last_compaction: Option<crate::heap::CompactStats>,
     pub gc_bytes_budget: isize,
     /// Incremental collector pacing (see [`Realm::maybe_gc`]).
@@ -816,6 +832,25 @@ pub(crate) fn take_post_native() -> bool {
     POST_NATIVE.with(|p| p.replace(false))
 }
 
+/// How much the calling thread gives way to others, for work that takes every
+/// core it can get and nobody presses a button on: 3D pixels. Alone it is as
+/// fast; beside the browser's own drawing it has a third of a core each.
+pub const YIELDING: i32 = 5;
+
+/// Make the calling thread give way ([`YIELDING`]). There is no way back.
+/// Only Linux and Android: on macOS a lower class keeps a thread off the fast
+/// cores for good.
+pub fn yield_to_others() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        // SAFETY: plain libc call; 0, 0 is PRIO_PROCESS of the calling thread.
+        unsafe { setpriority(0, 0, YIELDING) };
+    }
+}
+
 /// CPU time used by the calling thread.
 pub fn thread_cpu_time() -> Option<std::time::Duration> {
     #[cfg(any(target_os = "linux", all(target_os = "android", target_arch = "aarch64")))]
@@ -923,6 +958,9 @@ impl Realm {
             gc_block: 0,
             native_roots: Vec::new(),
             array_protos_index_free: 0,
+            array_iteration: Default::default(),
+            parked_box: None,
+            await_native: None,
             closure_shapes: None,
             new_target_stack: Vec::new(),
             gc_threshold: 200_000,
@@ -937,6 +975,10 @@ impl Realm {
             gc_followup: false,
             compactor: None,
             compact_alloc: 0,
+            compacted_at: 0,
+            compaction_passes: 0,
+            live_before: 0,
+            growing_cycles: 0,
             last_compaction: None,
             gc_bytes_budget: GC_MIN_BYTES,
             gcx: GcPacing::from_env(),
@@ -1162,6 +1204,14 @@ impl Realm {
         match &self.obj(func).kind {
             ObjectKind::Native(n) => n.captures.clone(),
             _ => Vec::new(),
+        }
+    }
+
+    /// The first captured value of `func`.
+    pub(crate) fn native_capture(&self, func: ObjectId) -> Option<Value> {
+        match &self.obj(func).kind {
+            ObjectKind::Native(n) => n.captures.first().cloned(),
+            _ => None,
         }
     }
 
@@ -1529,9 +1579,8 @@ impl Realm {
         let weak = |r: u16| self.weak_realms.get(r as usize).is_some_and(Option::is_some) && r != self.current_realm;
         roots.extend(self.template_cache.values().filter(|(_, r, w)| !weak(*r) && w.alive()).map(|(o, _, _)| *o));
         self.modules.trace(&mut tmp, |r| !weak(r));
-        if let Some(c) = self.current_callee {
-            roots.push(c);
-        }
+        roots.extend(self.current_callee);
+        roots.extend(self.await_native);
         roots.extend(tmp.iter().filter_map(|v| v.as_object()));
         roots
     }
@@ -1710,8 +1759,18 @@ impl Realm {
         }
         // A big heap that is never idle gets its equal strings shared and
         // its vector slack trimmed in small slices between tasks, after
-        // every few cycles (see `paced_compaction`); no cold-code flush.
-        if self.compactor.is_none() && !self.gc_idle_requested && self.heap.live_count >= PACED_COMPACT_MIN_LIVE && self.heap.gc_cycles % PACED_COMPACT_EVERY == 0 && paced_compaction_enabled() {
+        // every few cycles (see `paced_compaction`); no cold-code flush. Not
+        // before as many objects as are alive were made since the last pass:
+        // most of what it would walk is what that one left compact.
+        // Nor while the heap still grows by much (a page that loads): what comes next is
+        // walked in the same pass then; for some cycles only, as a heap may grow for good.
+        let turned_over = self.compacted_at == 0 || self.heap.allocated_total - self.compacted_at >= self.heap.live_count;
+        let steady = self.heap.live_count <= self.live_before + self.live_before / 4;
+        self.live_before = self.heap.live_count;
+        if self.heap.live_count >= PACED_COMPACT_MIN_LIVE {
+            self.growing_cycles = if steady { 0 } else { self.growing_cycles + 1 };
+        }
+        if turned_over && (steady || self.growing_cycles >= PACED_COMPACT_GROWING) && self.compactor.is_none() && !self.gc_idle_requested && self.heap.live_count >= PACED_COMPACT_MIN_LIVE && self.heap.gc_cycles % PACED_COMPACT_EVERY == 0 && paced_compaction_enabled() {
             self.compactor = Some(Box::new(crate::heap::Compactor::new()));
             self.compact_alloc = self.heap.allocated_total;
         }
@@ -1886,6 +1945,8 @@ impl Realm {
         let done = self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::until(std::time::Instant::now() + std::time::Duration::from_micros(500)));
         if done {
             self.last_compaction = Some(c.stats);
+            self.compacted_at = self.heap.allocated_total;
+            self.compaction_passes += 1;
         } else {
             self.compactor = Some(c);
         }
@@ -1952,6 +2013,8 @@ impl Realm {
                     }
                     if done {
                         self.last_compaction = Some(c.stats);
+                        self.compacted_at = self.heap.allocated_total;
+                        self.compaction_passes += 1;
                         return false;
                     }
                     self.compactor = Some(c);
@@ -2010,6 +2073,11 @@ impl Realm {
         self.last_compaction
     }
 
+    /// Compaction passes that ran to their end between tasks or in idle time.
+    pub fn compaction_passes(&self) -> u32 {
+        self.compaction_passes
+    }
+
     /// Run a full collection and the whole compaction pass now (measurement
     /// and tests; the host gets the same work in idle slices).
     pub fn compact_now(&mut self) -> crate::heap::CompactStats {
@@ -2034,8 +2102,11 @@ impl Realm {
     /// Called by the VM at safe points.
     /// Set (or clear) the execution deadline for subsequent JavaScript.
     pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.set_deadline_from(std::time::Instant::now(), deadline);
+    }
+
+    fn set_deadline_from(&mut self, wall: std::time::Instant, deadline: Option<std::time::Instant>) {
         self.deadline = deadline;
-        let wall = std::time::Instant::now();
         let budget = deadline.map_or(std::time::Duration::ZERO, |d| d.saturating_duration_since(wall));
         self.watch_origin = thread_cpu_time().map(|cpu| WatchOrigin { wall, cpu, waited: waited_time(), helped: helped_time(), budget });
         self.terminating = false;
@@ -2130,7 +2201,8 @@ impl Realm {
             return false;
         }
         task_debug(self.deadline, budget);
-        self.set_deadline(Some(std::time::Instant::now() + budget));
+        let now = std::time::Instant::now();
+        self.set_deadline_from(now, Some(now + budget));
         self.grace_pending = self.watchdog_grace.map(|g| g.min(budget));
         true
     }

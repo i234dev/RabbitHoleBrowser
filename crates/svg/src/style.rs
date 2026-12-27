@@ -429,7 +429,7 @@ pub struct FontFamily {
 
 impl Default for FontFamily {
     fn default() -> Self {
-        FontFamily { names: std::sync::Arc::from(Vec::new()), generic: Family::Sans }
+        FontFamily { names: std::sync::Arc::from(Vec::new()), generic: Family::Default }
     }
 }
 
@@ -448,6 +448,8 @@ impl FontFamily {
             Family::Sans => 0,
             Family::Serif => 1,
             Family::Mono => 2,
+            Family::System => 3,
+            Family::Default => 4,
         };
         let key: Key = (fonts as *const _ as usize, fonts.selection_generation(), self.names.clone(), generic, weight, italic);
         if let Some(id) = CACHE.with(|c| c.borrow().get(&key).copied()) {
@@ -486,7 +488,7 @@ fn generic_family(s: &str) -> Family {
             return Family::Sans;
         }
     }
-    Family::Sans
+    Family::Default
 }
 
 fn parse_weight(s: &str) -> Option<u16> {
