@@ -59,6 +59,9 @@ struct Scratch {
     painted: Option<ChildView>,
     /// Pixels the CPU filtered for it.
     filtered: u64,
+    /// Where the document last asked about hides its owner whatever that shows
+    /// (its `under` is left out). Empty when nothing worth it.
+    solid: Option<(ChildView, Rect)>,
 }
 
 impl Scratch {
@@ -83,6 +86,74 @@ impl Scratch {
         }
         dst
     }
+
+    /// [`Scratch::pixels`] for a document its owner shows through, painted in `whole` by `paint`
+    /// (the owner and the document, within a clip). When only the owner changed since the last
+    /// picture (a page scrolls under a dialog), what the document hides is there already.
+    /// `document` paints the document alone.
+    fn pixels_over(&mut self, (w, h): (u32, u32), view: ChildView, whole: Rect, paint: impl Fn(&mut Canvas, Rect), document: impl Fn(&mut Canvas)) -> &Canvas {
+        let alone = |v: ChildView| ChildView { under: None, ..v };
+        let kept = self.canvas.as_ref().is_some_and(|c| (c.width, c.height) == (w, h))
+            && self.painted.is_some_and(|p| p != view && alone(p) == alone(view));
+        if !kept {
+            return self.pixels((w, h), Some(view), |dst| paint(dst, whole));
+        }
+        let known = self.solid.filter(|s| s.0 == alone(view)).map(|s| s.1);
+        let Some(solid) = known else {
+            self.solid = Some((alone(view), solid_box((w, h), whole, document)));
+            return self.pixels((w, h), Some(view), |dst| paint(dst, whole));
+        };
+        self.pixels((w, h), Some(view), |dst| {
+            for part in around(whole, solid) { paint(dst, part); }
+        })
+    }
+}
+
+/// What is left of `whole` without `hole`, a part of it: above, below and beside it.
+fn around(whole: Rect, hole: Rect) -> impl Iterator<Item = Rect> {
+    let parts = if hole.is_empty() { [whole, Rect::default(), Rect::default(), Rect::default()] } else {
+        [Rect::new(whole.x, whole.y, whole.w, hole.y - whole.y), Rect::new(whole.x, hole.bottom(), whole.w, whole.bottom() - hole.bottom()),
+            Rect::new(whole.x, hole.y, hole.x - whole.x, hole.h), Rect::new(hole.right(), hole.y, whole.right() - hole.right(), hole.h)]
+    };
+    parts.into_iter().filter(|r| !r.is_empty())
+}
+
+/// The largest box of whole [`CELL`]s within `whole` where `document` paints the same over black and over
+/// white: what is below it does not show there.
+fn solid_box((w, h): (u32, u32), whole: Rect, document: impl Fn(&mut Canvas)) -> Rect {
+    const CELL: usize = 16;
+    let over = |color: u32| {
+        let mut c = Canvas::new(w, h);
+        c.data.fill(color);
+        document(&mut c);
+        c
+    };
+    let (black, white) = (over(0), over(0xff_ffff));
+    let (x0, y0) = (whole.x.max(0.0).ceil() as usize, whole.y.max(0.0).ceil() as usize);
+    let (columns, rows) = ((whole.right().min(w as f32) as usize).saturating_sub(x0) / CELL, (whole.bottom().min(h as f32) as usize).saturating_sub(y0) / CELL);
+    // For each row of cells: how many solid ones there are above each cell, and the largest box that ends in it.
+    let (mut heights, mut best) = (vec![0usize; columns], (0, 0, 0, 0, 0));
+    for row in 0..rows {
+        let mut solid = vec![true; columns];
+        for y in y0 + row * CELL..y0 + (row + 1) * CELL {
+            let line = y * w as usize + x0..y * w as usize + x0 + columns * CELL;
+            for (cell, (a, b)) in solid.iter_mut().zip(black.data[line.clone()].chunks_exact(CELL).zip(white.data[line].chunks_exact(CELL))) {
+                *cell = *cell && a.iter().zip(b).all(|(a, b)| (a ^ b) & 0xff_ffff == 0);
+            }
+        }
+        for (height, solid) in heights.iter_mut().zip(solid) { *height = if solid { *height + 1 } else { 0 }; }
+        for left in 0..columns {
+            let mut low = usize::MAX;
+            for (right, height) in heights.iter().enumerate().skip(left) {
+                low = low.min(*height);
+                if low * (columns - left) <= best.0 { break; }
+                let cells = low * (right + 1 - left);
+                if cells > best.0 { best = (cells, left, row + 1 - low, right + 1 - left, low); }
+            }
+        }
+    }
+    let (_, left, top, across, down) = best;
+    Rect::new((x0 + left * CELL) as f32, (y0 + top * CELL) as f32, (across * CELL) as f32, (down * CELL) as f32)
 }
 
 impl Placement {
@@ -99,6 +170,9 @@ impl Display {
     pub(super) fn frame_changed(&mut self, route: Route) {
         if self.scratch.painted.is_some_and(|v| v.route == route) {
             self.scratch.painted = None;
+        }
+        if self.scratch.solid.is_some_and(|v| v.0.route == route) {
+            self.scratch.solid = None;
         }
     }
 
@@ -375,22 +449,26 @@ impl Tree {
                 under: under.map(|_| (node.owner, owner_frame.seq, scroll_of_owner, corner)),
             });
             let (nodes, layers) = (&self.nodes, &display.layers);
-            let scratch = display.scratch.pixels((w, h), view, |dst| {
-                let whole = Rect::new(0.0, 0.0, w as f32, h as f32);
-                match under {
-                    Some(under) => {
-                        Owner { nodes, layers, root, area, scroll, scale }.paint_under(dst, parent, owner_frame, corner, visible.intersect(&whole), under);
-                        frame.present_over(dst, whole, visible, doc.scroll, raster);
-                    }
-                    // Its own scheme's canvas, which the element does not have.
-                    None if frame.backdrop == Backdrop::Clear { dark: true } => {
-                        let [r, g, b] = rabbithole_engine::DARK_CANVAS;
-                        dst.fill_rect(whole, rabbithole_engine::gfx::Color::rgb(r, g, b));
-                        frame.present_over(dst, whole, visible, doc.scroll, raster);
-                    }
-                    None => { frame.present_within(dst, whole, visible, doc.scroll, raster); }
+            let whole = Rect::new(0.0, 0.0, w as f32, h as f32);
+            let paint = |dst: &mut Canvas, visible: Rect| match under {
+                Some(under) => {
+                    Owner { nodes, layers, root, area, scroll, scale }.paint_under(dst, parent, owner_frame, corner, visible.intersect(&whole), under);
+                    frame.present_over(dst, whole, visible, doc.scroll, raster);
                 }
-            });
+                // Its own scheme's canvas, which the element does not have.
+                None if frame.backdrop == Backdrop::Clear { dark: true } => {
+                    let [r, g, b] = rabbithole_engine::DARK_CANVAS;
+                    dst.fill_rect(whole, rabbithole_engine::gfx::Color::rgb(r, g, b));
+                    frame.present_over(dst, whole, visible, doc.scroll, raster);
+                }
+                None => { frame.present_within(dst, whole, visible, doc.scroll, raster); }
+            };
+            let scratch = match view {
+                // (A layer that reads what is below it is drawn whole, and one the browser moves is elsewhere each time.)
+                Some(view) if under.is_some() && parent.token == 0 && frame.is_still() && frame.filters_nothing() && owner_frame.filters_nothing() =>
+                    display.scratch.pixels_over((w, h), view, visible.intersect(&whole), paint, |dst| frame.present_over(dst, whole, visible, doc.scroll, raster)),
+                _ => display.scratch.pixels((w, h), view, |dst| paint(dst, visible)),
+            };
             let token = (index + 1) as u8;
             // Under the owner's own translucent layers the marker is not intact:
             // the owner's matte says what it became. Only documents with
