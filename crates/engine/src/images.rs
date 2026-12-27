@@ -676,6 +676,35 @@ struct Req {
     removed: bool,
 }
 
+/// What the object URL stores say of a `blob:` image.
+enum BlobImage {
+    Found(rabbithole_net::Response),
+    /// Revoked, never made, or another origin's.
+    Unknown,
+    /// A store is out with its running script.
+    Later,
+}
+
+/// Look in the store of `page` and in those of the documents above it.
+fn blob_image(page: &Page, url: &Url) -> BlobImage {
+    let requester = crate::frames::page_origin(page);
+    let key = url.to_string();
+    let mut busy = false;
+    // SAFETY: ancestor pages outlive this call (see `AncestorGuard`).
+    let above = crate::frames::ancestors().into_iter().map(|a| unsafe { &*a });
+    for page in std::iter::once(page).chain(above) {
+        match &page.script.host {
+            Some(host) => {
+                if let Some(response) = host.blob_url_response(&key, &requester) {
+                    return BlobImage::Found(response);
+                }
+            }
+            None => busy |= page.script.realm_serial.is_some(),
+        }
+    }
+    if busy { BlobImage::Later } else { BlobImage::Unknown }
+}
+
 /// Images fetched at once while scripts of the load are still to come: they
 /// share the network with them. The limits hold across all of a page's syncs:
 /// repeated script mutations may start another before the first finishes.
@@ -1487,6 +1516,7 @@ impl Engine {
         let mut fetch_nodes: Vec<(NodeId, String)> = Vec::new();
         // The page's CSP list, built when the first new request needs it.
         let mut csp: Option<Vec<rabbithole_net::csp::Policy>> = None;
+        let mut blobs = HashMap::new();
         for n in nodes {
             let layout_w = rects.get(&n).map(|r| r.w);
             // (Dangling markup: not fetched.)
@@ -1591,6 +1621,24 @@ impl Engine {
                 changed |= install(page, n, Some(None), request, false);
                 continue;
             }
+            // Asked of the store each time, cached or not: it answers only
+            // the creator's origin, and not after a revocation.
+            if url.scheme == "blob" {
+                match blob_image(page, &url) {
+                    BlobImage::Found(response) => {
+                        blobs.insert(request.url.clone(), response);
+                    }
+                    BlobImage::Unknown => {
+                        changed |= install(page, n, Some(None), request, false);
+                        continue;
+                    }
+                    BlobImage::Later => {
+                        page.image_state.script_changed(n);
+                        page.image_state.preloads_dirty = true;
+                        continue;
+                    }
+                }
+            }
             let image_key = cors_loader.image_key(&request.url, cors);
             match cors_loader.cached_image(&image_key) {
                 Some(None) if environment_update => {
@@ -1629,6 +1677,18 @@ impl Engine {
                 }
                 let (url, cors) = css_request(&key);
                 let Some(u) = Url::parse_absolute(url).filter(|u| u.scheme != "javascript" && may_use(u)) else { continue };
+                if u.scheme == "blob" {
+                    match blob_image(page, &u) {
+                        BlobImage::Found(response) => {
+                            blobs.insert(u.to_string(), response);
+                        }
+                        BlobImage::Unknown => continue,
+                        BlobImage::Later => {
+                            page.image_state.preloads_dirty = true;
+                            continue;
+                        }
+                    }
+                }
                 let image_key = cors_loader.image_key(url, cors);
                 match self.loader.cached_image(&image_key) {
                     Some(Some(img)) => {
@@ -1689,7 +1749,8 @@ impl Engine {
                     }
                 }
             }
-            let loader = self.loader.bound_to(page);
+            let mut loader = self.loader.bound_to(page);
+            loader.blobs = Arc::new(blobs);
             page.image_state.set_loaded(!page.has_scripts_to_come());
             page.image_state.enqueue(to_fetch, ImageBatch { loader, hints });
         }

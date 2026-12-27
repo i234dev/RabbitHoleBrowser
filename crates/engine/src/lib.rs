@@ -541,6 +541,9 @@ pub struct Loader {
     /// Of the document of a frame, while it is requested: the origins of its
     /// ancestors. A response they may not embed asks for nothing.
     pub(crate) embedded_in: Vec<String>,
+    /// The object URLs a batch of images asks for, read from their page's
+    /// store when they were asked for (workers cannot reach it).
+    pub(crate) blobs: Arc<HashMap<String, Response>>,
     /// Parse `text/xml` / `application/xml` responses as XML documents
     /// (frames do; top-level views show XML sources as text).
     /// `application/xhtml+xml` and `image/svg+xml` are always XML.
@@ -1252,6 +1255,7 @@ impl Default for Loader {
             defer_offscreen_images: images::image_defer_default(),
             defer_scripts: false,
             embedded_in: Vec::new(),
+            blobs: Arc::default(),
             xml_documents: false,
             early: None,
             caches: Arc::new(Mutex::new(Caches::default())),
