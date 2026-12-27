@@ -38,6 +38,9 @@ pub enum PeerEvent {
 /// A full application message must fit both the send buffer and the negotiated limit.
 pub const MESSAGE_CAPACITY: u32 = 256 * 1024;
 
+/// Lifetime of the certificate made for a connection that was given none (as `generateCertificate()`'s).
+const CONNECTION_CERTIFICATE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
 /// The addresses bound by this process' live peers: always reachable, so
 /// that connections within one page work under a destination filter.
 static OWN_SOCKETS: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
@@ -113,12 +116,15 @@ impl Peer {
 
     pub fn bind_with_certificate(addresses: &[IpAddr], cert: Option<&Certificate>) -> io::Result<Self> {
         rabbithole_net::transport::check_direct_network()?;
-        let mut config = str0m::RtcConfig::new();
-        if let Some(cert) = cert {
-            if cert.expired() { return Err(io::Error::other("The DTLS certificate has expired")); }
-            config = config.set_dtls_cert(cert.identity.clone());
-        }
-        let mut rtc = config.set_sctp_max_message_size(MESSAGE_CAPACITY)
+        // Always with a certificate of ours: without one str0m has its provider make one, and panics
+        // where that fails.
+        let identity = match cert {
+            Some(cert) if cert.expired() => return Err(io::Error::other("The DTLS certificate has expired")),
+            Some(cert) => cert.identity.clone(),
+            None => Certificate::generate(CONNECTION_CERTIFICATE_MS)?.identity,
+        };
+        let mut rtc = str0m::RtcConfig::new().set_dtls_cert(identity)
+            .set_sctp_max_message_size(MESSAGE_CAPACITY)
             .set_sctp_max_buffered_amount(MESSAGE_CAPACITY as usize)
             .set_stats_interval(Some(Duration::from_millis(100)))
             .build(Instant::now());
