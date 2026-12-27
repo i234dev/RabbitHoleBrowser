@@ -1902,6 +1902,75 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert_eq!(s.stats.crashes, 0);
     }
 
+    #[test]
+    fn a_tab_with_typed_text_survives_a_full_pool_and_critical_memory() {
+        let _host = TestHost::new(ProcessModel::Site, 3);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false).unwrap();
+        s.app.evict_on_full = true;
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a
+wait-load 20
+eval document.querySelector('input').focus()
+type typed")), 0);
+        assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tabs[0].state.typed), "the page reports the text");
+        // The oldest tab has the typed text; the next one only a script's value.
+        assert_eq!(s.run_script(&format!("newtab http://localhost:{p}/a
+wait-load 20
+eval document.querySelector('input').value='script'
+newtab data:text/html,<title>C</title>
+wait-load 20
+newtab data:text/html,<title>D</title>
+wait-load 20
+expect-eval document.title D")), 0);
+        assert!(!s.app.tabs[0].discarded && s.app.tabs[1].discarded, "the pool takes the untouched tab");
+        s.app.apply_trim_to(15, false);
+        assert!(!s.app.tabs[0].discarded && s.app.tabs[2].discarded && !s.app.tabs[3].discarded);
+        assert_eq!(s.run_script("tab 0
+expect-eval document.querySelector('input').value.includes('typed') true"), 0);
+        assert_eq!(s.stats.crashes, 0);
+    }
+
+    /// More tabs with typed text than places: the next pages open over the
+    /// limit, no text is given up, and the places go back when one can go.
+    #[test]
+    fn typed_text_is_kept_in_every_tab_and_new_pages_still_open() {
+        let host = TestHost::new(ProcessModel::Site, 2);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false).unwrap();
+        s.app.evict_on_full = true;
+        let kept = |s: &mut Session, tabs: std::ops::Range<usize>| for i in tabs {
+            assert!(!s.app.tabs[i].discarded, "tab {i}");
+            assert_eq!(s.command(&format!("tab {i}")).unwrap(), "");
+            assert_eq!(s.run_script(&format!("expect-eval document.querySelector('input').value.includes('typed{i}') true")), 0);
+        };
+        // The third and the fourth are over the limit of two.
+        for (i, open) in [format!("open http://127.0.0.1:{p}/a"), format!("newtab http://localhost:{p}/a"), "newtab data:text/html,<input>".into(), "newtab data:text/html,<input>".into()].iter().enumerate() {
+            assert_eq!(s.run_script(&format!("{open}\nwait-load 20\neval document.querySelector('input').focus()\ntype typed{i}")), 0);
+            assert!(s.app.tab().unwrap().isolation_notice.is_none(), "tab {i}");
+            assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tabs[i].state.typed), "tab {i}");
+        }
+        for level in [10, 15, 40, 80] {
+            s.app.apply_trim_to(level, true);
+        }
+        s.app.give_places_back();
+        kept(&mut s, 0..4);
+        // Nothing more is lent: only now the user has to choose.
+        assert_eq!(s.run_script("newtab data:text/html,<title>B</title>\nwait-load 20"), 0);
+        assert_eq!(s.app.tab().unwrap().isolation_notice, Some(crate::gui::site_navigation::Notice::Full));
+        assert_eq!(s.run_script("close-tab"), 0);
+        // A tab whose text is gone gives its place up, without another page asking for it.
+        assert_eq!(s.run_script("tab 1\neval document.querySelector('input').remove()"), 0);
+        assert!(s.pump_until(Duration::from_secs(20), |s| !s.app.tabs[1].state.typed));
+        assert_eq!(s.run_script("tab 0"), 0);
+        assert!(s.pump_until(Duration::from_secs(20), |s| { s.app.give_places_back(); s.app.tabs[1].discarded }));
+        assert!(s.pump_until(Duration::from_secs(20), |_| host.count() <= 3), "{} processes", host.count());
+        kept(&mut s, 0..1);
+        kept(&mut s, 2..4);
+        assert_eq!(s.stats.crashes, 0);
+    }
+
     /// `about:` with no path loads as a blank document. A web page that
     /// opens one and fills it from outside is still the one asking.
     #[test]
@@ -3509,20 +3578,29 @@ mod reader_original_tests {
         let text = "FILEWORDS of a local article, with commas, and enough words to be one. ".repeat(8);
         std::fs::write(dir.join("a.html"), format!("<title>Local</title><article><h1>Local</h1><p>{text}</p><p>{text}</p></article>")).unwrap();
         let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
-        let reader = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&file).unwrap());
+        let original = rabbithole_engine::net::Url::parse(&file).unwrap();
+        let reader = crate::gui::reader_page::address(&original);
+        let view = rabbithole_engine::net::Url::parse(&reader).unwrap();
         let mut s = Session::new(None, false).unwrap();
-        // No frame gets into the view, to borrow what it may open.
-        let click = "expect-url about:reader\nexpect-eval document.querySelectorAll('iframe,frame').length 0\nclick-text View original\nwait 3\nexpect-url a.html";
-        let shows_file = |s: &Session| s.app.tabs[s.app.active].current_url.as_ref().is_some_and(|u| u.scheme == "file");
+        let return_to_file = |s: &mut Session| {
+            assert_eq!(s.app.tab().unwrap().current_url.as_ref(), Some(&view));
+            // No frame gets into the view, to borrow what it may open.
+            assert_eq!(s.run_script("expect-eval document.querySelectorAll('iframe,frame').length 0\nclick-text View original"), 0);
+            // The reader address itself contains the file name.
+            assert!(s.pump_until(Duration::from_secs(3), |s| {
+                s.app.tab().is_some_and(|t| t.current_url.as_ref() == Some(&original) && !t.is_loading())
+            }), "still at {:?}", s.app.tab().unwrap().current_url);
+        };
         // The reader button on the open file.
-        assert_eq!(s.run_script(&format!("open {file}\nwait-load 20\nwait 1")), 0);
+        assert_eq!(s.run_script(&format!("open {file}\nwait-load 20")), 0);
         let idx = s.app.active;
         s.app.open_reader(idx);
-        assert_eq!(s.run_script(&format!("wait 2\n{click}")), 0);
-        assert!(shows_file(&s));
+        assert!(s.app.tabs[idx].is_loading(), "the request is pending before the first reply");
+        assert!(s.pump_until(Duration::from_secs(2), |s| !s.app.tabs[idx].is_loading()));
+        return_to_file(&mut s);
         // The same view by its typed address.
-        assert_eq!(s.run_script(&format!("open {reader}\nwait-load 20\nwait 2\n{click}")), 0);
-        assert!(shows_file(&s));
+        assert_eq!(s.run_script(&format!("open {reader}\nwait-load 20")), 0);
+        return_to_file(&mut s);
         let other = rabbithole_engine::net::Url::parse(&format!("{}b.html", file.trim_end_matches("a.html"))).unwrap();
         let idx = s.app.active;
         s.app.tabs[idx].current_url = rabbithole_engine::net::Url::parse(&reader);

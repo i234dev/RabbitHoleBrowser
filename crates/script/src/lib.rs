@@ -109,6 +109,8 @@ pub use service_worker::{ServiceWorkerRegistry, ServiceWorkerScope, ServiceWorke
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_heap_cost;
+#[cfg(test)]
 mod tests_webapi;
 #[cfg(test)]
 mod tests_view_transitions;
@@ -226,7 +228,6 @@ const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:prelude.js", include_str!("prelude.js")),
     ("rabbithole:dom.js", include_str!("js/dom.js")),
     ("rabbithole:events.js", include_str!("js/events.js")),
-    ("rabbithole:streams.js", include_str!("js/streams.js")),
     ("rabbithole:net.js", include_str!("js/net.js")),
     ("rabbithole:perf.js", include_str!("js/perf.js")),
     ("rabbithole:messaging.js", include_str!("js/messaging.js")),
@@ -239,13 +240,10 @@ const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:crypto.js", include_str!("js/crypto.js")),
     ("rabbithole:lazy.js", include_str!("js/lazy.js")),
     ("rabbithole:navigation.js", include_str!("js/navigation.js")),
-    ("rabbithole:animations.js", include_str!("js/animations.js")),
-    ("rabbithole:view_transitions.js", include_str!("js/view_transitions.js")),
     ("rabbithole:fonts.js", include_str!("js/fonts.js")),
     ("rabbithole:extras.js", include_str!("js/extras.js")),
     ("rabbithole:svg.js", include_str!("js/svg.js")),
     ("rabbithole:media.js", include_str!("js/media.js")),
-    ("rabbithole:observable.js", include_str!("js/observable.js")),
     ("rabbithole:webidl.js", include_str!("js/webidl.js")),
     ("rabbithole:chromium.js", include_str!("js/chromium.js")),
 ];
@@ -617,6 +615,21 @@ fn run_network_waiters(realm: &mut Realm) -> bool {
     true
 }
 
+/// Heap bytes after each built-in file, when a test asks for them.
+#[cfg(test)]
+mod builtin_cost {
+    type Log = Vec<(&'static str, usize)>;
+    thread_local!(pub static LOG: std::cell::RefCell<Option<Log>> = const { std::cell::RefCell::new(None) });
+
+    pub fn note(name: &'static str, realm: &rabbithole_js::Realm) {
+        LOG.with(|l| {
+            if let Some(log) = l.borrow_mut().as_mut() {
+                log.push((name, realm.heap_census().accounted()));
+            }
+        })
+    }
+}
+
 /// Worker realms: the worker global scope (after the window APIs).
 const WORKER_JS: &str = include_str!("js/worker.js");
 
@@ -912,6 +925,8 @@ impl ScriptHost {
                     let msg = realm.error_to_string(&e);
                     eprintln!("[rabbithole] {name} failed: {msg}");
                 }
+                #[cfg(test)]
+                builtin_cost::note(name, realm);
             }
             if worker.is_some() {
                 if let Err(e) = realm.eval_builtin(WORKER_JS, "rabbithole:worker.js") {
@@ -1971,6 +1986,11 @@ impl ScriptHost {
     }
 
     /// Is a media player or voice live in this document?
+    /// Sound may be coming out (a playing, unmuted player or a Web Audio voice).
+    pub fn media_audible(&self) -> bool {
+        self.state.borrow().media_audible()
+    }
+
     pub fn media_active(&self) -> bool {
         self.state.borrow().media_active()
     }

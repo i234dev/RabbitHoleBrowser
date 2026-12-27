@@ -172,8 +172,14 @@ pub type CompileStringsHook = fn(&mut Realm, &str, &str) -> crate::interop::JsRe
 /// [`Realm::maybe_gc`]).
 pub const GC_MIN_BYTES: isize = 4 << 20;
 
+/// Counted as in use besides what is. Part of what a collection costs does
+/// not depend on the heap (shapes with no object left are made again, and the
+/// caches that knew them learn the new ones), so a page with little in use
+/// must not be collected that much more often than one with some more.
+const GC_HEAD_BYTES: isize = 3 << 20;
+
 /// The next collection starts after the thread's allocations grew by
-/// `in_use / GC_GROWTH_DIVISOR` (2 by default; small devices use a larger
+/// `(in_use + GC_HEAD_BYTES) / GC_GROWTH_DIVISOR` (2 by default; small devices use a larger
 /// divisor to collect sooner).
 static GC_GROWTH_DIVISOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
 
@@ -1176,11 +1182,15 @@ impl Realm {
     /// (kept alive by the GC).
     pub fn new_native_function_full(&mut self, name: &str, arity: u32, func: NativeFn, data: Option<Rc<dyn Any>>, captures: Vec<Value>, is_constructor: bool) -> ObjectId {
         let proto = self.intrinsics.function_proto;
-        let id = self.alloc(Object::new(Some(proto), ObjectKind::Native(Box::new(NativeFunction { func, name: JsStr::new(name), data, captures, is_constructor, intrinsic: 0, gc_safe: false, realm: self.current_realm }))));
-        let o = self.heap.get_mut(id);
-        o.props.insert(names::length(), Property::data(Value::Number(arity as f64), CONFIGURABLE));
-        o.props.insert(names::name(), Property::data(Value::str(name), CONFIGURABLE));
-        id
+        // One string for the function and its `name` property, the instance
+        // that equal property keys use too.
+        let name = JsStr::intern(name);
+        let length = Property::data(Value::Number(arity as f64), CONFIGURABLE);
+        let prop = Property::data(Value::String(name.clone()), CONFIGURABLE);
+        let shape = self.closure_shapes().ln.clone();
+        let mut obj = Object::new(Some(proto), ObjectKind::Native(Box::new(NativeFunction { func, name, data, captures, is_constructor, intrinsic: 0, gc_safe: false, realm: self.current_realm })));
+        obj.props.replace_keeping_flags(crate::shape::PropertyMap::with_shape_exact(shape, &[length, prop], 0));
+        self.alloc(obj)
     }
 
     /// Native constructor: creates the `prototype` object (with `constructor`
@@ -1778,7 +1788,7 @@ impl Realm {
         self.gc_trim_pending = true;
         self.gc_external_bytes = 0;
         self.gc_external_due = false;
-        self.gc_bytes_budget = (in_use / GC_GROWTH_DIVISOR.load(std::sync::atomic::Ordering::Relaxed).max(1) as isize).max(GC_MIN_BYTES);
+        self.gc_bytes_budget = ((in_use + GC_HEAD_BYTES) / GC_GROWTH_DIVISOR.load(std::sync::atomic::Ordering::Relaxed).max(1) as isize).max(GC_MIN_BYTES);
     }
 
     /// Count a collection that starts now by the trigger that is met

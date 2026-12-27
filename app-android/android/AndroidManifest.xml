@@ -73,5 +73,7 @@
         <service android:name=".IsolatedRenderer$R7" android:process=":renderer7" android:isolatedProcess="true" android:exported="false" />
         <service android:name=".IsolatedRenderer$R8" android:process=":renderer8" android:isolatedProcess="true" android:exported="false" />
         <service android:name=".IsolatedRenderer$R9" android:process=":renderer9" android:isolatedProcess="true" android:exported="false" />
+        <service android:name=".IsolatedRenderer$R10" android:process=":renderer10" android:isolatedProcess="true" android:exported="false" />
+        <service android:name=".IsolatedRenderer$R11" android:process=":renderer11" android:isolatedProcess="true" android:exported="false" />
     </application>
 </manifest>

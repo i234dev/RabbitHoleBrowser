@@ -4125,6 +4125,31 @@ fn same_document_traversal_restores_the_saved_scroll_position() {
 }
 
 #[test]
+fn lazy_web_animations_wait_for_the_api_even_on_a_frame() {
+    let (mut env, mut host) = setup("<body><div></div></body>");
+    let out = run(&mut env, &mut host, r#"
+        const animate = Element.prototype.animate;
+        const get = Document.prototype.getAnimations;
+        requestAnimationFrame(() => { window.frameSeen = true; });
+        console.log(typeof animate, typeof get, typeof Object.getOwnPropertyDescriptor(window, 'Animation').get);
+    "#);
+    assert_eq!(out, ["function function function"]);
+    host.run_timers(&mut env, 1100.0);
+    assert!(host.state.borrow().webanim.hook.is_none());
+    let out = run(&mut env, &mut host, r#"
+        delete window.ScrollTimeline;
+        const timeline = document.timeline;
+        console.log(frameSeen, timeline instanceof DocumentTimeline, timeline === document.timeline,
+                    typeof timeline.currentTime, 'ScrollTimeline' in window);
+        console.log(get === document.getAnimations, animate === Element.prototype.animate, document.getAnimations().length);
+        const root = document.querySelector('div').attachShadow({mode:'open'});
+        console.log(root.getAnimations().length);
+    "#);
+    assert!(host.state.borrow().webanim.hook.is_some());
+    assert_eq!(out, ["true true true number false", "true true 0", "0"]);
+}
+
+#[test]
 fn web_animations_and_font_loading() {
     let out = logs_of(
         "<html><body><div id=d></div></body></html>",
@@ -4804,6 +4829,65 @@ fn lazy_apis_look_eagerly_installed() {
     // IndexedDB requests complete through the engine's own timers.
     let out = logs_of("<body></body>", "window.setTimeout = () => {}; const q = indexedDB.open('lazy', 1); q.onsuccess = () => console.log('opened', q.result.version);");
     assert_eq!(out, ["opened 1"]);
+}
+
+#[test]
+fn lazy_observable_can_start_through_event_target_when() {
+    let out = result_of("<body></body>", r#"
+        const t = new EventTarget();
+        const when = t.when;
+        const r = [typeof Object.getOwnPropertyDescriptor(window, 'Observable').get];
+        window.Subscriber = 23;
+        const clicks = t.when('click');
+        r.push(clicks instanceof Observable, Subscriber, when === t.when,
+               Object.getOwnPropertyDescriptor(Observable.prototype, 'subscribe').enumerable);
+        const controller = new AbortController();
+        clicks.subscribe(e => r.push(e.type), { signal: controller.signal });
+        t.dispatchEvent(new Event('click'));
+        controller.abort();
+        t.dispatchEvent(new Event('click'));
+        window.result = r.join('|');
+    "#);
+    assert_eq!(out, "'function|true|23|true|true|click'");
+}
+
+#[test]
+fn lazy_streams_start_at_the_first_stream_not_at_the_first_message_or_response() {
+    let probe = r#"
+        const bytes = structuredClone({ data: new Uint8Array([65]) }).data;
+        const response = new Response(bytes);
+        const desc = () => Object.getOwnPropertyDescriptor(window, 'WritableStream');
+        const before = [response.bodyUsed, typeof desc().get, typeof Element.prototype.streamHTML];
+        window.ReadableStream = 17;
+        delete window.ReadableStreamDefaultReader;
+        const stream = response.body;
+        const reader = stream.getReader();
+        const after = [typeof desc().value, stream === response.body, stream.locked,
+                       ReadableStream, 'ReadableStreamDefaultReader' in window, typeof window.__rhStreams];
+        reader.read().then(({value}) => console.log([...before, ...after, value[0], response.bodyUsed].join('|')));
+    "#;
+    for _ in 0..2 {
+        assert_eq!(logs_of("<body></body>", probe),
+            ["false|function|function|function|true|true|17|false|undefined|65|true"]);
+    }
+}
+
+#[test]
+fn lazy_stream_constructors_keep_the_realms_promise_and_view_operations() {
+    let out = logs_of("<body></body>", r#"
+        const P = Promise, view = ArrayBuffer.isView;
+        window.Promise = undefined;
+        ArrayBuffer.isView = () => false;
+        const stream = new ReadableStream({ type: 'bytes', start(c) {
+            c.enqueue(new Uint8Array([42]));
+            c.close();
+        } });
+        const read = stream.getReader().read();
+        window.Promise = P;
+        ArrayBuffer.isView = view;
+        read.then(({value}) => console.log(read instanceof P, value[0]));
+    "#);
+    assert_eq!(out, ["true 42"]);
 }
 
 /// `sendBeacon` rejects non-HTTP(S) URLs and bodies over the 64 KiB

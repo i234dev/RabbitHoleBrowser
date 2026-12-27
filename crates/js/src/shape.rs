@@ -100,12 +100,19 @@ pub fn set_next_id_for_tests(v: u32) {
     NEXT_ID.with(|n| n.set(v));
 }
 
-struct Transitions {
-    /// (key, child, child's id).
-    small: Vec<(PropertyKey, Weak<Shape>, u32)>,
-    map: Option<HashMap<PropertyKey, Weak<Shape>, FxBuild>>,
-    /// With `map`: the children by id (see [`Shape::transition_to`]).
+/// The children of a shape with more than 16 of them, by key and by id
+/// (see [`Shape::transition_to`]). Few shapes have that many, so the two
+/// tables are not part of every shape.
+#[derive(Default)]
+struct ManyTransitions {
+    map: HashMap<PropertyKey, Weak<Shape>, FxBuild>,
     by_id: HashMap<u32, Weak<Shape>, FxBuild>,
+}
+
+struct Transitions {
+    /// (key, child, child's id). Empty once `many` is in use.
+    small: Vec<(PropertyKey, Weak<Shape>, u32)>,
+    many: Option<Box<ManyTransitions>>,
     /// Every key in `small` is an interned string (an interned key that
     /// matches none by identity matches none).
     small_interned: bool,
@@ -113,7 +120,7 @@ struct Transitions {
 
 impl Default for Transitions {
     fn default() -> Self {
-        Transitions { small: Vec::new(), map: None, by_id: HashMap::default(), small_interned: true }
+        Transitions { small: Vec::new(), many: None, small_interned: true }
     }
 }
 
@@ -295,29 +302,33 @@ impl Shape {
         let mut t = self.transitions.borrow_mut();
         let t = &mut *t;
         let weak = Rc::downgrade(&child);
-        match &mut t.map {
+        match &mut t.many {
             Some(m) => {
-                m.insert(key.clone(), weak.clone());
-                if t.by_id.len() >= 2 * m.len() + 16 {
-                    t.by_id.retain(|_, w| w.strong_count() > 0);
+                m.map.insert(key.clone(), weak.clone());
+                if m.by_id.len() >= 2 * m.map.len() + 16 {
+                    m.by_id.retain(|_, w| w.strong_count() > 0);
                 }
-                t.by_id.insert(child.id, weak);
+                m.by_id.insert(child.id, weak);
             }
             None => {
                 if t.small.len() >= 16 {
                     t.small.retain(|(_, w, _)| w.strong_count() > 0);
                 }
                 if t.small.len() >= 16 {
-                    let mut m: HashMap<PropertyKey, Weak<Shape>, FxBuild> = HashMap::default();
-                    for (k, w, id) in t.small.drain(..) {
-                        t.by_id.insert(id, w.clone());
-                        m.insert(k, w);
+                    let mut m = Box::<ManyTransitions>::default();
+                    for (k, w, id) in std::mem::take(&mut t.small) {
+                        m.by_id.insert(id, w.clone());
+                        m.map.insert(k, w);
                     }
-                    m.insert(key.clone(), weak.clone());
-                    t.by_id.insert(child.id, weak);
-                    t.map = Some(m);
+                    m.map.insert(key.clone(), weak.clone());
+                    m.by_id.insert(child.id, weak);
+                    t.many = Some(m);
                 } else {
                     t.small_interned &= interned_string(key);
+                    // Most shapes have a single child: no room for four.
+                    if t.small.capacity() == 0 {
+                        t.small.reserve_exact(1);
+                    }
                     t.small.push((key.clone(), weak, child.id));
                 }
             }
@@ -329,7 +340,7 @@ impl Shape {
     #[inline]
     pub fn lookup_transition_str(&self, key: &JsStr) -> Option<Rc<Shape>> {
         let t = self.transitions.borrow();
-        if t.map.is_none() {
+        if t.many.is_none() {
             for (x, w, _) in t.small.iter() {
                 if let PropertyKey::String(s) = x {
                     if s.ptr_eq(key) {
@@ -346,8 +357,8 @@ impl Shape {
     #[inline]
     pub fn lookup_transition(&self, key: &PropertyKey) -> Option<Rc<Shape>> {
         let t = self.transitions.borrow();
-        match &t.map {
-            Some(m) => m.get(key).and_then(|w| w.upgrade()),
+        match &t.many {
+            Some(m) => m.map.get(key).and_then(|w| w.upgrade()),
             None => {
                 if let PropertyKey::String(k) = key {
                     for (x, w, _) in t.small.iter() {
@@ -372,8 +383,8 @@ impl Shape {
     #[inline]
     pub fn transition_to(&self, id: u32) -> Option<Rc<Shape>> {
         let t = self.transitions.borrow();
-        if t.map.is_some() {
-            return t.by_id.get(&id).and_then(|w| w.upgrade());
+        if let Some(m) = &t.many {
+            return m.by_id.get(&id).and_then(|w| w.upgrade());
         }
         t.small.iter().find(|(_, _, c)| *c == id).and_then(|(_, w, _)| w.upgrade())
     }
@@ -529,17 +540,18 @@ pub fn shape_census(on_key: &mut dyn FnMut(&JsStr)) -> ShapeCensus {
         }
         let t = sh.transitions.borrow();
         c.transition_bytes += t.small.capacity() * std::mem::size_of::<(PropertyKey, Weak<Shape>, u32)>();
-        if let Some(m) = &t.map {
-            c.transition_bytes += m.capacity() * (std::mem::size_of::<(PropertyKey, Weak<Shape>)>() + 1);
+        if let Some(m) = &t.many {
+            c.transition_bytes += std::mem::size_of::<ManyTransitions>();
+            c.transition_bytes += m.map.capacity() * (std::mem::size_of::<(PropertyKey, Weak<Shape>)>() + 1);
+            c.transition_bytes += m.by_id.capacity() * (std::mem::size_of::<(u32, Weak<Shape>)>() + 1);
         }
-        c.transition_bytes += t.by_id.capacity() * (std::mem::size_of::<(u32, Weak<Shape>)>() + 1);
         for (_, w, _) in t.small.iter() {
             if let Some(ch) = w.upgrade() {
                 stack.push(ch);
             }
         }
-        if let Some(m) = &t.map {
-            for w in m.values() {
+        if let Some(m) = &t.many {
+            for w in m.map.values() {
                 if let Some(ch) = w.upgrade() {
                     stack.push(ch);
                 }
@@ -1239,6 +1251,22 @@ impl PropertyMap {
 mod tests {
     use super::*;
     use crate::value::Value;
+
+    #[test]
+    fn mem_realm_shapes_are_small_and_keep_no_spare_transitions() {
+        let key = |i: usize| PropertyKey::str(&format!("memRealmChild{i}"));
+        let a = Shape::root().add(&PropertyKey::str("memRealmParent"));
+        let first = a.add(&key(0));
+        assert_eq!(a.transitions.borrow().small.capacity(), 1);
+        assert!(std::mem::size_of::<Shape>() <= 160, "{}", std::mem::size_of::<Shape>());
+        // Past the small table, every child is still found by key and by id.
+        let mut children = vec![first];
+        children.extend((1..40).map(|i| a.add(&key(i))));
+        for (i, child) in children.iter().enumerate() {
+            assert_eq!(a.lookup_transition(&key(i)).map(|s| s.id), Some(child.id));
+            assert_eq!(a.transition_to(child.id).map(|s| s.id), Some(child.id));
+        }
+    }
 
     /// Whether `f` leaves the epoch alone at least once in many tries. The
     /// epoch is process-wide and other tests of the suite advance it, so a

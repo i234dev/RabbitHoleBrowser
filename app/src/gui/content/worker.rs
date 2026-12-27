@@ -165,6 +165,10 @@ fn settle_step(since: Duration, quiet: Duration, gc_more: bool, busy: bool) -> S
     SettleStep::Run { forced: false }
 }
 
+/// A page hidden for this long rests. Less, and a user going from one tab to
+/// another and back would see its images come sharp again.
+const REST_AFTER: Duration = Duration::from_secs(20);
+
 /// A post-load memory settle waiting for its idle collection to finish and
 /// for the user to stop interacting.
 struct SettlePending {
@@ -421,20 +425,20 @@ pub(crate) static PARTIAL_PAINTS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static TEST_LOOP_TURNS: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
-/// The sleeps a tab's loop asked for, as (from, to) in ms since 1970, of the tabs a test lists here (tests: how
-/// long the browser waited by its own choice, whatever the machine added).
+/// The sleeps a tab's loop asked for, as (from, to), of the tabs a test lists here (tests: how long the browser
+/// waited by its own choice, whatever the machine added). Never by the time of day: a machine that sets its
+/// clock would move a sleep over the script that ran after it.
 #[cfg(test)]
-pub(crate) static TEST_SLEEPS: std::sync::Mutex<Vec<(u64, Vec<(f64, f64)>)>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static TEST_SLEEPS: std::sync::Mutex<Vec<(u64, Vec<(Instant, Instant)>)>> = std::sync::Mutex::new(Vec::new());
 
 /// Notes one sleep for [`TEST_SLEEPS`] when it ends.
 #[cfg(test)]
-struct Asleep { tab: u64, asked: Option<Duration>, from: f64, at: Instant }
+struct Asleep { tab: u64, asked: Option<Duration>, at: Instant }
 
 #[cfg(test)]
 impl Asleep {
     fn new(tab: u64, asked: Option<Duration>) -> Asleep {
-        let from = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
-        Asleep { tab, asked, from, at: Instant::now() }
+        Asleep { tab, asked, at: Instant::now() }
     }
 }
 
@@ -443,9 +447,9 @@ impl Drop for Asleep {
     fn drop(&mut self) {
         let slept = self.at.elapsed();
         // (Woken late, the rest was not asked for.)
-        let ms = self.asked.map_or(slept, |d| d.min(slept)).as_secs_f64() * 1000.0;
+        let to = self.at + self.asked.map_or(slept, |d| d.min(slept));
         let mut all = TEST_SLEEPS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = all.iter_mut().find(|e| e.0 == self.tab) { e.1.push((self.from, self.from + ms)); }
+        if let Some(e) = all.iter_mut().find(|e| e.0 == self.tab) { e.1.push((self.at, to)); }
     }
 }
 
@@ -640,6 +644,12 @@ struct Worker {
     /// Positions sent to the UI that it has not repeated yet.
     asked_scrolls: std::collections::VecDeque<(f32, f32)>,
     settle_pending: Option<SettlePending>,
+    /// When a page that was hidden goes to rest (see `rest`).
+    rest_due: Option<Instant>,
+    /// Its images are at rest until the first paint after it is shown again.
+    resting: bool,
+    /// Shown again with nothing painted: the screen first, the rows around it after.
+    returning: bool,
     /// When the last document was committed, until its first frame is sent
     /// (Android memory diagnostics).
     #[cfg(target_os = "android")]
@@ -877,6 +887,9 @@ impl Worker {
             last_scroll_dispatch: Instant::now(),
             asked_scrolls: Default::default(),
             settle_pending: None,
+            rest_due: None,
+            resting: false,
+            returning: false,
             #[cfg(target_os = "android")]
             commit_at: None,
             last_input: Instant::now(),
@@ -974,6 +987,7 @@ impl Worker {
             if self.far.as_ref().is_some_and(|f| f.sent()) { self.dirty = true; }
             self.publish_far();
             self.pool_return();
+            self.rest_if_due();
             let wake = self.sleep_time();
             // Idle: garbage collector work in short steps, messages first.
             // A settle past its deadline runs before further idle collection.
@@ -1397,6 +1411,10 @@ impl Worker {
             let left = next.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
         }
+        if let Some(at) = self.rest_due {
+            let ms = at.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0 + 1.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
         if let Some(p) = &self.settle_pending {
             // Come back when the quiet period ends, and at the deadline
             // (even while collector work remains).
@@ -1551,6 +1569,7 @@ impl Worker {
         // The orientation lock lives while the page is fullscreen.
         let fullscreen = page.fullscreen_active();
         let media = page.media_active();
+        let (typed, audible) = (page.holds_user_entry(), page.media_audible());
         if !fullscreen {
             rabbithole_engine::script::clear_orientation_lock();
             rabbithole_engine::script::clear_keyboard_lock();
@@ -1565,6 +1584,7 @@ impl Worker {
             has_selection: self.has_selection(), wheel_listeners, wheel_blocking, touch_blocking, touch_listeners, scroll_lock_x, scroll_lock_y,
             inner_scroll_target, blocked: self.blocked_here(), fullscreen, media, orientation,
             keyboard_lock: fullscreen && rabbithole_engine::script::keyboard_lock(),
+            typed, audible,
             zoom_max: zoom.max,
             zoom_min: zoom.min,
             zoom_initial: zoom.initial,
@@ -1753,17 +1773,7 @@ impl Worker {
                 }
             }
             ToContent::TrimMemory => self.trim_memory(),
-            ToContent::Settle => {
-                // The collection runs in idle steps of the main loop and the
-                // allocator reclaim follows once it is done and the user has
-                // been quiet (see `finish_settle`).
-                let t = Instant::now();
-                if let Some(page) = self.page.as_mut() {
-                    self.engine.request_idle_gc(page);
-                }
-                self.gc_more = true;
-                self.settle_pending = Some(SettlePending { since: t, request: t.elapsed() });
-            }
+            ToContent::Settle => self.request_settle(),
             ToContent::MemReport(label) => self.mem_report(label),
             ToContent::ForgetStorage => {
                 for store in [&self.engine.local_storage, &self.engine.session_storage] {
@@ -1778,6 +1788,7 @@ impl Worker {
                 self.send(FromContent::BlockAt(block));
             }
             ToContent::SetActive(active) => {
+                self.returning = active && (self.returning || !self.active && self.page.is_some() && release_hidden_raster_on(self.tab_id));
                 self.active = active;
                 rabbithole_engine::script::set_page_hidden(!active);
                 if !active {
@@ -1793,6 +1804,7 @@ impl Worker {
                 if active {
                     self.dirty = true;
                 }
+                self.rest_due = (!active && release_hidden_raster_on(self.tab_id)).then(|| Instant::now() + REST_AFTER);
                 // The Android browser already owns a snapshot of the last
                 // frame. Keep the document alive, but not a second raster
                 // cache (paint canvas, tile pool, layer tiles) in each hidden
@@ -1807,6 +1819,7 @@ impl Worker {
                         all.retain(|e| e.0 != self.tab_id);
                         all.push((self.tab_id, held, self.tiles.bytes(), self.layer_tiles.pixel_bytes()));
                     }
+                    self.send(FromContent::RasterReleased);
                     // The freed pages go back to the OS a moment from now, off this thread.
                     crate::gui::memlog::purge_later();
                 }
@@ -2488,6 +2501,34 @@ impl Worker {
         self.far_due = Instant::now() + t.elapsed() * FAR_REST;
     }
 
+    /// The page has been hidden for a while: the pixels of images away from the
+    /// screen go (the encoded bytes stay), and what scripts left since the
+    /// load is collected in idle steps and handed back.
+    fn rest_if_due(&mut self) {
+        if self.active || !self.rest_due.is_some_and(|at| at <= Instant::now()) { return; }
+        if self.load_phase.is_some() || self.awaiting_scripts || self.running_scripts.is_some() {
+            self.rest_due = Some(Instant::now() + REST_AFTER);
+            return;
+        }
+        self.rest_due = None;
+        let Some(page) = self.page.as_mut() else { return };
+        self.engine.rest_images(page, true);
+        self.resting = true;
+        self.request_settle();
+    }
+
+    /// The collection runs in idle steps of the main loop and the allocator
+    /// reclaim follows once it is done and the user has been quiet (see
+    /// `finish_settle`).
+    fn request_settle(&mut self) {
+        let t = Instant::now();
+        if let Some(page) = self.page.as_mut() {
+            self.engine.request_idle_gc(page);
+        }
+        self.gc_more = true;
+        self.settle_pending = Some(SettlePending { since: t, request: t.elapsed() });
+    }
+
     /// Free what can be rebuilt: paint caches, shared images no page holds,
     /// script garbage, and the allocator's free lists.
     fn trim_memory(&mut self) {
@@ -2972,6 +3013,7 @@ impl Worker {
 
     /// Margins (top, bottom) in viewport heights the next paint should have.
     fn margins(&self) -> (f32, f32) {
+        if self.returning { return (0.0, 0.0); }
         let live = self.scroll_dir_at.elapsed() < SCROLL_DIR_TTL && !self.legacy_scroll && !legacy_scroll_paint();
         let dir = if live { self.scroll_dir } else { 0 };
         if !self.ahead_on {
@@ -4544,6 +4586,12 @@ impl Worker {
             }
             None => self.send(FromContent::Frame(frame)),
         }
+        if std::mem::take(&mut self.returning) { self.dirty = true; }
+        // What the screen shows kept its pixels: the others are decoded
+        // after this frame, not beside it.
+        if self.active && std::mem::take(&mut self.resting) {
+            if let Some(page) = self.page.as_mut() { self.engine.rest_images(page, false); }
+        }
         pp.send_us = pp_send_t.elapsed().as_micros() as u64;
         pp.total_us = paint_start.elapsed().as_micros() as u64;
         if pp_on { pp.emit(); }
@@ -4682,6 +4730,10 @@ impl Worker {
     /// (default prevented, navigated).
     fn dispatch_to(&mut self, node: NodeId, event_type: &str, init: EventInit) -> (bool, bool) {
         let Some(page) = self.page.as_mut() else { return (false, false) };
+        // (Without scripts no event reaches the engine, which notes the others.)
+        if event_type == "input" {
+            page.doc.note_user_entry(node);
+        }
         if !page.has_scripts() {
             return (false, false);
         }

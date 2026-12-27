@@ -1,6 +1,6 @@
 //! Builtin scripts compiled once per thread and run as fresh copies in
 //! every realm (`Realm::eval_builtin`): each realm gets its own caches.
-use crate::Realm;
+use crate::{Realm, Value};
 
 /// Long enough for the lazy parse (function bodies compile on first call).
 fn builtin() -> &'static str {
@@ -81,4 +81,47 @@ fn the_function_around_a_builtin_file_is_compiled_with_it() {
     assert!(!code.functions[0].functions.is_empty() && code.functions[0].functions.iter().any(|f| f.lazy.is_some()));
     let code = crate::compiler::compile_program(&program, "page.js", builtin()).unwrap();
     assert!(code.functions[0].lazy.is_some());
+}
+
+#[test]
+fn mem_realm_a_native_function_and_its_name_are_one_string() {
+    let mut r = Realm::new();
+    let before = r.heap_census().dup_strings;
+    for _ in 0..8 {
+        let f = r.new_native_function("memRealmTwin", 0, |_, _, _| Ok(Value::Undefined));
+        r.extra_roots.push(Value::Object(f));
+    }
+    assert!(r.heap_census().dup_strings <= before);
+}
+
+#[test]
+fn mem_realm_functions_share_the_names_they_repeat() {
+    let mut r = Realm::new();
+    let before = r.heap_census().dup_strings;
+    r.eval_builtin("var memRealmFns = [function () { var memRealmLocal = 1; return memRealmLocal; }, function () { var memRealmLocal = 2; return memRealmLocal; }]; memRealmFns[0](); memRealmFns[1]();", "rabbithole:t.js").expect("eval");
+    assert!(r.heap_census().dup_strings <= before);
+}
+
+/// The interner never lets go: what pages call their variables stays out of it.
+#[test]
+fn the_names_in_a_page_script_are_not_kept_for_ever() {
+    let mut r = Realm::new();
+    let names = |n: usize| (0..200).map(|i| format!("(function pageFn{n}x{i}() {{ var pageLocal{n}x{i} = 1; let pageSlot{n}x{i} = 2; return () => pageSlot{n}x{i} + pageLocal{n}x{i}; }})();")).collect::<String>();
+    r.eval(&names(0), "https://example.test/a.js").expect("eval");
+    let before = crate::value::intern_table_stats().0;
+    r.eval(&names(1), "https://example.test/b.js").expect("eval");
+    let grown = crate::value::intern_table_stats().0 - before;
+    assert!(grown < 250, "{grown} more names kept");
+}
+
+#[test]
+fn mem_realm_a_native_function_has_room_for_its_two_properties_only() {
+    let mut r = Realm::new();
+    let before = r.heap_census();
+    for _ in 0..64 {
+        let f = r.new_native_function("memRealmExact", 0, |_, _, _| Ok(Value::Undefined));
+        r.extra_roots.push(Value::Object(f));
+    }
+    let after = r.heap_census();
+    assert!(after.shaped_values_cap - after.shaped_values_len <= before.shaped_values_cap - before.shaped_values_len);
 }

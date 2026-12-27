@@ -2269,6 +2269,17 @@ impl Loader {
         }
     }
 
+    /// The shared cache lets go of `image` (the pages that show it keep it).
+    pub(crate) fn forget_cached_image(&self, image: &Arc<Image>) {
+        let mut caches = self.caches.lock().unwrap();
+        let caches = &mut *caches;
+        caches.images.retain(|key, v| {
+            let gone = v.as_ref().is_some_and(|c| Arc::ptr_eq(c, image));
+            if gone { caches.image_age.remove(key); }
+            !gone
+        });
+    }
+
     /// Did `url` (fetched as an image) turn out to be a document?
     pub(crate) fn is_document_resource(&self, url: &str) -> bool {
         self.caches.lock().unwrap().documents.contains(url)

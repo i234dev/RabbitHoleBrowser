@@ -917,7 +917,7 @@ impl Tree {
                     }
                 }
             }
-            if !node.distant && node.document.is_none() && node.evicted.is_some() { restore.push(pos); }
+            if active && !node.distant && node.document.is_none() && node.evicted.is_some() { restore.push(pos); }
         }
         self.enforce_budget(app, idx, None, 0);
         for pos in restore { self.restore(app, idx, pos); }
@@ -927,14 +927,15 @@ impl Tree {
     /// from the viewport), root-owned, committed, started over five seconds
     /// ago, with no state a reload would lose (input, own scroll, focus, media,
     /// messages exchanged with the owner, a URL the page changed, a one-time
-    /// token) and no frames of their own. Position, distance, request.
-    fn release_candidates(&self, skip: Option<usize>) -> Vec<(usize, f32, Request)> {
+    /// token) and no frames of their own. `near`: of a tab behind, distant or
+    /// not. Position, distance, request.
+    fn release_candidates(&self, skip: Option<usize>, near: bool) -> Vec<(usize, f32, Request)> {
         let now = Instant::now();
         let mut found = Vec::new();
         for (pos, node) in self.nodes.iter().enumerate() {
-            if Some(pos) == skip || !node.distant || node.owner.tab & CHILD != 0 { continue; }
+            if Some(pos) == skip || !(node.distant || near) || node.owner.tab & CHILD != 0 { continue; }
             let Some(doc) = node.document.as_ref() else { continue };
-            if now.duration_since(doc.started) < MIN_FRAME_AGE { continue; }
+            if doc.state.holds_user_work() || now.duration_since(doc.started) < MIN_FRAME_AGE { continue; }
             if self.nodes.iter().any(|n| n.owner == Route::of(&doc.handle)) { continue; }
             let Some(request) = doc.retry.clone().filter(|_| doc.url.is_some()) else { continue };
             let moved = doc.url.as_ref().is_none_or(|u| doc.first_url.as_ref().is_none_or(|f| f.to_string() != u.to_string()));
@@ -954,9 +955,24 @@ impl Tree {
         self.nodes[pos].evicted = Some(request);
     }
 
+    /// A document of another process holds the user's input or is playing.
+    pub(super) fn holds_user_work(&self) -> bool {
+        self.nodes.iter().filter_map(|n| n.document.as_ref()).any(|d| d.state.holds_user_work())
+    }
+
     /// Memory pressure: release every candidate.
     fn evict_far(&mut self, app: &App, idx: usize) -> usize {
-        let candidates = self.release_candidates(None);
+        self.release_all(app, idx, false)
+    }
+
+    /// The tab is behind and its frames' processes are wanted: release every
+    /// frame that can load again as it was.
+    pub(super) fn release_behind(&mut self, app: &App, idx: usize) -> usize {
+        self.release_all(app, idx, true)
+    }
+
+    fn release_all(&mut self, app: &App, idx: usize, near: bool) -> usize {
+        let candidates = self.release_candidates(None, near);
         let count = candidates.len();
         for (pos, _, request) in candidates { self.release_frame(app, idx, pos, request, "pressure"); }
         count
@@ -968,7 +984,7 @@ impl Tree {
         let live = self.nodes.iter().enumerate().filter(|(i, n)| Some(*i) != skip && n.document.is_some()).count();
         let excess = (live + extra).saturating_sub(frame_budget(super::memlog::total_ram_kb()));
         if excess == 0 { return; }
-        let candidates = self.release_candidates(skip);
+        let candidates = self.release_candidates(skip, false);
         let chosen = farthest_first(candidates.iter().map(|(pos, d, _)| (*pos, *d)).collect(), excess);
         for pos in chosen {
             if let Some((_, _, request)) = candidates.iter().find(|(p, _, _)| *p == pos) {
@@ -1052,7 +1068,7 @@ impl Tree {
                 if active && !self.nodes[pos].spec.clip.is_empty() { app.request_redraw(); }
                 return;
             }
-            FromContent::VideoReady => {}
+            FromContent::VideoReady | FromContent::RasterReleased => {}
             FromContent::State(state) => {
                 doc.state = state;
                 self.sync_fullscreen(app, idx, pos);
@@ -1425,6 +1441,37 @@ mod tests {
         assert_eq!(covering.tree.view_of(2, root), Some(less), "one frame at a time");
         covering.tree.nodes[0].document.as_mut().unwrap().view = ViewSize::new(2048, 3072, 1.0);
         assert_eq!(covering.tree.view_of(2, root), None, "nothing is left");
+    }
+
+    #[test]
+    fn what_the_user_typed_in_a_frame_of_another_process_counts_for_the_tab() {
+        let _renderers = crate::gui::content::StandInRenderers::new();
+        let mut covering = Covering::new("frame-typed");
+        assert!(!covering.tree.holds_user_work());
+        let (idx, route) = (covering.app.active, covering.route);
+        covering.tree.event(&mut covering.app, idx, route, FromContent::State(PageState { typed: true, ..PageState::default() }));
+        assert!(covering.tree.holds_user_work());
+    }
+
+    #[test]
+    fn releasing_distant_frames_preserves_user_work() {
+        let (handle, _rx) = ContentHandle::detached(CHILD | 1, 1, None);
+        let mut tree = Tree::with_frame_for_test(handle);
+        let node = &mut tree.nodes[0];
+        node.distant = true;
+        let doc = node.document.as_mut().unwrap();
+        doc.started = Instant::now() - MIN_FRAME_AGE;
+        doc.retry = Some(Request::get(doc.url.clone().unwrap()));
+        assert_eq!(tree.release_candidates(None, false).len(), 1);
+        // On the screen of a tab behind: only when its place is wanted.
+        tree.nodes[0].distant = false;
+        assert!(tree.release_candidates(None, false).is_empty());
+        assert_eq!(tree.release_candidates(None, true).len(), 1);
+        tree.nodes[0].distant = true;
+        for typed in [true, false] {
+            tree.nodes[0].document.as_mut().unwrap().state = PageState { typed, audible: !typed, ..PageState::default() };
+            assert!(tree.release_candidates(None, false).is_empty() && tree.release_candidates(None, true).is_empty());
+        }
     }
 
     #[test]

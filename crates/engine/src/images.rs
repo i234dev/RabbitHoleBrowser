@@ -890,6 +890,11 @@ pub struct ImageState {
     variants_failed: Vec<std::sync::Weak<Image>>,
     /// Elements whose script read the full pixels: they keep them.
     variants_pinned: HashSet<NodeId>,
+    /// The page is out of view: only what the screen shows keeps its pixels
+    /// (see [`Engine::rest_images`]).
+    resting: bool,
+    /// A change of `resting` has more images to go than fit in one batch.
+    rest_more: bool,
     /// Elements asked to load now (`decode()`): never deferred again.
     forced: HashSet<NodeId>,
     /// Every image loads wherever it is (a full-page capture needs them).
@@ -915,6 +920,8 @@ impl Default for ImageState {
             vrx,
             variants_failed: Vec::new(),
             variants_pinned: HashSet::new(),
+            resting: false,
+            rest_more: false,
             forced: HashSet::new(),
             defer_off: false,
             force_rect: None,
@@ -2046,6 +2053,18 @@ impl Engine {
         false
     }
 
+    /// The page went out of view (`resting`) or is back. Out of view its large
+    /// images keep their encoded bytes and, unless they are on the visible part
+    /// or next to it, no pixels; back in view the nearest are decoded first.
+    pub fn rest_images(&self, page: &mut Page, resting: bool) {
+        for child in &mut page.frames.children {
+            if let Some(p) = child.page.as_mut() { self.rest_images(p, resting); }
+        }
+        if std::mem::replace(&mut page.image_state.resting, resting) == resting { return; }
+        page.image_state.rest_more = true;
+        self.schedule_image_variants(page);
+    }
+
     /// Start the *display variants* of the page's large images: a
     /// box-filtered copy at 1.25x the size the display list shows the
     /// image at (rounded up to a [`rabbithole_gfx::image::size_bucket`]),
@@ -2123,9 +2142,10 @@ impl Engine {
         // its pixels, and gets them back when it is near again.
         // Only position-based dropping needs deferral on scroll. Removed
         // elements have no layout box, even in the progressive browser.
-        let drop_pixels = self.loader.defer_offscreen_images && self.can_drop_image_pixels(page);
-        let near_dist = (page.viewport.height * AUTO_MARGIN_VIEWPORTS).max(LAZY_MARGIN);
-        let far_dist = (page.viewport.height * DROP_PIXELS_VIEWPORTS).max(near_dist + 1000.0);
+        let resting = page.image_state.resting;
+        let drop_pixels = (self.loader.defer_offscreen_images || resting) && self.can_drop_image_pixels(page);
+        let near_dist = if resting { page.viewport.height } else { (page.viewport.height * AUTO_MARGIN_VIEWPORTS).max(LAZY_MARGIN) };
+        let far_dist = if resting { near_dist } else { (page.viewport.height * DROP_PIXELS_VIEWPORTS).max(near_dist + 1000.0) };
         // Pictures of `display: none` elements of the page.
         let hidden: HashSet<*const Image> = if self.can_drop_image_pixels(page) {
             page.images.iter().filter(|(&n, _)| page.doc.is_element(n, "img") && page.styles.get(n).is_none() && page.doc.is_connected(n)).map(|(_, i)| Arc::as_ptr(i)).collect()
@@ -2174,15 +2194,18 @@ impl Engine {
             }
             if let Some((tw, th)) = img.variant_plan(need.scale) {
                 // Growing (the picture is blurry now) goes first.
+                // The nearest of them before the others.
                 let grows = tw > img.width;
-                jobs.push((if grows { -1.0 } else { need.dist }, img.clone(), tw, th));
+                jobs.push((if grows { -1.0 / (1.0 + need.dist) } else { need.dist }, img.clone(), tw, th));
             }
         }
+        let room = MAX_VARIANTS_PENDING - page.image_state.variants_pending.len();
+        page.image_state.rest_more &= jobs.len() > room;
         if jobs.is_empty() {
             return;
         }
         jobs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        jobs.truncate(MAX_VARIANTS_PENDING - page.image_state.variants_pending.len());
+        jobs.truncate(room);
         for (_, img, _, _) in &jobs {
             page.image_state.variants_pending.insert(Arc::as_ptr(img) as usize);
         }
@@ -2219,11 +2242,12 @@ impl Engine {
                 swaps.push((done.old, new));
             }
         }
-        if swaps.is_empty() {
-            return false;
+        if !swaps.is_empty() { Self::swap_variants_in_page(page, &swaps); }
+        // (Nothing scrolls a page out of view, which is what asks for the next batch elsewhere.)
+        if page.image_state.rest_more && page.image_state.variants_pending.is_empty() {
+            self.schedule_image_variants(page);
         }
-        Self::swap_variants_in_page(page, &swaps);
-        true
+        !swaps.is_empty()
     }
 
     /// `new` replaces `old` (same natural size) in `page.images` and
@@ -2244,7 +2268,12 @@ impl Engine {
             page.background_images.insert(k, new.clone());
         }
         page.incr.background_replaced(old, new);
-        self.loader.replace_cached_image(old, new);
+        if page.image_state.resting && new.width.max(new.height) <= DROPPED_SIDE {
+            // Another tab must not get the placeholder; it fetches the image again.
+            self.loader.forget_cached_image(old);
+        } else {
+            self.loader.replace_cached_image(old, new);
+        }
         true
     }
 

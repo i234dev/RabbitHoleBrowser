@@ -972,6 +972,13 @@ impl Engine {
     /// Returns the click action (top page only), the script outcome and
     /// whether the real pointer path was used.
     pub fn consent_click(&self, page: &mut Page, frames: &[NodeId], node: NodeId) -> (ClickAction, ScriptOutcome, bool) {
+        page.pointer.by_browser = true;
+        let out = self.consent_click_in(page, frames, node);
+        page.pointer.by_browser = false;
+        out
+    }
+
+    fn consent_click_in(&self, page: &mut Page, frames: &[NodeId], node: NodeId) -> (ClickAction, ScriptOutcome, bool) {
         let m = Modifiers::default();
         // Top-page viewport point of the target, if it can be hit there.
         if let Some((x, y)) = top_point(page, frames, node) {

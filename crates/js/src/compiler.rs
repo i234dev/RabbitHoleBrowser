@@ -325,6 +325,13 @@ struct FnState {
     no_completion: u32,
 }
 
+/// The name of a function or a variable, for messages and the devtools. The
+/// built-in scripts repeat theirs in every page, so those are interned. A
+/// page's are not: the interner keeps what it is given as long as the thread.
+fn debug_name(filename: &str, name: &str) -> JsStr {
+    if filename.starts_with("rabbithole:") { JsStr::intern(name) } else { JsStr::new(name) }
+}
+
 impl FnState {
     fn new(name: &str, flags: CodeFlags, is_script: bool, filename: Rc<str>) -> FnState {
         let mut scopes = Vec::new();
@@ -344,7 +351,7 @@ impl FnState {
             tries: Vec::new(),
             loops: Vec::new(),
             flags,
-            name: JsStr::from_source(name),
+            name: if filename.starts_with("rabbithole:") { JsStr::intern_source(name) } else { JsStr::from_source(name) },
             param_count: 0,
             param_locs: Vec::new(),
             arg_map: None,
@@ -587,7 +594,7 @@ pub fn compile_program(program: &Program, filename: &str, source: &str) -> CResu
 /// Compile a script; without `completion` its completion value (the
 /// result of `eval`) is not tracked and the script evaluates to undefined.
 pub fn compile_program_with(program: &Program, filename: &str, source: &str, completion: bool) -> CResult<Rc<FunctionCode>> {
-    compile_program_as(program, filename, source, completion, false)
+    compile_program_as(program, filename, crate::srcshare::share(source), completion, false)
 }
 
 /// Compile a script built into the program. Such a script is one function
@@ -595,16 +602,16 @@ pub fn compile_program_with(program: &Program, filename: &str, source: &str, com
 /// from the tree at hand instead of being deferred, which would drop that
 /// tree and parse the file a second time.
 pub(crate) fn compile_builtin_program(program: &Program, filename: &str, source: &str) -> CResult<Rc<FunctionCode>> {
-    compile_program_as(program, filename, source, true, true)
+    compile_program_as(program, filename, crate::srcshare::share_builtin(source), true, true)
 }
 
-fn compile_program_as(program: &Program, filename: &str, source: &str, completion: bool, eager_top: bool) -> CResult<Rc<FunctionCode>> {
+fn compile_program_as(program: &Program, filename: &str, source: std::sync::Arc<str>, completion: bool, eager_top: bool) -> CResult<Rc<FunctionCode>> {
     let mut c = Compiler {
         empty_tables: Default::default(),
         completion,
         fns: Vec::new(),
         filename: Rc::from(filename),
-        source: crate::srcshare::share(source),
+        source,
         pending_tweak: None,
         chain_stack: Vec::new(),
         loose_chain_exits: Vec::new(),
@@ -848,7 +855,7 @@ impl Compiler {
         } else {
             let r = fs.nregs;
             fs.nregs += 1;
-            fs.reg_names.push(JsStr::new(name));
+            fs.reg_names.push(debug_name(&fs.filename, name));
             Loc::Reg(r)
         };
         let scope = &mut fs.scopes[si];
@@ -872,7 +879,7 @@ impl Compiler {
         let name = format!("%{}{}", tag, fs.hidden_counter);
         let r = fs.nregs;
         fs.nregs += 1;
-        fs.reg_names.push(JsStr::new(&name));
+        fs.reg_names.push(debug_name(&fs.filename, &name));
         r
     }
 
@@ -1071,7 +1078,7 @@ impl Compiler {
         };
         let code = FunctionCode {
             tables: self.empty_tables.get_or_init(Rc::default).clone(),
-            name: JsStr::from_source(&fname),
+            name: if self.filename.starts_with("rabbithole:") { JsStr::intern_source(&fname) } else { JsStr::from_source(&fname) },
             ops: Vec::new(),
             constants: Vec::new(),
             param_count,
@@ -1377,7 +1384,7 @@ impl Compiler {
             let mut names = vec![JsStr::empty(); n as usize];
             for (name, b) in &scope.names {
                 if let Loc::Slot(s) = b.loc {
-                    names[s as usize] = JsStr::new(name);
+                    names[s as usize] = debug_name(&fs.filename, name);
                 }
             }
             let names_idx = self.fs_ref().block_names.len() as u16;
@@ -5397,7 +5404,7 @@ fn finish(mut fs: FnState, module: Option<u32>) -> FunctionCode {
     for (n, b) in &scope.names {
         if let Loc::Slot(s) = b.loc {
             if (s as usize) < slot_names.len() {
-                slot_names[s as usize] = JsStr::new(n);
+                slot_names[s as usize] = debug_name(&fs.filename, n);
             }
         }
     }

@@ -988,6 +988,48 @@ fn far_pixels_are_dropped_and_come_back() {
     assert_eq!(page.images.get(&a).map(|i| i.width), Some(600));
 }
 
+/// A page out of view keeps the pixels of what its screen shows and the encoded
+/// bytes of the rest, more of them than one batch takes; the shared cache does
+/// not hand the placeholders to other pages.
+#[test]
+fn a_page_out_of_view_keeps_only_the_images_on_its_screen() {
+    const FAR: usize = 30;
+    let mut engine = engine_without_prefetch();
+    // As in the browser: every image loads with the page.
+    engine.loader.defer_offscreen_images = false;
+    let mut html = format!(r#"<body style="margin:0"><img id=near src="{}" width=600 height=600 style="display:block"><div style="height:2000px"></div>"#, big_png([200, 0, 0, 255]));
+    for n in 0..FAR {
+        html += &format!(r#"<img id=f{n} src="{}" width=600 height=600 style="display:block">"#, big_png([0, n as u8, 200, 255]));
+    }
+    let mut page = engine.load_html(&html, base(), VP);
+    settle_variants(&engine, &mut page);
+    let near = by_id(&page, "near");
+    let far: Vec<_> = (0..FAR).map(|n| by_id(&page, &format!("f{n}"))).collect();
+    fn width(page: &Page, id: &NodeId) -> Option<u32> { page.images.get(id).map(|i| i.width) }
+    assert!(far.iter().all(|id| width(&page, id) == Some(600)), "loaded");
+    let full = page.memory_report().image_bytes;
+
+    engine.rest_images(&mut page, true);
+    settle_variants(&engine, &mut page);
+    assert_eq!(width(&page, &near), Some(600), "on the screen");
+    let gone = far.iter().filter(|id| width(&page, id).is_some_and(|w| w <= 16)).count();
+    assert_eq!(gone, FAR, "far ones without pixels");
+    assert!(page.images.get(&far[0]).is_some_and(|i| i.natural_width == 600) && page.rect_of(far[0]).map(|r| r.h) == Some(600.0), "same layout");
+    let rested = page.memory_report().image_bytes;
+    assert!(rested * 5 < full, "{rested} of {full} bytes");
+    let (_, cached, _, _) = engine.loader.image_cache_stats();
+    assert!(cached <= full / 5, "the cache lets go as well: {cached}");
+    // Another page with the same picture gets the picture.
+    let src = html.split("id=f3 src=\"").nth(1).unwrap().split('"').next().unwrap();
+    let mut other = engine.load_html(&format!(r#"<body style="margin:0"><img id=x src="{src}" width=600 height=600>"#), base(), VP);
+    settle_variants(&engine, &mut other);
+    assert_eq!(width(&other, &by_id(&other, "x")), Some(600));
+
+    engine.rest_images(&mut page, false);
+    settle_variants(&engine, &mut page);
+    assert!(far.iter().all(|id| width(&page, id) == Some(600)), "back in view all are whole again");
+}
+
 #[test]
 fn script_read_images_keep_their_pixels() {
     let near = big_png([0, 200, 0, 255]);

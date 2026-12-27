@@ -36,7 +36,6 @@
     if (state === undefined) throw new TypeError('Illegal invocation');
     return state;
   };
-  if (g.__rhStreams && g.__rhStreams.installTransfer) g.__rhStreams.installTransfer(C);
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const domError = (msg, name) => new g.DOMException(msg, name);
   // Message, close and broadcast deliveries are host tasks: they keep

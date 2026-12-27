@@ -669,7 +669,7 @@ fn only_audible_media_exempts_a_hidden_document_from_throttling() {
     host.set_throttled(true);
     host.set_hidden(true, env.now);
     // pump() advanced the clock; finish loading state for the check.
-    assert!(host.media_active());
+    assert!(host.media_active() && host.media_audible());
     assert!(!host.throttling(), "a playing, unmuted audio track exempts the hidden document");
     run(&mut env, &mut host, "a.muted = true;");
     let _ = pump(&mut env, &mut host, 1.0, "false", "1");
@@ -680,6 +680,7 @@ fn only_audible_media_exempts_a_hidden_document_from_throttling() {
     run(&mut env, &mut host, "a.pause();");
     let _ = pump(&mut env, &mut host, 1.0, "false", "1");
     assert!(host.throttling(), "paused media does not exempt it");
+    assert!(host.media_active() && !host.media_audible(), "a paused player is live but silent");
 }
 
 /// A realm without a fetcher has no network restrictions to inherit, so it

@@ -18,6 +18,7 @@ mod selection;
 mod serialization;
 mod stable_node;
 mod templates;
+mod user_entry;
 mod xmlser;
 pub use adoption::{AdoptedTree, AdoptionSnapshot};
 pub use details::DetailsToggle;
@@ -491,6 +492,8 @@ pub struct Document {
     control_epoch: u64,
     /// Inputs that have been password fields and are something else now.
     was_password: std::collections::HashSet<NodeId>,
+    /// Controls and editing hosts the user entered something into (`user_entry`).
+    user_entries: Vec<NodeId>,
     /// Live option selectedness and dirtiness, independent of default attributes.
     option_states: HashMap<NodeId, select::OptionState>,
     /// Playback state of `<audio>` / `<video>` elements for their native
@@ -658,6 +661,7 @@ impl Document {
             checkedness: HashMap::new(),
             control_epoch: 0,
             was_password: Default::default(),
+            user_entries: Vec::new(),
             option_states: HashMap::new(),
             media_ui: HashMap::new(),
             character_set: "UTF-8".to_string(),

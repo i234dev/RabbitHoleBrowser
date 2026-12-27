@@ -1404,6 +1404,7 @@ impl Engine {
         let mut child = page.frames.children.get_mut(i)?.page.take()?;
         child.pointer.touch_compat = page.pointer.touch_compat;
         child.pointer.automatic = page.pointer.automatic;
+        child.pointer.by_browser = page.pointer.by_browser;
         let r = {
             let _g = AncestorGuard::push(page);
             let _detached = DetachedFrameGuard::push(&mut child);
