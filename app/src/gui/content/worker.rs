@@ -169,6 +169,10 @@ fn settle_step(since: Duration, quiet: Duration, gc_more: bool, busy: bool) -> S
 /// another and back would see its images come sharp again.
 const REST_AFTER: Duration = Duration::from_secs(20);
 
+/// Without a frame for this long, the buffers a burst of tiles needed go back (a bit more than what
+/// the transport calls unused).
+const QUIET_AFTER: Duration = Duration::from_millis(2500);
+
 /// A post-load memory settle waiting for its idle collection to finish and
 /// for the user to stop interacting.
 struct SettlePending {
@@ -648,6 +652,8 @@ struct Worker {
     rest_due: Option<Instant>,
     /// Its images are at rest until the first paint after it is shown again.
     resting: bool,
+    /// When the transport hears that no frame of tiles was sent for a while.
+    quiet_due: Option<Instant>,
     /// Shown again with nothing painted: the screen first, the rows around it after.
     returning: bool,
     /// When the last document was committed, until its first frame is sent
@@ -889,6 +895,7 @@ impl Worker {
             settle_pending: None,
             rest_due: None,
             resting: false,
+            quiet_due: None,
             returning: false,
             #[cfg(target_os = "android")]
             commit_at: None,
@@ -988,6 +995,10 @@ impl Worker {
             self.publish_far();
             self.pool_return();
             self.rest_if_due();
+            if self.quiet_due.is_some_and(|at| at <= Instant::now()) {
+                self.quiet_due = None;
+                self.send(FromContent::RasterQuiet);
+            }
             let wake = self.sleep_time();
             // Idle: garbage collector work in short steps, messages first.
             // A settle past its deadline runs before further idle collection.
@@ -1410,6 +1421,10 @@ impl Worker {
         if let Some(next) = self.consent.as_ref().and_then(|d| d.next).filter(|_| !self.awaiting_scripts && self.running_scripts.is_none()) {
             let left = next.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
+        }
+        if let Some(at) = self.quiet_due {
+            let ms = at.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0 + 1.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
         }
         if let Some(at) = self.rest_due {
             let ms = at.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0 + 1.0;
@@ -4578,6 +4593,7 @@ impl Worker {
             }
         }
         tiled::note_still(self.tab_id, false);
+        if frame.tiles.is_some() && cfg!(not(target_os = "macos")) { self.quiet_due = Some(Instant::now() + QUIET_AFTER); }
         let pp_send_t = Instant::now();
         match &self.far {
             Some(far) => {

@@ -38,6 +38,7 @@ use crate::gui::content::PixelSource;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Slots in one grant, and most grants a tab holds: 32 MiB each on Linux;
 /// 16 MiB on Android (a grant is one ASharedMemory object, at most 48 MiB,
@@ -71,7 +72,13 @@ struct Grant {
     id: u32,
     buf: SharedBuffer,
     busy: Vec<bool>,
+    /// When a slot was last taken from it.
+    used: Instant,
 }
+
+/// A grant beyond the first that nothing needed for this long goes back: the slots only carry
+/// tiles across, and a burst (the first picture of a page, a jump) fills them all.
+pub(super) const SPARE_AFTER: Duration = Duration::from_secs(2);
 
 /// A tile frame being prepared: what to send and the slots it holds.
 pub(super) struct Prepared {
@@ -141,9 +148,23 @@ impl TileSender {
         self.grants.drain(..).map(|g| g.id).collect()
     }
 
+    /// The grants to give back because `now` nothing in them is in use nor was lately. The first
+    /// always stays: with the last of them the browser forgets the tiles.
+    pub fn take_spare(&mut self, now: Instant) -> Vec<u32> {
+        if self.open > 0 { return Vec::new(); }
+        let mut spare = Vec::new();
+        let mut first = true;
+        self.grants.retain(|g| {
+            let keep = std::mem::take(&mut first) || now.saturating_duration_since(g.used) < SPARE_AFTER || g.busy.contains(&true);
+            if !keep { spare.push(g.id); }
+            keep
+        });
+        spare
+    }
+
     pub fn add_grant(&mut self, id: u32, buf: SharedBuffer) {
         let n = buf.len() / TILE_BYTES;
-        self.grants.push(Grant { id, buf, busy: vec![false; n] });
+        self.grants.push(Grant { id, buf, busy: vec![false; n], used: Instant::now() });
     }
 
     pub fn grants(&self) -> usize {
@@ -240,6 +261,7 @@ impl TileSender {
         for g in &mut self.grants {
             if let Some(i) = g.busy.iter().position(|b| !*b) {
                 g.busy[i] = true;
+                g.used = Instant::now();
                 return Some((g.id, i as u32));
             }
         }
@@ -674,6 +696,42 @@ mod tests {
         assert!(p.wire.iter().all(|w| matches!(w.data, WireTileData::Slot { buffer: 10, .. })));
         let (again, resync) = m.apply(t, &p.wire, &release).unwrap();
         assert!(!resync && again.updates.len() == 2);
+    }
+
+    /// (The browser copies the tiles out, as on Android.)
+    #[test]
+    fn buffers_a_burst_needed_go_back_and_the_tiles_stay() {
+        let mem = TileMem::new(Arc::default(), 64 * TILE_BYTES);
+        let (mut s, mut m) = (TileSender::default(), TileMirror::copying(mem));
+        for id in [9, 10, 11] {
+            let (r, b) = grant(id, 2);
+            s.add_grant(id, r);
+            m.add_grant(id, b);
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        let release: Release = Arc::new(move |b, s| l.lock().unwrap().push((b, s.to_vec())));
+        let t = tree(1280, 256);
+        let tiles = |last| (0..5).map(|c| (c, 0, if c == 4 { last } else { c as u64 + 1 }, Some(0xa0 + c as u32))).collect::<Vec<_>>();
+        let p = s.prepare(&frame(&t, &tiles(5))).unwrap();
+        let soon = Instant::now();
+        assert!(s.take_spare(soon + SPARE_AFTER * 2).is_empty(), "a frame is on its way into them");
+        let wire = p.wire.clone();
+        s.commit(p);
+        assert!(s.take_spare(soon + SPARE_AFTER * 2).is_empty(), "the browser reads them");
+        assert!(!m.apply(t.clone(), &wire, &release).unwrap().1);
+        for (b, slots) in log.lock().unwrap().drain(..) { s.release(b, &slots); }
+        assert!(s.take_spare(Instant::now()).is_empty(), "used a moment ago");
+        assert_eq!(s.take_spare(Instant::now() + SPARE_AFTER), [10, 11]);
+        for id in [10, 11] { m.remove_grant(id); }
+        assert_eq!((s.grants(), m.grants(), m.bytes()), (1, 1, 2 * TILE_BYTES));
+        // The next frame sends the tile that changed, and the browser still has the others.
+        let p = s.prepare(&frame(&t, &tiles(6))).unwrap();
+        assert_eq!(p.wire.iter().filter(|w| matches!(w.data, WireTileData::Slot { .. })).count(), 1);
+        let (shown, resync) = m.apply(t, &p.wire, &release).unwrap();
+        assert!(!resync && shown.updates.len() == 5);
+        s.commit(p);
+        assert!(s.take_spare(Instant::now() + SPARE_AFTER * 9).is_empty(), "the last one stays");
     }
 
     // (Views on the mapping: Linux shows slots directly.)

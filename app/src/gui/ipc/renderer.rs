@@ -1806,6 +1806,10 @@ impl Proc {
                     free_tile_grants(&out, &mut tiles, tab, epoch);
                 }
             }
+            FromContent::RasterQuiet => {
+                #[cfg(not(target_os = "macos"))]
+                free_tile_grants(&out, &mut lock(&ctx.tiles), tab, epoch);
+            }
             other => out.send(&ToBrowser::FromTab { tab, epoch, msg: other }),
         })
     }
@@ -1934,10 +1938,13 @@ fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame,
 }
 
 /// Give back the tile buffers of a hidden tab, once no frame is on its way
-/// into them (the browser reads the frames sent before first).
+/// into them (the browser reads the frames sent before first), and of a tab
+/// that is shown those it has to spare.
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn free_tile_grants(out: &Out, tiles: &mut super::tile_pool::TileSender, tab: u64, epoch: u64) {
-    for buffer in tiles.take_retired() {
+    let retired = tiles.take_retired();
+    let spare = if retired.is_empty() { tiles.take_spare(Instant::now()) } else { Vec::new() };
+    for buffer in retired.into_iter().chain(spare) {
         out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: super::protocol::BUFFER_TILES, stream: 0, buffer });
     }
 }
