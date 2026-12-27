@@ -770,7 +770,7 @@ impl HitList {
     /// by `page_scroll` (document = viewport + scroll, except inside the
     /// fixed layer).
     pub fn hit_test(&self, vx: f32, vy: f32, page_scroll: (f32, f32)) -> Option<NodeId> {
-        self.hit_test_all(vx, vy, page_scroll).into_iter().next()
+        self.hits_at(vx, vy, page_scroll, true, &mut |_, _, _, _| Vec::new()).into_iter().next()
     }
 
     /// All elements under the point, topmost first (like
@@ -783,6 +783,11 @@ impl HitList {
     /// the elements hit inside an inline `<svg>` root at local point
     /// `(x, y)`, topmost first (they come before the root).
     pub fn hit_test_all_in(&self, vx: f32, vy: f32, page_scroll: (f32, f32), svg: &mut dyn FnMut(NodeId, Rect, f32, f32) -> Vec<NodeId>) -> Vec<NodeId> {
+        self.hits_at(vx, vy, page_scroll, false, svg)
+    }
+
+    /// `first`: the topmost one is enough.
+    fn hits_at(&self, vx: f32, vy: f32, page_scroll: (f32, f32), first: bool, svg: &mut dyn FnMut(NodeId, Rect, f32, f32) -> Vec<NodeId>) -> Vec<NodeId> {
         // Memoized point of each scope: None = not computed, Some(None) =
         // clipped out, Some(Some(p)) = local point.
         let mut memo: Vec<Option<Option<(f32, f32)>>> = vec![None; self.scopes.len()];
@@ -805,6 +810,9 @@ impl HitList {
                         }
                     }
                     out.push(e.node);
+                    if first {
+                        break;
+                    }
                 }
             }
         }
