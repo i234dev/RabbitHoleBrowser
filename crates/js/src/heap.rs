@@ -646,6 +646,56 @@ impl MapData {
         let cap = (w * 2).next_power_of_two().max(8);
         self.rebuild(cap);
     }
+    /// Unpin a collector cursor without running a full table rebuild in
+    /// the last slice. A later insertion or deletion may compact a sparse
+    /// ordered Map as usual.
+    fn end_gc_iteration(&mut self) {
+        self.iterators = self.iterators.saturating_sub(1);
+    }
+
+    /// Weak collections have no observable insertion order. Walking
+    /// backwards lets us fill a hole from the already inspected tail,
+    /// updating the hash index before the program runs again. Entries
+    /// appended between slices are live for this cycle.
+    fn sweep_weak(&mut self, range: std::ops::Range<usize>, marks: &[u8]) {
+        for i in range.rev() {
+            if let Some((key, _)) = &self.entries[i] {
+                if !key.as_object().is_some_and(|id| marks.get(id.0 as usize) == Some(&WHITE)) {
+                    continue;
+                }
+                let (_, slot) = self.find(key, self.hashes[i]).expect("indexed weak key");
+                self.table[slot] = SLOT_DELETED;
+                self.table_deleted += 1;
+                self.entries[i] = None;
+                self.live -= 1;
+            }
+            if self.iterators != 1 {
+                continue;
+            }
+            let last = self.entries.len() - 1;
+            if let Some((key, _)) = &self.entries[last] {
+                let (_, slot) = self.find(key, self.hashes[last]).expect("indexed weak tail");
+                self.table[slot] = i as u32;
+            }
+            self.entries.swap_remove(i);
+            self.hashes.swap_remove(i);
+        }
+    }
+
+    fn trim_weak(&mut self) {
+        let n = self.entries.len();
+        if self.iterators != 0 || self.entries.capacity() <= n * 2 + 16 {
+            return;
+        }
+        self.entries.shrink_to(n * 2);
+        self.hashes.shrink_to(n * 2);
+        // Rebuild here only if the entire remainder fits in one part.
+        if n <= WEAK_PART {
+            self.table = Vec::new();
+            self.rebuild((n * 2).next_power_of_two().max(8));
+        }
+    }
+
     /// A copy without deleted entries or iteration state.
     pub fn snapshot(&self) -> MapData {
         let mut d = MapData::default();
@@ -1267,6 +1317,15 @@ pub(crate) const BLACK: u8 = 3;
 /// skips it without reading the slot.
 const FREE: u8 = 4;
 
+const WEAK_PART: usize = 128;
+
+#[derive(Default)]
+struct WeakWalk {
+    index: usize,
+    /// Exclusive upper bound of the remaining entries in a pinned map.
+    before: Option<usize>,
+}
+
 /// Where the incremental collector is (see [`Heap::start_cycle`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GcPhase {
@@ -1366,11 +1425,10 @@ pub struct Heap {
     tracing: Option<(u32, usize)>,
     /// Weak collections scanned by the marker (ephemeron pass).
     weak: Vec<u32>,
-    /// Ephemeron values waiting for their (unmarked) key, by key, as of
-    /// the last ephemeron pass: scanning the key shades them, so a chain
-    /// key -> value -> key ... is marked in one pass instead of one link
-    /// per pass.
-    ephemerons: std::collections::HashMap<u32, Vec<ObjectId>, crate::value::FxBuild>,
+    weak_walk: WeakWalk,
+    /// A growing tree keeps inserting and disposing of pending keys
+    /// incremental too, including a long chain of keys in reverse order.
+    ephemerons: std::collections::BTreeMap<u32, Vec<ObjectId>>,
     /// Sweep position and end (the table length when marking finished).
     sweep_at: usize,
     sweep_end: usize,
@@ -1471,6 +1529,7 @@ impl Heap {
             pending_roots: Vec::new(),
             tracing: None,
             weak: Vec::new(),
+            weak_walk: WeakWalk::default(),
             ephemerons: Default::default(),
             sweep_at: 0,
             sweep_end: 0,
@@ -1791,8 +1850,8 @@ impl Heap {
             self.marks[f as usize] = FREE;
         }
         self.grey.clear();
-        self.weak.clear();
-        self.ephemerons.clear();
+        debug_assert!(self.weak.is_empty() && self.ephemerons.is_empty());
+        self.weak_walk = WeakWalk::default();
         debug_assert!(self.pending_roots.is_empty() && self.tracing.is_none());
         self.allocated_since_gc = 0;
         self.phase = GcPhase::Marking;
@@ -1815,7 +1874,11 @@ impl Heap {
         }
         if !self.ephemerons.is_empty() {
             if let Some(values) = self.ephemerons.remove(&(i as u32)) {
-                self.pending_roots.push(values.into_iter());
+                if values.len() == 1 {
+                    shade(&mut self.marks, &mut self.grey, values[0]);
+                } else {
+                    self.pending_roots.push(values.into_iter());
+                }
             }
         }
         if is_weak_kind(&obj.kind) {
@@ -1915,6 +1978,71 @@ impl Heap {
         }
     }
 
+    /// Scan weak collections once in each phase. During marking, values
+    /// with a white key wait for `scanned` to activate them. A key that
+    /// was already grey or black keeps its value immediately. Weak sets
+    /// have no separate value. Sweeping runs before any mark is reset.
+    fn visit_weak(&mut self, budget: &mut GcBudget) -> bool {
+        while let Some(&id) = self.weak.get(self.weak_walk.index) {
+            let mut work = 1;
+            let mut more = false;
+            if let Some(Object { kind: ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m), .. }) = &mut self.objects[id as usize] {
+                // Use MapData's iterator pin to prevent a script's delete
+                // or rehash from shifting the entries before our cursor.
+                let end = match self.weak_walk.before {
+                    Some(end) => end.min(m.entries.len()),
+                    None => {
+                        m.iteration_started();
+                        m.entries.len()
+                    }
+                };
+                let begin = end.saturating_sub(WEAK_PART);
+                work += (end - begin) / 4;
+                if self.marking {
+                    for (key, value) in m.entries[begin..end].iter().flatten() {
+                        let Some(vid) = value.as_object() else { continue };
+                        if self.marks.get(vid.0 as usize) != Some(&WHITE) {
+                            continue;
+                        }
+                        if let Some(kid) = key.as_object() {
+                            if kid == vid {
+                                continue;
+                            }
+                            match self.marks.get(kid.0 as usize).copied() {
+                                Some(WHITE) => {
+                                    self.ephemerons.entry(kid.0).or_default().push(vid);
+                                    continue;
+                                }
+                                None | Some(FREE) => continue,
+                                _ => {}
+                            }
+                        }
+                        shade(&mut self.marks, &mut self.grey, vid);
+                    }
+                } else {
+                    m.sweep_weak(begin..end, &self.marks);
+                }
+                more = begin != 0;
+                if more {
+                    self.weak_walk.before = Some(begin);
+                } else {
+                    m.end_gc_iteration();
+                    if !self.marking {
+                        m.trim_weak();
+                    }
+                }
+            }
+            if !more {
+                self.weak_walk.index += 1;
+                self.weak_walk.before = None;
+            }
+            if budget.spend(work) || (work > 1 && budget.exhausted()) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Mark within `budget`; `true` once marking is complete (the cycle
     /// then sweeps).
     pub fn mark_step(&mut self, budget: &mut GcBudget) -> bool {
@@ -1931,31 +2059,14 @@ impl Heap {
             if !self.pending_roots.is_empty() {
                 continue;
             }
-            // WeakMap / WeakSet entries whose key is reachable keep their
-            // value (which may make more keys reachable): repeat until
-            // nothing new is marked.
-            let Heap { objects, marks, grey, weak, ephemerons, .. } = self;
-            ephemerons.clear();
-            for &w in weak.iter() {
-                if let Some(Object { kind: ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m), .. }) = &objects[w as usize] {
-                    for (k, v) in m.entries.iter().flatten() {
-                        if let Some(vid) = v.as_object() {
-                            if marks.get(vid.0 as usize).is_some_and(|&m| m != WHITE) {
-                                continue;
-                            }
-                            match k.as_object().map(|kid| (kid, marks.get(kid.0 as usize).copied())) {
-                                Some((kid, Some(WHITE))) => ephemerons.entry(kid.0).or_default().push(vid),
-                                Some((_, None)) => {}
-                                _ => shade(marks, grey, vid),
-                            }
-                        }
-                    }
-                }
+            if !self.visit_weak(budget) {
+                return false;
             }
-            if grey.is_empty() {
+            if self.grey.is_empty() {
                 break;
             }
         }
+        self.weak_walk = WeakWalk::default();
         self.marking = false;
         self.phase = GcPhase::Sweeping;
         // Weak realms whose functions were not reached.
@@ -1985,6 +2096,19 @@ impl Heap {
         let debug = std::env::var_os("RH_DEBUG_GC").is_some();
         #[cfg(feature = "jit")]
         let _defer = crate::jit::DeferCode::begin();
+        // Unreached keys can no longer wake up. Drop pending lists in
+        // small batches before visiting weak entries with the final colours.
+        while self.ephemerons.pop_first().is_some() {
+            if budget.spend(1) {
+                return false;
+            }
+        }
+        if !self.weak.is_empty() {
+            if !self.visit_weak(budget) {
+                return false;
+            }
+            self.weak.clear();
+        }
         // Look-ahead (in slots) of the prefetches of what dead objects
         // own: freeing them reads their scattered parts, which would
         // otherwise each miss the cache in turn.
@@ -1993,14 +2117,10 @@ impl Heap {
         while self.sweep_at < self.sweep_end {
             let i = self.sweep_at;
             self.sweep_at += 1;
-            // Only dead objects and scanned weak collections need their
-            // slot: the marks of live objects (allocated during the cycle
-            // included: they hold no unmarked keys) and of empty slots are
-            // enough. A heap that grew for documents now gone has many
-            // empty slots; reading them all would cost a cache miss each.
+            // The weak pass already removed dead keys. Only dead objects
+            // need their slot, even in a table with many empty slots.
             match self.marks[i] {
-                FREE => continue,
-                BLACK => {
+                FREE | BLACK | BLACK_WEAK => {
                     if budget.spend(1) {
                         return false;
                     }
@@ -2010,7 +2130,7 @@ impl Heap {
             }
             // The slots themselves, further ahead (the look-ahead above
             // reads them).
-            if self.marks.get(i + 2 * AHEAD).is_some_and(|&m| m == WHITE || m == BLACK_WEAK) {
+            if self.marks.get(i + 2 * AHEAD).is_some_and(|&m| m == WHITE) {
                 crate::alloc::prefetch(self.objects.as_ptr().wrapping_add(i + 2 * AHEAD));
             }
             if i + AHEAD < self.sweep_end && self.marks[i + AHEAD] == WHITE {
@@ -2032,7 +2152,7 @@ impl Heap {
                     let t = target.0 as usize;
                     if *index != MAP_ITER_DONE && self.marks.get(t).is_some_and(|&m| m != WHITE) {
                         if let Some(Object { kind: ObjectKind::Map(m) | ObjectKind::Set(m) | ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m), .. }) = self.objects[t].as_mut() {
-                            m.iteration_ended();
+                            m.end_gc_iteration();
                         }
                     }
                 }
@@ -2047,13 +2167,6 @@ impl Heap {
                 }
                 *slot = None;
                 self.swept.push(i as u32);
-            } else if let Some(Object { kind: ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m), .. }) = self.objects[i].as_mut() {
-                // Entries whose key is unreachable go with it.
-                let marks = &self.marks;
-                let dead: Vec<Value> = m.entries.iter().flatten().filter(|(k, _)| k.as_object().is_some_and(|o| marks.get(o.0 as usize).is_some_and(|&c| c == WHITE))).map(|(k, _)| k.clone()).collect();
-                for k in &dead {
-                    m.delete(k);
-                }
             }
             if budget.spend(1) {
                 return false;
@@ -2603,6 +2716,102 @@ mod slot_tests {
         heap.finish_cycle();
         for edge in [setter, key, target] {
             assert!(heap.try_get(edge).is_some());
+        }
+    }
+
+    #[test]
+    fn ephemeron_chain_wakes_across_parts_and_a_write_barrier() {
+        let mut heap = Heap::new();
+        let chain: Vec<_> = (0..WEAK_PART * 4).map(|_| plain(&mut heap)).collect();
+        let mut entries = MapData::default();
+        for pair in chain.windows(2) {
+            entries.set(Value::Object(pair[0]), Value::Object(pair[1]));
+        }
+        let map = heap.alloc(Object::new(None, ObjectKind::WeakMap(Box::new(entries))));
+        heap.start_cycle(&[map]);
+        // Only the map, then the last part of the entries. Its white keys
+        // are waiting. Turn one of them black without using the grey stack.
+        assert!(!heap.mark_step(&mut GcBudget::units(1)));
+        assert!(!heap.mark_step(&mut GcBudget::units(1)));
+        let split = chain.len() - WEAK_PART;
+        assert!(heap.ephemerons.contains_key(&chain[split].0));
+        heap.barrier(chain[split]);
+        while !heap.mark_step(&mut GcBudget::units(1)) {}
+        while !heap.sweep_step(&mut GcBudget::units(1)) {}
+        assert!(heap.try_get(chain[split - 1]).is_none());
+        for &id in &chain[split..] {
+            assert!(heap.try_get(id).is_some());
+        }
+        let ObjectKind::WeakMap(m) = &heap.get(map).kind else { unreachable!() };
+        assert_eq!(m.iterators, 0);
+        assert_eq!(m.size(), WEAK_PART - 1);
+        assert_eq!(m.get(&Value::Object(chain[split])).and_then(|v| v.as_object()), Some(chain[split + 1]));
+        // No chain can retain itself once the initial key is gone.
+        assert_eq!(heap.collect(&[map]), WEAK_PART);
+    }
+
+    #[test]
+    fn weak_walk_survives_deletion_rehash_and_addition_between_steps() {
+        let mut heap = Heap::new();
+        let keys: Vec<_> = (0..WEAK_PART * 4).map(|_| plain(&mut heap)).collect();
+        let live = keys[1];
+        let value = plain(&mut heap);
+        let mut entries = MapData::default();
+        for &key in &keys {
+            entries.set(Value::Object(key), Value::Object(value));
+        }
+        let map = heap.alloc(Object::new(None, ObjectKind::WeakMap(Box::new(entries))));
+        heap.start_cycle(&[live, map]);
+        assert!(!heap.mark_step(&mut GcBudget::units(2)));
+        assert!(!heap.mark_step(&mut GcBudget::units(1)));
+        let added = plain(&mut heap);
+        let ObjectKind::WeakMap(m) = &mut heap.get_mut(map).kind else { unreachable!() };
+        assert_eq!(m.iterators, 1);
+        for &id in &keys[2..] {
+            m.delete(&Value::Object(id));
+        }
+        m.set(Value::Object(added), Value::Undefined);
+        while !heap.mark_step(&mut GcBudget::units(1)) {}
+        while heap.weak_walk.before.is_none() {
+            assert!(!heap.sweep_step(&mut GcBudget::units(1)));
+        }
+        assert!(heap.upgrade_weak(keys[0]).is_none());
+        let next = plain(&mut heap);
+        let ObjectKind::WeakMap(m) = &mut heap.get_mut(map).kind else { unreachable!() };
+        m.set(Value::Object(next), Value::Object(added));
+        while !heap.sweep_step(&mut GcBudget::units(1)) {}
+        let ObjectKind::WeakMap(m) = &heap.get(map).kind else { unreachable!() };
+        assert_eq!(m.iterators, 0);
+        assert_eq!(m.size(), 3);
+        assert_eq!(m.get(&Value::Object(live)).and_then(|v| v.as_object()), Some(value));
+        assert!(m.has(&Value::Object(added)));
+        assert!(m.has(&Value::Object(next)));
+        assert!(heap.try_get(value).is_some());
+    }
+
+    #[test]
+    fn weak_set_sweep_is_interruptible_and_keeps_moved_keys_indexed() {
+        let mut heap = Heap::new();
+        let keys: Vec<_> = (0..WEAK_PART * 4).map(|_| plain(&mut heap)).collect();
+        let mut entries = MapData::default();
+        for &id in &keys {
+            entries.set(Value::Object(id), Value::Object(id));
+        }
+        let set = heap.alloc(Object::new(None, ObjectKind::WeakSet(Box::new(entries))));
+        let mut roots: Vec<_> = keys.iter().step_by(5).copied().collect();
+        roots.push(set);
+        heap.start_cycle(&roots);
+        assert!(heap.mark_step(&mut GcBudget::unlimited()));
+        assert!(!heap.sweep_step(&mut GcBudget::units(1)));
+        let ObjectKind::WeakSet(m) = &heap.get(set).kind else { unreachable!() };
+        assert_eq!(m.iterators, 1);
+        assert!(m.size() > roots.len() && m.size() < keys.len());
+        heap.finish_cycle();
+        let ObjectKind::WeakSet(m) = &heap.get(set).kind else { unreachable!() };
+        assert_eq!(m.iterators, 0);
+        assert_eq!(m.size(), roots.len() - 1);
+        for (i, &id) in keys.iter().enumerate() {
+            assert_eq!(m.has(&Value::Object(id)), i % 5 == 0);
         }
     }
 
