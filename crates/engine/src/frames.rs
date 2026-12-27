@@ -3696,6 +3696,10 @@ fn key_into_page(engine: &Engine, page: &mut Page, key: &str, code: &str, presse
         out.merge(edit);
         return out;
     }
+    if let Some(crate::ControlKey::Done(o)) = focused.and_then(|node| engine.control_key_default(page, node, key, m)) {
+        out.merge(o);
+        return out;
+    }
     let (scrolled, o) = engine.keyboard_scroll(page, key, m);
     if scrolled {
         out.merge(o);

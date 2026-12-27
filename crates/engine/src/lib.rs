@@ -16,6 +16,7 @@ mod content_visibility;
 mod cosmetic;
 pub mod diff;
 mod editing;
+mod control_input;
 mod permissions_policy;
 pub mod forms;
 pub mod frames;
@@ -55,6 +56,7 @@ pub use select::{SelectStart, TextRun};
 
 pub use forms::{ChosenFile, ControlKind};
 pub use pointer::{ClickAction, Modifiers};
+pub use control_input::ControlKey;
 pub use touch::{TouchAction, TouchArea, TouchAreas, TouchPhase, TouchResult, MAX_TOUCH_AREAS};
 pub use rabbithole_net::{Body, Request, StreamedResponse};
 

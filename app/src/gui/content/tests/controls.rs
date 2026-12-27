@@ -89,3 +89,79 @@ fn wait_eval(h: &ContentHandle, rx: &Received, source: &str, expected: &str) {
         assert!(Instant::now() < deadline, "{source}: {got}, not {expected}");
     }
 }
+
+#[test]
+fn a_slider_follows_the_pointer_and_the_keys() {
+    let (h, rx) = page("<input id=r type=range min=0 max=10 value=5 style='top:0;width:216px;height:20px'>\
+        <input id=off type=range disabled style='top:40px;width:216px;height:20px'>\
+        <script>for(const t of ['input','change','click'])r.addEventListener(t,()=>L.push(t+':'+r.value))</script>");
+    // The thumb is 16px: 8px in from each end is a limit.
+    click(&h, 168.0, 10.0);
+    wait_eval(&h, &rx, "out()+' '+document.activeElement.id", "input:8 change:8 click:8 r");
+    let mods = Modifiers::default();
+    h.send(ToContent::PointerDown { x: 168.0, y: 10.0, button: 0, mods, click_count: 1 });
+    h.send(ToContent::PointerMove { x: 68.0, y: 60.0, mods });
+    // (Moves that wait together are one move.)
+    wait_eval(&h, &rx, "L.join(' ')", "input:3");
+    h.send(ToContent::PointerMove { x: 500.0, y: 60.0, mods });
+    h.send(ToContent::PointerUp { x: 500.0, y: 60.0, button: 0, mods, inside: true });
+    wait_eval(&h, &rx, "out()", "input:3 input:10 change:10 click:10");
+    for (name, value) in [("ArrowLeft", "9"), ("ArrowDown", "8"), ("ArrowUp", "9"), ("PageDown", "8"), ("Home", "0"), ("End", "10")] {
+        key(&h, name);
+        assert_eq!(eval(&h, &rx, "out()"), format!("input:{value} change:{value}"), "{name}");
+    }
+    key(&h, "ArrowRight");
+    assert_eq!(eval(&h, &rx, "out()"), "");
+    click(&h, 100.0, 50.0);
+    assert_eq!(eval(&h, &rx, "off.value"), "50");
+    assert_eq!(eval(&h, &rx, "r.dir='rtl';r.focus();'ok'"), "ok");
+    key(&h, "ArrowRight");
+    assert_eq!(eval(&h, &rx, "r.value"), "9");
+    click(&h, 8.0, 10.0);
+    wait_eval(&h, &rx, "r.value", "10");
+}
+
+#[test]
+fn arrows_step_numbers_choose_radios_and_tab_stops_once_per_group() {
+    let (h, rx) = page("<input id=n type=number value=5 max=6 style='top:0;width:100px;height:30px'>\
+        <div style='top:40px'><input type=radio name=g id=g1><input type=radio name=g id=g2><input type=radio name=g id=g3 disabled><input type=radio name=g id=g4></div>\
+        <input id=after style='top:80px'>\
+        <script>watch(n,'input change');for(const e of [g1,g2,g4])watch(e,'click input change')</script>");
+    click(&h, 20.0, 15.0);
+    for (name, seen) in [("ArrowUp", "input:n change:n|6"), ("ArrowUp", "|6"), ("ArrowDown", "input:n change:n|5")] {
+        key(&h, name);
+        assert_eq!(eval(&h, &rx, "out()+'|'+n.value"), seen, "{name}");
+    }
+    // Leaving the field reports nothing more.
+    key(&h, "Tab");
+    assert_eq!(eval(&h, &rx, "out()+'|'+document.activeElement.id"), "|g1");
+    key(&h, "ArrowRight");
+    assert_eq!(eval(&h, &rx, "out()+'|'+document.activeElement.id"), "click:g2 input:g2 change:g2|g2");
+    key(&h, "ArrowDown");
+    key(&h, "ArrowDown");
+    assert_eq!(eval(&h, &rx, "document.activeElement.id+g1.checked"), "g1true");
+    key(&h, "ArrowUp");
+    assert_eq!(eval(&h, &rx, "document.activeElement.id+g4.checked"), "g4true");
+    key(&h, "Tab");
+    assert_eq!(eval(&h, &rx, "document.activeElement.id"), "after");
+}
+
+#[test]
+fn a_closed_drop_down_chooses_by_typing_and_arrows() {
+    let (h, rx) = page("<select id=s style='top:0'><option>apple<option>banana<option disabled>blueberry<option>cherry<option hidden>coconut<option label=Zeta>yy</select>\
+        <script>watch(s,'input change')</script>");
+    eval(&h, &rx, "s.focus()");
+    for (name, value) in [("c", "cherry"), ("c", "coconut"), ("Home", "apple"), ("End", "yy")] {
+        key(&h, name);
+        assert_eq!(eval(&h, &rx, "out()+'|'+s.value"), format!("input:s change:s|{value}"), "{name}");
+    }
+    // macOS opens the list on an arrow.
+    if !cfg!(target_os = "macos") {
+        key(&h, "Home");
+        key(&h, "ArrowDown");
+        key(&h, "ArrowDown");
+        assert_eq!(eval(&h, &rx, "s.value"), "cherry");
+        key(&h, "ArrowUp");
+        assert_eq!(eval(&h, &rx, "s.value"), "banana");
+    }
+}

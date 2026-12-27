@@ -19,7 +19,7 @@ use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::script::EventInit;
 use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypress, key_init, plain_init};
 use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
-use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
+use rabbithole_engine::{ClickAction, ControlKey, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
 
 use super::frame::{Backdrop, Frame, Pixels, VideoLayer};
 use super::tiled;
@@ -4819,7 +4819,7 @@ impl Worker {
         }
         // A drag-selection release still gets pointerup/mouseup, no click.
         if p.dragged {
-            if let Some(page) = self.page.as_mut() {
+            if let Some(page) = self.page.as_mut().filter(|page| !page.slider_held()) {
                 page.pointer.down = None;
             }
         }
@@ -4828,6 +4828,7 @@ impl Worker {
                 page.pointer.down = None;
                 page.state.active = None;
             }
+            self.page_op(|engine, page| ((), engine.cancel_slider(page)));
             return;
         }
         let Some(up) = self.page_op(|engine, page| {
@@ -4978,6 +4979,14 @@ impl Worker {
 
     fn begin_edit(&mut self, node: NodeId) {
         let Some(page) = self.page.as_mut() else { return };
+        // A slider takes the focus but no typing.
+        if page.is_slider(node) {
+            let out = self.engine.focus_element(page, Some(node));
+            self.focus = Some(node);
+            self.dirty = true;
+            self.apply_outcome(out);
+            return;
+        }
         let text = page.control_text(node);
         let max_len = page.max_length(node);
         // Focus (with focus/focusin events) unless the press already did.
@@ -5028,7 +5037,7 @@ impl Worker {
         }
         let editable = focused.filter(|&n| {
             matches!(page.control_kind(n), ControlKind::Text | ControlKind::Password | ControlKind::TextArea)
-                && page.doc.attr(n, "disabled").is_none()
+                && page.doc.attr(n, "disabled").is_none() && !page.is_slider(n)
         });
         if editing.is_some() {
             // Focus already left the control: commit it (change) without
@@ -5286,6 +5295,9 @@ impl Worker {
             self.dirty = true;
             return;
         }
+        if self.control_default(k) {
+            return;
+        }
         if self.edit.is_some() {
             self.control_key(k);
         } else {
@@ -5352,6 +5364,26 @@ impl Worker {
             }
         }
         self.dirty = true;
+    }
+
+    /// Sliders, number fields, radio buttons and drop-downs act on keys.
+    fn control_default(&mut self, k: &KeyInput) -> bool {
+        let Some(node) = self.edit.as_ref().map(|e| e.node).or(self.focus) else { return false };
+        let Some(page) = self.page.as_mut() else { return false };
+        match self.engine.control_key_default(page, node, &k.key, k.mods) {
+            None => return false,
+            Some(ControlKey::OpenList) => self.open_select_dropdown(node),
+            Some(ControlKey::Done(out)) => {
+                self.apply_outcome(out);
+                self.sync_edit_from_page();
+                // `change` has been reported: not again on blur.
+                if let Some(edit) = self.edit.as_mut() {
+                    edit.initial = edit.buf.text.clone();
+                }
+                self.dirty = true;
+            }
+        }
+        true
     }
 
     fn clear_search(&mut self) -> bool {
