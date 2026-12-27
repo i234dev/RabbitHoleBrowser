@@ -103,6 +103,57 @@ impl Declined {
 }
 
 #[cfg(test)]
+mod far_scroller_tests {
+    use super::*;
+    use rabbithole_engine::gfx::Color;
+
+    #[test]
+    fn a_scroller_outside_the_canvas_does_not_make_the_others_raster_again() {
+        let rect = |r: Rect| DisplayItem::Rect { rect: r, color: Color::rgb(200, 10, 10), radius: 0.0 };
+        // A header, a scroller at 3000 px and what follows it.
+        let clip = Rect::new(0.0, 3000.0, 300.0, 200.0);
+        let page = |scrolled: f32| (
+            vec![
+                rect(Rect::new(10.0, 10.0, 200.0, 40.0)),
+                DisplayItem::PushClip(clip),
+                rect(Rect::new(20.0 - scrolled, 3020.0, 900.0, 100.0)),
+                DisplayItem::PopClip,
+                rect(Rect::new(10.0, 3300.0, 200.0, 40.0)),
+            ],
+            [ScrollerSpan { id: 7, item: 1, end: 3, clip, offset: (scrolled, 0.0) }],
+        );
+        let fonts = FontContext::new();
+        let mut layers = TiledLayers::new(Default::default());
+        layers.scrollers = true;
+        let paint = |layers: &mut TiledLayers, scrolled: f32, y: i32| {
+            let (items, scrollers) = page(scrolled);
+            let runs = [(LayerKind::Scroll, 0..items.len())];
+            let mut work = LayerWork::default();
+            let frames = layers.update(&LayerInput {
+                items: &items, sticky: &[], runs: &runs, fonts: &fonts, font_generation: (0, 0), scale: 1.0, viewport_dev: (400, 600),
+                canvas: Window { origin: (0, y), size: (400, 1000) }, scrollers: &scrollers, animated: None, content: (400.0, 5000.0), min_scroll_x: 0.0,
+                page_scroll: (0.0, y as f32), viewport_css: (400.0, 600.0), backdrops: false,
+            }, &mut work);
+            (work.rastered + work.empty, work.reused, frames.iter().any(|f| f.kind == TileLayerKind::Scroller))
+        };
+        let first = paint(&mut layers, 0.0, 0);
+        assert!(first.0 > 0 && !first.2, "{first:?}");
+        assert_eq!(paint(&mut layers, 0.0, 0), (0, first.0, false), "the same page again");
+        // Scrolled by a script while nobody sees it.
+        assert_eq!(paint(&mut layers, 40.0, 0), (0, first.0, false));
+        // In the canvas it is rastered as it is now, and gone from it again it leaves nothing.
+        let mut new = TiledLayers::new(Default::default());
+        new.scrollers = true;
+        let shown = paint(&mut layers, 40.0, 2800);
+        assert!(shown.2);
+        assert_eq!(shown.0 + shown.1, paint(&mut new, 40.0, 2800).0);
+        assert_eq!(paint(&mut layers, 40.0, 2800).0, 0);
+        assert!(!paint(&mut layers, 40.0, 0).2);
+        assert!(paint(&mut layers, 40.0, 2800).2);
+    }
+}
+
+#[cfg(test)]
 mod declined_tests {
     use super::*;
 
@@ -207,7 +258,9 @@ struct Run {
     page_layer: Option<(Arc<PageLayer>, PageKey)>,
     /// Tiles of this run were rastered since `page_layer` was made.
     version: u64,
-    /// A scroller cut out of a plan run (its items hold the scroller's contents).
+    /// Is it a scroller cut out of a plan run?
+    cut: bool,
+    /// That scroller (its items hold its contents); none while it is outside the canvas.
     scroller: Option<ScrollerRun>,
     /// A fixed run that reads what is below it: what it read, and what it gave.
     backdrop: Option<(Vec<u32>, PageLayer)>,
@@ -549,15 +602,16 @@ impl TiledLayers {
             }
         }
         self.live = live;
-        // Runs are matched by position and kind; any other plan starts over.
-        let same_plan = self.runs.len() == pieces.len() && self.runs.iter().zip(&pieces).all(|(r, p)| r.kind == p.kind && r.scroller.is_some() == p.scroller.is_some());
+        // Runs are matched by position and kind; any other plan starts over. (A scroller far from
+        // the viewport is in the plan too: with one, no paint kept a tile of the last.)
+        let same_plan = self.runs.len() == pieces.len() && self.runs.iter().zip(&pieces).all(|(r, p)| r.kind == p.kind && r.cut == p.scroller.is_some());
         if !same_plan {
             self.runs.clear();
         }
         let mut frames = Vec::with_capacity(pieces.len());
         for (i, piece) in pieces.into_iter().enumerate() {
             if self.runs.len() <= i {
-                self.runs.push(Run { kind: piece.kind, key: RunKey { kind: 255, width: 0, scale: 0.0, fonts: (0, 0) }, items: Arc::default(), index: None, tiles: HashMap::new(), base: None, page_layer: None, version: 0, scroller: None, backdrop: None, live: None, whole: false, filtered: None });
+                self.runs.push(Run { kind: piece.kind, key: RunKey { kind: 255, width: 0, scale: 0.0, fonts: (0, 0) }, items: Arc::default(), index: None, tiles: HashMap::new(), base: None, page_layer: None, version: 0, cut: piece.scroller.is_some(), scroller: None, backdrop: None, live: None, whole: false, filtered: None });
             }
             self.runs[i].live = piece.live;
             let f = match piece.scroller {
@@ -814,6 +868,8 @@ impl TiledLayers {
             run.items = Arc::default();
             run.index = None;
             run.scroller = None;
+            run.page_layer = None;
+            run.version += 1;
             return None;
         }
         let key = RunKey { kind: 3, width: 0, scale: s, fonts: input.font_generation };
