@@ -1017,6 +1017,9 @@ impl<'a> Layouter<'a> {
             }
             b.items = items;
             b.lines = Vec::new();
+            for c in &mut b.children {
+                c.unplace(content.x, content.y);
+            }
             return 0.0;
         }
         let (mut rel, mut rel_kids) = relative_offsets(&items, b.children.len(), cb.width, cb.height);
@@ -1693,6 +1696,13 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         self.style(item).box_decoration_clone
     }
 
+    /// A box after the clamp point, which gets no place.
+    fn hide(&mut self, child: usize) {
+        let c = &mut self.children[child];
+        c.unplace(self.content_x, self.content_y);
+        c.clamped = true;
+    }
+
     fn run(&mut self, pieces: &[Piece], marker: Option<&(Rc<str>, f32)>) -> f32 {
         self.start_line(self.content_y);
         // Boxes hidden by an earlier clamped layout show again (only
@@ -1712,25 +1722,30 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let mut next_child = 0;
         for (i, p) in pieces.iter().enumerate() {
             if self.done {
-                // After the clamp point: floats and atomic inlines that were
-                // not placed are hidden.
+                // After the clamp point: floats that were not placed are
+                // hidden (and atomic inlines, below).
                 // (An absolutely positioned box is hidden only when its
                 // containing block is a positioned inline box that starts
                 // after the clamp point; otherwise it keeps its place.)
                 let mut positioned: Vec<bool> = Vec::new();
                 for q in &pieces[i..] {
                     match q {
-                        Piece::Float(c) | Piece::Atomic(c, _) => self.children[*c].clamped = true,
+                        Piece::Float(c) => self.hide(*c),
                         Piece::Open(it) => positioned.push(self.style(*it).position != rabbithole_style::Position::Static),
                         Piece::Close(_) => {
                             positioned.pop();
                         }
-                        Piece::Abs(c) if positioned.contains(&true) && self.children[*c].style.position == rabbithole_style::Position::Absolute => self.children[*c].clamped = true,
+                        Piece::Abs(c) if positioned.contains(&true) && self.children[*c].style.position == rabbithole_style::Position::Absolute => self.hide(*c),
+                        // (Its hypothetical box would follow the last line.)
+                        Piece::Abs(c) => {
+                            self.children[*c].static_pos = (self.content_x, self.cur.y);
+                            self.children[*c].static_align = None;
+                        }
                         _ => {}
                     }
                 }
                 for c in std::mem::take(&mut self.pending_floats) {
-                    self.children[c].clamped = true;
+                    self.hide(c);
                 }
                 break;
             }
@@ -1797,6 +1812,17 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         if !self.done {
             self.final_flush = true;
             self.finish_line(false);
+        }
+        if self.done {
+            // The atomic inlines on none of the lines: after the clamp point,
+            // moved past the last line, or displaced by its ellipsis.
+            for p in pieces {
+                if let Piece::Atomic(c, _) = p {
+                    if !self.lines.iter().any(|l| l.fragments.iter().any(|f| matches!(f.kind, FragmentKind::Box(b) if b == *c))) {
+                        self.hide(*c);
+                    }
+                }
+            }
         }
         // Floats still pending go at the current y.
         let pending = std::mem::take(&mut self.pending_floats);

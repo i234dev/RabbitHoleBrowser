@@ -405,7 +405,12 @@ impl SceneBackend for Pass<'_> {
                 let f = b.blur.reduce as f32;
                 ctx.uniform_4_f32(self.be.u_box.as_ref(), b.dest.x as f32, b.dest.y as f32, size.0 as f32 * f, size.1 as f32 * f);
             },
-            Err(e) => self.be.error = Some(e),
+            // SAFETY: as above.
+            Err(e) => unsafe {
+                blur.resume(ctx);
+                self.program();
+                self.be.error = Some(e);
+            },
         }
     }
 
@@ -493,7 +498,7 @@ impl SceneBackend for Pass<'_> {
     }
 
     fn draw(&mut self, b: &Batch) {
-        if b.instances.is_empty() || (b.target == Target::Window && !self.has_window) {
+        if b.instances.is_empty() || (b.target == Target::Window && !self.has_window) || (matches!(b.target, Target::Backdrop(_)) && self.be.error.is_some()) {
             return;
         }
         let ctx = self.gl.context();

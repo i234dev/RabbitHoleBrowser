@@ -75,6 +75,13 @@ pub(super) fn budget_for(size: (u32, u32)) -> usize {
     ((cols * (rows + 2)) * TILE_BYTES).clamp(16 << 20, cap)
 }
 
+/// Bytes of the tiles a viewport `width` by `height` device px needs, with a row more each way than
+/// those it can touch.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(super) fn shown_bytes(width: u32, height: u32) -> usize {
+    (width.div_ceil(TILE_SIZE) as usize + 1) * (height.div_ceil(TILE_SIZE) as usize + 3) * TILE_BYTES
+}
+
 /// Side of a tile, device px.
 pub(super) const TILE: u32 = TILE_SIZE;
 const TILE_BYTES: usize = (TILE_SIZE * TILE_SIZE * 4) as usize;

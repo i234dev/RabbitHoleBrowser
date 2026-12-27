@@ -21,6 +21,17 @@ pub fn enabled() -> bool {
         && !FAILED.load(Ordering::Relaxed)
 }
 
+/// The first time a context of this session draws scenes: see [`super::blur_check`].
+pub fn try_out(array: &mut super::array_backend::ArrayBackend, gl: &mut super::gl::GlBackend) {
+    static TRIED: AtomicBool = AtomicBool::new(false);
+    if !enabled() || TRIED.swap(true, Ordering::Relaxed) { return; }
+    if let Err(e) = super::blur_check::check(array, gl) { failed(&e); }
+}
+
+// Tests: what the driver gets wrong (1: the weights, 2: it cannot make a surface).
+#[cfg(test)]
+thread_local! { pub static BROKEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+
 const VERTEX: &str = r#"
 void main() {
     vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
@@ -87,6 +98,8 @@ impl Surface {
     /// object is one of that context.
     unsafe fn new(gl: &glow::Context, size: (u32, u32), format: u32) -> Result<Surface, String> {
         let (kind, wrap) = if format == glow::RGB10_A2 { (glow::UNSIGNED_INT_2_10_10_10_REV, glow::MIRRORED_REPEAT) } else { (glow::UNSIGNED_BYTE, glow::CLAMP_TO_EDGE) };
+        #[cfg(test)]
+        if BROKEN.get() == 2 && format == glow::RGB10_A2 { return Err("a surface the test refuses".into()); }
         let texture = gl.create_texture()?;
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
         for (name, value) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, wrap), (glow::TEXTURE_WRAP_T, wrap)] {
@@ -245,6 +258,8 @@ impl Blur {
             }
             let mut k = [0f32; MAX_BLUR_WEIGHTS];
             k.iter_mut().zip(&b.blur.weights).for_each(|(to, w)| *to = *w);
+            #[cfg(test)]
+            if BROKEN.get() == 1 { k.iter_mut().for_each(|w| *w *= 0.8); }
             gl.uniform_1_f32_slice(self.at.k.as_ref(), &k);
             gl.uniform_1_i32(self.at.n.as_ref(), b.blur.weights.len().min(MAX_BLUR_WEIGHTS) as i32);
             self.colors(gl, &[]);
@@ -255,6 +270,17 @@ impl Blur {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(scene.fbo));
             gl.viewport(0, 0, scene.size.0 as i32, scene.size.1 as i32);
             Ok((copies[last].texture, copies[last].size))
+        }
+    }
+
+    /// A blur failed half way: the scene is drawn into again.
+    pub fn resume(&self, gl: &glow::Context) {
+        let Some(scene) = &self.scene else { return };
+        // SAFETY: see `Surface::new`.
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(scene.fbo));
+            gl.viewport(0, 0, scene.size.0 as i32, scene.size.1 as i32);
         }
     }
 
