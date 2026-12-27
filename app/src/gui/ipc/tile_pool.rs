@@ -691,8 +691,6 @@ mod tests {
         assert_eq!(s.prepare(&frame(&huge, &many)).err(), Some(Need::Full));
     }
 
-    // (Views on the mapping: Linux shows slots directly.)
-    #[cfg(target_os = "linux")]
     /// What a hidden tab does: its slots go to the others, what the browser shows of it stays.
     #[test]
     fn idle_grants_are_given_up_and_the_copies_go_with_the_last() {
@@ -720,6 +718,8 @@ mod tests {
         assert!(!resync && again.updates.len() == 3 && mem.held() == 3 * TILE_BYTES);
     }
 
+    // (Views on the mapping: Linux shows slots directly.)
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_hostile_frame_is_refused_and_unchanged_without_a_tile_asks_for_a_resync() {
         let (_s, mut m, _log, release) = setup(4);
