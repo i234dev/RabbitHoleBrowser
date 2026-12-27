@@ -80,3 +80,47 @@ fn a_hidden_tab_off_android_keeps_its_pixels() {
     assert!(super::super::worker::TEST_RETAINED.lock().unwrap().iter().all(|e| e.0 != tab), "no release off Android");
     rabbithole_engine::tiles::set_test_override(None);
 }
+
+/// The first paint of a tab shown again has no rows around the screen: it serves one scroll
+/// position, where no sticky box moves, so its layers are others than those of the next paint.
+#[test]
+fn a_page_with_sticky_boxes_comes_back_as_it_was_and_scrolls_on() {
+    let html = super::layer_tiles::columns_page(4);
+    let _turn = super::tiled_base::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    rabbithole_engine::tiles::set_test_override(Some(true));
+    let open = |hides: bool| {
+        let tab = unique_tab();
+        if hides { super::super::worker::TEST_RELEASE_HIDDEN.lock().unwrap().push(tab); }
+        let (sink, rx) = sink();
+        let h = ContentHandle::spawn(tab, 1, config(ViewSize::new(DEV.0, DEV.1, DEV.2)), sink);
+        h.send(ToContent::SetActive(true));
+        load(&h, &html);
+        let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(60), is_frame) else { panic!("first frame") };
+        let last = settle(&h, &rx, tab).unwrap_or(first);
+        (tab, h, rx, last)
+    };
+    // (No new frame: the last one holds the new place too.)
+    let at = |(tab, h, rx, last): &mut (u64, ContentHandle, Received, Frame), y: f32| {
+        h.send(ToContent::Scroll { x: 0.0, y });
+        if let Some(f) = settle(h, rx, *tab) { *last = f; }
+        present(last, (0.0, y), DEV)
+    };
+    // Boxes as tall as their column; one that is stuck, and moves in its column.
+    for (y, next) in [(420.0, 900.0), (3250.0, 3400.0)] {
+        let mut page = open(true);
+        let before = at(&mut page, y);
+        let (tab, h, rx, last) = &mut page;
+        h.send(ToContent::SetActive(false));
+        settle(h, rx, *tab);
+        h.send(ToContent::SetActive(true));
+        let Some((_, FromContent::Frame(back))) = wait_for(rx, *tab, Duration::from_secs(30), is_frame) else { panic!("frame after showing") };
+        let px = present(&back, (0.0, y), DEV);
+        assert!(px == before, "at {y}, the screen first: {}", diff(&px, &before, DEV.0));
+        *last = settle(h, rx, *tab).expect("the rows around it");
+        let px = present(last, (0.0, y), DEV);
+        assert!(px == before, "at {y}, with the rows around it: {}", diff(&px, &before, DEV.0));
+        let (px, fresh) = (at(&mut page, next), at(&mut open(false), next));
+        assert!(px == fresh, "from {y} to {next}: {}", diff(&px, &fresh, DEV.0));
+    }
+    rabbithole_engine::tiles::set_test_override(None);
+}
