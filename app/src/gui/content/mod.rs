@@ -250,6 +250,9 @@ pub enum ToContent {
     Stop,
     /// Browsing data was cleared: drop what this document cached of it.
     ForgetStorage,
+    /// The form state of the history entry about to be loaded from `url`,
+    /// sent before its `Navigate`.
+    RestoreForm { url: Url, controls: Vec<rabbithole_engine::SavedControl> },
     /// The UI leaves fullscreen (Back, system gesture): the page's
     /// fullscreen elements are unfullscreened and `fullscreenchange` fires.
     ExitFullscreen,
@@ -594,6 +597,9 @@ pub enum FromContent {
     /// The history entry the UI is on is another document after all: load
     /// it as the UI recorded it.
     ReloadEntry(Url),
+    /// What the document's form controls hold that its markup does not, for
+    /// the history entry it is shown at.
+    FormState(Vec<rabbithole_engine::SavedControl>),
 }
 
 /// Callback receiving a tab's messages: (tab id, epoch, message). Called

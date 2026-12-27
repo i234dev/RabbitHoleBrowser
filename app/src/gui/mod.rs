@@ -17,6 +17,7 @@ mod embedded;
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "android", windows))]
 #[path = "embedded/surface.rs"]
 mod frame_surface;
+mod form_state;
 #[cfg(not(target_os = "android"))]
 mod appicon;
 pub mod bench;
@@ -760,7 +761,8 @@ impl App {
             local.clear_all();
         }
         // Renderers ask again for what they had cached.
-        for tab in &self.tabs {
+        for tab in &mut self.tabs {
+            tab.forms.clear();
             tab.send(ToContent::ForgetStorage);
         }
         let local_saved = local.save();
@@ -1829,6 +1831,7 @@ impl App {
         if load {
             let url = hint.map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
             let (restore, visual) = (tab.restore_scroll.take(), tab.restore_visual.take());
+            tab.forms.show_again(tab.index);
             self.navigate_entry(idx, &url, false);
             (self.tabs[idx].restore_scroll, self.tabs[idx].restore_visual) = (restore, visual);
         }
@@ -2059,6 +2062,7 @@ impl App {
             let tab = &mut self.tabs[idx];
             tab.by_page = std::mem::take(&mut tab.page_asks);
             tab.asked_for(&url, push_history);
+            if push_history { tab.forms.forget_again(); }
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if sites::active() && self.ask_early(idx, &req, push_history) {
@@ -2531,6 +2535,7 @@ impl App {
                 tab.replace_history(url.clone());
                 tab.restore_view();
             }
+            tab.forms.committed(tab.index, &url);
             if !std::mem::take(&mut tab.keep_source) || push_history {
                 tab.set_source(source);
             }
@@ -2608,6 +2613,7 @@ impl App {
             }
             return;
         }
+        self.tabs[idx].forms.show_again(target);
         self.navigate_entry(idx, &url.to_string(), false);
     }
 
@@ -2634,7 +2640,8 @@ impl App {
 
     pub(crate) fn reload_tab(&mut self, idx: usize) {
         self.end_sign_ins(idx, auth::SignIns::reset);
-        let Some(tab) = self.tabs.get(idx) else { return };
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        tab.forms.reload(tab.index);
         let recovering_url = tab.content.as_ref().and_then(|content| content.recovery_url.as_ref());
         if let Some(url) = tab.current_url.as_ref().or(recovering_url) {
             let url = url.to_string();
@@ -3227,6 +3234,7 @@ impl App {
                 self.go_history_tab(idx, delta as isize);
                 if let Some(idx) = self.tab_index(tab_id) { self.tabs[idx].sign_ins.script_went(unanswered); }
             }
+            FromContent::FormState(controls) => self.tabs[idx].keep_form_state(controls),
             FromContent::HistoryTraversed { delta, url } => {
                 if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
                 self.tabs[idx].own_history(|tab| tab.follow_traversal(delta as isize, url));

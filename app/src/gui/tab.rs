@@ -122,6 +122,8 @@ pub struct Tab {
     /// That is of a history entry gone back to: the page can say it scrolls
     /// itself.
     pub restores_entry: bool,
+    /// What the user put in the forms of the history entries.
+    pub forms: super::form_state::FormStates,
     /// Pages the UI generated (`LoadHtml`) that have not committed yet: their
     /// commits carry the URL they stand for and say nothing about the process
     /// (site process model).
@@ -292,6 +294,7 @@ impl Tab {
             discarded: false,
             restore_scroll: None,
             restores_entry: false,
+            forms: Default::default(),
             generated_docs: 0,
             shortcut_asked: false,
             keep_source: false,
@@ -355,6 +358,11 @@ impl Tab {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.embeds.route(&msg, self.scroll, self.content.as_ref()) { return; }
+        if let ToContent::Navigate { request, push_history: false } = &msg {
+            if let Some(controls) = self.forms.due(self.index, &request.url) {
+                self.send(ToContent::RestoreForm { url: request.url.clone(), controls: controls.to_vec() });
+            }
+        }
         if let Some(c) = &self.content {
             c.send_to(msg, self.traversed_from.map(|_| self.index));
         }
@@ -543,6 +551,7 @@ impl Tab {
         if !self.history.is_empty() {
             self.history.truncate(self.index + 1);
             self.views.truncate(self.index + 1);
+            self.forms.truncate(self.history.len());
         }
         self.sources.resize(self.history.len(), EntrySource::default());
         self.sources.push(source);
@@ -600,6 +609,19 @@ impl Tab {
             self.replace_history(url.clone());
         }
         self.current_url = Some(url);
+    }
+
+    /// The page on show says what its forms hold: that is the state of the
+    /// entry it is shown at, by the browser's own record of its address.
+    pub(super) fn keep_form_state(&mut self, controls: Vec<rabbithole_engine::SavedControl>) {
+        let entry = self.traversed_from.unwrap_or(self.index);
+        let (Some(at), Some(shown)) = (self.history.get(entry), &self.current_url) else { return };
+        let ours = self.document != 0 && self.history_docs.get(entry) == Some(&self.document);
+        if ours && !self.opaque && (shown.is_http() || shown.scheme == "file")
+            && super::form_state::address(at) == super::form_state::address(shown)
+        {
+            self.forms.store(entry, shown, controls);
+        }
     }
 
     /// A new document was committed.
