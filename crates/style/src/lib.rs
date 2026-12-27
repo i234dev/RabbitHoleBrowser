@@ -230,6 +230,9 @@ pub struct StyledTree {
     pub(crate) keyframes: HashMap<NodeId, HashMap<String, Keyframes>>,
     /// Computed font size of the root element (px).
     pub root_font_size: f32,
+    /// Available phone width in device-independent pixels for automatic
+    /// text sizing in layout. Absent outside a reduced desktop page.
+    pub text_autosizing_width: Option<f32>,
     /// The pseudo-elements of the active view transition, by the atom of
     /// their canonical selector; the engine keeps them.
     pub vt: HashMap<u16, Option<Rc<ComputedStyle>>>,
@@ -348,6 +351,7 @@ impl StyledTree {
             color_profiles: Vec::new(),
             keyframes: HashMap::new(),
             root_font_size: 16.0,
+            text_autosizing_width: None,
             vt: HashMap::new(),
             vt_keyframes: HashMap::new(),
         }

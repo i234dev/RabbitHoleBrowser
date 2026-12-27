@@ -884,6 +884,80 @@ fn other_media_internal_documents_and_desktop_keep_their_own_viewport() {
     assert_eq!(eval(&e, &mut p, "innerWidth+' '+visualViewport.scale"), "360 1");
 }
 
+/// Measure the runs actually laid out, including the line breaks resulting
+/// from the used font size. The style tree keeps its original CSS lengths.
+fn paragraph(page: &Page, id: &str) -> (f32, usize, f32) {
+    use rabbithole_engine::layout::tree::FragmentKind;
+    let node = page.doc.element_by_id(id).unwrap();
+    let b = page.layout.box_of(&page.doc, node).unwrap();
+    let size = b.lines.iter().flat_map(|line| &line.fragments).find_map(|f| match &f.kind {
+        FragmentKind::Text { size, .. } => Some(*size),
+        _ => None,
+    }).unwrap_or_else(|| panic!("no text in {id}"));
+    (size, b.lines.len(), b.rect.h)
+}
+
+#[test]
+fn phone_text_autosizing_wraps_prose_and_respects_the_authors_opt_out() {
+    let mut e = engine();
+    let text = "A paragraph of ordinary text with enough words to fill several lines. ".repeat(10);
+    let mut p = phone_page(&mut e, &format!(r#"
+        <style>body,p{{margin:0;font:16px/21px sans-serif}} #column{{width:690px}}
+        #off{{text-size-adjust:none}} #fixed{{height:80px}}
+        #narrow{{width:240px}} #small{{-webkit-text-size-adjust:100%}}
+        #percent{{text-size-adjust:150%}}</style>
+        <p id=wide>{text}</p><p id=off>{text}</p><p id=column>{text}</p>
+        <p id=narrow>{text}</p><p id=small>{text}</p><p id=percent>{text}</p>
+        <p id=short>Short label</p><nav><p id=links>{text}</p></nav>
+        <p id=fixed>{text}</p><div style="max-height:140px"><p id=limited>{text}</p></div>"#));
+    let full = paragraph(&p, "wide");
+    let off = paragraph(&p, "off");
+    assert!((full.0 * 360.0 / 980.0 - 16.0).abs() < 0.1);
+    assert!(full.1 > off.1 && full.2 > 2.0 * off.2, "{full:?} {off:?}");
+    let column = paragraph(&p, "column").0;
+    assert!(column > 16.0 && column < full.0 && column * 360.0 / 980.0 >= 11.99);
+    for id in ["off", "narrow", "small", "short", "links", "limited", "fixed"] {
+        assert_eq!(paragraph(&p, id).0, 16.0, "{id}");
+    }
+    assert_eq!(paragraph(&p, "percent").0, 24.0);
+    e.check_layout_idempotent(&mut p).unwrap();
+    e.check_incremental(&mut p).unwrap();
+    // Inheritance and a fresh layout after a script write.
+    eval(&e, &mut p, "document.body.style.setProperty('-webkit-text-size-adjust','none')");
+    e.flush_layout(&mut p);
+    assert_eq!(paragraph(&p, "wide"), off);
+    eval(&e, &mut p, "document.body.removeAttribute('style')");
+    e.flush_layout(&mut p);
+    assert_eq!(paragraph(&p, "wide"), full);
+}
+
+#[test]
+fn autosizing_tracks_the_fit_even_if_the_layout_viewport_is_unchanged() {
+    use rabbithole_engine::PhoneViewport;
+    let mut e = engine();
+    let text = "Words separated by spaces in a long paragraph. ".repeat(18);
+    let mut p = phone_page(&mut e, &format!("<style>body,p{{margin:0;font-size:16px}}</style><p id=para>{text}</p>"));
+    let first = paragraph(&p, "para");
+    let viewport = p.viewport;
+    let larger = PhoneViewport { width: 1800, height: 3200, device_scale: 2.5, screen: None };
+    p.resize_phone(Some(larger));
+    e.relayout(&mut p, viewport);
+    assert_eq!(p.viewport, viewport);
+    let second = paragraph(&p, "para");
+    assert!((first.0 - 2.0 * second.0).abs() < 0.01);
+    // A pinch changes neither the lines nor the column width.
+    e.set_visual_viewport(&mut p, 2.0, 0.0, 30.0);
+    e.flush_layout(&mut p);
+    assert_eq!(paragraph(&p, "para"), second);
+    eval(&e, &mut p, "window.m=document.createElement('meta');m.name='viewport';document.head.appendChild(m)");
+    e.flush_layout(&mut p);
+    assert_eq!(paragraph(&p, "para").0, 16.0);
+    eval(&e, &mut p, "m.remove()");
+    e.flush_layout(&mut p);
+    assert_eq!(paragraph(&p, "para"), second);
+    e.check_incremental(&mut p).unwrap();
+}
+
 #[test]
 fn a_phone_frame_measures_its_box_and_ignores_its_own_viewport_meta() {
     let mut e = engine();
