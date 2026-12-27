@@ -571,6 +571,53 @@ fn sticky_boxes_that_do_not_move_do_not_make_a_scroll_paint_the_page_again() {
     }
 }
 
+/// `html` scrolled to each of `steps` in turn shows what it shows there when it comes from `far`
+/// (or from the top) away: from a place whose pixels are of no use for it. The user scrolls, and in
+/// another run a script does (the page is then painted as far behind as ahead).
+fn same_as_when_painted_whole(tab: u64, html: &str, far: f32, steps: &[f32]) {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let user = run(tab, html, DEV1, Mode::Wire, &steps.iter().map(|y| Step::Scroll(*y)).collect::<Vec<_>>());
+    let script = run(tab, html, DEV1, Mode::Wire, &steps.iter().map(|y| Step::Eval(format!("scrollTo(0,{y})").leak())).collect::<Vec<_>>());
+    for (i, y) in steps.iter().enumerate() {
+        let from = if *y > far / 2.0 { 0.0 } else { far };
+        assert!((from - y).abs() > 1900.0, "the windows around {from} and {y} share rows");
+        let whole = run(tab + 1 + i as u64, html, DEV1, Mode::Bands, &[Step::Scroll(from), Step::Scroll(*y)]);
+        for (who, shots) in [("the user", &user), ("a script", &script)] {
+            let (a, b) = (&shots[i + 1].px, &whole[2].px);
+            assert!(a == b, "step {i}, at {y}, by {who}: {}", diff(a, b, DEV1.0));
+        }
+    }
+}
+
+#[test]
+fn a_sticky_box_at_rest_in_another_place_is_painted_there() {
+    // It has 30 px of room. At the top it is at the start of its container and at 1420 px at the end:
+    // it does not move around either place.
+    let html = "<!doctype html><style>body{margin:0}.c{overflow:clip}.b{height:130px;background:#eee}.s{position:sticky;top:500px;height:100px;background:#e30}</style>\
+        <div style='height:1400px'></div><div class=c><div class=b><div class=s></div></div></div><div style='height:3000px'></div>";
+    same_as_when_painted_whole(9800, html, 3900.0, &[1420.0, 0.0, 1420.0, 1300.0, 3500.0, 1420.0]);
+    // The same with a box in it that sticks too, and with more boxes than there are layers.
+    let nested = html.replace("<div class=s></div>", "<div class=s><div style='position:sticky;top:510px;height:20px;background:#00f'></div></div>");
+    same_as_when_painted_whole(9810, &nested, 3900.0, &[1420.0, 0.0, 1420.0]);
+    let many = format!("<!doctype html><style>body{{margin:0}}.b{{height:130px;background:#eee}}.s{{position:sticky;top:500px;height:100px;background:#e30}}#f{{position:fixed;top:0;height:20px;width:100%;background:#0a0}}</style>\
+        <div style='height:900px'></div>{}<div style='height:3000px'></div><div id=f></div>", "<div class=b><div class=s></div></div>".repeat(30));
+    same_as_when_painted_whole(9820, &many, 7000.0, &[1420.0, 0.0, 1420.0, 900.0]);
+}
+
+#[test]
+fn a_fixed_background_in_the_text_stays_in_the_viewport() {
+    let html = "<!doctype html><style>body{margin:0;background-attachment:fixed}p{margin:0;height:200px;font:40px/60px sans-serif}b{background:linear-gradient(red,blue) fixed}</style>".to_string()
+        + &"<p>text <b>in bold letters</b></p>".repeat(20);
+    same_as_when_painted_whole(9830, &html, 3400.0, &[100.0, 160.0, 900.0]);
+}
+
+#[test]
+fn a_fixed_box_placed_by_an_anchor_on_the_page_moves_with_it() {
+    let html = "<!doctype html><style>body{margin:0;height:3000px}#a{position:absolute;top:300px;left:200px;width:100px;height:100px;background:#ddd;anchor-name:--a}\
+        #t{position:fixed;position-anchor:--a;top:anchor(top);left:anchor(right);width:60px;height:40px;background:#e30;position-visibility:always}</style><div id=a></div><div id=t></div>";
+    same_as_when_painted_whole(9840, html, 2400.0, &[100.0, 180.0, 40.0]);
+}
+
 #[test]
 fn a_page_with_many_sticky_boxes_has_layers_when_they_do_not_move() {
     // Each is a layer at the top level of the page: more than a plan holds.

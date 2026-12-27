@@ -122,6 +122,19 @@ fn sticky_boxes_are_still_where_the_scroll_does_not_move_them() {
         list.update_page_scroll((0.0, from), view);
         assert_eq!(list.still_sticky(0.0, (from, to), view), expected, "{from} to {to}");
     }
+    // The stretch of scrolls at which they stay, found from a part of it.
+    list.update_page_scroll((0.0, 100.0), view);
+    let marked = [true, true, true, false];
+    assert_eq!(list.still_range(0.0, (100.0, 200.0), 5000.0, view, &marked).0, 0.0);
+    assert!((499.9..=500.0).contains(&list.still_range(0.0, (100.0, 200.0), 5000.0, view, &marked).1));
+    assert_eq!(list.still_range(0.0, (100.0, 200.0), 5000.0, view, &[true, false, false, false]), (0.0, 5000.0));
+    let before = list.sticky_places(&marked);
+    list.update_page_scroll((0.0, 1500.0), view);
+    let (first, last) = list.still_range(0.0, (1500.0, 1600.0), 5000.0, view, &marked);
+    // (The box in the box has 80 px more to go once the outer one is at its end.)
+    assert!((980.0..=980.1).contains(&first) && last == 5000.0, "{first} to {last}");
+    let after = list.sticky_places(&marked);
+    assert_eq!(before.iter().zip(&after).map(|(a, b)| (a.0 == b.0, b.1.1 - a.1.1)).collect::<Vec<_>>(), [(true, 0.0), (true, 400.0), (true, 480.0)]);
     // Between two scrolls of the range the list is the same.
     let items = |list: &crate::DisplayList| format!("{:?}", list.items);
     list.update_page_scroll((0.0, 0.0), view);

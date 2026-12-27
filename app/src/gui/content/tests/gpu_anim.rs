@@ -388,3 +388,28 @@ fn animated_layers_over_the_layer_pixel_budget_paint_as_ordinary_layers_with_the
     let (m, n) = max_delta(&want, &over.pixels(&got));
     assert_eq!((m, n), (0, 0), "the layers painted the old way show the animation's current step");
 }
+
+/// A fixed box with a scroller in it is cut into three layers: the animation after it is still found.
+#[test]
+fn an_animation_after_a_layer_cut_in_pieces_keeps_its_place() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    struct Scrollers;
+    impl Drop for Scrollers { fn drop(&mut self) { super::super::tiled_layers::set_scrollers_test_override(None); } }
+    super::super::tiled_layers::set_scrollers_test_override(Some(true));
+    let _scrollers = Scrollers;
+    let fixed = "<div style='position:fixed;left:400px;top:100px;width:300px;height:300px;background:#fff;z-index:3'><div style='height:50px;background:#8f8'>top</div>\
+        <div style='height:200px;overflow:auto;background:#ffc'><div style='height:900px'>rows</div></div><div style='height:50px;background:#88f'>end</div></div>";
+    for after in ["", "<div style='position:fixed;left:0;bottom:0;width:200px;height:30px;background:#a0a;z-index:7'></div><div style='position:relative;z-index:8;height:30px;background:#0aa'></div>"] {
+        let html = page(SLIDE_FADE, "z-index:5;animation:k 10s linear -3s infinite paused;").replace("<div id=a>", &format!("{fixed}<div id=a>")).replace("</body>", &format!("{after}</body>"));
+        let plain = Tab::start(&html, DEV1, false);
+        let want = plain.pixels(&plain.settled());
+        drop(plain);
+        let comp = Tab::start(&html, DEV1, true);
+        let got = comp.settled();
+        let layers = got.tiles.as_ref().map(|t| t.tree.layers.iter().map(|l| l.kind).collect::<Vec<_>>());
+        assert!(layers.as_ref().is_some_and(|l| l.len() > 4), "the box is one layer: {layers:?}");
+        assert_eq!(animated_layers(&got).len(), 1, "{layers:?}");
+        let (m, n) = max_delta(&want, &comp.pixels(&got));
+        assert!(m <= 2, "{n} px differ by up to {m}: {layers:?}");
+    }
+}

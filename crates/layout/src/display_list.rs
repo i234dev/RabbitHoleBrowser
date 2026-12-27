@@ -285,6 +285,32 @@ impl DisplayList {
         still
     }
 
+    /// The page scrolls around `from` to `to`, where the sticky boxes marked in `boxes` have the
+    /// displacement they have now, at which they still have it (from 0 to `end` at most).
+    pub fn still_range(&self, x: f32, (from, to): (f32, f32), end: f32, viewport: (f32, f32), boxes: &[bool]) -> (f32, f32) {
+        let marked: Vec<_> = self.sticky.iter().zip(boxes).filter(|(_, b)| **b).filter_map(|(p, _)| match self.hits.scopes.get(p.scope as usize)?.scope {
+            HitScope::Sticky { ancestor, delta, .. } => Some((p, self.hits.sticky_total(ancestor), delta)),
+            _ => None,
+        }).collect();
+        let still = |y: f32| marked.iter().all(|&(p, (ax, ay), delta)| p.offset(Rect::new(x - ax, y - ay, viewport.0, viewport.1)) == delta);
+        // (The displacement never decreases as the page scrolls down: those scrolls are one stretch.)
+        let reach = |mut good: f32, mut bad: f32| {
+            if still(bad) { return bad; }
+            for _ in 0..32 {
+                let mid = (good + bad) / 2.0;
+                if still(mid) { good = mid } else { bad = mid }
+            }
+            good
+        };
+        (reach(from, 0.0f32.min(from)), reach(to, end.max(to)))
+    }
+
+    /// Where the sticky boxes marked in `boxes` are laid out, and how far they are displaced now
+    /// with what they are in.
+    pub fn sticky_places(&self, boxes: &[bool]) -> Vec<(Rect, (f32, f32))> {
+        self.sticky.iter().zip(boxes).filter(|(_, b)| **b).map(|(p, _)| (p.border_rect, self.hits.sticky_total(Some(p.scope)))).collect()
+    }
+
     /// [`DisplayList::layer_plan_with_limit`] with the sticky boxes marked in `still` left in the
     /// content around them.
     pub fn layer_plan_around(&self, max_layers: usize, still: &[bool]) -> Result<LayerPlan, &'static str> {

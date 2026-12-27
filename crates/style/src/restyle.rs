@@ -33,10 +33,21 @@ use std::rc::Rc;
 
 /// Hash of a selector feature: `kind` distinguishes tags, ids and classes.
 fn feature_hash(kind: u8, s: &str) -> u32 {
+    hash_bytes(kind, s.bytes())
+}
+
+/// [`feature_hash`] of an element's tag as selectors name it: they have `foreignObject` in small
+/// letters and match it without looking at the case.
+fn tag_hash(tag: &str) -> u32 {
+    hash_bytes(b't', tag.bytes().map(|b| b.to_ascii_lowercase()))
+}
+
+#[inline]
+fn hash_bytes(kind: u8, bytes: impl Iterator<Item = u8>) -> u32 {
     // FNV-1a.
     let mut h: u32 = 0x811c_9dc5 ^ kind as u32;
     h = h.wrapping_mul(0x0100_0193);
-    for b in s.bytes() {
+    for b in bytes {
         h ^= b as u32;
         h = h.wrapping_mul(0x0100_0193);
     }
@@ -77,7 +88,7 @@ impl AncestorBloom {
 
     fn element(&mut self, doc: &Document, node: NodeId, delta: i8) {
         let Some(el) = doc.element(node) else { return };
-        self.add_hash(feature_hash(b't', &el.tag), delta);
+        self.add_hash(tag_hash(&el.tag), delta);
         if let Some(id) = el.id() {
             self.add_hash(feature_hash(b'#', id), delta);
         }

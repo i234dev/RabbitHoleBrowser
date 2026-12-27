@@ -646,11 +646,15 @@ impl TiledLayers {
         let mut room = Work::room(input.viewport_dev);
         // By piece: the filter of a sticky run, and its place among the items.
         let mut filters: Vec<Option<(usize, DisplayItem)>> = Vec::new();
+        // By piece: the animation a compositor moves it by. (Another run may be cut into many pieces.)
+        let mut props: Vec<Option<(usize, LayerProps)>> = Vec::new();
         for (n, (kind, range)) in input.runs.iter().enumerate() {
             let items = &input.items[range.clone()];
             if let (LayerKind::Animated(k), Some(runs)) = (kind, input.animated) {
                 // Rastered without the transform and opacity the compositor applies.
-                if let (Some(run), Some(_)) = (runs.get(*k), animated_props(input, runs, *k, range)) {
+                if let (Some(run), Some(values)) = (runs.get(*k), animated_props(input, runs, *k, range)) {
+                    props.resize(pieces.len(), None);
+                    props.push(Some((*k, values)));
                     pieces.push(Piece { kind: *kind, items: std::borrow::Cow::Owned(run.neutral_items(input.items)), scroller: None, live: None });
                     continue;
                 }
@@ -700,12 +704,10 @@ impl TiledLayers {
                 None => {
                     let mut f = self.update_run(i, piece.kind, &piece.items, filters.get(i).and_then(Option::as_ref), input, work);
                     if let Some((at, filter)) = filters.get_mut(i).and_then(Option::take) { self.place_filter(i, at, filter, &f, input); }
-                    if let (LayerKind::Animated(n), Some(runs)) = (piece.kind, input.animated) {
-                        if let Some(props) = animated_props(input, runs, n, &input.runs[i].1) {
-                            f.kind = TileLayerKind::Animated;
-                            f.props = Some(props);
-                            f.animated = Some(n);
-                        }
+                    if let Some((n, values)) = props.get(i).copied().flatten() {
+                        f.kind = TileLayerKind::Animated;
+                        f.props = Some(values);
+                        f.animated = Some(n);
                     }
                     Some(f)
                 }
