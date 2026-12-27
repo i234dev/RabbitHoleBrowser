@@ -1230,13 +1230,13 @@ impl PropertyMap {
         }
     }
 
-    /// Idle compaction: visit every stored property value mutably (the
-    /// values of accessors are not visited).
-    pub(crate) fn compact_values(&mut self, f: &mut dyn FnMut(&mut crate::value::Value)) {
+    /// Visit one range of backing slots. Accessor getter and setter
+    /// references are objects, so string sharing leaves them alone.
+    pub(crate) fn compact_values(&mut self, range: std::ops::Range<usize>, f: &mut dyn FnMut(&mut crate::value::Value)) {
         match self.repr.get_mut(dict!(self)) {
-            ReprMut::Shaped(_) => self.values.iter_mut().for_each(|p| f(&mut p.value)),
+            ReprMut::Shaped(_) => self.values[range].iter_mut().for_each(|p| f(&mut p.value)),
             ReprMut::Dict(d) => {
-                for (_, p) in d.entries.iter_mut().flatten() {
+                for (_, p) in d.entries[range].iter_mut().flatten() {
                     f(&mut p.value);
                 }
             }

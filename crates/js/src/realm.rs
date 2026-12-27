@@ -1800,6 +1800,9 @@ impl Realm {
     /// Count a collection that starts now by the trigger that is met
     /// (object count first; the others may be met as well).
     fn note_gc_start(&mut self) {
+        if let Some(pass) = self.compactor.as_mut() {
+            pass.forget_strings();
+        }
         let by_objects = self.heap.allocated_since_gc > self.gc_threshold;
         let grown = crate::alloc::thread_bytes_in_use() - self.gc_bytes_base + (self.heap.allocated_since_gc * crate::heap::SLOT_BYTES) as isize;
         let by_bytes = grown > self.gc_bytes_budget;
@@ -1928,12 +1931,6 @@ impl Realm {
             return;
         }
         if self.heap.phase() != crate::heap::GcPhase::Idle {
-            if let Some(c) = self.compactor.as_mut() {
-                // A cycle started: the pass waits for it (it only runs with
-                // the collector idle) and forgets the strings it remembered,
-                // which a cycle may free.
-                c.forget_strings();
-            }
             self.gc_pace();
             return;
         }
@@ -1962,6 +1959,9 @@ impl Realm {
         self.compact_alloc = self.heap.allocated_total;
         let t0 = std::time::Instant::now();
         let done = self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::until(deadline));
+        if crate::gcstats::enabled() {
+            crate::gcstats::record_pause(t0.elapsed(), true);
+        }
         if std::env::var_os("RH_GC_TRACE").is_some() {
             eprintln!("[gc] compaction slice {:.2}ms done={done}", t0.elapsed().as_secs_f64() * 1000.0);
         }
@@ -2035,7 +2035,7 @@ impl Realm {
                 self.gc_trim_pending = false;
                 self.gc_shrink_pending = false;
             }
-            if self.compactor.is_some() {
+            if self.compactor.is_some() && !self.gc_idle_requested && !self.gc_external_due {
                 if std::time::Instant::now() < deadline {
                     self.compaction_slice(deadline);
                 }
@@ -2053,9 +2053,8 @@ impl Realm {
         // particular a sweep ending at the deadline must yield here.
         if std::mem::take(&mut self.gc_idle_requested) {
             self.gc_shrink_pending = true;
-            let mut c = crate::heap::Compactor::new();
-            c.flush = crate::heap::flush_enabled();
-            self.compactor = Some(Box::new(c));
+            self.compactor.get_or_insert_with(Default::default).restart(crate::heap::flush_enabled());
+            self.compact_alloc = self.heap.allocated_total;
         }
         self.gc_idle_pending()
     }
