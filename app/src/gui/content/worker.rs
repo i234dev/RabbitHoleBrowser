@@ -3436,9 +3436,9 @@ impl Worker {
             let animated = (want_layers && !tiled::needs_whole_paint_base(&page.display_list.items[..base_end])).then_some(&page.display_list.animated[..]);
             let mut input = tiled_layer_input(page, &p.layers, s, (w, self.view.height), (w, h), origin, animated);
             input.backdrops = self.tile_transport && backdrop_tiles() && !tiled::needs_whole_paint_base(&page.display_list.items[..base_end]);
-            // The base and the layers share the slots of the tab.
+            // The base, the layers and the sharp picture of a zoomed page share the slots of the tab.
             #[cfg(target_os = "android")]
-            self.layer_tiles.set_limit(tiled_layers::share_pixels(self.tiles.bytes()));
+            self.layer_tiles.set_limit(tiled_layers::share_pixels(self.tiles.bytes() + self.zoom.detail.bytes()));
             let fits = self.layer_tiles.check(&input);
             if let (Err(why), true) = (&fits, scrollstats::on()) {
                 scrollstats::trace(&format!("layer tiles declined: {why:?}; {}", rabbithole_engine::layout::paint::census(&page.display_list.items[base_end..])));
@@ -3562,7 +3562,7 @@ impl Worker {
                 let protect = (input.view_rows.0 - (mt * vh_dev) as i32, input.view_rows.1 + (mb * vh_dev) as i32);
                 let base_budget = tiled::budget_for((w, h));
                 #[cfg(target_os = "android")]
-                let base_budget = if tile_layers.is_some() { base_budget.min(tiled_layers::SLOT_PIXELS.saturating_sub(self.layer_tiles.pixel_bytes())) } else { base_budget };
+                let base_budget = base_budget.min(tiled_layers::SLOT_PIXELS.saturating_sub(self.zoom.detail.bytes() + if tile_layers.is_some() { self.layer_tiles.pixel_bytes() } else { 0 }));
                 self.tiles.set_limits(base_budget, Some(protect));
             }
             let canvas = if transport { Canvas::new(1, 1) } else { canvas.filter(|c| c.width == w && c.height == h).unwrap_or_else(|| Canvas::new(w, h)) };
