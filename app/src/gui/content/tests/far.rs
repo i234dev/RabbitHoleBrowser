@@ -3,6 +3,7 @@
 use super::*;
 use crate::gui::content::tiles::{LayerProps, TileData, TileKey, TileLayerKind};
 use std::collections::HashMap;
+use std::thread::ThreadId;
 
 /// Tile frames of a tab that runs in this process.
 struct Tab { h: ContentHandle, rx: Received, id: u64, gens: HashMap<TileKey, u64>, frames: u32, props: Option<LayerProps>, _tiles: Tiles }
@@ -10,9 +11,32 @@ struct Tab { h: ContentHandle, rx: Received, id: u64, gens: HashMap<TileKey, u64
 /// The tiles stay on while the test runs. (Others switch them off for the whole program.)
 pub(in crate::gui) struct Tiles(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
+/// The test that has them.
+static OWNER: std::sync::Mutex<Option<ThreadId>> = std::sync::Mutex::new(None);
+
+fn owner() -> std::sync::MutexGuard<'static, Option<ThreadId>> {
+    OWNER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tests take turns, and each ends in a minute or two even on a busy machine.
+const TURN: Duration = Duration::from_secs(900);
+
 impl Tiles {
     pub(in crate::gui) fn on() -> Tiles {
-        let guard = super::tiled_base::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        let me = std::thread::current().id();
+        // (A lock taken twice by one thread is never given.)
+        assert!(*owner() != Some(me), "this test has the tiles already: let go of them first");
+        let end = Instant::now() + TURN;
+        let guard = loop {
+            match super::tiled_base::SWITCH.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            assert!(Instant::now() < end, "no turn with the tiles in {TURN:?}: another test keeps them");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        *owner() = Some(me);
         rabbithole_engine::tiles::set_test_override(Some(true));
         super::super::tiled::set_transport_test_override(Some(true));
         Tiles(guard)
@@ -21,6 +45,7 @@ impl Tiles {
 
 impl Drop for Tiles {
     fn drop(&mut self) {
+        *owner() = None;
         super::super::tiled::set_transport_test_override(None);
         rabbithole_engine::tiles::set_test_override(None);
     }
@@ -280,4 +305,14 @@ fn nothing_is_painted_ahead_of_a_canvas_cut_into_tiles() {
         assert_eq!(ahead.is_none(), edited, "edited: {edited}");
         t.frame(Duration::from_secs(8), |f| f.scroll.1 == y).expect("the page's own frame");
     }
+}
+
+/// A second turn asked for by the test that has the first fails at once instead of waiting for ever.
+#[test]
+fn the_tiles_cannot_be_taken_twice_by_one_test() {
+    let tiles = Tiles::on();
+    let twice = std::panic::catch_unwind(|| drop(Tiles::on()));
+    assert!(twice.is_err());
+    drop(tiles);
+    drop(Tiles::on());
 }
