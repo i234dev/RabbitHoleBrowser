@@ -1968,6 +1968,9 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
             return;
         }
         // No tile slots to be had (or another platform): the whole canvas, composed here.
+        if frame.tiles.as_ref().is_some_and(|t| t.tree.layers.iter().any(|l| l.backdrop.is_some())) {
+            crate::gui::content::note_still(tab, true);
+        }
         frame = frame.flattened();
     }
     #[cfg(any(target_os = "macos", target_os = "android"))]

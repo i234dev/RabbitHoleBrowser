@@ -84,6 +84,10 @@ impl Gpu {
         let sc = self.scene.as_mut().expect("created above");
         let mut pass = sc.array.frame(&self.comp.backend, (inp.full.0 as u32, inp.full.1 as u32), (inp.origin.0 as i32, inp.origin.1 as i32), window);
         let st = execute(&mut sc.cache, &job.plan, job.epoch, &mut pass).map_err(|e| format!("tile cache: {e:?}"))?;
+        if let Some(e) = pass.take_error() {
+            super::blur::failed(&e);
+            return Err(e);
+        }
         scrollstats::add(Stat::UiGpuUploads, st.uploads as u64);
         scrollstats::add(Stat::UiGpuUpBytes, st.upload_bytes as u64);
         scrollstats::add(Stat::UiGpuPartUp, st.part_uploads as u64);

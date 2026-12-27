@@ -50,10 +50,7 @@ pub(super) fn run_with(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step
     let mut before = super::super::worker::PaintStats::default();
     let mut shot = |frame: &Frame, at: (f32, f32)| {
         let now = stats(tab);
-        // (The viewport of the frame, not the scroll the steps last set: a step that scrolls the page by script
-        // leaves `at` behind, and the part of the canvas it then shows depends on the margins.)
-        let _ = at;
-        let s = Shot { px: present(frame, frame.scroll, dev), frame: frame.clone(), layer_tiles: now.layer_tiles_rastered - before.layer_tiles_rastered, layer_paints: now.tiled_layer_paints - before.tiled_layer_paints, layer_rasters: now.layer_rasters - before.layer_rasters, layer_patches: now.layer_patches - before.layer_patches, layer_raster_area: now.layer_raster_area - before.layer_raster_area };
+        let s = Shot { px: present(frame, at, dev), frame: frame.clone(), layer_tiles: now.layer_tiles_rastered - before.layer_tiles_rastered, layer_paints: now.tiled_layer_paints - before.tiled_layer_paints, layer_rasters: now.layer_rasters - before.layer_rasters, layer_patches: now.layer_patches - before.layer_patches, layer_raster_area: now.layer_raster_area - before.layer_raster_area };
         before = now;
         s
     };
@@ -73,6 +70,9 @@ pub(super) fn run_with(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step
             Step::Burst(_) => unreachable!("not used here"),
         }
         if let Some(f) = settle(&h, &rx, tab) {
+            // (A step that scrolls the page by script says where only in its frame. No frame: the one
+            // before is good at the new scroll.)
+            at = f.scroll;
             frame = f;
         }
         shots.push(shot(&frame, at));
@@ -304,7 +304,7 @@ fn a_blurred_box_shows_what_is_below_it_at_the_scroll_shown() {
     for dev in [DEV1, DEV2] {
         let vh = dev.1 as f32 / dev.2;
         let (from, moves) = (800.0, [0.0, 3.0, -17.0, 61.0, -140.0]);
-        let steps: Vec<Step> = std::iter::once(Step::Scroll(from)).chain(moves.iter().map(|d| Step::Scroll(from + d))).collect();
+        let steps: Vec<Step> = std::iter::once(Step::Scroll(from)).chain(moves.iter().flat_map(|d| [Step::Scroll(from + 5000.0), Step::Scroll(from + d)])).collect();
         let tiles = run(1594, &blurred, dev, Mode::Wire, &steps);
         let bare = run(1595, &plain, dev, Mode::Wire, &steps);
         let (held, bare_held) = (&tiles[1].frame, &bare[1].frame);
@@ -318,7 +318,7 @@ fn a_blurred_box_shows_what_is_below_it_at_the_scroll_shown() {
             assert_eq!(outside, (0, 0), "moved {d}: {}", diff(&got, &page, dev.0));
             assert!(inside.1 > 1000, "moved {d}: nothing is blurred");
             // Inside, what a frame painted at that scroll shows.
-            let fresh = &tiles[k + 2];
+            let fresh = &tiles[2 * k + 3];
             assert_eq!(fresh.frame.scroll, scroll);
             assert_eq!(got, fresh.px, "moved {d}: {}", diff(&got, &fresh.px, dev.0));
             // A page area cut or moved by the toolbar: the same page, and the same outside the box.
@@ -333,8 +333,105 @@ fn a_blurred_box_shows_what_is_below_it_at_the_scroll_shown() {
             // Drawn in parts, it is the same picture.
             let area = Rect::new(0.0, 0.0, dev.0 as f32, dev.1 as f32);
             let mut parts = Canvas::from_pixels(dev.0, dev.1, page.clone());
-            held.present_patches(&mut parts, area, &held.backdrop_rects(area), scroll, dev.2);
+            held.present_patches(&mut parts, area, &held.backdrop_rects(area, scroll, dev.2), scroll, dev.2);
             assert_eq!(parts.data, got, "moved {d}: patches: {}", diff(&parts.data, &got, dev.0));
+        }
+    }
+}
+
+/// A header that stays at the top once the page has scrolled past it. (Laid out on a whole device
+/// pixel at both scales: its text keeps its phase on the way there.)
+const BAR_PAGE: &str = "<!doctype html><style>body{margin:0;background:#fff} p{height:40px;margin:0;font:20px sans-serif} p:nth-child(3n){background:#035;color:#fff} #bar{position:sticky;top:0;height:50px;background:rgba(255,255,255,.4);font:20px sans-serif;border-radius:0 0 12px 12px;FX} #c{padding-top:120px} .strip{position:absolute;left:0;right:0;height:20px;background:#08a}</style><div style='height:160px;background:#fda'>top</div><div class=strip style='top:175px'></div><div class=strip style='top:255px'></div><div id=bar>a header</div><div id=c></div><script>let h='';for(let i=0;i<200;i++)h+='<p>line '+i+' of the page, some words more</p>';c.innerHTML=h</script>";
+
+#[test]
+fn a_blurred_sticky_header_shows_what_is_below_it_at_the_scroll_shown() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let blurred = BAR_PAGE.replace("FX", "backdrop-filter:blur(3px)");
+    for dev in [DEV1, DEV2] {
+        // Not yet at the top, on its way there, and held there.
+        for (from, moves) in [(40.0, [0.0, 6.0, -8.0, 200.0]), (800.0, [0.0, 4.0, -17.0, 61.0])] {
+            let steps: Vec<Step> = std::iter::once(Step::Scroll(from)).chain(moves.iter().flat_map(|d| [Step::Scroll(from + 5000.0), Step::Scroll(from + d)])).collect();
+            let tiles = run(1596, &blurred, dev, Mode::Wire, &steps);
+            let held = &tiles[1].frame;
+            let sticky = |f: &Frame| f.tiles.as_ref().map(|t| t.tree.layers.iter().filter(|l| l.kind == TileLayerKind::Sticky && l.backdrop.is_some()).count());
+            assert_eq!(sticky(held), Some(1), "the header's filter is the compositor's");
+            let bare = run(1597, &BAR_PAGE.replace("FX", ""), dev, Mode::Wire, &steps);
+            for (k, d) in moves.iter().enumerate() {
+                let fresh = &tiles[2 * k + 3];
+                let got = present(held, (0.0, from + d), dev);
+                assert_eq!(fresh.frame.scroll, (0.0, from + d));
+                assert_eq!(got, fresh.px, "{from} moved {d}: {}", diff(&got, &fresh.px, dev.0));
+                assert_ne!(got, bare[2 * k + 3].px, "{from} moved {d}: nothing is blurred");
+            }
+        }
+    }
+}
+
+/// The browser filters what is below the boxes: the page's thread has nothing to paint for a
+/// scroll inside the rows it has painted.
+#[test]
+fn a_scroll_below_live_boxes_paints_nothing() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let bar = BAR_PAGE.replace("FX", "backdrop-filter:blur(3px)");
+    let band = BAND_PAGE.replace("FX1", "backdrop-filter:blur(2px)").replace("FX2", "backdrop-filter:blur(5px)");
+    for (tab, html) in [(1600, bar), (1601, band)] {
+        let steps = [Step::Scroll(800.0), Step::Scroll(803.0), Step::Scroll(809.0), Step::Scroll(806.0)];
+        let shots = run(tab, &html, DEV2, Mode::Wire, &steps);
+        assert!(shots[1].layer_paints > 0);
+        assert_eq!(shots[2..].iter().map(|s| s.layer_paints).sum::<u64>(), 0, "tab {tab}");
+    }
+}
+
+#[test]
+fn a_sticky_header_filtered_by_the_compositor_looks_as_the_page_paints_it() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let blurred = BAR_PAGE.replace("FX", "backdrop-filter:blur(3px)");
+    let steps = [Step::Scroll(40.0), Step::Scroll(800.0)];
+    let (live, painted) = (run(1598, &blurred, DEV2, Mode::Wire, &steps), run(1599, &blurred, DEV2, Mode::Bands, &steps));
+    for (a, b) in live.iter().zip(&painted) {
+        assert!(b.frame.tiles.as_ref().is_none_or(|t| t.tree.layers.iter().all(|l| l.backdrop.is_none())));
+        // (Two blurs of their own: near, not equal.)
+        let far = a.px.iter().zip(&b.px).map(|(p, q)| (0..3).map(|k| (p >> (8 * k) & 255).abs_diff(q >> (8 * k) & 255)).max().unwrap()).max().unwrap();
+        assert!(far <= 16, "{far} levels: {}", diff(&a.px, &b.px, DEV2.0));
+        // Sent to a peer that takes no tiles, it is the same picture.
+        let (whole, flat) = (present(&a.frame, a.frame.scroll, DEV2), present(&a.frame.flattened(), a.frame.scroll, DEV2));
+        let far = whole.iter().zip(&flat).map(|(p, q)| (0..3).map(|k| (p >> (8 * k) & 255).abs_diff(q >> (8 * k) & 255)).max().unwrap()).max().unwrap();
+        assert!(far <= 16, "flattened: {far} levels: {}", diff(&whole, &flat, DEV2.0));
+    }
+}
+
+/// What a translucent (or masked) group paints over its own filtered box hides it before the group fades.
+#[test]
+fn a_fill_over_a_filtered_box_hides_it_in_a_translucent_group() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let page = |fx: &str, inner: &str| format!("<!doctype html><style>body{{margin:0;background:#000}} #b{{position:fixed;left:20px;top:20px;width:100px;height:60px;backdrop-filter:invert(1);{fx}}}</style><div style='height:3000px'></div><div id=b>{inner}</div>");
+    let mask = "-webkit-mask-image:linear-gradient(rgba(0,0,0,.5),rgba(0,0,0,.5));mask-image:linear-gradient(rgba(0,0,0,.5),rgba(0,0,0,.5))";
+    let filled = "<div style='height:60px;background:blue'></div>";
+    // (Whether the browser filters the box, and the colour at its centre.)
+    let cases = [
+        ("background:blue;opacity:.5".to_string(), "", false, (0u32, 0u32, 128u32)),
+        (format!("background:blue;{mask}"), "", false, (0, 0, 128)),
+        ("opacity:.5".into(), filled, false, (0, 0, 128)),
+        ("background:blue".into(), "", true, (0, 0, 255)),
+        ("opacity:.5".into(), "", true, (128, 128, 128)),
+        // (Half of the box shows through the fill, and half of both through the group.)
+        ("background:rgba(0,0,255,.5);opacity:.5".into(), "", true, (64, 64, 128)),
+        (format!("background:rgba(0,0,255,.5);{mask}"), "", true, (64, 64, 128)),
+    ];
+    for (i, (fx, inner, live, want)) in cases.iter().enumerate() {
+        let steps = &[Step::Scroll(100.0)];
+        let html = page(fx, inner);
+        for mode in [Mode::Bands, Mode::Wire] {
+            for (n, s) in run(1602, &html, DEV1, mode, steps).iter().enumerate() {
+                let p = s.px[(50 * DEV1.0 + 70) as usize];
+                let got = (p >> 16 & 255, p >> 8 & 255, p & 255);
+                let near = got.0.abs_diff(want.0).max(got.1.abs_diff(want.1)).max(got.2.abs_diff(want.2));
+                assert!(near <= 2, "case {i} step {n} {}: {got:?}, not {want:?}", if mode == Mode::Wire { "tiles" } else { "bands" });
+                if mode == Mode::Wire {
+                    let lives = s.frame.tiles.as_ref().is_some_and(|t| t.tree.layers.iter().any(|l| l.backdrop.is_some()));
+                    assert_eq!(lives, *live, "case {i} step {n}");
+                }
+            }
         }
     }
 }

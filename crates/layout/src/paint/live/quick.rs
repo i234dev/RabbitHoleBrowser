@@ -63,6 +63,14 @@ fn shares(v: f32) -> Vec<u64> {
     k
 }
 
+/// The reduction of a blur of `sigma` device px on a box `side` px thin, and its [`shares`]
+/// over the reduced copy, of one.
+pub fn plan(sigma: f32, side: usize) -> (usize, Vec<f32>) {
+    let (sigma, f) = (sigma.min(512.0), reduction(sigma.min(512.0), side));
+    let k = shares((sigma / f as f32).powi(2) - if f > 1 { 0.25 } else { 0.0 });
+    (f, k.into_iter().map(|k| k as f32 / 256.0).collect())
+}
+
 fn mirror(i: isize, n: usize) -> usize {
     // (Repeats: a box thinner than its margin.)
     let m = 2 * n as isize;
