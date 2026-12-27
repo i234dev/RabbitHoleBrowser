@@ -37,15 +37,13 @@ fn shown(f: &Frame) -> Vec<u32> {
     dst.data
 }
 
-/// The frame a new tab paints for `html`, once it is quiet.
+/// The frame a new tab paints for `html`, once it has nothing left to do.
 fn fresh(tab: u64, html: &str) -> Frame {
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);
     load(&h, html);
     let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("reference frame") };
-    let mut last = Some(first);
-    while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, Duration::from_millis(400), is_frame) { last = Some(f); }
-    last.expect("reference frame")
+    settle(&h, &rx, tab).unwrap_or(first)
 }
 
 #[test]
@@ -558,14 +556,18 @@ fn an_element_scrolled_by_a_timer_is_painted() {
         let h = spawn(tab, &sink);
         load(&h, &html(&format!("var box;setTimeout(function(){{box=document.getElementById('box')}},300);setTimeout(function(){{{steps}}},900)")));
         wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
-        let last = frames_for(&rx, tab, Duration::from_millis(1800)).pop().expect("a frame for the scroll");
+        let last = settle(&h, &rx, tab).expect("a frame for the scroll");
         assert_eq!(mismatches(&shown(&last), &shown(&fresh(unique_tab(), &html("document.getElementById('box').scrollTop=65")))), 0, "{name}");
     }
 }
 
 /// Changes of every kind, seen and unseen, one after the other: the last frame is what a page
 /// that made them all before its first paint shows. (Laid out after each: a scroller is clamped
-/// to the content it has then.)
+/// to the content it has then.) A change taken for unseen is painted with the next one that is
+/// seen, so each run ends with a few that nobody sees and then one, of another kind in each run,
+/// that has nothing after it. (After a rest: while the tiles of the margin wait for a page that
+/// keeps changing, every change is painted. Three of the last changes are in the page's own
+/// content, two in what is painted as layers over it, and one scrolls a box.)
 #[test]
 fn unseen_and_seen_changes_in_any_order_end_in_the_right_picture() {
     const OPS: &str = "var seed=SEED;function r(k){seed=(seed*1103515245+12345)%2147483648;return Math.floor(seed/65536)%k}\
@@ -582,7 +584,12 @@ fn unseen_and_seen_changes_in_any_order_end_in_the_right_picture() {
           case 8:$('late').innerHTML=r(2)?'<b style=\"color:#a0'+r(9)+'\">late</b>':'';break;\
           case 9:$('float').style.display=r(2)?'none':'block';break;\
           case 10:$('float').style.transform='translateX('+r(200)+'px)';break;\
-          case 11:$('under').style.opacity=(r(5)/4);break}}";
+          case 11:$('under').style.opacity=(r(5)/4);break}}\
+        function end(j){if(j==0)$('ghost').style.visibility='hidden';\
+          else if(j<5)$('ghost').style.color='rgb(1,'+j+',2)';\
+          else [function(){$('ghost').style.visibility='visible'},function(){document.querySelector('p').style.background='#fa0'},\
+            function(){$('box').firstElementChild.style.background='#0c7'},function(){$('bar').style.background='#c0c'},\
+            function(){$('box').scrollTop=$('box').scrollTop>150?20:290},function(){$('under').style.background='#0ff'}][SEED%6]()}";
     let html = |seed: u32, run: &str| {
         let ops = OPS.replace("SEED", &seed.to_string());
         page(&format!("{ops}{run}")).replace("<div id=far", "<div id=ghost style='visibility:hidden;position:absolute;top:90px;background:#8f8'>ghost</div>\
@@ -595,12 +602,13 @@ fn unseen_and_seen_changes_in_any_order_end_in_the_right_picture() {
         let tab = unique_tab();
         let (sink, rx) = sink();
         let h = spawn(tab, &sink);
-        load(&h, &html(seed, "setTimeout(function(){var k=0,t=setInterval(function(){op();if(++k==40)clearInterval(t)},25)},300)"));
-        wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
-        let mut last = frames_for(&rx, tab, Duration::from_millis(2600)).pop();
-        while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, Duration::from_millis(500), is_frame) { last = Some(f); }
-        let want = shown(&fresh(unique_tab(), &html(seed, "for(var k=0;k<40;k++){op();document.body.offsetHeight}")));
-        let bad = mismatches(&shown(&last.expect("a frame")), &want);
+        load(&h, &html(seed, "setTimeout(function(){var k=0;(function step(){if(k<40)op();else end(k-40);if(++k<46)setTimeout(step,k<40?25:k==40?900:120)})()},300)"));
+        let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
+        // (Until its timer has made them all: on a busy machine half a second can pass without a
+        // frame between two of them. Nothing here makes the tab paint again.)
+        let last = settle(&h, &rx, tab).unwrap_or(first);
+        let want = shown(&fresh(unique_tab(), &html(seed, "for(var k=0;k<46;k++){if(k<40)op();else end(k-40);document.body.offsetHeight}")));
+        let bad = mismatches(&shown(&last), &want);
         assert_eq!(bad, 0, "seed {seed}: {bad} pixels differ ({:?})", stats(tab));
     }
 }

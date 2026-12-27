@@ -35,6 +35,21 @@ use crate::gui::scrollstats::{self, C as Stat};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Tabs whose last frame went out as one canvas though it had boxes that filter what is below
+/// them where it is shown: that canvas is good at one scroll only.
+static STILL: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// The last frame of `tab` was [flattened](super::Frame::flattened) (`still`), or a new one is painted.
+pub(crate) fn note_still(tab: u64, still: bool) {
+    let mut tabs = STILL.lock().unwrap_or_else(|e| e.into_inner());
+    tabs.retain(|t| *t != tab);
+    if still { tabs.push(tab); }
+}
+
+pub(super) fn is_still(tab: u64) -> bool {
+    STILL.lock().unwrap_or_else(|e| e.into_inner()).contains(&tab)
+}
+
 /// Margin, in device px, added around damage before it is mapped to tiles
 /// (antialiasing and glyph overhang).
 const DAMAGE_MARGIN: i64 = 2;

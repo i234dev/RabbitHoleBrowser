@@ -411,8 +411,16 @@ impl Frame {
             let numbered = t.numbered_page_layers(self.scroll, |i| {
                 let info = &t.tree.layers[i];
                 let b = info.backdrop.as_ref()?;
-                let below = self.compose_below(i, info.size_dev, &[b.rect((0, 0))]);
-                Some(b.still(&below, self.scale))
+                // The viewport it was painted for, and where the layer's corner lies in it.
+                let size = match (&info.kind, &info.sticky) {
+                    (TileLayerKind::Sticky, Some(a)) => ((a.viewport.0 * self.scale).round().max(1.0) as u32, (a.viewport.1 * self.scale).round().max(1.0) as u32),
+                    _ => info.size_dev,
+                };
+                let area = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+                let at = self.layer_corner(info, area, self.scroll, self.scale);
+                let seen = b.placed((at.0 + b.x as i32, at.1 + b.y as i32), size)?;
+                let below = self.compose_below(i, size, &[seen.rect((0, 0))]);
+                Some(seen.still(&below, self.scale).offset_by(-at.0 as f32, -at.1 as f32))
             });
             // What lies under the frames names its layer by number.
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -556,15 +564,37 @@ impl Frame {
     }
 
     /// The device rectangles (inside `area`) of the boxes that filter what is shown below them.
-    pub fn backdrop_rects(&self, area: Rect) -> Vec<Rect> {
-        self.tiles.iter().flat_map(|t| &t.tree.layers).filter_map(|l| l.backdrop.as_ref())
-            .map(|b| b.rect((area.x as i32, area.y as i32)).intersect(&area)).filter(|r| !r.is_empty()).collect()
+    pub fn backdrop_rects(&self, area: Rect, scroll: (f32, f32), scale: f32) -> Vec<Rect> {
+        self.live_boxes(area, scroll, scale).map(|(_, r)| r.intersect(&area)).filter(|r| !r.is_empty()).collect()
+    }
+
+    /// Each such box, and where it is when the frame is shown at `scroll` and `scale`.
+    fn live_boxes(&self, area: Rect, scroll: (f32, f32), scale: f32) -> impl Iterator<Item = (&rabbithole_engine::layout::paint::LiveBackdrop, Rect)> {
+        self.tiles.iter().flat_map(|t| &t.tree.layers).filter_map(move |l| {
+            let b = l.backdrop.as_deref()?;
+            Some((b, b.rect(self.layer_corner(l, area, scroll, scale))))
+        })
+    }
+
+    /// Where the window of tile layer `info` lands when the frame is shown at `scroll` and `scale`.
+    fn layer_corner(&self, info: &super::tiles::LayerInfo, area: Rect, scroll: (f32, f32), scale: f32) -> (i32, i32) {
+        let (s, x, y) = self.placement(area, scroll, scale);
+        self.tile_layer_origin(info, area, (x as i32, y as i32), self.painted_origin(area, s), scroll, s)
+    }
+
+    /// Those of them the CPU has to filter when the GPU draws the page.
+    pub fn cpu_backdrop_rects(&self, area: Rect, scroll: (f32, f32), scale: f32) -> Vec<Rect> {
+        let (s, ..) = self.placement(area, scroll, scale);
+        self.live_boxes(area, scroll, scale).filter_map(|(b, r)| {
+            let seen = r.intersect(&area);
+            (!seen.is_empty() && crate::gui::gpu::scene::gpu_blur(b, r, area, s).is_none()).then_some(seen)
+        }).collect()
     }
 
     /// `clip` with all of each such box it touches: a box is filtered whole, from what is drawn
     /// below it.
-    fn with_backdrops(&self, area: Rect, mut clip: Rect) -> Rect {
-        let mut boxes = self.backdrop_rects(area);
+    fn with_backdrops(&self, area: Rect, corner: (i32, i32), mut clip: Rect, scroll: (f32, f32), scale: f32) -> Rect {
+        let mut boxes: Vec<Rect> = self.backdrop_rects(area, scroll, scale).into_iter().map(|r| r.translate(-corner.0 as f32, -corner.1 as f32)).collect();
         while let Some(i) = boxes.iter().position(|b| !b.intersect(&clip).is_empty()) {
             clip = clip.union(&boxes.swap_remove(i));
         }
@@ -596,7 +626,7 @@ impl Frame {
         for r in rects {
             // (Effects snap their boxes to device pixels.)
             let clip = Rect::new(r.x.floor() - 3.0, r.y.floor() - 3.0, r.w.ceil() + 7.0, r.h.ceil() + 7.0).intersect(&area);
-            let clip = self.with_backdrops(area, clip);
+            let clip = self.with_backdrops(area, (0, 0), clip, self.scroll, self.scale);
             dst.fill_rect(clip, Color { a: 255, ..self.background });
             blit_tiled(&mut dst, &under, x as i32, y as i32, clip);
             self.blend_tile_layers(&mut dst, &under, area, (x as i32, y as i32), clip, (0, 0), self.scroll, s, usize::MAX);
@@ -644,7 +674,7 @@ impl Frame {
         let (cx, cy) = (x - corner.0, y - corner.1);
         let clip = if corner == (0, 0) { clip.intersect(&area) } else { clip };
         // (Boxes filtered whole; over other pixels only what was asked for is drawn.)
-        let clip = if base { self.with_backdrops(area.translate(-corner.0 as f32, -corner.1 as f32), clip) } else { clip };
+        let clip = if base { self.with_backdrops(area, corner, clip, scroll, scale) } else { clip };
         let below = under.map(|u| u.layer as usize);
         if base {
             // (Pieces of what lies under a frame may be missing.)

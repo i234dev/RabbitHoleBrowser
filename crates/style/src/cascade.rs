@@ -187,7 +187,16 @@ impl IndexedRule {
     fn container_matches(&self, doc: &Document, node: NodeId, cx: &MatchCtx) -> bool {
         match &self.container {
             None => true,
-            Some(q) => rabbithole_css::container::matches(q, doc, node, self.selector.pseudo_element.is_some(), cx.opts.state, cx.style_source, cx.env),
+            Some(q) => {
+                let pseudo = self.selector.pseudo_element.is_some();
+                if let Some(asked) = cx.own_asked.filter(|_| pseudo && (cx.opts.state.containers.contains_key(&node)
+                    || q.iter().any(|q| q.uses_style() || q.clauses.iter().any(|c| c.name.is_some()))))
+                {
+                    asked.set(true);
+                    return false;
+                }
+                rabbithole_css::container::matches(q, doc, node, pseudo, cx.opts.state, cx.style_source.map(|s| s as _), cx.env)
+            }
         }
     }
 }
@@ -582,6 +591,8 @@ pub(crate) struct ScopeIndex {
     pub(crate) has_size_query_functions: bool,
     /// Some rule has an `@container` query that asks about styles.
     pub(crate) has_style_queries: bool,
+    /// The custom properties the `@container` queries name.
+    pub(crate) query_names: crate::vars::Names,
     /// Some rule has an `@container` query.
     pub(crate) has_container_queries: bool,
     /// Some rule styles a carousel pseudo-element.
@@ -646,7 +657,7 @@ impl ScopeIndex {
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
         ua_only.add_ua_rules(&ua_rules, env);
-        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, has_container_queries: false, has_carousel: false, registrations: crate::registered::build(author, env) };
+        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, query_names: Default::default(), has_container_queries: false, has_carousel: false, registrations: crate::registered::build(author, env) };
         ix.rebuild_shadow(author, env);
         ix
     }
@@ -847,6 +858,19 @@ impl ScopeIndex {
         }
         let scopes = || std::iter::once(&self.doc).chain(self.by_root.values().map(|&i| &self.shadow[i]));
         self.has_style_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.as_ref().is_some_and(|q| q.iter().any(|q| q.uses_style()))));
+        let mut query_names = crate::vars::Names::default();
+        for query in scopes().flat_map(|index| index.rules.iter()).filter_map(|r| r.container.as_ref()).flat_map(|q| q.iter()) {
+            for text in query.clauses.iter().map(|c| c.query.as_str()).filter(|t| t.contains("--")) {
+                if text.contains('\\') {
+                    query_names = crate::vars::Names::ALL;
+                }
+                for (at, _) in text.match_indices("--") {
+                    let end = text[at..].find(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '-' && c != '_').map_or(text.len(), |n| at + n);
+                    query_names.add(&text[at..end]);
+                }
+            }
+        }
+        self.query_names = query_names;
         self.has_container_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.is_some()));
         self.has_carousel = scopes().any(|index| index.rules.iter().any(|r| {
             matches!(r.selector.pseudo_element, Some(PseudoElement::Carousel(_))) || r.decls.iter().any(|d| d.name == "scroll-target-group")
@@ -931,6 +955,8 @@ pub(crate) struct ElementOut {
     /// `sibling-count()`, so it must be restyled whenever its parent's list
     /// of child elements changes.
     pub(crate) sibling_dep: bool,
+    /// The custom properties its declarations (and those of its pseudo-elements) name.
+    pub(crate) reads: crate::vars::Names,
 }
 
 /// Parsed `style` attributes and presentational hints, keyed by source
@@ -1083,7 +1109,10 @@ pub(crate) struct MatchCtx<'a, 'b, 'o> {
     /// of descendant/child selectors), when the traversal maintains one.
     pub(crate) bloom: Option<&'b crate::restyle::AncestorBloom>,
     /// Styles of the ancestors (for container style queries).
-    pub(crate) style_source: Option<&'b dyn rabbithole_css::container::StyleSource>,
+    pub(crate) style_source: Option<&'b StyledSoFar<'b>>,
+    /// Set while the element itself is computed: the rules of its pseudo-elements whose container
+    /// query can ask about it do not match yet, and are noted here (see [`compute_element`]).
+    pub(crate) own_asked: Option<&'b std::cell::Cell<bool>>,
 }
 
 /// The styles and custom properties computed so far by a traversal.
@@ -1094,15 +1123,31 @@ pub(crate) struct StyledSoFar<'a> {
     /// `getComputedStyle()` target), which the tree does not hold; the flag
     /// says an ancestor in the chain is `display: none` (no box at all).
     pub(crate) overlay: Option<&'a std::cell::RefCell<HashMap<NodeId, (Rc<ComputedStyle>, Rc<Vars>, bool)>>>,
+    /// The element whose pseudo-elements are matched now: what it was just computed to be, not
+    /// what it was before (which is what `styles` and `vars` still hold).
+    pub(crate) own: Option<(NodeId, Rc<ComputedStyle>, Rc<Vars>)>,
 }
 
 impl StyledSoFar<'_> {
     fn style_of(&self, n: NodeId) -> Option<Rc<ComputedStyle>> {
+        if let Some((_, style, _)) = self.own.as_ref().filter(|o| o.0 == n) {
+            return Some(style.clone());
+        }
         self.styles.get(n).and_then(|s| s.clone()).or_else(|| self.overlay.and_then(|o| o.borrow().get(&n).map(|e| e.0.clone())))
     }
 
     fn vars_of(&self, n: NodeId) -> Option<Rc<Vars>> {
+        if let Some((_, _, vars)) = self.own.as_ref().filter(|o| o.0 == n) {
+            return Some(vars.clone());
+        }
         self.vars.get(n).and_then(|v| v.clone()).or_else(|| self.overlay.and_then(|o| o.borrow().get(&n).map(|e| e.1.clone())))
+    }
+
+    /// The style of the document element, the first one styled.
+    fn root_style(&self) -> Option<Rc<ComputedStyle>> {
+        let (n, style) = self.styles.iter().enumerate().find_map(|(n, s)| Some((n, s.as_ref()?)))
+            .or_else(|| self.own.as_ref().map(|o| (o.0, &o.1)))?;
+        Some(self.own.as_ref().filter(|o| o.0 <= n).map_or(style, |o| &o.1).clone())
     }
 
     fn query_property(vars: &Vars, name: &str) -> Option<Vec<Token>> {
@@ -1164,7 +1209,7 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
     fn compute_value(&self, n: NodeId, name: &str, value: &[Token], viewport: (f32, f32)) -> Option<Option<Vec<Token>>> {
         let reg = crate::registered::lookup(name)?;
         let style = self.style_of(n)?;
-        let root_fs = self.styles.iter().flatten().next().map_or(16.0, |s| s.font_size);
+        let root_fs = self.root_style().map_or(16.0, |s| s.font_size);
         let ctx = crate::registered::context(&style, root_fs, viewport);
         crate::values::set_calc_context(ctx);
         let previous = crate::values::current_color();
@@ -1177,8 +1222,7 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
     fn font_metrics(&self, n: NodeId) -> [f32; 4] {
         let of = |s: &ComputedStyle| (s.unzoomed_font_size(), s.line_height_px() / if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 });
         let (fs, lh) = self.style_of(n).map_or((16.0, 0.0), |s| of(&s));
-        // (The document element is the first element styled.)
-        let (rfs, rlh) = self.styles.iter().flatten().next().map_or((16.0, 0.0), |s| of(s));
+        let (rfs, rlh) = self.root_style().map_or((16.0, 0.0), |s| of(&s));
         [fs, lh, rfs, rlh]
     }
 
@@ -1202,7 +1246,32 @@ pub(crate) fn compute_element<'a>(
     matched: &mut Vec<Matched<'a>>,
     memo: Option<&mut Option<VarsMemo>>,
 ) -> ElementOut {
-    let mut out = compute_element_shared(doc, node, parent, parent_vars, root_font_size, cx, decls, share, candidates, matched, memo);
+    let (mut share, mut memo) = (share, memo);
+    let mut out = if cx.scopes.has_container_queries {
+        // The first container of a pseudo-element is its own element, with the style it gets now
+        // (CSS Conditional 5 §5): where a rule asks about that, the element is computed first.
+        let asked = std::cell::Cell::new(false);
+        let samples = (!decls.samples.is_empty()).then(|| (decls.samples.clone(), decls.samples_attr.clone()));
+        let MatchCtx { scopes, env, opts, matcher, bloom, style_source, .. } = *cx;
+        let first = MatchCtx { scopes, env, opts, matcher, bloom, style_source, own_asked: Some(&asked) };
+        let out = compute_element_shared(doc, node, parent, parent_vars, root_font_size, &first, decls, share.as_deref_mut(), candidates, matched, memo.as_deref_mut());
+        if asked.get() && !out.style.display.is_none() {
+            if let Some((values, attrs)) = samples {
+                (decls.samples, decls.samples_attr) = (values, attrs);
+            }
+            let own = Some((node, out.style.clone(), out.vars.clone()));
+            let so_far = match style_source {
+                Some(s) => StyledSoFar { styles: s.styles, vars: s.vars, overlay: s.overlay, own },
+                None => StyledSoFar { styles: &[], vars: &[], overlay: None, own },
+            };
+            let second = MatchCtx { scopes, env, opts, matcher, bloom, style_source: Some(&so_far), own_asked: None };
+            compute_element_shared(doc, node, parent, parent_vars, root_font_size, &second, decls, share, candidates, matched, memo)
+        } else {
+            out
+        }
+    } else {
+        compute_element_shared(doc, node, parent, parent_vars, root_font_size, cx, decls, share, candidates, matched, memo)
+    };
     // (Outside the shared cache: relevancy is per element.)
     if out.style.content_visibility_auto {
         use crate::computed::Display as D;
@@ -1410,8 +1479,20 @@ fn compute_element_shared<'a>(
         }
     }
     crate::values::set_container_unit_basis(cq_w, cq_h);
+    // Functions and attributes can name any.
+    let reads = if need_attrs || functions.is_some() { crate::vars::Names::ALL } else {
+        let mut reads = crate::vars::Names::default();
+        for d in matched.iter().map(|m| m.decl).chain(presentational.iter()).chain(style_attr.iter()) {
+            reads.add_written(&d.value);
+            if d.name.starts_with("--") {
+                reads.add(&d.name);
+            }
+        }
+        reads
+    };
     let mut out = cascade_matched(doc, node, matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
     // (Such a style is not shared: the scope is there only with `need_attrs`.)
+    out.reads = reads;
     out.sibling_dep = need_attrs && TREE_POS_READ.with(std::cell::Cell::get);
     if let (Some(cache), Some(k)) = (share, key) {
         if cache.map.len() > 200_000 {
@@ -1995,7 +2076,7 @@ fn cascade_matched(
     }
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
-    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep, sibling_dep: false };
+    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep, sibling_dep: false, reads: Default::default() };
     if out.style.display.is_none() || pseudo_local.is_empty() {
         return out;
     }

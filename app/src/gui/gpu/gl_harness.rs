@@ -76,6 +76,7 @@ impl Gl {
         let win = self.comp.texture_id(WINDOW_TEXTURE).map(|id| self.comp.backend.raw_texture(id));
         let mut pass = self.array.frame(&self.comp.backend, self.size, (0, 0), win);
         let stats = execute(cache, plan, epoch, &mut pass).expect("fits");
+        assert_eq!(pass.take_error(), None);
         let submit_us = t0.elapsed().as_secs_f64() * 1e6;
         self.comp.backend_check().expect("no GL error");
         let ctx = self.comp.backend.context();
@@ -430,6 +431,20 @@ fn gl_bench() {
         println!("{:<8} {run:>3} {:>10.3} {:>10.3} {:>10.3} {:>8.2} {:>7.2} {:>6.2} {:>10.1}", "damage", sub / n, tot / n, cpu_ms / n, up as f64 / n, dr as f64 / n, bi as f64 / n, kb as f64 / n);
     }
     println!("gl_bench note: 'total' includes glFinish and, per frame, the readback is excluded; on a software renderer it measures the CPU rasterizer, not a GPU.");
+}
+
+/// Boxes that filter what is below them: the blur of the GPU against that of the CPU, which
+/// round differently and reduce the picture differently at its edges.
+#[test]
+fn gl_live_boxes() {
+    let Some(mut gl) = gl_or_skip(TARGET, CacheConfig::default().capacity_slots) else { return };
+    let mut rep = Report(Vec::new());
+    for (name, f, scrolls, area) in super::live_boxes() {
+        series(&mut gl, &mut rep, name, &f, area, DPR, &scrolls, 2);
+        // The page area again without a box: the textures of the box leave nothing behind.
+        let plain = frame(Some(tiled(&[base_spec((0, 0), (700, 1300))], 1.0, &plain)), vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
+        series(&mut gl, &mut rep, "a page without boxes after it", &plain, area, 1.0, &[(0.0, 33.0)], 0);
+    }
 }
 
 /// Children and video composed in patches, uploaded as the window texture,

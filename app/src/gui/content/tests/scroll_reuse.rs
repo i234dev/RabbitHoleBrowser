@@ -110,12 +110,14 @@ fn run(tab: u64, kind: &str, steps: &[f32], quiet_inside: bool) {
     // while the reference is painting. scroll_ahead tests that policy.
     super::super::worker::NO_AHEAD_TABS.lock().unwrap().extend([tab, tab + 1000]);
     let html = page(kind);
-    let (sink, rx) = sink();
+    // (Flattened, a box that filters what is below it is good at one scroll only: the frames as sent.)
+    let sink_of = || if kind.ends_with("backdrop") { sink_raw() } else { sink() };
+    let (sink, rx) = sink_of();
     let h = spawn(tab, &sink);
     load(&h, &html);
     let mut frame = wait_for(&rx, tab, Duration::from_secs(30), is_frame).and_then(|(_, f)| if let FromContent::Frame(f) = f { Some(f) } else { None }).expect("first frame");
     if let Some(f) = settle(&h, &rx, tab) { frame = f; }
-    let (rsink, rrx) = self::sink();
+    let (rsink, rrx) = sink_of();
     let reference = spawn(tab + 1000, &rsink);
     load(&reference, &html);
     wait_for(&rrx, tab + 1000, Duration::from_secs(30), is_frame).expect("reference frame");

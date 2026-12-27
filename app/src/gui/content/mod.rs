@@ -18,6 +18,7 @@ mod frame;
 pub(in crate::gui) mod hang;
 mod tile_store;
 mod tiled;
+pub(crate) use tiled::note_still;
 mod tiled_layers;
 mod tiled_scrollers;
 pub(crate) mod tiles;

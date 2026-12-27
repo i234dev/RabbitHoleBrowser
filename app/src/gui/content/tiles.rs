@@ -260,7 +260,7 @@ pub struct LayerInfo {
     /// kinds). These change without any tile changing: a frame's tiles and
     /// a later `FromContent::LayerProps` carry them apart.
     pub props: Option<LayerProps>,
-    /// A `Fixed` layer: a box of what is shown below the layer that is filtered before the
+    /// A `Fixed` or `Sticky` layer: a box of what is shown below the layer that is filtered before the
     /// layer is painted over it.
     pub backdrop: Option<Arc<LiveBackdrop>>,
 }
@@ -621,8 +621,9 @@ impl TiledFrame {
             if info.kind == TileLayerKind::Animated {
                 continue;
             }
+            let mut stills = Vec::new();
             if info.backdrop.is_some() {
-                out.extend(still(i).filter(|l| !l.is_empty()).map(|l| (i, Arc::new(l))));
+                stills.extend(still(i).filter(|l| !l.is_empty()));
             }
             let motion = match (info.kind, &info.sticky) {
                 (TileLayerKind::Fixed, _) => LayerMotion::Fixed,
@@ -633,6 +634,11 @@ impl TiledFrame {
                 }
                 _ => LayerMotion::Scroll,
             };
+            out.extend(stills.into_iter().map(|l| {
+                let mut l = l;
+                l.motion = motion;
+                (i, Arc::new(l))
+            }));
             let (w, h) = info.size_dev;
             // The window's pixels, placed at its corner's position on the frame.
             let layer = PageLayer::from_tile_rows(w, h, info.origin_dev, TILE_SIZE, motion, |c, r| match self.tile(TileKey { layer: i as u16, col: c, row: r }).map(|u| &u.data) {
@@ -747,7 +753,7 @@ pub fn tree_valid(tree: &LayerTree) -> bool {
             && (i == 0) == (l.kind == TileLayerKind::Base)
             && (l.kind == TileLayerKind::Animated) == l.props.is_some()
             && l.props.as_ref().map_or(true, LayerProps::valid)
-            && l.backdrop.as_ref().map_or(true, |b| l.kind == TileLayerKind::Fixed && l.origin_dev == (0, 0) && b.valid(l.size_dev))
+            && l.backdrop.as_ref().map_or(true, |b| (l.kind == TileLayerKind::Fixed && l.origin_dev == (0, 0) || l.kind == TileLayerKind::Sticky) && b.valid(l.size_dev))
     })
 }
 
