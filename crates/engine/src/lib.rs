@@ -4657,7 +4657,7 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
             (tree, present::SvgRaster::Fixed(pw, ph), scale)
         };
         let tree = std::sync::Arc::new(tree);
-        trees.insert(n, present::InlineSvg { tree: Some(tree.clone()), kind });
+        trees.insert(n, present::InlineSvg { uses: tree.outside_uses().into(), tree: Some(tree.clone()), kind });
         let p = present::PendingSvg::new(n, Some(tree), kind, scale);
         // Layout sees the raster's size now; the pixels are drawn when
         // the page is presented.

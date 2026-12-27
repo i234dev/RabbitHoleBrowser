@@ -37,6 +37,8 @@ pub(crate) struct InlineSvg {
     /// raster is redone when the page is presented).
     pub tree: Option<Arc<rabbithole_svg::SvgTree>>,
     pub kind: SvgRaster,
+    /// [`rabbithole_svg::SvgTree::outside_uses`] of the last tree.
+    pub uses: Box<[String]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -670,6 +672,7 @@ impl Engine {
             }
             let Some((tree, kind, img)) = p.render(self, page) else { continue };
             if let Some(svg) = page.incr.svg_trees.get_mut(&p.node) {
+                svg.uses = tree.outside_uses().into();
                 svg.tree = Some(tree.clone());
                 svg.kind = kind;
             }

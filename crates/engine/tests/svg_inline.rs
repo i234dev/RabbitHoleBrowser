@@ -2239,3 +2239,27 @@ fn svg_selection_width_resolves_the_viewport_and_follows_the_path() {
     e.present(&mut p);
     assert!(e.snapshot(&p).rgba == selected.rgba);
 }
+
+#[test]
+fn icons_follow_the_sprite_they_use_wherever_it_changes() {
+    let mut e = engine();
+    // The icon is drawn first; a script brings the sprite later.
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=icon width=100 height=100><use href='#i' /></svg><div id=holder></div>"));
+    assert_eq!(rgb(&e, &p, 50, 50), (255, 255, 255));
+    let sprite = "<svg style=\"display:none\"><symbol id=i viewBox=\"0 0 10 10\"><path id=p d=\"M0 0H10V10H0Z\" fill=\"red\" /></symbol></svg>";
+    eval(&mut e, &mut p, &format!("document.getElementById('holder').innerHTML = '{sprite}'"));
+    assert_eq!(rgb(&e, &p, 50, 50), (255, 0, 0));
+    eval(&mut e, &mut p, "document.getElementById('p').setAttribute('fill', 'lime')");
+    assert_eq!(rgb(&e, &p, 50, 50), (0, 255, 0));
+    // Its name goes to another drawing and comes back.
+    eval(&mut e, &mut p, "document.getElementById('i').id = 'j'");
+    assert_eq!(rgb(&e, &p, 50, 50), (255, 255, 255));
+    eval(&mut e, &mut p, "document.getElementById('j').id = 'i'");
+    assert_eq!(rgb(&e, &p, 50, 50), (0, 255, 0));
+    eval(&mut e, &mut p, "document.getElementById('holder').firstChild.remove()");
+    assert_eq!(rgb(&e, &p, 50, 50), (255, 255, 255));
+    // As an XML document parsed and imported, as sprite loaders do.
+    let xml = sprite.replace("<svg ", "<svg xmlns=\"http://www.w3.org/2000/svg\" ").replace("id=i", "id=\"i\"").replace("id=p", "id=\"p\"");
+    eval(&mut e, &mut p, &format!("document.body.appendChild(document.importNode(new DOMParser().parseFromString('{xml}', 'image/svg+xml').documentElement, true))"));
+    assert_eq!(rgb(&e, &p, 50, 50), (255, 0, 0));
+}
