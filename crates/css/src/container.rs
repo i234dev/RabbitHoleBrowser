@@ -1457,8 +1457,7 @@ fn clause_matches(cl: &Clause, doc: &Document, node: NodeId, pseudo: bool, state
         }
     }
     let needs_size = axes.size();
-    // The rules of a pseudo-element are matched before its element has a style:
-    // what the tree holds then is nothing or, on a restyle, the old one.
+    // (Its own measurement, for a pseudo-element, is of the style its element had.)
     let size_container = |n: NodeId| style.filter(|_| n != node).and_then(|s| s.size_container(n));
     let mut cur = if pseudo { Some(node) } else { parent_element(doc, node) };
     while let Some(n) = cur {

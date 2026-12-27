@@ -490,9 +490,7 @@ fn a_custom_property_restyles_the_elements_that_read_it() {
 }
 
 /// Custom properties that change anywhere, read in every way there is: always the styles and the
-/// custom properties a full restyle gives. (No rule for a pseudo-element is in a container query:
-/// its container can be its own element, whose custom properties a full restyle does not know yet
-/// when it matches the rule and an incremental one knows from before. Not what is tested here.)
+/// custom properties a full restyle gives.
 #[test]
 fn random_custom_property_changes_match_a_full_restyle() {
     verify_every_flush();
@@ -513,9 +511,8 @@ fn random_custom_property_changes_match_a_full_restyle() {
         let mut css = String::from("@property --in { syntax: '<length>'; inherits: true; initial-value: 1px } @property --out { syntax: '<length>'; inherits: false; initial-value: 3px } @function --twice(--n <length>) returns <length> { result: calc(var(--n) * 2) } @function --reads() { result: var(--v1) }");
         if seed % 3 == 0 { css.clear(); }
         for _ in 0..10 {
-            let selector = SELECTORS[r(SELECTORS.len())];
-            let rule = format!("{} {{ {}; {} }}", selector, DECLARATIONS[r(DECLARATIONS.len())], DECLARATIONS[r(DECLARATIONS.len())]);
-            let wrap = if selector.contains("::") { "" } else { WRAPS[r(WRAPS.len())] };
+            let rule = format!("{} {{ {}; {} }}", SELECTORS[r(SELECTORS.len())], DECLARATIONS[r(DECLARATIONS.len())], DECLARATIONS[r(DECLARATIONS.len())]);
+            let wrap = WRAPS[r(WRAPS.len())];
             css.push_str(&if wrap.is_empty() { rule } else { format!("{wrap} {{ {rule} }}") });
         }
         let (engine, mut page) = load(&format!("<html><head><style>{css}</style></head><body><div id=k class=a><p>1</p><p class=b>2<span>t</span></p><div class=h><template shadowrootmode=open><style>:host {{ --v2: var(--v0) }} p {{ margin: var(--v1) }} ::slotted(*) {{ padding: var(--v2) }}</style><p>s</p><slot></slot></template><span>slotted</span></div></div><div data-x=8px><p>3</p><span class=a>4</span><ul><li>5</li></ul><input placeholder=x></div><p class='a b'>6</p></body></html>"));
@@ -536,4 +533,26 @@ fn random_custom_property_changes_match_a_full_restyle() {
         }
     }
     assert!(few > 100, "only {few} of the flushes left most elements alone");
+}
+
+/// The container a pseudo-element asks first is its own element, as it is now: from the first
+/// style on, and after each change of what the query asks about.
+#[test]
+fn a_pseudo_element_queries_its_own_element() {
+    verify_every_flush();
+    let (engine, mut page) = load("<html><head><style>#a, #b, #c { --s: 1 } #a { --s: 2 } #b { container-name: box } #d { font-size: 20px; --n: 2em } @property --n { syntax: '<length>'; inherits: false; initial-value: 0px }\
+        @container style(--s: 2) { p::before { content: 'x'; width: 11px } } @container box style(--s: 1) { p::after { content: 'y'; width: 12px } }\
+        @container style(--n: 40px) { p::before { content: 'z'; width: 13px } } #a.on { --s: 3 } #c.on { --s: 2 } #b.on { container-name: none }</style></head>\
+        <body><p id=a>a</p><p id=b>b</p><p id=c>c</p><p id=d>d</p></body></html>");
+    let mut widths = |page: &mut Page, on: bool, what: &str| {
+        for id in ["a", "b", "c"] {
+            let n = page.doc.element_by_id(id).unwrap();
+            page.doc.set_attr(n, "class", on.then_some("on"));
+        }
+        check(&engine, page, what);
+        eval(&engine, page, "['a::before','b::after','c::before','d::before','c::after'].map(function (s) { s = s.split('::'); var g = getComputedStyle(document.getElementById(s[0]), '::' + s[1]); return g.content == 'none' ? '-' : g.width }).join()")
+    };
+    assert_eq!(widths(&mut page, false, "initial"), "11px,12px,-,13px,-");
+    assert_eq!(widths(&mut page, true, "changed"), "-,-,11px,13px,-");
+    assert_eq!(widths(&mut page, false, "back"), "11px,12px,-,13px,-");
 }
