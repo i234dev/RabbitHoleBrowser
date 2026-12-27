@@ -629,6 +629,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mobile_media_queries_track_the_arriving_viewport_tag() {
+        let mut loader = loader();
+        loader.device_pixel_ratio = 2.0;
+        loader.phone_viewport = Some(crate::PhoneViewport {
+            width: 800, height: 1200, device_scale: 2.0, screen: Some((400.0, 640.0)),
+        });
+        let url = Url::parse_absolute("https://example.test/doc").unwrap();
+        let mut arriving = Arriving::new(&loader.bound_to_response(&[], &url), &[], &url, Some("utf-8"), VIEW);
+        arriving.push(b"<!doctype html><head><meta name=description content='page'><meta name=view");
+        assert!(arriving.media_matches(Some("(width:980px) and (device-width:400px)")));
+        arriving.push(b"port content='initial-scale=2'><title>Page</title>");
+        assert!(arriving.media_matches(Some("(width:200px) and (device-width:400px)")));
+        arriving.push(b"<meta name=viewport content='width=600'><body>");
+        assert!(arriving.media_matches(Some("(width:400px) and (device-width:400px)")));
+        assert!(!arriving.media_matches(Some("(width:980px)")));
+    }
+
     /// A `media` that does not match the screen keeps a link from being used.
     #[test]
     fn only_a_link_in_use_has_its_connection_made() {

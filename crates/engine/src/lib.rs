@@ -1425,7 +1425,7 @@ impl Loader {
             doc.character_set = encoding.to_string();
             let viewport = layout(&doc);
             self.load_document(doc, url, viewport)
-        } else if ct.starts_with("text/html") || ct.starts_with("application/xhtml") || ct.is_empty() {
+        } else if phone.is_some() || ct.starts_with("text/html") || ct.starts_with("application/xhtml") || ct.is_empty() {
             let (mut doc, encoding) = parsed.unwrap_or_else(|| {
                 let (html, encoding) = rabbithole_net::decode_text_with_encoding(&resp.body, resp.charset.as_deref());
                 (rabbithole_html::parse_with_scripting(&html, self.load_scripts), encoding)

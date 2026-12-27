@@ -819,6 +819,9 @@ fn desktop_layout_is_used_for_discovery_css_the_first_script_and_pinch() {
     assert_eq!(eval(&e, &mut p, "readSize()"), "980,1743,980,490,720,2.5,360,720,true,490");
     let loaded = phone_response(&mut e, "text/html; charset=utf-8", "<p>text");
     assert_eq!(loaded.viewport.width, 980.0);
+    let loaded = phone_response(&mut e, "TEXT/HTML; charset=utf-8", "<title>HTML</title>");
+    assert_eq!(loaded.viewport.width, 980.0);
+    assert_eq!(loaded.title, "HTML");
 }
 
 #[test]

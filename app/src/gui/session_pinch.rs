@@ -166,12 +166,16 @@ mod tests {
                 let Ok(mut c) = conn else { return };
                 let mut request = [0; 4096];
                 let _ = c.read(&mut request);
-                let page = if request.starts_with(b"GET /phone ") {
-                    "<!doctype html><meta name=viewport content='width=device-width'><title>phone</title>"
+                let (mime, page) = if request.starts_with(b"GET /phone ") {
+                    ("text/html", "<!doctype html><meta name=viewport content='width=device-width'><title>phone</title>")
+                } else if request.starts_with(b"GET /plain.txt ") {
+                    ("text/plain", "Plain text")
+                } else if request.starts_with(b"GET /single.svg ") {
+                    ("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'/>")
                 } else {
-                    page.as_str()
+                    ("text/html", page.as_str())
                 };
-                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
             }
         });
         let tiles = Tiles::on();
@@ -196,7 +200,8 @@ mod tests {
 
     /// The window at a point of the page area (px), and the picture around it.
     fn pixel(s: &mut Session, x: f32, y: f32) -> u32 {
-        let _ = s.app.paint(1200, 800);
+        let size = s.app.windowless_size;
+        let _ = s.app.paint(size.width, size.height);
         let area = s.app.chrome().page_area();
         let c = &s.app.canvas;
         c.data[(area.y + y) as usize * c.width as usize + (area.x + x) as usize] & 0xff_ffff
@@ -562,6 +567,44 @@ mod tests {
         assert_eq!(ask(&mut s, "size()"), "980,490,720,360,1,true");
         s.pinch("420 300 0.1").unwrap();
         assert_eq!(ask(&mut s, "size()"), "980,980,360,360,1,true");
+        s.finish();
+    }
+
+    #[test]
+    fn a_reduced_page_does_not_pass_its_fit_to_reader_text_images_or_home() {
+        let prose = "A page with enough words to read, sentences, and a little punctuation. ".repeat(12);
+        let mut s = open_at(&format!("<article><h1>Story</h1><p>{prose}</p><p>{prose}</p></article>"), 360, 800);
+        let source = s.app.tab().unwrap().current_url.clone().unwrap();
+        let device = |s: &mut Session| {
+            s.command("wait-load").unwrap();
+            assert!(!s.app.tab().unwrap().state.wide_viewport);
+            assert_eq!(s.app.css_viewport().width, 360.0);
+            assert_eq!(s.app.visual(), Default::default());
+            assert_eq!(ask(s, "[innerWidth,visualViewport.width,visualViewport.scale,screen.width].join()"), "360,360,1,360");
+        };
+        s.pinch("490 240 2").unwrap();
+        let idx = s.app.active;
+        let document = s.app.tab().unwrap().document;
+        s.app.open_reader(idx);
+        assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tab().unwrap().document != document));
+        device(&mut s);
+        assert_eq!(s.app.tab().unwrap().current_url.as_ref().unwrap().path, "reader");
+        assert_eq!(ask(&mut s, "document.body.textContent.includes('enough words')"), "true");
+        s.command("back").unwrap();
+        s.command("wait-load").unwrap();
+        assert_eq!(ask(&mut s, "innerWidth+' '+Math.round(visualViewport.scale*980)"), "980 720");
+
+        for path in ["plain.txt", "single.svg"] {
+            s.command(&format!("open {source}{path}")).unwrap();
+            device(&mut s);
+            assert_eq!(s.app.tab().unwrap().current_url.as_ref().unwrap().path, format!("/{path}"));
+            s.command("back").unwrap();
+            s.command("wait-load").unwrap();
+            assert_eq!(ask(&mut s, "innerWidth"), "980");
+        }
+        s.command("open about:home").unwrap();
+        device(&mut s);
+        assert_eq!(s.app.tab().unwrap().current_url.as_ref().unwrap().path, "home");
         s.finish();
     }
 
