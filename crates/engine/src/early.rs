@@ -226,9 +226,17 @@ impl Arriving {
         if !el.attr("rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("preconnect"))) {
             return;
         }
+        if !self.media_matches(el.attr("media")) {
+            return;
+        }
         if let Some(url) = el.attr("href").and_then(|href| self.base().join(href)) {
             self.loader.fetcher.preconnect(&url, &self.loader.font_client(), &self.connected);
         }
+    }
+
+    /// Whether a link with this `media` applies to the screen.
+    fn media_matches(&self, media: Option<&str>) -> bool {
+        media.filter(|m| !m.trim().is_empty()).is_none_or(|m| parse_media_query(m).evaluate_dpr(&crate::media_env(self.viewport, self.loader.load_scripts), self.loader.device_pixel_ratio))
     }
 
     fn base(&self) -> &Url {
@@ -293,8 +301,7 @@ impl Arriving {
                 }
                 let url = self.base().join(el.attr("href")?)?;
                 let env = crate::media_env(self.viewport, loader.load_scripts);
-                let applies = attr("media").is_none_or(|m| parse_media_query(m).evaluate_dpr(&env, loader.device_pixel_ratio));
-                if !sheet && (el.attr("disabled").is_some() || !applies) {
+                if !sheet && (el.attr("disabled").is_some() || !self.media_matches(el.attr("media"))) {
                     return None;
                 }
                 let kind = if sheet { "style".into() } else { attr("as")?.to_ascii_lowercase() };
@@ -546,6 +553,20 @@ mod tests {
             run(&loader, loaded);
             assert_eq!(seen.paths(), [asked, &["/doc"]].concat(), "{headers}");
         }
+    }
+
+    /// A `media` that does not match the screen keeps a link from being used.
+    #[test]
+    fn only_a_link_in_use_has_its_connection_made() {
+        let hosts: Vec<TcpListener> = (0..3).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        let origin = |n: usize| format!("http://{}", hosts[n].local_addr().unwrap());
+        let html = format!("<!doctype html><link rel=preconnect media='(min-width: 9000px)' href={}><link rel=preconnect media='(max-width: 9000px)' href={}><link rel=preconnect href={}>", origin(0), origin(1), origin(2));
+        let loader = loader();
+        let url = Url::parse_absolute("http://127.0.0.1:1/doc").unwrap();
+        let mut arriving = Arriving::new(&loader.bound_to_response(&[], &url), &[], &url, Some("utf-8"), VIEW);
+        arriving.push(html.as_bytes());
+        let started = format!("{:?}", arriving.connected);
+        assert_eq!([0, 1, 2].map(|n| started.contains(&hosts[n].local_addr().unwrap().to_string())), [false, true, true], "{started}");
     }
 
     /// An answer is for the same request only, and for one taker.
