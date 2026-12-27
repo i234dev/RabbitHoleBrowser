@@ -1459,7 +1459,15 @@ fn mipmaps_check_the_base_format_before_defining_levels() {
             } else {
                 c.enable_extension("OES_texture_half_float");
                 c.enable_extension("OES_texture_half_float_linear");
-                check(c, RGB, RGB, HALF_FLOAT_OES, false);
+                c.enable_extension("OES_texture_float");
+                check(c, RGBA, RGBA, FLOAT, false);
+                c.enable_extension("OES_texture_float_linear");
+                for format in [RGBA, RGB, LUMINANCE] {
+                    for ty in [HALF_FLOAT_OES, FLOAT] {
+                        let software = !c.remote;
+                        check(c, format, format, ty, software);
+                    }
+                }
             }
         }
     }

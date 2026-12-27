@@ -1115,9 +1115,11 @@ impl Context {
         let t = &self.textures[&id];
         let base = t.base_level;
         let b = t.level(0, base).ok_or(Error::InvalidOperation)?;
-        // GLES also requires a color-renderable base for sized storage.
-        // Legacy byte luminance and alpha still use unsized ES 2 images.
-        let legacy = !b.fmt.float && matches!(b.fmt.layout, Layout::Luminance | Layout::LuminanceAlpha | Layout::Alpha);
+        // GLES also requires a color-renderable base for sized storage. The
+        // images of WebGL 1 are unsized, those of floats included; a device
+        // has to hold floats in a sized format, and its driver would refuse.
+        let legacy = !b.fmt.float && matches!(b.fmt.layout, Layout::Luminance | Layout::LuminanceAlpha | Layout::Alpha)
+            || webgl1 && b.fmt.float && !self.remote;
         if b.fmt.kind != Kind::Float || !b.fmt.filterable || !(legacy || self.texture_color_renderable(&b.fmt)) {
             return Err(Error::InvalidOperation);
         }
