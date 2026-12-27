@@ -23,6 +23,7 @@ use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// Largest accepted payload (64 MiB).
@@ -53,6 +54,8 @@ pub struct Channel {
     send: UnixStream,
     sending: Mutex<()>,
     recv: Mutex<UnixStream>,
+    /// Bytes of the largest message that came whole.
+    largest: AtomicUsize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -68,7 +71,7 @@ impl Channel {
     pub fn from_stream(stream: UnixStream) -> io::Result<Channel> {
         no_sigpipe(&stream)?;
         let recv = stream.try_clone()?;
-        Ok(Channel { send: stream, sending: Mutex::new(()), recv: Mutex::new(recv) })
+        Ok(Channel { send: stream, sending: Mutex::new(()), recv: Mutex::new(recv), largest: AtomicUsize::new(0) })
     }
 
     /// Wraps a socket descriptor (for example the inherited child end).
@@ -210,9 +213,10 @@ impl Channel {
         while payload.len() < len {
             let have = payload.len();
             let want = (len - have).min(1 << 20);
-            // The first part came: room for the rest, in one block. Its pages are only used as they
-            // fill. (Doubled step by step, each large message left five blocks behind.)
-            if have > 0 && payload.capacity() < len { payload.reserve_exact(len - have); }
+            // Doubled step by step, each large message leaves five blocks behind. Room in one block,
+            // but only for about what the peer sent whole before, never for what it announces.
+            let room = room_for(len, self.largest.load(Ordering::Relaxed));
+            if have > 0 && payload.capacity() < room { payload.reserve_exact(room - have); }
             payload.resize(have + want, 0);
             let mut filled = 0;
             while filled < want {
@@ -223,8 +227,15 @@ impl Channel {
                 }
             }
         }
+        self.largest.fetch_max(len, Ordering::Relaxed);
         Ok(Some(Message { kind, payload, fds }))
     }
+}
+
+/// Bytes worth reserving for a message of `len` when the largest received whole had `largest`:
+/// those and an eighth more (the next frame is seldom of the same size).
+fn room_for(len: usize, largest: usize) -> usize {
+    len.min(largest + largest / 8)
 }
 
 /// Darwin's default local stream buffers can be smaller than one pixel
@@ -443,16 +454,25 @@ mod tests {
         assert!(b.recv().unwrap().is_none());
     }
 
-    /// Room for a whole message is made once, and only after a part of it came.
+    /// The announced length alone reserves nothing: only what came whole before counts.
     #[test]
-    fn a_large_message_is_read_into_a_block_of_its_size() {
+    fn a_large_message_after_another_is_read_into_one_block() {
+        assert_eq!(room_for(MAX_PAYLOAD, 0), 0);
+        assert_eq!(room_for(MAX_PAYLOAD, 8 << 20), 9 << 20);
+        assert_eq!(room_for(3 << 20, 8 << 20), 3 << 20);
         let (a, b) = Channel::pair().unwrap();
-        let len = 9 * 1024 * 1024 + 5;
-        let t = std::thread::spawn(move || a.send(super::super::protocol::KIND_TO_BROWSER, &pattern(len), &[]).unwrap());
-        let m = b.recv().unwrap().unwrap();
+        let first = 9 * 1024 * 1024 + 5;
+        let lens = [first, first + 70_000, 17, first - 70_000];
+        let t = std::thread::spawn(move || {
+            for len in lens { a.send(super::super::protocol::KIND_TO_BROWSER, &pattern(len), &[]).unwrap(); }
+        });
+        for (i, len) in lens.into_iter().enumerate() {
+            let m = b.recv().unwrap().unwrap();
+            assert!(m.payload == pattern(len));
+            if i > 0 { assert!(m.payload.capacity() <= len.max(1 << 20), "{len} bytes in a block of {}", m.payload.capacity()); }
+        }
         t.join().unwrap();
-        assert!(m.payload == pattern(len));
-        assert!(m.payload.capacity() < len + (1 << 20), "{} bytes in a block of {}", len, m.payload.capacity());
+        assert_eq!(b.largest.load(Ordering::Relaxed), first + 70_000);
     }
 
     #[test]
