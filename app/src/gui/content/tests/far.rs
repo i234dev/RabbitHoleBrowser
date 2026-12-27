@@ -418,7 +418,8 @@ fn a_paint_without_a_scroll_does_not_wake_the_helper() {
 fn a_scroll_told_while_the_helper_is_stopped_is_not_forgotten() {
     use super::super::far;
     let mut t = Tab::open(&page("", ""));
-    t.h.send(ToContent::Scroll { x: 0.0, y: 100.0 });
+    // (Far enough for a frame of its own.)
+    t.h.send(ToContent::Scroll { x: 0.0, y: 5000.0 });
     let frame = t.drain(Duration::from_millis(700)).expect("a frame");
     drop(t);
     let _tiles = Tiles::on();
