@@ -1073,11 +1073,7 @@ impl App {
             Action::Bookmarks => self.navigate_tab(idx, "about:bookmarks", true),
             Action::History => self.navigate_tab(idx, "about:history", true),
             Action::Downloads => self.navigate_tab(idx, "about:downloads", true),
-            Action::CycleTheme => {
-                let next = self.settings.theme.next();
-                self.change_setting("theme", next.id());
-                self.set_status(format!("Theme: {}", next.name()));
-            }
+            Action::CycleTheme => self.cycle_theme(),
             Action::Settings => self.navigate_tab(idx, "about:settings", true),
             Action::About => self.navigate_tab(idx, "about:version", true),
             Action::ZoomIn => self.set_zoom(self.tab().map(|t| t.zoom).unwrap_or(1.0) + 0.1),

@@ -509,7 +509,6 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     body.push_str(&select_row("Search engine used in the address bar", "search_engine", &engines, s.search_engine.id()));
     body.push_str("</table></div>");
 
-
     body.push_str("<h2>Content</h2><div class=\"card\"><table>");
     body.push_str(&toggle_row("JavaScript", "Applies when a page is (re)loaded", "javascript", s.javascript));
     body.push_str(&toggle_row("Images", "", "images", s.images));

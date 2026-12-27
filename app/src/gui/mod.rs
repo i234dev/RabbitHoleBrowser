@@ -931,7 +931,7 @@ impl App {
         DownloadPrefs { dir: self.download_dir(), ask: self.settings.ask_download && !cfg!(target_os = "android"), next_id: self.next_download_id.clone() }
     }
 
-    fn content_settings(&self) -> ContentSettings {
+    pub(crate) fn content_settings(&self) -> ContentSettings {
         ContentSettings {
             javascript: self.settings.javascript,
             images: self.settings.images,
@@ -995,6 +995,13 @@ impl App {
         if std::mem::replace(&mut self.os_dark, dark) != dark && self.settings.theme == ThemeChoice::System {
             self.change_setting("theme", "system");
         }
+    }
+
+    /// The menu's entry for the theme.
+    pub(crate) fn cycle_theme(&mut self) {
+        let next = self.settings.theme.next();
+        self.change_setting("theme", next.id());
+        self.set_status(format!("Theme: {}", next.name()));
     }
 
     /// Change one setting (settings page, menus); returns false for an
