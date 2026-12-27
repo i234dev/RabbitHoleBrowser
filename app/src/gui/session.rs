@@ -3719,6 +3719,26 @@ mod web_compat_tests {
     }
 
     #[test]
+    fn a_press_a_busy_page_hears_of_late_still_opens_its_window() {
+        let port = serve(&[
+            ("/opener", "<!doctype html><body style=margin:0><style>button{display:block;width:200px;height:100px}</style><button onclick=\"window.result=!!window.open('/p/popup')\">now</button><button onclick=\"setTimeout(()=>window.result=!!window.open('/p/popup'),6000)\">much later</button><button onclick=\"location.href='/auto'\">next page</button>"),
+            ("/auto", "<!doctype html><script>setTimeout(()=>window.result=!!window.open('/p/popup'),500)</script>"),
+        ]);
+        let mut s = Session::new(None, false).unwrap();
+        // The page is busy for longer than an activation lasts when the user presses.
+        let busy = "eval setTimeout(()=>{const t=performance.now();while(performance.now()-t<6500);},50),1";
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/opener\nwait-load 20\n{busy}\nwait 0.3\nclick 50 50\nwait-tabs 2\nexpect-eval location.pathname+result /openertrue")), 0);
+        assert!(s.app.popup_notice().is_none());
+        // One that waits that long after it heard of the press gets none.
+        assert_eq!(s.run_script("click 50 150\nwait-eval result false\nwait 0.3\nexpect-tabs 2"), 0);
+        assert_eq!(s.app.popup_notice().map(|n| n.text()).as_deref(), Some("Pop-up blocked"));
+        // Nor does the page the press led to.
+        assert_eq!(s.run_script("click 50 250\nwait-eval location.pathname+window.result /autofalse\nwait 0.3\nexpect-tabs 2"), 0);
+        assert_eq!(s.app.popup_notice().map(|n| n.text()).as_deref(), Some("Pop-up blocked"));
+        s.finish();
+    }
+
+    #[test]
     fn a_fragment_navigation_targets_its_element_and_fires_popstate() {
         let port = serve(&[("/t", "<!doctype html><style>:target{color:rgb(255,0,0)}</style><a href='#según' style='display:block;width:200px;height:100px'>go</a><a id=a2 href='#a%20b'>b</a><div style=height:1500px></div><p id=one>1</p><p id='según'>2</p><p id='a b'>3</p><div style=height:2000px></div><script>window.log=[];const at=()=>{const t=document.querySelector(':target');return t?t.id.replace(' ','_')+(getComputedStyle(t).color=='rgb(255,0,0)'||getComputedStyle(t).color=='rgb(255, 0, 0)'?'':'!'):'-'};addEventListener('popstate',()=>log.push('pop,'+at()));addEventListener('hashchange',()=>log.push('hash,'+at()));</script>")]);
         let mut s = Session::new(None, false).unwrap();
