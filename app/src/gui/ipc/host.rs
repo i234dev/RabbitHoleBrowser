@@ -2276,6 +2276,10 @@ fn on_tile_frame(process: &Arc<Process>, entry: &Arc<TabEntry>, tab: u64, epoch:
     if !reader.is_empty() || !sane(&frame) {
         return false;
     }
+    // A document that reads what is below it is sent opaque: over other pixels it would read theirs.
+    if frame.backdrop != crate::gui::content::Backdrop::Opaque && tree.layers.iter().any(|l| l.backdrop.is_some()) {
+        return false;
+    }
     #[cfg(not(target_os = "macos"))]
     let applied = {
         let out = process.out.clone();
@@ -5662,11 +5666,17 @@ pub(crate) mod tests {
     /// The metadata of a tile frame of a 512 x 256 window: a frame without pixels, no video, the tiles.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn tile_meta(tiles: &[super::super::codec::WireTile]) -> Vec<u8> {
+        layered_meta(tiles, Default::default(), None)
+    }
+
+    /// The same with a fixed layer over the page that filters `below`, when there is one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn layered_meta(tiles: &[super::super::codec::WireTile], backdrop: crate::gui::content::Backdrop, below: Option<rabbithole_engine::layout::paint::LiveBackdrop>) -> Vec<u8> {
         use crate::gui::content::{LayerInfo, LayerTree, TileLayerKind};
         let frame = Frame {
             remote_revision: 0,
             mattes: Default::default(),
-            backdrop: Default::default(),
+            backdrop,
             unders: Default::default(),
             seq: 1,
             video: Vec::new(),
@@ -5682,12 +5692,39 @@ pub(crate) mod tests {
             scroll_containers: Arc::new(Vec::new()), touch_areas: Default::default(),
             blocked_buttons: Arc::new(Vec::new()),
         };
-        let tree = LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (512, 256), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }], scale: 1.0, background: Color::WHITE };
+        let mut tree = LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (512, 256), offset_dev: (0, 0), opaque: true, sticky: None, props: None, backdrop: None }], scale: 1.0, background: Color::WHITE };
+        if below.is_some() {
+            tree.layers.push(LayerInfo { id: 1, kind: TileLayerKind::Fixed, opaque: false, backdrop: below.map(Arc::new), ..tree.layers[0].clone() });
+        }
         let mut w = super::super::wire::Writer::new();
         super::super::codec::encode_frame(&frame, &mut w, false);
         w.u8(0);
         super::super::codec::encode_tiles(&tree, tiles, &mut w);
         w.buf
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_document_shown_over_another_reads_nothing_below_it() {
+        use super::super::codec::{WireTile, WireTileData};
+        use crate::gui::content::{Backdrop, TileKey};
+        use rabbithole_engine::{layout::paint::LiveBackdrop, style::FilterOp};
+        let (cfg, _jar) = cfg_with_jar();
+        let page: Vec<WireTile> = (0..2).map(|col| WireTile { key: TileKey { layer: 0, col, row: 0 }, gen: 1, data: WireTileData::Solid(9), patch: None }).collect();
+        let glass = || LiveBackdrop { x: 0, y: 0, w: 100, h: 50, filters: vec![FilterOp::Blur(4.0)], cover: vec![(5000, 255)] };
+        let clear = Backdrop::Clear { dark: false };
+        for (backdrop, below, taken) in [(Backdrop::Opaque, Some(glass()), true), (clear, None, true), (clear, Some(glass()), false)] {
+            let (process, end) = rig(&["https://a.test"], false, &cfg);
+            let (sink, rx) = sink();
+            let _entry = add_tab_with(&process, 1, 1, sink);
+            let peer = Peer { end };
+            peer.send(&ToBrowser::TileFrame { tab: 1, epoch: 1, meta: layered_meta(&page, backdrop, below) });
+            if taken {
+                assert!(until(&rx, 10, |m| matches!(m, FromContent::Frame(_))).is_some(), "{backdrop:?}");
+            } else {
+                assert!(dropped(&process), "{backdrop:?} with a box that reads what is below");
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
