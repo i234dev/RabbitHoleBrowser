@@ -4506,7 +4506,12 @@ impl Worker {
         // The selection inside the text control being edited (document
         // selections are painted with the page).
         if let Some((edit, (a, b))) = self.edit.as_ref().and_then(|e| e.buf.selection().map(|r| (e, r))) {
-            if let Some(screen) = page.rect_of(edit.node).and_then(|r| place(Some(edit.node), r)) {
+            if page.control_kind(edit.node) == ControlKind::TextArea {
+                let shown = page.rect_of(edit.node).unwrap_or_default();
+                for r in page.textarea_selection(&page.fonts, edit.node, a, b) {
+                    if let Some(r) = place(Some(edit.node), r.intersect(&shown)) { canvas.fill_rect(r, SELECTION); }
+                }
+            } else if let Some(screen) = page.rect_of(edit.node).and_then(|r| place(Some(edit.node), r)) {
                 let x0 = page.caret_x(&page.fonts, edit.node, a).unwrap_or(0.0);
                 let x1 = page.caret_x(&page.fonts, edit.node, b).unwrap_or(x0);
                 let pad = (3.0 * s).min(screen.h / 4.0);
@@ -4526,12 +4531,19 @@ impl Worker {
             }
         }
         if let Some(edit) = &self.edit {
-            if let Some(screen) = page.rect_of(edit.node).and_then(|r| place(Some(edit.node), r)) {
-                let rel = page.caret_x(&page.fonts, edit.node, edit.buf.caret).unwrap_or(4.0);
-                let cx = screen.x + rel * s;
-                let pad = (3.0 * s).min(screen.h / 4.0);
+            let area = page.rect_of(edit.node);
+            if let Some(screen) = area.and_then(|r| place(Some(edit.node), r)) {
                 canvas.stroke_rect(screen, [1.5; 4], [ACCENT; 4], [0; 4], 2.0);
-                canvas.fill_rect(Rect::new(cx, screen.y + pad, (1.0 * s).max(1.0), (screen.h - 2.0 * pad).max(2.0)), TEXT);
+                if page.control_kind(edit.node) == ControlKind::TextArea {
+                    let caret = page.textarea_caret(&page.fonts, edit.node, edit.buf.caret).map(|c| Rect { w: 1.0, ..c }.intersect(&area.unwrap_or_default()));
+                    if let Some(c) = caret.filter(|c| !c.is_empty()).and_then(|c| place(Some(edit.node), c)) {
+                        canvas.fill_rect(Rect { w: s.max(1.0), ..c }, TEXT);
+                    }
+                } else {
+                    let rel = page.caret_x(&page.fonts, edit.node, edit.buf.caret).unwrap_or(4.0);
+                    let pad = (3.0 * s).min(screen.h / 4.0);
+                    canvas.fill_rect(Rect::new(screen.x + rel * s, screen.y + pad, (1.0 * s).max(1.0), (screen.h - 2.0 * pad).max(2.0)), TEXT);
+                }
             }
         }
     }
@@ -5161,7 +5173,11 @@ impl Worker {
         let rel_x = doc.0 - rect.x;
         let mut best = text.len();
         let mut best_d = f32::MAX;
-        for (i, _) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        let area = page.control_kind(control) == ControlKind::TextArea;
+        if area {
+            best = page.textarea_index_at(&page.fonts, control, doc.0, doc.1);
+        }
+        for (i, _) in text.char_indices().chain(std::iter::once((text.len(), ' '))).filter(|_| !area) {
             if let Some(cx) = page.caret_x(&page.fonts, control, i) {
                 let d = (cx - rel_x).abs();
                 if d < best_d {
@@ -5327,6 +5343,17 @@ impl Worker {
             "Delete" => self.edit_control(ControlAction::Delete(ctrl), if ctrl { "deleteWordForward" } else { "deleteContentForward" }, None),
             "ArrowLeft" => { self.edit.as_mut().unwrap().buf.move_left(shift, ctrl); self.publish_edit_selection(); }
             "ArrowRight" => { self.edit.as_mut().unwrap().buf.move_right(shift, ctrl); self.publish_edit_selection(); }
+            "ArrowUp" | "ArrowDown" | "Home" | "End" if kind == ControlKind::TextArea && !ctrl => {
+                let at = self.edit.as_ref().unwrap().buf.caret;
+                let to = match k.key.as_str() {
+                    "ArrowUp" => page.textarea_line_step(&page.fonts, node, at, -1),
+                    "ArrowDown" => page.textarea_line_step(&page.fonts, node, at, 1),
+                    "Home" => page.textarea_line_ends(node, at).0,
+                    _ => page.textarea_line_ends(node, at).1,
+                };
+                self.edit.as_mut().unwrap().buf.set_caret(to, shift);
+                self.publish_edit_selection();
+            }
             "Home" => { self.edit.as_mut().unwrap().buf.home(shift); self.publish_edit_selection(); }
             "End" => { self.edit.as_mut().unwrap().buf.end(shift); self.publish_edit_selection(); }
             " " if !ctrl => self.edit_control(ControlAction::Insert(" "), "insertText", Some(" ")),

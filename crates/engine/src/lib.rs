@@ -45,6 +45,7 @@ pub mod reftest;
 pub mod tile_golden;
 pub mod scripting;
 pub mod select;
+mod textarea;
 mod sizes;
 mod text;
 mod userscroll;

@@ -25,28 +25,27 @@ pub struct TextRun {
     pub frag: usize,
 }
 
+/// The visible text of a line.
+pub(crate) fn line_runs(line: &rabbithole_layout::LineBox) -> impl Iterator<Item = TextRun> + '_ {
+    line.fragments.iter().filter_map(|f| match &f.kind {
+        FragmentKind::Text { text, font, size, letter_spacing, word_spacing, hidden: false, src, .. } if !text.is_empty() => Some(TextRun {
+            rect: f.rect,
+            baseline: f.baseline,
+            node: f.node,
+            text: text.clone(),
+            font: *font,
+            size: *size,
+            letter_spacing: *letter_spacing,
+            word_spacing: *word_spacing,
+            src: rabbithole_layout::tree::text_src(*src),
+            frag: f as *const rabbithole_layout::tree::Fragment as usize,
+        }),
+        _ => None,
+    })
+}
+
 fn collect_runs(b: &LayoutBox, out: &mut Vec<TextRun>) {
-    for line in &b.lines {
-        for f in &line.fragments {
-            if let FragmentKind::Text { text, font, size, letter_spacing, word_spacing, hidden, src, .. } = &f.kind {
-                if *hidden || text.is_empty() {
-                    continue;
-                }
-                out.push(TextRun {
-                    rect: f.rect,
-                    baseline: f.baseline,
-                    node: f.node,
-                    text: text.clone(),
-                    font: *font,
-                    size: *size,
-                    letter_spacing: *letter_spacing,
-                    word_spacing: *word_spacing,
-                    src: rabbithole_layout::tree::text_src(*src),
-                    frag: f as *const rabbithole_layout::tree::Fragment as usize,
-                });
-            }
-        }
-    }
+    out.extend(b.lines.iter().flat_map(line_runs));
     for c in &b.children {
         collect_runs(c, out);
     }
@@ -67,7 +66,7 @@ pub(crate) fn box_text(b: &LayoutBox) -> String {
 
 /// X offset (from the run's left edge) of the character boundary at
 /// byte index `idx`.
-fn x_at(fonts: &FontContext, run: &TextRun, idx: usize) -> f32 {
+pub(crate) fn x_at(fonts: &FontContext, run: &TextRun, idx: usize) -> f32 {
     let prefix = &run.text[..boundary_before(&run.text, idx)];
     if prefix.is_empty() {
         return 0.0;
@@ -86,7 +85,7 @@ fn boundary_before(text: &str, idx: usize) -> usize {
 }
 
 /// Byte index of the character boundary nearest to x (run-relative).
-fn index_at(fonts: &FontContext, run: &TextRun, x: f32) -> usize {
+pub(crate) fn index_at(fonts: &FontContext, run: &TextRun, x: f32) -> usize {
     if x <= 0.0 {
         return 0;
     }

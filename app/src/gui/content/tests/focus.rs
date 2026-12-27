@@ -183,3 +183,19 @@ fn password_clipboard_uses_type_after_keydown() {
     shortcut(&h, "v", Some("restored"));
     assert_eq!(eval(&h, &rx, "field.value+'|'+edits").trim(), "'restored|2'");
 }
+
+#[test]
+fn arrows_home_and_end_move_by_the_lines_of_a_textarea() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<!doctype html><textarea id=t rows=5>abcd\n\nabcd</textarea>");
+    wait_for(&rx, 1, Duration::from_secs(20), is_frame).expect("first frame");
+    key(&h, "Tab", false);
+    let at = |h: &ContentHandle| eval(h, &rx, "[t.selectionStart, t.selectionEnd].join()").trim().trim_matches('\'').to_string();
+    assert_eq!(eval(&h, &rx, "t.setSelectionRange(2, 2), document.activeElement.id").trim(), "'t'");
+    for (name, shift, expected) in [("End", false, "4,4"), ("ArrowDown", false, "5,5"), ("ArrowDown", false, "6,6"), ("End", false, "10,10"),
+        ("Home", false, "6,6"), ("ArrowUp", true, "5,6"), ("ArrowUp", false, "0,0")] {
+        key(&h, name, shift);
+        assert_eq!(at(&h), expected, "{name}");
+    }
+}
