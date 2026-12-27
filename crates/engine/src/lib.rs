@@ -1358,13 +1358,12 @@ impl Loader {
             doc.character_set = encoding.to_string();
             self.load_document(doc, url, viewport)
         } else if ct.starts_with("text/html") || ct.starts_with("application/xhtml") || ct.is_empty() {
-            let (doc, encoding) = parsed.unwrap_or_else(|| {
+            let (mut doc, encoding) = parsed.unwrap_or_else(|| {
                 let (html, encoding) = rabbithole_net::decode_text_with_encoding(&resp.body, resp.charset.as_deref());
                 (rabbithole_html::parse_with_scripting(&html, self.load_scripts), encoding)
             });
-            let mut p = self.load_document(doc, url, viewport);
-            p.doc.character_set = encoding.to_string();
-            p
+            doc.character_set = encoding.to_string();
+            self.load_document(doc, url, viewport)
         } else if ct.starts_with("image/") {
             let html = format!(
                 "<html><head><title>{0}</title></head><body style=\"margin:0;background:#222;display:flex;align-items:center;justify-content:center;min-height:100vh\"><img src=\"{0}\" alt=\"image\"></body></html>",
@@ -2087,7 +2086,7 @@ impl Loader {
                 continue;
             }
             let Some(choice) = images::select_image(doc, n, viewport, self.device_pixel_ratio, self.load_scripts, None).filter(|c| !images::is_dangling_fetch(&c.url)) else { continue };
-            let Some(url) = base.join(&choice.url) else { continue };
+            let Some(url) = encoding_join(doc, base, &choice.url) else { continue };
             if url.scheme == "javascript" || !self.may_use(&url) {
                 continue;
             }

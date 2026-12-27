@@ -163,6 +163,10 @@ impl Arriving {
             return;
         }
         if !text.is_empty() {
+            let encoding = stream.encoding();
+            if self.doc.character_set != encoding {
+                self.doc.character_set = encoding.to_string();
+            }
             self.parser.append(&text);
             self.run();
             self.look();
@@ -174,6 +178,7 @@ impl Arriving {
     pub(crate) fn finish(mut self) -> Option<(Document, &'static str)> {
         let mut text = String::new();
         let encoding = self.text.take()?.finish(&mut text).ok()?;
+        self.doc.character_set = encoding.to_string();
         self.parser.append(&text);
         self.parser.close();
         self.run();
@@ -273,14 +278,14 @@ impl Arriving {
                     return None;
                 }
                 let choice = images::select_image(&self.doc, n, self.viewport, loader.device_pixel_ratio, loader.load_scripts, None).filter(|c| !images::is_dangling_fetch(&c.url))?;
-                self.image_request(self.base().join(&choice.url)?, images::cors_credentials(&self.doc, n))
+                self.image_request(crate::encoding_join(&self.doc, self.base(), &choice.url)?, images::cors_credentials(&self.doc, n))
             }
             "link" => {
                 let rel = attr("rel")?.to_ascii_lowercase();
                 let is = |name: &str| rel.split_ascii_whitespace().any(|r| r == name);
                 if images::is_image_preload(&self.doc, n) {
                     let choice = images::preload_choice(&self.doc, n, self.viewport, loader.device_pixel_ratio, loader.load_scripts).filter(|_| loader.load_images)?;
-                    return self.image_request(self.base().join(&choice.url)?, None);
+                    return self.image_request(crate::encoding_join(&self.doc, self.base(), &choice.url)?, None);
                 }
                 let sheet = is("stylesheet");
                 if !(sheet || is("preload")) {
@@ -523,6 +528,24 @@ mod tests {
         assert_eq!(loaded.doc.text_content(i), "caf\u{e9}");
         run(&loader, loaded);
         assert_eq!(seen.paths(), ["/a.js", "/doc"]);
+    }
+
+    /// An image's query is in the encoding of the document, early or not.
+    #[test]
+    fn an_image_of_a_document_that_is_not_utf8_is_asked_for_once() {
+        const IMAGES: &[u8] = b"<link rel=preload as=image href='b.png?q=caf\xe9'><img fetchpriority=high src='a.png?q=caf\xe9'>";
+        let declared: Vec<u8> = [b"<meta charset=windows-1252>".as_slice(), IMAGES].concat();
+        const LATIN1: &[&str] = &["/a.png?q=caf%e9", "/b.png?q=caf%e9"];
+        const UTF8: &[&str] = &["/a.png?q=caf%c3%a9", "/b.png?q=caf%c3%a9"];
+        let utf8 = String::from_utf8_lossy(IMAGES).replace('\u{fffd}', "\u{e9}").into_bytes();
+        for (headers, first, asked) in [("Content-Type: text/html; charset=windows-1252\r\n", IMAGES.to_vec(), LATIN1), ("Content-Type: text/html\r\n", declared, LATIN1), (HTML, utf8, UTF8)] {
+            let (url, seen, late) = serve(headers, first, asked, b"<img src='b.png?q=caf&eacute;'>".to_vec());
+            let loader = loader();
+            let loaded = load(&loader, &url);
+            assert!(!*late.lock().unwrap(), "asked for only later: {:?}", seen.paths());
+            run(&loader, loaded);
+            assert_eq!(seen.paths(), [asked, &["/doc"]].concat(), "{headers}");
+        }
     }
 
     /// An answer is for the same request only, and for one taker.
