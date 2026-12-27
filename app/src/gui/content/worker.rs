@@ -1477,6 +1477,9 @@ impl Worker {
     /// Send what changed: console lines, state, title, favicon, progress
     /// and a new frame.
     fn flush(&mut self) {
+        if let Some(text) = self.engine.take_script_copy() {
+            self.send(FromContent::Clipboard(text));
+        }
         let Some(page) = self.page.as_mut() else { return };
         let (scroll_lock_x, scroll_lock_y) = self.engine.viewport_scroll_lock(page);
         let lines = page.take_console();

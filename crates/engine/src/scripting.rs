@@ -1658,6 +1658,9 @@ impl HostEnv for EngineEnv<'_> {
         clipboard.text = text;
         clipboard.html = html;
     }
+    fn copy_to_system(&mut self, text: &str) {
+        self.engine.edit_clipboard.borrow_mut().script_copy = Some(text.to_string());
+    }
     fn read_edit_clipboard(&mut self) -> Option<(String, Option<String>)> {
         let clipboard = self.engine.edit_clipboard.borrow();
         Some((clipboard.text.clone(), clipboard.html.clone()))

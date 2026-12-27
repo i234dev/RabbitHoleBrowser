@@ -262,6 +262,9 @@ pub trait HostEnv {
     }
     /// Update the embedder's in-memory editing clipboard.
     fn write_edit_clipboard(&mut self, _text: String, _html: Option<String>) {}
+    /// A script copied `text` with the user's activation: the clipboard of
+    /// the system takes it too.
+    fn copy_to_system(&mut self, _text: &str) {}
     /// The embedder's in-memory editing clipboard: plain text and HTML.
     fn read_edit_clipboard(&mut self) -> Option<(String, Option<String>)> { None }
     fn author_white_space(&mut self, _frame: Option<u64>, _node: NodeId) -> bool { false }

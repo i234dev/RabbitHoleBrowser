@@ -79,6 +79,29 @@ fn select_focuses_the_field_so_a_copy_button_copies() {
     assert_eq!(eval(&h, &rx, "b.focus();i.setSelectionRange(0,1);document.activeElement.id"), "b");
 }
 
+#[test]
+fn a_script_reaches_the_system_clipboard_only_with_the_users_press() {
+    let (h, rx) = page("<button id=b style='top:0;width:50px;height:30px'>b</button><textarea id=t style='top:40px'>typed</textarea>\
+        <script>b.onclick=()=>navigator.clipboard.writeText('from a button').then(()=>L.push('done'))</script>");
+    h.send(ToContent::Eval("navigator.clipboard.writeText('unasked')".into()));
+    h.send(ToContent::Eval("document.execCommand('copy')".into()));
+    click(&h, 20.0, 15.0);
+    let copied = |rx: &Received| {
+        let (_, message) = wait_for(rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::Clipboard(_))).expect("a copy");
+        let FromContent::Clipboard(text) = message else { unreachable!() };
+        text
+    };
+    assert_eq!(copied(&rx), "from a button");
+    wait_eval(&h, &rx, "out()", "done");
+    // The user's own copy is told once.
+    eval(&h, &rx, "t.focus();t.select()");
+    for _ in 0..2 {
+        h.send(ToContent::Key(KeyInput { key: "c".into(), mods: Modifiers { ctrl: true, ..Default::default() }, pressed: true, ..Default::default() }));
+        assert_eq!(copied(&rx), "typed");
+    }
+    assert!(wait_for(&rx, 1, Duration::from_millis(500), |m| matches!(m, FromContent::Clipboard(_))).is_none(), "one message for one copy");
+}
+
 fn wait_eval(h: &ContentHandle, rx: &Received, source: &str, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {

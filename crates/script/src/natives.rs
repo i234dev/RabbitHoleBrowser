@@ -478,6 +478,10 @@ pub(crate) fn editing_store_clipboard(realm: &mut Realm, _this: Value, args: &[V
     let text = arg_str(realm, args, 0)?;
     let html = match arg(args, 1).v() { V::String(s) => Some(s.to_rust_string()), _ => None };
     let stored = (Value::str(&text), html.as_deref().map_or(Value::Null, Value::str));
+    let active = crate::element::has_transient_activation(realm, Value::Undefined, &[])?;
+    if realm.to_boolean(&active) {
+        with_env(|env| env.copy_to_system(&text));
+    }
     with_env(|env| env.write_edit_clipboard(text, html));
     // Tell the page's Clipboard (clipboardchange).
     let hook = state().borrow().factories.get("clipboardStored").cloned();
