@@ -263,14 +263,23 @@ pub(crate) fn record_grid_rows(grid: &mut LayoutBox, rows: &[(f32, f32)], mut it
 /// are dropped when a column ends there (CSS Fragmentation 3 §5.2). Gaps
 /// that are left with no size are removed.
 pub(crate) fn trim_margin_tails(b: &LayoutBox, gaps: &mut Vec<FlexGap>) {
+    // Per box in order of its top: the lowest border box so far (its bottom
+    // and its margin).
+    let mut lowest: Vec<(f32, f32, f32)> = b.children.iter()
+        .filter(|c| !gaps.is_empty() && c.flow == Flow::InFlow && !c.clamped)
+        .map(|c| (c.rect.y, c.rect.bottom(), c.margin.bottom))
+        .collect();
+    lowest.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for i in 1..lowest.len() {
+        let (before, this) = (lowest[i - 1], lowest[i]);
+        if before.1.total_cmp(&this.1).then(before.2.total_cmp(&this.2)).is_gt() {
+            (lowest[i].1, lowest[i].2) = (before.1, before.2);
+        }
+    }
     for gap in gaps.iter_mut() {
         let top = b.content_rect.y + gap.end - gap.size;
-        // The lowest border box before the gap, and its margin.
-        let above = b.children.iter()
-            .filter(|c| c.flow == Flow::InFlow && !c.clamped && c.rect.y < top - EPS)
-            .map(|c| (c.rect.bottom(), c.margin.bottom))
-            .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        if let Some((bottom, margin)) = above {
+        let above = lowest.partition_point(|b| b.0 < top - EPS);
+        if let Some(&(_, bottom, margin)) = above.checked_sub(1).map(|i| &lowest[i]) {
             if bottom < top - EPS && bottom + margin >= top - EPS {
                 gap.size += top - bottom;
             }
