@@ -110,6 +110,29 @@ fn text_of(b: &LayoutBox) -> String {
 }
 
 #[test]
+fn sticky_boxes_are_still_where_the_scroll_does_not_move_them() {
+    // The first has no room, the second moves from 500 to 900 px with one in it, the third is in a
+    // scroller of its own.
+    let fx = Fixture::new("<div class=c><p class=s></p></div><div style='height:400px'></div><div class=c style='height:500px'><p class=s><b class=s></b></p></div>\
+        <div style='overflow:auto;height:100px'><p class=s></p></div><div style='height:3000px'></div>",
+        "body,p{margin:0}.c,p{height:100px}.s{position:sticky;top:0}b{display:block;height:20px}");
+    let mut list = fx.display_list();
+    let view = (800.0, 600.0);
+    for (from, to, expected) in [(0.0, 300.0, [true, true, true, false]), (0.0, 500.0, [true, true, true, false]), (0.0, 510.0, [true, false, false, false]), (600.0, 700.0, [true, false, false, false]), (950.0, 2000.0, [true, true, false, false])] {
+        list.update_page_scroll((0.0, from), view);
+        assert_eq!(list.still_sticky(0.0, (from, to), view), expected, "{from} to {to}");
+    }
+    // Between two scrolls of the range the list is the same.
+    let items = |list: &crate::DisplayList| format!("{:?}", list.items);
+    list.update_page_scroll((0.0, 0.0), view);
+    let first = items(&list);
+    list.update_page_scroll((0.0, 480.0), view);
+    assert_eq!(items(&list), first);
+    list.update_page_scroll((0.0, 510.0), view);
+    assert_ne!(items(&list), first);
+}
+
+#[test]
 fn nested_scrollers_index_only_their_nonempty_paint_phases() {
     let fx = Fixture::new("<main id=outer><div id=inner><p>scroll</p></div></main>",
         "body{margin:0}main,div{height:40px;overflow:hidden}main{width:80px}div{width:160px}p{width:320px;margin:0}");
@@ -466,6 +489,23 @@ fn absolute_does_not_affect_height() {
     assert!((a.rect.y - (c.rect.y + 10.0)).abs() < 0.01);
     assert!((a.rect.x - (c.rect.x + 20.0)).abs() < 0.01);
     assert!(t.height >= a.rect.bottom());
+}
+
+#[test]
+fn a_fixed_background_without_a_picture_does_not_depend_on_the_scroll() {
+    let depends = |css: &str| Fixture::new("<p>text <b>bold</b></p>", css).layout().depends_on_page_scroll();
+    assert!(!depends("body{background-attachment:fixed;background-size:cover;background-color:#eee}"));
+    assert!(!depends("b{background:red fixed}"));
+    assert!(depends("body{background-attachment:fixed;background-image:linear-gradient(red,blue)}"));
+    assert!(depends("body{background:url(a.png) fixed, none}"));
+    assert!(depends("b{background:linear-gradient(red,blue) fixed}"));
+    // The colour covers the same box whatever the attachment is.
+    let list = |css: &str| {
+        let mut fx = Fixture::new("<p>text <b>bold</b></p>", css);
+        fx.page_scroll = (0.0, 40.0);
+        format!("{:?}", fx.display_list().items)
+    };
+    assert_eq!(list("p,b{background-color:#eee;background-attachment:fixed}"), list("p,b{background-color:#eee}"));
 }
 
 #[test]
@@ -5521,5 +5561,32 @@ fn boxes_found_by_index_are_those_of_the_walk() {
             let part = t.line_container(&fx.doc, n).and_then(|c| t.inline_rects_of_container(&fx.doc, c).get(&n).copied());
             assert_eq!(part, all.get(&n).copied(), "round {round}, inline {n} of {html}");
         }
+    }
+}
+
+#[test]
+fn the_fixed_boxes_are_looked_for_once_and_follow_a_scrolled_container() {
+    let fx = Fixture::new("<body style='margin:0'><div style='height:900px'></div><div id=s style='overflow:auto;height:100px;width:300px;position:relative'><p style='height:500px;margin:0'></p><i style='position:fixed;left:0;top:0;width:50px;height:50px'><u style='position:fixed;left:200px;top:0;width:50px;height:50px;display:block'></u></i></div><b style='position:fixed;left:0;top:0;width:50px;height:20px;z-index:2'></b></body>", "");
+    let mut tree = fx.layout();
+    let doc = &fx.doc;
+    let named = |t: &str| doc.find_element(t);
+    crate::box_index::FIXED_WALKS.with(|w| w.set(0));
+    for y in 0..100 {
+        // The box in front, then the one below it, then the page.
+        assert_eq!(tree.node_at_with_scroll(10.0, 10.0, (0.0, y as f32)), named("b"));
+        assert_eq!(tree.node_at_with_scroll(10.0, 30.0, (0.0, y as f32)), named("i"));
+        assert_eq!(tree.node_at_with_scroll(210.0, 10.0, (0.0, y as f32)), named("u"));
+    }
+    assert_eq!(crate::box_index::FIXED_WALKS.with(|w| w.get()), 1);
+    assert_eq!(tree.fixed_boxes().iter().map(|b| b.node).collect::<Vec<_>>(), [named("i"), named("b")]);
+    // Moved in place, the boxes are the same ones.
+    assert!(tree.set_scroll_offset(doc, doc.element_by_id("s").unwrap(), (0.0, 40.0)));
+    assert_eq!(tree.node_at_with_scroll(10.0, 30.0, (0.0, 0.0)), named("i"));
+    assert_eq!(fx.layout().fixed_boxes().len(), 2);
+    // The topmost element alone is the first of all those under the point.
+    let list = fx.display_list();
+    for i in 0..400 {
+        let (x, y) = ((i % 20) as f32 * 15.0, (i / 20) as f32 * 9.0);
+        assert_eq!(list.hits.hit_test(x, y, (0.0, 850.0)), list.hits.hit_test_all(x, y, (0.0, 850.0)).first().copied(), "at {x}, {y}");
     }
 }

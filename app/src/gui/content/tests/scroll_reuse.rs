@@ -203,6 +203,8 @@ fn sticky_inside_an_inner_scroller() {
 
 #[test]
 fn sticky_backdrop_over_content_and_a_fixed_background() {
+    // (Not beside the tests that switch the tiles off, as below.)
+    let _turn = super::tiled_base::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     run(719, "sticky-backdrop", &[34., 160., 550., 1100., 790., 0.], false);
 }
 

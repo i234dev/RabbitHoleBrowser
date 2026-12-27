@@ -167,6 +167,23 @@ fn opaque_cover_tile(items: &[DisplayItem], tile: TileRect, view: &TileView) -> 
         && (rect.x + rect.w) * s + sx >= (tile.x + tile.w as i32) as f32 && (rect.y + rect.h) * s + sy >= (tile.y + tile.h as i32) as f32
 }
 
+/// `tile` of a transparent layer in CSS px, with the room its drawing may need around it.
+fn layer_cull(tile: TileRect, view: &TileView) -> Rect {
+    let (s, shift) = (view.scale, view.layer_shift.unwrap_or((0.0, 0.0)));
+    Rect::new(
+        (tile.x as f32 - shift.0) / s - CULL_MARGIN,
+        (tile.y as f32 - shift.1) / s - CULL_MARGIN,
+        tile.w as f32 / s + 2.0 * CULL_MARGIN,
+        tile.h as f32 / s + 2.0 * CULL_MARGIN,
+    )
+}
+
+/// Can no item reach `tile` of a transparent layer? It is [`LayerTile::Empty`] then, and there is
+/// no need to raster it and read its pixels to know.
+pub fn layer_tile_is_blank(index: &crate::item_index::ItemIndex, tile: TileRect, view: &TileView) -> bool {
+    index.query(layer_cull(tile, view), view.scroll, view.fixed_origin).is_empty()
+}
+
 /// The premultiplied ARGB pixels of `tile` of a transparent layer: the run
 /// painted over black and over white, whose difference is the alpha. The
 /// layer is `PageLayer::from_rows` per tile, which cuts the cost to the tiles
@@ -176,16 +193,9 @@ pub(super) fn raster_layer_pixels(items: &[DisplayItem], index: Option<&crate::i
     let s = view.scale;
     let shift = view.layer_shift.unwrap_or((0.0, 0.0));
     let n = tile.w as usize * tile.h as usize;
-    let cull = Rect::new(
-        (tile.x as f32 - shift.0) / s - CULL_MARGIN,
-        (tile.y as f32 - shift.1) / s - CULL_MARGIN,
-        tile.w as f32 / s + 2.0 * CULL_MARGIN,
-        tile.h as f32 / s + 2.0 * CULL_MARGIN,
-    );
-    if let Some(ix) = index {
-        if ix.query(cull, view.scroll, view.fixed_origin).is_empty() {
-            return vec![0; n];
-        }
+    let cull = layer_cull(tile, view);
+    if index.is_some_and(|ix| layer_tile_is_blank(ix, tile, view)) {
+        return vec![0; n];
     }
     // The second raster reuses the image samples of the first.
     let _samples = rabbithole_gfx::canvas_ext::SampleReuse::begin();

@@ -23,7 +23,7 @@ pub use reach::{census, grown_window, has_reach, needs_whole_paint_base, reaches
 pub mod pool;
 pub mod parallel;
 pub use tile::needs_whole_paint;
-pub use tile::{compare, item_kinds_in, items_at, raster_grid, raster_layer_grid, raster_tile, raster_tile_indexed, raster_whole, LayerTile, PixelDiff, TileRect, TileView, CULL_MARGIN, TILE_SIZE};
+pub use tile::{compare, item_kinds_in, items_at, raster_grid, layer_tile_is_blank, raster_layer_grid, raster_tile, raster_tile_indexed, raster_whole, LayerTile, PixelDiff, TileRect, TileView, CULL_MARGIN, TILE_SIZE};
 
 /// Scale x, scale y, translation x, translation y.
 type Aff = (f32, f32, f32, f32);
