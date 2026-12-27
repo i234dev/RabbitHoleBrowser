@@ -1040,9 +1040,10 @@ impl ScriptHost {
         self.state.borrow().modules.waiting()
     }
 
-    /// Whether module scripts that scripts inserted wait for what they import.
-    pub fn inserted_modules_wait(&self) -> bool {
-        self.state.borrow().pending_script_fetches.iter().any(|f| f.entry.is_some())
+    /// Whether scripts that scripts inserted are still to run: their source
+    /// or, for a module, something it imports is on its way.
+    pub fn inserted_scripts_wait(&self) -> bool {
+        !self.state.borrow().pending_script_fetches.is_empty()
     }
 
     /// Evaluate a classic script or inline module. Errors are logged and returned.

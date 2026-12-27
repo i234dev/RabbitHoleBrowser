@@ -27,6 +27,7 @@ fn module(path: &str) -> Option<&'static str> {
         "/lazy.js" => "import './held-second.js'; ran.push('lazy'); export const answer = 42;",
         "/broken.js" => "import './held-missing.js'; ran.push('broken');",
         "/other.js" => "ran.push('other');",
+        "/held-entry.js" => "ran.push('entry');",
         _ => return None,
     })
 }
@@ -55,6 +56,7 @@ fn serve(html: &str) -> (Url, Gate) {
                 drop(state);
                 let (status, mime, body) = match path.as_str() {
                     "/" => ("200 OK", "text/html;charset=utf-8", html.as_str()),
+                    "/held.css" => ("200 OK", "text/css", "p { color: red }"),
                     "/redirect.js" => ("302 Found\r\nLocation: /moved.js", "text/plain", ""),
                     _ => match module(&path) {
                         Some(source) => ("200 OK", if path.ends_with(".json") { "application/json" } else { "text/javascript" }, source),
@@ -194,4 +196,43 @@ fn an_inserted_module_waits_without_holding_the_page() {
     assert!(shown.is("ran.includes('inline') && ran.includes('lazy') && !ran.includes('broken')"));
     // Only what has a `src` gets `load`.
     assert!(shown.is("ran.filter(r => r == 'loaded').length == 1 && ran.filter(r => r == 'failed').length == 1"));
+}
+
+/// What a script inserts delays `load` until it ran, whether its own source
+/// or something it imports is still to come, a classic script like a module.
+#[test]
+fn the_load_event_waits_for_inserted_scripts() {
+    for (ty, src, held, order) in [
+        ("module", "held-entry.js", "/held-entry.js", "'entry,loaded,load'"),
+        ("module", "moved.js", "/held-second.js", "'leaf,second,moved,loaded,load'"),
+        ("module", "broken.js", "/held-missing.js", "'failed,load'"),
+        ("", "held-entry.js", "/held-entry.js", "'entry,loaded,load'"),
+    ] {
+        let mut shown = Shown::new(&format!("{START}<script>{{ const s = document.createElement('script'); s.type = '{ty}'; s.src = '{src}';
+            s.onload = () => ran.push('loaded'); s.onerror = () => ran.push('failed'); document.head.append(s); }}</script>"));
+        shown.until("the request", |s| s.done && s.asked(held) == 1);
+        let ticks: u32 = shown.eval("ticks").parse().unwrap();
+        shown.until("timers", |s| s.eval("ticks").parse::<u32>().unwrap() > ticks + 3);
+        assert_eq!(shown.eval("ran.join() + document.readyState"), "'interactive'", "{ty} {src}");
+        shown.release();
+        shown.until("load", |s| s.is("ran.includes('load')"));
+        assert_eq!(shown.eval("ran.join()"), order, "{ty} {src}");
+    }
+}
+
+/// Styles added while `load` waits for such a script do not hold the thread,
+/// and `load` waits for them as well.
+#[test]
+fn a_style_added_while_an_inserted_script_is_awaited_holds_nothing() {
+    let mut shown = Shown::new(&format!("{START}<p>text</p><script>{{ const s = document.createElement('script'); s.src = 'held-entry.js'; document.head.append(s); }}</script>"));
+    shown.until("the script's request", |s| s.done && s.asked("/held-entry.js") == 1);
+    let start = Instant::now();
+    shown.eval("{ const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = 'held.css'; l.onload = () => ran.push('style'); document.head.append(l); }");
+    shown.until("the style's request", |s| s.asked("/held.css") == 1);
+    shown.turn();
+    assert!(start.elapsed() < Duration::from_secs(5), "the thread waited for a style");
+    assert!(shown.is("!ran.includes('load')"));
+    shown.release();
+    shown.until("load", |s| s.is("ran.includes('load')"));
+    assert!(shown.is("ran.at(-1) == 'load' && ran.includes('style') && ran.includes('entry')"));
 }
