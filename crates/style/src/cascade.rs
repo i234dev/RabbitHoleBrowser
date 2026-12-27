@@ -6622,7 +6622,11 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
 
     if let Some(w) = wide_keyword(value) {
         // (Initial lengths, `medium` borders for one, are zoomed too.)
-        let initial = if style.effective_zoom == 1.0 { ComputedStyle::initial() } else { ComputedStyle::initial().zoomed(style.effective_zoom) };
+        let mut initial = if style.effective_zoom == 1.0 { ComputedStyle::initial() } else { ComputedStyle::initial().zoomed(style.effective_zoom) };
+        // The initial color is CanvasText, in the scheme of the element.
+        if matches!(name, "color" | "all") && crate::values::scheme_dark() {
+            initial.color = Color::rgb(255, 255, 255);
+        }
         let use_parent = match w {
             Wide::Inherit => true,
             Wide::Initial => false,

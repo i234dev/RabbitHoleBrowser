@@ -1706,7 +1706,9 @@ fn state_chains(doc: &Document, state: &MatchState) -> [Vec<NodeId>; 3] {
 /// What the root element inherits from: the initial values, in the color
 /// scheme of the document.
 fn root_parent_style() -> ComputedStyle {
-    ComputedStyle { color_scheme_dark: rabbithole_css::media::color_scheme().page_dark, ..ComputedStyle::initial() }
+    let dark = rabbithole_css::media::color_scheme().page_dark;
+    let initial = ComputedStyle::initial();
+    ComputedStyle { color_scheme_dark: dark, color: if dark { Color::rgb(255, 255, 255) } else { initial.color }, ..initial }
 }
 
 fn env_eq(a: &MediaEnv, b: &MediaEnv) -> bool {
