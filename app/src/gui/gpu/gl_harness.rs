@@ -462,7 +462,7 @@ fn gl_trial_blur() {
     series(&mut gl, &mut rep, "a page after the trial", &page, page_area(), 1.0, &[(0.0, 33.0)], 0);
     for (broken, says) in [(1, "levels off"), (2, "a surface the test refuses")] {
         // (Another context: this one has its surfaces already.)
-        if broken == 2 { gl = Gl::new(TARGET, CacheConfig::default().capacity_slots).expect("second context"); }
+        if broken == 2 { drop(gl); gl = Gl::new(TARGET, CacheConfig::default().capacity_slots).expect("second context"); }
         BROKEN.set(broken);
         let got = check(&mut gl.array, &mut gl.comp.backend);
         BROKEN.set(0);
