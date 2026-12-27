@@ -229,6 +229,8 @@ pub(crate) struct RuleIndex {
     /// `::part(...)` rules (applied to parts of shadow trees of hosts in
     /// this scope).
     pub(crate) part: Vec<usize>,
+    /// Rules for carousel pseudo-elements (they are in the tables above too).
+    carousel: Vec<usize>,
     functions: HashMap<String, (u32, std::sync::Arc<FunctionRule>)>,
 }
 
@@ -243,7 +245,7 @@ impl RuleIndex {
         };
         self.rules.capacity() * size_of::<IndexedRule>()
             + table(&self.by_id) + table(&self.by_class) + table(&self.by_tag) + table(&self.by_attr)
-            + (self.universal.capacity() + self.root.capacity() + self.top_layer.capacity() + self.host.capacity() + self.slotted.capacity() + self.part.capacity()) * size_of::<usize>()
+            + (self.universal.capacity() + self.root.capacity() + self.top_layer.capacity() + self.host.capacity() + self.slotted.capacity() + self.part.capacity() + self.carousel.capacity()) * size_of::<usize>()
             + self.functions.capacity() * size_of::<(String, (u32, std::sync::Arc<FunctionRule>))>()
     }
 }
@@ -483,6 +485,9 @@ impl RuleIndex {
                 if rabbithole_css::selector::may_match_host(sel) {
                     self.host.push(idx);
                 }
+                if matches!(sel.pseudo_element, Some(PseudoElement::Carousel(_))) {
+                    self.carousel.push(idx);
+                }
                 let last: &Compound = sel.compounds.last().expect("non-empty selector");
                 if last.id.is_none() && last.classes.len() > 1 {
                     // The class the fewest rules are kept under so far: pages with a class per
@@ -514,6 +519,8 @@ impl RuleIndex {
 
     /// Candidate rule indices for an element, sorted ascending (= source order).
     pub(crate) fn candidates(&self, doc: &Document, node: NodeId, out: &mut Vec<usize>) {
+        #[cfg(test)]
+        RULE_LISTS.with(|n| n.set(n.get() + 1));
         out.clear();
         let el = match doc.element(node) {
             Some(e) => e,
@@ -554,6 +561,12 @@ impl RuleIndex {
         out.sort_unstable();
         out.dedup();
     }
+}
+
+#[cfg(test)]
+rabbithole_tls::thread_local! {
+    /// Lists of the rules for an element made on this thread.
+    pub(crate) static RULE_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A declaration that matched an element, with its cascade sort key.
@@ -8402,12 +8415,12 @@ pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &Compu
 }
 
 /// The carousel pseudo-elements of `node` that some rule matches, in any of
-/// their states (`scratch` is a buffer kept between calls).
-pub(crate) fn carousel_parts(doc: &Document, node: NodeId, cx: &MatchCtx<'_, '_, '_>, scratch: &mut Vec<usize>) -> Vec<rabbithole_css::selector::CarouselPart> {
+/// their states. Asked for every element of the page after each restyle: only those rules are
+/// looked at, a handful, and not all the ones that could be for the element.
+pub(crate) fn carousel_parts(doc: &Document, node: NodeId, cx: &MatchCtx<'_, '_, '_>) -> Vec<rabbithole_css::selector::CarouselPart> {
     let index = cx.scopes.for_scope(doc.containing_shadow_root(node));
-    index.candidates(doc, node, scratch);
     let mut parts = Vec::new();
-    for r in scratch.iter().map(|&i| &index.rules[i]) {
+    for r in index.carousel.iter().map(|&i| &index.rules[i]) {
         if let Some(PseudoElement::Carousel(p)) = r.selector.pseudo_element {
             if !parts.contains(&p.part) && r.match_proximity(doc, node, cx).is_some() {
                 parts.push(p.part);
