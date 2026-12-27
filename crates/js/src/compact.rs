@@ -293,7 +293,7 @@ impl Heap {
     /// Compact objects from the cursor on until the budget is spent;
     /// returns whether the whole table was walked.
     pub(crate) fn compact_step(&mut self, c: &mut Compactor, budget: &mut GcBudget) -> bool {
-        if budget.exhausted() {
+        if self.phase != GcPhase::Idle || budget.exhausted() {
             return false;
         }
         let mut flushed = false;
@@ -417,6 +417,10 @@ mod tests {
 
     /// Slices that ended inside an object, and what the pass did.
     fn walk(realm: &mut crate::Realm, units: usize, between: &mut dyn FnMut(&mut crate::Realm, usize)) -> (usize, CompactStats) {
+        // The script that built the test data may have yielded mid-cycle.
+        if realm.gc_in_progress() {
+            realm.gc();
+        }
         let mut c = Compactor::new();
         let (mut slices, mut inside) = (0, 0);
         while !realm.heap.compact_step(&mut c, &mut GcBudget::units(units)) {

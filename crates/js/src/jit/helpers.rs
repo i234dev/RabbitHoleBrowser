@@ -155,6 +155,9 @@ impl Realm {
             // the closure, which no collection can free before native code
             // leaves; a script's code is held by `run_script` for the whole
             // run.
+            // Retain the activation across helpers, frame switches and
+            // reentrant JS, even if a callback disables further JIT entries.
+            self.jit.live_entries += 1;
             let realm: *mut Realm = self;
             let mut ctx = Ctx {
                 slots,
@@ -171,18 +174,13 @@ impl Realm {
             // SAFETY: `entry` is the native code of `code` (kept alive by
             // the frame's code), entered at an instruction of it; until it
             // returns, the realm is only used through `ctx.realm`.
-            // Test-only dynamic evidence: a helper may synchronously reenter
-            // JS while this generated call still owns a machine return address.
-            #[cfg(test)]
-            { self.jit.live_entries += 1; }
             let st = unsafe {
                 let f: Entry = std::mem::transmute(entry);
                 f(&mut ctx, pc as u32)
             };
-            // Generated frames have returned, including on ST_PANIC. Restore
-            // the witness and release the lease before resume_unwind.
-            #[cfg(test)]
-            { self.jit.live_entries -= 1; }
+            // Generated frames have returned, including on ST_PANIC.
+            // Restore the depth and release the lease before resume_unwind.
+            self.jit.live_entries -= 1;
             #[cfg(windows)]
             drop(lease);
             match st {

@@ -480,8 +480,6 @@ pub struct Realm {
     /// has work left (see [`crate::heap::Compactor`]); and the result of the
     /// last finished pass.
     compactor: Option<Box<crate::heap::Compactor>>,
-    /// `Heap::allocated_total` when the paced compaction last ran a slice.
-    compact_alloc: usize,
     /// `Heap::allocated_total` when the last compaction pass ended (0: none did yet).
     compacted_at: usize,
     compaction_passes: u32,
@@ -998,7 +996,6 @@ impl Realm {
             gc_followup_enabled: false,
             gc_followup: false,
             compactor: None,
-            compact_alloc: 0,
             compacted_at: 0,
             compaction_passes: 0,
             live_before: 0,
@@ -1616,8 +1613,24 @@ impl Realm {
         roots
     }
 
+    /// A GC safe point can still have pointers into vectors or generated
+    /// code on the stack. Even the last frame can be popped before its
+    /// native entry returns. Only move storage between such activations.
+    fn can_move_storage(&self) -> bool {
+        #[cfg(feature = "jit")]
+        if self.jit.live_entries != 0 {
+            return false;
+        }
+        self.frames.is_empty() && self.vstack.is_empty() && self.native_depth == 0 && self.gc_block == 0
+    }
+
     /// Collect, then shrink the object table (memory trim).
+    /// Reentrant requests are deferred until the next idle turn.
     pub fn gc_and_shrink(&mut self) -> usize {
+        if !self.can_move_storage() {
+            self.request_idle_gc();
+            return 0;
+        }
         let freed = self.gc();
         self.flush_cold_code();
         self.heap.shrink_slots();
@@ -1642,7 +1655,7 @@ impl Realm {
     /// (see `heap::flush_closure`), when no script runs; returns the closures
     /// affected.
     pub fn flush_cold_code(&mut self) -> usize {
-        if !crate::heap::flush_enabled() || !self.frames.is_empty() || self.native_depth > 0 {
+        if !crate::heap::flush_enabled() || !self.can_move_storage() || self.gc_in_progress() {
             return 0;
         }
         self.heap.flush_cold_code()
@@ -1805,7 +1818,6 @@ impl Realm {
         }
         if turned_over && (steady || self.growing_cycles >= PACED_COMPACT_GROWING) && self.compactor.is_none() && !self.gc_idle_requested && self.heap.live_count >= PACED_COMPACT_MIN_LIVE && self.heap.gc_cycles % PACED_COMPACT_EVERY == 0 && paced_compaction_enabled() {
             self.compactor = Some(Box::new(crate::heap::Compactor::new()));
-            self.compact_alloc = self.heap.allocated_total;
         }
         self.gc_bytes_base = in_use;
         self.gcx.completed_alloc = self.heap.allocated_total;
@@ -1976,12 +1988,7 @@ impl Realm {
             self.gc_pace(in_use);
             return;
         }
-        let due = self.gc_due_at(1, 1, in_use);
-        if self.compactor.is_some() && self.frames.is_empty() && self.native_depth == 0 && self.heap.allocated_total - self.compact_alloc >= GC_SLICE_OBJECTS && !due {
-            self.compaction_slice(std::time::Instant::now() + self.gcx.slice.min(std::time::Duration::from_micros(500)));
-            return;
-        }
-        if !due || self.gcx.no_gc {
+        if self.gcx.no_gc || !self.gc_due_at(1, 1, in_use) {
             return;
         }
         if !self.gcx.incremental {
@@ -1998,8 +2005,10 @@ impl Realm {
     /// Everything else is re-read by index at each slice.
     #[cold]
     fn compaction_slice(&mut self, deadline: std::time::Instant) {
+        if !self.can_move_storage() || self.gc_in_progress() {
+            return;
+        }
         let Some(mut c) = self.compactor.take() else { return };
-        self.compact_alloc = self.heap.allocated_total;
         let t0 = std::time::Instant::now();
         let done = self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::until(deadline));
         if crate::gcstats::enabled() {
@@ -2061,7 +2070,7 @@ impl Realm {
     /// One idle turn, up to the host's deadline. A true result asks for
     /// another turn after checking input, timers and runnable tasks.
     pub fn gc_idle(&mut self, deadline: std::time::Instant) -> bool {
-        if !self.gc_idle_slices_work() || self.gc_block != 0 || self.native_depth > 0 || !self.frames.is_empty() {
+        if !self.gc_idle_slices_work() || !self.can_move_storage() {
             return false;
         }
         let now = std::time::Instant::now();
@@ -2101,7 +2110,6 @@ impl Realm {
         if std::mem::take(&mut self.gc_idle_requested) {
             self.gc_shrink_pending = true;
             self.compactor.get_or_insert_with(Default::default).restart(crate::heap::flush_enabled());
-            self.compact_alloc = self.heap.allocated_total;
         }
         self.gc_idle_pending()
     }
@@ -2139,13 +2147,21 @@ impl Realm {
         self.compaction_passes
     }
 
-    /// Run a full collection and the whole compaction pass now (measurement
-    /// and tests; the host gets the same work in idle slices).
+    /// Run a full collection and the whole compaction pass now. If the
+    /// caller is inside script, request the work at idle and report zero.
     pub fn compact_now(&mut self) -> crate::heap::CompactStats {
+        if !self.can_move_storage() {
+            self.request_idle_gc();
+            return Default::default();
+        }
         self.gc_and_shrink();
+        // This explicit pass also satisfies any queued or paced pass.
+        self.gc_idle_requested = false;
+        self.compactor = None;
         let mut c = crate::heap::Compactor::new();
-        c.flush = crate::heap::flush_enabled() && self.frames.is_empty() && self.native_depth == 0;
+        c.flush = crate::heap::flush_enabled();
         self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::unlimited());
+        self.compacted_at = self.heap.allocated_total;
         self.last_compaction = Some(c.stats);
         c.stats
     }
@@ -2830,6 +2846,58 @@ mod gc_pacing_tests {
         r.maybe_gc();
         assert_eq!(r.heap.gc_cycles, before.wrapping_add(1));
         assert!(!r.gc_in_progress());
+    }
+
+    #[test]
+    fn movement_waits_for_an_empty_stack_and_an_idle_heap() {
+        let mut r = incremental();
+        let before = r.heap.gc_cycles;
+        let until = Instant::now() + Duration::from_secs(10);
+        r.compactor = Some(Default::default());
+        r.vstack.push(Value::Undefined);
+        assert_eq!(r.compact_now().objects, 0);
+        assert!(!r.gc_idle(until));
+        r.vstack.pop();
+        r.native_depth = 1;
+        assert_eq!(r.gc_and_shrink(), 0);
+        r.native_depth = 0;
+        r.gc_block = 1;
+        assert_eq!(r.compact_now().objects, 0);
+        r.gc_block = 0;
+        assert_eq!(r.heap.gc_cycles, before);
+        assert!(r.idle_gc_requested());
+
+        assert!(!r.gc_slice(GcBudget::units(1), false));
+        r.compaction_slice(until);
+        assert_eq!(r.compactor.as_ref().unwrap().stats.objects, 0);
+        while r.gc_idle(until) {
+            assert!(Instant::now() < until);
+        }
+        assert!(!r.idle_gc_requested());
+        assert_eq!(r.heap.gc_cycles, before.wrapping_add(1));
+        assert!(r.last_compaction().unwrap().objects > 0);
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn popped_frames_do_not_imply_return_from_generated_code() {
+        let mut r = incremental();
+        let until = Instant::now() + Duration::from_secs(10);
+        // Model the interval between a frame pop and return to Rust.
+        // Disabling new entries cannot retire either live invocation.
+        r.jit.live_entries = 2;
+        r.set_jit(false, 0);
+        for depth in [2, 1] {
+            assert_eq!(r.jit.live_entries, depth);
+            assert_eq!(r.compact_now().objects, 0);
+            assert!(!r.gc_idle(until));
+            r.jit.live_entries -= 1;
+        }
+        assert!(r.idle_gc_requested());
+        while r.gc_idle(until) {
+            assert!(Instant::now() < until);
+        }
+        assert!(r.last_compaction().unwrap().objects > 0);
     }
 
     #[test]
