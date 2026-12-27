@@ -226,6 +226,9 @@ impl Heap {
     /// Compact objects from the cursor on until the budget is spent;
     /// returns whether the whole table was walked.
     pub(crate) fn compact_step(&mut self, c: &mut Compactor, budget: &mut GcBudget) -> bool {
+        if budget.exhausted() {
+            return false;
+        }
         let mut flushed = false;
         let done = self.compact_walk(c, budget, &mut flushed);
         if flushed {

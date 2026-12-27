@@ -1299,6 +1299,13 @@ impl GcBudget {
     pub fn until(deadline: std::time::Instant) -> GcBudget {
         GcBudget { units: Self::CHECK, deadline: Some(deadline) }
     }
+    /// Check at phase boundaries as well as inside long loops. A root
+    /// snapshot or the preceding phase may have used the whole slice.
+    #[inline]
+    pub(crate) fn exhausted(&self) -> bool {
+        self.units == 0 || self.deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    }
+
     /// Spend `n` units; `true` when the budget is exhausted.
     #[inline]
     fn spend(&mut self, n: usize) -> bool {
@@ -1786,6 +1793,9 @@ impl Heap {
         if self.phase != GcPhase::Marking {
             return true;
         }
+        if budget.exhausted() {
+            return false;
+        }
         // Objects taken from the grey stack wait in a short queue before
         // being scanned: their slot is prefetched when they enter it and
         // their parts (property storage, boxed kind) half-way through, so
@@ -1914,6 +1924,9 @@ impl Heap {
             GcPhase::Idle => return true,
             GcPhase::Marking => return false,
             GcPhase::Sweeping => {}
+        }
+        if budget.exhausted() {
+            return false;
         }
         let debug = std::env::var_os("RH_DEBUG_GC").is_some();
         #[cfg(feature = "jit")]

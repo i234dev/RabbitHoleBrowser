@@ -120,9 +120,9 @@ pub(super) fn ahead_target_vh(v: f32, vh: f32, max_ahead: f32) -> f32 {
 /// Load-time scripts run in slices of about this long; the frame is
 /// painted and input handled between slices.
 const SCRIPT_SLICE: Duration = Duration::from_millis(50);
-/// Longest garbage collector step taken from idle time: input waits at
-/// most this long.
-const IDLE_GC_STEP: Duration = Duration::from_millis(4);
+/// Check for new input between collector slices, even in a long idle window.
+const IDLE_GC_STEP: Duration = Duration::from_millis(1);
+const IDLE_TEARDOWN_STEP: Duration = Duration::from_millis(4);
 /// Longest slice of the old page's teardown taken in a turn that has other
 /// work (scripts running, messages handled): small, but every turn takes
 /// one, so the teardown always finishes.
@@ -992,7 +992,10 @@ impl Worker {
             // Idle: garbage collector work in short steps, messages first.
             // A settle past its deadline runs before further idle collection.
             let overdue = matches!(self.settle_step(), SettleStep::Run { forced: true });
-            let first = if !overdue && (self.idle_teardown(wake) || self.idle_gc(wake)) {
+            let first = if let Ok(m) = rx.try_recv() {
+                if matches!(m, Inbox::Network) { continue; }
+                Some(m)
+            } else if !overdue && (self.idle_teardown(wake) || self.idle_gc(wake)) {
                 match rx.try_recv() {
                     Ok(m) => Some(m),
                     Err(TryRecvError::Empty) => continue,
@@ -1184,14 +1187,14 @@ impl Worker {
     }
 
     /// Teardown of replaced pages while nothing is due for at least a
-    /// millisecond, in slices of at most [`IDLE_GC_STEP`]; returns whether
+    /// millisecond, in slices of at most [`IDLE_TEARDOWN_STEP`]; returns whether
     /// it did some and more remains. Also runs what waits for the teardown
     /// to be done.
     fn idle_teardown(&mut self, wake: Option<Duration>) -> bool {
         let step = match wake {
             Some(d) if d < Duration::from_millis(1) => return false,
-            Some(d) => d.min(IDLE_GC_STEP),
-            None => IDLE_GC_STEP,
+            Some(d) => d.min(IDLE_TEARDOWN_STEP),
+            None => IDLE_TEARDOWN_STEP,
         };
         if self.teardown_more {
             self.teardown_slice(step);
@@ -1308,9 +1311,9 @@ impl Worker {
         }
     }
 
-    /// The deferred half of `Settle`: give the allocator's free memory back
-    /// (after a synchronous collection when `forced`). The reclaim must run
-    /// on this thread (it uses the thread's allocator cache); the purge is
+    /// The deferred half of `Settle` gives the allocator's free memory back
+    /// after the collector finishes. The reclaim must run
+    /// on this thread (it uses the thread's allocator cache). The purge is
     /// process-wide and runs on a short-lived thread.
     fn finish_settle(&mut self, forced: bool) {
         let Some(p) = self.settle_pending.take() else { return };
