@@ -78,6 +78,9 @@ struct Current {
     view: i32,
     /// Height of the page, device px.
     page: i32,
+    /// Scrolls of the page (device px) at which the sticky boxes painted into the layers that
+    /// move with the base are where they were painted.
+    still: (i32, i32),
 }
 
 #[derive(Default)]
@@ -224,7 +227,7 @@ impl Far {
 
     /// The paint is over. `frame` is what the browser has (or gets from `send`); `whole`: its base was
     /// painted as one canvas, with what the tiles do not hold.
-    pub fn end_paint(&self, frame: &Frame, whole: bool, view_rows: i32, let_go: Vec<TileKey>, send: Option<Box<dyn FnOnce() + '_>>) {
+    pub fn end_paint(&self, frame: &Frame, whole: bool, view_rows: i32, still: (f32, f32), let_go: Vec<TileKey>, send: Option<Box<dyn FnOnce() + '_>>) {
         let mut st = lock(&self.state);
         let last = (!whole && movable(frame)).then(|| without_detail(frame.clone()));
         st.current = last.map(|frame| Current {
@@ -232,7 +235,8 @@ impl Far {
             rows: frame.tiles.as_ref().map_or((0, 0), |t| { let g = t.tree.layers[0].grid(); (g.2, g.3) }),
             let_go: let_go.into_iter().collect(),
             empty: HashSet::new(),
-            view: view_rows, page: (frame.content.1 * frame.scale).ceil() as i32, frame,
+            view: view_rows, page: (frame.content.1 * frame.scale).ceil() as i32,
+            still: ((still.0 * frame.scale).ceil() as i32, (still.1 * frame.scale).floor() as i32), frame,
         });
         if let Some(send) = send {
             send();
@@ -413,7 +417,11 @@ fn plan(cur: &Current, tiles: &TiledFrame, y: f32, dir: i32, moving: bool, sourc
     let top = if near {
         let free = (h - cur.view).max(0);
         let above = if dir >= 0 { free / 4 } else { free - free / 4 };
-        (view.0 - above).clamp(0, last_top)
+        let top = (view.0 - above).clamp(0, last_top);
+        // At every scroll the window serves the sticky boxes in it must be where the list has them.
+        let (from, to) = (cur.still.0, cur.still.1.saturating_sub(free));
+        if view.0 < cur.still.0 || view.0 > cur.still.1 || from > to { return None; }
+        top.clamp(from, to)
     } else { y0 };
     let (c0, c1) = (x0.div_euclid(TS), (x0 + w - 1).div_euclid(TS));
     let (r0, r1) = (top.div_euclid(TS), (top + h - 1).div_euclid(TS));

@@ -195,6 +195,28 @@ fn rows_in_a_layer_above_a_fixed_box_are_painted_too() {
     }
 }
 
+/// A sticky box in a clip is content of the page while it does not move. Where it does, only the page's
+/// thread knows its place: nothing shows it in the wrong one while a script runs.
+#[test]
+fn a_sticky_box_painted_as_content_is_not_shown_where_it_would_have_moved() {
+    let head = "#c{overflow:clip} #t{height:700px;background:#efe} #s{position:sticky;top:60px;height:100px;background:#fc8} #s i{position:sticky;top:70px;display:block;height:20px;background:#8cf}";
+    let body = "<div id=c><div style='height:3200px;background:#ddd'></div><div id=t><div id=s><i></i></div></div></div>";
+    let mut t = Tab::open(&page(head, body));
+    // Up to there it is where it was painted.
+    for (y, must) in [(2000.0f32, true), (3500.0, false), (3300.0, false)] {
+        t.h.send(ToContent::Scroll { x: 0.0, y: 0.0 });
+        t.drain(Duration::from_millis(700));
+        t.block(2500);
+        std::thread::sleep(Duration::from_millis(200));
+        t.h.send(ToContent::Scroll { x: 0.0, y });
+        let early = t.frame(Duration::from_millis(1500), |f| f.missing_px(600.0, y, 1.0) == 0.0);
+        assert!(early.is_some() || !must, "nothing painted at {y} during the script");
+        let own = t.frame(Duration::from_secs(8), |f| f.scroll.1 == y);
+        let own = t.drain(Duration::from_millis(700)).or(own.map(|o| o.1)).or(early.as_ref().map(|e| e.1.clone())).expect("the page's own frame");
+        if let Some((_, f)) = early { assert!(shown(&f, y) == shown(&own, y), "at {y}: not the pixels the page paints"); }
+    }
+}
+
 /// A header that sticks only until its box ends has gone away with the page: when the page comes back to
 /// the top during a script, the header is there, with what it blurs too.
 #[test]

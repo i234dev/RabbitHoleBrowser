@@ -77,7 +77,9 @@ impl AncestorBloom {
 
     fn element(&mut self, doc: &Document, node: NodeId, delta: i8) {
         let Some(el) = doc.element(node) else { return };
-        self.add_hash(feature_hash(b't', &el.tag), delta);
+        // (Selectors name `foreignObject` in small letters and match it without looking at the case.)
+        let tag = if el.tag.bytes().any(|b| b.is_ascii_uppercase()) { std::borrow::Cow::Owned(el.tag.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(&*el.tag) };
+        self.add_hash(feature_hash(b't', &tag), delta);
         if let Some(id) = el.id() {
             self.add_hash(feature_hash(b'#', id), delta);
         }

@@ -267,6 +267,9 @@ struct PaintCache {
     /// that gained or lost items (a fixed bar's contents changing) leaves the base pixels valid.
     fixed_split: Option<(usize, Vec<LayerKind>)>,
     fixed_scroll: Option<(f32, f32)>,
+    /// The sticky boxes painted into it (or into a layer that scrolls with it) as content that
+    /// does not move: where each is laid out and how far it was displaced.
+    stuck: Vec<(Rect, (f32, f32))>,
     /// Painted for a document whose every item is in the layers.
     clear: bool,
     canvas: CacheCanvas,
@@ -3401,7 +3404,9 @@ impl Worker {
         let h = rows.clamp(1.0, max_h.min(16384.0)) as u32;
         let w = self.view.width.max(1);
         let origin = (sx, oy);
-        let fixed = page.layout.has_sticky_or_fixed();
+        // (A background in the text or a fixed box placed by an anchor on the page may be all there is
+        // that the scroll moves.)
+        let fixed = page.layout.has_sticky_or_fixed() || page.layout.depends_on_page_scroll() || page.layout.viewport_anchored;
         // Fixed and sticky boxes (and what is painted above them) become
         // layers the UI can keep in place while it scrolls the canvas.
         // (`RH_NO_PAGE_LAYERS` paints a single canvas, for comparisons.)
@@ -3437,7 +3442,7 @@ impl Worker {
             page.display_list.layer_plan_with_limit(plan_limit).or_else(|why| if why == "too-many-layers" { page.display_list.layer_plan_around(plan_limit, &still) } else { Err(why) })
         } else { Err("no-fixed") };
         let nested_sticky = has_nested_sticky(&page.display_list, &still);
-        let scroll_free = !page.layout.depends_on_page_scroll() && !self.legacy_scroll && !legacy_scroll_paint();
+        let scroll_free = !page.layout.depends_on_page_scroll() && !page.layout.viewport_anchored && !self.legacy_scroll && !legacy_scroll_paint();
         // The canvas origin is on a whole device pixel: tiles can be cut at it.
         let whole_origin = ((origin.0 * s) - (origin.0 * s).round()).abs() < 1e-3;
         // A transparent, viewport-sized container says little about the
@@ -3520,6 +3525,30 @@ impl Worker {
         let reusable = scroll_free && match &plan {
             Some(_) => independent,
             None => page.display_list.fixed_bounds.is_empty() && page.display_list.sticky.iter().zip(&still).all(|(p, s)| p.port.is_some() || *s),
+        };
+        // The sticky boxes painted as content are still at the scrolls this canvas serves, but may
+        // have been somewhere else at those of the last one. The list says nothing of it (its
+        // items are moved in place): what holds them is painted again.
+        let in_content: Vec<bool> = if reusable {
+            page.display_list.sticky.iter().enumerate().map(|(n, p)| p.port.is_none()
+                && !plan.as_ref().is_some_and(|plan| plan.layers.iter().any(|l| matches!(l.0, LayerKind::Sticky(k) | LayerKind::StickyBackdrop(k) if k == n)))).collect()
+        } else { Vec::new() };
+        let stuck = page.display_list.sticky_places(&in_content);
+        let elsewhere = !stuck.is_empty() && self.cache.as_ref().is_some_and(|c| {
+            stuck.iter().any(|(at, by)| c.stuck.iter().any(|(a, _)| a == at) && !c.stuck.contains(&(*at, *by)))
+        });
+        if elsewhere {
+            self.cache = None;
+            self.layer_cache.clear();
+            self.backdrop_cache.clear();
+            self.tiles.reset();
+            self.layer_tiles.reset();
+            (self.far_rows, self.far_next) = (None, None);
+            if let Some(far) = &self.far { far.clear(); }
+        }
+        // Other threads may move the window of this frame only where they stay as they are.
+        let still_at = if stuck.is_empty() || self.far.is_none() { (0.0, f32::MAX) } else {
+            page.display_list.still_range(sx, (oy.min(sy), (oy + h as f32 / s - vp.height).max(sy)), content_h, (page.viewport.width, page.viewport.height), &in_content)
         };
         // A layer that reads the pixels below it is a snapshot of one scroll
         // position: it must be painted again as the page scrolls.
@@ -4327,7 +4356,7 @@ impl Worker {
             None if transport => CacheCanvas::Tiled { width: w, height: h },
             None => CacheCanvas::Own(cache_canvas),
         };
-        self.cache = Some(PaintCache { fixed_tail, fixed_split: split_kinds, fixed_scroll, clear, canvas: cache_canvas, origin, scale: s });
+        self.cache = Some(PaintCache { fixed_tail, fixed_split: split_kinds, fixed_scroll, stuck, clear, canvas: cache_canvas, origin, scale: s });
 
         let put_off = transport && self.scrolls_now() && self.page.as_ref().is_some_and(|p| p.has_video_sources());
         let page = self.page.as_mut().expect("page");
@@ -4527,7 +4556,7 @@ impl Worker {
             pp.skipped = true;
             // (What the browser has: the layers' steps are addressed to that frame.)
             frame.seq = self.frame_seq;
-            if let Some(far) = &self.far { far.end_paint(&frame, whole, self.view.height as i32, self.layer_tiles.dropped(tile_layers.as_deref().unwrap_or_default()), None); }
+            if let Some(far) = &self.far { far.end_paint(&frame, whole, self.view.height as i32, still_at, self.layer_tiles.dropped(tile_layers.as_deref().unwrap_or_default()), None); }
             pp.total_us = paint_start.elapsed().as_micros() as u64;
             if pp_on { pp.emit(); }
             return;
@@ -4560,7 +4589,7 @@ impl Worker {
             content: frame.content,
             min_scroll_x: frame.min_scroll_x,
             background: page.background,
-            fixed: (fixed, page.layout.depends_on_page_scroll()),
+            fixed: (page.layout.has_sticky_or_fixed(), page.layout.depends_on_page_scroll()),
             containers: frame.scroll_containers.clone(),
             buttons: frame.blocked_buttons.clone(),
             generation: page.incr.generation(),
@@ -4582,7 +4611,7 @@ impl Worker {
         match &self.far {
             Some(far) => {
                 let (sink, tab, epoch, out) = (&self.sink, self.tab_id, self.epoch, frame.clone());
-                far.end_paint(&frame, whole, self.view.height as i32, self.layer_tiles.dropped(tile_layers.as_deref().unwrap_or_default()), Some(Box::new(move || sink(tab, epoch, FromContent::Frame(out)))));
+                far.end_paint(&frame, whole, self.view.height as i32, still_at, self.layer_tiles.dropped(tile_layers.as_deref().unwrap_or_default()), Some(Box::new(move || sink(tab, epoch, FromContent::Frame(out)))));
             }
             None => self.send(FromContent::Frame(frame)),
         }

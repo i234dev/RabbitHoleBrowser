@@ -313,3 +313,15 @@ fn a_legend_computes_a_block_display() {
     );
     assert_eq!(out, vec!["block,block,none"]);
 }
+
+#[test]
+fn a_rule_for_what_is_in_a_foreign_object_applies_hidden_or_not() {
+    // (Selectors match the names of SVG elements without looking at the case of their letters.)
+    for svg in ["", "display:none"] {
+        let out = run(
+            &format!("<style>foreignObject > .t, FOREIGNOBJECT .u {{ color: rgb(0, 128, 0) }}</style><svg style='{svg}'><foreignObject width=50 height=50><div class=t id=t>x</div><p><b class=u id=u>y</b></p></foreignObject></svg>"),
+            "console.log(cs('t', 'color'), cs('u', 'color'))",
+        );
+        assert_eq!(out, vec!["rgb(0, 128, 0) rgb(0, 128, 0)"], "{svg}");
+    }
+}
