@@ -129,8 +129,12 @@ fn padding_box(s: &ComputedStyle, b: Rect) -> Rect {
 }
 
 /// The clip to the padding box `inner` of the box `outer` of style `s`,
-/// with the inner radii of its corners.
+/// with the inner radii or shapes of its corners.
 fn clip_of(s: &ComputedStyle, outer: Rect, inner: Rect) -> DisplayItem {
+    if let Some(shaped) = crate::background::ShapedBox::new(s, outer, s.resolved_radii(outer.w, outer.h)) {
+        let clip = crate::clip_path::PaintClip::path(shaped.edge(inner), rabbithole_gfx::FillRule::NonZero, None);
+        return DisplayItem::PushClipPath { bounds: inner, clip, anchor: rabbithole_gfx::Point::new(outer.x, outer.y) };
+    }
     let w = s.border_width;
     let insets = [(w.left, w.top), (w.right, w.top), (w.right, w.bottom), (w.left, w.bottom)];
     let radii: rabbithole_gfx::Radii = std::array::from_fn(|i| {
