@@ -536,3 +536,48 @@ fn layers_far_from_the_viewport_make_room_and_come_back() {
         assert!(held(b) <= room, "step {i}: {} tiles held, room for {room}", held(b));
     }
 }
+
+/// Advertisements in columns: sticky boxes inside a clip, most as tall as their column, one with
+/// room to move at 3000 px (and another sticky box in it).
+fn columns_page(columns: usize) -> String {
+    let rows = |n: usize, from: usize| (0..n).map(|i| format!("<p>row {}</p>", from + i)).collect::<String>();
+    let ad = |class: &str, i: usize| format!("<div class='column {class}'><div class=ad>ad {i}{}</div></div>", if class.is_empty() { "" } else { "<i>x</i>" });
+    let ads: String = (0..columns).map(|i| rows(12, i * 20) + &ad("", i)).collect();
+    format!("<!doctype html><html><style>body{{margin:0;font:16px sans-serif}}p{{height:50px;margin:0}}p:nth-child(odd){{background:#dde}}.clip{{overflow:clip}}\
+        .column{{height:100px}}.ad{{position:sticky;top:60px;height:100px;background:#fc8;border-bottom:2px solid #a40;box-sizing:border-box}}.ad i{{position:sticky;top:70px;display:block;height:20px;background:#8cf}}\
+        .tall{{height:700px;background:#efe}}#top{{position:fixed;top:0;left:0;right:0;height:40px;background:rgba(20,60,160,.7);z-index:5}}</style>\
+        <div id=top>header</div><div class=clip>{ads}{}{}{}</div>{}</html>", rows(8, 500), ad("tall", 99), rows(100, 600), "<p>end</p>")
+}
+
+#[test]
+fn sticky_boxes_that_do_not_move_do_not_make_a_scroll_paint_the_page_again() {
+    // 4 columns: 48 rows and 4 boxes, 8 rows, the tall column from 3200 to 3900 px.
+    let html = columns_page(4);
+    let steps = [200.0, 420.0, 700.0, 3000.0, 3250.0, 3500.0, 3800.0, 5000.0, 5200.0, 300.0];
+    let shots = all_modes(9700, "still-sticky", &html, DEV1, &steps.map(Step::Scroll));
+    for i in [0, 1, 2, 3, 8, 9, 10] {
+        assert!(shots[i].frame.tiles.is_some(), "step {i}: painted whole");
+    }
+    // (A step shows some rows more.)
+    for i in [1, 2] {
+        assert!(shots[i].base_tiles <= shots[0].base_tiles, "step {i}: {} tiles after {}", shots[i].base_tiles, shots[0].base_tiles);
+    }
+    // At each place the page shows what it shows when it is loaded and scrolled there.
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    for (i, y) in steps.iter().enumerate() {
+        let fresh = run(9710 + i as u64, &html, DEV1, Mode::Bands, &[Step::Scroll(*y)]);
+        let (a, b) = (&shots[i + 1].px, &fresh[1].px);
+        assert_eq!(a, b, "at {y}: {}", diff(a, b, DEV1.0));
+    }
+}
+
+#[test]
+fn a_page_with_many_sticky_boxes_has_layers_when_they_do_not_move() {
+    // Each is a layer at the top level of the page: more than a plan holds.
+    let html = columns_page(30).replace(".clip{overflow:clip}", "");
+    let steps = [200.0, 420.0, 700.0, 900.0];
+    let shots = all_modes(9730, "many-sticky", &html, DEV2, &steps.map(Step::Scroll));
+    for (i, s) in shots.iter().enumerate() {
+        assert!(s.frame.tiles.is_some(), "step {i}: painted whole");
+    }
+}
