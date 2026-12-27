@@ -102,6 +102,13 @@ fn element_color_scheme_resolves_system_colors_and_light_dark() {
 }
 
 #[test]
+fn the_initial_color_is_the_text_color_of_the_scheme() {
+    let (doc, t) = styled("<div><p id=a><p id=b><p id=c></div><p id=d>", "div { color-scheme: dark; color: red; } #a, #d { color: initial; } #b { all: initial; color-scheme: dark; } #c { all: initial; }");
+    let color = |id| t.get(doc.element_by_id(id).unwrap()).unwrap().color;
+    assert_eq!(["a", "b", "c", "d"].map(color), [Color::rgb(255, 255, 255), Color::rgb(255, 255, 255), Color::rgb(0, 0, 0), Color::rgb(0, 0, 0)]);
+}
+
+#[test]
 fn a_page_that_offers_light_is_light_in_whatever_order() {
     let (doc, t) = styled("<p id=a style='color-scheme:dark light'><p id=b style='color-scheme:light dark'><p id=c style='color-scheme:only dark'><p id=d style='color-scheme:dark'><p id=e>", "");
     let dark = |id| t.get(doc.element_by_id(id).unwrap()).unwrap().color_scheme_dark;

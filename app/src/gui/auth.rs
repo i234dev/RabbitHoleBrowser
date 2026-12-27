@@ -524,6 +524,29 @@ mod tests {
     }
 
     #[test]
+    fn the_dialog_is_dark_in_the_dark_theme() {
+        let _guard = lock();
+        let mut app = headless_app("auth-dark");
+        app.settings.theme = crate::settings::ThemeChoice::Dark;
+        app.apply_theme();
+        let mut light = Vec::new();
+        for mobile in [true, false] {
+            app.force_mobile = mobile;
+            let idx = tab(&mut app, "A", "http://a.test/");
+            app.active = idx;
+            let _answer = ask(&mut app, idx, AuthQuestion { again: true, encrypted: false, ..question("http://a.test") });
+            app.handle_text_input("ann");
+            app.paint(720, 800);
+            save_png(&app.canvas, if mobile { "dark-phone-sign-in.png" } else { "dark-desktop-sign-in.png" });
+            let n = app.canvas.data.iter().filter(|&&p| { let c = rabbithole_engine::gfx::Color::from_u32(p); c.r.min(c.g).min(c.b) > 0xa0 }).count();
+            light.push(n * 100 / app.canvas.data.len());
+        }
+        app.settings.theme = crate::settings::ThemeChoice::Light;
+        app.apply_theme();
+        assert!(light.iter().all(|&l| l < 6), "{light:?} % of the window is light");
+    }
+
+    #[test]
     fn a_page_that_was_told_no_twice_stops_asking_until_the_user_goes_somewhere() {
         let _guard = lock();
         let mut app = headless_app("auth-limit");

@@ -160,3 +160,12 @@ fn native_controls_have_dark_colors() {
     assert_eq!(see(false), (["#ffffff".into(), "#efefef".into(), "#ffffff".into()], (0, 0, 238)));
     assert_eq!(see(true), (["#3b3b3b".into(), "#6b6b6b".into(), "#3b3b3b".into()], (158, 158, 255)));
 }
+
+#[test]
+fn the_initial_color_follows_the_meta_of_the_page() {
+    let (_, page) = load(true, "<!doctype html><meta id=m name=color-scheme><p id=r style='color:CanvasText'><p id=i style='color:initial'><script>\
+        const c = id => getComputedStyle(document.getElementById(id)).color, out = []; \
+        for (const v of ['light', 'dark', 'light dark', 'light']) { m.setAttribute('content', v); out.push(c('i') == c('r') ? c('i').slice(4, 7) : 'differ'); } \
+        document.title = out.join('|')</script>");
+    assert_eq!(title(&page), "0, |255|255|0,");
+}
