@@ -86,6 +86,10 @@ pub trait HostEnv {
     fn doc(&mut self) -> &mut Document;
     fn document_url(&self) -> Url;
     fn referrer_policy(&self) -> rabbithole_net::ReferrerPolicy { Default::default() }
+    /// `document.referrer` of this document.
+    fn document_referrer(&self) -> String { String::new() }
+    /// `document.referrer` of the document in frame `id`.
+    fn frame_referrer(&mut self, _id: u64) -> Option<String> { None }
     /// The document response's Content-Security-Policy header values
     /// (`true`: report-only).
     fn csp_headers(&self) -> Vec<(String, bool)> { Vec::new() }

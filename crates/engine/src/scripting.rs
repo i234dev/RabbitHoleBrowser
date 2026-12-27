@@ -1232,6 +1232,13 @@ impl HostEnv for EngineEnv<'_> {
         self.page.url.clone()
     }
     fn referrer_policy(&self) -> rabbithole_net::ReferrerPolicy { self.page.referrer_policy }
+    fn document_referrer(&self) -> String { self.page.referrer.clone() }
+    fn frame_referrer(&mut self, id: u64) -> Option<String> {
+        if id == self.page.frame_id {
+            return Some(self.page.referrer.clone());
+        }
+        self.scriptable_frame_page(id).map(|page| page.referrer.clone())
+    }
     fn csp_headers(&self) -> Vec<(String, bool)> { self.page.csp_headers.clone() }
     fn reporting_endpoints(&self) -> Vec<(String, String)> { self.page.reporting_endpoints.clone() }
     fn document_is_complete(&self) -> bool { self.page.script.load_complete }
@@ -2564,6 +2571,11 @@ impl HostEnv for EngineEnv<'_> {
         let name = if request.name.eq_ignore_ascii_case("_blank") { String::new() } else { request.name.clone() };
         let opener = (!request.noopener).then_some(self.page.frame_id);
         let id = self.engine.create_aux_frame(self.page, &name, opener, &request.geometry)?;
+        if request.noreferrer {
+            if let Some(blank) = crate::frames::find_frame_page_mut(self.page, id) {
+                blank.referrer.clear();
+            }
+        }
         if let Some(url) = request.url {
             let (referrer, policy) = if request.noreferrer { (None, ReferrerPolicy::NoReferrer) } else { (Some(self.page.navigation_source_url()), request.referrer_policy.unwrap_or(self.page.referrer_policy)) };
             self.navigate_aux(id, url, referrer, policy);

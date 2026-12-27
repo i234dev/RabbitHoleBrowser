@@ -1137,6 +1137,8 @@ pub struct LoadedPage {
     pub viewport: Viewport,
     /// The response's `Referrer-Policy` header, if any.
     pub referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
+    /// `document.referrer`: what the document's request sent.
+    pub referrer: String,
     /// The response's `Content-Security-Policy` (false) and
     /// `Content-Security-Policy-Report-Only` (true) header values.
     pub csp_headers: Vec<(String, bool)>,
@@ -1165,6 +1167,12 @@ pub struct LoadedPage {
 }
 
 impl LoadedPage {
+    /// The referrer of a document whose response no redirect loop wrote
+    /// (`data:`, `blob:`, a service worker's): what `req` would send.
+    pub fn set_referrer_of(&mut self, req: &Request) {
+        self.referrer = req.referer.as_ref().and_then(|from| rabbithole_net::cors::referrer_for(from, &req.url, req.referrer_policy)).unwrap_or_default();
+    }
+
     /// `loader` for requests made in this document's name after loading
     /// (deferred script downloads).
     pub fn bind_loader(&self, loader: &Loader) -> Loader {
@@ -1327,8 +1335,12 @@ impl Loader {
             && !matches!(req.dest, Destination::Frame | Destination::IFrame) {
             return Err(EngineError::Fetch(format!("HTTP {}", resp.status)));
         }
+        let sent = resp.header(rabbithole_net::SENT_REFERRER).is_some();
         let mut page = bound.load_response_bound(resp, viewport, arriving.and_then(early::Arriving::finish));
         inherit_fragment(&mut page.url, &req.url);
+        if !sent {
+            page.set_referrer_of(req);
+        }
         Ok(Loaded::Page(page))
     }
 
@@ -1399,6 +1411,7 @@ impl Loader {
             self.load_html(&html, url, viewport)
         };
         page.status = resp.status;
+        page.referrer = resp.header(rabbithole_net::SENT_REFERRER).unwrap_or_default().to_string();
         page.referrer_policy = rabbithole_net::ReferrerPolicy::from_headers(&resp.headers);
         (page.csp_headers, page.x_frame_options) = frames::embedding_headers(&resp.headers);
         let policies: Vec<&str> = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("permissions-policy")).map(|(_, v)| v.as_str()).collect();
@@ -1621,6 +1634,7 @@ impl Loader {
             x_frame_options: None,
             permissions_policy: None,
             reporting_endpoints: Vec::new(),
+            referrer: String::new(),
             resource_timings: ResourceTimings::default(),
             early: self.early.clone(),
             request_policy: (self.referrer_policy, self.element_referrer_policies.clone()),
@@ -3045,6 +3059,8 @@ pub struct Page {
     /// The document's referrer policy (`Referrer-Policy` header, then
     /// `<meta name=referrer>`), for the navigations it starts.
     pub referrer_policy: rabbithole_net::ReferrerPolicy,
+    /// `document.referrer`.
+    pub(crate) referrer: String,
     /// Content Security Policy header values of the document's response
     /// (`true`: report-only).
     pub csp_headers: Vec<(String, bool)>,
@@ -3663,6 +3679,7 @@ impl Engine {
             csp_headers: loaded.csp_headers,
             permissions_policy: loaded.permissions_policy,
             reporting_endpoints: loaded.reporting_endpoints,
+            referrer: loaded.referrer,
             resource_timings: loaded.resource_timings,
             early: loaded.early,
             fonts,

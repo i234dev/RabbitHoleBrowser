@@ -366,6 +366,10 @@ impl std::fmt::Debug for RedirectCheck {
     }
 }
 
+/// Added by the redirect loop to the response of a navigation: the `Referer`
+/// its last request carried ("" for none). No server can send the name.
+pub const SENT_REFERRER: &str = ":referrer";
+
 /// The next hop of a redirect the browser may take over instead of following.
 pub struct RedirectNext {
     /// The redirect status (301, 302, 303, 307 or 308).
@@ -2522,6 +2526,8 @@ impl Fetcher {
                 None
             };
             let metadata_site = sends_fetch_metadata(&url).then_some(site);
+            // A navigation tells its document what this hop sent.
+            let sent_referrer = (req.mode.is_none() && req.dest.is_navigation()).then(|| referer.clone().unwrap_or_default());
             let headers = self.build_headers(req, &redirect_headers, metadata_site, origin_header, referer, body.as_ref(), cookie, include_creds);
             let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some(), req.mode.is_some_and(|m| m != RequestMode::Navigate), req.cancel.as_ref())?;
             if include_creds {
@@ -2639,6 +2645,11 @@ impl Fetcher {
                 _ if api => (hop.status, cors::filter_basic_headers(&hop.headers), hop.body, ResponseType::Basic),
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
             };
+            let mut headers = headers;
+            if let Some(referrer) = sent_referrer {
+                headers.retain(|(name, _)| name != SENT_REFERRER);
+                headers.push((SENT_REFERRER.into(), referrer));
+            }
             let reason = if kind == ResponseType::Opaque { Some(String::new()) } else { hop.reason };
             let opaque = req.mode.is_none_or(|mode| mode == RequestMode::NoCors)
                 && client.origin().is_some_and(|own| url_list.iter().any(|url| url.is_http() && url.origin() != own));

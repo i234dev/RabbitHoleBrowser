@@ -476,6 +476,25 @@ fn fetch_frame_document(signal: Option<&rabbithole_net::wake::NetworkSignal>, lo
     rx
 }
 
+/// `document.referrer` of an `about:blank` frame or window, as Chrome gives
+/// it: its creator's address, whatever the policy. One with an opaque origin,
+/// which cannot read that address, gets no more than a request would.
+fn blank_referrer(creator: Url, source: &Url, opaque: bool) -> String {
+    if creator.scheme == "about" && creator.path == "srcdoc" {
+        return creator.without_fragment().to_string();
+    }
+    if opaque {
+        return srcdoc_referrer(source, ReferrerPolicy::default());
+    }
+    rabbithole_net::cors::referrer_for(source, source, ReferrerPolicy::UnsafeUrl).unwrap_or_default()
+}
+
+/// That of an `about:srcdoc` document: the creator under its policy, as for
+/// another origin.
+fn srcdoc_referrer(source: &Url, policy: ReferrerPolicy) -> String {
+    Url::parse_absolute("https://elsewhere.invalid/").and_then(|elsewhere| rabbithole_net::cors::referrer_for(source, &elsewhere, policy)).unwrap_or_default()
+}
+
 fn loaded_frame_document(result: FrameResponse) -> Receiver<FrameResponse> {
     let (tx, rx) = std::sync::mpsc::channel();
     let _ = tx.send(result);
@@ -2063,6 +2082,7 @@ impl Engine {
                 let local = match &c.source { FrameSource::Url(url) if url.scheme == "file" => Some(url.clone()), _ => None };
                 let allowed = allowed && !local.is_some_and(|url| page.refuses_local(&url));
                 let loading = loading_sandbox(page, node, page.frames.children[i].popup);
+                let (page_url_for_blank, page_source) = (page.url.clone(), page.navigation_source_url());
                 let requester = origin_of(page);
                 let c = &mut page.frames.children[i];
                 if !allowed {
@@ -2084,17 +2104,25 @@ impl Engine {
                         refuse_files_if_opaque(&mut loader);
                         let url = Url::parse("about:blank").expect("about:blank");
                         let fallback_base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
+                        let referrer = blank_referrer(page_url_for_blank.clone(), &page_source, loader.sandbox.opaque_origin);
                         c.start_load(self, move |_| {
                             let blank = "<!doctype html><html><head></head><body></body></html>";
-                            FrameFetch::document(loaded_frame_document(Ok(Loaded::Page(loader.load_srcdoc(blank, url, fallback_base, vp)))))
+                            let mut loaded = loader.load_srcdoc(blank, url, fallback_base, vp);
+                            loaded.referrer = referrer;
+                            FrameFetch::document(loaded_frame_document(Ok(Loaded::Page(loaded))))
                         });
                     }
                     FrameSource::Srcdoc(html) => {
                         refuse_files_if_opaque(&mut loader);
                         let url = Url::parse("about:srcdoc").unwrap_or_else(|| page.url.clone());
                         let base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
+                        let referrer = srcdoc_referrer(&page_source, c.lazy_navigation.as_ref().map_or(referrer_policy, |nav| nav.referrer_policy));
                         c.start_load(self, move |engine| {
-                            FrameFetch::document(fetch_frame_document(engine.loader.fetcher.signal.as_ref(), move || Ok(Loaded::Page(loader.load_srcdoc(&html, url, base, vp)))))
+                            FrameFetch::document(fetch_frame_document(engine.loader.fetcher.signal.as_ref(), move || {
+                                let mut loaded = loader.load_srcdoc(&html, url, base, vp);
+                                loaded.referrer = referrer;
+                                Ok(Loaded::Page(loaded))
+                            }))
                         });
                     }
                     FrameSource::Url(url) if url.scheme == "blob" => {
@@ -2114,9 +2142,15 @@ impl Engine {
                                 }
                             }
                         }
+                        // Same-origin with its creator, as the target is.
+                        let referrer = rabbithole_net::cors::referrer_for(&page_source, &page_source, referrer_policy).unwrap_or_default();
                         c.start_load(self, move |_| {
                             FrameFetch::document(loaded_frame_document(match resp {
-                                Some(r) => Ok(Loaded::Page(loader.load_response(r, vp))),
+                                Some(r) => Ok(Loaded::Page({
+                                    let mut loaded = loader.load_response(r, vp);
+                                    loaded.referrer = referrer;
+                                    loaded
+                                })),
                                 None => Err("blob URL not found".to_string()),
                             }))
                         });
@@ -2329,7 +2363,8 @@ impl Engine {
         let blank = Url::parse("about:blank").expect("about:blank");
         let mut loader = self.loader.for_files_of(page);
         loader.sandbox = loading_sandbox(page, node, popup);
-        let loaded = loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
+        let mut loaded = loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
+        loaded.referrer = blank_referrer(page.url.clone(), &page.navigation_source_url(), loader.sandbox.opaque_origin);
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let escapes = popup_escapes_sandbox(page, popup);
@@ -3162,11 +3197,14 @@ impl Engine {
         loader.load_scripts &= !scripts_disabled;
         let viewport = Viewport { width: frame.size.0.max(1.0), height: frame.size.1.max(1.0) };
         frame.stale = false;
+        let referrer = frame.page.as_ref().map(|child| child.referrer.clone()).unwrap_or_default();
         // Parse the committed inline resource again. The owner could have
         // since changed its base or started a different attribute navigation.
         frame.start_load(self, move |engine| {
             FrameFetch::document(fetch_frame_document(engine.loader.fetcher.signal.as_ref(), move || {
-                Ok(Loaded::Page(loader.load_srcdoc(&srcdoc.html, url, srcdoc.fallback_base.clone(), viewport)))
+                let mut loaded = loader.load_srcdoc(&srcdoc.html, url, srcdoc.fallback_base.clone(), viewport);
+                loaded.referrer = referrer;
+                Ok(Loaded::Page(loaded))
             }))
         });
     }

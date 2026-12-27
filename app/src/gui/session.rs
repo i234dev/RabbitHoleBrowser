@@ -3244,3 +3244,79 @@ mod reader_original_tests {
         check();
     }
 }
+
+#[cfg(test)]
+mod web_compat_tests {
+    use super::Session;
+    use std::io::{Read, Write};
+
+    /// `/p/*` keeps the `Referer` it got in `window.sent`; `/to?URL` redirects
+    /// there; `/np?URL` does so forbidding the referrer.
+    fn serve(pages: &'static [(&'static str, &'static str)]) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 { return; }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let get = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let (status, extra, body) = if let Some(to) = path.strip_prefix("/to?") {
+                        ("302 Found", format!("Location: {to}\r\n"), String::new())
+                    } else if let Some(to) = path.strip_prefix("/np?") {
+                        ("302 Found", format!("Location: {to}\r\nReferrer-Policy: no-referrer\r\n"), String::new())
+                    } else {
+                        let page = pages.iter().find(|p| p.0 == path).map(|p| p.1.replace("@PORT@", &port.to_string()));
+                        let page = page.unwrap_or_else(|| format!("<!doctype html><body><p id=part>page</p><script>window.sent = '{}';</script>", get("referer")));
+                        ("200 OK", String::new(), page)
+                    };
+                    let kind = if path.ends_with(".png") { "image/png" } else { "text/html; charset=utf-8" };
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\n{extra}Content-Type: {kind}\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn document_referrer_is_what_the_request_sent() {
+        let port = serve(&[
+            ("/opener", "<!doctype html><body style=margin:0><button style='width:200px;height:100px' onclick=\"window.open('/p/popup')\">open</button>"),
+            ("/message", "<!doctype html><script>parent.postMessage(document.referrer, '*')</script>"),
+        ]);
+        let (a, b) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
+        let mut s = Session::new(None, false).unwrap();
+        // `[path, header, document.referrer]` of the page that has arrived.
+        let at = |path: &str, referrer: &str| format!("wait-eval location.pathname+'|'+window.sent+'|'+document.referrer {path}|{referrer}|{referrer}\n");
+        let go = |url: &str| format!("eval setTimeout(()=>location.href='{url}'),0\n");
+        let mut script = format!("open {a}/p/start\nwait-load 20\n{}", at("/p/start", ""));
+        script += &(go("/p/next") + &at("/p/next", &format!("{a}/p/start")));
+        // To another site, its process, and back.
+        script += &(go(&format!("{b}/p/cross")) + &at("/p/cross", &format!("{a}/")));
+        script += &(go(&format!("{a}/p/again")) + &at("/p/again", &format!("{b}/")));
+        // Across a redirect, and one that forbids it.
+        script += &(go(&format!("{b}/to?{a}/p/red")) + &at("/p/red", &format!("{a}/")));
+        script += &("reload\nwait-load 20\n".to_string() + &at("/p/red", &format!("{a}/")));
+        script += &(go("/p/on") + &at("/p/on", &format!("{a}/p/red")));
+        script += &format!("back\nwait-load 20\n{}", at("/p/red", &format!("{a}/")));
+        script += &(go(&format!("{b}/np?{a}/p/forbidden")) + &at("/p/forbidden", ""));
+        script += "eval setTimeout(()=>{const l=document.createElement('a');l.href='/p/noreferrer';l.rel='noreferrer';document.body.appendChild(l);l.click()}),0\n";
+        script += &at("/p/noreferrer", "");
+        // Frames: of the site, blank, srcdoc and of another site.
+        script += &format!("open {a}/p/frames\nwait-load 20\n");
+        script += "eval window.got={},['/p/own',null,'doc','other'].forEach((u,i)=>{const f=document.createElement('iframe');if(u=='doc')f.srcdoc='x';else if(u=='other'){addEventListener('message',e=>got[3]=e.data);f.src='";
+        script += &format!("{b}/message'}}else if(u)f.src=u;f.onload=()=>{{if(i<3)got[i]=f.contentDocument.referrer}};document.body.appendChild(f)}}),1\n");
+        script += &format!("wait-eval [got[0],got[1],got[2],got[3]].join('|') {a}/p/frames|{a}/p/frames|{a}/|{a}/\n");
+        // A window the page opens.
+        script += &format!("open {a}/opener\nwait-load 20\nclick 50 50\nwait 1\nwait-eval location.pathname+'|'+document.referrer /p/popup|{a}/opener\n");
+        assert_eq!(s.run_script(&script), 0);
+        s.finish();
+    }
+}
