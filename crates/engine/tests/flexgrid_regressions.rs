@@ -261,3 +261,30 @@ fn an_inline_block_takes_no_baseline_from_the_cell_edges_of_a_table_inside_it() 
         <span id=a></span><span id=b><table><tr><td><div></div></td></tr></table></span>";
     assert_eq!(offsets(html, "#a, #b", "Top"), "0 0");
 }
+
+#[test]
+fn a_picture_with_a_width_and_a_percentage_maximum_is_compressible() {
+    // The logo gives way to the icons beside it, as in many shop headers.
+    let head = |logo: &str| format!(
+        "<!doctype html><style>* {{ box-sizing: border-box }} body {{ margin: 0 }} .head {{ display: grid; width: 330px; grid-template-areas: 'logo icons' 'search search' }} \
+         .logo {{ grid-area: logo; display: flex }} .icons {{ grid-area: icons; justify-self: end; width: 210px; height: 40px }} .search {{ grid-area: search; height: 40px }} \
+         h1 {{ display: flex; flex: 1 1 auto; margin: 0 }} canvas {{ width: 250px; max-width: 100%; height: auto; vertical-align: middle }}</style>\
+         <div class=head>{logo}<div class=icons></div><div class=search></div></div>"
+    );
+    let logo = "<canvas width=500 height=50></canvas>";
+    for nested in [format!("<div class=logo><h1><a href=x>{logo}</a></h1></div>"), format!("<div class=logo style='display: block'>{logo}</div>")] {
+        assert_eq!(offsets(&head(&nested), ".search, canvas", "Width"), "120 330", "{nested}");
+    }
+    // The contribution of the picture itself, in a line and as an item.
+    let small = |display: &str, style: &str| {
+        let html = format!("<!doctype html><style>* {{ box-sizing: border-box }}</style><div id=w style='width: min-content; display: {display}'><canvas width=300 height=30 style='{style}'></canvas></div>");
+        offsets(&html, "#w", "Width")
+    };
+    for display in ["block", "flex", "grid"] {
+        assert_eq!(small(display, "width: 250px; max-width: 100%"), "0", "{display}");
+        assert_eq!(small(display, "width: 250px; max-width: 100%; min-width: 40px"), "40", "{display}");
+        assert_eq!(small(display, "width: 250px; max-width: 100%; padding: 0 5px"), "10", "{display}");
+        assert_eq!(small(display, "width: 250px; max-width: 300px"), "250", "{display}");
+        assert_eq!(small(display, "width: 250px"), "250", "{display}");
+    }
+}

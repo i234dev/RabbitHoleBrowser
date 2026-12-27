@@ -7,7 +7,7 @@ use rabbithole_style::{BoxSizing, Clear, Length};
 
 /// A calc-size() is sized as its innermost basis. The math representation
 /// alone does not make a replaced element's min-content contribution zero.
-fn compressible_width(width: Length) -> bool {
+pub(crate) fn compressible_width(width: Length) -> bool {
     use rabbithole_style::{CalcSizeBasis, MathNode};
     let Some(node) = rabbithole_style::calc_size_of(width) else { return width.has_percent() };
     let mut basis = &*node;
@@ -235,6 +235,11 @@ impl<'a> Layouter<'a> {
                 };
                 kw_floor = Some((lo, hi));
                 (w.max(lo), w.max(hi))
+            } else if b.kind == BoxKind::Image && compressible_width(style.max_width) && !kw_min && !style.writing_mode.is_vertical() {
+                // A replaced element with a percentage maximum is compressible
+                // whatever its width: `width: 250px; max-width: 100%`
+                // (CSS Sizing 3 §5.2.2).
+                (0.0, w)
             } else {
                 (w, w)
             }
