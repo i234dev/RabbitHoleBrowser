@@ -90,6 +90,18 @@ fn only_links_within_the_origin_are_visited() {
 }
 
 #[test]
+fn a_link_to_a_part_of_the_page_is_visited_once_followed() {
+    let (engine, mut page) = load(r##"<!doctype html><a id="page" href="?">Page</a><a id="part" href="#part">Part</a><a id="rest" href="#rest">Rest</a>"##);
+    page.doc.set_attr(id(&page, "page"), "href", Some("./"));
+    engine.restyle(&mut page);
+    let visited = |page: &rabbithole_engine::Page| ["page", "part", "rest"].map(|n| page.state.visited.contains(&id(page, n)));
+    assert_eq!(visited(&page), [true, false, false]);
+    let url = Url::parse("https://example.test/#part").unwrap();
+    assert!(engine.navigate_fragment(&mut page, url, true, false).is_some());
+    assert_eq!(visited(&page), [true, true, false]);
+}
+
+#[test]
 fn visited_links_follow_subtree_removals_and_base_changes() {
     let (engine, mut page) = load(
         r#"<!doctype html><main id="container"><div id="remove"><a href="/other">Other</a></div>

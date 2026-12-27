@@ -3529,7 +3529,7 @@ impl Engine {
                 }
                 let Some(href) = el.attr("href") else { continue };
                 if !resolved.contains_key(href) {
-                    resolved.insert(href.to_string(), page.base_url.join(href.trim()).map(|u| u.without_fragment().to_string()));
+                    resolved.insert(href.to_string(), page.base_url.join(href.trim()).map(|u| u.to_string()));
                 }
                 let target = &resolved[href];
                 if target.as_ref().is_some_and(|t| t.starts_with(&within) && visited.contains(t)) {
@@ -3713,7 +3713,9 @@ impl Engine {
         if blocked_embed {
             loaded = self.loader.load_html("<!doctype html><body></body>", Url::parse("data:text/html,").expect("data URL"), viewport);
         }
-        self.visited.borrow_mut().insert(loaded.url.without_fragment().to_string());
+        // (Where it leads inside the document is another destination: a link
+        // to a part of the page is not visited until it is followed.)
+        self.visited.borrow_mut().extend([loaded.url.to_string(), loaded.url.without_fragment().to_string()]);
         let fonts = Rc::new(self.fonts.document_scope());
         // (The browser's own pages keep the bundled fonts.)
         if self.system_generics && (loaded.url.scheme != "about" || matches!(loaded.url.path.as_str(), "blank" | "srcdoc")) {
