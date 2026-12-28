@@ -2,9 +2,9 @@
 //! Windows, macOS).
 //!
 //! macOS has no shared memory: the changed tiles of a frame travel as pixel
-//! chunks into one browser-owned credit (`BUFFER_TILES`) and a tile's "slot"
-//! is its position in that credit. The browser copies them out as on
-//! Android and gives the credit back at once. Linux alone shows the slots
+//! chunks into browser-owned credits (`BUFFER_TILES`; one, more for a burst)
+//! and a tile's "slot" is its position in its credit. The browser copies them
+//! out as on Android and gives the credits back at once. Linux alone shows the slots
 //! themselves; Android, Windows and macOS copy.
 //!
 //! The browser grants a tab pools of tile slots in shared memory
@@ -90,26 +90,27 @@ pub(super) struct Prepared {
 }
 
 /// macOS: a tile frame prepared for chunks: the changed tiles in slot order
-/// and the credit they go to.
+/// by the credit they go to.
 #[cfg(target_os = "macos")]
 pub(super) struct ChunkedPrepared {
     pub prepared: Prepared,
-    pub pixels: Vec<TileBuf>,
-    pub credit: Option<u32>,
+    pub parts: Vec<(u32, Vec<TileBuf>)>,
 }
 
-/// The slots a tile frame names: how many, and the buffer of the first.
+/// The buffers a tile frame names, with how many slots of each. `None`: more
+/// buffers than a tab may hold.
 #[cfg(target_os = "macos")]
-pub(super) fn named_slots(wire: &[WireTile]) -> (usize, Option<u32>) {
-    let mut n = 0;
-    let mut first = None;
+pub(super) fn named_slots(wire: &[WireTile]) -> Option<Vec<(u32, usize)>> {
+    let mut named: Vec<(u32, usize)> = Vec::new();
     for t in wire {
-        if let WireTileData::Slot { buffer, .. } = t.data {
-            n += 1;
-            first.get_or_insert(buffer);
+        let WireTileData::Slot { buffer, .. } = t.data else { continue };
+        match named.iter().position(|(id, _)| *id == buffer) {
+            Some(i) => named[i].1 += 1,
+            None if named.len() == MAX_GRANTS => return None,
+            None => named.push((buffer, 1)),
         }
     }
-    (n, first)
+    Some(named)
 }
 
 /// Why a frame could not be prepared.
@@ -227,17 +228,30 @@ impl TileSender {
     }
 
     /// macOS: choose the tiles of `frame` the browser lacks and their
-    /// positions in one credit. `credit(bytes)` asks for it (not called when
-    /// nothing changed). The pixels go out as chunks of that credit.
+    /// positions in as few credits as hold them. `credit(bytes)` asks for one
+    /// (not called when nothing changed), `back(id)` returns one that will not
+    /// be used. The pixels go out as chunks of those credits.
+    ///
+    /// (One credit for a frame at most would hold up a page whose layers need
+    /// more once: the frame is not sent, so the next one wants as many tiles
+    /// again, and every one goes out as a whole canvas from then on.)
     #[cfg(target_os = "macos")]
-    pub fn prepare_chunked(&mut self, frame: &TiledFrame, credit: &mut dyn FnMut(usize) -> Option<u32>) -> Result<ChunkedPrepared, Need> {
+    pub fn prepare_chunked(&mut self, frame: &TiledFrame, credit: &mut dyn FnMut(usize) -> Option<u32>, back: &mut dyn FnMut(u32)) -> Result<ChunkedPrepared, Need> {
         let want = frame.updates.iter().filter(|u| matches!(u.data, TileData::Pixels(_)) && self.sent.get(&u.key) != Some(&u.gen)).count();
-        if want > SLOTS_PER_GRANT || max_grants() == 0 {
+        if want > SLOTS_PER_GRANT * max_grants() || max_grants() == 0 {
             return Err(Need::Full);
         }
-        let id = if want > 0 { Some(credit(GRANT_BYTES).ok_or(Need::Full)?) } else { None };
+        let mut parts: Vec<(u32, Vec<TileBuf>)> = Vec::new();
+        for n in 0..want.div_ceil(SLOTS_PER_GRANT) {
+            let Some(id) = credit(GRANT_BYTES) else {
+                parts.iter().for_each(|(id, _)| back(*id));
+                return Err(Need::Full);
+            };
+            parts.push((id, Vec::with_capacity((want - n * SLOTS_PER_GRANT).min(SLOTS_PER_GRANT))));
+        }
         self.open += 1;
-        let mut p = ChunkedPrepared { prepared: Prepared { wire: Vec::with_capacity(frame.updates.len()), reserved: Vec::new(), next: HashMap::with_capacity(frame.updates.len()) }, pixels: Vec::with_capacity(want), credit: id };
+        let mut p = ChunkedPrepared { prepared: Prepared { wire: Vec::with_capacity(frame.updates.len()), reserved: Vec::new(), next: HashMap::with_capacity(frame.updates.len()) }, parts };
+        let mut taken = 0;
         for u in &frame.updates {
             p.prepared.next.insert(u.key, u.gen);
             let held = self.sent.get(&u.key) == Some(&u.gen);
@@ -246,9 +260,11 @@ impl TileSender {
                 TileData::Unchanged => WireTileData::Unchanged,
                 TileData::Solid(c) => WireTileData::Solid(*c),
                 TileData::Pixels(px) => {
-                    let slot = p.pixels.len() as u32;
-                    p.pixels.push(px.clone());
-                    WireTileData::Slot { buffer: id.expect("a credit for the changed tiles"), slot }
+                    let (buffer, pixels) = &mut p.parts[taken / SLOTS_PER_GRANT];
+                    let slot = pixels.len() as u32;
+                    pixels.push(px.clone());
+                    taken += 1;
+                    WireTileData::Slot { buffer: *buffer, slot }
                 }
             };
             let patch = if matches!(data, WireTileData::Slot { .. }) { wire_patch(self.sent.get(&u.key), u) } else { None };
@@ -530,14 +546,14 @@ impl TileMirror {
         Ok((frame, r.unresolved))
     }
 
-    /// macOS: take a tile frame whose changed tiles are in `image`, the
-    /// pixels of credit `credit` (slot n is the n-th tile); they are copied
-    /// out, so the credit can go back at once.
+    /// macOS: take a tile frame whose changed tiles are in `images`, each the
+    /// pixels of a credit (slot n is its n-th tile); they are copied out, so
+    /// the credits can go back at once.
     #[cfg(target_os = "macos")]
-    pub fn apply_image(&mut self, tree: Arc<LayerTree>, wire: &[WireTile], credit: u32, image: &[u32]) -> Result<(TiledFrame, bool), Violation> {
+    pub fn apply_image(&mut self, tree: Arc<LayerTree>, wire: &[WireTile], images: &[(u32, &[u32])]) -> Result<(TiledFrame, bool), Violation> {
         let mode = &self.mode;
         let resolved = resolve_frame(&self.tiles, &self.starved, wire, &mut |buffer, slot, _| {
-            if buffer != credit { return Err(Violation::Buffer); }
+            let (_, image) = images.iter().find(|(id, _)| *id == buffer).ok_or(Violation::Buffer)?;
             let start = (slot as usize).checked_mul(TILE_PIXELS).ok_or(Violation::Slot)?;
             let px = image.get(start..start.checked_add(TILE_PIXELS).ok_or(Violation::Slot)?).ok_or(Violation::Slot)?;
             let Mode::Copy(mem) = mode;
@@ -957,7 +973,7 @@ mod chunk_tests {
 
     impl Cp {
         fn new(c: ChunkedPrepared) -> Cp {
-            Cp { pixels: c.pixels, credit: c.credit, wire: c.prepared.wire.clone(), inner: c.prepared }
+            Cp { credit: c.parts.first().map(|(id, _)| *id), pixels: c.parts.into_iter().flat_map(|(_, tiles)| tiles).collect(), wire: c.prepared.wire.clone(), inner: c.prepared }
         }
     }
 
@@ -973,19 +989,19 @@ mod chunk_tests {
         let t = tree();
         let asked = std::cell::RefCell::new(Vec::new());
         let mut credit = |bytes: usize| { asked.borrow_mut().push(bytes); Some(7) };
-        let p = Cp::new(s.prepare_chunked(&frame(&t, &[(0, 1, Some(0xaa)), (1, 1, None), (2, 2, Some(0xbb))]), &mut credit).unwrap());
+        let p = Cp::new(s.prepare_chunked(&frame(&t, &[(0, 1, Some(0xaa)), (1, 1, None), (2, 2, Some(0xbb))]), &mut credit, &mut |_| panic!("used")).unwrap());
         assert_eq!((p.pixels.len(), p.credit), (2, Some(7)));
-        let (got, resync) = m.apply_image(t.clone(), &p.wire, 7, &credit_image(&p)).unwrap();
+        let (got, resync) = m.apply_image(t.clone(), &p.wire, &[(7, &credit_image(&p))]).unwrap();
         assert!(!resync);
         let px = |f: &TiledFrame| f.updates.iter().map(|u| match &u.data { TileData::Pixels(b) => b.as_slice()[100], TileData::Solid(c) => *c, TileData::Unchanged => 0 }).collect::<Vec<_>>();
         assert_eq!(px(&got), vec![0xaa, 1, 0xbb]);
         let wire1 = p.wire.clone();
         s.commit(p.inner);
         // Only tile 2 changes: one tile travels; the others are `Unchanged` and cost no credit bytes.
-        let p = Cp::new(s.prepare_chunked(&frame(&t, &[(0, 1, Some(0xaa)), (1, 1, None), (2, 3, Some(0xcc))]), &mut credit).unwrap());
+        let p = Cp::new(s.prepare_chunked(&frame(&t, &[(0, 1, Some(0xaa)), (1, 1, None), (2, 3, Some(0xcc))]), &mut credit, &mut |_| panic!("used")).unwrap());
         assert_eq!(p.pixels.len(), 1);
         assert!(matches!(p.wire[0].data, WireTileData::Unchanged) && matches!(p.wire[1].data, WireTileData::Unchanged));
-        let (got2, resync) = m.apply_image(t.clone(), &p.wire, 7, &credit_image(&p)).unwrap();
+        let (got2, resync) = m.apply_image(t.clone(), &p.wire, &[(7, &credit_image(&p))]).unwrap();
         assert!(!resync);
         assert_eq!(px(&got2), vec![0xaa, 1, 0xcc]);
         let (TileData::Pixels(a), TileData::Pixels(b)) = (&got.updates[0].data, &got2.updates[0].data) else { panic!() };
@@ -993,13 +1009,13 @@ mod chunk_tests {
         s.commit(p.inner);
         // Nothing changed: no credit is asked for.
         let before = asked.borrow().len();
-        let p = Cp::new(s.prepare_chunked(&frame(&t, &[(0, 1, Some(0xaa)), (1, 1, None), (2, 3, Some(0xcc))]), &mut credit).unwrap());
+        let p = Cp::new(s.prepare_chunked(&frame(&t, &[(0, 1, Some(0xaa)), (1, 1, None), (2, 3, Some(0xcc))]), &mut credit, &mut |_| panic!("used")).unwrap());
         assert_eq!((p.credit, p.pixels.len(), asked.borrow().len()), (None, 0, before));
         assert!(asked.borrow().iter().all(|b| *b == GRANT_BYTES));
         // After a resync everything travels again.
         s.commit(p.inner);
         s.resync();
-        let p = Cp::new(s.prepare_chunked(&frame(&t, &[(0, 1, Some(0xaa)), (2, 3, Some(0xcc))]), &mut credit).unwrap());
+        let p = Cp::new(s.prepare_chunked(&frame(&t, &[(0, 1, Some(0xaa)), (2, 3, Some(0xcc))]), &mut credit, &mut |_| panic!("used")).unwrap());
         assert_eq!(p.pixels.len(), 2);
         drop(wire1);
     }
@@ -1008,9 +1024,53 @@ mod chunk_tests {
     fn a_frame_with_too_many_changes_or_no_credit_is_not_prepared() {
         let mut s = TileSender::default();
         let t = tree();
-        let many: Vec<_> = (0..(SLOTS_PER_GRANT as i32 + 1)).map(|c| (c, 1, Some(1))).collect();
-        assert_eq!(s.prepare_chunked(&frame(&t, &many), &mut |_| Some(1)).err(), Some(Need::Full));
-        assert_eq!(s.prepare_chunked(&frame(&t, &[(0, 1, Some(1))]), &mut |_| None).err(), Some(Need::Full));
+        let back = std::cell::RefCell::new(Vec::new());
+        let changed = |n: usize| (0..n as i32).map(|c| (c, 1, Some(1))).collect::<Vec<_>>();
+        assert_eq!(s.prepare_chunked(&frame(&t, &changed(SLOTS_PER_GRANT * MAX_GRANTS + 1)), &mut |_| Some(1), &mut |_| {}).err(), Some(Need::Full));
+        assert_eq!(s.prepare_chunked(&frame(&t, &[(0, 1, Some(1))]), &mut |_| None, &mut |id| back.borrow_mut().push(id)).err(), Some(Need::Full));
+        assert!(back.borrow().is_empty());
+        // The second credit is refused: the first goes back.
+        let mut ids = [Some(4), None].into_iter();
+        assert_eq!(s.prepare_chunked(&frame(&t, &changed(SLOTS_PER_GRANT + 1)), &mut |_| ids.next().unwrap(), &mut |id| back.borrow_mut().push(id)).err(), Some(Need::Full));
+        assert_eq!(*back.borrow(), [4]);
+    }
+
+    /// More tiles than a credit holds travel once, in several; then only what changes does.
+    #[test]
+    fn a_burst_takes_more_credits_and_the_next_frame_sends_what_changed() {
+        let (mut s, mut m) = (TileSender::default(), TileMirror::default());
+        // (A window 16 tiles wide.)
+        let mut t = (*tree()).clone();
+        t.layers[0].size_dev = (16 * 256, 10 * 256);
+        let t = Arc::new(t);
+        let n = SLOTS_PER_GRANT + 25;
+        let tiles = |last: u64| TiledFrame::new(t.clone(), (0..n).map(|i| TileUpdate {
+            key: TileKey { layer: 0, col: i as i32 % 16, row: i as i32 / 16 },
+            gen: if i == n - 1 { last } else { 1 },
+            data: TileData::Pixels(TileBuf::owned(Arc::new(vec![0xa0 + i as u32 + last as u32; TILE_PIXELS])).unwrap()),
+            patch: None,
+        }).collect());
+        let mut sent = 0;
+        for (last, want, credits) in [(1, n, 2), (2, 1, 1), (3, 1, 1)] {
+            let mut id = 6;
+            let p = s.prepare_chunked(&tiles(last), &mut |_| { id += 1; Some(id) }, &mut |_| panic!("used")).unwrap();
+            assert_eq!((p.parts.iter().map(|(_, t)| t.len()).sum::<usize>(), p.parts.len()), (want, credits));
+            sent += want * TILE_BYTES;
+            assert_eq!(named_slots(&p.prepared.wire), Some(p.parts.iter().map(|(id, t)| (*id, t.len())).collect()));
+            let images: Vec<(u32, Vec<u32>)> = p.parts.iter().map(|(id, t)| (*id, t.iter().flat_map(|t| t.as_slice().to_vec()).collect())).collect();
+            let images: Vec<(u32, &[u32])> = images.iter().map(|(id, px)| (*id, &px[..])).collect();
+            let (got, resync) = m.apply_image(t.clone(), &p.prepared.wire, &images).unwrap();
+            assert!(!resync);
+            assert_eq!(got.updates.len(), n);
+            let TileData::Pixels(px) = &got.updates[n - 1].data else { panic!("pixels") };
+            assert_eq!(px.as_slice()[9], 0xa0 + n as u32 - 1 + last as u32);
+            s.commit(p.prepared);
+        }
+        assert_eq!(sent, (n + 2) * TILE_BYTES);
+        // A frame names no more credits than a tab may hold.
+        let wire: Vec<_> = (0..MAX_GRANTS as u32 + 1).map(|c| WireTile { key: TileKey { layer: 0, col: c as i32, row: 0 }, gen: 9, data: WireTileData::Slot { buffer: c + 1, slot: 0 }, patch: None }).collect();
+        assert_eq!(named_slots(&wire), None);
+        assert_eq!(named_slots(&wire[1..]).map(|n| n.len()), Some(MAX_GRANTS));
     }
 
     #[test]
@@ -1020,13 +1080,13 @@ mod chunk_tests {
         let image = vec![5u32; 2 * TILE_PIXELS];
         let key = |c| TileKey { layer: 0, col: c, row: 0 };
         let w = |c, gen, data| WireTile { key: key(c), gen, data, patch: None };
-        assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 8, slot: 0 })], 7, &image).err(), Some(Violation::Buffer));
-        assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 7, slot: 2 })], 7, &image).err(), Some(Violation::Slot));
-        assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 7, slot: 1 }), w(1, 1, WireTileData::Slot { buffer: 7, slot: 1 })], 7, &image).err(), Some(Violation::Slot));
-        assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 7, slot: u32::MAX })], 7, &image).err(), Some(Violation::Slot));
-        m.apply_image(t.clone(), &[w(0, 5, WireTileData::Solid(1))], 7, &image).unwrap();
-        assert_eq!(m.apply_image(t.clone(), &[w(0, 4, WireTileData::Solid(1))], 7, &image).err(), Some(Violation::Generation));
-        let (f, resync) = m.apply_image(t.clone(), &[w(0, 5, WireTileData::Unchanged), w(1, 9, WireTileData::Unchanged)], 7, &image).unwrap();
+        assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 8, slot: 0 })], &[(7, &image)]).err(), Some(Violation::Buffer));
+        assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 7, slot: 2 })], &[(7, &image)]).err(), Some(Violation::Slot));
+        assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 7, slot: 1 }), w(1, 1, WireTileData::Slot { buffer: 7, slot: 1 })], &[(7, &image)]).err(), Some(Violation::Slot));
+        assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 7, slot: u32::MAX })], &[(7, &image)]).err(), Some(Violation::Slot));
+        m.apply_image(t.clone(), &[w(0, 5, WireTileData::Solid(1))], &[(7, &image)]).unwrap();
+        assert_eq!(m.apply_image(t.clone(), &[w(0, 4, WireTileData::Solid(1))], &[(7, &image)]).err(), Some(Violation::Generation));
+        let (f, resync) = m.apply_image(t.clone(), &[w(0, 5, WireTileData::Unchanged), w(1, 9, WireTileData::Unchanged)], &[(7, &image)]).unwrap();
         assert!(resync);
         assert_eq!(f.updates.len(), 1);
     }

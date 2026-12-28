@@ -62,10 +62,10 @@ enum Outbound {
     /// stays occupied through delivery and until the compositor releases it.
     #[cfg(target_os = "macos")]
     Frame { route: PixelRoute, canvas: Arc<Pixels>, payload: Vec<u8> },
-    /// The changed tiles of a tile frame, streamed into one credit before
+    /// The changed tiles of a tile frame by credit, streamed before
     /// the message that names them.
     #[cfg(target_os = "macos")]
-    Tiles { route: PixelRoute, tiles: Vec<crate::gui::content::TileBuf>, payload: Vec<u8> },
+    Tiles { parts: Vec<(PixelRoute, Vec<crate::gui::content::TileBuf>)>, payload: Vec<u8> },
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1281,6 +1281,11 @@ impl FrameCredits {
         self.released.notify_one();
     }
 
+    /// The credit is on its way back to the browser.
+    fn forget(&self, id: u32) {
+        lock(&self.slots).retain(|s| s.id != id);
+    }
+
     fn acquire(&self, out: &Out, tab: u64, epoch: u64, bytes: usize) -> Option<u32> {
         // The compositor can still hold the previous image while two new
         // frames are in flight. Use the last permitted credit on demand
@@ -1961,44 +1966,47 @@ fn free_tile_grants(out: &Out, tiles: &mut super::tile_pool::TileSender, tab: u6
     }
 }
 
-/// The macOS form: the changed tiles are streamed as chunks into one credit
-/// of the browser's, and the message that names them follows in order. False:
+/// The macOS form: the changed tiles are streamed as chunks into credits
+/// of the browser's (one, more for a burst), and the message that names them follows in order. False:
 /// nothing was sent (no credit, too many changes): the caller sends the canvas.
 #[cfg(target_os = "macos")]
 fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame, video: Option<&VideoInfo>) -> bool {
     // (What the browser would end this process for goes out as a canvas: a window too far down a page.)
     let Some(tiles) = frame.tiles.as_ref().filter(|t| crate::gui::content::tiles::tree_valid(&t.tree)) else { return false };
-    let prepared = match lock(&ctx.tiles).prepare_chunked(tiles, &mut |bytes| ctx.tile_credits.acquire(out, tab, epoch, bytes)) {
+    let prepared = match lock(&ctx.tiles).prepare_chunked(tiles, &mut |bytes| ctx.tile_credits.acquire(out, tab, epoch, bytes), &mut |id| ctx.tile_credits.release(id)) {
         Ok(p) => p,
         Err(_) => return false,
     };
     let mut w = Writer::new();
-    let credit = prepared.credit;
-    let pixels = prepared.pixels;
-    let prepared = prepared.prepared;
+    let super::tile_pool::ChunkedPrepared { prepared, parts } = prepared;
+    let credits: Vec<u32> = parts.iter().map(|(id, _)| *id).collect();
     let len = super::protocol::write_tile_frame_message(&mut w, tab, epoch, |w| {
         write_frame_metadata(w, frame, video);
         super::codec::encode_tiles(&tiles.tree, &prepared.wire, w);
     });
     if len > super::transport::MAX_PAYLOAD - 64 {
-        if let Some(id) = credit { ctx.tile_credits.release(id); }
+        credits.iter().for_each(|id| ctx.tile_credits.release(*id));
+        lock(&ctx.tiles).rollback(prepared);
         return false;
     }
-    let written = pixels.len() * crate::gui::content::tiles::TILE_BYTES;
+    let written = parts.iter().map(|(_, tiles)| tiles.len()).sum::<usize>() * crate::gui::content::tiles::TILE_BYTES;
     let payload = w.buf;
-    let sent = match credit {
-        // The writer emits the chunks and the message in FIFO order with the tab's other messages.
-        Some(buffer) => {
-            let route = PixelRoute { tab, epoch, kind: super::protocol::BUFFER_TILES, stream: 0, buffer };
-            out.0.send(Outbound::Tiles { route, tiles: pixels, payload }).is_ok()
-        }
-        None => out.0.send(Outbound::Control(payload)).is_ok(),
+    // The writer emits the chunks and the message in FIFO order with the tab's other messages.
+    let sent = if parts.is_empty() { out.0.send(Outbound::Control(payload)).is_ok() } else {
+        let parts = parts.into_iter().map(|(buffer, tiles)| (PixelRoute { tab, epoch, kind: super::protocol::BUFFER_TILES, stream: 0, buffer }, tiles)).collect();
+        out.0.send(Outbound::Tiles { parts, payload }).is_ok()
     };
     if sent {
         lock(&ctx.tiles).commit(prepared);
         crate::gui::scrollstats::add(crate::gui::scrollstats::C::CopyBytes, written as u64);
-    } else if let Some(id) = credit {
-        ctx.tile_credits.release(id);
+        // The credits beyond the first were for a burst: their memory goes back behind the frame.
+        for id in credits.into_iter().skip(1) {
+            ctx.tile_credits.forget(id);
+            out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: super::protocol::BUFFER_TILES, stream: 0, buffer: id });
+        }
+    } else {
+        credits.iter().for_each(|id| ctx.tile_credits.release(*id));
+        lock(&ctx.tiles).rollback(prepared);
     }
     sent
 }
@@ -2095,13 +2103,15 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Outbound>) {
                 payload
             }
             #[cfg(target_os = "macos")]
-            Outbound::Tiles { route, tiles, payload } => {
-                let parts: Vec<&[u8]> = tiles.iter().map(|t| {
-                    let px = t.as_slice();
-                    // SAFETY: an initialized u32 slice viewed as its bytes; the tiles are immutable and live until the send returns.
-                    unsafe { std::slice::from_raw_parts(px.as_ptr().cast::<u8>(), std::mem::size_of_val(px)) }
-                }).collect();
-                if !send_pixel_parts(&channel, route, tiles.len() * crate::gui::content::tiles::TILE_BYTES, &parts) { return; }
+            Outbound::Tiles { parts, payload } => {
+                for (route, tiles) in &parts {
+                    let bytes: Vec<&[u8]> = tiles.iter().map(|t| {
+                        let px = t.as_slice();
+                        // SAFETY: an initialized u32 slice viewed as its bytes; the tiles are immutable and live until the send returns.
+                        unsafe { std::slice::from_raw_parts(px.as_ptr().cast::<u8>(), std::mem::size_of_val(px)) }
+                    }).collect();
+                    if !send_pixel_parts(&channel, *route, tiles.len() * crate::gui::content::tiles::TILE_BYTES, &bytes) { return; }
+                }
                 payload
             }
         };
