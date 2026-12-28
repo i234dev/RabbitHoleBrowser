@@ -2111,13 +2111,14 @@ impl Engine {
                 let loading = loading_sandbox(page, node, page.frames.children[i].popup);
                 let (page_url_for_blank, page_source) = (page.url.clone(), page.navigation_source_url());
                 let requester = origin_of(page);
+                let mut loader = base_loader.clone();
+                loader.frame_network_policy(page, node, page.frames.children[i].popup);
                 let c = &mut page.frames.children[i];
                 if !allowed {
                     c.block_navigation(self);
                     continue;
                 }
                 let vp = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
-                let mut loader = base_loader.clone();
                 // A sandboxed iframe without allow-scripts runs no scripts.
                 if frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node) {
                     loader.load_scripts = false;
@@ -2390,6 +2391,7 @@ impl Engine {
         let blank = Url::parse("about:blank").expect("about:blank");
         let mut loader = self.loader.for_files_of(page);
         loader.sandbox = loading_sandbox(page, node, popup);
+        loader.frame_network_policy(page, node, popup);
         let mut loaded = loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
         loaded.referrer = blank_referrer(page.url.clone(), &page.navigation_source_url(), loader.sandbox.opaque_origin);
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
@@ -2934,7 +2936,7 @@ impl Engine {
     /// directive names (`application/reports+json`), else to the
     /// `report-uri` endpoints of the policy (`application/csp-report`).
     /// `referrer_policy` is the response's.
-    fn send_frame_ancestors_report(&self, url: &Url, referrer_policy: rabbithole_net::ReferrerPolicy, violation: &rabbithole_net::csp::Violation, endpoints: &[String], group: Option<&str>, named: &[(String, String)]) {
+    fn send_frame_ancestors_report(&self, url: &Url, referrer_policy: rabbithole_net::ReferrerPolicy, violation: &rabbithole_net::csp::Violation, endpoints: &[String], group: Option<&str>, named: &[(String, String)], restrictions: rabbithole_net::local_network::Restrictions) {
         // CSP3 "strip URL for use in reports".
         let mut url = url.without_fragment();
         url.username.clear();
@@ -2966,6 +2968,7 @@ impl Engine {
         for mut request in requests {
             request.dest = rabbithole_net::Destination::Empty;
             let mut fetcher = self.loader.fetcher.clone();
+            fetcher.restrict_local_network(restrictions);
             // A report never writes to or reads from the filesystem.
             fetcher.local_files = rabbithole_net::LocalFiles::Refused;
             std::thread::spawn(move || {
@@ -3052,7 +3055,7 @@ impl Engine {
                 let ancestors = ancestor_origins_of(page);
                 let (blocked, reports) = frame_response_blocked(&p.csp_headers, p.x_frame_options.as_deref(), &p.url, &ancestors);
                 for (violation, endpoints, group) in &reports {
-                    self.send_frame_ancestors_report(&p.url, p.referrer_policy.unwrap_or_default(), violation, endpoints, group.as_deref(), &p.reporting_endpoints);
+                    self.send_frame_ancestors_report(&p.url, p.referrer_policy.unwrap_or_default(), violation, endpoints, group.as_deref(), &p.reporting_endpoints, p.network_restrictions);
                 }
                 if blocked {
                     // An empty document with an opaque origin: the parent
@@ -3209,6 +3212,7 @@ impl Engine {
         let sandbox = self.frame_sandbox(page, node);
         let mut loader = self.loader.for_files_of(page);
         loader.sandbox = loading_sandbox(page, node, false);
+        loader.frame_network_policy(page, node, false);
         refuse_files_if_opaque(&mut loader);
         let Some(frame) = page.frame_mut(node) else { return };
         let Some(srcdoc) = frame.page.as_ref().and_then(|child| child.srcdoc.clone()) else { return };
@@ -3531,6 +3535,7 @@ impl Engine {
         let mut loader = self.loader.for_files_of(page);
         loader.sandbox = loading_sandbox(page, node, popup);
         loader.fetcher.timing = None;
+        loader.frame_network_policy(page, node, popup);
         let ancestors = if popup { Vec::new() } else { ancestor_origins_of(page) };
         if req.url.scheme == "about" {
             refuse_files_if_opaque(&mut loader);
@@ -3557,7 +3562,10 @@ impl Engine {
         }
         if worker_allowed && self.service_workers.controls_navigation(&request.url) {
             match self.begin_service_worker_navigation(request.clone(), viewport) {
-                Ok(Some(navigation)) => return FrameFetch::ServiceWorker { navigation: Box::new(navigation), loader: Box::new(loader), viewport },
+                Ok(Some(mut navigation)) => {
+                    navigation.network_restrictions = loader.network_policy.restrictions;
+                    return FrameFetch::ServiceWorker { navigation: Box::new(navigation), loader: Box::new(loader), viewport };
+                }
                 Err(error) => return FrameFetch::document(loaded_frame_document(Err(error.to_string()))),
                 Ok(None) => {}
             }

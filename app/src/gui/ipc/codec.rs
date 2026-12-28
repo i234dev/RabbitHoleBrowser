@@ -35,6 +35,7 @@ use rabbithole_engine::net::{Initiator,
 };
 use rabbithole_engine::net::{FetchError, Response, ResponseType};
 use rabbithole_engine::net::csp::{FormAction, RefusedForm};
+use rabbithole_engine::net::local_network::Restrictions as NetworkRestrictions;
 use rabbithole_engine::net::local_network::AddressSpace;
 use rabbithole_engine::net::CookieContext;
 use rabbithole_engine::script::{WindowInfo, WindowMessage, WindowOpenRequest};
@@ -468,6 +469,18 @@ impl Decode for WindowInfo {
             closed: bool::decode(r)?,
             name: String::decode(r)?,
         })
+    }
+}
+
+impl Encode for NetworkRestrictions {
+    fn encode(&self, w: &mut Writer) {
+        self.deny_local.encode(w);
+        self.deny_loopback.encode(w);
+    }
+}
+impl Decode for NetworkRestrictions {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(Self { deny_local: bool::decode(r)?, deny_loopback: bool::decode(r)? })
     }
 }
 

@@ -42,6 +42,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySe
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use rabbithole_engine::net::local_network::Restrictions as NetworkRestrictions;
 use rabbithole_engine::net::{AbortHandle, CancelToken, Initiator, CookieBroker, FetchError, Fetcher, LocalCookieBroker, LocalNetworkBroker, NetworkBroker, RedirectCheck, Request, Url};
 use rabbithole_engine::script::WindowHost;
 use rabbithole_engine::{FileStorageBroker, IdbChange, Loader, LocalStorage, StorageBroker};
@@ -559,7 +560,7 @@ struct Process {
     /// Kinds of refusal already logged.
     refused: Mutex<HashSet<&'static str>>,
     /// The tab a request or WebSocket id belongs to (`NetTab`), until its start.
-    net_tabs: Mutex<HashMap<u64, (u64, u64)>>,
+    net_tabs: Mutex<HashMap<u64, (u64, u64, NetworkRestrictions)>>,
     /// Verified media starts, partitioned by browser-resolved tab and credentials.
     orb_media: rabbithole_engine::net::orb::MediaRanges<OrbScope>,
     /// The sandbox layers the renderer reported (None: not reported yet; an
@@ -617,6 +618,7 @@ struct TabEntryRef {
     entry: Arc<TabEntry>,
     tab: u64,
     epoch: u64,
+    restrictions: NetworkRestrictions,
 }
 
 #[derive(Default)]
@@ -692,6 +694,7 @@ impl Process {
                 if let Some(network) = &lock(&t.entry.loader).fetcher.local_network {
                     fetcher.local_network = Some(network.clone());
                 }
+                fetcher.restrict_local_network(t.restrictions);
                 let s = lock(&t.entry.settings);
                 let top = lock(&t.entry.top).clone();
                 // No navigation yet: no page to be exempt.
@@ -716,9 +719,9 @@ impl Process {
 
     /// The tab a request id said it belongs to, if the process has that tab.
     fn take_net_tab(&self, id: u64) -> Option<Arc<TabEntryRef>> {
-        let (tab, epoch) = lock(&self.net_tabs).remove(&id)?;
+        let (tab, epoch, restrictions) = lock(&self.net_tabs).remove(&id)?;
         let entry = self.entry(tab, epoch)?;
-        Some(Arc::new(TabEntryRef { entry, tab, epoch }))
+        Some(Arc::new(TabEntryRef { entry, tab, epoch, restrictions }))
     }
 
     fn update_settings(&self, settings: &ContentSettings) {
@@ -737,7 +740,7 @@ impl Process {
         // Publish the owner together with the stream. Closing a tab drops
         // the tabs lock before looking here, so it cannot miss this stream.
         let tab = match nav {
-            Some((tab, epoch)) => self.entry(tab, epoch).map(|entry| Arc::new(TabEntryRef { entry, tab, epoch })),
+            Some((tab, epoch)) => self.entry(tab, epoch).map(|entry| Arc::new(TabEntryRef { entry, tab, epoch, restrictions: Default::default() })),
             None => self.take_net_tab(id),
         };
         let stream = Arc::new(NetStream::new(tab, cancel_on_close));
@@ -2059,14 +2062,14 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 process.send(&ToRenderer::Reply { id, payload: reply });
             }
         }
-        ToBrowser::NetTab { id, tab, epoch } => {
+        ToBrowser::NetTab { id, tab, epoch, restrictions } => {
             // Bounded: ids that never start are only remembered up to a cap.
             let mut tabs = lock(&process.net_tabs);
             if tabs.len() < 4 * MAX_STREAMS {
-                tabs.insert(id, (tab, epoch));
+                tabs.insert(id, (tab, epoch, restrictions));
             }
         }
-        ToBrowser::Preconnect { tab, epoch, url, initiator } => preconnect(process, tab, epoch, url, initiator),
+        ToBrowser::Preconnect { tab, epoch, url, initiator, restrictions } => preconnect(process, tab, epoch, url, initiator, restrictions),
         ToBrowser::NetStart { id, req, cancellable, has_redirect_check } => start_net(process, id, req, cancellable, has_redirect_check, None),
         ToBrowser::NetStartNav { id, tab, epoch, req, cancellable, has_redirect_check } => start_net(process, id, req, cancellable, has_redirect_check, Some((tab, epoch))),
         ToBrowser::NetAck { id, bytes } => {
@@ -2427,7 +2430,7 @@ fn spawn_stream_thread(name: String, f: impl FnOnce() + Send + 'static) -> bool 
 
 /// `Preconnect`: the checks of a subresource request of that document, then
 /// the connection alone (the fetcher starts its own thread).
-fn preconnect(process: &Arc<Process>, tab: u64, epoch: u64, url: Url, initiator: Initiator) {
+fn preconnect(process: &Arc<Process>, tab: u64, epoch: u64, url: Url, initiator: Initiator, restrictions: NetworkRestrictions) {
     let Some(entry) = process.entry(tab, epoch) else { return };
     if !lock(&entry.preconnects).allow(Instant::now()) {
         return;
@@ -2444,7 +2447,7 @@ fn preconnect(process: &Arc<Process>, tab: u64, epoch: u64, url: Url, initiator:
         return;
     }
     let slot = HeldSlot(process.clone());
-    let tab = TabEntryRef { entry, tab, epoch };
+    let tab = TabEntryRef { entry, tab, epoch, restrictions };
     let fetcher = process.fetcher_for(Some(&tab), plan.credentials);
     (LocalNetworkBroker { fetcher }).preconnect_holding(&plan.request.url, plan.request.client(), Box::new(slot));
 }
@@ -4739,9 +4742,9 @@ pub(crate) mod tests {
         let page = Initiator::of(&u("http://127.0.0.1/"));
         let mut with_login = to_named.clone();
         with_login.username = "a".into();
-        raw.send(&ToBrowser::Preconnect { tab: 9, epoch: 1, url: to_unknown, initiator: page.clone() });
-        raw.send(&ToBrowser::Preconnect { tab: 1, epoch: 1, url: with_login, initiator: page.clone() });
-        raw.send(&ToBrowser::Preconnect { tab: 1, epoch: 1, url: to_good, initiator: page });
+        raw.send(&ToBrowser::Preconnect { tab: 9, epoch: 1, url: to_unknown, initiator: page.clone(), restrictions: Default::default() });
+        raw.send(&ToBrowser::Preconnect { tab: 1, epoch: 1, url: with_login, initiator: page.clone(), restrictions: Default::default() });
+        raw.send(&ToBrowser::Preconnect { tab: 1, epoch: 1, url: to_good, initiator: page, restrictions: Default::default() });
         // Messages are served in order: the good one arriving means the others
         // were judged.
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -4772,10 +4775,10 @@ pub(crate) mod tests {
             assert!(process.take_slot());
             HeldSlot(process.clone())
         }).collect();
-        preconnect(&process, 1, 1, to_first, page.clone());
+        preconnect(&process, 1, 1, to_first, page.clone(), Default::default());
         assert_eq!(process.active.load(Ordering::SeqCst), PRECONNECT_SLOTS);
         drop(held);
-        preconnect(&process, 1, 1, to_second, page);
+        preconnect(&process, 1, 1, to_second, page, Default::default());
         let deadline = Instant::now() + Duration::from_secs(10);
         let until = |what: &str, done: &dyn Fn() -> bool| {
             while !done() {
@@ -7024,7 +7027,7 @@ pub(crate) mod tests {
         ];
         for (path, dest, mode, blocked) in table {
             id += 1;
-            raw.send(&ToBrowser::NetTab { id, tab: 1, epoch: 1 });
+            raw.send(&ToBrowser::NetTab { id, tab: 1, epoch: 1, restrictions: Default::default() });
             let result = raw.fetch(id, element_request(&format!("{b}{path}"), *dest, &a, *mode));
             assert_eq!(result.is_err(), *blocked, "{path} for {dest:?} {mode:?}: {:?}", result.as_ref().map(|r| r.0.status));
             if *blocked && *mode != Some(RequestMode::Cors) {
@@ -7073,7 +7076,7 @@ pub(crate) mod tests {
         ];
         for (id, (url, dest, mode, blocked)) in table.into_iter().enumerate() {
             let id = id as u64 + 1;
-            raw.send(&ToBrowser::NetTab { id, tab: 1, epoch: 1 });
+            raw.send(&ToBrowser::NetTab { id, tab: 1, epoch: 1, restrictions: Default::default() });
             let result = raw.fetch(id, element_request(&url, dest, &a, mode));
             assert_eq!(result.is_err(), blocked, "{url} for {dest:?} {mode:?}: {:?}", result.as_ref().map(|r| r.0.status));
             if let Err(e) = result {
@@ -7303,6 +7306,9 @@ pub(crate) mod tests {
         let expired = renderer::tab_fetcher_for_tests(&net, &rpc, 10, 6);
         let owner = Initiator::of(&page);
         let foreign = Initiator::of(&u("https://page.test:9443/"));
+        let mut frame = tab.clone();
+        frame.restrict_local_network(NetworkRestrictions { deny_local: true, deny_loopback: false });
+        assert_eq!(frame.network_permission(&owner, AddressSpace::Local), Some(false));
         assert_eq!(tab.network_permission(&owner, AddressSpace::Local), Some(true));
         assert_eq!(tab.network_permission(&owner, AddressSpace::Loopback), Some(false));
         assert_eq!(tab.network_permission(&foreign, AddressSpace::Local), Some(false));
@@ -7326,7 +7332,7 @@ pub(crate) mod tests {
         let _two = rig_tab(&process, 2, 8, &cfg, &other.to_string());
 
         let network = |tab, epoch| {
-            lock(&process.net_tabs).insert(1, (tab, epoch));
+            lock(&process.net_tabs).insert(1, (tab, epoch, Default::default()));
             let owner = process.take_net_tab(1);
             process.fetcher_for(owner.as_deref(), false).local_network.unwrap()
         };
@@ -7366,7 +7372,7 @@ pub(crate) mod tests {
         let (_entry, rx) = rig_tab(&process, 1, 1, &cfg, &page);
         let raw = Raw::new(end);
         let get = |id: u64, url: String| {
-            raw.send(&ToBrowser::NetTab { id, tab: 1, epoch: 1 });
+            raw.send(&ToBrowser::NetTab { id, tab: 1, epoch: 1, restrictions: Default::default() });
             raw.send(&ToBrowser::NetStart { id, req: Request::get(u(&url)).from_client(Initiator::of(&u(&page))).with_dest(Destination::Empty).with_mode(RequestMode::NoCors, CredentialsMode::Include), cancellable: true, has_redirect_check: false });
         };
         let question = |rx: &Received| until(rx, 10, |m| matches!(m, FromContent::SignIn(_)));

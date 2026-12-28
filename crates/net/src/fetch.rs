@@ -1497,6 +1497,16 @@ impl Fetcher {
         self.network_broker.as_ref().map_or_else(|| self.local_network.is_some(), |b| b.checks_local_network())
     }
 
+    /// Tighten this loader's requests, including socket and worker clones.
+    /// The browser still checks the origin and the actual peer independently.
+    pub fn restrict_local_network(&mut self, extra: crate::local_network::Restrictions) {
+        if extra == Default::default() { return; }
+        if let Some(network) = &mut self.local_network { network.restrict(extra); }
+        if let Some(broker) = self.network_broker.as_ref().and_then(|b| b.restricted_network(extra)) {
+            self.network_broker = Some(broker);
+        }
+    }
+
     /// The two Permissions API entries are read-only to scripts.
     pub fn network_permission(&self, client: &Initiator, space: AddressSpace) -> Option<bool> {
         let Initiator::Page(page) = client else { return Some(false) };

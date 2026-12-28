@@ -45,6 +45,7 @@ pub(crate) struct Resolver<'a> {
     pub cache: &'a Cache,
     /// The document's Resource Timing records.
     pub timings: &'a crate::ResourceTimings,
+    pub restrictions: rabbithole_net::local_network::Restrictions,
 }
 
 /// A checked same-origin request.
@@ -64,7 +65,7 @@ impl Prepared {
 impl<'a> Resolver<'a> {
     pub fn for_page(loader: &'a Loader, page: &'a Page) -> Self {
         Self { loader, page_url: &page.url, inherited_origin: page.frame_origin.as_deref(), document: &page.url,
-            base: &page.base_url, referrer_policy: page.referrer_policy, cache: &page.svg_filters, timings: &page.resource_timings }
+            base: &page.base_url, referrer_policy: page.referrer_policy, cache: &page.svg_filters, timings: &page.resource_timings, restrictions: page.network_restrictions }
     }
 
     fn within_budget(&self) -> bool {
@@ -91,6 +92,7 @@ impl<'a> Resolver<'a> {
         request.set_client(rabbithole_net::Initiator::page(&origin)?);
         let mut fetcher = self.loader.fetcher.clone();
         crate::report_timings_to(&mut fetcher, self.timings);
+        fetcher.restrict_local_network(self.restrictions);
         fetcher.max_body = max_body;
         Some(Prepared { fetcher, request, origin })
     }

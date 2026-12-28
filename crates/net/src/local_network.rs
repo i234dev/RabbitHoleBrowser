@@ -65,6 +65,29 @@ pub fn declared_local(url: &Url) -> bool {
     host.ends_with(".local") || literal.is_ok_and(|ip| AddressSpace::of(ip) == AddressSpace::Local)
 }
 
+/// Additional Permissions Policy restrictions inside one renderer. They
+/// can only remove features from a browser-approved document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Restrictions {
+    pub deny_local: bool,
+    pub deny_loopback: bool,
+}
+
+impl Restrictions {
+    pub fn include(&mut self, other: Self) {
+        self.deny_local |= other.deny_local;
+        self.deny_loopback |= other.deny_loopback;
+    }
+
+    pub fn denies(self, space: AddressSpace) -> bool {
+        match space {
+            AddressSpace::Public => false,
+            AddressSpace::Local => self.deny_local,
+            AddressSpace::Loopback => self.deny_loopback,
+        }
+    }
+}
+
 /// A question may wait for the user while the frame navigates, even to
 /// the same origin. It must not keep the previous document alive.
 #[derive(Clone, Debug, Default)]
@@ -100,12 +123,23 @@ struct Document {
     loopback: bool,
 }
 
+impl Document {
+    fn restricted(&self, restrictions: Restrictions) -> Self {
+        Self {
+            local: self.local && !restrictions.deny_local,
+            loopback: self.loopback && !restrictions.deny_loopback,
+            ..self.clone()
+        }
+    }
+}
+
 /// Browser-owned provenance of a document, shared by its loader clones
 /// (including worker loaders). Each frame receives its own document cell.
 #[derive(Clone, Default)]
 pub struct LocalNetwork {
     document: Arc<RwLock<Option<Arc<Document>>>>,
     permission: Option<Arc<dyn Permission>>,
+    restrictions: Restrictions,
 }
 
 impl std::fmt::Debug for LocalNetwork {
@@ -125,7 +159,14 @@ impl LocalNetwork {
         Self {
             document: Arc::new(RwLock::new(self.current().map(Arc::new))),
             permission: self.permission.clone(),
+            restrictions: self.restrictions,
         }
+    }
+
+    /// Apply to a loader clone. Restrictions travel down the frame tree
+    /// without changing the owner or its other children.
+    pub(crate) fn restrict(&mut self, restrictions: Restrictions) {
+        self.restrictions.include(restrictions);
     }
 
     /// A new renderer starts the first navigation on behalf of the
@@ -136,7 +177,7 @@ impl LocalNetwork {
     }
 
     fn current(&self) -> Option<Document> {
-        self.document.read().ok()?.as_deref().cloned()
+        self.document.read().ok()?.as_deref().map(|doc| doc.restricted(self.restrictions))
     }
 
     pub fn represents(&self, client: &Initiator) -> bool {
@@ -184,7 +225,11 @@ impl LocalNetwork {
                 match current.as_deref().and_then(Option::as_ref).filter(|d| d.origin == url.origin()) {
                     Some(doc) => {
                         scope.document = Some(Arc::downgrade(doc));
-                        if doc.space == AddressSpace::Public { Source::Web((**doc).clone()) } else { Source::Local }
+                        if doc.space == AddressSpace::Public {
+                            Source::Web(doc.restricted(self.restrictions))
+                        } else {
+                            Source::Local
+                        }
                     }
                     None => Source::Unknown,
                 }
@@ -348,6 +393,31 @@ mod tests {
         policy.forget_document();
         assert!(!check().allows(target));
         assert!(!local.allows(target));
+    }
+
+    #[test]
+    fn a_restricted_loader_and_its_workers_cannot_use_the_owners_grant() {
+        let mut owner = crate::Fetcher::isolated();
+        let authority = LocalNetwork::new(Arc::new(Grant(AtomicBool::new(true))));
+        let page = url("https://page.test/");
+        let client = Initiator::of(&page);
+        authority.delivered(&page, Some(ip("192.0.2.1")), true, true);
+        owner.local_network = Some(authority);
+        let mut child = owner.clone();
+        child.restrict_local_network(Restrictions { deny_local: true, deny_loopback: false });
+        let mut worker = child.clone();
+        worker.restrict_local_network(Restrictions { deny_local: false, deny_loopback: true });
+        let request = |f: &crate::Fetcher| f.local_network.as_ref().unwrap().request(&client, false, None);
+        let local = ip("10.0.0.8");
+        assert!(request(&owner).allows(local));
+        assert!(!request(&child).allows(local));
+        assert!(!request(&worker).allows(local));
+        assert!(request(&worker).allows(ip("192.0.2.2")));
+        assert!(request(&child).mixed_target(&url("http://10.0.0.8/"), None).is_none());
+        let replacement = LocalNetwork::new(Arc::new(Grant(AtomicBool::new(true))));
+        replacement.inherit(child.local_network.as_ref().unwrap());
+        assert!(!replacement.request(&client, false, None).allows(local));
+        assert!(request(&owner).allows(local));
     }
 
     #[test]

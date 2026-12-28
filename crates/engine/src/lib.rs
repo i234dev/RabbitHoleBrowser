@@ -553,6 +553,7 @@ pub struct Loader {
     /// Of the document of a frame, while it is requested: the origins of its
     /// ancestors. A response they may not embed asks for nothing.
     pub(crate) embedded_in: Vec<String>,
+    network_policy: permissions_policy::NetworkPolicy,
     /// The object URLs a batch of images asks for, read from their page's
     /// store when they were asked for (workers cannot reach it).
     pub(crate) blobs: Arc<HashMap<String, Response>>,
@@ -920,6 +921,8 @@ impl Loader {
         let mut loader = self.clone();
         loader.report_to(&page.resource_timings);
         loader.fetcher.local_files = page_files(page.local_files);
+        loader.network_policy.restrictions.include(page.network_restrictions);
+        loader.fetcher.restrict_local_network(page.network_restrictions);
         loader.origin = Some(frames::serialize_origin(&frames::page_origin(page)));
         loader.client = Some(page.client());
         loader
@@ -1174,6 +1177,7 @@ pub struct LoadedPage {
     pub x_frame_options: Option<String>,
     /// The response's `Permissions-Policy` header values joined with ", ".
     pub permissions_policy: Option<String>,
+    network_restrictions: rabbithole_net::local_network::Restrictions,
     /// The response's `Reporting-Endpoints` (name, absolute URL).
     pub reporting_endpoints: Vec<(String, String)>,
     /// The Resource Timing records of this document's own requests.
@@ -1280,6 +1284,7 @@ impl Default for Loader {
             defer_offscreen_images: images::image_defer_default(),
             defer_scripts: false,
             embedded_in: Vec::new(),
+            network_policy: Default::default(),
             blobs: Arc::default(),
             xml_documents: false,
             early: None,
@@ -1387,7 +1392,9 @@ impl Loader {
         let sandbox = self.sandbox.restrict(frames::response_sandbox(headers, url));
         let load_scripts = self.load_scripts && !sandbox.scripts_disabled;
         let early = self.defer_scripts.then(Arc::default);
-        Loader { initiator: Some(url.clone()), origin: None, client: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), sandbox, load_scripts, early, embedded_in: Vec::new(), ..self.clone() }
+        let mut bound = Loader { initiator: Some(url.clone()), origin: None, client: None, referrer_policy: header_policy, element_referrer_policies: Arc::default(), sandbox, load_scripts, early, embedded_in: Vec::new(), ..self.clone() };
+        bound.bind_network_policy(url, headers);
+        bound
     }
 
     /// `parsed`: the document, if it was parsed while it arrived, and its
@@ -1520,7 +1527,7 @@ impl Loader {
                 _ => None,
             }
         };
-        let bound = Loader {
+        let mut bound = Loader {
             fetcher,
             timings: Some(resource_timings.clone()),
             initiator,
@@ -1530,6 +1537,8 @@ impl Loader {
             element_referrer_policies: Arc::new(element_referrer_policies(&doc, &base)),
             ..self.clone()
         };
+        // Synthetic documents such as srcdoc have no HTTP response.
+        if bound.network_policy.has_container() { bound.bind_network_policy(&url, &[]); }
         let local = matches!(url.scheme.as_str(), "about" | "data" | "blob");
         let mut loaded = bound.load_bound_document(doc, url, fallback_base, viewport);
         loaded.resource_timings = resource_timings;
@@ -1663,6 +1672,7 @@ impl Loader {
             style_refusals,
             x_frame_options: None,
             permissions_policy: None,
+            network_restrictions: self.network_policy.restrictions,
             reporting_endpoints: Vec::new(),
             referrer: String::new(),
             resource_timings: ResourceTimings::default(),
@@ -3160,6 +3170,7 @@ pub struct Page {
     pub csp_headers: Vec<(String, bool)>,
     /// The `Permissions-Policy` header of the document's response.
     pub permissions_policy: Option<String>,
+    network_restrictions: rabbithole_net::local_network::Restrictions,
     /// The response's `Reporting-Endpoints` (name, absolute URL).
     pub reporting_endpoints: Vec<(String, String)>,
     /// The Resource Timing records of this document's own requests.
@@ -3599,6 +3610,7 @@ impl Engine {
         }
         let mut fetcher = self.loader.fetcher.clone();
         report_timings_to(&mut fetcher, &page.resource_timings);
+        fetcher.restrict_local_network(page.network_restrictions);
         fetcher.local_files = page_files(page.local_files);
         fetcher.max_body = 4 * 1024 * 1024;
         let policy = page.referrer_policy;
@@ -3794,6 +3806,7 @@ impl Engine {
             referrer_policy,
             csp_headers: loaded.csp_headers,
             permissions_policy: loaded.permissions_policy,
+            network_restrictions: loaded.network_restrictions,
             reporting_endpoints: loaded.reporting_endpoints,
             referrer: loaded.referrer,
             resource_timings: loaded.resource_timings,
@@ -4119,7 +4132,7 @@ impl Engine {
         }
         let vt_paint = self.vt_paint(page);
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, display_list, incr, state, base_url: page_base, url, frame_origin, referrer_policy, svg_filters, anim, resource_timings, .. } = page;
+        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, display_list, incr, state, base_url: page_base, url, frame_origin, referrer_policy, svg_filters, anim, resource_timings, network_restrictions, .. } = page;
         let ctx = LayoutContext {
             doc,
             styles,
@@ -4137,7 +4150,7 @@ impl Engine {
         svg_selection::update(doc, styles, incr, images, highlights.as_ref().and_then(|h| h.selection.as_ref()));
         let filters = svg_filters::Resolver {
             loader: &self.loader, page_url: url, inherited_origin: frame_origin.as_deref(),
-            document: url, base: page_base, referrer_policy: *referrer_policy, cache: svg_filters, timings: resource_timings,
+            document: url, base: page_base, referrer_policy: *referrer_policy, cache: svg_filters, timings: resource_timings, restrictions: *network_restrictions,
         };
         // With a compositor: simple elements whose transform / opacity
         // animate become runs it can move without a repaint.
@@ -4160,7 +4173,7 @@ impl Engine {
     /// `hidden` elements, `root` being the root element.
     pub(crate) fn vt_snapshots(&self, page: &mut Page, root: NodeId, hidden: &HashSet<NodeId>, hidden_backdrops: &HashSet<NodeId>, nodes: &[(NodeId, bool)]) -> Vec<Option<rabbithole_layout::view_transition::VtSnapshot>> {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, url, frame_origin, referrer_policy, svg_filters, base_url: page_base, frame_depth, resource_timings, .. } = page;
+        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, url, frame_origin, referrer_policy, svg_filters, base_url: page_base, frame_depth, resource_timings, network_restrictions, .. } = page;
         let ctx = LayoutContext {
             doc,
             styles,
@@ -4174,7 +4187,7 @@ impl Engine {
         };
         let filters = svg_filters::Resolver {
             loader: &self.loader, page_url: url, inherited_origin: frame_origin.as_deref(),
-            document: url, base: page_base, referrer_policy: *referrer_policy, cache: svg_filters, timings: resource_timings,
+            document: url, base: page_base, referrer_policy: *referrer_policy, cache: svg_filters, timings: resource_timings, restrictions: *network_restrictions,
         };
         let vt = rabbithole_layout::view_transition::VtPaint { root_style: layout.root.style.clone(), root_node: root, groups: Vec::new(), hidden: hidden.clone(), hidden_backdrops: hidden_backdrops.clone(), opaque_canvas: *frame_depth == 0 };
         nodes.iter().map(|&(n, backdrop)| if backdrop {
@@ -4636,10 +4649,10 @@ impl rabbithole_gfx::image::VectorRender for SvgImageRender {
 /// Roots using filters are added to `filtered` (they are rasterized again
 /// when their content changes).
 fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId]>) {
-    let Page { doc, styles, images, incr, url, base_url, frame_origin, referrer_policy, svg_filters, resource_timings, .. } = page;
+    let Page { doc, styles, images, incr, url, base_url, frame_origin, referrer_policy, svg_filters, resource_timings, network_restrictions, .. } = page;
     let filters = svg_filters::Resolver {
         loader, page_url: url, inherited_origin: frame_origin.as_deref(), document: url,
-        base: base_url, referrer_policy: *referrer_policy, cache: svg_filters, timings: resource_timings,
+        base: base_url, referrer_policy: *referrer_policy, cache: svg_filters, timings: resource_timings, restrictions: *network_restrictions,
     };
     let (rendered, trees, pending) = (&mut incr.inline_svgs, &mut incr.svg_trees, &mut incr.pending_svgs);
     let mut roots = Vec::new();

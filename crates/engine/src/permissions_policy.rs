@@ -34,6 +34,72 @@ pub struct FrameContainer {
     pub header: Option<String>,
 }
 
+/// A local frame shares its owner's browser connection. Carry only the
+/// constraints from its own container and headers to that connection.
+/// The owner requests the navigation. The child policy applies to the
+/// resulting document, including the first resource found while parsing.
+#[derive(Clone, Default)]
+pub(crate) struct NetworkPolicy {
+    pub restrictions: rabbithole_net::local_network::Restrictions,
+    container: Option<Box<(String, FrameContainer)>>,
+}
+
+impl NetworkPolicy {
+    pub(crate) fn has_container(&self) -> bool { self.container.is_some() }
+
+    fn bind(&mut self, url: &rabbithole_net::Url, headers: &[(String, String)]) {
+        use rabbithole_net::local_network::Restrictions;
+        let container = self.container.take();
+        let header = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("permissions-policy"))
+            .map(|(_, v)| v.as_str()).collect::<Vec<_>>().join(", ");
+        if container.is_none() && header.is_empty() { return; }
+        let origin = match container.as_deref() {
+            Some((parent, _)) if url.is_inherited_document() => parent.clone(),
+            _ => url.origin(),
+        };
+        let denied = |feature| {
+            !header_allows(Some(&header), feature, &origin, &origin, true)
+                || container.as_deref().is_some_and(|(parent, frame)| {
+                    !parent.starts_with("https://") || !step_allows(feature, true, frame.header.as_deref(),
+                        parent, frame.allow.as_deref(), false, &frame.declared_origin, &origin)
+                })
+        };
+        self.restrictions.include(Restrictions {
+            deny_local: denied("local-network"),
+            deny_loopback: denied("loopback-network"),
+        });
+    }
+}
+
+impl crate::Loader {
+    pub(crate) fn frame_network_policy(&mut self, parent: &crate::Page, node: rabbithole_dom::NodeId, popup: bool) {
+        if popup || !self.fetcher.checks_local_network() { return; }
+        let allow = parent.doc.attr(node, "allow");
+        if allow.is_some_and(|s| s.len() > MAX_ALLOW)
+            || parent.permissions_policy.as_ref().is_some_and(|s| s.len() > MAX_PERMISSIONS_HEADER)
+        {
+            // An unrepresentable policy cannot grant either feature.
+            self.network_policy.restrictions.deny_local = true;
+            self.network_policy.restrictions.deny_loopback = true;
+            self.fetcher.restrict_local_network(self.network_policy.restrictions);
+            return;
+        }
+        let frame = FrameContainer {
+            allow: allow.map(str::to_owned),
+            declared_origin: crate::frames::declared_frame_origin(parent, node),
+            header: parent.permissions_policy.clone(),
+            ..Default::default()
+        };
+        self.network_policy.container = Some(Box::new((crate::frames::policy_origin(parent), frame)));
+    }
+
+    pub(crate) fn bind_network_policy(&mut self, url: &rabbithole_net::Url, headers: &[(String, String)]) {
+        if !self.fetcher.checks_local_network() { return; }
+        self.network_policy.bind(url, headers);
+        self.fetcher.restrict_local_network(self.network_policy.restrictions);
+    }
+}
+
 /// One step down the frame tree: does a document of `parent_origin`, whose
 /// header is `parent_header` and which has the feature itself, pass it to the
 /// `child_origin` document in this container?
@@ -255,6 +321,28 @@ mod tests {
 
     const TOP: &str = "https://p.test";
     const CHILD: &str = "https://c.test";
+
+    #[test]
+    fn frame_network_policy_uses_the_final_origin_and_can_only_tighten() {
+        use rabbithole_net::{local_network::Restrictions, Url};
+        let child = |allow: &str| NetworkPolicy {
+            container: Some(Box::new((TOP.into(), container(allow, CHILD)))),
+            ..Default::default()
+        };
+        let mut policy = child("local-network");
+        policy.bind(&Url::parse_absolute(CHILD).unwrap(), &[]);
+        assert_eq!(policy.restrictions, Restrictions { deny_local: false, deny_loopback: true });
+        let mut moved = child("local-network");
+        moved.bind(&Url::parse_absolute("https://third.test/").unwrap(), &[]);
+        assert!(moved.restrictions.deny_local && moved.restrictions.deny_loopback);
+        let mut nested = child("local-network-access *");
+        nested.restrictions = policy.restrictions;
+        nested.bind(&Url::parse_absolute(CHILD).unwrap(), &[("Permissions-Policy".into(), "local-network=()".into())]);
+        assert!(nested.restrictions.deny_local && nested.restrictions.deny_loopback);
+        let mut inherited = child("local-network 'none'");
+        inherited.bind(&Url::parse_absolute("about:srcdoc").unwrap(), &[]);
+        assert_eq!(inherited.restrictions, Restrictions { deny_local: true, deny_loopback: false });
+    }
 
     #[test]
     fn network_features_default_to_self_and_can_be_delegated_separately() {

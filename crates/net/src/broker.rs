@@ -21,7 +21,7 @@
 
 use crate::cors::ResponseType;
 use crate::fetch::{FetchError, Fetcher, RedirectCheck, Request, Response};
-use crate::local_network::AddressSpace;
+use crate::local_network::{AddressSpace, Restrictions};
 use crate::transport;
 use crate::url::Url;
 use std::io::{self, Read};
@@ -83,6 +83,10 @@ pub trait NetworkBroker: Send + Sync {
     /// Can an HTTP or WS local target be checked after resolution?
     fn checks_local_network(&self) -> bool { false }
 
+    /// A frame in the same process can have stricter Permissions Policy
+    /// than the top-level document. Brokers with local access implement this.
+    fn restricted_network(&self, _extra: Restrictions) -> Option<Arc<dyn NetworkBroker>> { None }
+
     /// Ask about the bound document's permission without starting a request.
     fn network_permission(&self, _origin: &str, _space: AddressSpace) -> Option<bool> { Some(false) }
 
@@ -141,6 +145,12 @@ impl LocalNetworkBroker {
 
 impl NetworkBroker for LocalNetworkBroker {
     fn checks_local_network(&self) -> bool { self.fetcher.local_network.is_some() }
+
+    fn restricted_network(&self, extra: Restrictions) -> Option<Arc<dyn NetworkBroker>> {
+        let mut fetcher = self.fetcher.clone();
+        fetcher.restrict_local_network(extra);
+        Some(Arc::new(Self { fetcher }))
+    }
 
     fn network_permission(&self, origin: &str, space: AddressSpace) -> Option<bool> {
         self.fetcher.local_network.as_ref().map_or(Some(false), |n| n.decision(origin, space))

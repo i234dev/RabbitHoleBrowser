@@ -27,6 +27,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use rabbithole_engine::net::local_network::Restrictions as NetworkRestrictions;
 use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, CancelToken, CookieBroker, CookieContext, FetchError, NetworkBroker, RedirectCheck, Request, Response, SocketWriter, Url};
 use rabbithole_engine::script::{AudioOutput, IndexedDbRegistry, WindowHost, WindowInfo, WindowOpenRequest};
 use rabbithole_engine::{Loader, LocalStorage, StorageBroker};
@@ -481,7 +482,7 @@ impl CookieBroker for RemoteCookieBroker {
 fn use_browser(fetcher: &mut rabbithole_engine::net::Fetcher, net: &Arc<Net>, rpc: &Arc<Rpc>) {
     fetcher.cookies = None;
     fetcher.cookie_broker = Some(Arc::new(RemoteCookieBroker(rpc.clone())));
-    fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { net: net.clone(), rpc: rpc.clone(), tab: None }));
+    fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { restrictions: Default::default(), net: net.clone(), rpc: rpc.clone(), tab: None }));
 }
 
 /// `localStorage` and IndexedDB live in the browser, per origin. Writes of
@@ -760,14 +761,21 @@ struct RemoteNetworkBroker {
     /// The tab this broker serves (a tab's loader has its own): its
     /// top-level navigation is sent as `NetStartNav`.
     tab: Option<(u64, u64)>,
+    restrictions: NetworkRestrictions,
 }
 
 impl NetworkBroker for RemoteNetworkBroker {
     fn checks_local_network(&self) -> bool { true }
 
+    fn restricted_network(&self, extra: NetworkRestrictions) -> Option<Arc<dyn NetworkBroker>> {
+        let mut restrictions = self.restrictions;
+        restrictions.include(extra);
+        Some(Arc::new(Self { net: self.net.clone(), rpc: self.rpc.clone(), tab: self.tab, restrictions }))
+    }
+
     fn network_permission(&self, origin: &str, space: rabbithole_engine::net::local_network::AddressSpace) -> Option<bool> {
         let Some((tab, epoch)) = self.tab else { return Some(false) };
-        if origin.len() > 1024 { return Some(false); }
+        if self.restrictions.denies(space) || origin.len() > 1024 { return Some(false); }
         match self.rpc.call(tab, epoch, RpcCall::NetworkPermission { origin: origin.to_owned(), space }) {
             RpcReply::NetworkPermission(answer) => answer,
             _ => Some(false),
@@ -794,7 +802,7 @@ impl NetworkBroker for RemoteNetworkBroker {
             None => {
                 // Which tab the request belongs to (tracker exception, blocked count).
                 if let Some((tab, epoch)) = self.tab {
-                    self.net.out.send(&ToBrowser::NetTab { id, tab, epoch });
+                    self.net.out.send(&ToBrowser::NetTab { id, tab, epoch, restrictions: self.restrictions });
                 }
                 self.net.out.send(&ToBrowser::NetStart { id, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() })
             }
@@ -872,7 +880,7 @@ impl NetworkBroker for RemoteNetworkBroker {
         // The browser attributes it to a tab; without one there is no page to
         // be exempt from anything, and nothing is asked.
         if let Some((tab, epoch)) = self.tab {
-            self.net.out.send(&ToBrowser::Preconnect { tab, epoch, url: url.clone(), initiator: client.clone() });
+            self.net.out.send(&ToBrowser::Preconnect { tab, epoch, url: url.clone(), initiator: client.clone(), restrictions: self.restrictions });
         }
     }
 
@@ -888,7 +896,7 @@ impl NetworkBroker for RemoteNetworkBroker {
         let socket = Arc::new(Socket { state: Mutex::new(SocketState::default()), cv: Condvar::new() });
         lock(&self.net.sockets).insert(id, socket.clone());
         if let Some((tab, epoch)) = self.tab {
-            self.net.out.send(&ToBrowser::NetTab { id, tab, epoch });
+            self.net.out.send(&ToBrowser::NetTab { id, tab, epoch, restrictions: self.restrictions });
         }
         self.net.out.send(&ToBrowser::WsConnect { id, url: url.clone(), protocols: protocols.to_vec(), initiator: client.clone() });
         let opened = {
@@ -1800,7 +1808,7 @@ impl Proc {
         // The tab's own loader: the same network broker, but one that knows
         // the tab (its top-level navigation is reported as such).
         let mut loader = base.loader.clone();
-        loader.fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { net: self.net.clone(), rpc: self.rpc.clone(), tab: Some((tab, epoch)) }));
+        loader.fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { restrictions: Default::default(), net: self.net.clone(), rpc: self.rpc.clone(), tab: Some((tab, epoch)) }));
         let content = ContentConfig {
             window_context,
             loader,
@@ -2535,7 +2543,7 @@ pub(super) fn browser_fetcher_for_tests(net: &Arc<Net>, rpc: &Arc<Rpc>) -> rabbi
 #[cfg(test)]
 pub(super) fn tab_fetcher_for_tests(net: &Arc<Net>, rpc: &Arc<Rpc>, tab: u64, epoch: u64) -> rabbithole_engine::net::Fetcher {
     let mut fetcher = browser_fetcher_for_tests(net, rpc);
-    fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { net: net.clone(), rpc: rpc.clone(), tab: Some((tab, epoch)) }));
+    fetcher.network_broker = Some(Arc::new(RemoteNetworkBroker { restrictions: Default::default(), net: net.clone(), rpc: rpc.clone(), tab: Some((tab, epoch)) }));
     fetcher
 }
 
@@ -2706,12 +2714,15 @@ mod tests {
         use rabbithole_engine::net::{Initiator, WebSocket, WsEvent};
         let (browser, end) = Channel::pair().unwrap();
         let (net, rpc) = connect_for_tests(Arc::new(end));
-        let fetcher = tab_fetcher_for_tests(&net, &rpc, 10, 7);
+        let mut fetcher = tab_fetcher_for_tests(&net, &rpc, 10, 7);
+        let blocked = NetworkRestrictions { deny_local: false, deny_loopback: true };
+        fetcher.restrict_local_network(blocked);
         let target = Url::parse_absolute("ws://device.local/").unwrap();
         let page = Url::parse_absolute("https://page.test/").unwrap();
         let ws = WebSocket::connect(&fetcher, &target, &[], &Initiator::of(&page), None).unwrap();
         let read = || from_bytes::<ToBrowser>(&browser.recv().unwrap().unwrap().payload).unwrap();
-        let ToBrowser::NetTab { id, tab: 10, epoch: 7 } = read() else { panic!("missing owner") };
+        let ToBrowser::NetTab { id, tab: 10, epoch: 7, restrictions } = read() else { panic!("missing owner") };
+        assert_eq!(restrictions, blocked);
         assert!(matches!(read(), ToBrowser::WsConnect { id: opening, .. } if opening == id));
         ws.close(None, "").unwrap();
         let limit = Duration::from_secs(5);
