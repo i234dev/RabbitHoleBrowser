@@ -306,12 +306,17 @@ fn file_selector_buttons_in_shadow_trees_answer_computed_style() {
 }
 
 #[test]
-fn a_legend_computes_a_block_display() {
+fn only_the_legend_of_a_fieldset_is_laid_out_as_a_block() {
     let out = run(
-        "<fieldset><legend id=a style='display: inline'>a</legend></fieldset><legend id=b style='display: inline'>b</legend><legend id=c style='display: none'>c</legend>",
-        "console.log([cs('a', 'display'), cs('b', 'display'), cs('c', 'display')].join());",
+        "<fieldset><legend id=a style='display: inline'>a</legend></fieldset><p>x <legend id=b style='display: inline'>b</legend></p><legend id=c style='display: none'>c</legend>
+        <fieldset><legend id=d style='display: inline-flex; width: 90px'><i style='width: 9px; height: 20px'></i><i style='width: 9px; height: 20px'></i></legend></fieldset>
+        <legend style='display: table'><legend style='display: table-row'><legend id=e style='display: table-cell'>e</legend><legend id=f style='display: table-cell'>f</legend></legend></legend>
+        <fieldset><legend id=g style='display: inline; float: left'>g</legend></fieldset>",
+        "const box = (id) => document.getElementById(id).getBoundingClientRect();
+        console.log(['a', 'b', 'c', 'd', 'e', 'g'].map((id) => cs(id, 'display')).join());
+        console.log(box('a').width > 0, box('b').left > 10, box('d').height, box('d').width, box('e').top === box('f').top);",
     );
-    assert_eq!(out, vec!["block,block,none"]);
+    assert_eq!(out, vec!["inline,inline,none,inline-flex,table-cell,block", "true true 20 94 true"]);
 }
 
 #[test]
