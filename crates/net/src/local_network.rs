@@ -311,8 +311,11 @@ impl Check {
             Source::Unknown => false,
             Source::Web(doc) => {
                 let allowed = if space == AddressSpace::Local { doc.local } else { doc.loopback };
+                // A filtering resolver answers with "no address" for the hosts
+                // it blocks. Nobody serves there: that is no question.
+                let may_prompt = self.may_prompt && !ip.to_canonical().is_unspecified();
                 allowed && self.permission.as_ref().is_some_and(|p| {
-                    p.allows(&doc.origin, space, self.may_prompt, &self.scope)
+                    p.allows(&doc.origin, space, may_prompt, &self.scope)
                 }) && !self.scope.is_cancelled()
             }
         }
@@ -446,6 +449,28 @@ mod tests {
         assert!(request.allows(ip("192.0.2.1"))); // Public keepalive.
         assert!(frame.represents(&Initiator::of(&page)));
         assert!(other.represents(&Initiator::of(&page)));
+    }
+
+    #[test]
+    fn a_host_blocked_by_the_resolver_is_no_question_for_the_user() {
+        struct Asks(AtomicBool);
+        impl Permission for Asks {
+            fn allows(&self, _: &str, _: AddressSpace, may_prompt: bool, _: &PermissionScope) -> bool {
+                self.0.fetch_or(may_prompt, SeqCst);
+                false
+            }
+        }
+        let asks = Arc::new(Asks(AtomicBool::new(false)));
+        let policy = LocalNetwork::new(asks.clone());
+        let page = url("https://page.test/");
+        policy.delivered(&page, Some(ip("192.0.2.1")), true, true);
+        let check = policy.request(&Initiator::of(&page), false, None);
+        for nowhere in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            assert!(!check.allows(ip(nowhere)));
+        }
+        assert!(!asks.0.load(SeqCst));
+        assert!(!check.allows(ip("127.0.0.1")));
+        assert!(asks.0.load(SeqCst));
     }
 
     #[test]
