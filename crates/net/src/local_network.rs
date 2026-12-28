@@ -182,6 +182,11 @@ impl Check {
         self.expected.is_none_or(|space| AddressSpace::of(ip) == space)
     }
 
+    /// Unattributed pooled sockets cannot be used in a protected request.
+    pub(crate) fn permits_peer(&self, peer: Option<IpAddr>) -> bool {
+        peer.is_some_and(|ip| self.allows(ip))
+    }
+
     pub(crate) fn allows(&self, ip: IpAddr) -> bool {
         if !self.matches(ip) || self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             return false;

@@ -455,8 +455,9 @@ fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initia
         access.check_url(url)?;
     }
     let key = handshake_key(rabbithole_sandbox::random_bytes)?;
-    match handshake_h1(fetcher, url, protocols, client, &key) {
-        Err(HandshakeError::Connection(e)) if url.scheme == "wss" => handshake_h2(fetcher, url, protocols, client).map_err(|h2| if h2.is_empty() { e } else { h2 }),
+    let network = fetcher.local_network.as_ref().map(|n| n.request(client, false, None));
+    match handshake_h1(fetcher, url, protocols, client, &key, network.as_ref()) {
+        Err(HandshakeError::Connection(e)) if url.scheme == "wss" => handshake_h2(fetcher, url, protocols, client, network.as_ref()).map_err(|h2| if h2.is_empty() { e } else { h2 }),
         Err(HandshakeError::Connection(e) | HandshakeError::Response(e)) => Err(e),
         Ok(h) => Ok(h),
     }
@@ -535,14 +536,15 @@ fn handshake_response(fetcher: &Fetcher, http_url: &Url, ctx: &CookieContext, pr
 
 /// RFC 8441 over a connection of its own. An empty error means HTTP/2 was
 /// not available (the HTTP/1.1 error is reported instead).
-fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator) -> Result<Handshake, String> {
+fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator, check: Option<&crate::local_network::Check>) -> Result<Handshake, String> {
     let port = url.port.or(url.default_port()).unwrap_or(443);
     let access = fetcher.net.access().map(|a| &**a);
-    let Ok(c) = transport::connect_in(&fetcher.net.client.transport, &url.scheme, &url.host, port, Alpn::H2OrHttp1, fetcher.timeout, access) else { return Err(String::new()) };
+    let c = transport::connect_in(&fetcher.net.client.transport, &url.scheme, &url.host, port, Alpn::H2OrHttp1, fetcher.timeout, access, check)
+        .map_err(|e| transport::refusal(&e).unwrap_or_default())?;
     if !c.h2 {
         return Err(String::new());
     }
-    let conn = crate::h2::H2Conn::handshake(c.stream, fetcher.timeout).map_err(|e| e.to_string())?;
+    let conn = crate::h2::H2Conn::from_connected(c, fetcher.timeout).map_err(|e| e.to_string())?;
     let mut http_url = url.clone();
     http_url.scheme = "https".into();
     let (headers, ctx) = handshake_headers(fetcher, &http_url, protocols, client);
@@ -551,6 +553,9 @@ fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Ini
     if let Some(q) = &url.query {
         path.push('?');
         path.push_str(q);
+    }
+    if check.is_some_and(|p| !p.clone().quiet().permits_peer(conn.peer)) {
+        return Err(crate::local_network::DENIED.into());
     }
     let result = conn.open_tunnel("websocket", "https", &url.host_with_port(), &path, &headers);
     let (status, response_headers, body, tunnel) = match result {
@@ -574,12 +579,13 @@ fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Ini
     Ok((Box::new(body), WsWriter::H2(tunnel), protocol, extensions, deflate))
 }
 
-fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator, key: &str) -> Result<Handshake, HandshakeError> {
+fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator, key: &str, check: Option<&crate::local_network::Check>) -> Result<Handshake, HandshakeError> {
     use HandshakeError::{Connection, Response};
     let port = url.port.or(url.default_port()).unwrap_or(80);
     let access = fetcher.net.access().map(|a| &**a);
-    let c = transport::connect_in(&fetcher.net.client.transport, &url.scheme, &url.host, port, Alpn::Http1, fetcher.timeout, access).map_err(|e| Connection(e.to_string()))?;
-    let mut conn = H1Conn::new(c.stream, false);
+    let c = transport::connect_in(&fetcher.net.client.transport, &url.scheme, &url.host, port, Alpn::Http1, fetcher.timeout, access, check)
+        .map_err(|e| transport::refusal(&e).map(Response).unwrap_or_else(|| Connection(e.to_string())))?;
+    let mut conn = H1Conn::from_connected(c);
     let http_url = {
         let mut u = url.clone();
         u.scheme = if url.scheme == "wss" { "https".into() } else { "http".into() };
@@ -596,6 +602,9 @@ fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Ini
     // write_request adds "Connection: keep-alive"; WebSocket needs Upgrade.
     let mut req_url = url.clone();
     req_url.fragment = None;
+    if check.is_some_and(|p| !p.clone().quiet().permits_peer(conn.peer)) {
+        return Err(Response(crate::local_network::DENIED.into()));
+    }
     write_upgrade(&mut conn, &req_url, &headers).map_err(|e| Connection(e.to_string()))?;
     let head = h1::read_head(&mut conn.io).map_err(|e| Connection(e.to_string()))?.ok_or_else(|| Connection("connection closed during handshake".into()))?;
     if head.status != 101 {

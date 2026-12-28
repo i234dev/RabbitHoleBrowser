@@ -9,6 +9,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::time::Instant;
 
 pub struct H1Conn {
+    pub(crate) peer: Option<std::net::IpAddr>,
     pub io: BufReader<Stream>,
     /// Plain-HTTP request through a proxy: absolute-form request target.
     pub via_proxy: bool,
@@ -18,8 +19,14 @@ pub struct H1Conn {
 }
 
 impl H1Conn {
+    pub(crate) fn from_connected(c: crate::transport::Connected) -> Self {
+        let mut conn = Self::new(c.stream, c.via_proxy);
+        conn.peer = c.peer;
+        conn
+    }
+
     pub fn new(stream: Stream, via_proxy: bool) -> H1Conn {
-        H1Conn { io: BufReader::with_capacity(32 * 1024, stream), via_proxy, idle_since: Instant::now(), reused: false }
+        H1Conn { peer: None, io: BufReader::with_capacity(32 * 1024, stream), via_proxy, idle_since: Instant::now(), reused: false }
     }
 }
 

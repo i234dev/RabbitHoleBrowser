@@ -1166,6 +1166,8 @@ pub struct Fetcher {
     pub orb: bool,
     /// Connection pools and caches (shared by clones).
     pub net: Arc<NetContext>,
+    /// Present in the browser. Shared by clones of one document's loader.
+    pub local_network: Option<crate::local_network::LocalNetwork>,
     /// Which identity the request headers present (see [`HeaderProfile`]).
     pub header_profile: HeaderProfile,
     /// Check robots.txt before top-level navigations (bot mode).
@@ -1397,7 +1399,8 @@ impl Fetcher {
                 return false;
             }
         }
-        self.net.client.preconnect(url, self.timeout, hold)
+        let check = self.local_network.as_ref().map(|n| n.request(client, false, None).quiet());
+        self.net.client.preconnect_checked(url, self.timeout, hold, check)
     }
 
     /// The `Cookie` header for a request, from the broker if set, else the jar.
@@ -1459,6 +1462,7 @@ impl Default for Fetcher {
             blocked_requests: Arc::new(AtomicU64::new(0)),
             orb: crate::orb::enabled_by_env(),
             net: NetContext::shared(),
+            local_network: None,
             header_profile: HeaderProfile::Browser,
             respect_robots: false,
             log: None,

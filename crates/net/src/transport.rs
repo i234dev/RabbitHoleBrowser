@@ -5,12 +5,13 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::access::AccessPolicy;
+use crate::local_network::Check;
 use crate::tls::{make_configs, Config, Core};
 
 /// Application protocols we offer.
@@ -244,19 +245,46 @@ pub(crate) fn refusal(e: &io::Error) -> Option<String> {
 /// Open a TCP connection, racing the addresses (IPv4 and IPv6 interleaved,
 /// started [`ATTEMPT_DELAY`] apart: a broken one costs that, not its timeout).
 pub fn tcp_connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
-    tcp_connect_with(shared_state(), host, port, timeout, None)
+    tcp_connect_with(shared_state(), host, port, timeout, None, None)
+}
+
+fn local_refusal() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, Refused(crate::local_network::DENIED.into()))
+}
+
+/// Use the very answers that will be raced. A mixed DNS answer should not
+/// prompt when it has a public route. Never grant a second address space
+/// just because the user granted the first one.
+fn permitted_targets(mut ordered: Vec<SocketAddr>, check: Option<&Check>) -> io::Result<Vec<SocketAddr>> {
+    let Some(check) = check else { return Ok(ordered) };
+    ordered.retain(|a| check.matches(a.ip()));
+    let first = ordered.first().ok_or_else(local_refusal)?.ip();
+    let quiet = check.clone().quiet();
+    if !ordered.iter().any(|a| quiet.allows(a.ip())) && !check.allows(first) {
+        return Err(local_refusal());
+    }
+    ordered.retain(|a| quiet.allows(a.ip()));
+    if ordered.is_empty() { return Err(local_refusal()); }
+    Ok(ordered)
 }
 
 /// [`tcp_connect`], only to addresses `access` allows. The check is made on
 /// the very address passed to `connect`, so neither DNS rebinding nor an
 /// unusual spelling of the host can get past it.
-fn tcp_connect_with(state: &State, host: &str, port: u16, timeout: Duration, access: Option<&AccessPolicy>) -> io::Result<TcpStream> {
+fn tcp_connect_with(state: &State, host: &str, port: u16, timeout: Duration, access: Option<&AccessPolicy>, check: Option<&Check>) -> io::Result<TcpStream> {
     // Here, on the caller's thread: the threads of the race only connect.
     check_direct_network()?;
-    let mut ordered = attempt_order(host, resolve_in(state, host, port)?, access)?;
+    let ordered = attempt_order(host, resolve_in(state, host, port)?, access)?;
+    let mut ordered = permitted_targets(ordered, check)?;
     ordered.truncate(MAX_ADDRESSES);
     let per_try = if ordered.len() > 1 { timeout.min(Duration::from_secs(4)).max(Duration::from_millis(500)) } else { timeout };
-    let connected = race(&ordered, attempts(), host, ATTEMPT_DELAY, per_try, timeout.max(per_try), |addr, limit| TcpStream::connect_timeout(&addr, limit));
+    let verify = check.cloned().map(Check::quiet);
+    let connected = race(&ordered, attempts(), host, ATTEMPT_DELAY, per_try, timeout.max(per_try), move |addr, limit| {
+        if verify.as_ref().is_some_and(|c| !c.allows(addr.ip())) {
+            return Err(local_refusal());
+        }
+        TcpStream::connect_timeout(&addr, limit)
+    });
     match connected {
         Ok(s) => {
             let _ = s.set_nodelay(true);
@@ -532,8 +560,8 @@ pub(crate) fn proxy_challenge(e: &io::Error) -> Option<Vec<(String, String)>> {
 }
 
 /// Open a CONNECT tunnel through `proxy` to `host:port`.
-fn connect_tunnel(state: &State, proxy: &Proxy, host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
-    let mut s = tcp_connect_with(state, &proxy.host, proxy.port, timeout, None)?;
+fn connect_tunnel(state: &State, proxy: &Proxy, host: &str, port: u16, timeout: Duration, target: Option<(&Check, IpAddr)>) -> io::Result<TcpStream> {
+    let mut s = tcp_connect_with(state, &proxy.host, proxy.port, timeout, None, None)?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(timeout))?;
     let mut req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
@@ -541,6 +569,9 @@ fn connect_tunnel(state: &State, proxy: &Proxy, host: &str, port: u16, timeout: 
         req.push_str(&format!("Proxy-Authorization: {a}\r\n"));
     }
     req.push_str("\r\n");
+    if target.is_some_and(|(c, ip)| !c.clone().quiet().allows(ip)) {
+        return Err(local_refusal());
+    }
     s.write_all(req.as_bytes())?;
     // Read the response head byte by byte (it is tiny) so no tunnelled
     // bytes are consumed.
@@ -693,6 +724,8 @@ impl Write for Stream {
 
 /// Result of `connect`.
 pub struct Connected {
+    /// The actual target address, never the forwarding proxy's address.
+    pub(crate) peer: Option<IpAddr>,
     pub stream: Stream,
     /// The server selected `h2` via ALPN.
     pub h2: bool,
@@ -721,25 +754,46 @@ pub fn connect(scheme: &str, host: &str, port: u16, alpn: Alpn, timeout: Duratio
 /// chosen by the operator, so its own address is not checked; the target is
 /// (see `check_proxy_target`).
 pub fn connect_with(scheme: &str, host: &str, port: u16, alpn: Alpn, timeout: Duration, access: Option<&AccessPolicy>) -> io::Result<Connected> {
-    connect_in(shared_state(), scheme, host, port, alpn, timeout, access)
+    connect_in(shared_state(), scheme, host, port, alpn, timeout, access, None)
 }
 
-pub(crate) fn connect_in(state: &State, scheme: &str, host: &str, port: u16, alpn: Alpn, timeout: Duration, access: Option<&AccessPolicy>) -> io::Result<Connected> {
+pub(crate) fn connect_in(state: &State, scheme: &str, host: &str, port: u16, alpn: Alpn, timeout: Duration, access: Option<&AccessPolicy>, check: Option<&Check>) -> io::Result<Connected> {
     check_direct_network()?;
     let secure = scheme == "https" || scheme == "wss";
     let proxy = proxy_for(scheme, host);
     if let (Some(_), Some(access)) = (&proxy, access) {
         check_proxy_target(state, access, host, port)?;
     }
-    let (tcp, via_proxy) = match (&proxy, secure) {
-        (Some(p), true) => (connect_tunnel(state, p, host, port, timeout)?, false),
-        (Some(p), false) => (tcp_connect_with(state, &p.host, p.port, timeout, None)?, true),
-        (None, _) => (tcp_connect_with(state, host, port, timeout, access)?, false),
+    let (tcp, via_proxy, peer) = match (&proxy, check) {
+        (Some(p), Some(check)) => {
+            // A second DNS lookup at a proxy could select a different space.
+            // Pin CONNECT to a permitted numeric endpoint, including for
+            // plain HTTP. Host and TLS still use the original authority.
+            // Never fall back to an unverified hostname after a refusal.
+            let answers = attempt_order(host, resolve_in(state, host, port)?, access)?;
+            let chosen = permitted_targets(answers, Some(check))?[0];
+            let literal = match chosen.ip() {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            };
+            let tcp = connect_tunnel(state, p, &literal, port, timeout, Some((check, chosen.ip())))?;
+            (tcp, false, Some(chosen.ip()))
+        }
+        (Some(p), None) if secure => (connect_tunnel(state, p, host, port, timeout, None)?, false, None),
+        (Some(p), None) => (tcp_connect_with(state, &p.host, p.port, timeout, None, None)?, true, None),
+        (None, _) => {
+            let tcp = tcp_connect_with(state, host, port, timeout, access, check)?;
+            let peer = tcp.peer_addr()?.ip();
+            if check.is_some_and(|c| !c.clone().quiet().allows(peer)) {
+                return Err(local_refusal());
+            }
+            (tcp, false, Some(peer))
+        }
     };
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
     if !secure {
-        return Ok(Connected { stream: Stream::Plain(tcp), h2: false, via_proxy });
+        return Ok(Connected { peer, stream: Stream::Plain(tcp), h2: false, via_proxy });
     }
     let name = host.trim_start_matches('[').trim_end_matches(']');
     let mut core = Core::new(&tls_config(state, host, tcp.peer_addr()?, alpn), name)?;
@@ -763,7 +817,7 @@ pub(crate) fn connect_in(state: &State, scheme: &str, host: &str, port: u16, alp
         core.feed(&raw[..n], false).map_err(hs)?;
     }
     let h2 = core.is_h2();
-    Ok(Connected { stream: Stream::Tls(Box::new(TlsStream { core, sock: tcp, plain: Vec::new(), pos: 0, out })), h2, via_proxy })
+    Ok(Connected { peer, stream: Stream::Tls(Box::new(TlsStream { core, sock: tcp, plain: Vec::new(), pos: 0, out })), h2, via_proxy })
 }
 
 // ---------------------------------------------------------------- split
@@ -891,6 +945,25 @@ impl WriteHalf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_permission_filters_each_racing_address_before_dial() {
+        use crate::local_network::{AddressSpace, LocalNetwork};
+        use crate::{Initiator, Url};
+        let page = Url::parse_absolute("https://page.test/").unwrap();
+        let authority = LocalNetwork::default();
+        authority.delivered(&page, Some("192.0.2.3".parse().unwrap()), true, true);
+        let check = authority.request(&Initiator::of(&page), false, None);
+        let public = "192.0.2.8:443".parse().unwrap();
+        let local = "10.0.0.1:443".parse().unwrap();
+        let device = "[::ffff:127.0.0.1]:443".parse().unwrap();
+        assert_eq!(permitted_targets(vec![local, public, device], Some(&check)).unwrap(), vec![public]);
+        let error = permitted_targets(vec![device, local], Some(&check)).unwrap_err();
+        assert_eq!(refusal(&error).as_deref(), Some(crate::local_network::DENIED));
+        let user = authority.request(&Initiator::Browser, true, None).expecting(Some(AddressSpace::Local));
+        assert_eq!(permitted_targets(vec![device, public, local], Some(&user)).unwrap(), vec![local]);
+        assert!(permitted_targets(vec![public], Some(&user)).is_err());
+    }
 
     #[test]
     fn fixture_authorities_require_a_loopback_name_and_peer() {

@@ -5,6 +5,7 @@
 //! on any HTTP/2 protocol failure.
 
 use crate::access::AccessPolicy;
+use crate::local_network::{Check, DENIED};
 use crate::h1::{self, H1Body, H1Conn};
 use crate::h2::{H2Conn, H2Error, StreamPriority};
 use crate::transport::{self, Alpn, Stream};
@@ -55,6 +56,7 @@ pub struct WireRequest<'a> {
 }
 
 pub struct WireResponse {
+    pub(crate) peer: Option<std::net::IpAddr>,
     pub status: u16,
     /// HTTP/1 reason phrase ("" over HTTP/2).
     pub reason: String,
@@ -213,6 +215,15 @@ pub enum ClientError {
     Blocked(String),
     /// The proxy asks who we are (its response headers).
     ProxyAuth(Vec<(String, String)>),
+}
+
+/// No pool locks may be held here. Access can change while a connection
+/// is idle, or between two streams on one HTTP/2 session.
+fn verify_peer(check: Option<&Check>, peer: Option<std::net::IpAddr>) -> Result<(), ClientError> {
+    if check.is_some_and(|c| !c.permits_peer(peer)) {
+        return Err(ClientError::Blocked(DENIED.into()));
+    }
+    Ok(())
 }
 
 impl From<io::Error> for ClientError {
@@ -510,12 +521,13 @@ impl Client {
     /// Connect for `req`, or take the connection that another request is done
     /// with before that: over HTTP/1.1 a new one costs its round trips first.
     /// The connection being made then goes to the pool.
-    fn connect_or_reuse(self: &Arc<Self>, url: &Url, key: &str, alpn: Alpn, timeout: Duration, cancel: Option<&CancelToken>) -> Result<Result<H1Conn, transport::Connected>, ClientError> {
+    fn connect_or_reuse(self: &Arc<Self>, url: &Url, key: &str, alpn: Alpn, timeout: Duration, cancel: Option<&CancelToken>, check: Option<&Check>) -> Result<Result<H1Conn, transport::Connected>, ClientError> {
         let port = url.port.or(url.default_port()).unwrap_or(80);
         // (A thread that may not connect fails here as it would there.)
         transport::check_direct_network()?;
         let dial = Arc::new(Mutex::new(Dial::default()));
         let (client, ours, scheme, host, name) = (self.clone(), dial.clone(), url.scheme.clone(), url.host.clone(), key.to_string());
+        let permission = check.cloned();
         let started = std::thread::Builder::new().name("rabbithole-dial".into()).spawn(move || {
             // The request was allowed to connect (above).
             let _browser = transport::browser_side();
@@ -526,7 +538,7 @@ impl Client {
                     hook();
                 }
             }
-            let made = transport::connect_in(&client.transport, &scheme, &host, port, alpn, timeout, client.access.as_deref());
+            let made = transport::connect_in(&client.transport, &scheme, &host, port, alpn, timeout, client.access.as_deref(), permission.as_ref());
             let idle = client.idle.lock().unwrap();
             let mut dial = ours.lock().unwrap();
             let Some(slot) = dial.left.take() else {
@@ -537,7 +549,7 @@ impl Client {
             drop((dial, idle));
             if let Some(connected) = made.ok().filter(|c| !c.h2) {
                 client.stats.connections.fetch_add(1, Ordering::Relaxed);
-                let mut conn = H1Conn::new(connected.stream, connected.via_proxy);
+                let mut conn = H1Conn::from_connected(connected);
                 // (As one made ahead: the server may drop it unused.)
                 conn.reused = true;
                 client.put_idle(&name, conn);
@@ -545,7 +557,7 @@ impl Client {
             drop(slot);
         });
         if started.is_err() {
-            return Ok(Err(transport::connect_in(&self.transport, &url.scheme, &url.host, port, alpn, timeout, self.access.as_deref())?));
+            return Ok(Err(transport::connect_in(&self.transport, &url.scheme, &url.host, port, alpn, timeout, self.access.as_deref(), check)?));
         }
         let deadline = Instant::now() + timeout;
         let mut idle = self.idle.lock().unwrap();
@@ -608,7 +620,12 @@ impl Client {
     /// request. `false` when there is nothing to do: one can be used or is
     /// being made, or a proxy stands in between. The caller has made every
     /// other check a request would pass.
+    #[cfg(test)]
     pub(crate) fn preconnect(self: &Arc<Self>, url: &Url, timeout: Duration, hold: Hold) -> bool {
+        self.preconnect_checked(url, timeout, hold, None)
+    }
+
+    pub(crate) fn preconnect_checked(self: &Arc<Self>, url: &Url, timeout: Duration, hold: Hold, check: Option<Check>) -> bool {
         if transport::proxy_for(&url.scheme, &url.host).is_some() {
             return false;
         }
@@ -634,7 +651,7 @@ impl Client {
                 let _browser = transport::browser_side();
                 // Whole, so that it is dropped here and not before.
                 let claim = claim;
-                claim.client.connect_ahead(&url, &claim.key, timeout);
+                claim.client.connect_ahead(&url, &claim.key, timeout, check.as_ref());
             })
             .is_ok()
     }
@@ -645,9 +662,9 @@ impl Client {
         idle || self.limiter.st.lock().unwrap().0.get(key).is_some_and(|h| h.active > 0)
     }
 
-    /// The work of [`Client::preconnect`]. A failure is left for the request
+    /// The work of [`Client::preconnect_checked`]. A failure is left for the request
     /// to meet and report.
-    fn connect_ahead(&self, url: &Url, key: &str, timeout: Duration) {
+    fn connect_ahead(&self, url: &Url, key: &str, timeout: Duration, check: Option<&Check>) {
         #[cfg(test)]
         {
             let hook = self.before_preconnect.lock().unwrap().take();
@@ -659,10 +676,10 @@ impl Client {
         let h2c = url.scheme == "http" && self.h2c.lock().unwrap().contains(key);
         let port = url.port.or(url.default_port()).unwrap_or(80);
         let alpn = if no_h2 { Alpn::Http1 } else { Alpn::H2OrHttp1 };
-        let Ok(connected) = transport::connect_in(&self.transport, &url.scheme, &url.host, port, alpn, timeout, self.access.as_deref()) else { return };
+        let Ok(connected) = transport::connect_in(&self.transport, &url.scheme, &url.host, port, alpn, timeout, self.access.as_deref(), check) else { return };
         self.stats.connections.fetch_add(1, Ordering::Relaxed);
         if (connected.h2 || (h2c && !no_h2)) && !connected.via_proxy {
-            if let Ok(h2) = H2Conn::handshake(connected.stream, timeout.max(Duration::from_secs(1))) {
+            if let Ok(h2) = H2Conn::from_connected(connected, timeout.max(Duration::from_secs(1))) {
                 self.stats.h2_connections.fetch_add(1, Ordering::Relaxed);
                 let old = self.h2.lock().unwrap().insert(key.to_string(), h2);
                 if let Some(old) = old {
@@ -671,7 +688,7 @@ impl Client {
             }
             return;
         }
-        let mut conn = H1Conn::new(connected.stream, connected.via_proxy);
+        let mut conn = H1Conn::from_connected(connected);
         // A server may drop a connection nobody used: the request that finds
         // it closed retries on a new one, as with any pooled connection.
         conn.reused = true;
@@ -707,14 +724,14 @@ impl Client {
     /// Send a request, choosing HTTP/2 or HTTP/1.1, with retries on
     /// stale connections and fallback after HTTP/2 failures.
     pub fn send(self: &Arc<Self>, req: &WireRequest, timeout: Duration) -> Result<WireResponse, ClientError> {
-        self.send_inner(req, timeout, false)
+        self.send_inner(req, timeout, false, None)
     }
 
     pub(crate) fn send_cancellable(self: &Arc<Self>, req: &WireRequest, timeout: Duration) -> Result<WireResponse, ClientError> {
-        self.send_inner(req, timeout, true)
+        self.send_inner(req, timeout, true, None)
     }
 
-    fn send_inner(self: &Arc<Self>, req: &WireRequest, timeout: Duration, cancellable: bool) -> Result<WireResponse, ClientError> {
+    pub(crate) fn send_inner(self: &Arc<Self>, req: &WireRequest, timeout: Duration, cancellable: bool, check: Option<&Check>) -> Result<WireResponse, ClientError> {
         let key = origin_key(req.url);
         let h2c = req.url.scheme == "http" && self.h2c.lock().unwrap().contains(&key);
         let h2_possible = req.url.scheme == "https" || h2c;
@@ -731,6 +748,7 @@ impl Client {
             let mut discovering = false;
             if h2_possible {
                 if let Some(conn) = self.live_h2(&key) {
+                    verify_peer(check, conn.peer)?;
                     match self.send_h2(&conn, req, cancellable, timeout) {
                         Ok(r) => return Ok(r),
                         Err(H2Error::Retryable(m)) => {
@@ -807,7 +825,7 @@ impl Client {
                     continue;
                 }
             }
-            match self.send_h1_or_discover(req, &key, h2c, discovering, deadline, cancellable) {
+            match self.send_h1_or_discover(req, &key, h2c, discovering, deadline, cancellable, check) {
                 Ok(Some(r)) => return Ok(r),
                 Ok(None) => continue, // got an h2 connection, or stale reuse: retry
                 Err(e) => return Err(e),
@@ -832,13 +850,13 @@ impl Client {
         let r = conn.send_request(req.method, &req.url.scheme, &authority, &path, &headers, req.body, Some(prio), req.read_timeout.unwrap_or(timeout), req.cancel)?;
         self.stats.h2_requests.fetch_add(1, Ordering::Relaxed);
         let body_abort = cancellable.then(|| BodyAbort::new(r.body.cancel_action()));
-        Ok(WireResponse { status: r.status, reason: String::new(), headers: r.headers, body: Box::new(r.body), protocol: "h2", h1_framing: None, body_abort })
+        Ok(WireResponse { peer: conn.peer, status: r.status, reason: String::new(), headers: r.headers, body: Box::new(r.body), protocol: "h2", h1_framing: None, body_abort })
     }
 
     /// HTTP/1.1 path. When `discovering`, the new connection's ALPN result
     /// decides the origin's protocol; an h2 result is registered and
     /// `Ok(None)` asks the caller to retry over it.
-    fn send_h1_or_discover(self: &Arc<Self>, req: &WireRequest, key: &str, h2c: bool, discovering: bool, deadline: Instant, cancellable: bool) -> Result<Option<WireResponse>, ClientError> {
+    fn send_h1_or_discover(self: &Arc<Self>, req: &WireRequest, key: &str, h2c: bool, discovering: bool, deadline: Instant, cancellable: bool, check: Option<&Check>) -> Result<Option<WireResponse>, ClientError> {
         let timeout = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
         // Discovery connections do not wait for an HTTP/1.1 slot.
         let slot = if discovering {
@@ -850,7 +868,7 @@ impl Client {
         let no_h2 = self.origins.lock().unwrap().get(key).map(|o| o.no_h2).unwrap_or(false);
         let alpn = if no_h2 { Alpn::Http1 } else { Alpn::H2OrHttp1 };
         let (reused, connected) = if reused.is_none() && !discovering && self.others_at_work(key) {
-            match self.connect_or_reuse(req.url, key, alpn, timeout, req.cancel)? {
+            match self.connect_or_reuse(req.url, key, alpn, timeout, req.cancel, check)? {
                 Ok(conn) => (Some(conn), None),
                 Err(connected) => (None, Some(connected)),
             }
@@ -863,7 +881,7 @@ impl Client {
                 let port = req.url.port.or(req.url.default_port()).unwrap_or(80);
                 let connected = match connected {
                     Some(connected) => Ok(connected),
-                    None => transport::connect_in(&self.transport, &req.url.scheme, &req.url.host, port, alpn, timeout, self.access.as_deref()),
+                    None => transport::connect_in(&self.transport, &req.url.scheme, &req.url.host, port, alpn, timeout, self.access.as_deref(), check),
                 };
                 let connected = match connected {
                     Ok(c) => c,
@@ -877,7 +895,7 @@ impl Client {
                 self.stats.connections.fetch_add(1, Ordering::Relaxed);
                 if (connected.h2 || (h2c && !no_h2)) && !connected.via_proxy {
                     let timeout_cfg = timeout.max(Duration::from_secs(1));
-                    match H2Conn::handshake(connected.stream, timeout_cfg) {
+                    match H2Conn::from_connected(connected, timeout_cfg) {
                         Ok(h2) => {
                             self.stats.h2_connections.fetch_add(1, Ordering::Relaxed);
                             let old = self.h2.lock().unwrap().insert(key.to_string(), h2);
@@ -902,7 +920,7 @@ impl Client {
                 if discovering {
                     self.finish_discovery(key, true);
                 }
-                H1Conn::new(connected.stream, connected.via_proxy)
+                H1Conn::from_connected(connected)
             }
         };
         let slot = match slot {
@@ -911,6 +929,8 @@ impl Client {
             // a slot like any other (may briefly exceed the limit by one).
             None => SlotGuard { limiter: self.clone(), key: key.to_string() }.claim(),
         };
+        let peer = conn.peer;
+        verify_peer(check, peer)?;
         let was_reused = conn.reused;
         conn.io.get_ref().set_timeouts(Some(req.read_timeout.unwrap_or(timeout)), Some(timeout));
         if let Some(token) = req.cancel {
@@ -973,7 +993,7 @@ impl Client {
                 drop(slot);
             }),
         );
-        Ok(Some(WireResponse { status: head.status, reason: head.reason, headers: head.headers, body: Box::new(body), protocol: "http/1.1", h1_framing: Some(framing), body_abort }))
+        Ok(Some(WireResponse { peer, status: head.status, reason: head.reason, headers: head.headers, body: Box::new(body), protocol: "http/1.1", h1_framing: Some(framing), body_abort }))
     }
 }
 

@@ -212,6 +212,7 @@ impl Inner {
 /// A shared HTTP/2 connection.
 #[derive(Clone)]
 pub struct H2Conn {
+    pub(crate) peer: Option<std::net::IpAddr>,
     inner: Arc<Inner>,
 }
 
@@ -229,6 +230,12 @@ pub struct H2Response {
 }
 
 impl H2Conn {
+    pub(crate) fn from_connected(c: crate::transport::Connected, timeout: Duration) -> io::Result<Self> {
+        let mut conn = Self::handshake(c.stream, timeout)?;
+        conn.peer = c.peer;
+        Ok(conn)
+    }
+
     /// Send the connection preface + SETTINGS and start the reader thread.
     pub fn handshake(stream: Stream, timeout: Duration) -> io::Result<H2Conn> {
         stream.set_timeouts(None, Some(timeout));
@@ -275,7 +282,7 @@ impl H2Conn {
             .name("rh-h2-reader".into())
             .spawn(move || reader_loop(reader_inner, r))
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        Ok(H2Conn { inner })
+        Ok(H2Conn { peer: None, inner })
     }
 
     /// Usable for new requests (not closed, no GOAWAY, ids left).
