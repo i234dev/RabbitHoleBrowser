@@ -110,9 +110,18 @@ pub(crate) struct LayoutCache {
     /// Made in a flow broken into columns: only there do rows and lines
     /// record where they can be broken.
     pub in_columns: bool,
-    /// Relative positioning moved descendants after the columns were
-    /// balanced. Undo just those moves before using the flow again.
-    pub column_offsets: bool,
+    /// Whether relative positioning moved descendants after the columns
+    /// were balanced: those moves are undone before the flow is used again.
+    pub column_offsets: ColumnOffsets,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColumnOffsets {
+    None,
+    Applied,
+    /// Taken back in this layout. What was measured with them must be
+    /// measured again even if none applies any more.
+    Undone,
 }
 
 /// A number for each layout of a document.

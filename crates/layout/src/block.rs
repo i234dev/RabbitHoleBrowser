@@ -3,6 +3,7 @@
 
 use crate::build::Builder;
 use crate::float::Bfc;
+use crate::incremental::ColumnOffsets;
 use crate::text::Measurer;
 use crate::tree::{BoxKind, Flow, Formatting, FragmentKind, LayoutBox, LayoutTree, Marker};
 use crate::LayoutContext;
@@ -1606,7 +1607,7 @@ impl<'a> Layouter<'a> {
             // Floats inside that belong to the parent BFC are placed again.
             bfc.extend_relative(origin, &c.escaped);
             let out = (c.content_h, c.float_extent);
-            let restore = c.column_offsets;
+            let restore = c.column_offsets == ColumnOffsets::Applied;
             b.layout_cache = Some(c);
             if restore {
                 restore_column_flow(b, self.pass);
@@ -1681,7 +1682,7 @@ impl<'a> Layouter<'a> {
                 shift: (0.0, 0.0),
                 pass: self.pass,
                 in_columns: self.in_column_flow,
-                column_offsets: false,
+                column_offsets: ColumnOffsets::None,
             });
             (content_h, float_extent)
         };
@@ -4025,10 +4026,12 @@ impl<'a> Layouter<'a> {
                     }
                 }
             }
-            if moved {
+            let undone = b.layout_cache.as_mut().filter(|c| c.column_offsets == ColumnOffsets::Undone)
+                .map(|c| c.column_offsets = ColumnOffsets::None).is_some();
+            if moved || undone {
                 b.extent.set(None);
-                if let Some(c) = b.layout_cache.as_mut().filter(|c| c.in_columns) {
-                    c.column_offsets = true;
+                if let Some(c) = b.layout_cache.as_mut().filter(|c| moved && c.in_columns) {
+                    c.column_offsets = ColumnOffsets::Applied;
                     b.contents_fp.set(None);
                 }
                 if b.clips {
@@ -4752,12 +4755,14 @@ pub(crate) fn scroll_contents(b: &mut LayoutBox, dx: f32, dy: f32) {
 /// paths again after fragmentation, even if measured and placed twice.
 fn restore_column_flow(b: &mut LayoutBox, pass: u32) {
     if let Some(c) = &mut b.layout_cache {
-        if !std::mem::take(&mut c.column_offsets) {
+        if c.column_offsets != ColumnOffsets::Applied {
             return;
         }
+        c.column_offsets = ColumnOffsets::Undone;
         c.pass = pass;
     }
     b.reused_layout = false;
+    b.extent.set(None);
     b.contents_fp.set(None);
     for child in &mut b.children {
         let (dx, dy) = std::mem::take(&mut child.rel_applied);
