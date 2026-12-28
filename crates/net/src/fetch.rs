@@ -1497,6 +1497,17 @@ impl Fetcher {
         self.network_broker.as_ref().map_or_else(|| self.local_network.is_some(), |b| b.checks_local_network())
     }
 
+    /// The two Permissions API entries are read-only to scripts.
+    pub fn network_permission(&self, client: &Initiator, space: AddressSpace) -> Option<bool> {
+        let Initiator::Page(page) = client else { return Some(false) };
+        if page.scheme != "https" || space == AddressSpace::Public { return Some(false); }
+        let origin = page.origin();
+        if let Some(broker) = &self.network_broker {
+            return broker.network_permission(&origin, space);
+        }
+        self.local_network.as_ref().map_or(Some(false), |n| n.decision(&origin, space))
+    }
+
     /// A fetcher with its own connection pool and a memory-only cache
     /// (tests, private windows).
     pub fn isolated() -> Fetcher {

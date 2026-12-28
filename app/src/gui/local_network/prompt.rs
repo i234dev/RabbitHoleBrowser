@@ -48,11 +48,15 @@ struct Asker {
 }
 
 impl Permission for Asker {
+    fn decision(&self, origin: &str, space: AddressSpace) -> Option<bool> {
+        self.decisions.get(origin, space)
+    }
+
     fn allows(&self, origin: &str, space: AddressSpace, may_prompt: bool, scope: &PermissionScope) -> bool {
         if space == AddressSpace::Public || origin_url(origin).is_none() || scope.is_cancelled() {
             return false;
         }
-        if let Some(known) = self.decisions.get(origin, space) { return known; }
+        if let Some(known) = self.decision(origin, space) { return known; }
         if !may_prompt { return false; }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let token = NEXT.fetch_add(1, Ordering::Relaxed);

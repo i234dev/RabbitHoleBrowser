@@ -83,6 +83,10 @@ impl PermissionScope {
 /// A request for permission, produced in the browser after resolution.
 /// The renderer never supplies the stored decision or the address space.
 pub trait Permission: Send + Sync {
+    /// A Permissions API query must never trigger the connection prompt.
+    /// None means there is no user decision yet.
+    fn decision(&self, _origin: &str, _space: AddressSpace) -> Option<bool> { Some(false) }
+
     /// Speculation and retries after a grant can only consult existing
     /// decisions. The implementation must fail closed on cancellation.
     fn allows(&self, origin: &str, space: AddressSpace, may_prompt: bool, scope: &PermissionScope) -> bool;
@@ -137,6 +141,18 @@ impl LocalNetwork {
 
     pub fn represents(&self, client: &Initiator) -> bool {
         matches!(client, Initiator::Page(url) if self.current().is_some_and(|d| d.origin == url.origin()))
+    }
+
+    /// Report a decision only for the current document and a feature
+    /// enabled by its secure context and policy.
+    pub fn decision(&self, origin: &str, target: AddressSpace) -> Option<bool> {
+        let eligible = self.current().is_some_and(|doc| doc.origin == origin && match target {
+            AddressSpace::Public => false,
+            AddressSpace::Local => doc.local,
+            AddressSpace::Loopback => doc.loopback,
+        });
+        if !eligible { return Some(false); }
+        self.permission.as_ref().map_or(Some(false), |p| p.decision(origin, target))
     }
 
     /// Called only on a trusted response, after the browser has checked

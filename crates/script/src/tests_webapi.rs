@@ -2706,6 +2706,25 @@ fn document_all_keeps_live_named_and_indexed_access_with_legacy_falsiness() {
 }
 
 #[test]
+fn local_and_loopback_permissions_can_be_queried_independently() {
+    let mut turn = crate::tests::permission_turn();
+    turn.decide("local-network", "prompt");
+    turn.decide("loopback-network", "granted");
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        (async () => {
+          for (const name of ['local-network', 'loopback-network']) {
+            const status = await navigator.permissions.query({name});
+            console.log(status.name, status.state);
+          }
+        })();
+        "#,
+    );
+    assert_eq!(out, vec!["local-network prompt", "loopback-network granted"]);
+}
+
+#[test]
 fn platform_apis() {
     let out = logs_of(
         "<html><body><div id=d></div></body></html>",

@@ -103,6 +103,26 @@ fn dismissed_expired_cancelled_and_unowned_questions_never_create_a_decision() {
 }
 
 #[test]
+fn permissions_api_reads_only_the_active_origins_eligible_decisions() {
+    let _guard = lock();
+    let (app, id) = browser("network-query");
+    let authority = app.network_for_tab(id, 7);
+    let page = origin_url(ORIGIN).unwrap();
+    authority.delivered(&page, Some("192.0.2.1".parse().unwrap()), true, true);
+    assert_eq!(authority.decision(ORIGIN, Local), None);
+    app.network_permissions.remember(ORIGIN, Local, true).unwrap();
+    app.network_permissions.remember(ORIGIN, Loopback, false).unwrap();
+    assert_eq!(authority.decision(ORIGIN, Local), Some(true));
+    assert_eq!(authority.decision(ORIGIN, Loopback), Some(false));
+    assert_eq!(authority.decision("https://page.test", Local), Some(false));
+    authority.delivered(&page, Some("192.0.2.1".parse().unwrap()), false, true);
+    assert_eq!(authority.decision(ORIGIN, Local), Some(false));
+    app.network_permissions.reset(ORIGIN, Loopback.feature()).unwrap();
+    assert_eq!(authority.decision(ORIGIN, Loopback), None);
+    assert!(app.network_prompt.is_none());
+}
+
+#[test]
 fn a_silent_check_never_opens_a_prompt_and_a_lost_receiver_is_a_no() {
     let _guard = lock();
     let (app, id) = browser("network-missing-ui");

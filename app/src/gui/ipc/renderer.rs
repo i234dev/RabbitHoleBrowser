@@ -765,6 +765,15 @@ struct RemoteNetworkBroker {
 impl NetworkBroker for RemoteNetworkBroker {
     fn checks_local_network(&self) -> bool { true }
 
+    fn network_permission(&self, origin: &str, space: rabbithole_engine::net::local_network::AddressSpace) -> Option<bool> {
+        let Some((tab, epoch)) = self.tab else { return Some(false) };
+        if origin.len() > 1024 { return Some(false); }
+        match self.rpc.call(tab, epoch, RpcCall::NetworkPermission { origin: origin.to_owned(), space }) {
+            RpcReply::NetworkPermission(answer) => answer,
+            _ => Some(false),
+        }
+    }
+
     fn run(&self, req: &Request, cancellable: bool, redirect_check: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
         if req.body.as_ref().is_some_and(|b| b.data.len() > policy::MAX_BODY) {
             return Err(FetchError::TooLarge);

@@ -8,6 +8,7 @@
 //! mapped buffer with the renderer. macOS sends bounded pixel chunks before
 //! the commit and keeps all image storage in the browser.
 
+use rabbithole_engine::net::local_network::AddressSpace;
 use rabbithole_engine::net::{Initiator, CookieContext, FetchError, Request, Response, ResponseType, Url};
 use rabbithole_engine::script::{
     CacheCall, CacheReply, IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest,
@@ -414,6 +415,8 @@ pub enum RpcCall {
     SessionClear { origin: String },
     /// Whether an entry of `cost` units still fits the session limits.
     SessionRoom { origin: String, growth: u64 },
+    /// Read only. The browser checks the tab, epoch, origin and policy.
+    NetworkPermission { origin: String, space: AddressSpace },
 }
 
 /// Answers to calls that expect one.
@@ -439,6 +442,7 @@ pub enum RpcReply {
     Cache(CacheReply),
     /// The result of `AudioOpen`.
     Audio(Result<AudioFormat, String>),
+    NetworkPermission(Option<bool>),
 }
 
 // ---------------------------------------------------------------- codecs
@@ -804,6 +808,7 @@ impl Encode for RpcCall {
             RpcCall::SessionSet { origin, key, value } => { w.tag(29); origin.encode(w); key.encode(w); value.encode(w); }
             RpcCall::SessionClear { origin } => { w.tag(30); origin.encode(w); }
             RpcCall::SessionRoom { origin, growth } => { w.tag(31); origin.encode(w); growth.encode(w); }
+            RpcCall::NetworkPermission { origin, space } => { w.tag(32); origin.encode(w); space.encode(w); }
         }
     }
 }
@@ -846,6 +851,7 @@ impl Decode for RpcCall {
             29 => RpcCall::SessionSet { origin: String::decode(r)?, key: String::decode(r)?, value: Option::<String>::decode(r)? },
             30 => RpcCall::SessionClear { origin: String::decode(r)? },
             31 => RpcCall::SessionRoom { origin: String::decode(r)?, growth: u64::decode(r)? },
+            32 => RpcCall::NetworkPermission { origin: cache::origin(r)?, space: AddressSpace::decode(r)? },
             26 => RpcCall::IdbChange { origin: String::decode(r)?, name: String::decode(r)?,
                 revision: u64::decode(r)?, change: IdbChange::decode(r)? },
             27 => RpcCall::Cache { origin: cache::origin(r)?, call: CacheCall::decode(r)? },
@@ -877,6 +883,7 @@ impl Encode for RpcReply {
             RpcReply::IdbChange(result) => { w.tag(10); encode_result(result, w); }
             RpcReply::Cache(reply) => { w.tag(11); reply.encode(w); }
             RpcReply::Cookies { text, lasts } => { w.tag(12); text.encode(w); lasts.encode(w); }
+            RpcReply::NetworkPermission(answer) => { w.tag(13); answer.encode(w); }
         }
     }
 }
@@ -905,6 +912,7 @@ impl Decode for RpcReply {
             10 => RpcReply::IdbChange(decode_result(r)?),
             11 => RpcReply::Cache(CacheReply::decode(r)?),
             12 => RpcReply::Cookies { text: String::decode(r)?, lasts: Option::<u64>::decode(r)? },
+            13 => RpcReply::NetworkPermission(Option::<bool>::decode(r)?),
             t => return Err(WireError::Tag("RpcReply", t)),
         })
     }
@@ -1526,6 +1534,9 @@ mod tests {
         same(&RpcReply::IdbChange(Ok(IdbChangeReply::Applied { generation: 1, revision: 3 })));
         same(&RpcReply::IdbChange(Ok(IdbChangeReply::Stale { generation: 2, revision: 4, snapshot: vec![3, 5] })));
         same(&RpcReply::IdbChange(Err((2, "stale".into()))));
+        for decision in [None, Some(false), Some(true)] {
+            same(&RpcReply::NetworkPermission(decision));
+        }
         same(&RpcCall::AudioOpen);
         same(&RpcCall::AudioClose { stream: 7 });
         for c in [
@@ -1538,6 +1549,7 @@ mod tests {
             RpcCall::SessionSet { origin: "o".into(), key: "k".into(), value: None },
             RpcCall::SessionClear { origin: "o".into() },
             RpcCall::SessionRoom { origin: "o".into(), growth: 40 },
+            RpcCall::NetworkPermission { origin: "https://a.test".into(), space: AddressSpace::Loopback },
             RpcCall::LocalClear { origin: "o".into() },
             RpcCall::IdbLoad { origin: "o".into() },
             RpcCall::IdbSave { origin: "o".into(), name: "\"db\"".into(), snapshot: vec![1, 2, 3] },

@@ -58,7 +58,8 @@
   }
 
   // ----------------------------------------------------------- Permissions
-  const PERMS = { geolocation: 'denied', notifications: 'denied', push: 'denied', midi: 'denied', camera: 'denied', microphone: 'denied', 'background-fetch': 'denied', 'background-sync': 'granted', 'persistent-storage': 'denied', 'screen-wake-lock': 'denied', 'storage-access': 'granted', 'clipboard-read': 'denied', 'clipboard-write': 'granted', 'local-fonts': 'denied', 'idle-detection': 'denied', 'window-management': 'denied', accelerometer: 'granted', gyroscope: 'granted', magnetometer: 'granted', 'payment-handler': 'denied', 'display-capture': 'denied', 'ambient-light-sensor': 'denied', bluetooth: 'denied', nfc: 'denied', 'speaker-selection': 'denied', 'top-level-storage-access': 'denied', 'system-wake-lock': 'denied', 'device-info': 'denied', 'accessibility-events': 'denied', 'periodic-background-sync': 'denied' };
+  const PERMS = { geolocation: 'denied', notifications: 'denied', push: 'denied', midi: 'denied', camera: 'denied', microphone: 'denied', 'background-fetch': 'denied', 'background-sync': 'granted', 'persistent-storage': 'denied', 'screen-wake-lock': 'denied', 'storage-access': 'granted', 'clipboard-read': 'denied', 'clipboard-write': 'granted', 'local-fonts': 'denied', 'idle-detection': 'denied', 'window-management': 'denied', accelerometer: 'granted', gyroscope: 'granted', magnetometer: 'granted', 'payment-handler': 'denied', 'display-capture': 'denied', 'ambient-light-sensor': 'denied', bluetooth: 'denied', nfc: 'denied', 'speaker-selection': 'denied', 'top-level-storage-access': 'denied', 'system-wake-lock': 'denied', 'device-info': 'denied', 'accessibility-events': 'denied', 'periodic-background-sync': 'denied',
+    'local-network': 'denied', 'loopback-network': 'denied' };
   // A decision stored for this profile (the embedder, or a test driver's
   // set_permission) overrides the engine default.
   const permState = (name) => { const o = N.permissionOverride(name); return o === undefined ? PERMS[name] : o; };
@@ -75,7 +76,11 @@
   });
   class PermissionStatus extends g.EventTarget {
     constructor() { super(); ILLEGAL(); }
-    get state() { return this[S].state; }
+    get state() {
+      const { name, state } = this[S];
+      // A network grant can change in another window of this profile.
+      return name === 'local-network' || name === 'loopback-network' ? permState(name) : state;
+    }
     get name() { return this[S].name; }
   }
   tag(PermissionStatus, 'PermissionStatus');

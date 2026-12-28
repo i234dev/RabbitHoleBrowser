@@ -2964,6 +2964,12 @@ fn schedule_flush(process: &Arc<Process>) {
 fn run_call(process: &Arc<Process>, tab: u64, epoch: u64, call: RpcCall) -> RpcReply {
     let scope = process.scope();
     match call {
+        RpcCall::NetworkPermission { origin, space } => {
+            let authority = process.entry(tab, epoch)
+                .and_then(|entry| lock(&entry.loader).fetcher.local_network.clone());
+            let decision = authority.map_or(Some(false), |n| n.decision(&origin, space));
+            RpcReply::NetworkPermission(decision)
+        }
         // Request cookies never leave the browser: the network broker attaches
         // them. Handing them out here would include HttpOnly ones.
         RpcCall::CookieRequestHeader { .. } => {
@@ -7272,6 +7278,34 @@ pub(crate) mod tests {
         entry.begin_navigation(&u(top));
         assert!(process.add_tab(tab, epoch, entry.clone()));
         (entry, rx)
+    }
+
+    #[test]
+    fn permission_queries_are_bound_to_the_approved_origin_and_tab_epoch() {
+        use rabbithole_engine::net::local_network::{AddressSpace, LocalNetwork, Permission, PermissionScope};
+        struct Decisions;
+        impl Permission for Decisions {
+            fn decision(&self, _: &str, _: AddressSpace) -> Option<bool> { Some(true) }
+            fn allows(&self, _: &str, _: AddressSpace, _: bool, _: &PermissionScope) -> bool {
+                panic!("a state query must not ask the user")
+            }
+        }
+        let (mut cfg, _) = cfg_with_jar();
+        let authority = LocalNetwork::new(Arc::new(Decisions));
+        let page = u("https://page.test/");
+        authority.delivered(&page, Some("192.0.2.1".parse().unwrap()), true, false);
+        cfg.loader.fetcher.local_network = Some(authority);
+        let (process, end) = rig(&["https://page.test"], true, &cfg);
+        let _owner = rig_tab(&process, 10, 7, &cfg, &page.to_string());
+        let (net, rpc) = renderer::connect_for_tests(end);
+        let tab = renderer::tab_fetcher_for_tests(&net, &rpc, 10, 7);
+        let expired = renderer::tab_fetcher_for_tests(&net, &rpc, 10, 6);
+        let owner = Initiator::of(&page);
+        let foreign = Initiator::of(&u("https://page.test:9443/"));
+        assert_eq!(tab.network_permission(&owner, AddressSpace::Local), Some(true));
+        assert_eq!(tab.network_permission(&owner, AddressSpace::Loopback), Some(false));
+        assert_eq!(tab.network_permission(&foreign, AddressSpace::Local), Some(false));
+        assert_eq!(expired.network_permission(&owner, AddressSpace::Local), Some(false));
     }
 
     #[test]
