@@ -1162,9 +1162,9 @@ impl App {
                 }
             }
             Action::RemoveBookmark(url) => {
-                self.bookmarks = crate::bookmarks::Bookmarks::load(&self.profile.bookmarks_path());
+                self.refresh_bookmarks();
                 self.bookmarks.remove(&url);
-                self.bookmarks.save(&self.profile.bookmarks_path());
+                self.save_bookmarks();
                 self.request_redraw();
             }
         }

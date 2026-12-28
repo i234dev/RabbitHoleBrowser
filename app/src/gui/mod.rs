@@ -11,6 +11,8 @@ pub mod android;
 #[cfg(any(test, target_os = "android"))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod android_present;
+#[cfg(any(test, target_os = "android"))]
+mod private_window;
 pub(crate) mod gpu;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 mod embedded;
@@ -546,6 +548,11 @@ fn os_prefers_dark(window: Option<&Window>) -> bool {
 
 impl App {
     fn new(start_urls: Vec<String>, options: GuiOptions, profile: Profile, sink: Sink) -> App {
+        let settings = Settings::load(&profile.settings_path());
+        Self::with_settings(start_urls, options, profile, sink, settings)
+    }
+
+    fn with_settings(start_urls: Vec<String>, options: GuiOptions, profile: Profile, sink: Sink, settings: Settings) -> App {
         let cookies = if options.private { Arc::new(Mutex::new(CookieJar::default())) } else { profile.load_cookies() };
         let mut engine = Engine::new();
         if options.private {
@@ -556,7 +563,6 @@ impl App {
             engine.loader.fetcher.hsts = Arc::new(rabbithole_engine::net::HstsStore::load(&profile.hsts_path()));
         }
         engine.loader.fetcher.cookies = Some(cookies.clone());
-        let settings = Settings::load(&profile.settings_path());
         // Before anything paints: the tiles switch reads this.
         rabbithole_engine::tiles::set_setting(settings.tiled_rendering);
         gpu::set_setting(settings.gpu_compositing);
@@ -1072,7 +1078,9 @@ impl App {
         if !self.settings.set(key, value) {
             return false;
         }
-        self.settings.save(&self.profile.settings_path());
+        if !self.options.private {
+            self.settings.save(&self.profile.settings_path());
+        }
         self.apply_engine_settings();
         if key == "theme" {
             self.apply_theme();
@@ -2225,9 +2233,7 @@ impl App {
                 self.show_about_page(idx, &about_page("history"), false);
             }
             "bookmark" => {
-                let bp = self.profile.bookmarks_path();
-                // Another window may have changed the file.
-                self.bookmarks = Bookmarks::load(&bp);
+                self.refresh_bookmarks();
                 let mut notice: Option<String> = None;
                 match path.as_str() {
                     "remove" => {
@@ -2265,7 +2271,7 @@ impl App {
                     }
                     _ => {}
                 }
-                self.bookmarks.save(&bp);
+                self.save_bookmarks();
                 self.show_about_page_with(idx, &about_page("bookmarks"), false, notice.as_deref());
             }
             "adblock" => {
@@ -3447,7 +3453,7 @@ impl App {
                 let report = reason != ipc::recovery::FULL;
                 #[cfg(not(target_os = "android"))]
                 let report = true;
-                if report {
+                if report && !self.options.private {
                     crash::event(format_args!("tab crash tab={idx}: {reason}"));
                     crash::save_tab_crash(&reason);
                 }
@@ -3511,13 +3517,11 @@ impl App {
         self.request_redraw();
     }
 
-    /// Persist the cookie-dialog log (not for private windows) and rules.
+    /// Private windows keep site rules and the cookie-dialog log in memory.
     pub(crate) fn save_autocookies(&self) {
-        if self.options.private {
-            let _ = std::fs::write(self.profile.autocookies_sites_path(), self.autocookies.serialize_sites());
-            return;
+        if !self.options.private {
+            self.autocookies.save(&self.profile.autocookies_path(), &self.profile.autocookies_sites_path());
         }
-        self.autocookies.save(&self.profile.autocookies_path(), &self.profile.autocookies_sites_path());
     }
 
     /// Menu entry: cycle off → auto-reject → auto-accept.
@@ -3753,6 +3757,7 @@ impl App {
 
     /// Keep the crash reporter's view of the open tabs and the active URL.
     fn note_tab_urls(&self) {
+        if self.options.private { return; }
         let urls: Vec<String> = self.tabs.iter().map(|t| t.current_url.as_ref().map(|u| u.to_string()).unwrap_or_default()).collect();
         crash::set_current_url(urls.get(self.active).map(String::as_str).unwrap_or(""));
         crash::set_tab_urls(urls);
@@ -3760,12 +3765,14 @@ impl App {
 
     /// Saved reports for `about:crashes` (name, kind, text), newest first.
     pub(crate) fn crash_reports(&self) -> Vec<(String, &'static str, String)> {
+        if self.options.private { return Vec::new(); }
         let Some(dir) = crash::global_dir() else { return Vec::new() };
         dir.list().into_iter().filter_map(|f| dir.read(&f.name).map(|t| (f.name, f.kind, t))).collect()
     }
 
     /// `rabbithole://crash/...` (from `about:crashes` only).
     fn crash_action(&mut self, verb: &str, name: Option<&str>) {
+        if self.options.private { return; }
         let dir = crash::global_dir();
         let text = match verb {
             "copy" => name.and_then(|n| dir.and_then(|d| d.read(n))),
@@ -4039,12 +4046,25 @@ impl App {
 
     // ------------------------------------------------------------ bookmarks
 
+    fn refresh_bookmarks(&mut self) {
+        // Other normal windows can edit the file. Private edits only
+        // live in this window's copy.
+        if !self.options.private {
+            self.bookmarks = Bookmarks::load(&self.profile.bookmarks_path());
+        }
+    }
+
+    fn save_bookmarks(&self) {
+        if !self.options.private {
+            self.bookmarks.save(&self.profile.bookmarks_path());
+        }
+    }
+
     pub(crate) fn toggle_bookmark(&mut self) {
         let Some((url, title)) = self.tab().and_then(|t| t.current_url.as_ref().map(|u| (u.to_string(), t.title.clone()))) else { return };
-        // Another window may have changed the file.
-        self.bookmarks = Bookmarks::load(&self.profile.bookmarks_path());
+        self.refresh_bookmarks();
         let added = self.bookmarks.toggle(&url, &title);
-        self.bookmarks.save(&self.profile.bookmarks_path());
+        self.save_bookmarks();
         self.set_status(if added { "Bookmark added — edit it in about:bookmarks" } else { "Bookmark removed" });
     }
 
@@ -4809,7 +4829,7 @@ mod back_step_tests {
 /// in logcat on Android).
 fn nav_event(args: std::fmt::Arguments<'_>) {
     #[cfg(target_os = "android")]
-    log::info!("{args}");
+    if !crash::private_window() { log::info!("{args}"); }
     crash::event(args);
 }
 

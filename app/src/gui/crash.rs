@@ -303,6 +303,22 @@ impl Default for Ring {
     }
 }
 
+// The Android activity, the native signal handler and the panic hook
+// share one process. Suppress collection itself so even a later normal
+// report cannot pick up a private URL or event from the ring.
+#[cfg(target_os = "android")]
+static PRIVATE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+pub(crate) fn set_private_window(private: bool) {
+    PRIVATE.store(private, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn private_window() -> bool {
+    PRIVATE.load(Ordering::SeqCst)
+}
+
 static RING: Ring = Ring::new();
 static CURRENT_URL: StaticBuf<URL_BYTES> = StaticBuf::new();
 static START: OnceLock<Instant> = OnceLock::new();
@@ -325,6 +341,8 @@ pub fn uptime_ms() -> u64 {
 
 /// Record a UI event: `crash::event(format_args!("tap {x},{y}"))`.
 pub fn event(args: fmt::Arguments<'_>) {
+    #[cfg(target_os = "android")]
+    if private_window() { return; }
     RING.push(uptime_ms(), args);
 }
 
@@ -823,6 +841,8 @@ pub fn set_global_dir(dir: impl Into<PathBuf>) {
 }
 
 pub fn global_dir() -> Option<&'static CrashDir> {
+    #[cfg(target_os = "android")]
+    if private_window() { return None; }
     GLOBAL_DIR.get()
 }
 

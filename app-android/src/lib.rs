@@ -99,6 +99,10 @@ fn android_main(app: AndroidApp) {
             format!("RabbitHole crashed:\n{msg}")
         }
     };
+    if gui::crash::private_window() {
+        fallback::show_error(&app, "The private window closed unexpectedly.");
+        return;
+    }
     if lab::preview() {
         log::error!("Browser startup failed. See the local crash report.");
     } else {
@@ -155,6 +159,7 @@ fn script_log_to_logcat() {
     let read = unsafe { std::fs::File::from_raw_fd(fds[0]) };
     let _ = std::thread::Builder::new().name("rh-js-log".into()).spawn(move || {
         for line in BufReader::new(read).lines().map_while(Result::ok) {
+            if gui::crash::private_window() { continue; }
             log::info!("rh-js {}", line.chars().take(1500).collect::<String>());
         }
     });
