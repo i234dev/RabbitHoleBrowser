@@ -222,6 +222,19 @@ fn an_inserted_module_waits_without_holding_the_page() {
     assert!(shown.is("ran.filter(r => r == 'loaded').length == 1 && ran.filter(r => r == 'failed').length == 1"));
 }
 
+/// A deferred script is the one its element named when it was parsed, once.
+#[test]
+fn a_deferred_script_does_not_start_again_when_its_element_changes() {
+    for kind in ["defer", "type=module"] {
+        for change in ["d.src = 'leaf.js'", "document.body.append(d)", "d.remove(); d.src = 'leaf.js'; document.body.append(d)", "document.body.append(d.cloneNode())"] {
+            let mut shown = Shown::new(&format!("{START}<body><script id=d {kind} src=other.js></script><script>{{ const d = document.getElementById('d'); {change}; }}</script>"));
+            shown.until("load", |s| s.is("ran.includes('load')"));
+            assert_eq!(shown.eval("ran.join()"), "'other,load'", "{kind}: {change}");
+            assert_eq!((shown.asked("/other.js"), shown.asked("/leaf.js")), (1, 0), "{kind}: {change}");
+        }
+    }
+}
+
 /// What a script inserts delays `load` until it ran, whether its own source
 /// or something it imports is still to come, a classic script like a module.
 #[test]

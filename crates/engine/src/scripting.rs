@@ -3089,6 +3089,9 @@ impl Engine {
                 page.doc.script_started.insert(s.node);
                 asyncs.push(s);
             } else {
+                // The parser has started it: a script that changes its
+                // source or moves it before it runs does not start it again.
+                page.doc.script_started.insert(s.node);
                 deferred.push(s);
             }
         }
