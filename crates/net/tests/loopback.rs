@@ -405,21 +405,7 @@ fn parallel_requests_respect_per_host_limit() {
     assert!(peak.load(Ordering::SeqCst) >= 4, "peak {}", peak.load(Ordering::SeqCst));
     // Peak concurrency and complete responses verify parallel progress without
     // imposing a wall-clock throughput threshold on shared CI runners.
-    // Priority: when queued behind the limit, CSS goes before images.
-    let order = Arc::new(Mutex::new(Vec::new()));
-    let o2 = order.clone();
-    let srv = serve(Arc::new(move |req: &Req| {
-        o2.lock().unwrap().push(req.path.clone());
-        std::thread::sleep(Duration::from_millis(20));
-        (200, hv(&[("cache-control", "no-store")]), b"x".to_vec())
-    }));
-    let mut reqs: Vec<Request> = (0..12).map(|i| Request::get(srv.url(&format!("/img{i}"))).with_dest(Destination::Image)).collect();
-    reqs.push(Request::get(srv.url("/style")).with_dest(Destination::Style));
-    let _ = f.request_many(&reqs, 1);
-    let pos = order.lock().unwrap().iter().position(|p| p == "/style").unwrap();
-    // Up to 6 images may already be in flight (the per-host limit) before
-    // the CSS request is queued; it must be the next one to start.
-    assert!(pos <= 6, "CSS started at position {pos}");
+    // (Which of the queue goes next: the tests of `client`.)
 }
 
 #[test]
