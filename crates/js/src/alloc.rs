@@ -87,11 +87,8 @@ fn is_ours(p: *mut u8) -> bool {
 /// continues past it; a new chunk may take the slot).
 const TOMB: usize = usize::MAX;
 
-/// Bytes carved from each chunk (by table slot), and scratch space for
-/// [`reclaim`] to count free bytes per chunk. Only touched under the pool
-/// lock, so the allocation paths are unchanged.
+/// Bytes carved from each chunk (by table slot).
 static USED: [AtomicUsize; 1 << TABLE_BITS] = [const { AtomicUsize::new(0) }; 1 << TABLE_BITS];
-static FREE_SCRATCH: [AtomicUsize; 1 << TABLE_BITS] = [const { AtomicUsize::new(0) }; 1 << TABLE_BITS];
 /// Chunks given back to the system by [`reclaim`] so far.
 static RECLAIMED: AtomicUsize = AtomicUsize::new(0);
 
@@ -384,28 +381,6 @@ pub fn quarantine_frees(on: bool) {
     });
 }
 
-/// Move the quarantined blocks to the lists allocation uses.
-#[cfg(not(windows))]
-unsafe fn merge_quarantine(c: &mut Cache) {
-    for k in 0..NCLASS {
-        let head = c.lists[NCLASS + k];
-        if head.is_null() {
-            continue;
-        }
-        c.lists[NCLASS + k] = null_mut();
-        let mut tail = head;
-        loop {
-            let n = next_of(tail);
-            if n.is_null() {
-                break;
-            }
-            tail = n;
-        }
-        set_next(tail, c.lists[k]);
-        c.lists[k] = head;
-    }
-}
-
 /// Move every free block this thread caches (allocation and quarantine
 /// lists) to the shared pool, where reclaim sees them. O(size classes),
 /// however long the lists are: a tab's thread does this between two messages.
@@ -689,14 +664,10 @@ fn page_size() -> usize {
     size
 }
 
-const MAX_PAGES: usize = CHUNK / 4096;
-
 /// Per chunk slot: bit `i` set when page `i` was decommitted (its memory
 /// returned to the OS, its blocks removed from the free lists) and waits to
 /// be carved again. Only touched under the pool lock.
 static DECOMMITTED: [std::sync::atomic::AtomicU64; 1 << TABLE_BITS] = [const { std::sync::atomic::AtomicU64::new(0) }; 1 << TABLE_BITS];
-/// Scratch for [`reclaim`]: candidate number + 1 per chunk slot.
-static CAND: [AtomicUsize; 1 << TABLE_BITS] = [const { AtomicUsize::new(0) }; 1 << TABLE_BITS];
 /// Some page may be decommitted (a search can end the wait).
 static DEC_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DECOMMITTED_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -760,8 +731,8 @@ pub struct ReclaimStats {
 /// other threads cache are invisible, so memory they use stays; a thread
 /// that ends hands its blocks to the pool, and a thread that frees a block
 /// puts it in its own list wherever the block was allocated). Returns the
-/// number of chunks released. Nothing is allocated through this allocator
-/// while the pool is locked, and the allocation paths are untouched.
+/// number of chunks released. The pool is locked only to take the lists and to
+/// give them back: other threads go on meanwhile, from new memory.
 pub fn reclaim() -> usize {
     reclaim_stats().released_chunks
 }
@@ -771,17 +742,14 @@ pub fn reclaim_stats() -> ReclaimStats {
     return ReclaimStats::default();
     #[cfg(not(windows))]
     {
-        let mut stats = ReclaimStats::default();
         // One reclaim at a time (a background one may be running).
         if !bg::acquire(std::time::Duration::from_secs(3)) {
-            return stats;
+            return ReclaimStats::default();
         }
-        let _ = CACHE.try_with(|c| unsafe {
-            // SAFETY: the cache is only touched by its own thread.
-            let c = &mut *c.get();
-            merge_quarantine(c);
-            POOL.with(|pool| stats = reclaim_locked(pool, c));
-        });
+        // As in the background: the walk is long, and the other threads need
+        // the pool meanwhile.
+        // SAFETY: the lists taken belong to this call alone.
+        let stats = unsafe { bg::reclaim_job(&bg::detach(true)) };
         bg::release();
         stats
     }
@@ -934,236 +902,6 @@ pub fn background_reclaim_running() -> bool {
     }
 }
 
-#[cfg(not(windows))]
-unsafe fn reclaim_locked(pool: &mut Pool, c: &mut Cache) -> ReclaimStats {
-    let n = 1usize << TABLE_BITS;
-    let mut st = ReclaimStats::default();
-    // One list per class while this works (the pool is locked).
-    for k in 0..NCLASS {
-        join_batches(pool.lists[k] as *mut u8, |_| {});
-    }
-    // Pass 1: free bytes per chunk.
-    let count = |head: *mut u8, k: usize, total: &mut usize| {
-        let mut p = head;
-        while !p.is_null() {
-            if let Some(slot) = find_slot(p as usize & !(CHUNK - 1)) {
-                FREE_SCRATCH[slot].fetch_add(class_size(k), Ordering::Relaxed);
-                *total += class_size(k);
-            }
-            p = next_of(p);
-        }
-    };
-    for k in 0..NCLASS {
-        count(c.lists[k], k, &mut st.thread_free);
-        count(pool.lists[k] as *mut u8, k, &mut st.pool_free);
-    }
-    let current = if pool.carve_end != 0 { Some(pool.carve_slot) } else { None };
-    let live = |slot: usize| -> bool {
-        let base = CHUNKS[slot].load(Ordering::Relaxed);
-        base != 0 && base != TOMB
-    };
-    let whole = |slot: usize| -> bool {
-        live(slot) && Some(slot) != current && {
-            let used = USED[slot].load(Ordering::Relaxed);
-            used != 0 && FREE_SCRATCH[slot].load(Ordering::Relaxed) == used
-        }
-    };
-    let mut any_whole = false;
-    let mut ncand = 0usize;
-    for slot in 0..n {
-        if !live(slot) {
-            continue;
-        }
-        let used = USED[slot].load(Ordering::Relaxed);
-        let free = FREE_SCRATCH[slot].load(Ordering::Relaxed);
-        st.chunks += 1;
-        st.unseen += used.saturating_sub(free);
-        if used > 0 {
-            if free * 100 >= used * 99 { st.free99 += 1; }
-            if free * 100 >= used * 90 { st.free90 += 1; }
-            if free * 100 >= used * 50 { st.free50 += 1; }
-        }
-        if whole(slot) {
-            any_whole = true;
-        } else if Some(slot) != current && free >= page_size() {
-            ncand += 1;
-            CAND[slot].store(ncand, Ordering::Relaxed);
-        }
-    }
-    // Pass 2: unlink the blocks that will go, given a predicate on (block, size).
-    let filter = |head: *mut u8, k: usize, gone: &dyn Fn(usize, usize) -> bool, removed: &mut dyn FnMut(usize, usize)| -> *mut u8 {
-        let mut new_head: *mut u8 = null_mut();
-        let mut tail: *mut u8 = null_mut();
-        let mut p = head;
-        while !p.is_null() {
-            let next = next_of(p);
-            if gone(p as usize, class_size(k)) {
-                removed(p as usize, class_size(k));
-            } else {
-                if tail.is_null() {
-                    new_head = p;
-                } else {
-                    set_next(tail, p);
-                }
-                tail = p;
-            }
-            p = next;
-        }
-        if !tail.is_null() {
-            set_next(tail, null_mut());
-        }
-        new_head
-    };
-    if any_whole {
-        let gone = |p: usize, _size: usize| find_slot(p & !(CHUNK - 1)).is_some_and(whole);
-        for k in 0..NCLASS {
-            c.lists[k] = filter(c.lists[k], k, &gone, &mut |_, _| {});
-            pool.lists[k] = filter(pool.lists[k] as *mut u8, k, &gone, &mut |_, _| {}) as usize;
-        }
-        for slot in 0..n {
-            if whole(slot) {
-                let base = CHUNKS[slot].load(Ordering::Relaxed);
-                CHUNKS[slot].store(TOMB, Ordering::Release);
-                USED[slot].store(0, Ordering::Relaxed);
-                DECOMMITTED[slot].store(0, Ordering::Relaxed);
-                CAND[slot].store(0, Ordering::Relaxed);
-                release_chunk(base);
-                st.released_chunks += 1;
-            }
-        }
-        RECLAIMED.fetch_add(st.released_chunks, Ordering::Relaxed);
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        if ncand > 0 {
-            decommit_pages(pool, c, ncand, &filter, &mut st);
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let _ = ncand;
-    for slot in 0..n {
-        FREE_SCRATCH[slot].store(0, Ordering::Relaxed);
-        CAND[slot].store(0, Ordering::Relaxed);
-    }
-    // What is left of each list is one batch.
-    for k in 0..NCLASS {
-        let head = std::mem::take(&mut pool.lists[k]) as *mut u8;
-        if !head.is_null() {
-            push_batch(pool, k, head);
-        }
-    }
-    st
-}
-
-/// Decommit pages of the candidate chunks that free blocks cover entirely.
-#[cfg(all(not(windows), any(target_os = "linux", target_os = "android")))]
-unsafe fn decommit_pages(
-    pool: &mut Pool,
-    c: &mut Cache,
-    ncand: usize,
-    filter: &dyn Fn(*mut u8, usize, &dyn Fn(usize, usize) -> bool, &mut dyn FnMut(usize, usize)) -> *mut u8,
-    st: &mut ReclaimStats,
-) {
-    extern "C" {
-        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
-    }
-    const MADV_DONTNEED: i32 = 4;
-    let page = page_size();
-    let npages = CHUNK / page;
-    let n = 1usize << TABLE_BITS;
-    // Coverage bytes per candidate page, from the system allocator.
-    let cover_layout = Layout::from_size_align_unchecked(ncand * MAX_PAGES * 4, 8);
-    let cover = System.alloc_zeroed(cover_layout) as *mut u32;
-    let masks_layout = Layout::from_size_align_unchecked(ncand * 8, 8);
-    let masks = System.alloc_zeroed(masks_layout) as *mut u64;
-    if cover.is_null() || masks.is_null() {
-        if !cover.is_null() { System.dealloc(cover as *mut u8, cover_layout); }
-        if !masks.is_null() { System.dealloc(masks as *mut u8, masks_layout); }
-        return;
-    }
-    let add = |head: *mut u8, k: usize| {
-        let size = class_size(k);
-        let mut p = head;
-        while !p.is_null() {
-            let base = p as usize & !(CHUNK - 1);
-            if let Some(slot) = find_slot(base) {
-                let cand = CAND[slot].load(Ordering::Relaxed);
-                if cand != 0 {
-                    let (off, end) = (p as usize - base, p as usize - base + size);
-                    let mut pi = off / page;
-                    while pi * page < end && pi < npages {
-                        let ov = end.min((pi + 1) * page) - off.max(pi * page);
-                        *cover.add((cand - 1) * MAX_PAGES + pi) += ov as u32;
-                        pi += 1;
-                    }
-                }
-            }
-            p = next_of(p);
-        }
-    };
-    for k in 0..NCLASS {
-        add(c.lists[k], k);
-        add(pool.lists[k] as *mut u8, k);
-    }
-    let mut any = false;
-    for slot in 0..n {
-        let cand = CAND[slot].load(Ordering::Relaxed);
-        if cand == 0 {
-            continue;
-        }
-        for pi in 0..npages {
-            if *cover.add((cand - 1) * MAX_PAGES + pi) as usize == page {
-                *masks.add(cand - 1) |= 1u64 << pi;
-                any = true;
-            }
-        }
-    }
-    if any {
-        // Remove every block that touches a decommitted page.
-        let gone = |p: usize, size: usize| -> bool {
-            let base = p & !(CHUNK - 1);
-            let Some(slot) = find_slot(base) else { return false };
-            let cand = CAND[slot].load(Ordering::Relaxed);
-            if cand == 0 {
-                return false;
-            }
-            let m = *masks.add(cand - 1);
-            let (off, end) = (p - base, p - base + size);
-            (off / page..=((end - 1) / page).min(npages - 1)).any(|pi| m & (1u64 << pi) != 0)
-        };
-        let mut removed = |p: usize, size: usize| {
-            if let Some(slot) = find_slot(p & !(CHUNK - 1)) {
-                USED[slot].fetch_sub(size, Ordering::Relaxed);
-            }
-        };
-        for k in 0..NCLASS {
-            c.lists[k] = filter(c.lists[k], k, &gone, &mut removed);
-            pool.lists[k] = filter(pool.lists[k] as *mut u8, k, &gone, &mut removed) as usize;
-        }
-        for slot in 0..n {
-            let cand = CAND[slot].load(Ordering::Relaxed);
-            if cand == 0 {
-                continue;
-            }
-            let m = *masks.add(cand - 1);
-            let base = CHUNKS[slot].load(Ordering::Relaxed);
-            for pi in 0..npages {
-                if m & (1u64 << pi) == 0 {
-                    continue;
-                }
-                if madvise((base + pi * page) as *mut std::ffi::c_void, page, MADV_DONTNEED) == 0 {
-                    DECOMMITTED[slot].fetch_or(1u64 << pi, Ordering::Relaxed);
-                    DEC_PENDING.store(true, Ordering::Relaxed);
-                    st.decommitted_pages += 1;
-                    DECOMMITTED_BYTES.fetch_add(page, Ordering::Relaxed);
-                }
-            }
-        }
-    }
-    System.dealloc(cover as *mut u8, cover_layout);
-    System.dealloc(masks as *mut u8, masks_layout);
-}
-
 /// Give a chunk back to the system allocator. The system allocator may keep
 /// the block (glibc serves 256 KiB aligned blocks from its heap and does not
 /// trim them), so the pages are returned to the kernel first.
@@ -1236,33 +974,31 @@ mod bg {
         w.clone()
     }
 
+    /// Take the free blocks away for a job: this thread's (`cache`), its
+    /// quarantined ones, and the pool's.
+    pub(super) unsafe fn detach(cache: bool) -> [[usize; NCLASS]; 3] {
+        let mut lists = [[0; NCLASS]; 3];
+        // The cache is only touched by its own thread; the pool by its lock.
+        let _ = CACHE.try_with(|c| {
+            let c = &mut *c.get();
+            for k in 0..NCLASS {
+                if cache {
+                    lists[0][k] = std::mem::replace(&mut c.lists[k], null_mut()) as usize;
+                }
+                lists[1][k] = std::mem::replace(&mut c.lists[NCLASS + k], null_mut()) as usize;
+            }
+        });
+        POOL.with(|pool| lists[2] = std::mem::take(&mut pool.lists));
+        lists
+    }
+
     pub(super) fn start(done: Done, cache: bool) -> bool {
         let Some(tx) = sender() else { return false };
         if BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
-        let mut job = Job { lists: [[0; NCLASS]; 3], done };
-        // SAFETY: the cache is only touched by its own thread; the pool by
-        // its lock.
-        unsafe {
-            let _ = CACHE.try_with(|c| {
-                let c = &mut *c.get();
-                for k in 0..NCLASS {
-                    if cache {
-                        job.lists[0][k] = c.lists[k] as usize;
-                        c.lists[k] = null_mut();
-                    }
-                    job.lists[1][k] = c.lists[NCLASS + k] as usize;
-                    c.lists[NCLASS + k] = null_mut();
-                }
-            });
-            POOL.with(|pool| {
-                for k in 0..NCLASS {
-                    job.lists[2][k] = pool.lists[k];
-                    pool.lists[k] = 0;
-                }
-            });
-        }
+        // SAFETY: the job owns the lists until it gives them back.
+        let job = Job { lists: unsafe { detach(cache) }, done };
         if let Err(e) = tx.send(job) {
             // The thread is gone: give the blocks back.
             unsafe { restore(&e.0.lists) };
@@ -1570,7 +1306,7 @@ mod bg {
         });
     }
 
-    unsafe fn reclaim_job(job: &[[usize; NCLASS]; 3]) -> ReclaimStats {
+    pub(super) unsafe fn reclaim_job(job: &[[usize; NCLASS]; 3]) -> ReclaimStats {
         let mut st = ReclaimStats::default();
         let n = 1usize << TABLE_BITS;
         let mut heads: Lists = [[null_mut(); NCLASS]; 3];
@@ -2188,6 +1924,55 @@ mod tests {
             assert_eq!(after.len(), seen.len());
             assert!(after.iter().all(|p| seen.contains(p)));
         }
+    }
+
+    /// The thread that reclaims walks every free block; the others can use the
+    /// pool meanwhile.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_reclaim_does_not_keep_the_pool_from_other_threads() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = Layout::from_size_align(16, 8).unwrap();
+        let (busy, over) = (AtomicBool::new(false), AtomicBool::new(false));
+        // The longest time the pool could not be had during a reclaim, of its whole time.
+        let share = std::thread::scope(|s| {
+            let other = s.spawn(|| {
+                let (mut shares, mut wait) = (Vec::new(), Duration::ZERO);
+                let mut start = None;
+                while !over.load(Ordering::SeqCst) {
+                    let t = Instant::now();
+                    POOL.with(|_| ());
+                    let took = t.elapsed();
+                    match (start, busy.load(Ordering::SeqCst)) {
+                        (None, true) => (start, wait) = (Some(t), took),
+                        (Some(_), true) => wait = wait.max(took),
+                        (Some(at), false) => { shares.push(wait.max(took).as_secs_f64() / Instant::now().duration_since(at).as_secs_f64()); start = None; }
+                        (None, false) => {}
+                    }
+                }
+                shares.into_iter().fold(f64::MAX, f64::min)
+            });
+            s.spawn(|| unsafe {
+                enable_for_this_thread();
+                const MANY: usize = 1_000_000;
+                for _ in 0..5 {
+                    // (One block in 64 stays, so that every page does.)
+                    let blocks: Vec<usize> = (0..MANY).map(|_| RhAlloc.alloc(layout) as usize).collect();
+                    let order = || (0..MANY).map(|i| i * 611_953 % MANY);
+                    for i in order().filter(|i| i % 64 != 0) { RhAlloc.dealloc(blocks[i] as *mut u8, layout); }
+                    busy.store(true, Ordering::SeqCst);
+                    reclaim_stats();
+                    busy.store(false, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                    for i in order().filter(|i| i % 64 == 0) { RhAlloc.dealloc(blocks[i] as *mut u8, layout); }
+                }
+                over.store(true, Ordering::SeqCst);
+            });
+            other.join().unwrap()
+        });
+        assert!(share < 0.3, "the pool was held for {:.0} % of a reclaim", share * 100.0);
     }
 
     /// Threads that take, give, quarantine and end, and others that free into
