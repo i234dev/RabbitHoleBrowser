@@ -326,7 +326,10 @@ impl<'a> Layouter<'a> {
             let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
             let w = cmax.min(adj(a).max(cmin));
             (w, w)
-        } else if let (Some(ratio), true) = (style.aspect_ratio(), style.width.is_auto() && b.kind != BoxKind::Image) {
+        } else if let (Some(ratio), true) = (style.aspect_ratio(), b.kind != BoxKind::Image && (style.width.is_auto()
+            // (A percentage of the width being measured acts as `auto`, CSS Sizing 3 §5.2.1.)
+            || own_h.is_some() && (compressible_width(style.width) || rabbithole_style::is_stretch(style.width)) && !self.compressible(b)))
+        {
             // A definite height (clamped by min/max-height) transfers
             // through `aspect-ratio`; the contents still set a minimum.
             // Without one, min/max-height transfer as limits.

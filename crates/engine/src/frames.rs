@@ -2405,6 +2405,11 @@ impl Engine {
         // load. The no-src insertion steps can deliver it synchronously;
         // document.open() replaces it with the new parser's load instead.
         let deferred_initial_load = frame_source(&page.doc, node, &fallback_base) != FrameSource::Blank;
+        if !deferred_initial_load {
+            // This document is what its `src` asks for (`about:blank`): only
+            // a later change of the attribute loads another one.
+            page.doc.pending_iframe_src.remove(&node);
+        }
         child.script.frame_initial_load_pending = !deferred_initial_load && !popup;
         {
             let mut reg = self.frames.borrow_mut();
