@@ -1835,6 +1835,43 @@ fn import_maps_resolve_bare_specifiers() {
 }
 
 #[test]
+fn an_import_map_entry_that_matches_decides() {
+    let (mut env, mut host) = setup("<p>x</p>");
+    host.set_import_map(r#"{"imports":{
+        "lib/":"/lib/", "lib/none/":null, "lib/none/but/":"/but/", "lib/number":7, "lib/bad/":"https://:bad:/", "lib/flat/":"/flat",
+        "gone":"/gone.js", "data:text/":"/lib/", "blob:x/":"/lib/", "data:text/whole":"/whole.js", "https://example.test/old/":"/new/"},
+        "scopes":{"/dir/":{"gone":null}}}"#).unwrap();
+    for (specifier, expected) in [
+        ("lib/a.js", "https://example.test/lib/a.js"),
+        ("lib/b/../a.js", "https://example.test/lib/a.js"),
+        // Out of the prefix, also when it comes back.
+        ("lib/..", "TypeError"),
+        ("lib/../a.js", "TypeError"),
+        ("lib/b/../../a.js", "TypeError"),
+        ("lib//", "TypeError"),
+        ("lib/../lib/a.js", "https://example.test/lib/a.js"),
+        // No fallback to a shorter prefix or an outer scope.
+        ("lib/none/x", "TypeError"),
+        ("lib/none/but/x", "https://example.test/but/x"),
+        ("lib/number", "TypeError"),
+        ("lib/bad/x", "TypeError"),
+        ("lib/flat/x", "TypeError"),
+        ("lib/flat/", "TypeError"),
+        ("gone", "TypeError"),
+        // Prefixes are for special schemes.
+        ("data:text/javascript,1", "data:text/javascript,1"),
+        ("blob:x/y", "blob:x/y"),
+        ("data:text/whole", "https://example.test/whole.js"),
+        ("https://example.test/old/a.js", "https://example.test/new/a.js"),
+        ("../old/a.js", "https://example.test/new/a.js"),
+    ] {
+        let (out, r) = run_module(&mut env, &mut host, &format!("let r; try {{ r = import.meta.resolve('{specifier}'); }} catch (e) {{ r = e.name; }} console.log(r);"));
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(out, [expected], "{specifier}");
+    }
+}
+
+#[test]
 fn json_and_css_modules() {
     let (mut env, mut host) = setup("<p>x</p>");
     env.fetches.insert("https://example.test/dir/data.json".into(), (200, "application/json".into(), r#"{"a":[1,2],"name":"data"}"#.into()));

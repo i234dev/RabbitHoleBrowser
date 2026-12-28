@@ -25,11 +25,15 @@ use std::rc::Rc;
 /// resolved against the document base URL when used.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ImportMap {
-    /// Top-level `imports`: (specifier key, address).
-    pub imports: Vec<(String, String)>,
+    /// Top-level `imports`.
+    pub imports: SpecifierMap,
     /// `scopes`: (scope prefix, its specifier map).
-    pub scopes: Vec<(String, Vec<(String, String)>)>,
+    pub scopes: Vec<(String, SpecifierMap)>,
 }
+
+/// (Specifier key, address). `None`: an entry whose address is not a string,
+/// which makes resolution fail.
+pub type SpecifierMap = Vec<(String, Option<String>)>;
 
 impl ImportMap {
     /// Merge `other` into `self`; existing entries win (as in the HTML
@@ -161,14 +165,14 @@ struct Prefetch {
 /// normalize a specifier map").
 #[derive(Debug, Default)]
 pub(crate) struct NormalizedMap {
-    imports: Vec<(String, String)>,
-    scopes: Vec<(String, Vec<(String, String)>)>,
+    imports: SpecifierMap,
+    scopes: Vec<(String, SpecifierMap)>,
 }
 
 impl NormalizedMap {
     pub(crate) fn new(map: &ImportMap, doc_base: &Url) -> NormalizedMap {
-        let entries = |m: &[(String, String)]| {
-            let mut e: Vec<(String, String)> = m
+        let entries = |m: &SpecifierMap| {
+            let mut e: SpecifierMap = m
                 .iter()
                 .map(|(k, v)| {
                     // Keys that are URL-like are normalised to absolute URLs.
@@ -179,7 +183,7 @@ impl NormalizedMap {
             e.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
             e
         };
-        let mut scopes: Vec<(String, Vec<(String, String)>)> =
+        let mut scopes: Vec<(String, SpecifierMap)> =
             map.scopes.iter().map(|(s, e)| (parse_url_like(s, doc_base).map(|u| u.to_string()).unwrap_or_else(|| s.clone()), entries(e))).collect();
         scopes.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         NormalizedMap { imports: entries(&map.imports), scopes }
@@ -197,7 +201,7 @@ pub(crate) fn install(realm: &mut Realm) {
 // ------------------------------------------------------------- import maps
 
 /// Parse import map JSON (`{"imports": {...}, "scopes": {...}}`) with the
-/// realm's `JSON.parse`. Invalid entries (non-string addresses) are skipped.
+/// realm's `JSON.parse`.
 pub(crate) fn parse_import_map(realm: &mut Realm, json: &str) -> JsResult<ImportMap> {
     let global = Value::Object(realm.global());
     let json_obj = realm.get_str(global, "JSON")?;
@@ -224,13 +228,15 @@ fn string_keys(realm: &Realm, obj: ObjectId) -> Vec<String> {
     realm.obj(obj).props.keys().into_iter().filter_map(|k| k.as_str().map(|s| s.to_rust_string())).collect()
 }
 
-fn specifier_map(realm: &mut Realm, v: &Value) -> JsResult<Vec<(String, String)>> {
+fn specifier_map(realm: &mut Realm, v: &Value) -> JsResult<SpecifierMap> {
     let V::Object(o) = v.v() else { return Ok(Vec::new()) };
     let mut out = Vec::new();
     for key in string_keys(realm, o) {
-        if let V::String(addr) = (realm.get_str(v.clone(), &key)?).v() {
-            out.push((key, addr.to_rust_string()));
-        }
+        let address = match realm.get_str(v.clone(), &key)?.v() {
+            V::String(address) => Some(address.to_rust_string()),
+            _ => None,
+        };
+        out.push((key, address));
     }
     Ok(out)
 }
@@ -277,24 +283,29 @@ fn parse_url_like(spec: &str, base: &Url) -> Option<Url> {
     }
 }
 
-/// Resolve `normalized` through one specifier map (exact keys, then the
-/// longest matching prefix key ending in `/`).
-fn resolve_imports_match(normalized: &str, is_url: bool, entries: &[(String, String)], base: &Url) -> Option<Result<Url, String>> {
-    for (key, addr) in entries {
-        let key = key.as_str();
-        if key == normalized {
-            return Some(parse_url_like(addr, base).ok_or_else(|| format!("Import map address \"{addr}\" for \"{key}\" is not a valid URL")));
-        }
-        if key.ends_with('/') && normalized.starts_with(key) && (!is_url || key.contains(':')) {
-            if !addr.ends_with('/') {
-                return Some(Err(format!("Import map address \"{addr}\" for prefix \"{key}\" must end with \"/\"")));
-            }
-            let after = &normalized[key.len()..];
-            let resolved = parse_url_like(addr, base).and_then(|a| a.join(after));
-            return Some(resolved.ok_or_else(|| format!("Failed to resolve \"{normalized}\" through import map prefix \"{key}\"")));
-        }
+/// HTML "resolve an imports match": `normalized` (`as_url` if it is one)
+/// through one specifier map, the longest key first. The first entry that
+/// matches decides, also when it leads nowhere.
+fn resolve_imports_match(normalized: &str, as_url: Option<&Url>, entries: &SpecifierMap, base: &Url) -> Option<Result<Url, String>> {
+    // (Of a `data:` or `blob:` URL, only the whole can be mapped.)
+    let prefixes = as_url.is_none_or(Url::is_special);
+    let (key, address) = entries.iter().find(|(key, _)| key == normalized || (prefixes && key.ends_with('/') && normalized.starts_with(key.as_str())))?;
+    Some(resolve_entry(normalized, key, address.as_deref(), base))
+}
+
+fn resolve_entry(normalized: &str, key: &str, address: Option<&str>, base: &Url) -> Result<Url, String> {
+    let address = address.ok_or_else(|| format!("The import map has no address for \"{key}\""))?;
+    let url = parse_url_like(address, base).ok_or_else(|| format!("Import map address \"{address}\" for \"{key}\" is not a valid URL"))?;
+    let prefix = url.to_string();
+    if key.ends_with('/') && !prefix.ends_with('/') {
+        return Err(format!("Import map address \"{address}\" for prefix \"{key}\" must end with \"/\""));
     }
-    None
+    if key == normalized {
+        return Ok(url);
+    }
+    // (`..` does not lead out of what the prefix stands for.)
+    url.join(&normalized[key.len()..]).filter(|resolved| resolved.to_string().starts_with(&prefix))
+        .ok_or_else(|| format!("Failed to resolve \"{normalized}\" through import map prefix \"{key}\""))
 }
 
 /// HTML "resolve a module specifier": import map scopes (for the
@@ -305,12 +316,12 @@ pub(crate) fn resolve_specifier(map: &NormalizedMap, specifier: &str, referrer: 
     let referrer_str = referrer.to_string();
     for (prefix, entries) in &map.scopes {
         if *prefix == referrer_str || (prefix.ends_with('/') && referrer_str.starts_with(prefix.as_str())) {
-            if let Some(r) = resolve_imports_match(&normalized, as_url.is_some(), entries, doc_base) {
+            if let Some(r) = resolve_imports_match(&normalized, as_url.as_ref(), entries, doc_base) {
                 return r;
             }
         }
     }
-    if let Some(r) = resolve_imports_match(&normalized, as_url.is_some(), &map.imports, doc_base) {
+    if let Some(r) = resolve_imports_match(&normalized, as_url.as_ref(), &map.imports, doc_base) {
         return r;
     }
     as_url.ok_or_else(|| format!("Failed to resolve module specifier \"{specifier}\". Relative references must start with either \"/\", \"./\", or \"../\"."))

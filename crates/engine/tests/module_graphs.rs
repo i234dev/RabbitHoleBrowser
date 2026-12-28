@@ -29,6 +29,7 @@ fn module(path: &str) -> Option<&'static str> {
         "/other.js" => "ran.push('other');",
         "/held-entry.js" => "ran.push('entry');",
         "/throws.js" => "import('./broken.js').catch(() => {}); throw new Error('thrown');",
+        "/lib/in.js" => "ran.push('in');",
         "/unparsed.js" => "import './not-code.js';",
         "/not-code.js" => "import {",
         _ => return None,
@@ -161,6 +162,26 @@ fn an_async_module_waits_alone() {
     shown.release();
     shown.until("load", |s| s.is("ran.includes('load')"));
     assert_eq!(shown.eval("ran.join()"), "'other,leaf,first,second,entry,7,load'");
+}
+
+/// What is asked for ahead goes through the import map by the same rules as
+/// what the loader takes: nothing that is refused is requested.
+#[test]
+fn an_import_map_holds_for_what_is_asked_for_ahead() {
+    let map = r#"{"imports":{"lib/":"/lib/","lib/none/":null,"data:text/":"/lib/"}}"#;
+    let mut shown = Shown::new(&format!("<script type=importmap>{map}</script>{START}<script>window.thrown = []; window.addEventListener('error', e => {{ if (e.error) thrown.push(e.error.name); }});</script>
+        <script type=module>import 'lib/in.js'; ran.push('mapped');</script>
+        <script type=module>import 'lib/../other.js'; ran.push('out');</script>
+        <script type=module>import 'lib/none/x.js'; ran.push('none');</script>
+        <script type=module>
+            for (const s of ['lib/../first.js', 'lib/none/y.js']) import(s).catch(e => ran.push(e.name));
+            import('data:text/javascript,0').catch(() => {{}});
+        </script>"));
+    shown.until("load", |s| s.is("ran.includes('load') && ran.filter(r => r == 'TypeError').length == 2"));
+    assert_eq!(shown.eval("ran.filter(r => r != 'load' && r != 'TypeError').join()"), "'in,mapped'");
+    assert_eq!(shown.eval("thrown.join()"), "'TypeError,TypeError'");
+    let asked: Vec<String> = shown.gate.0.lock().unwrap().1.iter().filter(|p| p.ends_with(".js") || p.starts_with("/lib")).cloned().collect();
+    assert_eq!(asked, ["/lib/in.js"]);
 }
 
 #[test]
