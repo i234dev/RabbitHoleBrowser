@@ -1006,7 +1006,14 @@ impl App {
 
     // ------------------------------------------------------------- settings
 
+    fn private_mobile(&self) -> bool {
+        self.options.private && (cfg!(target_os = "android") || self.force_mobile)
+    }
+
     pub(crate) fn download_dir(&self) -> PathBuf {
+        if self.private_mobile() {
+            return self.profile.dir.join("downloads");
+        }
         let d = self.settings.download_dir.trim();
         if d.is_empty() {
             self.profile.downloads_dir()
@@ -1018,7 +1025,8 @@ impl App {
     }
 
     pub(crate) fn download_prefs(&self) -> DownloadPrefs {
-        DownloadPrefs { dir: self.download_dir(), ask: self.settings.ask_download && !cfg!(target_os = "android"), next_id: self.next_download_id.clone() }
+        let ask = self.private_mobile() || (self.settings.ask_download && !cfg!(target_os = "android"));
+        DownloadPrefs { dir: self.download_dir(), ask, next_id: self.next_download_id.clone() }
     }
 
     pub(crate) fn content_settings(&self) -> ContentSettings {
@@ -1030,7 +1038,7 @@ impl App {
             autoplay_allowed: self.autoplay_sites.sites.clone(),
             accept_language: self.settings.accept_language.clone(),
             download_dir: self.download_dir(),
-            ask_download: self.settings.ask_download,
+            ask_download: self.private_mobile() || self.settings.ask_download,
             consent: ConsentPolicy { mode: self.settings.cookie_consent, sites: self.autocookies.sites.clone() },
             tiles: self.settings.tiled_rendering,
             dark: self.dark,
@@ -1101,6 +1109,9 @@ impl App {
     /// Change one setting (settings page, menus); returns false for an
     /// invalid value.
     pub(crate) fn change_setting(&mut self, key: &str, value: &str) -> bool {
+        if self.private_mobile() && matches!(key, "download_dir" | "ask_download") {
+            return false;
+        }
         if !self.settings.set(key, value) {
             return false;
         }
@@ -2175,7 +2186,10 @@ impl App {
             "bookmarks" => pages::bookmarks_page(&self.bookmarks, pages::query_value(q, "edit").as_deref(), self.settings.show_bookmarks_bar, notice),
             "downloads" => pages::downloads_page(&self.downloads.rows(), &(if cfg!(target_os = "android") { "the public Downloads folder".to_string() } else { self.download_dir().display().to_string() }), self.settings.ask_download),
             "autocookies" => pages::autocookies_page(&self.autocookies, self.settings.cookie_consent, &pages::query_value(q, "q").unwrap_or_default(), notice, self.options.private),
-            "settings" | "preferences" => pages::settings_page(&self.settings, &self.site_data(), &self.profile.downloads_dir().display().to_string(), notice, self.options.private, &self.adblock_section()),
+            "settings" | "preferences" => {
+                let folder = if self.private_mobile() { String::new() } else { self.profile.downloads_dir().display().to_string() };
+                pages::settings_page(&self.settings, &self.site_data(), &folder, notice, self.options.private, &self.adblock_section())
+            }
             "crashes" => pages::crashes_page(&self.crash_reports(), self.options.private),
             "media" => pages::media_page(&rabbithole_engine::script::perf::about_text()),
             "version" | "about" => pages::version_page(self.engine.fonts.face_count(), &self.profile, self.cookies.lock().map(|j| j.len()).unwrap_or(0)),
@@ -2295,7 +2309,9 @@ impl App {
                         }
                     }
                     "export" => {
-                        let target = downloads::unique_path(&self.download_dir(), "bookmarks.html");
+                        let dir = self.download_dir();
+                        if self.private_mobile() { let _ = std::fs::create_dir(&dir); }
+                        let target = downloads::unique_path(&dir, "bookmarks.html");
                         notice = Some(match std::fs::write(&target, self.bookmarks.to_netscape_html()) {
                             Ok(()) => format!("Exported {} bookmarks to {}", self.bookmarks.items.len(), target.display()),
                             Err(e) => format!("Export failed: {e}"),
@@ -3577,7 +3593,18 @@ impl App {
     fn on_download(&mut self, event: DownloadEvent) {
         match event {
             DownloadEvent::Ask { url, suggested, reply } => {
-                let mut field = TextBuffer::new(&suggested.display().to_string());
+                if self.private_mobile() && self.save_prompt.is_some() {
+                    // A second response must not replace the file under the
+                    // user's finger while the first question is visible.
+                    let _ = reply.send(None);
+                    return;
+                }
+                let label = if self.private_mobile() {
+                    suggested.file_name().unwrap_or_default().to_string_lossy().into_owned()
+                } else {
+                    suggested.display().to_string()
+                };
+                let mut field = TextBuffer::new(&label);
                 // Select the file name (without extension) for quick renaming.
                 let text = field.text.clone();
                 let name_start = text.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
@@ -3587,7 +3614,9 @@ impl App {
                 if let Some(old) = self.save_prompt.replace(SavePrompt { url, field, reply }) {
                     let _ = old.reply.send(None);
                 }
-                if self.ui_focus != UiFocus::SignIn { self.ui_focus = UiFocus::Prompt; }
+                // Do not turn a key intended for the page into consent to
+                // keep a private download. Tapping the filename can edit it.
+                if !self.private_mobile() && self.ui_focus != UiFocus::SignIn { self.ui_focus = UiFocus::Prompt; }
                 let i = self.active;
                 self.sync_view(i);
                 self.request_redraw();
@@ -3603,10 +3632,10 @@ impl App {
                     self.downloads.items.push(item);
                 }
                 #[cfg(target_os = "android")]
-                {
+                if !self.options.private {
                     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        android::prepare_downloads();
+                        android::prepare_downloads(false);
                     }
                 }
                 self.set_status(format!("Downloading {filename}…"));
@@ -3620,7 +3649,7 @@ impl App {
                         d.total = total;
                     }
                     #[cfg(target_os = "android")]
-                    android::download_progress(id, &d.filename, d.done, d.total);
+                    if !self.options.private { android::download_progress(id, &d.filename, d.done, d.total); }
                 }
                 self.refresh_downloads_page(false);
                 // The phone layout has neither the button with the ring nor a status bar.
@@ -3667,12 +3696,14 @@ impl App {
                     Some((path, name)) => {
                         // The copy can take a while: off the UI thread.
                         let sink = self.sink.clone();
+                        let private = self.options.private;
                         std::thread::spawn(move || {
-                            let result = android::publish_download(id, &path, &name).map(|p| (p.uri, p.location));
+                            let result = android::publish_download(id, &path, &name, private).map(|p| (p.uri, p.location));
                             sink(0, 0, FromContent::Download(DownloadEvent::Published { id, result }));
                         });
                     }
-                    None => android::download_cancel(id),
+                    None if !self.options.private => android::download_cancel(id),
+                    None => {}
                 }
                 self.save_cookies();
                 self.save_downloads();
@@ -3722,14 +3753,33 @@ impl App {
     /// Answer the "save as" prompt.
     pub(crate) fn answer_save_prompt(&mut self, accept: bool) {
         let Some(p) = self.save_prompt.take() else { return };
-        let answer = if accept {
+        let answer = if !accept {
+            None
+        } else if self.private_mobile() {
+            // Only the browser creates the temporary folder, while it owns
+            // this profile. A late worker cannot recreate it after closing.
+            let name = p.field.text.trim();
+            let dir = self.download_dir();
+            if name.is_empty() || rabbithole_engine::net::sanitize_filename(name) != name {
+                self.set_status("Enter a file name without a path");
+                self.save_prompt = Some(p);
+                self.request_redraw();
+                return;
+            }
+            if std::fs::create_dir(&dir).is_err() && !dir.is_dir() {
+                self.set_status("Could not prepare the private download");
+                None
+            } else {
+                #[cfg(target_os = "android")]
+                android::prepare_downloads(true);
+                Some(downloads::unique_path(&dir, name))
+            }
+        } else {
             let path = PathBuf::from(p.field.text.trim());
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
             Some(path)
-        } else {
-            None
         };
         let _ = p.reply.send(answer);
         self.ui_focus = self.page_focus();
@@ -4032,7 +4082,9 @@ impl App {
         let base = tab.display_title().chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect::<String>();
         let base = base.trim().chars().take(60).collect::<String>();
         let base = if base.is_empty() { "page".to_string() } else { base };
-        let path = downloads::unique_path(&self.download_dir(), &format!("{base}.pdf"));
+        let dir = self.download_dir();
+        if self.private_mobile() { let _ = std::fs::create_dir(&dir); }
+        let path = downloads::unique_path(&dir, &format!("{base}.pdf"));
         self.set_status(format!("Saving PDF to {}…", path.display()));
         self.send_active(ToContent::PrintPdf(path));
     }

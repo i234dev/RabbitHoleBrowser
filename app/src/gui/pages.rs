@@ -526,9 +526,13 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     body.push_str(&adblock_section_html(adblock, s.block_trackers));
 
     body.push_str("<h2>Downloads</h2><div class=\"card\"><table>");
-    let dir_help = format!("Empty: {}", escape(default_download_dir));
-    body.push_str(&text_row("Download folder", &dir_help, "download_dir", &s.download_dir, 320));
-    body.push_str(&toggle_row("Ask where to save each file", "", "ask_download", s.ask_download));
+    if cfg!(target_os = "android") && private {
+        body.push_str("<tr><td>Each download needs confirmation. Files saved to public Downloads remain after this window closes.</td></tr>");
+    } else {
+        let dir_help = format!("Empty: {}", escape(default_download_dir));
+        body.push_str(&text_row("Download folder", &dir_help, "download_dir", &s.download_dir, 320));
+        body.push_str(&toggle_row("Ask where to save each file", "", "ask_download", s.ask_download));
+    }
     body.push_str("</table></div>");
 
     body.push_str("<h2>Site data</h2>");

@@ -190,7 +190,6 @@ impl App {
         }
         for item in self.downloads.active() {
             item.control.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-            android::download_cancel(item.id);
         }
         self.tabs.clear();
         self.pass_window(&mut normal);
@@ -263,6 +262,50 @@ mod tests {
         assert!(screen.posted(2));
         assert!(!screen.posted(2));
         assert_eq!(screen.returning(), None);
+    }
+
+    #[test]
+    fn a_private_download_needs_its_own_confirmation_and_cannot_pick_a_path() {
+        use crate::gui::{loader::DownloadEvent, UiFocus};
+        let owner = PrivateProfile::new().unwrap();
+        let normal = App::new(Vec::new(), GuiOptions::default(), owner.profile(), sink());
+        let scratch = PrivateProfile::new().unwrap();
+        let mut private = normal.private_browser(&scratch, sink());
+        private.force_mobile = true;
+        discarded(&mut private, "https://file.test/");
+        private.settings.ask_download = false;
+        private.settings.download_dir = owner.profile().dir.display().to_string();
+        let prefs = private.download_prefs();
+        assert!(prefs.ask && private.content_settings().ask_download);
+        assert!(prefs.dir.starts_with(&scratch.profile().dir));
+        let ask = |app: &mut App, name: &str| {
+            let (reply, rx) = std::sync::mpsc::channel();
+            app.on_download(DownloadEvent::Ask {
+                url: "https://file.test/a".into(), suggested: prefs.dir.join(name), reply,
+            });
+            rx
+        };
+        private.ui_focus = UiFocus::Page;
+        let first = ask(&mut private, "one.bin");
+        assert_eq!(ask(&mut private, "two.bin").try_recv().unwrap(), None);
+        assert_eq!(private.save_prompt.as_ref().unwrap().field.text, "one.bin");
+        assert!(private.ui_focus == UiFocus::Page);
+        private.answer_save_prompt(false);
+        assert_eq!(first.try_recv().unwrap(), None);
+        assert!(!prefs.dir.exists());
+        let second = ask(&mut private, "three.bin");
+        for bad in ["../other", "/outside", "..", ""] {
+            private.save_prompt.as_mut().unwrap().field.set_text(bad);
+            private.answer_save_prompt(true);
+            assert!(second.try_recv().is_err());
+        }
+        private.save_prompt.as_mut().unwrap().field.set_text("keep.bin");
+        private.answer_save_prompt(true);
+        assert_eq!(second.try_recv().unwrap(), Some(prefs.dir.join("keep.bin")));
+        assert!(prefs.dir.is_dir());
+        drop(private);
+        drop(scratch);
+        assert!(!prefs.dir.exists());
     }
 
     #[test]

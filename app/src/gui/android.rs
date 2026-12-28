@@ -1230,8 +1230,8 @@ pub fn restart_process() -> ! {
 
 /// Ask for the permissions downloads need (storage on Android 8-9,
 /// notifications on 13+); returns at once, the user answers later.
-pub fn prepare_downloads() {
-    with_activity(|env, a| env.call_method(a, jni_str!("prepareDownloads"), jni_sig!("()V"), &[]).map(|_| ()));
+pub fn prepare_downloads(private: bool) {
+    with_activity(|env, a| env.call_method(a, jni_str!("prepareDownloads"), jni_sig!("(Z)V"), &[JValue::Bool(private)]).map(|_| ()));
 }
 
 pub fn download_progress(id: u64, name: &str, done: u64, total: Option<u64>) {
@@ -1253,12 +1253,13 @@ pub fn download_cancel(id: u64) {
 
 /// Copy the finished file at `path` into the public Downloads folder
 /// (blocking: call from a worker thread).
-pub fn publish_download(id: u64, path: &std::path::Path, name: &str) -> Result<Published, String> {
+pub fn publish_download(id: u64, path: &std::path::Path, name: &str, private: bool) -> Result<Published, String> {
     let r = with_activity(|env, a| {
         let p: JObject = env.new_string(path.to_string_lossy().as_ref())?.into();
         let n: JObject = env.new_string(name)?.into();
         let out = env
-            .call_method(a, jni_str!("publishDownload"), jni_sig!("(ILjava/lang/String;Ljava/lang/String;)Ljava/lang/String;"), &[JValue::Int(id as i32), JValue::from(&p), JValue::from(&n)])?
+            .call_method(a, jni_str!("publishDownload"), jni_sig!("(ILjava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;"),
+                         &[JValue::Int(id as i32), JValue::from(&p), JValue::from(&n), JValue::Bool(private)])?
             .l()?;
         Ok(super::crash_native::jstr(env, out))
     });

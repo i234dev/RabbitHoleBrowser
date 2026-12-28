@@ -553,15 +553,16 @@ public class MainActivity extends RendererActivity {
         return Build.VERSION.SDK_INT >= 29 || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
     }
 
-    /** Ask for what a download needs, once, when the first one starts. */
-    public void prepareDownloads() {
+    /** Private downloads only need the legacy storage permission. */
+    public void prepareDownloads(boolean privateWindow) {
+        if (privateWindow && (Build.VERSION.SDK_INT >= 29 || hasStoragePermission())) return;
         if (Build.VERSION.SDK_INT <= 28 && !hasStoragePermission()) {
             // publishDownload() waits for the answer instead of falling back at once.
             storageAnswer = new CountDownLatch(1);
         }
         runOnUiThread(() -> {
             try {
-                ensureChannel();
+                if (!privateWindow) ensureChannel();
                 if (Build.VERSION.SDK_INT <= 28 && !hasStoragePermission()) {
                     requestPermissions(new String[] {Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
                 } else if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
@@ -635,7 +636,7 @@ public class MainActivity extends RendererActivity {
      * cannot be opened from outside) or "!message" on failure. Blocking:
      * call from a worker thread.
      */
-    public String publishDownload(int id, String path, String name) {
+    public String publishDownload(int id, String path, String name, boolean privateWindow) {
         File src = new File(path);
         String mime = mimeFor(name);
         String uri = "";
@@ -685,6 +686,10 @@ public class MainActivity extends RendererActivity {
                 });
                 latch.await(4, TimeUnit.SECONDS);
                 uri = scanned[0];
+            } else if (privateWindow) {
+                // Only the public folder was approved. Do not silently leave
+                // another copy in the app's permanent directory.
+                return "!Storage permission refused";
             } else {
                 // Storage access refused (Android 8/9): keep the file in the
                 // app's own external folder, which needs no permission.
@@ -704,6 +709,7 @@ public class MainActivity extends RendererActivity {
             return "!" + e;
         }
         src.delete();
+        if (privateWindow) return uri + "\n" + location;
         Notification.Builder b = builder().setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle(finalName).setContentText("Download complete").setAutoCancel(true);
         if (!uri.isEmpty()) {
             Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(uri), mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);

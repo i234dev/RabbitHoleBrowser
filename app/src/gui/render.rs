@@ -1028,9 +1028,16 @@ impl App {
         let fonts = self.engine.fonts.clone();
         let (field, ok, cancel) = chrome.prompt_controls();
         let size = UI_FONT * s;
-        let baseline = baseline_in(&fonts, self.ui_font_bold, size, bar);
+        let label_area = if chrome.mobile { Rect::new(bar.x, bar.y, bar.w, field.y - bar.y) } else { bar };
+        let baseline = baseline_in(&fonts, self.ui_font_bold, size, label_area);
         let from = self.save_prompt.as_ref().and_then(|pr| rabbithole_engine::net::Url::parse(&pr.url)).map(|u| u.host).unwrap_or_default();
-        let title = ellipsize(&fonts, self.ui_font_bold, size, &format!("Save from {from} as:"), field.x - 20.0 * s);
+        let label = if self.private_mobile() {
+            format!("Keep in public Downloads?  {from}")
+        } else {
+            format!("Save from {from} as:")
+        };
+        let width = if chrome.mobile { bar.w - 24.0 * s } else { field.x - 20.0 * s };
+        let title = ellipsize(&fonts, self.ui_font_bold, size, &label, width);
         self.canvas.draw_text(&fonts, self.ui_font_bold, size, &title, 12.0 * s, baseline, p.text);
         if let Some(pr) = &self.save_prompt {
             let focused = self.ui_focus == UiFocus::Prompt;
