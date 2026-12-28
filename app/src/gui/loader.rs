@@ -145,9 +145,14 @@ fn run(mut job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(Downlo
     job.loader.retry_failed_images();
     let result = match job.response {
         Some(response) => {
-            // A synthetic document supplies no trustworthy peer.
             if !matches!(response.status, 204 | 205) {
-                if let Some(network) = &job.loader.fetcher.local_network { network.forget_document(); }
+                if let Some(network) = &job.loader.fetcher.local_network {
+                    if rabbithole_engine::response_is_opaque(&response.headers, &response.url) {
+                        network.forget_document();
+                    } else {
+                        super::local_network::delivered_by_worker(network, &response.url, None, response.header("permissions-policy").map(str::to_string));
+                    }
+                }
             }
             if matches!(response.status, 204 | 205) {
                 Ok(Loaded::NoContent)
