@@ -1,0 +1,299 @@
+//! Local Network Access for browser windows (WICG draft, section 2).
+//! The agent's public-only egress policy is independent of these grants.
+//! A requested URL, including a literal, is never proof of a page's space.
+
+use crate::client::CancelToken;
+use crate::{Initiator, Url};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, RwLock};
+
+/// The peer that supplied the response determines its address space.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum AddressSpace {
+    Public,
+    Local,
+    Loopback,
+}
+
+impl AddressSpace {
+    /// https://wicg.github.io/local-network-access/#ip-address-space
+    /// The table differs from the special-use addresses blocked in agent mode.
+    pub fn of(ip: IpAddr) -> Self {
+        use AddressSpace::*;
+        match ip.to_canonical() {
+            IpAddr::V4(ip) => match ip.octets() {
+                [127, ..] | [0, 0, 0, 0] | [198, 18..=19, ..] => Loopback,
+                [0 | 10, ..] | [100, 64..=127, ..] | [169, 254, ..]
+                | [172, 16..=31, ..] | [192, 168, ..] => Local,
+                _ => Public,
+            },
+            IpAddr::V6(ip) => {
+                if ip == Ipv6Addr::UNSPECIFIED || ip == Ipv6Addr::LOCALHOST {
+                    return Loopback;
+                }
+                let s = ip.segments();
+                match (s[0], s[1]) {
+                    (0xfc00..=0xfdff | 0xfe80..=0xfeff, _) | (0x2001, 0xdb8) | (0x3fff, 0..=0xfff) => Local,
+                    // Common translation and transition prefixes can reach
+                    // IPv4 services even on an IPv6-only interface.
+                    (0x64, 0xff9b) if s[2..6] == [0; 4] => Self::embedded(s[6], s[7]),
+                    (0x2002, _) => Self::embedded(s[1], s[2]),
+                    _ => Public,
+                }
+            }
+        }
+    }
+
+    fn embedded(hi: u16, lo: u16) -> Self {
+        Self::of(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)).into())
+    }
+
+    pub fn feature(self) -> &'static str {
+        match self {
+            Self::Local => "local-network",
+            Self::Loopback => "loopback-network",
+            Self::Public => "",
+        }
+    }
+}
+
+/// A request for permission, produced in the browser after resolution.
+/// The renderer never supplies the stored decision or the address space.
+pub trait Permission: Send + Sync {
+    /// Speculation and retries after a grant can only consult existing
+    /// decisions. The implementation must fail closed on cancellation.
+    fn allows(&self, origin: &str, space: AddressSpace, may_prompt: bool, cancel: Option<&CancelToken>) -> bool;
+}
+
+#[derive(Clone, Debug)]
+struct Document {
+    origin: String,
+    space: AddressSpace,
+    local: bool,
+    loopback: bool,
+}
+
+/// Browser-owned provenance of a document, shared by its loader clones
+/// (including worker loaders). Each frame receives its own document cell.
+#[derive(Clone, Default)]
+pub struct LocalNetwork {
+    document: Arc<RwLock<Option<Document>>>,
+    permission: Option<Arc<dyn Permission>>,
+}
+
+impl std::fmt::Debug for LocalNetwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalNetwork").finish_non_exhaustive()
+    }
+}
+
+impl LocalNetwork {
+    pub fn new(permission: Arc<dyn Permission>) -> Self {
+        Self { permission: Some(permission), ..Self::default() }
+    }
+
+    /// A frame starts with its owner's policy for its first navigation.
+    /// Its own response must never replace that of the parent.
+    pub fn child(&self) -> Self {
+        Self {
+            document: Arc::new(RwLock::new(self.current())),
+            permission: self.permission.clone(),
+        }
+    }
+
+    fn current(&self) -> Option<Document> {
+        self.document.read().ok()?.clone()
+    }
+
+    /// Called only on a trusted response, after the browser has checked
+    /// framing, the ancestor chain and Permissions Policy. Missing evidence
+    /// (e.g. a synthetic response) never establishes a local exemption.
+    pub fn delivered(&self, url: &Url, peer: Option<IpAddr>, local: bool, loopback: bool) {
+        let doc = url.is_http().then(|| Document {
+            origin: url.origin(),
+            space: peer.map(AddressSpace::of).unwrap_or(AddressSpace::Public),
+            local: local && url.scheme == "https",
+            loopback: loopback && url.scheme == "https",
+        });
+        *self.document.write().unwrap_or_else(|e| e.into_inner()) = doc;
+    }
+
+    pub fn forget_document(&self) {
+        *self.document.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Bind permissions to the origin that the browser actually loaded.
+    /// Only a browser-issued navigation may speak on behalf of the user.
+    pub(crate) fn request(&self, client: &Initiator, navigation: bool, cancel: Option<&CancelToken>) -> Check {
+        let source = match client {
+            Initiator::Browser if navigation => Source::User,
+            Initiator::Opaque(Some(u)) if navigation && Initiator::is_browser_page(u) => Source::User,
+            Initiator::Page(url) => match self.current().filter(|d| d.origin == url.origin()) {
+                Some(doc) if doc.space != AddressSpace::Public => Source::Local,
+                Some(doc) => Source::Web(doc),
+                None => Source::Unknown,
+            },
+            _ => Source::Unknown,
+        };
+        Check {
+            source,
+            permission: self.permission.clone(),
+            cancel: cancel.cloned(),
+            may_prompt: true,
+            expected: None,
+        }
+    }
+}
+
+/// A snapshot of the initiator. It cannot change while the request waits
+/// for DNS, an idle socket, another redirect, or a permission decision.
+#[derive(Clone, Debug)]
+enum Source {
+    User,
+    Local,
+    Web(Document),
+    Unknown,
+}
+
+#[derive(Clone)]
+pub(crate) struct Check {
+    source: Source,
+    permission: Option<Arc<dyn Permission>>,
+    cancel: Option<CancelToken>,
+    may_prompt: bool,
+    expected: Option<AddressSpace>,
+}
+
+pub(crate) const DENIED: &str = "Local network access denied";
+
+impl Check {
+    pub(crate) fn quiet(mut self) -> Self {
+        self.may_prompt = false;
+        self
+    }
+
+    /// A mixed-content exception is conditional on the actual peer.
+    pub(crate) fn expecting(mut self, expected: Option<AddressSpace>) -> Self {
+        self.expected = expected;
+        self
+    }
+
+    pub(crate) fn matches(&self, ip: IpAddr) -> bool {
+        self.expected.is_none_or(|space| AddressSpace::of(ip) == space)
+    }
+
+    pub(crate) fn allows(&self, ip: IpAddr) -> bool {
+        if !self.matches(ip) || self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return false;
+        }
+        let space = AddressSpace::of(ip);
+        if space == AddressSpace::Public { return true; }
+        match &self.source {
+            Source::User | Source::Local => true,
+            Source::Unknown => false,
+            Source::Web(doc) => {
+                let allowed = if space == AddressSpace::Local { doc.local } else { doc.loopback };
+                allowed && self.permission.as_ref().is_some_and(|p| {
+                    p.allows(&doc.origin, space, self.may_prompt, self.cancel.as_ref())
+                })
+            }
+        }
+    }
+
+    /// An address typed into the browser authorizes the initial load.
+    /// Once a public response sends it elsewhere, that server must have
+    /// permission to reach a local target, even on a renderer handoff.
+    pub(crate) fn redirected(&mut self, from: &Url, peer: Option<IpAddr>) {
+        if matches!(self.source, Source::User) && peer.is_none_or(|ip| AddressSpace::of(ip) == AddressSpace::Public) {
+            self.source = Source::Web(Document {
+                origin: from.origin(),
+                space: AddressSpace::Public,
+                local: from.scheme == "https",
+                loopback: from.scheme == "https",
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use AddressSpace::*;
+
+    fn ip(value: &str) -> IpAddr { value.parse().unwrap() }
+    fn url(value: &str) -> Url { Url::parse_absolute(value).unwrap() }
+
+    #[test]
+    fn classifies_the_endpoint_including_mapped_ipv4_and_prefix_edges() {
+        for (want, addrs) in [
+            (Loopback, &["127.255.255.255", "0.0.0.0", "198.18.0.1", "198.19.255.255", "::1", "::", "::ffff:127.0.0.1"][..]),
+            (Local, &["0.0.0.1", "10.0.0.1", "100.64.0.1", "100.127.255.255", "169.254.1.1",
+                "172.16.0.1", "172.31.255.255", "192.168.1.8", "::ffff:192.168.1.1", "64:ff9b::a00:1",
+                "2002:c0a8:101::1", "fc00::1", "fdff::", "fe80::", "febf::1", "fec0::1", "feff::1", "2001:db8::1", "3fff:fff::1"][..]),
+            (Public, &["100.63.255.255", "100.128.0.0", "172.15.255.255", "172.32.0.0", "198.20.0.1",
+                "192.0.2.1", "::ffff:192.0.2.1", "fe7f::1", "3fff:1000::1", "2001:db9::1"][..]),
+        ] {
+            for addr in addrs {
+                assert_eq!(AddressSpace::of(ip(addr)), want, "{addr}");
+            }
+        }
+    }
+
+    struct Grant(AtomicBool);
+    impl Permission for Grant {
+        fn allows(&self, origin: &str, space: AddressSpace, _: bool, _: Option<&CancelToken>) -> bool {
+            origin == "https://page.test" && space == Local && self.0.load(SeqCst)
+        }
+    }
+
+    #[test]
+    fn the_source_is_the_loaded_document_and_grants_can_be_revoked() {
+        let grants = Arc::new(Grant(AtomicBool::new(true)));
+        let policy = LocalNetwork::new(grants.clone());
+        let page = url("https://page.test/path");
+        let target = ip("10.0.0.5");
+        let check = || policy.request(&Initiator::of(&page), false, None);
+        assert!(!check().allows(target));
+        policy.delivered(&page, Some(ip("192.0.2.1")), true, true);
+        let earlier = check();
+        assert!(earlier.allows(target));
+        assert!(!earlier.allows(ip("::1")));
+        grants.0.store(false, SeqCst);
+        assert!(!earlier.allows(target));
+        policy.delivered(&page, Some(target), false, false);
+        assert!(check().allows(ip("::1")));
+        assert!(!policy.request(&Initiator::Browser, false, None).allows(target));
+        assert!(!policy.request(&Initiator::of(&url("https://other.test")), false, None).allows(target));
+        let frame = policy.child();
+        frame.delivered(&page, Some(ip("192.0.2.1")), true, true);
+        assert!(!frame.request(&Initiator::of(&page), false, None).allows(target));
+        assert!(check().allows(target));
+        policy.forget_document();
+        assert!(!check().allows(target));
+    }
+
+    #[test]
+    fn no_insecure_or_undelegated_prompt_and_no_guessing_from_the_name() {
+        struct NoPrompt;
+        impl Permission for NoPrompt {
+            fn allows(&self, _: &str, _: AddressSpace, _: bool, _: Option<&CancelToken>) -> bool {
+                panic!("unexpected permission request")
+            }
+        }
+        let policy = LocalNetwork::new(Arc::new(NoPrompt));
+        for (name, enabled) in [("http://insecure.test/", true), ("https://disabled.test/", false)] {
+            let page = url(name);
+            policy.delivered(&page, Some(ip("192.0.2.1")), enabled, enabled);
+            let request = policy.request(&Initiator::of(&page), false, None);
+            assert!(request.allows(ip("192.0.2.1")));
+            assert!(!request.allows(ip("169.254.2.3")));
+            assert!(!request.allows(ip("::1")));
+        }
+        let mut typed = policy.request(&Initiator::Browser, true, None);
+        assert!(typed.allows(ip("::1")));
+        typed.redirected(&url("http://page.test/"), Some(ip("192.0.2.1")));
+        assert!(!typed.allows(ip("::1")));
+        assert!(!typed.expecting(Some(Local)).allows(ip("192.0.2.1")));
+    }
+}

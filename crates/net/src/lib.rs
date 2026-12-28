@@ -9,6 +9,7 @@
 //! and EventSource (`eventsource`) clients.
 
 pub mod access;
+pub mod local_network;
 pub mod url;
 mod idna_table;
 pub mod psl;
