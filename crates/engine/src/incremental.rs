@@ -505,6 +505,9 @@ impl Engine {
     /// dynamic state are those of the last flush. None: flush instead.
     pub fn style_chain_without_flush(&self, page: &Page, node: NodeId) -> Option<Vec<(NodeId, std::rc::Rc<rabbithole_style::ComputedStyle>)>> {
         let se = page.incr.style.as_ref()?;
+        if page.visual.phone.is_some() && page.layout_viewport() != page.viewport {
+            return None;
+        }
         let log = page.doc.mutations();
         if !page.doc.is_tracking_mutations() || log.overflow || page.resources.sheets_arrived {
             return None;
@@ -619,6 +622,9 @@ impl Engine {
     /// and dynamic state, restyling only what changed. Layout is marked
     /// dirty (see [`Engine::flush_layout`]).
     pub fn flush_style(&self, page: &mut Page) {
+        if page.visual.phone.is_some() {
+            page.viewport = page.layout_viewport();
+        }
         page.incr.unrendered.get_mut().clear();
         page.incr.unrendered_chains.get_mut().clear();
         *page.incr.sheet_scan.get_mut() = Default::default();
@@ -1203,6 +1209,15 @@ impl Engine {
         page.incr.has_containers |= rabbithole_style::take_containers_seen();
         page.incr.has_content_auto |= rabbithole_style::take_content_auto_seen();
         page.incr.has_initial_target |= rabbithole_style::take_initial_target_seen();
+        // Two areas of the same aspect ratio can lay out the same 980 px
+        // viewport at different reductions. Rebuild cached lines in that case.
+        let reading_width = page.phone_layout().filter(|v| v.zoom < 1.0)
+            .map(|v| v.viewport.width * v.zoom);
+        if page.styles.text_autosizing_width != reading_width {
+            page.styles.text_autosizing_width = reading_width;
+            page.incr.layout_dirty = true;
+            page.incr.layout_full = true;
+        }
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, incr, .. } = page;
         // Inputs changed outside the style system: images, background

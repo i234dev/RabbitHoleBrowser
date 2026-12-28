@@ -604,6 +604,7 @@ impl Encode for PageState {
         self.zoom_min.encode(w);
         self.zoom_initial.encode(w);
         self.zoom_layout.encode(w);
+        self.wide_viewport.encode(w);
         self.manual_scroll.encode(w);
         self.double_tap.encode(w);
     }
@@ -635,6 +636,7 @@ impl Decode for PageState {
             zoom_min: f32::decode(r)?,
             zoom_initial: f32::decode(r)?,
             zoom_layout: f32::decode(r)?,
+            wide_viewport: bool::decode(r)?,
             manual_scroll: bool::decode(r)?,
             double_tap: bool::decode(r)?,
         })
@@ -2349,6 +2351,7 @@ mod tests {
                 zoom_min: 1.5,
                 zoom_initial: 2.0,
                 zoom_layout: 1.25,
+                wide_viewport: true,
                 manual_scroll: true,
                 double_tap: true,
             }),

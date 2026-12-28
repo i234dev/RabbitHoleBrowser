@@ -9,7 +9,7 @@
 //! the drawing of the page know of the zoom. At scale 1, which is always the
 //! case on the desktop, nothing here does anything.
 
-use super::content::ToContent;
+use super::content::{ToContent, ViewSize};
 use super::App;
 use rabbithole_engine::gfx::Rect;
 
@@ -21,11 +21,43 @@ pub const MAX_SCALE: f32 = 5.0;
 /// Where the screen lies on the layout viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Visual {
-    /// Screen CSS px per page CSS px, 1 or more.
+    /// Magnification of the fitted picture, 1 or more.
     pub scale: f32,
     /// Offset (CSS px) inside the layout viewport.
     pub x: f32,
     pub y: f32,
+}
+
+/// A pinch is relative to the base picture. Two pictures of the same
+/// document can have different fits if the phone turned in the meantime.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SavedVisual {
+    visual: Visual,
+    layout_scale: f32,
+    width: f32,
+}
+
+impl SavedVisual {
+    pub fn new(visual: Visual, view: Option<ViewSize>) -> Self {
+        Self {
+            visual,
+            layout_scale: view.and_then(|v| v.viewport_meta).unwrap_or(1.0),
+            width: view.map_or(0.0, |v| v.viewport.width),
+        }
+    }
+
+    /// A page still at its initial fit follows the window. After a pinch
+    /// preserve the apparent scale and the middle of the screen's top edge.
+    pub fn in_view(self, view: ViewSize, (min, max): Point) -> Visual {
+        let fit = view.viewport_meta.unwrap_or(1.0);
+        let old = self.visual;
+        if !old.zoomed() || fit == self.layout_scale || (fit >= 1.0 && self.layout_scale >= 1.0) {
+            return old;
+        }
+        let scale = (old.scale * self.layout_scale / fit).clamp(min, max);
+        let x = old.x + (self.width / old.scale - view.viewport.width / scale) * 0.5;
+        Visual { scale, x, y: old.y }
+    }
 }
 
 impl Default for Visual {
@@ -196,14 +228,18 @@ impl App {
         }
     }
 
-    /// After a new view size or new limits from the page; and a new document
-    /// opens as it asks to, or as it was left.
-    pub(crate) fn fit_visual(&mut self, idx: usize) {
-        let vp = self.viewport_size(idx);
+    /// A document opens at its initial scale or as it was left. Refit a
+    /// zoomed page if the layout itself changed scale on a resize.
+    pub(crate) fn fit_visual(&mut self, idx: usize, before: Option<ViewSize>) {
+        let view = self.view_for(idx);
+        let vp = (view.viewport.width, view.viewport.height);
         let active = idx == self.active;
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         let (min, max) = tab.zoom_limits();
         let mut wanted = tab.visual;
+        if tab.zoomed_by_hand && before.is_some() {
+            wanted = SavedVisual::new(wanted, before).in_view(view, (min, max));
+        }
         // (The first state of a document says how; a script may change it.)
         if tab.state.zoom_max > 0.0 && !tab.zoomed_by_hand {
             let initial = tab.state.zoom_initial;
@@ -212,7 +248,15 @@ impl App {
                 let first = tab.opened_at.replace(initial).is_none();
                 wanted = Visual { scale: initial, x: 0.0, y: 0.0 };
                 if let Some(left) = tab.restore_visual.take().filter(|_| first) {
-                    wanted = left;
+                    wanted = left.in_view(view, (min, max));
+                    let fitted = Visual { scale: wanted.scale.clamp(min, max), ..wanted }.clamped(vp);
+                    // On a taller display some of the old visual offset
+                    // may now have to be reached by scrolling the page.
+                    if wanted.y > fitted.y && !tab.state.manual_scroll {
+                        let scroll = tab.restore_scroll.get_or_insert((0.0, 0.0));
+                        scroll.1 += wanted.y - fitted.y;
+                        tab.restores_entry = true;
+                    }
                     tab.zoomed_by_hand = true;
                 }
             }
@@ -264,6 +308,21 @@ mod tests {
 
     fn near(a: Point, b: Point) {
         assert!((a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3, "{a:?} is not {b:?}");
+    }
+
+    #[test]
+    fn a_manual_zoom_means_the_same_size_on_a_different_fit() {
+        let before = ViewSize::new(900, 1600, 2.5).with_wide_viewport();
+        let after = ViewSize::new(1600, 900, 2.5).with_wide_viewport();
+        let limits = (1.0, after.relative_max(MAX_SCALE));
+        let v = Visual { scale: 3.0, x: 320.0, y: 80.0 };
+        let now = SavedVisual::new(v, Some(before)).in_view(after, limits);
+        near((v.scale * before.scale, v.x + 490.0 / v.scale), (now.scale * after.scale, now.x + 490.0 / now.scale));
+        assert_eq!(now.y, v.y);
+        assert_eq!(before.relative_max(MAX_SCALE), 10.0);
+        assert!((after.relative_max(MAX_SCALE) * after.viewport_meta.unwrap() - MAX_SCALE).abs() < 1e-5);
+        let unzoomed = Visual::default();
+        assert_eq!(SavedVisual::new(unzoomed, Some(after)).in_view(before, limits), unzoomed);
     }
 
     #[test]

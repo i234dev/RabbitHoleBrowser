@@ -1910,7 +1910,8 @@ impl HostEnv for EngineEnv<'_> {
         Some((width, self.page.content_height().max(vp.height)))
     }
     fn viewport(&self) -> (f32, f32) {
-        (self.page.viewport.width, self.page.viewport.height)
+        let vp = self.page.layout_viewport();
+        (vp.width, vp.height)
     }
     fn device_pixel_ratio(&self) -> f32 {
         self.engine.device_pixel_ratio
@@ -1919,11 +1920,11 @@ impl HostEnv for EngineEnv<'_> {
         self.page.color_scheme()
     }
     fn screen_size(&self) -> Option<(f32, f32)> {
-        self.engine.screen_size
+        self.engine.screen_size.or_else(|| self.page.visual.phone.map(crate::PhoneViewport::screen_css))
     }
     fn fresh_viewport(&mut self) -> (f32, f32) {
         self.sync_frame_viewport();
-        (self.page.viewport.width, self.page.viewport.height)
+        self.viewport()
     }
     fn manual_scroll_restoration(&self) -> bool {
         self.page.manual_scroll_restoration
@@ -1936,6 +1937,9 @@ impl HostEnv for EngineEnv<'_> {
         self.engine.inner_size(self.page, size)
     }
     fn layout_zoom(&self) -> f32 {
+        if let Some(layout) = self.page.phone_layout() {
+            return layout.zoom;
+        }
         let top = self.engine.frames.borrow().parent(self.page.frame_id).is_none();
         self.engine.viewport_meta.filter(|_| top).unwrap_or(1.0)
     }
@@ -3178,7 +3182,7 @@ impl Engine {
     /// The load was stopped: no more of its scripts run, and nothing waits for
     /// them any longer.
     pub fn stop_page_scripts(&self, page: &mut Page) {
-        page.script.parser_waits_at = None;
+        page.advance_parser_position(None);
     }
 
     /// Are load-time scripts still waiting to run?
@@ -3229,8 +3233,7 @@ impl Engine {
                 Self::run_load_time_script(&mut host, &mut env, s);
                 if blocking {
                     let next = queue.front().filter(|script| script.runs_during_parse()).map(|script| script.node);
-                    let waits_at = &mut env.page.script.parser_waits_at;
-                    *waits_at = next.zip(waits_at.map(|(_, nodes)| nodes));
+                    env.page.advance_parser_position(next);
                     if env.page.frames.advance_parser_lazy_frames(next) {
                         // Capture each parser span after the previous
                         // script and its jobs, before the next script.
@@ -3487,7 +3490,7 @@ impl Engine {
         // children added or removed by scripts and DOMContentLoaded listeners.
         page.frames.advance_parser_lazy_frames(None);
         page.script.before_scripts = false;
-        page.script.parser_waits_at = None;
+        page.advance_parser_position(None);
         self.sync_frames(page);
         let mut out = self.flush_document_autofocus(page);
         // Prefetched images are already available, but their listeners
@@ -4579,6 +4582,16 @@ impl Engine {
 }
 
 impl Page {
+    fn advance_parser_position(&mut self, next: Option<NodeId>) {
+        let Some((_, nodes)) = self.script.parser_waits_at else { return };
+        self.script.parser_waits_at = next.map(|node| (node, nodes));
+        // Reaching a viewport tag changes no DOM epoch. The next script
+        // must still flush style and layout on its first geometry read.
+        if self.visual.phone.is_some() && self.layout_viewport() != self.viewport {
+            self.script.dom_dirty = true;
+        }
+    }
+
     /// Whether the load-time scripts go on only when the next one arrives.
     pub fn waits_for_script(&self) -> bool {
         self.script.graph_waits || self.script.pending_scripts.as_ref().and_then(|queue| queue.front()).is_some_and(ScriptSource::is_coming)

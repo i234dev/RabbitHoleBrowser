@@ -3,12 +3,12 @@
 //! reports. The embedder owns the zoom itself; the layout viewport (media
 //! queries, fixed boxes, `innerWidth`) does not change with it.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 
 use rabbithole_dom::{Document, Namespace, NodeId};
 
 use crate::scripting::ScriptOutcome;
-use crate::{Engine, Page};
+use crate::{Engine, Page, Viewport};
 
 /// The largest scale a document without limits can be pinched to.
 const DEFAULT_MAX_SCALE: f32 = 5.0;
@@ -36,6 +36,69 @@ impl Default for ZoomLimits {
     }
 }
 
+/// The page area before any document or gesture zoom, in physical pixels.
+/// Only a phone's top-level HTML navigation gets one. A new layout always
+/// starts from this size, including after a rotation or a late viewport tag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhoneViewport {
+    pub width: u32,
+    pub height: u32,
+    pub device_scale: f32,
+    /// Whole display in CSS pixels, when known.
+    pub screen: Option<(f32, f32)>,
+}
+
+/// The initial layout and raster of a phone page. The pinch and pan on top
+/// of this picture still use a relative scale starting at one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhoneLayout {
+    pub viewport: Viewport,
+    pub scale: f32,
+    pub zoom: f32,
+}
+
+impl PhoneViewport {
+    /// A page without a viewport declaration gets the desktop layout on
+    /// small screens. Larger windows can already show at least this much.
+    pub const WIDE: f32 = 980.0;
+
+    /// Range of raster scales supported by the frame transport.
+    pub const SCALES: std::ops::RangeInclusive<f32> = 0.01..=64.0;
+
+    pub fn layout_zoom_at(requested: f32, dpr: f32) -> f32 {
+        let most = (Self::SCALES.end() / dpr).clamp(1.0, 10.0);
+        if requested.is_finite() { requested.clamp(1.0, most) } else { 1.0 }
+    }
+
+    pub fn layout(self, wide: bool, requested: f32) -> PhoneLayout {
+        let (w, h) = (self.width.max(1) as f32, self.height.max(1) as f32);
+        let dpr = if Self::SCALES.contains(&self.device_scale) { self.device_scale } else { 1.0 };
+        let fit = w / Self::WIDE;
+        let (width, scale, zoom) = if wide && fit < dpr && Self::SCALES.contains(&fit) {
+            // Use 980 exactly for width queries even with a fractional DPR.
+            (Self::WIDE, fit, fit / dpr)
+        } else {
+            let zoom = if wide { 1.0 } else { Self::layout_zoom_at(requested, dpr) };
+            let scale = dpr * zoom;
+            ((w / scale).max(1.0), scale, zoom)
+        };
+        PhoneLayout { viewport: Viewport { width, height: (h / scale).max(1.0) }, scale, zoom }
+    }
+
+    /// The screen remains in device-independent units at every zoom.
+    pub fn screen_css(self) -> (f32, f32) {
+        self.screen.unwrap_or_else(|| {
+            let vp = self.layout(false, 1.0).viewport;
+            ((vp.width - 1e-3).ceil(), (vp.height - 1e-3).ceil())
+        })
+    }
+
+    pub(crate) fn for_document(self, doc: &Document) -> PhoneLayout {
+        let meta = limits(doc);
+        self.layout(meta.is_none(), meta.unwrap_or_default().layout)
+    }
+}
+
 /// Visual viewport state kept per page.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VisualState {
@@ -47,10 +110,15 @@ pub(crate) struct VisualState {
     /// The offset the last `scroll` event was for.
     heard: (f32, f32),
     /// The limits, at the document mutation count they were read at.
-    limits: Cell<Option<(u64, ZoomLimits)>>,
+    limits: RefCell<Option<Box<MetaCache>>>,
+    pub(crate) phone: Option<PhoneViewport>,
 }
 
 impl VisualState {
+    pub(crate) fn new(phone: Option<PhoneViewport>) -> Self {
+        Self { phone, ..Self::default() }
+    }
+
     pub(crate) fn state(&self) -> (f32, f32, f32) {
         self.zoomed.unwrap_or((1.0, 0.0, 0.0))
     }
@@ -65,10 +133,43 @@ pub struct ScreenAnchor {
 }
 
 impl Page {
-    /// What the user has before them, to find it again in a layout of another
-    /// width (the phone is turned). `None` on a page that is not zoomed.
+    // Cache what the document says, never the fit to one particular screen.
+    fn viewport_limits(&self) -> Option<ZoomLimits> {
+        let mut cache = self.visual.limits.borrow_mut();
+        cache.get_or_insert_with(|| Box::new(MetaCache::new(&self.doc))).read(self)
+    }
+
+    /// The browser can recompute the fit from its own page area at every
+    /// resize without taking a scale below one from a content process.
+    pub fn wide_viewport(&self) -> bool {
+        self.visual.phone.is_some() && self.viewport_limits().is_none()
+    }
+
+    /// Update the available area of a phone document, keeping frames and
+    /// synthetic documents out of the phone layout policy.
+    pub fn resize_phone(&mut self, phone: Option<PhoneViewport>) {
+        self.visual.phone = self.visual.phone.and(phone);
+    }
+
+    pub fn phone_layout(&self) -> Option<PhoneLayout> {
+        let phone = self.visual.phone?;
+        let meta = self.viewport_limits();
+        Some(phone.layout(meta.is_none(), meta.unwrap_or_default().layout))
+    }
+
+    /// A script can add, remove or rename the meta and immediately read back
+    /// geometry. The cascade and CSSOM must agree before the UI's next turn.
+    pub(crate) fn layout_viewport(&self) -> Viewport {
+        self.phone_layout().map_or(self.viewport, |layout| layout.viewport)
+    }
+
+    /// What lies at the top edge of a zoomed screen or a fitted page
+    /// whose reading text can change size when the phone turns.
     pub fn screen_anchor(&self) -> Option<ScreenAnchor> {
-        let (scale, x, y) = self.visual.zoomed?;
+        if self.visual.zoomed.is_none() && !self.wide_viewport() {
+            return None;
+        }
+        let (scale, x, y) = self.visual.state();
         let (x, y) = (x + self.viewport.width / scale / 2.0, y);
         let (node, rect) = self.block_node_at_viewport(x, y)?;
         let part = |at: f32, start: f32, size: f32| if size > 0.0 { ((at - start) / size).clamp(0.0, 1.0) } else { 0.0 };
@@ -79,11 +180,20 @@ impl Page {
     /// Show the same place again: moves the visual viewport and returns where
     /// the page has to scroll for the rest.
     pub fn show_anchor(&mut self, anchor: ScreenAnchor) -> Option<(f32, f32)> {
-        let scale = self.visual.zoomed?.0;
+        let scale = self.visual.state().0;
         let (_, rect) = self.layout.box_in_document(&self.doc, anchor.node)?;
         let x = rect.x + rect.w * anchor.at.0 - self.viewport.width / scale / 2.0;
         let y = rect.y + rect.h * anchor.at.1;
         Some(self.show_from(x.max(0.0), y.max(0.0)))
+    }
+
+    /// Set the relative gesture scale during a layout resize, before the
+    /// anchor and window resize event. The latter already notifies the
+    /// visual viewport. Its scroll event waits for the UI's offset.
+    pub fn refit_visual(&mut self, scale: f32, x: f32, y: f32) {
+        if scale.is_finite() && scale >= 1.0 && x.is_finite() && y.is_finite() {
+            self.visual.zoomed = (scale > 1.0).then_some((scale, x, y));
+        }
     }
 
     /// Where a script, or [`Page::show_anchor`], moved the visual viewport.
@@ -114,21 +224,21 @@ impl Engine {
     /// call on every turn: the document is read again only after it changed.
     /// Without [`Engine::viewport_meta`] the document has no say.
     pub fn pinch_zoom_limits(&self, page: &Page) -> ZoomLimits {
-        if self.viewport_meta.is_none() {
+        if self.viewport_meta.is_none() || page.frame_depth > 0 {
             return ZoomLimits::default();
         }
-        let epoch = page.doc.epoch();
-        if let Some((_, limits)) = page.visual.limits.get().filter(|&(at, _)| at == epoch) {
-            return limits;
-        }
-        let limits = limits(&page.doc);
-        page.visual.limits.set(Some((epoch, limits)));
-        limits
+        page.viewport_limits().unwrap_or_default()
     }
 
     /// `innerWidth` and `innerHeight` of a viewport of this size: what the
     /// screen shows when the page is zoomed out as far as it goes.
     pub(crate) fn inner_size(&self, page: &Page, (w, h): (f32, f32)) -> (f32, f32) {
+        if let Some(phone) = page.visual.phone.filter(|_| page.phone_layout().is_some_and(|v| v.zoom < 1.0)) {
+            // The fitted screen includes the final partial CSS row. Use the
+            // integer pixel ratio to avoid an extra row at an exact fit.
+            let rows = u64::from(phone.height.max(1)) * PhoneViewport::WIDE as u64;
+            return (w, rows.div_ceil(u64::from(phone.width.max(1))) as f32);
+        }
         let top = self.viewport_meta.is_some() && self.frames.borrow().parent(page.frame_id).is_none();
         let min = if top { self.pinch_zoom_limits(page).min } else { 1.0 };
         (w / min, h / min)
@@ -158,15 +268,71 @@ impl Engine {
     }
 }
 
-/// The limits of the last `<meta name="viewport" content>`.
-fn limits(doc: &Document) -> ZoomLimits {
-    let content = doc.descendants(Document::ROOT).filter_map(|node| {
-        let element = doc.element(node)?;
-        let viewport = element.ns == Namespace::Html && element.tag == "meta"
-            && element.attr("name").is_some_and(|name| name.eq_ignore_ascii_case("viewport"));
-        if viewport { element.attr("content") } else { None }
-    }).last();
-    content.map_or_else(ZoomLimits::default, parse_limits)
+/// A read of innerWidth after every DOM change must not walk the whole
+/// document each time. The arena only appends nodes. Track meta elements
+/// including detached ones, then check their attributes and tree membership.
+#[derive(Clone, Debug)]
+struct MetaCache {
+    document: rabbithole_dom::DocumentWeak,
+    epoch: Option<u64>,
+    parser: Option<(NodeId, usize)>,
+    seen: usize,
+    metas: Vec<NodeId>,
+    limits: Option<ZoomLimits>,
+}
+
+impl MetaCache {
+    fn new(doc: &Document) -> Self {
+        Self { document: doc.weak_identity(), epoch: None, parser: None, seen: 0, metas: Vec::new(), limits: None }
+    }
+
+    fn read(&mut self, page: &Page) -> Option<ZoomLimits> {
+        let doc = &page.doc;
+        let parser = if page.visual.phone.is_some() { page.script.parser_waits_at } else { None };
+        if !self.document.is_for(doc) || doc.node_count() < self.seen {
+            *self = Self::new(doc);
+        }
+        if self.epoch == Some(doc.epoch()) && self.parser == parser {
+            return self.limits;
+        }
+        self.metas.extend((self.seen..doc.node_count()).filter(|&n| doc.tag(n) == Some("meta")));
+        self.seen = doc.node_count();
+        self.epoch = Some(doc.epoch());
+        self.parser = parser;
+        // The tree is built ahead of blocking scripts. Nodes a script adds
+        // itself are visible even when their ids follow the parser's stop.
+        let visible = |&n: &NodeId| (parser.is_none() || !page.parser_not_at(n)) && viewport_tag(doc, n);
+        let mut tags: Vec<_> = self.metas.iter().copied().filter(visible).collect();
+        // Ordering by sibling chains is only cheap for a few candidates.
+        self.limits = if tags.len() > 8 {
+            from_tags(doc, doc.descendants(Document::ROOT).filter(visible))
+        } else {
+            doc.retain_descendants_in_order(Document::ROOT, &mut tags);
+            from_tags(doc, tags.into_iter())
+        };
+        self.limits
+    }
+}
+
+pub(crate) fn viewport_tag(doc: &Document, n: NodeId) -> bool {
+    doc.element(n).is_some_and(|el| el.ns == Namespace::Html && el.tag == "meta"
+        && el.attr("name").is_some_and(|name| name.eq_ignore_ascii_case("viewport")))
+}
+
+fn limits(doc: &Document) -> Option<ZoomLimits> {
+    from_tags(doc, doc.descendants(Document::ROOT).filter(|&n| viewport_tag(doc, n)))
+}
+
+/// A viewport tag opts out of desktop layout even when empty. As before,
+/// the last one with a content attribute supplies the pinch limits.
+fn from_tags(doc: &Document, tags: impl Iterator<Item = NodeId>) -> Option<ZoomLimits> {
+    let mut seen = false;
+    let mut content = None;
+    for n in tags {
+        seen = true;
+        content = doc.attr(n, "content").or(content);
+    }
+    seen.then(|| content.map_or_else(ZoomLimits::default, parse_limits))
 }
 
 /// What a viewport meta's `content` says about scales, read as Chrome does.

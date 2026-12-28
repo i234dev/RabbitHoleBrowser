@@ -35,7 +35,7 @@ impl Tree {
         self.nodes.iter().enumerate().filter_map(|(i, node)| {
             let doc = node.document.as_ref()?;
             let p = self.display.layer(Route::of(&doc.handle)).filter(|p| p.warp.is_none())?;
-            (doc.view.scale == doc.view.device_scale).then_some((i, p.origin, p.clip))
+            (doc.view.scale == doc.owner_scale).then_some((i, p.origin, p.clip))
         })
     }
 
@@ -47,7 +47,7 @@ impl Tree {
             let screen = m.visible();
             let screen = Rect::new(screen.x as f32, screen.y as f32, screen.w as f32, screen.h as f32);
             for (i, (x, y), clip) in self.shown() {
-                let s = self.nodes[i].document.as_ref().map_or(1.0, |d| d.view.device_scale);
+                let s = self.nodes[i].document.as_ref().map_or(1.0, |d| d.view.scale);
                 let seen = clip.intersect(&screen).translate(-x, -y);
                 if !seen.is_empty() {
                     wanted[i] = Some((m.k, Rect::new(seen.x / s, seen.y / s, seen.w / s, seen.h / s)));

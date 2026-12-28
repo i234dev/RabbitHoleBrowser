@@ -534,7 +534,7 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
             super::grammar::serialization(name, &tokens, &|c| match c { [Token::Ident(k)] => rabbithole_css::media::escape_ident(k), _ => String::new() })?
         }
         "forced-color-adjust" => single(comps, &["auto", "none", "preserve-parent-color"])?,
-        // (Text is never inflated here: the value only computes. `none` is 100%.)
+        // Layout uses the computed percentage to override phone autosizing.
         "text-size-adjust" => match comps {
             [c] if values::is_ident(c, "auto") => "auto".into(),
             [c] if values::is_ident(c, "none") => "100%".into(),

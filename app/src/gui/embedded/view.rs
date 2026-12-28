@@ -390,7 +390,7 @@ impl Tree {
             if node.spec.clip.is_empty() { continue; }
             // The document and its picture for the box it has now.
             let ready = node.document.as_ref().and_then(|doc| Some((doc, doc.frame.as_ref()?)))
-                .filter(|(doc, frame)| (frame.scale - doc.view.scale).abs() < 0.001 && (doc.view.device_scale - scale).abs() < 0.001);
+                .filter(|(doc, frame)| (frame.scale - doc.view.scale).abs() < 0.001 && (doc.owner_scale - scale).abs() < 0.001);
             let parent = if node.owner.tab & CHILD != 0 {
                 // A frame is placed by moving it from its owner's corner. Inside a
                 // rotated, scaled or skewed owner that would draw it, and give it

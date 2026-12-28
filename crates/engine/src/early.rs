@@ -166,6 +166,12 @@ impl Arriving {
         let mut doc = Document::new();
         doc.allow_declarative_shadow_roots = true;
         let policies = crate::frames::embedding_headers(headers).0.iter().flat_map(|(value, report_only)| csp::parse_header(value, url, *report_only)).collect();
+        let viewport = if let Some(phone) = loader.phone_viewport {
+            rabbithole_css::media::set_device_size(Some(phone.screen_css()));
+            phone.layout(true, 1.0).viewport
+        } else {
+            viewport
+        };
         Arriving { loader, early, url: url.clone(), viewport, text: Some(TextStream::new(charset)), parser, doc, seen: 0, base: None, script_base: Default::default(), policies, connected: Default::default() }
     }
 
@@ -212,6 +218,13 @@ impl Arriving {
         let named: Vec<NodeId> = new.filter(|&n| {
             self.doc.element(n).is_some_and(|el| matches!(el.tag.as_str(), "base" | "meta" | "link" | "script" | "img")) && self.doc.tree_root(n) == Document::ROOT
         }).collect();
+        // Use the layout known so far for media-dependent early requests.
+        // Re-evaluate the complete document for the final discovery pass.
+        if let Some(phone) = self.loader.phone_viewport {
+            if named.iter().any(|&n| crate::visual::viewport_tag(&self.doc, n)) {
+                self.viewport = phone.for_document(&self.doc).viewport;
+            }
+        }
         // The rules first: they hold for all that came with them.
         for &n in &named {
             self.look_at_rules(n);
@@ -614,6 +627,24 @@ mod tests {
             run(&loader, loaded);
             assert_eq!(seen.paths(), [asked, &["/doc"]].concat(), "{headers}");
         }
+    }
+
+    #[test]
+    fn mobile_media_queries_track_the_arriving_viewport_tag() {
+        let mut loader = loader();
+        loader.device_pixel_ratio = 2.0;
+        loader.phone_viewport = Some(crate::PhoneViewport {
+            width: 800, height: 1200, device_scale: 2.0, screen: Some((400.0, 640.0)),
+        });
+        let url = Url::parse_absolute("https://example.test/doc").unwrap();
+        let mut arriving = Arriving::new(&loader.bound_to_response(&[], &url), &[], &url, Some("utf-8"), VIEW);
+        arriving.push(b"<!doctype html><head><meta name=description content='page'><meta name=view");
+        assert!(arriving.media_matches(Some("(width:980px) and (device-width:400px)")));
+        arriving.push(b"port content='initial-scale=2'><title>Page</title>");
+        assert!(arriving.media_matches(Some("(width:200px) and (device-width:400px)")));
+        arriving.push(b"<meta name=viewport content='width=600'><body>");
+        assert!(arriving.media_matches(Some("(width:400px) and (device-width:400px)")));
+        assert!(!arriving.media_matches(Some("(width:980px)")));
     }
 
     /// A `media` that does not match the screen keeps a link from being used.

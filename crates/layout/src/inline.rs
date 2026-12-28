@@ -986,6 +986,17 @@ impl<'a> Layouter<'a> {
 
     /// Lay out the inline content of `b`; returns the content height.
     pub(crate) fn layout_inline(&mut self, b: &mut LayoutBox, cb: &Cb, bfc: &mut Bfc) -> f32 {
+        if let Some(screen) = self.ctx.styles.text_autosizing_width {
+            if let Some(original) = crate::text_autosizing::prepare(self.ctx, b, cb.width, screen) {
+                let height = self.layout_inline_runs(b, cb, bfc);
+                original.restore(b);
+                return height;
+            }
+        }
+        self.layout_inline_runs(b, cb, bfc)
+    }
+
+    fn layout_inline_runs(&mut self, b: &mut LayoutBox, cb: &Cb, bfc: &mut Bfc) -> f32 {
         self.ensure_pieces(b);
         let pieces = b.pieces.as_deref().unwrap_or_default();
         b.inline_overflow = None;

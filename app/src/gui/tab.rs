@@ -209,10 +209,10 @@ pub struct Tab {
     /// The scale the document asked to open with, once applied.
     pub opened_at: Option<f32>,
     /// What was on screen of the entry being loaded again.
-    pub restore_visual: Option<super::visual::Visual>,
+    pub restore_visual: Option<super::visual::SavedVisual>,
     /// The entries of `history` left zoomed or scrolled: address, screen and
     /// page scroll.
-    views: Vec<Option<(Url, Option<super::visual::Visual>, (f32, f32))>>,
+    views: Vec<Option<(Url, Option<super::visual::SavedVisual>, (f32, f32))>>,
     /// The entry whose document is shown.
     shown_entry: Option<usize>,
     /// Navigation requested, document not committed yet.
@@ -520,7 +520,9 @@ impl Tab {
     pub fn zoom_limits(&self) -> (f32, f32) {
         let or = |v: f32, default: f32| if v.is_finite() && v >= 1.0 { v.min(10.0) } else { default };
         let min = or(self.state.zoom_min, 1.0);
-        (min, or(self.state.zoom_max, super::visual::MAX_SCALE).max(min))
+        let max = or(self.state.zoom_max, super::visual::MAX_SCALE);
+        let max = self.view.filter(|_| self.state.wide_viewport).map_or(max, |v| v.relative_max(max));
+        (min, max.max(min))
     }
 
     /// How much narrower than the screen the page is laid out, and how much
@@ -543,7 +545,8 @@ impl Tab {
         let url = self.current_url.clone().unwrap_or_else(|| self.history[i].clone());
         // (Its scroll is the page's own business when it says so.)
         let scroll = if self.state.manual_scroll { (0.0, 0.0) } else { self.scroll };
-        let visual = (self.visual.zoomed() || self.zoomed_by_hand).then_some(self.visual);
+        let visual = (self.visual.zoomed() || self.zoomed_by_hand)
+            .then(|| super::visual::SavedVisual::new(self.visual, self.view));
         self.views[i] = (visual.is_some() || scroll != (0.0, 0.0)).then_some((url, visual, scroll));
     }
 

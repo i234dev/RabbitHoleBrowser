@@ -1569,6 +1569,11 @@ impl Worker {
     /// Send what changed: console lines, state, title, favicon, progress
     /// and a new frame.
     fn flush(&mut self) {
+        // A meta edited by script takes effect before the next picture,
+        // even in a hidden tab or when JavaScript did not read geometry.
+        if self.view.viewport_meta.is_some() {
+            self.resize(self.view);
+        }
         if let Some(text) = self.engine.take_script_copy() {
             self.send(FromContent::Clipboard(text));
         }
@@ -1600,6 +1605,7 @@ impl Worker {
         let orientation = if fullscreen { OrientationLock::parse(rabbithole_engine::script::orientation_lock().as_deref()) } else { OrientationLock::None };
         let console_lines = lines;
         let (zoom, manual_scroll) = (self.engine.pinch_zoom_limits(page), page.manual_scroll_restoration);
+        let wide_viewport = page.wide_viewport();
         let state = PageState {
             editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1612,6 +1618,7 @@ impl Worker {
             zoom_min: zoom.min,
             zoom_initial: zoom.initial,
             zoom_layout: zoom.layout,
+            wide_viewport,
             manual_scroll,
             double_tap: !zoom.for_phones,
         };
@@ -1645,6 +1652,13 @@ impl Worker {
                 self.apply_outcome(out);
                 scrollstats::end(Stat::RenderUs, st);
             }
+        }
+        // A resize handler or an observer can edit the meta again. Process
+        // that change next turn instead of painting with mismatched scales
+        // or dispatching resize recursively.
+        if self.view.viewport_meta.is_some() && self.page.as_ref().is_some_and(|page| self.view.for_page(page) != self.view) {
+            self.tick_deferred = true;
+            return;
         }
         // A hidden owner still has live child contexts. Active paints
         // sample after preparing the display list for that raster.
@@ -2226,7 +2240,7 @@ impl Worker {
             self.spawn_navigation_loader(request, None);
             return;
         }
-        match self.engine.begin_service_worker_navigation(request.clone(), self.view.viewport) {
+        match self.engine.begin_service_worker_navigation(request.clone(), self.view.for_navigation().viewport) {
             Ok(Some(navigation)) => {
                 self.navigation_initiator = request.client().clone();
                 self.service_worker_navigation = Some(navigation);
@@ -2266,11 +2280,18 @@ impl Worker {
     }
 
     fn spawn_navigation_loader(&mut self, request: Request, response: Option<rabbithole_engine::net::Response>) {
+        let view = self.view.for_navigation();
+        let mut loader = self.engine.loader.clone();
+        loader.phone_viewport = view.phone();
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.config.embedding.is_some() {
+            loader.phone_viewport = None;
+        }
         let job = LoadJob {
-            loader: self.engine.loader.clone(),
+            loader,
             request,
             response,
-            viewport: self.view.viewport,
+            viewport: view.viewport,
             downloads: self.download_prefs(),
             download_hook: self.config.download.clone(),
         };
@@ -2301,7 +2322,7 @@ impl Worker {
             return; // stale (stopped or superseded)
         }
         match result {
-            LoadResult::Loaded(Ok(LoadOutcome::Page(loaded))) => {
+            LoadResult::Loaded(Ok(LoadOutcome::Page(mut loaded))) => {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 if !self.engine.allows_remote_response(&loaded) {
                     self.reject_embedding();
@@ -2309,6 +2330,8 @@ impl Worker {
                 }
                 let push = self.pending.take().map(|nav| nav.push_history).unwrap_or(true);
                 self.leave_page();
+                self.begin_view();
+                loaded.resize_phone(self.view.phone());
                 let t = Instant::now();
                 let mut page = self.engine.build_page_unscripted(*loaded, self.view.viewport);
                 if let Some((generation, client)) = self.navigation_client.take() {
@@ -2438,6 +2461,7 @@ impl Worker {
     /// Show generated HTML (internal and error pages).
     fn show_html(&mut self, html: &str, url: Url, push_history: bool) {
         self.leave_page();
+        self.begin_view();
         let page = self.engine.load_html(html, url, self.view.viewport);
         self.awaiting_scripts = false;
         self.install(page, push_history);
@@ -2622,7 +2646,9 @@ impl Worker {
 
     /// A new document replaces the old one.
     fn install(&mut self, page: Page, push_history: bool) {
-        // Android sends touch gestures as touch events; the engine then
+        self.view = self.view.for_page(&page);
+        self.engine.viewport_meta = self.view.viewport_meta;
+        // Android sends touch gestures as touch events. The engine then
         // keeps the pointer calls for hover and the compatibility mouse
         // events of a tap.
         #[cfg(target_os = "android")]
@@ -2802,11 +2828,25 @@ impl Worker {
 
     // ------------------------------------------------------------- viewing
 
+    /// Start the next document without carrying over the last one's layout.
+    /// No resize event belongs to the departing page.
+    fn begin_view(&mut self) {
+        self.view = self.view.for_navigation();
+        self.engine.viewport_meta = self.view.viewport_meta;
+    }
+
     fn resize(&mut self, view: ViewSize) {
+        // A state or commit from an earlier turn may still be on the way
+        // through the browser. The document decides the fit at the new size.
+        let view = if let Some(page) = self.page.as_mut() {
+            page.resize_phone(view.phone());
+            view.for_page(page)
+        } else {
+            view
+        };
         if view == self.view {
             return;
         }
-        #[cfg(target_os = "android")]
         let before = self.view;
         #[cfg(target_os = "android")]
         let field = self.edit.as_ref().map(|edit| edit.node).filter(|&node| {
@@ -2817,6 +2857,8 @@ impl Worker {
         });
         let scale_changed = (view.device_scale - self.view.device_scale).abs() > 1e-4;
         let screen_changed = view.screen_css() != self.view.screen_css();
+        let resized = self.view.viewport != view.viewport;
+        let layout_scale_changed = self.view.viewport_meta != view.viewport_meta;
         self.view = view;
         self.engine.viewport_meta = view.viewport_meta;
         if scale_changed {
@@ -2826,10 +2868,15 @@ impl Worker {
             self.engine.set_screen_size(view.screen_css());
         }
         let Some(page) = self.page.as_mut() else { return };
-        let resized = page.viewport != view.viewport;
-        if resized || scale_changed {
-            let turned = page.viewport.width != view.viewport.width;
+        // Geometry reads in the script that changed the meta may already
+        // have forced layout. Report resize against the previous view.
+        if page.viewport != view.viewport || scale_changed || layout_scale_changed || (screen_changed && page.phone_layout().is_some()) {
+            let turned = page.viewport.width != view.viewport.width || layout_scale_changed;
             let anchor = page.screen_anchor().filter(|a| turned && !in_fixed(page, a.node));
+            if layout_scale_changed && (before.viewport_meta.is_some_and(|s| s < 1.0) || view.viewport_meta.is_some_and(|s| s < 1.0)) {
+                let limits = self.engine.pinch_zoom_limits(page);
+                self.zoom.refit(page, before, view, limits.min, limits.max);
+            }
             self.engine.relayout(page, view.viewport);
             self.engine.flush_display_list(page);
             self.adopt_anchor_scroll();
@@ -2840,9 +2887,13 @@ impl Worker {
         self.dirty = true;
         if resized {
             self.dispatch_window("resize");
-        } else if scale_changed || screen_changed {
-            // No `resize`, but media queries depend on the ratio and the screen.
-            self.dispatch_window("rh-mediachange");
+        } else {
+            if layout_scale_changed {
+                self.dispatch_window("rh-visualresize");
+            }
+            if scale_changed || screen_changed {
+                self.dispatch_window("rh-mediachange");
+            }
         }
         let (x, y) = self.scroll;
         self.set_scroll(x, y);

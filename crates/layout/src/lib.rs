@@ -40,6 +40,7 @@ mod scroll_anchor;
 mod scrollbars;
 mod spacing;
 mod text;
+mod text_autosizing;
 mod linebreak;
 mod multicol;
 mod widgets;
