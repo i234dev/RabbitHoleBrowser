@@ -116,6 +116,7 @@ impl App {
             return Some("An update is already running".into());
         }
         let proxy = self.proxy.clone()?;
+        let window = self.window_number();
         self.adblock_updating = true;
         let mut fetcher = self.engine.loader.fetcher.clone();
         fetcher.timeout = Duration::from_secs(60);
@@ -124,10 +125,10 @@ impl App {
         let _ = std::thread::Builder::new().name("adblock-update".into()).spawn(move || {
             let results = blocker::download_lists(&fetcher, &dir);
             let msg = summarize_update(&results);
-            let _ = proxy.send_event(UserEvent::Task(Box::new(move |app: &mut App| {
+            let _ = proxy.send_event(UserEvent::window_task(window, move |app: &mut App| {
                 app.adblock_updating = false;
                 app.finish_filter_update(&msg);
-            })));
+            }));
         });
         Some("Updating filter lists…".into())
     }
@@ -180,10 +181,11 @@ impl App {
     /// thread, then ask the launcher to pin the shortcut.
     pub(crate) fn pin_shortcut(&mut self, links: super::shortcut::PageLinks) {
         let Some(proxy) = self.proxy.clone() else { return };
+        let window = self.window_number();
         let fetcher = self.engine.loader.fetcher.clone();
         let _ = std::thread::Builder::new().name("pin-shortcut".into()).spawn(move || {
             let sc = super::shortcut::build(&fetcher, &links);
-            let _ = proxy.send_event(UserEvent::Task(Box::new(move |app: &mut App| {
+            let _ = proxy.send_event(UserEvent::window_task(window, move |app: &mut App| {
                 #[cfg(target_os = "android")]
                 {
                     let ok = super::android::pin_shortcut(&sc.id, &sc.label, &sc.url, &sc.icon.argb, sc.icon.w as i32, sc.icon.h as i32);
@@ -191,7 +193,7 @@ impl App {
                 }
                 #[cfg(not(target_os = "android"))]
                 app.set_status(format!("Shortcut for {} ready ({}x{} icon)", sc.label, sc.icon.w, sc.icon.h));
-            })));
+            }));
         });
     }
 }

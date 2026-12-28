@@ -11,6 +11,8 @@ pub mod android;
 #[cfg(any(test, target_os = "android"))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod android_present;
+#[cfg(any(test, target_os = "android"))]
+mod private_window;
 pub(crate) mod gpu;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 mod embedded;
@@ -159,7 +161,7 @@ pub struct SavePrompt {
 /// Events delivered to the UI thread's event loop.
 pub enum UserEvent {
     /// A message from a tab's content thread.
-    Content { tab_id: u64, epoch: u64, msg: FromContent },
+    Content { window: i64, tab_id: u64, epoch: u64, msg: FromContent },
     /// Android: another app sent a link to open (see `android::take_pending_urls`).
     Intent,
     /// Android: `onTrimMemory` (see `android::take_pending_trim`).
@@ -175,7 +177,7 @@ pub enum UserEvent {
     #[cfg(target_os = "android")]
     PresentDone,
     /// The performance overlay's sampler has a new snapshot.
-    Perf(Box<perfstat::Snapshot>),
+    Perf(i64, Box<perfstat::Snapshot>),
     /// A background job finished; the closure runs on the UI thread.
     Task(Box<dyn FnOnce(&mut App) + Send>),
 }
@@ -281,7 +283,7 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     // What renderer processes read from the profile.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     ipc::host::configure(if options.private { None } else { Some(profile.dir.clone()) }, Some(lists_dir.clone()), options.private);
-    let mut app = App::new(start_urls, options, profile, proxy_sink(proxy.clone()));
+    let mut app = App::new(start_urls, options, profile, proxy_sink(proxy.clone(), 0));
     app.lists_dir = lists_dir;
     app.proxy = Some(proxy);
     app.apply_perf_overlay();
@@ -300,11 +302,11 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     result
 }
 
-fn proxy_sink(proxy: EventLoopProxy<UserEvent>) -> Sink {
+fn proxy_sink(proxy: EventLoopProxy<UserEvent>, window: i64) -> Sink {
     let proxy = Mutex::new(proxy);
     Arc::new(move |tab_id, epoch, msg| {
         if let Ok(p) = proxy.lock() {
-            let _ = p.send_event(UserEvent::Content { tab_id, epoch, msg });
+            let _ = p.send_event(UserEvent::Content { window, tab_id, epoch, msg });
         }
     })
 }
@@ -519,6 +521,22 @@ pub struct App {
     /// Pages may have processes over the limit, and when a tab last gave one up for it.
     pub(crate) places_lent: bool,
     pub(crate) place_freed: Option<Instant>,
+    #[cfg(target_os = "android")]
+    screen: private_window::Screen,
+    #[cfg(target_os = "android")]
+    parked: Option<private_window::Parked>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl App {
+    fn window_number(&self) -> i64 { 0 }
+    fn in_window(&mut self, _window: i64, run: impl FnOnce(&mut App)) { run(self); }
+}
+
+impl UserEvent {
+    fn window_task(window: i64, task: impl FnOnce(&mut App) + Send + 'static) -> Self {
+        Self::Task(Box::new(move |app| app.in_window(window, task)))
+    }
 }
 
 /// May a document whose requests are `client`'s send the browser to `url`?
@@ -554,6 +572,11 @@ fn os_prefers_dark(window: Option<&Window>) -> bool {
 
 impl App {
     fn new(start_urls: Vec<String>, options: GuiOptions, profile: Profile, sink: Sink) -> App {
+        let settings = Settings::load(&profile.settings_path());
+        Self::with_settings(start_urls, options, profile, sink, settings)
+    }
+
+    fn with_settings(start_urls: Vec<String>, options: GuiOptions, profile: Profile, sink: Sink, settings: Settings) -> App {
         let cookies = if options.private { Arc::new(Mutex::new(CookieJar::default())) } else { profile.load_cookies() };
         let mut engine = Engine::new();
         if options.private {
@@ -564,7 +587,6 @@ impl App {
             engine.loader.fetcher.hsts = Arc::new(rabbithole_engine::net::HstsStore::load(&profile.hsts_path()));
         }
         engine.loader.fetcher.cookies = Some(cookies.clone());
-        let settings = Settings::load(&profile.settings_path());
         // Before anything paints: the tiles switch reads this.
         rabbithole_engine::tiles::set_setting(settings.tiled_rendering);
         gpu::set_setting(settings.gpu_compositing);
@@ -741,6 +763,10 @@ impl App {
             evict_on_full: cfg!(target_os = "android"),
             places_lent: false,
             place_freed: None,
+            #[cfg(target_os = "android")]
+            screen: Default::default(),
+            #[cfg(target_os = "android")]
+            parked: None,
         };
         app.apply_engine_settings();
         app.apply_theme();
@@ -888,6 +914,8 @@ impl App {
 
     /// Tell a tab's content thread about its view size when it changed.
     pub(crate) fn sync_view(&mut self, idx: usize) {
+        #[cfg(target_os = "android")]
+        if self.hidden && self.window.is_none() { return; }
         let view = self.view_for(idx);
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         if tab.view != Some(view) {
@@ -1008,7 +1036,14 @@ impl App {
 
     // ------------------------------------------------------------- settings
 
+    fn private_mobile(&self) -> bool {
+        self.options.private && (cfg!(target_os = "android") || self.force_mobile)
+    }
+
     pub(crate) fn download_dir(&self) -> PathBuf {
+        if self.private_mobile() {
+            return self.profile.dir.join("downloads");
+        }
         let d = self.settings.download_dir.trim();
         if d.is_empty() {
             self.profile.downloads_dir()
@@ -1020,7 +1055,8 @@ impl App {
     }
 
     pub(crate) fn download_prefs(&self) -> DownloadPrefs {
-        DownloadPrefs { dir: self.download_dir(), ask: self.settings.ask_download && !cfg!(target_os = "android"), next_id: self.next_download_id.clone() }
+        let ask = self.private_mobile() || (self.settings.ask_download && !cfg!(target_os = "android"));
+        DownloadPrefs { dir: self.download_dir(), ask, next_id: self.next_download_id.clone() }
     }
 
     pub(crate) fn content_settings(&self) -> ContentSettings {
@@ -1032,7 +1068,7 @@ impl App {
             autoplay_allowed: self.autoplay_sites.sites.clone(),
             accept_language: self.settings.accept_language.clone(),
             download_dir: self.download_dir(),
-            ask_download: self.settings.ask_download,
+            ask_download: self.private_mobile() || self.settings.ask_download,
             consent: ConsentPolicy { mode: self.settings.cookie_consent, sites: self.autocookies.sites.clone() },
             tiles: self.settings.tiled_rendering,
             dark: self.dark,
@@ -1075,7 +1111,11 @@ impl App {
         chrome::set_dark(dark);
         pages::set_dark(dark);
         #[cfg(target_os = "android")]
-        android::set_light_system_bars(!dark, chrome::pal().chrome_bg);
+        {
+            let p = chrome::pal();
+            let private = self.options.private;
+            android::set_light_system_bars(!private && !dark, if private { p.private_bg } else { p.chrome_bg });
+        }
         if let Some(w) = &self.window {
             w.set_theme(Some(if dark { winit::window::Theme::Dark } else { winit::window::Theme::Light }));
         }
@@ -1099,10 +1139,15 @@ impl App {
     /// Change one setting (settings page, menus); returns false for an
     /// invalid value.
     pub(crate) fn change_setting(&mut self, key: &str, value: &str) -> bool {
+        if self.private_mobile() && matches!(key, "download_dir" | "ask_download") {
+            return false;
+        }
         if !self.settings.set(key, value) {
             return false;
         }
-        self.settings.save(&self.profile.settings_path());
+        if !self.options.private {
+            self.settings.save(&self.profile.settings_path());
+        }
         self.apply_engine_settings();
         if key == "theme" {
             self.apply_theme();
@@ -1426,14 +1471,18 @@ impl App {
         self.active = idx;
         // The page starts to paint while its last picture is unpacked.
         let live = !self.tabs[idx].discarded && self.tabs[idx].content.is_some();
-        if live { self.tabs[idx].send(ToContent::SetActive(true)); }
+        #[cfg(target_os = "android")]
+        let visible = !self.in_background;
+        #[cfg(not(target_os = "android"))]
+        let visible = true;
+        if live && visible { self.tabs[idx].send(ToContent::SetActive(true)); }
         self.tabs[idx].unpack_picture();
         self.tabs[idx].last_used = tab::next_use_stamp();
         if let Some(notice) = &mut self.tabs[idx].popup_notice { notice.seen(); }
         crash::event(format_args!("tab switch {idx}"));
         self.wake_tab(idx, true);
         self.note_tab_urls();
-        if !live { self.tabs[idx].send(ToContent::SetActive(true)); }
+        if !live && visible { self.tabs[idx].send(ToContent::SetActive(true)); }
         self.sync_view(idx);
         self.close_popups();
         self.ui_focus = UiFocus::Page;
@@ -1627,7 +1676,7 @@ impl App {
             self.wake_tab(a, true);
         }
         self.send_active(ToContent::SetActive(true));
-        crash::mark_running(true);
+        if !self.options.private { crash::mark_running(true); }
         if self.is_main_window() && !self.options.private {
             let _ = std::fs::write(self.profile.running_marker(), std::process::id().to_string());
         }
@@ -1718,6 +1767,11 @@ impl App {
     }
 
     pub(crate) fn close_tab(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if self.parked.is_some() && self.tabs.len() == 1 && idx == 0 {
+            self.close_private_window();
+            return;
+        }
         if self.close_tab_keep_app(idx) {
             self.shutdown(event_loop);
         }
@@ -1930,8 +1984,16 @@ impl App {
         self.request_redraw();
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn open_window(&mut self, url: Option<&str>, private: bool, _from_page: Option<Initiator>) {
+        if private && url.is_none() && !self.options.private {
+            self.request_private_window();
+        }
+    }
+
     /// Open a new browser window (a separate process sharing the profile)
     /// or a private window (a throwaway profile).
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn open_window(&mut self, url: Option<&str>, private: bool, from_page: Option<Initiator>) {
         let exe = match std::env::current_exe() {
             Ok(e) => e,
@@ -1964,7 +2026,7 @@ impl App {
     pub(crate) fn update_title(&self) {
         if let (Some(w), Some(t)) = (&self.window, self.tab()) {
             let suffix = if self.options.private { "RabbitHole (Private)" } else { "RabbitHole" };
-            let title = if t.title.trim().is_empty() { suffix.to_string() } else { format!("{} — {suffix}", t.title.trim()) };
+            let title = if t.title.trim().is_empty() || (cfg!(target_os = "android") && self.options.private) { suffix.to_string() } else { format!("{} — {suffix}", t.title.trim()) };
             w.set_title(&title);
         }
     }
@@ -2171,7 +2233,10 @@ impl App {
             "bookmarks" => pages::bookmarks_page(&self.bookmarks, pages::query_value(q, "edit").as_deref(), self.settings.show_bookmarks_bar, notice),
             "downloads" => pages::downloads_page(&self.downloads.rows(), &(if cfg!(target_os = "android") { "the public Downloads folder".to_string() } else { self.download_dir().display().to_string() }), self.settings.ask_download),
             "autocookies" => pages::autocookies_page(&self.autocookies, self.settings.cookie_consent, &pages::query_value(q, "q").unwrap_or_default(), notice, self.options.private),
-            "settings" | "preferences" => pages::settings_page(&self.settings, &self.site_data(), &self.profile.downloads_dir().display().to_string(), notice, self.options.private, &self.adblock_section()),
+            "settings" | "preferences" => {
+                let folder = if self.private_mobile() { String::new() } else { self.profile.downloads_dir().display().to_string() };
+                pages::settings_page(&self.settings, &self.site_data(), &folder, notice, self.options.private, &self.adblock_section())
+            }
             "crashes" => pages::crashes_page(&self.crash_reports(), self.options.private),
             "media" => pages::media_page(&rabbithole_engine::script::perf::about_text()),
             "version" | "about" => pages::version_page(self.engine.fonts.face_count(), &self.profile, self.cookies.lock().map(|j| j.len()).unwrap_or(0)),
@@ -2254,15 +2319,15 @@ impl App {
                 let hp = self.profile.history_path();
                 match path.as_str() {
                     "clear" => {
-                        self.history.clear(&hp);
+                        if !self.options.private { self.history.clear(&hp); }
                         self.forget_hosts(None);
                     }
-                    "delete" => {
+                    "delete" if !self.options.private => {
                         if let Some(u) = &raw_q {
                             self.history.remove_url(u, &hp);
                         }
                     }
-                    "delete-day" => {
+                    "delete-day" if !self.options.private => {
                         if let Some(d) = raw_q.as_deref().and_then(|d| d.parse::<u64>().ok()) {
                             self.history.remove_day(d, &hp);
                         }
@@ -2272,9 +2337,7 @@ impl App {
                 self.show_about_page(idx, &about_page("history"), false);
             }
             "bookmark" => {
-                let bp = self.profile.bookmarks_path();
-                // Another window may have changed the file.
-                self.bookmarks = Bookmarks::load(&bp);
+                self.refresh_bookmarks();
                 let mut notice: Option<String> = None;
                 match path.as_str() {
                     "remove" => {
@@ -2293,7 +2356,9 @@ impl App {
                         }
                     }
                     "export" => {
-                        let target = downloads::unique_path(&self.download_dir(), "bookmarks.html");
+                        let dir = self.download_dir();
+                        if self.private_mobile() { let _ = std::fs::create_dir(&dir); }
+                        let target = downloads::unique_path(&dir, "bookmarks.html");
                         notice = Some(match std::fs::write(&target, self.bookmarks.to_netscape_html()) {
                             Ok(()) => format!("Exported {} bookmarks to {}", self.bookmarks.items.len(), target.display()),
                             Err(e) => format!("Export failed: {e}"),
@@ -2312,7 +2377,7 @@ impl App {
                     }
                     _ => {}
                 }
-                self.bookmarks.save(&bp);
+                self.save_bookmarks();
                 self.show_about_page_with(idx, &about_page("bookmarks"), false, notice.as_deref());
             }
             "adblock" => {
@@ -2379,7 +2444,7 @@ impl App {
             "data" => {
                 let msg = match path.as_str() {
                     "clear-history" => {
-                        self.history.clear(&self.profile.history_path());
+                        if !self.options.private { self.history.clear(&self.profile.history_path()); }
                         self.forget_hosts(None);
                         "History cleared".to_string()
                     }
@@ -2389,7 +2454,7 @@ impl App {
                         }
                         self.forget_hosts(None);
                         self.engine.loader.fetcher.auth.clear();
-                        rabbithole_engine::net::transport::forget_proxy_logins();
+                        self.engine.loader.fetcher.net.forget_proxy_logins();
                         let cleared = self.clear_profile_storage(None);
                         self.save_cookies();
                         match cleared {
@@ -3498,7 +3563,7 @@ impl App {
                 let report = reason != ipc::recovery::FULL;
                 #[cfg(not(target_os = "android"))]
                 let report = true;
-                if report {
+                if report && !self.options.private {
                     crash::event(format_args!("tab crash tab={idx}: {reason}"));
                     crash::save_tab_crash(&reason);
                 }
@@ -3562,13 +3627,11 @@ impl App {
         self.request_redraw();
     }
 
-    /// Persist the cookie-dialog log (not for private windows) and rules.
+    /// Private windows keep site rules and the cookie-dialog log in memory.
     pub(crate) fn save_autocookies(&self) {
-        if self.options.private {
-            let _ = std::fs::write(self.profile.autocookies_sites_path(), self.autocookies.serialize_sites());
-            return;
+        if !self.options.private {
+            self.autocookies.save(&self.profile.autocookies_path(), &self.profile.autocookies_sites_path());
         }
-        self.autocookies.save(&self.profile.autocookies_path(), &self.profile.autocookies_sites_path());
     }
 
     /// Menu entry: cycle off → auto-reject → auto-accept.
@@ -3581,7 +3644,18 @@ impl App {
     fn on_download(&mut self, event: DownloadEvent) {
         match event {
             DownloadEvent::Ask { url, suggested, reply } => {
-                let mut field = TextBuffer::new(&suggested.display().to_string());
+                if self.private_mobile() && self.save_prompt.is_some() {
+                    // A second response must not replace the file under the
+                    // user's finger while the first question is visible.
+                    let _ = reply.send(None);
+                    return;
+                }
+                let label = if self.private_mobile() {
+                    suggested.file_name().unwrap_or_default().to_string_lossy().into_owned()
+                } else {
+                    suggested.display().to_string()
+                };
+                let mut field = TextBuffer::new(&label);
                 // Select the file name (without extension) for quick renaming.
                 let text = field.text.clone();
                 let name_start = text.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
@@ -3591,7 +3665,9 @@ impl App {
                 if let Some(old) = self.save_prompt.replace(SavePrompt { url, field, reply }) {
                     let _ = old.reply.send(None);
                 }
-                if self.ui_focus != UiFocus::SignIn { self.ui_focus = UiFocus::Prompt; }
+                // Do not turn a key intended for the page into consent to
+                // keep a private download. Tapping the filename can edit it.
+                if !self.private_mobile() && self.ui_focus != UiFocus::SignIn { self.ui_focus = UiFocus::Prompt; }
                 let i = self.active;
                 self.sync_view(i);
                 self.request_redraw();
@@ -3607,10 +3683,10 @@ impl App {
                     self.downloads.items.push(item);
                 }
                 #[cfg(target_os = "android")]
-                {
+                if !self.options.private {
                     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        android::prepare_downloads();
+                        android::prepare_downloads(false);
                     }
                 }
                 self.set_status(format!("Downloading {filename}…"));
@@ -3624,7 +3700,7 @@ impl App {
                         d.total = total;
                     }
                     #[cfg(target_os = "android")]
-                    android::download_progress(id, &d.filename, d.done, d.total);
+                    if !self.options.private { android::download_progress(id, &d.filename, d.done, d.total); }
                 }
                 self.refresh_downloads_page(false);
                 // The phone layout has neither the button with the ring nor a status bar.
@@ -3671,12 +3747,14 @@ impl App {
                     Some((path, name)) => {
                         // The copy can take a while: off the UI thread.
                         let sink = self.sink.clone();
+                        let private = self.options.private;
                         std::thread::spawn(move || {
-                            let result = android::publish_download(id, &path, &name).map(|p| (p.uri, p.location));
+                            let result = android::publish_download(id, &path, &name, private).map(|p| (p.uri, p.location));
                             sink(0, 0, FromContent::Download(DownloadEvent::Published { id, result }));
                         });
                     }
-                    None => android::download_cancel(id),
+                    None if !self.options.private => android::download_cancel(id),
+                    None => {}
                 }
                 self.save_cookies();
                 self.save_downloads();
@@ -3726,14 +3804,33 @@ impl App {
     /// Answer the "save as" prompt.
     pub(crate) fn answer_save_prompt(&mut self, accept: bool) {
         let Some(p) = self.save_prompt.take() else { return };
-        let answer = if accept {
+        let answer = if !accept {
+            None
+        } else if self.private_mobile() {
+            // Only the browser creates the temporary folder, while it owns
+            // this profile. A late worker cannot recreate it after closing.
+            let name = p.field.text.trim();
+            let dir = self.download_dir();
+            if name.is_empty() || rabbithole_engine::net::sanitize_filename(name) != name {
+                self.set_status("Enter a file name without a path");
+                self.save_prompt = Some(p);
+                self.request_redraw();
+                return;
+            }
+            if std::fs::create_dir(&dir).is_err() && !dir.is_dir() {
+                self.set_status("Could not prepare the private download");
+                None
+            } else {
+                #[cfg(target_os = "android")]
+                android::prepare_downloads(true);
+                Some(downloads::unique_path(&dir, name))
+            }
+        } else {
             let path = PathBuf::from(p.field.text.trim());
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
             Some(path)
-        } else {
-            None
         };
         let _ = p.reply.send(answer);
         self.ui_focus = self.page_focus();
@@ -3804,6 +3901,7 @@ impl App {
 
     /// Keep the crash reporter's view of the open tabs and the active URL.
     fn note_tab_urls(&self) {
+        if self.options.private { return; }
         let urls: Vec<String> = self.tabs.iter().map(|t| t.current_url.as_ref().map(|u| u.to_string()).unwrap_or_default()).collect();
         crash::set_current_url(urls.get(self.active).map(String::as_str).unwrap_or(""));
         crash::set_tab_urls(urls);
@@ -3811,12 +3909,14 @@ impl App {
 
     /// Saved reports for `about:crashes` (name, kind, text), newest first.
     pub(crate) fn crash_reports(&self) -> Vec<(String, &'static str, String)> {
+        if self.options.private { return Vec::new(); }
         let Some(dir) = crash::global_dir() else { return Vec::new() };
         dir.list().into_iter().filter_map(|f| dir.read(&f.name).map(|t| (f.name, f.kind, t))).collect()
     }
 
     /// `rabbithole://crash/...` (from `about:crashes` only).
     fn crash_action(&mut self, verb: &str, name: Option<&str>) {
+        if self.options.private { return; }
         let dir = crash::global_dir();
         let text = match verb {
             "copy" => name.and_then(|n| dir.and_then(|d| d.read(n))),
@@ -4033,7 +4133,9 @@ impl App {
         let base = tab.display_title().chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect::<String>();
         let base = base.trim().chars().take(60).collect::<String>();
         let base = if base.is_empty() { "page".to_string() } else { base };
-        let path = downloads::unique_path(&self.download_dir(), &format!("{base}.pdf"));
+        let dir = self.download_dir();
+        if self.private_mobile() { let _ = std::fs::create_dir(&dir); }
+        let path = downloads::unique_path(&dir, &format!("{base}.pdf"));
         self.set_status(format!("Saving PDF to {}…", path.display()));
         self.send_active(ToContent::PrintPdf(path));
     }
@@ -4090,12 +4192,25 @@ impl App {
 
     // ------------------------------------------------------------ bookmarks
 
+    fn refresh_bookmarks(&mut self) {
+        // Other normal windows can edit the file. Private edits only
+        // live in this window's copy.
+        if !self.options.private {
+            self.bookmarks = Bookmarks::load(&self.profile.bookmarks_path());
+        }
+    }
+
+    fn save_bookmarks(&self) {
+        if !self.options.private {
+            self.bookmarks.save(&self.profile.bookmarks_path());
+        }
+    }
+
     pub(crate) fn toggle_bookmark(&mut self) {
         let Some((url, title)) = self.tab().and_then(|t| t.current_url.as_ref().map(|u| (u.to_string(), t.title.clone()))) else { return };
-        // Another window may have changed the file.
-        self.bookmarks = Bookmarks::load(&self.profile.bookmarks_path());
+        self.refresh_bookmarks();
         let added = self.bookmarks.toggle(&url, &title);
-        self.bookmarks.save(&self.profile.bookmarks_path());
+        self.save_bookmarks();
         self.set_status(if added { "Bookmark added — edit it in about:bookmarks" } else { "Bookmark removed" });
     }
 
@@ -4153,6 +4268,11 @@ impl App {
     }
 
     pub(crate) fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if self.parked.is_some() {
+            self.close_private_window();
+            return;
+        }
         crash::mark_running(false);
         self.save_session();
         self.save_downloads();
@@ -4180,6 +4300,10 @@ impl App {
         // Android can dispatch an Intent before the first Resumed event.
         // Leave it queued until the launch link and session are restored.
         if self.window.is_none() { return; }
+        if self.options.private {
+            self.set_status("Links from other apps will open when you close the private window");
+            return;
+        }
         for url in android::take_pending_urls() {
             crash::event(format_args!("intent view"));
             let target = self.resolve_input(&url);
@@ -4310,7 +4434,7 @@ pub(crate) const TOAST_LIFE: Duration = Duration::from_secs(5);
 /// cache key where it shows them. Any other message may (downloads,
 /// settings...) and draws it again.
 fn keeps_toolbar(event: &UserEvent) -> bool {
-    if matches!(event, UserEvent::Perf(_)) {
+    if matches!(event, UserEvent::Perf(..)) {
         return true;
     }
     let UserEvent::Content { msg, .. } = event else { return false };
@@ -4442,11 +4566,16 @@ impl ApplicationHandler<UserEvent> for App {
             self.toolbar_cache.invalidate();
         }
         match event {
-            UserEvent::Content { tab_id, epoch, msg } => self.on_content(Some(event_loop), tab_id, epoch, msg),
+            UserEvent::Content { window, tab_id, epoch, msg } => self.in_window(window, |app| {
+                // A background script closing a parked tab cannot exit the activity.
+                app.on_content(app.window.is_some().then_some(event_loop), tab_id, epoch, msg);
+            }),
             #[cfg(target_os = "android")]
             UserEvent::PresentDone => {}
             UserEvent::Task(f) => f(self),
-            UserEvent::Perf(snapshot) => self.on_perf_snapshot(*snapshot),
+            UserEvent::Perf(window, snapshot) => {
+                if window == self.window_number() { self.on_perf_snapshot(*snapshot); }
+            }
             #[cfg(target_os = "android")]
             UserEvent::IsolationConfirmed => {
                 if crate::lab::regular() && !self.options.private && !self.is_backgrounded() {
@@ -4688,6 +4817,8 @@ impl App {
     /// system bars (Android) and lock the orientation it asked for. A
     /// page left in the background does not keep fullscreen.
     pub(crate) fn sync_page_fullscreen(&mut self) {
+        #[cfg(target_os = "android")]
+        if self.window.is_none() && self.hidden { return; }
         let active = self.active;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i != active && tab.state.fullscreen {
@@ -4862,7 +4993,7 @@ mod back_step_tests {
 /// in logcat on Android).
 fn nav_event(args: std::fmt::Arguments<'_>) {
     #[cfg(target_os = "android")]
-    log::info!("{args}");
+    if !crash::private_window() { log::info!("{args}"); }
     crash::event(args);
 }
 

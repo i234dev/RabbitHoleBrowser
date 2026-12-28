@@ -80,6 +80,10 @@ fn android_main(app: AndroidApp) {
     gui::android::set_app(app.clone());
     lab::configure_browser();
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if let Some(internal) = gui::android::app().and_then(|app| app.internal_data_path()) {
+            profile::PrivateProfile::clean_android_windows(&internal)
+                .map_err(|e| format!("Could not clear previous private windows ({:?})", e.kind()))?;
+        }
         let urls = lab::initial_urls().map_err(|e| format!("Android lab controls failed: {e}"))?;
         gui::run(urls, gui::GuiOptions::default())
     }));
@@ -95,6 +99,10 @@ fn android_main(app: AndroidApp) {
             format!("RabbitHole crashed:\n{msg}")
         }
     };
+    if gui::crash::private_window() {
+        fallback::show_error(&app, "The private window closed unexpectedly.");
+        return;
+    }
     if lab::preview() {
         log::error!("Browser startup failed. See the local crash report.");
     } else {
@@ -151,6 +159,7 @@ fn script_log_to_logcat() {
     let read = unsafe { std::fs::File::from_raw_fd(fds[0]) };
     let _ = std::thread::Builder::new().name("rh-js-log".into()).spawn(move || {
         for line in BufReader::new(read).lines().map_while(Result::ok) {
+            if gui::crash::private_window() { continue; }
             log::info!("rh-js {}", line.chars().take(1500).collect::<String>());
         }
     });

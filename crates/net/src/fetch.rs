@@ -1061,9 +1061,15 @@ impl std::fmt::Debug for NetContext {
 }
 
 impl NetContext {
-    /// A fresh context with the given cache.
+    /// A fresh context with the given cache and its own transport state.
     pub fn new(cache: Option<Arc<HttpCache>>) -> NetContext {
-        NetContext { client: Arc::new(Client::new(6)), cache, preflight: PreflightCache::default(), orb_media: Default::default(), robots: Default::default(), revalidating: Mutex::new(HashSet::new()), access: None }
+        let mut client = Client::new(6);
+        client.transport = Arc::default();
+        Self::with_client(cache, client)
+    }
+
+    fn with_client(cache: Option<Arc<HttpCache>>, client: Client) -> NetContext {
+        NetContext { client: Arc::new(client), cache, preflight: PreflightCache::default(), orb_media: Default::default(), robots: Default::default(), revalidating: Mutex::new(HashSet::new()), access: None }
     }
 
     /// The process-wide default context: memory cache (64 MB) backed by
@@ -1071,7 +1077,7 @@ impl NetContext {
     /// (memory only) or `RH_HTTP_CACHE=0` (no cache).
     pub fn shared() -> Arc<NetContext> {
         static CTX: OnceLock<Arc<NetContext>> = OnceLock::new();
-        CTX.get_or_init(|| Arc::new(NetContext::new(default_cache(false)))).clone()
+        CTX.get_or_init(|| Arc::new(NetContext::with_client(default_cache(false), Client::new(6)))).clone()
     }
 
     /// A context limited by `policy`: its own connections, preflight and
@@ -1086,10 +1092,14 @@ impl NetContext {
         } else {
             PUBLIC.get_or_init(|| default_cache(true)).clone()
         };
-        let mut ctx = NetContext::new(cache);
-        ctx.client = Arc::new(Client::restricted(6, policy.clone()));
+        let mut ctx = NetContext::with_client(cache, Client::restricted(6, policy.clone()));
         ctx.access = Some(policy);
         Arc::new(ctx)
+    }
+
+    /// Clear credentials only for the profile being edited.
+    pub fn forget_proxy_logins(&self) {
+        self.client.transport.proxy_logins.clear();
     }
 
     /// The restrictions of this context, if any.
@@ -2530,7 +2540,7 @@ impl Fetcher {
             let Some(proxy) = crate::transport::proxy_for(&wire.url.scheme, &wire.url.host) else { return Ok(result?) };
             let (Some(challenge), Some(place)) = (Challenge::best(headers, "proxy-authenticate"), proxy.url()) else { return Ok(result?) };
             let space = Space { partition: String::new(), origin: place.origin(), realm: challenge.realm.clone() };
-            let logins = crate::transport::proxy_logins();
+            let logins = &self.net.client.transport.proxy_logins;
             let used = logins.ahead("", &place, "", "").filter(|sent| sent.realm == space.realm).map(|sent| sent.credentials);
             // (The first time it may be known only since this was sent.)
             let renew = attempt == 0 || challenge.stale;

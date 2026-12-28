@@ -70,7 +70,7 @@ pub(crate) fn start(key: String, mut config: ContentConfig) -> Option<Ahead> {
         // and would have background tabs put away for it.)
         Choice::New if admission::choose(&slots, Some(&key), None, host.limit.saturating_sub(1), NO_TAB, id) == Choice::New => {
             place = Some(Place::take(&host.ahead)?);
-            let process = spawn_process(&config, Some(key), true, NO_TAB, id, entry).ok()?;
+            let process = spawn_process(&config, host.private, Some(key), true, NO_TAB, id, entry).ok()?;
             host.started(&process);
             procs.push(process.clone());
             process

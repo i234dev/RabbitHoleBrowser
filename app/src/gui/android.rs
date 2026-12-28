@@ -1010,6 +1010,15 @@ extern "system" fn native_back<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>) 
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
+/// Only MainActivity can confirm the protected window's layout.
+extern "system" fn native_private_ready<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, ticket: i64, ready: bool) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        wake(UserEvent::Task(Box::new(move |app| app.private_window_ready(ticket, ready))));
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
 /// The positive button in MainActivity's native dialog. This event is
 /// local to the browser. The renderer protocol cannot produce it.
 extern "system" fn native_isolation_confirmed<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>) {
@@ -1078,9 +1087,12 @@ extern "system" fn native_lab_action<'l>(mut env: EnvUnowned<'l>, _class: JClass
     }).resolve::<ThrowRuntimeExAndDefault>()
 }
 
+static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Register callbacks on the classes that declare them. Look up app classes
 /// through the activity from the attached Rust thread.
 pub fn register_natives(app: &AndroidApp) -> bool {
+    REGISTERED.store(false, std::sync::atomic::Ordering::Release);
     // SAFETY: the VM pointer comes from android-activity and lives for the process.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_ptr = app.activity_as_ptr() as jobject;
@@ -1112,6 +1124,7 @@ pub fn register_natives(app: &AndroidApp) -> bool {
                 NativeMethod::from_raw_parts(jni_str!("nativeVisible"), jni_str!("(Z)V"), native_visible as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeNight"), jni_str!("(Z)V"), native_night as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeBack"), jni_str!("()V"), native_back as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativePrivateReady"), jni_str!("(JZ)V"), native_private_ready as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeIsolationConfirmed"), jni_str!("()V"), native_isolation_confirmed as *mut c_void),
             ]
         };
@@ -1121,6 +1134,7 @@ pub fn register_natives(app: &AndroidApp) -> bool {
         log::warn!("activity natives not registered: {e}");
         return false;
     }
+    REGISTERED.store(true, std::sync::atomic::Ordering::Release);
     true
 }
 
@@ -1212,6 +1226,15 @@ pub fn reveal_content() {
     with_activity(|env, a| env.call_method(a, jni_str!("revealContent"), jni_sig!("()V"), &[]).map(|_| ()));
 }
 
+pub(super) fn protect_private_window(ticket: i64) -> bool {
+    if !REGISTERED.load(std::sync::atomic::Ordering::Acquire) { return false; }
+    with_activity(|env, a| env.call_method(a, jni_str!("protectPrivateWindow"), jni_sig!("(J)V"), &[JValue::Long(ticket)]).map(|_| ())).is_some()
+}
+
+pub(super) fn release_private_window(ticket: i64) {
+    with_activity(|env, a| env.call_method(a, jni_str!("releasePrivateWindow"), jni_sig!("(J)V"), &[JValue::Long(ticket)]).map(|_| ()));
+}
+
 /// Hide (or show again) the system bars: a fullscreen page uses the
 /// whole screen.
 pub fn set_immersive(on: bool) {
@@ -1273,8 +1296,8 @@ pub fn restart_process() -> ! {
 
 /// Ask for the permissions downloads need (storage on Android 8-9,
 /// notifications on 13+); returns at once, the user answers later.
-pub fn prepare_downloads() {
-    with_activity(|env, a| env.call_method(a, jni_str!("prepareDownloads"), jni_sig!("()V"), &[]).map(|_| ()));
+pub fn prepare_downloads(private: bool) {
+    with_activity(|env, a| env.call_method(a, jni_str!("prepareDownloads"), jni_sig!("(Z)V"), &[JValue::Bool(private)]).map(|_| ()));
 }
 
 pub fn download_progress(id: u64, name: &str, done: u64, total: Option<u64>) {
@@ -1296,12 +1319,13 @@ pub fn download_cancel(id: u64) {
 
 /// Copy the finished file at `path` into the public Downloads folder
 /// (blocking: call from a worker thread).
-pub fn publish_download(id: u64, path: &std::path::Path, name: &str) -> Result<Published, String> {
+pub fn publish_download(id: u64, path: &std::path::Path, name: &str, private: bool) -> Result<Published, String> {
     let r = with_activity(|env, a| {
         let p: JObject = env.new_string(path.to_string_lossy().as_ref())?.into();
         let n: JObject = env.new_string(name)?.into();
         let out = env
-            .call_method(a, jni_str!("publishDownload"), jni_sig!("(ILjava/lang/String;Ljava/lang/String;)Ljava/lang/String;"), &[JValue::Int(id as i32), JValue::from(&p), JValue::from(&n)])?
+            .call_method(a, jni_str!("publishDownload"), jni_sig!("(ILjava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;"),
+                         &[JValue::Int(id as i32), JValue::from(&p), JValue::from(&n), JValue::Bool(private)])?
             .l()?;
         Ok(super::crash_native::jstr(env, out))
     });

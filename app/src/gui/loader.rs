@@ -265,7 +265,9 @@ pub fn is_resumable(stream: &StreamedResponse) -> bool {
 
 fn save_stream(stream: StreamedResponse, source: EntrySource, id: u64, path: Option<PathBuf>, prefs: &DownloadPrefs, events: &dyn Fn(DownloadEvent)) {
     let filename = stream.suggested_filename();
-    let _ = std::fs::create_dir_all(&prefs.dir);
+    // With a prompt, the UI prepares the chosen folder. In particular
+    // this worker may have outlived its private window.
+    if !prefs.ask { let _ = std::fs::create_dir_all(&prefs.dir); }
     let mut path = path.unwrap_or_else(|| unique_path(&prefs.dir, &filename));
     if prefs.ask {
         let (tx, rx) = std::sync::mpsc::channel();

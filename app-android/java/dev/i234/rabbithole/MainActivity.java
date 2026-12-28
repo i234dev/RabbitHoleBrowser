@@ -53,6 +53,74 @@ public class MainActivity extends RendererActivity {
 
     private static native void nativeIsolationConfirmed();
 
+    private static native void nativePrivateReady(long ticket, boolean ready);
+
+    // Owned by the UI thread. A delayed frame or timeout from one visit
+    // must never expose or open the next one.
+    private long secureOwner;
+    private long waitingForSecure;
+    private boolean addedSecureFlag;
+
+    /** Called by winit. Do not let the browser paint private pixels until
+     * the window has been laid out with FLAG_SECURE. */
+    public final void protectPrivateWindow(long ticket) {
+        runOnUiThread(() -> {
+            waitingForSecure = ticket;
+            secureOwner = ticket;
+            try {
+                android.view.Window window = getWindow();
+                final int flag = android.view.WindowManager.LayoutParams.FLAG_SECURE;
+                if ((window.getAttributes().flags & flag) == 0) {
+                    addedSecureFlag = true;
+                    window.addFlags(flag);
+                }
+                android.view.View decor = window.getDecorView();
+                android.view.ViewTreeObserver observer = decor.getViewTreeObserver();
+                observer.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+                    @Override public boolean onPreDraw() {
+                        if (observer.isAlive()) observer.removeOnPreDrawListener(this);
+                        finishProtection(ticket, decor.isAttachedToWindow() && hasWindowFocus()
+                                && !isFinishing() && !isDestroyed() && (window.getAttributes().flags & flag) != 0);
+                        return true;
+                    }
+                });
+                decor.invalidate();
+                holdTimer.postDelayed(() -> finishProtection(ticket, false), 2000);
+            } catch (RuntimeException e) {
+                finishProtection(ticket, false);
+            }
+        });
+    }
+
+    private void finishProtection(long ticket, boolean ready) {
+        if (waitingForSecure != ticket) return;
+        waitingForSecure = 0;
+        try {
+            nativePrivateReady(ticket, ready);
+        } catch (UnsatisfiedLinkError e) {
+            // Registration failed. No private frame can have been requested.
+            releasePrivateWindow(ticket);
+        }
+    }
+
+    /** The browser has posted a full normal frame. Let it reach the
+     * compositor before restoring screenshots, even on a quick reopen. */
+    public final void releasePrivateWindow(long ticket) {
+        runOnUiThread(() -> {
+            if (secureOwner != ticket) return;
+            waitingForSecure = 0;
+            android.view.View decor = getWindow().getDecorView();
+            decor.postOnAnimation(() -> decor.postOnAnimation(() -> {
+                if (secureOwner != ticket || isDestroyed()) return;
+                secureOwner = 0;
+                if (addedSecureFlag) {
+                    getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+                    addedSecureFlag = false;
+                }
+            }));
+        });
+    }
+
     private final ArrayDeque<String> launchLinks = new ArrayDeque<>();
     private boolean linksReady;
     private AlertDialog isolationDialog;
@@ -502,15 +570,16 @@ public class MainActivity extends RendererActivity {
         return true;
     }
 
-    /** Ask for what a download needs, once, when the first one starts. */
-    public void prepareDownloads() {
+    /** Private downloads only need the legacy storage permission. */
+    public void prepareDownloads(boolean privateWindow) {
+        if (privateWindow && (Build.VERSION.SDK_INT >= 29 || hasStoragePermission())) return;
         if (Build.VERSION.SDK_INT <= 28 && !hasStoragePermission()) {
             // publishDownload() waits for the answer instead of falling back at once.
             storageAnswer = new CountDownLatch(1);
         }
         runOnUiThread(() -> {
             try {
-                ensureChannel();
+                if (!privateWindow) ensureChannel();
                 if (Build.VERSION.SDK_INT <= 28 && !hasStoragePermission()) {
                     requestPermissions(STORAGE, REQ_STORAGE);
                 } else if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
@@ -584,7 +653,7 @@ public class MainActivity extends RendererActivity {
      * cannot be opened from outside) or "!message" on failure. Blocking:
      * call from a worker thread.
      */
-    public String publishDownload(int id, String path, String name) {
+    public String publishDownload(int id, String path, String name, boolean privateWindow) {
         File src = new File(path);
         String mime = mimeFor(name);
         String uri = "";
@@ -637,6 +706,10 @@ public class MainActivity extends RendererActivity {
                     });
                     latch.await(4, TimeUnit.SECONDS);
                     uri = scanned[0];
+                } else if (privateWindow) {
+                    // Only the public folder was approved. Do not silently leave
+                    // another copy in the app's permanent directory.
+                    return allowed ? "!The public folder cannot be written" : "!Storage permission refused";
                 } else {
                     // Keep the file in the app's own external folder, which
                     // needs no permission.
@@ -650,6 +723,7 @@ public class MainActivity extends RendererActivity {
             return "!" + e;
         }
         src.delete();
+        if (privateWindow) return uri + "\n" + location;
         Notification.Builder b = builder().setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle(finalName).setContentText("Download complete").setAutoCancel(true);
         if (!uri.isEmpty()) {
             Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(uri), mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);

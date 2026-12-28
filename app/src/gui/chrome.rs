@@ -243,6 +243,7 @@ pub enum Action {
     NewTab,
     NewWindow,
     NewPrivateWindow,
+    ClosePrivateWindow,
     ReopenClosedTab,
     DuplicateTab,
     PinTab(usize),
@@ -661,7 +662,8 @@ impl Chrome {
     }
 
     pub fn prompt_bar(&self) -> Rect {
-        let h = if self.prompt_open { PROMPT_H * self.s } else { 0.0 };
+        let rows = if self.mobile { 80.0 } else { PROMPT_H };
+        let h = if self.prompt_open { rows * self.s } else { 0.0 };
         Rect::new(0.0, self.find_bar().bottom(), self.width, h)
     }
 
@@ -879,6 +881,14 @@ impl Chrome {
     pub fn prompt_controls(&self) -> (Rect, Rect, Rect) {
         let s = self.s;
         let b = self.prompt_bar();
+        if self.mobile {
+            let gap = 6.0 * s;
+            let bw = (b.w * 0.24).min(80.0 * s);
+            let cancel = Rect::new(b.right() - bw - gap, b.y + 30.0 * s, bw, 44.0 * s);
+            let ok = Rect::new(cancel.x - bw - gap, cancel.y, bw, cancel.h);
+            let field = Rect::new(gap, cancel.y, (ok.x - 2.0 * gap).max(0.0), cancel.h);
+            return (field, ok, cancel);
+        }
         let bw = 80.0 * s;
         let cancel = Rect::new(b.right() - bw - 10.0 * s, b.y + 6.0 * s, bw, b.h - 12.0 * s);
         let ok = Rect::new(cancel.x - bw - 8.0 * s, cancel.y, bw, cancel.h);
@@ -1267,6 +1277,17 @@ mod tests {
         assert_eq!(bb.page_area().y, 68.0 + 88.0 + 56.0 + 80.0);
         let (f, ok, cancel) = bb.prompt_controls();
         assert!(f.right() < ok.x && ok.right() < cancel.x);
+    }
+
+    #[test]
+    fn mobile_download_decision_fits_below_its_label() {
+        for width in [280.0, 320.0, 412.0] {
+            let c = Chrome { s: 1.0, mobile: true, prompt_open: true, width, ..chrome() };
+            let (field, save, cancel) = c.prompt_controls();
+            assert!(field.w > 80.0 && field.right() < save.x);
+            assert!(save.right() < cancel.x && cancel.right() < width);
+            assert!(save.y >= c.prompt_bar().y + 28.0 && save.bottom() < c.prompt_bar().bottom());
+        }
     }
 
     #[test]

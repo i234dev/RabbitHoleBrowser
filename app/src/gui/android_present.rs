@@ -154,11 +154,11 @@ mod native {
         let st = scrollstats::start();
         let cpu = thread_cpu();
         // SAFETY: the window was locked above.
-        unsafe { ANativeWindow_unlockAndPost(native) };
+        let posted = unsafe { ANativeWindow_unlockAndPost(native) } == 0;
         end_cpu(Stat::UiPostCpuUs, cpu);
         scrollstats::end(Stat::UiPostUs, st);
         scrollstats::count(Stat::UiPresented);
-        ok
+        ok && posted
     }
 
     pub(super) fn native_window(window: &Window) -> Option<*mut c_void> {
@@ -239,6 +239,7 @@ struct Job {
     gpu: bool,
     /// Uncovers the window once this frame is posted.
     reveal: Option<fn()>,
+    normal_post: Option<(i64, fn(i64))>,
     /// What the GPU draws of the page itself (the canvas holds only the chrome).
     scene: Option<super::gpu::ui::SceneJob>,
 }
@@ -305,6 +306,8 @@ struct Slots {
     /// The UI asks the present thread to give back whatever it holds of the
     /// native window (the GPU surface), before the window goes away.
     release_requested: bool,
+    /// Discard even the old canvas still being posted during a window switch.
+    discard_on_release: bool,
 }
 
 struct Shared {
@@ -336,10 +339,14 @@ pub struct Presenter {
     /// A redraw waits for a buffer: further redraw requests are dropped
     /// until the present thread wakes the UI (`PresentDone`).
     parked: bool,
+    /// The present worker must release the previous window first.
+    switching: bool,
     /// Compares frames when presenting with damage is on.
     tracker: DamageTracker,
     /// The window has no posted frame: what uncovers it after the first.
     cover: Option<fn()>,
+    /// Acknowledge a window transition only after a normal frame is visible.
+    normal_post: Option<(i64, fn(i64))>,
     /// What the GPU draws of the page in the frame being painted (taken by `queue`).
     scene: Option<super::gpu::ui::SceneJob>,
     #[cfg(test)]
@@ -366,6 +373,35 @@ impl Presenter {
                 .is_err();
             shared
         }).clone()
+    }
+
+    /// Keep a single present thread for the single native window. A job
+    /// already on the GPU may finish, but no waiting frame, scene, canvas
+    /// or damage history is reusable by the other browser window.
+    pub fn change_window(&mut self) {
+        self.normal_post = None;
+        self.lent = false;
+        self.holds = 0;
+        self.rows = None;
+        self.second = false;
+        self.parked = false;
+        self.tracker.reset();
+        self.cover = None;
+        self.scene = None;
+        let Some(shared) = self.shared.as_ref().filter(|_| !self.no_thread) else { return };
+        self.switching = true;
+        let mut slots = shared.slots();
+        slots.waiting = false;
+        slots.pending = None;
+        slots.spare.clear();
+        slots.reveal = None;
+        slots.release_requested = true;
+        slots.discard_on_release = true;
+        shared.work.notify_one();
+    }
+
+    pub fn on_normal_post(&mut self, ticket: Option<i64>, ack: fn(i64)) {
+        self.normal_post = ticket.map(|id| (id, ack));
     }
 
     /// A redraw is parked until the present thread returns a buffer.
@@ -401,17 +437,18 @@ impl Presenter {
     /// too. False when that has to wait: `redraw` then runs once the
     /// present thread returns a buffer (the UI never blocks on it).
     pub fn begin(&mut self, canvas: &mut Canvas, threaded: bool, redraw: fn()) -> bool {
-        if !self.lent && (threaded || self.shared.is_none()) {
+        if !self.lent && !self.switching && (threaded || self.shared.is_none()) {
             return true;
         }
         let shared = self.shared(redraw);
         let mut slots = shared.slots();
-        if !threaded && (slots.busy || slots.pending.is_some()) {
+        if slots.discard_on_release || (!threaded && (slots.busy || slots.pending.is_some())) {
             slots.waiting = true;
             self.parked = true;
             scrollstats::count(Stat::UiDeferred);
             return false;
         }
+        self.switching = false;
         if !self.lent {
             return true;
         }
@@ -467,7 +504,10 @@ impl Presenter {
             None
         };
         let reveal = self.cover.take();
-        let mut job = Job { window, canvas: std::mem::take(&mut canvas.data), holds: self.holds, size, full, origin, bg, dirty, gpu, reveal, scene };
+        let mut job = Job {
+            window, canvas: std::mem::take(&mut canvas.data), holds: self.holds, size, full, origin,
+            bg, dirty, gpu, reveal, scene, normal_post: self.normal_post,
+        };
         let mut slots = shared.slots();
         // A frame replaced before it was shown leaves its changes to this one.
         if let Some(old) = &slots.pending {
@@ -653,10 +693,22 @@ fn run(shared: &Shared, redraw: fn(), mut sink: impl Sink) {
             let mut slots = shared.slots();
             loop {
                 if slots.release_requested {
-                    // Not while a frame is pending: the UI drained them first.
+                    // A change of profile also retires any last in-flight
+                    // buffer. Wake a redraw that waited for this release.
                     sink.release();
                     slots.release_requested = false;
                     last_posted = false;
+                    if std::mem::take(&mut slots.discard_on_release) {
+                        slots.spare.clear();
+                        slots.reveal = None;
+                        slots.failed = false;
+                        let wake = std::mem::take(&mut slots.waiting);
+                        shared.idle.notify_all();
+                        drop(slots);
+                        if wake { redraw(); }
+                        slots = shared.slots();
+                        continue;
+                    }
                     shared.idle.notify_all();
                 }
                 if let Some(job) = slots.pending.take() {
@@ -671,6 +723,9 @@ fn run(shared: &Shared, redraw: fn(), mut sink: impl Sink) {
         }
         let posted = sink.present(&job);
         last_posted = posted;
+        if posted {
+            if let Some((ticket, ack)) = job.normal_post { ack(ticket); }
+        }
         let Job { window, canvas, holds, reveal, .. } = job;
         drop(window);
         let reveal = match reveal {
@@ -913,6 +968,22 @@ mod tests {
     }
 
     #[test]
+    fn changing_windows_retires_pending_pixels_even_if_the_painter_is_busy() {
+        let shared = Arc::new(Shared { slots: Mutex::default(), work: Condvar::new(), idle: Condvar::new() });
+        let mut p = Presenter { shared: Some(shared.clone()), present: Some(|_| true), ..Default::default() };
+        let mut canvas = Canvas::new(4, 2);
+        paint(&mut canvas, 123);
+        p.set_holds(9, Some(1..2));
+        assert!(p.queue(None, &mut canvas, (4, 2), (0, 0), 0, redraw));
+        shared.slots().busy = true;
+        p.change_window();
+        assert_eq!(p.holds(), 0);
+        assert!(shared.slots().pending.is_none());
+        assert!(!p.begin(&mut canvas, false, redraw));
+        assert!(shared.slots().waiting);
+    }
+
+    #[test]
     fn the_window_is_uncovered_only_after_a_frame_is_posted() {
         static REVEALS: AtomicUsize = AtomicUsize::new(0);
         fn reveal() {
@@ -932,13 +1003,18 @@ mod tests {
             assert!(p.queue(None, canvas, (4, 2), (0, 0), 0, redraw));
             p.drain(canvas, false, std::time::Duration::from_secs(10));
         };
+        static NORMAL: AtomicUsize = AtomicUsize::new(0);
+        p.on_normal_post(Some(7), |n| NORMAL.store(n as usize, SeqCst));
         p.cover(reveal);
         assert_eq!(REVEALS.load(SeqCst), 0);
         show(&mut p, &mut canvas, 0);
         assert_eq!(REVEALS.load(SeqCst), 0, "nothing was posted");
+        assert_eq!(NORMAL.load(SeqCst), 0);
         assert!(p.take_failed());
         show(&mut p, &mut canvas, 1);
         assert_eq!(REVEALS.load(SeqCst), 1);
+        assert_eq!(NORMAL.load(SeqCst), 7);
+        p.on_normal_post(None, |_| unreachable!());
         show(&mut p, &mut canvas, 1);
         assert_eq!(REVEALS.load(SeqCst), 1, "once per cover");
         // The surface went away: the next one is covered again.

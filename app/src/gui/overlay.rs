@@ -112,9 +112,13 @@ impl MemorySchedule {
 /// returns false when nobody listens any more (the thread then ends).
 pub fn start(deliver: impl Fn(Snapshot) -> bool + Send + 'static) -> Option<Sampler> {
     let (stop, rx) = channel::<()>();
+    #[cfg(target_os = "android")]
+    let renderers = host::host();
     std::thread::Builder::new()
         .name("rabbithole-perf".into())
         .spawn(move || {
+            #[cfg(target_os = "android")]
+            let _scope = host::WindowScope::enter(Some(renderers));
             let mut meter = CpuMeter::default();
             let mut schedule = MemorySchedule::new();
             let me = std::process::id();
@@ -202,7 +206,8 @@ impl App {
         } else if self.settings.performance_overlay {
             if self.perf_sampler.is_none() {
                 if let Some(proxy) = self.proxy.clone() {
-                    self.perf_sampler = start(move |snapshot| proxy.send_event(UserEvent::Perf(Box::new(snapshot))).is_ok());
+                    let window = self.window_number();
+                    self.perf_sampler = start(move |snapshot| proxy.send_event(UserEvent::Perf(window, Box::new(snapshot))).is_ok());
                 }
             }
         } else {

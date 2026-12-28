@@ -163,7 +163,7 @@ impl Out {
 }
 
 unsafe extern "C" fn handler(sig: c_int, info: *mut libc::siginfo_t, ctx: *mut c_void) {
-    if !IN_HANDLER.swap(true, Ordering::SeqCst) {
+    if !crash::private_window() && !IN_HANDLER.swap(true, Ordering::SeqCst) {
         write_native_report(sig, info, ctx);
     }
     chain(sig, info, ctx);
@@ -332,6 +332,7 @@ pub fn log_chunks(text: &str) {
 
 fn install_panic_hook(last_panic: &'static Mutex<Option<String>>) {
     std::panic::set_hook(Box::new(move |info| {
+        if crash::private_window() { return; }
         let (fp, sp) = current_frame();
         let thread = thread_label();
         let payload = info
@@ -410,6 +411,7 @@ const HWM_STEP_KB: u64 = 16 * 1024;
 /// every 10 s) so the last memory figures are on disk after a kill. Cheap
 /// enough for the UI loop.
 pub fn persist_events(force: bool) {
+    if crash::private_window() { return; }
     let count = crash::ring().count();
     let Ok(mut last) = LAST_PERSIST.try_lock() else { return };
     let mut memory = None;
@@ -440,6 +442,7 @@ pub fn persist_events(force: bool) {
 
 /// When `persist_events` next has something to do.
 pub fn persist_due() -> Option<Instant> {
+    if crash::private_window() { return None; }
     let last = LAST_PERSIST.try_lock().ok()?;
     match &*last {
         Some(p) if p.count != crash::ring().count() => Some(p.at + Duration::from_secs(3)),

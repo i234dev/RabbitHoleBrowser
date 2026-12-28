@@ -841,9 +841,10 @@ impl App {
                 items.insert(7, MenuItem::new("Share…", Action::SharePage));
                 items.insert(8, MenuItem::new("Open with…", Action::OpenWith));
                 items.insert(9, MenuItem::new("Open in default browser", Action::OpenInDefaultBrowser).disabled(!page_external));
-                items.insert(10, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
-                // Another window is a second process, which Android has not.
-                items.retain(|i| !matches!(i.action, Action::NewWindow | Action::NewPrivateWindow));
+                if !self.options.private {
+                    items.insert(10, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
+                }
+                android_window_items(&mut items, self.options.private);
             }
         }
         let m = if chrome.mobile {
@@ -1063,6 +1064,10 @@ impl App {
             }
             Action::NewWindow => self.open_window(None, false, None),
             Action::NewPrivateWindow => self.open_window(None, true, None),
+            Action::ClosePrivateWindow => {
+                #[cfg(target_os = "android")]
+                self.close_private_window();
+            }
             Action::CloseTabAt(i) => self.close_tab(i, event_loop),
             Action::SelectTab(i) => {
                 if i < self.tabs.len() {
@@ -1162,9 +1167,9 @@ impl App {
                 }
             }
             Action::RemoveBookmark(url) => {
-                self.bookmarks = crate::bookmarks::Bookmarks::load(&self.profile.bookmarks_path());
+                self.refresh_bookmarks();
                 self.bookmarks.remove(&url);
-                self.bookmarks.save(&self.profile.bookmarks_path());
+                self.save_bookmarks();
                 self.request_redraw();
             }
         }
@@ -2057,16 +2062,50 @@ pub(crate) fn link_menu_items(l: &Url, android: bool) -> Vec<MenuItem> {
         MenuItem::new("Copy link address", Action::CopyLink(l.clone())),
     ];
     if android {
-        // Another window, private or not, is a second process, which Android has not.
+        // The activity opens private windows from the browser menu only.
         items.retain(|i| !matches!(i.action, Action::OpenLinkInWindow(..)));
         items.push(MenuItem::new("Share link…", Action::ShareLink(l.clone())));
     }
     items
 }
 
+/// Android has a single activity. Use the same slot near the top to
+/// return to the parked window, even on a short screen.
+fn android_window_items(items: &mut Vec<MenuItem>, private: bool) {
+    items.retain(|i| i.action != Action::NewWindow && !(private && i.action == Action::Quit));
+    if private {
+        if let Some(item) = items.iter_mut().find(|i| i.action == Action::NewPrivateWindow) {
+            *item = MenuItem::new("Close private window", Action::ClosePrivateWindow).prominent();
+        }
+    }
+}
+
 #[cfg(test)]
 mod link_menu_tests {
     use super::*;
+
+    #[test]
+    fn android_can_enter_and_leave_a_single_private_window() {
+        for private in [false, true] {
+            let mut items = vec![
+                MenuItem::new("New tab", Action::NewTab),
+                MenuItem::new("New window", Action::NewWindow),
+                MenuItem::new("New private window", Action::NewPrivateWindow),
+                MenuItem::new("Quit", Action::Quit),
+            ];
+            android_window_items(&mut items, private);
+            assert_eq!(items[0].action, Action::NewTab);
+            assert!(items[1].enabled);
+            if private {
+                assert_eq!(items[1].action, Action::ClosePrivateWindow);
+                assert!(items[1].prominent);
+                assert_eq!(items.len(), 2);
+            } else {
+                assert_eq!(items[1].action, Action::NewPrivateWindow);
+                assert_eq!(items[2].action, Action::Quit);
+            }
+        }
+    }
 
     #[test]
     fn link_menu_order() {
