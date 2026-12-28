@@ -2,7 +2,10 @@
 //! passed the navigation checks can grant a document a local address space.
 
 mod decisions;
+mod prompt;
 pub(super) use decisions::Decisions;
+pub use prompt::Message;
+pub(super) use prompt::Prompt;
 
 use rabbithole_engine::net::local_network::{AddressSpace, LocalNetwork};
 use rabbithole_engine::net::Url;

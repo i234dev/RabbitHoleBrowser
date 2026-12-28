@@ -71,7 +71,7 @@ fn known(table: &'static [&'static str], s: &str) -> &'static str {
 pub fn crosses_process(msg: &FromContent) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     if matches!(msg, FromContent::Arrived(_)) { return false; }
-    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. } | FromContent::Hanging | FromContent::RasterReleased | FromContent::RasterQuiet | FromContent::PopupBlocked(_) | FromContent::SignIn(_))
+    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. } | FromContent::Hanging | FromContent::RasterReleased | FromContent::RasterQuiet | FromContent::PopupBlocked(_) | FromContent::SignIn(_) | FromContent::NetworkAccess(_))
 }
 
 /// Enum with explicit tags: the encoder match is exhaustive.
@@ -1907,7 +1907,7 @@ impl Encode for FromContent {
             FromContent::Hanging => unreachable!("the browser says this itself"),
             FromContent::RasterReleased | FromContent::RasterQuiet => unreachable!("the renderer's own transport hears this"),
             FromContent::PopupBlocked(_) => unreachable!("browser-only notice"),
-            FromContent::SignIn(_) => unreachable!("browser-only question"),
+            FromContent::SignIn(_) | FromContent::NetworkAccess(_) => unreachable!("browser-only question"),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::Arrived(_) => unreachable!("browser-only answer"),
             FromContent::OpenTab(request) => { w.tag(14); request.encode(w); }
@@ -2155,7 +2155,7 @@ mod tests {
             F::LayerProps { .. } => 39, F::Reveal(_) => 43, F::BlockAt(_) => 44, F::VisualTo { .. } => 45,
             F::FormState(_) => 48,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::Arrived(_) => unreachable!("not a protocol variant"),
-            F::ContextHandoff { .. } | F::Hanging | F::RasterReleased | F::RasterQuiet | F::PopupBlocked(_) | F::SignIn(_) => unreachable!("not a protocol variant"),
+            F::ContextHandoff { .. } | F::Hanging | F::RasterReleased | F::RasterQuiet | F::PopupBlocked(_) | F::SignIn(_) | F::NetworkAccess(_) => unreachable!("not a protocol variant"),
         }
     }
     const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 43 } else { 41 };

@@ -1,0 +1,120 @@
+use super::*;
+use crate::gui::content::ContentHandle;
+use crate::gui::snapshots::{headless_app, lock, tab};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use AddressSpace::{Local, Loopback};
+
+const ORIGIN: &str = "https://page.test:9443";
+
+fn browser(name: &str) -> (App, u64) {
+    let mut app = headless_app(name);
+    let at = tab(&mut app, "Page", ORIGIN);
+    app.active = at;
+    let id = app.tabs[at].id;
+    let (handle, _) = ContentHandle::detached(id, 7, None);
+    app.tabs[at].content = Some(handle);
+    (app, id)
+}
+
+fn ask(app: &mut App, tab: u64, epoch: u64, token: u64, space: AddressSpace) -> Receiver<bool> {
+    let (reply, result) = channel();
+    let q = Question { token, origin: ORIGIN.into(), space, started: Instant::now(), cancel: None, reply };
+    let msg = FromContent::NetworkAccess(Message::Ask(q));
+    assert!(!crate::gui::ipc::codec::crosses_process(&msg));
+    app.on_content(None, tab, epoch, msg);
+    result
+}
+
+fn settle(app: &mut App) {
+    app.network_prompt.as_mut().unwrap().painted = Instant::now().checked_sub(GUARD);
+}
+
+#[test]
+fn an_explicit_choice_answers_only_the_live_requests_for_that_origin_and_space() {
+    let _guard = lock();
+    let (mut app, id) = browser("network-answer");
+    let one = ask(&mut app, id, 7, 1, Local);
+    let two = ask(&mut app, id, 7, 2, Local);
+    let stopped = ask(&mut app, id, 7, 3, Local);
+    app.on_network_access(id, 7, Message::Gone(3));
+    assert_eq!(stopped.try_recv(), Err(TryRecvError::Disconnected));
+    app.force_mobile = true;
+    app.paint(360, 640);
+    let l = app.network_layout();
+    assert!(l.buttons[0].h >= 44.0 && l.buttons[2].right() <= l.panel.right());
+    assert!(l.buttons[0].right() < l.buttons[1].x && l.buttons[1].right() < l.buttons[2].x);
+    let allow = l.buttons[2];
+    let (x, y) = (allow.x + 5.0, allow.y + 5.0);
+    app.network_prompt.as_mut().unwrap().painted = None;
+    assert!(app.press_network_prompt(x, y, true));
+    assert_eq!(one.try_recv(), Err(TryRecvError::Empty));
+    settle(&mut app);
+    app.network_key(Some(NamedKey::Enter), false);
+    assert_eq!(one.try_recv(), Err(TryRecvError::Empty));
+    assert!(app.press_network_prompt(x, y, true));
+    assert_eq!(one.try_recv(), Ok(true));
+    assert_eq!(two.try_recv(), Ok(true));
+    assert!(app.network_prompt.is_none());
+    assert_eq!(ask(&mut app, id, 7, 4, Local).try_recv(), Ok(true));
+    let device = ask(&mut app, id, 7, 5, Loopback);
+    settle(&mut app);
+    app.network_key(Some(NamedKey::Tab), false);
+    app.network_key(Some(NamedKey::Tab), false);
+    app.network_key(Some(NamedKey::Enter), false);
+    assert_eq!(device.try_recv(), Ok(false));
+    assert_eq!(app.network_permissions.get(ORIGIN, Local), Some(true));
+    assert_eq!(app.network_permissions.get(ORIGIN, Loopback), Some(false));
+    assert_eq!(app.network_permissions.get("https://page.test", Local), None);
+    let sites = app.site_data();
+    assert!(sites.iter().any(|s| s.host == "page.test" && s.network.len() == 2));
+    app.clear_profile_storage(Some("page.test")).unwrap();
+    assert!(app.network_permissions.list().is_empty());
+}
+
+#[test]
+fn dismissed_expired_cancelled_and_unowned_questions_never_create_a_decision() {
+    let _guard = lock();
+    let (mut app, id) = browser("network-dismiss");
+    let never = |answer: Receiver<bool>| assert_eq!(answer.try_recv(), Err(TryRecvError::Disconnected));
+    never(ask(&mut app, id, 6, 1, Local));
+    never(ask(&mut app, id + 1, 7, 2, Local));
+    app.in_background = true;
+    never(ask(&mut app, id, 7, 3, Local));
+    app.in_background = false;
+    let back = ask(&mut app, id, 7, 4, Local);
+    app.back_action();
+    never(back);
+    let expired = ask(&mut app, id, 7, 5, Local);
+    settle(&mut app);
+    app.network_prompt.as_mut().unwrap().waiters[0].started = Instant::now().checked_sub(WAIT).unwrap();
+    app.choose_network(2);
+    never(expired);
+    let cancelled = ask(&mut app, id, 7, 6, Local);
+    settle(&mut app);
+    let token = CancelToken::new();
+    token.cancel();
+    app.network_prompt.as_mut().unwrap().waiters[0].cancel = Some(token);
+    app.choose_network(2);
+    never(cancelled);
+    let abandoned = ask(&mut app, id, 7, 7, Local);
+    app.network_key(Some(NamedKey::Escape), false);
+    never(abandoned);
+    assert!(app.network_permissions.list().is_empty());
+}
+
+#[test]
+fn a_silent_check_never_opens_a_prompt_and_a_lost_receiver_is_a_no() {
+    let _guard = lock();
+    let (app, id) = browser("network-missing-ui");
+    let (tx, rx) = channel();
+    let gate = Asker {
+        tab: id, epoch: 7, decisions: app.network_permissions.clone(),
+        sink: Arc::new(move |_, _, message| { drop(message); tx.send(()).unwrap(); }),
+    };
+    assert!(!gate.allows(ORIGIN, Local, false, None));
+    assert!(!gate.allows("http://insecure.test", Local, true, None));
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+    assert!(!gate.allows(ORIGIN, Local, true, None));
+    assert_eq!(rx.try_recv(), Ok(()));
+    assert!(app.network_permissions.list().is_empty());
+}

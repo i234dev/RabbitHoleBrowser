@@ -316,6 +316,7 @@ pub struct App {
     pub(crate) options: GuiOptions,
     pub(crate) cookies: Arc<Mutex<CookieJar>>,
     network_permissions: Arc<local_network::Decisions>,
+    network_prompt: Option<local_network::Prompt>,
     pub(crate) history: History,
     pub(crate) bookmarks: Bookmarks,
     pub(crate) zoom_levels: ZoomLevels,
@@ -607,6 +608,7 @@ impl App {
         let mut app = App {
             engine,
             network_permissions,
+            network_prompt: None,
             browsing_contexts,
             profile,
             options,
@@ -743,6 +745,7 @@ impl App {
     }
 
     fn clear_profile_storage(&mut self, host: Option<&str>) -> std::io::Result<()> {
+        self.dismiss_network_prompt();
         let permissions = self.network_permissions.clear(host);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.clear_embedded_storage(host);
@@ -904,7 +907,7 @@ impl App {
     pub(crate) fn to_css(&self, pos: PhysicalPosition<f64>) -> Option<(f32, f32)> {
         let area = self.chrome().page_area();
         let (x, y) = (pos.x as f32, pos.y as f32);
-        if !area.contains(x, y) || self.sign_in_covers(x, y) {
+        if !area.contains(x, y) || self.network_prompt.is_some() || self.sign_in_covers(x, y) {
             return None;
         }
         let s = self.page_scale();
@@ -1156,7 +1159,7 @@ impl App {
             None => self.browsing_contexts.reserve_tab(tab_id, epoch),
         };
         let mut config = self.content_config(tab_id, view, Some(binding), site);
-        let network = rabbithole_engine::net::local_network::LocalNetwork::default();
+        let network = self.network_for_tab(tab_id, epoch);
         if let Some(parent) = self.tabs.iter().find(|t| t.id == tab_id)
             .and_then(|t| t.content.as_ref()).and_then(|h| h.local_network.as_ref()) {
             network.inherit(parent);
@@ -1191,6 +1194,7 @@ impl App {
     /// pending redirect chain survive, but the new worker has no document
     /// to paint, receive a pointer release or traverse in place.
     fn replace_renderer(&mut self, idx: usize, replacement: Option<(ContentHandle, ViewSize)>) {
+        if idx == self.active { self.dismiss_network_prompt(); }
         let tab = &mut self.tabs[idx];
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { tab.early = None; }
@@ -1398,6 +1402,7 @@ impl App {
         let hold = !self.by_hand && self.on_login() && (self.keys_held || idx != self.active);
         self.scrollbar_drag = None;
         if idx != self.active {
+            self.dismiss_network_prompt();
             if let Some(old) = self.tabs.get_mut(self.active) {
                 old.send(ToContent::SetActive(false));
                 old.last_used = tab::next_use_stamp();
@@ -1562,6 +1567,7 @@ impl App {
             return;
         }
         self.in_background = true;
+        self.dismiss_network_prompt();
         // No sampler wake-ups while the app is not in view.
         self.apply_perf_overlay();
         crash::event(format_args!("{what}"));
@@ -1618,6 +1624,7 @@ impl App {
     /// Back key or gesture: close the open popup or overlay, else go back
     /// in history, else (Android) send the app to the background.
     pub(crate) fn back_action(&mut self) {
+        if self.dismiss_network_prompt() { return; }
         let step = back_step(
             self.page_fullscreen,
             self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some(),
@@ -1719,6 +1726,7 @@ impl App {
     /// `close_tab` without the event loop: true when the last tab was closed
     /// and the caller must shut the app down (`ui-session` has no event loop).
     pub(crate) fn close_tab_keep_app(&mut self, idx: usize) -> bool {
+        if idx == self.active { self.dismiss_network_prompt(); }
         if idx >= self.tabs.len() {
             return false;
         }
@@ -2012,6 +2020,7 @@ impl App {
     /// POST). Internal schemes are handled here; documents load on the
     /// tab's content thread.
     pub(crate) fn navigate_request(&mut self, idx: usize, mut req: Request, push_history: bool) {
+        if idx == self.active { self.dismiss_network_prompt(); }
         if idx >= self.tabs.len() {
             return;
         }
@@ -2592,6 +2601,7 @@ impl App {
     /// document shown (fragments, `pushState`) are reached without
     /// reloading it (`popstate`/`hashchange` instead).
     pub(crate) fn go_history_tab(&mut self, idx: usize, delta: isize) {
+        if idx == self.active { self.dismiss_network_prompt(); }
         let Some(tab) = self.tabs.get(idx) else { return };
         let target = tab.index as isize + delta;
         nav_event(format_args!("go_history_tab idx={idx} delta={delta} index={} len={}", tab.index, tab.history.len()));
@@ -2653,6 +2663,7 @@ impl App {
     }
 
     pub(crate) fn reload_tab(&mut self, idx: usize) {
+        if idx == self.active { self.dismiss_network_prompt(); }
         self.end_sign_ins(idx, auth::SignIns::reset);
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         tab.forms.reload(tab.index);
@@ -2665,6 +2676,7 @@ impl App {
     }
 
     pub(crate) fn stop_loading(&mut self) {
+        self.dismiss_network_prompt();
         let idx = self.active;
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         if !tab.is_loading() {
@@ -3019,6 +3031,7 @@ impl App {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if let FromContent::Arrived(arrived) = msg { return self.on_arrived(tab_id, arrived); }
         if let FromContent::SignIn(message) = msg { return self.on_sign_in(tab_id, epoch, message); }
+        if let FromContent::NetworkAccess(message) = msg { return self.on_network_access(tab_id, epoch, message); }
         let Some(idx) = self.tab_index(tab_id) else { return };
         let Some(content) = self.tabs[idx].content.as_ref().filter(|c| c.epoch == epoch) else { return };
         if !content.accept_load(&msg) || matches!(msg, FromContent::LoadSeen(_)) { return; }
@@ -3360,7 +3373,7 @@ impl App {
             FromContent::LoadSeen(_) => {}
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::Arrived(_) => {}
-            FromContent::SignIn(_) => {}
+            FromContent::SignIn(_) | FromContent::NetworkAccess(_) => {}
             FromContent::PopupBlocked(_) => {
                 let blocked = self.browsing_contexts.take_blocked(tab_id);
                 self.popup_blocked(idx, blocked);
@@ -3403,7 +3416,7 @@ impl App {
             }
             // (Neither menu comes over the browser's own question.)
             FromContent::ContextMenu { link, image, has_selection } => {
-                if active && self.sign_in().is_none() {
+                if active && self.network_prompt.is_none() && self.sign_in().is_none() {
                     #[cfg(target_os = "android")]
                     if !self.accepts_page_popup() { return; }
                     let (x, y) = self.context_pos;
@@ -3411,7 +3424,7 @@ impl App {
                 }
             }
             FromContent::SelectDropdown { node, options, rect } => {
-                if active && self.sign_in().is_none() {
+                if active && self.network_prompt.is_none() && self.sign_in().is_none() {
                     #[cfg(target_os = "android")]
                     if !self.accepts_page_popup() { return; }
                     self.open_select_dropdown(node, options, rect);
@@ -4634,6 +4647,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(tab) = self.tab() { tab.embeds.resume_input(); }
             }
             WindowEvent::Focused(false) => {
+                self.dismiss_network_prompt();
                 #[cfg(target_os = "android")]
                 self.cancel_touch();
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -4667,7 +4681,7 @@ impl App {
     pub(crate) fn sync_page_fullscreen(&mut self) {
         let active = self.active;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
-            if i != active && tab.state.fullscreen {
+            if (i != active || self.network_prompt.is_some()) && tab.state.fullscreen {
                 tab.uncover();
             }
         }

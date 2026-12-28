@@ -567,6 +567,8 @@ pub enum FromContent {
     Arrived(crate::gui::ipc::host::early::Arrived),
     /// A server asks who the user is (never sent by a renderer).
     SignIn(crate::gui::auth::SignIn),
+    /// A browser-side local network permission request. Never on the wire.
+    NetworkAccess(crate::gui::local_network::Message),
     /// The browser blocked a window (never sent by a renderer): the request of
     /// a frame, or none when the context registry has the details.
     PopupBlocked(Option<Request>),
