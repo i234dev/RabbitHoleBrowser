@@ -39,6 +39,17 @@ impl Fx {
         layout(&ctx)
     }
 
+    fn relayout(&self, prev: LayoutTree, dirty: rabbithole_dom::NodeId) -> LayoutTree {
+        let damage = crate::LayoutDamage { full: false, dirty: [dirty].into_iter().collect() };
+        let (images, bgs, scrolls) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let ctx = LayoutContext {
+            doc: &self.doc, styles: &self.styles, fonts: &self.fonts,
+            images: &images, background_images: &bgs, scroll_offsets: &scrolls,
+            viewport_width: 800., viewport_height: 600., page_scroll: (0., 0.),
+        };
+        crate::layout_incremental(prev, &ctx, &damage)
+    }
+
     fn find<'t>(&self, tree: &'t LayoutTree, id: &str) -> &'t LayoutBox {
         let node = self.doc.element_by_id(id).unwrap_or_else(|| panic!("no #{id}"));
         fn find(b: &LayoutBox, n: usize) -> Option<&LayoutBox> {
@@ -1305,16 +1316,9 @@ fn a_split_float_is_laid_out_again_even_if_its_parent_was_not_split() {
         assert_eq!(fx.pieces(&tree, "f"), split);
         assert!(fx.pieces(&tree, "inner").is_empty());
         let pad = fx.doc.element_by_id("pad").unwrap();
-        let damage = crate::LayoutDamage { full: false, dirty: [pad].into_iter().collect() };
-        let (images, bgs, scrolls) = (HashMap::new(), HashMap::new(), HashMap::new());
         for y in [20., 30., 85., 20.] {
             std::rc::Rc::make_mut(fx.styles.styles[pad].as_mut().unwrap()).height = rabbithole_style::Length::Px(y);
-            let ctx = LayoutContext {
-                doc: &fx.doc, styles: &fx.styles, fonts: &fx.fonts,
-                images: &images, background_images: &bgs, scroll_offsets: &scrolls,
-                viewport_width: 800., viewport_height: 600., page_scroll: (0., 0.),
-            };
-            tree = crate::layout_incremental(tree, &ctx, &damage);
+            tree = fx.relayout(tree, pad);
             if y == 85. {
                 assert_eq!(fx.pieces(&tree, "f"), split);
             } else {
@@ -1326,6 +1330,29 @@ fn a_split_float_is_laid_out_again_even_if_its_parent_was_not_split() {
                 assert!(fx.find(&tree, "wrap").reused_layout || fx.find(&tree, "inner").reused_layout);
             }
         }
+    }
+}
+
+// Reduced from layout_keep seed 503. Changing the table makes the
+// columns balance again, with the grid still available for reuse.
+#[test]
+fn a_kept_grid_balances_before_its_items_move() {
+    let mut fx = Fx::new(r#"<div id=mc style="position:absolute;columns:2;column-gap:0;width:200px">
+        <table style="border-spacing:0"><tr><td id=cell style="height:100px;padding:0"></td></tr></table>
+        <div id=grid style="display:grid;grid-template-columns:1fr 1fr">
+            <div id=item style="height:100px;position:relative;top:50%"></div>
+            <div style="height:100px"></div>
+        </div></div>"#);
+    let mut tree = fx.layout();
+    let cell = fx.doc.element_by_id("cell").unwrap();
+    let tracks = fx.find(&tree, "grid").used_grid_tracks[0].clone().unwrap();
+    for width in [30., 70., 30.] {
+        std::rc::Rc::make_mut(fx.styles.styles[cell].as_mut().unwrap()).width = rabbithole_style::Length::Px(width);
+        tree = fx.relayout(tree, cell);
+        assert_eq!(tree.dump(), fx.layout().dump());
+        assert_eq!(fx.rect(&tree, "mc").h, 100.);
+        assert_eq!(fx.rect(&tree, "item").y - fx.rect(&tree, "grid").y, 50.);
+        assert!(std::rc::Rc::ptr_eq(&tracks, fx.find(&tree, "grid").used_grid_tracks[0].as_ref().unwrap()));
     }
 }
 
