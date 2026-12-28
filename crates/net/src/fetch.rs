@@ -1953,8 +1953,9 @@ impl Fetcher {
         let cors_mode = req.mode == Some(RequestMode::Cors) || req.metadata_mode == Some("cors") || req.dest == Destination::Font
             || req.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("origin"));
         event.cors_request = cors_mode;
-        // Fonts are fetched with `same-origin` credentials.
-        event.cors_credentials = cors_mode && req.dest != Destination::Font && req.credentials == CredentialsMode::Include;
+        // A CSS font is anonymous by default but can explicitly request
+        // credentials. A legacy font fetch has no explicit request mode.
+        event.cors_credentials = cors_mode && (req.dest != Destination::Font || req.mode.is_some()) && req.credentials == CredentialsMode::Include;
         if let Ok(o) = out {
             let mime = crate::mime::from_content_type_headers(o.headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()));
             event.url = o.url.clone();

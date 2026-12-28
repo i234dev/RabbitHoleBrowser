@@ -51,6 +51,7 @@ fn serve() -> (String, Hits) {
                 Some("css") if path == "/parent.css" => ("text/css", "@import url('nested.css' referrer-policy(unsafe-url));".to_string()),
                 Some("css") if path == "/top.css" => ("text/css", "@import 'sub/inner.css' layer(p);".into()),
                 Some("css") if path == "/sub/inner.css" => ("text/css", "@media screen { #t { background-image: url('a.svg' referrer-policy(unsafe-url)) } }".into()),
+                Some("woff") => ("font/woff", "fixture".to_string()),
                 Some("css") => ("text/css", "#a{margin-left:5px}".to_string()),
                 Some("svg") => ("image/svg+xml", SVG.to_string()),
                 _ => ("text/plain", String::new()),
@@ -257,9 +258,29 @@ fn import_cssom_serializes_modifiers_before_conditions() {
 #[test]
 fn fonts_load_with_the_modifiers_they_apply() {
     let font = "@font-face { font-family: f; src: url('a.woff' M) } #t { font-family: f }";
-    for (modifiers, count) in [("", 1), (MODIFIERS[0], 1), (MODIFIERS[1], 1), (MODIFIERS[2], 1), (MODIFIERS[3], 0), (" other(x)", 0)] {
+    for (modifiers, count) in [("", 1), (MODIFIERS[0], 1), (MODIFIERS[1], 1), (MODIFIERS[2], 1), (MODIFIERS[3], 1), (" other(x)", 0)] {
         assert_eq!(asked(font, modifiers).len(), count, "{modifiers}");
     }
+}
+
+#[test]
+fn font_variants_keep_their_own_credentials_digest_and_referrer() {
+    // The loader returns bytes before the font decoder sees them.
+    let engine = Engine::new_bundled_fonts_only();
+    let (own, _) = serve();
+    let (other, hits) = serve();
+    let hash = rabbithole_script::digest_base64("sha256", b"fixture").unwrap();
+    let html = format!("<!doctype html><style>
+        @font-face {{ font-family: A; src: url('{other}/anonymous/a.woff' referrer-policy(no-referrer) cross-origin(anonymous) integrity('sha256-{hash}')) }}
+        @font-face {{ font-family: B; src: url('{other}/anonymous/a.woff' cross-origin(use-credentials)) }}
+        @font-face {{ font-family: C; src: url('{other}/anonymous/a.woff' cross-origin(anonymous){}) }}
+        @font-face {{ font-family: D; src: url('{other}/credentials/d.woff' cross-origin(use-credentials)) }}
+        </style><p style='font-family:A'>a<p style='font-family:B'>b<p style='font-family:C'>c<p style='font-family:D'>d", MODIFIERS[2]);
+    let loaded = engine.loader.load_html(&html, Url::parse_absolute(&format!("{own}/page")).unwrap(), VIEW);
+    let mut families: Vec<_> = loaded.fonts.iter().map(|font| font.face.family.to_ascii_lowercase()).collect();
+    families.sort();
+    assert_eq!(families, ["a", "d"]);
+    assert!(hits.lock().unwrap().iter().any(|h| h.path == "/anonymous/a.woff" && h.referer.is_none()));
 }
 
 #[test]
@@ -278,7 +299,7 @@ fn unselected_and_unsupported_sources_are_skipped() {
     ] {
         assert_eq!(asked(style, ""), ["/a.svg"], "{style}");
     }
-    let font = "@font-face { font-family: f; src: url('b.woff' referrer-policy(origin)), url('a.woff') } #t { font-family: f }";
+    let font = "@font-face { font-family: f; src: url('b.woff' referrer-policy(origin) referrer-policy(no-referrer)), url('a.woff') } #t { font-family: f }";
     assert_eq!(asked(font, ""), ["/a.woff"]);
 }
 

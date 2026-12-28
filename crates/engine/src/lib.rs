@@ -726,32 +726,31 @@ pub struct LoadedFont {
 
 /// A face's descriptors (what tells its registration apart).
 fn face_key(f: &FontFace) -> String {
-    format!("{:?}", (f.family.to_ascii_lowercase(), f.weight, f.italic, f.stretch, &f.unicode_range, f.sources.iter().map(|s| s.url.as_str()).collect::<Vec<_>>()))
+    format!("{:?}", (f.family.to_ascii_lowercase(), f.weight, f.italic, f.stretch, &f.unicode_range, &f.sources))
 }
 
-/// Faces picked for loading with their font URLs, and the CORS /
-/// integrity requirements of those URLs.
-struct FontPick {
-    picked: Vec<(FontFace, Url)>,
-    credentialed: HashSet<String>,
-    integrity: HashMap<String, String>,
+/// Credentials, referrer and integrity belong to the selected source.
+#[derive(Clone)]
+struct FontRequest {
+    url: Url,
+    key: String,
+    options: Option<Arc<css::urls::UrlRequest>>,
 }
 
-/// Fonts to fetch: their URLs, the faces waiting for them and the CORS /
-/// integrity requirements.
-#[derive(Default, Clone)]
+type FontPick = Vec<(FontFace, FontRequest)>;
+
+#[derive(Default)]
 pub(crate) struct FontFetch {
-    pub(crate) urls: Vec<Url>,
-    pub(crate) faces: Vec<(FontFace, Url)>,
-    credentialed: HashSet<String>,
-    integrity: HashMap<String, String>,
+    requests: Vec<FontRequest>,
+    /// Faces waiting for a particular cache key.
+    faces: Vec<(FontFace, String)>,
 }
 
 /// The document's `@font-face` rules as CSS-connected `FontFace`s for
 /// `document.fonts`: loaded when the face was fetched and decoded, loading
 /// when the first paint did not wait for it (`pending`) and it has not
 /// ended, else unloaded (faces no text uses are not fetched).
-fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSet<String>, pending: &[(FontFace, Url)]) -> Vec<rabbithole_dom::CssFontFace> {
+fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSet<String>, pending: &[(FontFace, String)]) -> Vec<rabbithole_dom::CssFontFace> {
     let percent = |(lo, hi): (u16, u16)| if lo == hi { format!("{lo}%") } else { format!("{lo}% {hi}%") };
     faces
         .iter()
@@ -2651,15 +2650,47 @@ impl Loader {
         if styles.font_faces.is_empty() {
             return Vec::new();
         }
-        let pick = self.pick_fonts(doc, styles, also, skip);
-        let picked = pick.picked.clone();
-        let (_, fetch) = self.cached_fonts(pick);
+        let picked = self.pick_fonts(doc, styles, also, skip);
+        let (_, fetch) = self.cached_fonts(&picked);
         self.fetch_fonts_into_cache(&fetch);
         let caches = self.caches.lock().unwrap();
         picked
             .into_iter()
-            .filter_map(|(face, u)| caches.fonts.get(&self.client_key(&u.to_string())).cloned().flatten().map(|data| LoadedFont { face, data }))
+            .filter_map(|(face, request)| caches.fonts.get(&request.key).cloned().flatten().map(|data| LoadedFont { face, data }))
             .collect()
+    }
+
+    fn font_source(&self, face: &FontFace) -> Option<FontRequest> {
+        // Prefer woff2, then woff, then ttf/otf; skip eot/svg.
+        let mut best: Option<(u8, &style::FontSource)> = None;
+        for src in &face.sources {
+            let fmt = src.format.as_deref().map(|f| f.to_ascii_lowercase()).unwrap_or_else(|| {
+                let lower = src.url.to_ascii_lowercase();
+                let path = lower.split('?').next().unwrap_or("");
+                if path.ends_with(".woff2") {
+                    "woff2".into()
+                } else if path.ends_with(".woff") {
+                    "woff".into()
+                } else if path.ends_with(".ttf") || path.ends_with(".otf") {
+                    "truetype".into()
+                } else {
+                    String::new()
+                }
+            });
+            let rank = match fmt.as_str() {
+                "woff2" | "woff2-variations" => 3,
+                "woff" => 2,
+                "truetype" | "opentype" | "truetype-variations" => 1,
+                _ => 0,
+            };
+            if rank > 0 && best.map(|(r, _)| rank > r).unwrap_or(true) {
+                best = Some((rank, src));
+            }
+        }
+        let (_, source) = best?;
+        let url = Url::parse_absolute(&source.url).filter(|u| u.scheme != "javascript" && self.may_use(u))?;
+        let key = self.css_variant_key(self.client_key(&url.to_string()), source.options.as_deref());
+        Some(FontRequest { url, key, options: source.options.clone() })
     }
 
     /// The faces of the `@font-face` rules to load for the page (see
@@ -2757,9 +2788,7 @@ impl Loader {
                 (lo..=hi).any(|c| used_chars[(c / 64) as usize] & (1 << (c % 64)) != 0)
             })
         };
-        let mut picked: Vec<(FontFace, Url)> = Vec::new();
-        let mut credentialed: HashSet<String> = HashSet::new();
-        let mut integrity: HashMap<String, String> = HashMap::new();
+        let mut picked = Vec::new();
         // Font services declare every weight of a family (a dozen or more
         // faces per family). When the faces in use do not fit the budget,
         // fetch only those that match a weight and style the page asks for,
@@ -2830,66 +2859,31 @@ impl Loader {
             if skip(face) {
                 continue;
             }
-            // Prefer woff2, then woff, then ttf/otf; skip eot/svg.
-            let mut best: Option<(u8, &str)> = None;
-            for src in &face.sources {
-                let fmt = src.format.as_deref().map(|f| f.to_ascii_lowercase()).unwrap_or_else(|| {
-                    let lower = src.url.to_ascii_lowercase();
-                    let path = lower.split('?').next().unwrap_or("");
-                    if path.ends_with(".woff2") {
-                        "woff2".into()
-                    } else if path.ends_with(".woff") {
-                        "woff".into()
-                    } else if path.ends_with(".ttf") || path.ends_with(".otf") {
-                        "truetype".into()
-                    } else {
-                        String::new()
-                    }
-                });
-                let rank = match fmt.as_str() {
-                    "woff2" | "woff2-variations" => 3,
-                    "woff" => 2,
-                    "truetype" | "opentype" | "truetype-variations" => 1,
-                    _ => 0,
-                };
-                if rank > 0 && best.map(|(r, _)| rank > r).unwrap_or(true) {
-                    best = Some((rank, src.url.as_str()));
-                }
-            }
-            if let Some((_, url)) = best {
-                if let Some(u) = Url::parse_absolute(url) {
-                    if face.sources.iter().any(|s| s.url == url && s.credentials) {
-                        credentialed.insert(u.to_string());
-                    }
-                    if let Some(meta) = face.sources.iter().find(|s| s.url == url).and_then(|s| s.integrity.clone()) {
-                        integrity.insert(u.to_string(), meta);
-                    }
-                    picked.push((face.clone(), u));
-                }
+            if let Some(request) = self.font_source(face) {
+                picked.push((face.clone(), request));
             }
             if picked.len() >= self.max_fonts {
                 break;
             }
         }
-        picked.retain(|(_, url)| self.may_use(url));
-        FontPick { picked, credentialed, integrity }
+        picked
     }
 
     /// The faces of `pick` whose fonts are in the cache, and the fetch of
     /// the others.
-    fn cached_fonts(&self, pick: FontPick) -> (Vec<LoadedFont>, FontFetch) {
+    fn cached_fonts(&self, pick: &FontPick) -> (Vec<LoadedFont>, FontFetch) {
         let caches = self.caches.lock().unwrap();
         let mut loaded = Vec::new();
-        let mut fetch = FontFetch { urls: Vec::new(), faces: Vec::new(), credentialed: pick.credentialed, integrity: pick.integrity };
-        for (face, u) in pick.picked {
-            match caches.fonts.get(&self.client_key(&u.to_string())) {
-                Some(Some(data)) => loaded.push(LoadedFont { face, data: data.clone() }),
+        let mut fetch = FontFetch::default();
+        for (face, request) in pick {
+            match caches.fonts.get(&request.key) {
+                Some(Some(data)) => loaded.push(LoadedFont { face: face.clone(), data: data.clone() }),
                 Some(None) => {}
                 None => {
-                    if !fetch.urls.iter().any(|x| x.to_string() == u.to_string()) {
-                        fetch.urls.push(u.clone());
+                    if !fetch.requests.iter().any(|r| r.key == request.key) {
+                        fetch.requests.push(request.clone());
                     }
-                    fetch.faces.push((face, u));
+                    fetch.faces.push((face.clone(), request.key.clone()));
                 }
             }
         }
@@ -2903,50 +2897,42 @@ impl Loader {
         if styles.font_faces.is_empty() {
             return (Vec::new(), FontFetch::default());
         }
-        self.cached_fonts(self.pick_fonts(doc, styles, also, skip))
+        self.cached_fonts(&self.pick_fonts(doc, styles, also, skip))
     }
 
-    fn font_request(&self, url: &Url) -> Request {
+    fn font_request(&self, url: &Url, credentials: bool) -> Request {
         let mut request = Request::get(url.clone()).with_dest(Destination::Font).with_referrer_policy(self.subresource_policy(url));
         request.set_client(self.font_client());
         request.referer = self.initiator.clone();
+        // Validate each hop and send credentials according to the source.
+        // Ordinary CSS fonts use anonymous CORS.
+        request.cors_from(credentials);
         request
     }
 
     /// Fetch fonts into the cache (CORS and integrity checked).
     pub(crate) fn fetch_fonts_into_cache(&self, fetch: &FontFetch) {
-        let FontFetch { urls: to_fetch, credentialed, integrity, .. } = fetch;
-        if !to_fetch.is_empty() {
-            let mut fetcher = self.fetcher.clone();
-            fetcher.max_body = MAX_FONT_BYTES;
-            let requests: Vec<Request> = to_fetch.iter().map(|u| self.font_request(u)).collect();
-            let results = self.request_many(&fetcher, &requests, 6).into_iter().map(|r| r.map(|(resp, _)| resp));
-            let mut caches = self.caches.lock().unwrap();
-            // Fonts are fetched in CORS mode (CSS Fonts 4 §4.9): a
-            // cross-origin font needs the server's permission.
-            let origin = self.client_origin();
-            let cors_ok = |u: &Url, resp: &rabbithole_net::Response| -> bool {
-                let Some(origin) = &origin else { return true };
-                // A redirect may have left the origin the URL names.
-                if u.scheme == "data" || u.origin() == *origin && resp.url.origin() == *origin {
-                    return true;
-                }
-                let header = |name: &str| resp.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim().to_string());
-                let allowed = header("access-control-allow-origin");
-                if credentialed.contains(&u.to_string()) {
-                    allowed.as_deref() == Some(origin.as_str()) && header("access-control-allow-credentials").as_deref() == Some("true")
-                } else {
-                    matches!(allowed.as_deref(), Some(a) if a == "*" || a == origin)
-                }
+        if fetch.requests.is_empty() { return; }
+        let mut fetcher = self.fetcher.clone();
+        fetcher.max_body = MAX_FONT_BYTES;
+        let requests: Vec<Request> = fetch.requests.iter().map(|font| {
+            let options = font.options.as_deref();
+            let credentials = options.and_then(|o| o.modifiers.cross_origin).unwrap_or(false);
+            let mut request = self.font_request(&font.url, credentials);
+            apply_css_referrer(&mut request, options);
+            request
+        }).collect();
+        let results = self.request_many(&fetcher, &requests, 6);
+        for (font, result) in fetch.requests.iter().zip(results) {
+            let data = match result {
+                Ok((resp, urls)) if resp.status != 0 && resp.status < 400 && !resp.body.is_empty()
+                    && css_integrity(font.options.as_deref(), &resp, || {
+                        !font.url.is_http() || net::cors_enforced()
+                            || image_access(&resp, &urls, None).readable_by(&self.cors_origin(), None)
+                    }) => Some(Arc::new(resp.body)),
+                _ => None,
             };
-            for (u, r) in to_fetch.iter().zip(results) {
-                let data = match r {
-                    Ok(resp) if resp.status < 400 && !resp.body.is_empty() && cors_ok(u, &resp)
-                        && integrity.get(&u.to_string()).is_none_or(|meta| rabbithole_script::integrity_matches(meta, &resp.body)) => Some(Arc::new(resp.body)),
-                    _ => None,
-                };
-                caches.fonts.insert(self.client_key(&u.to_string()), data);
-            }
+            self.caches.lock().unwrap().fonts.insert(font.key.clone(), data);
         }
     }
 
@@ -3719,6 +3705,8 @@ impl Engine {
                 f.family.hash(&mut h);
                 for s in &f.sources {
                     s.url.hash(&mut h);
+                    s.format.hash(&mut h);
+                    s.options.hash(&mut h);
                 }
                 f.weight.hash(&mut h);
                 f.italic.hash(&mut h);
@@ -3747,7 +3735,7 @@ impl Engine {
             let registered = page.incr.registered_faces();
             // (One already on its way is neither asked for again nor waited
             // for here: it delays `load` itself.)
-            bound.load_fonts_skipping(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)) || page.resources.is_fetching(f))
+            bound.load_fonts_skipping(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)) || page.resources.is_fetching(f, &bound))
         } else {
             // Families still waiting for their fonts stay picked (their
             // faces register once the fonts arrive).
@@ -3756,11 +3744,11 @@ impl Engine {
             also.extend(page.resources.requested.iter().cloned());
             let registered = page.incr.registered_faces();
             // (The cache is shared with other documents: see `may_use`.)
-            let loader = if self.loader.fetcher.net.access().is_some() { self.loader.bound_to(page) } else { self.loader.for_files_of(page) };
+            let loader = if self.loader.fetcher.net.access().is_some() { self.loader.bound_to(page) } else { self.loader.bound_to_frames_of(page) };
             let (mut loaded, fetch) = loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)));
             // `font-display: fallback` / `optional` past their swap period.
             loaded.retain(|f| !page.resources.given_up.contains(&f.face.family.to_ascii_lowercase()));
-            if !fetch.urls.is_empty() {
+            if !fetch.requests.is_empty() {
                 self.start_font_loads(page, fetch);
             }
             loaded

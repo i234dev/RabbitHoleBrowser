@@ -3241,19 +3241,21 @@ fn parse_font_face(decls: &[Declaration], base: &str, opts: &StyleOptions) -> Op
                     let mut format = None;
                     let mut local = false;
                     let mut tech_unsupported = false;
-                    let mut credentials = false;
-                    let mut integrity = None;
+                    let mut options = None;
                     for c in &item {
                         if let Some((u, m)) = rabbithole_css::urls::parse_url(c) {
-                            if m.referrer_policy.is_some() {
+                            if url.is_some() {
                                 url = None;
                                 break;
                             }
-                            credentials = m.cross_origin.unwrap_or(false);
-                            integrity = m.integrity;
+                            options = rabbithole_css::urls::UrlRequest::new(m, (base != opts.document_base).then_some(base));
                             url = Some(u.to_string());
                         } else if let Some(f) = props::fn_name(c) {
                             match f.as_str() {
+                                "url" | "src" => {
+                                    url = None;
+                                    break;
+                                }
                                 "local" => local = true,
                                 "format" | "tech" => {
                                     if f == "tech" {
@@ -3278,9 +3280,9 @@ fn parse_font_face(decls: &[Declaration], base: &str, opts: &StyleOptions) -> Op
                     if local || tech_unsupported {
                         continue;
                     }
-                    if let Some(u) = url {
+                    if let Some(u) = url.filter(|u| !u.is_empty() && !u.starts_with('#')) {
                         let abs = (opts.resolve_url)(base, &u).unwrap_or(u);
-                        sources.push(FontSource { url: abs, format, credentials, integrity });
+                        sources.push(FontSource { url: abs, format, options });
                     }
                 }
             }
