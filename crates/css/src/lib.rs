@@ -1458,6 +1458,13 @@ impl Nesting {
     }
 }
 
+/// Does the `url()` function `c` hold more than its string: request
+/// modifiers (CSS Values 5), or anything else?
+pub fn url_modified(c: &[Token]) -> bool {
+    matches!(c, [Token::Function(_), rest @ ..]
+        if rest.iter().filter(|t| !matches!(t, Token::Whitespace | Token::CloseParen)).nth(1).is_some())
+}
+
 fn parse_import(prelude: &[Token]) -> Option<Rule> {
     let prelude = function::trim(prelude);
     let (href, used) = match prelude.first()? {
@@ -1506,11 +1513,12 @@ fn parse_import(prelude: &[Token]) -> Option<Rule> {
         }
         _ => {}
     }
-    let mut supported = true;
+    // (An import with request modifiers is kept as a rule, but not loaded.)
+    let mut supported = !url_modified(&prelude[..used]);
     if let Some(Token::Function(f)) = rest.first() {
         if f.eq_ignore_ascii_case("supports") {
             if let Some((inner, after)) = function::function_contents(&rest[1..]) {
-                supported = supports::evaluate_script_condition(inner);
+                supported &= supports::evaluate_script_condition(inner);
                 rest = function::trim(after);
             }
         }
@@ -1641,7 +1649,9 @@ mod tests {
         // An invalid layer() is read as a (never matching) media query.
         assert_eq!(imports("@import url(a.css) layer(a b);"), [(None, true)]);
         // Request modifiers nest their own parentheses inside url().
-        assert_eq!(imports(r#"@import url("a.css" cross-origin(anonymous) referrer-policy(no-referrer)) layer(x);"#), [(Some("x".into()), true)]);
+        assert_eq!(imports(r#"@import url("a.css" cross-origin(anonymous) referrer-policy(no-referrer)) layer(x);"#), [(Some("x".into()), false)]);
+        assert_eq!(imports(r#"@import url("a.css" integrity("sha256-x")) supports(display: grid);"#), [(None, false)]);
+        assert_eq!(imports(r#"@import url( "a.css" );"#), [(None, true)]);
     }
 
     #[test]

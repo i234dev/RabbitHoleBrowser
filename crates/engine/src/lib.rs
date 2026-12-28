@@ -1983,9 +1983,9 @@ impl Loader {
                     continue;
                 }
                 for r in rabbithole_css::parse_stylesheet(&text).rules.iter() {
-                    if let Rule::Import { href, query, supported, .. } = r {
+                    if let Rule::Import { href, query, supported: true, .. } = r {
                         if let Some(url) = css_import_url(&parent.url, href) {
-                            let render_blocking = parent.render_blocking && *supported && query.evaluate_dpr(&env, self.device_pixel_ratio);
+                            let render_blocking = parent.render_blocking && query.evaluate_dpr(&env, self.device_pixel_ratio);
                             next.push(CssRequest { url, render_blocking, cors: None });
                         }
                     }
