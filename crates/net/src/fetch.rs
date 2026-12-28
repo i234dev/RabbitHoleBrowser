@@ -533,6 +533,17 @@ impl Request {
         self.login = None;
     }
 
+    /// `from` redirects this navigation to `target`, an address for another
+    /// program. That site is the one that asks now, and nothing of the request
+    /// goes on: what is loaded for it later is a stranger's.
+    pub fn leave_browser(&mut self, from: &Url, target: &Url) {
+        let mut next = Request::get(target.clone()).with_dest(self.dest).with_user_activation(self.user_activation);
+        next.set_client(Initiator::Opaque(Url::parse_absolute(&from.origin())));
+        next.referrer_policy = ReferrerPolicy::NoReferrer;
+        next.navigation_redirect = Some(NavigationRedirectContext { site: "cross-site", same_site_chain: false });
+        *self = next;
+    }
+
     /// Who the request is made for: opaque while nothing has said.
     pub fn client(&self) -> &Initiator {
         static UNSET: Initiator = Initiator::Opaque(None);
@@ -2982,6 +2993,18 @@ impl Fetcher {
                         url_list.push(url.clone());
                         continue;
                     }
+                    // An address for another program: whoever watches the
+                    // redirects of a navigation may take it from here.
+                    if let Some(handoff) = req.redirect_handoff.as_ref().filter(|_| req.dest.is_navigation() && next.leaves_browser()) {
+                        if let Some(refused) = req.form_action.as_ref().and_then(|form| form.refuses(&next)) {
+                            return Err(FetchError::Other(refused.to_string()));
+                        }
+                        let mut request = req.clone();
+                        request.leave_browser(&url, &next);
+                        if (handoff.0)(&RedirectNext { status: hop.status, request }) {
+                            return Err(FetchError::Other(REDIRECT_HANDED_OFF.into()));
+                        }
+                    }
                 }
                 if api {
                     return Err(FetchError::Other("Invalid HTTP redirect URL".into()));
@@ -3966,6 +3989,42 @@ mod tests {
         assert!(lines.iter().any(|line| line.as_slice() == b"Last-Event-ID: caf\xc3\xa9\r\n"));
         assert!(lines.iter().any(|line| line.as_slice() == b"X-Raw: \xe9\r\n"));
         assert!(!lines.iter().any(|line| line.starts_with(b"X-Invalid:")));
+    }
+
+    /// The one who watches gets a request with nothing of the one before; any
+    /// other fetch ends as it did.
+    #[test]
+    fn a_redirect_to_another_program_is_offered_with_nothing_of_the_request() {
+        use std::io::{Read, Write};
+
+        for (dest, taken) in [(Destination::Document, true), (Destination::Document, false), (Destination::Image, true)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0u8; 4096]).unwrap();
+                write!(socket, "HTTP/1.1 302 Found\r\nLocation: intent://back?code=1#Intent;scheme=someapp;end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            });
+            let page = Url::parse_absolute("https://page.test/secret").unwrap();
+            let mut request = Request::get(Url::parse_absolute(&format!("http://127.0.0.1:{port}/login?token=1")).unwrap())
+                .with_dest(dest).from_client(Initiator::of(&page)).with_referer(page).with_header("X-Secret", "1");
+            let offered: Arc<Mutex<Vec<Request>>> = Arc::default();
+            let sink = offered.clone();
+            request.redirect_handoff = Some(RedirectHandoff(Arc::new(move |next| {
+                sink.lock().unwrap().push(next.request.clone());
+                taken
+            })));
+            let result = Fetcher::default().request(&request);
+            server.join().unwrap();
+            let offered = offered.lock().unwrap();
+            let handed = matches!(&result, Err(FetchError::Other(m)) if m == REDIRECT_HANDED_OFF);
+            assert_eq!((offered.len(), handed), if dest == Destination::Image { (0, false) } else { (1, taken) });
+            let Some(next) = offered.first() else { continue };
+            assert_eq!(next.url.to_string(), "intent://back?code=1#Intent;scheme=someapp;end");
+            assert_eq!(*next.client(), Initiator::Opaque(Url::parse_absolute(&format!("http://127.0.0.1:{port}"))));
+            assert!(next.referer.is_none() && next.headers.is_empty() && next.redirect_handoff.is_none());
+            assert_eq!(next.navigation_redirect.as_ref().unwrap().site(), "cross-site");
+        }
     }
 
     #[test]

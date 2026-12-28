@@ -436,7 +436,7 @@ impl App {
 }
 
 /// The longest end of `text` that `fits`, after an ellipsis when it is cut.
-fn keep_end(text: &str, fits: impl Fn(&str) -> bool) -> String {
+pub(super) fn keep_end(text: &str, fits: impl Fn(&str) -> bool) -> String {
     if fits(text) {
         return text.to_string();
     }

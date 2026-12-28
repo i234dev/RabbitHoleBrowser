@@ -10,7 +10,7 @@ use rabbithole_engine::net::Request;
 
 use super::content::{KeyInput, ToContent};
 use super::tab::{is_passive_key, ACTIVATION};
-use super::{chrome, client_may_open, App};
+use super::{app_links, chrome, client_may_open, App};
 
 /// How long a followed link may take to ask for its tab: a page can be busy
 /// when the user clicks. (`window.open` has `ACTIVATION`, from when the page
@@ -77,6 +77,17 @@ impl Presses {
         self.lock().take().filter(|press| press.at.elapsed() < within)
     }
 
+    /// When the last press was, if it is no older than `within`. It is not spent.
+    pub fn last(&self, within: Duration) -> Option<Instant> {
+        self.lock().map(|press| press.at).filter(|at| at.elapsed() < within)
+    }
+
+    /// What the press of `at` opened is closed unused: the press counts
+    /// again, unless there was another one since.
+    pub fn give_back(&self, at: Instant) {
+        self.lock().get_or_insert(Press { at, background: false });
+    }
+
     /// A press of the user that no page hears of, for a tab behind.
     pub fn grant(&self) {
         *self.lock() = Some(Press { at: Instant::now(), background: true });
@@ -105,7 +116,7 @@ impl Blocked {
     pub fn add(&mut self, count: u32, request: Option<Request>) {
         self.count = self.count.saturating_add(count);
         if self.request.is_none() {
-            self.request = request.filter(|r| r.url.is_http() && client_may_open(r.client(), &r.url));
+            self.request = request.filter(|r| (r.url.is_http() || app_links::taken(&r.url)) && client_may_open(r.client(), &r.url));
         }
     }
 }
@@ -131,6 +142,7 @@ impl Notice {
 
     pub fn text(&self) -> String {
         match self.blocked.count {
+            0 | 1 if self.blocked.request.as_ref().is_some_and(|r| app_links::taken(&r.url)) => "Link to an app blocked".to_string(),
             0 | 1 => "Pop-up blocked".to_string(),
             n if n > 99 => "Pop-ups blocked (99+)".to_string(),
             n => format!("Pop-ups blocked ({n})"),
@@ -188,7 +200,7 @@ impl App {
     #[cfg(any(test, target_os = "android"))]
     pub(super) fn over_page_bar(&self, x: f32, y: f32) -> bool {
         let bars = [self.hang_bar().map(|b| b.0), self.crash_bar().map(|b| b.0), self.popup_bar(self.chrome().page_area()).map(|b| b.0)];
-        self.sign_in_covers(x, y) || bars.iter().flatten().any(|bar| bar.contains(x, y))
+        self.dialog_covers(x, y) || bars.iter().flatten().any(|bar| bar.contains(x, y))
     }
 
     /// A press at (x, y) of the window: true when the notice takes it.
@@ -207,7 +219,11 @@ impl App {
         let Some(notice) = self.tabs.get_mut(idx).and_then(|t| t.popup_notice.as_mut()) else { return };
         notice.closed = true;
         if let Some(request) = notice.blocked.request.take() {
-            self.open_link_tab(idx, request, true);
+            if app_links::taken(&request.url) {
+                self.app_link(idx, request, app_links::By::User);
+            } else {
+                self.open_link_tab(idx, request, true);
+            }
         }
         self.request_redraw();
     }

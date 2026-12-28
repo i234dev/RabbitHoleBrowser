@@ -176,6 +176,20 @@ fn local_frame_redirect_stops_before_foreign_get_and_reports_it_once() {
 }
 
 #[test]
+fn a_frame_redirect_to_another_program_is_reported_and_a_pages_is_left_to_its_watcher() {
+    const APP: &str = "intent://back#Intent;scheme=someapp;end";
+    let mut plan = plan_net(frame_get(CHILD), &scope()).unwrap();
+    let boundary = Boundary::install(scope(), &mut plan, false).unwrap();
+    let handoff = plan.request.redirect_handoff.as_ref().unwrap();
+    assert!((handoff.0)(&RedirectNext { status: 302, request: frame_get(APP) }));
+    let error = boundary.redirect_error(FetchError::Other("stopped".into()));
+    assert!(matches!(error, FetchError::Other(message) if message == format!("{}{APP}", rabbithole_engine::REMOTE_FRAME_REDIRECT)));
+    let mut page = plan_net(Request::get(url(CHILD)).with_dest(Destination::Document), &scope()).unwrap();
+    Boundary::install(scope(), &mut page, false).unwrap();
+    assert!(!(page.request.redirect_handoff.unwrap().0)(&RedirectNext { status: 302, request: frame_get(APP) }));
+}
+
+#[test]
 fn local_post_redirect_and_unwatched_main_frame_cannot_request_a_handoff() {
     let mut plan = plan_net(frame_post(), &scope()).unwrap();
     let boundary = Boundary::install(scope(), &mut plan, false).unwrap();

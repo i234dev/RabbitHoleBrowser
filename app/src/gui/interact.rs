@@ -508,7 +508,7 @@ impl App {
             return;
         }
 
-        if self.press_sign_in(x, y, button == MouseButton::Left) {
+        if self.press_sign_in(x, y, button == MouseButton::Left) || self.press_app_ask(x, y, button == MouseButton::Left) {
             return;
         }
 

@@ -2477,7 +2477,16 @@ impl HostEnv for EngineEnv<'_> {
         self.engine.frames.borrow().url(id)
     }
     fn navigate_frame(&mut self, id: u64, url: &str, link_policy: Option<ReferrerPolicy>) {
-        if self.engine.is_remote_ancestor(id) { return; }
+        if self.engine.is_remote_ancestor(id) {
+            // Not a navigation of that page: it stays, whoever asks.
+            if let Some(u) = self.page.resolve(url).filter(|u| self.engine.app_links && u.leaves_browser()) {
+                let flags = self.page.frame_sandbox_flags;
+                let request = Request::get(u).with_referer(self.page.navigation_source_url()).from_client(self.page.client())
+                    .with_referrer_policy(link_policy.unwrap_or(self.page.referrer_policy)).with_user_activation(self.page.user_activation_active());
+                if crate::frames::sandbox_opens_apps(flags, request.user_activation) { self.page.script.new_windows.push(request); }
+            }
+            return;
+        }
         if !rabbithole_script::allowed_by_sandboxing(self, id) { return; }
         if let Some(u) = self.page.resolve(url) {
             if self.page.refuses_local(&u) {

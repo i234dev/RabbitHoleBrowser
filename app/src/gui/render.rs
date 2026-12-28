@@ -402,6 +402,7 @@ impl App {
         self.draw_devtools();
         self.draw_popup_bar(area);
         self.draw_toasts(area);
+        self.draw_app_ask();
         self.draw_sign_in();
         self.draw_status_bar();
         self.draw_stats(area);

@@ -579,6 +579,22 @@ fn a_remote_frame_asks_for_popups_only_if_they_leave_its_sandbox() {
 }
 
 #[test]
+fn a_remote_frame_goes_to_other_programs_only_if_its_sandbox_allows_it() {
+    for (sandbox, disabled) in [
+        ("", false),
+        ("sandbox='allow-scripts allow-same-origin'", true),
+        ("sandbox='allow-same-origin allow-popups'", false),
+        ("sandbox='allow-same-origin allow-top-navigation'", false),
+        ("sandbox='allow-same-origin allow-top-navigation-by-user-activation'", false),
+        ("sandbox='allow-same-origin allow-top-navigation-to-custom-protocols'", false),
+    ] {
+        let (mut owner, _) = isolated(OWNER);
+        let mut page = owner.load_html(&format!("<iframe {sandbox} src='https://child.test'></iframe>"), url(OWNER), VIEW);
+        assert_eq!(first(&owner, &mut page).apps_disabled, disabled, "{sandbox}");
+    }
+}
+
+#[test]
 fn remote_frames_broker_checks_all_ancestor_origins_and_repeated_headers() {
     use rabbithole_engine::allows_embedded_headers;
     let ancestors = [OWNER.into(), "https://outer.test".into()];

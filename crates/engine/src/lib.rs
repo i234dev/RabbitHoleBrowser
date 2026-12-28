@@ -3087,6 +3087,10 @@ pub struct Engine {
     /// contexts of the opening page (same-origin scripting, `opener`,
     /// named targets) instead of handing the URL to the embedder.
     pub aux_windows: bool,
+    /// The embedder takes links to other programs (`Url::leaves_browser`):
+    /// a frame that goes to one keeps its document, and the request comes out
+    /// with the new windows.
+    pub app_links: bool,
     /// The root document lies in a frame of a page elsewhere, which says what
     /// it is seen on, with or without a parent set by `set_remote_parent`.
     pub embedded: bool,
@@ -3423,6 +3427,7 @@ impl Engine {
             scripting: true,
             shared_frame_agents: shared_frame_agents_enabled(),
             aux_windows: false,
+            app_links: false,
             embedded: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
@@ -3459,6 +3464,7 @@ impl Engine {
             scripting: true,
             shared_frame_agents: shared_frame_agents_enabled(),
             aux_windows: false,
+            app_links: false,
             embedded: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),

@@ -2103,6 +2103,14 @@ impl Engine {
                     continue;
                 }
                 c.stale = false;
+                let app = match &c.source { FrameSource::Url(url) if self.app_links && url.leaves_browser() => Some(url.clone()), _ => None };
+                if let Some(url) = app {
+                    let request = Request::get(url).with_referer(referrer_source).from_client(page.client())
+                        .with_referrer_policy(referrer_policy).with_user_activation(activation);
+                    if !page.frames.children[i].has_document() { self.create_blank_frame(page, node); }
+                    self.ask_for_app(page, node, request);
+                    continue;
+                }
                 let Some((sandbox, policy, allowed)) = preflight else { continue };
                 c.sandbox = sandbox;
                 c.requested_policy = policy;
@@ -2878,7 +2886,7 @@ impl Engine {
                     let result = match self.poll_service_worker_navigation(navigation) {
                         std::task::Poll::Ready(result) => result,
                         std::task::Poll::Pending => {
-                            let remote = navigation.redirected().map(|(url, _)| url.clone()).filter(|url| self.requires_remote_frame(url));
+                            let remote = navigation.redirected().map(|(url, _)| url.clone()).filter(|url| self.requires_remote_frame(url) || url.leaves_browser());
                             if let Some(url) = remote {
                                 page.script.console.extend(navigation.take_console());
                                 // As when the browser stops at the redirect.
@@ -2995,6 +3003,17 @@ impl Engine {
         }
         let frame = &page.frames.children[i];
         if (refused.is_some() || matches!(result, Ok(Loaded::Download(_) | Loaded::NoContent))) && !frame.initial_document && frame.page.is_some() {
+            return;
+        }
+        // (Stopped at a redirect to another program.)
+        let app = result.as_ref().err().filter(|_| self.app_links)
+            .and_then(|error| error.strip_prefix("fetch failed: ").unwrap_or(error).strip_prefix(REMOTE_FRAME_REDIRECT))
+            .and_then(Url::parse_absolute).filter(Url::leaves_browser);
+        if let Some(url) = app {
+            let node = frame.node;
+            let request = Request::get(url).from_client(page.client()).with_user_activation(false);
+            if !frame.has_document() { self.create_blank_frame(page, node); }
+            self.ask_for_app(page, node, request);
             return;
         }
         if self.frame_isolation.is_some() {
@@ -3514,7 +3533,21 @@ impl Engine {
         Some(crate::pointer::PointerUp { target: Some(node), clicked: None, action, outcome: out })
     }
 
+    /// The frame at `node` goes to an address for another program: its
+    /// document stays, and the embedder hears of it if the sandbox allows it.
+    fn ask_for_app(&self, page: &mut Page, node: NodeId, mut request: Request) {
+        let flags = DocumentSandbox::for_frame(page, node).flags;
+        // A sandbox that opens no tabs of its own opens none instead either.
+        if flags & (rabbithole_script::SANDBOX_NO_POPUPS | rabbithole_script::SANDBOX_KEEP_IN_POPUPS) != 0 {
+            request.redirect = rabbithole_net::RedirectMode::Error;
+        }
+        if sandbox_opens_apps(flags, request.user_activation) {
+            page.script.new_windows.push(request);
+        }
+    }
+
     pub(crate) fn load_frame_request(&self, page: &mut Page, node: NodeId, req: Request) {
+        if self.app_links && req.url.leaves_browser() { return self.ask_for_app(page, node, req); }
         let (sandbox, policy, allowed) = self.frame_preflight(page, node, self.frame_sandbox(page, node), Some(&req.url));
         let popup = page.frame_mut(node).is_some_and(|frame| frame.popup);
         let dest = if popup { Destination::Document } else { frame_destination(&page.doc, node, self.frame_isolation.is_some()) };
@@ -3877,7 +3910,7 @@ pub(crate) struct DocumentSandbox {
 /// The restrictions of a sandboxed document given the `allow-*` `tokens`
 /// (of an iframe's `sandbox` attribute or a CSP `sandbox` directive).
 pub(crate) fn parse_sandbox(tokens: &str) -> DocumentSandbox {
-    use rabbithole_script::{SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION, SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED};
+    use rabbithole_script::{SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_CUSTOM_PROTOCOLS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION, SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED};
     let lacks = |permission: &str| !tokens.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(permission));
     let mut flags = 0;
     if lacks("allow-popups-to-escape-sandbox") { flags |= SANDBOX_KEEP_IN_POPUPS; }
@@ -3890,7 +3923,17 @@ pub(crate) fn parse_sandbox(tokens: &str) -> DocumentSandbox {
         flags |= SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED;
         if lacks("allow-top-navigation-by-user-activation") { flags |= SANDBOX_NO_TOP_NAVIGATION; }
     }
+    if lacks("allow-popups") && lacks("allow-top-navigation") && lacks("allow-top-navigation-to-custom-protocols") {
+        flags |= SANDBOX_NO_CUSTOM_PROTOCOLS;
+    }
     DocumentSandbox { sandboxed: true, opaque_origin: lacks("allow-same-origin"), scripts_disabled: lacks("allow-scripts"), forms_disabled: lacks("allow-forms"), flags }
+}
+
+/// Whether a frame with these sandboxing `flags` may ask for another program
+/// (HTML "hand-off to external software").
+pub(crate) fn sandbox_opens_apps(flags: u32, activated: bool) -> bool {
+    use rabbithole_script::{SANDBOX_NO_CUSTOM_PROTOCOLS, SANDBOX_NO_TOP_NAVIGATION};
+    flags & SANDBOX_NO_CUSTOM_PROTOCOLS == 0 || activated && flags & SANDBOX_NO_TOP_NAVIGATION == 0
 }
 
 /// Whether a response from `url` gives its own document an opaque origin,

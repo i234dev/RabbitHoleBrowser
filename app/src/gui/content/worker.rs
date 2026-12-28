@@ -823,6 +823,7 @@ impl Worker {
         // fully on scroll (the scroll reuse tests), so the app turns it off. The
         // engine's own image tests switch it on where they need it.
         engine.loader.defer_offscreen_images = false;
+        engine.app_links = crate::gui::app_links::ON;
         // A counter of its own: the menu shows what this tab blocked.
         engine.loader.fetcher.blocked_requests = Arc::new(AtomicU64::new(0));
         // Progressive loading: paint before images and scripts arrive.
@@ -2264,7 +2265,7 @@ impl Worker {
         match self.engine.poll_service_worker_navigation(&mut navigation) {
             std::task::Poll::Pending => {
                 let site = self.config.site.as_deref();
-                let away = navigation.redirected().filter(|(url, _)| site.is_some_and(|site| crate::gui::ipc::sites::key_for_url(url) != site));
+                let away = navigation.redirected().filter(|(url, _)| site.is_some_and(|site| crate::gui::ipc::sites::key_for_url(url) != site) || url.leaves_browser());
                 let Some((url, referrer_policy)) = away.map(|(url, policy)| (url.clone(), policy)) else {
                     self.service_worker_navigation = Some(navigation);
                     return;
@@ -2272,7 +2273,19 @@ impl Worker {
                 // The browser goes on with it, in a process for that site.
                 let console = navigation.take_console();
                 if !console.is_empty() { self.send(FromContent::Console(console)); }
-                self.pending = None;
+                let pending = self.pending.take();
+                if url.leaves_browser() {
+                    match (self.config.site.is_some(), pending) {
+                        (false, Some(asked)) => {
+                            let mut request = Request::get(asked.url.clone());
+                            request.leave_browser(&asked.url, &url);
+                            self.send(FromContent::Navigate { request, push_history: asked.push_history });
+                        }
+                        _ => self.send(FromContent::Redirected { load: self.loads, url, referrer_policy }),
+                    }
+                    self.stay_on_page();
+                    return;
+                }
                 self.send(FromContent::Redirected { load: self.loads, url, referrer_policy });
             }
             std::task::Poll::Ready(Ok(result)) => {
@@ -2286,13 +2299,24 @@ impl Worker {
         }
     }
 
-    fn spawn_navigation_loader(&mut self, request: Request, response: Option<rabbithole_engine::net::Response>) {
+    fn spawn_navigation_loader(&mut self, mut request: Request, response: Option<rabbithole_engine::net::Response>) {
         let view = self.view.for_navigation();
         let mut loader = self.engine.loader.clone();
         loader.phone_viewport = view.phone();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.config.embedding.is_some() {
             loader.phone_viewport = None;
+        }
+        let sink = self.sink.clone();
+        let (tab_id, epoch) = (self.tab_id, self.epoch);
+        // (With a process of its own the browser watches the redirects.)
+        if crate::gui::app_links::ON && self.config.site.is_none() && request.redirect_handoff.is_none() {
+            let (sink, push_history) = (sink.clone(), self.pending.as_ref().is_none_or(|nav| nav.push_history));
+            request.redirect_handoff = Some(rabbithole_engine::net::RedirectHandoff(Arc::new(move |next| {
+                let app = next.request.url.leaves_browser();
+                if app { sink(tab_id, epoch, FromContent::Navigate { request: next.request.clone(), push_history }); }
+                app
+            })));
         }
         let job = LoadJob {
             loader,
@@ -2304,8 +2328,6 @@ impl Worker {
         };
         let generation = self.generation;
         let tx = self.tx.clone();
-        let sink = self.sink.clone();
-        let (tab_id, epoch) = (self.tab_id, self.epoch);
         loader::spawn(
             job,
             move |result| {
@@ -2366,6 +2388,13 @@ impl Worker {
                 let url = self.pending.take().map(|nav| nav.url.to_string()).unwrap_or_default();
                 self.stay_on_page();
                 if matches!(outcome, LoadOutcome::Download) { self.send(FromContent::Status(format!("Downloading {url}"))); }
+            }
+            LoadResult::Loaded(Err(e)) if self.config.embedding.is_none()
+                && (e.contains(loader::LEFT_MARKER) || self.config.site.is_none() && e.contains(rabbithole_engine::net::REDIRECT_HANDED_OFF)) => {
+                // The browser asks the user about another program.
+                self.navigation_client = None;
+                self.pending = None;
+                self.stay_on_page();
             }
             LoadResult::Loaded(Err(e)) if e.contains(loader::MOVED_MARKER) => {
                 // The browser moved this navigation to another process: it

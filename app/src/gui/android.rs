@@ -1286,6 +1286,34 @@ pub fn open_in_default_browser(url: &str) {
     });
 }
 
+/// Android's side of `app_links`: `MainActivity` reads, cleans and starts.
+pub(super) struct System;
+
+impl super::app_links::Programs for System {
+    fn look(&self, address: &str) -> Option<super::app_links::Found> {
+        let text = with_activity(|env, a| {
+            let u: JObject = env.new_string(address)?.into();
+            let out = env.call_method(a, jni_str!("describeLink"), jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"), &[JValue::from(&u)])?.l()?;
+            if out.is_null() { return Ok(None); }
+            Ok(Some(super::crash_native::jstr(env, out)))
+        })??;
+        super::app_links::Found::read(&text)
+    }
+
+    fn start(&self, address: &str) -> super::app_links::Started {
+        use super::app_links::Started;
+        let started = with_activity(|env, a| {
+            let u: JObject = env.new_string(address)?.into();
+            env.call_method(a, jni_str!("startLink"), jni_sig!("(Ljava/lang/String;)I"), &[JValue::from(&u)])?.i()
+        });
+        match started {
+            Some(0) => Started::Yes,
+            Some(1) => Started::Nobody,
+            _ => Started::Refused,
+        }
+    }
+}
+
 /// Whether the launcher can pin shortcuts.
 pub fn can_pin_shortcut() -> bool {
     with_activity(|env, a| env.call_method(a, jni_str!("canPinShortcut"), jni_sig!("()Z"), &[])?.z()).unwrap_or(false)

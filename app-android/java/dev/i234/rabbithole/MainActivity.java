@@ -771,6 +771,128 @@ public class MainActivity extends RendererActivity {
         });
     }
 
+    // ----------------------------------------------------------- links to apps
+    //
+    // The address comes from a web page. What is done with it is decided in
+    // the native app_links module; here it is read, cleaned and started.
+
+    private static final String FALLBACK_URL = "browser_fallback_url";
+    /** Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER (API 30). */
+    private static final int REQUIRE_NON_BROWSER = 0x00000400;
+    /** Schemes declared under queries in the manifest: a null answer means nobody. */
+    private static final java.util.Set<String> VISIBLE = new java.util.HashSet<>(java.util.Arrays.asList(
+            "http", "https", "mailto", "tel", "sms", "smsto", "geo", "market"));
+    private static final java.util.Set<String> REFUSED = new java.util.HashSet<>(java.util.Arrays.asList(
+            "file", "content", "javascript", "data", "about", "blob", "rabbithole", "jar", "filesystem",
+            "view-source", "chrome", "resource", "android-app", "intent"));
+
+    private static String schemeOf(Intent intent) {
+        String scheme = intent.getData() == null ? null : intent.getData().getScheme();
+        return scheme == null ? "" : scheme.toLowerCase(Locale.ROOT);
+    }
+
+    /** What the page may ask for, with every part it must not choose taken out. Null: refused. */
+    private Intent cleanLink(String url) {
+        Intent intent;
+        try {
+            intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
+            intent.setComponent(null);
+            intent.setSelector(null);
+            intent.setClipData(null);
+            intent.setSourceBounds(null);
+            intent.addCategory(Intent.CATEGORY_BROWSABLE);
+            // Replaces all flags, those that grant access to URIs included.
+            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            // The other extras are the primitive values parseUri makes. Who
+            // sends the link is not for the page to say.
+            intent.removeExtra(FALLBACK_URL);
+            intent.removeExtra(Intent.EXTRA_REFERRER);
+            intent.removeExtra(Intent.EXTRA_REFERRER_NAME);
+        } catch (java.net.URISyntaxException | RuntimeException e) {
+            return null;
+        }
+        if (REFUSED.contains(schemeOf(intent))) return null;
+        // A web address without a named app: a browser is not another app.
+        if (Build.VERSION.SDK_INT >= 30 && isWebWithoutPackage(intent)) intent.addFlags(REQUIRE_NON_BROWSER);
+        return intent;
+    }
+
+    private static boolean isWebWithoutPackage(Intent intent) {
+        String scheme = schemeOf(intent);
+        return intent.getPackage() == null && ("http".equals(scheme) || "https".equals(scheme));
+    }
+
+    private static String line(String text) {
+        return text == null || text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0 ? "" : text;
+    }
+
+    /**
+     * Read a link and start nothing. Seven lines: scheme, web address,
+     * package, "ours", fallback address, handler (nobody, one, unknown) and
+     * its name. Null when the link is refused. Any thread.
+     */
+    public final String describeLink(String url) {
+        Intent intent = cleanLink(url);
+        if (intent == null) return null;
+        String scheme = schemeOf(intent);
+        String pkg = intent.getPackage();
+        if (pkg != null && line(pkg).isEmpty()) return null;
+        boolean ours = getPackageName().equals(pkg);
+        String fallback = null;
+        try {
+            fallback = Intent.parseUri(url, Intent.URI_INTENT_SCHEME).getStringExtra(FALLBACK_URL);
+        } catch (java.net.URISyntaxException | RuntimeException e) {
+            // Without one.
+        }
+        String handler = "unknown";
+        String name = "";
+        try {
+            PackageManager pm = getPackageManager();
+            android.content.pm.ResolveInfo found = pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
+            if (found == null || found.activityInfo == null) {
+                boolean told = Build.VERSION.SDK_INT < 30
+                        || pkg == null && Intent.ACTION_VIEW.equals(intent.getAction()) && VISIBLE.contains(scheme);
+                if (told) handler = "nobody";
+            } else if (getPackageName().equals(found.activityInfo.packageName)) {
+                handler = "nobody";
+            } else if (Build.VERSION.SDK_INT < 30 && isWebWithoutPackage(intent)) {
+                handler = "nobody";
+            } else {
+                String activity = found.activityInfo.name == null ? "" : found.activityInfo.name;
+                if (!"android".equals(found.activityInfo.packageName) && !activity.contains("ResolverActivity")) {
+                    handler = "one";
+                    name = String.valueOf(pm.getApplicationLabel(found.activityInfo.applicationInfo));
+                }
+            }
+        } catch (RuntimeException e) {
+            // The name stays unknown.
+        }
+        String web = "http".equals(scheme) || "https".equals(scheme) ? intent.getDataString() : "";
+        return scheme + "\n" + line(web) + "\n" + line(pkg) + "\n" + (ours ? "ours" : "") + "\n"
+                + line(fallback) + "\n" + handler + "\n" + line(name);
+    }
+
+    /** Start the app of a link the user said yes to: 0 started, 1 nobody takes it, 2 refused. Any thread. */
+    public final int startLink(String url) {
+        Intent intent = cleanLink(url);
+        if (intent == null) return 2;
+        if (getPackageName().equals(intent.getPackage())) return 2;
+        if (Build.VERSION.SDK_INT < 30 && isWebWithoutPackage(intent)) return 1;
+        try {
+            android.content.pm.ResolveInfo found =
+                    getPackageManager().resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
+            if (found != null && found.activityInfo != null
+                    && getPackageName().equals(found.activityInfo.packageName)) return 1;
+            startActivity(intent);
+            return 0;
+        } catch (ActivityNotFoundException e) {
+            return 1;
+        } catch (RuntimeException e) {
+            // Not exported, a permission the page may not use, or too large.
+            return 2;
+        }
+    }
+
     /**
      * Ask the launcher to pin a shortcut that opens {@code url} in this app
      * (API 26+). The icon is given as ARGB pixels. Returns false when the

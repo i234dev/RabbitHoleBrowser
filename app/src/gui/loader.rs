@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 /// told the UI to start the target in the right process.
 pub const MOVED_MARKER: &str = "navigation moved to another process";
 
+/// The same when the redirect named another program (see `app_links`): the
+/// page stays.
+pub const LEFT_MARKER: &str = "navigation left for another program";
+
 /// The text of the error a renderer's navigation fetch ends with when the
 /// browser process took the response over as a download (it decided with
 /// [`rabbithole_engine::is_download`] before sending any body): the load
