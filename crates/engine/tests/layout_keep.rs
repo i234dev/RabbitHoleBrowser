@@ -89,8 +89,11 @@ fn table(r: &mut Random, wide: bool, depth: usize, out: &mut String) {
 
 #[test]
 fn kept_layouts_are_those_from_scratch_under_random_changes() {
-    let seeds: u64 = std::env::var("RH_FUZZ_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(48);
-    for seed in 1..=seeds {
+    let limit = std::env::var("RH_FUZZ_SEEDS").ok().and_then(|v| v.parse::<u64>().ok());
+    // Keep the original sequences alongside the small reductions. An
+    // explicit limit still means exactly the requested prefix.
+    let regressions: &[u64] = if limit.is_none() { &[503, 611, 1192] } else { &[] };
+    for seed in (1..=limit.unwrap_or(48)).chain(regressions.iter().copied()) {
         let mut r = Random(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x1234_5678_9ABC));
         let mut html = format!("{}<style>{CSS}</style><body>", if seed % 4 == 0 { "" } else { "<!doctype html>" });
         let wide = seed % 2 == 0;
@@ -200,6 +203,35 @@ fn small_pages_that_once_differed_from_a_full_layout() {
                 if let Err(e) = engine.check_incremental(&mut page) {
                     panic!("{what} (change {i}, {}): {e}", if doctype.is_empty() { "quirks" } else { "standards" });
                 }
+            }
+        }
+    }
+}
+
+// Reduced from seed 1192. The table moves a paragraph of ten 30.8px
+// lines. Summing from its new page position used to give 619.4999px
+// where moving the kept paragraph gave 619.5px.
+#[test]
+fn fractional_lines_keep_their_height_when_a_table_moves_them() {
+    for doctype in ["", "<!doctype html>"] {
+        for (prefix, clearance) in [
+            ("", 0.0),
+            ("<span style='float:right;width:10px;height:40px'></span>x<br style='clear:both'>", 40.0),
+        ] {
+            let (engine, mut page) = load(&format!("{doctype}<style>
+                body {{ margin:0 }} table {{ border-spacing:0 }} td {{ padding:0 }}
+                #text {{ font-size:22px; line-height:1.4 }}
+                </style><table><tr><td id=cell>x</td></tr></table>\
+                <div id=text>{prefix}a<br>b<br>c<br>d<br>e<br>f<br>g<br>h<br>i<br>j</div>"));
+            let cell = page.doc.element_by_id("cell").unwrap();
+            let text = page.doc.element_by_id("text").unwrap();
+            for top in [311.5_f32, 1024., 311.5] {
+                page.doc.set_attr(cell, "style", Some(&format!("height:{top}px")));
+                engine.restyle(&mut page);
+                engine.check_incremental(&mut page).unwrap();
+                let rect = page.rect_of(text).unwrap();
+                assert_eq!((rect.y, rect.h), (top, clearance + 308.));
+                assert_eq!(page.content_height(), top + clearance + 308.);
             }
         }
     }

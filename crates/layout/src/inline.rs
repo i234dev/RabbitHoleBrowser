@@ -1457,7 +1457,10 @@ struct BgFrag {
 struct Line {
     /// The paragraph direction bidi reordering used, when it ran.
     rtl: Option<bool>,
-    y: f32,
+    /// Line advances from the block's content top. Adding a fractional
+    /// height to an absolute f32 position at each line made the block's
+    /// height depend on where it was first laid out.
+    offset_y: f64,
     left: f32,
     right: f32,
     x: f32,
@@ -1693,10 +1696,19 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         (self.strut.above + self.strut.below).max(0.0)
     }
 
-    fn start_line(&mut self, y: f32) {
+    fn line_y(&self) -> f32 {
+        (f64::from(self.content_y) + self.cur.offset_y) as f32
+    }
+
+    /// Clearance and floats supply an absolute position in the BFC.
+    fn move_line_to(&mut self, y: f32) {
+        self.cur.offset_y = f64::from(y) - f64::from(self.content_y);
+    }
+
+    fn start_line(&mut self) {
+        let y = self.line_y();
         let (l, r) = self.bfc.inline_available(y, self.strut_h().max(1.0), self.content_x, self.content_w);
         self.cur.rtl = None;
-        self.cur.y = y;
         self.cur.left = l;
         self.cur.align_right = r;
         self.cur.right = match self.wrap_limits.get(self.group).copied().flatten() {
@@ -1759,7 +1771,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
     }
 
     fn run(&mut self, pieces: &[Piece], marker: Option<&(Rc<str>, f32)>) -> f32 {
-        self.start_line(self.content_y);
+        self.start_line();
         // Boxes hidden by an earlier clamped layout show again (only
         // line-clamp sets the flag: skip the walk otherwise).
         if self.max_lines.is_some() || self.children.iter().any(|c| c.clamped) {
@@ -1793,7 +1805,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                         Piece::Abs(c) if positioned.contains(&true) && self.children[*c].style.position == rabbithole_style::Position::Absolute => self.hide(*c),
                         // (Its hypothetical box would follow the last line.)
                         Piece::Abs(c) => {
-                            self.children[*c].static_pos = (self.content_x, self.cur.y);
+                            self.children[*c].static_pos = (self.content_x, self.line_y());
                             self.children[*c].static_align = None;
                         }
                         _ => {}
@@ -1838,7 +1850,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     } else {
                         self.cur.x
                     };
-                    let y = self.cur.y;
+                    let y = self.line_y();
                     let (rx, ry) = self.rel_kids.get(*c).copied().unwrap_or((0.0, 0.0));
                     self.children[*c].static_pos = (x + rx, y + ry);
                     if block && self.cur.has_content {
@@ -1861,8 +1873,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 Piece::ClearBreak(c) => {
                     self.finish_line(true);
                     let y = self.bfc.clear_y(*c);
-                    if y > self.cur.y {
-                        self.start_line(y);
+                    if y > self.line_y() {
+                        self.move_line_to(y);
+                        self.start_line();
                     }
                 }
                 Piece::Gap(w) => {
@@ -1890,10 +1903,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // Floats still pending go at the current y.
         let pending = std::mem::take(&mut self.pending_floats);
         for c in pending {
-            let y = self.cur.y;
-            self.layout_float_at(c, y);
+            self.layout_float_at(c, self.line_y());
         }
-        (self.cur.y - self.content_y).max(0.0)
+        self.cur.offset_y.max(0.0) as f32
     }
 
     fn open(&mut self, i: usize, first_child: usize) {
@@ -2152,10 +2164,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             // (Only on the first line: later ones keep their place, as in
             // browsers.)
             if self.lines.is_empty() && !is_tail && wraps && policy != BreakPolicy::Anywhere && !self.cur.has_content && self.cur.frags.is_empty() && self.cur.right - self.cur.left < self.content_w - 0.01 {
-                if let Some(ny) = self.bfc.next_y(self.cur.y) {
+                if let Some(ny) = self.bfc.next_y(self.line_y()) {
                     let (l, r) = self.bfc.inline_available(ny, self.strut_h().max(1.0), self.content_x, self.content_w);
                     self.cuts |= 1 << self.group.min(63);
-                    self.cur.y = ny;
+                    self.move_line_to(ny);
                     self.narrow_line(l, r);
                     continue;
                 }
@@ -2434,14 +2446,15 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             // when the box does not fit beside them.
             let h = self.children[c].margin_rect().h.max(self.strut_h());
             for _ in 0..64 {
-                let (l, r) = self.bfc.inline_available(self.cur.y, h, self.content_x, self.content_w);
+                let (l, r) = self.bfc.inline_available(self.line_y(), h, self.content_x, self.content_w);
                 let unchanged = (l - self.cur.left).abs() < 0.01 && (r - self.cur.align_right).abs() < 0.01;
                 if unchanged && w <= r - l + 0.01 {
                     break;
                 }
                 if w > r - l + 0.01 && w <= self.content_w + 0.01 && self.cur.frags.is_empty() {
-                    if let Some(ny) = self.bfc.next_y(self.cur.y) {
-                        self.start_line(ny);
+                    if let Some(ny) = self.bfc.next_y(self.line_y()) {
+                        self.move_line_to(ny);
+                        self.start_line();
                         continue;
                     }
                 }
@@ -2469,7 +2482,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         if !self.cur.has_content && crate::first_letter::is_initial_letter(&self.children[c]) {
             self.prepare_initial_letter(c);
         }
-        let mut y = self.cur.y;
+        let mut y = self.line_y();
         // A float behind one that waits for the next line waits too: floats
         // keep their source order (CSS 2.1 §9.5.1 rule 5).
         if !self.pending_floats.is_empty() {
@@ -2493,8 +2506,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             self.layout_float_at(c, y);
             if crate::first_letter::is_initial_letter(&self.children[c]) && !self.lay.trim_eff.0 {
                 // The text starts below the lines the letter rises over.
-                self.cur.y += crate::first_letter::initial_letter_rise(&self.children[c].style) * self.cstyle.line_height_px();
-                y = self.cur.y;
+                let rise = crate::first_letter::initial_letter_rise(&self.children[c].style) * self.cstyle.line_height_px();
+                self.cur.offset_y += f64::from(rise);
+                y = self.line_y();
             }
         }
         // The current (empty) line shrinks around the new float.
@@ -2510,7 +2524,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let child = &self.children[c];
         let margin_top = child.style.margin.top.resolve_or_zero(self.content_w);
         let below = self.bfc.initial_bottom(child.flow == crate::tree::Flow::FloatLeft) - margin_top;
-        self.cur.y = self.cur.y.max(below);
+        if below > self.line_y() {
+            self.move_line_to(below);
+        }
         if self.indented() {
             self.cur.x -= self.indent;
         }
@@ -3949,7 +3965,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             d = d.max(tm.below + c);
         }
         let h = (a + d).max(extra_h).max(0.0);
-        let y = self.cur.y;
+        let y = self.line_y();
         // A `bottom` aligned box taller than the rest of the line extends
         // it upwards: the line's own content stays at the bottom.
         let baseline = y + a + if extra_bottom && extra_h > a + d { extra_h - (a + d) } else if extra_center && extra_h > a + d { (extra_h - (a + d)) / 2.0 } else { 0.0 };
@@ -4169,7 +4185,8 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         if forced {
             self.group += 1;
         }
-        let new_y = y + h;
+        self.cur.offset_y += f64::from(h);
+        let new_y = self.line_y();
         for c in std::mem::take(&mut self.pending_abs) {
             let ry = self.rel_kids.get(c).map_or(0.0, |r| r.1);
             self.children[c].static_pos.1 = new_y + ry;
@@ -4178,7 +4195,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         for c in pending {
             self.layout_float_at(c, new_y);
         }
-        self.start_line(new_y);
+        self.start_line();
     }
 }
 
