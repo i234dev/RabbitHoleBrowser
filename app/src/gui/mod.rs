@@ -2342,7 +2342,7 @@ impl App {
                         }
                         self.forget_hosts(None);
                         self.engine.loader.fetcher.auth.clear();
-                        rabbithole_engine::net::transport::forget_proxy_logins();
+                        self.engine.loader.fetcher.net.forget_proxy_logins();
                         let cleared = self.clear_profile_storage(None);
                         self.save_cookies();
                         match cleared {
