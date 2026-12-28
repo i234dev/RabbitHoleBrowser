@@ -314,8 +314,14 @@ fn vertices_shaded_by_the_workers_count_and_pixels_do_not() {
     let start = rabbithole_webgl::vertex_time();
     page.task_on_workers("paint(10);");
     assert_eq!(rabbithole_webgl::vertex_time(), start, "pixels");
-    page.task_on_workers("vertices();");
-    assert!(rabbithole_webgl::vertex_time() > start, "vertices");
+    // (The clock of a thread goes in steps of 15.6 ms on Windows, more than a
+    // worker's part of a draw.)
+    let mut draws = 0;
+    while rabbithole_webgl::vertex_time() == start {
+        assert!(draws < 200, "vertices: nothing counted in {draws} draws");
+        page.task_on_workers("vertices();");
+        draws += 1;
+    }
     assert_eq!(page.eval("gl.getError()"), "0");
     run(&mut page.env, &mut page.host, "setTimeout(() => { for (;;) { vertices(); n++; } }, 0)");
     page.counted(BUDGET);
