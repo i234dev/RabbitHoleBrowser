@@ -103,6 +103,9 @@ fn request_header<'a, T: AsRef<[u8]>>(headers: &'a [(String, T)], name: &str) ->
 /// A stored response.
 #[derive(Debug, Clone)]
 pub struct CacheEntry {
+    /// The peer which supplied this body. Old records have no evidence
+    /// and will be refetched by a browser enforcing Local Network Access.
+    pub peer: Option<std::net::IpAddr>,
     pub url: String,
     pub status: u16,
     /// Stored response headers (lower-case names; no hop-by-hop,
@@ -311,7 +314,7 @@ fn fnv64(s: &str) -> u64 {
     h
 }
 
-const DISK_MAGIC: &str = "RHCACHE2";
+const DISK_MAGIC: &str = "RHCACHE3";
 
 struct DiskCache {
     dir: PathBuf,
@@ -400,7 +403,8 @@ impl DiskCache {
 
 fn encode_entry(e: &CacheEntry) -> Vec<u8> {
     let clean = |s: &str| s.replace(['\n', '\r'], " ");
-    let mut out = format!("{DISK_MAGIC}\n{}\n{}\n{}\n{}\n{}\n", clean(&e.url), e.status, e.request_time, e.response_time, e.vary.len()).into_bytes();
+    let peer = e.peer.map(|ip| ip.to_string()).unwrap_or_default();
+    let mut out = format!("{DISK_MAGIC}\n{peer}\n{}\n{}\n{}\n{}\n{}\n", clean(&e.url), e.status, e.request_time, e.response_time, e.vary.len()).into_bytes();
     for (name, value) in &e.vary {
         out.extend_from_slice(clean(name).as_bytes());
         out.push(b'\t');
@@ -426,9 +430,14 @@ fn decode_entry(data: &[u8]) -> Option<CacheEntry> {
     };
     let version = line()?;
     let legacy = version == b"RHCACHE1";
-    if !legacy && version != DISK_MAGIC.as_bytes() {
+    let peer = if version == DISK_MAGIC.as_bytes() {
+        let address = std::str::from_utf8(line()?).ok()?;
+        if address.is_empty() { None } else { Some(address.parse().ok()?) }
+    } else if legacy || version == b"RHCACHE2" {
+        None
+    } else {
         return None;
-    }
+    };
     let url = String::from_utf8_lossy(line()?).into_owned();
     let status = std::str::from_utf8(line()?).ok()?.parse().ok()?;
     let request_time = std::str::from_utf8(line()?).ok()?.parse().ok()?;
@@ -457,7 +466,7 @@ fn decode_entry(data: &[u8]) -> Option<CacheEntry> {
     }
     let len = std::str::from_utf8(line()?).ok()?.parse().ok()?;
     let body = data.get(pos..pos.checked_add(len)?)?.to_vec();
-    Some(CacheEntry { url, status, headers, body: Arc::new(body), request_time, response_time, vary })
+    Some(CacheEntry { peer, url, status, headers, body: Arc::new(body), request_time, response_time, vary })
 }
 
 // --------------------------------------------------------------- cache
@@ -647,11 +656,11 @@ impl HttpCache {
     #[allow(clippy::too_many_arguments)]
     pub fn store(&self, key: &str, method: &str, status: u16, req_headers: &[(String, String)], resp_headers: &[(String, String)], body: Vec<u8>, request_time: u64, response_time: u64) -> bool {
         let response = response_byte_strings(resp_headers);
-        self.store_request(key, method, status, req_headers, &response, body, request_time, response_time)
+        self.store_request(key, method, status, req_headers, &response, body, request_time, response_time, None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn store_request<T: AsRef<[u8]>>(&self, key: &str, method: &str, status: u16, req_headers: &[(String, T)], resp_headers: &[(String, String)], body: Vec<u8>, request_time: u64, response_time: u64) -> bool {
+    pub(crate) fn store_request<T: AsRef<[u8]>>(&self, key: &str, method: &str, status: u16, req_headers: &[(String, T)], resp_headers: &[(String, String)], body: Vec<u8>, request_time: u64, response_time: u64, peer: Option<std::net::IpAddr>) -> bool {
         if body.len() > self.max_entry || !storable_request(method, status, req_headers, resp_headers) {
             return false;
         }
@@ -667,7 +676,7 @@ impl HttpCache {
                     .collect()
             })
             .unwrap_or_default();
-        let e = Arc::new(CacheEntry { url: key.to_string(), status, headers: strip_for_storage(resp_headers), body: Arc::new(body), request_time, response_time, vary });
+        let e = Arc::new(CacheEntry { peer, url: key.to_string(), status, headers: strip_for_storage(resp_headers), body: Arc::new(body), request_time, response_time, vary });
         if let Some(d) = self.use_disk(key) {
             d.store(&e);
         }
@@ -691,7 +700,7 @@ impl HttpCache {
             headers.push((k, v));
         }
         // Collapse to one value per name for headers that were replaced.
-        let e = Arc::new(CacheEntry { url: entry.url.clone(), status: entry.status, headers, body: entry.body.clone(), request_time, response_time, vary: entry.vary.clone() });
+        let e = Arc::new(CacheEntry { peer: entry.peer, url: entry.url.clone(), status: entry.status, headers, body: entry.body.clone(), request_time, response_time, vary: entry.vary.clone() });
         if let Some(d) = self.use_disk(&e.url) {
             if !e.cache_control().no_store {
                 d.store(&e);
@@ -852,11 +861,25 @@ mod tests {
         let key = "https://a.test/headers";
         let response = hv(&[("cache-control", "max-age=100"), ("vary", "X-Test")]);
         let raw = [("X-Test".to_owned(), crate::RequestHeaderValue::from_bytes(vec![0xe9]))];
-        assert!(cache.store_request(key, "GET", 200, &raw, &response, b"raw".to_vec(), now, now));
+        assert!(cache.store_request(key, "GET", 200, &raw, &response, b"raw".to_vec(), now, now, Some("fd00::7".parse().unwrap())));
         let Lookup::Fresh(entry) = cache.lookup_request(key, &raw, CacheMode::Default) else { panic!("raw entry missing") };
         assert!(matches!(cache.lookup(key, &hv(&[("X-Test", "é")]), CacheMode::Default), Lookup::Miss));
         let decoded = decode_entry(&encode_entry(&entry)).unwrap();
+        assert_eq!(decoded.peer, Some("fd00::7".parse().unwrap()));
+        assert_eq!(cache.freshen(&decoded, &[], now, now).peer, decoded.peer);
         assert_eq!(decoded.vary, [(String::from("x-test"), vec![0xe9])]);
+    }
+
+    #[test]
+    fn old_records_never_inherit_a_network_address() {
+        for version in ["RHCACHE1", "RHCACHE2"] {
+            let data = format!("{version}\nhttps://cache.test/\n200\n1\n2\n0\n0\n1\na");
+            let entry = decode_entry(data.as_bytes()).unwrap();
+            assert_eq!(entry.peer, None);
+            assert_eq!(entry.body.as_slice(), b"a");
+        }
+        let corrupt = b"RHCACHE3\nbad-ip\nhttps://cache.test/\n200\n1\n2\n0\n0\n1\na";
+        assert!(decode_entry(corrupt).is_none());
     }
 
     #[test]

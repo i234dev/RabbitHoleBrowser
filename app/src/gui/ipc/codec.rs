@@ -35,6 +35,8 @@ use rabbithole_engine::net::{Initiator,
 };
 use rabbithole_engine::net::{FetchError, Response, ResponseType};
 use rabbithole_engine::net::csp::{FormAction, RefusedForm};
+use rabbithole_engine::net::local_network::Restrictions as NetworkRestrictions;
+use rabbithole_engine::net::local_network::AddressSpace;
 use rabbithole_engine::net::CookieContext;
 use rabbithole_engine::script::{WindowInfo, WindowMessage, WindowOpenRequest};
 use rabbithole_engine::style::{Edges, FilterOp, Length};
@@ -71,7 +73,7 @@ fn known(table: &'static [&'static str], s: &str) -> &'static str {
 pub fn crosses_process(msg: &FromContent) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     if matches!(msg, FromContent::Arrived(_)) { return false; }
-    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. } | FromContent::Hanging | FromContent::RasterReleased | FromContent::RasterQuiet | FromContent::PopupBlocked(_) | FromContent::SignIn(_))
+    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. } | FromContent::Hanging | FromContent::RasterReleased | FromContent::RasterQuiet | FromContent::PopupBlocked(_) | FromContent::SignIn(_) | FromContent::NetworkAccess(_))
 }
 
 /// Enum with explicit tags: the encoder match is exhaustive.
@@ -114,6 +116,9 @@ tagged!(CacheMode, "CacheMode", {
 });
 tagged!(Priority, "Priority", {
     Priority::Lowest = 0, Priority::Low = 1, Priority::Medium = 2, Priority::High = 3, Priority::Highest = 4,
+});
+tagged!(AddressSpace, "AddressSpace", {
+    AddressSpace::Public = 0, AddressSpace::Local = 1, AddressSpace::Loopback = 2,
 });
 tagged!(ResponseType, "ResponseType", {
     ResponseType::Basic = 0, ResponseType::Cors = 1, ResponseType::Default = 2, ResponseType::Opaque = 3, ResponseType::OpaqueRedirect = 4,
@@ -268,6 +273,7 @@ impl Encode for Request {
         self.referrer_policy.encode(w);
         self.cache.encode(w);
         self.priority.encode(w);
+        self.target_address_space.encode(w);
         self.user_activation.encode(w);
         self.form_action.as_ref().map(FormAction::parts).encode(w);
         self.script_encoding.is_some().encode(w);
@@ -293,6 +299,7 @@ impl Decode for Request {
         req.referrer_policy = ReferrerPolicy::decode(r)?;
         req.cache = CacheMode::decode(r)?;
         req.priority = Option::<Priority>::decode(r)?;
+        req.target_address_space = Option::<AddressSpace>::decode(r)?;
         req.user_activation = bool::decode(r)?;
         req.form_action = Option::<(Vec<(String, Url, bool)>, u64, Url)>::decode(r)?.and_then(FormAction::from_parts);
         // `beacon` and `render_blocking` label Resource Timing only; neither
@@ -462,6 +469,18 @@ impl Decode for WindowInfo {
             closed: bool::decode(r)?,
             name: String::decode(r)?,
         })
+    }
+}
+
+impl Encode for NetworkRestrictions {
+    fn encode(&self, w: &mut Writer) {
+        self.deny_local.encode(w);
+        self.deny_loopback.encode(w);
+    }
+}
+impl Decode for NetworkRestrictions {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(Self { deny_local: bool::decode(r)?, deny_loopback: bool::decode(r)? })
     }
 }
 
@@ -1919,7 +1938,7 @@ impl Encode for FromContent {
             FromContent::Hanging => unreachable!("the browser says this itself"),
             FromContent::RasterReleased | FromContent::RasterQuiet => unreachable!("the renderer's own transport hears this"),
             FromContent::PopupBlocked(_) => unreachable!("browser-only notice"),
-            FromContent::SignIn(_) => unreachable!("browser-only question"),
+            FromContent::SignIn(_) | FromContent::NetworkAccess(_) => unreachable!("browser-only question"),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::Arrived(_) => unreachable!("browser-only answer"),
             FromContent::OpenTab(request) => { w.tag(14); request.encode(w); }
@@ -2167,7 +2186,7 @@ mod tests {
             F::LayerProps { .. } => 39, F::Reveal(_) => 43, F::BlockAt(_) => 44, F::VisualTo { .. } => 45,
             F::FormState(_) => 48,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::Arrived(_) => unreachable!("not a protocol variant"),
-            F::ContextHandoff { .. } | F::Hanging | F::RasterReleased | F::RasterQuiet | F::PopupBlocked(_) | F::SignIn(_) => unreachable!("not a protocol variant"),
+            F::ContextHandoff { .. } | F::Hanging | F::RasterReleased | F::RasterQuiet | F::PopupBlocked(_) | F::SignIn(_) | F::NetworkAccess(_) => unreachable!("not a protocol variant"),
         }
     }
     const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 43 } else { 41 };
@@ -2687,6 +2706,18 @@ mod tests {
         assert_eq!(from_bytes::<Request>(&to_bytes(&unset)).unwrap().client(), unset.client());
         assert_eq!(from_bytes::<Initiator>(&[3]).unwrap_err(), WireError::Invalid("initiator tag"));
         assert_eq!(from_bytes::<Initiator>(&to_bytes(&Initiator::Page(url("data:text/html,x")))).unwrap_err(), WireError::Invalid("initiator origin"));
+    }
+
+    #[test]
+    fn target_address_space_crosses_as_a_constraint_only() {
+        let mut req = Request::get(url("https://a.test/"));
+        for value in [None, Some(AddressSpace::Public), Some(AddressSpace::Local), Some(AddressSpace::Loopback)] {
+            req.target_address_space = value;
+            let back: Request = from_bytes(&to_bytes(&req)).unwrap();
+            assert_eq!(back.target_address_space, value);
+            assert!(back.document_response.is_none());
+        }
+        assert!(from_bytes::<AddressSpace>(&[99]).is_err());
     }
 
     #[test]

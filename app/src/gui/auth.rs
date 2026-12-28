@@ -261,6 +261,7 @@ impl App {
                 // (Dropped, the reply is a no: a replaced renderer's request.)
                 if self.tabs[idx].content.as_ref().map(|c| c.epoch) != Some(epoch) { return; }
                 if !self.tabs[idx].sign_ins.take(token, question, reply) { return; }
+                if idx == self.active { self.dismiss_network_prompt(); }
                 // It does not catch what is being written in the page.
                 let typing = self.page_key.is_some_and(|at| at.elapsed() < TYPING);
                 if idx == self.active && self.ui_focus == UiFocus::Page && typing { return self.hold_keys(); }

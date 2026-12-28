@@ -264,6 +264,7 @@ impl App {
     pub(crate) fn handle_mouse_down(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         self.free_keys();
         let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
+        if self.press_network_prompt(x, y, button == MouseButton::Left) { return; }
         let chrome = self.chrome();
 
         // Popups take precedence.
@@ -1240,6 +1241,13 @@ impl App {
     }
 
     pub(crate) fn handle_key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+        if self.network_prompt.is_some() {
+            if event.state == ElementState::Pressed && !event.repeat {
+                let key = match &event.logical_key { Key::Named(key) => Some(*key), _ => None };
+                self.network_key(key, self.modifiers.shift_key());
+            }
+            return;
+        }
         let page_focus = self.ui_focus == UiFocus::Page && self.menu.is_none() && self.context_menu.is_none() && self.dropdown.is_none();
         if event.state != ElementState::Pressed {
             if page_focus {
@@ -1449,6 +1457,7 @@ impl App {
 
     /// IME / text commit events.
     pub(crate) fn handle_text_input(&mut self, text: &str) {
+        if self.network_prompt.is_some() { return; }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.dropdown.as_ref().and_then(Menu::embedded_select).is_some() { return; }
         match self.ui_focus {

@@ -7,7 +7,13 @@ use rabbithole_js::V;
 use crate::host::*;
 use rabbithole_dom::NodeId;
 use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Value, ALL, CONFIGURABLE, ENUMERABLE, HIDDEN};
+use rabbithole_net::local_network::AddressSpace;
 use rabbithole_net::{Body, Request, RequestHeaderValue, Url};
+
+pub(crate) fn can_defer_local_check(url: &Url) -> bool {
+    rabbithole_net::local_network::declared_local(url)
+        && with_env(|env| env.detached_fetcher().is_some_and(|fetcher| fetcher.checks_local_network()))
+}
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 
@@ -972,7 +978,7 @@ pub(crate) fn body_bytes_from_value(realm: &mut Realm, v: &Value) -> JsResult<(V
 /// attribute getters on their prototypes. Private symbols: invisible to
 /// scripts, and traced with the object.
 pub(crate) const FETCH_SLOTS: &[&str] = &["url", "status", "statusText", "headers", "type", "redirected", "method",
-    "credentials", "mode", "cache", "redirect", "referrer", "signal", "destination", "referrerPolicy", "keepalive", "integrity", "upload"];
+    "credentials", "mode", "cache", "redirect", "referrer", "signal", "destination", "referrerPolicy", "keepalive", "integrity", "upload", "targetAddressSpace"];
 
 fn slot_key(name: &str) -> PropertyKey {
     let index = FETCH_SLOTS.iter().position(|slot| *slot == name).expect("unknown fetch slot");
@@ -993,6 +999,7 @@ fn slot_value(realm: &mut Realm, this: &Value, class: &str, name: &str) -> JsRes
     let key = slot_key(name);
     Ok(realm.obj(o).props.get(&key).map(|p| p.value.clone()).unwrap_or_else(|| match name {
         "keepalive" => Value::Bool(false),
+        "targetAddressSpace" => Value::str("unknown"),
         _ => Value::str(""),
     }))
 }
@@ -1004,6 +1011,7 @@ fn request_slot(realm: &Realm, o: ObjectId, name: &str) -> Value {
     realm.obj(o).props.get(&key).map(|p| p.value.clone()).unwrap_or_else(|| match name {
         "keepalive" => Value::Bool(false),
         "signal" => Value::Undefined,
+        "targetAddressSpace" => Value::str("unknown"),
         _ => Value::str(""),
     })
 }
@@ -1016,7 +1024,7 @@ macro_rules! slot_getters {
 slot_getters!("Response": response_url "url", response_status "status", response_status_text "statusText", response_headers "headers", response_type "type", response_redirected "redirected");
 slot_getters!("Request": request_method "method", request_url "url", get_request_headers "headers", request_destination "destination", request_referrer "referrer",
     request_referrer_policy "referrerPolicy", request_mode "mode", request_credentials "credentials", request_cache "cache", request_redirect "redirect",
-    request_integrity "integrity", request_keepalive "keepalive", request_signal "signal");
+    request_integrity "integrity", request_keepalive "keepalive", request_signal "signal", request_target_address_space "targetAddressSpace");
 
 slot_getters!("XMLHttpRequest": xhr_upload "upload");
 
@@ -1816,6 +1824,7 @@ pub(crate) fn make_request(realm: &mut Realm, url: &str, method: &str, headers: 
     set_slot(realm, o, "credentials", Value::str("same-origin"));
     set_slot(realm, o, "mode", Value::str("cors"));
     set_slot(realm, o, "cache", Value::str("default"));
+    set_slot(realm, o, "targetAddressSpace", Value::str("unknown"));
     set_slot(realm, o, "redirect", Value::str("follow"));
     set_slot(realm, o, "referrer", Value::str("about:client"));
     let signal = crate::misc::new_abort_signal(realm);
@@ -1842,6 +1851,7 @@ pub(crate) fn make_network_request(realm: &mut Realm, source: &Request) -> Value
         ("redirect", redirect_name(source.redirect)),
         ("destination", source.dest.as_str()),
         ("cache", cache_mode_name(source.cache)),
+        ("targetAddressSpace", target_space_name(source.target_address_space)),
         ("referrerPolicy", source.referrer_policy.as_str()),
         ("referrer", referrer.as_str()),
     ] {
@@ -1884,7 +1894,7 @@ fn navigation_init(realm: &mut Realm, source: &Option<Request>, init: Value) -> 
     if init.as_object().is_none() { return Err(realm.throw_type_error("Request init must be a dictionary")); }
     let snapshot = realm.new_object_with_proto(None); realm.native_root(Value::Object(snapshot));
     let mut overridden = false;
-    for name in ["body", "cache", "credentials", "duplex", "headers", "integrity", "keepalive", "method", "mode", "priority", "redirect", "referrer", "referrerPolicy", "signal", "window"] {
+    for name in ["body", "cache", "credentials", "duplex", "headers", "integrity", "keepalive", "method", "mode", "priority", "redirect", "referrer", "referrerPolicy", "signal", "targetAddressSpace", "window"] {
         let value = realm.get_str(init.clone(), name)?;
         if !value.is_undefined() { realm.native_root(value.clone()); realm.define_property(snapshot, name, value, ALL); overridden = true; }
     }
@@ -1989,6 +1999,31 @@ fn request_init_member(realm: &mut Realm, init: &Value, input: &Value, name: &st
     Ok(value)
 }
 
+fn target_space_name(space: Option<AddressSpace>) -> &'static str {
+    match space {
+        Some(AddressSpace::Public) => "public",
+        Some(AddressSpace::Local) => "local",
+        Some(AddressSpace::Loopback) => "loopback",
+        None => "unknown",
+    }
+}
+
+fn request_target_space(realm: &mut Realm, init: &Value, input: &Value) -> JsResult<Option<AddressSpace>> {
+    let mut value = dict_value(realm, init, "targetAddressSpace")?;
+    let inherited = value.is_undefined();
+    if inherited {
+        let Some(id) = request_id(realm, input) else { return Ok(None) };
+        value = request_slot(realm, id, "targetAddressSpace");
+    }
+    match realm.to_rust_string(value)?.as_str() {
+        "unknown" if inherited => Ok(None),
+        "public" => Ok(Some(AddressSpace::Public)),
+        "local" => Ok(Some(AddressSpace::Local)),
+        "loopback" => Ok(Some(AddressSpace::Loopback)),
+        _ => realm.type_error("Invalid Request targetAddressSpace"),
+    }
+}
+
 fn cache_mode_name(mode: rabbithole_net::cache::CacheMode) -> &'static str {
     use rabbithole_net::cache::CacheMode::*;
     match mode { Default => "default", NoStore => "no-store", Reload => "reload", NoCache => "no-cache", ForceCache => "force-cache", OnlyIfCached => "only-if-cached" }
@@ -2050,9 +2085,11 @@ fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         return realm.type_error("Request init window must be null");
     }
     validate_request_priority(realm, &init)?;
+    let target = request_target_space(realm, &init, &input)?;
     let request = if let Some(source) = navigation.as_ref().filter(|_| !overridden) { make_navigation_request(realm, source) } else { make_request(realm, &url, &method, headers, body) };
     realm.native_root(request.clone());
     let id = request.as_object().unwrap();
+    set_slot(realm, id, "targetAddressSpace", Value::str(target_space_name(target)));
     let prototype = realm.proto_from_new_target(proto("Request"));
     realm.obj_mut(id).set_proto(Some(prototype));
     let mut signal = if init.as_object().is_some() { realm.get_str(init.clone(), "signal")? } else { Value::Undefined };
@@ -2151,7 +2188,7 @@ fn request_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
     let request = make_request(realm, &url, &method, headers, body);
     realm.native_root(request.clone());
     if let Some(o) = request.as_object() {
-        for name in ["mode", "credentials", "redirect", "referrer", "referrerPolicy", "cache", "keepalive", "integrity"] {
+        for name in ["mode", "credentials", "redirect", "referrer", "referrerPolicy", "cache", "keepalive", "integrity", "targetAddressSpace"] {
             let value = request_slot(realm, this.as_object().unwrap(), name);
             if !value.is_undefined() { set_slot(realm, o, name, value); }
         }
@@ -2640,6 +2677,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
         if let Some(priority) = validate_request_priority(realm, &init)? {
             req.priority = Some(priority);
         }
+        req.target_address_space = request_target_space(realm, &init, &input)?;
         let referrer_input = if overridden { Value::Undefined } else { input.clone() };
         let policy = request_init_member(realm, &init, &referrer_input, "referrerPolicy")?;
         if !policy.is_undefined() {
@@ -4483,7 +4521,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(req, "clone", 0, request_clone);
     for (name, getter) in [("method", request_method as rabbithole_js::NativeFn), ("url", request_url), ("headers", get_request_headers), ("destination", request_destination),
         ("referrer", request_referrer), ("referrerPolicy", request_referrer_policy), ("mode", request_mode), ("credentials", request_credentials), ("cache", request_cache),
-        ("redirect", request_redirect), ("integrity", request_integrity), ("keepalive", request_keepalive), ("signal", request_signal)] {
+        ("redirect", request_redirect), ("integrity", request_integrity), ("keepalive", request_keepalive), ("signal", request_signal),
+        ("targetAddressSpace", request_target_address_space)] {
         realm.define_accessor(req, name, Some(getter), None, ACC);
     }
     let g = realm.global();

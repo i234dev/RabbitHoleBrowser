@@ -8,6 +8,8 @@
 //! mapped buffer with the renderer. macOS sends bounded pixel chunks before
 //! the commit and keeps all image storage in the browser.
 
+use rabbithole_engine::net::local_network::Restrictions as NetworkRestrictions;
+use rabbithole_engine::net::local_network::AddressSpace;
 use rabbithole_engine::net::{Initiator, CookieContext, FetchError, Request, Response, ResponseType, Url};
 use rabbithole_engine::script::{
     CacheCall, CacheReply, IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest,
@@ -322,11 +324,12 @@ pub enum ToBrowser {
     /// belongs to; sent just before it. The browser checks the pair against
     /// the tabs of the process and takes the page's top-level site (tracker
     /// exception) and the blocked-request counter from the tab it knows.
-    NetTab { id: u64, tab: u64, epoch: u64 },
+    /// A frame can add restrictions to that policy, never grant itself access.
+    NetTab { id: u64, tab: u64, epoch: u64, restrictions: NetworkRestrictions },
     /// A document of tab `(tab, epoch)` named a host it is about to ask
     /// (`<link rel=preconnect>`). The browser applies the checks of a
     /// subresource request of that document and connects; no answer.
-    Preconnect { tab: u64, epoch: u64, url: Url, initiator: Initiator },
+    Preconnect { tab: u64, epoch: u64, url: Url, initiator: Initiator, restrictions: NetworkRestrictions },
     /// Request image capacity for frames of the tab (stream 0) or for the
     /// specified video stream. The browser enforces per-process budgets.
     AllocBuffer { id: u64, tab: u64, epoch: u64, kind: u8, stream: u32, len: u64 },
@@ -414,6 +417,8 @@ pub enum RpcCall {
     SessionClear { origin: String },
     /// Whether an entry of `cost` units still fits the session limits.
     SessionRoom { origin: String, growth: u64 },
+    /// Read only. The browser checks the tab, epoch, origin and policy.
+    NetworkPermission { origin: String, space: AddressSpace },
 }
 
 /// Answers to calls that expect one.
@@ -439,6 +444,7 @@ pub enum RpcReply {
     Cache(CacheReply),
     /// The result of `AudioOpen`.
     Audio(Result<AudioFormat, String>),
+    NetworkPermission(Option<bool>),
 }
 
 // ---------------------------------------------------------------- codecs
@@ -667,8 +673,8 @@ impl Encode for ToBrowser {
                 cancellable.encode(w);
                 has_redirect_check.encode(w);
             }
-            ToBrowser::NetTab { id, tab, epoch } => { w.tag(17); id.encode(w); tab.encode(w); epoch.encode(w); }
-            ToBrowser::Preconnect { tab, epoch, url, initiator } => { w.tag(25); tab.encode(w); epoch.encode(w); url.encode(w); initiator.encode(w); }
+            ToBrowser::NetTab { id, tab, epoch, restrictions } => { w.tag(17); id.encode(w); tab.encode(w); epoch.encode(w); restrictions.encode(w); }
+            ToBrowser::Preconnect { tab, epoch, url, initiator, restrictions } => { w.tag(25); tab.encode(w); epoch.encode(w); url.encode(w); initiator.encode(w); restrictions.encode(w); }
         }
     }
 }
@@ -730,7 +736,7 @@ impl ToBrowser {
                 ToBrowser::AudioData { stream, samples: raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
             }
             16 => ToBrowser::NetStartNav { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, req: Request::decode(r)?, cancellable: bool::decode(r)?, has_redirect_check: bool::decode(r)? },
-            17 => ToBrowser::NetTab { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)? },
+            17 => ToBrowser::NetTab { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, restrictions: NetworkRestrictions::decode(r)? },
             18 => ToBrowser::AllocBuffer { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, kind: u8::decode(r)?, stream: u32::decode(r)?, len: u64::decode(r)? },
             19 => ToBrowser::FreeBuffer { tab: u64::decode(r)?, epoch: u64::decode(r)?, kind: u8::decode(r)?, stream: u32::decode(r)?, buffer: u32::decode(r)? },
             20 => ToBrowser::FontOpen { id: u64::decode(r)?, file: u32::decode(r)? },
@@ -738,7 +744,7 @@ impl ToBrowser {
             70 => ToBrowser::GpuOpen { id: u64::decode(r)?, lost: bool::decode(r)? },
             23 => ToBrowser::TileFrame { tab: u64::decode(r)?, epoch: u64::decode(r)?, meta: r.byte_vec()? },
             22 => ToBrowser::Stats { seq: u32::decode(r)?, at_ms: u64::decode(r)?, cpu_ms: u64::decode(r)?, memory_kb: Option::<u64>::decode(r)?, memory_is_rss: bool::decode(r)?, read_us: u32::decode(r)? },
-            25 => ToBrowser::Preconnect { tab: u64::decode(r)?, epoch: u64::decode(r)?, url: Url::decode(r)?, initiator: Initiator::decode(r)? },
+            25 => ToBrowser::Preconnect { tab: u64::decode(r)?, epoch: u64::decode(r)?, url: Url::decode(r)?, initiator: Initiator::decode(r)?, restrictions: NetworkRestrictions::decode(r)? },
             t => return Err(WireError::Tag("ToBrowser", t)),
         })
     }
@@ -804,6 +810,7 @@ impl Encode for RpcCall {
             RpcCall::SessionSet { origin, key, value } => { w.tag(29); origin.encode(w); key.encode(w); value.encode(w); }
             RpcCall::SessionClear { origin } => { w.tag(30); origin.encode(w); }
             RpcCall::SessionRoom { origin, growth } => { w.tag(31); origin.encode(w); growth.encode(w); }
+            RpcCall::NetworkPermission { origin, space } => { w.tag(32); origin.encode(w); space.encode(w); }
         }
     }
 }
@@ -846,6 +853,7 @@ impl Decode for RpcCall {
             29 => RpcCall::SessionSet { origin: String::decode(r)?, key: String::decode(r)?, value: Option::<String>::decode(r)? },
             30 => RpcCall::SessionClear { origin: String::decode(r)? },
             31 => RpcCall::SessionRoom { origin: String::decode(r)?, growth: u64::decode(r)? },
+            32 => RpcCall::NetworkPermission { origin: cache::origin(r)?, space: AddressSpace::decode(r)? },
             26 => RpcCall::IdbChange { origin: String::decode(r)?, name: String::decode(r)?,
                 revision: u64::decode(r)?, change: IdbChange::decode(r)? },
             27 => RpcCall::Cache { origin: cache::origin(r)?, call: CacheCall::decode(r)? },
@@ -877,6 +885,7 @@ impl Encode for RpcReply {
             RpcReply::IdbChange(result) => { w.tag(10); encode_result(result, w); }
             RpcReply::Cache(reply) => { w.tag(11); reply.encode(w); }
             RpcReply::Cookies { text, lasts } => { w.tag(12); text.encode(w); lasts.encode(w); }
+            RpcReply::NetworkPermission(answer) => { w.tag(13); answer.encode(w); }
         }
     }
 }
@@ -905,6 +914,7 @@ impl Decode for RpcReply {
             10 => RpcReply::IdbChange(decode_result(r)?),
             11 => RpcReply::Cache(CacheReply::decode(r)?),
             12 => RpcReply::Cookies { text: String::decode(r)?, lasts: Option::<u64>::decode(r)? },
+            13 => RpcReply::NetworkPermission(Option::<bool>::decode(r)?),
             t => return Err(WireError::Tag("RpcReply", t)),
         })
     }
@@ -1495,8 +1505,8 @@ mod tests {
             ToBrowser::TileFrame { tab: 1, epoch: 2, meta: vec![1, 2, 3] },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToBrowser::UnderPiece { tab: 1, epoch: 2, stamp: 3, pixels: vec![0xff00_0001, 0x8040_2010].into() },
-            ToBrowser::NetTab { id: 7, tab: 3, epoch: 2 },
-            ToBrowser::Preconnect { tab: 3, epoch: 2, url: url("https://b.example.test/"), initiator: Initiator::of(&url("https://a.example.test/")) },
+            ToBrowser::NetTab { id: 7, tab: 3, epoch: 2, restrictions: NetworkRestrictions { deny_local: true, deny_loopback: false } },
+            ToBrowser::Preconnect { tab: 3, epoch: 2, url: url("https://b.example.test/"), initiator: Initiator::of(&url("https://a.example.test/")), restrictions: Default::default() },
             ToBrowser::AllocBuffer { id: 1, tab: 2, epoch: 3, kind: BUFFER_VIDEO, stream: 4, len: 4096 },
             ToBrowser::FreeBuffer { tab: 2, epoch: 3, kind: BUFFER_FRAME, stream: 0, buffer: 9 },
             ToBrowser::FontOpen { id: 8, file: 12 },
@@ -1526,6 +1536,9 @@ mod tests {
         same(&RpcReply::IdbChange(Ok(IdbChangeReply::Applied { generation: 1, revision: 3 })));
         same(&RpcReply::IdbChange(Ok(IdbChangeReply::Stale { generation: 2, revision: 4, snapshot: vec![3, 5] })));
         same(&RpcReply::IdbChange(Err((2, "stale".into()))));
+        for decision in [None, Some(false), Some(true)] {
+            same(&RpcReply::NetworkPermission(decision));
+        }
         same(&RpcCall::AudioOpen);
         same(&RpcCall::AudioClose { stream: 7 });
         for c in [
@@ -1538,6 +1551,7 @@ mod tests {
             RpcCall::SessionSet { origin: "o".into(), key: "k".into(), value: None },
             RpcCall::SessionClear { origin: "o".into() },
             RpcCall::SessionRoom { origin: "o".into(), growth: 40 },
+            RpcCall::NetworkPermission { origin: "https://a.test".into(), space: AddressSpace::Loopback },
             RpcCall::LocalClear { origin: "o".into() },
             RpcCall::IdbLoad { origin: "o".into() },
             RpcCall::IdbSave { origin: "o".into(), name: "\"db\"".into(), snapshot: vec![1, 2, 3] },

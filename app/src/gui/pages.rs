@@ -357,10 +357,12 @@ pub fn downloads_page(rows: &[DownloadRow], dir: &str, ask: bool) -> String {
 // ----------------------------------------------------------------- settings
 
 /// A site with stored data, for the settings page.
+#[derive(Default)]
 pub struct SiteData {
     pub host: String,
     pub cookies: usize,
     pub zoom: Option<f32>,
+    pub network: Vec<(String, rabbithole_engine::net::local_network::AddressSpace, bool)>,
 }
 
 fn toggle_row(label: &str, help: &str, key: &str, on: bool) -> String {
@@ -549,11 +551,25 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
                 what.push(format!("zoom {:.0}%", z * 100.0));
             }
             body.push_str(&format!(
-                "<li><span class=\"actions\"><a href=\"rabbithole://data/clear-site?{}\">clear</a></span><b>{}</b><span class=\"u\">{}</span></li>",
+                "<li><span class=\"actions\"><a href=\"rabbithole://data/clear-site?{}\">clear</a></span><b>{}</b><span class=\"u\">{}</span>",
                 escape(&percent_encode(&site.host)),
                 escape(&site.host),
                 escape(&what.join(", "))
             ));
+            for (origin, space, allowed) in &site.network {
+                use rabbithole_engine::net::local_network::AddressSpace;
+                let label = match space {
+                    AddressSpace::Local => "Local network",
+                    AddressSpace::Loopback => "This device",
+                    AddressSpace::Public => continue,
+                };
+                let state = if *allowed { "Allowed" } else { "Blocked" };
+                body.push_str(&format!(
+                    "<div><a class=\"toggle\" href=\"rabbithole://data/reset-network?origin={}&amp;feature={}\">Reset</a> {label} · {state} <span class=\"u\">{}</span></div>",
+                    percent_encode(origin), space.feature(), escape(origin)
+                ));
+            }
+            body.push_str("</li>");
         }
         body.push_str("</ul>");
     }
@@ -1022,7 +1038,12 @@ mod tests {
     #[test]
     fn settings_page_has_controls() {
         let s = Settings::default();
-        let sites = vec![SiteData { host: "example.com".into(), cookies: 2, zoom: Some(1.5) }];
+        use rabbithole_engine::net::local_network::AddressSpace;
+        let sites = vec![SiteData {
+            host: "example.com".into(), cookies: 2, zoom: Some(1.5),
+            network: vec![("https://example.com:8443".into(), AddressSpace::Local, true),
+                          ("https://example.com".into(), AddressSpace::Loopback, false)],
+        }];
         let ad = AdblockSection {
             lists: vec![rabbithole_engine::net::blocker::ListInfo { name: "easylist", version: "202612090942".into(), source: "bundled".into(), rules: Some(1234), unsupported: Some(5) }],
             sites: vec!["example.com".into()],
@@ -1042,6 +1063,8 @@ mod tests {
         assert!(enabled_page.contains("1234 rules"));
         assert!(page.contains("<option value=\"duckduckgo\" selected>"));
         assert!(page.contains("rabbithole://data/clear-site?example.com"));
+        assert!(page.contains("rabbithole://data/reset-network?origin=https%3A%2F%2Fexample.com%3A8443&amp;feature=local-network"));
+        assert!(page.contains("Local network · Allowed") && page.contains("This device · Blocked"));
         assert!(page.contains("2 cookies, zoom 150%"));
         assert!(page.contains("<option value=\"1.00\" selected>"));
     }

@@ -21,6 +21,7 @@
 
 use crate::cors::ResponseType;
 use crate::fetch::{FetchError, Fetcher, RedirectCheck, Request, Response};
+use crate::local_network::{AddressSpace, Restrictions};
 use crate::transport;
 use crate::url::Url;
 use std::io::{self, Read};
@@ -31,6 +32,9 @@ pub type AbortHandle = Box<dyn FnOnce() + Send>;
 
 /// A response head with a streaming body, as produced by the browser side.
 pub struct BrokeredResponse {
+    /// Only the browser retains the target IP, including on an early load.
+    /// Renderer-side responses always carry None here.
+    pub peer: Option<std::net::IpAddr>,
     /// Final URL after redirects.
     pub url: Url,
     pub status: u16,
@@ -76,6 +80,16 @@ pub struct BrokeredSocket {
 
 /// What a renderer-side [`Fetcher`] asks the browser process to do.
 pub trait NetworkBroker: Send + Sync {
+    /// Can an HTTP or WS local target be checked after resolution?
+    fn checks_local_network(&self) -> bool { false }
+
+    /// A frame in the same process can have stricter Permissions Policy
+    /// than the top-level document. Brokers with local access implement this.
+    fn restricted_network(&self, _extra: Restrictions) -> Option<Arc<dyn NetworkBroker>> { None }
+
+    /// Ask about the bound document's permission without starting a request.
+    fn network_permission(&self, _origin: &str, _space: AddressSpace) -> Option<bool> { Some(false) }
+
     /// The whole redirect loop (cookies, CORS, cache, blocker, Sec-Fetch
     /// headers: everything `Fetcher::run` does). `redirect_check` is the
     /// request's local redirect check; an implementation may call it for
@@ -90,6 +104,15 @@ pub trait NetworkBroker: Send + Sync {
     /// the document URL. Blocks until the handshake finished; the error is
     /// the message for the script's `error` event.
     fn websocket_connect(&self, url: &Url, protocols: &[String], client: &crate::Initiator) -> Result<BrokeredSocket, String>;
+
+    /// As above, with cancellation while the browser is waiting for a
+    /// permission decision. Simple embedders need only implement the former.
+    fn websocket_connect_cancellable(
+        &self, url: &Url, protocols: &[String], client: &crate::Initiator, cancel: &crate::CancelToken,
+    ) -> Result<BrokeredSocket, String> {
+        if cancel.is_cancelled() { return Err("WebSocket closed".into()); }
+        self.websocket_connect(url, protocols, client)
+    }
 
     /// Connect ahead of the requests of a document of `client` (see
     /// [`Fetcher::preconnect`]). Only a hint: by default nothing happens.
@@ -121,6 +144,18 @@ impl LocalNetworkBroker {
 }
 
 impl NetworkBroker for LocalNetworkBroker {
+    fn checks_local_network(&self) -> bool { self.fetcher.local_network.is_some() }
+
+    fn restricted_network(&self, extra: Restrictions) -> Option<Arc<dyn NetworkBroker>> {
+        let mut fetcher = self.fetcher.clone();
+        fetcher.restrict_local_network(extra);
+        Some(Arc::new(Self { fetcher }))
+    }
+
+    fn network_permission(&self, origin: &str, space: AddressSpace) -> Option<bool> {
+        self.fetcher.local_network.as_ref().map_or(Some(false), |n| n.decision(origin, space))
+    }
+
     fn run(&self, req: &Request, cancellable: bool, redirect_check: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
         let _browser = transport::browser_side();
         let mut req = req.clone();
@@ -137,8 +172,14 @@ impl NetworkBroker for LocalNetworkBroker {
     }
 
     fn websocket_connect(&self, url: &Url, protocols: &[String], client: &crate::Initiator) -> Result<BrokeredSocket, String> {
+        self.websocket_connect_cancellable(url, protocols, client, &crate::CancelToken::new())
+    }
+
+    fn websocket_connect_cancellable(
+        &self, url: &Url, protocols: &[String], client: &crate::Initiator, cancel: &crate::CancelToken,
+    ) -> Result<BrokeredSocket, String> {
         let _browser = transport::browser_side();
-        crate::websocket::connect_raw(&self.fetcher, url, protocols, client)
+        crate::websocket::connect_raw(&self.fetcher, url, protocols, client, cancel)
     }
 
     fn preconnect(&self, url: &Url, client: &crate::Initiator) {

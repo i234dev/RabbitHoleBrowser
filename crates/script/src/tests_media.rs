@@ -183,6 +183,7 @@ fn element_audio_survives_a_failed_request_of_an_allowed_resource() {
             let length = bytes.len() as u64;
             let body: Box<dyn Read + Send> = if n == 0 { Box::new(std::io::Cursor::new(bytes[..8000].to_vec()).chain(Broken)) } else { Box::new(std::io::Cursor::new(bytes)) };
             Ok(BrokeredResponse {
+                peer: None,
                 url: req.url.clone(), status: 200, reason: None,
                 headers: vec![("content-type".into(), "audio/wav".into())],
                 content_length: Some(length), kind: ResponseType::Cors, url_list: vec![req.url.clone()],
@@ -291,6 +292,7 @@ fn element_audio_foreign_video_is_silent_from_the_start_and_rechecks_src() {
             let opaque = req.url.path == "/opaque.wav";
             if opaque { url_list.clear(); }
             Ok(BrokeredResponse {
+                peer: None,
                 url: req.url.clone(), status: 200, reason: None, headers,
                 content_length: Some(body.len() as u64),
                 kind: if cors { ResponseType::Cors } else { ResponseType::Basic },

@@ -13,7 +13,7 @@
 //! writes queued frames, so neither `send` nor `poll` ever blocks.
 
 use crate::cookies::CookieContext;
-use crate::Initiator;
+use crate::{CancelToken, Initiator};
 use crate::fetch::Fetcher;
 use crate::h1::{self, H1Conn};
 use crate::transport::{self, base64_encode, Alpn, ReadHalf, WriteHalf};
@@ -56,6 +56,7 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 
 struct Shared {
     state: AtomicU8,
+    opening: CancelToken,
     buffered: AtomicU64,
     protocol: Mutex<String>,
     extensions: Mutex<String>,
@@ -248,6 +249,7 @@ impl WebSocket {
         let waker = waker.or_else(|| fetcher.signal.clone().map(|signal| Arc::new(move || signal.notify()) as Waker));
         let shared = Arc::new(Shared {
             state: AtomicU8::new(CONNECTING),
+            opening: CancelToken::new(),
             buffered: AtomicU64::new(0),
             protocol: Mutex::new(String::new()),
             extensions: Mutex::new(String::new()),
@@ -343,20 +345,15 @@ impl WebSocket {
         if reason.len() > 123 {
             return Err("SyntaxError: close reason longer than 123 bytes".into());
         }
-        match self.shared.state.load(Ordering::SeqCst) {
-            CLOSING | CLOSED => Ok(()),
-            CONNECTING => {
-                // Fail the connection: the connect thread sees CLOSING.
-                self.shared.state.store(CLOSING, Ordering::SeqCst);
-                let _ = self.cmd.send(Cmd::Close(code.unwrap_or(1005), reason.to_string()));
-                Ok(())
-            }
-            _ => {
-                self.shared.state.store(CLOSING, Ordering::SeqCst);
-                let _ = self.cmd.send(Cmd::Close(code.unwrap_or(1005), reason.to_string()));
-                Ok(())
-            }
+        let previous = self.shared.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+            matches!(state, CONNECTING | OPEN).then_some(CLOSING)
+        });
+        match previous {
+            Ok(CONNECTING) => self.shared.opening.cancel(),
+            Ok(_) => { let _ = self.cmd.send(Cmd::Close(code.unwrap_or(1005), reason.to_string())); }
+            Err(_) => {}
         }
+        Ok(())
     }
 }
 
@@ -368,7 +365,7 @@ impl Drop for WebSocket {
             }
             return;
         }
-        if self.ready_state() == OPEN {
+        if matches!(self.ready_state(), CONNECTING | OPEN) {
             let _ = self.close(Some(1000), "");
         }
         let sh = self.shared.clone();
@@ -444,7 +441,8 @@ fn handshake_key(random: impl FnOnce(&mut [u8]) -> io::Result<()>) -> Result<Str
 /// The opening handshake: HTTP/1.1 Upgrade, or for a `wss:` server that
 /// does not speak HTTP/1.1 (the connection fails before any response), an
 /// HTTP/2 extended CONNECT.
-fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator) -> Result<Handshake, String> {
+fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator, cancel: &CancelToken) -> Result<Handshake, String> {
+    if cancel.is_cancelled() { return Err("WebSocket closed".into()); }
     if fetcher.block_trackers && crate::blocker::should_block_websocket(url, client) {
         fetcher.blocked_requests.fetch_add(1, Ordering::Relaxed);
         return Err(format!("blocked ad/tracker host: {}", url.host));
@@ -455,8 +453,15 @@ fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initia
         access.check_url(url)?;
     }
     let key = handshake_key(rabbithole_sandbox::random_bytes)?;
-    match handshake_h1(fetcher, url, protocols, client, &key) {
-        Err(HandshakeError::Connection(e)) if url.scheme == "wss" => handshake_h2(fetcher, url, protocols, client).map_err(|h2| if h2.is_empty() { e } else { h2 }),
+    let mut network = fetcher.local_network.as_ref().map(|n| n.request(client, false, Some(cancel)));
+    if client.is_secure() && !crate::cookies::is_secure_url(url) {
+        let Some(expected) = network.as_ref().and_then(|check| check.mixed_target(url, None)) else {
+            return Err("Mixed Content: insecure WebSocket blocked".into());
+        };
+        network = network.map(|check| check.expecting(Some(expected)));
+    }
+    match handshake_h1(fetcher, url, protocols, client, &key, network.as_ref()) {
+        Err(HandshakeError::Connection(e)) if url.scheme == "wss" => handshake_h2(fetcher, url, protocols, client, network.as_ref()).map_err(|h2| if h2.is_empty() { e } else { h2 }),
         Err(HandshakeError::Connection(e) | HandshakeError::Response(e)) => Err(e),
         Ok(h) => Ok(h),
     }
@@ -464,14 +469,14 @@ fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initia
 
 /// The browser side of `NetworkBroker::websocket_connect`: the handshake,
 /// returned as plain reader/writer halves.
-pub(crate) fn connect_raw(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator) -> Result<crate::broker::BrokeredSocket, String> {
-    let (reader, writer, protocol, extensions, deflate) = handshake(fetcher, url, protocols, client)?;
+pub(crate) fn connect_raw(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator, cancel: &CancelToken) -> Result<crate::broker::BrokeredSocket, String> {
+    let (reader, writer, protocol, extensions, deflate) = handshake(fetcher, url, protocols, client, cancel)?;
     Ok(crate::broker::BrokeredSocket { reader, writer: Arc::new(writer), protocol, extensions, deflate: deflate.map(|d| d.server_no_context_takeover) })
 }
 
 /// The handshake through the fetcher's network broker.
-fn handshake_brokered(broker: &dyn crate::broker::NetworkBroker, url: &Url, protocols: &[String], client: &Initiator) -> Result<Handshake, String> {
-    let s = broker.websocket_connect(url, protocols, client)?;
+fn handshake_brokered(broker: &dyn crate::broker::NetworkBroker, url: &Url, protocols: &[String], client: &Initiator, cancel: &CancelToken) -> Result<Handshake, String> {
+    let s = broker.websocket_connect_cancellable(url, protocols, client, cancel)?;
     // The extensions come from the browser: parse them again so a
     // misbehaving peer cannot make us inflate without having negotiated it.
     let deflate = match (parse_extensions(&s.extensions)?, s.deflate) {
@@ -535,14 +540,15 @@ fn handshake_response(fetcher: &Fetcher, http_url: &Url, ctx: &CookieContext, pr
 
 /// RFC 8441 over a connection of its own. An empty error means HTTP/2 was
 /// not available (the HTTP/1.1 error is reported instead).
-fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator) -> Result<Handshake, String> {
+fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator, check: Option<&crate::local_network::Check>) -> Result<Handshake, String> {
     let port = url.port.or(url.default_port()).unwrap_or(443);
     let access = fetcher.net.access().map(|a| &**a);
-    let Ok(c) = transport::connect_in(&fetcher.net.client.transport, &url.scheme, &url.host, port, Alpn::H2OrHttp1, fetcher.timeout, access) else { return Err(String::new()) };
+    let c = transport::connect_in(&fetcher.net.client.transport, &url.scheme, &url.host, port, Alpn::H2OrHttp1, fetcher.timeout, access, check)
+        .map_err(|e| transport::refusal(&e).unwrap_or_default())?;
     if !c.h2 {
         return Err(String::new());
     }
-    let conn = crate::h2::H2Conn::handshake(c.stream, fetcher.timeout).map_err(|e| e.to_string())?;
+    let conn = crate::h2::H2Conn::from_connected(c, fetcher.timeout).map_err(|e| e.to_string())?;
     let mut http_url = url.clone();
     http_url.scheme = "https".into();
     let (headers, ctx) = handshake_headers(fetcher, &http_url, protocols, client);
@@ -551,6 +557,9 @@ fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Ini
     if let Some(q) = &url.query {
         path.push('?');
         path.push_str(q);
+    }
+    if check.is_some_and(|p| !p.clone().quiet().permits_peer(conn.peer)) {
+        return Err(crate::local_network::DENIED.into());
     }
     let result = conn.open_tunnel("websocket", "https", &url.host_with_port(), &path, &headers);
     let (status, response_headers, body, tunnel) = match result {
@@ -574,12 +583,13 @@ fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Ini
     Ok((Box::new(body), WsWriter::H2(tunnel), protocol, extensions, deflate))
 }
 
-fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator, key: &str) -> Result<Handshake, HandshakeError> {
+fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Initiator, key: &str, check: Option<&crate::local_network::Check>) -> Result<Handshake, HandshakeError> {
     use HandshakeError::{Connection, Response};
     let port = url.port.or(url.default_port()).unwrap_or(80);
     let access = fetcher.net.access().map(|a| &**a);
-    let c = transport::connect_in(&fetcher.net.client.transport, &url.scheme, &url.host, port, Alpn::Http1, fetcher.timeout, access).map_err(|e| Connection(e.to_string()))?;
-    let mut conn = H1Conn::new(c.stream, false);
+    let c = transport::connect_in(&fetcher.net.client.transport, &url.scheme, &url.host, port, Alpn::Http1, fetcher.timeout, access, check)
+        .map_err(|e| transport::refusal(&e).map(Response).unwrap_or_else(|| Connection(e.to_string())))?;
+    let mut conn = H1Conn::from_connected(c);
     let http_url = {
         let mut u = url.clone();
         u.scheme = if url.scheme == "wss" { "https".into() } else { "http".into() };
@@ -596,6 +606,9 @@ fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], client: &Ini
     // write_request adds "Connection: keep-alive"; WebSocket needs Upgrade.
     let mut req_url = url.clone();
     req_url.fragment = None;
+    if check.is_some_and(|p| !p.clone().quiet().permits_peer(conn.peer)) {
+        return Err(Response(crate::local_network::DENIED.into()));
+    }
     write_upgrade(&mut conn, &req_url, &headers).map_err(|e| Connection(e.to_string()))?;
     let head = h1::read_head(&mut conn.io).map_err(|e| Connection(e.to_string()))?.ok_or_else(|| Connection("connection closed during handshake".into()))?;
     if head.status != 101 {
@@ -688,8 +701,8 @@ fn write_frames(
 #[allow(clippy::too_many_arguments)]
 fn run(fetcher: Fetcher, url: Url, protocols: Vec<String>, client: Initiator, sh: Arc<Shared>, tx: Sender<WsEvent>, cmd_rx: Receiver<Cmd>, pong_tx: Sender<Cmd>) {
     let handshake_result = match &fetcher.network_broker {
-        Some(broker) => handshake_brokered(broker.as_ref(), &url, &protocols, &client),
-        None => handshake(&fetcher, &url, &protocols, &client),
+        Some(broker) => handshake_brokered(broker.as_ref(), &url, &protocols, &client, &sh.opening),
+        None => handshake(&fetcher, &url, &protocols, &client, &sh.opening),
     };
     let (mut reader, writer, protocol, extensions, deflate) = match handshake_result {
         Ok(x) => x,
@@ -698,18 +711,21 @@ fn run(fetcher: Fetcher, url: Url, protocols: Vec<String>, client: Initiator, sh
             return;
         }
     };
-    if sh.state.load(Ordering::SeqCst) == CLOSING {
-        // close() during CONNECTING: fail without opening.
-        writer.shutdown();
-        sh.state.store(CLOSED, Ordering::SeqCst);
-        emit(&sh, &tx, WsEvent::Error("WebSocket is closed before the connection is established".into()));
-        emit(&sh, &tx, WsEvent::Close { code: 1006, reason: String::new(), was_clean: false });
-        return;
+    {
+        let mut selected = sh.protocol.lock().unwrap();
+        let mut negotiated = sh.extensions.lock().unwrap();
+        if sh.state.compare_exchange(CONNECTING, OPEN, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            // close() during CONNECTING: fail without opening.
+            drop(negotiated);
+            drop(selected);
+            writer.shutdown();
+            fail(&sh, &tx, "WebSocket is closed before the connection is established".into());
+            return;
+        }
+        *selected = protocol.clone();
+        *negotiated = extensions.clone();
+        *sh.writer.lock().unwrap() = Some(writer.clone());
     }
-    *sh.protocol.lock().unwrap() = protocol.clone();
-    *sh.extensions.lock().unwrap() = extensions.clone();
-    *sh.writer.lock().unwrap() = Some(writer.clone());
-    sh.state.store(OPEN, Ordering::SeqCst);
     emit(&sh, &tx, WsEvent::Open { protocol, extensions });
 
     // Writer thread: user frames and reader-generated control frames.

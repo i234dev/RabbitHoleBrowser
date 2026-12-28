@@ -314,7 +314,7 @@ impl App {
             epoch: content.epoch,
             home: content.site().map(str::to_string),
             handoffs,
-            fetcher: self.early_fetcher(),
+            fetcher: self.early_fetcher(content),
             settings: self.content_settings(),
             next_download_id: self.next_download_id.clone(),
             sink: self.sink.clone(),
@@ -343,8 +343,11 @@ impl App {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-    fn early_fetcher(&self) -> rabbithole_engine::net::Fetcher {
+    fn early_fetcher(&self, content: &super::content::ContentHandle) -> rabbithole_engine::net::Fetcher {
         let mut fetcher = self.engine.loader.fetcher.clone();
+        if let Some(network) = &content.local_network {
+            fetcher.local_network = Some(network.child());
+        }
         fetcher.observer = None;
         fetcher.timing = None;
         fetcher.log = None;

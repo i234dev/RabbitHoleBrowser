@@ -1011,6 +1011,7 @@ fn a_status_zero_answer_grants_nothing() {
     impl NetworkBroker for Broker {
         fn run(&self, request: &Request, _: bool, _: Option<&RedirectCheck>) -> Result<BrokeredResponse, FetchError> {
             Ok(BrokeredResponse {
+                peer: None,
                 url: request.url.clone(), status: self.0, reason: None, headers: vec![("content-type".into(), "image/png".into())],
                 content_length: None, kind: ResponseType::Cors, url_list: vec![request.url.clone()], opaque: false, raw_head: None, abort: None,
                 body: Box::new(std::io::Cursor::new(PNG)),

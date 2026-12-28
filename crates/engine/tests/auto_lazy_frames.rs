@@ -27,6 +27,7 @@ impl NetworkBroker for Broker {
         }
         let url = if req.url.path == "/foreign-head" { url(CHILD) } else { req.url.clone() };
         Ok(BrokeredResponse {
+            peer: None,
             url: url.clone(), status: 200, reason: None,
             headers: vec![("content-type".into(), "text/html".into())],
             content_length: None, kind: ResponseType::Basic, url_list: vec![url],

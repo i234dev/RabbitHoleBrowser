@@ -577,6 +577,12 @@ impl Tree {
             app.make_room_for_frame(tab, epoch, &site, self.partition);
         }
         let mut config = bucket.config(app, site, embedding, view);
+        let source = self.nodes[pos].route()
+            .and_then(|route| self.handle(app, idx, route))
+            .filter(|handle| handle.local_network.as_ref().is_some_and(|n| n.represents(request.client())))
+            .or_else(|| self.handle(app, idx, self.nodes[pos].owner));
+        config.loader.fetcher.local_network = source.and_then(|h| h.local_network.as_ref())
+            .map(|n| n.child()).or_else(|| app.engine.loader.fetcher.local_network.as_ref().map(|_| Default::default()));
         config.settings.dark = self.nodes[pos].spec.dark;
         let handle = ContentHandle::spawn(tab, epoch, config, app.sink.clone());
         let Some(binding) = handle.binding_id() else {

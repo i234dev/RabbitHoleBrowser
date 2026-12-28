@@ -417,6 +417,7 @@ impl App {
         self.draw_stats(area);
         self.draw_perf_overlay(area);
         self.draw_popups();
+        self.draw_network_prompt();
         scrollstats::end(Stat::UiChromeUs, st);
         // Whatever was drawn over the line would be lost in a step of it.
         let (canvas, w) = (&self.canvas, w as usize);

@@ -973,6 +973,78 @@ fn h2_fetcher(port: u16) -> Fetcher {
     f
 }
 
+struct DeviceGrant(std::sync::atomic::AtomicBool);
+
+impl local_network::Permission for DeviceGrant {
+    fn allows(&self, origin: &str, space: local_network::AddressSpace, _: bool, scope: &local_network::PermissionScope) -> bool {
+        !scope.is_cancelled() && origin == "https://page.test" && space == local_network::AddressSpace::Loopback
+            && self.0.load(Ordering::SeqCst)
+    }
+}
+
+fn public_document(f: &mut Fetcher) -> (Initiator, Arc<DeviceGrant>) {
+    let grant = Arc::new(DeviceGrant(false.into()));
+    let authority = local_network::LocalNetwork::new(grant.clone());
+    let page = Url::parse_absolute("https://page.test/").unwrap();
+    authority.delivered(&page, Some("192.0.2.3".parse().unwrap()), true, true);
+    f.block_trackers = false;
+    f.local_network = Some(authority);
+    (Initiator::of(&page), grant)
+}
+
+#[test]
+fn local_access_is_checked_before_preflight_workers_frames_and_websocket_handshakes() {
+    let server = serve(Arc::new(|_| (200, vec![], b"ok".to_vec())));
+    let mut f = fetcher();
+    let (page, _) = public_document(&mut f);
+    let req = Request::get(server.url("/")).from_client(page.clone()).with_cache_mode(CacheMode::NoStore);
+    let denied = |r: Request| {
+        assert!(matches!(f.request(&r), Err(FetchError::Other(why)) if why == "Local network access denied"));
+    };
+    for dest in [Destination::Image, Destination::IFrame, Destination::Frame, Destination::Script,
+        Destination::Worker, Destination::SharedWorker] {
+        denied(req.clone().with_dest(dest));
+    }
+    denied(req.clone().with_dest(Destination::Worker).with_metadata("serviceworker", None));
+    let api = req.clone().with_dest(Destination::Empty).with_header("X-Example", "value");
+    assert!(matches!(f.fetch_api(&api), Err(FetchError::Other(why)) if why == "Local network access denied"));
+    let ws = WebSocket::connect(&f, &server.url("/socket"), &[], &page, None).unwrap();
+    assert!(matches!(ws.next_event(Duration::from_secs(5)), Some(WsEvent::Error(why)) if why == "Local network access denied"));
+    assert_eq!(server.conns.load(Ordering::SeqCst), 0);
+    assert!(server.requests().is_empty());
+
+    // A user navigation may open the router. A second request from that
+    // local document does not need a grant from a public site.
+    let local = server.url("/");
+    f.request(&req.clone().from_client(Initiator::Browser)).unwrap();
+    f.local_network.as_ref().unwrap().delivered(&local, Some("127.0.0.1".parse().unwrap()), false, false);
+    f.request(&req.from_client(Initiator::of(&local)).with_dest(Destination::Image)).unwrap();
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn revoking_permission_also_blocks_idle_http1_and_existing_http2_streams() {
+    let h1 = serve(Arc::new(|_| (200, vec![], b"ok".to_vec())));
+    let h2 = h2_server(H2Mode::Normal);
+    let h2_url = Url::parse_absolute(&format!("http://127.0.0.1:{}/asset", h2.port)).unwrap();
+    for (mut f, url, connections) in [
+        (fetcher(), h1.url("/asset"), &h1.conns),
+        (h2_fetcher(h2.port), h2_url, &h2.conns),
+    ] {
+        let (page, grant) = public_document(&mut f);
+        let req = Request::get(url).from_client(page).with_dest(Destination::Image).with_cache_mode(CacheMode::NoStore);
+        grant.0.store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            assert_eq!(f.request(&req).unwrap().status, 200);
+        }
+        grant.0.store(false, Ordering::SeqCst);
+        assert!(matches!(f.request(&req), Err(FetchError::Other(why)) if why == "Local network access denied"));
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+    assert_eq!(h1.requests().len(), 2);
+    assert_eq!(h2.h1_requests.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn http2_multiplexing_flow_control_continuation() {
     let srv = h2_server(H2Mode::Normal);

@@ -179,11 +179,16 @@ impl App {
 
     /// The page's links arrived: fetch the manifest and icon off the UI
     /// thread, then ask the launcher to pin the shortcut.
-    pub(crate) fn pin_shortcut(&mut self, links: super::shortcut::PageLinks) {
+    pub(crate) fn pin_shortcut(
+        &mut self, links: super::shortcut::PageLinks,
+        network: Option<rabbithole_engine::net::local_network::LocalNetwork>,
+    ) {
         let Some(proxy) = self.proxy.clone() else { return };
         let window = self.window_number();
         let fetcher = self.engine.loader.fetcher.clone();
         let _ = std::thread::Builder::new().name("pin-shortcut".into()).spawn(move || {
+            let mut fetcher = fetcher;
+            if let Some(network) = network { fetcher.local_network = Some(network); }
             let sc = super::shortcut::build(&fetcher, &links);
             let _ = proxy.send_event(UserEvent::window_task(window, move |app: &mut App| {
                 #[cfg(target_os = "android")]

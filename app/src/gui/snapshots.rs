@@ -421,7 +421,7 @@ fn about_pages_render() {
         pages::DownloadRow { id: 1, url: "https://example.org/big.iso".into(), filename: "big.iso".into(), path: "/home/user/Downloads/big.iso".into(), done: 400 << 20, total: Some(1 << 30), state: "Downloading".into(), active: true, paused: false, resumable: true, finished: false, failed: false, speed: Some(5 << 20) },
         pages::DownloadRow { id: 2, url: "https://example.org/doc.pdf".into(), filename: "doc.pdf".into(), path: "/home/user/Downloads/doc.pdf".into(), done: 2 << 20, total: Some(2 << 20), state: "Completed".into(), active: false, paused: false, resumable: false, finished: true, failed: false, speed: None },
     ];
-    let sites = vec![pages::SiteData { host: "example.org".into(), cookies: 3, zoom: Some(1.25) }];
+    let sites = vec![pages::SiteData { host: "example.org".into(), cookies: 3, zoom: Some(1.25), ..Default::default() }];
     let mut ac = crate::autocookies::AutoCookies::default();
     for (host, outcome, button, vendor, t) in [
         ("www.bbc.example", rabbithole_engine::consent::ConsentOutcome::Rejected, "Reject additional cookies", "generic", 1_762_850_000u64),

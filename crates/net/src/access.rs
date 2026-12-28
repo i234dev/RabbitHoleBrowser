@@ -1,7 +1,7 @@
 //! What a restricted network context may reach: used by agent mode so the
 //! model driving the browser cannot be turned against the local machine or
-//! network (SSRF). A context without a policy (GUI, tools, tests) reaches
-//! everything, as before.
+//! network (SSRF). Browser windows separately mediate local connections
+//! through the document's policy in [`crate::local_network`].
 
 use crate::url::Url;
 use crate::Initiator;

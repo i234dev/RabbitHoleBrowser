@@ -45,6 +45,7 @@ impl NetworkBroker for Broker {
             _ => return Err(FetchError::Http(404)),
         };
         Ok(BrokeredResponse {
+            peer: None,
             url: req.url.clone(), status: 200, reason: None,
             headers: vec![("content-type".into(), mime.into())],
             content_length: Some(body.len() as u64), kind: ResponseType::Basic,

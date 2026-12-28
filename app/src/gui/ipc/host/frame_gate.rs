@@ -74,12 +74,17 @@ impl DocumentPolicy {
     /// A document delivered since the last commit is this one, whatever the
     /// renderer calls it. Without one (service worker, generated page) a
     /// same-origin document keeps the header, another origin has none.
-    pub(super) fn commit(&mut self, url: &Url) {
+    /// Only the first blank in a browser-reserved popup may keep the
+    /// creator's network provenance without a response of its own.
+    pub(super) fn commit(&mut self, url: &Url, initial_blank: bool) -> bool {
         let origin = url.origin();
+        let inherited = initial_blank && self.committed.is_none() && self.delivered.is_none() && url.is_blank_document();
+        let network_response = self.delivered.as_ref().is_some_and(|(source, _)| source.origin() == origin);
         self.committed = match self.delivered.take() {
             Some((_, header)) => Some((origin, header)),
             None => self.committed.take().filter(|(known, _)| *known == origin),
         };
+        inherited || network_response
     }
 
     /// A top-level document has no containers: all features are its to pass
@@ -287,20 +292,25 @@ impl Boundary {
     }
 
     /// For the main response of an embedded document, its features.
-    pub(super) fn approve_delivery(&self, url: &Url, headers: &[(String, String)], tab: Option<&super::TabEntryRef>) -> Result<Option<FeatureSet>, FetchError> {
+    pub(super) fn approve_delivery(
+        &self, url: &Url, peer: Option<std::net::IpAddr>, status: u16,
+        headers: &[(String, String)], tab: Option<&super::TabEntryRef>,
+    ) -> Result<Option<FeatureSet>, FetchError> {
         let Some(entry) = tab.filter(|_| self.main).map(|t| &t.entry) else { return Ok(None) };
-        match &entry.embedded {
-            Some(child) => {
-                let features = child.approve(url, headers)?;
-                lock(&entry.document).delivered(url, rabbithole_engine::response_is_opaque(headers, url));
-                Ok(Some(features))
-            }
+        let (granted, ancestors) = match &entry.embedded {
+            Some(child) => (Some(child.approve(url, headers)?), child.params.ancestors.as_slice()),
             None => {
+                if matches!(status, 204 | 205) { return Ok(None); }
                 lock(&entry.policy).delivered(url, headers);
-                lock(&entry.document).delivered(url, rabbithole_engine::response_is_opaque(headers, url));
-                Ok(None)
+                (None, &[][..])
             }
+        };
+        lock(&entry.document).delivered(url, rabbithole_engine::response_is_opaque(headers, url));
+        let network = lock(&entry.loader).fetcher.local_network.clone();
+        if let Some(network) = network {
+            crate::gui::local_network::delivered(&network, url, peer, headers, granted.unwrap_or(ALL_FEATURES), ancestors);
         }
+        Ok(granted)
     }
 }
 

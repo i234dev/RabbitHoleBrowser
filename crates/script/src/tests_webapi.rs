@@ -2706,6 +2706,25 @@ fn document_all_keeps_live_named_and_indexed_access_with_legacy_falsiness() {
 }
 
 #[test]
+fn local_and_loopback_permissions_can_be_queried_independently() {
+    let mut turn = crate::tests::permission_turn();
+    turn.decide("local-network", "prompt");
+    turn.decide("loopback-network", "granted");
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        (async () => {
+          for (const name of ['local-network', 'loopback-network']) {
+            const status = await navigator.permissions.query({name});
+            console.log(status.name, status.state);
+          }
+        })();
+        "#,
+    );
+    assert_eq!(out, vec!["local-network prompt", "loopback-network granted"]);
+}
+
+#[test]
 fn platform_apis() {
     let out = logs_of(
         "<html><body><div id=d></div></body></html>",
@@ -6791,6 +6810,21 @@ fn media_session_api() {
             "TypeError TypeError 2 0",
         ]
     );
+}
+
+#[test]
+fn request_target_space_is_checked_once_and_survives_cloning() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        let reads = 0;
+        const r = new Request('/x', { get targetAddressSpace() { ++reads; return 'local'; } });
+        console.log(r.targetAddressSpace, r.clone().targetAddressSpace, new Request(r).targetAddressSpace, reads);
+        console.log(new Request('/x').targetAddressSpace, new Request(r, {targetAddressSpace: 'loopback'}).targetAddressSpace);
+        try { new Request('/x', {targetAddressSpace: 'other'}); } catch (e) { console.log(e.constructor.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["local local local 1", "unknown loopback", "TypeError"]);
 }
 
 #[test]

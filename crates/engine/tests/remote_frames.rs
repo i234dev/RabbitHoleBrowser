@@ -33,6 +33,7 @@ impl NetworkBroker for Broker {
             headers.push(("content-security-policy".into(), req.url.query.clone().unwrap_or_default().replace('+', " ")));
         }
         Ok(BrokeredResponse {
+            peer: None,
             url: url.clone(), status: 200, reason: None,
             headers,
             content_length: None, kind: ResponseType::Basic, url_list: vec![url],

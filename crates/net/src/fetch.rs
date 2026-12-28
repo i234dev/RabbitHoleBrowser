@@ -3,6 +3,7 @@
 //! cache (`cache`) and the connection layer (`client`: HTTP/2 + HTTP/1.1).
 
 use crate::access::AccessPolicy;
+use crate::local_network::{AddressSpace, Check, DENIED};
 use crate::auth::{AuthQuestion, Challenge, Credentials, Sent, Space};
 use crate::cache::{self, platform_cache_dir, CacheEntry, CacheMode, HttpCache, Lookup};
 use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
@@ -419,6 +420,12 @@ pub struct Request {
     client_named: bool,
     /// Prior manual navigation hops; None preserves legacy fetch behavior.
     pub navigation_redirect: Option<NavigationRedirectContext>,
+    /// The first public response redirecting a user-issued navigation.
+    /// Browser-only, like HTTP login data. Never take it from a renderer.
+    network_redirect: Option<Url>,
+    /// Direct browser navigation only. No renderer or IPC input can
+    /// install this callback, or supply an address for it.
+    pub document_response: Option<fn(&crate::local_network::LocalNetwork, &Url, Option<std::net::IpAddr>, &[(String, String)], &str)>,
     /// Follow redirects (default true). `false` returns 3xx responses as
     /// they are (same as `redirect = Manual`).
     pub follow_redirects: bool,
@@ -436,6 +443,8 @@ pub struct Request {
     pub cache: CacheMode,
     /// Override the destination's default priority.
     pub priority: Option<Priority>,
+    /// RequestInit targetAddressSpace. A constraint, never permission.
+    pub target_address_space: Option<AddressSpace>,
     /// Checked for every redirect target (`None`: nothing to check).
     pub redirect_check: Option<RedirectCheck>,
     /// The rules for the redirects of a submitted form.
@@ -488,6 +497,8 @@ impl Request {
             client: None,
             client_named: false,
             navigation_redirect: None,
+            network_redirect: None,
+            document_response: None,
             follow_redirects: true,
             dest: Destination::Document,
             script_encoding: None,
@@ -497,6 +508,7 @@ impl Request {
             referrer_policy: ReferrerPolicy::default(),
             cache: CacheMode::Default,
             priority: None,
+            target_address_space: None,
             redirect_check: None,
             form_action: None,
             redirect_handoff: None,
@@ -529,6 +541,9 @@ impl Request {
         let context = CookieContext::new(client, &self.url, true, "GET");
         let same_site_chain = self.navigation_redirect.as_ref().is_none_or(|c| c.same_site_chain) && context.same_site_chain && context.is_same_site(target);
         self.navigation_redirect = Some(NavigationRedirectContext { site: worse_site(site, fetch_site(client, target)), same_site_chain });
+        if self.network_redirect.is_none() {
+            self.network_redirect = Some(self.url.clone());
+        }
         self.url = target.clone();
         self.login = None;
     }
@@ -596,6 +611,7 @@ impl Request {
         }
         self.referer = Some(r);
         self.navigation_redirect = None;
+        self.network_redirect = None;
         self
     }
     pub fn with_header(mut self, k: &str, v: &str) -> Request {
@@ -1177,6 +1193,8 @@ pub struct Fetcher {
     pub orb: bool,
     /// Connection pools and caches (shared by clones).
     pub net: Arc<NetContext>,
+    /// Present in the browser. Shared by clones of one document's loader.
+    pub local_network: Option<crate::local_network::LocalNetwork>,
     /// Which identity the request headers present (see [`HeaderProfile`]).
     pub header_profile: HeaderProfile,
     /// Check robots.txt before top-level navigations (bot mode).
@@ -1408,7 +1426,8 @@ impl Fetcher {
                 return false;
             }
         }
-        self.net.client.preconnect(url, self.timeout, hold)
+        let check = self.local_network.as_ref().map(|n| n.request(client, false, None).quiet());
+        self.net.client.preconnect_checked(url, self.timeout, hold, check)
     }
 
     /// The `Cookie` header for a request, from the broker if set, else the jar.
@@ -1470,6 +1489,7 @@ impl Default for Fetcher {
             blocked_requests: Arc::new(AtomicU64::new(0)),
             orb: crate::orb::enabled_by_env(),
             net: NetContext::shared(),
+            local_network: None,
             header_profile: HeaderProfile::Browser,
             respect_robots: false,
             log: None,
@@ -1482,6 +1502,33 @@ impl Default for Fetcher {
 }
 
 impl Fetcher {
+    /// A renderer can defer a mixed-content decision to its browser only
+    /// when the latter checks the resolved address and permission.
+    pub fn checks_local_network(&self) -> bool {
+        self.network_broker.as_ref().map_or_else(|| self.local_network.is_some(), |b| b.checks_local_network())
+    }
+
+    /// Tighten this loader's requests, including socket and worker clones.
+    /// The browser still checks the origin and the actual peer independently.
+    pub fn restrict_local_network(&mut self, extra: crate::local_network::Restrictions) {
+        if extra == Default::default() { return; }
+        if let Some(network) = &mut self.local_network { network.restrict(extra); }
+        if let Some(broker) = self.network_broker.as_ref().and_then(|b| b.restricted_network(extra)) {
+            self.network_broker = Some(broker);
+        }
+    }
+
+    /// The two Permissions API entries are read-only to scripts.
+    pub fn network_permission(&self, client: &Initiator, space: AddressSpace) -> Option<bool> {
+        let Initiator::Page(page) = client else { return Some(false) };
+        if page.scheme != "https" || space == AddressSpace::Public { return Some(false); }
+        let origin = page.origin();
+        if let Some(broker) = &self.network_broker {
+            return broker.network_permission(&origin, space);
+        }
+        self.local_network.as_ref().map_or(Some(false), |n| n.decision(&origin, space))
+    }
+
     /// A fetcher with its own connection pool and a memory-only cache
     /// (tests, private windows).
     pub fn isolated() -> Fetcher {
@@ -1686,6 +1733,7 @@ pub use crate::coding::decode_content;
 
 /// Copies the body into the HTTP cache once it was read completely.
 struct CacheTee {
+    peer: Option<std::net::IpAddr>,
     inner: Box<dyn Read + Send>,
     buf: Option<Vec<u8>>,
     cache: Arc<HttpCache>,
@@ -1701,7 +1749,7 @@ impl Read for CacheTee {
         match self.inner.read(out) {
             Ok(0) => {
                 if let Some(body) = self.buf.take() {
-                    self.cache.store_request(&self.key, "GET", self.status, &self.req_headers, &self.resp_headers, body, self.times.0, self.times.1);
+                    self.cache.store_request(&self.key, "GET", self.status, &self.req_headers, &self.resp_headers, body, self.times.0, self.times.1, self.peer);
                 }
                 Ok(0)
             }
@@ -1725,6 +1773,7 @@ impl Read for CacheTee {
 
 /// One HTTP exchange (after cache handling).
 struct Hop {
+    peer: Option<std::net::IpAddr>,
     status: u16,
     /// Reason phrase (`None` for cached responses).
     reason: Option<String>,
@@ -1740,6 +1789,7 @@ struct Hop {
 
 /// Outcome of the redirect loop.
 struct Outcome {
+    peer: Option<std::net::IpAddr>,
     url: Url,
     status: u16,
     reason: Option<String>,
@@ -2215,6 +2265,11 @@ impl Fetcher {
             }
         };
         let (content_type, charset) = wire_content_type(&out.headers);
+        if self.network_broker.is_none() && self.is_page(req) && !matches!(out.status, 204 | 205) {
+            if let (Some(network), Some(record)) = (&self.local_network, req.document_response) {
+                record(network, &out.url, out.peer, &out.headers, &content_type);
+            }
+        }
         if let (Some(l), Some(id)) = (&self.log, id) {
             l.finish(id, out.status, &content_type, out.content_length, None);
         }
@@ -2332,7 +2387,7 @@ impl Fetcher {
 
     /// One exchange with the HTTP cache in front of the network.
     #[allow(clippy::too_many_arguments)]
-    fn hop(&self, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool, fetch_cache_headers: bool, long_idle: bool, cancel: Option<&crate::client::CancelToken>, asker: Option<&Request>, signed_in: bool) -> Result<Hop, FetchError> {
+    fn hop(&self, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool, fetch_cache_headers: bool, long_idle: bool, cancel: Option<&crate::client::CancelToken>, asker: Option<&Request>, signed_in: bool, check: Option<&Check>) -> Result<Hop, FetchError> {
         let key = url.without_fragment().to_string();
         // Test tool (`RH_NET_REPLAY`): serve from a recording, never the network.
         // `RH_NET_REPLAY_DELAY` makes it answer like a slow one.
@@ -2344,7 +2399,7 @@ impl Fetcher {
                         Some(net) => net.exchange(&url.origin(), url.scheme == "https", &r.headers, r.body),
                         None => Box::new(std::io::Cursor::new(r.body)),
                     };
-                    Ok(Hop { status: r.status, reason: Some(r.reason), headers: r.headers, body, content_length: Some(len), h1_framing: None, body_abort: None, live: None })
+                    Ok(Hop { peer: None, status: r.status, reason: Some(r.reason), headers: r.headers, body, content_length: Some(len), h1_framing: None, body_abort: None, live: None })
                 }
                 None => Err(FetchError::Io(format!("replay: no recorded response for {method} {key}"))),
             };
@@ -2355,7 +2410,17 @@ impl Fetcher {
         let mut send_headers = headers.to_vec();
         let mut stale: Option<Arc<CacheEntry>> = None;
         if let Some(c) = &cache {
-            match c.lookup_request(&key, headers, mode) {
+            // No lock on the cache while the user is deciding. Recheck
+            // stale entries too, before sending any stored validator.
+            let mut found = c.lookup_request(&key, headers, mode);
+            if let (Some(check), Lookup::Fresh(e) | Lookup::StaleWhileRevalidate(e) | Lookup::Revalidate(e, _)) = (check, &found) {
+                if e.peer.is_none() {
+                    found = Lookup::Miss;
+                } else if !check.permits_peer(e.peer) {
+                    return Err(FetchError::Other(DENIED.into()));
+                }
+            }
+            match found {
                 Lookup::Fresh(e) => {
                     self.net.client.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
                     if debug_net() {
@@ -2365,7 +2430,7 @@ impl Fetcher {
                 }
                 Lookup::StaleWhileRevalidate(e) if allow_swr => {
                     self.net.client.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
-                    self.revalidate_in_background(url, headers, priority, signed_in);
+                    self.revalidate_in_background(url, headers, priority, signed_in, check.cloned().map(Check::quiet));
                     return Ok(hop_from_entry(&e));
                 }
                 Lookup::StaleWhileRevalidate(e) => {
@@ -2402,13 +2467,21 @@ impl Fetcher {
         let t_req = cache::now_secs();
         let wire = WireRequest { method, url, headers: &send_headers, body: body.map(|b| b.data.as_slice()), priority, incremental, read_timeout: long_idle.then_some(self.idle_timeout.max(self.timeout)), cancel };
         let t0 = std::time::Instant::now();
-        let resp = self.send_through_proxy(&wire, cancellable, asker)?;
+        let resp = self.send_through_proxy(&wire, cancellable, asker, check)?;
         let t_resp = cache::now_secs();
         let live = Some(resp.headers.iter().find(|(k, _)| k == "strict-transport-security").map(|(_, v)| v.clone()).unwrap_or_default());
         if debug_net() {
             eprintln!("[net] {} {} {} -> {} in {:?}", resp.protocol, method, url, resp.status, t0.elapsed());
         }
         if let (Some(c), Some(entry), 304) = (&cache, &stale, resp.status) {
+            // A 304 must never relabel a stored local body as public, or
+            // supply public headers for a local document after rebinding.
+            if let Some(check) = check {
+                if !check.clone().quiet().permits_peer(entry.peer) || entry.peer.map(AddressSpace::of) != resp.peer.map(AddressSpace::of) {
+                    c.invalidate(&key);
+                    return Err(FetchError::Other(DENIED.into()));
+                }
+            }
             self.net.client.stats.cache_revalidated.fetch_add(1, Ordering::Relaxed);
             let mut b = resp.body;
             let _ = std::io::copy(&mut b, &mut std::io::sink());
@@ -2442,6 +2515,7 @@ impl Fetcher {
             // What the user's password opened is not kept: the cache answers
             // other sites too, and would write the password down for `Vary`.
             Some(c) if !signed_in && cache::storable_request(method, resp.status, headers, &resp.headers) => Box::new(CacheTee {
+                peer: resp.peer,
                 inner: decoded,
                 buf: Some(Vec::new()),
                 cache: c.clone(),
@@ -2458,10 +2532,10 @@ impl Fetcher {
             Some(store) => Box::new(crate::rec::RecordTee::new(body, store, method, &url.without_fragment().to_string(), resp.status, &resp.reason, &resp.headers)),
             None => body,
         };
-        Ok(Hop { status: resp.status, reason: Some(resp.reason), headers: resp.headers, body, content_length, h1_framing, body_abort: resp.body_abort, live })
+        Ok(Hop { peer: resp.peer, status: resp.status, reason: Some(resp.reason), headers: resp.headers, body, content_length, h1_framing, body_abort: resp.body_abort, live })
     }
 
-    fn revalidate_in_background(&self, url: &Url, headers: &[(String, RequestHeaderValue)], priority: Priority, signed_in: bool) {
+    fn revalidate_in_background(&self, url: &Url, headers: &[(String, RequestHeaderValue)], priority: Priority, signed_in: bool, check: Option<Check>) {
         let key = url.without_fragment().to_string();
         if !self.net.revalidating.lock().unwrap().insert(key.clone()) {
             return;
@@ -2470,7 +2544,7 @@ impl Fetcher {
         let url = url.clone();
         let headers = headers.to_vec();
         std::thread::spawn(move || {
-            if let Ok(mut h) = me.hop("GET", &url, &headers, None, priority.min(Priority::Low), false, CacheMode::Default, false, false, false, false, None, None, signed_in) {
+            if let Ok(mut h) = me.hop("GET", &url, &headers, None, priority.min(Priority::Low), false, CacheMode::Default, false, false, false, false, None, None, signed_in, check.as_ref()) {
                 let _ = std::io::copy(&mut h.body, &mut std::io::sink());
             }
             me.net.revalidating.lock().unwrap().remove(&key);
@@ -2522,14 +2596,10 @@ impl Fetcher {
 
     /// Send a request; when a proxy is in the way and asks who we are, answer
     /// it. The user is asked for a navigation (`asker`) only.
-    fn send_through_proxy(&self, wire: &WireRequest, cancellable: bool, asker: Option<&Request>) -> Result<crate::client::WireResponse, FetchError> {
+    fn send_through_proxy(&self, wire: &WireRequest, cancellable: bool, asker: Option<&Request>, check: Option<&Check>) -> Result<crate::client::WireResponse, FetchError> {
         let mut bad: Option<Credentials> = None;
         for attempt in 0..=MAX_QUESTIONS {
-            let result = if cancellable {
-                self.net.client.send_cancellable(wire, self.timeout)
-            } else {
-                self.net.client.send(wire, self.timeout)
-            };
+            let result = self.net.client.send_inner(wire, self.timeout, cancellable, check);
             // (Only a proxy may ask this. Its question about a plain request
             // looks like an answer of the server.)
             let headers = match &result {
@@ -2594,6 +2664,7 @@ impl Fetcher {
         origin: &str,
         unsafe_headers: &[String],
         referer: Option<&str>,
+        check: Option<&Check>,
     ) -> Result<(), FetchError> {
         let include_creds = req.credentials == CredentialsMode::Include;
         if let Some(p) = self.net.preflight.get(origin, url, include_creds) {
@@ -2623,7 +2694,7 @@ impl Fetcher {
         h.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
         h.push(("Accept-Language".into(), self.accept_language.clone().into()));
         let cancel = req.cancel.as_ref();
-        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, cancel.is_some(), false, false, cancel, None, false)?;
+        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, cancel.is_some(), false, false, cancel, None, false, check)?;
         // The caller still awaits the actual request's head during preflight.
         let _drain = cancel.zip(hop.body_abort.take()).map(|(token, abort)| token.on_cancel(move || abort.cancel()));
         let _ = std::io::copy(&mut hop.body, &mut std::io::sink());
@@ -2671,6 +2742,7 @@ impl Fetcher {
         if let Some(broker) = &self.network_broker {
             let r = broker.run(req, cancellable, req.redirect_check.as_ref())?;
             return Ok(Outcome {
+                peer: r.peer,
                 url: r.url,
                 status: r.status,
                 reason: r.reason,
@@ -2723,12 +2795,25 @@ impl Fetcher {
         }).cloned().collect();
         let mut redirect_headers = RedirectHeaders::default();
         let secure_client = client.is_secure();
+        let mut network = self.local_network.as_ref().map(|n| n.request(client, self.is_page(req), req.cancel.as_ref()));
+        let mut network_redirect = req.network_redirect.clone();
+        if let (Some(check), Some(from)) = (&mut network, &network_redirect) {
+            check.redirected(from, None);
+        }
         // At most 20 redirects are followed: the 21st response is returned or fails.
         for _hop in 0..=20 {
             if url.port.is_some_and(crate::url::is_bad_port) {
                 return Err(FetchError::Other("Restricted network port".into()));
             }
-            if secure_client && req.dest != Destination::Document && !crate::cookies::is_secure_url(&url) {
+            let mixed = secure_client && req.dest != Destination::Document && !crate::cookies::is_secure_url(&url);
+            let target = req.target_address_space.filter(|s| *s != AddressSpace::Public);
+            let exception = if mixed {
+                network.as_ref().and_then(|c| c.mixed_target(&url, target))
+            } else {
+                None
+            };
+            let check = network.clone().map(|c| c.expecting(target.or(exception)));
+            if mixed && exception.is_none() {
                 mixed_content(&mut url, req.dest)?;
                 if let Some(last) = url_list.last_mut() {
                     *last = url.clone();
@@ -2759,6 +2844,7 @@ impl Fetcher {
                     request.headers = author_headers.clone();
                     request.referer = referrer_source.clone();
                     request.referrer_policy = policy;
+                    request.network_redirect = network_redirect.clone();
                     request.navigation_redirect = Some(NavigationRedirectContext { site, same_site_chain: cookie_ctx.same_site_chain });
                     request.redirect_check = None;
                     request.redirect_handoff = None;
@@ -2811,7 +2897,7 @@ impl Fetcher {
                 }
                 let unsafe_headers = cors::unsafe_header_names(probe.iter().map(|(name, value)| (name.as_str(), value.as_bytes())));
                 if !cors::is_simple_method(&method) || !unsafe_headers.is_empty() {
-                    self.preflight(req, &method, &url, &origin_value, &unsafe_headers, referer.as_deref())?;
+                    self.preflight(req, &method, &url, &origin_value, &unsafe_headers, referer.as_deref(), check.as_ref())?;
                 }
             }
             // Origin header: CORS requests, and unsafe methods.
@@ -2848,7 +2934,7 @@ impl Fetcher {
                 }
                 let asker = self.is_page(req).then_some(req);
                 let signed_in = sign_in.as_ref().is_some_and(|s| s.sent.is_some());
-                let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, cache_mode, true, cancellable, req.mode.is_some(), req.mode.is_some_and(|m| m != RequestMode::Navigate), req.cancel.as_ref(), asker, signed_in)?;
+                let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, cache_mode, true, cancellable, req.mode.is_some(), req.mode.is_some_and(|m| m != RequestMode::Navigate), req.cancel.as_ref(), asker, signed_in, check.as_ref())?;
                 if let Some(policy) = hop.live.as_deref().filter(|policy| !policy.is_empty()) {
                     if self.is_page(req) || self.same_party(client, &url) {
                         self.hsts.note(&url, policy);
@@ -2910,7 +2996,7 @@ impl Fetcher {
             let location = hop.headers.iter().find(|(k, _)| k == "location").map(|(_, v)| native_response_value(v).trim().to_string());
             // A redirect status without a Location is still an opaque redirect in manual mode.
             if is_redirect && location.is_none() && api && (!req.follow_redirects || req.redirect == RedirectMode::Manual) {
-                return Ok(Outcome { url, status: 0, reason: Some(String::new()), headers: Vec::new(), body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind: ResponseType::OpaqueRedirect, url_list, opaque: false, hop_timing_allow, body_abort: hop.body_abort, raw_head: None });
+                return Ok(Outcome { peer: hop.peer, url, status: 0, reason: Some(String::new()), headers: Vec::new(), body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind: ResponseType::OpaqueRedirect, url_list, opaque: false, hop_timing_allow, body_abort: hop.body_abort, raw_head: None });
             }
             if let (true, Some(loc)) = (is_redirect, location) {
                 let redirect_mode = if !req.follow_redirects { RedirectMode::Manual } else { req.redirect };
@@ -2921,7 +3007,7 @@ impl Fetcher {
                         let kind = if api && req.mode != Some(RequestMode::Navigate) { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
                         let (status, headers) = if kind == ResponseType::OpaqueRedirect { (0, Vec::new()) } else { (hop.status, hop.headers) };
                         let reason = if kind == ResponseType::OpaqueRedirect { Some(String::new()) } else { hop.reason };
-                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, opaque: false, hop_timing_allow, body_abort: hop.body_abort, raw_head: None });
+                        return Ok(Outcome { peer: hop.peer, url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, opaque: false, hop_timing_allow, body_abort: hop.body_abort, raw_head: None });
                     }
                     RedirectMode::Follow => {}
                 }
@@ -2978,6 +3064,9 @@ impl Fetcher {
                         site = worse_site(site, fetch_site(client, &next));
                         cookie_ctx.same_site_chain = cookie_ctx.same_site_chain && cookie_ctx.is_same_site(&next);
                         cookie_ctx.safe_method = matches!(method.as_str(), "GET" | "HEAD");
+                        if network.as_mut().is_some_and(|c| c.redirected(&url, hop.peer)) {
+                            network_redirect = Some(url.clone());
+                        }
                         if let Some(handoff) = &req.redirect_handoff {
                             let mut request = req.clone();
                             request.method = method.clone();
@@ -2990,6 +3079,7 @@ impl Fetcher {
                             request.headers = author_headers.clone();
                             request.referer = referrer_source.clone();
                             request.referrer_policy = policy;
+                            request.network_redirect = network_redirect.clone();
                             request.navigation_redirect = Some(NavigationRedirectContext { site, same_site_chain: cookie_ctx.same_site_chain });
                             request.redirect_check = None;
                             request.redirect_handoff = None;
@@ -3040,7 +3130,7 @@ impl Fetcher {
             let reason = if kind == ResponseType::Opaque { Some(String::new()) } else { hop.reason };
             let opaque = req.mode.is_none_or(|mode| mode == RequestMode::NoCors)
                 && client.origin().is_some_and(|own| url_list.iter().any(|url| url.is_http() && url.origin() != own));
-            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, opaque, hop_timing_allow, body_abort: hop.body_abort, raw_head });
+            return Ok(Outcome { peer: hop.peer, url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, opaque, hop_timing_allow, body_abort: hop.body_abort, raw_head });
         }
         Err(FetchError::Other("too many redirects".into()))
     }
@@ -3169,7 +3259,7 @@ impl Fetcher {
                     return;
                 }
             };
-            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason, opaque: _, raw_head: _, hop_timing_allow: _ } = outcome;
+            let Outcome { peer: _, url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason, opaque: _, raw_head: _, hop_timing_allow: _ } = outcome;
             let (content_type, charset) = wire_content_type(&headers);
             if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
                 log.finish(id, status, &content_type, content_length, None);
@@ -3325,7 +3415,7 @@ fn wire_validators(headers: Vec<(String, String)>) -> impl Iterator<Item = (Stri
 
 fn hop_from_entry(e: &CacheEntry) -> Hop {
     let len = e.body.len() as u64;
-    Hop { status: e.status, reason: None, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), h1_framing: None, body_abort: None, live: None }
+    Hop { peer: e.peer, status: e.status, reason: None, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), h1_framing: None, body_abort: None, live: None }
 }
 
 /// `AsRef<[u8]>` over shared bytes (cache bodies are not copied).
@@ -3383,6 +3473,7 @@ impl Fetcher {
     pub(crate) fn run_for_broker(&self, req: &Request, cancellable: bool) -> Result<BrokeredResponse, FetchError> {
         let o = self.run_for_orb(req, cancellable)?;
         Ok(BrokeredResponse {
+            peer: o.peer,
             url: o.url,
             status: o.status,
             reason: o.reason,
@@ -3693,6 +3784,9 @@ pub fn fetch(url: &Url) -> Result<Response, FetchError> {
 pub fn fetch_many(urls: &[Url], parallelism: usize) -> Vec<Result<Response, FetchError>> {
     Fetcher::default().fetch_many(urls, parallelism)
 }
+
+#[cfg(test)]
+mod local_network_tests;
 
 #[cfg(test)]
 mod tests {

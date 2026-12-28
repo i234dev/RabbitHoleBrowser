@@ -963,6 +963,7 @@ impl EngineEnv<'_> {
     fn page_fetcher(&self) -> rabbithole_net::Fetcher {
         let mut fetcher = self.engine.loader.fetcher.clone();
         fetcher.local_files = crate::page_files(self.page.local_files);
+        fetcher.restrict_local_network(self.page.network_restrictions);
         crate::report_timings_to(&mut fetcher, &self.page.resource_timings);
         fetcher
     }
@@ -2030,6 +2031,7 @@ impl HostEnv for EngineEnv<'_> {
         // Not this page's fetcher: no local files, no timing observer.
         let mut fetcher = self.engine.loader.fetcher.clone();
         fetcher.local_files = crate::page_files(false);
+        fetcher.restrict_local_network(self.page.network_restrictions);
         fetcher.timing = None;
         Some(fetcher)
     }
@@ -2076,14 +2078,14 @@ impl HostEnv for EngineEnv<'_> {
         self.open_websocket_for(url, protocols, &client)
     }
     fn open_websocket_for(&mut self, url: Url, protocols: Vec<String>, client: &Initiator) -> Option<Result<rabbithole_net::WebSocket, String>> {
-        Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, client, None))
+        Some(rabbithole_net::WebSocket::connect(&self.page_fetcher(), &url, &protocols, client, None))
     }
     fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
         let client = self.page.client();
         self.open_event_source_for(url, with_credentials, &client)
     }
     fn open_event_source_for(&mut self, url: Url, with_credentials: bool, client: &Initiator) -> Option<Result<rabbithole_net::EventSource, String>> {
-        Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), client, None))
+        Some(rabbithole_net::EventSource::connect(&self.page_fetcher(), &url, with_credentials, Some(&self.page.url), client, None))
     }
     fn image_pixels(&mut self, node: NodeId, honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
         let img = self.canvas_image(node, honor_orientation)?;
@@ -4951,6 +4953,39 @@ impl EngineEnv<'_> {
 #[cfg(test)]
 mod request_client_tests {
     use super::*;
+
+    #[test]
+    fn same_origin_srcdoc_restricts_its_loader_and_worker_without_changing_the_parent() {
+        use rabbithole_net::local_network::{AddressSpace, LocalNetwork, Permission, PermissionScope};
+        use rabbithole_script::HostEnv;
+        struct Granted;
+        impl Permission for Granted {
+            fn decision(&self, _: &str, _: AddressSpace) -> Option<bool> { Some(true) }
+            fn allows(&self, _: &str, _: AddressSpace, _: bool, _: &PermissionScope) -> bool {
+                panic!("no connection during a state query")
+            }
+        }
+        let mut engine = Engine::new_bundled_fonts_only();
+        let authority = LocalNetwork::new(std::sync::Arc::new(Granted));
+        let url = Url::parse_absolute("https://page.test/").unwrap();
+        authority.delivered(&url, Some("192.0.2.1".parse().unwrap()), true, true);
+        engine.loader.fetcher.local_network = Some(authority);
+        let view = Viewport { width: 120.0, height: 80.0 };
+        let source = r#"<iframe allow="local-network 'none'" srcdoc=""></iframe>"#;
+        let parent = engine.build_page_unscripted(engine.loader.load_html(source, url.clone(), view), view);
+        let node = parent.doc.find_element("iframe").unwrap();
+        let mut loader = engine.loader.for_files_of(&parent);
+        loader.frame_network_policy(&parent, node, false);
+        let loaded = loader.load_srcdoc("", Url::parse_absolute("about:srcdoc").unwrap(), url.clone(), view);
+        let mut frame = engine.build_page_unscripted(loaded, view);
+        let mut env = EngineEnv { engine: &engine, page: &mut frame };
+        let client = Initiator::of(&url);
+        for f in [env.page_fetcher(), env.detached_fetcher().unwrap()] {
+            assert_eq!(f.network_permission(&client, AddressSpace::Local), Some(false));
+            assert_eq!(f.network_permission(&client, AddressSpace::Loopback), Some(true));
+        }
+        assert_eq!(engine.loader.for_files_of(&parent).fetcher.network_permission(&client, AddressSpace::Local), Some(true));
+    }
 
     /// A request that names no client goes out as the document's own.
     #[test]

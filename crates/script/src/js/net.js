@@ -333,7 +333,7 @@
 
   const requestInitNames = ['body', 'cache', 'credentials', 'duplex', 'headers', 'integrity',
     'keepalive', 'method', 'mode', 'priority', 'redirect', 'referrer', 'referrerPolicy',
-    'signal', 'window'];
+    'signal', 'targetAddressSpace', 'window'];
   function snapshotRequestInit(init) {
     if (init == null) return init;
     if (typeof init !== 'object' && typeof init !== 'function') throw new TypeError('Request init must be a dictionary');
@@ -515,7 +515,7 @@
     });
   }
   defaults(g.Response, { ok: function () { return this.status >= 200 && this.status < 300; }, status: 200, statusText: '', type: 'default', url: '', redirected: false, headers: () => new g.Headers() });
-  defaults(g.Request, { method: 'GET', url: '', headers: () => new g.Headers(), destination: '', referrer: 'about:client', referrerPolicy: '', mode: 'cors', credentials: 'same-origin', cache: 'default', redirect: 'follow', integrity: '', keepalive: false, isReloadNavigation: false, isHistoryNavigation: false, signal: () => new AbortController().signal, duplex: 'half', targetAddressSpace: 'unknown' });
+  defaults(g.Request, { method: 'GET', url: '', headers: () => new g.Headers(), destination: '', referrer: 'about:client', referrerPolicy: '', mode: 'cors', credentials: 'same-origin', cache: 'default', redirect: 'follow', integrity: '', keepalive: false, isReloadNavigation: false, isHistoryNavigation: false, signal: () => new AbortController().signal, duplex: 'half' });
   // Abort rejects with the original reason. Transport cancellation remains an
   // environment concern; dropping the native SW receiver cancels interception.
   const fetchNative = g.fetch;

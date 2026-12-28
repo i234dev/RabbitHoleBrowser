@@ -38,6 +38,24 @@ pub(crate) fn permission_override(realm: &mut Realm, _this: Value, args: &[Value
         Some(v) => realm.to_rust_string(v.clone())?,
         None => return Ok(Value::Undefined),
     };
+    use rabbithole_net::local_network::AddressSpace;
+    let space = match name.as_str() {
+        "local-network" => Some(AddressSpace::Local),
+        "loopback-network" => Some(AddressSpace::Loopback),
+        _ => None,
+    };
+    if let Some(space) = space {
+        let decision = crate::env::with_env(|env| {
+            let fetcher = env.detached_fetcher().filter(|f| f.checks_local_network())?;
+            if !env.permissions_policy_allows(&name, true) { return Some("denied"); }
+            Some(match fetcher.network_permission(&env.client(), space) {
+                Some(true) => "granted",
+                Some(false) => "denied",
+                None => "prompt",
+            })
+        });
+        if let Some(state) = decision { return Ok(Value::str(state)); }
+    }
     let found = store().lock().unwrap().get(&name).cloned();
     Ok(found.map_or(Value::Undefined, |s| Value::str(&s)))
 }
@@ -70,6 +88,7 @@ pub const POLICY_FEATURES: &[(&str, bool)] = &[
     ("picture-in-picture", false), ("publickey-credentials-get", true), ("screen-wake-lock", true), ("serial", true),
     ("speaker-selection", true), ("storage-access", false), ("sync-xhr", false), ("usb", true), ("web-share", true), ("deferred-fetch", true), ("deferred-fetch-minimal", false),
     ("window-management", true), ("xr-spatial-tracking", true),
+    ("local-network", true), ("loopback-network", true),
 ];
 
 /// `N.permissionsPolicy(feature)`: is the feature enabled in this document?
