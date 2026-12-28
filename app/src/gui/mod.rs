@@ -2272,15 +2272,15 @@ impl App {
                 let hp = self.profile.history_path();
                 match path.as_str() {
                     "clear" => {
-                        self.history.clear(&hp);
+                        if !self.options.private { self.history.clear(&hp); }
                         self.forget_hosts(None);
                     }
-                    "delete" => {
+                    "delete" if !self.options.private => {
                         if let Some(u) = &raw_q {
                             self.history.remove_url(u, &hp);
                         }
                     }
-                    "delete-day" => {
+                    "delete-day" if !self.options.private => {
                         if let Some(d) = raw_q.as_deref().and_then(|d| d.parse::<u64>().ok()) {
                             self.history.remove_day(d, &hp);
                         }
@@ -2397,7 +2397,7 @@ impl App {
             "data" => {
                 let msg = match path.as_str() {
                     "clear-history" => {
-                        self.history.clear(&self.profile.history_path());
+                        if !self.options.private { self.history.clear(&self.profile.history_path()); }
                         self.forget_hosts(None);
                         "History cleared".to_string()
                     }

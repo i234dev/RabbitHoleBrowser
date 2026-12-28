@@ -474,13 +474,31 @@ fn window_quad(dest: IRect) -> Quad {
     Quad { source: Source::Window, dest, src: (dest.x, dest.y), blend: Blend::Opaque, opacity: 1.0, xf: None }
 }
 
+// The UI builds plans for one window at a time. This scratch cache can
+// retain layer pixels even after the last page and GPU texture are gone.
+type InkEntry = (TabId, u16, u64, Option<Arc<InkBuf>>);
+static INK: std::sync::Mutex<Vec<InkEntry>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(any(test, target_os = "android"))]
+pub(in crate::gui) fn clear_window_ink() {
+    INK.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+#[cfg(test)]
+#[test]
+fn switching_profiles_releases_cached_animation_pixels() {
+    let ink = Arc::new(InkBuf { px: vec![42], size: (1, 1), origin: (0, 0) });
+    let pixels = Arc::downgrade(&ink);
+    INK.lock().unwrap().push((u64::MAX, 0, 7, Some(ink)));
+    clear_window_ink();
+    assert!(pixels.upgrade().is_none());
+}
+
 /// The ink buffer of an animated layer and a signature of the tiles it was
 /// made from, kept while the same tiles are shown (assembling it copies the
 /// layer's tiles).
 fn ink_of(tab: TabId, t: &crate::gui::content::TiledFrame, layer: usize) -> Option<(Arc<InkBuf>, u64)> {
     use std::hash::{Hash, Hasher};
-    use std::sync::Mutex;
-    static MEMO: Mutex<Vec<(TabId, u16, u64, Option<Arc<InkBuf>>)>> = Mutex::new(Vec::new());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let info = &t.tree.layers[layer];
     (info.origin_dev, info.size_dev).hash(&mut h);
@@ -494,7 +512,7 @@ fn ink_of(tab: TabId, t: &crate::gui::content::TiledFrame, layer: usize) -> Opti
         }
     }
     let sig = h.finish();
-    let mut memo = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    let mut memo = INK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(m) = memo.iter().find(|m| m.0 == tab && m.1 == layer as u16 && m.2 == sig) {
         return m.3.clone().map(|i| (i, sig));
     }

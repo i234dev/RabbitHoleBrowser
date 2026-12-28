@@ -44,6 +44,13 @@ impl Screen {
         }
     }
 
+    // The in-process paint helper indexes mail by (tab, epoch), without
+    // an event sink. Reserve a different range on every private opening,
+    // including while a worker of the previous one is winding down.
+    fn first_epoch(self) -> u64 {
+        ((self.window() as u64) << 32) | 1
+    }
+
     fn confirm(&mut self, ticket: i64, ready: bool) -> bool {
         if *self != Self::Protecting(ticket) { return false; }
         *self = if ready { Self::Private(ticket) } else { Self::Normal };
@@ -131,6 +138,7 @@ impl App {
         memlog::apply_device_limits(&private.engine.loader);
         private.proxy = Some(proxy);
         private.screen = protected;
+        private.next_epoch = protected.first_epoch();
         self.pass_window(&mut private);
         let normal = Box::new(std::mem::replace(self, private));
         self.parked = Some(Parked { normal, renderers, owner });
@@ -155,6 +163,7 @@ impl App {
         if self.page_fullscreen { self.leave_page_fullscreen(); }
         self.windowless_size = self.window_size();
         self.presenter.change_window();
+        gpu::scene::clear_window_ink();
     }
 
     /// Activity resources move, browser data stays behind. The native
@@ -254,6 +263,8 @@ mod tests {
         assert!(screen.confirm(2, true));
         assert_eq!(screen.window(), 2);
         assert!(!screen.posted(2));
+        assert_ne!(screen.first_epoch(), Screen::Normal.first_epoch());
+        assert_ne!(screen.first_epoch(), Screen::Private(1).first_epoch());
         screen = Screen::Redrawing(2);
         assert_eq!(screen.window(), 0);
         assert_eq!(screen.returning(), Some(2));
