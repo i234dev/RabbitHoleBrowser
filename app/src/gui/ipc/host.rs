@@ -1780,8 +1780,9 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 return true;
             }
             if let FromContent::Committed { url, opaque, .. } = &msg {
-                let delivered = entry.embedded.is_some() || lock(&entry.policy).commit(url);
-                if !delivered || *opaque {
+                let initial_blank = entry.binding.as_ref().is_some_and(|binding| binding.initial_blank);
+                let keep_network = entry.embedded.is_some() || lock(&entry.policy).commit(url, initial_blank);
+                if !keep_network || *opaque {
                     if let Some(network) = &lock(&entry.loader).fetcher.local_network {
                         network.forget_document();
                     }

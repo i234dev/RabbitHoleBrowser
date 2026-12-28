@@ -1051,6 +1051,9 @@ impl ContentHandle {
 
 impl Drop for ContentHandle {
     fn drop(&mut self) {
+        // A manifest, icon or worker request can outlive the content handle.
+        // Invalidate its document even if the request kept a loader clone.
+        if let Some(network) = &self.local_network { network.forget_document(); }
         // The thread exits when it next looks at its inbox (a busy one
         // finishes its current task first, its script stopped after
         // `CLOSE_GRACE`; its messages are then ignored).

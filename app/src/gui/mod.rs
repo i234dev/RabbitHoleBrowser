@@ -1160,8 +1160,17 @@ impl App {
         };
         let mut config = self.content_config(tab_id, view, Some(binding), site);
         let network = self.network_for_tab(tab_id, epoch);
-        if let Some(parent) = self.tabs.iter().find(|t| t.id == tab_id)
-            .and_then(|t| t.content.as_ref()).and_then(|h| h.local_network.as_ref()) {
+        let parent = match reserved {
+            // The new tab's initial about:blank inherits from its creator,
+            // including when noopener hid the opener from script.
+            Some(id) => self.browsing_contexts.creator(id).and_then(|(opener, owner)| {
+                let origin = self.browsing_contexts.info(id)?.origin;
+                self.document_network(opener, owner, &Initiator::page(&origin)?)
+            }),
+            None => self.tabs.iter().find(|t| t.id == tab_id)
+                .and_then(|t| t.content.as_ref()).and_then(|h| h.local_network.as_ref()),
+        };
+        if let Some(parent) = parent {
             network.inherit(parent);
         }
         config.loader.fetcher.local_network = Some(network);
@@ -3317,7 +3326,8 @@ impl App {
             }
             FromContent::ShortcutLinks(links) => {
                 if let Some(links) = self.asked_shortcut(idx, links) {
-                    self.pin_shortcut(links);
+                    let network = self.document_network(tab_id, epoch, &Initiator::of(&links.page)).cloned();
+                    self.pin_shortcut(links, network);
                 }
             }
             FromContent::Console(lines) => {

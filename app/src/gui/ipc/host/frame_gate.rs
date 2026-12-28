@@ -74,14 +74,17 @@ impl DocumentPolicy {
     /// A document delivered since the last commit is this one, whatever the
     /// renderer calls it. Without one (service worker, generated page) a
     /// same-origin document keeps the header, another origin has none.
-    pub(super) fn commit(&mut self, url: &Url) -> bool {
+    /// Only the first blank in a browser-reserved popup may keep the
+    /// creator's network provenance without a response of its own.
+    pub(super) fn commit(&mut self, url: &Url, initial_blank: bool) -> bool {
         let origin = url.origin();
+        let inherited = initial_blank && self.committed.is_none() && self.delivered.is_none() && url.is_blank_document();
         let network_response = self.delivered.as_ref().is_some_and(|(source, _)| source.origin() == origin);
         self.committed = match self.delivered.take() {
             Some((_, header)) => Some((origin, header)),
             None => self.committed.take().filter(|(known, _)| *known == origin),
         };
-        network_response
+        inherited || network_response
     }
 
     /// A top-level document has no containers: all features are its to pass

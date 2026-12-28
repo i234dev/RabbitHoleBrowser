@@ -103,6 +103,29 @@ fn dismissed_expired_cancelled_and_unowned_questions_never_create_a_decision() {
 }
 
 #[test]
+fn a_popup_takes_a_snapshot_but_a_shortcut_still_belongs_to_the_live_page() {
+    use rabbithole_engine::net::Initiator;
+    let _guard = lock();
+    let (mut app, id) = browser("network-opener");
+    let authority = app.network_for_tab(id, 7);
+    let page = origin_url(ORIGIN).unwrap();
+    let client = Initiator::of(&page);
+    authority.delivered(&page, Some("192.0.2.1".parse().unwrap()), true, true);
+    let at = app.active;
+    app.tabs[at].content.as_mut().unwrap().local_network = Some(authority);
+    assert!(app.document_network(id, 6, &client).is_none());
+    assert!(app.document_network(id + 1, 7, &client).is_none());
+    assert!(app.document_network(id, 7, &Initiator::default()).is_none());
+    assert!(app.document_network(id, 7, &Initiator::page("https://page.test").unwrap()).is_none());
+    let shortcut = app.document_network(id, 7, &client).unwrap().clone();
+    let popup = app.network_for_tab(id + 1, 8);
+    popup.inherit(&shortcut);
+    app.tabs[at].content = None;
+    assert!(!shortcut.represents(&client));
+    assert!(popup.represents(&client));
+}
+
+#[test]
 fn permissions_api_reads_only_the_active_origins_eligible_decisions() {
     let _guard = lock();
     let (app, id) = browser("network-query");

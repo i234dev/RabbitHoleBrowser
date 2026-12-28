@@ -382,6 +382,20 @@ fn the_browser_decides_an_embedded_documents_features_at_approval() {
 }
 
 #[test]
+fn only_the_initial_blank_of_a_popup_inherits_network_provenance() {
+    let blank = url("about:blank");
+    let mut popup = DocumentPolicy::default();
+    assert!(popup.commit(&blank, true));
+    assert!(!popup.commit(&blank, true));
+    let mut other = DocumentPolicy::default();
+    assert!(!other.commit(&blank, false));
+    let mut page = DocumentPolicy::default();
+    page.delivered(&url(CHILD), &[]);
+    assert!(page.commit(&url(CHILD), true));
+    assert!(!page.commit(&blank, true));
+}
+
+#[test]
 fn the_owners_header_is_the_one_the_browser_delivered() {
     let header = [("permissions-policy".to_string(), "camera=()".to_string())];
     let mut record = DocumentPolicy::default();
@@ -389,12 +403,12 @@ fn the_owners_header_is_the_one_the_browser_delivered() {
     record.delivered(&url(CHILD), &header);
     assert_eq!(record.sender(), owner(None), "not committed yet");
     // Whatever URL the renderer says it committed.
-    record.commit(&url(FOREIGN));
+    assert!(!record.commit(&url(FOREIGN), false));
     assert_eq!(record.sender(), owner(Some("camera=()")));
     // A document the broker did not deliver keeps it only on the same origin.
-    record.commit(&url("https://foreign.test/other"));
+    assert!(!record.commit(&url("https://foreign.test/other"), false));
     assert_eq!(record.sender(), owner(Some("camera=()")));
-    record.commit(&url(CHILD));
+    assert!(!record.commit(&url(CHILD), false));
     assert_eq!(record.sender(), owner(None));
 }
 

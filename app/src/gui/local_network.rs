@@ -8,9 +8,19 @@ pub use prompt::Message;
 pub(super) use prompt::Prompt;
 
 use rabbithole_engine::net::local_network::{AddressSpace, LocalNetwork};
-use rabbithole_engine::net::Url;
+use rabbithole_engine::net::{Initiator, Url};
 use rabbithole_engine::{feature_bit, own_features, FeatureSet, ALL_FEATURES};
 use std::net::IpAddr;
+
+impl super::App {
+    /// A browser operation on behalf of a page must use the live owner of
+    /// that origin. The active tab may have changed since it was requested.
+    pub(super) fn document_network(&self, tab: u64, epoch: u64, client: &Initiator) -> Option<&LocalNetwork> {
+        let handle = self.tabs.get(self.tab_index(tab)?)?.content.as_ref()?;
+        if handle.epoch != epoch { return None; }
+        handle.local_network.as_ref().filter(|network| network.represents(client))
+    }
+}
 
 fn features(url: &Url, headers: &[(String, String)], inherited: FeatureSet, ancestors: &[String]) -> (bool, bool) {
     if url.scheme != "https" || ancestors.iter().any(|a| {
