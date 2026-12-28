@@ -17,6 +17,7 @@
 //! wheel X Y DX DY      (CSS viewport pixels, positive right/down, no wait)
 //! click-text TEXT      (script click on the first link or button with that text)
 //! type TEXT | key NAME (Enter, Tab, Escape, ArrowDown, ...)
+//! key-now NAME         (same key, no event loop turn before the next command)
 //! eval JS | expect-eval JS EXPECTED | expect-url SUBSTRING | expect-tabs N
 //! wait-eval JS EXPECTED    (poll a read-only expression for up to 20 seconds)
 //! wait-tabs N              (wait up to 20 seconds for N open tabs)
@@ -462,7 +463,7 @@ impl Session {
                 self.pump(Duration::from_millis(200));
                 Ok(String::new())
             }
-            "key" => {
+            "key" | "key-now" => {
                 need("a key name")?;
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 {
@@ -475,7 +476,7 @@ impl Session {
                         "Escape" => Some(NamedKey::Escape),
                         _ => None,
                     }) {
-                        self.pump(SETTLE);
+                        if cmd == "key" { self.pump(SETTLE); }
                         return Ok(String::new());
                     }
                 }
@@ -488,7 +489,7 @@ impl Session {
                         self.app.send_active(ToContent::Key(super::content::KeyInput { key: arg.to_string(), code, text, mods: Modifiers::default(), repeat: false, pressed, clipboard: None }));
                     }
                 }
-                self.pump(SETTLE);
+                if cmd == "key" { self.pump(SETTLE); }
                 Ok(String::new())
             }
             "eval" => {
