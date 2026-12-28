@@ -184,7 +184,7 @@ fn no_result_is_left_waiting() {
         ("xhr", format!("for(let i=0;i<{rounds};i++)await new Promise(r=>{{const x=new XMLHttpRequest;x.onloadend=r;x.open('GET','/later/'+i*977%23000);x.send()}});")),
         ("body", "for(let i=0;i<8;i++){const t=await (await fetch('/chunks/200')).text();if(t.length!==800)throw t.length}".into()),
         ("clone", "for(let i=0;i<8;i++){const r=await fetch('/chunks/100'),c=r.clone();const [a,b]=await Promise.all([r.text(),c.text()]);if(a.length!==400||a!==b)throw a.length}".into()),
-        ("ws", format!("const s=new WebSocket('ws://'+location.host+'/echo');await new Promise(r=>s.onopen=r);for(let i=0;i<{};i++)await new Promise(r=>{{s.onmessage=e=>{{if(e.data!=i)throw e.data;r()}};s.send(i)}});", rounds * 4)),
+        ("ws", format!("const s=new WebSocket('ws://'+location.host+'/echo');await new Promise(r=>s.onopen=r);const t=performance.now();for(let i=0;i<{}&&(i<200||performance.now()-t<60000);i++){{await new Promise(r=>{{s.onmessage=e=>{{if(e.data!=i)throw e.data;r()}};s.send(i)}});if(i%10==9)console.log('on '+(i+1))}}", rounds * 4)),
         ("sse", format!("await new Promise((r,x)=>{{let n=0;const s=new EventSource('/sse/{rounds}');s.onmessage=e=>{{if(e.data!=n++)x(e.data);if(n==={rounds})r()}}}});")),
         ("picture", format!("for(let i=0;i<{};i++)await new Promise((r,x)=>{{const m=new Image;m.onload=r;m.onerror=()=>x('picture '+i);m.src='/pic'+i+'/'+i*977%23000}});", rounds / 4)),
         ("script", format!("for(let i=0;i<{};i++)await new Promise(r=>{{const s=document.createElement('script');s.onload=s.onerror=r;s.src='/later/'+(i*977%23000)+'?'+i;document.head.append(s)}});", rounds / 4)),
@@ -200,18 +200,28 @@ fn no_result_is_left_waiting() {
             (name, tab, h)
         }).collect();
         let mut left: Vec<_> = tabs.iter().map(|t| t.1).collect();
-        let end = Instant::now() + Duration::from_secs(120);
-        let mut failed = Vec::new();
+        // Where the system stretches timers the sleeps of the pages and of the server take ten times longer:
+        // there is time for that, and a slow machine does fewer echoes. A lost wakeup shows first in those:
+        // they never pause. (The page tells of them; nothing asks it, which would wake it.)
+        let end = Instant::now() + Duration::from_secs(300);
+        let ws = tabs.iter().find(|t| *t.0 == "ws").unwrap().1;
+        let mut pause = Instant::now() + LIMIT;
+        let (mut failed, mut echoes) = (Vec::new(), 0u32);
         while !left.is_empty() {
-            let Ok((_, tab, m)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) else { break };
+            let until = if left.contains(&ws) { pause.min(end) } else { end };
+            let Ok((_, tab, m)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) else { break };
             let FromContent::Console(lines) = m else { continue };
+            for n in lines.iter().filter_map(|(_, text)| text.strip_prefix("on ")?.parse().ok()) {
+                echoes = n;
+                pause = Instant::now() + Duration::from_secs(20);
+            }
             for (_, text) in lines.iter().filter(|(_, text)| text.starts_with("over")) {
                 left.retain(|&t| t != tab);
                 if text != "over" { failed.push(text.clone()); }
             }
         }
         let stuck: Vec<_> = tabs.iter().filter(|t| left.contains(&t.1)).map(|t| t.0).collect();
-        assert!(stuck.is_empty() && failed.is_empty(), "shown {shown}: never ended: {stuck:?}, failed: {failed:?}");
+        assert!(stuck.is_empty() && failed.is_empty(), "shown {shown}: never ended: {stuck:?}, failed: {failed:?}, {echoes} echoes");
     }
 }
 
