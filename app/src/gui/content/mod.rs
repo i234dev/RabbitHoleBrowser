@@ -768,6 +768,8 @@ impl ToContent {
 
 /// The UI side of a tab's content thread.
 pub struct ContentHandle {
+    /// The browser's trusted document cell, independent of the process pool.
+    pub(super) local_network: Option<rabbithole_engine::net::local_network::LocalNetwork>,
     loads: LoadQueue,
     #[allow(dead_code)]
     pub tab_id: u64,
@@ -835,6 +837,7 @@ impl ContentHandle {
         #[cfg(test)]
         if STAND_IN_RENDERERS.get() {
             let (mut handle, _) = Self::detached(tab_id, epoch, config.site);
+            handle.local_network = config.loader.fetcher.local_network;
             // No such process: only the browser's bookkeeping sees it.
             handle.renderer_pid = Some(i32::MAX as u32);
             return handle;
@@ -843,6 +846,7 @@ impl ContentHandle {
         if super::ipc::host::enabled() {
             return Self::spawn_remote(tab_id, epoch, config, sink);
         }
+        let local_network = config.loader.fetcher.local_network.clone();
         let (tx, rx) = channel();
         let window_context = config.window_context.clone();
         let loads = window_context.as_ref().and_then(|b| b.loads.clone()).unwrap_or_default();
@@ -860,12 +864,13 @@ impl ContentHandle {
             if let Some(binding) = &window_context { binding.renderer_gone(); }
             failed_sink(tab_id, epoch, FromContent::Crashed(format!("Could not start content thread: {e}")));
         }
-        ContentHandle { loads, tab_id, epoch, recovery_url: None, tx, busy, stop, window_context, renderer_pid: None, site, admission_rejected: false }
+        ContentHandle { local_network, loads, tab_id, epoch, recovery_url: None, tx, busy, stop, window_context, renderer_pid: None, site, admission_rejected: false }
     }
 
     /// The tab's content runs in a renderer process.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn spawn_remote(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink) -> ContentHandle {
+        let local_network = config.loader.fetcher.local_network.clone();
         let window_context = config.window_context.clone();
         let loads = window_context.as_ref().and_then(|b| b.loads.clone()).unwrap_or_default();
         let site = config.site.clone();
@@ -898,7 +903,7 @@ impl ContentHandle {
                 None
             }
         };
-        ContentHandle { loads, tab_id, epoch, recovery_url: None, tx, busy, stop: StopSignal::default(), window_context, renderer_pid: pid, site, admission_rejected }
+        ContentHandle { local_network, loads, tab_id, epoch, recovery_url: None, tx, busy, stop: StopSignal::default(), window_context, renderer_pid: pid, site, admission_rejected }
     }
 
     pub fn context_id(&self) -> Option<u64> { self.window_context.as_ref().map(|binding| binding.id) }
@@ -1037,7 +1042,7 @@ impl ContentHandle {
     /// A handle nothing serves: the test reads what was sent to it.
     pub(in crate::gui) fn detached(tab_id: u64, epoch: u64, site: Option<String>) -> (ContentHandle, impl Fn() -> Vec<ToContent>) {
         let (tx, rx) = channel();
-        let handle = ContentHandle { loads: Default::default(), tab_id, epoch, recovery_url: None, tx, busy: Arc::default(), stop: StopSignal::default(), window_context: None, renderer_pid: None, site, admission_rejected: false };
+        let handle = ContentHandle { local_network: None, loads: Default::default(), tab_id, epoch, recovery_url: None, tx, busy: Arc::default(), stop: StopSignal::default(), window_context: None, renderer_pid: None, site, admission_rejected: false };
         (handle, move || rx.try_iter().filter_map(|m| match m { Inbox::Ui(msg) => Some(msg), _ => None }).collect())
     }
 }

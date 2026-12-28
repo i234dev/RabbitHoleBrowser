@@ -683,10 +683,15 @@ impl Process {
     fn fetcher_for(&self, tab: Option<&TabEntryRef>, credentials: bool) -> Fetcher {
         let settings = lock(&self.net);
         let mut fetcher = settings.fetcher.clone();
+        let block_trackers = settings.block_trackers;
+        drop(settings);
         // ORB is applied per stream by the broker, which logs and tracks media.
         fetcher.orb = false;
         match tab {
             Some(t) => {
+                if let Some(network) = &lock(&t.entry.loader).fetcher.local_network {
+                    fetcher.local_network = Some(network.clone());
+                }
                 let s = lock(&t.entry.settings);
                 let top = lock(&t.entry.top).clone();
                 // No navigation yet: no page to be exempt.
@@ -696,7 +701,7 @@ impl Process {
                 fetcher.blocked_requests = t.entry.blocked.clone();
             }
             None => {
-                fetcher.block_trackers = settings.block_trackers;
+                fetcher.block_trackers = block_trackers;
                 // The process of a frame of another site: no page's own site.
                 if self.partition.is_some() { fetcher.top_page = Url::parse_absolute("about:blank"); }
             }
@@ -1303,6 +1308,11 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
 /// The browser-side fetcher of a process, from the tab's loader template.
 fn net_settings(config: &ContentConfig) -> NetSettings {
     let mut fetcher = config.loader.fetcher.clone();
+    // Never use the first tab's document or permission prompt for a
+    // different tab, an unbound worker or an anonymous IPC request.
+    if fetcher.local_network.is_some() {
+        fetcher.local_network = Some(Default::default());
+    }
     // The renderer reports its own network events and timings; downloads and
     // everything else keep their own paths.
     fetcher.observer = None;
@@ -1769,8 +1779,13 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 }
                 return true;
             }
-            if let (None, FromContent::Committed { url, .. }) = (&entry.embedded, &msg) {
-                lock(&entry.policy).commit(url);
+            if let FromContent::Committed { url, opaque, .. } = &msg {
+                let delivered = entry.embedded.is_some() || lock(&entry.policy).commit(url);
+                if !delivered || *opaque {
+                    if let Some(network) = &lock(&entry.loader).fetcher.local_network {
+                        network.forget_document();
+                    }
+                }
             }
             match msg {
                 FromContent::RemoteFrames(mut snapshot) => {
@@ -2388,6 +2403,8 @@ fn start_download(process: &Process, entry: &TabEntry, tab: u64, epoch: u64, req
             return;
         }
         let mut loader = loader;
+        // A renderer's download is never a user-typed navigation.
+        loader.fetcher.framed = true;
         if !plan.credentials {
             loader.fetcher.cookies = None;
             loader.fetcher.cookie_broker = None;
@@ -2715,7 +2732,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     // Authorize a single embedded commit after all response checks, using
     // the original headers even when Fetch would hide them from a renderer.
     let headers = response.raw_head.as_ref().map_or(response.headers.as_slice(), |(_, headers)| headers.as_slice());
-    match guard.approve_delivery(&response.url, headers, tab.as_deref()) {
+    match guard.approve_delivery(&response.url, response.peer, response.status, headers, tab.as_deref()) {
         // What the frames above gave this document, before its response:
         // the renderer's scripts must find it in place.
         Ok(Some(features)) => if let Some(t) = tab.as_ref() {

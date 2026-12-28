@@ -136,11 +136,15 @@ pub fn spawn(job: LoadJob, deliver: impl Fn(LoadResult) + Send + 'static, downlo
         .unwrap_or_else(|e| eprintln!("rabbithole: could not spawn loader thread: {e}"));
 }
 
-fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEvent)) {
+fn run(mut job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEvent)) {
     // (A navigation or a reload asks again for what could not be fetched.)
     job.loader.retry_failed_images();
     let result = match job.response {
         Some(response) => {
+            // A synthetic document supplies no trustworthy peer.
+            if !matches!(response.status, 204 | 205) {
+                if let Some(network) = &job.loader.fetcher.local_network { network.forget_document(); }
+            }
             if matches!(response.status, 204 | 205) {
                 Ok(Loaded::NoContent)
             } else if rabbithole_engine::is_download(response.header("content-disposition"), &response.content_type) {
@@ -159,6 +163,7 @@ fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEv
         },
         None => {
             let _top_level = TopLevelGuard::set();
+            job.request.document_response = Some(super::local_network::direct);
             job.loader.load_request(&job.request, job.viewport)
         }
     };

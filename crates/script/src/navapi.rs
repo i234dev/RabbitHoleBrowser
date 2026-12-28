@@ -70,6 +70,7 @@ pub const POLICY_FEATURES: &[(&str, bool)] = &[
     ("picture-in-picture", false), ("publickey-credentials-get", true), ("screen-wake-lock", true), ("serial", true),
     ("speaker-selection", true), ("storage-access", false), ("sync-xhr", false), ("usb", true), ("web-share", true), ("deferred-fetch", true), ("deferred-fetch-minimal", false),
     ("window-management", true), ("xr-spatial-tracking", true),
+    ("local-network", true), ("loopback-network", true),
 ];
 
 /// `N.permissionsPolicy(feature)`: is the feature enabled in this document?

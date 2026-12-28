@@ -423,6 +423,9 @@ pub struct Request {
     /// The first public response redirecting a user-issued navigation.
     /// Browser-only, like HTTP login data. Never take it from a renderer.
     network_redirect: Option<Url>,
+    /// Direct browser navigation only. No renderer or IPC input can
+    /// install this callback, or supply an address for it.
+    pub document_response: Option<fn(&crate::local_network::LocalNetwork, &Url, Option<std::net::IpAddr>, &[(String, String)], &str)>,
     /// Follow redirects (default true). `false` returns 3xx responses as
     /// they are (same as `redirect = Manual`).
     pub follow_redirects: bool,
@@ -493,6 +496,7 @@ impl Request {
             client_named: false,
             navigation_redirect: None,
             network_redirect: None,
+            document_response: None,
             follow_redirects: true,
             dest: Destination::Document,
             script_encoding: None,
@@ -2220,6 +2224,11 @@ impl Fetcher {
             }
         };
         let (content_type, charset) = wire_content_type(&out.headers);
+        if self.network_broker.is_none() && self.is_page(req) && !matches!(out.status, 204 | 205) {
+            if let (Some(network), Some(record)) = (&self.local_network, req.document_response) {
+                record(network, &out.url, out.peer, &out.headers, &content_type);
+            }
+        }
         if let (Some(l), Some(id)) = (&self.log, id) {
             l.finish(id, out.status, &content_type, out.content_length, None);
         }

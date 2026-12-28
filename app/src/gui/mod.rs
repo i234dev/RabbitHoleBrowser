@@ -48,6 +48,7 @@ pub mod pdf;
 mod render;
 mod resting;
 mod site_navigation;
+mod local_network;
 pub mod smooth;
 pub mod memlog;
 pub mod perfstat;
@@ -563,6 +564,8 @@ impl App {
         if !options.private {
             profile.configure_web_storage(&mut engine);
         }
+        // A loader without a tab cannot speak for any web origin.
+        engine.loader.fetcher.local_network = Some(Default::default());
         // The brand interface face (Inter); the DejaVu sans if it cannot load.
         let brand = |weight: u16| {
             let f = engine.fonts.select_ui(weight);
@@ -1148,7 +1151,13 @@ impl App {
             Some(id) => self.browsing_contexts.popup_binding(id, tab_id, epoch)?,
             None => self.browsing_contexts.reserve_tab(tab_id, epoch),
         };
-        let config = self.content_config(tab_id, view, Some(binding), site);
+        let mut config = self.content_config(tab_id, view, Some(binding), site);
+        let network = rabbithole_engine::net::local_network::LocalNetwork::default();
+        if let Some(parent) = self.tabs.iter().find(|t| t.id == tab_id)
+            .and_then(|t| t.content.as_ref()).and_then(|h| h.local_network.as_ref()) {
+            network.inherit(parent);
+        }
+        config.loader.fetcher.local_network = Some(network);
         Some(ContentHandle::spawn(tab_id, epoch, config, self.sink.clone()))
     }
 
@@ -1337,7 +1346,11 @@ impl App {
     fn open_link_tab(&mut self, from: usize, request: Request, front: bool) {
         let at = if self.tabs.is_empty() { 0 } else { from + 1 };
         let opener = self.tabs.get(from).map(|tab| tab.id);
+        let source = self.tabs.get(from).and_then(|t| t.content.as_ref()).and_then(|h| h.local_network.clone());
         let insert_at = self.insert_tab_for(at.max(self.first_unpinned()), Some(&request.url));
+        if let (Some(parent), Some(child)) = (source, self.tabs[insert_at].content.as_ref().and_then(|h| h.local_network.as_ref())) {
+            child.inherit(&parent);
+        }
         if front {
             self.bring_to_front(insert_at, opener);
         } else if self.tabs.len() == 1 {

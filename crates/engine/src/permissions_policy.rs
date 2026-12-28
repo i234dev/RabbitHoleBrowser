@@ -54,8 +54,13 @@ fn effective_allow<'a>(feature: &str, allow: Option<&'a str>, allowfullscreen: b
     Some(Cow::Owned(format!("{};fullscreen *", allow.unwrap_or_default())))
 }
 
+fn network_alias(feature: &str) -> Option<&'static str> {
+    matches!(feature, "local-network" | "loopback-network").then_some("local-network-access")
+}
+
 fn directive<'a>(allow: &'a str, feature: &str) -> Option<&'a str> {
-    allow.split(';').map(str::trim).find(|d| d.split_ascii_whitespace().next().is_some_and(|n| n.eq_ignore_ascii_case(feature)))
+    let named = |name: &str| allow.split(';').map(str::trim).find(|d| d.split_ascii_whitespace().next().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+    named(feature).or_else(|| network_alias(feature).and_then(named))
 }
 
 /// What the document of `child_origin` in a frame of another process gets
@@ -160,7 +165,9 @@ fn names(listed: &str, origin: &str) -> bool {
 
 /// Does the document's own header enable `feature` for `origin`?
 pub(crate) fn header_allows(header: Option<&str>, feature: &str, origin: &str, document_origin: &str, default_self: bool) -> bool {
-    match header.map(parse_header).and_then(|mut m| m.remove(feature)) {
+    match header.map(parse_header).and_then(|mut m| {
+        m.remove(feature).or_else(|| network_alias(feature).and_then(|alias| m.remove(alias)))
+    }) {
         None => !default_self || same(origin, document_origin),
         Some(items) => items.iter().any(|i| match i {
             Item::Star => true,
@@ -248,6 +255,21 @@ mod tests {
 
     const TOP: &str = "https://p.test";
     const CHILD: &str = "https://c.test";
+
+    #[test]
+    fn network_features_default_to_self_and_can_be_delegated_separately() {
+        let delegated = |allow, header| delegated_features(ALL_FEATURES, header, &[container(allow, CHILD)], &[TOP.into()], CHILD);
+        let neither = delegated("", None);
+        assert!(!has(neither, "local-network") && !has(neither, "loopback-network"));
+        let local = delegated("local-network", None);
+        assert!(has(local, "local-network") && !has(local, "loopback-network"));
+        let both = delegated("local-network-access", None);
+        assert!(has(both, "local-network") && has(both, "loopback-network"));
+        let one = delegated("local-network-access", Some("local-network=()"));
+        assert!(!has(one, "local-network") && has(one, "loopback-network"));
+        let none = own_features(both, Some("local-network-access=()"), CHILD);
+        assert!(!has(none, "local-network") && !has(none, "loopback-network"));
+    }
 
     #[test]
     fn a_remote_document_gets_only_what_every_level_delegates() {

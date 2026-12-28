@@ -101,8 +101,19 @@ impl LocalNetwork {
         }
     }
 
+    /// A new renderer starts the first navigation on behalf of the
+    /// previous document. Keep the receiver's own prompt and lifetime.
+    pub fn inherit(&self, parent: &Self) {
+        let source = parent.current();
+        *self.document.write().unwrap_or_else(|e| e.into_inner()) = source;
+    }
+
     fn current(&self) -> Option<Document> {
         self.document.read().ok()?.clone()
+    }
+
+    pub fn represents(&self, client: &Initiator) -> bool {
+        matches!(client, Initiator::Page(url) if self.current().is_some_and(|d| d.origin == url.origin()))
     }
 
     /// Called only on a trusted response, after the browser has checked
