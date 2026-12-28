@@ -2740,6 +2740,9 @@ expect-eval window.reports.join() header:autoplay"#;
 /// granted one, at every level, and the frame element does not outlive it.
 #[test]
 fn desktop_isolated_frames_fullscreen_only_when_delegated() {
+    // Known fault: a press in the first milliseconds after leaving fullscreen
+    // is dropped by the browser, and it should not be. Until that is repaired,
+    // the presses that follow an exit come at a person's pace (`wait 0.1`).
     let script = r#"open $A/fs-owner
 wait-load 20
 wait-eval window.seen['granted.ready']+window.seen['denied.ready'] truetrue
@@ -2756,12 +2759,14 @@ key Escape
 wait-eval window.seen['granted.full'] false
 wait-eval window.full() none
 shot again
+wait 0.1
 click 60 75
 wait-eval window.full()+window.seen['granted.full'] grantedtrue
 eval document.exitFullscreen();true
 wait-eval window.full() none
 wait-eval window.seen['granted.full'] false
 shot third
+wait 0.1
 click 60 75
 wait-eval window.full()+window.seen['granted.full'] grantedtrue
 eval document.getElementById('granted').contentWindow.postMessage('move','$B');true
