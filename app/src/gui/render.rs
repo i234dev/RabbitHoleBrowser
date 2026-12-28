@@ -282,6 +282,7 @@ impl App {
         self.sync_view(idx);
         let chrome = self.chrome();
         let area = chrome.page_area();
+        self.painted_area = Some(area);
         // A kept picture is shown only as it was: not in a window of another size (a turned phone) or zoom.
         let zoomed = self.page_scale();
         if let Some(tab) = self.tabs.get_mut(idx).filter(|t| t.kept) {

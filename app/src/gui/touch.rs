@@ -6,6 +6,14 @@
 //! stop a finger from scrolling, and a busy content thread must not delay
 //! every finger move.
 
+/// The size a native window answered with. One that has gone answers with an
+/// error, a negative number that arrives here as a huge one: there is no
+/// window then, and its size is zero.
+pub(super) fn native_size((width, height): (u32, u32)) -> (u32, u32) {
+    let real = |n: u32| n != 0 && i32::try_from(n).is_ok();
+    if real(width) && real(height) { (width, height) } else { (0, 0) }
+}
+
 /// Clip the Android content rectangle to the current native surface.
 /// Insets can be empty or stale during a keyboard or orientation change.
 #[cfg(any(test, target_os = "android"))]
@@ -538,6 +546,18 @@ mod tests {
     fn embedded_drag_does_not_chain_due_to_finger_drift() {
         assert_eq!(frame_step(true, 3.0, -228.0), (0.0, -228.0));
         assert_eq!(frame_step(false, -80.0, 0.3), (-80.0, 0.0));
+    }
+
+    #[test]
+    fn a_window_that_has_gone_has_no_size() {
+        assert_eq!(native_size((1080, 2220)), (1080, 2220));
+        // ENODEV and EINVAL, as ANativeWindow_getWidth and getHeight give them.
+        for gone in [-19i32 as u32, -22i32 as u32, i32::MIN as u32, 0] {
+            for size in [(gone, gone), (1080, gone), (gone, 2220)] {
+                let (w, h) = native_size(size);
+                assert_eq!(window_rect(w, h, Some((0, 72, 1080, 2076))), (0, 0, 0, 0), "{size:?}");
+            }
+        }
     }
 
     #[test]

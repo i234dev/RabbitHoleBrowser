@@ -892,6 +892,18 @@ fn the_page_in_front_keeps_its_picture_while_the_app_is_hidden() {
     hide(&mut app);
     same(&show(&mut app), &newer, "the newer picture");
 
+    // The window has gone before the app hears that it is hidden: Android answers with an
+    // error code for its size. Then for good, and a frame painted before comes late.
+    for gone in [-19i32 as u32, 0] {
+        app.tabs[idx].frame = Some(page(5));
+        app.tabs[idx].kept = false;
+        let size = std::mem::replace(&mut app.windowless_size, winit::dpi::PhysicalSize::new(gone, gone));
+        hide(&mut app);
+        assert_eq!(bytes(&app), (aw * ah * 4) as usize, "the picture has the size it was shown in");
+        app.windowless_size = size;
+        same(&show(&mut app), &newer, "back after the window had gone");
+    }
+
     // A level that waited until the app was on its way back takes nothing of the tab in front.
     for level in [40, 60, 80] { app.apply_trim_to(level, false); }
     same(&show(&mut app), &newer, "back after the system asked for memory");
