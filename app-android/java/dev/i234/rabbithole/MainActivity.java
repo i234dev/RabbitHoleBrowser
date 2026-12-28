@@ -481,8 +481,19 @@ public class MainActivity extends RendererActivity {
         }
     }
 
+    /** Android 8-9 mount the public storage for an app that may read it: writing needs both. */
+    private static final String[] STORAGE = {Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE};
+
     private boolean hasStoragePermission() {
-        return Build.VERSION.SDK_INT >= 29 || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+        if (Build.VERSION.SDK_INT >= 29) {
+            return true;
+        }
+        for (String permission : STORAGE) {
+            if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Ask for what a download needs, once, when the first one starts. */
@@ -495,7 +506,7 @@ public class MainActivity extends RendererActivity {
             try {
                 ensureChannel();
                 if (Build.VERSION.SDK_INT <= 28 && !hasStoragePermission()) {
-                    requestPermissions(new String[] {Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
+                    requestPermissions(STORAGE, REQ_STORAGE);
                 } else if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
                     requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIFY);
                 }
@@ -599,38 +610,35 @@ public class MainActivity extends RendererActivity {
                     }
                 }
                 uri = target.toString();
-            } else if (awaitStoragePermission()) {
-                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                dir.mkdirs();
-                File dst = uniqueFile(dir, name);
-                try (InputStream in = new FileInputStream(src); OutputStream out = new FileOutputStream(dst)) {
-                    copy(in, out);
-                }
-                finalName = dst.getName();
-                final String[] scanned = {""};
-                final CountDownLatch latch = new CountDownLatch(1);
-                MediaScannerConnection.scanFile(this, new String[] {dst.getAbsolutePath()}, new String[] {mime}, (p, u) -> {
-                    if (u != null) {
-                        scanned[0] = u.toString();
-                    }
-                    latch.countDown();
-                });
-                latch.await(4, TimeUnit.SECONDS);
-                uri = scanned[0];
             } else {
-                // Storage access refused (Android 8/9): keep the file in the
-                // app's own external folder, which needs no permission.
-                File base = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-                if (base == null) {
-                    base = getFilesDir();
+                boolean allowed = awaitStoragePermission();
+                File dst = null;
+                if (allowed) {
+                    try {
+                        dst = copyInto(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), src, name);
+                    } catch (java.io.IOException e) {
+                        // The public folder cannot be written: as without the permission.
+                    }
                 }
-                base.mkdirs();
-                File dst = uniqueFile(base, name);
-                try (InputStream in = new FileInputStream(src); OutputStream out = new FileOutputStream(dst)) {
-                    copy(in, out);
+                if (dst != null) {
+                    final String[] scanned = {""};
+                    final CountDownLatch latch = new CountDownLatch(1);
+                    MediaScannerConnection.scanFile(this, new String[] {dst.getAbsolutePath()}, new String[] {mime}, (p, u) -> {
+                        if (u != null) {
+                            scanned[0] = u.toString();
+                        }
+                        latch.countDown();
+                    });
+                    latch.await(4, TimeUnit.SECONDS);
+                    uri = scanned[0];
+                } else {
+                    // Keep the file in the app's own external folder, which
+                    // needs no permission.
+                    File base = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                    dst = copyInto(base != null ? base : getFilesDir(), src, name);
+                    location = dst.getParent() + (allowed ? " (the public folder cannot be written)" : " (storage permission refused)");
                 }
                 finalName = dst.getName();
-                location = dst.getParent() + " (storage permission refused)";
             }
         } catch (Exception e) {
             return "!" + e;
@@ -654,6 +662,19 @@ public class MainActivity extends RendererActivity {
             latch.await(120, TimeUnit.SECONDS);
         }
         return hasStoragePermission();
+    }
+
+    /** Copy `src` to a free name in `dir`; nothing is left there when it fails. */
+    private static File copyInto(File dir, File src, String name) throws java.io.IOException {
+        dir.mkdirs();
+        File dst = uniqueFile(dir, name);
+        try (InputStream in = new FileInputStream(src); OutputStream out = new FileOutputStream(dst)) {
+            copy(in, out);
+        } catch (java.io.IOException e) {
+            dst.delete();
+            throw e;
+        }
+        return dst;
     }
 
     private static File uniqueFile(File dir, String name) {
