@@ -78,7 +78,9 @@ const VEL_ALPHA: f32 = 0.4;
 /// Viewports each way that [`super::far`] can paint without this thread.
 const FAR_REACH: f32 = 20.0;
 /// Preparing that costs at most one part in this many of the thread's time.
-const FAR_REST: u32 = 25;
+const FAR_REST: u32 = 100;
+/// And while nobody scrolls it is done this often at most.
+const FAR_IDLE: Duration = Duration::from_millis(500);
 
 /// Largest margin ahead, in viewport heights. A tile row of the A50 (1080 px
 /// wide: five 256 px tiles) is 1.3 MB, a viewport 2100 px = 9 rows: with
@@ -2525,7 +2527,8 @@ impl Worker {
         self.far_rows = Some(next.rows);
         self.far_layers = next.layers;
         // A page that changes all the time gives this a small part of its time.
-        self.far_due = Instant::now() + t.elapsed() * FAR_REST;
+        let rest = t.elapsed() * FAR_REST;
+        self.far_due = Instant::now() + if far.scrolling() { rest } else { rest.max(FAR_IDLE) };
     }
 
     /// The page has been hidden for a while: the pixels of images away from the
