@@ -8,7 +8,7 @@ use std::time::Duration;
 use rabbithole_engine::{net::Url, Engine, Page, Viewport};
 
 const VIEW: Viewport = Viewport { width: 400.0, height: 300.0 };
-const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><filter id='f'><feFlood/></filter><rect width='9' height='9'/></svg>";
+const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><filter id='f'><feFlood flood-color='lime'/></filter><rect width='9' height='9'/></svg>";
 
 #[derive(Debug)]
 struct Hit {
@@ -91,12 +91,6 @@ const MODIFIERS: [&str; 4] = [
     " referrer-policy(no-referrer)",
 ];
 
-fn only_without_modifiers(style: &str) {
-    assert_eq!(asked(style, ""), ["/a.svg"], "{style}");
-    for modifiers in MODIFIERS {
-        assert!(asked(style, modifiers).is_empty(), "{style} with{modifiers}");
-    }
-}
 
 fn check_css_image(style: &str) {
     for mode in ["", MODIFIERS[0], MODIFIERS[1], MODIFIERS[2], MODIFIERS[3]] {
@@ -182,8 +176,51 @@ fn computed_cursor_keeps_candidates_hotspots_and_local_references() {
 }
 
 #[test]
-fn filters_of_other_files_with_modifiers_are_not_loaded() {
-    only_without_modifiers("#t { filter: url('a.svg#f' M) }");
+fn svg_filter_requests_check_credential_mode_integrity_and_referrer() {
+    let (own, _) = serve();
+    let (other, hits) = serve();
+    let hash = rabbithole_script::digest_base64("sha256", SVG.as_bytes()).unwrap();
+    let valid = format!(" cross-origin(anonymous) integrity('sha256-{hash}') referrer-policy(no-referrer)");
+    for (url, modifiers, expected) in [
+        ("a.svg".to_owned(), "", true),
+        ("a.svg".to_owned(), MODIFIERS[2], false),
+        (format!("{other}/anonymous/a.svg"), valid.as_str(), true),
+        (format!("{other}/anonymous/b.svg"), MODIFIERS[1], false),
+        (format!("{other}/credentials/c.svg"), MODIFIERS[1], true),
+        (format!("{other}/deny/d.svg"), MODIFIERS[0], false),
+        (format!("{other}/anonymous/e.svg"), "", false),
+    ] {
+        let style = format!("#t {{ position: absolute; top: 0; left: 0; width: 20px; height: 20px;
+            color: transparent; background: red; filter: url('{url}#f'{modifiers}) }}");
+        let (engine, page) = open(&own, &style);
+        let frame = engine.snapshot(&page);
+        let i = ((10 * frame.width + 10) * 4) as usize;
+        assert_eq!(&frame.rgba[i..i+3], if expected { &[0, 255, 0] } else { &[255, 0, 0] }, "{style}");
+    }
+    let hits = hits.lock().unwrap();
+    assert!(hits.iter().any(|h| h.path == "/anonymous/a.svg" && h.referer.is_none()));
+    assert!(!hits.iter().any(|h| h.path == "/anonymous/e.svg"));
+}
+
+#[test]
+fn filter_variants_are_separate_and_restricted_by_image_policy() {
+    let (origin, hits) = serve();
+    let html = format!("<!doctype html><meta http-equiv=Content-Security-Policy content=\"img-src 'self'\">
+        <style>div {{ position: absolute; top: 0; width: 20px; height: 20px; background: red }}
+        #a {{ left: 0; filter: url('a.svg#f') }}
+        #b {{ left: 30px; filter: url('a.svg#f'{}) }}</style><div id=a></div><div id=b></div>", MODIFIERS[2]);
+    let mut engine = Engine::new_bundled_fonts_only();
+    let page = engine.load_html(&html, Url::parse_absolute(&format!("{origin}/page")).unwrap(), VIEW);
+    let frame = engine.snapshot(&page);
+    let i = ((10 * frame.width + 10) * 4) as usize;
+    assert_eq!(&frame.rgba[i..i+3], &[0, 255, 0]);
+    let i = i + 30 * 4;
+    assert_eq!(&frame.rgba[i..i+3], &[255, 0, 0]);
+
+    let blocked = html.replace("img-src 'self'", "img-src 'none'").replace("a.svg#f", "blocked.svg#f");
+    let page = engine.load_html(&blocked, Url::parse_absolute(&format!("{origin}/page")).unwrap(), VIEW);
+    let _ = engine.snapshot(&page);
+    assert!(!hits.lock().unwrap().iter().any(|h| h.path == "/blocked.svg"));
 }
 
 // Hash of the test sheet "#a{margin-left:5px}".
@@ -288,7 +325,7 @@ fn a_reference_into_the_document_keeps_its_modifiers_harmless() {
     let (origin, _) = serve();
     let (engine, mut page) = open(&origin, "#t { filter: url('#f' cross-origin(anonymous)) }");
     let filter = engine.eval_in_page(&mut page, "getComputedStyle(document.getElementById('t')).filter");
-    assert!(filter.contains("#f"), "{filter}");
+    assert!(filter.contains("#f") && filter.contains("cross-origin(anonymous)"), "{filter}");
 }
 
 #[test]

@@ -693,6 +693,7 @@ impl Engine {
                 } else {
                     page.sheets = loader.collect_stylesheets(&page.doc, &page.base_url, env, Some(origin), &csp, &mut refused);
                 }
+                page.svg_filters.policies = csp;
                 page.apply_style_refusals(refused);
                 // The cosmetic sheet is recomputed only after `load` (above);
                 // every other collection reuses the cached one (no DOM walk).

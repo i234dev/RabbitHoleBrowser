@@ -4084,6 +4084,7 @@ impl Engine {
                 page.csp_style_violations.push((n, "script-src-attr", None, String::new()));
             }
         }
+        page.svg_filters.policies = csp;
         if !refusals.is_empty() {
             page.apply_style_refusals(refusals);
             if !page.doc.blocked_sheets.is_empty() {

@@ -33,7 +33,10 @@ use std::sync::Arc;
 /// decoding can omit it, so it never implicitly starts network requests.
 pub trait FilterResources {
     fn image(&self, url: &str) -> Option<filter::FilterImage>;
-    fn filter(&self, url: &str) -> Option<(Arc<filter::FilterDef>, Arc<SvgTree>)>;
+    fn filter(&self, url: &rabbithole_style::ImageUrl) -> Option<(Arc<filter::FilterDef>, Arc<SvgTree>)>;
+    /// Data URLs have no network response. Let the embedding engine
+    /// verify their bytes before parsing the SVG.
+    fn integrity_matches(&self, _metadata: &str, _body: &[u8]) -> bool { false }
     fn local_filter_id(&self, url: &str) -> Option<String>;
     /// The document a `<use>` names in another file, once it is loaded.
     fn used_document(&self, _url: &str) -> Option<Arc<SvgTree>> {
@@ -340,10 +343,19 @@ impl SvgTree {
 
     /// The `<filter>` named by the fragment of an SVG `data:` URL, with
     /// the document holding it.
-    pub fn data_url_filter(url: &str) -> Option<(std::sync::Arc<filter::FilterDef>, std::sync::Arc<SvgTree>)> {
+    pub fn data_url_filter(url: &str) -> Option<(Arc<filter::FilterDef>, Arc<SvgTree>)> {
+        Self::data_url_filter_if(url, |_| true)
+    }
+
+    pub fn data_filter(url: &rabbithole_style::ImageUrl, resources: Option<&dyn FilterResources>) -> Option<(Arc<filter::FilterDef>, Arc<SvgTree>)> {
+        let metadata = url.options().and_then(|o| o.modifiers.integrity.as_deref());
+        Self::data_url_filter_if(url, |body| metadata.is_none_or(|m| resources.is_some_and(|r| r.integrity_matches(m, body))))
+    }
+
+    fn data_url_filter_if(url: &str, allowed: impl FnOnce(&[u8]) -> bool) -> Option<(Arc<filter::FilterDef>, Arc<SvgTree>)> {
         let (doc_url, frag) = url.rsplit_once('#')?;
         let (meta, bytes) = parse::data_url_bytes(doc_url)?;
-        if !meta.contains("svg") {
+        if !meta.contains("svg") || !allowed(&bytes) {
             return None;
         }
         let tree = SvgTree::parse(&String::from_utf8_lossy(&bytes))?;

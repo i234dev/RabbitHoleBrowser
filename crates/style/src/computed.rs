@@ -2405,9 +2405,8 @@ pub enum FilterOp {
     /// `current`: the colour depends on `currentcolor` (it taints SVG
     /// filters that follow).
     DropShadow { x: f32, y: f32, blur: f32, color: Color, current: bool },
-    /// `url(#id)`: an SVG `<filter>` (the id; empty when the URL has no
-    /// fragment; a whole `data:` URL for a filter of that document).
-    Url(String),
+    /// A local filter ID, or a full URL including the filter fragment.
+    Url(ImageUrl),
 }
 
 /// Reference box of a `clip-path` shape (`<geometry-box>`). For boxes

@@ -21,7 +21,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterItem {
     /// `url(#id)`.
-    Url(String),
+    Url(rabbithole_style::ImageUrl),
     /// A CSS filter function.
     Css(rabbithole_style::FilterOp),
 }
@@ -1055,7 +1055,7 @@ pub fn apply_chain(items: &[FilterItem], defs: &dyn Fn(&str) -> Option<Arc<Filte
     let mut stages = Vec::with_capacity(items.len());
     for it in items {
         match it {
-            FilterItem::Url(id) => stages.push(Err(defs(id)?)),
+            FilterItem::Url(id) => stages.push(Err(defs(id.key())?)),
             FilterItem::Css(op) => stages.push(Ok(op)),
         }
     }
@@ -1080,7 +1080,7 @@ pub fn chain_bounds(items: &[FilterItem], defs: &dyn Fn(&str) -> Option<Arc<Filt
     for it in items {
         match it {
             FilterItem::Url(id) => {
-                if let Some(reg) = defs(id).and_then(|d| d.region(bbox, viewport)) {
+                if let Some(reg) = defs(id.key()).and_then(|d| d.region(bbox, viewport)) {
                     r = reg;
                 }
             }
