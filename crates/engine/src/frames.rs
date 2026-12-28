@@ -297,9 +297,10 @@ impl Backdrop {
     fn of(element: Option<&Rc<rabbithole_style::ComputedStyle>>, child: &Page, image: Option<&Arc<Image>>, list: Option<&rabbithole_layout::DisplayList>, scale: f32) -> Backdrop {
         if child.background.a == 255 { return Backdrop::WHITE; }
         // A document of another color scheme than the element's is opaque, on
-        // the canvas of its own scheme (CSS Color Adjustment 1).
+        // the canvas of its own scheme (CSS Color Adjustment 1); but a blank
+        // one, until a script opens it, which gives it another address.
         let dark = is_dark(child.doc.html_element().and_then(|html| child.styles.get(html)));
-        if is_dark(element) != dark {
+        if is_dark(element) != dark && !child.url.is_blank_document() {
             let [r, g, b] = DARK_CANVAS;
             return if dark { Backdrop::Solid(Color::rgb(r, g, b)) } else { Backdrop::WHITE };
         }

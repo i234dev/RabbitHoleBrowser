@@ -2137,7 +2137,7 @@ fn may_use_definite_height(c: &LayoutBox) -> bool {
 /// Whether a flex item is stretched in the cross axis of `container`:
 /// `align-self` stretch (or normal), an auto cross size and no auto
 /// cross-axis margins (row containers).
-fn stretches_in_cross(c: &LayoutBox, container: &ComputedStyle) -> bool {
+pub(crate) fn stretches_in_cross(c: &LayoutBox, container: &ComputedStyle) -> bool {
     let align = if c.style.align_self == ItemAlign::Auto { container.align_items } else { c.style.align_self };
     let mods = if c.style.align_self == ItemAlign::Auto { rabbithole_style::AlignMods::of_item(container.align_items, container.align_items_flags) } else { rabbithole_style::AlignMods::of_item(c.style.align_self, c.style.align_self_flags) };
     matches!(align, ItemAlign::Stretch | ItemAlign::Normal) && mods.pos == AlignPos::Flex && c.style.height.is_auto() && !c.style.margin.top.is_auto() && !c.style.margin.bottom.is_auto()
