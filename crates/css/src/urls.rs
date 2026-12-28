@@ -100,10 +100,14 @@ impl UrlRequest {
     /// wire. Fields of arbitrary length (including empty integrity metadata)
     /// have their byte lengths so no delimiter in them aliases another key.
     pub fn key(&self, base: &str) -> String {
+        self.key_with_document(base, None)
+    }
+
+    pub fn key_with_document(&self, base: &str, document: Option<&str>) -> String {
         let cors = match self.modifiers.cross_origin { None => '-', Some(false) => 'a', Some(true) => 'c' };
         let policy = self.modifiers.referrer_policy.unwrap_or("-");
         let meta = self.modifiers.integrity.as_deref();
-        let source = self.source.as_deref().unwrap_or("");
+        let source = self.source.as_deref().or(document).unwrap_or("");
         format!("\u{1}css {cors} {policy} {}:{}{}:{}{base}", meta.map_or(0, |v| v.len() + 1), meta.unwrap_or(""), source.len(), source)
     }
 }

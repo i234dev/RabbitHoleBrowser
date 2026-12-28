@@ -8,6 +8,7 @@ use std::time::Duration;
 use rabbithole_engine::{net::Url, Engine, Page, Viewport};
 
 const VIEW: Viewport = Viewport { width: 400.0, height: 300.0 };
+const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><filter id='f'><feFlood/></filter><rect width='9' height='9'/></svg>";
 
 #[derive(Debug)]
 struct Hit {
@@ -49,7 +50,7 @@ fn serve() -> (String, Hits) {
             let (mime, body) = match path.rsplit('.').next() {
                 Some("css") if path == "/parent.css" => ("text/css", "@import url('nested.css' referrer-policy(unsafe-url));".to_string()),
                 Some("css") => ("text/css", "#a{margin-left:5px}".to_string()),
-                Some("svg") => ("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><filter id='f'><feFlood/></filter></svg>".to_string()),
+                Some("svg") => ("image/svg+xml", SVG.to_string()),
                 _ => ("text/plain", String::new()),
             };
             if path != "/favicon.ico" {
@@ -94,8 +95,20 @@ fn only_without_modifiers(style: &str) {
     }
 }
 
+fn check_css_image(style: &str) {
+    for mode in ["", MODIFIERS[0], MODIFIERS[1], MODIFIERS[2], MODIFIERS[3]] {
+        let (origin, hits) = serve();
+        let (_, page) = open(&origin, &style.replace(" M", mode));
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 1, "{style} with{mode}: {hits:?}");
+        assert_eq!(hits[0].path, "/a.svg");
+        if mode == MODIFIERS[3] { assert!(hits[0].referer.is_none(), "{style}"); }
+        assert_eq!(page.background_images.len(), usize::from(mode != MODIFIERS[2]), "{style} with{mode}");
+    }
+}
+
 #[test]
-fn images_with_modifiers_are_not_loaded() {
+fn css_image_destinations_apply_modifiers_to_the_selected_resource() {
     for declaration in [
         "background: url('a.svg' M)",
         "background-image: linear-gradient(red, red), url('a.svg' M)",
@@ -104,13 +117,65 @@ fn images_with_modifiers_are_not_loaded() {
         "background-image: var(--i); --i: url('a.svg' M)",
         "border: 3px solid; border-image: url('a.svg' M) 1",
         "mask-image: url('a.svg' M)",
+        "mask-border-source: url('a.svg' M)",
+        "cursor: url('a.svg' M) 2 3, pointer",
         "content: url('a.svg' M)",
         "float: left; width: 9px; height: 9px; shape-outside: url('a.svg' M)",
     ] {
-        only_without_modifiers(&format!("#t {{ {declaration} }}"));
+        check_css_image(&format!("#t {{ {declaration} }}"));
     }
-    only_without_modifiers("li { list-style-image: url('a.svg' M) }");
-    only_without_modifiers("#t::before { content: url('a.svg' M) }");
+    check_css_image("li { list-style-image: url('a.svg' M) }");
+    check_css_image("#t::before { content: url('a.svg' M) }");
+}
+
+#[test]
+fn image_variants_do_not_share_pixels_or_expose_internal_keys() {
+    let (own, _) = serve();
+    let (other, _) = serve();
+    let hash = rabbithole_script::digest_base64("sha384", SVG.as_bytes()).unwrap();
+    let style = format!("#t {{ background-image:
+        url('a.svg'), url('a.svg'{}), url('a.svg' integrity('sha384-{hash}')),
+        url('{other}/anonymous/a.svg' cross-origin(anonymous) integrity('sha384-{hash}')),
+        url('{other}/anonymous/a.svg' integrity('sha384-{hash}')),
+        url('{other}/anonymous/a.svg' cross-origin(use-credentials)),
+        url('{other}/credentials/a.svg' cross-origin(use-credentials)),
+        url('{other}/deny/a.svg' cross-origin(anonymous)); }}", MODIFIERS[2]);
+    let (engine, mut page) = open(&own, &style);
+    let keys: Vec<_> = page.background_images.keys().collect();
+    assert_eq!(keys.len(), 4, "{keys:?}");
+    assert!(page.background_images.contains_key(&format!("{own}/a.svg")));
+    assert_eq!(keys.iter().filter(|k| k.ends_with("/anonymous/a.svg")).count(), 1);
+    assert_eq!(keys.iter().filter(|k| k.ends_with("/credentials/a.svg")).count(), 1);
+    let got = engine.eval_in_page(&mut page, "getComputedStyle(document.getElementById('t')).backgroundImage");
+    assert!(got.contains(&hash) && got.contains("cross-origin(anonymous) integrity(") && !got.contains('\u{1}'), "{got}");
+}
+
+#[test]
+fn a_restyle_keeps_modifiers_in_the_deferred_queue() {
+    let (origin, hits) = serve();
+    let (engine, mut page) = open(&origin, "#t { background-image: url('a.svg') }");
+    let node = page.doc.element_by_id("t").unwrap();
+    for (mode, count) in [(MODIFIERS[2], 0), (MODIFIERS[3], 1), ("", 1)] {
+        page.doc.set_attr(node, "style", Some(&format!("background-image: url('a.svg'{mode})")));
+        engine.restyle(&mut page);
+        engine.settle_for_snapshot(&mut page, Duration::from_millis(500));
+        assert_eq!(page.background_images.len(), count, "{mode}");
+    }
+    assert!(hits.lock().unwrap().iter().any(|h| h.path == "/a.svg" && h.referer.is_none()));
+}
+
+#[test]
+fn computed_cursor_keeps_candidates_hotspots_and_local_references() {
+    let (origin, hits) = serve();
+    let (engine, mut page) = open(&origin, "body { cursor: url('a.svg' referrer-policy(no-referrer) cross-origin(anonymous)) 2 3, url(#here), url(''), pointer }
+        #t { background-image: url('#local'); }");
+    let got = engine.eval_in_page(&mut page, "var cs = getComputedStyle(document.getElementById('t'));
+        [cs.cursor.includes('cross-origin(anonymous) referrer-policy(no-referrer)) 2 3,'),
+         cs.cursor.endsWith('url(\"#here\"), url(\"\"), pointer'), cs.backgroundImage == 'url(\"#local\")'].join()");
+    assert!(got.contains("true,true,true"), "{got}");
+    let hits = hits.lock().unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].referer.is_none());
 }
 
 #[test]
@@ -194,11 +259,8 @@ fn a_reference_into_the_document_keeps_its_modifiers_harmless() {
 }
 
 #[test]
-fn only_the_url_with_modifiers_is_left_out() {
+fn unselected_and_unsupported_sources_are_skipped() {
     for style in [
-        "#t { background-image: url('b.svg' cross-origin(anonymous)), url('a.svg') }",
-        "#t { background-image: url('a.svg'), url('b.svg' integrity('x')) }",
-        "#t { mask-image: url('b.svg' cross-origin(anonymous)), url('a.svg') }",
         "#t { background-image: image-set(url('a.svg') 1x, url('b.svg' cross-origin(anonymous)) 3x) }",
         "@import url('b.svg' cross-origin(anonymous)) supports(not (display: grid)); @import url('a.svg');",
     ] {

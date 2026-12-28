@@ -4627,7 +4627,20 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         }
         .to_string(),
         "pointer-events" => s.pointer_events.as_str().into(),
-        "cursor" => s.cursor.into(),
+        "cursor" => {
+            let mut text = String::new();
+            if let Some(candidates) = s.cursor_images() {
+                for candidate in candidates.iter() {
+                    text.push_str(&images::image(&candidate.image));
+                    if let Some((x, y)) = candidate.hotspot {
+                        text.push_str(&format!(" {} {}", effects::num(x), effects::num(y)));
+                    }
+                    text.push_str(", ");
+                }
+            }
+            text.push_str(s.cursor);
+            text
+        }
         "transform" => {
             if s.transform.is_empty() {
                 "none".into()

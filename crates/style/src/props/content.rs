@@ -212,15 +212,12 @@ fn parse_list(comps: &[&[Token]], alt: bool, current: rabbithole_gfx::Color, ctx
                 "no-close-quote" => items.push(ContentItem::NoCloseQuote),
                 _ => return None,
             },
-            [Token::Url(u)] if !alt => items.push(ContentItem::Url(ctx.url(u))),
+            [Token::Url(_)] if !alt => items.push(ContentItem::Url(ctx.image_url(c)?)),
             _ => {
                 let name = super::fn_name(c)?;
                 let args = super::fn_args(c);
                 match name.as_str() {
-                    "url" if !alt => {
-                        let u = crate::cascade::url_of(c)?;
-                        items.push(ContentItem::Url(ctx.url(&u)));
-                    }
+                    "url" | "src" if !alt => items.push(ContentItem::Url(ctx.image_url(c)?)),
                     "attr" => {
                         let [a] = args.as_slice() else { return None };
                         let [[Token::Ident(n)]] = a.as_slice() else { return None };
@@ -277,13 +274,17 @@ impl Content {
         }
     }
 
-    /// Visit image candidates in the visual list, never the alternative.
     pub fn for_each_url(&self, visit: &mut dyn FnMut(&String)) {
+        self.for_each_source(&mut |url| visit(url.key()));
+    }
+
+    /// Visit image candidates in the visual list, never the alternative.
+    pub fn for_each_source(&self, visit: &mut dyn FnMut(&ImageUrl)) {
         if let Self::Items(items) = self {
             for item in items {
                 match item {
                     ContentItem::Url(u) | ContentItem::ScaledUrl(u, _) => visit(u),
-                    ContentItem::Image(image) => image.for_each_url(visit),
+                    ContentItem::Image(image) => image.for_each_source(visit),
                     _ => {}
                 }
             }

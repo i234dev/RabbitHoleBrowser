@@ -395,8 +395,8 @@ fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Back
     if values::is_ident(c, "none") {
         return Some(BackgroundImage::None);
     }
-    if let Some(u) = crate::cascade::url_of(c) {
-        return Some(BackgroundImage::Url(ctx.url(&u)));
+    if let Some(url) = ctx.image_url(c) {
+        return Some(BackgroundImage::Url(url));
     }
     if let Some(g) = parse_gradient(c, current, ctx) {
         return Some(g);
@@ -426,10 +426,10 @@ fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Back
             let mut list = Vec::new();
             for (k, arg) in args.iter().enumerate() {
                 let [t] = arg.as_slice() else { return None };
-                if let Some(u) = crate::cascade::url_of(t) {
-                    list.push(BackgroundImage::Url(ctx.url(&u)));
+                if let Some(url) = ctx.image_url(t) {
+                    list.push(BackgroundImage::Url(url));
                 } else if let [Token::String(s)] = t {
-                    list.push(BackgroundImage::Url(ctx.url(s)));
+                    list.push(BackgroundImage::Url(ctx.url(s).into()));
                 } else if let Some(col) = color(t, current).filter(|_| k + 1 == args.len()) {
                     list.push(BackgroundImage::Solid(col, None));
                 } else {
@@ -539,7 +539,7 @@ impl<T> ImageSetPicker<T> {
 /// another `image-set()`, even indirectly through an image function.
 fn image_set_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<BackgroundImage> {
     if let [Token::String(s)] = c {
-        return Some(BackgroundImage::Url(ctx.url(s)));
+        return Some(BackgroundImage::Url(ctx.url(s).into()));
     }
     if values::is_ident(c, "none") || c.iter().any(|t| matches!(t, Token::Function(f)
         if f.eq_ignore_ascii_case("image-set") || f.eq_ignore_ascii_case("-webkit-image-set"))) {
@@ -630,17 +630,17 @@ fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<
 
 /// `image-set()`: drop candidates whose `type()` we cannot decode, then
 /// take the one for the display (see [`ImageSetPicker`]).
-pub fn parse_image_set(c: &[Token], ctx: &ApplyCtx) -> Option<String> {
+pub fn parse_image_set(c: &[Token], ctx: &ApplyCtx) -> Option<crate::ImageUrl> {
     let mut picker = ImageSetPicker::new();
     for arg in super::fn_args(c) {
         let mut url = None;
         let mut res = 1.0f32;
         let mut supported = true;
         for t in arg {
-            if let Some(u) = crate::cascade::url_of(t) {
+            if let Some(u) = ctx.image_url(t) {
                 url = Some(u);
             } else if let [Token::String(s)] = t {
-                url = Some(s.clone());
+                url = Some(ctx.url(s).into());
             } else if let [Token::Dimension(v, unit)] = t {
                 res = match unit.to_ascii_lowercase().as_str() {
                     "x" | "dppx" => *v,
@@ -660,7 +660,7 @@ pub fn parse_image_set(c: &[Token], ctx: &ApplyCtx) -> Option<String> {
         }
         picker.add(res, u);
     }
-    picker.choose().map(|(_, u)| ctx.url(&u))
+    picker.choose().map(|(_, u)| u)
 }
 
 fn parse_size(comps: &[&[Token]], ctx: &LengthContext) -> Option<BackgroundSize> {

@@ -4798,7 +4798,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.visibility_collapse = from.visibility_collapse;
         }
         "z-index" => to.z_index = from.z_index,
-        "cursor" => to.cursor = from.cursor,
+        "cursor" => {
+            to.cursor = from.cursor;
+            to.set_cursor_images(from.cursor_images().cloned());
+        }
         "flex" | "-webkit-flex" | "-ms-flex" => {
             to.flex_grow = from.flex_grow;
             to.flex_shrink = from.flex_shrink;
@@ -7309,12 +7312,30 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "cursor" => {
-            // `[<url> [<x> <y>]?,]* <keyword>`: the fallback keyword is
-            // last; an unknown keyword makes the declaration invalid.
-            let last = comps.iter().rev().find_map(|c| values::ident(c));
-            if let Some(kw) = last.and_then(|kw| crate::computed::CURSOR_KEYWORDS.iter().find(|k| k.eq_ignore_ascii_case(&kw))) {
-                style.cursor = *kw;
+            let Some(name) = comps.last().and_then(|c| values::ident(c)) else { return };
+            let name = name.strip_prefix("-webkit-").or_else(|| name.strip_prefix("-moz-")).unwrap_or(&name);
+            let Some(&keyword) = CURSOR_KEYWORDS.iter().find(|k| k.eq_ignore_ascii_case(name)) else { return };
+            let mut images = Vec::new();
+            if comps.len() > 1 {
+                let groups = values::split_commas(&comps);
+                let Some((last, candidates)) = groups.split_last() else { return };
+                if last.len() != 1 { return; }
+                for group in candidates {
+                    let (part, hotspot) = match group.as_slice() {
+                        [part] => (*part, None),
+                        [part, x, y] => {
+                            let (Some(x), Some(y)) = (values::number(x), values::number(y)) else { return };
+                            (*part, Some((x, y)))
+                        }
+                        _ => return,
+                    };
+                    let Some(image) = props::background::parse_image(part, style.color, ctx) else { return };
+                    if !matches!(image, BackgroundImage::Url(_) | BackgroundImage::Set(_)) { return; }
+                    images.push(CursorImage { image, hotspot });
+                }
             }
+            style.cursor = keyword;
+            style.set_cursor_images((!images.is_empty()).then(|| images.into()));
         }
         _ => {
             if !props::apply(name, &comps, value, style, parent, ctx) {

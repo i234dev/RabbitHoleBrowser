@@ -199,9 +199,11 @@ fn cursor(comps: &[&[Token]]) -> bool {
     let items = split_commas(comps);
     let Some((last, images)) = items.split_last() else { return false };
     let image = |c: &[Token]| match c {
-        [Token::Url(_)] => true,
-        [Token::Function(f), ..] => !f.to_ascii_lowercase().ends_with("gradient") && !c.iter().any(|t| matches!(t, Token::Function(g) if g.to_ascii_lowercase().ends_with("gradient"))),
-        _ => false,
+        [Token::Function(f), ..] if f.eq_ignore_ascii_case("image-set") || f.eq_ignore_ascii_case("-webkit-image-set") => {
+            !c.iter().any(|t| matches!(t, Token::Function(g) if g.to_ascii_lowercase().ends_with("gradient")))
+                && super::background::is_image(c)
+        }
+        _ => rabbithole_css::urls::parse_url(c).is_some(),
     };
     let number = |c: &[Token]| match c {
         [Token::Number(..)] => true,

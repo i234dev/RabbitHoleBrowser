@@ -1029,6 +1029,32 @@ fn css_integrity(options: Option<&css::urls::UrlRequest>, response: &Response, r
     })
 }
 
+/// Keep request options with an image through discovery, deferral and
+/// decoding. A layout key is never parsed back into a network address.
+struct ImageRequest {
+    url: Url,
+    cors: Option<bool>,
+    options: Option<Arc<css::urls::UrlRequest>>,
+}
+
+impl ImageRequest {
+    fn new(url: Url, cors: Option<bool>) -> Self {
+        Self { url, cors, options: None }
+    }
+
+    fn css(source: &rabbithole_style::ImageUrl, mask: bool) -> Option<Self> {
+        let url = Url::parse_absolute(source)?;
+        if url.scheme == "javascript" { return None; }
+        let options = source.options().cloned();
+        let cors = options.as_ref().and_then(|o| o.modifiers.cross_origin).or(mask.then_some(false));
+        Some(Self { url, cors, options })
+    }
+
+    fn key(&self, loader: &Loader) -> String {
+        loader.css_variant_key(loader.image_key(&self.url.to_string(), self.cors), self.options.as_deref())
+    }
+}
+
 /// One document's subresource fetches not yet reported to its Resource
 /// Timing: filled by the fetchers bound to the document, drained by its
 /// script tick, and gone with it. A fetcher bound to no document reports
@@ -2228,12 +2254,12 @@ impl Loader {
                 break;
             }
         }
-        let requests: Vec<(Url, Option<bool>)> = wanted.iter().map(|(n, u, _)| (u.clone(), images::cors_credentials(doc, *n))).collect();
+        let requests: Vec<_> = wanted.iter().map(|(n, u, _)| ImageRequest::new(u.clone(), images::cors_credentials(doc, *n))).collect();
         let caches = self.fetch_images_with_hints(&requests, None);
         wanted
             .into_iter()
             .zip(requests)
-            .filter_map(|((n, u, d), (_, cors))| caches.images.get(&self.image_key(&u.to_string(), cors)).cloned().flatten().map(|img| (n, images::apply_density(img, d))))
+            .filter_map(|((n, _, d), request)| caches.images.get(&request.key(self)).cloned().flatten().map(|img| (n, images::apply_density(img, d))))
             .collect()
     }
 
@@ -2355,41 +2381,42 @@ impl Loader {
         self.caches.lock().unwrap().documents.contains(url)
     }
 
+    fn css_variant_key(&self, key: String, options: Option<&css::urls::UrlRequest>) -> String {
+        let Some(options) = options else { return key };
+        let document = self.initiator.as_ref()
+            .filter(|_| options.source.is_none() && options.modifiers.referrer_policy.is_some())
+            .map(ToString::to_string);
+        options.key_with_document(&key, document.as_deref())
+    }
+
     fn load_background_images(&self, styles: &StyledTree) -> Vec<(String, Arc<Image>)> {
-        let mut keys: Vec<String> = Vec::new();
+        let mut keys = Vec::new();
+        let mut requests = Vec::new();
         let mut seen = HashSet::new();
-        images::for_each_css_image(styles, |_, u| {
-            if seen.insert(u.clone()) {
-                keys.push(u.clone());
+        let cap = if self.defer_offscreen_images { self.max_background_images.min(images::PREFETCH_DEFER_BACKGROUNDS) } else { self.max_background_images };
+        images::for_each_css_image(styles, |_, source, mask| {
+            if keys.len() >= cap { return; }
+            let key = images::layout_key(source, mask);
+            if seen.contains(key.as_ref()) { return; }
+            let key = key.into_owned();
+            seen.insert(key.clone());
+            if let Some(request) = ImageRequest::css(source, mask).filter(|r| self.may_use(&r.url)) {
+                keys.push(key);
+                requests.push(request);
             }
         });
-        // With deferral, only the first ones are fetched before layout; the
-        // engine loads those whose boxes are near the viewport afterwards.
-        let cap = if self.defer_offscreen_images { self.max_background_images.min(images::PREFETCH_DEFER_BACKGROUNDS) } else { self.max_background_images };
-        keys.truncate(cap);
-        let pairs: Vec<(String, Url, Option<bool>)> = keys
-            .into_iter()
-            .filter_map(|k| {
-                let (url, cors) = images::css_request(&k);
-                let url = Url::parse_absolute(url)?;
-                Some((k, url, cors))
-            })
-            .filter(|(_, u, _)| u.scheme != "javascript" && self.may_use(u))
-            .collect();
-        let requests: Vec<(Url, Option<bool>)> = pairs.iter().map(|(_, u, cors)| (u.clone(), *cors)).collect();
         let caches = self.fetch_images_with_hints(&requests, None);
-        pairs
-            .into_iter()
-            .filter_map(|(k, u, cors)| caches.images.get(&self.image_key(&u.to_string(), cors)).cloned().flatten().map(|img| (k, img)))
+        keys.into_iter().zip(requests)
+            .filter_map(|(key, request)| caches.images.get(&request.key(self)).cloned().flatten().map(|image| (key, image)))
             .collect()
     }
 
     /// The page queue has already scheduled this URL on a background worker.
     /// Use the same thread for the request and its decode, including any
     /// size hint that reduces the decoded image before it reaches the cache.
-    fn fetch_image_on_worker(&self, url: &Url, cors: Option<bool>, hints: &HashMap<String, (f32, f32)>) -> (String, Option<Arc<Image>>) {
-        let key = self.image_key(&url.to_string(), cors);
-        let caches = self.fetch_images_with_hints(&[(url.clone(), cors)], Some(hints));
+    fn fetch_image_on_worker(&self, request: &ImageRequest, hints: &HashMap<String, (f32, f32)>) -> (String, Option<Arc<Image>>) {
+        let key = request.key(self);
+        let caches = self.fetch_images_with_hints(std::slice::from_ref(request), Some(hints));
         let image = caches.images.get(&key).cloned().flatten();
         (key, image)
     }
@@ -2416,19 +2443,18 @@ impl Loader {
 
     /// Hand off the locked cache on both hits and insertion so a forced trim
     /// cannot evict an image before the caller takes its reference.
-    fn fetch_images_with_hints(&self, urls: &[(Url, Option<bool>)], worker_hints: Option<&HashMap<String, (f32, f32)>>) -> std::sync::MutexGuard<'_, Caches> {
-        // (Cache key, URL, CORS setting.)
-        let mut to_fetch: Vec<(String, Url, Option<bool>)> = Vec::new();
+    fn fetch_images_with_hints(&self, urls: &[ImageRequest], worker_hints: Option<&HashMap<String, (f32, f32)>>) -> std::sync::MutexGuard<'_, Caches> {
+        let mut to_fetch: Vec<(String, &ImageRequest)> = Vec::new();
         let mut hits = Vec::new();
         {
             let mut caches = self.caches.lock().unwrap();
             // Make room first: the images this call adds must stay until
             // its callers have picked them up.
             caches.enforce_image_budget();
-            for (u, cors) in urls {
-                let key = self.image_key(&u.to_string(), *cors);
+            for image in urls {
+                let key = image.key(self);
                 if !caches.images.contains_key(&key) && !to_fetch.iter().any(|x| x.0 == key) {
-                    to_fetch.push((key, u.clone(), *cors));
+                    to_fetch.push((key, image));
                 }
             }
             if to_fetch.is_empty() {
@@ -2437,7 +2463,7 @@ impl Loader {
             // A mixed batch still needs its hits while the lock is released
             // for the misses. Never reinsert them after an explicit clear.
             if to_fetch.len() < urls.len() {
-                hits.extend(urls.iter().filter_map(|(u, cors)| caches.images.get(&self.image_key(&u.to_string(), *cors))?.clone()));
+                hits.extend(urls.iter().filter_map(|image| caches.images.get(&image.key(self))?.clone()));
             }
         }
         let mut fetcher = self.fetcher.clone();
@@ -2445,7 +2471,11 @@ impl Loader {
         let debug = std::env::var("RH_DEBUG_FETCH").is_ok();
         let t0 = std::time::Instant::now();
         let on_worker = worker_hints.is_some() && to_fetch.len() == 1;
-        let requests: Vec<(Request, Option<(String, bool)>)> = to_fetch.iter().map(|(_, url, cors)| self.image_request(url, *cors)).collect();
+        let requests: Vec<_> = to_fetch.iter().map(|(_, image)| {
+            let (mut request, cors) = self.image_request(&image.url, image.cors);
+            apply_css_referrer(&mut request, image.options.as_deref());
+            (request, cors)
+        }).collect();
         let (requests, cors): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
         let results = if on_worker {
             vec![self.request_one(&fetcher, &requests[0])]
@@ -2454,7 +2484,7 @@ impl Loader {
             // `crossorigin`) go one after the other: the second can then be
             // answered by what the first left in the HTTP cache.
             let mut seen = HashSet::new();
-            let first: Vec<bool> = to_fetch.iter().map(|(_, u, _)| seen.insert(u.to_string())).collect();
+            let first: Vec<bool> = to_fetch.iter().map(|(_, image)| seen.insert(image.url.to_string())).collect();
             if first.iter().all(|&f| f) {
                 self.request_many(&fetcher, &requests, 8)
             } else {
@@ -2479,7 +2509,8 @@ impl Loader {
         }).unzip();
         if debug {
             eprintln!("[fetch] {} images in {:?}", to_fetch.len(), t0.elapsed());
-            for ((_, u, _), r) in to_fetch.iter().zip(results.iter()) {
+            for ((_, image), r) in to_fetch.iter().zip(results.iter()) {
+                let u = &image.url;
                 match r {
                     Ok(resp) => eprintln!("[fetch]   {} -> {} {} {}B", u, resp.status, resp.content_type, resp.body.len()),
                     Err(e) => eprintln!("[fetch]   {} -> ERROR {}", u, e),
@@ -2489,7 +2520,16 @@ impl Loader {
         // Decode without holding the cache lock (the UI thread
         // polls the cache while background loads run).
         type Job = (String, Url, Option<Response>, Option<Arc<ImageAccess>>);
-        let jobs: Vec<Job> = to_fetch.into_iter().zip(results).zip(access).map(|(((key, u, _), r), access)| (key, u, r.ok().filter(|resp| resp.status < 400 || shown_error_image(resp)), access)).collect();
+        let jobs: Vec<Job> = to_fetch.into_iter().zip(results).zip(access).map(|(((key, image), r), access)| {
+            let response = r.ok().filter(|resp| {
+                (resp.status < 400 || shown_error_image(resp))
+                    && !(resp.status == 0 && image.cors.is_some() && image.url.is_http())
+                    && css_integrity(image.options.as_deref(), resp, || {
+                        access.as_ref().is_some_and(|a| a.readable_by(&self.cors_origin(), image.cors))
+                    })
+            });
+            (key, image.url.clone(), response, access)
+        }).collect();
         let decode = |(key, u, resp, access): &Job| {
             let td = std::time::Instant::now();
             let key = key.clone();
@@ -4986,6 +5026,7 @@ enum DiscoveryGroup {
     BorderImage,
     /// `list-style*`, for `list-style-image`.
     ListStyle,
+    Cursor,
 }
 
 fn discovery_group(name: &str) -> Option<DiscoveryGroup> {
@@ -4995,6 +5036,8 @@ fn discovery_group(name: &str) -> Option<DiscoveryGroup> {
         "content" => DiscoveryGroup::Content,
         "font" | "font-family" => DiscoveryGroup::Font,
         "list-style" | "list-style-image" => DiscoveryGroup::ListStyle,
+        "cursor" => DiscoveryGroup::Cursor,
+        "shape-outside" => DiscoveryGroup::Mask,
         _ if name.starts_with("background") => DiscoveryGroup::Background,
         _ if name.starts_with("mask") => DiscoveryGroup::Mask,
         _ if name.starts_with("border-image") || name == "border" => DiscoveryGroup::BorderImage,
@@ -5040,8 +5083,8 @@ fn may_reference_resource(value: &[rabbithole_css::Token]) -> bool {
 /// and `display` / `content` matter only when something they decide on
 /// is looked at. `None`: keep every group (a `style` attribute uses a
 /// function, so the sheets alone do not say which groups reference what).
-fn discovery_groups(doc: &Document, sheets: &[Stylesheet]) -> Option<[bool; 7]> {
-    fn scan(rules: &[Rule], res: &mut [bool; 7], font_faces: &mut bool) {
+fn discovery_groups(doc: &Document, sheets: &[Stylesheet]) -> Option<[bool; 8]> {
+    fn scan(rules: &[Rule], res: &mut [bool; 8], font_faces: &mut bool) {
         for r in rules {
             match r {
                 Rule::Style(sr) => {
@@ -5067,24 +5110,25 @@ fn discovery_groups(doc: &Document, sheets: &[Stylesheet]) -> Option<[bool; 7]> 
         }
         images |= images::is_image_element(doc, n);
     }
-    let mut res = [false; 7];
+    let mut res = [false; 8];
     let mut font_faces = false;
     for s in sheets {
         scan(&s.rules, &mut res, &mut font_faces);
     }
     let background_attr = (0..doc.node_count()).any(|n| doc.attr(n, "background").is_some());
     use DiscoveryGroup as G;
-    let mut keep = [false; 7];
+    let mut keep = [false; 8];
     keep[G::Font as usize] = font_faces;
     keep[G::Background as usize] = res[G::Background as usize] || background_attr;
     keep[G::Mask as usize] = res[G::Mask as usize];
     keep[G::BorderImage as usize] = res[G::BorderImage as usize];
+    keep[G::Cursor as usize] = res[G::Cursor as usize];
     // (`list-style-image` markers.)
     keep[G::ListStyle as usize] = res[G::ListStyle as usize];
     // Generated content is looked at for its images and, with web fonts,
     // its characters; it decides whether `::before` / `::after` (and
     // their backgrounds) exist.
-    keep[G::Content as usize] = res[G::Content as usize] || keep[G::Font as usize] || keep[G::Background as usize] || keep[G::Mask as usize] || keep[G::BorderImage as usize];
+    keep[G::Content as usize] = res[G::Content as usize] || keep[G::Font as usize] || keep[G::Background as usize] || keep[G::Mask as usize] || keep[G::BorderImage as usize] || keep[G::Cursor as usize];
     keep[G::Rendered as usize] = images || keep.iter().any(|&k| k);
     Some(keep)
 }
@@ -5113,7 +5157,10 @@ fn discovered(doc: &Document, styles: &StyledTree) -> Vec<String> {
             let Some(s) = s else { continue };
             let border = s.border_image.as_deref().map(|b| &b.source);
             let list = s.list_style_image.as_deref().filter(|_| s.display == rabbithole_style::Display::ListItem);
-            let images: Vec<String> = s.background_layers.iter().chain(s.mask_layers.iter()).map(|l| &l.image).chain(border).chain(list).filter(|i| i.has_url()).map(|i| format!("{i:?}")).collect();
+            let cursor = s.cursor_images().into_iter().flat_map(|images| images.iter().map(|c| &c.image));
+            let mask = s.mask_border.as_deref().map(|b| &b.image.source);
+            let images: Vec<String> = s.background_layers.iter().chain(s.mask_layers.iter()).map(|l| &l.image).chain(border).chain(list).chain(mask).chain(cursor).chain(images::shape_image(s))
+                .filter(|i| i.has_url()).map(|i| format!("{i:?}")).collect();
             let mut image_content = false;
             s.content.for_each_url(&mut |_| image_content = true);
             let content = if fonts || image_content { format!("{:?}", s.content) } else { String::new() };
@@ -6295,7 +6342,7 @@ mod unbound_cors_tests {
         let fetch = |path: &str, cors: Option<bool>| {
             let url = Url::parse_absolute(&format!("{base}{path}")).unwrap();
             let key = loader.image_key(&url.to_string(), cors);
-            let caches = loader.fetch_images_with_hints(&[(url, cors)], None);
+            let caches = loader.fetch_images_with_hints(&[ImageRequest::new(url, cors)], None);
             let loaded = caches.images.get(&key).cloned().flatten().is_some();
             (key.clone(), loaded)
         };
