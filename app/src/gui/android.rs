@@ -18,7 +18,7 @@ use super::content::{ToContent, TouchPhase as Phase};
 use super::crash;
 use super::double_tap::{SLOP, TIMEOUT};
 use super::touch::{self, fling_step, fling_velocity, touch_route, Gesture, Owner, TouchRoute, Verdict};
-use super::{App, UiFocus};
+use super::{pull, App, UiFocus};
 
 static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
 
@@ -88,6 +88,8 @@ pub(super) struct Finger {
     /// Another finger was down with it: its release is no tap, and holding
     /// it no long press.
     pub(super) paired: bool,
+    /// The top of the page was on screen as it went down (see `pull.rs`).
+    pub(super) from_top: bool,
 }
 
 #[derive(Debug, Default)]
@@ -113,6 +115,8 @@ pub struct TouchState {
     /// A tap on a page where a double tap zooms, not a click yet: when, where
     /// and its press target.
     waiting_tap: Option<(Instant, PhysicalPosition<f64>, Option<(u64, u64, (u64, i32, i32))>)>,
+    /// The drag may still become a pull to refresh.
+    asks_pull: bool,
     /// The finger that is down may be the second of two taps.
     second_tap: bool,
     /// Recent drag samples (time, dx, dy) for the fling velocity.
@@ -201,6 +205,7 @@ impl App {
         self.touch.samples.clear();
         self.touch.tapped = None;
         self.touch.waiting_tap = None;
+        self.cancel_pull();
         self.stop_zoom();
     }
 
@@ -264,6 +269,7 @@ impl App {
                 self.touch.unpaired_at = None;
                 self.stop_zoom();
                 self.touch.second_tap = false;
+                self.touch.asks_pull = false;
                 if let Some((_, first, _)) = self.touch.waiting_tap {
                     let near = (SLOP * self.ui_scale()) as f64;
                     if (pos.x - first.x).hypot(pos.y - first.y) < near {
@@ -286,6 +292,7 @@ impl App {
                 self.touch.finger = Some(Finger {
                     id: touch.id, start: pos, last: pos, down_at: now, dragging: false, on_page, popup, consumed: false,
                     touching, crossed: false, vertical: true, page_owned: false, pos, paired: false,
+                    from_top: on_page && self.page_at_top(),
                 });
                 self.touch.gesture = None;
                 if touching {
@@ -336,7 +343,7 @@ impl App {
                     if dx != 0.0 || dy != 0.0 {
                         self.touch.samples.push((now, dx, dy));
                         self.touch.samples.retain(|s| now.duration_since(s.0) < Duration::from_millis(100));
-                        self.drag_by(f.start, dx, dy);
+                        self.drag_finger(f, dx, dy);
                     }
                 }
                 // A finger waiting for the page keeps its movement for the
@@ -401,6 +408,14 @@ impl App {
                     if !self.popup_open() { return; }
                 }
                 if f.dragging {
+                    if self.pull_held() {
+                        // (Some devices tell the last pixels only here.)
+                        self.drag_pull((pos.y - f.last.y) as f32);
+                        self.release_pull();
+                        self.touch.samples.clear();
+                        self.clear_touch_hover();
+                        return;
+                    }
                     crash::event(format_args!("drag end {:.0},{:.0} route={}", pos.x, pos.y, self.touch.route.name()));
                     self.clear_touch_hover();
                     // (Two fingers never lift together: what the second one
@@ -445,6 +460,7 @@ impl App {
                 }
                 self.touch.finger = None;
                 self.touch.samples.clear();
+                self.cancel_pull();
                 self.clear_touch_hover();
             }
         }
@@ -607,12 +623,13 @@ impl App {
                 f.dragging = true;
                 self.touch.finger = Some(f);
                 self.start_drag_route(f.start, f.on_page, f.popup, f.vertical);
+                self.touch.asks_pull = f.from_top;
                 // Catch up with the movement held while the page was asked.
                 let (dx, dy) = ((f.pos.x - f.last.x) as f32, (f.pos.y - f.last.y) as f32);
                 if dx != 0.0 || dy != 0.0 {
                     self.touch.samples.push((now, dx, dy));
                     self.touch.samples.retain(|s| now.duration_since(s.0) < Duration::from_millis(100));
-                    self.drag_by(f.start, dx, dy);
+                    self.drag_finger(f, dx, dy);
                 }
                 f.last = f.pos;
                 self.touch.finger = Some(f);
@@ -639,6 +656,50 @@ impl App {
         self.touch.page_pos = (route == TouchRoute::Page && css.is_some()).then_some(scroll);
         log::info!("touch drag route={} vertical={vertical} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page} containers={:?}", route.name(), css.zip(self.tab()).and_then(|(css, tab)| tab.frame.as_ref().map(|f| f.scroll_containers.iter().filter(|c| crate::gui::content::container_covers(c, css, tab.scroll)).copied().collect::<Vec<_>>())));
         crash::event(format_args!("drag start route={} vertical={vertical} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name()));
+    }
+
+    /// A finger on the page went on by (dx, dy) physical px: it pulls the page
+    /// down to load it again, or scrolls.
+    fn drag_finger(&mut self, f: Finger, dx: f32, dy: f32) {
+        if self.touch.asks_pull {
+            self.ask_pull(&f);
+        }
+        if !self.pull_held() {
+            return self.drag_by(f.start, dx, dy);
+        }
+        let rest = self.drag_pull(dy);
+        if rest != 0.0 {
+            self.drag_by(f.start, 0.0, rest); // Back up and beyond: the page scrolls.
+        }
+    }
+
+    /// Does the drag pull the page (see `pull::Drag`)? Asked as it starts, and
+    /// again while the page has not said what is under the finger.
+    fn ask_pull(&mut self, f: &Finger) {
+        self.touch.asks_pull = false;
+        let Some(css) = self.to_css(f.start) else { return };
+        let state = self.pull_state_at(css, self.touch.gesture.as_ref().and_then(|g| g.pulls_page()));
+        let drag = pull::Drag {
+            dx: (f.pos.x - f.start.x) as f32,
+            dy: (f.pos.y - f.start.y) as f32,
+            from_top: f.from_top,
+            browsers: f.touching && !f.page_owned,
+            paired: f.paired,
+            covered: state.covered || self.keyboard_covers(),
+            ..state
+        };
+        match drag.verdict() {
+            pull::Verdict::Pull => self.begin_pull(reduced_motion()),
+            pull::Verdict::Ask => self.touch.asks_pull = true,
+            pull::Verdict::No(_) => {}
+        }
+    }
+
+    /// The soft keyboard is on screen. (That it was asked for is not enough:
+    /// the back key puts it away and never reaches us.)
+    fn keyboard_covers(&self) -> bool {
+        let window = self.android_window();
+        self.touch.keyboard && window.full.height as f32 - window.rect.3 as f32 > 120.0 * self.ui_scale()
     }
 
     /// Move the content under the finger by (dx, dy) physical px.
@@ -1138,6 +1199,11 @@ pub(super) fn save_isolation_change() -> bool {
     with_activity(|env, a| {
         env.call_method(a, jni_str!("saveRendererMode"), jni_sig!("(Z)Z"), &[JValue::Bool(next)])?.z()
     }).unwrap_or(false)
+}
+
+/// The user turned the system's animations off.
+fn reduced_motion() -> bool {
+    with_activity(|env, a| env.call_method(a, jni_str!("reducedMotion"), jni_sig!("()Z"), &[])?.z()).unwrap_or(false)
 }
 
 /// A frame is in the window: let it draw (`MainActivity` keeps

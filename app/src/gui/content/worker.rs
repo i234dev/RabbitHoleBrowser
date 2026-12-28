@@ -1587,6 +1587,7 @@ impl Worker {
         self.sync_form_state();
         let Some(page) = self.page.as_mut() else { return };
         let (scroll_lock_x, scroll_lock_y) = self.engine.viewport_scroll_lock(page);
+        let overscroll_kept = self.engine.overscroll_kept(page);
         let lines = page.take_console();
         let favicon = page.favicon();
         let key_listeners = page.script.host.as_ref().map(|h| h.any_listener_for("keydown") || h.any_listener_for("keyup") || h.any_listener_for("keypress")).unwrap_or(false);
@@ -1617,7 +1618,7 @@ impl Worker {
             editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             focus_control: self.embedded_control(),
-            has_selection: self.has_selection(), wheel_listeners, wheel_blocking, touch_blocking, touch_listeners, scroll_lock_x, scroll_lock_y,
+            has_selection: self.has_selection(), wheel_listeners, wheel_blocking, touch_blocking, touch_listeners, scroll_lock_x, scroll_lock_y, overscroll_kept,
             inner_scroll_target, blocked: self.blocked_here(), fullscreen, media, orientation,
             keyboard_lock: fullscreen && rabbithole_engine::script::keyboard_lock(),
             typed, audible,
@@ -4985,7 +4986,13 @@ impl Worker {
         let result = self.page_op(|engine, page| {
             let mut r = engine.touch(page, engine_phase, id, x, y, mods, cancelable);
             let out = std::mem::take(&mut r.outcome);
-            ((r.prevented, crate::gui::touch::action_bits(r.touch_action), answer && engine.touch_listening(page, id)), out)
+            let mut bits = crate::gui::touch::action_bits(r.touch_action);
+            // (Asked as the finger goes down: what it scrolls later does not count.)
+            if answer && engine_phase == P::Start {
+                let doc = (x + page.page_scroll.0, y + page.page_scroll.1);
+                if engine.pull_reaches_page(page, doc, (x, y)) { bits |= crate::gui::touch::TOUCH_PULLS_PAGE; }
+            }
+            ((r.prevented, bits, answer && engine.touch_listening(page, id)), out)
         });
         if answer {
             let (prevented, touch_action, listening) = result.unwrap_or((false, crate::gui::touch::TOUCH_ACTION_AUTO, false));

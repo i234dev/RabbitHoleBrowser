@@ -4366,6 +4366,35 @@ impl Engine {
         page.layout.scroll_container_under_axes(&page.doc, doc, view, (dx != 0.0, dy != 0.0)).is_some_and(|info| contains(info.node))
     }
 
+    /// Whether `overscroll-behavior-y` on the root or the body keeps a scroll
+    /// past the top of the page to the page. (Either: pages set it on both.)
+    pub fn overscroll_kept(&self, page: &Page) -> bool {
+        [page.doc.html_element(), page.doc.body()].into_iter().flatten()
+            .any(|n| page.styles.get(n).is_some_and(|s| s.overscroll_y != rabbithole_style::Overscroll::Auto))
+    }
+
+    /// Whether a finger that pulls down at this point pulls the page itself,
+    /// if that is at its top: no scroller or frame around the point has
+    /// anything above to scroll to, and no `overscroll-behavior` keeps the
+    /// scroll inside.
+    pub fn pull_reaches_page(&self, page: &Page, doc: (f32, f32), view: (f32, f32)) -> bool {
+        // (Where the content starts at the bottom the offsets are negative.)
+        let above = |at: f32, end: f32| at > end.min(0.0) + 0.5;
+        if let Some((node, x, y)) = page.frame_at_viewport(view.0, view.1) {
+            if let Some(child) = page.frames.children.iter().find(|c| c.node == node).and_then(|c| c.page.as_ref()) {
+                let at = (x + child.page_scroll.0, y + child.page_scroll.1);
+                if above(child.page_scroll.1, child.viewport_scroll_end().1) || !self.pull_reaches_page(child, at, (x, y)) {
+                    return false;
+                }
+            }
+        }
+        !self.overscroll_kept(page)
+            && page.layout.scroll_containers_under_axes(&page.doc, doc, view, (false, true)).iter().all(|info| {
+                !above(info.offset.1, info.end.1)
+                    && page.styles.get(info.node).is_none_or(|s| s.overscroll_y == rabbithole_style::Overscroll::Auto)
+            })
+    }
+
     /// Move a scroll container's contents to `offset` (already clamped).
     fn apply_scroll_offset(&self, page: &mut Page, node: NodeId, offset: (f32, f32)) {
         self.apply_scroll_motion(page, node, offset, None);

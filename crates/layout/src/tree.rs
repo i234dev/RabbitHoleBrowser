@@ -2621,6 +2621,18 @@ impl LayoutTree {
         }
     }
 
+    /// Every scroller around the point that [`Self::scroll_container_under_axes`]
+    /// could give, the innermost first.
+    pub fn scroll_containers_under_axes(&self, document: &rabbithole_dom::Document, doc: (f32, f32), view: (f32, f32), axes: (bool, bool)) -> Vec<ScrollInfo> {
+        let page_scroll = (doc.0 - view.0, doc.1 - view.1);
+        let Some(node) = self.node_at_with_scroll_opts(view.0, view.1, page_scroll, true) else {
+            return self.scroll_container_at_axes(doc, view, axes).into_iter().collect();
+        };
+        std::iter::successors(Some(node), |&n| document.flat_parent(n))
+            .filter_map(|n| self.box_and_coordinates(document, n).and_then(|(b, m)| b.user_scroll_info(n, axes, m)))
+            .collect()
+    }
+
     /// Human readable dump for debugging (`rabbithole dump --layout`).
     pub fn dump(&self) -> String {
         let mut s = String::new();

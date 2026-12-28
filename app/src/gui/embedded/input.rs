@@ -355,6 +355,39 @@ impl Tree {
         false
     }
 
+    /// For a pull down at `css`, where the finger of the current sequence went
+    /// down: whether a frame of another process has it, and whether the pull
+    /// moves the page itself. `said` is the answer of the document that took
+    /// the finger, which knows only what is inside it.
+    #[cfg(any(test, target_os = "android"))]
+    pub(in crate::gui) fn pull_word(&self, root: Option<&Frame>, css: Point, scroll: Point, said: Option<bool>) -> (bool, Option<bool>) {
+        match self.input.touch.get() {
+            Some(Target::Child(route)) => (true, said.map(|yes| yes && self.pull_passes(route, root, css, scroll))),
+            Some(Target::Blocked) => (true, Some(false)),
+            _ => (false, said),
+        }
+    }
+
+    /// Do the documents from `route` up hand a pull down on to the page? One
+    /// with a scroller under the finger may not: only `route` was asked.
+    #[cfg(any(test, target_os = "android"))]
+    fn pull_passes(&self, route: Route, root: Option<&Frame>, css: Point, scroll: Point) -> bool {
+        let mut layer = self.display.hit(css.0, css.1, scroll);
+        if layer.is_none_or(|h| h.route != route) { return false; }
+        while let Some(hit) = layer {
+            let Some(pos) = self.position(hit.route).filter(|_| hit.interactive) else { return false };
+            let Some(doc) = &self.nodes[pos].document else { return false };
+            let (ax, ay) = into_frame(&self.turns(hit.route), (0.0, 1.0));
+            let upright = ay > 0.0 && ax.abs() < ay * 0.1;
+            let at_top = doc.scroll.1 <= doc.bounds().1.min(0.0) + 0.5;
+            let scroller = hit.route != route
+                && doc.frame.as_ref().is_none_or(|f| f.scroll_container_at_axis(self.display.point(hit, css.0, css.1), doc.scroll, true));
+            if !upright || !at_top || scroller || doc.state.overscroll_kept { return false; }
+            layer = self.display.layer(self.nodes[pos].owner);
+        }
+        root.is_some_and(|f| !f.scroll_container_at_axis(css, scroll, true))
+    }
+
     /// The maps from the screen into `route`, its own first.
     #[cfg(any(test, target_os = "android"))]
     fn turns(&self, mut route: Route) -> Vec<Turn> {
@@ -1070,6 +1103,28 @@ mod tests {
         assert!(tree.accepts_touch_ack(Some(CHILD)));
         assert!(!tree.accepts_touch_ack(Some(NEXT)), "a replaced renderer");
         assert!(!tree.accepts_touch_ack(None), "the root cannot answer for a child");
+    }
+
+    #[test]
+    fn a_pull_over_frames_needs_every_document_at_its_top() {
+        let root = || frame((300.0, 3000.0), Vec::new());
+        let word = |tree: &Tree, root: &Frame, said| tree.pull_word(Some(root), (50.0, 50.0), (0.0, 0.0), said);
+        let tree = Tree::default();
+        assert_eq!(word(&tree, &root(), Some(true)), (false, Some(true)), "the page's own finger");
+        let (mut tree, routes, _in) = nest(&[(None, (300.0, 900.0)), (None, (300.0, 900.0))]);
+        tree.input.touch.set(Some(Target::Child(routes[1])));
+        assert_eq!(word(&tree, &root(), None), (true, None));
+        assert_eq!(word(&tree, &root(), Some(false)), (true, Some(false)));
+        assert_eq!(word(&tree, &root(), Some(true)), (true, Some(true)));
+        let box_ = (Rect::new(0.0, 0.0, 200.0, 200.0), false, false, true);
+        assert_eq!(word(&tree, &frame((300.0, 3000.0), vec![box_]), Some(true)), (true, Some(false)), "a scroller of the page nobody asked");
+        tree.nodes[0].document.as_mut().unwrap().scroll.1 = 20.0;
+        assert_eq!(word(&tree, &root(), Some(true)), (true, Some(false)), "the outer frame has something above");
+        tree.nodes[0].document.as_mut().unwrap().scroll.1 = 0.0;
+        tree.nodes[0].document.as_mut().unwrap().state.overscroll_kept = true;
+        assert_eq!(word(&tree, &root(), Some(true)), (true, Some(false)));
+        tree.input.touch.set(Some(Target::Blocked));
+        assert_eq!(word(&tree, &root(), None), (true, Some(false)));
     }
 
     #[test]

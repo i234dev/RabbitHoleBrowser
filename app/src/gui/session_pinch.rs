@@ -344,6 +344,67 @@ mod tests {
         s.finish();
     }
 
+    /// One finger goes down at `at` (page px) and `way` px on: does it pull?
+    fn pull(s: &mut Session, at: (f32, f32), way: f32) -> bool {
+        let area = s.app.chrome().page_area();
+        let on = |dy: f32| (area.x + at.0, area.y + at.1 + dy);
+        s.app.touch_answers.clear();
+        let from_top = s.app.page_at_top();
+        assert!(s.finger(1, Phase::Start, 0, on(0.0), true));
+        assert!(s.pump_until(Duration::from_secs(5), |s| !s.app.touch_answers.is_empty()));
+        let (_, prevented, bits) = s.app.touch_answers[0];
+        let state = s.app.pull_state_at(at, Some(bits & crate::gui::touch::TOUCH_PULLS_PAGE != 0));
+        let drag = crate::gui::pull::Drag { dy: way, from_top, browsers: !prevented, ..state };
+        let pulls = drag.verdict() == crate::gui::pull::Verdict::Pull;
+        if pulls {
+            s.app.begin_pull(false);
+            assert_eq!(s.app.drag_pull(way), 0.0);
+        }
+        s.finger(2, Phase::Move, 0, on(way), false);
+        s.finger(3, Phase::End, 0, on(way), false);
+        pulls
+    }
+
+    #[test]
+    fn a_page_pulled_down_from_its_top_loads_again() {
+        let mut s = open(&format!("{TALL}<script>scrolls=0;addEventListener('scroll',()=>scrolls++);addEventListener('resize',()=>scrolls++)</script>"));
+        // Pulled and let go before the threshold: the picture comes back, the page hears nothing.
+        ask(&mut s, "window.same = 1");
+        assert!(shows(&mut s, 50.0, 5.0, 0x0000ff));
+        assert!(pull(&mut s, (300.0, 200.0), 60.0));
+        let down = s.app.pull_offset();
+        assert!(down > 10.0 && down < 60.0, "{down}");
+        // The fixed bar goes with everything else; over it is the page's color.
+        assert_eq!(pixel(&mut s, 50.0, 5.0), 0xffffff);
+        assert_eq!(pixel(&mut s, 50.0, down + 5.0), 0x0000ff);
+        s.app.release_pull();
+        assert!(s.pump_until(Duration::from_secs(5), |s| { s.app.tick_pull(); s.app.pull.is_none() }));
+        assert!(shows(&mut s, 50.0, 5.0, 0x0000ff));
+        assert_eq!(ask(&mut s, "same+' '+scrolls+' '+scrollY"), "1 0 0");
+        // Past it.
+        assert!(pull(&mut s, (300.0, 200.0), 400.0));
+        s.app.release_pull();
+        assert!(s.app.tab().unwrap().is_loading());
+        assert!(s.pump_until(Duration::from_secs(20), |s| { s.app.tick_pull(); s.app.pull.is_none() }));
+        s.command("wait-load").unwrap();
+        assert_eq!(ask(&mut s, "typeof same"), "undefined");
+        // Not from further down.
+        ask(&mut s, "scrollTo(0,500)");
+        assert!(s.pump_until(Duration::from_secs(5), |s| s.app.tab().unwrap().scroll.1 == 500.0));
+        assert!(!pull(&mut s, (300.0, 200.0), 400.0));
+        s.finish();
+    }
+
+    #[test]
+    fn a_page_that_keeps_the_finger_or_the_overscroll_is_not_pulled() {
+        for keeps in ["<style>html{overscroll-behavior-y:contain}</style>", "<style>body{overscroll-behavior:none}</style>", "<style>body{overflow:hidden}</style>",
+            "<script>addEventListener('touchstart',e=>e.preventDefault(),{passive:false})</script>"] {
+            let mut s = open(&format!("{TALL}{keeps}"));
+            assert!(!pull(&mut s, (300.0, 200.0), 400.0), "{keeps}");
+            s.finish();
+        }
+    }
+
     #[test]
     fn the_find_bar_brings_a_match_on_screen() {
         let mut s = open("<style>body{margin:0;height:4000px}p{position:absolute;left:900px;top:2500px}</style><p>needle");

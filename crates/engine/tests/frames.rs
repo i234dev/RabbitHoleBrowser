@@ -3318,3 +3318,33 @@ fn overscroll_behavior_on_a_frame_root_keeps_the_scroll_inside() {
     assert!(!engine.overscroll_contained(&page, (50.0, 50.0), (50.0, 50.0), -10.0, 0.0));
     assert!(!engine.overscroll_contained(&page, (50.0, 300.0), (50.0, 300.0), 0.0, -10.0));
 }
+
+#[test]
+fn a_pull_reaches_the_page_only_where_nothing_above_can_scroll() {
+    let mut engine = engine();
+    let mut page = load(&mut engine, r#"<!doctype html><style>
+        body { margin: 0; height: 3000px } div, iframe { display: block; border: 0; width: 200px; height: 100px }
+        div { overflow: auto } p { margin: 0; height: 500px } #kept { overscroll-behavior-y: contain }</style>
+        <div id=outer><div id=inner style="width: 150px; height: 300px"><p></p></div></div><div id=kept><p></p></div>
+        <iframe srcdoc="<style>body { margin: 0; height: 900px }</style>"></iframe>
+        <iframe srcdoc="<style>body { overscroll-behavior: none }</style>"></iframe>"#);
+    settle(&engine, &mut page);
+    let reaches = |page: &rabbithole_engine::Page, y: f32| engine.pull_reaches_page(page, (50.0, y), (50.0, y));
+    assert!(reaches(&page, 50.0), "both scrollers at their top");
+    assert!(!reaches(&page, 150.0), "contain");
+    assert!(reaches(&page, 250.0), "a frame at its top");
+    assert!(!reaches(&page, 350.0), "a frame that keeps it");
+    assert!(reaches(&page, 500.0), "the page alone");
+    eval(&engine, &mut page, "outer.scrollTop = 20");
+    settle(&engine, &mut page);
+    assert!(!reaches(&page, 50.0), "the outer scroller has something above");
+    eval(&engine, &mut page, "outer.scrollTop = 0; inner.scrollTop = 20");
+    settle(&engine, &mut page);
+    assert!(!reaches(&page, 50.0), "and so has the inner one");
+    eval(&engine, &mut page, "frames[0].scrollTo(0, 40)");
+    settle(&engine, &mut page);
+    assert!(!reaches(&page, 250.0), "a scrolled frame");
+    eval(&engine, &mut page, "document.body.style.overscrollBehaviorY = 'contain'");
+    settle(&engine, &mut page);
+    assert!(!reaches(&page, 500.0), "the page keeps it");
+}

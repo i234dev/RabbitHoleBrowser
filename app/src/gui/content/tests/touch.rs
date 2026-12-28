@@ -28,7 +28,7 @@ fn ready(html: &str) -> (ContentHandle, Received) {
 fn ack(rx: &Received, seq: u32) -> (bool, u8) {
     let (_, m) = wait_for(rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::TouchAck { seq: s, .. } if *s == seq)).expect("touch ack");
     let FromContent::TouchAck { prevented, touch_action, .. } = m else { unreachable!() };
-    (prevented, touch_action)
+    (prevented, touch_action & crate::gui::touch::TOUCH_ACTION_AUTO)
 }
 
 const SLIDER: &str = r#"<!doctype html><body style='margin:0'>
@@ -246,4 +246,23 @@ fn other_fingers_and_other_messages_break_a_coalescing_run() {
 fn touch_counts_as_user_input() {
     assert!(super::worker::is_user_input_for_tests(&ToContent::Touch { seq: 0, phase: TouchPhase::Move, id: 1, x: 0.0, y: 0.0, mods: Modifiers::default(), cancelable: false }));
     assert!(super::worker::is_user_input_for_tests(&ToContent::TouchPointerCancel { id: 1, mods: Modifiers::default() }));
+}
+
+#[test]
+fn the_start_answer_says_whether_a_pull_moves_the_page() {
+    let (h, rx) = ready("<!doctype html><body style='margin:0;height:3000px'><div id=box style='height:100px;overflow:auto'><p style='height:500px'>x</div>");
+    let mut seq = 0;
+    let mut pulls = |y: f32| {
+        seq += 2;
+        touch(&h, seq, TouchPhase::Start, 10.0, y, true);
+        let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::TouchAck { seq: s, .. } if *s == seq)).expect("touch ack");
+        touch(&h, seq + 1, TouchPhase::End, 10.0, y, false);
+        let FromContent::TouchAck { touch_action, .. } = m else { unreachable!() };
+        touch_action & crate::gui::touch::TOUCH_PULLS_PAGE != 0
+    };
+    assert!(pulls(50.0) && pulls(300.0));
+    eval(&h, &rx, "box.scrollTop = 30");
+    assert!(!pulls(50.0) && pulls(300.0));
+    eval(&h, &rx, "document.documentElement.style.overscrollBehaviorY = 'none'");
+    assert!(!pulls(300.0));
 }

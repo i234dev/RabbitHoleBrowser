@@ -61,6 +61,7 @@ impl App {
         }
         crash::event(format_args!("second touch down {:.0},{:.0}", pos.x, pos.y));
         self.clear_touch_hover();
+        self.cancel_pull();
         if let Some(f) = self.touch.finger.as_mut() {
             f.paired = true;
         }

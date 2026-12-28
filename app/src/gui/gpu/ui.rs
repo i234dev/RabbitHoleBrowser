@@ -250,7 +250,7 @@ impl App {
     /// [`App::gpu_scene`] with the GPU taken as wanted.
     pub(in crate::gui) fn scene_job(&mut self, w: u32, h: u32) -> Option<SceneJob> {
         let chrome = self.chrome();
-        let area = chrome.page_area();
+        let area = self.picture_area();
         let scale = self.page_scale();
         // The page area in whole px, and what the CPU composes in it.
         let area_px = clip_ints(w, h, area).map(|(x0, y0, x1, y1)| IRect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))).unwrap_or(IRect::new(0, 0, 0, 0));
