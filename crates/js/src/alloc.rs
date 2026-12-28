@@ -747,6 +747,22 @@ pub fn reclaim_in_background(done: impl FnOnce(ReclaimStats, std::time::Duration
     }
 }
 
+/// [`reclaim_stats`] for a thread that can wait while others work: the blocks
+/// are walked by the reclaiming thread, without the pool lock, and this one
+/// goes on once the memory is back in the system. Waits up to 3 s for another
+/// reclaim to end; nothing is done after that, or on Windows.
+pub fn reclaim_and_wait() -> ReclaimStats {
+    let asked = std::time::Instant::now();
+    while cfg!(not(windows)) && asked.elapsed() < std::time::Duration::from_secs(3) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if reclaim_in_background(move |st, _| { let _ = tx.send(st); }) {
+            return rx.recv().unwrap_or_default();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    ReclaimStats::default()
+}
+
 /// [`reclaim_in_background`] limited to the quarantined blocks and the
 /// shared pool: the blocks this thread caches stay where they are, so it
 /// keeps allocating from them instead of carving new chunks meanwhile.
@@ -2058,6 +2074,55 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// The thread that reclaims walks every free block; the others can use the
+    /// pool meanwhile.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_reclaim_does_not_keep_the_pool_from_other_threads() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = Layout::from_size_align(16, 8).unwrap();
+        let (busy, over) = (AtomicBool::new(false), AtomicBool::new(false));
+        // The longest time the pool could not be had during a reclaim, of its whole time.
+        let share = std::thread::scope(|s| {
+            let other = s.spawn(|| {
+                let (mut shares, mut wait) = (Vec::new(), Duration::ZERO);
+                let mut start = None;
+                while !over.load(Ordering::SeqCst) {
+                    let t = Instant::now();
+                    POOL.with(|_| ());
+                    let took = t.elapsed();
+                    match (start, busy.load(Ordering::SeqCst)) {
+                        (None, true) => (start, wait) = (Some(t), took),
+                        (Some(_), true) => wait = wait.max(took),
+                        (Some(at), false) => { shares.push(wait.max(took).as_secs_f64() / Instant::now().duration_since(at).as_secs_f64()); start = None; }
+                        (None, false) => {}
+                    }
+                }
+                shares.into_iter().fold(f64::MAX, f64::min)
+            });
+            s.spawn(|| unsafe {
+                enable_for_this_thread();
+                const MANY: usize = 1_000_000;
+                for _ in 0..5 {
+                    // (One block in 64 stays, so that every page does.)
+                    let blocks: Vec<usize> = (0..MANY).map(|_| RhAlloc.alloc(layout) as usize).collect();
+                    let order = || (0..MANY).map(|i| i * 611_953 % MANY);
+                    for i in order().filter(|i| i % 64 != 0) { RhAlloc.dealloc(blocks[i] as *mut u8, layout); }
+                    busy.store(true, Ordering::SeqCst);
+                    assert!(reclaim_and_wait().chunks > 0);
+                    busy.store(false, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                    for i in order().filter(|i| i % 64 == 0) { RhAlloc.dealloc(blocks[i] as *mut u8, layout); }
+                }
+                over.store(true, Ordering::SeqCst);
+            });
+            other.join().unwrap()
+        });
+        assert!(share < 0.3, "the pool was held for {:.0} % of a reclaim", share * 100.0);
     }
 
     #[test]
