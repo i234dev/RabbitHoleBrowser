@@ -610,7 +610,7 @@ fn zero_or_auto_height(l: Length, cb_h: Option<f32>) -> bool {
 
 /// Is the height of `b` (a child of a box whose height is definite when
 /// `parent_definite`) definite, as a base for its children's percentage
-/// offsets? Flex and grid items are handled by the caller.
+/// offsets? [`item_height_definite`] is for flex and grid items.
 fn height_definite(b: &LayoutBox, parent_definite: bool) -> bool {
     if b.kind == BoxKind::AnonymousBlock {
         return parent_definite;
@@ -628,6 +628,23 @@ fn height_definite(b: &LayoutBox, parent_definite: bool) -> bool {
         // laid out, definite whatever its height was (CSS Position 3 §2.1).
         _ => parent_definite || b.flow == Flow::Absolute,
     }
+}
+
+/// [`height_definite`] of an item `c` of the flex or grid container `b`, whose
+/// height is definite when `definite` (CSS Flexbox 1 §9.8): stretched items,
+/// and those along a column of a definite height or with a definite flex basis,
+/// have a definite height besides the items whose own height is. `None`: `b`
+/// is no such container.
+fn item_height_definite(b: &LayoutBox, c: &LayoutBox, definite: bool) -> Option<bool> {
+    let row = match b.formatting {
+        // A grid item's percentages are of its grid area.
+        Formatting::Grid => return Some(height_definite(c, true) || b.style.writing_mode.is_vertical() || crate::flex::stretches_in_cross(c, &b.style)),
+        Formatting::Flex if b.style.writing_mode.is_vertical() => return Some(true),
+        Formatting::Flex => matches!(b.style.flex_direction, rabbithole_style::FlexDirection::Row | rabbithole_style::FlexDirection::RowReverse),
+        _ => return None,
+    };
+    let sized = if row { crate::flex::stretches_in_cross(c, &b.style) } else { definite || matches!(c.style.flex_basis, Length::Px(_)) };
+    Some(sized || height_definite(c, definite))
 }
 
 fn is_zero_len(l: Length) -> bool {
@@ -3962,10 +3979,9 @@ impl<'a> Layouter<'a> {
         let mut moved = false;
         // (A cell's height is its row's, which can change around contents
         // that did not: a percentage of it does too.)
-        if !b.reused_layout || b.kind == BoxKind::TableCell {
-            // Flex and grid items are sized by their container: their
-            // heights (and the container's, for them) count as definite.
-            let items = matches!(b.formatting, Formatting::Flex | Formatting::Grid);
+        // (So can whether the height of an item is definite.)
+        let definite_changed = std::mem::replace(&mut b.rel_definite, definite) != definite;
+        if !b.reused_layout || b.kind == BoxKind::TableCell || definite_changed {
             // Anonymous blocks are transparent to percentages (CSS 2.1 §10.5).
             // Table parts resolve their children's offsets against their
             // specified height.
@@ -3978,11 +3994,13 @@ impl<'a> Layouter<'a> {
                     _ => None,
                 }
             } else {
-                (definite || items).then_some(ih)
+                // (The areas of a grid are definite, and so is the width of
+                // a vertical container, laid out as its height.)
+                (definite || b.formatting == Formatting::Grid || b.formatting == Formatting::Flex && b.style.writing_mode.is_vertical()).then_some(ih)
             };
             let rtl = b.style.direction == rabbithole_style::Direction::Rtl;
             for i in 0..b.children.len() {
-                let d = items || height_definite(&b.children[i], definite);
+                let d = item_height_definite(b, &b.children[i], definite).unwrap_or_else(|| height_definite(&b.children[i], definite));
                 moved |= self.apply_relative(&mut b.children[i], iw, inner_h, d, rtl);
                 // (An anonymous block shows its children the cell's height,
                 // also when it is reused itself.)

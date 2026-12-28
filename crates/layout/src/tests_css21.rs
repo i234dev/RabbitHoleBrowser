@@ -1319,3 +1319,46 @@ fn negative_letter_spacing_does_not_cut_a_text_that_fits() {
     assert!(dump.contains("react") && !dump.contains('\u{2026}'), "{dump}");
     assert!(fx.rect(&t, "p").h < 30.0, "one line: {dump}");
 }
+
+/// A relative offset in percent of an automatic height is `auto`; which flex
+/// and grid items have a definite height is CSS Flexbox 1 §9.8. (The offsets
+/// are those of Chrome.)
+#[test]
+fn relative_percentages_in_flex_and_grid_items_need_a_definite_height() {
+    let (inside, itself) = ("<div><p id=t></p></div>", "<p id=t></p>");
+    for (container, inner, offset) in [
+        // Items across a row: definite when stretched or sized.
+        ("display:flex", inside, 10.0),
+        ("display:flex;height:200px", inside, 100.0),
+        ("display:flex;min-height:200px", inside, 100.0),
+        ("display:flex;align-items:flex-start", inside, 0.0),
+        ("display:flex;align-items:center;height:200px", inside, 0.0),
+        ("display:flex;height:200px", "<div style='margin:auto 0'><p id=t></p></div>", 0.0),
+        ("display:flex;height:200px", "<div style='height:100%;align-self:center'><p id=t></p></div>", 100.0),
+        // Along a column: with the container, or by the flex basis.
+        ("display:flex;flex-direction:column", inside, 0.0),
+        ("display:flex;flex-direction:column;height:200px", inside, 10.0),
+        ("display:flex;flex-direction:column;min-height:200px", "<div style='flex:1'><p id=t></p></div>", 0.0),
+        ("display:flex;flex-direction:column;height:200px", "<div style='flex:1'><p id=t></p></div>", 100.0),
+        ("display:flex;flex-direction:column", "<div style='flex-basis:60px'><p id=t></p></div>", 30.0),
+        ("display:flex;flex-direction:column", "<div style='height:100%'><p id=t></p></div>", 0.0),
+        ("display:flex", "<div style='display:flex;flex-direction:column'><div><p id=t></p></div></div>", 10.0),
+        // The items' own offsets are of the container's height.
+        ("display:flex", itself, 0.0),
+        ("display:flex;height:200px", itself, 100.0),
+        ("display:flex;flex-direction:column;min-height:200px", itself, 0.0),
+        // Grid areas are definite.
+        ("display:grid", itself, 10.0),
+        ("display:grid", inside, 10.0),
+        ("display:grid;align-items:start;height:200px", inside, 0.0),
+        ("display:grid", "<div style='height:100%'><p id=t></p></div>", 10.0),
+    ] {
+        let top = |top: &str| {
+            let css = format!("body {{ margin: 0 }} p {{ margin: 0; width: 20px; height: 20px; position: relative; top: {top} }}");
+            let fx = Fx::new(&format!("<div style='{container}'>{inner}</div>"), &css);
+            let tree = fx.layout();
+            fx.rect(&tree, "t").y
+        };
+        assert_eq!(top("50%") - top("0"), offset, "{container} {inner}");
+    }
+}

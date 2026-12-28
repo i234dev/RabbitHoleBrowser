@@ -537,6 +537,9 @@ pub struct LayoutBox {
     /// The width and height of the grid area a grid item is placed in: the
     /// containing block of its relative offsets (CSS Grid §6.1).
     pub(crate) rel_basis: Option<(f32, f32)>,
+    /// Whether the box's height was definite when relative offsets were last
+    /// applied inside it.
+    pub(crate) rel_definite: bool,
     /// The last layout translated the contents from the cache (descendants
     /// are as they were: relative offsets need no update below).
     pub(crate) reused_layout: bool,
@@ -694,6 +697,7 @@ impl LayoutBox {
             rel_applied: (0.0, 0.0),
             sticky_end_left: false,
             rel_basis: None,
+            rel_definite: false,
             reused_layout: false,
             no_abs_below: false,
             extent: Default::default(),

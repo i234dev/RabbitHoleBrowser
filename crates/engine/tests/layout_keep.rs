@@ -204,3 +204,19 @@ fn small_pages_that_once_differed_from_a_full_layout() {
         }
     }
 }
+
+#[test]
+fn kept_items_move_their_contents_when_their_height_becomes_definite() {
+    let (engine, mut page) = load("<!doctype html><body><div id=c style='display:flex;align-items:start'><div><p id=t style='margin:0;height:20px;position:relative;top:50%'>x</p></div></div>");
+    let id = |page: &Page, id| page.doc.element_by_id(id).unwrap();
+    let mut tops = Vec::new();
+    for align in ["start", "stretch", "center", "normal"] {
+        let c = id(&page, "c");
+        page.doc.set_attr(c, "style", Some(&format!("display:flex;align-items:{align}")));
+        engine.restyle(&mut page);
+        engine.check_incremental(&mut page).unwrap();
+        let t = id(&page, "t");
+        tops.push(page.rect_of(t).unwrap().y - page.rect_of(c).unwrap().y);
+    }
+    assert_eq!(tops, [0.0, 10.0, 0.0, 10.0]);
+}
