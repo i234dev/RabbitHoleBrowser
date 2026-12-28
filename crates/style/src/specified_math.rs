@@ -287,41 +287,8 @@ fn calc_size_css(c: &[Token], name: &str) -> Option<String> {
 /// serialized in that order.
 pub fn url_css(block: &[Token], css: &dyn Fn(&[Token]) -> String) -> Option<String> {
     let Some(Token::Function(name)) = block.first() else { return None };
-    let inner = match block {
-        [_, inner @ .., Token::CloseParen] => inner,
-        [_, inner @ ..] => inner,
-        _ => return None,
-    };
-    let parts = crate::values::components(inner);
-    let (url, modifiers) = parts.split_first()?;
-    let [Token::String(_)] = url else { return None };
-    let mut slots: [Option<String>; 3] = [None, None, None];
-    for m in modifiers {
-        let [Token::Function(f), args @ ..] = m else { return None };
-        let args: Vec<&[Token]> = crate::values::components(args.strip_suffix(&[Token::CloseParen]).unwrap_or(args));
-        let (slot, text) = match (f.to_ascii_lowercase().as_str(), args.as_slice()) {
-            ("cross-origin", [[Token::Ident(k)]]) if matches!(k.to_ascii_lowercase().as_str(), "anonymous" | "use-credentials") => {
-                (0, format!("cross-origin({})", k.to_ascii_lowercase()))
-            }
-            ("integrity", [s @ [Token::String(_)]]) => (1, format!("integrity({})", css(s))),
-            ("referrer-policy", [[Token::Ident(k)]]) if matches!(k.to_ascii_lowercase().as_str(),
-                "no-referrer" | "no-referrer-when-downgrade" | "same-origin" | "origin" | "strict-origin"
-                | "origin-when-cross-origin" | "strict-origin-when-cross-origin" | "unsafe-url") => {
-                (2, format!("referrer-policy({})", k.to_ascii_lowercase()))
-            }
-            _ => return None,
-        };
-        if slots[slot].replace(text).is_some() {
-            return None;
-        }
-    }
-    let mut out = format!("{}({}", name.to_ascii_lowercase(), css(url));
-    for m in slots.into_iter().flatten() {
-        out.push(' ');
-        out.push_str(&m);
-    }
-    out.push(')');
-    Some(out)
+    let (url, modifiers) = rabbithole_css::urls::parse_url(block)?;
+    Some(modifiers.serialize(name, url, |s| css(&[Token::String(s.to_string())])))
 }
 
 /// One math function: its simplified serialization when it is valid for

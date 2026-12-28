@@ -3242,21 +3242,14 @@ fn parse_font_face(decls: &[Declaration], base: &str, opts: &StyleOptions) -> Op
                     let mut credentials = false;
                     let mut integrity = None;
                     for c in &item {
-                        if let Some(u) = url_target(c) {
-                            // `referrer-policy()` is not applied, nor is what does not parse.
-                            if rabbithole_css::url_modified(c)
-                                && (crate::specified_math::url_css(c, &|_| String::new()).is_none()
-                                    || c.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("referrer-policy"))))
-                            {
+                        if let Some((u, m)) = rabbithole_css::urls::parse_url(c) {
+                            if m.referrer_policy.is_some() {
                                 url = None;
                                 break;
                             }
-                            credentials = c.windows(2).any(|w| matches!(w, [Token::Function(f), Token::Ident(k)] if f.eq_ignore_ascii_case("cross-origin") && k.eq_ignore_ascii_case("use-credentials")));
-                            integrity = c.windows(2).find_map(|w| match w {
-                                [Token::Function(f), Token::String(v)] if f.eq_ignore_ascii_case("integrity") => Some(v.clone()),
-                                _ => None,
-                            });
-                            url = Some(u);
+                            credentials = m.cross_origin.unwrap_or(false);
+                            integrity = m.integrity;
+                            url = Some(u.to_string());
                         } else if let Some(f) = props::fn_name(c) {
                             match f.as_str() {
                                 "local" => local = true,
@@ -7908,27 +7901,14 @@ fn two_values<T: Copy>(comps: &[&[Token]], f: impl Fn(&[Token]) -> Option<T>) ->
     }
 }
 
-/// The target of a `url()`. One with request modifiers names
-/// `about:invalid`, which loads nothing: only `@font-face` applies them.
-/// A reference into the document itself is not a request.
+/// Consumers without a request channel can still use a reference within
+/// this document. Never drop modifiers from a network request.
 pub(crate) fn url_of(c: &[Token]) -> Option<String> {
-    let url = url_target(c)?;
-    if rabbithole_css::url_modified(c) && !url.is_empty() && !url.starts_with('#') {
+    let (url, modifiers) = rabbithole_css::urls::parse_url(c)?;
+    if !modifiers.is_empty() && !url.is_empty() && !url.starts_with('#') {
         return Some("about:invalid".into());
     }
-    Some(url)
-}
-
-/// The target of a `url()` whatever its request modifiers say.
-fn url_target(c: &[Token]) -> Option<String> {
-    match c {
-        [Token::Url(u)] => Some(u.clone()),
-        [Token::Function(f), rest @ ..] if f.eq_ignore_ascii_case("url") => rest.iter().find_map(|t| match t {
-            Token::String(s) => Some(s.clone()),
-            _ => None,
-        }),
-        _ => None,
-    }
+    Some(url.to_string())
 }
 
 fn overflow_of(c: &[Token]) -> Option<Overflow> {
