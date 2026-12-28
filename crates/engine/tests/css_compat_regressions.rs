@@ -3937,3 +3937,19 @@ fn transition_all_allow_discrete_keeps_a_box_while_it_leaves() {
     let js = "getComputedStyle(t).display; t.className = 'gone'; getComputedStyle(t).display";
     assert_eq!(eval(&e, &mut page, js), "block");
 }
+
+#[test]
+fn target_is_an_element_of_the_document() {
+    let (e, mut page) = load("<!doctype html><div id=box><p id=target><b>x</b></p></div><div id=host></div>");
+    let js = "location.hash = 'target'; \
+        const loose = document.createElement('div'); loose.innerHTML = box.innerHTML; \
+        const part = document.createDocumentFragment(); part.append(box.firstChild.cloneNode(true)); \
+        host.attachShadow({mode: 'open'}).innerHTML = box.innerHTML; \
+        [loose, part, host.shadowRoot].map(r => { const p = r.querySelector('p'); \
+            return [r.querySelector(':target'), r.querySelectorAll(':target').length, p.matches(':target'), p.firstChild.closest(':target')].map(v => v === null ? 0 : +v) }) + '|' + \
+        [document.querySelector(':target') === target, box.querySelectorAll(':target').length, target.matches(':target'), target.firstChild.closest(':target') === target]";
+    assert_eq!(eval(&e, &mut page, js), "0,0,0,0,0,0,0,0,0,0,0,0|true,1,true,true");
+    // In the document from now on, and out of it again.
+    let js = "const was = target; box.remove(); document.body.append(loose); const a = loose.firstChild.matches(':target'); loose.remove(); [a, loose.firstChild.matches(':target'), was.matches(':target')].join()";
+    assert_eq!(eval(&e, &mut page, js), "true,false,false");
+}

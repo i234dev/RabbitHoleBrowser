@@ -3022,7 +3022,8 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::FocusVisible => state.focus_visible && state.focused == Some(node),
             Pseudo::FocusWithin => MatchState::is_or_contains(doc, state.focused, node),
             Pseudo::Target => match (&state.target_id, el.id()) {
-                (Some(t), Some(id)) => **t == *id,
+                // (The document's: no element out of it or in a shadow tree.)
+                (Some(t), Some(id)) => **t == *id && doc.is_connected(node) && doc.containing_shadow_root(node).is_none(),
                 _ => false,
             },
             Pseudo::Visited => !matcher.unvisited.get() && matches!(el.tag.as_str(), "a" | "area") && el.attr("href").is_some() && state.visited.contains(&node),
