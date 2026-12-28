@@ -4120,12 +4120,15 @@ fn covered_props(name: &str) -> Rc<[bool]> {
 fn inherited_samples(style: &ComputedStyle, base: &ComputedStyle) -> Vec<rabbithole_css::Declaration> {
     let mut out = Vec::new();
     let mut set = |name: &str, value: &str| out.push(rabbithole_css::Declaration { name: name.into(), value: rabbithole_css::Tokenizer::tokenize(value), important: true });
-    if style.color != base.color {
-        set("color", &crate::css_color(style.color));
+    // (A color that is not legacy keeps its space.)
+    let modern = style.color_components.as_ref().filter(|c| !c.0.legacy);
+    if style.color != base.color || modern.is_some() && style.color_components != base.color_components {
+        set("color", &modern.map_or_else(|| crate::css_color(style.color), |c| c.to_css()));
     }
-    if style.visibility != base.visibility {
+    if (style.visibility, style.visibility_collapse) != (base.visibility, base.visibility_collapse) {
         set("visibility", match style.visibility {
             Visibility::Visible => "visible",
+            Visibility::Hidden if style.visibility_collapse => "collapse",
             Visibility::Hidden => "hidden",
         });
     }
@@ -4900,7 +4903,7 @@ impl Engine {
         // (What a transition changes, the descendants follow with one of their own.)
         let inherited = (!is_pseudo(node) && (page.anim.script_nodes.contains(&node) || page.anim.animations.iter().any(|a| a.node == node)))
             .then(|| inherited_samples(&style, &base)).unwrap_or_default();
-        let own = (!inherited.is_empty()).then_some((style.color, style.visibility));
+        let own = (!inherited.is_empty()).then(|| (style.color, style.color_components.clone(), style.visibility, style.visibility_collapse));
         samples.extend(inherited);
         let restore = samples.is_empty() && page.anim.sampled.remove(&node).is_some();
         let mut recascaded = false;
@@ -4940,10 +4943,12 @@ impl Engine {
                 }
             }
         }
-        if let Some((color, visibility)) = own {
+        if let Some((color, components, visibility, collapse)) = own {
             // The second cascade took the sampled values for the underlying ones.
             style.color = color;
+            style.color_components = components;
             style.visibility = visibility;
+            style.visibility_collapse = collapse;
         }
         let changed = style_of(page, node).map(|s| **s != style).unwrap_or(true);
         if changed && is_view_transition(node) {
