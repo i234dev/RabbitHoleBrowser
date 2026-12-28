@@ -64,6 +64,8 @@ fn policy_header(headers: &[(String, String)]) -> Option<String> {
 pub(super) struct DocumentPolicy {
     delivered: Option<(Url, Option<String>)>,
     committed: Option<(String, Option<String>)>,
+    /// Some document has committed here, whatever it was.
+    started: bool,
 }
 
 impl DocumentPolicy {
@@ -78,7 +80,8 @@ impl DocumentPolicy {
     /// creator's network provenance without a response of its own.
     pub(super) fn commit(&mut self, url: &Url, initial_blank: bool) -> bool {
         let origin = url.origin();
-        let inherited = initial_blank && self.committed.is_none() && self.delivered.is_none() && url.is_blank_document();
+        let first = !std::mem::replace(&mut self.started, true);
+        let inherited = initial_blank && first && self.delivered.is_none() && url.is_blank_document();
         let network_response = self.delivered.as_ref().is_some_and(|(source, _)| source.origin() == origin);
         self.committed = match self.delivered.take() {
             Some((_, header)) => Some((origin, header)),
