@@ -1356,6 +1356,48 @@ fn a_kept_grid_balances_before_its_items_move() {
     }
 }
 
+// Reduced from layout_keep seed 611. A change before the columns moves
+// the whole set. The absolute box uses the outer block as its container,
+// but its coordinates inside the turned wrapper are local to the wrapper.
+#[test]
+fn moving_columns_keeps_positioned_vertical_contents_in_their_own_axes() {
+    for mode in ["vertical-rl", "vertical-lr", "sideways-lr"] {
+        let mut fx = Fx::new(&format!(r#"<div id=pad style="height:0"></div>
+            <div style="columns:2;width:200px;height:100px;column-gap:0;column-fill:auto">
+                <div style="height:100px"></div>
+                <div id=cb style="position:relative">
+                    <div style="writing-mode:{mode};width:100px;height:80px">
+                        <b id=a style="position:absolute;right:2px;bottom:1px;width:10px;height:20px"></b>
+                    </div>
+                </div>
+            </div>"#));
+        let pad = fx.doc.element_by_id("pad").unwrap();
+        let a = fx.doc.element_by_id("a").unwrap();
+        let mut tree = fx.layout();
+        for y in [200., 30., 0.] {
+            std::rc::Rc::make_mut(fx.styles.styles[pad].as_mut().unwrap()).height = rabbithole_style::Length::Px(y);
+            tree = fx.relayout(tree, pad);
+            assert_eq!(tree.dump(), fx.layout().dump(), "{mode}");
+            assert_eq!(fx.rect(&tree, "cb"), Rect::new(100., y, 100., 80.), "{mode}");
+            let (_, rect) = tree.box_in_document(&fx.doc, a).unwrap();
+            assert_eq!(rect, Rect::new(188., y + 59., 10., 20.), "{mode}");
+        }
+    }
+}
+
+#[test]
+fn the_logical_height_of_a_positioned_box_cannot_extend_the_outer_columns() {
+    // The 200px are horizontal in the columns' coordinate system.
+    let fx = Fx::new(r#"<div id=mc style="columns:2;width:600px;column-gap:0">
+        <div style="position:relative">
+            <div style="writing-mode:vertical-rl;width:300px;height:40px">
+                <b style="position:absolute;right:4px;bottom:2px;width:200px;height:8px"></b>
+            </div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "mc").h, 40., "{}", tree.dump());
+}
+
 #[test]
 fn the_contents_of_a_positioned_box_break_with_it() {
     // Its containing block is in the flow, so the abspos box is a parallel
