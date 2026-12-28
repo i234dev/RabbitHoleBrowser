@@ -325,6 +325,8 @@ impl App {
             }
             _ if gpu => None,
             Some((frame, scroll)) => frame.present(&mut self.canvas, area, scroll, scale),
+            // (Behind a question about another app no page is on its way.)
+            None if self.app_ask().is_some() => { self.canvas.fill_rect(area, pal().page_bg); None }
             None => { self.canvas.fill_rect(area, chrome::unpainted_page_bg(pal(), cfg!(target_os = "android"))); None }
         };
         // The damage the page's tiles give since the last redraw (diagnostic:
