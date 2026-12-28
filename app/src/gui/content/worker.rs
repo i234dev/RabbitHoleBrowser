@@ -2579,7 +2579,8 @@ impl Worker {
         let freed_objects = self.page.as_mut().map(|p| if compact { p.compact_garbage() } else { p.collect_garbage() }).unwrap_or(0);
         crate::gui::memlog::log_line(&format!("trim script heap collected (compacted={compact}) in {:?}", t0.elapsed()));
         rabbithole_js::trim_thread_caches();
-        let st = rabbithole_js::alloc::reclaim_stats();
+        // (Not on this thread: it would hold the pool from every other tab of the process.)
+        let st = rabbithole_js::alloc::reclaim_and_wait();
         crate::gui::memlog::log_line(&format!("trim reclaim={st:?}"));
         crate::gui::memlog::log_line(&format!("trim tab={} freed_images={} freed_js_objects={freed_objects} image_trim_us={image_trim_us}", self.tab_id, crate::gui::memlog::fmt_mb(freed_images)));
         crate::gui::memlog::purge();
