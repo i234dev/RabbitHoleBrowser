@@ -25,6 +25,13 @@ impl UrlModifiers {
     /// The grammar permits any order. CSSOM emits the canonical one.
     pub fn serialize(&self, name: &str, url: &str, quote: impl Fn(&str) -> String) -> String {
         let mut out = format!("{}({}", name.to_ascii_lowercase(), quote(url));
+        out.push_str(&self.suffix(quote));
+        out.push(')');
+        out
+    }
+
+    pub fn suffix(&self, quote: impl Fn(&str) -> String) -> String {
+        let mut out = String::new();
         if let Some(credentials) = self.cross_origin {
             out.push_str(if credentials { " cross-origin(use-credentials)" } else { " cross-origin(anonymous)" });
         }
@@ -34,7 +41,6 @@ impl UrlModifiers {
         if let Some(policy) = self.referrer_policy {
             out.push_str(&format!(" referrer-policy({policy})"));
         }
-        out.push(')');
         out
     }
 }
@@ -73,6 +79,47 @@ pub fn parse_url(block: &[Token]) -> Option<(&str, UrlModifiers)> {
         rest = trim(after);
     }
     Some((url, modifiers))
+}
+
+/// An external stylesheet supplies the referrer for its own URLs. For
+/// inline style the source is the document, even with a different base URL.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct UrlRequest {
+    pub modifiers: UrlModifiers,
+    pub source: Option<String>,
+}
+
+impl UrlRequest {
+    pub fn new(modifiers: UrlModifiers, source: Option<&str>) -> Option<std::sync::Arc<Self>> {
+        if modifiers.is_empty() { return None; }
+        let source = source.filter(|_| modifiers.referrer_policy.is_some()).map(str::to_owned);
+        Some(std::sync::Arc::new(Self { modifiers, source }))
+    }
+
+    /// Partition an in-memory resource key without altering the URL on the
+    /// wire. Fields of arbitrary length (including empty integrity metadata)
+    /// have their byte lengths so no delimiter in them aliases another key.
+    pub fn key(&self, base: &str) -> String {
+        let cors = match self.modifiers.cross_origin { None => '-', Some(false) => 'a', Some(true) => 'c' };
+        let policy = self.modifiers.referrer_policy.unwrap_or("-");
+        let meta = self.modifiers.integrity.as_deref();
+        let source = self.source.as_deref().unwrap_or("");
+        format!("\u{1}css {cors} {policy} {}:{}{}:{}{base}", meta.map_or(0, |v| v.len() + 1), meta.unwrap_or(""), source.len(), source)
+    }
+}
+
+/// Parse the first component of an import prelude and return its conditions.
+pub fn import_url(prelude: &[Token]) -> Option<(&str, UrlModifiers, &[Token])> {
+    let prelude = trim(prelude);
+    match prelude {
+        [Token::String(s) | Token::Url(s), rest @ ..] => Some((s, UrlModifiers::default(), trim(rest))),
+        [Token::Function(f), tail @ ..] if f.eq_ignore_ascii_case("url") => {
+            let (_, rest) = function_contents(tail)?;
+            let (href, modifiers) = parse_url(&prelude[..prelude.len() - rest.len()])?;
+            Some((href, modifiers, trim(rest)))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

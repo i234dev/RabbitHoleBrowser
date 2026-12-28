@@ -1,5 +1,4 @@
-//! `url()` with request modifiers (CSS Values 5): `@font-face` applies
-//! `cross-origin()` and `integrity()`; everywhere else nothing is loaded.
+//! CSS Values 5 URL modifiers, from parsing to the requests and CSSOM.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -10,8 +9,15 @@ use rabbithole_engine::{net::Url, Engine, Page, Viewport};
 
 const VIEW: Viewport = Viewport { width: 400.0, height: 300.0 };
 
-/// A server that answers every path, and the paths it was asked for.
-fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
+#[derive(Debug)]
+struct Hit {
+    path: String,
+    referer: Option<String>,
+}
+
+type Hits = Arc<Mutex<Vec<Hit>>>;
+
+fn serve() -> (String, Hits) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let paths = Arc::new(Mutex::new(Vec::new()));
@@ -21,21 +27,35 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut lines = BufReader::new(&mut stream).lines();
             let Some(Ok(first)) = lines.next() else { continue };
-            for line in lines {
-                if line.map_or(true, |s| s.is_empty()) {
-                    break;
+            let mut referer = None;
+            let mut origin = String::new();
+            for line in lines.map_while(Result::ok) {
+                if line.is_empty() { break; }
+                let Some((name, value)) = line.split_once(':') else { continue };
+                if name.eq_ignore_ascii_case("Referer") {
+                    referer = Some(value.trim().to_owned());
+                } else if name.eq_ignore_ascii_case("Origin") {
+                    origin = value.trim().to_owned();
                 }
             }
             let path = first.split_whitespace().nth(1).unwrap_or_default().to_string();
+            let headers = if path.starts_with("/anonymous/") {
+                "Access-Control-Allow-Origin: *\r\n".to_string()
+            } else if path.starts_with("/credentials/") {
+                format!("Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Credentials: true\r\n")
+            } else {
+                String::new()
+            };
             let (mime, body) = match path.rsplit('.').next() {
-                Some("css") => ("text/css", "#t { margin-left: 7px }".to_string()),
+                Some("css") if path == "/parent.css" => ("text/css", "@import url('nested.css' referrer-policy(unsafe-url));".to_string()),
+                Some("css") => ("text/css", "#a{margin-left:5px}".to_string()),
                 Some("svg") => ("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><filter id='f'><feFlood/></filter></svg>".to_string()),
                 _ => ("text/plain", String::new()),
             };
             if path != "/favicon.ico" {
-                seen.lock().unwrap().push(path);
+                seen.lock().unwrap().push(Hit { path, referer });
             }
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\n{headers}Content-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         }
     });
     (origin, paths)
@@ -45,7 +65,7 @@ fn open(origin: &str, style: &str) -> (Engine, Page) {
     let mut engine = Engine::new_bundled_fonts_only();
     engine.scripting = true;
     engine.loader.load_scripts = true;
-    let html = format!("<!doctype html><style id=s>{style}</style><ul><li>x</ul><div id=t>text</div>");
+    let html = format!("<!doctype html><style id=s>{style}</style><ul><li>x</ul><div id=t>text</div><div id=a></div>");
     let mut page = engine.load_html(&html, Url::parse_absolute(&format!("{origin}/page.html")).unwrap(), VIEW);
     engine.settle_for_snapshot(&mut page, Duration::from_millis(200));
     (engine, page)
@@ -56,7 +76,7 @@ fn open(origin: &str, style: &str) -> (Engine, Page) {
 fn asked(style: &str, modifiers: &str) -> Vec<String> {
     let (origin, seen) = serve();
     let _page = open(&origin, &style.replace(" M", modifiers));
-    let seen = seen.lock().unwrap().clone();
+    let seen = seen.lock().unwrap().iter().map(|h| h.path.clone()).collect();
     seen
 }
 
@@ -98,20 +118,63 @@ fn filters_of_other_files_with_modifiers_are_not_loaded() {
     only_without_modifiers("#t { filter: url('a.svg#f' M) }");
 }
 
+// Hash of the test sheet "#a{margin-left:5px}".
+const GOOD: &str = " integrity('sha256-hCcWF+6IARHcyvDT/MbbhQia3cOy+lVv5Yb01U/c2pA=')";
+
 #[test]
-fn imports_with_modifiers_are_not_loaded_but_stay_rules() {
-    let margin = |engine: &Engine, page: &mut Page| engine.eval_in_page(page, "getComputedStyle(document.getElementById('t')).marginLeft + document.getElementById('s').sheet.cssRules.length");
-    let (origin, seen) = serve();
-    let (engine, mut page) = open(&origin, "@import url('a.css');");
-    assert!(margin(&engine, &mut page).contains("7px1"));
-    assert_eq!(*seen.lock().unwrap(), ["/a.css"]);
-    for modifiers in MODIFIERS {
+fn import_modifiers_gate_both_style_and_access_to_the_rules() {
+    for (mode, applied) in [("", true), (MODIFIERS[0], true), (MODIFIERS[1], true),
+                            (MODIFIERS[2], false), (MODIFIERS[3], true), (GOOD, true)] {
         let (origin, seen) = serve();
-        let (engine, mut page) = open(&origin, &format!("@import url('a.css'{modifiers});"));
-        let got = margin(&engine, &mut page);
-        assert!(got.contains("0px1"), "{modifiers}: {got}");
-        assert!(seen.lock().unwrap().is_empty(), "{modifiers}");
+        let (engine, mut page) = open(&origin, &format!("@import url('a.css'{mode}) layer(x) screen;"));
+        let got = engine.eval_in_page(&mut page, "getComputedStyle(document.getElementById('a')).marginLeft + '/' +
+            document.getElementById('s').sheet.cssRules[0].styleSheet.cssRules.length");
+        assert!(got.contains(if applied { "5px/1" } else { "0px/0" }), "{mode}: {got}");
+        let hits = seen.lock().unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "/a.css");
+        if mode == MODIFIERS[3] { assert!(hits[0].referer.is_none()); }
     }
+}
+
+#[test]
+fn cors_imports_require_matching_grants_even_with_a_matching_digest() {
+    let (own, _) = serve();
+    let (other, _) = serve();
+    for (dir, mode, ok) in [
+        ("anonymous", "", false), ("anonymous", MODIFIERS[0], true),
+        ("deny", MODIFIERS[0], false), ("anonymous", MODIFIERS[1], false),
+        ("credentials", MODIFIERS[1], true),
+    ] {
+        let style = format!("@import url('{other}/{dir}/a.css'{mode}{GOOD});");
+        let (engine, mut page) = open(&own, &style);
+        let got = engine.eval_in_page(&mut page, "getComputedStyle(document.getElementById('a')).marginLeft");
+        assert!(got.contains(if ok { "5px" } else { "0px" }), "{style}: {got}");
+        if ok {
+            let got = engine.eval_in_page(&mut page, "String(document.getElementById('s').sheet.cssRules[0].styleSheet.cssRules.length)");
+            assert!(got.contains('1'), "{style}: {got}");
+        }
+    }
+}
+
+#[test]
+fn imports_retain_the_declaring_sheet_and_a_separate_integrity_verdict() {
+    let (origin, hits) = serve();
+    let style = format!("@import 'parent.css'; @import url('nested.css'{}); @import url('x.css' integrity('a') integrity('b'));", MODIFIERS[2]);
+    let (engine, mut page) = open(&origin, &style);
+    let nested = format!("{origin}/parent.css");
+    assert!(hits.lock().unwrap().iter().any(|h| h.path == "/nested.css" && h.referer.as_ref() == Some(&nested)));
+    let got = engine.eval_in_page(&mut page, "var rules = document.getElementById('s').sheet.cssRules;
+        [rules.length, rules[0].styleSheet.cssRules[0].styleSheet.cssRules.length, rules[1].styleSheet.cssRules.length].join()");
+    assert!(got.contains("2,1,0"), "{got}");
+}
+
+#[test]
+fn import_cssom_serializes_modifiers_before_conditions() {
+    let (origin, _) = serve();
+    let (engine, mut page) = open(&origin, "@import url('a.css' referrer-policy(no-referrer) cross-origin(anonymous)) layer(x) screen;");
+    let got = engine.eval_in_page(&mut page, "document.getElementById('s').sheet.cssRules[0].cssText");
+    assert!(got.contains("cross-origin(anonymous) referrer-policy(no-referrer)) layer(x) screen;"), "{got}");
 }
 
 #[test]
@@ -137,7 +200,7 @@ fn only_the_url_with_modifiers_is_left_out() {
         "#t { background-image: url('a.svg'), url('b.svg' integrity('x')) }",
         "#t { mask-image: url('b.svg' cross-origin(anonymous)), url('a.svg') }",
         "#t { background-image: image-set(url('a.svg') 1x, url('b.svg' cross-origin(anonymous)) 3x) }",
-        "@import url('b.svg' cross-origin(anonymous)); @import url('a.svg');",
+        "@import url('b.svg' cross-origin(anonymous)) supports(not (display: grid)); @import url('a.svg');",
     ] {
         assert_eq!(asked(style, ""), ["/a.svg"], "{style}");
     }

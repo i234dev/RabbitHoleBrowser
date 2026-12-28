@@ -236,6 +236,7 @@ pub enum Rule {
     /// `@import url(...) media;` — the engine resolves and inlines these.
     Import {
         href: String,
+        modifiers: Option<Box<UrlModifiers>>,
         query: MediaQuery,
         /// `layer` (empty: anonymous) or `layer(name)`.
         layer: Option<String>,
@@ -1461,44 +1462,9 @@ impl Nesting {
     }
 }
 
-/// Does the `url()` function `c` hold more than its string: request
-/// modifiers (CSS Values 5), or anything else?
-pub fn url_modified(c: &[Token]) -> bool {
-    matches!(c, [Token::Function(_), rest @ ..]
-        if rest.iter().filter(|t| !matches!(t, Token::Whitespace | Token::CloseParen)).nth(1).is_some())
-}
-
 fn parse_import(prelude: &[Token]) -> Option<Rule> {
-    let prelude = function::trim(prelude);
-    let (href, used) = match prelude.first()? {
-        Token::String(s) => (s.clone(), 1),
-        Token::Url(u) => (u.clone(), 1),
-        Token::Function(f) if f.eq_ignore_ascii_case("url") => match prelude.get(1)? {
-            Token::String(s) => {
-                // `url("x")`: skip the closing parenthesis too.
-                // (Request modifiers such as `cross-origin(anonymous)` nest their own parentheses.)
-                let mut depth = 1;
-                let mut end = None;
-                for (i, t) in prelude.iter().enumerate().skip(2) {
-                    match t {
-                        Token::Function(_) | Token::OpenParen => depth += 1,
-                        Token::CloseParen => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = Some(i + 1);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                (s.clone(), end?)
-            }
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let mut rest = function::trim(&prelude[used..]);
+    let (href, modifiers, mut rest) = urls::import_url(prelude)?;
+    let modifiers = (!modifiers.is_empty()).then(|| Box::new(modifiers));
     // `layer` | `layer(<layer-name>)`, then `supports(...)`, then media.
     let mut layer = None;
     match rest.first() {
@@ -1516,8 +1482,7 @@ fn parse_import(prelude: &[Token]) -> Option<Rule> {
         }
         _ => {}
     }
-    // (An import with request modifiers is kept as a rule, but not loaded.)
-    let mut supported = !url_modified(&prelude[..used]);
+    let mut supported = true;
     if let Some(Token::Function(f)) = rest.first() {
         if f.eq_ignore_ascii_case("supports") {
             if let Some((inner, after)) = function::function_contents(&rest[1..]) {
@@ -1527,7 +1492,7 @@ fn parse_import(prelude: &[Token]) -> Option<Rule> {
         }
     }
     let query = parse_media_tokens(rest);
-    Some(Rule::Import { href, query, layer, supported })
+    Some(Rule::Import { href: href.to_string(), modifiers, query, layer, supported })
 }
 
 
@@ -1652,8 +1617,11 @@ mod tests {
         // An invalid layer() is read as a (never matching) media query.
         assert_eq!(imports("@import url(a.css) layer(a b);"), [(None, true)]);
         // Request modifiers nest their own parentheses inside url().
-        assert_eq!(imports(r#"@import url("a.css" cross-origin(anonymous) referrer-policy(no-referrer)) layer(x);"#), [(Some("x".into()), false)]);
-        assert_eq!(imports(r#"@import url("a.css" integrity("sha256-x")) supports(display: grid);"#), [(None, false)]);
+        assert_eq!(imports(r#"@import url("a.css" cross-origin(anonymous) referrer-policy(no-referrer)) layer(x);"#), [(Some("x".into()), true)]);
+        assert_eq!(imports(r#"@import url("a.css" integrity("sha256-x")) supports(display: grid);"#), [(None, true)]);
+        assert_eq!(imports("@import url('a.css' cross-origin(anonymous)) supports(not (display: grid));"), [(None, false)]);
+        assert!(imports("@import url('a.css' cross-origin(anonymous) cross-origin(use-credentials));").is_empty());
+        assert!(imports("@import url('a.css' unknown(x));").is_empty());
         assert_eq!(imports(r#"@import url( "a.css" );"#), [(None, true)]);
     }
 

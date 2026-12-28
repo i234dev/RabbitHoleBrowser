@@ -326,17 +326,30 @@ fn linked_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
     sheet_text(realm, sheet, &arg(args, 1))
 }
 
-/// `importedSheetText(ownerElement, url, wantText)`: the same for the sheet
-/// at `url` that the sheet of `ownerElement` imports, directly or not.
+/// Read the exact stylesheet variant that its parent requested. The
+/// author-visible href does not contain its request modifiers.
 fn imported_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let owner = arg(args, 0);
     if matches!(owner, Value::Undefined | Value::Null) {
         return Ok(Value::Null);
     }
     let url = arg_str(realm, args, 1)?;
+    let suffix = arg_str(realm, args, 3)?;
+    let source = arg_str(realm, args, 4)?;
+    let modifiers = if suffix.is_empty() {
+        rabbithole_css::UrlModifiers::default()
+    } else {
+        let tokens = rabbithole_css::Tokenizer::tokenize(&format!("url(\"\"{suffix})"));
+        let Some((_, modifiers)) = rabbithole_css::urls::parse_url(&tokens) else { return Ok(Value::Null) };
+        modifiers
+    };
     let n = target_node(realm, &owner)?;
     let frame = frame_id_of(n.doc);
-    let sheet = if n.doc == 0 || frame.is_some() { with_env(|env| env.imported_sheet(frame, n.node, &url)) } else { crate::env::LinkedSheet::NotLoaded };
+    let sheet = if n.doc == 0 || frame.is_some() {
+        with_env(|env| env.imported_sheet(frame, n.node, &url, &modifiers, &source))
+    } else {
+        crate::env::LinkedSheet::NotLoaded
+    };
     sheet_text(realm, sheet, &arg(args, 2))
 }
 
@@ -1287,7 +1300,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "sheetRefused", 1, sheet_refused);
     realm.define_method(o, "linkedSheetLoaded", 1, linked_sheet_loaded);
     realm.define_method(o, "linkedSheetText", 2, linked_sheet_text);
-    realm.define_method(o, "importedSheetText", 3, imported_sheet_text);
+    realm.define_method(o, "cssomImportUrl", 1, crate::cssom::cssom_import_url);
+    realm.define_method(o, "importedSheetText", 5, imported_sheet_text);
     realm.define_method(o, "isShadowRoot", 1, is_shadow_root);
     realm.define_method(o, "internalsShadowRoot", 1, crate::shadow::internals_shadow_root);
     realm.define_method(o, "nodeKey", 1, node_key);
