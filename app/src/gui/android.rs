@@ -1198,10 +1198,16 @@ pub fn move_task_to_back() {
     with_activity(|env, a| env.call_method(a, jni_str!("sendToBackground"), jni_sig!("()V"), &[]).map(|_| ()));
 }
 
+/// Ask Android for a fresh launcher activity. If the alarm is unavailable
+/// the next manual launch follows the same startup path.
+pub(crate) fn schedule_restart() {
+    with_activity(|env, a| env.call_method(a, jni_str!("scheduleRestart"), jni_sig!("()V"), &[]).map(|_| ()));
+}
+
 /// Last resort when the event loop cannot be created again: schedule a
 /// relaunch of the launcher activity and end the process with status 0.
 pub fn restart_process() -> ! {
-    with_activity(|env, a| env.call_method(a, jni_str!("scheduleRestart"), jni_sig!("()V"), &[]).map(|_| ()));
+    schedule_restart();
     crash::mark_running(false);
     std::process::exit(0)
 }

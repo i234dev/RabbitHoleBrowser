@@ -1,6 +1,5 @@
-//! Last-resort screen: when the GUI cannot start or panics, draw the
-//! error text straight into the activity's window (no winit) and keep
-//! the activity alive until the user leaves it.
+//! Last-resort screen for a returned startup error. A browser panic
+//! exits the process instead: winit may already have lost this window.
 
 use std::time::Duration;
 
@@ -12,9 +11,11 @@ use winit::platform::android::activity::{AndroidApp, MainEvent, PollEvent};
 pub fn show_error(app: &AndroidApp, error: &str) {
     let fonts = FontContext::new();
     let mut quit = false;
+    // The failed startup may already have consumed InitWindow.
+    let mut redraw = true;
     while !quit {
-        let mut redraw = false;
-        app.poll_events(Some(Duration::from_millis(500)), |event| match event {
+        let timeout = if redraw { Duration::ZERO } else { Duration::from_millis(500) };
+        app.poll_events(Some(timeout), |event| match event {
             PollEvent::Main(MainEvent::Destroy) => quit = true,
             PollEvent::Main(MainEvent::InitWindow { .. })
             | PollEvent::Main(MainEvent::WindowResized { .. })
@@ -27,7 +28,8 @@ pub fn show_error(app: &AndroidApp, error: &str) {
             }
             _ => {}
         });
-        if redraw {
+        if redraw && !quit {
+            redraw = false;
             if let Some(window) = app.native_window() {
                 draw(&window, app, &fonts, error);
             }
@@ -76,6 +78,8 @@ fn draw(window: &NativeWindow, app: &AndroidApp, fonts: &FontContext, error: &st
             out[i * 4 + 3].write(255);
         }
     }
+    drop(buffer); // post before releasing the launch screen
+    crate::gui::android::reveal_content();
 }
 
 /// Greedy word wrap (characters when a word is wider than the line).
