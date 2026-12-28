@@ -1655,10 +1655,24 @@ fn canvas_inherited_rtl(realm: &mut Realm, _this: Value, args: &[Value]) -> JsRe
     Ok(Value::Bool(rtl))
 }
 
+/// Is `math` the size of the shorthand `font`, and not its family?
+fn math_size(font: &str) -> bool {
+    use rabbithole_css::Token;
+    let mut tokens = rabbithole_css::Tokenizer::tokenize(font).into_iter().filter(|t| *t != Token::Whitespace).peekable();
+    while let Some(token) = tokens.next() {
+        if matches!(&token, Token::Ident(k) if k.eq_ignore_ascii_case("math")) {
+            return matches!(tokens.peek(), Some(Token::Ident(_) | Token::String(_) | Token::Delim('/')));
+        }
+    }
+    false
+}
+
 fn canvas_serialize_font(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     use rabbithole_style::cascade::FontFamilyName;
     let font = arg_str(realm, args, 0)?;
     let base = match arg(args, 1).v() {
+        // (Without a document, the size `math` is `medium`.)
+        V::Undefined if math_size(&font) => 16.0,
         V::Undefined => 10.0,
         _ => realm.to_number(arg(args, 1))? as f32,
     };

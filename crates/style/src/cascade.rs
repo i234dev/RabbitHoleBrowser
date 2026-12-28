@@ -2918,9 +2918,10 @@ fn apply_declarations(
     // grid container that element sits in.)
     style.box_parent_display = if parent.display == Display::Contents { parent.box_parent_display } else { parent.display };
     let in_flex_or_grid = !is_root && matches!(style.box_parent_display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
-    // (A `<legend>` is always block-level, as Chrome computes it.)
-    let legend = || !pseudo && (style.display != Display::Block || computed_display != Display::Block) && doc.tag(node) == Some("legend");
-    if is_root || in_flex_or_grid || style.position == Position::Absolute || style.position == Position::Fixed || style.float != Float::None || legend() {
+    let both = is_root || in_flex_or_grid || style.position == Position::Absolute || style.position == Position::Fixed || style.float != Float::None;
+    // (The legend of a fieldset is laid out as a block, whatever it computes to.)
+    let legend = || !pseudo && style.display != Display::Block && doc.tag(node) == Some("legend") && doc.parent(node).is_some_and(|p| doc.tag(p) == Some("fieldset"));
+    if both || legend() {
         let blockify = |display| match display {
             Display::Inline | Display::InlineBlock | Display::TableCell | Display::TableRow | Display::TableRowGroup
             | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableCaption | Display::TableColumn
@@ -2933,7 +2934,9 @@ fn apply_declarations(
             d => d,
         };
         style.display = blockify(style.display);
-        computed_display = blockify(computed_display);
+        if both {
+            computed_display = blockify(computed_display);
+        }
     }
     style.computed_display = (computed_display != style.display).then_some(computed_display);
     apply_decorations(&mut style, parent);
@@ -5406,6 +5409,11 @@ fn apply_font_size(value: &[Token], style: &mut ComputedStyle, parent: &Computed
                 style.font_size = parent.computed_font_size() * 1.2;
                 return None;
             }
+            // (`math-depth` does not scale it here.)
+            "math" => {
+                style.font_size = parent.computed_font_size();
+                return None;
+            }
             _ => return None,
         };
         style.font_size = px * ctx.zoom;
@@ -6052,7 +6060,7 @@ fn is_size_component(c: &[Token]) -> bool {
     if let Some(kw) = values::ident(c) {
         return matches!(
             kw.as_str(),
-            "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "xxx-large" | "smaller" | "larger"
+            "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "xxx-large" | "smaller" | "larger" | "math"
         );
     }
     matches!(c, [Token::Dimension(..)] | [Token::Percentage(_)] | [Token::Function(_), ..])

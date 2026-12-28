@@ -958,7 +958,7 @@
             fontCache.set(text, ser);
           }
           if (ser === false) {
-            let base = 10;
+            let base; // (the default size)
             const c = this[S].canvas;
             if (this[S].el && c.isConnected && g.getComputedStyle) { try { const fs = parseFloat(g.getComputedStyle(c).fontSize); if (fs > 0) base = fs; } catch (e) {} }
             ser = N.canvasSerializeFont(text, base);
