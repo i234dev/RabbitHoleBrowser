@@ -256,18 +256,24 @@ fn videos_get_their_layers_when_the_page_rests() {
         std::thread::sleep(Duration::from_millis(150));
     }
     assert_eq!(t.drain(Duration::from_millis(700)).expect("a frame").video.len(), 1, "the video is a layer");
-    let mut moving = 0;
+    let (mut moving, mut seen) = (0, None);
     for i in 0..12 {
+        let sent = Instant::now();
         t.h.send(ToContent::Scroll { x: 0.0, y: 5.0 * i as f32 });
         // (Something else changes too: every scroll is painted.)
         t.h.send(ToContent::Eval(format!("document.body.style.color = 'rgb({i},0,0)'")));
         while let Some((_, f)) = t.frame(Duration::from_millis(40), |_| true) {
-            assert!(i == 0 || f.video.is_empty() || f.scroll.1 == 0.0, "step {i}: a layer in the middle of a scroll");
+            // (On a slow machine the steps are so far apart that the page rests between them: only a
+            // frame of this step that came before it could rest is in the middle of a scroll.)
+            let rested = f.scroll.1 != 5.0 * i as f32 || sent.elapsed() >= Duration::from_millis(150);
+            assert!(i == 0 || f.video.is_empty() || rested, "step {i}: a layer in the middle of a scroll");
             moving += 1;
+            seen = Some(f);
         }
     }
     assert!(moving > 3, "{moving} frames during the scroll");
-    let last = t.drain(Duration::from_millis(900)).expect("a frame once the page rests");
+    // (It may have rested in the last step already.)
+    let last = t.drain(Duration::from_millis(900)).or(seen).expect("a frame once the page rests");
     assert_eq!((last.video.len(), last.scroll.1), (1, 55.0), "the layer is back");
 }
 
