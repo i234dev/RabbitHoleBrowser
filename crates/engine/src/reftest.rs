@@ -670,6 +670,7 @@ mod tests {
         for (attr, expected) in [("class='ready reftest-wait'", true), ("class='reftest-waiting'", false)] {
             let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' {attr}><g class='reftest-wait'/></svg>");
             let response = rabbithole_net::Response {
+                from: None,
                 url: rabbithole_net::Url::parse("https://example.test/fixture.svg").unwrap(),
                 opaque: false,
                 status: 200,

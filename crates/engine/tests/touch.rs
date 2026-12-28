@@ -786,6 +786,7 @@ fn phone_response(e: &mut Engine, mime: &str, body: &str) -> rabbithole_engine::
     let phone = PhoneViewport { width: 900, height: 1600, device_scale: 2.5, screen: e.screen_size };
     loader.phone_viewport = Some(phone);
     loader.load_response(Response {
+        from: None,
         url: Url::parse("https://example.test/page").unwrap(),
         opaque: false, status: 200, content_type: mime.into(), charset: None,
         body: body.as_bytes().to_vec(), headers: Vec::new(), status_text: None,

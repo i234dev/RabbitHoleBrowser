@@ -403,6 +403,8 @@ impl Decode for Response {
             body: r.byte_vec()?,
             headers: Vec::<(String, String)>::decode(r)?,
             status_text: Option::<String>::decode(r)?,
+            // (Never told to a renderer, never taken from one.)
+            from: None,
         })
     }
 }

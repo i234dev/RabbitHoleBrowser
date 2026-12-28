@@ -240,6 +240,7 @@ impl HostEnv for MockEnv {
         let key = req.url.to_string();
         match self.fetches.get(&key) {
             Some((status, ct, body)) => Ok(Response {
+                from: None,
                 url: req.url.clone(),
                 opaque: false,
                 status: *status,
@@ -3087,6 +3088,7 @@ fn dynamic_script_run(prelude: &str, order: [(usize, bool); 2]) -> Vec<String> {
         let name = req.url.path.rsplit('/').next().unwrap().trim_end_matches(".js").to_string();
         let result = if ok {
             Ok(Response {
+                from: None,
                 url: req.url.clone(),
                 opaque: false,
                 status: 200,
@@ -3126,6 +3128,7 @@ fn dynamic_scripts_finishing_after_the_poll_wait_for_their_resource_timings() {
         host.poll_script_fetches(None);
         host.deliver_resource_timings(&mut env, &[]);
         tx.send(Ok(Response {
+            from: None,
             url: req.url, opaque: false, status, content_type: "application/javascript".into(),
             charset: None, headers: Vec::new(), body: Vec::new(), status_text: None,
         })).unwrap();
@@ -3168,6 +3171,7 @@ fn simultaneous_dynamic_scripts_fire_load_before_the_next_script_runs() {
         let name = req.url.path.rsplit('/').next().unwrap().trim_end_matches(".js");
         let body = format!("window.source = '{name}'").into_bytes();
         tx.send(Ok(Response {
+            from: None,
             url: req.url, opaque: false, status: 200, content_type: "application/javascript".into(),
             charset: None, headers: Vec::new(), body, status_text: None,
         })).unwrap();

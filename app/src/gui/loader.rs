@@ -150,7 +150,7 @@ fn run(mut job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(Downlo
                     if rabbithole_engine::response_is_opaque(&response.headers, &response.url) {
                         network.forget_document();
                     } else {
-                        super::local_network::delivered_by_worker(network, &response.url, None, response.header("permissions-policy").map(str::to_string));
+                        super::local_network::delivered_by_worker(network, &response.url, response.from, response.header("permissions-policy").map(str::to_string));
                     }
                 }
             }
@@ -158,7 +158,7 @@ fn run(mut job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(Downlo
                 Ok(Loaded::NoContent)
             } else if rabbithole_engine::is_download(response.header("content-disposition"), &response.content_type) {
                 let length = response.body.len() as u64;
-                Ok(Loaded::Download(StreamedResponse { url: response.url, status: response.status, content_type: response.content_type, charset: response.charset, headers: response.headers, status_text: response.status_text, content_length: Some(length), reader: Box::new(std::io::Cursor::new(response.body)) }))
+                Ok(Loaded::Download(StreamedResponse { url: response.url, status: response.status, content_type: response.content_type, charset: response.charset, headers: response.headers, status_text: response.status_text, from: response.from, content_length: Some(length), reader: Box::new(std::io::Cursor::new(response.body)) }))
             } else if response.status >= 400 && response.body.is_empty() {
                 Err(rabbithole_engine::EngineError::Fetch(format!("HTTP {}", response.status)))
             } else {

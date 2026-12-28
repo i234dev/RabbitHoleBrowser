@@ -1471,6 +1471,7 @@ mod tests {
             ToRenderer::Reply {
                 id: 9,
                 payload: RpcReply::File(Ok(Response {
+                    from: None,
                     url: url("file:///tmp/a.txt"),
                     opaque: true,
                     status: 200,

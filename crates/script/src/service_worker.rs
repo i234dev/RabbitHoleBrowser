@@ -713,7 +713,7 @@ fn fetch_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
     let content_type = headers.iter().find(|(k, _)| k == "content-type").map(|(_,v)| v.clone()).unwrap_or_default();
     let (content_type, charset) = rabbithole_net::parse_content_type(&content_type);
     let opaque_url = crate::fetch::opaque_response_url(realm, o);
-    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, opaque: ty == "opaque", status: status as u16, content_type, charset, headers, body, status_text: None }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected, intercepted: true, opaque_url, body: reply_body };
+    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, opaque: ty == "opaque", status: status as u16, content_type, charset, headers, body, status_text: None, from: crate::fetch::response_from(realm, o) }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected, intercepted: true, opaque_url, body: reply_body };
     if let Some(f) = store.borrow_mut().fetches.get_mut(&id) { f.result = Some(Ok(reply)); }
     Ok(Value::Undefined)
 }
@@ -1425,7 +1425,11 @@ impl ServiceWorkerNavigationHandle {
                 if let Some(refused) = self.request.form_action.as_ref().and_then(|form| form.refuses(&next)) {
                     return self.finish(Err(refused.to_string()));
                 }
-                self.request.follow_navigation_redirect(&next);
+                // Where the server that redirects is; the worker's own script
+                // speaks for a redirect it made or kept. (A renderer process
+                // knows neither: there the browser judges.)
+                let from = response.from.or_else(|| env.detached_fetcher()?.local_network.map(|network| network.worker_space(&self.target.origin())));
+                self.request.follow_known_redirect(&next, from.unwrap_or(rabbithole_net::local_network::AddressSpace::Public));
                 if let Some(policy) = rabbithole_net::ReferrerPolicy::from_headers(&response.headers) { self.request.referrer_policy = policy; }
                 self.target = next; self.redirects += 1;
                 return std::task::Poll::Pending;
@@ -1447,7 +1451,7 @@ fn start_preload(env: &mut dyn HostEnv, request: Request) -> Option<std::sync::m
         let result = fetcher.request_stream(&request).map_err(|e| e.to_string()).map(|mut s| {
             let mut body = Vec::new();
             let _ = std::io::Read::read_to_end(&mut s.reader, &mut body);
-            rabbithole_net::Response { url: s.url, opaque: false, status: s.status, content_type: s.content_type, charset: s.charset, body, headers: s.headers, status_text: s.status_text }
+            rabbithole_net::Response { url: s.url, opaque: false, status: s.status, content_type: s.content_type, charset: s.charset, body, headers: s.headers, status_text: s.status_text, from: s.from }
         });
         let _ = tx.send(result);
     });

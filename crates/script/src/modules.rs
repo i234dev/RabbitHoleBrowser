@@ -1147,6 +1147,7 @@ mod tests {
 
     fn response(url: &Url, source: &str) -> Response {
         Response {
+            from: None,
             url: url.clone(),
             opaque: false,
             status: 200,

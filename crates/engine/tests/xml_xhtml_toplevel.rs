@@ -12,6 +12,7 @@ fn load(content_type: &str, body: &str) -> (Engine, Page) {
     e.scripting = true;
     e.loader.load_scripts = true;
     let response = Response {
+        from: None,
         url: Url::parse("https://example.test/a.xml").unwrap(),
         opaque: false,
         status: 200,

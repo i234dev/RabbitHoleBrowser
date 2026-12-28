@@ -41,6 +41,9 @@ pub struct Response {
     /// The HTTP/1 reason phrase ("" over HTTP/2); `None` when there is
     /// none to report (cached or non-HTTP responses).
     pub status_text: Option<String>,
+    /// The address space the answer came from, as the connection told. None
+    /// when no server answered, and in a renderer process, which is not told.
+    pub from: Option<AddressSpace>,
 }
 
 impl Response {
@@ -78,6 +81,8 @@ pub struct StreamedResponse {
     pub reader: Box<dyn Read + Send>,
     /// See [`Response::status_text`].
     pub status_text: Option<String>,
+    /// See [`Response::from`].
+    pub from: Option<AddressSpace>,
 }
 
 impl StreamedResponse {
@@ -95,7 +100,7 @@ impl StreamedResponse {
     /// body as it arrives.
     pub fn into_response_seen(mut self, limit: usize, seen: impl FnMut(&[u8])) -> Result<Response, FetchError> {
         let body = read_limited_seen(&mut self.reader, limit, seen)?;
-        Ok(Response { url: self.url, opaque: false, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers, status_text: self.status_text })
+        Ok(Response { url: self.url, opaque: false, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers, status_text: self.status_text, from: self.from })
     }
 
     /// Stream the body to `dest`, reporting progress; returns false from
@@ -2104,6 +2109,7 @@ impl Fetcher {
                         body: Vec::new(),
                         headers: Vec::new(),
                         status_text: None,
+                        from: None,
                     })
                 } else {
                     Err(FetchError::UnsupportedScheme(url.to_string()))
@@ -2185,7 +2191,7 @@ impl Fetcher {
         } else {
             native_response_headers(out.headers)
         };
-        Ok((Response { url: out.url, opaque: out.opaque, status: out.status, content_type, charset, body, headers, status_text: out.reason }, url_list))
+        Ok((Response { url: out.url, opaque: out.opaque, status: out.status, content_type, charset, body, headers, status_text: out.reason, from: out.peer.map(Peer::space) }, url_list))
     }
 
     /// Fetch-API request (`fetch()` / `XMLHttpRequest`): `req.mode`
@@ -2223,7 +2229,7 @@ impl Fetcher {
         let body = if opaque { Vec::new() } else { read_limited(out.body, self.max_body)? };
         let redirected = out.url_list.len() > 1;
         Ok(ApiResponse {
-            response: Response { url: out.url, opaque: out.opaque, status: out.status, content_type, charset, body, headers: out.headers, status_text: out.reason },
+            response: Response { url: out.url, opaque: out.opaque, status: out.status, content_type, charset, body, headers: out.headers, status_text: out.reason, from: out.peer.map(Peer::space) },
             kind: out.kind,
             redirected,
             url_list: out.url_list,
@@ -2260,6 +2266,7 @@ impl Fetcher {
                 content_length: Some(len),
                 reader: Box::new(std::io::Cursor::new(r.body)),
                 status_text: r.status_text,
+                from: r.from,
             }, vec![req.url.clone()], kind));
         }
         self.check_robots(req)?;
@@ -2284,7 +2291,7 @@ impl Fetcher {
         }
         let url_list = std::mem::take(&mut out.url_list);
         let kind = if out.opaque { ResponseType::Opaque } else { out.kind };
-        Ok((StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body, status_text: out.reason }, url_list, kind))
+        Ok((StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body, status_text: out.reason, from: out.peer.map(Peer::space) }, url_list, kind))
     }
 
     /// Stream a URL to a file, reporting progress as (bytes so far, total
@@ -2315,6 +2322,7 @@ impl Fetcher {
             body: Vec::new(),
             headers: stream.headers.clone(),
             status_text: stream.status_text.clone(),
+            from: stream.from,
         };
         stream.save_to(dest, &mut progress)?;
         Ok(meta)
@@ -3273,14 +3281,14 @@ impl Fetcher {
                     return;
                 }
             };
-            let Outcome { peer: _, url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason, opaque: _, raw_head: _, hop_timing_allow: _ } = outcome;
+            let Outcome { peer, url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason, opaque: _, raw_head: _, hop_timing_allow: _ } = outcome;
             let (content_type, charset) = wire_content_type(&headers);
             if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
                 log.finish(id, status, &content_type, content_length, None);
             }
             let has_body = req.method != "HEAD" && !matches!(status, 0 | 101 | 103 | 204 | 205 | 304);
             let head = ApiResponse {
-                response: Response { url, opaque: false, status, content_type, charset, body: Vec::new(), headers, status_text: reason },
+                response: Response { url, opaque: false, status, content_type, charset, body: Vec::new(), headers, status_text: reason, from: peer.map(Peer::space) },
                 kind,
                 redirected: url_list.len() > 1,
                 url_list,
@@ -3477,7 +3485,7 @@ impl crate::broker::BrokeredResponse {
     /// builds from the answer of a broker).
     pub fn into_streamed(self) -> StreamedResponse {
         let (content_type, charset) = wire_content_type(&self.headers);
-        StreamedResponse { url: self.url, status: self.status, content_type, charset, headers: native_response_headers(self.headers), content_length: self.content_length, reader: self.body, status_text: self.reason }
+        StreamedResponse { url: self.url, status: self.status, content_type, charset, headers: native_response_headers(self.headers), content_length: self.content_length, reader: self.body, status_text: self.reason, from: self.peer.map(Peer::space) }
     }
 }
 
@@ -3548,6 +3556,7 @@ impl Fetcher {
                 body: html.into_bytes(),
                 headers: Vec::new(),
                 status_text: None,
+                from: None,
             });
         }
         if meta.len() as usize > self.max_body {
@@ -3564,6 +3573,7 @@ impl Fetcher {
             body,
             headers: Vec::new(),
             status_text: None,
+            from: None,
         })
     }
 }
@@ -3723,7 +3733,7 @@ fn fetch_data(url: &Url) -> Result<Response, FetchError> {
     let header = crate::mime::parse_and_serialize(&mime).unwrap_or_else(|| "text/plain;charset=US-ASCII".into());
     let essence = header.split(';').next().unwrap_or("").to_string();
     let charset = crate::mime::charset(&header);
-    Ok(Response { url: url.clone(), opaque: false, status: 200, content_type: essence, charset, body, headers: vec![("content-type".into(), header)], status_text: None })
+    Ok(Response { url: url.clone(), opaque: false, status: 200, content_type: essence, charset, body, headers: vec![("content-type".into(), header)], status_text: None, from: None })
 }
 
 /// `mime` without a final `;` + spaces + `base64` (ASCII case-insensitive),
