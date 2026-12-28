@@ -949,6 +949,15 @@ extern "system" fn native_back<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>) 
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
+/// Only MainActivity can confirm the protected window's layout.
+extern "system" fn native_private_ready<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, ticket: i64, ready: bool) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        wake(UserEvent::Task(Box::new(move |app| app.private_window_ready(ticket, ready))));
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
 /// The positive button in MainActivity's native dialog. This event is
 /// local to the browser. The renderer protocol cannot produce it.
 extern "system" fn native_isolation_confirmed<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>) {
@@ -1017,9 +1026,12 @@ extern "system" fn native_lab_action<'l>(mut env: EnvUnowned<'l>, _class: JClass
     }).resolve::<ThrowRuntimeExAndDefault>()
 }
 
+static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Register callbacks on the classes that declare them. Look up app classes
 /// through the activity from the attached Rust thread.
 pub fn register_natives(app: &AndroidApp) -> bool {
+    REGISTERED.store(false, std::sync::atomic::Ordering::Release);
     // SAFETY: the VM pointer comes from android-activity and lives for the process.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_ptr = app.activity_as_ptr() as jobject;
@@ -1051,6 +1063,7 @@ pub fn register_natives(app: &AndroidApp) -> bool {
                 NativeMethod::from_raw_parts(jni_str!("nativeVisible"), jni_str!("(Z)V"), native_visible as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeNight"), jni_str!("(Z)V"), native_night as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeBack"), jni_str!("()V"), native_back as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativePrivateReady"), jni_str!("(JZ)V"), native_private_ready as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeIsolationConfirmed"), jni_str!("()V"), native_isolation_confirmed as *mut c_void),
             ]
         };
@@ -1060,6 +1073,7 @@ pub fn register_natives(app: &AndroidApp) -> bool {
         log::warn!("activity natives not registered: {e}");
         return false;
     }
+    REGISTERED.store(true, std::sync::atomic::Ordering::Release);
     true
 }
 
@@ -1144,6 +1158,15 @@ pub(super) fn save_isolation_change() -> bool {
 /// the launch screen until then).
 pub fn reveal_content() {
     with_activity(|env, a| env.call_method(a, jni_str!("revealContent"), jni_sig!("()V"), &[]).map(|_| ()));
+}
+
+pub(super) fn protect_private_window(ticket: i64) -> bool {
+    if !REGISTERED.load(std::sync::atomic::Ordering::Acquire) { return false; }
+    with_activity(|env, a| env.call_method(a, jni_str!("protectPrivateWindow"), jni_sig!("(J)V"), &[JValue::Long(ticket)]).map(|_| ())).is_some()
+}
+
+pub(super) fn release_private_window(ticket: i64) {
+    with_activity(|env, a| env.call_method(a, jni_str!("releasePrivateWindow"), jni_sig!("(J)V"), &[JValue::Long(ticket)]).map(|_| ()));
 }
 
 /// Hide (or show again) the system bars: a fullscreen page uses the

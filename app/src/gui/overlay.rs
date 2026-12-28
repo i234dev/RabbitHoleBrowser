@@ -206,7 +206,8 @@ impl App {
         } else if self.settings.performance_overlay {
             if self.perf_sampler.is_none() {
                 if let Some(proxy) = self.proxy.clone() {
-                    self.perf_sampler = start(move |snapshot| proxy.send_event(UserEvent::Perf(Box::new(snapshot))).is_ok());
+                    let window = self.window_number();
+                    self.perf_sampler = start(move |snapshot| proxy.send_event(UserEvent::Perf(window, Box::new(snapshot))).is_ok());
                 }
             }
         } else {

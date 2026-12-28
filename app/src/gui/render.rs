@@ -93,6 +93,9 @@ impl App {
                 let bg = self.window_bg(on_gpu);
                 let size = (full.width as usize, full.height as usize);
                 self.presenter.set_scene(scene);
+                // The worker may skip a frame, or the surface may disappear.
+                // Keep protection until a complete normal post succeeds.
+                self.presenter.on_normal_post(self.screen.returning(), super::private_window::Screen::notify_post);
                 if self.presenter.finish(&window, &mut self.canvas, size, origin, bg, redraw_soon) {
                     if let Some((timing, path)) = picture { timing.composited(path); }
                     self.log_video_summary();
@@ -141,6 +144,7 @@ impl App {
                 drop(t);
                 if posted {
                     self.presenter.posted_by_ui();
+                    self.screen.full_frame_posted();
                     if let Some((timing, path)) = picture { timing.composited(path); }
                     self.log_video_summary();
                     return;
@@ -215,7 +219,10 @@ impl App {
             }
             if presented {
                 #[cfg(target_os = "android")]
-                self.presenter.posted_by_ui();
+                {
+                    self.presenter.posted_by_ui();
+                    self.screen.full_frame_posted();
+                }
                 if let Some((timing, path)) = picture { timing.composited(path); }
             }
         }

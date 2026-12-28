@@ -159,7 +159,7 @@ pub struct SavePrompt {
 /// Events delivered to the UI thread's event loop.
 pub enum UserEvent {
     /// A message from a tab's content thread.
-    Content { tab_id: u64, epoch: u64, msg: FromContent },
+    Content { window: i64, tab_id: u64, epoch: u64, msg: FromContent },
     /// Android: another app sent a link to open (see `android::take_pending_urls`).
     Intent,
     /// Android: `onTrimMemory` (see `android::take_pending_trim`).
@@ -175,7 +175,7 @@ pub enum UserEvent {
     #[cfg(target_os = "android")]
     PresentDone,
     /// The performance overlay's sampler has a new snapshot.
-    Perf(Box<perfstat::Snapshot>),
+    Perf(i64, Box<perfstat::Snapshot>),
     /// A background job finished; the closure runs on the UI thread.
     Task(Box<dyn FnOnce(&mut App) + Send>),
 }
@@ -281,7 +281,7 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     // What renderer processes read from the profile.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     ipc::host::configure(if options.private { None } else { Some(profile.dir.clone()) }, Some(lists_dir.clone()), options.private);
-    let mut app = App::new(start_urls, options, profile, proxy_sink(proxy.clone()));
+    let mut app = App::new(start_urls, options, profile, proxy_sink(proxy.clone(), 0));
     app.lists_dir = lists_dir;
     app.proxy = Some(proxy);
     app.apply_perf_overlay();
@@ -300,11 +300,11 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     result
 }
 
-fn proxy_sink(proxy: EventLoopProxy<UserEvent>) -> Sink {
+fn proxy_sink(proxy: EventLoopProxy<UserEvent>, window: i64) -> Sink {
     let proxy = Mutex::new(proxy);
     Arc::new(move |tab_id, epoch, msg| {
         if let Ok(p) = proxy.lock() {
-            let _ = p.send_event(UserEvent::Content { tab_id, epoch, msg });
+            let _ = p.send_event(UserEvent::Content { window, tab_id, epoch, msg });
         }
     })
 }
@@ -513,6 +513,22 @@ pub struct App {
     /// Pages may have processes over the limit, and when a tab last gave one up for it.
     pub(crate) places_lent: bool,
     pub(crate) place_freed: Option<Instant>,
+    #[cfg(target_os = "android")]
+    screen: private_window::Screen,
+    #[cfg(target_os = "android")]
+    parked: Option<private_window::Parked>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl App {
+    fn window_number(&self) -> i64 { 0 }
+    fn in_window(&mut self, _window: i64, run: impl FnOnce(&mut App)) { run(self); }
+}
+
+impl UserEvent {
+    fn window_task(window: i64, task: impl FnOnce(&mut App) + Send + 'static) -> Self {
+        Self::Task(Box::new(move |app| app.in_window(window, task)))
+    }
 }
 
 /// May a document whose requests are `client`'s send the browser to `url`?
@@ -736,6 +752,10 @@ impl App {
             evict_on_full: cfg!(target_os = "android"),
             places_lent: false,
             place_freed: None,
+            #[cfg(target_os = "android")]
+            screen: Default::default(),
+            #[cfg(target_os = "android")]
+            parked: None,
         };
         app.apply_engine_settings();
         app.apply_theme();
@@ -878,6 +898,8 @@ impl App {
 
     /// Tell a tab's content thread about its view size when it changed.
     pub(crate) fn sync_view(&mut self, idx: usize) {
+        #[cfg(target_os = "android")]
+        if self.hidden && self.window.is_none() { return; }
         let view = self.view_for(idx);
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         if tab.view != Some(view) {
@@ -1401,14 +1423,18 @@ impl App {
         self.active = idx;
         // The page starts to paint while its last picture is unpacked.
         let live = !self.tabs[idx].discarded && self.tabs[idx].content.is_some();
-        if live { self.tabs[idx].send(ToContent::SetActive(true)); }
+        #[cfg(target_os = "android")]
+        let visible = !self.in_background;
+        #[cfg(not(target_os = "android"))]
+        let visible = true;
+        if live && visible { self.tabs[idx].send(ToContent::SetActive(true)); }
         self.tabs[idx].unpack_picture();
         self.tabs[idx].last_used = tab::next_use_stamp();
         if let Some(notice) = &mut self.tabs[idx].popup_notice { notice.seen(); }
         crash::event(format_args!("tab switch {idx}"));
         self.wake_tab(idx, true);
         self.note_tab_urls();
-        if !live { self.tabs[idx].send(ToContent::SetActive(true)); }
+        if !live && visible { self.tabs[idx].send(ToContent::SetActive(true)); }
         self.sync_view(idx);
         self.close_popups();
         self.ui_focus = UiFocus::Page;
@@ -1599,7 +1625,7 @@ impl App {
             self.wake_tab(a, true);
         }
         self.send_active(ToContent::SetActive(true));
-        crash::mark_running(true);
+        if !self.options.private { crash::mark_running(true); }
         if self.is_main_window() && !self.options.private {
             let _ = std::fs::write(self.profile.running_marker(), std::process::id().to_string());
         }
@@ -1689,6 +1715,11 @@ impl App {
     }
 
     pub(crate) fn close_tab(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if self.parked.is_some() && self.tabs.len() == 1 && idx == 0 {
+            self.close_private_window();
+            return;
+        }
         if self.close_tab_keep_app(idx) {
             self.shutdown(event_loop);
         }
@@ -1901,8 +1932,16 @@ impl App {
         self.request_redraw();
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn open_window(&mut self, url: Option<&str>, private: bool, _from_page: Option<Initiator>) {
+        if private && url.is_none() && !self.options.private {
+            self.request_private_window();
+        }
+    }
+
     /// Open a new browser window (a separate process sharing the profile)
     /// or a private window (a throwaway profile).
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn open_window(&mut self, url: Option<&str>, private: bool, from_page: Option<Initiator>) {
         let exe = match std::env::current_exe() {
             Ok(e) => e,
@@ -4122,6 +4161,11 @@ impl App {
     }
 
     pub(crate) fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if self.parked.is_some() {
+            self.close_private_window();
+            return;
+        }
         crash::mark_running(false);
         self.save_session();
         self.save_downloads();
@@ -4149,6 +4193,10 @@ impl App {
         // Android can dispatch an Intent before the first Resumed event.
         // Leave it queued until the launch link and session are restored.
         if self.window.is_none() { return; }
+        if self.options.private {
+            self.set_status("Links from other apps will open when you close the private window");
+            return;
+        }
         for url in android::take_pending_urls() {
             crash::event(format_args!("intent view"));
             let target = self.resolve_input(&url);
@@ -4279,7 +4327,7 @@ pub(crate) const TOAST_LIFE: Duration = Duration::from_secs(5);
 /// cache key where it shows them. Any other message may (downloads,
 /// settings...) and draws it again.
 fn keeps_toolbar(event: &UserEvent) -> bool {
-    if matches!(event, UserEvent::Perf(_)) {
+    if matches!(event, UserEvent::Perf(..)) {
         return true;
     }
     let UserEvent::Content { msg, .. } = event else { return false };
@@ -4411,11 +4459,16 @@ impl ApplicationHandler<UserEvent> for App {
             self.toolbar_cache.invalidate();
         }
         match event {
-            UserEvent::Content { tab_id, epoch, msg } => self.on_content(Some(event_loop), tab_id, epoch, msg),
+            UserEvent::Content { window, tab_id, epoch, msg } => self.in_window(window, |app| {
+                // A background script closing a parked tab cannot exit the activity.
+                app.on_content(app.window.is_some().then_some(event_loop), tab_id, epoch, msg);
+            }),
             #[cfg(target_os = "android")]
             UserEvent::PresentDone => {}
             UserEvent::Task(f) => f(self),
-            UserEvent::Perf(snapshot) => self.on_perf_snapshot(*snapshot),
+            UserEvent::Perf(window, snapshot) => {
+                if window == self.window_number() { self.on_perf_snapshot(*snapshot); }
+            }
             #[cfg(target_os = "android")]
             UserEvent::IsolationConfirmed => {
                 if crate::lab::regular() && !self.options.private && !self.is_backgrounded() {
@@ -4655,6 +4708,8 @@ impl App {
     /// system bars (Android) and lock the orientation it asked for. A
     /// page left in the background does not keep fullscreen.
     pub(crate) fn sync_page_fullscreen(&mut self) {
+        #[cfg(target_os = "android")]
+        if self.window.is_none() && self.hidden { return; }
         let active = self.active;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i != active && tab.state.fullscreen {

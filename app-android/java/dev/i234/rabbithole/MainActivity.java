@@ -52,6 +52,74 @@ public class MainActivity extends RendererActivity {
 
     private static native void nativeIsolationConfirmed();
 
+    private static native void nativePrivateReady(long ticket, boolean ready);
+
+    // Owned by the UI thread. A delayed frame or timeout from one visit
+    // must never expose or open the next one.
+    private long secureOwner;
+    private long waitingForSecure;
+    private boolean addedSecureFlag;
+
+    /** Called by winit. Do not let the browser paint private pixels until
+     * the window has been laid out with FLAG_SECURE. */
+    public final void protectPrivateWindow(long ticket) {
+        runOnUiThread(() -> {
+            waitingForSecure = ticket;
+            secureOwner = ticket;
+            try {
+                android.view.Window window = getWindow();
+                final int flag = android.view.WindowManager.LayoutParams.FLAG_SECURE;
+                if ((window.getAttributes().flags & flag) == 0) {
+                    addedSecureFlag = true;
+                    window.addFlags(flag);
+                }
+                android.view.View decor = window.getDecorView();
+                android.view.ViewTreeObserver observer = decor.getViewTreeObserver();
+                observer.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+                    @Override public boolean onPreDraw() {
+                        if (observer.isAlive()) observer.removeOnPreDrawListener(this);
+                        finishProtection(ticket, decor.isAttachedToWindow() && hasWindowFocus()
+                                && !isFinishing() && !isDestroyed() && (window.getAttributes().flags & flag) != 0);
+                        return true;
+                    }
+                });
+                decor.invalidate();
+                holdTimer.postDelayed(() -> finishProtection(ticket, false), 2000);
+            } catch (RuntimeException e) {
+                finishProtection(ticket, false);
+            }
+        });
+    }
+
+    private void finishProtection(long ticket, boolean ready) {
+        if (waitingForSecure != ticket) return;
+        waitingForSecure = 0;
+        try {
+            nativePrivateReady(ticket, ready);
+        } catch (UnsatisfiedLinkError e) {
+            // Registration failed. No private frame can have been requested.
+            releasePrivateWindow(ticket);
+        }
+    }
+
+    /** The browser has posted a full normal frame. Let it reach the
+     * compositor before restoring screenshots, even on a quick reopen. */
+    public final void releasePrivateWindow(long ticket) {
+        runOnUiThread(() -> {
+            if (secureOwner != ticket) return;
+            waitingForSecure = 0;
+            android.view.View decor = getWindow().getDecorView();
+            decor.postOnAnimation(() -> decor.postOnAnimation(() -> {
+                if (secureOwner != ticket || isDestroyed()) return;
+                secureOwner = 0;
+                if (addedSecureFlag) {
+                    getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+                    addedSecureFlag = false;
+                }
+            }));
+        });
+    }
+
     private final ArrayDeque<String> launchLinks = new ArrayDeque<>();
     private boolean linksReady;
     private AlertDialog isolationDialog;
