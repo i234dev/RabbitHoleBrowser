@@ -254,11 +254,14 @@ fn text_gamma_lut() -> &'static [u8; 256] {
 }
 
 impl Canvas {
+    /// A size with more pixels than a `u32` counts gives an empty canvas: the
+    /// drawing code trusts that `data` has `width * height` pixels.
     pub fn new(width: u32, height: u32) -> Canvas {
+        let (width, height, pixels) = Canvas::countable(width, height);
         Canvas {
             width,
             height,
-            data: vec![0xffffff; (width * height) as usize],
+            data: vec![0xffffff; pixels],
             clips: Vec::new(),
             transforms: Vec::new(),
             surface: Vec::new(),
@@ -269,17 +272,22 @@ impl Canvas {
         }
     }
 
+    fn countable(width: u32, height: u32) -> (u32, u32, usize) {
+        width.checked_mul(height).map_or((0, 0, 0), |pixels| (width, height, pixels as usize))
+    }
+
     /// A canvas holding `data` (`width * height` pixels): no fill pass.
     pub fn from_pixels(width: u32, height: u32, data: Vec<u32>) -> Canvas {
-        assert_eq!(data.len(), (width * height) as usize, "pixel count");
+        assert_eq!(Some(data.len()), width.checked_mul(height).map(|n| n as usize), "pixel count");
         Canvas { width, height, data, clips: Vec::new(), transforms: Vec::new(), surface: Vec::new(), layers: Vec::new(), image_smoothing: true, fast_image_scaling: false, origin: (0, 0) }
     }
 
+    /// Empty for a size as in [`Canvas::new`].
     pub fn resize(&mut self, width: u32, height: u32) {
-        self.width = width;
-        self.height = height;
+        let pixels;
+        (self.width, self.height, pixels) = Canvas::countable(width, height);
         self.data.clear();
-        self.data.resize((width * height) as usize, 0xffffff);
+        self.data.resize(pixels, 0xffffff);
         self.clips.clear();
         self.transforms.clear();
         self.surface.clear();
@@ -871,6 +879,21 @@ mod tests {
 
     fn px(c: &Canvas, x: u32, y: u32) -> Color {
         Color::from_u32(c.data[(y * c.width + x) as usize])
+    }
+
+    #[test]
+    fn a_size_that_cannot_be_counted_gives_an_empty_canvas() {
+        // The second wraps around to 512 pixels.
+        for (w, h) in [(1 << 16, 1 << 16), (u32::MAX, u32::MAX - 511), (u32::MAX, u32::MAX)] {
+            let mut resized = Canvas::new(4, 4);
+            resized.resize(w, h);
+            for mut c in [Canvas::new(w, h), resized] {
+                assert_eq!((c.width, c.height, c.data.len()), (0, 0, 0), "{w} x {h}");
+                c.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), Color::BLACK);
+            }
+        }
+        let c = Canvas::new(3, 5);
+        assert_eq!((c.width, c.height, c.data.len()), (3, 5, 15));
     }
 
     #[test]
