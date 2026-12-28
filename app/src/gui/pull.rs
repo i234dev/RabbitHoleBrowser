@@ -287,7 +287,7 @@ impl App {
     }
 
     fn pull_covered(&self) -> bool {
-        self.menu.is_some() || self.dropdown.is_some() || self.context_menu.is_some() || self.sign_in().is_some()
+        self.menu.is_some() || self.dropdown.is_some() || self.context_menu.is_some() || self.sign_in().is_some() || self.app_ask().is_some()
     }
 
     #[cfg(any(test, target_os = "android"))]
