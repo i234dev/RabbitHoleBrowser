@@ -161,3 +161,31 @@ fn a_silent_check_never_opens_a_prompt_and_a_lost_receiver_is_a_no() {
     assert_eq!(rx.try_recv(), Ok(()));
     assert!(app.network_permissions.list().is_empty());
 }
+
+#[test]
+fn a_question_about_another_app_and_one_about_the_network_are_never_both_on_screen() {
+    use crate::gui::app_links::{By, Found, Handler, Programs, Started};
+    use rabbithole_engine::net::{Request, Url};
+    struct Mail;
+    impl Programs for Mail {
+        fn look(&self, _: &str) -> Option<Found> {
+            Some(Found { scheme: "mailto".into(), web: None, package: None, ours: false, fallback: None, handler: Handler::Unknown })
+        }
+        fn start(&self, _: &str) -> Started { Started::Yes }
+    }
+    let _guard = lock();
+    let (mut app, id) = browser("network-app-link");
+    app.programs = std::rc::Rc::new(Mail);
+    let before = ask(&mut app, id, 7, 1, Local);
+    assert!(app.network_prompt.is_some());
+    let mail = Request::get(Url::parse_absolute("mailto:a@b.test").unwrap());
+    app.app_link(app.active, mail, By::User);
+    assert!(app.app_ask().is_some() && app.network_prompt.is_none());
+    assert_eq!(before.try_recv(), Err(TryRecvError::Disconnected));
+    let during = ask(&mut app, id, 7, 2, Local);
+    assert!(app.network_prompt.is_none());
+    assert_eq!(during.try_recv(), Err(TryRecvError::Disconnected));
+    app.answer_app_ask(false);
+    let _after = ask(&mut app, id, 7, 3, Local);
+    assert!(app.network_prompt.is_some() && app.network_permissions.list().is_empty());
+}

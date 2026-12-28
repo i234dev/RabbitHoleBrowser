@@ -146,7 +146,7 @@ impl App {
             }
         };
         // Dropping the sender denies the request, without storing a refusal.
-        if !self.network_owner(tab, epoch) || !q.live() || self.sign_in().is_some() || self.save_prompt.is_some() {
+        if !self.network_owner(tab, epoch) || !q.live() || self.sign_in().is_some() || self.app_ask().is_some() || self.save_prompt.is_some() {
             return;
         }
         if let Some(answer) = self.network_permissions.get(&q.origin, q.space) {

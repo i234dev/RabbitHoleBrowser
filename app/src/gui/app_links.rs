@@ -338,6 +338,8 @@ impl App {
         };
         self.tabs[idx].app_ask = Some(Ask { what, link, since: Instant::now() });
         if idx == self.active {
+            // One question at a time: this one follows a press.
+            self.dismiss_network_prompt();
             if self.page_fullscreen { self.leave_page_fullscreen(); }
             self.close_popups();
         }
