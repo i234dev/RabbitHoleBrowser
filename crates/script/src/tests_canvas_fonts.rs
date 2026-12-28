@@ -86,3 +86,19 @@ fn canvas_fonts_whose_names_contain_generic_keywords_can_be_drawn() {
     "#);
     assert_eq!(out, ["true,true,true,true,true,true"]);
 }
+
+#[test]
+fn a_canvas_font_of_the_math_size_is_medium_without_a_document() {
+    let (mut env, mut host) = crate::tests::setup("");
+    let out = crate::tests::run(&mut env, &mut host, r#"
+        const canvas = new Document().createElementNS('http://www.w3.org/1999/xhtml', 'canvas');
+        const context = canvas.getContext('2d');
+        context.font = 'math serif';
+        console.log(context.font);
+        context.font = '20px math';
+        console.log(context.font);
+        context.font = 'math';
+        console.log(context.font);
+    "#);
+    assert_eq!(out, ["16px serif", "20px math", "20px math"]);
+}

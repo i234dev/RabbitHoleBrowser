@@ -878,3 +878,14 @@ fn animated_colors_keep_their_space_and_visibility_its_collapse() {
     );
     assert_eq!(out, vec!["true|true|collapse|collapse"]);
 }
+
+#[test]
+fn an_animated_length_does_not_pass_the_largest_one() {
+    let out = held(
+        "#a { position: absolute; left: 0 }",
+        "<div class=t id=a></div>",
+        "const a = $('a').animate({ left: ['0px', 'calc(infinity * 1px)'] }, { duration: 100, easing: 'cubic-bezier(0, 1.25, 1, 1.25)', fill: 'both' }); a.pause(); a.currentTime = 50;
+        console.log(cs('a', 'left'));",
+    );
+    assert_eq!(out, vec!["1000000000px"]);
+}

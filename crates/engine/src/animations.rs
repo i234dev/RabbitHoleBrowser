@@ -1968,7 +1968,8 @@ fn lerp_integer(a: i32, b: i32, t: f32) -> i32 {
 
 fn lerp_len(a: &Length, b: &Length, t: f32) -> Option<Length> {
     match (a, b) {
-        (Length::Px(x), Length::Px(y)) => Some(Length::Px(lerp(*x, *y, t))),
+        // (Not past the largest length, as in `values`.)
+        (Length::Px(x), Length::Px(y)) => Some(Length::Px(lerp(*x, *y, t).clamp(-1e9, 1e9))),
         (Length::Percent(x), Length::Percent(y)) => Some(Length::Percent(lerp(*x, *y, t))),
         _ => None,
     }

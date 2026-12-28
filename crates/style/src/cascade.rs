@@ -5406,6 +5406,11 @@ fn apply_font_size(value: &[Token], style: &mut ComputedStyle, parent: &Computed
                 style.font_size = parent.computed_font_size() * 1.2;
                 return None;
             }
+            // (`math-depth` does not scale it here.)
+            "math" => {
+                style.font_size = parent.computed_font_size();
+                return None;
+            }
             _ => return None,
         };
         style.font_size = px * ctx.zoom;
@@ -6052,7 +6057,7 @@ fn is_size_component(c: &[Token]) -> bool {
     if let Some(kw) = values::ident(c) {
         return matches!(
             kw.as_str(),
-            "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "xxx-large" | "smaller" | "larger"
+            "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "xxx-large" | "smaller" | "larger" | "math"
         );
     }
     matches!(c, [Token::Dimension(..)] | [Token::Percentage(_)] | [Token::Function(_), ..])
