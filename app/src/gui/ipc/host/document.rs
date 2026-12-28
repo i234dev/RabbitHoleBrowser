@@ -6,7 +6,8 @@ use super::*;
 use crate::gui::content::KeyInput;
 use crate::gui::tab::{is_passive_key, ACTIVATION};
 use crate::profile::EntrySource;
-use rabbithole_engine::net::{CacheMode, Destination, Initiator, ReferrerPolicy};
+use rabbithole_engine::net::local_network::AddressSpace;
+use rabbithole_engine::net::{CacheMode, CredentialsMode, Destination, Initiator, RedirectMode, ReferrerPolicy, RequestMode};
 
 #[derive(Default)]
 pub(super) struct DocumentState {
@@ -34,6 +35,27 @@ pub(super) struct DocumentState {
     tab_input: Option<Instant>,
     /// When the browser was last told of a tab a frame may not open.
     blocked: Option<Instant>,
+    worker: WorkerLoad,
+}
+
+/// What a service worker may ask for the load the tab last read. The renderer
+/// runs the worker, so its request comes like any other of the page: it is
+/// held against the order the browser sent.
+#[derive(Default)]
+struct WorkerLoad {
+    /// Tells the answers of one load from those of the next.
+    serial: u64,
+    /// The request a worker may still make: the order's own, or what the
+    /// answer to the one before redirected it to. Each once.
+    next: Option<Box<Request>>,
+    /// The one the browser runs, or ran last.
+    asked: Option<Box<Request>>,
+    /// Where that one was redirected to.
+    redirected: Option<Url>,
+    /// Where the answer came from that was no redirect.
+    answer: Option<AddressSpace>,
+    /// Somebody public had a part in it: a redirect, or the answer.
+    public: bool,
 }
 
 /// Requests kept while the tab does not read its orders, and the bytes of their
@@ -45,6 +67,16 @@ const MOST_ORDER_BYTES: usize = 40 << 20;
 
 fn same_target(a: &Url, b: &Url) -> bool {
     a.without_fragment().to_string() == b.without_fragment().to_string()
+}
+
+/// The worker's site, at `from`, sends the load on to `next`.
+fn step(request: &mut Request, next: &Url, from: AddressSpace) {
+    let here = request.url.clone();
+    request.referer = request.referer.as_ref()
+        .and_then(|url| rabbithole_engine::net::cors::referrer_for(url, &here, request.referrer_policy))
+        .and_then(|url| Url::parse_absolute(&url));
+    if next.origin() != here.origin() { request.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization")); }
+    request.follow_known_redirect(next, from);
 }
 
 fn form_body(request: &Request) -> bool {
@@ -115,10 +147,72 @@ impl DocumentState {
         if matches!(msg, FromContent::LoadSeen(_)) {
             self.stayed();
             self.issued = self.pending.pop_front().flatten().map(|r| *r);
+            self.worker.next = self.issued.as_ref().filter(|r| r.method == "GET" && r.body.is_none() && r.url.is_http()).cloned().map(Box::new);
         } else if matches!(msg, FromContent::NoDocument { .. }) {
             self.stayed();
         }
         true
+    }
+
+    fn end_worker_load(&mut self) {
+        self.worker = WorkerLoad { serial: self.worker.serial + 1, ..WorkerLoad::default() };
+    }
+
+    /// `source`, a navigation request that did not come as the tab's own load:
+    /// a service worker passes the load on. The browser's request for it, and
+    /// the number to hand [`Self::worker_answered`]. None: it is no such thing.
+    pub(super) fn worker_request(&mut self, source: &Request, scope: &Scope) -> Option<(Request, u64)> {
+        let passed_on = source.method == "GET" && source.body.is_none() && source.dest == Destination::Document
+            && source.mode == Some(RequestMode::Navigate) && source.redirect == RedirectMode::Manual;
+        // (Another order is on its way: this one is over.)
+        if !passed_on || self.loads.seen() != self.loads.sent() || !scope.hosts(&source.url) { return None; }
+        let mut request = *self.worker.next.take_if(|next| same_target(&next.url, &source.url))?;
+        request.dest = Destination::Document;
+        request.mode = source.mode;
+        request.credentials = CredentialsMode::Include;
+        request.redirect = RedirectMode::Manual;
+        request.follow_redirects = false;
+        // A worker may add headers and choose the cache mode; who asks, and
+        // from where, stays what the browser knows.
+        request.headers = source.headers.clone();
+        request.cache = source.cache;
+        self.worker.asked = Some(Box::new(request.clone()));
+        Some((request, self.worker.serial))
+    }
+
+    /// The answer to that request, before the renderer hears of it. A redirect
+    /// within the process's sites is one more request the worker may make.
+    pub(super) fn worker_answered(&mut self, serial: u64, status: u16, headers: &[(String, String)], from: Option<AddressSpace>, scope: &Scope) {
+        if self.worker.serial != serial { return; }
+        let Some(asked) = self.worker.asked.as_deref() else { return };
+        let from = from.unwrap_or(AddressSpace::Public);
+        let header = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim());
+        let next = header("location").filter(|_| matches!(status, 301 | 302 | 303 | 307 | 308)).and_then(|to| asked.url.join(to));
+        self.worker.public |= from == AddressSpace::Public;
+        let Some(next) = next.filter(Url::is_http) else {
+            self.worker.answer = Some(from);
+            return;
+        };
+        if scope.hosts(&next) && crate::gui::ipc::embedding::clean_url(&next) {
+            let mut request = asked.clone();
+            step(&mut request, &next, from);
+            if let Some(policy) = ReferrerPolicy::from_headers(headers) { request.referrer_policy = policy; }
+            self.worker.next = Some(Box::new(request));
+        }
+        self.worker.redirected = Some(next);
+    }
+
+    /// Where the worker's answer to the load that commits came from, as far as
+    /// the browser gave it one.
+    pub(super) fn end_worker_answer(&mut self) -> Option<AddressSpace> {
+        let answer = if self.worker.public { Some(AddressSpace::Public) } else { self.worker.answer };
+        self.end_worker_load();
+        answer
+    }
+
+    /// Who the committed page is, for a request that names nobody.
+    pub(super) fn page_client(&self) -> Initiator {
+        self.committed.as_ref().filter(|url| url.is_http()).map_or_else(Initiator::default, |url| self.client_of(url))
     }
 
     /// Spend the input a new tab needs.
@@ -229,13 +323,20 @@ impl DocumentState {
         };
         request.dest = Destination::Document;
         self.loading = None;
+        self.end_worker_load();
         request
+    }
+
+    pub(super) fn issued_origin(&self) -> Option<String> {
+        self.issued.as_ref().map(|request| request.url.origin())
     }
 
     /// The load the browser sent the tab, and the request for `next`, which a
     /// service worker redirects it to. The worker's site is one hop of the
     /// chain, as if its server had answered.
-    pub(super) fn redirected(&self, next: &Url, policy: ReferrerPolicy, scope: &Scope) -> Option<(Url, Request)> {
+    /// A redirect the browser saw in an answer comes from there; one the
+    /// worker made itself from `worker`, where its script came from.
+    pub(super) fn redirected(&self, next: &Url, policy: ReferrerPolicy, worker: AddressSpace, scope: &Scope) -> Option<(Url, Request)> {
         // (No other request reaches a service worker.)
         let issued = self.issued.as_ref().filter(|r| r.method == "GET" && r.body.is_none() && r.url.is_http() && scope.hosts(&r.url))?;
         if crate::gui::app_links::taken(next) {
@@ -246,12 +347,10 @@ impl DocumentState {
         if !crate::gui::ipc::embedding::clean_url(next) || scope.hosts(next) {
             return None;
         }
+        let seen = self.worker.redirected.as_ref().is_some_and(|url| same_target(url, next));
+        let from = if self.worker.public { AddressSpace::Public } else if seen { AddressSpace::Local } else { worker };
         let mut request = issued.clone();
-        request.referer = request.referer.as_ref()
-            .and_then(|url| rabbithole_engine::net::cors::referrer_for(url, &issued.url, issued.referrer_policy))
-            .and_then(|url| Url::parse_absolute(&url));
-        request.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
-        request.follow_navigation_redirect(next);
+        step(&mut request, next, from);
         request.referrer_policy = policy;
         request.dest = Destination::Document;
         Some((issued.url.clone(), request))
@@ -285,6 +384,7 @@ impl DocumentState {
     /// The load brought no document: nothing that was asked for or delivered
     /// speaks for what the tab shows.
     pub(super) fn stayed(&mut self) {
+        self.end_worker_load();
         self.issued = None;
         self.loading = None;
         self.delivered = None;
@@ -447,7 +547,7 @@ mod tests {
         };
         let app = url("https://app.test/page?secret");
         let state = sent(Request::get(here.clone()).with_referer(app.clone()).from_client(Initiator::of(&app)));
-        let (_, request) = state.redirected(&next, ReferrerPolicy::UnsafeUrl, &scope).unwrap();
+        let (_, request) = state.redirected(&next, ReferrerPolicy::UnsafeUrl, AddressSpace::Public, &scope).unwrap();
         assert_eq!((&request.url, request.method.as_str(), request.dest), (&next, "GET", Destination::Document));
         assert_eq!(request.client().origin().as_deref(), Some("https://app.test"));
         assert_eq!(request.referer.map(|r| r.to_string()).as_deref(), Some("https://app.test/"), "cut for the hop before");
@@ -455,11 +555,11 @@ mod tests {
         assert_eq!((context.site(), context.same_site_chain()), ("cross-site", false), "back to its own site by way of another");
         // Not to the worker's own site, a local address, or for another load.
         for address in ["https://www.login.test/", "file:///etc/hosts", "about:blank", "https://user@app.test/"] {
-            assert!(state.redirected(&url(address), ReferrerPolicy::Origin, &scope).is_none(), "{address}");
+            assert!(state.redirected(&url(address), ReferrerPolicy::Origin, AddressSpace::Public, &scope).is_none(), "{address}");
         }
         let form = Request::post(here.clone(), rabbithole_engine::net::Body { content_type: "text/plain".into(), data: Vec::new() });
         for state in [DocumentState::default(), sent(form), sent(Request::get(app))] {
-            assert!(state.redirected(&next, ReferrerPolicy::Origin, &scope).is_none());
+            assert!(state.redirected(&next, ReferrerPolicy::Origin, AddressSpace::Public, &scope).is_none());
         }
     }
 

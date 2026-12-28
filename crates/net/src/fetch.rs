@@ -548,6 +548,15 @@ impl Request {
         self.login = None;
     }
 
+    /// As above, for a redirect the browser knows the origin of: one from a
+    /// local address takes nothing from what the user asked for, as in a chain
+    /// the network layer follows itself.
+    pub fn follow_known_redirect(&mut self, target: &Url, from: AddressSpace) {
+        let before = self.network_redirect.clone();
+        self.follow_navigation_redirect(target);
+        if from != AddressSpace::Public { self.network_redirect = before; }
+    }
+
     /// `from` redirects this navigation to `target`, an address for another
     /// program. That site is the one that asks now, and nothing of the request
     /// goes on: what is loaded for it later is a stranger's.
@@ -3114,6 +3123,11 @@ impl Fetcher {
             // audio/*, image/*, video/* and text/csv responses.
             if matches!(req.dest, Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::AudioWorklet | Destination::PaintWorklet) && script_mime_blocked(&hop.headers) {
                 return Err(FetchError::Other(format!("{url}: MIME type not allowed for scripts")));
+            }
+            if let Some(network) = self.local_network.as_ref().filter(|_| req.dest == Destination::Script && (200..300).contains(&hop.status) && url_list.len() == 1) {
+                if req.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("service-worker") && value.as_bytes() == b"script") {
+                    network.worker_script(client, &url, hop.peer);
+                }
             }
             let raw_head = (tainting == ResponseType::Opaque).then(|| (hop.status, hop.headers.clone()));
             let (status, headers, body, kind) = match tainting {

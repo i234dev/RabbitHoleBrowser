@@ -6,7 +6,8 @@ use crate::client::CancelToken;
 use crate::{Initiator, Url};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 /// The peer that supplied the response determines its address space.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -228,7 +229,14 @@ pub struct LocalNetwork {
     document: Arc<RwLock<Option<Arc<Document>>>>,
     permission: Option<Arc<dyn Permission>>,
     restrictions: Restrictions,
+    /// The service worker scripts this tab fetched and where each came from
+    /// the last time. A registration lives as long as the tab's renderer, and
+    /// so does this record.
+    workers: Arc<Mutex<BTreeMap<String, AddressSpace>>>,
 }
+
+/// More scripts than this from one tab, and none of them says anything.
+const MOST_WORKERS: usize = 256;
 
 impl std::fmt::Debug for LocalNetwork {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -248,6 +256,7 @@ impl LocalNetwork {
             document: Arc::new(RwLock::new(self.current().map(Arc::new))),
             permission: self.permission.clone(),
             restrictions: self.restrictions,
+            workers: Arc::default(),
         }
     }
 
@@ -289,14 +298,55 @@ impl LocalNetwork {
     /// framing, the ancestor chain and Permissions Policy. Missing evidence
     /// (e.g. a synthetic response) never establishes a local exemption.
     pub fn delivered(&self, url: &Url, peer: Option<Peer>, local: bool, loopback: bool) {
+        self.establish(url, peer.map_or(AddressSpace::Public, Peer::space), local, loopback);
+    }
+
+    fn establish(&self, url: &Url, space: AddressSpace, local: bool, loopback: bool) {
         let doc = url.is_http().then(|| Document {
             origin: url.origin(),
-            space: peer.map(Peer::space).unwrap_or(AddressSpace::Public),
+            space,
             local: local && url.scheme == "https",
             loopback: loopback && url.scheme == "https",
             put_off: Arc::default(),
         });
         *self.document.write().unwrap_or_else(|e| e.into_inner()) = doc.map(Arc::new);
+    }
+
+    /// `client` was given the service worker script `url`. The script's own
+    /// response decides the worker's address space (Service Workers, "Update":
+    /// the worker's policy container is made from it), and each update decides
+    /// anew. A public document that may reach a local address does not make a
+    /// local worker of what it finds there: that would be more than the grant.
+    pub(crate) fn worker_script(&self, client: &Initiator, url: &Url, peer: Option<Peer>) {
+        let asker = self.current().filter(|doc| matches!(client, Initiator::Page(page) if page.origin() == doc.origin));
+        let space = match (asker, peer) {
+            (Some(doc), Some(peer)) if doc.space != AddressSpace::Public => peer.space(),
+            _ => AddressSpace::Public,
+        };
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        let name = url.without_fragment().to_string();
+        if workers.len() >= MOST_WORKERS && !workers.contains_key(&name) {
+            workers.values_mut().for_each(|space| *space = AddressSpace::Public);
+        } else {
+            workers.insert(name, space);
+        }
+    }
+
+    /// The address space of the service workers of `origin`. Which of them
+    /// answered only the renderer knows: the most public one counts. Public
+    /// too when none is known.
+    pub fn worker_space(&self, origin: &str) -> AddressSpace {
+        self.workers.lock().unwrap_or_else(|e| e.into_inner()).iter()
+            .filter(|(script, _)| Url::parse_absolute(script).is_some_and(|url| url.origin() == origin))
+            .map(|(_, space)| *space).min().unwrap_or(AddressSpace::Public)
+    }
+
+    /// The document at `url` came from a service worker, which may have made
+    /// it itself: it has the worker's address space, or that of the answer the
+    /// worker was given for this load if that is more public.
+    pub fn delivered_by_worker(&self, url: &Url, answer: Option<AddressSpace>, local: bool, loopback: bool) {
+        let space = answer.into_iter().fold(self.worker_space(&url.origin()), AddressSpace::min);
+        self.establish(url, space, local, loopback);
     }
 
     pub fn forget_document(&self) {
@@ -584,6 +634,48 @@ mod tests {
         // Without a proxy such an answer describes nothing.
         assert!(!Peer::behind_proxy("localhost").still_describes(&url("https://localhost/")));
         assert!(at("127.0.0.1").unwrap().still_describes(&url("https://localhost/")));
+    }
+
+    #[test]
+    fn a_document_from_a_worker_has_the_address_space_of_its_script() {
+        let policy = LocalNetwork::new(Arc::new(Grant(AtomicBool::new(false))));
+        let (page, script) = (url("https://page.test/"), url("https://page.test/sw.js#x"));
+        let client = Initiator::of(&page);
+        let local = || policy.request(&client, false, None).allows(ip("::1"));
+        // Unknown: public, which may ask for what it may have.
+        policy.delivered_by_worker(&page, None, true, true);
+        assert!(!local() && policy.represents(&client));
+        policy.delivered(&page, at("10.0.0.5"), false, false);
+        policy.worker_script(&client, &script, at("10.0.0.5"));
+        for (answer, stays) in [(None, true), (Some(Local), true), (Some(Loopback), true), (Some(Public), false)] {
+            policy.delivered(&page, at("10.0.0.5"), false, false);
+            policy.delivered_by_worker(&page, answer, false, false);
+            assert_eq!(local(), stays, "{answer:?}");
+        }
+        // Not for another origin, another tab, or a frame.
+        assert_eq!(policy.worker_space("https://page.test:8443"), Public);
+        assert_eq!(policy.child().worker_space("https://page.test"), Public);
+        // One of two is public, then an update comes from a public address.
+        policy.delivered(&page, at("10.0.0.5"), false, false);
+        let other = url("https://page.test/other.js");
+        policy.worker_script(&client, &other, at("192.0.2.1"));
+        assert_eq!(policy.worker_space("https://page.test"), Public);
+        policy.worker_script(&client, &other, at("10.0.0.5"));
+        assert_eq!(policy.worker_space("https://page.test"), Local);
+        policy.worker_script(&client, &script, at("192.0.2.1"));
+        policy.delivered_by_worker(&page, None, false, false);
+        assert!(!local());
+        // A public page's grant, or a script asked for by somebody else, makes
+        // no local worker.
+        policy.worker_script(&client, &script, at("10.0.0.5"));
+        assert_eq!(policy.worker_space("https://page.test"), Public);
+        policy.delivered(&page, at("10.0.0.5"), false, false);
+        policy.worker_script(&Initiator::of(&url("https://b.test/")), &script, at("10.0.0.5"));
+        assert_eq!(policy.worker_space("https://page.test"), Public);
+        policy.worker_script(&client, &script, at("10.0.0.5"));
+        assert_eq!(policy.worker_space("https://page.test"), Local);
+        for n in 0..MOST_WORKERS { policy.worker_script(&client, &url(&format!("https://page.test/{n}.js")), at("10.0.0.5")); }
+        assert_eq!(policy.worker_space("https://page.test"), Public, "too many to say");
     }
 
     #[test]

@@ -1829,9 +1829,17 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             if let FromContent::Committed { url, opaque, .. } = &msg {
                 let initial_blank = entry.binding.as_ref().is_some_and(|binding| binding.initial_blank);
                 let keep_network = entry.embedded.is_some() || lock(&entry.policy).commit(url, initial_blank);
+                let answer = lock(&entry.document).end_worker_answer();
                 if !keep_network || *opaque {
+                    let policy = lock(&entry.policy).sender().header;
                     if let Some(network) = &lock(&entry.loader).fetcher.local_network {
-                        network.forget_document();
+                        // No response of the browser's is this document: a
+                        // service worker of its site made or passed it on.
+                        if !*opaque && url.is_http() && (!scope.restrict || scope.hosts(url)) {
+                            crate::gui::local_network::delivered_by_worker(network, url, answer, policy);
+                        } else {
+                            network.forget_document();
+                        }
                     }
                 }
             }
@@ -2645,14 +2653,21 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         Ok(request) => request,
         Err(e) => return fail(e),
     };
+    // A service worker passes on the load the browser sent this tab.
+    let page = tab.as_deref().filter(|t| nav.is_none() && t.entry.embedded.is_none());
+    let (req, by_worker) = match page.and_then(|t| lock(&t.entry.document).worker_request(&req, &process.scope())) {
+        Some((request, serial)) => (request, Some(serial)),
+        None => (req, None),
+    };
     // A top-level document: the browser's own request for it, if it made one.
     let req = match tab.as_deref().filter(|t| nav.is_some() && t.entry.embedded.is_none()) {
         Some(t) => lock(&t.entry.document).fetch_for(&req, &process.scope()),
         // Only the browser's record speaks for the user.
         None => {
             let mut req = req;
-            if nav.is_none() && process.restrict && req.dest.is_navigation() && *req.client() == Initiator::Browser {
-                req.set_client(Initiator::default());
+            if nav.is_none() && by_worker.is_none() && process.restrict && req.dest.is_navigation() && *req.client() == Initiator::Browser {
+                // It is worth what any request of the page itself is.
+                req.set_client(page.map_or_else(Initiator::default, |t| lock(&t.entry.document).page_client()));
             }
             req
         }
@@ -2686,7 +2701,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     }
     let mut fetcher = process.fetcher_for(tab.as_deref(), plan.credentials);
     // (`<embed>` calls what it loads a document.)
-    fetcher.framed = nav.is_none() || tab.as_deref().is_some_and(|t| t.entry.embedded.is_some());
+    fetcher.framed = nav.is_none() && by_worker.is_none() || tab.as_deref().is_some_and(|t| t.entry.embedded.is_some());
     // Only a tab's own page may make the browser ask who the user is.
     if let Some(t) = tab.as_deref().filter(|t| plan.credentials && t.entry.embedded.is_none()) {
         let (worker, stream) = (Arc::downgrade(process), stream.clone());
@@ -2780,6 +2795,9 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     // Authorize a single embedded commit after all response checks, using
     // the original headers even when Fetch would hide them from a renderer.
     let headers = response.raw_head.as_ref().map_or(response.headers.as_slice(), |(_, headers)| headers.as_slice());
+    if let (Some(serial), Some(t)) = (by_worker, page) {
+        lock(&t.entry.document).worker_answered(serial, response.status, headers, response.peer.map(|peer| peer.space()), &process.scope());
+    }
     match guard.approve_delivery(&response.url, response.peer, response.status, headers, tab.as_deref()) {
         // What the frames above gave this document, before its response:
         // the renderer's scripts must find it in place.
@@ -7489,6 +7507,167 @@ pub(crate) mod tests {
     fn committed(url: &str, client: Initiator) -> FromContent {
         let source = crate::profile::EntrySource { client, referrer: None };
         FromContent::Committed { load: 0, url: u(url), title: String::new(), push_history: true, source, opaque: false }
+    }
+
+    /// A tab without a document that may reach this device, on a server of it.
+    fn worker_rig() -> (u16, Arc<Process>, Arc<TabEntry>, Raw, impl Fn(ToContent), Received) {
+        use rabbithole_engine::net::local_network::LocalNetwork;
+        let port = serve_conn(|head, mut stream| match path_of(&head).as_str() {
+            "/go" => respond_with(&mut stream, "302 Found", "Location: /end\r\n", b""),
+            "/sw.js" => respond(&mut stream, "text/javascript", "Cache-Control: no-store\r\n", b"1"),
+            _ => respond(&mut stream, "text/html", "Cache-Control: no-store\r\n", b"<p>page"),
+        });
+        let (mut cfg, _jar) = cfg_with_jar();
+        cfg.loader.fetcher.local_network = Some(LocalNetwork::default());
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (entry, rx) = rig_tab(&process, 1, 1, &cfg, &format!("http://127.0.0.1:{port}/"));
+        let raw = Raw::new(end);
+        let (order, chan, sent) = (entry.clone(), raw.chan.clone(), std::cell::Cell::new(0));
+        let send = move |msg: ToContent| {
+            lock(&order.document).sent(&msg);
+            sent.set(sent.get() + 1);
+            let seen = FromContent::LoadSeen(sent.get());
+            chan.send(KIND_TO_BROWSER, &to_bytes(&ToBrowser::FromTab { tab: 1, epoch: 1, msg: seen }), &[]).unwrap();
+        };
+        (port, process, entry, raw, send, rx)
+    }
+
+    /// What a service worker does with `fetch(event.request)`.
+    fn passed_on(raw: &Raw, id: u64, url: &str) -> Result<u16, String> {
+        let mut req = Request::get(u(url)).from_client(Initiator::Browser).with_dest(Destination::Document)
+            .with_mode(RequestMode::Navigate, CredentialsMode::Include);
+        req.redirect = rabbithole_engine::net::RedirectMode::Manual;
+        raw.send(&ToBrowser::NetTab { id, tab: 1, epoch: 1, restrictions: Default::default() });
+        raw.fetch(id, req).map(|(head, _)| head.status).map_err(|e| e.to_string())
+    }
+
+    const REFUSED_LOCAL: &str = "Local network access denied";
+
+    #[test]
+    fn a_worker_passes_on_the_load_of_the_tab_once_and_no_other() {
+        let (port, _process, entry, raw, send, _rx) = worker_rig();
+        let at = |path: &str| format!("http://127.0.0.1:{port}{path}");
+        let typed = |path: &str| ToContent::Navigate { request: Request::get(u(&at(path))).from_client(Initiator::Browser), push_history: true };
+        let id = std::cell::Cell::new(0);
+        let ask = |url: &str| { id.set(id.get() + 1); passed_on(&raw, id.get(), url) };
+        let refused = |url: &str, why: &str| {
+            let error = ask(url).expect_err(why);
+            assert!(error.contains(REFUSED_LOCAL), "{why}: {error}");
+        };
+        refused(&at("/page"), "nothing is pending");
+        send(typed("/page"));
+        refused(&at("/other"), "another address");
+        let other = serve_conn(|_, mut stream| respond(&mut stream, "text/html", "", b"other"));
+        refused(&format!("http://127.0.0.1:{other}/page"), "another origin of the site");
+        assert_eq!(ask(&at("/page")), Ok(200));
+        refused(&at("/page"), "a second time");
+        // A redirect is one more request, to that address alone.
+        send(typed("/go"));
+        refused(&at("/end"), "before the redirect");
+        assert_eq!(ask(&at("/go")), Ok(302));
+        refused(&at("/go"), "back to the first");
+        assert_eq!(ask(&at("/end#x")), Ok(200));
+        refused(&at("/end"), "the end twice");
+        // Replaced, stopped, read by the tab as its own load, or over.
+        send(typed("/page"));
+        send(ToContent::Stop);
+        refused(&at("/page"), "stopped");
+        send(typed("/page"));
+        lock(&entry.document).sent(&typed("/next"));
+        refused(&at("/page"), "another order is on its way");
+    }
+
+    #[test]
+    fn a_committed_load_leaves_nothing_for_a_worker_to_pass_on() {
+        let (port, _process, _entry, raw, send, rx) = worker_rig();
+        let page = format!("http://127.0.0.1:{port}/page");
+        send(ToContent::Navigate { request: Request::get(u(&page)).from_client(Initiator::Browser), push_history: true });
+        let FromContent::Committed { url, title, push_history, source, opaque, .. } = committed(&page, Initiator::Browser) else { unreachable!() };
+        from_tab(&raw, FromContent::Committed { load: 1, url, title, push_history, source, opaque });
+        assert!(until(&rx, 10, |m| matches!(m, FromContent::Committed { .. })).is_some());
+        // No script of a worker is known: the document is public, and an
+        // address without encryption has nothing to ask with.
+        assert!(passed_on(&raw, 1, &page).unwrap_err().contains(REFUSED_LOCAL));
+    }
+
+    #[test]
+    fn a_redirect_from_a_public_address_takes_the_users_word_from_the_worker() {
+        use rabbithole_engine::net::local_network::{AddressSpace, LocalNetwork};
+        let (port, process, entry, _raw, _send, _rx) = worker_rig();
+        let at = |path: &str| format!("http://127.0.0.1:{port}{path}");
+        let scope = process.scope();
+        let mut fetcher = Fetcher::isolated();
+        fetcher.local_network = Some(LocalNetwork::default());
+        let passed = |url: &str| {
+            let mut req = Request::get(u(url)).with_dest(Destination::Document).with_mode(RequestMode::Navigate, CredentialsMode::Include);
+            req.redirect = rabbithole_engine::net::RedirectMode::Manual;
+            req
+        };
+        let to = |path: &str| [("location".to_string(), path.to_string())];
+        for (spaces, reaches) in [
+            (&[Some(AddressSpace::Loopback)][..], true), (&[Some(AddressSpace::Public)], false), (&[None], false),
+            (&[Some(AddressSpace::Public), Some(AddressSpace::Local)], false),
+        ] {
+            let mut document = lock(&entry.document);
+            let order = ToContent::Navigate { request: Request::get(u(&at("/a0"))).from_client(Initiator::Browser), push_history: true };
+            document.sent(&order);
+            let load = document.loads.sent();
+            assert!(document.accept_load(&FromContent::LoadSeen(load)));
+            for (n, space) in spaces.iter().enumerate() {
+                let (_, serial) = document.worker_request(&passed(&at(&format!("/a{n}"))), &scope).expect("the load");
+                document.worker_answered(serial + 1, 302, &to("/late"), Some(AddressSpace::Loopback), &scope);
+                document.worker_answered(serial, 302, &to(&format!("/a{}", n + 1)), *space, &scope);
+            }
+            assert!(document.worker_request(&passed(&at("/late")), &scope).is_none());
+            let (request, _) = document.worker_request(&passed(&at(&format!("/a{}", spaces.len()))), &scope).expect("redirected");
+            assert_eq!(fetcher.request(&request).is_ok(), reaches, "{spaces:?}");
+            // The same when it leaves the site: the browser goes on by itself.
+            let next = u(&format!("http://localhost:{port}/away"));
+            let (_, away) = document.redirected(&next, rabbithole_engine::net::ReferrerPolicy::default(), AddressSpace::Loopback, &scope).expect("away");
+            assert_eq!(fetcher.request(&away).is_ok(), reaches, "{spaces:?}");
+            let (_, away) = document.redirected(&next, rabbithole_engine::net::ReferrerPolicy::default(), AddressSpace::Public, &scope).expect("away");
+            assert!(fetcher.request(&away).is_err(), "made by a public worker");
+        }
+    }
+
+    #[test]
+    fn a_document_a_worker_made_is_as_local_as_the_workers_script() {
+        let (port, _process, entry, raw, send, rx) = worker_rig();
+        let at = |path: &str| format!("http://127.0.0.1:{port}{path}");
+        let network = lock(&entry.loader).fetcher.local_network.clone().unwrap();
+        let page = Initiator::of(&u(&at("/page")));
+        let id = std::cell::Cell::new(0);
+        let fetch = |path: &str, script: bool| {
+            id.set(id.get() + 1);
+            let mut req = Request::get(u(&at(path))).from_client(page.clone()).with_dest(if script { Destination::Script } else { Destination::Empty });
+            if script { req = req.with_header("Service-Worker", "script"); }
+            raw.send(&ToBrowser::NetTab { id: id.get(), tab: 1, epoch: 1, restrictions: Default::default() });
+            raw.fetch(id.get(), req).is_ok()
+        };
+        let load = std::cell::Cell::new(0);
+        let shows = |path: &str| {
+            load.set(load.get() + 1);
+            send(ToContent::Navigate { request: Request::get(u(&at(path))).from_client(Initiator::Browser), push_history: true });
+            let FromContent::Committed { url, title, push_history, source, opaque, .. } = committed(&at(path), Initiator::Browser) else { unreachable!() };
+            from_tab(&raw, FromContent::Committed { load: load.get(), url, title, push_history, source, opaque });
+            assert!(until(&rx, 10, |m| matches!(m, FromContent::Committed { .. })).is_some());
+        };
+        shows("/page");
+        assert!(!fetch("/data", false), "no worker is known");
+        network.delivered(&u(&at("/page")), Some("127.0.0.1".parse().unwrap()), false, false);
+        assert!(fetch("/sw.js", true));
+        shows("/page");
+        assert!(fetch("/data", false), "its worker is of this device");
+        shows("/again");
+        assert!(fetch("/data", false));
+        // The answer the worker was given for the load is of this device too.
+        load.set(load.get() + 1);
+        send(ToContent::Navigate { request: Request::get(u(&at("/passed"))).from_client(Initiator::Browser), push_history: true });
+        assert_eq!(passed_on(&raw, 1000, &at("/passed")), Ok(200));
+        let FromContent::Committed { url, title, push_history, source, opaque, .. } = committed(&at("/passed"), Initiator::Browser) else { unreachable!() };
+        from_tab(&raw, FromContent::Committed { load: load.get(), url, title, push_history, source, opaque });
+        assert!(until(&rx, 10, |m| matches!(m, FromContent::Committed { .. })).is_some());
+        assert!(fetch("/data", false));
     }
 
     #[test]

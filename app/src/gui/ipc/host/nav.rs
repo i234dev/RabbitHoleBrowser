@@ -25,6 +25,7 @@
 
 use super::*;
 
+use rabbithole_engine::net::local_network::AddressSpace;
 use rabbithole_engine::net::{BrokeredResponse, RedirectHandoff, ReferrerPolicy};
 
 /// What the browser last asked a tab to load.
@@ -56,11 +57,16 @@ pub(super) fn redirected(entry: &TabEntry, url: &Url, policy: ReferrerPolicy, sc
     if entry.embedded.is_some() {
         return None;
     }
+    let network = lock(&entry.loader).fetcher.local_network.clone();
     // A new order can arrive between checking the report and taking its
     // pending redirect. Hold the same locks in the same order as the sender.
     let document = lock(&entry.document);
     if document.loads.seen() != document.loads.sent() { return None; }
-    let (issued, request) = document.redirected(url, policy, scope)?;
+    let (issued, request) = {
+        let origin = document.issued_origin()?;
+        let worker = network.map_or(AddressSpace::Public, |network| network.worker_space(&origin));
+        document.redirected(url, policy, worker, scope)?
+    };
     let (_, push_history) = lock(&entry.nav).pending.take_if(|(pending, _)| same_target(pending, &issued))?;
     Some(FromContent::Navigate { request, push_history })
 }

@@ -46,6 +46,15 @@ pub(super) fn delivered(
     network.delivered(url, peer, local, loopback);
 }
 
+/// The document at `url` came from a service worker, not from a response the
+/// browser gave this load. `policy` is the header the browser knows for that
+/// origin; the renderer applies the worker's own on top.
+pub(super) fn delivered_by_worker(network: &LocalNetwork, url: &Url, answer: Option<AddressSpace>, policy: Option<String>) {
+    let headers: Vec<_> = policy.into_iter().map(|value| ("permissions-policy".to_string(), value)).collect();
+    let (local, loopback) = features(url, &headers, ALL_FEATURES, &[]);
+    network.delivered_by_worker(url, answer, local, loopback);
+}
+
 /// In the in-process loader, only the navigation job installs this hook.
 /// It runs before preload discovery and parsing, never for a download.
 pub(super) fn direct(network: &LocalNetwork, url: &Url, peer: Option<Peer>, headers: &[(String, String)], mime: &str) {
