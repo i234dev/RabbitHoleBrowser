@@ -2,7 +2,6 @@
 //! like any other page). Their buttons are `rabbithole://` links and
 //! forms, handled by the UI (see `App::handle_internal_action`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::autocookies::{AutoCookies, ConsentMode, SiteRule};
 use crate::bookmarks::Bookmarks;
@@ -10,15 +9,15 @@ use crate::history::History;
 use crate::profile::Profile;
 use crate::settings::{SearchEngine, Settings, ThemeChoice};
 
-static DARK: AtomicBool = AtomicBool::new(false);
+static DARK: super::chrome::Theme = super::chrome::Theme::new();
 
 /// Generate internal pages in dark colours.
 pub fn set_dark(dark: bool) {
-    DARK.store(dark, Ordering::Relaxed);
+    DARK.set(dark);
 }
 
 pub fn is_dark() -> bool {
-    DARK.load(Ordering::Relaxed)
+    DARK.is_dark()
 }
 
 
