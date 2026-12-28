@@ -239,8 +239,10 @@ public class MainActivity extends RendererActivity {
     @Override
     protected void onCreate(Bundle state) {
         // NativeActivity needs an explicit component, but no incoming extras
-        // or URI grants are needed to open an ordinary web link.
-        forwardLink(getIntent());
+        // or URI grants are needed to open an ordinary web link. When Android
+        // brings back an activity it ended, it hands over the link that once
+        // started it: that one was opened then, and is in the session.
+        if (state == null) forwardLink(getIntent());
         setIntent(new Intent(this, getClass()).setAction(Intent.ACTION_MAIN));
         holdWindow();
         super.onCreate(state);
