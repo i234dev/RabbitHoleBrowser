@@ -3,8 +3,13 @@
 //! with the collector off, collecting at every safe point (full and incremental), and under stress the collector
 //! really runs inside the listeners.
 
+use std::sync::Mutex;
+
 use rabbithole_engine::net::Url;
 use rabbithole_engine::{Engine, Page, Viewport};
+
+/// Both tests set and remove `RH_GC_STRESS`, which belongs to the whole process: they run one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 fn load(html: &str) -> (Engine, Page) {
     let mut engine = Engine::new_bundled_fonts_only();
@@ -47,6 +52,7 @@ fn page(kind: &str, heavy: bool) -> String {
 
 #[test]
 fn event_tasks_run_their_listeners_with_the_collector_on() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for kind in ["select", "selectionchange", "error", "dom"] {
         let html = page(kind, true);
         std::env::remove_var("RH_GC_STRESS");
@@ -93,6 +99,7 @@ fn observer_page(listeners: bool) -> String {
 
 #[test]
 fn mutation_observer_callbacks_run_with_the_collector_on() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let html = observer_page(true);
     std::env::remove_var("RH_GC_STRESS");
     let (_e, plain_page) = load(&html);
