@@ -32,7 +32,6 @@ pub(super) fn offered() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         crate::lab::isolated_browser()
-            && !super::host::private_session()
             && memlog::system_property("debug.rabbithole.webgl_gpu") == "1"
     })
 }

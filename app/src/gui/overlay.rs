@@ -112,9 +112,13 @@ impl MemorySchedule {
 /// returns false when nobody listens any more (the thread then ends).
 pub fn start(deliver: impl Fn(Snapshot) -> bool + Send + 'static) -> Option<Sampler> {
     let (stop, rx) = channel::<()>();
+    #[cfg(target_os = "android")]
+    let renderers = host::host();
     std::thread::Builder::new()
         .name("rabbithole-perf".into())
         .spawn(move || {
+            #[cfg(target_os = "android")]
+            let _scope = host::WindowScope::enter(Some(renderers));
             let mut meter = CpuMeter::default();
             let mut schedule = MemorySchedule::new();
             let me = std::process::id();

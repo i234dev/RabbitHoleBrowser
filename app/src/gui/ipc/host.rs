@@ -526,6 +526,9 @@ struct Process {
     shutting_down: AtomicBool,
     #[cfg(target_os = "android")]
     first_frame: AtomicBool,
+    /// Fixed at Hello. A later change of foreground window cannot grant it.
+    #[cfg(target_os = "android")]
+    webgl_gpu: bool,
     /// The child was reaped.
     exited: AtomicBool,
     tabs: Mutex<HashMap<(u64, u64), Arc<TabEntry>>>,
@@ -820,6 +823,7 @@ impl Process {
 /// The renderer processes of this browser.
 pub(crate) struct Host {
     model: ProcessModel,
+    private: bool,
     limit: usize,
     /// Processes started ahead of an answer that no tab has joined, those that
     /// are on their way out included.
@@ -834,14 +838,48 @@ pub(crate) struct Host {
 
 static HOST: OnceLock<Arc<Host>> = OnceLock::new();
 
-#[cfg(test)]
+// Renderer admission and lookup run on the window thread. Workers keep
+// their original Arc<Host> when another window takes over the activity.
+#[cfg(any(test, target_os = "android"))]
 rabbithole_tls::thread_local! {
-    static HOST_FOR_TESTS: std::cell::RefCell<Option<Arc<Host>>> = const { std::cell::RefCell::new(None) };
+    static WINDOW_HOST: std::cell::RefCell<Option<Arc<Host>>> = const { std::cell::RefCell::new(None) };
 }
 
-fn host() -> Arc<Host> {
-    #[cfg(test)]
-    if let Some(host) = HOST_FOR_TESTS.with(|h| h.borrow().clone()) {
+/// Only the installing thread may switch or restore the current host.
+#[cfg(any(test, target_os = "android"))]
+pub(crate) struct WindowScope {
+    previous: Option<Arc<Host>>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl WindowScope {
+    pub(crate) fn enter(next: Option<Arc<Host>>) -> Self {
+        Self { previous: WINDOW_HOST.with(|h| h.replace(next)), _thread: std::marker::PhantomData }
+    }
+
+    pub(crate) fn private() -> Self {
+        let normal = host();
+        let private = Host { private: true, ..Host::new(normal.model, normal.limit) };
+        Self::enter(Some(Arc::new(private)))
+    }
+
+    /// Dispatch a message for the parked window under its own pool.
+    pub(crate) fn parent(&self) -> Self {
+        Self::enter(self.previous.clone())
+    }
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl Drop for WindowScope {
+    fn drop(&mut self) {
+        WINDOW_HOST.with(|h| h.replace(self.previous.take()));
+    }
+}
+
+pub(crate) fn host() -> Arc<Host> {
+    #[cfg(any(test, target_os = "android"))]
+    if let Some(host) = WINDOW_HOST.with(|h| h.borrow().clone()) {
         return host;
     }
     HOST.get_or_init(|| {
@@ -992,6 +1030,7 @@ impl Host {
         Host {
             model,
             limit,
+            private: CONFIG.get().is_some_and(|h| h.private),
             ahead: Arc::default(),
             lent: AtomicUsize::new(0),
             procs: Mutex::new(Vec::new()),
@@ -1073,7 +1112,7 @@ impl Host {
                 None => {
                     // Only low-level unit fixtures can request an unbound worker.
                     let restrict = !cfg!(test) || key.is_some() || self.model == ProcessModel::Site;
-                    let p = spawn_process(&config, key.clone(), restrict, tab, epoch, entry.clone())?;
+                    let p = spawn_process(&config, self.private, key.clone(), restrict, tab, epoch, entry.clone())?;
                     self.started(&p);
                     if let Some(i) = replace {
                         procs[i].retiring.store(true, Ordering::SeqCst);
@@ -1145,11 +1184,6 @@ impl Host {
     }
 }
 
-/// Whether this browser is a private window's.
-#[cfg(target_os = "android")]
-pub(super) fn private_session() -> bool {
-    CONFIG.get().is_some_and(|h| h.private)
-}
 
 /// What the browser keeps of a tab started with `config`.
 fn tab_entry(config: &ContentConfig, sink: Sink, busy: Arc<AtomicU64>) -> Arc<TabEntry> {
@@ -1199,7 +1233,7 @@ fn end(process: &Arc<Process>) {
 
 /// Start the renderer process of a new key with its reader and writer threads
 /// and send it `Hello`.
-fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, tab: u64, epoch: u64, entry: Arc<TabEntry>) -> io::Result<Arc<Process>> {
+fn spawn_process(config: &ContentConfig, private: bool, key: Option<String>, restrict: bool, tab: u64, epoch: u64, entry: Arc<TabEntry>) -> io::Result<Arc<Process>> {
     let (channel, child_end) = Channel::pair_for_child()?;
     let channel = Arc::new(channel);
     #[cfg(not(target_os = "android"))]
@@ -1231,6 +1265,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         shutting_down: AtomicBool::new(false),
         #[cfg(target_os = "android")]
         first_frame: AtomicBool::new(false),
+        #[cfg(target_os = "android")]
+        webgl_gpu: !private && super::gpu_process::offered(),
         exited: AtomicBool::new(false),
         tabs: Mutex::new(HashMap::from([((tab, epoch), entry)])),
         cookies: config.loader.fetcher.cookies.clone().map(LocalCookieBroker),
@@ -1269,13 +1305,13 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     let host = CONFIG.get();
     process.send(&ToRenderer::Hello {
         filter_lists: host.and_then(|h| h.lists_dir.as_deref()).map(rabbithole_engine::net::blocker::user_list_overrides).unwrap_or_default(),
-        private: host.is_some_and(|h| h.private),
+        private,
         #[cfg(target_os = "android")]
         avc: super::avc::capability(),
         #[cfg(target_os = "android")]
         media_stats: rabbithole_engine::script::perf::stats_enabled(),
         #[cfg(target_os = "android")]
-        webgl_gpu: super::gpu_process::offered(),
+        webgl_gpu: process.webgl_gpu,
     });
     // The font catalog (one scan in the browser, shared by every renderer).
     if config.system_fonts {
@@ -1950,7 +1986,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
         ToBrowser::GpuOpen { id, lost } => {
             #[cfg(target_os = "android")]
             {
-                if !fds.is_empty() || !super::gpu_process::offered() {
+                if !fds.is_empty() || !process.webgl_gpu {
                     return false;
                 }
                 let fd = super::gpu_process::open(process.pid, process.key.as_deref().unwrap_or_default(), lost);
@@ -3353,7 +3389,7 @@ pub(crate) mod tests {
         pub(crate) fn new(model: ProcessModel, limit: usize) -> TestHost {
             use_test_renderer();
             let host = Arc::new(Host::new(model, limit));
-            HOST_FOR_TESTS.with(|h| *h.borrow_mut() = Some(host.clone()));
+            WINDOW_HOST.with(|h| *h.borrow_mut() = Some(host.clone()));
             TestHost { host, _on: Multiprocess::on() }
         }
 
@@ -3378,7 +3414,7 @@ pub(crate) mod tests {
 
     impl Drop for TestHost {
         fn drop(&mut self) {
-            HOST_FOR_TESTS.with(|h| *h.borrow_mut() = None);
+            WINDOW_HOST.with(|h| *h.borrow_mut() = None);
         }
     }
 
@@ -3457,6 +3493,29 @@ pub(crate) mod tests {
         assert!(can_start_site(1, 2, Some(B)));
         assert!(!can_start_site(1, 1, Some(B)));
         assert!(can_start_site(2, 1, Some(sites::INTERNAL)));
+    }
+
+    #[test]
+    fn private_and_parked_windows_never_join_each_others_renderers() {
+        let normal = TestHost::new(ProcessModel::Site, 4);
+        let (page, _rx) = normal.spawn(1, 1, Some(A));
+        let first = WindowScope::private();
+        let (secret, _rx) = normal.spawn(1, 1, Some(A));
+        assert!(host().private && secret.process_hosts(A) && !page.process_hosts(A));
+        assert_ne!(pid_of(&page), pid_of(&secret));
+        {
+            let _back = first.parent();
+            assert!(page.process_hosts(A) && !secret.process_hosts(A));
+            let (other, _rx) = normal.spawn(2, 1, Some(A));
+            assert_eq!(pid_of(&page), pid_of(&other));
+        }
+        assert!(secret.process_hosts(A));
+        drop(first);
+        assert!(page.process_hosts(A));
+        // Even a slow renderer still shutting down cannot join a later window.
+        let _next = WindowScope::private();
+        assert!(!secret.process_hosts(A) && !page.process_hosts(A));
+        assert!(lock(&host().procs).is_empty());
     }
 
     #[test]
