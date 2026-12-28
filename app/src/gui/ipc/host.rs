@@ -1762,6 +1762,14 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                     return false;
                 }
             }
+            // A frame that goes to another program stays where it is, and asks
+            // as it would for a tab.
+            if entry.embedded.is_some() {
+                msg = match msg {
+                    FromContent::Navigate { request, .. } if crate::gui::app_links::taken(&request.url) => FromContent::OpenTab(request),
+                    other => other,
+                };
+            }
             // A frame opens a tab only for input it was just sent, one each.
             if entry.embedded.is_some() && matches!(msg, FromContent::OpenTab(_)) && !lock(&entry.document).take_tab_input() {
                 if let FromContent::OpenTab(request) = msg {
@@ -7432,8 +7440,36 @@ pub(crate) mod tests {
         }
         send(load(true));
         assert!(reports("http://127.0.0.1:1/other", 1).is_empty(), "its own site");
+        assert_eq!(reports("someapp://back", 2), [("someapp://back".to_string(), true, true)], "another program");
+        send(load(true));
         send(ToContent::Stop);
         assert!(reports(there, 1).is_empty(), "stopped");
+    }
+
+    /// A frame that goes to another program needs a press of its own, however
+    /// it goes; without one the browser says so.
+    #[test]
+    fn a_frame_goes_to_another_program_only_for_its_own_press() {
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let (sink, rx) = sink();
+        let params = crate::gui::ipc::embedding::Embedding {
+            name: String::new(), partition: 1, ancestors: vec!["https://parent.test".into()],
+            scripts_disabled: false, forms_disabled: false, popups_disabled: false, frame_policy: Vec::new(), delegation: Default::default(),
+        };
+        let entry = add_entry(&process, 1, 1, sink, Some(frame_gate::EmbeddedTab::new(params)));
+        let raw = Raw::new(end);
+        lock(&entry.document).committed_embedded(&u("http://127.0.0.1:1/frame"), false);
+        let mut forged = Request::get(u("someapp://x"));
+        forged.set_client(Initiator::of(&u("https://parent.test/")));
+        let mut ask = || {
+            from_tab(&raw, FromContent::Navigate { request: forged.clone(), push_history: true });
+            until(&rx, 10, |m| matches!(m, FromContent::Navigate { .. } | FromContent::OpenTab(_) | FromContent::PopupBlocked(_))).expect("an answer")
+        };
+        assert!(matches!(ask(), FromContent::PopupBlocked(Some(_))));
+        lock(&entry.document).sent(&ToContent::PointerDown { x: 1.0, y: 1.0, button: 0, mods: Default::default(), click_count: 1 });
+        let FromContent::OpenTab(request) = ask() else { panic!("the press is the frame's") };
+        assert_eq!(*request.client(), Initiator::of(&u("http://127.0.0.1:1/frame")));
     }
 
     #[test]

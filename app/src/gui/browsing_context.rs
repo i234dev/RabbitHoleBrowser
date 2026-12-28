@@ -8,6 +8,7 @@ use rabbithole_engine::net::{Initiator, Request, Url};
 use rabbithole_engine::script::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
 use rabbithole_engine::LocalStorage;
 use super::content::{FromContent, Inbox, Sink, ToContent};
+use super::app_links;
 use super::popup::{Blocked, Presses};
 use super::popup::LINK_ACTIVATION;
 use super::tab::ACTIVATION;
@@ -112,6 +113,8 @@ struct Record {
     creation_notified: bool,
     /// The press that opened it asked for a tab in front.
     front: bool,
+    /// When that press was, until something else took it back.
+    press: Option<std::time::Instant>,
     pending: BTreeMap<u64, Pending>,
     pending_bytes: usize,
     /// What the last acknowledged command may apply, once.
@@ -137,7 +140,7 @@ impl BrowsingContexts {
         }
         if s.records.len()>4096{s.records.retain(|_,r|!r.info.closed||r.owner.is_some()||!r.pending.is_empty()||r.creation_notified);}
         s.next+=1;let id=s.next;let key=self.opaque(&mut s);
-        s.records.insert(id,Record { prepared:None, info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,file_origin:false,opener:None,closed:false,name:String::new() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,focus_asked_by:None,creation_notified:false,front:false,pending:BTreeMap::new(),pending_bytes:0 });
+        s.records.insert(id,Record { prepared:None, info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,file_origin:false,opener:None,closed:false,name:String::new() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,focus_asked_by:None,creation_notified:false,front:false,press:None,pending:BTreeMap::new(),pending_bytes:0 });
         WindowBinding { loads:Some(Default::default()),backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch }
     }
     /// UI adopts an already reserved popup, never a second context identity.
@@ -162,6 +165,8 @@ impl BrowsingContexts {
     pub fn take_blocked(&self,tab:u64)->Blocked{self.state.lock().unwrap().blocked.remove(&tab).unwrap_or_default()}
     /// Did the press that opened `id` ask for a tab in front?
     pub fn front(&self,id:u64)->bool{self.state.lock().unwrap().records.get(&id).is_some_and(|r|r.front)}
+    /// The press that opened `id`.
+    pub fn press_at(&self,id:u64)->Option<std::time::Instant>{self.state.lock().unwrap().records.get(&id)?.press}
     pub(crate) fn attach(&self,id:u64,tab:u64,epoch:u64,tx:Sender<Inbox>,site_routing:bool) {
         let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return};
         if !r.info.closed&&r.owner==Some((tab,epoch)){r.route=Some(tx);r.site_routing=site_routing;Self::dispatch(r);}
@@ -281,6 +286,7 @@ impl BrowsingContexts {
     }
     fn url_bytes(url:&Url)->usize{url.scheme.len().saturating_add(url.host.len()).saturating_add(url.path.len()).saturating_add(url.query.as_ref().map_or(0,String::len)).saturating_add(url.fragment.as_ref().map_or(0,String::len)).saturating_add(url.username.len()).saturating_add(url.password.len())}
     fn allowed_url(url:&Url)->bool{Self::url_bytes(url)<=MAX_URL_BYTES&&(matches!(url.scheme.as_str(),"http"|"https"|"data"|"javascript")||url.is_blank_document())}
+    fn app_url(url:&Url)->bool{app_links::taken(url)&&Self::url_bytes(url)<=MAX_URL_BYTES}
     fn ticket_of(command:&ToContent)->u64{match command{ToContent::ContextNavigate{ticket,..}|ToContent::ContextMessage{ticket,..}=>*ticket,_=>unreachable!("only context commands are queued")}}
     fn dispatch(record: &mut Record) {
         if record.handoff.is_some() { return; }
@@ -352,8 +358,16 @@ impl WindowHost for RendererWindowHost {
         if s.records.len()>4096{s.records.retain(|_,r|!r.info.closed||r.owner.is_some()||!r.pending.is_empty()||r.creation_notified);}
         if !self.valid(&s,request.source){return None;}
         let source=s.records.get(&request.source)?;
-        if source.info.closed||source.info.origin!=request.source_origin||request.name.len()>MAX_NAME_BYTES||BrowsingContexts::url_bytes(&request.source_base_url)>MAX_URL_BYTES||request.url.as_ref().is_some_and(|url|!BrowsingContexts::allowed_url(url)){return None;}
+        if source.info.closed||source.info.origin!=request.source_origin||request.name.len()>MAX_NAME_BYTES||BrowsingContexts::url_bytes(&request.source_base_url)>MAX_URL_BYTES||request.url.as_ref().is_some_and(|url|!BrowsingContexts::allowed_url(url)&&!BrowsingContexts::app_url(url)){return None;}
         let group=source.group;let owner=source.owner?;let source_info=source.info.clone();let source_origin=source_info.origin.clone();
+        // A link to another program needs no window, whatever the name: the
+        // browser asks the user, with the page still there.
+        if let Some(url)=request.url.as_ref().filter(|url|BrowsingContexts::app_url(url)){
+            let asked=BrowsingContexts::request_of(&source_info,url.clone(),request.noreferrer);
+            drop(s);
+            (self.registry.sink)(owner.0,owner.1,FromContent::OpenTab(asked));
+            return None;
+        }
         let special=request.name.to_ascii_lowercase();
         let existing=if matches!(special.as_str(),"_self"|"_top"|"_parent"){Some(request.source)}else if !request.noopener&&special!="_blank"&&!request.name.is_empty(){s.records.iter().find(|(_,r)|!r.info.closed&&r.group==group&&r.info.name==request.name).map(|(&id,_)|id)}else{None};
         if let Some(id)=existing{
@@ -376,7 +390,7 @@ impl WindowHost for RendererWindowHost {
         };
         s.next+=1;let id=s.next;
         let name=if special=="_blank"{String::new()}else{request.name};
-        s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,file_origin:source_info.file_origin,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,focus_asked_by:None,creation_notified:true,front:!press.background&&press.at.elapsed()<ACTIVATION,pending:BTreeMap::new(),pending_bytes:0});
+        s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,file_origin:source_info.file_origin,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,focus_asked_by:None,creation_notified:true,front:!press.background&&press.at.elapsed()<ACTIVATION,press:Some(press.at),pending:BTreeMap::new(),pending_bytes:0});
         if let Some(url)=request.url.filter(|url|!url.is_blank_document()){
             // noopener changes familiarity only after the creation navigation.
             let old=s.records[&id].group;s.records.get_mut(&id).unwrap().group=group;
@@ -408,7 +422,22 @@ impl WindowHost for RendererWindowHost {
         if id!=self.id&&info.origin_key!=own.info.origin_key{info.url=BrowsingContexts::blank();info.base_url=BrowsingContexts::blank();info.origin="null".into();info.origin_key=String::new();info.name=String::new();}
         Some(info)
     }
-    fn navigate(&self,source:u64,target:u64,url:Url,replace:bool)->bool{let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source){return false;}BrowsingContexts::navigate_locked(&mut s,source,target,url,replace,false,None)}
+    fn navigate(&self,source:u64,target:u64,url:Url,replace:bool)->bool{let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source){return false;}
+        if app_links::taken(&url){
+            if !BrowsingContexts::related(&s,source,target)||!BrowsingContexts::app_url(&url){return false;}
+            let asked=BrowsingContexts::request_of(&s.records[&source].info,url,false);
+            // The page asks, not the window it names. One it opened only for
+            // this has no use: it goes, and its press is the page's again.
+            let window=&s.records[&target];
+            let empty=target!=source&&window.script_opened&&window.info.url.is_blank_document()&&window.pending.is_empty();
+            let press=window.press.filter(|_|empty);
+            if let (Some(press),Some(presses))=(press,s.presses.get(&self.tab)){presses.give_back(press);}
+            drop(s);
+            if empty{self.close(source,target);}
+            (self.registry.sink)(self.tab,self.epoch,FromContent::OpenTab(asked));
+            return true;
+        }
+        BrowsingContexts::navigate_locked(&mut s,source,target,url,replace,false,None)}
     fn focus(&self,source:u64,target:u64)->bool{
         let owner={let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source)||!BrowsingContexts::related(&s,source,target){return false;}let asker=s.records.get(&source).and_then(|r|r.owner).map(|(tab,_)|tab);let r=s.records.get_mut(&target).unwrap();r.focus_when_attached=true;r.focus_asked_by=asker;if r.focus_notified{return true;}let owner=r.owner.filter(|_|r.ready);r.focus_notified=owner.is_some();owner};
         if let Some((tab,epoch))=owner{(self.registry.sink)(tab,epoch,FromContent::FocusContext(target));}true
@@ -448,6 +477,30 @@ mod tests {
     fn pressed<'a>(registry:&BrowsingContexts,host:&'a Arc<dyn WindowHost>)->&'a Arc<dyn WindowHost>{registry.presses(1).grant();host}
     fn parent(registry:&Arc<BrowsingContexts>)->WindowBinding{
         let binding=registry.reserve_tab(1,1);binding.context().host.document_changed(binding.id,url("https://one.example.test/page"),"https://one.example.test".into());binding
+    }
+    /// The page asks for the program itself: no window is made, and one it
+    /// opened for that alone goes and gives its press back.
+    #[test]
+    fn a_link_to_another_program_opens_no_window(){
+        let seen=Arc::new(Mutex::new(Vec::new()));let log=seen.clone();
+        let registry=BrowsingContexts::new(Arc::new(move|tab,_,msg|log.lock().unwrap().push((tab,match msg{FromContent::OpenTab(r)=>r.url.to_string(),FromContent::OpenContext(_)=>"window".into(),other=>format!("{other:?}")}))));
+        let page=parent(&registry);let host=page.context().host;let own="https://one.example.test";let presses=registry.presses(1);
+        for name in ["","_blank","_self","mine"]{
+            presses.grant();
+            assert!(host.open(WindowOpenRequest{url:Some(url("someapp://x")),..request(page.id,own,name)}).is_none());
+            assert_eq!(std::mem::take(&mut *seen.lock().unwrap()),[(1,"someapp://x".to_string())],"{name}");
+            assert!(presses.take(LINK_ACTIVATION).is_some(),"left for the question");
+        }
+        presses.grant();let window=host.open(request(page.id,own,"")).unwrap();
+        assert!(presses.last(LINK_ACTIVATION).is_none()&&registry.press_at(window).is_some());
+        assert!(host.navigate(page.id,window,url("intent://x#Intent;scheme=someapp;end"),false));
+        assert!(registry.info(window).unwrap().closed&&presses.take(LINK_ACTIVATION).is_some());
+        assert_eq!(seen.lock().unwrap().last().unwrap(),&(1,"intent://x#Intent;scheme=someapp;end".to_string()));
+        // Not for another origin than the page's, nor of any length.
+        seen.lock().unwrap().clear();
+        assert!(host.open(WindowOpenRequest{url:Some(url("someapp://x")),..request(page.id,"https://two.example.test","")}).is_none());
+        assert!(host.open(WindowOpenRequest{url:Some(url(&format!("someapp:{}","x".repeat(MAX_URL_BYTES)))),..request(page.id,own,"")}).is_none());
+        assert!(seen.lock().unwrap().is_empty());
     }
     #[test]
     fn a_press_heard_of_late_opens_one_window_of_its_page(){

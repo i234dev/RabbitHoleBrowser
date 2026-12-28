@@ -124,6 +124,8 @@ impl EmbeddedTab {
         let owner = self.params.ancestors[0].clone();
         let Some(redirect) = req.redirect_handoff.take() else { return };
         req.redirect_handoff = Some(RedirectHandoff(Arc::new(move |next| {
+            // (Nothing is shown in the frame: its policy has no say.)
+            if next.request.url.leaves_browser() { return crate::gui::app_links::taken(&next.request.url) && (redirect.0)(next); }
             !embedding::clean_url(&next.request.url)
                 || !rabbithole_engine::allows_frame_target(&policy, &owner, &next.request.url, true)
                 || (redirect.0)(next)
@@ -241,6 +243,11 @@ impl Boundary {
                 let get = req.method == "GET" && req.body.is_none();
                 req.redirect_handoff = Some(RedirectHandoff(Arc::new(move |next| {
                     let url = &next.request.url;
+                    if url.leaves_browser() {
+                        let app = frame && crate::gui::app_links::taken(url);
+                        if app { *lock(&captured) = Some(url.clone()); }
+                        return app;
+                    }
                     if allowed.hosts(url) && embedding::clean_url(url) { return false; }
                     if frame && get && next.request.method == "GET" && next.request.body.is_none()
                         && embedding::clean_url(url) {

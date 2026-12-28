@@ -289,6 +289,8 @@ pub struct RemoteFrame {
     pub origin_sandboxed: bool,
     /// Sandboxed without `allow-popups`: the frame opens no tabs.
     pub popups_disabled: bool,
+    /// Sandboxed so that the frame may not ask for other programs.
+    pub apps_disabled: bool,
     /// The frame elements from this one up to the owner's root, nearest
     /// first: the browser decides the permissions policy from them.
     pub containers: Vec<FrameContainer>,
@@ -991,6 +993,8 @@ impl Page {
                     // is refused like one the sandbox forbids.
                     popups_disabled: crate::frames::DocumentSandbox::for_frame(self, frame.node).flags
                         & (rabbithole_script::SANDBOX_NO_POPUPS | rabbithole_script::SANDBOX_KEEP_IN_POPUPS) != 0,
+                    // (The browser asks for a press of the user itself.)
+                    apps_disabled: !crate::frames::sandbox_opens_apps(crate::frames::DocumentSandbox::for_frame(self, frame.node).flags, true),
                     containers: self.frame_containers(frame.node, outer),
                     fullscreen: self.doc.is_fullscreen(frame.node),
                     dark: self.styles.get(frame.node).is_some_and(|s| s.color_scheme_dark),

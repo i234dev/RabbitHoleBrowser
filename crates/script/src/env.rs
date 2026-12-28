@@ -63,6 +63,9 @@ pub const SANDBOX_NO_DOWNLOADS: u32 = 8;
 pub const SANDBOX_KEEP_IN_POPUPS: u32 = 16;
 /// The top may not be navigated without transient activation.
 pub const SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED: u32 = 32;
+/// No links to other programs (none of allow-popups, allow-top-navigation and
+/// allow-top-navigation-to-custom-protocols).
+pub const SANDBOX_NO_CUSTOM_PROTOCOLS: u32 = 64;
 
 /// What script may see of a linked stylesheet.
 #[derive(Debug, Clone)]

@@ -95,6 +95,11 @@ pub struct Tab {
     pub presses: Arc<Presses>,
     /// Windows of the document that were blocked.
     pub popup_notice: Option<super::popup::Notice>,
+    /// The press that led to the document shown, or to the one on its way:
+    /// a redirect to another program is that press's.
+    pub led: Option<Instant>,
+    /// The question about a link to another program.
+    pub(super) app_ask: Option<super::app_links::Ask>,
     /// When the last press was that has not let the page cover the window.
     pressed: Cell<Option<Instant>>,
     /// What the browser makes of the page's wish to cover the window.
@@ -284,6 +289,8 @@ impl Tab {
             pinned: false,
             presses: super::popup::own(),
             popup_notice: None,
+            led: None,
+            app_ask: None,
             pressed: Cell::new(None),
             cover: Cover::default(),
             return_to: None,

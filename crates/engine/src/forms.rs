@@ -325,7 +325,8 @@ pub(crate) fn unchecked_request(
             // form's encoding (accept-charset, else the document's).
             let query = fields.iter().map(|(k, v)| format!("{}={}", urlencode(k), urlencode(v))).collect::<Vec<_>>().join("&");
             url.query = Some(query);
-            url.fragment = None;
+            // (What an `intent:` address asks for is in its fragment.)
+            if url.scheme != "intent" { url.fragment = None; }
             Request::get(url)
         }
     };

@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{sites, App, ContentHandle, Request, ToContent, Url};
+use super::{app_links, sites, App, ContentHandle, Request, ToContent, Url};
 
 /// How long a freed renderer may take to leave the pool before the next
 /// victim is tried.
@@ -364,6 +364,10 @@ impl App {
         let answer = match arrived.end {
             early::End::Document(answer) => answer,
             early::End::Nothing => return self.no_document(idx),
+            early::End::App(request) => {
+                self.load_over(idx);
+                return self.app_link(idx, *request, app_links::By::Redirect);
+            }
             early::End::Refused(form) => {
                 self.tabs[idx].send(ToContent::FormRefused(form));
                 return self.no_document(idx);
@@ -434,6 +438,15 @@ impl App {
     /// The navigation of tab `idx` ended without a document: what it shows
     /// stays. A tab that shows nothing, opened for this, has no use any more.
     pub(super) fn no_document(&mut self, idx: usize) {
+        self.load_over(idx);
+        // (While the user is asked about the link it was opened for, it waits.)
+        if self.tabs[idx].app_ask.is_none() && self.close_if_empty(idx) { return; }
+        if idx == self.active { self.sync_url_field(); }
+        self.request_redraw();
+    }
+
+    /// The load of tab `idx` is over, and what it shows stays.
+    pub(super) fn load_over(&mut self, idx: usize) {
         let tab = &mut self.tabs[idx];
         tab.loading = None;
         tab.load_started = None;
@@ -443,15 +456,19 @@ impl App {
         tab.nav_not_replayable = false;
         tab.forget_traversal();
         tab.drop_leaving();
+    }
+
+    /// Close tab `idx` if it was opened for a link and shows nothing.
+    pub(super) fn close_if_empty(&mut self, idx: usize) -> bool {
+        let tab = &self.tabs[idx];
         let empty = tab.document == 0 || tab.initial_blank && tab.history.len() <= 1;
-        if tab.for_link && empty && self.tabs.len() > 1 {
+        let close = tab.for_link && empty && self.tabs.len() > 1;
+        if close {
             self.close_tab_keep_app(idx);
             // (Nothing to open again.)
             self.closed.pop();
-            return;
         }
-        if idx == self.active { self.sync_url_field(); }
-        self.request_redraw();
+        close
     }
 
     /// A browser-generated page carries the address it represents. A web

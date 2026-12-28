@@ -142,7 +142,7 @@ impl Engine {
         if self.frame_context.borrow().is_some() || !self.scripting { return Ok(None); }
         let url = request.url.clone();
         let (dest, started) = (request.dest, std::time::Instant::now());
-        self.service_workers.begin_navigation(request, self.loader.fetcher.timeout).map(|operation| operation.map(|inner| PendingServiceWorkerNavigation { inner, url, viewport, console: Vec::new(), dest, started })).map_err(EngineError::Fetch)
+        self.service_workers.begin_navigation(request, self.loader.fetcher.timeout).map(|operation| operation.map(|mut inner| { inner.app_links = self.app_links; PendingServiceWorkerNavigation { inner, url, viewport, console: Vec::new(), dest, started } })).map_err(EngineError::Fetch)
     }
     /// Pumps existing worker realms once, without waiting for network or timers.
     pub fn poll_service_worker_navigation(&self, navigation: &mut PendingServiceWorkerNavigation) -> std::task::Poll<Result<rabbithole_script::ServiceWorkerNavigation, EngineError>> {

@@ -190,6 +190,8 @@ impl DocumentState {
             request.cache = source.cache;
         }
         request.referrer_policy = source.referrer_policy;
+        // (A sandboxed frame opens nothing instead of a program.)
+        if crate::gui::app_links::taken(&source.url) { request.redirect = source.redirect; }
         request.form_action = source.form_action.clone();
         // Only a browser page in a process without web sites acts for the user.
         let own = self.committed.as_ref().map_or_else(Initiator::default, |url| {
@@ -236,6 +238,11 @@ impl DocumentState {
     pub(super) fn redirected(&self, next: &Url, policy: ReferrerPolicy, scope: &Scope) -> Option<(Url, Request)> {
         // (No other request reaches a service worker.)
         let issued = self.issued.as_ref().filter(|r| r.method == "GET" && r.body.is_none() && r.url.is_http() && scope.hosts(&r.url))?;
+        if crate::gui::app_links::taken(next) {
+            let mut request = issued.clone();
+            request.leave_browser(&issued.url, next);
+            return Some((issued.url.clone(), request));
+        }
         if !crate::gui::ipc::embedding::clean_url(next) || scope.hosts(next) {
             return None;
         }

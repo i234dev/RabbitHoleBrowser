@@ -1332,6 +1332,13 @@ pub fn parse_with_encoding(input: &str, base: Option<&Url>, encoding: crate::enc
 }
 
 impl Url {
+    /// Is this an address no browser shows, only another program (`mailto:`,
+    /// `tel:`, `intent:`, the scheme of an app)?
+    pub fn leaves_browser(&self) -> bool {
+        !matches!(self.scheme.as_str(),
+            "http" | "https" | "ws" | "wss" | "ftp" | "file" | "about" | "data" | "blob" | "javascript" | "view-source" | "rabbithole")
+    }
+
     /// Parse an absolute URL. Accepts input a user might type: a bare
     /// `example.com/x` gets `https://` prepended.
     pub fn parse(input: &str) -> Option<Url> {

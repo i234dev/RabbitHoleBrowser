@@ -114,6 +114,10 @@ impl NavWatch {
         self.redirect?;
         let (watch, scope) = (self.clone(), self.process.scope());
         Some(RedirectHandoff(Arc::new(move |next| {
+            if crate::gui::app_links::taken(&next.request.url) {
+                *lock(&watch.moved) = Some(next.request.clone());
+                return true;
+            }
             if !matches!(next.request.url.scheme.as_str(), "http" | "https") || scope.hosts(&next.request.url) {
                 return false;
             }
@@ -128,14 +132,21 @@ impl NavWatch {
     pub(super) fn settle(&self, error: FetchError) -> FetchError {
         let Some(next) = lock(&self.moved).take() else { return error };
         let Some((push_history, seq)) = self.redirect else { return error };
+        let app = next.url.leaves_browser();
         // The UI replaces this navigation, the redirect replaces its history
         // entry (or adds the one the navigation would have added). Nothing
         // else must have been sent to the tab meanwhile.
         if lock(&self.entry.nav).seq == seq && self.process.entry(self.tab, self.epoch).is_some() {
-            eprintln!("rabbithole: renderer {}: {} redirects to another site: moving the tab", self.process.pid, next.method);
-            (self.entry.sink)(self.tab, self.epoch, FromContent::Navigate { request: next, push_history });
+            let msg = if app && self.entry.embedded.is_some() {
+                // (No press is known to be this frame's: its document is new.)
+                FromContent::PopupBlocked(Some(next))
+            } else {
+                if !app { eprintln!("rabbithole: renderer {}: {} redirects to another site: moving the tab", self.process.pid, next.method); }
+                FromContent::Navigate { request: next, push_history }
+            };
+            (self.entry.sink)(self.tab, self.epoch, msg);
         }
-        FetchError::Other(loader::MOVED_MARKER.into())
+        FetchError::Other(if app { loader::LEFT_MARKER } else { loader::MOVED_MARKER }.into())
     }
 
     /// Is this response a download (the loader's rule)?

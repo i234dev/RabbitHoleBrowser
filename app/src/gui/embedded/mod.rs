@@ -656,14 +656,14 @@ impl Tree {
     /// Accept changes only from a live, committed owner. The inherited
     /// suffix of the ancestor chain is the browser's own record.
     fn snapshot(&mut self, app: &mut App, idx: usize, owner: Route, snapshot: Snapshot) {
-        let (url, inherited, scripts_disabled, forms_disabled, popups_disabled) = if owner.tab & CHILD != 0 {
+        let (url, inherited, scripts_disabled, forms_disabled, popups_disabled, apps_disabled) = if owner.tab & CHILD != 0 {
             let Some(pos) = self.position(owner) else { return };
             let node = &mut self.nodes[pos];
             let Some(document) = &mut node.document else { return };
             let Some(url) = &document.url else { return };
             if snapshot.revision <= document.revision { return; }
             document.revision = snapshot.revision;
-            (url.clone(), node.spec.ancestors.clone(), node.spec.scripts_disabled, node.spec.forms_disabled, node.spec.popups_disabled)
+            (url.clone(), node.spec.ancestors.clone(), node.spec.scripts_disabled, node.spec.forms_disabled, node.spec.popups_disabled, node.spec.apps_disabled)
         } else {
             let Some(url) = app.tabs[idx].current_url.clone() else { return };
             if !embedding::clean_url(&url) || snapshot.revision <= self.root_revision
@@ -672,7 +672,7 @@ impl Tree {
             }
             self.root_revision = snapshot.revision;
             if self.partition == 0 { self.partition = next_epoch(app); }
-            (url, Vec::new(), false, false, false)
+            (url, Vec::new(), false, false, false, false)
         };
         self.display.invalidate();
         for pos in 0..self.nodes.len() {
@@ -705,6 +705,7 @@ impl Tree {
             frame.scripts_disabled |= scripts_disabled;
             frame.forms_disabled |= forms_disabled;
             frame.popups_disabled |= popups_disabled;
+            frame.apps_disabled |= apps_disabled;
             // A warped frame's clip is the bounding box of its transformed box: it is
             // bounded by the owner's area when composing, and pixels still need the marker.
             if !frame.warped { frame.clip = frame.clip.intersect(&frame.rect); }
@@ -713,7 +714,7 @@ impl Tree {
                 let spec = &mut self.nodes[pos].spec;
                 // A request, policy or owner change needs a fresh navigation.
                 if !frame.placement_only || spec.name != frame.name || spec.ancestors != frame.ancestors || spec.scripts_disabled != frame.scripts_disabled
-                    || spec.forms_disabled != frame.forms_disabled || spec.popups_disabled != frame.popups_disabled || spec.request.url != frame.request.url
+                    || spec.forms_disabled != frame.forms_disabled || spec.popups_disabled != frame.popups_disabled || spec.apps_disabled != frame.apps_disabled || spec.request.url != frame.request.url
                     || spec.request.method != frame.request.method || spec.frame_policy != frame.frame_policy {
                     self.stop(app, idx, pos);
                     continue;
@@ -1126,15 +1127,24 @@ impl Tree {
             FromContent::Navigate { request, .. } => self.navigate(app, idx, pos, request),
             // The host has rebuilt it from this frame's document and matched
             // it with the user's input.
+            FromContent::OpenTab(mut request) if crate::gui::app_links::taken(&request.url) => {
+                let spec = &self.nodes[pos].spec;
+                // (What it may not open itself is not opened instead of the program.)
+                if spec.popups_disabled { request.redirect = rabbithole_engine::net::RedirectMode::Error; }
+                if !spec.apps_disabled { app.app_link(idx, request, crate::gui::app_links::By::Frame); }
+            }
             FromContent::OpenTab(request) => {
                 if self.nodes[pos].spec.popups_disabled || !crate::gui::client_may_open(request.client(), &request.url) {
                     return;
                 }
                 app.open_page_tab(idx, request);
             }
-            FromContent::PopupBlocked(Some(request)) => {
+            FromContent::PopupBlocked(Some(mut request)) => {
                 // (A sandbox that allows no popups refuses them in silence.)
-                if !self.nodes[pos].spec.popups_disabled {
+                let spec = &self.nodes[pos].spec;
+                let link = crate::gui::app_links::taken(&request.url);
+                if link && spec.popups_disabled { request.redirect = rabbithole_engine::net::RedirectMode::Error; }
+                if !(if link { spec.apps_disabled } else { spec.popups_disabled }) {
                     let mut blocked = crate::gui::popup::Blocked::default();
                     blocked.add(1, Some(request));
                     app.popup_blocked(idx, blocked);
@@ -1307,7 +1317,7 @@ impl Tree {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: false, anchor: RemoteAnchor::Document,
             rect, clip: rect, interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
+            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, apps_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
         };
         let document = Document {
             handle, owner_scale: 1.0, url: Some(url.clone()), view: ViewSize::new(300, 200, 1.0), scroll: (0.0, 0.0), sharpened: None, frame: None,
@@ -1612,7 +1622,7 @@ mod tests {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url)), placement_only: true, anchor, rect, clip: rect,
             interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
-            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
+            forms_disabled: false, origin_sandboxed: false, popups_disabled: false, apps_disabled: false, containers: Vec::new(), fullscreen: false, dark: false,
         };
         Node { owner, spec, delegation: Default::default(), fullscreen: Default::default(), fullscreen_deadline: None, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
     }

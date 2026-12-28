@@ -1252,7 +1252,7 @@ impl ServiceWorkerRegistry {
             s.clients.insert(id, Client { execution_ready: false, url: request.url.clone(), kind: "window", frame, controller: None, events: Vec::new() });
             ServiceWorkerClient(Rc::new(ReservedClient { registry: Rc::downgrade(&self.0), id }))
         };
-        Ok(Some(ServiceWorkerNavigationHandle { registry: self.clone(), client: Some(client), target: request.url.clone(), request, deadline, pending: None, redirects: 0, complete: false, look: Default::default() }))
+        Ok(Some(ServiceWorkerNavigationHandle { registry: self.clone(), client: Some(client), target: request.url.clone(), request, deadline, pending: None, redirects: 0, complete: false, look: Default::default(), app_links: false }))
     }
 
     /// Synchronous embedding convenience using the same incremental runner.
@@ -1304,6 +1304,8 @@ pub struct ServiceWorkerNavigationHandle {
     redirects: u8,
     complete: bool,
     look: rabbithole_net::wake::Look,
+    /// The embedder takes a redirect to another program (see `redirected`).
+    pub app_links: bool,
 }
 enum NavigationPending {
     Worker(std::sync::mpsc::Receiver<Result<crate::fetch::FetchReply, String>>, Rc<FetchCancellation>),
@@ -1417,7 +1419,7 @@ impl ServiceWorkerNavigationHandle {
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(location) = response.header("location") {
                 if self.redirects == 20 { return self.finish(Err("Too many service worker navigation redirects".into())); }
-                let Some(mut next) = self.target.join(location.trim()).filter(|u| u.is_http()) else { return self.finish(Err("Invalid service worker navigation redirect".into())) };
+                let Some(mut next) = self.target.join(location.trim()).filter(|u| u.is_http() || self.app_links && u.leaves_browser()) else { return self.finish(Err("Invalid service worker navigation redirect".into())) };
                 if next.fragment.is_none() { next.fragment = self.target.fragment.clone(); }
                 if next.origin() != self.target.origin() { self.request.headers.retain(|(name,_)| !name.eq_ignore_ascii_case("authorization")); }
                 if let Some(refused) = self.request.form_action.as_ref().and_then(|form| form.refuses(&next)) {

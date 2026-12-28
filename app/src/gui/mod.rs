@@ -37,6 +37,7 @@ mod interact;
 mod double_tap;
 mod magnify;
 mod adblock_ui;
+pub(crate) mod app_links;
 mod discard;
 pub(crate) mod auth;
 pub mod shortcut;
@@ -506,6 +507,8 @@ pub struct App {
     /// The last redraw showed the notice of a blocked window: when the one
     /// without it is due.
     popup_redraw: Option<Instant>,
+    /// The system's other programs.
+    pub(crate) programs: std::rc::Rc<dyn app_links::Programs>,
     /// When the redraws of `next_wakeup` are due.
     wake_at: Option<Instant>,
     /// A full site-process pool discards the least recently used background
@@ -730,6 +733,7 @@ impl App {
             line_at: None,
             hang_bar_drawn: false,
             popup_redraw: None,
+            programs: app_links::system(),
             wake_at: None,
             evict_on_full: cfg!(target_os = "android"),
             places_lent: false,
@@ -916,7 +920,7 @@ impl App {
     pub(crate) fn to_css(&self, pos: PhysicalPosition<f64>) -> Option<(f32, f32)> {
         let area = self.chrome().page_area();
         let (x, y) = (pos.x as f32, pos.y as f32);
-        if !area.contains(x, y) || self.sign_in_covers(x, y) {
+        if !area.contains(x, y) || self.dialog_covers(x, y) {
             return None;
         }
         let s = self.page_scale();
@@ -1318,6 +1322,7 @@ impl App {
         let at = creator.unwrap_or(self.active) + 1;
         if let Some(index) = self.insert_context_tab(at.max(self.first_unpinned()), Some(context), None) {
             self.tabs[index].for_link = true;
+            self.tabs[index].led = self.browsing_contexts.press_at(context);
             if front {
                 self.bring_to_front(index, opener);
                 if let Some(window) = &self.window { window.focus_window(); }
@@ -1367,11 +1372,13 @@ impl App {
             self.activate_tab(insert_at);
         }
         self.tabs[insert_at].for_link = true;
+        self.tabs[insert_at].led = Some(Instant::now());
         self.navigate_request(insert_at, request, true);
     }
 
     /// Open the tab the page of tab `from`, or a frame in it, asked for.
     fn open_page_tab(&mut self, from: usize, request: Request) {
+        if app_links::taken(&request.url) { return self.app_link(from, request, app_links::By::Tab); }
         let Some(press) = self.tabs.get(from).and_then(|tab| tab.presses.take(popup::LINK_ACTIVATION)) else {
             let mut blocked = popup::Blocked::default();
             blocked.add(1, Some(request));
@@ -1628,7 +1635,7 @@ impl App {
         let step = back_step(
             self.page_fullscreen,
             self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some(),
-            self.save_prompt.is_some() || self.sign_in().is_some(),
+            self.save_prompt.is_some() || self.sign_in().is_some() || self.app_ask().is_some(),
             self.ui_focus,
             self.tab().is_some_and(|t| t.index > 0),
             // On a desktop the key only goes through the history.
@@ -1648,6 +1655,7 @@ impl App {
                 self.request_redraw();
             }
             BackStep::SavePrompt if self.sign_in().is_some() => self.answer_sign_in(false),
+            BackStep::SavePrompt if self.app_ask().is_some() => self.answer_app_ask(false),
             BackStep::SavePrompt => self.answer_save_prompt(false),
             BackStep::CloseFind => self.close_find(),
             BackStep::FocusPage => {
@@ -2050,6 +2058,12 @@ impl App {
             self.show_about_page(idx, &url, push_history);
             return;
         }
+        if app_links::taken(&url) {
+            let by = if req.navigation_redirect.is_some() { app_links::By::Redirect }
+                else if *req.client() == Initiator::Browser { app_links::By::User }
+                else { app_links::By::Page };
+            return self.app_link(idx, req, by);
+        }
         if url.scheme == "mailto" {
             self.set_status(format!("Mail links are not supported: {url}"));
             return;
@@ -2062,6 +2076,10 @@ impl App {
         // (A redirect goes on with the load it belongs to.)
         if req.navigation_redirect.is_none() {
             let tab = &mut self.tabs[idx];
+            // A page that goes on by itself does so for the press before.
+            let user = *req.client() == Initiator::Browser && !tab.page_asks;
+            tab.led = if user { None } else { tab.presses.last(popup::LINK_ACTIVATION).or(tab.led) };
+            if user { tab.app_ask = None; }
             tab.by_page = std::mem::take(&mut tab.page_asks);
             tab.asked_for(&url, push_history);
             if push_history { tab.forms.forget_again(); }
@@ -2730,6 +2748,7 @@ impl App {
 
     /// Open a link of the page in a new window (context menu).
     pub(crate) fn open_link_window(&mut self, link: Url, private: bool) {
+        if app_links::taken(&link) { return self.follow_link(link, false); }
         // The new process cannot tell the link from a typed address.
         if link.scheme == "rabbithole" || !self.accepts_page_link(self.active, &link, false) {
             self.set_status("This link requires an explicit selection.");
@@ -2759,6 +2778,7 @@ impl App {
             Some(r) if !Initiator::is_browser_page(&r) => req.set_client(Initiator::of(&r)),
             _ => req.set_client(Initiator::Browser),
         }
+        if app_links::taken(&req.url) { return self.app_link(idx, req, app_links::By::User); }
         if new_tab {
             let front = self.modifiers.shift_key();
             self.open_link_tab(idx, req, front);
@@ -2791,6 +2811,7 @@ impl App {
             return;
         }
         self.navigate_tab(idx, &text, true);
+        if let Some(tab) = self.tabs.get_mut(idx) { tab.led = Some(Instant::now()); }
     }
 
     // ------------------------------------------------------------ scrolling

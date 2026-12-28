@@ -36,11 +36,13 @@ pub(crate) enum End {
     Refused(RefusedForm),
     /// From site to site without an end.
     TooMany,
+    /// A redirect to another program (see `app_links`).
+    App(Box<Request>),
 }
 
 impl std::fmt::Debug for Arrived {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let end = match self.end { End::Document(_) => "document", End::Nothing => "nothing", End::Refused(_) => "refused", End::TooMany => "too many redirects" };
+        let end = match self.end { End::Document(_) => "document", End::Nothing => "nothing", End::Refused(_) => "refused", End::TooMany => "too many redirects", End::App(_) => "another program" };
         write!(f, "Arrived({}, {end})", self.token)
     }
 }
@@ -126,6 +128,7 @@ fn ask(mut request: Request, to: &ForTab, stop: &CancelToken, handoffs: &mut u8)
         let (result, next) = hop(request, to, stop);
         if stop.is_cancelled() { drop(Open(Some(result))); return End::Nothing; }
         if let Some(next) = next {
+            if next.url.leaves_browser() { return End::App(Box::new(next)); }
             let Some(n) = sites::handoffs(*handoffs, true) else { return End::TooMany };
             *handoffs = n;
             if to.home.as_deref() == Some(&*sites::key_for_url(&next.url)) {
@@ -171,7 +174,7 @@ fn hop(request: Request, to: &ForTab, stop: &CancelToken) -> (Result<BrokeredRes
     let moved: Arc<Mutex<Option<Request>>> = Arc::default();
     let (next, hosts) = (moved.clone(), scope.clone());
     plan.request.redirect_handoff = Some(RedirectHandoff(Arc::new(move |hop| {
-        if !matches!(hop.request.url.scheme.as_str(), "http" | "https") || hosts.hosts(&hop.request.url) { return false; }
+        if !crate::gui::app_links::taken(&hop.request.url) && !hop.request.url.is_http() || hosts.hosts(&hop.request.url) { return false; }
         *lock(&next) = Some(hop.request.clone());
         true
     })));
