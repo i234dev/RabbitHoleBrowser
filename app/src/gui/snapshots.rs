@@ -560,6 +560,51 @@ fn discarding_a_background_renderer_only_retires_its_own_page() {
 }
 
 #[test]
+fn repeated_startup_panic_restores_history_without_visiting_the_page_or_launch_link() {
+    let _guard = lock();
+    let _renderers = super::content::StandInRenderers::new();
+    let mut app = headless_app("park-session");
+    app.options.new_window = false;
+    app.settings.restore_session = false;
+    app.settings.homepage = "https://home.test/".into();
+    let mut previous = crate::profile::Session::from_urls(&["https://a.test/", "https://b.test/"], 1);
+    previous.tabs[0].pinned = true;
+    previous.tabs[1].history.push("https://b.test/other".into());
+    previous.tabs[1].index = 1;
+    previous.tabs[1].title = "Saved".into();
+    previous.save(&app.profile.session_path());
+    app.launch_url = Some("https://user:pass@incoming.test/".into());
+    app.park_recovered_session(vec!["https://queued.test/".into(), "javascript:void(0)".into()]);
+    assert!(app.launch_url.is_none());
+    assert_eq!(app.tabs.len(), 5);
+    assert_eq!(app.active, 4);
+    assert!(app.tabs[0].pinned);
+    assert_eq!(app.tabs[1].title, "Saved");
+    assert_eq!(app.tabs[1].display_url(), "https://b.test/other");
+    assert_eq!(app.tabs[1].history.len(), 2);
+    assert_eq!(app.tabs[2].display_url(), "https://incoming.test/");
+    assert_eq!(app.tabs[3].display_url(), "https://queued.test/");
+    assert!(app.tabs[..4].iter().all(|t| t.discarded && t.content.is_none() && t.loading.is_none()));
+    assert_eq!(app.tabs[4].loading.as_ref().unwrap().to_string(), "about:home");
+    assert_eq!(crate::profile::Session::load(&app.profile.session_path()), previous);
+    app.activate_tab(1);
+    assert!(app.tabs[1].content.is_some());
+}
+
+#[test]
+fn parked_session_reuses_an_existing_internal_home() {
+    let _guard = lock();
+    let _renderers = super::content::StandInRenderers::new();
+    let mut app = headless_app("park-home");
+    crate::profile::Session::from_urls(&["about:home", "https://a.test/"], 1).save(&app.profile.session_path());
+    app.park_recovered_session(Vec::new());
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active, 0);
+    assert!(app.tabs[0].content.is_some());
+    assert!(app.tabs[1].discarded && app.tabs[1].content.is_none());
+}
+
+#[test]
 fn session_restore_loads_only_the_active_tab() {
     let _guard = lock();
     let dir = std::env::temp_dir().join(format!("rh-snap-lazy-{}", std::process::id()));

@@ -495,6 +495,7 @@ pub fn startup_scan(app: &AndroidApp) {
         }
     }
     crash::mark_running(true);
+    crash::recovery::begin();
     if let (Some(pid), false) = (previous_pid, unexpected.is_empty()) {
         complete_unexpected(app.clone(), pid, unexpected);
     }
